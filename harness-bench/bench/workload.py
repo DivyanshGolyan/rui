@@ -1,5 +1,7 @@
 import math
 import random
+from collections import Counter
+from itertools import groupby
 from typing import NamedTuple
 
 from bench.ledger import NS
@@ -96,9 +98,12 @@ def agent_files(seed, agent):
         yield f'files/f{number}.txt', (first + body).encode('ascii')
 
 
-def files(agents, seed):
+def files(agents, seed, latest=None):
     for agent in range(agents):
         for path, data in agent_files(seed, agent):
+            if latest and (agent, path) in latest:
+                _, new = latest[agent, path]
+                data = new.encode('ascii') + data[data.index(b'\n'):]
             yield agent, path, data
 
 
@@ -199,21 +204,54 @@ def shell(rng, call, place):
             'sleep_ns': call.sleep_s * NS, 'output_bytes': call.output_bytes, 'proof': proof}
 
 
+class PlannedEdit(NamedTuple):
+    ordinal: int
+    path: str
+    new: str
+
+
 def noting_edits(rows, edits):
-    for row in rows:
-        if row['action'] and row['action']['kind'] == 'edit':
-            edits[row['agent'], row['turn'], row['call']] = row['action']['path'], row['action']['new']
-        yield row
+    for agent, steps in groupby(rows, key=lambda row: row['agent']):
+        for ordinal, row in enumerate(steps, 1):
+            action = row['action']
+            if action and action['kind'] == 'edit':
+                edits[agent, row['turn'], row['call']] = PlannedEdit(ordinal, action['path'], action['new'])
+            yield row
 
 
-def final_files(seed, agents, edits, calls):
-    replacements = {}
-    ran = sorted((row['agent'], row['turn'], row['call']) for row in calls
-                 if row['kind'] == 'edit' and row['proof'] != 'none')
-    for place in ran:
-        path, new = edits[place]
-        replacements[place[0], path] = new
-    for agent, path, data in files(agents, seed):
-        if (agent, path) in replacements:
-            data = replacements[agent, path].encode('ascii') + data[data.index(b'\n'):]
-        yield agent, path, data
+def latest_edits(pending, calls):
+    latest, last_call, cutoffs = {}, {}, {}
+    counts = Counter()
+    for row in calls:
+        agent = row['agent']
+        place = agent, row['turn'], row['call']
+        if row.get('cutoff'):
+            if agent in cutoffs or row['kind'] is not None or row['proof'] != 'none':
+                raise ValueError(f'invalid cutoff at {place}')
+            cutoffs[agent] = place
+            continue
+        counts[agent] += 1
+        last_call[agent] = max(last_call.get(agent, ()), place)
+        if row['kind'] != 'edit':
+            if place in pending:
+                raise ValueError(f'expected an edit at {place}')
+            continue
+        edit = pending.get(place)
+        if edit is None:
+            raise ValueError(f'unplanned or duplicate edit at {place}')
+        pending[place] = None
+        if row['proof'] == 'none':
+            continue
+        key = agent, edit.path
+        if key not in latest or place > latest[key][0]:
+            latest[key] = place, edit.new
+    for agent, cutoff in cutoffs.items():
+        if cutoff <= last_call.get(agent, ()):
+            raise ValueError(f'cutoff at {cutoff} was not the last call')
+    for place, edit in pending.items():
+        if edit is None:
+            continue
+        agent = place[0]
+        if edit.ordinal <= counts[agent] or place <= last_call.get(agent, ()) or place < cutoffs.get(agent, ()):
+            raise ValueError(f'missing planned edit at {place}')
+    return latest

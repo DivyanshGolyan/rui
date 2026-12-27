@@ -6,6 +6,7 @@ import shutil
 import signal
 import subprocess
 import tempfile
+import tracemalloc
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -112,12 +113,42 @@ class PiecesTest(unittest.TestCase):
                 self.assertEqual((wrong, errors), (['agent-0/files/f0.txt'], []))
                 self.assertIsNone(climb.next_run([result]))
 
+    def test_checking_one_changed_file_needs_less_memory_than_its_call_history(self):
+        count = 10_000
+        edits = {(0, turn, 0): workload.PlannedEdit(turn + 1, 'files/f0.txt', str(turn))
+                 for turn in range(0, count, 10)}
+        with tempfile.TemporaryDirectory() as directory:
+            ledger = Path(directory)
+            (ledger / 'run.json').write_text(json.dumps({'status': 'ok', 'calls': count}))
+            path = ledger / 'calls.ndjson'
+            with path.open('w') as rows:
+                for turn in reversed(range(count)):
+                    kind = 'edit' if (0, turn, 0) in edits else 'read'
+                    row = {'agent': 0, 'turn': turn, 'call': 0, 'kind': kind, 'proof': 'verified'}
+                    print(json.dumps(row), file=rows)
+            tracing = tracemalloc.is_tracing()
+            if not tracing:
+                tracemalloc.start()
+            try:
+                tracemalloc.reset_peak()
+                before, _ = tracemalloc.get_traced_memory()
+                _, latest, errors = run.ledger_edits(ledger, count, 1, edits)
+                _, peak = tracemalloc.get_traced_memory()
+            finally:
+                if not tracing:
+                    tracemalloc.stop()
+            self.assertEqual(errors, [])
+            self.assertLess(peak - before, path.stat().st_size)
+            contents = {name: data for _, name, data in workload.files(1, 'edits', latest)}
+            self.assertEqual(workload.first_line(contents['files/f0.txt']), str(count - 10))
+
     def test_only_the_planned_replacement_may_change_the_file(self):
         seed = 'edits'
         originals = dict(workload.agent_files(seed, 0))
         path = next(iter(originals))
-        edits = {(0, 1, 0): (path, 'replacement')}
+        edits = {(0, 1, 0): workload.PlannedEdit(2, path, 'replacement')}
         calls = [{'agent': 0, 'turn': 1, 'call': 0, 'kind': 'edit', 'proof': 'verified'}]
+        latest = workload.latest_edits(edits, calls)
         data = originals[path].replace(workload.first_line(originals[path]).encode(), b'replacement', 1)
         with tempfile.TemporaryDirectory() as directory:
             work = Path(directory)
@@ -135,7 +166,7 @@ class PiecesTest(unittest.TestCase):
                         target.unlink()
                     else:
                         target.write_bytes(contents)
-                    expected = workload.final_files(seed, 1, edits, calls)
+                    expected = workload.files(1, seed, latest)
                     wrong = [] if contents == data else [f'agent-0/{path}']
                     self.assertEqual(run.check_files(work, expected), (wrong, []))
 
@@ -259,7 +290,8 @@ class DrainTest(unittest.TestCase):
                         session.events.put(event)
                     levels = [{'agents': agents, 'outcome': 'pass', 'failed': [], 'reasons': []}
                               for agents in (2, 3)]
-                    run.after_close(levels, run.fault_of(session.finish), run.Measurement(kills))
+                    _, fault = run.attempt(session.finish)
+                    run.after_close(levels, fault, run.Measurement(kills))
                     result = run.concluded(levels, [], [2, 3])
                     self.assertEqual((result['outcome'], result['broke_at'], result['broke_rule']), expected)
 
@@ -374,7 +406,7 @@ class AdmissionTest(unittest.TestCase):
                 session.allowed = set(range(6))
                 session.loadgen = mock.Mock()
                 session.loadgen.proc.pid = generator
-                fault = run.fault_of(session.enter_box)
+                _, fault = run.attempt(session.enter_box)
                 self.assertEqual(fault and fault[0], None if accepted else 'invalid')
                 self.assertEqual(session.sampler is not None, accepted)
                 if denied:
@@ -620,12 +652,21 @@ for line in sys.stdin:
         steps = [json.loads(row) for row in (plan / 'steps.ndjson').read_text().splitlines()]
         edit = next(row for row in steps if row['action'] and row['action']['kind'] == 'edit')
         claimed = [{'agent': edit['agent'], 'turn': edit['turn'], 'call': edit['call'], 'kind': 'edit',
-                    'proof': 'verified'}] if script.get('claims_an_edit') else []
-        (out / 'calls.ndjson').write_text(''.join(json.dumps(row) + '\\n' for row in claimed))
-        (out / 'run.json').write_text(json.dumps({'status': 'ok'}))
-        users.sendall(b'{"type":"close"}\\n')
-        say(type='finished')
-        break
+                    'proof': 'verified'}] if script.get('edit') else []
+        if script.get('edit') == 'applied':
+            action = edit['action']
+            target = Path(args['--work-dir']) / f"agent-{edit['agent']}" / action['path']
+            target.write_bytes(target.read_bytes().replace(action['old'].encode(), action['new'].encode(), 1))
+        contents = script.get('calls_file', ''.join(json.dumps(row) + '\\n' for row in claimed))
+        if contents is not None:
+            (out / 'calls.ndjson').write_text(contents)
+        seal = {'status': 'ok', 'calls': len(claimed)}
+        record = script.get('record', seal)
+        if record is not None:
+            (out / 'run.json').write_text(json.dumps(record))
+        users.sendall((json.dumps({'type': script.get('close', 'close')}) + '\\n').encode())
+        say(**script.get('receipt', {'type': 'finished', **seal}))
+        sys.exit(script.get('exit', 0))
 '''
 
 IDLE = '''import json, socket, sys
@@ -766,8 +807,99 @@ class LevelsTest(unittest.TestCase):
         result = self.played([OK, OK], stuck=True)
         self.assertEqual((result['outcome'], result['passed'], result['broke_at']), ('fail', 2, 3))
 
+    def test_a_failed_seal_cannot_use_even_an_ok_run_record(self):
+        failed = {'type': 'failed', 'phase': 'ledger', 'reason': 'write failed'}
+        for name, files in (('missing calls', {'calls_file': None}), ('truncated calls', {'calls_file': '{'}),
+                            ('no ledger', {'calls_file': None, 'record': None}), ('complete files', {})):
+            with self.subTest(name):
+                shutil.rmtree(self.root / 'out', ignore_errors=True)
+                result = self.played([OK], edit='applied', receipt=failed, exit=1, **files)
+                self.assertEqual((result['outcome'], result['files_checked'], result['files_wrong']),
+                                 ('invalid', False, False))
+                self.assertEqual(result['reasons'], ['ledger: write failed'])
+
+    def assert_edit_outcome(self, name, outcome, **script):
+        directory = self.root / name
+        (self.root / 'bin/script.json').write_text(json.dumps({'levels': [OK], **script}))
+        score = report.find(self.harness, 'none', directory, start=2, top=2,
+                            bin_dir=self.root / 'bin', say=lambda line: None)
+        result, = report.results(directory)
+        self.assertEqual((result['outcome'], result['files_checked'], result['files_wrong'], score['score']),
+                         (outcome, outcome == 'pass', False, None))
+
+    def test_an_edit_requires_the_whole_ledger_before_it_can_affect_the_score(self):
+        cases = (
+            ('complete', {}, 'pass'),
+            ('unclean exit', {'exit': 1}, 'invalid'),
+            ('missing run', {'record': None}, 'invalid'),
+            ('missing count', {'record': {'status': 'ok'}}, 'invalid'),
+            ('failed record', {'record': {'status': 'failed', 'calls': 1}}, 'invalid'),
+            ('no receipt count', {'receipt': {'type': 'finished', 'status': 'ok'}}, 'invalid'),
+            ('bad receipt', {'receipt': {'type': 'finished', 'status': 'failed', 'calls': 1}}, 'invalid'),
+            ('disagrees', {'receipt': {'type': 'finished', 'status': 'ok', 'calls': 0}}, 'invalid'),
+            ('missing calls', {'calls_file': None}, 'invalid'),
+            ('short', {'calls_file': ''}, 'invalid'),
+            ('truncated', {'calls_file': '{'}, 'invalid'),
+            ('not a call', {'calls_file': 'null'}, 'invalid'),
+            ('unknown edit', {'calls_file': json.dumps({'kind': 'edit', 'proof': 'verified',
+                                                        'agent': 0, 'turn': 0, 'call': 0})}, 'invalid'),
+        )
+        for name, seal, outcome in cases:
+            with self.subTest(name):
+                self.assert_edit_outcome(name, outcome, edit='applied', **seal)
+
+    def test_only_a_final_cutoff_answer_can_replace_a_planned_edit(self):
+        _, steps = workload.plan([2], climb.FIND_SEED)
+        prefix = []
+        for step in steps:
+            kind = step['action'] and step['action']['kind']
+            row = {key: step[key] for key in ('agent', 'turn', 'call')}
+            row.update(kind=kind, proof='verified' if kind else 'none')
+            if kind == 'edit':
+                break
+            prefix.append(row)
+        edit = row
+        cutoff = dict(edit, kind=None, cutoff=True, proof='none')
+        after = dict(cutoff, call=edit['call'] + 1)
+        cases = (
+            ('edited', [edit, after], True, 'pass'),
+            ('cut short', [cutoff], False, 'pass'),
+            ('substituted', [dict(edit, kind='read'), after], True, 'invalid'),
+            ('omitted', [prefix[-1], after], True, 'invalid'),
+            ('lost at end', [prefix[-1]], True, 'invalid'),
+            ('another agent', [dict(prefix[0], agent=1), after], True, 'invalid'),
+            ('duplicate edit', [edit, edit, after], True, 'invalid'),
+            ('conflicting duplicate', [dict(edit, kind='read'), edit, after], True, 'invalid'),
+            ('two cutoffs', [cutoff, after], False, 'invalid'),
+            ('ordinary answer', [dict(cutoff, cutoff=False)], True, 'invalid'),
+            ('not final', [cutoff, dict(after, cutoff=False)], True, 'invalid'),
+            ('tool cutoff', [dict(edit, cutoff=True)], True, 'invalid'),
+            ('proven cutoff', [dict(cutoff, proof='verified')], True, 'invalid'),
+            ('nonboolean cutoff', [dict(cutoff, cutoff=1)], True, 'invalid'),
+        )
+        for name, tail, applied, outcome in cases:
+            with self.subTest(name):
+                rows = [*prefix, *tail]
+                seal = {'status': 'ok', 'calls': len(rows)}
+                contents = ''.join(json.dumps(call) + '\n' for call in reversed(rows))
+                self.assert_edit_outcome(name, outcome, edit='applied' if applied else None, calls_file=contents,
+                                         record=seal, receipt={'type': 'finished', **seal})
+
+    def test_an_adapter_exit_after_sealing_fails_the_level_but_keeps_the_file_check(self):
+        result = self.played([OK], edit='applied', close='die')
+        self.assertEqual((result['outcome'], result['adapter_exit'], result['files_checked'], result['files_wrong']),
+                         ('fail', 7, True, False))
+
+    def test_a_zero_call_seal_requires_an_empty_ledger(self):
+        answer = {'agent': 0, 'turn': 0, 'call': 0, 'kind': None, 'proof': 'none'}
+        for contents, expected in (('', 'pass'), (None, 'invalid'), (json.dumps(answer), 'invalid')):
+            with self.subTest(contents=contents):
+                shutil.rmtree(self.root / 'out', ignore_errors=True)
+                result = self.played([OK], calls_file=contents)
+                self.assertEqual((result['outcome'], result['files_checked']), (expected, expected == 'pass'))
+
     def test_wrong_files_fail_the_whole_run(self):
-        result = self.played([OK, OK], claims_an_edit=True)
+        result = self.played([OK, OK], edit='claimed')
         self.assertEqual((result['outcome'], result['passed'], result['broke_rule'], result['files_wrong']),
                          ('fail', 0, 'correct', True))
 

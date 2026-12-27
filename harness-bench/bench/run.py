@@ -459,9 +459,15 @@ class Run:
         self.sampler.sample('drained')
         self.stage = 'seal'
         self.loadgen.send(type='seal')
-        self.expect('finished', FINISH_S, sealed=True)
+        finished = self.expect('finished', FINISH_S, sealed=True)
         if self.loadgen.wait(FINISH_S) != 0:
             raise Invalid('the load generator did not exit cleanly')
+        calls = finished.get('calls')
+        if finished.get('status') != 'ok' or type(calls) is not int or calls < 0:
+            raise Invalid('the load generator did not confirm a successful seal and call count')
+        return calls
+
+    def wait_adapter(self):
         self.adapter_code = self.adapter.wait(EXIT_S)
         if self.adapter_code != 0:
             raise HarnessFailed(f'adapter did not stop cleanly after the last close (exit {self.adapter_code})')
@@ -537,16 +543,15 @@ def broken(outcome, reasons, oom_kills):
     return {'outcome': outcome, 'failed': ['correct'] if outcome == 'fail' else [], 'reasons': reasons}
 
 
-def fault_of(action, *args):
+def attempt(action, *args):
     try:
-        action(*args)
+        return action(*args), None
     except HarnessFailed as error:
-        return 'fail', str(error)
+        return None, ('fail', str(error))
     except (Invalid, box.Refused, sample.Failed) as error:
-        return 'invalid', str(error)
+        return None, ('invalid', str(error))
     except OSError as error:
-        return 'invalid', f'{type(error).__name__}: {error}'
-    return None
+        return None, ('invalid', f'{type(error).__name__}: {error}')
 
 
 def after_close(levels, fault, measured):
@@ -604,6 +609,42 @@ def measurement_rows(ledger, measured):
     if type(calls) is not int or replies != calls:
         raise Invalid(f'{name} records {replies} replies in the window, the load generator reported {calls}')
     return rows
+
+
+def call_rows(lines, agents, expected):
+    count = 0
+    for count, line in enumerate(lines, 1):
+        row = json.loads(line)
+        if (not isinstance(row, dict) or row.get('kind', '') not in (None, 'shell', 'read', 'edit') or
+                row.get('proof') not in ('none', 'unproven', 'verified') or
+                type(row.get('cutoff', False)) is not bool or
+                any(type(row.get(key)) is not int or row[key] < 0 for key in ('agent', 'turn', 'call')) or
+                row['agent'] >= agents):
+            raise ValueError(f'invalid call at row {count}')
+        yield row
+    if count != expected:
+        raise ValueError(f'found {count} calls, the load generator reported {expected}')
+
+
+def ledger_edits(ledger, sealed_calls, agents, edits):
+    health = None
+    path = ledger / 'run.json'
+    try:
+        record = json.loads(path.read_text(encoding='utf-8'))
+        if not isinstance(record, dict):
+            raise ValueError('expected a run record')
+        health = record.get('health')
+        if sealed_calls is None:
+            return health, None, []
+        if (record.get('status') != 'ok' or type(record.get('calls')) is not int or
+                record['calls'] != sealed_calls):
+            raise ValueError(f'expected a successful run with {sealed_calls} calls')
+        path = ledger / 'calls.ndjson'
+        with path.open(encoding='utf-8') as lines:
+            latest = workload.latest_edits(edits, call_rows(lines, agents, sealed_calls))
+        return health, latest, []
+    except (OSError, ValueError) as error:
+        return health, None, [f'{path.name}: {error}'] if sealed_calls is not None else []
 
 
 def check_files(work, expected):
@@ -744,28 +785,28 @@ def run(harness, levels, seed, box_kind, out, settings=None, state_root=None, bi
     session = Run(box_kind, root, out, header, values, env, say, harness_programs(manifest, values), size,
                   manifest['embedded'])
     confirmed_kills = 0
+    sealed_calls = drain_fault = None
     try:
-        fault = fault_of(session.drive, fill(manifest['adapter'], values))
+        _, fault = attempt(session.drive, fill(manifest['adapter'], values))
         if fault:
             confirmed_kills = session.break_level(*fault)
-        drain_fault = fault_of(session.finish) if session.playing and not session.dead else None
+        if session.playing and not session.dead:
+            sealed_calls, drain_fault = attempt(session.finish)
+            if drain_fault is None:
+                _, drain_fault = attempt(session.wait_adapter)
     finally:
         measurement, cleanup_errors = session.close(confirmed_kills, before)
 
-    ledger = out / 'ledger'
-    record = json.loads((ledger / 'run.json').read_text()) if (ledger / 'run.json').exists() else {}
-    calls_path = ledger / 'calls.ndjson'
-    calls = read_ndjson(calls_path) if calls_path.exists() else []
     reached = session.levels
     after_close(reached, drain_fault, measurement)
     for one in reached:
         if one['outcome'] == 'fail' and session.adapter_code and not one['reasons'][0].startswith('adapter'):
             one['reasons'].append(f'adapter exited with code {session.adapter_code}')
-    sealed = record.get('status') == 'ok'
-    wrong, errors = [], []
-    if sealed:
-        opened = max(one['agents'] for one in reached)
-        wrong, errors = check_files(root / 'work', workload.final_files(seed, opened, edits, calls))
+    opened = max(one['agents'] for one in reached)
+    health, latest, errors = ledger_edits(out / 'ledger', sealed_calls, opened, edits)
+    wrong = []
+    if latest is not None:
+        wrong, errors = check_files(root / 'work', workload.files(opened, seed, latest))
     result = {
         'format': RESULT_FORMAT, 'harness': manifest['name'], 'version': version, 'seed': seed, 'levels_planned': header['levels'],
         'hold': hold,
@@ -773,7 +814,8 @@ def run(harness, levels, seed, box_kind, out, settings=None, state_root=None, bi
         'official': not unofficial, 'unofficial_reasons': unofficial,
         **concluded(reached, wrong, header['levels'], errors),
         'exited_before_ready': session.exited_before_ready,
-        'files_checked': sealed and not errors, 'drain_error': drain_fault and drain_fault[1], 'stage_reached': session.stage,
+        'files_checked': latest is not None and not errors, 'drain_error': drain_fault and drain_fault[1],
+        'stage_reached': session.stage,
         'settle_s': header['settle_ns'] / NS, 'window_s': header['window_ns'] / NS,
         'min_calls': header['min_calls'], 'max_window_s': header['max_window_ns'] / NS,
         'process_groups': sample.RULE,
@@ -782,7 +824,7 @@ def run(harness, levels, seed, box_kind, out, settings=None, state_root=None, bi
                 'memory_max': session.limits.memory_max if session.limits else None,
                 'swap_max': session.limits.swap_max if session.limits else None,
                 'generator_cpus': sorted(session.generator_cpus)},
-        'adapter_exit': session.adapter_code, 'run_health': record.get('health'),
+        'adapter_exit': session.adapter_code, 'run_health': health,
         'persistence': manifest['persistence'], 'settings': manifest['settings'],
         'host': host, 'commit': git_commit(), 'plan_digest': digest, 'levels': reached,
     }
