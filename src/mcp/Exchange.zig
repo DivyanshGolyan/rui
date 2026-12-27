@@ -2,13 +2,13 @@ const std = @import("std");
 const http = @import("http");
 const pages = @import("../os/pages.zig");
 const headers = @import("headers.zig");
+const reply = @import("reply.zig");
 const Transport = @import("Transport.zig");
 const challenge = @import("../oauth/challenge.zig");
 
 const Exchange = @This();
 
 pub const sink_bytes = http.read_allowance_bytes + http.read_buffer_bytes;
-const max_content_type_bytes = 128;
 const authenticate_bytes = http.max_field_block_bytes;
 
 pub const Error = http.DriveError || error{
@@ -25,7 +25,7 @@ pub const Error = http.DriveError || error{
 
 pub const Head = struct {
     status: u16,
-    content_type: ?[]const u8,
+    reading: reply.Reading,
     challenge: ?challenge.Challenge,
 };
 
@@ -57,10 +57,8 @@ memory: []u8,
 state: State,
 collected: bool,
 status: u16,
-content_type: [max_content_type_bytes]u8,
-content_type_len: ?u8,
+pending_reading: ?reply.Reading,
 authenticate_len: ?u16,
-head_given: bool,
 given: usize,
 sent: bool,
 consume: ?Consumer,
@@ -77,10 +75,8 @@ pub fn init(self: *Exchange, server: Transport.Server, request: @import("post.zi
         .state = .prepared,
         .collected = false,
         .status = 0,
-        .content_type = undefined,
-        .content_type_len = null,
+        .pending_reading = null,
         .authenticate_len = 0,
-        .head_given = false,
         .given = 0,
         .sent = false,
         .consume = consume,
@@ -163,11 +159,11 @@ fn observe(self: *Exchange, event: http.Event) http.Verdict {
     switch (event) {
         .head => |head| if (head.kind == .final) {
             self.status = head.status;
+            var content_type: ?[]const u8 = null;
             for (head.fields) |field| if (std.mem.eql(u8, field.name, "content-type")) {
-                const length = @min(field.value.len, max_content_type_bytes);
-                @memcpy(self.content_type[0..length], field.value[0..length]);
-                self.content_type_len = @intCast(length);
+                content_type = field.value;
             } else if (std.mem.eql(u8, field.name, "www-authenticate")) self.keepAuthenticate(field.value);
+            self.pending_reading = reply.reading(head.status, content_type);
         },
         .body, .body_retired => {},
     }
@@ -196,11 +192,11 @@ fn challengeOf(self: *Exchange) ?challenge.Challenge {
 }
 
 pub fn takeHead(self: *Exchange) ?Head {
-    if (self.status == 0 or self.head_given) return null;
-    self.head_given = true;
+    const reading = self.pending_reading orelse return null;
+    self.pending_reading = null;
     return .{
         .status = self.status,
-        .content_type = if (self.content_type_len) |length| self.content_type[0..length] else null,
+        .reading = reading,
         .challenge = self.challengeOf(),
     };
 }
