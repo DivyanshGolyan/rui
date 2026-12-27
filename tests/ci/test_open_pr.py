@@ -35,12 +35,12 @@ class OpenPrTest(unittest.TestCase):
         run = subprocess.run
         warning = "warning: could not open directory 'private/': Permission denied"
 
-        def check(command, refusal=None, failed=None, *, edit_during=None):
+        def check(command, refusal=None, failed=None, *, change=None):
             verdicts = []
 
             def api(method, path, fields=()):
-                if method == edit_during:
-                    Path("unrelated").touch()
+                if change and method == ("POST" if command == "review" else "GET"):
+                    change()
                 if method == "POST":
                     self.assertEqual(path, "repos/example/rui/issues/9/comments")
                     verdicts.append(dict(fields)["body"])
@@ -55,13 +55,13 @@ class OpenPrTest(unittest.TestCase):
                     return subprocess.CompletedProcess(args, 128, "", "checkout unavailable")
                 return run(args, **kwargs)
 
-            argv = ["open_pr.py", command]
-            if command == "open":
+            argv = ["open_pr.py", *command.split()]
+            if command.startswith("open"):
                 argv.extend(["--title", "Test", "--body-file", str(body), "--base", "parent"])
             if command == "review":
                 argv.extend(["--reviewer", "Example", "--head", head, "--base", head])
             stdout, stderr = io.StringIO(), io.StringIO()
-            with self.subTest(command=command, refusal=refusal, failed=failed, edit_during=edit_during), \
+            with self.subTest(command=command, refusal=refusal, failed=failed, changed=change is not None), \
                  patch("sys.argv", argv), patch.object(subprocess, "run", fault), \
                  patch.object(open_pr, "origin_repo", return_value="example/rui"), \
                  patch.object(open_pr, "github", api), \
@@ -89,13 +89,15 @@ class OpenPrTest(unittest.TestCase):
         for command in ("open", "ready"):
             for failed in ("branch", "rev-parse"):
                 check(command, "checkout unavailable", failed)
-        check("ready", "local changes", edit_during="GET")
-        Path("unrelated").unlink()
-        check("review", "local changes", edit_during="POST")
-        for command in ("open", "ready", "review"):
+        git("branch", "other")
+        for command in ("open", "open --ready", "ready"):
+            check(command, "changed", change=lambda: git("switch", "-q", "other"))
+            git("switch", "-q", "fix-x")
+        for command in ("open", "open --ready", "ready", "review"):
+            check(command, "local changes", change=lambda: Path("unrelated").touch())
             check(command, "local changes")
-        Path("unrelated").unlink()
-        git("update-ref", "-d", "refs/remotes/origin/fix-x")
+            Path("unrelated").unlink()
+        check("open", "no upstream", change=lambda: git("update-ref", "-d", "refs/remotes/origin/fix-x"))
         check("open", "no upstream")
         git("tag", "origin/fix-x")
         check("open", "no upstream")
@@ -524,6 +526,17 @@ class OpenPrTest(unittest.TestCase):
         with self.assertRaises(subprocess.CalledProcessError):
             open_pr.mark_ready("o/r", 9, run)
         self.assertEqual(len(ran), 1)
+
+    def test_ready_rechecks_the_checkout_before_the_rest_retry(self):
+        self.pushed_checkout()
+
+        def run(*args):
+            self.assertEqual(args[0], "pr", "do not retry readiness after a local edit")
+            Path("edit").touch()
+            raise subprocess.CalledProcessError(1, "gh", stderr="GraphQL is not available")
+
+        message = open_pr.ready_draft("o/r", {"number": 9, "base": {"ref": "parent"}}, run)
+        self.assertIn("local changes", message)
 
     def test_ready_judges_the_body_against_the_prs_own_base(self):
         asked = []

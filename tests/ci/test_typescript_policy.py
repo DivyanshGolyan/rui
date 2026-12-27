@@ -1,11 +1,13 @@
-from contextlib import chdir
+from contextlib import chdir, contextmanager
 import hashlib
+import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 import zipfile
 
 import formal_evidence
@@ -96,6 +98,73 @@ class TypescriptPolicyTest(unittest.TestCase):
             git_command.git("symbolic-ref", "HEAD", "refs/heads/unborn", cwd=root)
             with self.subTest(failure="HEAD"):
                 check(23)
+
+    @contextmanager
+    def evidence_checkout(self, after_test="true"):
+        with TemporaryDirectory() as directory, chdir(directory):
+            root = Path(directory)
+            git_command.git("init", "-q", "-b", "main")
+            (root / "clients" / "ts").mkdir(parents=True)
+            for text in ("first", "second"):
+                (root / "README.md").write_text(text)
+                git_command.git("add", "README.md")
+                git_command.git("-c", "user.name=Policy", "-c", "user.email=policy@example.invalid", "commit", "-qm", text)
+            source = git_command.git("rev-parse", "HEAD")
+            (root / "calls").touch()
+            npm = root / "npm"
+            npm.write_text('#!/bin/sh\nset -e\nif [ "$1" = --version ]; then echo 1; exit 0; fi\n'
+                           'echo "$*" >> "$RUNNER_TEMP/calls"\n'
+                           f'if [ "$1" = test ]; then {after_test}; fi\n')
+            npm.chmod(0o755)
+            for tool in ("node", "openssl"):
+                (root / tool).symlink_to(npm)
+            env = dict(PATH=f"{root}:{os.defpath}", GITHUB_OUTPUT=str(root / "output"), RUNNER_TEMP=directory,
+                       ImageOS="test", ImageVersion="1", RUNNER_ARCH="test", GITHUB_RUN_ID="42", GITHUB_RUN_ATTEMPT="1",
+                       GITHUB_SHA=source, GITHUB_REF="refs/heads/main", GITHUB_EVENT_NAME="schedule", RUI_CI_VERIFIED_TYPESCRIPT="true")
+            with patch.dict(os.environ, env, clear=True), patch("sys.argv", ["typescript_policy.py"]):
+                yield root, source
+
+    def test_pr_handoff_names_the_verified_commit_even_if_the_checkout_moves_during_lookup(self):
+        with self.evidence_checkout() as (root, source):
+            os.environ["GITHUB_EVENT_NAME"] = "pull_request"
+
+            def restore(*args, **kwargs):
+                git_command.git("switch", "-q", "--detach", "HEAD^")
+                return True
+
+            with patch.object(policy_evidence, "restored", restore), patch("sys.argv", ["typescript_policy.py", "--verify-pr"]):
+                self.assertEqual(owner.main(), 0)
+            handoff = (root / "output").read_text().strip()
+            self.assertEqual(handoff, "reused-source=" + source)
+            os.environ["RUI_VERIFIED_TYPESCRIPT_SOURCE"] = handoff.split("=", 1)[1]
+            self.assertEqual(owner.main(), 0)
+            self.assertIn("test", (root / "calls").read_text().splitlines())
+
+    def test_main_cannot_reuse_evidence_after_a_policy_edit_during_lookup(self):
+        with self.evidence_checkout() as (root, _):
+            def restore(*args, **kwargs):
+                (root / "README.md").write_text("edited")
+                return True
+
+            with patch.object(policy_evidence, "restored", restore):
+                self.assertEqual(owner.main(), 0)
+            self.assertIn("test", (root / "calls").read_text().splitlines())
+            self.assertFalse((root / "output").exists())
+
+    def test_publish_requires_the_same_readable_policy_inputs_after_npm(self):
+        for change, publish in (("touch ../../unrelated", True), ("touch added.ts", False),
+                                ("git switch -q --detach HEAD^", False), ("echo invalid > ../../.git/index", False)):
+            with self.subTest(change=change), self.evidence_checkout(change) as (root, source), \
+                    patch.object(policy_evidence, "restored", return_value=False):
+                self.assertEqual(owner.main(), 0)
+                self.assertIn("test", (root / "calls").read_text().splitlines())
+                output, result = root / "output", root / owner.RESULT
+                if publish:
+                    self.assertIn("typescript-artifact=", output.read_text())
+                    self.assertEqual(json.loads(result.read_text())["source"], source)
+                else:
+                    self.assertFalse(output.exists())
+                    self.assertFalse(result.exists())
 
     def test_live_native_client_tests_and_other_publishers_take_the_fresh_path(self):
         main = dict(RUI_CI_VERIFIED_TYPESCRIPT="true", GITHUB_REF="refs/heads/main", GITHUB_EVENT_NAME="schedule",

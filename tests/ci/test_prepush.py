@@ -621,6 +621,8 @@ class PrepushTest(unittest.TestCase):
 
     def test_an_incomplete_status_cannot_certify_a_prepush_receipt(self):
         tree = self.receipt_repository()
+        self.run_checks(["true"])
+        self.assertTrue(prepush.receipt_covers(prepush.read_receipt(), [(tree, "BASE")]))
         self.file("private/untracked")
         directory = self.root / "private"
         self.addCleanup(directory.chmod, directory.stat().st_mode)
@@ -630,6 +632,50 @@ class PrepushTest(unittest.TestCase):
         with self.assertRaisesRegex(subprocess.SubprocessError, "private"):
             self.run_checks(["true"])
         self.assertFalse(prepush.receipt_covers(prepush.read_receipt(), [(tree, "BASE")]))
+
+    def test_failed_rerun_with_incomplete_final_status_forces_the_next_push_to_run(self):
+        tree = self.receipt_repository()
+        head = self.git("rev-parse", "HEAD")
+        self.run_checks(["true"], base=head)
+        self.assertTrue(prepush.receipt_covers(prepush.read_receipt(), [(tree, head)]))
+        run = subprocess.run
+
+        def trace_after_failure(command, **kwargs):
+            result = run(command, **kwargs)
+            if command == ["false"]:
+                os.environ["GIT_TRACE"] = "1"
+            return result
+
+        with patch.dict(os.environ), patch.object(subprocess, "run", trace_after_failure), \
+                self.assertRaisesRegex(subprocess.SubprocessError, "trace:"):
+            self.run_checks(["false"], base=head)
+        marker = self.root / ".git" / "ran"
+        with patch("sys.argv", ["prepush.py", "--quick", "--base", "HEAD"]), \
+                patch.dict(os.environ, {prepush.PUSHED: head}), contextlib.chdir(self.root), \
+                patch.object(prepush, "checks", return_value=[("probe", ["touch", str(marker)])]), \
+                redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as result:
+            prepush.main()
+        self.assertEqual(result.exception.code, 0)
+        self.assertTrue(marker.exists(), "the previous success must not cover this push")
+
+    def test_a_plan_cannot_certify_a_different_commit(self):
+        self.git("init", "-q", "-b", "main")
+        base = self.commit("a", "base", "base")
+        self.git("switch", "-qc", "feature")
+        self.commit("b", "first", "first")
+
+        def checks(paths, *_):
+            self.assertEqual(paths, ["b"])
+            self.commit("c", "second", "second")
+            return [("first only", ["true"])]
+
+        with patch("sys.argv", ["prepush.py", "--base", "main"]), contextlib.chdir(self.root), \
+                patch.object(prepush, "checks", checks), redirect_stdout(io.StringIO()), \
+                self.assertRaises(SystemExit) as result:
+            prepush.main()
+        tree = self.git("rev-parse", "HEAD^{tree}")
+        self.assertFalse(prepush.receipt_covers(prepush.read_receipt(), [(tree, base)]))
+        self.assertNotEqual(result.exception.code, 0)
 
     def test_pushing_a_tree_with_a_passing_receipt_does_not_run_the_checks_again(self):
         self.git("init", "-q", "-b", "main")
