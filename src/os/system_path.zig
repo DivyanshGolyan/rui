@@ -104,6 +104,9 @@ test "read matches path_helper over name order, raw lines, links and subdirector
     try tmp.dir.createDirPath(io, "etc/paths.d/sub");
     const files = [_][2][]const u8{
         .{ "etc/paths", "/usr/bin\n/bin\n  /spaced\n/usr/bin\n/dollar$x\n\n/cr\r\n/last" },
+        .{ "etc/paths.d/-92233720368547758080-z", "/overflow\n" },
+        .{ "etc/paths.d/-9223372036854775808-a", "/minimum\n" },
+        .{ "etc/paths.d/-1", "/negative\n" },
         .{ "etc/paths.d/10-late", "/late\n" },
         .{ "etc/paths.d/2-early", "/early\n/bin\n" },
         .{ "etc/paths.d/.hidden", "/hidden\n" },
@@ -121,7 +124,7 @@ test "read matches path_helper over name order, raw lines, links and subdirector
     var out: [max_bytes]u8 = undefined;
     var expected: [max_bytes]u8 = undefined;
     const want = try pathHelper(io, root, &expected);
-    try std.testing.expectEqualStrings("/usr/bin:/bin:  /spaced:/dollar$x:/cr\r:/last:/hidden:/early:/late:/opt/homebrew/bin", want);
+    try std.testing.expectEqualStrings("/usr/bin:/bin:  /spaced:/dollar$x:/cr\r:/last:/minimum:/overflow:/negative:/hidden:/early:/late:/opt/homebrew/bin", want);
     try std.testing.expectEqualStrings(want, try readFrom(io, etc, scratch, &out));
 }
 

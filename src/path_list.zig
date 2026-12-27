@@ -64,11 +64,42 @@ test "append keeps order, skips empty and present entries, and refuses overflow"
     try std.testing.expectEqual(null, append(&exact, 0, "/abcde"));
 }
 
-test "names sort by numeric prefix when both have one, else bytewise" {
-    var names = [_][]const u8{ "homebrew", "10-late", "2-early", "2-a", "Zed", "-1x", "99999999999999999999", "x10" };
-    std.mem.sort([]const u8, &names, {}, nameLessThan);
-    const expected = [_][]const u8{ "-1x", "2-a", "2-early", "10-late", "99999999999999999999", "Zed", "homebrew", "x10" };
-    for (expected, names) |want, got| try std.testing.expectEqualStrings(want, got);
-    try std.testing.expect(nameLessThan({}, " 3y", "10"));
-    try std.testing.expect(!nameLessThan({}, "10", "9"));
+fn expectNameOrder(names: []const []const u8) !void {
+    for (names, 0..) |a, i| {
+        for (names, 0..) |b, j| try std.testing.expectEqual(i < j, nameLessThan({}, a, b));
+    }
+}
+
+test "paths.d numbers sort among bytewise names as plain signed decimals" {
+    try expectNameOrder(&.{
+        "",    " +", "+",   "-",  "--2",     "-10",                  "-1x", "-x",       ".hidden", "2", "2-a", "2-early",
+        " 3y", "9",  "+10", "10", "10-late", "99999999999999999999", "Zed", "homebrew", "x10",
+    });
+}
+
+test "paths.d numbers break ties by suffix then original spelling" {
+    try expectNameOrder(&.{
+        "+0", "-0", "0", "00", "0x10", "1", "2", "02a", "2a", "+02z", "\t\n\x0b\x0c\r +3", "4",
+    });
+}
+
+test "paths.d prefixes saturate at each signed limit and consume all digits before the suffix" {
+    const nines = @as([4096]u8, @splat('9'));
+    try expectNameOrder(&.{
+        "-9223372036854775808-a",
+        "-9223372036854775809-b",
+        "-92233720368547758080-c",
+        "-" ++ nines ++ "-d",
+        "-9223372036854775808-z",
+        "-9223372036854775807",
+        "-1",
+        "0",
+        "2",
+        "9223372036854775806-z",
+        "9223372036854775807-a",
+        "9223372036854775808-b",
+        "92233720368547758070-c",
+        nines ++ "-d",
+        "9223372036854775807-z",
+    });
 }
