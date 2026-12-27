@@ -37,17 +37,18 @@ pub fn available() !bool {
 const root_setup = [_][]const u8{ schema.mysql_session, "SET SESSION sql_log_bin=0" };
 
 pub fn connection() !*wire.Connection {
-    if (!opened) try openRoot(&root_setup);
+    if (!opened) try openRoot(root_setup);
     return &root;
 }
 
-fn openRoot(setup: []const []const u8) !void {
+fn openRoot(setup: @TypeOf(root_setup)) !void {
     const config = try dialect.rootConfig() orelse return error.MysqlRequired;
     var refusal: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer refusal.deinit();
     try root.open(.{ .address = .{ .unix_socket = config.socket }, .user = "root", .password = config.password, .database = "mysql" }, &refusal.writer);
-    opened = true;
+    errdefer closeRoot();
     for (setup) |sql| try run(sql);
+    opened = true;
 }
 
 fn closeRoot() void {
@@ -70,8 +71,11 @@ fn drain(source: anytype, changes: ?*i64) !void {
     if (failed) return error.MysqlFixtureFailed;
 }
 
-fn drainAfterFailure() void {
-    while (!root.isReady()) _ = root.next() catch return;
+fn drainAfterFailure(source: *wire.Connection) void {
+    drain(source, null) catch |err| {
+        std.debug.print("MySQL fixture could not finish the reply: {s}\n", .{@errorName(err)});
+        if (source == &root) closeRoot();
+    };
 }
 
 fn run(sql: []const u8) !void {
@@ -80,9 +84,9 @@ fn run(sql: []const u8) !void {
 }
 
 pub fn takes(sql: []const u8) !bool {
-    _ = try connection();
     mutex.lockUncancelable(std.testing.io);
     defer mutex.unlock(std.testing.io);
+    _ = try connection();
     try root.query(sql);
     var refused = false;
     while (!root.isReady()) switch (try root.next()) {
@@ -252,7 +256,7 @@ fn truncateGrown(text: *std.Io.Writer, name: []const u8) !void {
     try root.query(try std.fmt.bufPrint(&buffer, "SELECT substring_index(t.NAME,'/',-1) FROM information_schema.innodb_tables t " ++
         "JOIN information_schema.innodb_indexes i ON i.TABLE_ID=t.TABLE_ID JOIN information_schema.innodb_tablespaces s ON s.SPACE=t.SPACE " ++
         "WHERE t.NAME LIKE '{s}/%' GROUP BY t.NAME,s.FILE_SIZE HAVING s.FILE_SIZE>(6+count(*))*@@innodb_page_size", .{name}));
-    errdefer drainAfterFailure();
+    errdefer drainAfterFailure(&root);
     const Row = struct { table: Bounded(64) };
     var columns: rows.Columns(Row) = undefined;
     while (!root.isReady()) switch (try root.next()) {
@@ -316,8 +320,8 @@ fn execFixture(storage: *Store, comptime sql: []const u8, args: anytype, comptim
     try use(storage);
     if (disable_foreign_keys) try run("SET SESSION foreign_key_checks=0");
     defer if (disable_foreign_keys) {
-        drainAfterFailure();
-        run("SET SESSION foreign_key_checks=1") catch @panic("foreign keys stayed off");
+        drainAfterFailure(&root);
+        if (opened) run("SET SESSION foreign_key_checks=1") catch @panic("foreign keys stayed off");
     };
     try send(sql, args);
     var changes: i64 = 0;
@@ -342,6 +346,7 @@ pub fn readU64(source: *wire.Connection) !u64 {
 }
 
 fn readValue(comptime Value: type, source: *wire.Connection) !Value {
+    errdefer drainAfterFailure(source);
     const Row = struct { value: Value };
     var columns: rows.Columns(Row) = undefined;
     var result: ?Value = null;
@@ -356,6 +361,16 @@ fn readValue(comptime Value: type, source: *wire.Connection) !Value {
         else => {},
     };
     return result orelse error.QueryFailed;
+}
+
+fn readOne(comptime Row: type, source: *wire.Connection, comptime otherwise: anyerror) !Row {
+    errdefer drainAfterFailure(source);
+    var row: Row = undefined;
+    @import("mysql_session_tests.zig").readOne(Row, source, &row) catch |err| switch (err) {
+        error.MysqlRefused, error.UnexpectedEvent => return otherwise,
+        else => return err,
+    };
+    return row;
 }
 
 pub fn touchOracle() @import("Store.zig").TestingOracle {
@@ -509,7 +524,7 @@ pub fn analyzeTables(storage: *Store) !void {
 
 fn analyze(statement: []const u8) !void {
     try root.query(statement);
-    errdefer drainAfterFailure();
+    errdefer drainAfterFailure(&root);
     const Row = struct { table: Bounded(256), op: Bounded(32), msg_type: Bounded(32), msg_text: Bounded(1024) };
     var columns: rows.Columns(Row) = undefined;
     var tables: usize = 0;
@@ -561,7 +576,7 @@ pub fn planRows(arena: std.mem.Allocator, text: []const u8) !testing.TableRows {
 
 fn queryRows(arena: std.mem.Allocator, text: []const u8) !testing.TableRows {
     try root.query(text);
-    errdefer drainAfterFailure();
+    errdefer drainAfterFailure(&root);
     var names: std.ArrayList([]const u8) = .empty;
     var table_rows: std.ArrayList([]const ?[]const u8) = .empty;
     var count: usize = 0;
@@ -663,24 +678,14 @@ fn appendPlan(out: []u8, length: usize, bytes: []const u8, failure: *?anyerror) 
 }
 
 pub fn globalValue(comptime name: []const u8) !protocol.Bounded(32) {
-    try root.query("SELECT @@global." ++ name);
+    const source = try connection();
+    try source.query("SELECT @@global." ++ name);
     const Row = struct { value: protocol.Bounded(32) };
-    var columns: rows.Columns(Row) = undefined;
-    var result: ?protocol.Bounded(32) = null;
-    while (!root.isReady()) switch (try root.next()) {
-        .columns => |n| columns = try rows.readColumns(Row, &root, n),
-        .row => {
-            var row: Row = undefined;
-            try rows.decodeRow(Row, &columns, &root, &row);
-            result = row.value;
-        },
-        .err => return error.MysqlFixtureFailed,
-        else => {},
-    };
-    return result orelse error.MysqlFixtureFailed;
+    return (try readOne(Row, source, error.MysqlFixtureFailed)).value;
 }
 
 pub fn setGlobal(comptime name: []const u8, value: []const u8) !void {
+    _ = try connection();
     const numeric = value.len != 0 and for (value) |c| {
         if (!std.ascii.isDigit(c)) break false;
     } else true;
@@ -695,7 +700,6 @@ fn refusesGlobal(comptime name: []const u8, bad: []const u8, expected: anyerror)
     const config = try dialect.rootConfig() orelse return error.SkipZigTest;
     mutex.lockUncancelable(std.testing.io);
     defer mutex.unlock(std.testing.io);
-    _ = try connection();
     const old = try globalValue(name);
     const old_read_only = try globalValue("read_only");
     const old_super_read_only = try globalValue("super_read_only");
@@ -802,7 +806,7 @@ test "store.mysql fixture retries all session settings after either setup refusa
         if (opened) closeRoot();
         var setup = root_setup;
         setup[index] = "SIGNAL SQLSTATE '45000'";
-        try std.testing.expectError(error.MysqlFixtureFailed, openRoot(&setup));
+        try std.testing.expectError(error.MysqlFixtureFailed, openRoot(setup));
         const retry = try connection();
         try retry.query("SELECT @@session.transaction_isolation='READ-COMMITTED' AND @@session.sql_log_bin=0");
         try std.testing.expectEqual(1, try readU64(retry));
@@ -816,11 +820,11 @@ test "store.mysql fixture scalar reads keep the first row and validate the rest 
     try openLive(&storage, &tmp);
     defer storage.close() catch unreachable;
     try std.testing.expectError(error.QueryFailed, queryU64(&storage, "SELECT 7 WHERE 0", .{}));
-    try std.testing.expectEqual(7, try queryU64(&storage, "SELECT 7 UNION ALL SELECT 9", .{}));
+    try std.testing.expectError(error.QueryFailed, rootU64("SELECT @@no_such_fixture_variable", .{}));
+    try std.testing.expectEqual(7, try queryU64(&storage, "SELECT 7 AS n UNION ALL SELECT 9 ORDER BY n", .{}));
     const id = try rootU64("SELECT CONNECTION_ID()", .{});
-    inline for (.{ "SELECT 1,2", "SELECT NULL", "SELECT -1", "SELECT 7 UNION ALL SELECT NULL" }) |sql| {
+    inline for (.{ "SELECT 1,2", "SELECT NULL", "SELECT -1", "SELECT '7'", "SELECT 7 AS n UNION ALL SELECT NULL ORDER BY n DESC" }) |sql| {
         try std.testing.expectError(error.CorruptStore, queryU64(&storage, sql, .{}));
-        try std.testing.expect((try connection()).isReady());
         try std.testing.expectEqual(id, try rootU64("SELECT CONNECTION_ID()", .{}));
     }
 }
@@ -1922,8 +1926,9 @@ fn rootU64(comptime fmt: []const u8, args: anytype) !u64 {
     try text.writer.print(fmt, args);
     mutex.lockUncancelable(std.testing.io);
     defer mutex.unlock(std.testing.io);
-    try root.query(text.written());
-    return readU64(&root);
+    const source = try connection();
+    try source.query(text.written());
+    return readU64(source);
 }
 
 const lane_digest_columns = blk: {
@@ -2222,19 +2227,7 @@ fn storeHistoryReads(storage: *Store) !HistoryReads {
             "FROM performance_schema.table_io_waits_summary_by_table WHERE OBJECT_SCHEMA='{s}' AND OBJECT_NAME IN ('turn','admission')",
         .{database(storage)},
     ));
-    var columns: rows.Columns(HistoryReads) = undefined;
-    var result: ?HistoryReads = null;
-    while (!observer.isReady()) switch (try observer.next()) {
-        .columns => |n| columns = try rows.readColumns(HistoryReads, observer, n),
-        .row => {
-            var row: HistoryReads = undefined;
-            try rows.decodeRow(HistoryReads, &columns, observer, &row);
-            result = row;
-        },
-        .err => return error.QueryFailed,
-        else => {},
-    };
-    return result orelse error.QueryFailed;
+    return readOne(HistoryReads, observer, error.QueryFailed);
 }
 
 test "store.mysql obligation reconciliation reads stay flat in completed Turn history" {
@@ -2455,7 +2448,6 @@ test "store.mysql live content chunks keep each batch within a small max_allowed
     const old = old: {
         mutex.lockUncancelable(std.testing.io);
         defer mutex.unlock(std.testing.io);
-        _ = try connection();
         const old = try globalValue("max_allowed_packet");
         try setGlobal("max_allowed_packet", "262144");
         break :old old;
@@ -2523,26 +2515,15 @@ test "store.mysql live the session settings set on connect hold for later messag
         "INSTR(@@session.optimizer_switch,'block_nested_loop=off')>0," ++
         "INSTR(@@session.optimizer_switch,'duplicateweedout=off')>0,@@session.transaction_isolation");
     const Row = struct { collation: Bounded(64), escapes_off: u64, group_concat: u64, recursion: u64, autocommit: u64, nested_loop_off: u64, weedout_off: u64, isolation: Bounded(32) };
-    var columns: rows.Columns(Row) = undefined;
-    var got: ?Row = null;
-    while (!conn.isReady()) switch (try conn.next()) {
-        .columns => |n| columns = try rows.readColumns(Row, conn, n),
-        .row => {
-            var row: Row = undefined;
-            try rows.decodeRow(Row, &columns, conn, &row);
-            got = row;
-        },
-        .rows_end => {},
-        else => return error.TestUnexpectedResult,
-    };
-    try std.testing.expectEqualStrings("utf8mb4_0900_bin", got.?.collation.slice());
-    try std.testing.expectEqual(@as(u64, 1), got.?.escapes_off);
-    try std.testing.expectEqual(@as(u64, 1), got.?.group_concat);
-    try std.testing.expectEqual(schema.mysql_recursive_limit, got.?.recursion);
-    try std.testing.expectEqual(@as(u64, 1), got.?.autocommit);
-    try std.testing.expectEqual(@as(u64, 1), got.?.nested_loop_off);
-    try std.testing.expectEqual(@as(u64, 1), got.?.weedout_off);
-    try std.testing.expectEqualStrings("READ-COMMITTED", got.?.isolation.slice());
+    const got = try readOne(Row, conn, error.TestUnexpectedResult);
+    try std.testing.expectEqualStrings("utf8mb4_0900_bin", got.collation.slice());
+    try std.testing.expectEqual(@as(u64, 1), got.escapes_off);
+    try std.testing.expectEqual(@as(u64, 1), got.group_concat);
+    try std.testing.expectEqual(schema.mysql_recursive_limit, got.recursion);
+    try std.testing.expectEqual(@as(u64, 1), got.autocommit);
+    try std.testing.expectEqual(@as(u64, 1), got.nested_loop_off);
+    try std.testing.expectEqual(@as(u64, 1), got.weedout_off);
+    try std.testing.expectEqualStrings("READ-COMMITTED", got.isolation.slice());
     try std.testing.expectEqual(@as(u64, 1), try liveWrite(&storage, live_noop, .{}));
     try std.testing.expect(!storage.isFenced());
 }

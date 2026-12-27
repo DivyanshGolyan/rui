@@ -68,7 +68,7 @@ pub fn readOne(comptime Row: type, connection: *Connection, row: *Row) !void {
     const count = switch (try connection.next()) {
         .columns => |count| count,
         .err => |err| {
-            std.log.err("MySQL session check: err {d} {s}", .{ err.code, err.message });
+            std.debug.print("MySQL session check: err {d} {s}\n", .{ err.code, err.message });
             return error.MysqlRefused;
         },
         else => return error.UnexpectedEvent,
@@ -76,8 +76,7 @@ pub fn readOne(comptime Row: type, connection: *Connection, row: *Row) !void {
     const columns = try row_decoder.readColumns(Row, connection, count);
     if (try connection.next() != .row) return error.UnexpectedEvent;
     try row_decoder.decodeRow(Row, &columns, connection, row);
-    if (try connection.next() != .rows_end) return error.UnexpectedEvent;
-    std.debug.assert(connection.isReady());
+    if (try connection.next() != .rows_end or !connection.isReady()) return error.UnexpectedEvent;
 }
 
 pub fn rendered(comptime text: []const u8) rsql.Template {
