@@ -143,7 +143,7 @@ pub const list = [_]Reference{
     .{ .key = "alt+←→", .meaning = "fold / expand tree", .keys = &.{ .{ .key = .alt_left }, .{ .key = .alt_right } } },
     .{ .key = "ctrl+n", .meaning = "new chat", .keys = &.{.{ .key = .ctrl_n }} },
     .{ .key = "ctrl+r", .meaning = "retry", .keys = &.{.{ .key = .ctrl_r }} },
-    .{ .key = "ctrl+s", .meaning = "search chats", .keys = &.{.{ .key = .ctrl_s }} },
+    .{ .key = "ctrl+s", .meaning = "search chats · also alt+s", .keys = &.{.{ .key = .ctrl_s }} },
     .{ .key = "ctrl+v", .meaning = "paste image", .keys = &.{.paste_image} },
     .{ .key = "/", .meaning = "skills", .keys = &.{.slash} },
     .{ .key = "alt+↑↓", .meaning = "switch chat", .keys = &.{ .{ .key = .alt_up }, .{ .key = .alt_down } } },
