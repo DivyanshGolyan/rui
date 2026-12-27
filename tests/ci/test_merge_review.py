@@ -72,10 +72,10 @@ WHEN = "2026-11-25T10:00:00Z"
 AFTER = "2026-11-25T10:05:00Z"
 
 
-def summary(sha, findings=False):
+def summary(sha, findings=False, when=WHEN):
     state = {"code_review": {"commit_sha": sha, "has_unresolved_findings": findings, "status": "completed"}}
     return {"user": {"login": CODEX}, "created_at": WHEN,
-            "body": f'<!-- codex-review-state:v1 {json.dumps(state)} -->\n**Code Review** <relative-time datetime="{WHEN}">'}
+            "body": f'<!-- codex-review-state:v1 {json.dumps(state)} -->\n**Code Review** <relative-time datetime="{when}">'}
 
 
 def posted(head, when, findings=False, **fields):
@@ -185,13 +185,31 @@ class CoverageTest(unittest.TestCase):
         self.assertIn("findings", self.reason())
 
     def test_malformed_markers_block_posting_and_merging_even_with_a_clean_review(self):
+        interim = posted(REVIEWED, BEFORE, True, base=BASE)
+        codex = summary(REVIEWED)
         for bad in (summary(123), posted(["bad"], BEFORE, base=BASE), posted({"id": HEAD}, BEFORE, True),
                     posted(HEAD, BEFORE, base=BASE, answered=True, status="in_progress"),
-                    posted(HEAD, BEFORE, base=BASE, fixed="false"), posted(HEAD, BEFORE, base=[BASE])):
+                    posted(HEAD, BEFORE, base=BASE, fixed="false"), posted(HEAD, BEFORE, base=[BASE]),
+                    posted(HEAD, BEFORE, base=BASE, no_race=True),
+                    posted(HEAD, BEFORE, answered=False, no_race=False, status="in_progress"),
+                    posted(REVIEWED, BEFORE, True, base=BASE, fixed=True),
+                    posted(REVIEWED, BEFORE, True, fixed=True, status="failed"),
+                    summary(HEAD, when=WHEN.removesuffix("Z")), posted(HEAD, BEFORE.removesuffix("Z"), base=BASE),
+                    dict(interim, body=interim["body"].removesuffix(" -->")),
+                    dict(codex, body=codex["body"].replace(" -->", ""))):
             with self.subTest(bad=bad):
                 self.comments = [bad, posted(HEAD, "2026-11-25T10:01:00Z", base=BASE)]
-                self.assertIsNotNone(self.reason())
+                self.assertIn("malformed review evidence", self.reason() or "")
                 self.check_verdict("clean", False)
+
+    def test_explicit_offsets_order_reviews_by_instant(self):
+        found = posted(REVIEWED, BEFORE, True, base=BASE)
+        for when in (WHEN, "2026-11-25T15:30:00+05:30", "2026-11-25T06:00:00-04:00"):
+            for clean in (summary(HEAD, when=when), posted(HEAD, when, base=BASE)):
+                with self.subTest(clean=clean):
+                    self.comments = [clean, found]
+                    self.assertIsNone(self.reason())
+                    self.assertEqual(review_outcomes(self.comments, [], 7)[-1].when, WHEN)
 
     def test_a_changed_tree_revokes_review_even_with_an_empty_or_truncated_patch(self):
         self.tree = "e" * 40
@@ -335,7 +353,8 @@ class CoverageTest(unittest.TestCase):
         pr = {"number": 7, "head": {"sha": HEAD}, "base": {"ref": "main", "sha": BASE}}
         code, message = open_pr.post_review(api, "owner/repo", pr, args, land=lambda *_: "ready")
         self.assertEqual((code == 0, bool(sent)), (accepted, accepted), message)
-        candidate = posted(HEAD, AFTER, fixed=args.fixed, answered=args.no_race, no_race=args.no_race, base=BASE)
+        answer = {"answered": True, "no_race": True} if args.no_race else {}
+        candidate = posted(HEAD, AFTER, fixed=args.fixed, base=BASE, **answer)
         if sent:
             self.assertIn("ready", message)
             candidate["body"] = sent[0]
@@ -433,7 +452,7 @@ class CoverageTest(unittest.TestCase):
             with self.subTest(lead=lead):
                 self.comments = [dict(clean, body=lead + clean["body"])]
                 self.assertIn("no completed review", self.reason())
-                for quoted in (found, broken):
+                for quoted in (found, broken, dict(found, body=found["body"].removesuffix(" -->"))):
                     for last in (clean, summary(HEAD)):
                         self.comments = [dict(quoted, body=lead + quoted["body"]), last]
                         self.assertIsNone(self.reason())

@@ -150,12 +150,15 @@ class TimelineTest(unittest.TestCase):
         self.assertEqual(sources, ["receipt", "summary", "interim", "interim"])
 
     def test_malformed_marker_is_dropped_with_a_warning_and_the_report_carries_on(self):
-        bad_interim = ('<!-- interim-review-state:v1 {"commit_sha":"7ba38bd","has_unresolved_findings":<true|false>} -->',
+        bad_interim = ('<!-- interim-review-state:v1 {"commit_sha":"7ba38bd","has_unresolved_findings":false}',
+                       '<!-- interim-review-state:v1 {"commit_sha":"7ba38bd","has_unresolved_findings":false,"no_race":true} -->',
+                       '<!-- interim-review-state:v1 {"commit_sha":"7ba38bd","has_unresolved_findings":true,"fixed":true} -->',
+                       '<!-- interim-review-state:v1 {"commit_sha":"7ba38bd","has_unresolved_findings":<true|false>} -->',
                        '<!-- interim-review-state:v1 {"commit_sha":"7ba38bd"} -->',
                        '<!-- interim-review-state:v1 ["commit_sha","has_unresolved_findings"] -->',
                        '<!-- interim-review-state:v1 {"commit_sha":"7ba38bd","has_unresolved_findings":true,'
                        '"answered":true,"no_race":true} -->\n### Reasons\nwhy\n---\n')
-        bad_summary = ("<!-- codex-review-state:v1 not-json -->",
+        bad_summary = ("<!-- codex-review-state:v1", "<!-- codex-review-state:v1 not-json -->",
                        '<!-- codex-review-state:v1 {"code_review":{"commit_sha":"7ba38bd","status":"completed"}} -->',
                        '<!-- codex-review-state:v1 {"code_review":{"commit_sha":"7ba38bd","status":"completed",'
                        '"has_unresolved_findings":false}} -->',
@@ -177,6 +180,7 @@ class TimelineTest(unittest.TestCase):
                         row = timeline.stages(**data)
                     self.assertEqual(row["stages"]["codex_clean"], expected)
                     self.assertEqual(row["codex_rounds"], 1)
+                    self.assertEqual(len(errors.getvalue().splitlines()), 1)
                     self.assertIn(f"PR #1418: ignoring malformed {kind} marker in {url}", errors.getvalue())
 
     def test_completed_markers_warn_individually_without_losing_other_rounds(self):
@@ -186,7 +190,9 @@ class TimelineTest(unittest.TestCase):
 
         bad = [self.summary(value) for value in (123, ["abc"], {"id": "abc"}, False, None, [])]
         bad.extend([self.summary("abc0123", findings="false"), self.summary("abc0123", status=[]),
-                    self.interim(when, findings=0), self.interim(None)])
+                    self.interim(when, findings=0), self.interim(None), self.interim(when.removesuffix("Z"))])
+        offset_free = self.summary("abc0123")
+        bad.append(dict(offset_free, body=offset_free["body"].replace(when, when.removesuffix("Z"))))
         for index, row in enumerate(bad):
             row["html_url"] = f"comment-{index}"
         pr = {"number": 7, "head": {"ref": "topic", "sha": "a" * 40}, "draft": False,
