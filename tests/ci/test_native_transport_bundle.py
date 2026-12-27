@@ -1,11 +1,23 @@
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
 import zipfile
 
 import maintenance_artifact
 import native_transport_bundle as transport
+
+
+class TransportPinTest(unittest.TestCase):
+    def test_transport_identity_requires_one_url_and_hash_per_package_in_either_order(self):
+        def hashes(fields):
+            manifest = ('.{ .dependencies = .{ .openssl = .{ .url = "u", .hash = "ssl" }, '
+                        '.nghttp2 = .{ ' + fields + ' } } }')
+            return transport.package_hashes(manifest)
+
+        self.assertEqual(hashes('.hash="h2", .url="v"'), {'nghttp2': 'h2', 'openssl': 'ssl'})
+        for fields in ('.hash="h2"', '.url="v"', '.url="v", .hash="h2", .hash="other"'):
+            with self.subTest(fields=fields), self.assertRaises(ValueError):
+                hashes(fields)
 
 
 class TransportBundleTest(unittest.TestCase):
@@ -25,24 +37,6 @@ class TransportBundleTest(unittest.TestCase):
         self.binding = {'tools': 'same-tools', 'compiler': 'same-zig'}
         self.bundle = self.root / 'published'
         transport.pack(source, self.bundle, self.binding)
-
-    def test_transport_identity_requires_one_url_and_hash_per_package_in_either_order(self):
-        (self.root / 'src').mkdir()
-        for name in ('compiler', 'tools', 'src/build_transport.sh', 'src/build_transport_common.sh'):
-            (self.root / name).write_text(name)
-        self.enterContext(patch.object(transport, 'ROOT', self.root))
-        self.enterContext(patch.object(transport.platform, 'system', return_value='Linux'))
-        self.enterContext(patch.object(transport.platform, 'machine', return_value='x86_64'))
-
-        def identity(fields):
-            (self.root / 'build.zig.zon').write_text('.{ .dependencies = .{ .openssl = .{ .url = "u", .hash = "ssl" }, '
-                                                     '.nghttp2 = .{ ' + fields + ' } } }')
-            return transport.identity(self.root / 'compiler', self.root / 'tools')['packages']
-
-        self.assertEqual(identity('.hash="h2", .url="v"'), {'nghttp2': 'h2', 'openssl': 'ssl'})
-        for fields in ('.hash="h2"', '.url="v"', '.url="v", .hash="h2", .hash="other"'):
-            with self.subTest(fields=fields), self.assertRaises(ValueError):
-                identity(fields)
 
     def test_bundle_checks_identity_and_every_input_after_relocation(self):
         relocated = self.bundle.rename(self.root / 'consumer')

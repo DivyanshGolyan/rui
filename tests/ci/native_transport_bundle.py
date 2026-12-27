@@ -27,10 +27,8 @@ MAX_ARCHIVE = 32 * 1024 * 1024
 MAX_CONTENTS = 128 * 1024 * 1024
 
 
-def identity(compiler, tools):
-    if (platform.system(), platform.machine()) != ("Linux", "x86_64"):
-        raise ValueError("This transport bundle requires its native Linux x86_64 build tools")
-    entries = dependency_entries((ROOT / "build.zig.zon").read_text()) or {}
+def package_hashes(manifest):
+    entries = dependency_entries(manifest) or {}
     pins = {}
     for package in HEADERS:
         fields = entries.get(package, {})
@@ -38,6 +36,13 @@ def identity(compiler, tools):
         if not pin or not string_field(fields, "url"):
             raise ValueError(f"Expected one pinned transport package: {package}")
         pins[package] = pin
+    return pins
+
+
+def identity(compiler, tools):
+    if (platform.system(), platform.machine()) != ("Linux", "x86_64"):
+        raise ValueError("This transport bundle requires its native Linux x86_64 build tools")
+    pins = package_hashes((ROOT / "build.zig.zon").read_text())
     return {"format": 1, "target": "x86_64-linux", "compiler": digest(compiler), "tools": digest(tools),
             "packages": pins, "recipe": {name: digest(ROOT / "src" / name)
                                           for name in ("build_transport.sh", "build_transport_common.sh")}}
