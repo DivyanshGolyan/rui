@@ -63,8 +63,11 @@ def candidate(entry):
 
 
 def carried(entry, fast_targets, select, tested=candidate):
+    from select_tests import covers
+
     since = set(select(tested(entry))["fast_targets"])
-    return sorted(set(fast_targets) & set(entry["targets"]) - since)
+    passed = set(fast_targets).intersection(entry["targets"])
+    return sorted(target for target in passed if not covers(target, since))
 
 
 # GitHub: the artifact URL redirects to signed storage, which refuses the API token.
