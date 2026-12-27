@@ -102,6 +102,11 @@ pub const State = struct {
     fn countGroupBytes(s: *State, n: usize) void {
         if (s.begin != .none) s.group_bytes +|= n;
     }
+
+    fn bufferedEntry(s: *State, comptime kind: rsql.StatementKind) void {
+        s.entries_bound +|= 1;
+        if (kind == .write) s.joined = s.joined.after(.write_buffered);
+    }
 };
 
 const Begin = enum { none, pending, buffered, sent };
@@ -594,12 +599,11 @@ pub fn bind(self: *Mysql, comptime S: type, args: *const S.Args, now: i64) Failu
             s.connection.batch().writeAll(probe) catch return error.BindFailed;
             prepared.write(S, args, bound, &s.connection, preparing, &s.prepares_building, entry) catch return error.BindFailed;
             s.connection.batch().writeAll(probe) catch return error.BindFailed;
-            s.entries_bound +|= 1;
+            s.bufferedEntry(S.kind);
             return;
         }
     }
     try self.bindText(S, args, bound);
-    s.entries_bound +|= 1;
 }
 
 fn cannotPrepare(s: *const State) bool {
@@ -634,6 +638,7 @@ fn bindText(self: *Mysql, comptime S: type, args: *const S.Args, bound: literal.
         }
         self.state.connection.endQuery() catch return self.lost();
         self.state.long_query = true;
+        self.state.entries_bound +|= 1;
         return;
     }
     const w = self.state.connection.batch();
@@ -641,7 +646,7 @@ fn bindText(self: *Mysql, comptime S: type, args: *const S.Args, bound: literal.
     literal.write(S.mysql, S.Args, args, bound, w) catch return error.BindFailed;
     w.writeByte(';') catch return error.BindFailed;
     w.writeAll(probe) catch return error.BindFailed;
-    if (comptime S.kind != .read) self.state.joined = self.state.joined.after(.write_buffered);
+    self.state.bufferedEntry(S.kind);
 }
 
 const begin_sql = "START TRANSACTION;";
@@ -1537,18 +1542,18 @@ pub fn chunkFits(self: *Mysql, id: u64, index: u64, n: usize, now: i64) bool {
 pub fn beginChunk(self: *Mysql, id: u64, index: u64, now: i64) Failure!*std.Io.Writer {
     try self.check();
     try self.appendControls();
-    self.state.entries_bound +|= 1;
     const w = self.state.connection.batch();
     w.print(content.insert_prefix, .{ id, index, now, now }) catch return error.BindFailed;
+    self.state.bufferedEntry(.write);
     return w;
 }
 
 pub fn beginHead(self: *Mysql, row: *const engine.ContentRow, now: i64) Failure!*std.Io.Writer {
     try self.check();
     try self.appendControls();
-    self.state.entries_bound +|= 1;
     const w = self.state.connection.batch();
     content.writeHeadPrefix(w, row, now) catch return error.BindFailed;
+    self.state.bufferedEntry(.write);
     return w;
 }
 
