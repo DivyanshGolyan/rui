@@ -155,6 +155,7 @@ pub const content_chunk_bytes = 128 * 1024;
 pub const IssuedIdentity = struct {
     column: []const u8,
     table: []const u8,
+    after_stamps: bool = false,
 
     pub fn mark(comptime issued: IssuedIdentity) []const u8 {
         return issued.column ++ "_mark";
@@ -171,7 +172,7 @@ pub const issued_identities = [_]IssuedIdentity{
     .{ .column = "tool_record_id", .table = "tool_record" },
     .{ .column = "tool_set_id", .table = "tool_set" },
     .{ .column = "outbox_id", .table = "session_mail" },
-    .{ .column = "import_id", .table = "session" },
+    .{ .column = "import_id", .table = "session", .after_stamps = true },
 };
 const store_columns = blk: {
     const columns: []const Column = &.{
@@ -205,7 +206,7 @@ const store_lane_columns = blk: {
         .{ .name = "lane", .type = .int, .range = .{ .min = 0, .max = max_lanes - 1 } },
         .{ .name = "commit_seq", .type = .int, .range = .{ .min = 0 } },
     };
-    for (issued_identities) |issued| columns = columns ++ .{Column{ .name = issued.mark(), .type = .int, .range = .{ .min = 0 } }};
+    for (issued_identities) |issued| columns = columns ++ .{Column{ .name = issued.mark(), .type = .int, .range = .{ .min = 0 }, .default = if (issued.after_stamps) "0" else null, .after_stamps = issued.after_stamps }};
     break :blk columns;
 };
 
