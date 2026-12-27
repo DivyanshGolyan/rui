@@ -273,6 +273,8 @@ class ReviewBase:
         return ceiling
 
 
+ZIG_UNNAMED_TEST = "<unnamed test>"
+ZIG_TOP_LEVEL = "<top level>"
 ZIG_POLL_HELPER = ("src/testing/poll.zig", "waitUntil")
 PYTHON_POLL_HELPER = ("tests/integration/host_process.py", "wait_for")
 ZIG_SLEEP = re.compile(r"\b(?:sleep|nanosleep|usleep)\s*\(|\bpoll\(\s*&\[_\][\w.]*pollfd\{\}\s*,\s*0\s*,")
@@ -294,7 +296,7 @@ def zig_blocks(text):
         elif char == "}":
             block_head, start = open_blocks.pop()
             if test := ZIG_TEST.fullmatch(names, block_head, start):
-                tests.append((start, index, test[1] or test[2] or "<unnamed test>"))
+                tests.append((start, index, test[1] or test[2] or ZIG_UNNAMED_TEST))
             if not open_blocks and not ZIG_EXPRESSION.search(code, top_head, start):
                 if declaration := ZIG_DECLARATION.search(code, top_head, start):
                     declarations.append((start, index, declaration[1]))
@@ -318,7 +320,7 @@ def sleep_details(text, language, test_only=False):
     names = set()
     if language == "zig":
         code, tests, declarations = zig_blocks(text)
-        names.update(name for _, _, name in tests)
+        names.update(name for _, _, name in tests if name not in (ZIG_UNNAMED_TEST, ZIG_TOP_LEVEL))
         if test_only:
             names.update(name for _, _, name in declarations)
         for match in ZIG_SLEEP.finditer(code):
@@ -329,7 +331,7 @@ def sleep_details(text, language, test_only=False):
                 offenses[within[-1]] += 1
             elif test_only:
                 offenses[next((name for start, end, name in declarations if start < match.start() < end),
-                              "<top level>")] += 1
+                              ZIG_TOP_LEVEL)] += 1
     elif language == "py":
         tree = sleep_python_tree(text)
         for node in tree.body:
@@ -403,14 +405,31 @@ def sleep_keys(sources):
     return keys
 
 
-def moved_ceiling(offenses, trusted, present, base):
+def moved_ceiling(offenses, trusted, tree, base):
+    removed = trusted.keys() - offenses.keys()
+    added = offenses.keys() - trusted.keys()
+    if not removed or not added:
+        return trusted
+
+    def unique_owners(keys, named, sources, other):
+        declarations = keys & named
+        counts = Counter(name for _, name in declarations)
+        owners = {name: (path, name) for path, name in declarations if counts[name] == 1}
+
+        paths = sources.keys() - other.keys()
+        copies = Counter(sources[path] for path in paths)
+        for path, name in keys - named:
+            if path in paths and copies[sources[path]] == 1:
+                owners[name, sources[path]] = (path, name)
+        return owners
+
+    before = sleep_keys(base.items())
+    after = sleep_keys(tree.items())
+    departed = unique_owners(removed - after, before, base, tree)
+    arrived = unique_owners(added - before, after, tree, base)
     ceiling = Counter(trusted)
-    for (path, name), count in trusted.items():
-        if (path, name) in offenses or (path, name) in present:
-            continue
-        moved = [key for key in offenses if key[1] == name and key not in trusted and key not in base]
-        if len(moved) == 1:
-            ceiling[moved[0]] = max(ceiling[moved[0]], count)
+    for owner in departed.keys() & arrived.keys():
+        ceiling[arrived[owner]] = trusted[departed[owner]]
     return ceiling
 
 
@@ -475,9 +494,7 @@ def main(argv=None, root=ROOT):
     failures = check(actual, flat_allowed)
     failures.extend(message for message in compare(allowed, allowed, base.allowance) if 'exceeds trusted' in message)
     offenses = sleep_ordering(tree.items())
-    ceiling = base.sleep_ceiling()
-    if ceiling.keys() - offenses.keys():
-        ceiling = moved_ceiling(offenses, ceiling, sleep_keys(tree.items()), sleep_keys(base.sources.items()))
+    ceiling = moved_ceiling(offenses, base.sleep_ceiling(), tree, base.sources)
     failures.extend(sleep_allowlist_problems(offenses, sleep_allowances(allowed), ceiling))
     print('\n'.join(failures))
     return int(bool(failures))

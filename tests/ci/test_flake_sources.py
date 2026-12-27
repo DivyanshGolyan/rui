@@ -288,10 +288,10 @@ class FlakeSourcesTest(unittest.TestCase):
 class SleepOrderingTest(unittest.TestCase):
 
     def test_tree_matches_the_shrink_only_allowlist(self):
-        tree = list(read_sources(ROOT).items())
+        tree = read_sources(ROOT)
         base = ReviewBase()
-        offenses = sleep_ordering(tree)
-        ceiling = moved_ceiling(offenses, base.sleep_ceiling(), sleep_keys(tree), sleep_keys(base.sources.items()))
+        offenses = sleep_ordering(tree.items())
+        ceiling = moved_ceiling(offenses, base.sleep_ceiling(), tree, base.sources)
         self.assertEqual(sleep_allowlist_problems(offenses, load_sleep_allowance(), ceiling), [])
 
     def test_read_only_parsers_reuse_content_and_detect_edits(self):
@@ -383,17 +383,20 @@ class SleepOrderingTest(unittest.TestCase):
                 self.assert_sleep_move("scenario", before, after, expected)
 
     def test_a_moved_test_keeps_only_its_own_allowance(self):
-        base = Counter({("a.zig", "t"): 2, ("a.zig", "u"): 1})
-        base_keys = {("a.zig", "t"), ("a.zig", "u"), ("c.zig", "t")}
-        moved = Counter({("b.zig", "t"): 2, ("a.zig", "u"): 1})
-        self.assertEqual(moved_ceiling(moved, base, set(moved), base_keys)[("b.zig", "t")], 2)
-        both = base + Counter({("b.zig", "t"): 1})
-        self.assertEqual(moved_ceiling(both, base, set(both), base_keys)[("b.zig", "t")], 0)
-        self.assertEqual(moved_ceiling(Counter({("b.zig", "v"): 1}), base, {("b.zig", "v")}, base_keys)[("b.zig", "v")], 0)
-        stayed = Counter({("b.zig", "t"): 2, ("a.zig", "u"): 1})
-        self.assertEqual(moved_ceiling(stayed, base, set(stayed) | {("a.zig", "t")}, base_keys)[("b.zig", "t")], 0)
-        deleted = Counter({("c.zig", "t"): 2, ("a.zig", "u"): 1})
-        self.assertEqual(moved_ceiling(deleted, base, set(deleted), base_keys)[("c.zig", "t")], 0)
+        t = 'test "t" { io.sleep(1); io.sleep(2); }'
+        u = 'test "u" { io.sleep(1); }'
+        quiet = 'test "t" {}'
+        base = {"a.zig": t + u, "c.zig": quiet}
+        trusted = Counter({("a.zig", "t"): 2, ("a.zig", "u"): 1})
+
+        def ceiling(tree):
+            return moved_ceiling(sleep_ordering(tree.items()), trusted, tree, base)
+
+        self.assertEqual(ceiling({"a.zig": u, "b.zig": t})["b.zig", "t"], 2)
+        self.assertEqual(ceiling({"a.zig": t + u, "b.zig": 'test "t" { io.sleep(1); }'})["b.zig", "t"], 0)
+        self.assertEqual(ceiling({"b.zig": 'test "v" { io.sleep(1); }'})["b.zig", "v"], 0)
+        self.assertEqual(ceiling({"a.zig": quiet + u, "b.zig": t})["b.zig", "t"], 0)
+        self.assertEqual(ceiling({"a.zig": u, "c.zig": t})["c.zig", "t"], 0)
 
     def test_sleep_keys_name_every_test_whether_or_not_it_sleeps(self):
         zig = 'test "quiet" {}\ntest "loud" { std.Thread.sleep(1); }\nfn helper() void {}\n'
