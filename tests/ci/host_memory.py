@@ -63,6 +63,8 @@ class Verdict(NamedTuple):
     per_agent: int | None
     within: bool
     line: str
+    waiting_kib: int | None = None
+    mixed_kib: int | None = None
 
 
 class Readings(NamedTuple):
@@ -78,24 +80,28 @@ def verdict(ramps, mixed="not run", budget=PER_AGENT_BUDGET, waiting_budget=WAIT
         return Verdict(None, False, "Host memory gate failed: per-agent cost not measured: "
                                     f"{len(ramps)} of {RAMP_RUNS} ramp runs completed, "
                                     f"fewer than the {MIN_RAMP_RUNS} needed")
-    median = statistics.median_high([ramp.delta for ramp in ramps])
-    per_agent = median * 1024 // SLOPE_AGENTS
-    total = statistics.median_high([ramp.at_to for ramp in ramps]) * 1024
-    cost = (f"an agent waiting on the model costs {per_agent:,} bytes (median of {len(ramps)}), "
-            f"{'within' if median * 1024 <= SLOPE_AGENTS * budget else 'past'} the {budget:,}-byte budget, "
+    growth_bytes = statistics.median_high(ramp.delta for ramp in ramps) * 1024
+    per_agent = growth_bytes // SLOPE_AGENTS
+    waiting_kib = statistics.median_high(ramp.at_to for ramp in ramps)
+    total = waiting_kib * 1024
+    per_agent_ok = growth_bytes < SLOPE_AGENTS * budget
+    waiting_ok = total < waiting_budget
+    cost = (f"an agent waiting on the model costs {per_agent:,} bytes (median of {len(ramps)} paired changes), "
+            f"{'below' if per_agent_ok else 'at or above'} the {budget:,}-byte budget, "
             f"and {GATE_AGENTS:,} waiting agents take {total:,} bytes, "
-            f"{'within' if total <= waiting_budget else 'past'} the {waiting_budget:,}-byte waiting budget.")
-    within = median * 1024 <= SLOPE_AGENTS * budget and total <= waiting_budget
+            f"{'below' if waiting_ok else 'at or above'} the {waiting_budget:,}-byte waiting budget.")
     if isinstance(mixed, str):
+        mixed_kib = None
+        mixed_ok = False
         cost += f" The peak private memory on the mixed workload was not measured: {mixed}."
-        within = False
     else:
-        mixed_total = statistics.median_high(mixed) * 1024
+        mixed_kib = statistics.median_high(mixed)
+        mixed_total = mixed_kib * 1024
+        mixed_ok = mixed_total <= mixed_budget
         cost += (f" At {GATE_AGENTS:,} agents on the mixed workload, the Host's peak private memory is "
-                 f"{mixed_total:,} bytes, {'within' if mixed_total <= mixed_budget else 'past'} "
-                 f"the {mixed_budget:,}-byte mixed-workload budget.")
-        within = within and mixed_total <= mixed_budget
-    return Verdict(per_agent, within, f"Host memory gate {'passed' if within else 'failed'}: {cost}")
+                 f"{mixed_total:,} bytes, {'within' if mixed_ok else 'past'} the {mixed_budget:,}-byte mixed-workload budget.")
+    within = per_agent_ok and waiting_ok and mixed_ok
+    return Verdict(per_agent, within, f"Host memory gate {'passed' if within else 'failed'}: {cost}", waiting_kib, mixed_kib)
 
 
 def steady(pid, metric):
@@ -381,26 +387,30 @@ def runner():
     return {"image": image, "cpu": model, "kernel": os.uname().release, "glibc": os.confstr("CS_GNU_LIBC_VERSION")}
 
 
-def table_row(name, metric, runs):
+def table_row(name, metric, runs, *, median=None):
     if isinstance(runs, str):
         return f"| {name} | {metric} | not measured: {runs.replace('|', '/')} | | |"
-    return f"| {name} | {metric} | {len(runs)} | {statistics.median(runs):g} | {min(runs)}-{max(runs)} |"
+    if median is None:
+        median = statistics.median(runs)
+    return f"| {name} | {metric} | {len(runs)} | {median:g} | {min(runs)}-{max(runs)} |"
 
 
 def summary(version, machine, readings, judged):
     ramps = readings.ramps
     lines = ["### Host memory", "",
              f"Measured on {version} on {machine['image']}, {machine['cpu']}, kernel {machine['kernel']}, "
-             f"{machine['glibc']}. Each run starts a fresh Host and reads its /proc/PID/smaps_rollup field once it "
-             "stops changing. Values in KiB.", "",
+             f"{machine['glibc']}. Values in KiB from /proc/PID/smaps_rollup. Each waiting run measures both counts "
+             f"on one Host. For even samples, the gate uses the higher middle value for the {GATE_AGENTS:,}-agent "
+             "rows and per-agent growth. Diagnostic rows average the two middle values.", "",
              "| Scenario | Metric | Runs | Median | Range |", "| --- | --- | --- | --- | --- |",
              table_row("Empty Host", "Private_Dirty", readings.rows.get("Empty Host", "not run")),
              table_row(f"{RAMP_FROM:,} agents waiting on the model", "Private_Dirty",
                        ramps if isinstance(ramps, str) else [ramp.at_from for ramp in ramps]),
              table_row(f"{RAMP_TO:,} agents waiting on the model", "Private_Dirty",
-                       ramps if isinstance(ramps, str) else [ramp.at_to for ramp in ramps])]
+                       ramps if isinstance(ramps, str) else [ramp.at_to for ramp in ramps], median=judged.waiting_kib)]
     for scenario in SCENARIOS[1:]:
-        lines.append(table_row(scenario.name, scenario.metric, readings.rows.get(scenario.name, "not run")))
+        median = judged.mixed_kib if scenario.name == MIXED_ROW else None
+        lines.append(table_row(scenario.name, scenario.metric, readings.rows.get(scenario.name, "not run"), median=median))
     if readings.history is not None:
         lines.extend(["", "**Long-lived Host, seven model calls held until drain** (diagnostic, KiB). "
                       "Each run follows one Host. Growth is paired within a run. The transfer peak is sampled "
@@ -417,17 +427,13 @@ def summary(version, machine, readings, judged):
             for name in trials[0]:
                 lines.append(table_row(name, "Private_Dirty", [trial[name] for trial in trials]))
     lines.append("")
-    if verdict_measured(judged):
+    if judged.per_agent is not None:
         deltas = [ramp.delta * 1024 // SLOPE_AGENTS for ramp in ramps]
         lines.append(f"Per agent ({RAMP_FROM:,} -> {RAMP_TO:,} waiting agents, same Host): {judged.per_agent:,} bytes "
-                     f"median of {len(ramps)} (range {min(deltas):,}-{max(deltas):,}); budget {PER_AGENT_BUDGET:,} bytes.")
+                     f"median of {len(ramps)} (range {min(deltas):,}-{max(deltas):,}).")
     else:
         lines.append(f"Per agent ({RAMP_FROM:,} -> {RAMP_TO:,} waiting agents, same Host): not measured.")
     return "\n".join([*lines, "", COMPARABLE, "", judged.line])
-
-
-def verdict_measured(judged):
-    return judged.per_agent is not None
 
 
 def not_measured(why, judged):

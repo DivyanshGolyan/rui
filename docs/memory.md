@@ -21,18 +21,30 @@ Durable means a crash or power loss loses no saved work that a client, the model
 
 ## What every release measures
 
-Each release runs 1,000 agents for 90 seconds on a GitHub-hosted Linux runner and samples the Host's memory once a second.
-They do the same work as above.
-If the peak is above 13,000,000 bytes, the release is not published.
-Rui 0.177.8 peaked at 11.2 MB.
+The [Host memory gate](../tests/ci/host_memory.py) checks the Linux x86-64 release executable on a GitHub-hosted runner.
+It reads `Private_Dirty` from `/proc/PID/smaps_rollup`. This counts dirty pages private to the Host in KiB (1,024 bytes).
+Publication requires all three [memory limits](../src/memory_budget.zig) to hold.
 
-The same gate also holds 1,000 agents waiting on the model.
-They must take less than 8,500,000 bytes, and each one less than 4,096 bytes.
-Rui 0.177.8 took 8.3 MB for 1,000 waiting agents, 5.9 MB for 100, and 2.7 MB with none.
+The gate starts a fresh Host for each of five waiting runs.
+It measures that Host with 100 agents waiting on the model, then with 1,000.
+At least three runs must complete.
+With four complete runs, the gate takes the higher of the two middle values for each median.
 
-Memory is `Private_Dirty` from `/proc/PID/smaps_rollup`: the pages only the Host process holds.
-[host_memory.py](../tests/ci/host_memory.py) is the gate and [mixed_workload.py](../tests/ci/mixed_workload.py) is the workload.
-Each release's notes carry the **Host memory** table.
+- The median Host memory at 1,000 waiting agents must be less than 8,500,000 bytes.
+- For each run, subtract the reading at 100 agents from the reading at 1,000.
+  The median of those increases divided by the 900 added agents must be less than 4,096 bytes per agent.
+  The gate checks the exact value and rounds down to whole bytes for display.
+
+On the [mixed workload](../tests/ci/mixed_workload.py), 1,000 agents do the work described above.
+The Host's peak must be at most 13,000,000 bytes.
+The gate samples once a second through warmup, the 90-second work window and the time it takes to finish outstanding work.
+It takes a final reading when sampling ends.
+A missing peak or failed sample blocks publication.
+
+Release notes include the **Host memory** table. The other rows are diagnostic.
+
+For comparison, Rui 0.177.8 peaked at 11.2 MB on the mixed workload.
+It used 8.3 MB for 1,000 waiting agents, 5.9 MB for 100 and 2.7 MB with none.
 
 ## Fewer agents, and MySQL
 
