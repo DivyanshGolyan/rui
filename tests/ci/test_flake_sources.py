@@ -359,6 +359,14 @@ class SleepOrderingTest(unittest.TestCase):
                 with self.subTest(owner=name, case=case):
                     self.assert_sleep_move(name, before, after, expected)
 
+    def test_a_quiet_duplicate_can_make_a_file_rename_ambiguous(self):
+        text = "comptime { io.sleep(10); }"
+        source, destination = {"tests/a.zig": (text, 1)}, {"tests/b.zig": (text, 1)}
+        production = {"src/helper.zig": (text, 0)}
+        self.assert_sleep_move("<top level>", source | production, destination, 1)
+        self.assert_sleep_move("<top level>", source, destination | production, 1)
+        self.assert_sleep_move("<top level>", source | production, destination | production, 0)
+
     def test_named_sleep_requires_one_departing_and_one_new_owner(self):
         a, b, c = "tests/a.py", "tests/b.py", "tests/c.py"
         sleep, quiet = ("def scenario(): time.sleep(1)", 1), ("def scenario(): pass", 0)
