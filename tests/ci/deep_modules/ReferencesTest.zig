@@ -37,6 +37,7 @@ const rows = [_]Row{
     .{ .stmt = "_ = &x.f;", .expect = .borrow },
     .{ .stmt = "_ = &x.f.g;", .field_type = "struct { g: u8 }", .expect = .borrow },
     .{ .stmt = "x.f.m();", .field_type = "Inner", .expect = .call },
+    .{ .stmt = "(x.f.cb)(v);", .field_type = "struct { cb: *const fn (u8) void }", .expect = .copy },
     .{ .stmt = "x.f.g.m();", .field_type = "struct { g: Inner }", .expect = .call },
     .{ .stmt = "_ = x.f;", .expect = .copy },
     .{ .stmt = "_ = x.f.g;", .field_type = "struct { g: u8 }", .expect = .copy },
@@ -317,39 +318,51 @@ test "a function-local alias refers to what its path names" {
 
 const receiver_source =
     \\pub const Input = struct { flag: bool };
+    \\pub const Other = struct { more: bool };
     \\pub const Worker = struct {
     \\    n: u8,
-    \\    pub fn consume(self: Worker, input: Input) void { _ = self; _ = input; }
-    \\    pub fn make(input: Input) Worker { _ = input; return .{ .n = 0 }; }
-    \\    pub fn feed(self: Worker, v: anytype) bool { _ = self; return v.flag; }
+    \\    pub fn consume(self: Worker, x: Input, y: anytype) bool { _ = self; return x.flag and y.more; }
+    \\    pub fn make(x: Input, y: anytype) Worker { return .{ .n = @intFromBool(x.flag and y.more) }; }
     \\};
-    \\pub const default_worker: Worker = .{ .n = 1 };
-    \\pub fn body(input: Input) void {
+    \\pub const Ops = struct {
+    \\    pub fn check(x: Input, y: anytype) bool { return x.flag and y.more; }
+    \\};
+    \\pub const worker: Worker = .{ .n = 1 };
+    \\pub fn body(input: Other) void {
     \\    {STMT}
     \\}
     \\
 ;
 
-const ReceiverRow = struct { stmt: []const u8, holder: []const u8 };
+const ReceiverRow = struct { stmt: []const u8, callee: []const u8 };
 
 const receiver_rows = [_]ReceiverRow{
-    .{ .stmt = "const w = default_worker; w.consume(.{ .flag = true });", .holder = "body" },
-    .{ .stmt = "const T = Worker; _ = T.make(.{ .flag = true });", .holder = "body" },
-    .{ .stmt = "default_worker.consume(.{ .flag = true });", .holder = "body" },
-    .{ .stmt = "const w = default_worker; _ = w.feed(input);", .holder = "Worker.feed" },
+    .{ .stmt = "_ = worker.consume(.{ .flag = true }, input);", .callee = "Worker.consume" },
+    .{ .stmt = "const w = worker; _ = w.consume(.{ .flag = true }, input);", .callee = "Worker.consume" },
+    .{ .stmt = "const w = worker; _ = ((w)).consume((.{ .flag = true }), (input));", .callee = "Worker.consume" },
+    .{ .stmt = "_ = Worker.consume(worker, .{ .flag = true }, input);", .callee = "Worker.consume" },
+    .{ .stmt = "_ = (Worker).consume(worker, .{ .flag = true }, input);", .callee = "Worker.consume" },
+    .{ .stmt = "_ = (Worker.consume)(worker, .{ .flag = true }, input);", .callee = "Worker.consume" },
+    .{ .stmt = "const T = Worker; _ = T.make(.{ .flag = true }, input);", .callee = "Worker.make" },
+    .{ .stmt = "const T = (Worker); _ = (T).consume(worker, .{ .flag = true }, input);", .callee = "Worker.consume" },
+    .{ .stmt = "_ = Ops.check(.{ .flag = true }, input);", .callee = "Ops.check" },
+    .{ .stmt = "_ = ((Ops).check)(.{ .flag = true }, input);", .callee = "Ops.check" },
 };
 
-test "a receiver is passed as self when it is a value, and not when it names a type or a namespace" {
+test "typed and anytype arguments shift together only for an implicit value receiver" {
     for (receiver_rows) |row| {
         errdefer std.debug.print("statement: {s}\n", .{row.stmt});
         var arena = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena.deinit();
         const a = arena.allocator();
-        const text: []const u8 = try std.mem.replaceOwned(u8, a, receiver_source, "{STMT}", row.stmt);
-        const loaded: Fixture.Loaded = try Fixture.load(a, &.{.{ .path = "src/main.zig", .text = text }}, "src/main.zig");
-        const refs: []const References.Reference = try References.collect(a, &loaded.sources, &loaded.items);
-        const item: ItemId = loaded.item("src/main.zig", "Input.flag");
-        const holder: ItemId = loaded.item("src/main.zig", row.holder);
-        try testing.expect(referenceTo(refs, item, holder) != null);
+        const text = try std.mem.replaceOwned(u8, a, receiver_source, "{STMT}", row.stmt);
+        const path = "src/main.zig";
+        const loaded = try Fixture.load(a, &.{.{ .path = path, .text = text }}, path);
+        const refs = try References.collect(a, &loaded.sources, &loaded.items);
+        const caller = loaded.item(path, "body");
+        const callee = loaded.item(path, row.callee);
+        try testing.expect(referenceTo(refs, callee, caller) != null);
+        try testing.expect(referenceTo(refs, loaded.item(path, "Input.flag"), caller) != null);
+        try testing.expect(referenceTo(refs, loaded.item(path, "Other.more"), callee) != null);
     }
 }
