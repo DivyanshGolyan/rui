@@ -3,7 +3,6 @@ import collections
 from bench import box
 from bench.ledger import NS, distribution
 
-RULES = ('correct', 'delay', 'memory')
 DELAY_S = 1.0
 DELAY_SENSITIVITY_S = (0.5, 1.0, 2.0)
 
@@ -34,7 +33,11 @@ def calls_per_agent(agents, rows, begin_ns, end_ns):
     return {'min': min(counts), 'max': max(counts), **distribution(counts)}
 
 
-def judge(measured, rows, memory, correct=(), size=box.DEFAULT_SIZE):
+def kill_reason(kills):
+    return f'the kernel killed {kills} process(es) for memory'
+
+
+def judge(measured, rows, memory, *, size=box.DEFAULT_SIZE):
     begin, end = measured['begin_ns'], measured['end_ns']
     delays, overlaps = step_delays(rows, begin, end)
     steps = [one for kind in delays.values() for one in kind]
@@ -54,12 +57,10 @@ def judge(measured, rows, memory, correct=(), size=box.DEFAULT_SIZE):
 
     def failures(delay_s):
         found = {}
-        if correct:
-            found['correct'] = correct[0]
         if delay and delay['p99'] >= delay_s:
             found['delay'] = f"delay p99 {delay['p99']:.2f} s, not below {delay_s:g} s"
         if memory['oom_kills']:
-            found['memory'] = f"the kernel killed {memory['oom_kills']} process(es) for memory"
+            found['memory'] = kill_reason(memory['oom_kills'])
         elif memory['own_bytes'] > size.memory_bytes:
             found['memory'] = f"the processes' own memory {memory['own_bytes']} bytes is over {size.memory_bytes}"
         return found
@@ -70,8 +71,46 @@ def judge(measured, rows, memory, correct=(), size=box.DEFAULT_SIZE):
     sensitivity = {} if invalid else {
         'delay_s': {value: not failures(value) for value in DELAY_SENSITIVITY_S
                     if value <= DELAY_S or not stopped_early}}
-    failed = [rule for rule in RULES if rule in found]
-    return {'outcome': 'invalid' if invalid else 'fail' if failed else 'pass', 'failed': failed,
-            'reasons': invalid or [found[rule] for rule in failed], 'calls': measured['calls'], 'ideal_calls': ideal,
+    return {'outcome': 'invalid' if invalid else 'fail' if found else 'pass', 'failed': list(found),
+            'reasons': invalid or list(found.values()), 'calls': measured['calls'], 'ideal_calls': ideal,
             'share': share, 'delay_s': delay, 'delay_s_by_kind': by_kind, 'steps': len(steps), 'overlaps': overlaps,
             'calls_per_agent': calls_per_agent(measured['agents'], rows, begin, end), 'sensitivity': sensitivity}
+
+
+def broken(outcome, reasons, oom_kills):
+    if oom_kills:
+        return {'outcome': 'fail', 'failed': ['memory'],
+                'reasons': [*reasons, kill_reason(oom_kills)]}
+    return {'outcome': outcome, 'failed': ['correct'] if outcome == 'fail' else [], 'reasons': reasons}
+
+
+def settle(level, fault, observed, adapter_exit):
+    def with_samples(grade):
+        reasons = list(grade['reasons'])
+        if observed.sampling_error and observed.sampling_error not in reasons:
+            reasons.insert(0, observed.sampling_error)
+        if observed.lookup_error and observed.lookup_error not in reasons:
+            reasons.append(observed.lookup_error)
+        if observed.kills:
+            if not grade['failed'] or grade['failed'] == ['correct']:
+                return broken('fail', reasons, observed.kills)
+        elif observed.sampling_error or (observed.lookup_error and grade['outcome'] == 'pass'):
+            return broken('invalid', reasons, 0)
+        return {'outcome': grade['outcome'], 'failed': grade['failed'], 'reasons': reasons}
+
+    closing = broken(fault[0], [fault[1]], 0) if fault else {'outcome': 'pass', 'failed': [], 'reasons': []}
+    after_pass = with_samples(closing)
+    grade = after_pass if level['outcome'] == 'pass' else with_samples(level)
+    final = {**level, **grade}
+    if observed.kills and 'memory' in level:
+        final['memory'] = {**level['memory'], 'oom_kills': observed.kills}
+    if adapter_exit and final['outcome'] == 'fail' and not final['reasons'][0].startswith('adapter'):
+        final['reasons'].append(f'adapter exited with code {adapter_exit}')
+    if limits := level.get('sensitivity', {}).get('delay_s'):
+        if final['outcome'] == 'invalid':
+            final['sensitivity'] = {}
+        elif after_pass['outcome'] == 'fail':
+            final['sensitivity'] = {'delay_s': dict.fromkeys(limits, False)}
+        elif after_pass['outcome'] == 'invalid':
+            final['sensitivity'] = {'delay_s': {value: False for value, passed in limits.items() if not passed}}
+    return final

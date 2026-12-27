@@ -27,12 +27,18 @@ def free_directory(parent, name):
     return path
 
 
-def run_levels(harness, seed, levels, box_kind, directory, say=print, size=box.DEFAULT_SIZE, **options):
+def run_levels(harness, seed, levels, box_kind, out, say=print, size=box.DEFAULT_SIZE, **options):
     manifest = run.load_manifest(harness)
-    out = free_directory(directory, seed)
-    result = run.run(harness, levels, seed, box_kind, out,
-                     say=lambda level: say(level_line(manifest['name'], seed, level, size, manifest['embedded'])),
-                     size=size, **options)
+    last_line = None
+
+    def progress(level):
+        nonlocal last_line
+        line = level_line(manifest['name'], seed, level, size, manifest['embedded'])
+        if line != last_line:
+            say(line)
+            last_line = line
+
+    result = run.run(harness, levels, seed, box_kind, out, say=progress, size=size, **options)
     say(run_line(result, size))
     return result
 
@@ -45,7 +51,8 @@ def climbed(harness, box_kind, directory, choose, top, once=False, say=print, si
     mine = (name, box_kind)
     while move := choose(results(directory, mine, size)):
         seed, levels, hold = move
-        result = run_levels(harness, seed, levels, box_kind, directory, say, size, hold=hold, **options)
+        out = free_directory(directory, seed)
+        result = run_levels(harness, seed, levels, box_kind, out, say, size, hold=hold, **options)
         never_ready = result['exited_before_ready'] and result['outcome'] == 'invalid'
         if once or never_ready:
             break

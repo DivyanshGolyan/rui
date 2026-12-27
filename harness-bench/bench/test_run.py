@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from bench import __main__, box, climb, report, run, sample, workload
+from bench import __main__, box, climb, report, run, sample, verdict, workload
 from bench.ledger import NS
 
 BROKEN = '''import json, os, socket, subprocess, sys
@@ -291,7 +291,7 @@ class DrainTest(unittest.TestCase):
                     levels = [{'agents': agents, 'outcome': 'pass', 'failed': [], 'reasons': []}
                               for agents in (2, 3)]
                     _, fault = run.attempt(session.finish)
-                    run.after_close(levels, fault, run.Measurement(kills))
+                    levels[-1] = verdict.settle(levels[-1], fault, run.Measurement(kills), session.adapter_code)
                     result = run.concluded(levels, [], [2, 3])
                     self.assertEqual((result['outcome'], result['broke_at'], result['broke_rule']), expected)
 
@@ -457,6 +457,7 @@ class ScopeTest(unittest.TestCase):
         self.assertEqual((answer['outcome'], answer['broke_rule']), ('fail', 'memory'))
         self.assertEqual(answer['drain_error'], 'sampling failed')
         self.assertEqual(answer['levels'][-1]['memory']['oom_kills'], 1)
+        self.assertEqual(answer['levels'][-1]['sensitivity'], {'delay_s': {'0.5': False, '1.0': False, '2.0': False}})
         self.assertEqual(answer['reasons'], ['sampling failed', 'the kernel killed 1 process(es) for memory'])
 
     def test_a_removed_scope_is_harmless_but_a_failed_result_lookup_cannot_verify_a_pass(self):
@@ -475,6 +476,8 @@ class ScopeTest(unittest.TestCase):
 
                 answer = self.played(systemctl, FailingSampler(None, 0))
                 self.assertEqual(answer['outcome'], expected)
+                if expected == 'invalid':
+                    self.assertEqual(answer['levels'][-1]['sensitivity'], {})
                 self.assertFalse(answer.get('cleanup_errors'))
                 if status:
                     self.assertIn('lookup denied', str(answer['reasons']))
@@ -546,7 +549,7 @@ class LateKillTest(unittest.TestCase):
         for name, outcome, failed, kills, expected in cases:
             with self.subTest(name):
                 level = {'agents': 2, 'outcome': outcome, 'failed': failed, 'reasons': ['why']}
-                run.after_close([level], None, run.Measurement(kills))
+                level = verdict.settle(level, None, run.Measurement(kills), None)
                 self.assertEqual((level['outcome'], level['failed']), expected)
                 self.assertEqual('why' in level['reasons'], outcome != 'pass')
 
@@ -554,7 +557,8 @@ class LateKillTest(unittest.TestCase):
         for rule in ('correct', 'delay', 'memory'):
             with self.subTest(rule):
                 level = {'outcome': 'fail', 'failed': [rule], 'reasons': ['why']}
-                run.after_close([level], None, run.Measurement(0, lookup_error='lookup denied'))
+                observed = run.Measurement(0, lookup_error='lookup denied')
+                level = verdict.settle(level, None, observed, None)
                 self.assertEqual((level['outcome'], level['failed']), ('fail', [rule]))
                 self.assertEqual(level['reasons'], ['why', 'lookup denied'])
 
@@ -706,7 +710,12 @@ class LevelsTest(unittest.TestCase):
         said = []
         result = run.run(self.harness, [2, 3, 4][:len(levels)], 'round-1-a', 'none', self.root / 'out',
                          bin_dir=self.root / 'bin', say=said.append)
-        self.assertEqual(len(said), len(result['levels']))
+        reached = result['levels']
+        last = len(reached) - 1
+        self.assertEqual(said[:last], reached[:last])
+        self.assertEqual(said[last]['level'], last)
+        self.assertEqual(said[-1], reached[-1])
+        self.assertEqual(len(said), len(reached) + (said[last] != reached[-1]))
         return result
 
     def test_a_generator_with_another_ledger_version_is_refused_before_the_harness_starts(self):
@@ -814,6 +823,8 @@ class LevelsTest(unittest.TestCase):
             ('delay alone', slow, {}, 0, 'fail', 'delay', {**failed, '2.0': True}),
             ('delay and drain', slow, {'stuck': True}, 0, 'fail', 'delay', failed),
             ('delay and kill', slow, {}, 1, 'fail', 'delay', failed),
+            ('delay and seal', slow, {'receipt': seal, 'exit': 1}, 0, 'fail', 'delay', {'0.5': False, '1.0': False}),
+            ('seal and kill', {}, {'receipt': seal, 'exit': 1}, 1, 'fail', 'memory', failed),
             ('early and kill', early, {}, 1, 'fail', 'delay', {'0.5': False, '1.0': False}),
         )
         for name, window, closing, kills, outcome, rule, limits in cases:
@@ -834,7 +845,9 @@ class LevelsTest(unittest.TestCase):
                 self.assertEqual(last['sensitivity'], {'delay_s': limits} if limits else {})
                 lines = report.summary(directory)
                 self.assertEqual(live[0], lines[0])
+                self.assertIn('agents=3 FAIL ' if window else 'agents=3 PASS ', live[1])
                 self.assertEqual(live[-2], lines[2])
+                self.assertEqual(len(live), 3 if live[1] == lines[2] else 4)
                 if limits:
                     self.assertEqual(lines[3].strip(), ' '.join(
                         f"delay_s@{value}={'pass' if passed else 'fail'}" for value, passed in limits.items()))
@@ -944,6 +957,7 @@ class LevelsTest(unittest.TestCase):
         result = self.played([OK, OK], edit='claimed')
         self.assertEqual((result['outcome'], result['passed'], result['broke_rule'], result['files_wrong']),
                          ('fail', 0, 'correct', True))
+        self.assertEqual([level['outcome'] for level in result['levels']], ['pass', 'pass'])
 
     def test_a_file_read_error_leaves_the_result_unchecked_and_retryable(self):
         (self.root / 'bin/script.json').write_text(json.dumps({'levels': [OK]}))

@@ -449,7 +449,7 @@ class Run:
         if observed.lookup_error:
             reasons.append(observed.lookup_error)
         self.add({'level': self.current['level'], 'agents': self.current['agents'],
-                  **broken(outcome, reasons, observed.kills), **used})
+                  **verdict.broken(outcome, reasons, observed.kills), **used})
         return observed.kills
 
     def finish(self):
@@ -536,13 +536,6 @@ def slurm_oom(log):
                for line in log.splitlines())
 
 
-def broken(outcome, reasons, oom_kills):
-    if oom_kills:
-        return {'outcome': 'fail', 'failed': ['memory'],
-                'reasons': [*reasons, f'the kernel killed {oom_kills} process(es) for memory']}
-    return {'outcome': outcome, 'failed': ['correct'] if outcome == 'fail' else [], 'reasons': reasons}
-
-
 def attempt(action, *args):
     try:
         return action(*args), None
@@ -552,25 +545,6 @@ def attempt(action, *args):
         return None, ('invalid', str(error))
     except OSError as error:
         return None, ('invalid', f'{type(error).__name__}: {error}')
-
-
-def after_close(levels, fault, measured):
-    last = levels[-1]
-    if last['outcome'] == 'pass' and fault:
-        last.update(broken(fault[0], [fault[1]], 0))
-    reasons = [] if last['outcome'] == 'pass' else list(last['reasons'])
-    if measured.sampling_error and measured.sampling_error not in reasons:
-        reasons.insert(0, measured.sampling_error)
-    if measured.lookup_error and measured.lookup_error not in reasons:
-        reasons.append(measured.lookup_error)
-    last['reasons'] = reasons
-    if measured.kills:
-        if 'memory' in last:
-            last['memory']['oom_kills'] = measured.kills
-        if not last['failed'] or last['failed'] == ['correct']:
-            last.update(broken('fail', reasons, measured.kills))
-    elif measured.sampling_error or (measured.lookup_error and last['outcome'] == 'pass'):
-        last.update(broken('invalid', reasons, 0))
 
 
 def read_ndjson(path):
@@ -798,10 +772,8 @@ def run(harness, levels, seed, box_kind, out, settings=None, state_root=None, bi
         measurement, cleanup_errors = session.close(confirmed_kills, before)
 
     reached = session.levels
-    after_close(reached, drain_fault, measurement)
-    for one in reached:
-        if one['outcome'] == 'fail' and session.adapter_code and not one['reasons'][0].startswith('adapter'):
-            one['reasons'].append(f'adapter exited with code {session.adapter_code}')
+    provisional = reached[-1]
+    reached[-1] = verdict.settle(provisional, drain_fault, measurement, session.adapter_code)
     opened = max(one['agents'] for one in reached)
     health, latest, errors = ledger_edits(out / 'ledger', sealed_calls, opened, edits)
     wrong = []
@@ -837,4 +809,6 @@ def run(harness, levels, seed, box_kind, out, settings=None, state_root=None, bi
             if state_root == out / 'state':
                 state_root.rmdir()
             shutil.rmtree(out / 'plan')
+    if reached[-1] != provisional:
+        say(reached[-1])
     return result
