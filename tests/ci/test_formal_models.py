@@ -1,4 +1,5 @@
 from pathlib import Path
+import subprocess
 import sys
 import unittest
 
@@ -17,6 +18,11 @@ class FormalModelsTest(unittest.TestCase):
             with self.subTest(other=other):
                 self.assertEqual(f"example: expected SavedOnce to break, got {other}",
                                  check.known_finding_failure("example", "SavedOnce", other))
+
+    def test_mysql_ownership_chart_reports_recovery_outcomes(self):
+        result = subprocess.run(["node", "--test", check.OWNERSHIP.with_name("view.test.mjs")],
+                                capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_models_hold_findings_stand_and_mutations_fail(self):
         self.assertEqual([], formal_evidence.verify(check))
