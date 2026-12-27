@@ -11,6 +11,8 @@ import conflict_alert
 import open_pr
 import pr_timeline as timeline
 from report_issue import LABEL
+from review_evidence import CODEX, Verdict, review_outcomes
+from review_findings import repeat_findings
 
 
 FIXTURES = json.loads(Path(__file__).with_name("pr_timeline_fixtures.json").read_text())
@@ -41,7 +43,7 @@ class TimelineTest(unittest.TestCase):
 
     def test_never_reviewed_has_no_guessed_review_or_clean_timestamp(self):
         data = self.snapshot()
-        data["comments"] = [c for c in data["comments"] if c["user"]["login"] != timeline.CODEX]
+        data["comments"] = [c for c in data["comments"] if c["user"]["login"] != CODEX]
         data["reviews"] = []
         row = timeline.stages(**data)
         self.assertEqual(row["codex_rounds"], 0)
@@ -58,24 +60,18 @@ class TimelineTest(unittest.TestCase):
         self.assertIsNone(row["minutes"]["merged_to_released"])
         self.assertEqual(row["stages"]["codex_reviewed"], "2026-11-13T10:43:48Z")
 
+    def summary(self, commit, status="completed", findings=False, login=CODEX, when="2026-11-13T10:50:00Z"):
+        state = {"code_review": {"commit_sha": commit, "status": status, "has_unresolved_findings": findings}}
+        return {"user": {"login": login}, "body": f'<!-- codex-review-state:v1 {json.dumps(state)} -->\n'
+                                                 f'**Code Review** <relative-time datetime="{when}">'}
+
     def test_clean_requires_trusted_completed_summary(self):
-        for change in ("running", "findings", "string_false", "untrusted"):
-            with self.subTest(change=change):
+        for fields, clean in (({}, "2026-11-13T10:50:00Z"), ({"status": "in_progress"}, None),
+                              ({"findings": True}, None), ({"findings": "false"}, None), ({"login": "someone"}, None)):
+            with self.subTest(fields=fields):
                 data = self.snapshot(1418)
-                data["comments"] = [c for c in data["comments"] if "codex-review-receipt:v1" not in c["body"]]
-                summary = next(c for c in data["comments"] if "codex-review-state:v1" in c["body"])
-                state = json.loads(timeline.SUMMARY.search(summary["body"])[1])
-                review = state["code_review"]
-                if change == "running":
-                    review["status"] = "in_progress"
-                elif change == "findings":
-                    review["has_unresolved_findings"] = True
-                elif change == "string_false":
-                    review["has_unresolved_findings"] = "false"
-                elif change == "untrusted":
-                    summary["user"]["login"] = "someone"
-                summary["body"] = "<!-- codex-review-state:v1 " + json.dumps(state) + " -->"
-                self.assertIsNone(timeline.stages(**data)["stages"]["codex_clean"])
+                data["comments"] = [self.summary("abc0123", **fields)]
+                self.assertEqual(timeline.stages(**data)["stages"]["codex_clean"], clean)
 
     def test_historical_clean_time_is_not_a_verdict_on_a_later_head(self):
         for number, clean_head, clean in ((1316, "22355cf8fe", "2026-11-12T05:05:50.297698Z"),
@@ -90,7 +86,7 @@ class TimelineTest(unittest.TestCase):
 
     def test_later_findings_revoke_clean_and_post_merge_reviews_do_not_count(self):
         data = self.snapshot(1316)
-        codex = {"login": timeline.CODEX}
+        codex = {"login": CODEX}
         findings = {"user": codex, "submitted_at": "2026-11-12T05:10:00Z",
                     "commit_id": data["pr"]["head"]["sha"], "state": "COMMENTED"}
         data["reviews"].append(findings)
@@ -113,7 +109,7 @@ class TimelineTest(unittest.TestCase):
 
     def test_interim_only_review_gives_every_review_stage(self):
         data = self.snapshot(1418)
-        data["comments"] = [c for c in data["comments"] if c["user"]["login"] != timeline.CODEX]
+        data["comments"] = [c for c in data["comments"] if c["user"]["login"] != CODEX]
         data["reviews"] = []
         data["comments"].append(self.interim("2026-11-13T10:51:00Z"))
         row = timeline.stages(**data)
@@ -130,7 +126,7 @@ class TimelineTest(unittest.TestCase):
 
     def test_interim_edited_after_merge_keeps_its_posting_time(self):
         data = self.snapshot(1418)
-        data["comments"] = [c for c in data["comments"] if c["user"]["login"] != timeline.CODEX]
+        data["comments"] = [c for c in data["comments"] if c["user"]["login"] != CODEX]
         data["reviews"] = []
         data["comments"].append(self.interim("2026-11-13T10:51:00Z", edited="2026-11-13T12:00:00Z"))
         row = timeline.stages(**data)
@@ -150,16 +146,19 @@ class TimelineTest(unittest.TestCase):
         self.assertEqual(row["stages"]["codex_clean"], "2026-11-13T10:55:00Z")
         self.assertEqual(row["codex_rounds"], 3)
         self.assertEqual(row["minutes"]["codex_reviewed_to_codex_clean"], 11.2)
-        sources = [o["source"] for o in timeline.review_outcomes(data["comments"], data["reviews"], 1418)]
+        sources = [o.source for o in review_outcomes(data["comments"], data["reviews"], 1418)]
         self.assertEqual(sources, ["receipt", "summary", "interim", "interim"])
 
     def test_malformed_marker_is_dropped_with_a_warning_and_the_report_carries_on(self):
-        bad_interim = ('<!-- interim-review-state:v1 {"commit_sha":"7ba38bd","has_unresolved_findings":<true|false>} -->',
+        bad_interim = ('<!-- interim-review-state:v1 {"commit_sha":"7ba38bd","has_unresolved_findings":false}',
+                       '<!-- interim-review-state:v1 {"commit_sha":"7ba38bd","has_unresolved_findings":false,"no_race":true} -->',
+                       '<!-- interim-review-state:v1 {"commit_sha":"7ba38bd","has_unresolved_findings":true,"fixed":true} -->',
+                       '<!-- interim-review-state:v1 {"commit_sha":"7ba38bd","has_unresolved_findings":<true|false>} -->',
                        '<!-- interim-review-state:v1 {"commit_sha":"7ba38bd"} -->',
                        '<!-- interim-review-state:v1 ["commit_sha","has_unresolved_findings"] -->',
                        '<!-- interim-review-state:v1 {"commit_sha":"7ba38bd","has_unresolved_findings":true,'
                        '"answered":true,"no_race":true} -->\n### Reasons\nwhy\n---\n')
-        bad_summary = ("<!-- codex-review-state:v1 not-json -->",
+        bad_summary = ("<!-- codex-review-state:v1", "<!-- codex-review-state:v1 not-json -->",
                        '<!-- codex-review-state:v1 {"code_review":{"commit_sha":"7ba38bd","status":"completed"}} -->',
                        '<!-- codex-review-state:v1 {"code_review":{"commit_sha":"7ba38bd","status":"completed",'
                        '"has_unresolved_findings":false}} -->',
@@ -181,7 +180,35 @@ class TimelineTest(unittest.TestCase):
                         row = timeline.stages(**data)
                     self.assertEqual(row["stages"]["codex_clean"], expected)
                     self.assertEqual(row["codex_rounds"], 1)
+                    self.assertEqual(len(errors.getvalue().splitlines()), 1)
                     self.assertIn(f"PR #1418: ignoring malformed {kind} marker in {url}", errors.getvalue())
+
+    def test_completed_markers_warn_individually_without_losing_other_rounds(self):
+        when = "2026-11-13T10:50:00Z"
+        bot = {"login": CODEX}
+        review = {"user": bot, "state": "COMMENTED", "submitted_at": "2026-11-13T10:40:00Z", "commit_id": "a" * 40}
+
+        bad = [self.summary(value) for value in (123, ["abc"], {"id": "abc"}, False, None, [])]
+        offset_free = when.removesuffix("Z")
+        quoted_request = self.interim(offset_free)
+        quoted_request["body"] += "\nA request looks like `@codex review`"
+        bad.extend([self.summary("abc0123", findings="false"), self.summary("abc0123", status=[]),
+                    self.interim(when, findings=0), self.interim(None), self.interim(offset_free),
+                    self.summary("abc0123", when=offset_free), quoted_request])
+        for index, row in enumerate(bad):
+            row["html_url"] = f"comment-{index}"
+        pr = {"number": 7, "head": {"ref": "topic", "sha": "a" * 40}, "draft": False,
+              "created_at": "2026-11-13T10:30:00Z", "merged_at": "2026-11-13T11:00:00Z"}
+        comments = [*bad, self.summary(None, "in_progress", None), self.summary("abc0123")]
+        with contextlib.redirect_stderr(io.StringIO()) as errors:
+            row = timeline.stages(pr, [], comments, [review], [], [])
+        self.assertEqual(row["codex_rounds"], 2)
+        self.assertEqual(row["stages"]["codex_reviewed"], review["submitted_at"])
+        self.assertEqual(row["stages"]["codex_clean"], when)
+        warnings = errors.getvalue().splitlines()
+        self.assertEqual(len(warnings), len(bad))
+        for comment in bad:
+            self.assertTrue(any("PR #7" in line and comment["html_url"] + ":" in line for line in warnings))
 
     def test_html_escaped_summary_keeps_its_code_review_time(self):
         data = self.snapshot(1418)
@@ -429,10 +456,10 @@ class TimelineTest(unittest.TestCase):
         other = root(2, "b.zig", "new")
         single = [first, other, root(3, "a.zig", "old"), dict(root(4, "a.zig", "new"), in_reply_to_id=1),
                   root(5, "a.zig", None)]
-        self.assertEqual(timeline.repeat_findings(single), [])
+        self.assertEqual(repeat_findings(single), [])
         second = root(6, "a.zig", "new")
         third = root(7, "b.zig", "later")
-        self.assertEqual(timeline.repeat_findings(single + [second, root(8, "a.zig", "later"), third]), [
+        self.assertEqual(repeat_findings(single + [second, root(8, "a.zig", "later"), third]), [
             {"path": "a.zig", "first": first["html_url"], "second": second["html_url"]},
             {"path": "b.zig", "first": other["html_url"], "second": third["html_url"]},
         ])
@@ -464,7 +491,7 @@ class TimelineTest(unittest.TestCase):
                     "body": f"{prefix}<!-- interim-review-state:v1 {marker} -->\n## Review\n{text}"}
 
         def posted_with_part(number, text, without):
-            verdict = {"head": "new", "clean": False, "fixed": False, "answered": False, "base": "base"}
+            verdict = Verdict("new", findings=True, base="base")
             return dict(review(number, ""), body=open_pr.review_comment(verdict, "Example", text, without))
 
         def inline(number, path, sha):
@@ -502,6 +529,7 @@ class TimelineTest(unittest.TestCase):
                                                            "Drop `src/b.zig`")], [], [pair("src/a.zig")]),
             ("malformed", [first, broken("{}")], [], []),
             ("malformed array", [first, broken('["commit_sha","has_unresolved_findings"]')], [], []),
+            ("malformed commit", [first, review(2, "`src/a.zig`", ["new"])], [], []),
             ("malformed answer", [first, answered], [], []),
         )
         for name, posted, threads, expected in cases:

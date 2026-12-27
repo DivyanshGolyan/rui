@@ -2,7 +2,7 @@ from dataclasses import dataclass
 from urllib.parse import urlencode
 
 from conflict_alert import github, pages
-from pr_timeline import instant
+from pr_data import instant
 from report_issue import run_jobs
 
 
