@@ -84,6 +84,7 @@ fn attemptOf(sample: Observation) !Attempt {
     const result = try wire.text(row, "conclusion", true);
     return .{
         .key = .{ .run = @fromBackingInt(try wire.id(row, "id")), .number = @fromBackingInt(sequence) },
+        .superseded = sample.workflow_superseded,
         .status = std.meta.stringToEnum(Attempt.Status, (try wire.text(row, "status", false)).string) orelse return invalid,
         .conclusion = if (result == .null) null else std.meta.stringToEnum(Attempt.Conclusion, result.string) orelse return invalid,
     };
@@ -101,13 +102,20 @@ fn finishRuns(a: Allocator, client: anytype, target: Target, current: []const Ob
     return jobSamples(a, client, target, runs, previous, progress);
 }
 
-fn exactRun(a: Allocator, client: anytype, target: Target, key: Attempt.Key, prior: Observation) !Observation {
+fn retainedAttempt(prior: Observation, attempted: bool) Observation {
+    var retained = prior;
+    retained.workflow_superseded = true;
+    retained.workflow_pending = prior.workflow_pending or attempted;
+    return retained;
+}
+
+fn exactRun(a: Allocator, client: anytype, target: Target, key: Attempt.Key, prior: Observation) !?Observation {
     const raw = try read(a, client, target, "actions/runs/{d}/attempts/{d}", .{ @backingInt(key.run), @backingInt(key.number) });
     const exact = try wire.observation(a, .workflow_run, raw, false);
     if (!std.mem.eql(u8, prior.identity, exact.identity)) return invalid;
     const old = try wire.field(prior.payload, "workflow_run");
     if (!std.ascii.eqlIgnoreCase((try wire.text(old, "head_sha", false)).string, (try wire.text(raw, "head_sha", false)).string)) return invalid;
-    return if (completed(exact) and (try attemptOf(exact)).conclusion != null) exact else prior;
+    return if (completed(exact) and (try attemptOf(exact)).conclusion != null) exact else null;
 }
 
 fn recover(a: Allocator, client: anytype, target: Target, current: []const Observation, previous: []const Observation) ![]const Observation {
@@ -120,20 +128,17 @@ fn recover(a: Allocator, client: anytype, target: Target, current: []const Obser
     const selected = poll.exactReads(due, &rotation, &storage);
     var output: std.ArrayList(Observation) = .empty;
     for (due) |key| {
-        const index = for (before, 0..) |entry, i| {
-            if (std.meta.eql(entry.key, key)) break i;
-        } else unreachable;
-        const prior = previous[index];
-        var result = prior;
-        for (selected) |read_key| {
-            if (!std.meta.eql(key, read_key)) continue;
-            result = exactRun(a, client, target, key, prior) catch |err| if (run_reader.retryExact(err)) prior else return err;
-            result.workflow_pending = !completed(result);
-            break;
+        const prior = previous[Attempt.indexOf(before, key).?];
+        const attempted = key.isIn(selected);
+        var exact: ?Observation = null;
+        if (attempted) {
+            exact = exactRun(a, client, target, key, prior) catch |err| if (run_reader.retryExact(err)) null else return err;
         }
-        try output.append(a, result);
+        try output.append(a, exact orelse retainedAttempt(prior, attempted));
     }
-    try output.appendSlice(a, current);
+    for (current, now) |row, attempt| {
+        if (!attempt.key.isIn(due)) try output.append(a, row);
+    }
     output.items[0].workflow_rotation = rotation;
     return output.items;
 }
@@ -205,23 +210,16 @@ const Scope = struct {
     }
 };
 
-fn observeRuns(a: std.mem.Allocator, client: anytype, pr: watch.PrKey, head: watch.Digest, pull: poll.WirePull, state: *poll.State, tracker: *const watch.AttemptTracker, prior: *std.AutoHashMapUnmanaged(Attempt.Key, Observation)) ![]const Observation {
+fn observeRuns(a: std.mem.Allocator, client: anytype, pr: watch.PrKey, head: watch.Digest, pull: poll.WirePull, state: *poll.State, tracker: *const watch.AttemptTracker, prior: *const std.AutoHashMapUnmanaged(Attempt.Key, Observation)) ![]const Observation {
     var reader = run_reader.RunReader(@TypeOf(client)){ .arena = a, .client = client, .pr = pr };
     const result = try poll.sample(a, &reader, pr, head, pull, state, tracker);
     if (result.coverage != .complete) return error.ObservationGap;
     var results: std.ArrayList(Observation) = .empty;
     for (result.exact) |attempt| {
-        _ = prior.remove(attempt.key);
         try results.append(a, try reader.recovered(attempt.key));
     }
-    const due = try tracker.dueKeys(head, .complete, result.current, try a.alloc(Attempt.Key, tracker.len));
-    for (due) |key| {
-        const old = prior.get(key) orelse continue;
-        const proof = state.identity(key.run) orelse continue;
-        if (proof.isRevoked()) continue;
-        var retained = old;
-        retained.workflow_pending = old.workflow_pending or reader.attempted(key);
-        try results.append(a, retained);
+    for (result.outstanding) |key| {
+        try results.append(a, retainedAttempt(prior.get(key).?, reader.attempted(key)));
     }
     for (result.current) |attempt| {
         try results.append(a, try reader.observed(attempt.key.run));
@@ -778,6 +776,7 @@ test "GitHub CI run and job checkpoints retain superseded attempts until one exa
                 .{ .list = rerun, .exact = "{}", .reads = 1, .delivery = if (jobs) null else 2 },
                 .{ .list = empty, .exact = linkedRun("1", "3"), .reads = 1 },
                 .{ .list = empty, .exact = "{}", .reads = 1 },
+                .{ .list = page, .exact = "{}", .reads = 1 },
                 .{ .list = empty, .exact = done, .jobs = null, .reads = 1, .delivery = 1 },
                 .{ .list = empty, .reads = 0 },
             }) |step| {

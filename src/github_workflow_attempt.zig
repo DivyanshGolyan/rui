@@ -32,13 +32,27 @@ pub const Timestamp = enum(u64) {
 };
 
 pub const Attempt = struct {
-    pub const Key = struct { run: RunId, number: AttemptNumber };
+    pub const Key = struct {
+        run: RunId,
+        number: AttemptNumber,
+
+        pub fn isIn(self: Key, keys: []const Key) bool {
+            for (keys) |key| if (std.meta.eql(self, key)) return true;
+            return false;
+        }
+    };
     pub const Status = enum { requested, waiting, pending, queued, in_progress, completed };
     pub const Conclusion = enum { action_required, cancelled, failure, neutral, skipped, stale, startup_failure, success, timed_out };
 
     key: Key,
     status: Status,
     conclusion: ?Conclusion,
+    superseded: bool = false,
+
+    pub fn indexOf(entries: []const Attempt, key: Key) ?usize {
+        for (entries, 0..) |entry, i| if (std.meta.eql(entry.key, key)) return i;
+        return null;
+    }
 };
 
 pub const Pull = struct {

@@ -92,14 +92,29 @@ pub const State = struct {
         return if (self.identity(run)) |saved| saved.isRevoked() else false;
     }
 
-    fn retainAttributed(self: *const State, rows: []workflow.Attempt) usize {
+    fn recoverable(self: *const State, run: workflow.RunId) ?workflow.Identity {
+        const known = self.identity(run) orelse return null;
+        return if (known.isRevoked()) null else known;
+    }
+
+    fn retainAttributed(self: *const State, rows: []workflow.Attempt, exact_only: []const workflow.Attempt.Key) []const workflow.Attempt {
         var kept: usize = 0;
         for (rows) |attempt| {
-            if (self.isRevoked(attempt.key.run)) continue;
+            if (self.isRevoked(attempt.key.run) or attempt.key.isIn(exact_only)) continue;
             rows[kept] = attempt;
             kept += 1;
         }
-        return kept;
+        return rows[0..kept];
+    }
+
+    fn outstanding(self: *const State, due: []workflow.Attempt.Key, recovered: []const workflow.Attempt) []const workflow.Attempt.Key {
+        var kept: usize = 0;
+        for (due) |key| {
+            if (self.recoverable(key.run) == null or workflow.Attempt.indexOf(recovered, key) != null) continue;
+            due[kept] = key;
+            kept += 1;
+        }
+        return due[0..kept];
     }
 };
 
@@ -180,8 +195,7 @@ pub fn sample(a: std.mem.Allocator, reader: anytype, pr: watch.PrKey, head: watc
     const exact = try a.alloc(workflow.Attempt, keys.len);
     var exact_len: usize = 0;
     for (keys) |key| {
-        const identity = state.identity(key.run) orelse continue;
-        if (identity.isRevoked()) continue;
+        const identity = state.recoverable(key.run) orelse continue;
         const reply = (try reader.read(.{ .rest = .{ .exact_attempt = key } })) orelse continue;
         const prior = (workflow.Run.parse(a, reply.value) catch |err| switch (err) {
             error.InvalidResponse => continue,
@@ -194,9 +208,15 @@ pub fn sample(a: std.mem.Allocator, reader: anytype, pr: watch.PrKey, head: watc
             exact_len += 1;
         }
     }
-    current_len = state.retainAttributed(current[0..current_len]);
-    exact_len = state.retainAttributed(exact[0..exact_len]);
-    return .{ .coverage = .complete, .attribution_incomplete = attribution_incomplete, .current = current[0..current_len], .exact = exact[0..exact_len] };
+    const admitted = state.retainAttributed(current[0..current_len], due);
+    const recovered = state.retainAttributed(exact[0..exact_len], &.{});
+    return .{
+        .coverage = .complete,
+        .attribution_incomplete = attribution_incomplete,
+        .current = admitted,
+        .exact = recovered,
+        .outstanding = state.outstanding(due_storage[0..due.len], recovered),
+    };
 }
 
 const Proof = struct {

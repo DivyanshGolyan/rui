@@ -182,10 +182,12 @@ test "PRW-ACTIONS fetch shares proof, refuses ambiguous histories and resolves o
     fixture.exact_response = poll_test_second;
     const advanced = try sample(a, &fixture, pr, head, pull, &state, &tracker);
     try std.testing.expectEqual(@as(usize, 0), advanced.exact.len);
+    try std.testing.expectEqualDeep(@as([]const workflow.Attempt.Key, &.{initial.current[0].key}), advanced.outstanding);
     const changes = try tracker.observe(head, advanced.coverage, advanced.current, advanced.exact, events);
     try std.testing.expectEqual(workflow.Attempt.Conclusion.success, changes[0].conclusion.?);
     fixture.exact_response = poll_test_exact;
     const retried = try sample(a, &fixture, pr, head, pull, &state, &tracker);
+    try std.testing.expectEqual(0, retried.outstanding.len);
     const resolved = try tracker.observe(head, retried.coverage, retried.current, retried.exact, events);
     try std.testing.expectEqual(workflow.Attempt.Conclusion.failure, resolved[0].conclusion.?);
     fixture.calls = @splat(0);
@@ -233,6 +235,7 @@ test "PRW-ACTIONS fetch keeps validated rows when empty associations need unavai
     try std.testing.expect(unavailable.attribution_incomplete);
     try std.testing.expectEqual(@as(usize, 0), unavailable.current.len);
     try std.testing.expectEqual(@as(usize, 0), unavailable.exact.len);
+    try std.testing.expectEqualDeep(@as([]const workflow.Attempt.Key, &.{first.current[0].key}), unavailable.outstanding);
     try std.testing.expectEqual([4]usize{ 1, 1, 0, 1 }, fixture.calls);
 
     fixture.exact_response = poll_test_explicit ++ "\"run_attempt\":1,\"status\":\"completed\",\"conclusion\":\"failure\"}";
@@ -240,6 +243,7 @@ test "PRW-ACTIONS fetch keeps validated rows when empty associations need unavai
     try std.testing.expect(explicit_exact.attribution_incomplete);
     try std.testing.expectEqual(@as(usize, 0), explicit_exact.current.len);
     try std.testing.expectEqual(@as(usize, 1), explicit_exact.exact.len);
+    try std.testing.expectEqual(0, explicit_exact.outstanding.len);
 
     fixture.calls = @splat(0);
     fixture.rollup_response = poll_test_rollup;
@@ -314,6 +318,7 @@ test "PRW-ACTIONS contradictory matching list or exact replies revoke prior corr
         try std.testing.expectEqual(@as(usize, if (from_exact) 1 else 0), fixture.calls[3]);
         try std.testing.expectEqual(@as(usize, 0), contradicted.current.len);
         try std.testing.expectEqual(@as(usize, 0), contradicted.exact.len);
+        try std.testing.expectEqual(0, contradicted.outstanding.len);
 
         fixture.calls = @splat(0);
         try checkpointRoundTrip(a, restored, state);
@@ -363,7 +368,9 @@ test "PRW-ACTIONS checkpoint resumes exact-attempt rotation" {
     restored.init();
     try checkpointRoundTrip(a, state, restored);
     fixture.runs = comptime rotationTestRuns("2");
-    _ = try sample(a, &fixture, watched, head, pull, restored, tracker);
+    const reruns = try sample(a, &fixture, watched, head, pull, restored, tracker);
+    try std.testing.expectEqual(first.current.len, reruns.outstanding.len);
+    for (first.current, reruns.outstanding) |pending, key| try std.testing.expectEqual(pending.key, key);
     try std.testing.expectEqual(@as(usize, exact_limit), fixture.calls[3]);
     try std.testing.expectEqual([exact_limit]workflow.RunId{ @fromBackingInt(104), @fromBackingInt(101), @fromBackingInt(102) }, exact_runs);
 }

@@ -52,7 +52,7 @@ pub fn Baseline(comptime capacity: usize) type {
             var total = previous.len;
             for (current, 0..) |row, i| {
                 if (findRun(current[0..i], row.key.run) != null) return error.ConflictingCurrentAttempts;
-                if (!isStale(previous, row.key) and find(previous, row.key) == null) {
+                if (!isStale(previous, row.key) and Attempt.indexOf(previous, row.key) == null) {
                     if (total == capacity) return error.CapacityExceeded;
                     total += 1;
                 }
@@ -61,10 +61,7 @@ pub fn Baseline(comptime capacity: usize) type {
 
         fn owesExact(previous: []const Attempt, current: []const Attempt, entry: Attempt) bool {
             if (entry.status == .completed) return false;
-            if (findRun(current, entry.key.run)) |row| {
-                if (before(entry.key, row.key)) return true;
-            }
-            return isStale(previous, entry.key);
+            return entry.superseded or isStale(current, entry.key) or isStale(previous, entry.key);
         }
 
         pub fn observe(self: *Self, head: workflow.Digest, coverage: workflow.Coverage, current: []const Attempt, exact: []const Attempt, events: []Attempt) Error![]const Attempt {
@@ -90,7 +87,7 @@ pub fn Baseline(comptime capacity: usize) type {
             for (current) |row| {
                 const rows = self.entries[0..self.len];
                 if (isStale(rows, row.key)) continue;
-                if (find(rows, row.key)) |i| {
+                if (Attempt.indexOf(rows, row.key)) |i| {
                     const previous = &self.entries[i];
                     if (previous.status == .completed or std.meta.eql(previous.*, row)) continue;
                     previous.* = row;
@@ -114,11 +111,6 @@ pub fn Baseline(comptime capacity: usize) type {
         fn forHead(self: *const Self, head: workflow.Digest) []const Attempt {
             if (self.hasHead(head)) return self.entries[0..self.len];
             return &.{};
-        }
-
-        fn find(entries: []const Attempt, key: Key) ?usize {
-            for (entries, 0..) |entry, i| if (std.meta.eql(entry.key, key)) return i;
-            return null;
         }
 
         fn isStale(entries: []const Attempt, key: Key) bool {
