@@ -117,7 +117,7 @@ pub fn advance(self: *Request) Error!Outcome {
 fn takeHead(self: *Request, head: Exchange.Head) void {
     self.received += 1;
     self.challenge = head.challenge;
-    self.reading = switch (reply.reading(head.status, head.content_type)) {
+    self.reading = switch (head.reading) {
         .body => |body| .{ .body = .{ .kind = body, .status = head.status } },
         .failed => |status| .{ .failed = status },
     };

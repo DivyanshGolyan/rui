@@ -11,13 +11,12 @@ const Subscription = @This();
 pub const request_bytes = 2048;
 pub const event_bytes = 4096;
 
-const Reading = enum { head, events, whole };
+const Reading = union(enum) { head, events, whole: u16 };
 
 exchange: Exchange,
 request: [request_bytes]u8,
 id: u64,
 reading: Reading,
-status: u16,
 stream: EventStream,
 event: std.Io.Writer,
 event_buffer: [event_bytes]u8,
@@ -36,7 +35,6 @@ pub fn open(allocator: std.mem.Allocator, target: Transport.Server, client: post
     };
     self.id = id;
     self.reading = .head;
-    self.status = 0;
     self.stream = .{};
     self.event = .fixed(&self.event_buffer);
     self.rest = &.{};
@@ -61,11 +59,10 @@ fn next(self: *Subscription) !?listen.Event {
         }
         switch (try self.exchange.advance()) {
             .waiting => return null,
-            .head => |head| {
-                self.status = head.status;
-                const kind = head.content_type orelse "";
-                self.reading = if (head.status == 200 and std.mem.startsWith(u8, kind, "text/event-stream")) .events else .whole;
-            },
+            .head => |head| self.reading = if (head.reading == .body and head.reading.body == .event_stream)
+                .events
+            else
+                .{ .whole = head.status },
             .body => |bytes| switch (self.reading) {
                 .head => return error.BadEvent,
                 .events => self.rest = bytes,
@@ -74,18 +71,21 @@ fn next(self: *Subscription) !?listen.Event {
                     self.event.writeAll(bytes[0..@min(room, bytes.len)]) catch unreachable;
                 },
             },
-            .end => return if (self.reading == .whole) self.wholeEnded() else error.Ended,
+            .end => return switch (self.reading) {
+                .whole => |status| self.wholeEnded(status),
+                .head, .events => error.Ended,
+            },
         }
     }
 }
 
-pub fn wholeEnded(self: *Subscription) listen.Event {
+fn wholeEnded(self: *Subscription, status: u16) listen.Event {
     const rpc: ?i64 = if (reply.readNotice(self.event.buffered(), self.id)) |event| switch (event) {
         .refused => |refusal| refusal.rpc_code,
         else => null,
     } else |_| null;
-    if (self.status < 400 and rpc == null) return .dropped;
-    return .{ .refused = .{ .status = if (self.status >= 400) self.status else null, .rpc_code = rpc } };
+    if (status < 400 and rpc == null) return .dropped;
+    return .{ .refused = .{ .status = if (status >= 400) status else null, .rpc_code = rpc } };
 }
 
 fn expectEvents(response: []const u8, expected: []const listen.Event) !void {
