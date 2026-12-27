@@ -10,7 +10,6 @@ import threading
 import time
 from urllib.parse import quote
 
-import h2_fixture
 import os_semantics
 import host_process
 import live_engines
@@ -181,7 +180,25 @@ def run(rui, admin):
             config.close)
 
 
+def idle_round_trips(count, clock):
+    ready = clock.monotonic()
+    counts = {}
+
+    def window_closed():
+        elapsed = clock.monotonic() - ready
+        if elapsed >= IDLE_AFTER:
+            counts.setdefault("start", count())
+        if elapsed >= IDLE_AFTER + IDLE_SECONDS:
+            counts["end"] = count()
+        return "end" in counts
+
+    host_process.wait_for(window_closed, "the idle window", timeout=IDLE_AFTER + IDLE_SECONDS + 5, clock=clock)
+    return counts["end"] - counts["start"]
+
+
 def measure(rui, admin, socket, password, label):
+    import h2_fixture
+
     root = host_process.canonical_fixture_root(tempfile.mkdtemp(prefix="rui-store-rounds-"))
 
     def sql(text):
@@ -221,19 +238,7 @@ def measure(rui, admin, socket, password, label):
         def post(route, **fields):
             return frame_host.post(sock, route, {"version": WIRE, "kind": route.replace("-", "_"), "store": store, **fields})
 
-        ready = time.monotonic()
-        counts = {}
-
-        def window_closed():
-            elapsed = time.monotonic() - ready
-            if elapsed >= IDLE_AFTER:
-                counts.setdefault("start", relay.count())
-            if elapsed >= IDLE_AFTER + IDLE_SECONDS:
-                counts["end"] = relay.count()
-            return "end" in counts
-
-        host_process.wait_for(window_closed, "the idle window", timeout=IDLE_AFTER + IDLE_SECONDS + 5)
-        measured["idle_round_trips"] = counts["end"] - counts["start"]
+        measured["idle_round_trips"] = idle_round_trips(relay.count, time)
 
         configured = post("configure", key="config", session="", preset="rounds",
                           configuration={"label": None, "workspace": str(root)})
