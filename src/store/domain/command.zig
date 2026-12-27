@@ -1292,14 +1292,14 @@ const OutcomeFacts = struct {
 
 const outcome_columns = "t.outcome_code,t.outcome_content_id,c.digest,c.byte_length,t.outcome_report";
 const closing = rsql.Read(.{
-    .sql = "SELECT s.birth_id,s.parent_ref,s.parent_seq,t.operation_id,t.outcome_at,m.admitted_at," ++ outcome_columns ++
+    .sql = "SELECT s.birth_id,s.parent_ref,s.parent_birth,t.operation_id,t.outcome_at,m.admitted_at," ++ outcome_columns ++
         " FROM @rows(?1) k JOIN turn t ON t.turn_id=k.turn AND t.session_ref=k.session JOIN session s ON s.session_ref=k.session JOIN admission m ON m.session_ref=t.session_ref AND m.admission_id=t.first_admission_id " ++ content_domain.Field.join("c", "t.outcome_content_id") ++
         "WHERE t.outcome_code IS NOT NULL",
     .Args = rsql.RowListOf(struct { turn: u64, session: [session_id.bytes]u8 }, 1),
     .Row = struct {
         birth_id: rsql.Positive,
         parent_ref: ?Bounded(session_id.bytes),
-        parent_seq: ?rsql.Positive,
+        parent_birth: ?rsql.Positive,
         operation_id: rsql.Positive,
         outcome_at: rsql.Positive,
         admitted_at: rsql.Positive,
@@ -1358,7 +1358,7 @@ pub const Publication = struct {
         var arena: std.heap.FixedBufferAllocator = .init(&self.buf);
         self.bytes = @import("frozen_creation.zig").encode(arena.allocator(), &value) catch return error.CorruptStore;
         self.held = .ofBytes(self.bytes, true);
-        self.pair = .{ .from = value.origin, .to = .{ .ref = parent.bytes, .id = rsql.Positive.optional(row.parent_seq) orelse return error.CorruptStore } };
+        self.pair = .{ .from = value.origin, .to = .{ .ref = parent.bytes, .id = rsql.Positive.optional(row.parent_birth) orelse return error.CorruptStore } };
         return true;
     }
 };

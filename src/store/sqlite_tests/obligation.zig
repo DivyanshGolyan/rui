@@ -19,7 +19,7 @@ const settleTwoActionsForTesting = tests.settleTwoActionsForTesting;
 const testingStore = store_testing.testingSqliteStore;
 const statementWorkSince = shared_fixtures.statementWorkSince;
 
-const reconcile_read = "SELECT k.id,s.session_ref,s.workspace_key,s.birth_id,s.parent_seq";
+const reconcile_read = "SELECT k.id,s.session_ref,s.workspace_key,s.birth_id,s.parent_birth";
 
 const DescendantHistory = enum { settled, queued, active };
 
