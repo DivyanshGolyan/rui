@@ -1286,28 +1286,51 @@ pub fn messageAfterLaunch(a: anytype, binding: ActionAttemptBinding, cutoff: u64
     return if (result) |row| row.present else false;
 }
 
-const resolve_action = rsql.Write(.{
-    .sql = "UPDATE action_operation SET resolution_code=?2,resolution_content_id=?3,acceptance_position=?4,sender_handle=NULL,resolved_at=@now " ++
-        "WHERE action_id=?1 AND parent_operation_id=?5 AND session_ref=@session(?6) AND " ++ action_attempted_sql ++ " AND resolution_code IS NULL",
-    .Args = struct { action_id: u64, code: ActionResolutionCode, content_id: u64, position: u64, parent_operation_id: u64, session: rsql.SessionHead },
-    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.StaleActionAttemptBinding } },
-});
+const AttemptResolution = struct {
+    code: ActionResolutionCode,
+    content_id: u64,
+    sized: history_totals.Sized,
+    evidence: ?Evidence,
+};
 
-pub fn resolveAttempt(r: anytype, binding: ActionAttemptBinding, session: rsql.SessionHead, code: ActionResolutionCode, content_id: u64, sized: history_totals.Sized, background: bool, observed: ?Evidence) !void {
+fn queueAttemptResolution(
+    r: anytype,
+    action_id: u64,
+    parent_operation_id: u64,
+    session: rsql.SessionHead,
+    background: bool,
+    result: AttemptResolution,
+    comptime on_miss: error{ StaleActionAttemptBinding, ActionSelectionChanged },
+) !void {
+    const resolve_action = rsql.Write(.{
+        .sql = "UPDATE action_operation SET resolution_code=?2,resolution_content_id=?3,acceptance_position=?4,sender_handle=NULL,resolved_at=@now " ++
+            "WHERE action_id=?1 AND parent_operation_id=?5 AND session_ref=@session(?6) AND " ++ action_attempted_sql ++ " AND resolution_code IS NULL",
+        .Args = struct { action_id: u64, code: ActionResolutionCode, content_id: u64, position: u64, parent_operation_id: u64, session: rsql.SessionHead },
+        .expect = .{ .exact = .{ .rows = 1, .otherwise = on_miss } },
+    });
     const positions = try r.positions(session);
     const position = try positions.take(1);
-    if (!background) positions.added(.{ .result = sized });
+    if (!background) positions.added(.{ .result = result.sized });
     r.write(resolve_action, .{
-        .action_id = binding.action_id,
-        .code = code,
-        .content_id = content_id,
+        .action_id = action_id,
+        .code = result.code,
+        .content_id = result.content_id,
         .position = position,
-        .parent_operation_id = binding.parent_operation_id,
+        .parent_operation_id = parent_operation_id,
         .session = session,
     });
-    if (failureEvidence(code, observed)) |evidence| queueAction(r, session, binding.action_id, evidence);
-    positions.event(.{ .call_answered = .{ .operation = binding.parent_operation_id, .background = background, .attempted = true } });
-    if (!background) tool_fulfillment.placeGroup(r, positions, binding.parent_operation_id, position);
+    if (result.evidence) |evidence| queueAction(r, session, action_id, evidence);
+    positions.event(.{ .call_answered = .{ .operation = parent_operation_id, .background = background, .attempted = true } });
+    if (!background) tool_fulfillment.placeGroup(r, positions, parent_operation_id, position);
+}
+
+pub fn resolveAttempt(r: anytype, binding: ActionAttemptBinding, session: rsql.SessionHead, code: ActionResolutionCode, content_id: u64, sized: history_totals.Sized, background: bool, observed: ?Evidence) !void {
+    try queueAttemptResolution(r, binding.action_id, binding.parent_operation_id, session, background, .{
+        .code = code,
+        .content_id = content_id,
+        .sized = sized,
+        .evidence = failureEvidence(code, observed),
+    }, error.StaleActionAttemptBinding);
 }
 
 pub const SettleAttempt = struct {
@@ -1454,13 +1477,6 @@ pub const held_facts = rsql.Read(.{
     .cardinality = .optional,
 });
 
-const resolve_uncertain = rsql.Write(.{
-    .sql = "UPDATE action_operation SET resolution_code=?5,resolution_content_id=?2,acceptance_position=?3,resolved_at=@now " ++
-        "WHERE action_id=?1 AND session_ref=@session(?4) AND resolution_code IS NULL AND " ++ action_attempted_sql,
-    .Args = struct { action_id: u64, content_id: u64, position: u64, session: rsql.SessionHead, code: ActionResolutionCode },
-    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.ActionSelectionChanged } },
-});
-
 const offer_again = rsql.Write(.{
     .sql = "UPDATE action_operation SET attempt_ordinal=0,attempt_at=NULL,attempt_timeout_ms=NULL,sender_handle=NULL " ++
         "WHERE action_id=?1 AND session_ref=@session(?2) AND resolution_code IS NULL AND " ++ action_attempted_sql,
@@ -1506,13 +1522,12 @@ const stopped_text = attempt_settlement.direct_stop_text;
 
 fn endHeld(r: anytype, final_input: *sourced_input.Final, action_id: u64, found: *const held_facts.Row, completion: turn_domain.stopped_turn.Result, content_id: u64, sized: history_totals.Sized, otherwise: ActionResolutionCode) !void {
     const turn_id = found.turn_id.get();
-    const positions = try r.positions(found.session);
-    const position = try positions.take(1);
-    if (!found.background) positions.added(.{ .result = sized });
-    r.write(resolve_uncertain, .{ .action_id = action_id, .content_id = content_id, .position = position, .session = found.session, .code = if (found.direct_stop) .cancelled else otherwise });
-    queueAction(r, found.session, action_id, facts_writer.interrupted);
-    positions.event(.{ .call_answered = .{ .operation = found.parent_operation_id.get(), .background = found.background, .attempted = true } });
-    if (!found.background) tool_fulfillment.placeGroup(r, positions, found.parent_operation_id.get(), position);
+    try queueAttemptResolution(r, action_id, found.parent_operation_id.get(), found.session, found.background, .{
+        .code = if (found.direct_stop) .cancelled else otherwise,
+        .content_id = content_id,
+        .sized = sized,
+        .evidence = facts_writer.interrupted,
+    }, error.ActionSelectionChanged);
     try final_input.admit(r, &found.session, action_id, content_id, sized, .{ .background = found.background, .stopped = found.stopped });
     try turn_domain.queueStopCompletion(r, completion, turn_id);
     try turn_domain.queueContinuation(r, turn_id, found.session);
