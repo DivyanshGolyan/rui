@@ -30,7 +30,9 @@ CALLER = {"src/cli.zig", "src/cli_args.zig", "src/cli_grammar.zig"}
 INVENTORY = CALLER | {"src/client.zig", "src/preferences.zig", "src/host_start.zig", "src/host_serve_runtime.zig"}
 TOKEN = re.compile(
     r'//[^\n]*|\\\\[^\n]*|@"(?:\\.|[^"\\])*"|"(?:\\.|[^"\\])*"|'
-    r"'(?:\\.|[^'\\])*'|@?[A-Za-z_][A-Za-z_0-9]*|=>|[^\s]"
+    r"'(?:\\.|[^'\\])*'|@?[A-Za-z_][A-Za-z_0-9]*|"
+    r"[0-9][A-Za-z_0-9]*(?:\.[A-Za-z_0-9]+)?(?:(?<=[eEpP])[+-][0-9_]+)?|"
+    r"\.{2,3}|=>|[^\s]"
 )
 NAME = re.compile(r"[A-Za-z_][A-Za-z_0-9]*\Z")
 

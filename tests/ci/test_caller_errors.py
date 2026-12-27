@@ -66,6 +66,13 @@ class CallerErrors(unittest.TestCase):
                                 "src/client.zig": source}), [])
         self.assertEqual(list(error_sites(production(lex('test { const E = error{TestOnly}; }')))), [])
 
+    def test_numbers_end_before_ranges_and_leave_the_next_name_intact(self):
+        source = '0x86 0b1010 0o77 1_024 1.0e-3 0x1.fp+2\n0..size 1...limit'
+        self.assertEqual([(t.text, t.line) for t in lex(source)], [
+            ('0x86', 1), ('0b1010', 1), ('0o77', 1), ('1_024', 1), ('1.0e-3', 1), ('0x1.fp+2', 1),
+            ('0', 2), ('..', 2), ('size', 2), ('1', 2), ('...', 2), ('limit', 2),
+        ])
+
     def test_comments_strings_chars_and_multiline_strings_are_not_code(self):
         source = r'''
 // return error.CommentOnly; @errorName(err)
