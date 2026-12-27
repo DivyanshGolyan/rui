@@ -96,24 +96,42 @@ PY
     ) || started=unavailable
     status=0
     python3 "$directory/../ci/case_deadline.py" "${RUI_CASE_TIMEOUT_SECONDS:-900}" "$@" || status=$?
-    verdict=passed
-    if [ "$status" -ne 0 ]; then verdict=failed; fi
-    record=$(python3 - "$name" "$verdict" "$status" "$started" <<'PY'
+    elapsed=$(python3 - "$started" <<'PY'
 import sys
 import time
 finished = time.monotonic_ns()
-name, verdict, status, started = sys.argv[1:]
-elapsed = "unavailable" if started == "unavailable" else f"{(finished - int(started)) / 1_000_000_000:.3f}s"
-print(f"{name} {verdict}: exit={status} elapsed={elapsed}")
+started = sys.argv[1]
+print("unavailable" if started == "unavailable" else f"{(finished - int(started)) / 1_000_000_000:.3f}s")
 PY
-    ) || record="$name $verdict: exit=$status elapsed=unavailable"
+    ) || elapsed=unavailable
     if [ "$phase" = serial ]; then
-        printf '%s\n' "$record" >&2 || :
+        case_record "$status" "$elapsed" >&2
     else
-        printf '%s\n' "$record" >"$output/$name.status" || :
+        printf '%s\n' "$elapsed" >"$output/$name.status" || :
     fi
     exit "$status"
 )
+
+case_record() {
+    verdict=passed
+    if [ "$1" -ne 0 ]; then verdict=failed; fi
+    printf '%s %s: exit=%s elapsed=%s\n' "$name" "$verdict" "$1" "$2"
+}
+
+report_case() {
+    if ! IFS= read -r elapsed <"$output/$name.status" || [ -z "$elapsed" ]; then
+        elapsed=unavailable
+        if [ "$1" -ne 0 ]; then printf 'fixture status gate failed: %s\n' "$name" >&2; fi
+    fi
+    if [ "$1" -eq 0 ]; then
+        case_record "$1" "$elapsed"
+        cat "$output/$name.log"
+    else
+        case_record "$1" "$elapsed" >&2
+        cat "$output/$name.log" >&2
+        failed=1
+    fi
+}
 
 run_case() {
     group=$1
@@ -143,14 +161,9 @@ run_case() {
         pids="$pids $!"
         names="$names $name"
     else
-        if run_timed "$@" >"$output/$name.log" 2>&1; then
-            cat "$output/$name.status" || :
-            cat "$output/$name.log"
-        else
-            cat "$output/$name.status" >&2 || :
-            cat "$output/$name.log" >&2
-            failed=1
-        fi
+        status=0
+        run_timed "$@" >"$output/$name.log" 2>&1 || status=$?
+        report_case "$status"
     fi
 }
 
@@ -184,14 +197,9 @@ if [ "$part" = parallel ] || [ "$part" = callers ] || [ -n "$parallel_execution"
     for name in $names; do
         pid=$1
         shift
-        if wait "$pid"; then
-            cat "$output/$name.status" || :
-            cat "$output/$name.log"
-        else
-            cat "$output/$name.status" >&2 || :
-            cat "$output/$name.log" >&2
-            failed=1
-        fi
+        status=0
+        wait "$pid" || status=$?
+        report_case "$status"
     done
     if [ -n "$slots" ]; then exec 3>&-; fi
     phase=isolated

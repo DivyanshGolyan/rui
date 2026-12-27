@@ -103,6 +103,10 @@ WHITESPACE = re.compile(r"^([^\s:][^:\n]*):\d+: (trailing whitespace|new blank l
 WHITESPACE_PATHS = 10
 CARETS = re.compile(r"[\s~^]+")
 FRAME = re.compile(r'^  File "([^"]+)", line \d+, in \S+$')
+MATRIX_FAILURE = re.compile(r"^FAIL \d+ [\w-]+$", re.M)
+TRACEBACK = "Traceback (most recent call last):"
+CHAIN = ("During handling of the above exception, another exception occurred:",
+         "The above exception was the direct cause of the following exception:")
 AGGREGATE_STEPS = ("Require every selected ", "Name each failed job and its cause")
 PROMOTION_LINE = re.compile(rf"^(?:{re.escape(SUSPECT_PREFIX)}|{re.escape(BISECT_PREFIX)}|{re.escape(EXCERPT_PREFIX)}).+$",
                             re.M)
@@ -153,12 +157,16 @@ def fixtures(check_sh=Path("tests/integration/check.sh")):
             if (path := fixture_path(f"tests/integration/{script}"))}
 
 
-def tracebacks(log):
+def raising_lines(log, path):
+    own = tuple("/" + name for name in (path, re.sub(r"_integration\.py$", "_cases.py", path)))
     lines = log.splitlines()
+    raised = []
     for start, line in enumerate(lines):
-        if line != "Traceback (most recent call last):":
+        if line != TRACEBACK:
             continue
-        frames, index = [], start + 1
+        if raised and start >= 2 and lines[start - 2] in CHAIN:
+            raised.pop()
+        code, index = "", start + 1
         while index < len(lines) and (frame := FRAME.match(lines[index])):
             index += 1
             source = []
@@ -166,9 +174,15 @@ def tracebacks(log):
                 if not CARETS.fullmatch(lines[index]):
                     source.append(lines[index].strip())
                 index += 1
-            frames.append((frame[1], " ".join(source)))
-        if frames and index < len(lines) and lines[index][:1] not in ("", " "):
-            yield frames, lines[index]
+            if frame[1].endswith(own):
+                code = " ".join(source)
+        error = lines[index] if index < len(lines) else ""
+        exception = error.partition(":")[0]
+        if code.strip() and exception and not re.search(r"\s", exception):
+            raised.append((f"{code} raised {exception}", error))
+        else:
+            raised.append(None)
+    return raised
 
 
 def zig_paths(test):
@@ -203,16 +217,6 @@ def zig_binary(log, start):
     return Path(words[0]).name if words else ""
 
 
-def raising_line(parsed, path):
-    own = tuple("/" + name for name in (path, re.sub(r"_integration\.py$", "_cases.py", path)))
-    found = None
-    for frames, error in parsed:
-        inside = [code for file, code in frames if file.endswith(own)]
-        if inside:
-            found = inside[-1], error
-    return found
-
-
 def case_output(log, records, index):
     record = records[index]
     after = log[record.end():records[index + 1].start() if index + 1 < len(records) else len(log)]
@@ -232,16 +236,19 @@ class FixtureFailure:
                                        [self.path] if self.path else [])
 
 
-def fixture_failure(path, spans, case=""):
+def fixture_failures(path, spans, case=""):
     if not path:
-        return FixtureFailure(None, None, case)
+        return [FixtureFailure(None, None, case)]
     for span in spans:
-        if raised := raising_line(tracebacks(span), path):
-            code, error = raised
-            exception = error.split(":", 1)[0]
-            if code.strip() and exception.strip():
-                return FixtureFailure(path, Cause(f"{path}: {code} raised {exception}", [path], error))
-    return FixtureFailure(path, None, case)
+        *failed_cases, tail = MATRIX_FAILURE.split(span)
+        lines = []
+        for output in failed_cases:
+            lines.extend(raising_lines(output, path) or [None])
+        lines.extend(raising_lines(tail, path))
+        if any(lines) or failed_cases:
+            return [FixtureFailure(path, Cause(f"{path}: {line[0]}", [path], line[1]) if line else None, case)
+                    for line in lines]
+    return [FixtureFailure(path, None, case)]
 
 
 def case_failures(output, records, cases):
@@ -253,7 +260,7 @@ def case_failures(output, records, cases):
         after, before = case_output(output, records, index)
         neighbour = cases.get(records[index - 1][1]) if index else None
         spans = (after,) if neighbour == path else (after, before)
-        yield fixture_failure(path, spans, name)
+        yield from fixture_failures(path, spans, name)
 
 
 def direct_fixture(command, output):
@@ -261,8 +268,8 @@ def direct_fixture(command, output):
     for script in scripts:
         path = fixture_path(script)
         if path != LAUNCHER:
-            return scripts[0], fixture_failure(path, (output,)) if path else None
-    return None, None
+            return scripts[0], fixture_failures(path, (output,)) if path else []
+    return None, []
 
 
 def command_outputs(log):
@@ -302,8 +309,8 @@ def failure_evidence(log, cases):
             continue
         if records:
             output = output[records[-1].end():]
-        script, failure = direct_fixture(command, output)
-        commands.append(FailedCommand(script, [failure] if failure else []))
+        script, failures = direct_fixture(command, output)
+        commands.append(FailedCommand(script, failures))
         if not script and (launched := LAUNCHED.search(command)):
             nodes = [Cause(f"node test '{failure[2]}' failed", [failure[3]]) for failure in NODE_FAIL.finditer(output)]
             found += nodes or [Cause(f"{LAUNCHER} {launched[1]} {launched[2]}: exit without a parsed failure")]
@@ -314,8 +321,8 @@ def failure_evidence(log, cases):
     for group in STEP_GROUP.finditer(log):
         output = group["output"]
         if not COMMAND.search(output) and not RECORD.search(output):
-            _, failure = direct_fixture(group["command"], output)
-            if failure:
+            _, failures = direct_fixture(group["command"], output)
+            for failure in failures:
                 cause = failure.report()
                 cause.steps = [group["name"]]
                 found.append(cause)
@@ -331,9 +338,9 @@ def failure_evidence(log, cases):
     for test, output in UNITTEST.findall(log):
         modules = sorted(Path("tests").rglob(test.split(".", 1)[0] + ".py"))
         paths = [str(modules[0])] if len(modules) == 1 else []
-        raised = raising_line(list(tracebacks(output)), paths[0]) if paths else None
-        failure = f"{raised[0]} raised {raised[1].split(':', 1)[0]}" if raised else "failed"
-        found.append(Cause(f"python test '{test}': {failure}", paths, raised[1] if raised else "", python_test=test))
+        lines = raising_lines(output, paths[0]) if paths else []
+        failure, detail = next(filter(None, reversed(lines)), ("failed", ""))
+        found.append(Cause(f"python test '{test}': {failure}", paths, detail, python_test=test))
     for gate, message in GATE.findall(log):
         found.append(Cause(f"{gate} gate failed: {message}"))
     if problems := WHITESPACE.findall(log):

@@ -2704,6 +2704,7 @@ exec /bin/sh {shlex.quote(str(original))} "$@"
             status = folder / "canonical-failure.status"
             workers.wait(lambda: status.exists() and status.read_text().endswith("\n"), "canonical failure to finish")
             status.unlink()
+            (folder / "canonical-failure.log").write_text("diagnostic without a status\n")
             (folder / "host-launch.status").mkdir()
             workers.release(first)
 
@@ -2712,6 +2713,7 @@ exec /bin/sh {shlex.quote(str(original))} "$@"
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertEqual(set(lines), self.callers_batch | self.isolated)
         self.assertIn("terminal-restoration failed: exit=42", result.stderr)
+        self.assertIn("diagnostic without a status", result.stderr)
         for case in ("canonical-failure", "host-launch"):
             with self.subTest(case):
                 self.assertIn(f"{case} failed: exit=42 elapsed=unavailable", result.stderr)
