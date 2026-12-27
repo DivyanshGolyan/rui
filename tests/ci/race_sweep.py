@@ -70,18 +70,20 @@ def execute(command: list[str]) -> int:
     return subprocess.run(command).returncode
 
 
-def starve(targets: str) -> int:
-    hogs = [subprocess.Popen(["taskset", "-c", CORES, "sh", "-c", "while :; do :; done"]) for _ in range(HOGS)]
+def starve(targets: str, *, launch=None, run=None, say=report) -> int:
+    launch = launch or subprocess.Popen
+    run = run or execute
+    hogs = [launch(["taskset", "-c", CORES, "sh", "-c", "while :; do :; done"]) for _ in range(HOGS)]
     try:
         command = starved(selected(targets))
-        status = execute(command)
+        status = run(command)
     finally:
         for hog in hogs:
             hog.kill()
             hog.wait()
     verdict = "passed" if status == 0 else f"failed (exit {status})"
-    report(f"- starve {targets}: {verdict} on {CORES} beside {HOGS} busy loops; reproduce: "
-           f"`{shlex.join(command)}` with the busy loops running")
+    say(f"- starve {targets}: {verdict} on {CORES} beside {HOGS} busy loops; reproduce: "
+        f"`{shlex.join(command)}` with the busy loops running")
     return status
 
 

@@ -1,4 +1,7 @@
+from contextlib import ExitStack, contextmanager
+import os
 import re
+import subprocess
 import unittest
 from pathlib import Path
 
@@ -49,6 +52,105 @@ class CommandTest(unittest.TestCase):
     def test_no_targets_is_refused(self):
         with self.assertRaises(SystemExit):
             race_sweep.main(["stall", "[]"])
+
+
+class StarveTest(unittest.TestCase):
+    @contextmanager
+    def workers(self, count=race_sweep.HOGS):
+        with ExitStack() as cleanup:
+            children = []
+            for _ in range(count):
+                child = cleanup.enter_context(subprocess.Popen(["sleep", "30"]))
+                cleanup.callback(child.kill)
+                children.append(child)
+            yield children
+            self.assertNotIn(None, [child.returncode for child in children])
+
+    def sweep(self, children, run):
+        pending = iter(children)
+        self.lines = []
+
+        def launch(command):
+            child = next(pending, None)
+            if child is None:
+                raise OSError("launch failed")
+            return child
+
+        return race_sweep.starve('["test-native"]', launch=launch, run=run, say=self.lines.append)
+
+    def test_incomplete_setup_reaps_every_acquired_worker_and_skips_the_target(self):
+        for count in (0, 3, race_sweep.HOGS - 1):
+            with self.subTest(count=count), self.workers(count) as children:
+                with self.assertRaisesRegex(OSError, "launch failed"):
+                    self.sweep(children, self.fail)
+
+    def failed_kill(self):
+        raise OSError("kill failed")
+
+    def test_cleanup_failure_cannot_replace_the_launch_error_or_abandon_workers(self):
+        with self.workers(3) as children:
+            children[1].kill = self.failed_kill
+            with self.assertRaisesRegex(OSError, "launch failed") as raised:
+                self.sweep(children, self.fail)
+            self.assertIn("kill failed", str(raised.exception.__notes__))
+
+    def test_cleanup_failure_fails_a_successful_target(self):
+        with self.workers() as children:
+            children[2].kill = self.failed_kill
+            self.assertNotEqual(self.sweep(children, lambda command: 0), 0)
+            self.assertIn("kill failed", self.lines[-1])
+            self.assertNotIn("passed", self.lines[-1])
+
+    def lose(self, child):
+        child.kill()
+        os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
+
+    def test_a_worker_lost_before_the_target_prevents_execution(self):
+        with self.workers() as children:
+            self.lose(children[1])
+            self.assertNotEqual(self.sweep(children, self.fail), 0)
+            self.assertIn("before", self.lines[-1])
+
+    def test_a_worker_lost_during_the_target_invalidates_success_and_preserves_failure(self):
+        for status in (0, 5):
+            with self.subTest(status=status), self.workers() as children:
+                def run(command):
+                    self.lose(children[1])
+                    return status
+
+                if status:
+                    children[2].kill = self.failed_kill
+                self.assertEqual(self.sweep(children, run), status or 1)
+                self.assertIn("during", self.lines[-1])
+                self.assertNotIn("passed", self.lines[-1])
+                if status:
+                    self.assertIn("exit 5", self.lines[-1])
+                    self.assertIn("kill failed", self.lines[-1])
+
+    def test_interrupted_target_keeps_worker_loss_and_wait_error(self):
+        with self.workers() as children:
+            wait = children[2].wait
+
+            def fail_once(*args, **kwargs):
+                children[2].wait = wait
+                raise OSError("wait failed")
+
+            def run(command):
+                self.lose(children[1])
+                raise KeyboardInterrupt
+
+            children[2].wait = fail_once
+            with self.assertRaises(KeyboardInterrupt) as raised:
+                self.sweep(children, run)
+            self.assertIn("during", str(raised.exception.__notes__))
+            self.assertIn("wait failed", str(raised.exception.__notes__))
+
+    def test_complete_starvation_returns_the_target_status_after_retirement(self):
+        for status in (0, 5):
+            with self.subTest(status=status), self.workers() as children:
+                self.assertEqual(self.sweep(children, lambda command: status), status)
+                self.assertIn("passed" if status == 0 else "failed (exit 5)", self.lines[-1])
+                self.assertIn(f"beside {race_sweep.HOGS} busy loops", self.lines[-1])
 
 
 class FileTest(unittest.TestCase):
