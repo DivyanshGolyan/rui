@@ -448,6 +448,28 @@ class OpenPrTest(unittest.TestCase):
                 else:
                     self.assertIn(refused, reason)
 
+    def test_limit_advice_names_the_files_in_the_reviews_that_triggered_it(self):
+        head, base = "c" * 40, "d" * 40
+        pr = {"number": 9, "head": {"sha": head}, "base": {"ref": "main", "sha": base}}
+        args = argparse.Namespace(head=head, base=base, reviewer="Example", findings=None, fixed=False,
+                                  answered=None, no_race=False, without=None)
+        reviews = []
+        for i, commit in enumerate(("a" * 40, "b" * 40)):
+            verdict = {"head": commit, "base": base, "clean": False, "fixed": False, "answered": False}
+            reviews.append({"user": {"login": "owner"}, "author_association": "OWNER", "html_url": f"review-{i}",
+                            "created_at": f"2026-12-23T1{i}:00:00Z",
+                            "body": open_pr.review_comment(verdict, "Example", "P2 `src/a.zig` leaks")})
+        versions = iter([reviews, []])
+
+        def api(method, path, fields=()):
+            self.assertEqual(method, "GET")
+            return next(versions) if "/issues/9/comments?" in path else []
+
+        code, message = open_pr.post_review(api, "example/rui", pr, args, land=self.fail)
+        self.assertEqual(code, 1)
+        self.assertIn("2 reviews with findings", message)
+        self.assertIn("src/a.zig", message)
+
     def test_the_second_review_with_findings_warns_and_the_next_post_needs_without(self):
         first, second, base = "a" * 40, "c" * 40, "b" * 40
         pr = {"number": 9, "head": {"sha": second}, "base": {"ref": "parent", "sha": base}}

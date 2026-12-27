@@ -184,6 +184,13 @@ class CoverageTest(unittest.TestCase):
         self.reviews = [{"user": {"login": CODEX}, "state": "COMMENTED", "submitted_at": AFTER, "commit_id": HEAD}]
         self.assertIn("findings", self.reason())
 
+    def test_malformed_commits_block_posting_and_merging_even_with_a_clean_review(self):
+        for bad in (summary(123), posted(["bad"], BEFORE, base=BASE), posted({"id": HEAD}, BEFORE, True)):
+            with self.subTest(bad=bad):
+                self.comments = [bad, posted(HEAD, "2026-11-25T10:01:00Z", base=BASE)]
+                self.assertIsNotNone(self.reason())
+                self.check_verdict("clean", False)
+
     def test_a_changed_tree_revokes_review_even_with_an_empty_or_truncated_patch(self):
         self.tree = "e" * 40
         self.assertIsNotNone(merge_review.pr_refusal(7, api=self.api, merged=self.merged))

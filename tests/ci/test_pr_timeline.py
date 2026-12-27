@@ -183,6 +183,33 @@ class TimelineTest(unittest.TestCase):
                     self.assertEqual(row["codex_rounds"], 1)
                     self.assertIn(f"PR #1418: ignoring malformed {kind} marker in {url}", errors.getvalue())
 
+    def test_completed_markers_warn_individually_without_losing_other_rounds(self):
+        when = "2026-11-13T10:50:00Z"
+        bot = {"login": timeline.CODEX}
+        review = {"user": bot, "state": "COMMENTED", "submitted_at": "2026-11-13T10:40:00Z", "commit_id": "a" * 40}
+
+        def summary(commit, status="completed", findings=False):
+            state = {"code_review": {"commit_sha": commit, "status": status, "has_unresolved_findings": findings}}
+            return {"user": bot, "body": f'<!-- codex-review-state:v1 {json.dumps(state)} -->\n'
+                                          f'**Code Review** <relative-time datetime="{when}">'}
+
+        bad = [summary(value) for value in (123, ["abc"], {"id": "abc"}, False, None, [])]
+        bad.extend([summary("abc0123", findings="false"), self.interim(when, findings=0)])
+        for index, row in enumerate(bad):
+            row["html_url"] = f"comment-{index}"
+        pr = {"number": 7, "head": {"ref": "topic", "sha": "a" * 40}, "draft": False,
+              "created_at": "2026-11-13T10:30:00Z", "merged_at": "2026-11-13T11:00:00Z"}
+        comments = [*bad, summary(None, "in_progress", None), summary("abc0123")]
+        with contextlib.redirect_stderr(io.StringIO()) as errors:
+            row = timeline.stages(pr, [], comments, [review], [], [])
+        self.assertEqual(row["codex_rounds"], 2)
+        self.assertEqual(row["stages"]["codex_reviewed"], review["submitted_at"])
+        self.assertEqual(row["stages"]["codex_clean"], when)
+        warnings = errors.getvalue().splitlines()
+        self.assertEqual(len(warnings), len(bad))
+        for comment in bad:
+            self.assertTrue(any("PR #7" in line and comment["html_url"] in line for line in warnings))
+
     def test_html_escaped_summary_keeps_its_code_review_time(self):
         data = self.snapshot(1418)
         data["reviews"] = []
@@ -502,6 +529,7 @@ class TimelineTest(unittest.TestCase):
                                                            "Drop `src/b.zig`")], [], [pair("src/a.zig")]),
             ("malformed", [first, broken("{}")], [], []),
             ("malformed array", [first, broken('["commit_sha","has_unresolved_findings"]')], [], []),
+            ("malformed commit", [first, review(2, "`src/a.zig`", ["new"])], [], []),
             ("malformed answer", [first, answered], [], []),
         )
         for name, posted, threads, expected in cases:
