@@ -12193,12 +12193,16 @@ test "multi-select stale Shift-click across removal leaves the cursor empty" {
     try sidebarAfterRemoval(.stale);
 }
 
+test "multi-select removal invalidates a Shift-click on the first frame of a new chat" {
+    try sidebarAfterRemoval(.publishing);
+}
+
 test "multi-select keyboard entry and Ctrl-click retain their own targets after removal" {
     try sidebarAfterRemoval(.keyboard);
     try sidebarAfterRemoval(.ctrl);
 }
 
-fn sidebarAfterRemoval(gesture: enum { fresh, stale, keyboard, ctrl }) !void {
+fn sidebarAfterRemoval(gesture: enum { fresh, stale, publishing, keyboard, ctrl }) !void {
     const rig = try Wheel.start(.{ .total = 3 });
     defer rig.close();
     _ = try rig.settle();
@@ -12209,6 +12213,10 @@ fn sidebarAfterRemoval(gesture: enum { fresh, stale, keyboard, ctrl }) !void {
     var listing = try rig.shown(140, 30);
     defer listing.deinit();
     _ = try rig.next(.{ .open = .{ .reference = refs[2] } });
+    if (gesture != .publishing) {
+        var first = try rig.shown(140, 30);
+        first.deinit();
+    }
     var before = try rig.shown(140, 30);
     defer before.deinit();
     try std.testing.expect(!overview.root.input.listFocused());
@@ -12225,7 +12233,7 @@ fn sidebarAfterRemoval(gesture: enum { fresh, stale, keyboard, ctrl }) !void {
     defer ctx.cmds.deinit(std.testing.allocator);
     switch (gesture) {
         .keyboard => try app_events.send(&ctx, "\x1b[17~", overview.root.widget(), overview.root.session.?),
-        .stale, .ctrl => try app_events.mouse(&ctx, before.surface, mouse),
+        .stale, .publishing, .ctrl => try app_events.mouse(&ctx, before.surface, mouse),
         .fresh => {
             var after = try rig.shown(140, 30);
             defer after.deinit();
@@ -12236,7 +12244,7 @@ fn sidebarAfterRemoval(gesture: enum { fresh, stale, keyboard, ctrl }) !void {
     try std.testing.expect(overview.root.input.listFocused());
     switch (gesture) {
         .keyboard => try std.testing.expectEqual(refs[0], state.selection().session),
-        .stale => try std.testing.expect(state.selection() == .none),
+        .stale, .publishing => try std.testing.expect(state.selection() == .none),
         .fresh, .ctrl => try std.testing.expectEqual(refs[1], state.selection().session),
     }
     try expectMarkedArchive(state, refs, .{ false, gesture == .fresh or gesture == .ctrl, false });
