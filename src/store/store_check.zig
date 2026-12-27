@@ -33,9 +33,16 @@ pub fn checks(comptime dialect: rsql.Dialect) []const Check {
                 result = result ++ .{reference(table.name, key)};
             }
         }
+        if (dialect == .mysql) result = result ++ mysql_content_checks;
         break :blk result;
     };
 }
+
+pub const mysql_content_checks = blk: {
+    var result: []const Check = &.{};
+    for (@import("engine/mysql_content.zig").damage) |rule| result = result ++ .{violators(.table_rule, rule.table, rule.name, rule.condition)};
+    break :blk result;
+};
 
 fn violators(comptime kind: Kind, comptime table: []const u8, comptime name: []const u8, comptime condition: []const u8) Check {
     return .{ .kind = kind, .table = table, .name = name, .sql = "SELECT COUNT(*) FROM " ++ table ++ " WHERE " ++ condition };

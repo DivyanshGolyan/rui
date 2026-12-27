@@ -320,7 +320,7 @@ pub fn pointHostToolSet(a: anytype, set_id: u64) void {
 }
 
 const ToolSetHead = struct { tool_set_id: rsql.Positive, member_count: u64, actual_count: u64 };
-const tool_set_head = "SELECT tool_set.tool_set_id,tool_set.member_count,(SELECT count(*) FROM tool_set_member m WHERE m.tool_set_id=tool_set.tool_set_id) AS actual_count ";
+const tool_set_head = "SELECT tool_set.tool_set_id,tool_set.member_count," ++ @import("../catalog.zig").saved_member_count ++ " AS actual_count ";
 
 const saved_tool_set = rsql.Read(.{
     .sql = tool_set_head ++ "FROM store host JOIN tool_set ON tool_set.tool_set_id=host.host_tool_set_id WHERE host.slot=1",
