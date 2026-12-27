@@ -17,6 +17,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import store_shards as shards
+from unit_reach import names_file
 import unit_test_names as inventories
 import unit_test_runner
 
@@ -282,8 +283,7 @@ class LauncherTest(unittest.TestCase):
 
     def test_scoped_sqlite_failure_clears_the_previous_mysql_proof(self):
         record = self.directory / "record"
-        proof = Path(shards.live_engines.accepted(str(record)))
-        proof.write_text("prepares=1 migrations=1 conformance=1\n")
+        proof = self.previous_acceptance(record)
         self.script(
             "from pathlib import Path\n"
             "index = os.environ['RUI_UNIT_SHARD'].split('/')[0]\n"
@@ -626,29 +626,95 @@ class LauncherTest(unittest.TestCase):
                 process.kill()
             process.communicate(timeout=30)
 
+    def previous_acceptance(self, record):
+        proof = Path(shards.live_engines.accepted(str(record)))
+        proof.write_text("prepares=89 migrations=89 conformance=89\n")
+        with redirect_stdout(io.StringIO()):
+            self.assertIsNone(shards.live_engines.verify_mysql({shards.live_engines.MYSQL_RECORD: str(record)}))
+        return proof
+
+    def test_scoped_store_acceptance_belongs_to_the_current_launch(self):
+        record = self.directory / "record"
+        names = self.directory / "names"
+        names.write_bytes(names_file(["store.test.ok"]))
+        env = dict(RUI_TEST_MYSQL_RECORD=str(record), RUI_UNIT_NAMES=str(names))
+        with self.subTest("inventory"):
+            proof = self.previous_acceptance(record)
+            with self.assertRaises(FileNotFoundError):
+                shards.run(self.binary, [], 30, "run", env)
+            self.assertFalse(proof.exists())
+        self.script("from pathlib import Path\n"
+                    "Path(os.environ['RUI_TEST_MYSQL_RECORD']).write_text('prepares=2 migrations=2 conformance=2\\n')\n"
+                    "print('1/1 store.test.ok...OK')\n")
+        with self.subTest("timeout"):
+            proof = self.previous_acceptance(record)
+            with self.assertRaises(ValueError):
+                shards.run(self.binary, [], 30, "run", dict(env, RUI_UNIT_TEST_TIMEOUT="invalid"))
+            self.assertFalse(proof.exists())
+        proof = self.previous_acceptance(record)
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(shards.run(self.binary, [], 30, "run", env), 0)
+            self.assertIsNone(shards.live_engines.verify_mysql(env))
+        self.assertEqual(shards.live_engines.parse_record(proof.read_text()),
+                         {"prepares": 2, "migrations": 2, "conformance": 2})
+
+    def test_store_cli_rejects_invalid_limits_without_leaving_accepted_proof(self):
+        record = self.directory / "record"
+        self.script("raise SystemExit(7)\n")
+        for arguments, overrides, code in ((["--timeout", "0"], {}, 2), (["--timeout", "invalid"], {}, 2),
+                                           ([], {"RUI_UNIT_SHARD_COUNT": "0"}, 1),
+                                           ([], {"RUI_UNIT_TEST_TIMEOUT": "invalid"}, 1)):
+            with self.subTest(arguments=arguments, overrides=overrides):
+                proof = self.previous_acceptance(record)
+                result = subprocess.run(
+                    [sys.executable, "-B", str(ROOT / "tests/ci/store_shards.py"), "run", str(self.binary), *arguments],
+                    env=dict(os.environ, RUI_TEST_MYSQL_RECORD=str(record), **overrides),
+                    capture_output=True, text=True, timeout=30)
+                self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+                self.assertFalse(proof.exists())
+
+    def test_store_replay_starts_without_previous_acceptance(self):
+        record = self.directory / "record"
+        proof = self.previous_acceptance(record)
+        seen = self.directory / "seen"
+        self.script("from pathlib import Path\n"
+                    "assert os.environ['RUI_NEIGHBOURS'] == 'mysql'\n"
+                    f"Path({str(seen)!r}).write_text(str(Path({str(proof)!r}).exists()))\n"
+                    "raise SystemExit(17)\n")
+        env = dict(RUI_TEST_MYSQL_RECORD=str(record), RUI_QUERY_GROWTH="mysql",
+                   RUI_TEST_MYSQL_SOCKET=str(self.directory / "mysql.sock"), RUI_TEST_MYSQL_ROOT_PASSWORD="fixture")
+        with patch.dict(os.environ, env, clear=True), redirect_stderr(io.StringIO()):
+            self.assertEqual(shards.main(["run", str(self.binary)]), 1)
+        self.assertEqual(seen.read_text(), "False")
+        self.assertFalse(proof.exists())
+
     def test_nonzero_child_and_missing_record_cannot_publish_acceptance(self):
         record = self.directory / "record"
-        Path(shards.live_engines.accepted(str(record))).write_text("prepares=999\n")
+        proof = self.previous_acceptance(record)
         self.script("raise SystemExit(7)\n")
         with patch("builtins.print"):
             self.assertEqual(shards.run(self.binary, [], 30, "run", dict(os.environ, RUI_TEST_MYSQL_RECORD=str(record))), 7)
-        self.assertFalse(Path(shards.live_engines.accepted(str(record))).exists())
+        self.assertFalse(proof.exists())
         self.script("print('1/1 store.test.ok...OK')\n")
         with patch("builtins.print"), self.assertRaises(FileNotFoundError):
             shards.run(self.binary, [], 30, "run", dict(os.environ, RUI_TEST_MYSQL_RECORD=str(record)))
-        self.assertFalse(Path(shards.live_engines.accepted(str(record))).exists())
+        self.assertFalse(proof.exists())
 
     def test_native_record_cannot_overwrite_store_and_aggregate_retains_original(self):
         record = self.directory / "record"
+        proof = self.previous_acceptance(record)
+        accepted = proof.read_bytes()
         self.script("import os\nfrom pathlib import Path\nPath(os.environ['RUI_TEST_MYSQL_RECORD']).write_text('prepares=1\\n')\nprint('1/1 test.ok...OK')\n")
         record.write_text("prepares=999\n")
         with patch("builtins.print"):
             self.assertEqual(shards.run(self.binary, [], 30, "native", dict(os.environ, RUI_TEST_MYSQL_RECORD=str(record))), 0)
+        self.assertEqual(proof.read_bytes(), accepted)
         self.assertEqual(record.read_text(), "prepares=999\n")
         for index in range(shards.SHARD_COUNT):
             self.assertEqual(Path(f"{record}.native-{index}").read_text(), "prepares=1\n")
         with patch("builtins.print"):
             self.assertEqual(shards.run(self.binary, [], 30, "aggregate", dict(os.environ, RUI_TEST_MYSQL_RECORD=str(record))), 0)
+        self.assertEqual(proof.read_bytes(), accepted)
         self.assertEqual(record.read_text(), "prepares=1\n")
 
     def test_native_launch_shards_every_index_with_its_own_namespace_and_no_exclusive_gate(self):
