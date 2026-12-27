@@ -8,6 +8,7 @@ belong to `zig build deep-modules` (tests/ci/deep_modules/ModuleCycle.zig).
 The Store's boundary is checked over every file under src/, tests included.
 """
 import argparse
+from collections import deque
 import json
 import os
 from pathlib import Path
@@ -111,7 +112,11 @@ class ImportBindings:
             elif token == ";":
                 current.pop(scope, None)
             elif token == "=" and scope in current:
-                self.declarations.setdefault(current[scope], i + 1)
+                value = i + 1
+                while tokens[value:value + 1] == ["("]:
+                    value += 1
+                if value < len(tokens):
+                    self.declarations.setdefault(current[scope], value)
             elif token in ("const", "var") and i + 2 < len(tokens) and tokens[i + 2] in ("=", ":"):
                 if not i or tokens[i - 1] not in ("*", "]", ")"):
                     current[scope] = (scope, identifier(tokens[i + 1]))
@@ -125,73 +130,90 @@ class ImportBindings:
             if declaration in self.declarations:
                 self.namespaces.setdefault(self.declarations[declaration], []).append(brace)
 
-    def lookup(self, i):
-        name = identifier(self.tokens[i])
-        scope = self.enclosing[i]
-        while scope != -1 and (scope, name) not in self.declarations:
-            scope = self.enclosing[scope]
-        return self.declarations.get((scope, name))
+    def parameters(self, opening):
+        tokens = self.tokens
+        return tokens[opening] == "(" and (tokens[opening - 1] == "fn" or tokens[opening - 2] == "fn")
 
     def starts_reference(self, i):
         tokens = self.tokens
         before = tokens[i - 1]
-        if before == "." and tokens[i - 2] != ".":
+        scope = self.enclosing[i]
+        if before in (".", "fn") or i in self.declared_names:
             return False
-        if i in self.declared_names or before == "fn" or tokens[i + 1] == ":":
+        if tokens[i + 1] == ":" and (scope in self.containers or self.parameters(scope)
+                                     or tokens[i + 2] in ("{", "for", "while", "switch", "inline")):
             return False
         if before == ":" and tokens[i - 2] in ("break", "continue"):
             return False
         if before in ("{", ",") and tokens[i + 1] in (",", "}", "="):
-            return self.containers.get(self.enclosing[i]) not in ("enum", "union", "error")
+            return self.containers.get(scope) not in ("enum", "union", "error")
         return True
+
+    def call_arguments(self, opening):
+        tokens = self.tokens
+        while opening > 0 and tokens[opening - 1] == "]":
+            opening = self.enclosing[opening - 1]
+        before = tokens[opening - 1]
+        if before == ")":
+            paren = self.enclosing[opening - 1]
+            return not self.parameters(paren) and tokens[paren - 1] not in (
+                "if", "for", "while", "align", "addrspace", "callconv", "linksection")
+        if before in ("?", "*"):
+            return tokens[opening - 2] == "."
+        return before.startswith("@") or (before not in ZIG_KEYWORDS and NAME.fullmatch(before) is not None)
 
     def member_path(self, start):
         tokens = self.tokens
-        while tokens[start:start + 1] == ["("]:
-            start += 1
-        root = start
-        end = start + 3 if tokens[start:start + 1] == ["@This"] else start + 1
-        members = []
+        scope = self.enclosing[start]
+        members = deque()
+        if tokens[start] == "@This":
+            while scope != -1 and scope not in self.containers:
+                scope = self.enclosing[scope]
+            end = start + 3
+        else:
+            name = identifier(tokens[start])
+            while scope != -1 and (scope, name) not in self.declarations:
+                scope = self.enclosing[scope]
+            members.append(name)
+            end = start + 1
         while end < len(tokens):
-            if tokens[end] == "." and end + 1 < len(tokens) and tokens[end + 1] != ".":
+            if tokens[end] == "." and end + 1 < len(tokens):
                 members.append(identifier(tokens[end + 1]))
                 end += 2
-            elif (tokens[end] == ")" and self.enclosing[end] == start - 1
-                  and tokens[start - 2] in ("=", "(", "[", "{", ",", "return", "=>")):
+            elif tokens[end] == ")" and self.enclosing[end] == start - 1 and not self.call_arguments(start - 1):
                 start -= 1
                 end += 1
             else:
                 break
-        return root, tuple(members), end
+        return {scope}, members, end
 
     def targets(self, use, production):
-        pending = [(use, ())]
-        seen = set()
-        while pending:
-            i, members = pending.pop()
-            if i is None or i in seen:
+        scopes, path, _ = self.member_path(use)
+        expanding = {use: (scopes, path)}
+        resolved = {None: ()}
+        while expanding:
+            i = next(reversed(expanding))
+            scopes, path = expanding[i]
+            if not path or not scopes:
+                resolved[i] = scopes
+                expanding.popitem()
                 continue
-            seen.add(i)
-            if i in production:
-                yield production[i]
-                continue
-            if i in self.namespaces:
-                scopes = self.namespaces[i]
+            choices = {self.declarations.get((scope, path[0])) for scope in scopes}
+            needed = next((j for j in choices if j not in resolved and j not in expanding), None)
+            if needed is None:
+                path.popleft()
+                expanding[i] = ({scope for j in choices for scope in resolved.get(j, ())}, path)
+            elif needed in production:
+                yield production[needed]
+                resolved[needed] = ()
+            elif needed in self.namespaces:
+                resolved[needed] = self.namespaces[needed]
             else:
-                root, path, end = self.member_path(i)
-                if i != use and self.tokens[end:end + 1] != [";"]:
-                    continue
-                members = path + members
-                if self.tokens[root] != "@This":
-                    pending.append((self.lookup(root), members))
-                    continue
-                scope = self.enclosing[root]
-                while scope != -1 and scope not in self.containers:
-                    scope = self.enclosing[scope]
-                scopes = [scope]
-            if members:
-                for scope in scopes:
-                    pending.append((self.declarations.get((scope, members[0])), members[1:]))
+                inner, members, end = self.member_path(needed)
+                if self.tokens[end:end + 1] == [";"]:
+                    expanding[needed] = (inner, members)
+                else:
+                    resolved[needed] = ()
 
     def imports_in(self, bodies, production):
         names = {name for _, name in self.declarations}
