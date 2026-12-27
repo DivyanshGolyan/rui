@@ -288,10 +288,15 @@ fn consumeCancelledPointer(self: *Self, ctx: *vxfw.EventContext, kind: vaxis.Mou
     }
 }
 
+fn finishSelection(self: *Self, release: Selection.Release) void {
+    self.selection = null;
+    if (release != .click) self.reveal.interrupt();
+}
+
 fn retireCopyOnMotion(self: *Self) bool {
     const held = self.selection orelse return false;
     if (!held.retiredByMotion()) return false;
-    self.selection = null;
+    self.finishSelection(.none);
     self.retry_press = null;
     return true;
 }
@@ -302,7 +307,7 @@ fn retireForPress(self: *Self, button: vaxis.Mouse.Button) bool {
     const held = self.selection orelse return false;
     const wheel = @import("widgets/pointer.zig").isWheel(button);
     if (!held.replacedByPress(if (wheel) .scroll else .button)) return false;
-    self.selection = null;
+    self.finishSelection(.none);
     return true;
 }
 
@@ -944,10 +949,7 @@ fn pressAt(self: *Self, ctx: *vxfw.EventContext, handler: Handler, value: vaxis.
         ctx.consumeEvent();
         return;
     }
-    const spot = try self.spotAt(ctx.alloc, at) orelse {
-        self.reveal.interrupt();
-        return;
-    };
+    const spot = try self.spotAt(ctx.alloc, at) orelse return self.reveal.interrupt();
     self.pressed_click = self.clickTarget(at, spot, hit);
     self.selection = .begin(purpose, buttonOf(value), at, self.size, spot, self.linkHit(hit));
     ctx.consumeEvent();
@@ -993,7 +995,7 @@ fn dragAt(self: *Self, ctx: *vxfw.EventContext, at: Cell) !void {
 fn releaseAt(self: *Self, ctx: *vxfw.EventContext, handler: Handler, value: vaxis.Mouse, at: Cell, hit: ?Hit) !void {
     var held = self.selection orelse return;
     const finished = held.release(at, buttonOf(value), self.linkHit(hit));
-    self.selection = null;
+    self.finishSelection(finished);
     ctx.consumeAndRedraw();
     if (finished == .none) return;
     if (finished == .copy) if (text_drag.releaseSample(held.pointer, at)) |cell| {
@@ -1001,14 +1003,8 @@ fn releaseAt(self: *Self, ctx: *vxfw.EventContext, handler: Handler, value: vaxi
         if (!selecting.valid(&self.window.document, previous)) return;
         held.follow(try self.spotAt(ctx.alloc, cell) orelse return);
     };
-    const anchor = self.resolved(held.anchor) orelse {
-        self.reveal.interrupt();
-        return;
-    };
-    const head = self.resolved(held.head) orelse {
-        self.reveal.interrupt();
-        return;
-    };
+    const anchor = self.resolved(held.anchor) orelse return self.reveal.interrupt();
+    const head = self.resolved(held.head) orelse return self.reveal.interrupt();
     switch (finished) {
         .none => {},
         .click => |click| try self.releaseClick(ctx, handler, at, click.plain, hit),
@@ -1018,7 +1014,6 @@ fn releaseAt(self: *Self, ctx: *vxfw.EventContext, handler: Handler, value: vaxi
 }
 
 fn releaseLink(self: *Self, ctx: *vxfw.EventContext, handler: Handler, target: ?Selection.LinkTarget) !void {
-    self.reveal.interrupt();
     const point = target orelse return;
     const offset = self.window.offsetOf(point) orelse return;
     const uri = self.window.document.messageWebLinkAt(offset) orelse return;
@@ -1031,7 +1026,6 @@ pub fn copyText(self: *Self, ctx: *vxfw.EventContext, text: []const u8) !void {
 }
 
 fn releaseCopy(self: *Self, ctx: *vxfw.EventContext, handler: Handler, held: Selection, anchor: text_drag.Spot, head: text_drag.Spot) !void {
-    self.reveal.interrupt();
     if (self.window.insertedBetween(held.anchor.start.key, held.head.start.key, self.drawn.quote.revision)) return;
     const selected = self.window.selection(held.anchor.pinned, anchor, held.head.pinned, head) orelse return;
     const result = try self.window.extractSelection(ctx.alloc, selected, self.layout(), self.presentation(), if (held.isQuote()) .quote else .clipboard);
@@ -1082,12 +1076,9 @@ fn clickTarget(self: *const Self, at: Cell, spot: Spot, hit: ?Hit) ClickTarget {
 }
 
 fn releaseClick(self: *Self, ctx: *vxfw.EventContext, handler: Handler, at: Cell, plain: bool, hit: ?Hit) !void {
-    const spot = try self.spotAt(ctx.alloc, at) orelse return;
+    const spot = try self.spotAt(ctx.alloc, at) orelse return self.reveal.interrupt();
     const target = self.clickTarget(at, spot, hit);
-    if (!std.meta.eql(self.pressed_click, target)) {
-        self.reveal.interrupt();
-        return;
-    }
+    if (!std.meta.eql(self.pressed_click, target)) return self.reveal.interrupt();
     if (target == .error_copy) {
         self.reveal.interrupt();
         if (plain) if (handler.on_error_copy) |copy| try copy(handler.userdata, ctx, target.error_copy.region.copy);
