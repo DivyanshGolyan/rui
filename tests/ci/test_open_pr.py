@@ -5,17 +5,107 @@ import subprocess
 import tempfile
 from pathlib import Path
 import unittest
-from contextlib import redirect_stdout, redirect_stderr
+from contextlib import chdir, redirect_stdout, redirect_stderr
 from datetime import datetime, timezone
 from unittest.mock import call, patch
 
 import open_pr
 import pr_shape
+from git_command import git
 from pr_timeline import review_outcomes
 from test_pr_shape import GOAL
 
 
 class OpenPrTest(unittest.TestCase):
+    def pushed_checkout(self, branch="fix-x"):
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(chdir(directory))
+        git("init", "-q", "-b", branch)
+        git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-qm", "base")
+        git("update-ref", f"refs/remotes/origin/{branch}", "HEAD")
+        return git("rev-parse", "HEAD")
+
+    def test_pr_writes_require_a_readable_clean_checkout(self):
+        head = self.pushed_checkout()
+        git("update-ref", "refs/remotes/origin/parent", "HEAD")
+        git("config", "status.showUntrackedFiles", "no")
+        body = Path(self.enterContext(tempfile.TemporaryDirectory())) / "body.md"
+        body.write_text(GOAL)
+        draft = {"number": 9, "draft": True, "body": GOAL, "head": {"sha": head}, "base": {"ref": "parent", "sha": head}}
+        run = subprocess.run
+        warning = "warning: could not open directory 'private/': Permission denied"
+
+        def check(command, refusal=None, failed=None, *, change=None):
+            verdicts = []
+
+            def api(method, path, fields=()):
+                if change and method == ("POST" if command == "review" else "GET"):
+                    change()
+                if method == "POST":
+                    self.assertEqual(path, "repos/example/rui/issues/9/comments")
+                    verdicts.append(dict(fields)["body"])
+                    return
+                self.assertEqual(method, "GET")
+                return [draft] if "head=example:fix-x" in path else []
+
+            def fault(args, **kwargs):
+                if args[:2] == ["git", "status"] and failed == "warning":
+                    return subprocess.CompletedProcess(args, 0, "", warning)
+                if args[:2] == ["git", failed]:
+                    return subprocess.CompletedProcess(args, 128, "", "checkout unavailable")
+                return run(args, **kwargs)
+
+            argv = ["open_pr.py", *command.split()]
+            if command.startswith("open"):
+                argv.extend(["--title", "Test", "--body-file", str(body), "--base", "parent"])
+            if command == "review":
+                argv.extend(["--reviewer", "Example", "--head", head, "--base", head])
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with self.subTest(command=command, refusal=refusal, failed=failed, changed=change is not None), \
+                 patch("sys.argv", argv), patch.object(subprocess, "run", fault), \
+                 patch.object(open_pr, "origin_repo", return_value="example/rui"), \
+                 patch.object(open_pr, "github", api), \
+                 patch.object(open_pr, "gh", return_value='{"number": 9, "html_url": "url"}') as gh, \
+                 redirect_stdout(stdout), redirect_stderr(stderr):
+                code = open_pr.main()
+                message = stderr.getvalue() if code else stdout.getvalue()
+                self.assertEqual(len(verdicts), int(command == "review"))
+                if verdicts:
+                    self.assertIn(head, verdicts[0])
+                    self.assertIn("Posted the review verdict", message)
+                if refusal is None:
+                    self.assertEqual(code, 0, message)
+                    gh.assert_called_once()
+                else:
+                    gh.assert_not_called()
+                    self.assertEqual(code, int(command != "review" or failed is not None), message)
+                    self.assertIn(refusal, message)
+                    self.assertNotIn("Cannot reach GitHub", message)
+
+        for command in ("open", "ready", "review"):
+            check(command)
+            check(command, "checkout unavailable", "status")
+            check(command, warning, "warning")
+        for command in ("open", "ready"):
+            for failed in ("branch", "rev-parse"):
+                check(command, "checkout unavailable", failed)
+        git("branch", "other")
+        for command in ("open", "open --ready", "ready"):
+            check(command, "changed", change=lambda: git("switch", "-q", "other"))
+            git("switch", "-q", "fix-x")
+        for command in ("open", "open --ready", "ready", "review"):
+            check(command, "local changes", change=lambda: Path("unrelated").touch())
+            check(command, "local changes")
+            Path("unrelated").unlink()
+        check("open", "no upstream", change=lambda: git("update-ref", "-d", "refs/remotes/origin/fix-x"))
+        check("open", "no upstream")
+        git("tag", "origin/fix-x")
+        check("open", "no upstream")
+        check("ready")
+        git("tag", "-d", "origin/fix-x")
+        git("symbolic-ref", "refs/remotes/origin/fix-x", "refs/heads/missing")
+        check("open", "refs/remotes/origin/fix-x")
+
     def test_opens_ready_over_rest_when_requested(self):
         args = open_pr.create_args("o/r", "Title", "Description", "main", "fix-x", draft=False)
         self.assertEqual(args[:4], ["api", "-X", "POST", "repos/o/r/pulls"])
@@ -32,6 +122,7 @@ class OpenPrTest(unittest.TestCase):
         self.assertIn("body=Description", args)
 
     def test_open_only_requests_codex_when_selected(self):
+        self.pushed_checkout()
         url = "https://github.com/example/rui/pull/9"
         for draft in (False, True):
             for codex, comment_error in ((False, None), (True, None),
@@ -45,7 +136,6 @@ class OpenPrTest(unittest.TestCase):
                     if not draft:
                         argv.append("--ready")
                     with patch("sys.argv", argv), \
-                         patch.object(open_pr, "git", side_effect=["fix-x", "a" * 40, "a" * 40, ""]), \
                          patch.object(open_pr, "origin_repo", return_value="example/rui"), \
                          patch.object(open_pr, "gh", return_value=created) as gh, \
                          patch.object(open_pr, "github", side_effect=[comment_error or None]) as github, \
@@ -131,6 +221,7 @@ class OpenPrTest(unittest.TestCase):
                 self.assertEqual(refusal is not None, refused)
 
     def test_open_validates_body_before_github_with_the_selected_base(self):
+        self.pushed_checkout()
         cases = (
             ({"src/cli.zig"}, "Description", False),
             ({"src/cli.zig"}, "## Summary\n```text\ninput -> owner\n```", True),
@@ -150,7 +241,6 @@ class OpenPrTest(unittest.TestCase):
 
                 with patch("sys.argv", ["open_pr.py", "open", "--title", "Title",
                                         "--body-file", str(body_file), "--base", "parent"]), \
-                     patch.object(open_pr, "git", side_effect=["fix-x", "a" * 40, "a" * 40, ""]), \
                      patch.object(open_pr, "origin_repo", return_value="example/rui"), \
                      patch.object(open_pr, "branch_changes", return_value=(paths, removed)) as changes, \
                      patch.object(open_pr, "screens_required", return_value=False), \
@@ -174,6 +264,7 @@ class OpenPrTest(unittest.TestCase):
                     github.assert_not_called()
 
     def test_a_ui_pr_opens_only_when_its_body_names_the_screens_ci_captures(self):
+        self.pushed_checkout()
         with tempfile.TemporaryDirectory() as directory:
             body = Path(directory, "body.md")
             for named in (False, True):
@@ -181,7 +272,6 @@ class OpenPrTest(unittest.TestCase):
                                 encoding="utf-8")
                 stdout, stderr = io.StringIO(), io.StringIO()
                 with patch("sys.argv", ["open_pr.py", "open", "--title", "Title", "--body-file", str(body)]), \
-                     patch.object(open_pr, "git", side_effect=["fix-x", "a" * 40, "a" * 40, ""]), \
                      patch.object(open_pr, "origin_repo", return_value="example/rui"), \
                      patch.object(open_pr, "branch_changes", return_value=({"src/overview_view.zig"}, {})), \
                      patch.object(open_pr, "screens_required", return_value=True), \
@@ -194,12 +284,12 @@ class OpenPrTest(unittest.TestCase):
                     self.assertIn("Screens: state-a, state-b", stderr.getvalue())
 
     def test_open_reports_unreadable_body_without_github(self):
+        self.pushed_checkout()
         for error in (FileNotFoundError("missing body"), PermissionError("unreadable body"),
                       UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid body")):
             with self.subTest(error=error):
                 stderr = io.StringIO()
                 with patch("sys.argv", ["open_pr.py", "open", "--title", "Title", "--body-file", "body.md"]), \
-                     patch.object(open_pr, "git", side_effect=["fix-x", "a" * 40, "a" * 40, ""]), \
                      patch.object(open_pr, "origin_repo", return_value="example/rui"), \
                      patch.object(open_pr.Path, "read_text", side_effect=error), \
                      patch.object(open_pr, "branch_changes") as changes, \
@@ -213,7 +303,7 @@ class OpenPrTest(unittest.TestCase):
                 github.assert_not_called()
 
     def test_both_ready_paths_require_final_parent_heads_on_main(self):
-        head, base = "c" * 40, "b" * 40
+        head, base = self.pushed_checkout("fix/x"), "b" * 40
         for command in ("ready", "review"):
             for target, status, blocked in (("main", "ahead", False), ("main", "diverged", True),
                                             ("parent", "ahead", False), ("parent", "diverged", False),
@@ -247,7 +337,7 @@ class OpenPrTest(unittest.TestCase):
 
                 output = io.StringIO()
                 with self.subTest(command=command, target=target, status=status), \
-                     patch("sys.argv", argv), patch.object(open_pr, "git", side_effect=["fix/x", head, ""]), \
+                     patch("sys.argv", argv), \
                      patch.object(open_pr, "origin_repo", return_value="example/rui"), \
                      patch.object(open_pr, "branch_changes", return_value=(["docs/a.md"], [])), \
                      patch.object(open_pr, "github", api), patch.object(open_pr, "gh") as gh, \
@@ -403,6 +493,7 @@ class OpenPrTest(unittest.TestCase):
             self.assertIn("### Without this part\nNobody could resume a chat.\n\n---\n", comments[-1]["body"])
 
     def test_landing_readies_a_draft_without_authorizing_future_pushes(self):
+        self.pushed_checkout()
         ready = [("pr", "ready", "9", "--repo", "o/r")]
         for draft, base, calls in ((False, "main", []), (True, "parent", ready)):
             with self.subTest(draft=draft, base=base):
@@ -419,6 +510,9 @@ class OpenPrTest(unittest.TestCase):
         self.assertIn("would fail admission", message)
 
     def test_ready_takes_the_proxys_rest_route_only_when_it_refuses_graphql(self):
+        self.pushed_checkout()
+        draft = {"number": 9, "base": {"ref": "parent"}}
+
         def refusing(stderr):
             ran = []
             def run(*args):
@@ -428,13 +522,24 @@ class OpenPrTest(unittest.TestCase):
                 return ""
             return ran, run
         ran, run = refusing("gh: GitHub GraphQL is not available from Claude Code sessions (HTTP 403)")
-        open_pr.mark_ready("o/r", 9, run)
+        open_pr.ready_draft("o/r", draft, run)
         self.assertEqual([args for args in ran if args[0] == "api"],
                          [("api", "-X", "POST", "repos/o/r/pulls/9/ccr/ready_for_review")])
         ran, run = refusing("Pull request is in clean status")
         with self.assertRaises(subprocess.CalledProcessError):
-            open_pr.mark_ready("o/r", 9, run)
+            open_pr.ready_draft("o/r", draft, run)
         self.assertEqual(len(ran), 1)
+
+    def test_ready_rechecks_the_checkout_before_the_rest_retry(self):
+        self.pushed_checkout()
+
+        def run(*args):
+            self.assertEqual(args[0], "pr", "do not retry readiness after a local edit")
+            Path("edit").touch()
+            raise subprocess.CalledProcessError(1, "gh", stderr="GraphQL is not available")
+
+        message = open_pr.ready_draft("o/r", {"number": 9, "base": {"ref": "parent"}}, run)
+        self.assertIn("local changes", message)
 
     def test_ready_judges_the_body_against_the_prs_own_base(self):
         asked = []
@@ -454,20 +559,18 @@ class OpenPrTest(unittest.TestCase):
         for line in ("Screens: chat-info\n", "No screen change: one assertion\n"):
             self.assertIsNone(judge(body + line, ui))
 
-    def test_opens_only_a_pushed_head(self):
-        self.assertIsNone(open_pr.open_refusal("a" * 40, "a" * 40))
-        self.assertIn("local changes", open_pr.open_refusal("a" * 40, "a" * 40, dirty=True))
-        self.assertIn("no upstream", open_pr.open_refusal("a" * 40, None))
-        self.assertIn("Push the branch first", open_pr.open_refusal("a" * 40, "b" * 40))
+    def test_open_refuses_a_branch_that_has_moved_past_the_pushed_commit(self):
+        self.pushed_checkout()
+        git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-qm", "next")
+        self.assertIn("Push the branch first", open_pr.open_refusal("fix-x", git("rev-parse", "HEAD")))
 
     def test_ready_only_after_the_last_planned_push(self):
         head = "c" * 40
         draft = {"number": 9, "draft": True, "head": {"sha": head}}
-        self.assertIsNone(open_pr.ready_refusal(draft, head, dirty=False))
-        self.assertIn("no open PR", open_pr.ready_refusal(None, head, dirty=False))
-        self.assertIn("already ready", open_pr.ready_refusal(dict(draft, draft=False), head, dirty=False))
-        self.assertIn("local changes", open_pr.ready_refusal(draft, head, dirty=True))
-        self.assertIn("push the last planned commit", open_pr.ready_refusal(draft, "d" * 40, dirty=False))
+        self.assertIsNone(open_pr.ready_refusal(draft, head))
+        self.assertIn("no open PR", open_pr.ready_refusal(None, head))
+        self.assertIn("already ready", open_pr.ready_refusal(dict(draft, draft=False), head))
+        self.assertIn("push the last planned commit", open_pr.ready_refusal(draft, "d" * 40))
 
 
 if __name__ == "__main__":

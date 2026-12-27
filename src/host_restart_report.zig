@@ -97,10 +97,15 @@ pub fn writeOutcome(writer: *std.Io.Writer, store: []const u8, outcome: activati
 const Result = activation.Category;
 const Totals = activation.Counts;
 
+fn writeUnresolved(writer: *std.Io.Writer, count: usize) !void {
+    if (count != 0) try writer.print("{d} unresolved discovery source{s}.\n", .{ count, if (count == 1) "" else "s" });
+}
+
 fn writeTotals(totals: Totals, writer: *std.Io.Writer) !void {
-    const total = totals.restarted + totals.current + totals.skipped + totals.failed;
-    if (total == 0) return writer.writeAll("No running Hosts.\n");
-    try writer.print("{d} Hosts: {d} restarted, {d} already current, {d} left unchanged, {d} failed.\n", .{ total, totals.restarted, totals.current, totals.skipped, totals.failed });
+    const total = totals.hosts();
+    if (total == 0 and !totals.hasFailures()) return writer.writeAll("No running Hosts.\n");
+    try writer.print("{d} Host{s}: {d} restarted, {d} already current, {d} left unchanged, {d} failed.\n", .{ total, if (total == 1) "" else "s", totals.restarted, totals.current, totals.skipped, totals.failed });
+    try writeUnresolved(writer, totals.unresolved);
 }
 
 pub const Stage = activation.EntryStage;
@@ -146,7 +151,7 @@ pub const Batch = struct {
             .failed => {},
         };
         if (self.failure) |err| if (err == error.HostRestartUnconfirmed) return error.HostRestartUnconfirmed;
-        if (self.totals().failed != 0) return error.HostRestartFailed;
+        if (self.totals().hasFailures()) return error.HostRestartFailed;
     }
 
     pub fn hasGuidance(self: *const Batch) bool {
@@ -210,7 +215,9 @@ pub const Batch = struct {
         if (self.entries.len == 0 and self.failure == null) {
             return writer.writeAll("No running Hosts discovered now; Hosts running after publication will also be considered.\n");
         }
-        try writer.print("Upgrade restarts every running Host it can safely activate, interrupting work across ALL Sessions in those Stores. Discovered {d} Hosts:\n", .{self.entries.len});
+        const counts = self.summary(null).counts;
+        try writer.print("Upgrade restarts every running Host it can safely activate, interrupting work across ALL Sessions in those Stores. Discovered {d} Host{s}.\n", .{ counts.hosts(), if (counts.hosts() == 1) "" else "s" });
+        try writeUnresolved(writer, counts.unresolved);
         for (self.entries) |entry| switch (entry.state) {
             .observed => {
                 try field(writer, entry.directory orelse entry.store.?);
@@ -383,6 +390,34 @@ test "restart all totals distinguish no Hosts success skips and failures" {
     for ([_]Result{ .restarted, .current, .skipped, .failed }) |result| totals.add(result);
     try writeTotals(totals, &writer);
     try std.testing.expectEqualStrings("4 Hosts: 1 restarted, 1 already current, 1 left unchanged, 1 failed.\n", writer.buffered());
+}
+
+test "unresolved discovery sources keep both diagnostics and never inflate the Host count" {
+    var entries = [_]Entry{
+        .{ .socket = "/run/peer.sock", .state = .{ .failed = .of(.discovery, error.ConnectionRefused) } },
+        .{ .pid = 42, .directory = "/moved", .state = .{ .failed = .of(.discovery, error.FileNotFound) } },
+        .{ .store = "/own", .state = .{ .outcome = .{ .ready = .{ .instance = @splat(1), .pid = 7, .settings_matched = true } } } },
+    };
+    for (2..entries.len + 1) |len| {
+        const batch: Batch = .{ .entries = entries[0..len] };
+        try std.testing.expectError(error.HostRestartFailed, batch.result());
+        const summary = batch.summary("/own");
+        try std.testing.expectEqual(activation.GuidanceScope.local_or_unknown, summary.guidance);
+        try std.testing.expectEqual(len == 3, activation.selectedClientSafe(summary.own));
+        var buffer: [2048]u8 = undefined;
+        for ([_]bool{ true, false }) |warning| {
+            var writer = std.Io.Writer.fixed(&buffer);
+            if (warning) try batch.writeWarning(&writer) else try batch.write(&writer);
+            const report = writer.buffered();
+            for ([_][]const u8{ "/run/peer.sock", "ConnectionRefused", "/moved", "FileNotFound", "2 unresolved" }) |detail| {
+                try std.testing.expect(std.mem.indexOf(u8, report, detail) != null);
+            }
+            try std.testing.expect(std.mem.indexOf(u8, report, "No running Hosts") == null);
+            const count: []const u8 = if (len == 2) "0 Hosts" else "1 Host";
+            try std.testing.expect(std.mem.indexOf(u8, report, count) != null);
+            if (!warning) try std.testing.expect(std.mem.indexOf(u8, report, "0 failed.") != null);
+        }
+    }
 }
 
 test "restart all emits an empty batch as its totals, and an unconfirmed batch as its error" {

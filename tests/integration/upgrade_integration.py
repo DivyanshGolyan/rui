@@ -633,7 +633,7 @@ def upgrade_journey(root, binary, releases):
                 assert f"{previous['store']}: restarted on {releases.version}" in output, output
             assert f"{previous_foreign['store']}: left running: application-owned Host" in output, output
             assert str(busy.socket) in output and "failed at discovery" in output, output
-            assert "4 Hosts: 2 restarted, 0 already current, 1 left unchanged, 1 failed." in output, output
+            assert "3 Hosts: 2 restarted, 0 already current, 1 left unchanged, 0 failed." in output and "1 unresolved" in output, output
             assert releases.requests[start:].count(releases.archive_path) == 1, releases.requests[start:]
             assert a.link.resolve() != a.original, "restart failure rolled the installation back"
             proof_ready(a, previous_a, old_a)
@@ -778,7 +778,7 @@ class TerminalScreen:
         return frame
 
     def sidebar(self, *, failed=False):
-        right = "Update failed" if failed else r"\d+(?:\.\d+)? (?:MB|GB)"
+        right = "Update failed" if failed else r"Rui footprint \d+(?:\.\d+)? (?:MB|GB)"
         pattern = re.compile(r"\s*(?:[╰+][─-]*\s)?Settings\s+(?:[─-]+\s)?" + right + r"(?:\s[─-]*)?\s*[╯+]?")
 
         def ready(frame):
@@ -1237,7 +1237,7 @@ def restart_all_cases(root, binary, releases):
         with busy_endpoint(first.ready["socket"], "restart-busy") as busy:
             output = first.run("host", "restart", "--all", expect=6)
             assert str(busy.socket) in output and "failed at discovery:" in output, output
-            assert "3 Hosts: 0 restarted, 2 already current, 0 left unchanged, 1 failed." in output, output
+            assert "2 Hosts: 0 restarted, 2 already current, 0 left unchanged, 0 failed." in output and "1 unresolved" in output, output
             busy.release()
             output = first.run("host", "restart", "--all")
             assert "2 Hosts: 0 restarted, 2 already current" in output, output
@@ -1247,7 +1247,7 @@ def restart_all_cases(root, binary, releases):
             assert "Store unknown (socket " in output and "failed at discovery:" in output, output
             assert re.search(r"Host state is unconfirmed \([A-Za-z]+\);", output), output
             assert "[host_restart_failed]" in output, output
-            assert "3 Hosts: 0 restarted, 2 already current, 0 left unchanged, 1 failed." in output, output
+            assert "2 Hosts: 0 restarted, 2 already current, 0 left unchanged, 0 failed." in output and "1 unresolved" in output, output
         output = first.run("host", "restart", "--all")
         assert "2 Hosts: 0 restarted, 2 already current" in output, output
         assert str(unreadable) not in output and "failed at discovery" not in output, output
@@ -1276,7 +1276,7 @@ def restart_all_cases(root, binary, releases):
         process, previous = c.start_host("application-owned", managed=False)
         output = c.run("host", "restart", "--all")
         assert f"{previous['store']}: left running: application-owned Host" in output, output
-        assert "1 Hosts: 0 restarted, 0 already current, 1 left unchanged, 0 failed." in output, output
+        assert "1 Host: 0 restarted, 0 already current, 1 left unchanged, 0 failed." in output, output
         assert process.poll() is None and c.status()["instance"] == previous["instance"]
 
 
@@ -1450,9 +1450,16 @@ def terminal_cases(root, binary, releases, artifacts):
             assert b"Upgrade cancelled; nothing changed." in receipt and b"Upgrade installation failed" not in receipt, receipt.decode()
             assert screen.entries == screen.restorations == 1, "cancelled Upgrade relaunched"
         with terminal_process(overview_args(binary, c), env=c.env, cwd=c.root, columns=TERMINAL_COLUMNS) as (process, master):
-            screen = TerminalScreen(master, process)
+            screen = TerminalScreen(master, process, record=True)
             screen.launch_overview()
-            screen.start_upgrade()
+            releases.status["/releases/latest"] = 503
+            try:
+                screen.start_upgrade()
+                screen.contains("couldn't reach GitHub")
+                screen.close_settings()
+            finally:
+                del releases.status["/releases/latest"]
+            screen.start_upgrade(releases)
             screen.contains(" · publishing")
             screen.close_settings()
             screen.contains("Publishing; cancelling no longer rolls back")
@@ -1461,6 +1468,9 @@ def terminal_cases(root, binary, releases, artifacts):
                                           "overview α ignored", "overview β paste")
             published.unlink()
             proof_relaunched(c, screen, process)
+            receipt = screen.recorded.split(b"\x1b[?1049l", 1)[1].split(b"\x1b[?1049h", 1)[0]
+            assert receipt.count(b"Upgrade check failed") == 1, receipt
+            assert b"Upgraded to Rui" not in receipt, receipt
             proof_ready(c, previous, old_host)
             assert "alt+i info" not in screen.observe(), "overview reopened as a conversation"
             screen.overview(ready=False)
@@ -1664,6 +1674,7 @@ def terminal_download_recovery(root, binary, releases, artifacts):
             assert c.link.resolve() == c.original
             gate.release.set()
             screen.contains(f" · upgraded to {releases.version}")
+            screen.contains("recovery instructions on exit")
             screen.save(artifacts, "download-recovered-settings")
             screen.close_settings()
             screen.sidebar()
@@ -1951,6 +1962,8 @@ def first_click_watch_cases(root, binary, releases):
     try:
         for columns in (140, 46):
             TERMINAL_COLUMNS = columns
+            installed = (f"{releases.version} running · {selected} installed" if columns == 140
+                         else f"{releases.version}→{selected}")
             for outcome in ("newer", "unchanged", "error", "cancel"):
                 fixture = Releases(future_archive)
                 try:
@@ -1999,14 +2012,14 @@ def first_click_watch_cases(root, binary, releases):
                             before_requests = len(fixture.requests)
                             click(screen, "Version")
                             if outcome == "newer":
-                                screen.until(lambda: archive.entered.is_set() or "up to date" in screen.capture.completed,
-                                             "first Settings click reaches newer archive or reports current")
-                                assert archive.entered.is_set(), ("first click reported up to date", fixture.requests[before_requests:])
+                                screen.until(lambda: archive.entered.is_set() or installed in screen.capture.completed,
+                                             "first Settings click reaches newer archive or reports the installed version")
+                                assert archive.entered.is_set(), ("first click reported the installed version", fixture.requests[before_requests:])
                                 if columns == 140:
                                     screen.contains("preparing Upgrade")
                                 assert fixture.sums_path in fixture.requests[before_requests:], fixture.requests
                             elif outcome == "unchanged":
-                                screen.contains("up to date")
+                                screen.contains(installed)
                                 assert not archive.entered.is_set()
                             elif outcome == "error":
                                 screen.contains("couldn't reach GitHub")

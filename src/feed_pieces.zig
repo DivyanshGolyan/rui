@@ -9,7 +9,8 @@ const tool_fold = @import("tool_fold.zig");
 
 pub const piece_bytes = 16 * 1024;
 const head_line = 1024;
-const hard_bytes = feed_window.row_capacity - 1024 - 2 * head_line - head_reset.len;
+pub const max_head_bytes = 2 * head_line + head_reset.len;
+const hard_bytes = feed_window.row_capacity - 1024 - max_head_bytes;
 comptime {
     std.debug.assert(piece_bytes + Text.grid_bytes + viewport.Resume.escapes_capacity <= hard_bytes);
 }
@@ -35,7 +36,7 @@ pub fn Pieces(comptime Row: type) type {
         row: Row = undefined,
         count: u32 = 0,
         starts: [max_pieces + 1]u64 = undefined,
-        heads: [max_pieces]u2 = undefined,
+        head_bytes: [max_pieces]u16 = undefined,
         marks: [max_marks]Mark = undefined,
         mark_count: usize = 0,
 
@@ -65,7 +66,7 @@ pub fn Pieces(comptime Row: type) type {
             row.pieces = self.count;
             row.offset = at;
             row.length = self.span(piece).length;
-            row.head_lines = self.heads[piece];
+            row.head_bytes = self.head_bytes[piece];
             const marks = self.marksIn(piece);
             const kept = marks[0..@min(marks.len, row_marks)];
             for (kept, 0..) |held, index| row.collapsed_targets[index] = held.target;
@@ -102,7 +103,7 @@ pub fn Pieces(comptime Row: type) type {
             length: u64 = 0,
             resume_state: viewport.Resume = .{},
             scalar_left: u3 = 0,
-            full: bool = false,
+            has_body: bool = false,
             line: Line = .{},
             line_index: u64 = 0,
             first: Line = .{},
@@ -138,15 +139,14 @@ pub fn Pieces(comptime Row: type) type {
                 pieces.count = 0;
                 pieces.mark_count = 0;
                 pieces.starts[0] = 0;
-                pieces.heads[0] = 0;
                 return .{ .io = io, .file = file, .pieces = pieces, .drawn = drawn };
             }
 
             pub fn feed(self: *Writer, bytes: []const u8) !void {
-                if (self.full) return;
+                if (self.pieces.count == max_pieces) return;
                 var from: usize = 0;
                 for (bytes, 0..) |byte, index| {
-                    self.resume_state.feed(bytes[index .. index + 1]);
+                    if (self.resume_state.feed(byte) == .text) self.has_body = true;
                     self.track(byte);
                     self.line.add(byte);
                     if (byte == '\n') self.endLine(self.length + (index + 1 - from));
@@ -156,15 +156,11 @@ pub fn Pieces(comptime Row: type) type {
                     if (!self.resume_state.atBoundary() or !(line_end or forced)) continue;
                     try self.write(bytes[from .. index + 1]);
                     from = index + 1;
-                    if (self.pieces.count + 1 == max_pieces) {
+                    if (self.has_body and self.pieces.count + 1 == max_pieces) {
                         try self.write(omitted);
-                        self.full = true;
-                        return;
+                        return self.close();
                     }
                     try self.close();
-                    self.pieces.count += 1;
-                    self.pieces.starts[self.pieces.count] = self.length;
-                    self.pieces.heads[self.pieces.count] = 0;
                     self.owed = self.headNow();
                     var escapes: [viewport.Resume.escapes_capacity]u8 = undefined;
                     try self.write(self.resume_state.escapes(&escapes));
@@ -204,6 +200,19 @@ pub fn Pieces(comptime Row: type) type {
             }
 
             fn close(self: *Writer) !void {
+                if (!self.has_body and self.pieces.count != 0) {
+                    self.length = self.pieces.starts[self.pieces.count];
+                    return;
+                }
+                const body_end = self.length;
+                try self.writeHead();
+                self.pieces.head_bytes[self.pieces.count] = @intCast(self.length - body_end);
+                self.pieces.count += 1;
+                self.pieces.starts[self.pieces.count] = self.length;
+                self.has_body = false;
+            }
+
+            fn writeHead(self: *Writer) !void {
                 const first = self.owed.first.kept() orelse return;
                 try self.write(head_reset);
                 var line = first;
@@ -214,15 +223,12 @@ pub fn Pieces(comptime Row: type) type {
                     line = continued[0..line.len];
                 }
                 try self.write(line);
-                self.pieces.heads[self.pieces.count] = 1;
                 if (self.owed.label.kept()) |label| {
                     const label_at = self.length;
                     try self.write(label);
                     const owed = self.owed.label;
                     if (self.labelMark(owed.at, owed.at + (owed.len - owed.resumed))) |target| self.markAt(label_at, target);
-                    self.pieces.heads[self.pieces.count] = 2;
                 }
-                self.owed = .{};
             }
 
             fn labelMark(self: *const Writer, from: u64, to: u64) ?View.Collapsed {
@@ -263,8 +269,6 @@ pub fn Pieces(comptime Row: type) type {
 
             pub fn finish(self: *Writer, row: Row) !void {
                 try self.close();
-                self.pieces.count += 1;
-                self.pieces.starts[self.pieces.count] = self.length;
                 try self.file.setLength(self.io, self.length);
                 self.pieces.drawn = self.drawn;
                 self.pieces.row = row;
@@ -279,7 +283,7 @@ const TestRow = struct {
     offset: u64 = 0,
     length: u64 = 0,
     collapsed_targets: [row_marks]View.Collapsed = undefined,
-    head_lines: u2 = 0,
+    head_bytes: u16 = 0,
     collapsed_count: usize = 0,
     ended_turn: ?u64 = 3,
     images: struct {} = .{},
@@ -316,6 +320,50 @@ test "feed_pieces cuts at line ends past the piece size, resumes styles, and cop
     }
 }
 
+test "feed_pieces keeps one empty item and publishes only continuations with body text" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io, "pieces", .{ .read = true });
+    defer file.close(io);
+    var pieces: Pieces(TestRow) = .{};
+    const drawn: Drawn = .{ .key = .{ .position = 7 }, .fold = .closed, .colour = true, .width_method = .unicode, .tiles = false };
+    var empty = Pieces(TestRow).Writer.begin(io, file, &pieces, drawn);
+    try empty.finish(.{});
+    try std.testing.expectEqual(1, pieces.of(drawn).?);
+    try std.testing.expectEqual(0, pieces.rowOf(0, 0).length);
+
+    const heading = tool_fold.heading_marker ++ "Run\n";
+    const bold = "\x1b[1m";
+    const body: [hard_bytes]u8 = @splat('x');
+    const link = Text.link_open ++ "https://example.org" ++ Text.link_end ++ "!" ++ Text.link_close;
+    for ([_]bool{ false, true }) |forced| for ([_][]const u8{ "", bold ++ heading }) |prefix| {
+        const resumed = if (prefix.len == 0) @as(usize, 0) else bold.len;
+        for ([_][]const u8{ "", "!", "\n", link, Text.TableMark.left.code() }) |tail| {
+            var writer = Pieces(TestRow).Writer.begin(io, file, &pieces, drawn);
+            try writer.feed(prefix);
+            try writer.feed(body[0 .. piece_bytes - prefix.len - 1]);
+            try writer.feed("\n");
+            if (forced) {
+                try writer.feed(body[resumed..]);
+            } else {
+                try writer.feed(body[resumed .. piece_bytes - 1]);
+                try writer.feed("\n");
+            }
+            try writer.feed("\x1b[");
+            try writer.feed("0m");
+            try writer.feed(tail);
+            try writer.finish(.{ .ended_turn = 9 });
+            const last: u32 = if (tail.len == 0) 1 else 2;
+            try std.testing.expectEqual(last + 1, pieces.of(drawn).?);
+            try std.testing.expectEqual(null, pieces.neighbour(drawn, last, true));
+            try std.testing.expectEqual(last - 1, pieces.neighbour(drawn, last, false).?);
+            try std.testing.expectEqual(null, pieces.rowOf(last - 1, 0).ended_turn);
+            try std.testing.expectEqual(9, pieces.rowOf(last, 0).ended_turn.?);
+        }
+    };
+}
+
 test "feed_pieces cuts a line too long for a row between characters, and stops at its last piece" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -343,7 +391,7 @@ test "feed_pieces carries an open tool's heading and its part's label, or a mess
     defer file.close(io);
     const line: [1009]u8 = (@as([1008]u8, @splat('x')) ++ "\n").*;
     const output: View.Collapsed = .{ .position = 7, .ordinal = 0, .content = .{ .text = .{ .length = 99, .digest = @splat(7) } }, .part = .output };
-    inline for (.{ true, false }) |tool| {
+    inline for (.{ true, false }) |tool| for ([_]bool{ false, true }) |forced| {
         var pieces: Pieces(TestRow) = .{};
         const drawn: Drawn = .{ .key = .{ .position = 7 }, .fold = .closed, .colour = true, .width_method = .wcwidth, .tiles = false };
         var writer = Pieces(TestRow).Writer.begin(io, file, &pieces, drawn);
@@ -354,29 +402,37 @@ test "feed_pieces carries an open tool's heading and its part's label, or a mess
             writer.mark(output);
             try writer.feed("▾ Output\n" ++ Text.tiles_on ++ View.Mark.body);
         }
-        for (0..40) |_| {
+        if (forced) {
+            const body: [2 * feed_window.row_capacity]u8 = @splat('x');
+            try writer.feed(&body);
+            try writer.feed("\n");
+        } else for (0..40) |_| {
             if (tool) try writer.feed(tool_fold.output_marker);
             try writer.feed(&line);
         }
         try writer.finish(.{});
-        try std.testing.expectEqual(3, pieces.count);
-        try std.testing.expectEqual(0, pieces.heads[0]);
+        const count = pieces.of(drawn).?;
+        try std.testing.expectEqual(3, count);
+        try std.testing.expectEqual(0, pieces.rowOf(0, 0).head_bytes);
         var bytes: [feed_window.row_capacity]u8 = undefined;
-        for (1..3) |piece| {
-            const part = pieces.span(@intCast(piece));
+        for (1..count) |i| {
+            const piece: u32 = @intCast(i);
+            const row = pieces.rowOf(piece, 0);
+            const part = pieces.span(piece);
             const text = bytes[0..@intCast(part.length)];
-            _ = try file.readPositionalAll(io, text, part.start);
+            try std.testing.expectEqual(text.len, try file.readPositionalAll(io, text, part.start));
             const want = if (tool)
                 head_reset ++ first ++ tool_fold.output_marker ++ "▾ Output\n"
             else
                 head_reset ++ Text.user_message_resume ++ "hello\n";
-            try std.testing.expect(std.mem.endsWith(u8, text, want));
-            try std.testing.expectEqual(@as(u2, if (tool) 2 else 1), pieces.heads[piece]);
-            const marks = pieces.marksIn(@intCast(piece));
+            const carried = text[text.len - row.head_bytes ..];
+            try std.testing.expectEqualStrings(want, carried);
+            try std.testing.expectEqual(@as(usize, if (tool) 2 else 1), std.mem.count(u8, carried, "\n"));
+            const marks = pieces.marksIn(piece);
             try std.testing.expectEqual(@as(usize, @intFromBool(tool)), marks.len);
             if (tool) try std.testing.expectEqual(part.start + part.length - (tool_fold.output_marker ++ "▾ Output\n").len, marks[0].at);
-            const row = pieces.rowOf(@intCast(piece), 0);
-            try std.testing.expectEqual(pieces.heads[piece], row.head_lines);
+            try std.testing.expectEqual(@as(usize, @intFromBool(tool)), row.collapsed_count);
+            if (tool) try std.testing.expectEqualDeep(output, row.collapsed_targets[0]);
         }
-    }
+    };
 }

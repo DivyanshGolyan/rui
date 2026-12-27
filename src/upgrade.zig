@@ -72,6 +72,12 @@ pub const CleanupReceipts = struct {
 
 pub const Download = process.Download;
 
+fn census(hosts: *const host_restart_report.Batch) @import("upgrade_status.zig").Found {
+    const counts = hosts.summary(null).counts;
+    if (counts.unresolved != 0) return .{ .host = .{ .incomplete = .{ .verified = counts.hosts(), .unresolved = counts.unresolved } } };
+    return .{ .host = if (counts.hosts() == 0) .none else .{ .running = counts.hosts() } };
+}
+
 pub const Check = struct {
     candidate: release.ReleaseCandidate,
     selected: Installation.Selection,
@@ -86,7 +92,7 @@ pub const Check = struct {
             .mode = mode,
             .selection = .{ .ok = self.selected.fact() },
             .release = .{ .ok = versionOf(self.candidate.version) },
-            .census = .{ .ok = self.hosts.entries.len },
+            .census = .{ .ok = census(&self.hosts) },
             .resumed = resumed,
         };
     }
@@ -214,7 +220,7 @@ pub fn check(init: std.process.Init, allocator: std.mem.Allocator, store: []cons
         },
         .census => {
             hosts = try restart_all.discover(init, allocator, home, cancellation);
-            facts.census = .{ .ok = hosts.?.entries.len };
+            facts.census = .{ .ok = census(&hosts.?) };
         },
         .checked => break,
         .prepare, .publish, .pin_target, .restart_hosts, .end => unreachable,

@@ -30,7 +30,11 @@ def _ref_absent(root, ref):
 
 
 def origin_main(root) -> str | None:
-    ref = "refs/remotes/origin/main"
+    return origin_branch(root, "main")
+
+
+def origin_branch(root, branch) -> str | None:
+    ref = f"refs/remotes/origin/{branch}"
     try:
         return git_command.git("show-ref", "--verify", "--hash", ref, cwd=root)
     except git_command.GitError as failure:

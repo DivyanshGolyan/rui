@@ -580,7 +580,7 @@
       "note": "Real release HTTP discovery and managed install; divider above Settings with memory or an update, current version hidden",
       "expect_next": {},
       "expect_sidebar_regex": [
-        "^[╰+][─-]+ Settings [─-]+ \\d+(?:\\.\\d+)? (?:B|KB|MB|GB) *[╯+]? *$"
+        "^[╰+][─-]+ Settings [─-]+ Rui footprint \\d+(?:\\.\\d+)? (?:B|KB|MB|GB) *[╯+]? *$"
       ],
       "expect_sidebar_rule": false,
       "comparison": {
@@ -823,7 +823,7 @@
       "note": "Real release HTTP discovery and managed install; divider above Settings with memory or an update, current version hidden",
       "expect_next": {},
       "expect_sidebar_regex": [
-        "^[╰+][─-]+ Settings [─-]+ \\d+(?:\\.\\d+)? (?:B|KB|MB|GB) *[╯+]? *$"
+        "^[╰+][─-]+ Settings [─-]+ Rui footprint \\d+(?:\\.\\d+)? (?:B|KB|MB|GB) *[╯+]? *$"
       ],
       "expect_sidebar_rule": false,
       "comparison": {
