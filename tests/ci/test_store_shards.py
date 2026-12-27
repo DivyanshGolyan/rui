@@ -674,6 +674,9 @@ class LauncherTest(unittest.TestCase):
             ([*launch, "--timeout", "-inf"], {}, 2),
             (["--timeout", "-inf", *launch], {}, 2),
             (["run", "--timeout", "-inf", self.binary], {}, 2),
+            (["run", "--timeout", "--help", self.binary], {}, 2),
+            (["--output", "--help", *launch], {}, 2),
+            (["run", "--timeout", "invalid", self.binary], {}, 2),
             ([*launch, "--timeout", "0"], {}, 2),
             ([*launch, "--timeout", "invalid"], {}, 2),
             ([*launch, "--timeout", "invalid", "--timeout", "5"], {}, 2),
@@ -695,10 +698,13 @@ class LauncherTest(unittest.TestCase):
         record = self.directory / "record"
         for arguments, code in (
             (["--help"], 0),
+            (["run", "--help", self.binary], 0),
             (["run", self.binary, "--help"], 0),
             (["run", self.binary, "--help", "--timeout"], 0),
             (["run", self.binary, "--timeout", "bad", "--help"], 0),
             (["run"], 2),
+            (["run", "--timeout", "-inf"], 2),
+            (["--output", "run", "native", self.binary, "--timeout"], 2),
             (["native", self.binary, "--timeout"], 2),
             (["aggregate", self.binary, "--timeout", "-inf"], 2),
             (["measure", self.binary, "--timeout", "bad", "--timeout", "5"], 2),
@@ -712,16 +718,21 @@ class LauncherTest(unittest.TestCase):
 
     def test_store_cli_forwards_worker_arguments_after_valid_repeated_timeouts(self):
         record = self.directory / "record"
-        proof = self.previous_acceptance(record)
         self.script("from pathlib import Path\n"
                     "assert sys.argv[1:] == ['--seed=0']\n"
                     "Path(os.environ['RUI_TEST_MYSQL_RECORD']).write_text('prepares=2 migrations=2 conformance=2\\n')\n"
                     "print('1/1 store.test.ok...OK')\n")
-        result = self.cli(record, "--timeout", "5", "run", self.binary, "--seed=0", "--timeout=30",
-                          RUI_UNIT_SHARD_COUNT="1")
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(shards.live_engines.parse_record(proof.read_text()),
-                         {"prepares": 2, "migrations": 2, "conformance": 2})
+        for arguments in (
+            ["--timeout", "5", "run", self.binary, "--seed=0", "--timeout=30"],
+            ["run", "--timeout", "5", self.binary, "--seed=0", "--timeout=30"],
+            ["run", "--seed=0", self.binary, "--timeout", "5", "--timeout=30"],
+        ):
+            with self.subTest(arguments=arguments):
+                proof = self.previous_acceptance(record)
+                result = self.cli(record, *arguments, RUI_UNIT_SHARD_COUNT="1")
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(shards.live_engines.parse_record(proof.read_text()),
+                                 {"prepares": 2, "migrations": 2, "conformance": 2})
 
     def test_store_replay_starts_without_previous_acceptance(self):
         record = self.directory / "record"
