@@ -9972,17 +9972,19 @@ test "Overview Settings live memory frame uses quiet role in day and night" {
         rig.overview.caps = caps;
         var before = try rig.shown(80, 24);
         defer before.deinit();
-        if (rig.overview.state.memory == null) try std.testing.expect(std.mem.indexOf(u8, try before.text(), "38 MB") == null);
-        _ = try rig.overview.event(.{ .memory = .{ .rui = 38 * view.mib, .tools = 120 * view.mib } });
+        const live: view.Memory = .{ .rui = 38 * view.mib, .tools = 120 * view.mib };
+        const label = try @import("memory_text.zig").sidebar(before.arena.allocator(), live, Root.list_width - 15);
+        if (rig.overview.state.memory == null) try std.testing.expect(std.mem.indexOf(u8, try before.text(), label) == null);
+        _ = try rig.overview.event(.{ .memory = live });
         var shown = try rig.shown(80, 24);
         defer shown.deinit();
         const row: u16 = for (0..24) |y| {
             if (std.mem.startsWith(u8, try shown.line(@intCast(y)), "╰──── Settings ")) break @intCast(y);
         } else return error.TestExpectedSettingsRow;
         const text = try shown.line(row);
-        const memory = try std.unicode.utf8CountCodepoints(text[0 .. std.mem.indexOf(u8, text, "38 MB") orelse return error.TestExpectedMemory]);
+        const memory = try std.unicode.utf8CountCodepoints(text[0 .. std.mem.indexOf(u8, text, label) orelse return error.TestExpectedMemory]);
         const expected = @import("widget_style.zig").of(caps, .{ .colour = .quiet });
-        for (memory..memory + "38 MB".len) |column| try std.testing.expectEqual(expected, shown.screen.readCell(@intCast(column), row).?.style);
+        for (memory..memory + label.len) |column| try std.testing.expectEqual(expected, shown.screen.readCell(@intCast(column), row).?.style);
         try std.testing.expectEqual(rig.overview.state.memory, memoryValue(rig.overview));
     }
 }

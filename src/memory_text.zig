@@ -16,7 +16,11 @@ pub fn sidebar(arena: std.mem.Allocator, memory: ?Memory, columns: u16) error{Ou
     const live = memory orelse return "";
     var buffer: [byte_size.max_text_bytes]u8 = undefined;
     const text = byte_size.text(live.rui, &buffer);
-    return if (display_text.width(text, .terminal) <= columns) try arena.dupe(u8, text) else "";
+    const width = display_text.width(text, .terminal);
+    for ([_][]const u8{ "Rui footprint ", "Footprint ", "" }) |prefix| {
+        if (prefix.len + width <= columns) return std.fmt.allocPrint(arena, "{s}{s}", .{ prefix, text });
+    }
+    return "";
 }
 
 fn choices(arena: std.mem.Allocator, memory: ?Memory, unicode: bool) error{OutOfMemory}![3][]const u8 {
@@ -78,7 +82,12 @@ test "sidebar memory is process-only and whole across widths" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     for ([_]?u64{ null, 0, 120 * mib }) |tools| for (0..40) |width| {
-        try std.testing.expectEqualStrings(if (width >= 5) "38 MB" else "", try sidebar(arena.allocator(), .{ .rui = 38 * mib, .tools = tools }, @intCast(width)));
-        try std.testing.expectEqualStrings("", try sidebar(arena.allocator(), null, @intCast(width)));
+        const columns: u16 = @intCast(width);
+        const expected = if (width >= 19) "Rui footprint 38 MB" else if (width >= 15) "Footprint 38 MB" else if (width >= 5) "38 MB" else "";
+        try std.testing.expectEqualStrings(expected, try sidebar(arena.allocator(), .{ .rui = 38 * mib, .tools = tools }, columns));
+        try std.testing.expectEqualStrings("", try sidebar(arena.allocator(), null, columns));
     };
+    const large: Memory = .{ .rui = 1023 * mib, .tools = null };
+    try std.testing.expectEqualStrings("Rui footprint 1023 MB", try sidebar(arena.allocator(), large, 21));
+    try std.testing.expectEqualStrings("Footprint 1023 MB", try sidebar(arena.allocator(), large, 20));
 }

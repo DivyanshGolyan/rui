@@ -778,7 +778,7 @@ class TerminalScreen:
         return frame
 
     def sidebar(self, *, failed=False):
-        right = "Update failed" if failed else r"\d+(?:\.\d+)? (?:MB|GB)"
+        right = "Update failed" if failed else r"Rui footprint \d+(?:\.\d+)? (?:MB|GB)"
         pattern = re.compile(r"\s*(?:[╰+][─-]*\s)?Settings\s+(?:[─-]+\s)?" + right + r"(?:\s[─-]*)?\s*[╯+]?")
 
         def ready(frame):

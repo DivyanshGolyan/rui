@@ -58,6 +58,12 @@ Select **Settings › Version** to check for and install a stable release.
 Upgrade installs the latest published stable release and uses the same restart-all owner as `rui host restart --all` for every eligible running same-user Host.
 Restart may interrupt Sessions across all eligible same-user Hosts, even when you set `--store`. With no running Hosts, Rui only installs the release.
 
+## Read the sidebar memory figure
+
+**Rui footprint** adds this terminal’s memory to its Host’s memory when the Host can be read. A narrow sidebar shortens the label to **Footprint** or shows just the size. **Settings › Memory** shows tool processes separately when available.
+
+On Linux, Rui adds anonymous resident pages, resident shared memory and swap. The RSS column in `ps` includes file-backed pages such as executable code and excludes swap, so the figures can differ in either direction. On macOS, Rui uses the system’s physical footprint.
+
 ## Record slowdowns
 
 Open **Settings › Profiling** and choose **Timings** to record timings in this terminal or **Timings + memory** to include memory samples. Or run `rui profile enable` before starting the terminal client. Profiling is off by default. The choice persists across launches under the same home directory until you turn it off. Reopen Settings to refresh the saved mode, timing storage usage and Host status.
