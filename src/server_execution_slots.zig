@@ -720,16 +720,32 @@ test "automatic background selects running Bash while a command exits and anothe
     }
     try std.testing.expectEqual(null, slots.nextBackgroundDue(before_pause, home));
 
-    const finished = slots.at(tokens[0].index);
-    finished.bash.completed = .{ .slot = tokens[0].index };
-    var ready: std.DoublyLinkedList = .{};
-    ready.append(&finished.bash.completed.?.node);
+    const draining = &commands[0].lifecycle;
+    draining.* = .start(started, 60_000);
+    _ = draining.apply(.{ .leader = .{ .term = .{ .exited = 0 }, .at = after_pause, .check_group = true } });
+    _ = draining.apply(.{ .group_checked = .{ .alone = true, .at = after_pause } });
+    _ = draining.apply(.{ .reap = .{ .term = .{ .exited = 0 }, .at = after_pause } });
+    _ = draining.apply(.group_absent);
+    _ = draining.apply(.{ .begin_tail = .{ .stream = .stdout, .queued = 2 * bash.copy_window_bytes } });
+    _ = draining.apply(.{ .pipe = .{ .stream = .stderr, .read = .end, .at = after_pause } });
 
     const exiting = &commands[1].lifecycle;
     _ = exiting.apply(.{ .leader = .{ .term = .{ .exited = 0 }, .at = after_pause, .check_group = true } });
     _ = exiting.apply(.group_check_asked);
     try std.testing.expectEqual(bindings[2], slots.nextBackgroundDue(after_pause, home).?);
     try std.testing.expectEqual(null, slots.nextBackgroundDue(after_pause, home));
+    for (0..2) |_| {
+        _ = draining.apply(.{ .pipe = .{ .stream = .stdout, .read = .{ .bytes = bash.copy_window_bytes }, .at = after_pause } });
+        try std.testing.expectEqual(null, slots.nextBackgroundDue(after_pause, home));
+    }
+    _ = draining.apply(.{ .pipe = .{ .stream = .stdout, .read = .end, .at = after_pause } });
+    try std.testing.expect(commands[0].retired());
+
+    const finished = slots.at(tokens[0].index);
+    finished.bash.completed = .{ .slot = tokens[0].index };
+    var ready: std.DoublyLinkedList = .{};
+    ready.append(&finished.bash.completed.?.node);
+
     const cutoff = exiting.process.grace.kill_at;
     try std.testing.expectEqual(bindings[1], slots.nextBackgroundDue(cutoff, home).?);
     try std.testing.expectEqual(null, slots.nextBackgroundDue(cutoff, home));
