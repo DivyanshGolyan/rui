@@ -364,6 +364,41 @@ test "INS-4 an assistant row's provenance binds the exact accepted item" {
     }
 }
 
+test "every public read of an answer takes its text from the output item, not from the history entry's copy" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testingStore(&storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    const answer = try testingPublicProjection(&storage, &tmp, &.{.{ .encoded = "visible", .decoded = "visible" }});
+    const rows: store_testing.ConversationRows = .{ .session = answer.session };
+    const activity: @import("../../activity_read.zig").ActivityPage = .{ .session = answer.session, .direction = .backward, .kinds = .initOne(.assistant) };
+    const conversation = (try store_testing.conversationRows(&storage, rows)).items[0];
+    const listed = (try store_core.activityPageForTesting(&storage, activity)).items[0];
+    const report = try testingSessionReportWithProfile(&storage, &tmp, answer.session.slice(), 1024 * 1024, .full);
+    defer std.testing.allocator.free(report);
+
+    try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=OFF");
+    try sqlite.exec(storage.sqliteDatabase(), "UPDATE conversation_entry SET content_id=(SELECT content_id FROM conversation_entry WHERE entry_kind=1) WHERE entry_kind=3");
+    try std.testing.expectEqual(@as(c_int, 1), c.sqlite3_changes(storage.sqliteDatabase()));
+    try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=ON");
+    try storage.close();
+    try testingStore(&storage, &tmp, std.testing.io);
+
+    try std.testing.expectEqualDeep(conversation.value.assistant.content, (try store_testing.conversationRows(&storage, rows)).items[0].value.assistant.content);
+    try std.testing.expectEqualDeep(listed.value.assistant.content, (try store_core.activityPageForTesting(&storage, activity)).items[0].value.assistant.content);
+    for ([_]protocol.ReadActivityContent{ answer, .{ .session = answer.session, .position = conversation.position, .ordinal = conversation.ordinal } }) |place| {
+        var reader: ContentReader = undefined;
+        reader.open(try storage.openActivityContent(&place));
+        defer reader.close();
+        var bytes: [16]u8 = undefined;
+        try std.testing.expectEqualStrings("visible", bytes[0..try reader.read(0, &bytes)]);
+    }
+    const again = try testingSessionReportWithProfile(&storage, &tmp, answer.session.slice(), 1024 * 1024, .full);
+    defer std.testing.allocator.free(again);
+    try std.testing.expectEqualStrings(report, again);
+}
+
 test "INS-4 missing assistant certificates respect page windows and fixed ends" {
     for ([_]bool{ false, true }) |activity| {
         var tmp = std.testing.tmpDir(.{});
