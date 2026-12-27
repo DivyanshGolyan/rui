@@ -3099,6 +3099,32 @@ class MysqlTestModulesTest(unittest.TestCase):
             (root / "src/store/tests/hub_user_0.zig").unlink()
             self.assertNotIn("~", "".join(mysql_test_modules(["src/store/hub.zig"], root)))
 
+    def test_only_distinct_direct_importers_in_the_selected_tree_count_toward_a_hub(self):
+        from select_tests import MYSQL_ALWAYS, MYSQL_HUB_IMPORTERS
+        target = "src/store/domain/action.zig"
+        users = {f"user_{i}" for i in range(MYSQL_HUB_IMPORTERS - 1)}
+        files = {"src/logic_tests.zig": "const cores = .{\n};\n", target: "pub const x = 1;",
+                 "src/store/tests/other.zig": 'const other = @import("../sqlite_tests/action.zig");',
+                 "src/store/tests/inert.zig": 'const s = "action.zig"; // @import("../domain/action.zig")\n'
+                                              '\\\\@import("../domain/action.zig")\n',
+                 "src/store/tests/embed.zig": 'const data = @embedFile("../domain/action.zig");',
+                 "src/store/tests/via.zig": 'const via = @import("user_0.zig");',
+                 "src/store/sqlite_tests/only.zig": 'const x = @import("../domain/action.zig");'}
+        for user in users:
+            files[f"src/store/tests/{user}.zig"] = ('const a = @import("../domain/action.zig");\n'
+                                                    'test { _ = @import("../domain/action.zig"); }')
+
+        def selected():
+            graph = Graph(files, files.__getitem__)
+            return select([target], "review", AVAILABLE, graph=graph, fixture_literals={},
+                          contents={target: ("", files[target])}, reach=fixture_reach.load("none"))["mysql_tests"]
+
+        full = {*MYSQL_ALWAYS, "store.domain.action."}
+        importers = {f"store.tests.{user}." for user in users}
+        self.assertEqual(selected(), sorted(full | importers))
+        files["src/store/tests/nested/last.zig"] = 'test { _ = @import("../../domain/./action.zig"); }'
+        self.assertEqual(selected(), sorted(full) + sorted("~" + name for name in importers | {"store.tests.nested.last."}))
+
     def test_the_hubs_of_the_tree(self):
         from select_tests import MYSQL_HUB_IMPORTERS, STORE_TESTS, importing_tests
         tests = {path.name: path.read_text(encoding="utf-8") for path in (ROOT / STORE_TESTS).glob("*.zig")}

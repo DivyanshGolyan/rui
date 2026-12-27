@@ -383,6 +383,32 @@ class DomainReachTest(unittest.TestCase):
                  'test "fixture" {\n    _ = a.store.engine.batches();\n}\n')
         self.assertEqual(domain_reaches(inert), {})
 
+    def test_nested_files_have_their_own_production_counts_and_relative_imports(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            domain = root / DOMAIN
+            (domain / "a").mkdir(parents=True)
+            (domain / "b/deep").mkdir(parents=True)
+            (domain / "same.zig").write_text('const e = s.engine;')
+            (domain / "a/same.zig").write_text(
+                'const e = s.engine; const one = @import("../../engine.zig");\n'
+                'const two = @import("../../engine.zig"); const local = @import("../engine.zig");\n'
+                'const S = @import("../../Store.zig"); const start = S.enter;\n'
+                'test { _ = @import("../../engine.zig"); _ = s.engine; _ = S.fence; }')
+            (domain / "b/deep/same.zig").write_text(
+                'const q = @import("../../../queue.zig"); const db = @import("../../../sqlite.zig");\n'
+                'const S = @import("../../../Store.zig"); const stop = S.fence;\n'
+                'const e = @import("../../../engine/Sqlite.zig"); const own = @import("../Store.zig");\n'
+                'const start = own.enter; // @import("../../../queue.zig")\n')
+            allowed = {("same.zig", ".engine"): 1, ("a/same.zig", '@import("../../engine.zig")'): 1,
+                       ("a/same.zig", "Store.enter"): 1, ("b/deep/same.zig", "Store.fence"): 1,
+                       ("b/deep/same.zig", '@import("../../../queue.zig")'): 1,
+                       ("b/deep/same.zig", '@import("../../../sqlite.zig")'): 1,
+                       ("b/deep/same.zig", '@import("../../../engine/Sqlite.zig")'): 1}
+            self.assertEqual(domain_violations(root, allowed), [
+                f"{DOMAIN}/a/same.zig reaches through .engine 1 times, 0 allowed; {DOMAIN_RULE}",
+                f'{DOMAIN}/a/same.zig reaches through @import("../../engine.zig") 2 times, 1 allowed; {DOMAIN_RULE}'])
+
     def test_a_new_reach_fails_naming_file_reach_and_rule(self):
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)
