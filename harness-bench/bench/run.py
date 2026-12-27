@@ -76,18 +76,22 @@ def fill(argv, values):
     return [re.sub(r'\{([a-z_]+)\}', value, word) for word in argv]
 
 
+def mount_field(path):
+    path = path.replace(b'\\', br'\134')
+    return path.replace(b' ', br'\040').replace(b'\t', br'\011').replace(b'\n', br'\012')
+
+
 def filesystem(path, mountinfo):
-    escapes = str.maketrans({' ': r'\040', '\t': r'\011', '\n': r'\012', '\\': r'\134'})
-    path = os.path.realpath(path).translate(escapes)
-    best, kind = '', None
-    for line in mountinfo.split('\n'):
+    path = mount_field(os.path.realpath(os.fsencode(path)))
+    best, kind = b'', None
+    for line in mountinfo.split(b'\n'):
         if not line:
             continue
-        fields = line.split(' ')
+        fields = line.split(b' ')
         mount = fields[4]
-        if (path == mount or path.startswith(mount.rstrip('/') + '/')) and len(mount) >= len(best):
-            best, kind = mount, fields[fields.index('-') + 1]
-    return kind
+        if (path == mount or path.startswith(mount.rstrip(b'/') + b'/')) and len(mount) >= len(best):
+            best, kind = mount, fields[fields.index(b'-') + 1]
+    return os.fsdecode(kind) if kind is not None else None
 
 
 def host_description(state_root):
@@ -95,7 +99,7 @@ def host_description(state_root):
                   if line.startswith('model name')), platform.machine())
     memory = next(int(line.split()[1]) * 1024 for line in Path('/proc/meminfo').read_text().splitlines()
                   if line.startswith('MemTotal'))
-    mountinfo = os.fsdecode(Path('/proc/self/mountinfo').read_bytes())
+    mountinfo = Path('/proc/self/mountinfo').read_bytes()
     return {'kernel': platform.release(), 'cpu': model, 'cpus': os.cpu_count(), 'memory_bytes': memory,
             'state_filesystem': filesystem(state_root, mountinfo)}
 
