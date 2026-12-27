@@ -458,12 +458,13 @@ test("a Host opened paused holds Turns until resume, and a restarted one opens p
 	}
 });
 
-function observeChildren(t: TestContext) {
+function observeChildren(t: TestContext, onLaunch?: (child: ChildProcess) => void) {
 	const children: ChildProcess[] = [];
 	const launches = channel("child_process");
 	function record(message: unknown) {
 		if (message && typeof message === "object" && "process" in message && message.process instanceof ChildProcess) {
 			children.push(message.process);
+			onLaunch?.(message.process);
 		}
 	}
 	launches.subscribe(record);
@@ -531,6 +532,26 @@ for (const when of ["before readiness", "after readiness"] as const) test(`close
 	await closing;
 	assert.deepEqual(observed, ["stdout closed", { code: 7, signal: null, restarting: false }]);
 	assert.equal(rui.close(), closing);
+});
+
+test("close from a launch observer joins the replacement even before spawn returns", { timeout: 10_000 }, async (t) => {
+	const { rui, close } = await openScripted([], []);
+	t.after(close);
+	const exits: ExitEvent[] = [];
+	rui.on("exit", (exit) => exits.push(exit));
+	const closed = new Promise<void>((resolve) => {
+		observeChildren(t, (child) => {
+			t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL"); });
+			resolve(rui.close());
+		});
+	});
+	assert.ok(rui.pid);
+	process.kill(rui.pid, "SIGKILL");
+	await closed;
+	assert.deepEqual(exits, [
+		{ code: null, signal: "SIGKILL", restarting: true },
+		{ code: 0, signal: null, restarting: false },
+	]);
 });
 
 test("a Store fence during restart still reports the replacement's exit", { timeout: 10_000 }, async (t) => {
