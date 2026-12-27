@@ -3066,6 +3066,50 @@ test "SH-193 the first claim of an offered app call wins, only for its record, a
     }.run);
 }
 
+test "a line can reuse its claim after an answer or expiry while old publications still replay" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            const start = 10_000;
+            const due = start + tool_record.default_app_wait_ms;
+            for ([_]bool{ false, true }) |expire| {
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var storage: Store = undefined;
+                var clock = std.testing.io.vtable.*;
+                clock.now = appTime(start);
+                try store_testing.testingStore(case, &storage, &tmp, .{ .userdata = std.testing.io.userdata, .vtable = &clock });
+                defer storage.close() catch unreachable;
+                var buffer: [128]u8 = undefined;
+                const call = try appCall(&storage, &tmp, "reuse", "bypass", ask_app_tool, &buffer);
+                const handle = storage.appClaimant(1).handle(1);
+                const first = (try storage.claimAppCall(call.root, &.{askDigest()}, &handle, start, .{})).?.binding;
+                const receipt = (try unit_calls.publishActionValue(&storage, &handle, "first", "progress")).accepted;
+                try std.testing.expectEqual(first.action_id, receipt.action_id);
+                if (expire) {
+                    clock.now = appTime(due);
+                    try std.testing.expect(try unit_calls.expireAppCall(&storage, due, .{}));
+                } else {
+                    try std.testing.expect((try storage.settleActionAttemptResult(first, .succeeded, .{ .value = .{ .text = "answered" }, .claimant = &handle }, .{})).kept);
+                }
+
+                const next = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                try settleCallsForTesting(&storage, &tmp, next, "second", &.{.{ .item_id = "second", .name = "ask", .encoded_call_id = "second", .decoded_call_id = "second", .encoded_arguments = "{}", .decoded_arguments = "{}" }});
+                const second = (try storage.claimAppCall(call.root, &.{askDigest()}, &handle, if (expire) due else start, .{})).?.binding;
+                try std.testing.expectEqual(next.operation_id, second.parent_operation_id);
+                const replay = (try unit_calls.publishActionValue(&storage, &handle, "first", "progress")).accepted;
+                try std.testing.expect(replay.replayed);
+                try std.testing.expectEqual(first.action_id, replay.action_id);
+                try std.testing.expectEqual(receipt.ordinal, replay.ordinal);
+                try std.testing.expectEqual(second.action_id, (try unit_calls.publishActionValue(&storage, &handle, "second", "progress")).accepted.action_id);
+                var read: @import("../../action_read.zig").Read = undefined;
+                try storage.readAction(&.{ .session = try .from(call.root), .action_id = first.action_id }, &read);
+                try std.testing.expectEqualStrings(if (expire) "indeterminate" else "succeeded", read.status.resolved.resolution.code.slice());
+                try std.testing.expectEqualStrings(if (expire) "The app claimed this call but did not answer within 15 minutes." else "answered", read.status.resolved.window.text.slice());
+            }
+        }
+    }.run);
+}
+
 test "SH-194 a claimed call ends indeterminate when its line closes, after a Host start, or at its wait; other lines' claims stay" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
