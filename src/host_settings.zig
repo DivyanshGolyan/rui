@@ -3046,6 +3046,26 @@ test "Host settings every secret vacancy erases all stored copies" {
 }
 
 pub const testing = if (@import("builtin").is_test) struct {
+    pub fn writeMcpStdioConfig(arena: std.mem.Allocator, command: []const u8, cwd: ?[]const u8, out: *std.Io.Writer) !void {
+        const proc = try arena.create(McpStdio);
+        proc.* = .{};
+        try proc.command.set(command);
+        if (cwd) |bytes| {
+            proc.cwd = .{};
+            try proc.cwd.?.text.set(bytes);
+        }
+        try writeMcp(&.{ .stdio = proc }, out);
+    }
+
+    pub fn expectMcpStdioConfig(arena: std.mem.Allocator, config: std.json.Value, command: []const u8, cwd_json: ?[]const u8) !void {
+        const proc = config.object.get("stdio").?.object;
+        try std.testing.expectEqualStrings(command, proc.get("command").?.string);
+        if (cwd_json) |expected| {
+            const sent = proc.get("cwd") orelse return error.TestExpectedDirectory;
+            try std.testing.expectEqualStrings(expected, try std.json.Stringify.valueAlloc(arena, sent, .{}));
+        } else try std.testing.expect(!proc.contains("cwd"));
+    }
+
     pub fn secretVacancyAllocationFailures(gpa: std.mem.Allocator) !void {
         var seed: VacancyWitness.Releases = .{ .child = std.testing.allocator };
         var operation: VacancyWitness.Releases = .{ .child = gpa };

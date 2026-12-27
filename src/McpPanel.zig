@@ -580,31 +580,21 @@ const Driver = struct {
     }
     fn openStdio(self: *Driver, cwd: ?[]const u8) !void {
         const a = self.arena.allocator();
-        const server = try a.create(settings.McpStdio);
-        server.* = .{};
-        try server.command.set("helper");
-        if (cwd) |path| {
-            server.cwd = .{};
-            try server.cwd.?.text.set(path);
-        }
         var reply: std.Io.Writer.Allocating = .init(a);
         try reply.writer.writeAll("{\"servers\":[" ++ local[0 .. local.len - 1] ++ ",\"tool_names\":[\"readDocs\"],\"config\":");
-        try settings.writeMcp(&.{ .stdio = server }, &reply.writer);
+        try settings.testing.writeMcpStdioConfig(a, "helper", cwd, &reply.writer);
         try reply.writer.writeAll("}]}");
         self.start();
         self.page.receive("{\"servers\":[" ++ local ++ "]}");
         try self.keys("\r");
         self.page.receive(reply.written());
     }
-    fn expectStdioUpdate(self: *Driver, command: []const u8, cwd: ?[]const u8) !void {
+    fn expectStdioUpdate(self: *Driver, command: []const u8, cwd_json: ?[]const u8) !void {
         const a = self.arena.allocator();
         const update = try std.json.parseFromSliceLeaky(std.json.Value, a, self.sent.?, .{});
         try std.testing.expectEqualStrings("update", update.object.get("operation").?.string);
         try std.testing.expectEqualStrings("local", update.object.get("name").?.string);
-        const proc = update.object.get("config").?.object.get("stdio").?.object;
-        try std.testing.expectEqualStrings(command, proc.get("command").?.string);
-        const sent = if (proc.get("cwd")) |value| try std.json.Stringify.valueAlloc(a, value, .{}) else null;
-        try std.testing.expectEqualDeep(cwd, sent);
+        try settings.testing.expectMcpStdioConfig(a, update.object.get("config").?, command, cwd_json);
     }
     fn deinit(self: *Driver) void {
         self.page.close();
