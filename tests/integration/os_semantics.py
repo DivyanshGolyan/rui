@@ -262,6 +262,18 @@ def physical_footprint_peak(pid):
     return int(re.search(r"^\s*phys_footprint_peak: (\d+) B$", report, re.M).group(1))
 
 
+def footprint_snapshots(pid):
+    snapshots = {}
+    for tool, args in (("heap", ("--noContent", "-s")), ("vmmap", ("-summary",))):
+        try:
+            report = subprocess.run(["/usr/bin/" + tool, *args, str(pid)], stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT, text=True, errors="replace", timeout=5, check=True)
+            snapshots[tool] = {"status": "observed", "report": report.stdout}
+        except (OSError, subprocess.SubprocessError) as error:
+            snapshots[tool] = {"status": "unavailable", "error": str(error)}
+    return snapshots
+
+
 def launch_records(pid):
     if not _module.PROC_FS:
         return None

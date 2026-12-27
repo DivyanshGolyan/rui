@@ -97,6 +97,116 @@ class H2Peer:
             self.client.send_data(stream, json.dumps(body).encode(), end_stream=complete)
 
 
+class TimedPeer(H2Peer):
+    def __init__(self):
+        super().__init__()
+        self.now = 0
+        self.deltas = {}
+
+    def monotonic_ns(self):
+        return self.now
+
+    def settimeout(self, timeout):
+        self.timeout = timeout
+
+    def recv(self, size):
+        data = super().recv(size)
+        if data:
+            return data
+        self.now += round(self.timeout * 1_000_000_000)
+        raise TimeoutError
+
+    def sendall(self, data):
+        super().sendall(data)
+        for stream, body in self.received.items():
+            sent = self.deltas.setdefault(stream, [])
+            count = body.count(b'"type":"response.output_text.delta"')
+            sent.extend([self.now] * (count - len(sent)))
+
+
+class ChurnTests(unittest.TestCase):
+    def test_only_paced_shapes_spread_the_deltas_over_six_seconds_after_all_arrivals(self):
+        for paced in (False, True):
+            with self.subTest(paced=paced), h2_fixture.Endpoint(None, 2, sse=True, observed_shape=True) as endpoint:
+                peer = TimedPeer()
+                endpoint.clock = peer
+                if paced:
+                    endpoint.delta_interval_ns = 125_000_000
+
+                def exchange():
+                    peer.request(1, "first")
+                    yield
+                    self.assertFalse(peer.received)
+                    peer.now += 9_000_000_000
+                    peer.request(3, "second")
+                    yield
+
+                peer.run(endpoint, exchange())
+                self.assertCountEqual(peer.ended, [1, 3])
+                expected = [9_000_000_000 + (tick * 125_000_000 if paced else 0) for tick in range(1, 49)]
+                for stream, text in ((1, "first"), (3, "second")):
+                    self.assertEqual(peer.deltas[stream], expected)
+                    self.assertEqual(peer.received[stream], h2_fixture.observed_shape_sse(stream, text)[0])
+                if paced:
+                    self.assertEqual(endpoint.delta_times_ns, [tuple(at - 9_000_000_000 for at in expected)])
+
+    def test_a_blocked_final_delta_counts_against_delivery_but_the_trailer_does_not(self):
+        class BlockedWrite(TimedPeer):
+            def sendall(self, data):
+                super().sendall(data)
+                if self.ended:
+                    self.now += 9_000_000_000
+                elif len(self.deltas.get(1, ())) == 48:
+                    self.now += 3_000_000_000
+
+        with h2_fixture.Endpoint(None, 1, sse=True, observed_shape=True) as endpoint:
+            peer = BlockedWrite()
+            endpoint.clock = peer
+            endpoint.delta_interval_ns = 125_000_000
+            peer.request(1, "slow")
+            peer.run(endpoint, iter(()))
+            self.assertEqual(peer.ended, [1])
+            self.assertEqual(endpoint.delta_times_ns[0][-1], 9_000_000_000)
+
+    def test_reset_leaves_the_paced_sibling_running_without_a_full_cohort_receipt(self):
+        class ResetPeer(TimedPeer):
+            def sendall(self, data):
+                super().sendall(data)
+                if len(self.deltas.get(1, ())) == 1 and not endpoint.resets:
+                    self.client.reset_stream(1)
+
+        with h2_fixture.Endpoint(None, 2, sse=True, observed_shape=True) as endpoint:
+            peer = ResetPeer()
+            endpoint.clock = peer
+            endpoint.delta_interval_ns = 125_000_000
+            peer.request(1, "reset")
+            peer.request(3, "survivor")
+            peer.run(endpoint, iter(()))
+            self.assertEqual(peer.ended, [3])
+            self.assertEqual(endpoint.resets, [1])
+            self.assertEqual(len(peer.deltas[3]), 48)
+            self.assertFalse(endpoint.delta_times_ns)
+
+    def test_each_delta_and_peak_must_qualify_in_its_own_wave(self):
+        paced = [i * 125_000_000 for i in range(1, 49)]
+        peaks = [25_000_000] * 20
+        deliveries = [paced] * 20
+        transport.check_churn(deliveries, peaks)
+        transport.check_churn([[elapsed + 124_999_999 for elapsed in paced]] * 20, peaks)
+        for wave in (0, 9, 19):
+            for peak in (25_000_001, None):
+                with self.subTest(wave=wave, peak=peak), self.assertRaises(AssertionError):
+                    transport.check_churn(deliveries, peaks[:wave] + [peak] + peaks[wave + 1:])
+            for times in (None, [], paced[:-1], [10_000_000] * 48, paced[:-1] + [9_000_000_000],
+                          paced[:-1] + [5_999_999_999], paced[:-1] + [6_125_000_000],
+                          paced[:10] + [paced[11]] + paced[11:]):
+                with self.subTest(wave=wave, times=times), self.assertRaises(AssertionError):
+                    transport.check_churn(deliveries[:wave] + [times] + deliveries[wave + 1:], peaks)
+        for waves, readings in ((deliveries[:-1], peaks), (deliveries, peaks[:-1])):
+            with self.assertRaises(AssertionError):
+                transport.check_churn(waves, readings)
+
+
 class StreamLifetimeTests(unittest.TestCase):
     def test_matching_stream_numbers_have_independent_lifetimes(self):
         with h2_fixture.Endpoint(None, 2, sse=True) as endpoint:
@@ -272,6 +382,13 @@ class RoundTripHistoryTests(unittest.TestCase):
                 )
                 del reasoning["created_by"]
                 histories[index] = [*request["input"][1:], reasoning, message]
+
+    def test_independent_histories_require_distinct_sessions(self):
+        first, second = self.sessions
+        streams = [(address, stream, text, body.replace(second.encode(), first.encode()))
+                   for address, stream, text, body in self.streams]
+        with self.assertRaises(AssertionError):
+            transport.assert_round_trip_history(streams, 2, 3, self.answers, [first, first])
 
     def test_ci_82_round_trip_history_oracle_rejects_corruption(self):
         transport.assert_round_trip_history(self.streams, 2, 3, self.answers, self.sessions)

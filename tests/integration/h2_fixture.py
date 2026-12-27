@@ -3,6 +3,7 @@ import os_semantics
 import socketserver
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass
 from typing import NamedTuple
 
@@ -17,6 +18,9 @@ import fixture_socket
 import host_process
 import model_fixture as dispatch
 from product_defaults import compaction_trigger
+
+
+SHAPE_DELTAS = 48
 
 
 class NamedAnswer(NamedTuple):
@@ -38,6 +42,37 @@ class Reply:
     release: threading.Event | None = None
     prefix: int = 0
     sent: threading.Event | None = None
+    remaining_batches: deque[bytes] | None = None
+
+
+class DeltaWave:
+    def __init__(self, server):
+        self.server = server
+        self.sent_ns = []
+        self.next_ns = None
+
+    def after_write(self, streams):
+        replies = [work for work in streams.values() if isinstance(work, Reply) and work.remaining_batches]
+        if not replies or any(work.body for work in replies):
+            return None
+        now = self.server.clock.monotonic_ns()
+        if self.next_ns is None:
+            self.sent_ns.append(now)
+            if len(self.sent_ns) <= SHAPE_DELTAS:
+                interval = self.server.delta_interval_ns
+                self.next_ns = self.sent_ns[0] + len(self.sent_ns) * interval
+                if self.next_ns <= now:
+                    self.next_ns = now + interval
+            elif len(replies) == self.server.population:
+                offsets = tuple(at - self.sent_ns[0] for at in self.sent_ns[1:])
+                with self.server.lock:
+                    self.server.delta_times_ns.append(offsets)
+        if self.next_ns is not None and now < self.next_ns:
+            return (self.next_ns - now) / 1_000_000_000
+        for reply in replies:
+            reply.body = reply.remaining_batches.popleft()
+        self.next_ns = None
+        return 0
 
 
 class Endpoint(socketserver.ThreadingTCPServer):
@@ -63,6 +98,9 @@ class Endpoint(socketserver.ThreadingTCPServer):
         self.early_protocol_error = early_protocol_error
         self.eager_sse = eager_sse
         self.observed_shape = observed_shape
+        self.delta_interval_ns = None
+        self.delta_times_ns = []
+        self.clock = time
         self.answers = {}
         self.models = None
         self.catalog = None
@@ -109,7 +147,7 @@ class Endpoint(socketserver.ThreadingTCPServer):
 
 
 def observed_shape_answer(text):
-    return "x" * (48 * 32 - len(text)) + text
+    return "x" * (SHAPE_DELTAS * 32 - len(text)) + text
 
 
 def observed_shape_sse(stream, text):
@@ -135,7 +173,7 @@ def observed_shape_sse(stream, text):
         delta = {"type": "response.output_text.delta", "item_id": f"message-{stream}",
                  "output_index": 1, "content_index": 0, "delta": answer[index:index + 32]}
         deltas.append(padded(delta, delta, "obfuscation", 218))
-    assert len(deltas) == 48
+    assert len(deltas) == SHAPE_DELTAS
     completed = events[-1]
     completed["response"]["metadata"] = {}
     padded(completed, completed["response"]["metadata"], "synthetic_padding", 39_316)
@@ -149,12 +187,14 @@ def assert_observed_shape_work(payload):
     events = [json.loads(value) for value in values]
     expected = ["response.created", "response.in_progress", "response.output_item.added",
                 "response.output_item.done", "response.output_item.added"]
-    expected += ["response.output_text.delta"] * 48
+    deltas = slice(len(expected), len(expected) + SHAPE_DELTAS)
+    expected += ["response.output_text.delta"] * SHAPE_DELTAS
     expected += ["response.output_item.done", "response.completed"]
     assert [event["type"] for event in events] == expected, "shape per-stream event sequence"
-    for index, size in [(0, 37_217), (1, 37_221), (54, 39_316)]:
+    for index, size in [(0, 37_217), (1, 37_221), (-1, 39_316)]:
         assert len(values[index]) == size, "shape lifecycle bytes"
-    assert all(len(value) == 218 for value in values[5:53]), "shape delta bytes"
+    assert all(len(value) == 218 for value in values[deltas]), "shape delta bytes"
+    return records[:deltas.start], records[deltas], records[deltas.stop:]
 
 
 class StreamHandler(socketserver.BaseRequestHandler):
@@ -183,6 +223,7 @@ class StreamHandler(socketserver.BaseRequestHandler):
     def exchange(self, conn, streams):
         sock = self.request
         arrivals = 0
+        wave = None
         isolation_target = None
         polling = False
 
@@ -307,6 +348,8 @@ class StreamHandler(socketserver.BaseRequestHandler):
                         return
                     cohort = [(stream, post.text) for stream, post in streams.items()
                               if isinstance(post, WaitingPost) and stream not in resets]
+                    if self.server.delta_interval_ns is not None:
+                        wave = DeltaWave(self.server)
                     for index, (stream, text) in enumerate(cohort):
                         if self.server.isolation:
                             conn.send_headers(stream, [(":status", "200"), ("content-type", "text/event-stream")])
@@ -343,8 +386,16 @@ class StreamHandler(socketserver.BaseRequestHandler):
 
             if terminated:
                 return
-            polling = self.flush(conn, streams, isolation_target)
-            sock.settimeout(0.05 if polling else 45)
+            while True:
+                polling = self.flush(conn, streams, isolation_target)
+                delay = wave.after_write(streams) if wave is not None else None
+                if delay != 0:
+                    break
+            if delay is None:
+                sock.settimeout(0.05 if polling else 45)
+            else:
+                sock.settimeout(delay)
+                polling = True
 
     def answer_models(self, conn, stream_id, headers):
         is_catalog = headers[b":path"] == b"/api.json"
@@ -369,7 +420,7 @@ class StreamHandler(socketserver.BaseRequestHandler):
         if self.server.observed_shape:
             payload, answer = observed_shape_sse(stream, text)
             assert answer.encode() == self.server.answers[text]
-            assert_observed_shape_work(payload)
+            opening, deltas, closing = assert_observed_shape_work(payload)
         else:
             payload, _, _ = dispatch.sse_answer(
                 f"response-{stream}", f"reasoning-{stream}",
@@ -389,6 +440,10 @@ class StreamHandler(socketserver.BaseRequestHandler):
                 self.server.held_prefix_bytes += prefix
                 self.server.held_prefixes[text] = prefix
             return Reply(payload, self.server.release, prefix)
+        if self.server.observed_shape and self.server.delta_interval_ns is not None:
+            remaining_batches = deque(delta + b"\n\n" for delta in deltas)
+            remaining_batches.append(b"\n\n".join(closing))
+            return Reply(b"\n\n".join(opening) + b"\n\n", remaining_batches=remaining_batches)
         return Reply(payload)
 
     def flush(self, conn, streams, isolation_target):
@@ -418,13 +473,14 @@ class StreamHandler(socketserver.BaseRequestHandler):
                 else:
                     polling = True
                     held = held or work.release is self.server.release
+            final_batch = not work.remaining_batches and stream != isolation_target
             available = work.prefix if work.release is not None else len(work.body)
             while available:
                 credit = min(conn.local_flow_control_window(stream), conn.max_outbound_frame_size, available)
                 if credit <= 0:
                     blocked = True
                     break
-                end = credit == len(work.body) and stream != isolation_target
+                end = final_batch and credit == len(work.body)
                 conn.send_data(stream, work.body[:credit], end_stream=end)
                 work.body = work.body[credit:]
                 available -= credit
@@ -432,7 +488,7 @@ class StreamHandler(socketserver.BaseRequestHandler):
                     completed.append(work.sent)
             if work.release is not None:
                 work.prefix = available
-            if not work.body and stream != isolation_target:
+            if final_batch and not work.body:
                 with self.server.lock:
                     del streams[stream]
         outgoing = conn.data_to_send()
