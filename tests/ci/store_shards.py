@@ -361,6 +361,8 @@ def run_shards(binary, arguments, limits, mode, environ, output=None, *, stop=No
     started = time.monotonic()
     record = environ.get(live_engines.MYSQL_RECORD)
     scoped = bool(environ.get("RUI_UNIT_ONLY") or environ.get("RUI_UNIT_NAMES"))
+    if mode == "measure" and scoped:
+        raise ValueError("measurement requires a complete unit root. Unset RUI_UNIT_ONLY and RUI_UNIT_NAMES.")
     scoped_mysql = scoped and mode == "run" and bool(environ.get(live_engines.MYSQL_SOCKET))
     count = limits.shards if mode in ("run", "native") else 1
     if scoped and mode in ("run", "native"):

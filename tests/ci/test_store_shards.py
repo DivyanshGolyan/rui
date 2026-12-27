@@ -827,16 +827,43 @@ class LauncherTest(unittest.TestCase):
             self.assertIn(f"Native shard {index + 1}/{workers}: 1 passed, 0 skipped", output.getvalue())
         self.assertRegex(output.getvalue(), rf"native wall: [0-9.]+s; \d+ tests across {workers} processes")
 
+    def test_scoped_measurement_leaves_the_timing_file_untouched(self):
+        output = self.directory / "times.json"
+        previous = b'{"store.test.one": 1, "store.test.two": 2, "native.test.other": 3}\n'
+        names = self.directory / "names"
+        names.write_bytes(names_file(["store.test.one"]))
+        self.script("print('1/1 store.test.one...OK')\n")
+        with self.subTest("names file"):
+            output.write_bytes(previous)
+            record = self.directory / "record"
+            proof = self.previous_acceptance(record)
+            accepted = proof.read_bytes()
+            result = self.cli(record, "measure", self.binary, "--output", output, RUI_UNIT_NAMES=str(names))
+            self.assertEqual(output.read_bytes(), previous)
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertIn("RUI_UNIT_NAMES", result.stderr)
+            self.assertEqual(proof.read_bytes(), accepted)
+        with self.subTest("prefix"):
+            output.write_bytes(previous)
+            with self.assertRaisesRegex(ValueError, "RUI_UNIT_ONLY"):
+                shards.run(self.binary, [], 30, "measure", {"RUI_UNIT_ONLY": "store.test.one"}, output)
+            self.assertEqual(output.read_bytes(), previous)
+
     def test_measurement_writes_only_complete_passing_inventory(self):
         output = self.directory / "times.json"
+        output.write_text(json.dumps({"store.test.old": 1, "native.test.other": 3}))
         self.script("print('1/2 store.test.one...OK\\n2/2 store.test.two...OK')\n")
         with patch("builtins.print"):
             self.assertEqual(shards.run(self.binary, [], 30, "measure", os.environ, output), 0)
-        self.assertEqual(set(json.loads(output.read_text())), {"store.test.one", "store.test.two"})
+        measured = json.loads(output.read_text())
+        self.assertEqual(set(measured), {"store.test.one", "store.test.two", "native.test.other"})
+        self.assertEqual(measured["native.test.other"], 3)
         self.script("print('1/1 store.test.skip...SKIP')\n")
         with patch("builtins.print"):
             self.assertEqual(shards.run(self.binary, [], 30, "measure", os.environ, output), 0)
-        self.assertEqual(set(json.loads(output.read_text())), {"store.test.skip"})
+        measured = json.loads(output.read_text())
+        self.assertEqual(set(measured), {"store.test.skip", "native.test.other"})
+        self.assertEqual(measured["native.test.other"], 3)
 
     def test_write_times_replaces_only_the_measured_root(self):
         output = self.directory / "times.json"
