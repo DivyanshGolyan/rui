@@ -5783,8 +5783,8 @@ test "Overview wheel takes over an Archived restoration before the saved selecti
 }
 
 test "Overview wheel before a tab switch cannot scroll retained Archived chats" {
-    for ([_]enum { queued, applied, settled, queued_again }{ .queued, .applied, .settled, .queued_again }) |timing| {
-        errdefer std.debug.print("switch after {s}\n", .{@tagName(timing)});
+    for ([_]enum { queued, applied, settled, queued_again }{ .queued, .applied, .settled, .queued_again }) |switched| {
+        errdefer std.debug.print("switch after {s}\n", .{@tagName(switched)});
         const rig = try Wheel.start(view.max_rows + 8);
         defer rig.close();
         const overview = rig.overview;
@@ -5795,12 +5795,12 @@ test "Overview wheel before a tab switch cannot scroll retained Archived chats" 
         _ = try rig.settle();
         try Wheel.expectChat(rig, "x00000");
         _ = try overview.event(.{ .clicked = .{ .target = .sessions } });
-        if (timing != .queued) {
+        if (switched != .queued) {
             try Wheel.scroll(rig, .wheel_down, 1);
             try Wheel.expectChat(rig, "m00003");
-            if (timing != .applied) try Wheel.deliverTick(rig);
+            if (switched != .applied) try Wheel.deliverTick(rig);
         }
-        if (timing == .queued or timing == .queued_again) try Wheel.turn(rig, .wheel_down, 40, 4, null);
+        if (switched == .queued or switched == .queued_again) try Wheel.turn(rig, .wheel_down, 40, 4, null);
         _ = try overview.event(.{ .clicked = .{ .target = .archived } });
         try Wheel.expectChat(rig, "x00000");
         try Wheel.deliverTick(rig);
