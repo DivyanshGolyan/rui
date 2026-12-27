@@ -719,14 +719,14 @@ test "Session mail claimed Message reply completes archive while the child endin
             const page = try discoverResults(&storage);
             try std.testing.expectEqual(1, page.len);
             try std.testing.expectEqual(target, page.targets[0]);
-            try testing.exec(&storage, "UPDATE session SET import_id=1,import_source_system='pi-durable',import_source_version='1.6.0',import_source_id='held',import_transcript_version=1,import_next_ordinal=0 WHERE session_ref=?1", .{parent.slice()});
+            try testing.exec(&storage, "UPDATE session SET import_source_system='pi-durable',import_source_version='1.6.0',import_source_id='held',import_transcript_version=1,import_next_ordinal=0 WHERE session_ref=?1", .{parent.slice()});
             {
                 var idle: Idle = .{ .lane = storage.testingLane() };
                 try idle.open(&storage);
                 defer idle.close();
                 try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM pending_child_result WHERE delivered IS NULL", .{}));
                 try std.testing.expect(!try idle.moves());
-                try testing.exec(&storage, "UPDATE session SET import_id=NULL,import_source_system=NULL,import_source_version=NULL,import_source_id=NULL,import_transcript_version=NULL,import_next_ordinal=NULL WHERE session_ref=?1", .{parent.slice()});
+                try testing.exec(&storage, "UPDATE session SET import_source_system=NULL,import_source_version=NULL,import_source_id=NULL,import_transcript_version=NULL,import_next_ordinal=NULL WHERE session_ref=?1", .{parent.slice()});
                 _ = idle.lane.takeMailNotice();
                 try std.testing.expect(!try idle.moves());
                 try idle.writeUnrelated("after the import");

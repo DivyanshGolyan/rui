@@ -240,7 +240,7 @@ pub const Positive = statement_inputs.Positive;
 
 pub fn sessionHeadColumnsOf(comptime session: []const u8) []const u8 {
     return session ++ ".session_ref," ++ session ++ ".workspace_key," ++ session ++ "_state.next_position," ++ session ++ "_state.detail," ++
-        session ++ ".provider," ++ session ++ ".import_id IS NOT NULL AND " ++ session ++ ".import_sealed_at IS NULL AS importing";
+        session ++ ".provider," ++ session ++ ".import_source_system IS NOT NULL AND " ++ session ++ ".import_sealed_at IS NULL AS importing";
 }
 
 pub const session_head_columns = sessionHeadColumnsOf("s");

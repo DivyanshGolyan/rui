@@ -10,7 +10,7 @@ pub fn importingSql(comptime session_ref: []const u8) []const u8 {
 }
 
 pub fn importOpenSql(comptime session: []const u8) []const u8 {
-    return session ++ ".import_id IS NOT NULL AND " ++ session ++ ".import_sealed_at IS NULL";
+    return session ++ ".import_source_system IS NOT NULL AND " ++ session ++ ".import_sealed_at IS NULL";
 }
 
 pub const Step = struct {
@@ -41,7 +41,7 @@ pub const Step = struct {
 
 const next_item = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT EXISTS(SELECT 1 FROM session WHERE session_ref=?1 AND import_id=?2 AND import_next_ordinal=?3 AND import_sealed_at IS NULL) AS fits",
+    .sql = "SELECT EXISTS(SELECT 1 FROM session WHERE session_ref=?1 AND birth_id=?2 AND import_next_ordinal=?3 AND import_sealed_at IS NULL) AS fits",
     .Args = struct { session: []const u8, import_id: u64, ordinal: u64 },
     .Row = struct { fits: bool },
     .cardinality = .one,
@@ -50,7 +50,7 @@ const next_item = rsql.Read(.{
 const advance = rsql.Write(.{
     .loop_debt = true,
     .sql = "UPDATE session SET import_next_ordinal=?3+CASE WHEN ?4 IS NULL THEN 1 WHEN EXISTS(SELECT 1 FROM action_operation o WHERE o.session_ref=@session(?2) AND o.parent_operation_id=?4 AND o.resolution_code IS NULL) THEN 0 ELSE 1 END " ++
-        "WHERE import_id=?1 AND session_ref=@session(?2) AND import_next_ordinal=?3 AND import_sealed_at IS NULL",
+        "WHERE birth_id=?1 AND session_ref=@session(?2) AND import_next_ordinal=?3 AND import_sealed_at IS NULL",
     .Args = struct { import_id: u64, session: rsql.SessionHead, landed: u64, operation: ?u64 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
@@ -98,13 +98,13 @@ pub const BeginAnswer = union(enum) {
     refused: Refusal,
 };
 
-const ImportSession = struct { session: rsql.SessionHead, has_input: bool, next_import_id: rsql.Positive };
+const ImportSession = struct { session: rsql.SessionHead, has_input: bool, import_id: rsql.Positive };
 const session_facts = SessionFacts();
 fn SessionFacts() type {
     return rsql.Read(.{
         .sql = "SELECT " ++ rsql.session_head_columns ++ "," ++
             "(EXISTS(SELECT 1 FROM admission a WHERE a.session_ref=s.session_ref) OR " ++ @import("session_obligation.zig").hasChildrenSql() ++ ") AS has_input," ++
-            "(SELECT COALESCE(MAX(import_id),0)+1 FROM session) AS next_import_id " ++
+            "s.birth_id AS import_id " ++
             "FROM session s LEFT JOIN session_state s_state ON s_state.session_ref=s.session_ref WHERE s.session_ref=?1",
         .Args = struct { session: []const u8 },
         .Row = ImportSession,
@@ -113,7 +113,7 @@ fn SessionFacts() type {
 }
 
 const by_source = rsql.Read(.{
-    .sql = "SELECT import_id,session_ref=?3 AS same_session,import_source_version=?4 AND import_transcript_version=?5 AS same_format,import_next_ordinal AS next_ordinal,import_sealed_at IS NOT NULL AS sealed " ++
+    .sql = "SELECT birth_id AS import_id,session_ref=?3 AS same_session,import_source_version=?4 AND import_transcript_version=?5 AS same_format,import_next_ordinal AS next_ordinal,import_sealed_at IS NOT NULL AS sealed " ++
         "FROM session WHERE import_source_system=?1 AND import_source_id=?2",
     .Args = struct { system: []const u8, id: []const u8, session: []const u8, version: []const u8, transcript_version: u32 },
     .Row = Bound,
@@ -121,7 +121,7 @@ const by_source = rsql.Read(.{
 });
 
 const by_session = rsql.Read(.{
-    .sql = "SELECT import_id,1 AS same_session,1 AS same_format,import_next_ordinal AS next_ordinal,import_sealed_at IS NOT NULL AS sealed FROM session WHERE session_ref=?1 AND import_id IS NOT NULL",
+    .sql = "SELECT birth_id AS import_id,1 AS same_session,1 AS same_format,import_next_ordinal AS next_ordinal,import_sealed_at IS NOT NULL AS sealed FROM session WHERE session_ref=?1 AND import_source_system IS NOT NULL",
     .Args = struct { session: []const u8 },
     .Row = Bound,
     .cardinality = .optional,
@@ -140,9 +140,9 @@ const Bound = struct {
 };
 
 const insert = rsql.Write(.{
-    .sql = "UPDATE session SET import_id=?1,import_source_system=?3,import_source_version=?4,import_source_id=?5,import_transcript_version=?6," ++
-        "import_next_ordinal=0 WHERE session_ref=@session(?2) AND import_id IS NULL",
-    .Args = struct { import_id: u64, session: rsql.SessionHead, system: []const u8, version: []const u8, id: []const u8, transcript_version: u32 },
+    .sql = "UPDATE session SET import_source_system=?2,import_source_version=?3,import_source_id=?4,import_transcript_version=?5," ++
+        "import_next_ordinal=0 WHERE session_ref=@session(?1) AND import_source_system IS NULL",
+    .Args = struct { session: rsql.SessionHead, system: []const u8, version: []const u8, id: []const u8, transcript_version: u32 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
@@ -187,8 +187,8 @@ pub const Begin = struct {
         }
         if (t.session_bound != null) return .{ .done = .{ .refused = .session_holds_other_source } };
         if (found.has_input) return .{ .done = .{ .refused = .session_not_fresh } };
-        t.import_id = found.next_import_id.get();
-        r.write(insert, .{ .import_id = t.import_id, .session = found.session, .system = input.source.system, .version = input.source.version, .id = input.source.id, .transcript_version = input.transcript_version });
+        t.import_id = found.import_id.get();
+        r.write(insert, .{ .session = found.session, .system = input.source.system, .version = input.source.version, .id = input.source.id, .transcript_version = input.transcript_version });
         return .commit;
     }
 
@@ -208,7 +208,7 @@ const seal_facts = rsql.Read(.{
     .sql = "SELECT " ++ rsql.sessionHeadColumnsOf("session") ++ ",import_next_ordinal AS next_ordinal,import_sealed_at IS NOT NULL AS sealed," ++
         "EXISTS(SELECT 1 FROM model_call c @index(model_call_import_ordinal) WHERE c.session_ref=session.session_ref AND c.import_ordinal=session.import_next_ordinal " ++
         "AND (c.resolved_at IS NULL OR EXISTS(SELECT 1 FROM action_operation o WHERE o.session_ref=c.session_ref AND o.parent_operation_id=c.operation_id AND o.resolution_code IS NULL))) AS item_unfinished " ++
-        "FROM session LEFT JOIN session_state session_state ON session_state.session_ref=session.session_ref WHERE import_id=?1",
+        "FROM session LEFT JOIN session_state session_state ON session_state.session_ref=session.session_ref WHERE birth_id=?1 AND import_source_system IS NOT NULL",
     .Args = struct { import_id: u64 },
     .Row = struct { session: rsql.SessionHead, next_ordinal: u64, sealed: bool, item_unfinished: bool },
     .cardinality = .optional,
@@ -232,7 +232,7 @@ pub const SealFacts = struct {
 };
 
 const seal = rsql.Write(.{
-    .sql = "UPDATE session SET import_sealed_at=@now WHERE import_id=?1 AND session_ref=@session(?2) AND import_next_ordinal=?3 AND import_sealed_at IS NULL",
+    .sql = "UPDATE session SET import_sealed_at=@now WHERE birth_id=?1 AND session_ref=@session(?2) AND import_next_ordinal=?3 AND import_sealed_at IS NULL",
     .Args = struct { import_id: u64, session: rsql.SessionHead, items: u64 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.SelectionChanged } },
 });

@@ -439,8 +439,8 @@ const written_tables = blk: {
             .checks = &.{
                 r.of("workspace_key>0 AND workspace_key<=created_seq", .{}),
                 r.of("parent_ref IS NULL OR parent_ref<>session_ref", .{}),
-                r.of("(import_id IS NULL AND import_source_system IS NULL AND import_source_version IS NULL AND import_source_id IS NULL AND import_transcript_version IS NULL AND import_next_ordinal IS NULL AND import_sealed_at IS NULL) OR " ++
-                    "(import_id IS NOT NULL AND import_source_system IS NOT NULL AND import_source_version IS NOT NULL AND import_source_id IS NOT NULL AND import_transcript_version IS NOT NULL AND import_next_ordinal IS NOT NULL)", .{}),
+                r.of("(import_source_system IS NULL AND import_source_version IS NULL AND import_source_id IS NULL AND import_transcript_version IS NULL AND import_next_ordinal IS NULL AND import_sealed_at IS NULL) OR " ++
+                    "(import_source_system IS NOT NULL AND import_source_version IS NOT NULL AND import_source_id IS NOT NULL AND import_transcript_version IS NOT NULL AND import_next_ordinal IS NOT NULL)", .{}),
             },
             .foreign_keys = &.{
                 references("parent_ref", "session", session_reference),

@@ -74,6 +74,11 @@ fn importBindsOneFreshSessionPerSource(case: *store_testing.Case) !void {
     try std.testing.expectEqual(history_import.SealAnswer.sealed, try storage.sealHistoryImport(first.import_id, 0, .{}));
     try std.testing.expectEqual(history_import.SealAnswer.import_not_found, try storage.sealHistoryImport(second.import_id + 1, 0, .{}));
     try std.testing.expectEqual(history_import.Begun{ .import_id = first.import_id, .next_ordinal = 0, .sealed = true }, try begun(try storage.beginHistoryImport(session.slice(), source, 1, .{})));
+
+    try store_testing.withoutForeignKeys(&storage, "DELETE FROM session WHERE session_ref=?1", .{other.slice()});
+    const later = try configure(&storage, "import-later");
+    try std.testing.expect((try begun(try storage.beginHistoryImport(later.slice(), second_source, 1, .{}))).import_id != second.import_id);
+    try std.testing.expectEqual(history_import.SealAnswer.import_not_found, try storage.sealHistoryImport(second.import_id, 0, .{}));
 }
 
 test "an import binds one fresh Session per source, resumes there and seals once every item landed" {
@@ -162,12 +167,12 @@ fn sealHandsToHomeLaneAndSealsOnce(case: *store_testing.Case) !void {
     defer storage.close() catch unreachable;
     const session = try store_testing.configureTestSessionHomedOn(&storage, 1, 2, "seal-route");
     const imported = try begun(try storage.beginHistoryImport(session.slice(), source, 1, .{}));
-    try store_testing.exec(&storage, "UPDATE session SET import_next_ordinal=3 WHERE import_id=?1", .{imported.import_id});
+    try store_testing.exec(&storage, "UPDATE session SET import_next_ordinal=3 WHERE birth_id=?1", .{imported.import_id});
     const lane = storage.testingLane();
     lane.count = 2;
     try std.testing.expectEqual(history_import.SealAnswer.import_not_found, try storage.sealHistoryImport(imported.import_id + 1, 0, .{}));
     try std.testing.expectError(error.SessionOutsideLane, storage.sealHistoryImport(imported.import_id, 3, .{}));
-    const sealed = "SELECT count(*) FROM session WHERE import_id=?1 AND import_sealed_at IS NOT NULL";
+    const sealed = "SELECT count(*) FROM session WHERE birth_id=?1 AND import_sealed_at IS NOT NULL";
     try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, sealed, .{imported.import_id}));
     lane.count = 1;
     try std.testing.expectEqual(history_import.SealAnswer{ .count_mismatch = .{ .landed = 3 } }, try storage.sealHistoryImport(imported.import_id, 4, .{}));
@@ -184,8 +189,9 @@ test "a Session refuses Messages while its import runs and takes them once it is
     try store_testing.forEachEngine(sessionTakesMessagesOnlyOnceItsImportIsSealed);
 }
 
-fn markImporting(storage: *Store, import_id: u64, session: []const u8) !void {
-    try store_testing.exec(storage, "UPDATE session SET import_id=?1,import_source_system='pi-durable',import_source_version='1.6.0',import_source_id=?2,import_transcript_version=1,import_next_ordinal=0 WHERE session_ref=?2", .{ import_id, session });
+fn markImporting(storage: *Store, session: []const u8) !u64 {
+    try store_testing.exec(storage, "UPDATE session SET import_source_system='pi-durable',import_source_version='1.6.0',import_source_id=?1,import_transcript_version=1,import_next_ordinal=0 WHERE session_ref=?1", .{session});
+    return store_testing.queryU64(storage, "SELECT birth_id FROM session WHERE session_ref=?1", .{session});
 }
 
 fn noModelCallStartsWhileImporting(case: *store_testing.Case) !void {
@@ -197,16 +203,16 @@ fn noModelCallStartsWhileImporting(case: *store_testing.Case) !void {
 
     const queued = try configure(&storage, "import-queued");
     try store_testing.submitTestMessage(&storage, &tmp, "import-queued-input", "import-queued-input", queued.slice(), "start");
-    try markImporting(&storage, 1, queued.slice());
+    const first_import = try markImporting(&storage, queued.slice());
     try std.testing.expectEqual(null, try storage.admitModelAttempt(.message, .{}));
-    try std.testing.expectEqual(history_import.SealAnswer.sealed, try storage.sealHistoryImport(1, 0, .{}));
+    try std.testing.expectEqual(history_import.SealAnswer.sealed, try storage.sealHistoryImport(first_import, 0, .{}));
     const first = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
 
     const calls = [_]fixtures.TestingCall{.{ .item_id = "item", .name = "unknown", .encoded_call_id = "call", .decoded_call_id = "call", .encoded_arguments = "{}", .decoded_arguments = "{}" }};
     try fixtures.settleCallsForTesting(&storage, &tmp, first, "import-continuation-output", &calls);
-    try store_testing.exec(&storage, "UPDATE session SET import_sealed_at=NULL WHERE import_id=1", .{});
+    try store_testing.exec(&storage, "UPDATE session SET import_sealed_at=NULL WHERE birth_id=?1", .{first_import});
     try std.testing.expectEqual(null, try storage.admitModelAttempt(.tool_continuation, .{}));
-    try std.testing.expectEqual(history_import.SealAnswer.sealed, try storage.sealHistoryImport(1, 0, .{}));
+    try std.testing.expectEqual(history_import.SealAnswer.sealed, try storage.sealHistoryImport(first_import, 0, .{}));
     try std.testing.expectEqual(first.turn_id, (try storage.admitModelAttempt(.tool_continuation, .{})).?.permit.binding.turn_id);
 
     const open = try configure(&storage, "import-open");
@@ -214,9 +220,9 @@ fn noModelCallStartsWhileImporting(case: *store_testing.Case) !void {
     const opened = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
     try store_testing.submitTestMessage(&storage, &tmp, "import-open-second", "import-open-second", open.slice(), "second");
     try fixtures.settleMessagesForTesting(&storage, &tmp, opened, 1, false, null);
-    try markImporting(&storage, 2, open.slice());
+    const open_import = try markImporting(&storage, open.slice());
     try std.testing.expectEqual(null, try storage.admitModelAttempt(.open_turn_message, .{}));
-    try std.testing.expectEqual(history_import.SealAnswer.sealed, try storage.sealHistoryImport(2, 0, .{}));
+    try std.testing.expectEqual(history_import.SealAnswer.sealed, try storage.sealHistoryImport(open_import, 0, .{}));
     try std.testing.expectEqual(opened.turn_id, (try storage.admitModelAttempt(.open_turn_message, .{})).?.permit.binding.turn_id);
 }
 
@@ -237,9 +243,9 @@ fn noRetryStartsWhileImporting(case: *store_testing.Case) !void {
     const policy: retry_policy.Input = .{ .waits_ms = .{ 1, 1, 1 }, .retry_after_ms = null, .retry_after_deadline_ms = std.math.maxInt(i64) };
     try storage.settleModelAttemptFailure(failed, .{ .uncorrelated = "provider_temporary_http_429" }, .{ .retryable = policy }, .{});
     try store_testing.exec(&storage, "UPDATE model_call SET retry_due_at_ms=1 WHERE operation_id=?1", .{failed.operation_id});
-    try markImporting(&storage, 1, retried.slice());
+    const import_id = try markImporting(&storage, retried.slice());
     try std.testing.expectEqual(null, try fixtures.admitRetryForTesting(&storage));
-    try std.testing.expectEqual(history_import.SealAnswer.sealed, try storage.sealHistoryImport(1, 0, .{}));
+    try std.testing.expectEqual(history_import.SealAnswer.sealed, try storage.sealHistoryImport(import_id, 0, .{}));
     try std.testing.expectEqual(failed.operation_id, (try fixtures.admitRetryForTesting(&storage)).?.permit.binding.operation_id);
 }
 
@@ -456,7 +462,7 @@ test "an imported assistant item opens one Operation over the queued input, only
 fn settleImportedForTesting(storage: *Store, opened: store_core.AttemptBinding, resolution: []const u8, continues: bool, import_id: u64, landed: u64) !void {
     try store_testing.exec(storage, "UPDATE model_call SET resolution_code=?2,retry_due_at_ms=NULL,attempt_at=NULL,resolved_at=1 WHERE operation_id=?1", .{ opened.operation_id, resolution });
     try store_testing.exec(storage, "UPDATE session_state SET turn_continues=?2 WHERE open_turn_id=?1", .{ opened.turn_id, @as(u64, @intFromBool(continues)) });
-    try store_testing.exec(storage, "UPDATE session SET import_next_ordinal=?2 WHERE import_id=?1", .{ import_id, landed });
+    try store_testing.exec(storage, "UPDATE session SET import_next_ordinal=?2 WHERE birth_id=?1", .{ import_id, landed });
 }
 
 fn latestAdmission(storage: *Store, session: []const u8) !u64 {
@@ -534,10 +540,10 @@ fn assistantItemsSettleOnceCounted(case: *store_testing.Case) !void {
     const answer = (try storage.openImportedOperation(answered.slice(), .{ .import_id = quiet.import_id, .ordinal = 1 }, tools, .{})).opened;
     try store_testing.settleImportedAnswerForTesting(&storage, &tmp, answer, "import-settle-answer", &.{.{ .encoded = "hi", .decoded = "hi" }}, importedItem(answered.slice(), quiet.import_id, 1));
     try std.testing.expect(try store_testing.turnEndedForTesting(&storage, answer.turn_id, "completed"));
-    try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT import_next_ordinal FROM session WHERE import_id=?1", .{quiet.import_id}));
-    try std.testing.expectEqual(quiet.import_id, try store_testing.queryU64(&storage, "SELECT s.import_id FROM turn t JOIN session s ON s.session_ref=t.session_ref WHERE t.turn_id=?1", .{answer.turn_id}));
+    try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT import_next_ordinal FROM session WHERE birth_id=?1", .{quiet.import_id}));
+    try std.testing.expectEqual(quiet.import_id, try store_testing.queryU64(&storage, "SELECT s.birth_id FROM turn t JOIN session s ON s.session_ref=t.session_ref WHERE t.turn_id=?1", .{answer.turn_id}));
     try std.testing.expectError(error.StaleAttemptBinding, store_testing.settleImportedAnswerForTesting(&storage, &tmp, answer, "import-settle-again", &.{.{ .encoded = "hi", .decoded = "hi" }}, importedItem(answered.slice(), quiet.import_id, 1)));
-    try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT import_next_ordinal FROM session WHERE import_id=?1", .{quiet.import_id}));
+    try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT import_next_ordinal FROM session WHERE birth_id=?1", .{quiet.import_id}));
 
     const session = try configure(&storage, "import-settle-calls");
     const import = try begun(try storage.beginHistoryImport(session.slice(), source, 1, .{}));
@@ -824,12 +830,12 @@ fn rejectedCallsLeaveNothingToWaitOn(case: *store_testing.Case) !void {
         try std.testing.expect((try storage.appendImportedMessage(&request, null, first, .{})) == .accepted);
         const opened = (try storage.openImportedOperation(s, .{ .import_id = import.import_id, .ordinal = 1 }, tools, .{})).opened;
         try fixtures.settleImportedCallsForTesting(&storage, &tmp, opened, item.name, item.calls, importedItem(s, import.import_id, 1));
-        try std.testing.expectEqual(@as(u64, if (item.counted) 2 else 1), try store_testing.queryU64(&storage, "SELECT import_next_ordinal FROM session WHERE import_id=?1", .{import.import_id}));
+        try std.testing.expectEqual(@as(u64, if (item.counted) 2 else 1), try store_testing.queryU64(&storage, "SELECT import_next_ordinal FROM session WHERE birth_id=?1", .{import.import_id}));
         if (item.counted) continue;
         try std.testing.expectEqual(import_result.Answer{ .refused = .unknown_call }, try resolve(&storage, s, import.import_id, 1, "call-r", .{ .succeeded = .{ .text = "done" } }));
-        try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT import_next_ordinal FROM session WHERE import_id=?1", .{import.import_id}));
+        try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT import_next_ordinal FROM session WHERE birth_id=?1", .{import.import_id}));
         try std.testing.expectEqual(import_result.Answer.resolved, try resolve(&storage, s, import.import_id, 1, "call-k", .{ .succeeded = .{ .text = "notes" } }));
-        try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT import_next_ordinal FROM session WHERE import_id=?1", .{import.import_id}));
+        try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT import_next_ordinal FROM session WHERE birth_id=?1", .{import.import_id}));
     }
     try std.testing.expect(!storage.isFenced());
 }
