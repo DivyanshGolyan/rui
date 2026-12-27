@@ -62,16 +62,16 @@ Keep cleanup and resource bounds, and do not retry failed required acceptance to
 Release build records `SHA256SUMS` when it packs the archives and npm tarballs. Publication checks the downloads against that record, so a byte that changed after the tests cannot ship. Only verified publication advances `stable`, which never rewinds.
 To recover an interrupted publication, rerun the promotion's failed jobs: `gh run rerun <promotion run id> --failed`. First check whether [Retry infrastructure failures](gates.md#ci-artifacts-and-caches) is already rerunning them.
 
-Once Release has run, Promote starts the ruicode.com update, even when npm publication failed. The update builds, tests and publishes in that private repository, and stops when the site already serves the latest release. A failed start marks the `website` job red and leaves the promotion green. Start it by hand with the command in the job's error, or let the next release catch the site up.
-The `website` environment, limited to `main`, holds `WEBSITE_ACTIONS_TOKENS`: a fine-grained token with Actions write on `DivyanshGolyan/ruicode.com` only. Renew it before it expires.
-
 Drafts and orphan tags reserve a version for their exact SHA, and recovery reuses that identity rather than skipping incomplete publication. A newer main SHA gets a newer version; one release covers a whole promotion batch.
 Archives are run artifacts kept for seven days, less a two-hour margin for reuse, so rerun a promotion's failed jobs within that window.
 The targets are portable: a baseline CPU, glibc 2.34 on Linux and macOS 15 on Apple Silicon. Linux executables are stripped, and their debug info ships as a separate `-debug` archive that crash traces read once extracted beside them.
 The Linux x86_64 archive job compiles the CLI and serving Host as separate ReleaseSafe objects on the same runner. The final link joins both objects with the native libraries and the candidate version. The job builds these objects cold from the checked-out source.
 The Linux x86_64 archive job can reuse OpenSSL and nghttp2 libraries and headers from the trusted dependency warmer. It verifies the pinned package and build-tool identity and each file's digest before linking. A cache miss or verification failure uses the ordinary source build. Both paths send the freshly linked release through the same qualification tier.
 
-Promote's qualification tier measures the released linux-x86_64 executable with [host_memory.py](../../tests/ci/host_memory.py) once, before publication. Its per-agent verdict is the only gate. The publish job reuses that table without measuring again. Numbers compare only release to release on the same runner type; nothing fails on them, and a row that cannot be measured says `not measured` with its reason. Only a real promotion run measures on the hosted runner.
+Promote runs the [Host memory gate](../memory.md#what-every-release-measures) once on the linux-x86_64 release executable.
+A failed gate blocks publication. The publish job reuses the table from qualification.
+An unavailable diagnostic row says `not measured` and gives the reason.
+Compare numbers only across releases on the same runner type. Only a real promotion measures on the hosted runner.
 
 Manual evidence, not hosted: tagged archives installed through the filled installer on macOS 15 and under dash on Ubuntu 22.04 x86-64 (glibc 2.35). Debian 11 (glibc 2.31) refuses to load the Linux build. A `rui host serve` crash showed source lines only with the `-debug` archive extracted beside the build.
 No hosted job checks a crash trace. Hosted runs of a released archive are the promotion's upgrade check, renderer contracts and Host memory measurement.

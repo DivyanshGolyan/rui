@@ -435,7 +435,7 @@ RENDERER_HARNESSES = ("tests/integration/input_equivalence.py",)
 BOOTSTRAP_INPUTS = ("build.zig", "build.zig.zon", "install.sh", "src/fetch_dependencies.sh", "src/build_*",
                     "src/*.patch", "src/fetch_screen_dependencies.sh", "tests/integration/requirements.txt",
                     ".agents/setup", ".github/actions/setup/action.yml", "screen-emulator/*",
-                    "tests/ci/build_artifact.py", "tests/ci/cache_snapshot.py", LINK_TABLE)
+                    "tests/ci/build_artifact.py", "tests/ci/cache_snapshot.py", "tests/ci/tree_inventory.py", LINK_TABLE)
 
 RULES = (
     (INSTALLER_PATHS, ("installer-integration",), ("installer-integration",),
@@ -657,6 +657,8 @@ CLIENT_LOCALITY_INPUTS = (TRUSTED_MAIN, "src/*.zig", "clients/ts/src/*", "tests/
                           "tests/ci/select_tests.py", "tests/ci/import_architecture.py")
 
 
+SRC_ZIG = ("src/*.zig",)
+STORE_FORMAT_SOURCES = (*SRC_ZIG, "src/*.sql")
 CI_CODE_INPUTS = ("tests/ci/*", ".github/*")
 BUILD_INPUTS = (*CI_CODE_INPUTS, "build.zig", "build.zig.zon", "build/*")
 RELEASE_INPUTS = (*CI_CODE_INPUTS, "release/*", "install.sh", "src/download_policy.zig",
@@ -714,7 +716,7 @@ POLICY_SELF_CHECK_GROUPS = (
      ("test_selection.FullCheckPartitionTest",)),
     (CLIENT_LOCALITY_INPUTS, ("test_client_locality",)),
     (("tests/formal/*", "tests/ci/test_formal_models.py", "tests/ci/formal_evidence.py"), ("test_formal_models",)),
-    ((*CI_CODE_INPUTS, "src/store*"), ("test_store_engine_boundary",)),
+    ((*CI_CODE_INPUTS, "src/store*", *STORE_FORMAT_SOURCES), ("test_store_engine_boundary",)),
 )
 POLICY_SELF_CHECKS = tuple((unit, inputs) for inputs, units in POLICY_SELF_CHECK_GROUPS for unit in units)
 

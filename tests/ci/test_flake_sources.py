@@ -14,6 +14,13 @@ from flake_sources import (ROOT, ZIG_POLL_HELPER, PYTHON_POLL_HELPER, zig_blocks
     ReviewBase, moved_ceiling, sleep_allowlist_problems, load_sleep_allowance)
 
 
+def commit_review_base(root):
+    for command in (('init', '-q'), ('add', '.'), ('commit', '-qm', 'base'),
+                    ('update-ref', 'refs/remotes/origin/main', 'HEAD')):
+        subprocess.run(['git', '-C', str(root), '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
+                        *command], check=True, capture_output=True)
+
+
 class FlakeSourcesTest(unittest.TestCase):
     def assert_rule_table(self, rule, samples):
         for path, text, expected in samples:
@@ -39,6 +46,23 @@ class FlakeSourcesTest(unittest.TestCase):
                 self.assertEqual(set(flake.read_sources(root)), {'src/own.zig'})
             finally:
                 os.scandir = scandir
+
+    def test_a_failed_source_inventory_names_the_unreadable_directory(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        allowance = root / flake.ALLOWANCE
+        allowance.parent.mkdir(parents=True)
+        allowance.write_text('{}')
+        commit_review_base(root)
+        directory = root / 'tests/nested'
+        directory.mkdir()
+        (directory / 'test_new.py').write_text('time.sleep(1)\n')
+        self.addCleanup(directory.chmod, directory.stat().st_mode)
+        directory.chmod(0o111)
+        if os.access(directory, os.R_OK):
+            self.skipTest('requires directory read restrictions')
+        with contextlib.redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(flake.main([], root), 1)
+        self.assertIn(str(directory), errors.getvalue())
 
     def test_every_rule_shares_the_zig_test_scope(self):
         helper = ('fn helper() void {\n'
@@ -264,10 +288,10 @@ class FlakeSourcesTest(unittest.TestCase):
 class SleepOrderingTest(unittest.TestCase):
 
     def test_tree_matches_the_shrink_only_allowlist(self):
-        tree = list(read_sources(ROOT).items())
+        tree = read_sources(ROOT)
         base = ReviewBase()
-        offenses = sleep_ordering(tree)
-        ceiling = moved_ceiling(offenses, base.sleep_ceiling(), sleep_keys(tree), sleep_keys(base.sources.items()))
+        offenses = sleep_ordering(tree.items())
+        ceiling = moved_ceiling(offenses, base.sleep_ceiling(), tree, base.sources)
         self.assertEqual(sleep_allowlist_problems(offenses, load_sleep_allowance(), ceiling), [])
 
     def test_read_only_parsers_reuse_content_and_detect_edits(self):
@@ -288,24 +312,140 @@ class SleepOrderingTest(unittest.TestCase):
             with self.subTest(source=source):
                 self.assertEqual(python_sleep_ordering("tests/cases.py", source), expected)
 
+    def assert_sleep_move(self, name, before, after, expected):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / flake.ALLOWANCE).parent.mkdir(parents=True)
+
+            def write(files):
+                allowed = {}
+                for path, (text, count) in files.items():
+                    (root / path).parent.mkdir(exist_ok=True, parents=True)
+                    (root / path).write_text(text)
+                    if count:
+                        allowed[path] = {"fixed_sleep": {name: [count, "fixture"]}}
+                (root / flake.ALLOWANCE).write_text(json.dumps(allowed))
+
+            write(before)
+            commit_review_base(root)
+            for path in before.keys() - after.keys():
+                (root / path).unlink()
+            write(after)
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(flake.main([], root), expected, output.getvalue())
+            if expected:
+                self.assertIn("exceeds the 0 found at the review base", output.getvalue())
+
+    def test_anonymous_sleep_follows_only_a_unique_file_rename(self):
+        for pattern, name, text in (
+            ("clients/ts/test/{}.test.ts", "<file>", "await setTimeout(10);"),
+            ("tests/{}.py", "<module>", "time.sleep(10)"),
+            ("src/{}.zig", "<unnamed test>", "test { io.sleep(10); }"),
+            ("tests/{}.zig", "<top level>", "comptime { io.sleep(10); }"),
+        ):
+            a, b, c, d = (pattern.format(letter) for letter in "abcd")
+            sleep, quiet, other = (text, 1), ("", 0), (text.replace("10", "20"), 1)
+            crlf = (text + "\r\n", 1)
+            for case, before, after, expected in (
+                ("both remain", {a: sleep, b: quiet}, {a: quiet, b: other}, 1),
+                ("source remains", {a: sleep}, {a: quiet, b: sleep}, 1),
+                ("destination existed", {a: sleep, b: quiet}, {b: sleep}, 1),
+                ("unrelated replacement", {a: sleep}, {b: other}, 1),
+                ("two sources", {a: sleep, c: sleep}, {b: sleep}, 1),
+                ("two copies", {a: sleep}, {b: sleep, c: sleep}, 1),
+                ("rename", {a: sleep}, {b: sleep}, 0),
+                ("rename with CRLF", {a: crlf}, {b: crlf}, 0),
+                ("changed line endings", {a: (text + "\n", 1)}, {b: crlf}, 1),
+                ("measured at base", {a: (text, 0)}, {b: sleep}, 0),
+                ("distinct renames", {a: sleep, c: other}, {b: sleep, d: other}, 0),
+            ):
+                with self.subTest(owner=name, case=case):
+                    self.assert_sleep_move(name, before, after, expected)
+
+    def test_a_quiet_duplicate_can_make_a_file_rename_ambiguous(self):
+        text = "comptime { io.sleep(10); }"
+        source, destination = {"tests/a.zig": (text, 1)}, {"tests/b.zig": (text, 1)}
+        production = {"src/helper.zig": (text, 0)}
+        self.assert_sleep_move("<top level>", source | production, destination, 1)
+        self.assert_sleep_move("<top level>", source, destination | production, 1)
+        self.assert_sleep_move("<top level>", source | production, destination | production, 0)
+
+    def test_named_sleep_requires_one_departing_and_one_new_owner(self):
+        a, b, c = "tests/a.py", "tests/b.py", "tests/c.py"
+        sleep, quiet = ("def scenario(): time.sleep(1)", 1), ("def scenario(): pass", 0)
+        duplicate = (sleep[0] + "\n" + quiet[0], 1)
+        empty = ("", 0)
+        for case, before, after, expected in (
+            ("move across existing files", {a: sleep, b: empty}, {a: empty, b: sleep}, 0),
+            ("source stayed", {a: sleep}, {a: quiet, b: sleep}, 1),
+            ("quiet duplicate at source", {a: duplicate}, {b: sleep}, 1),
+            ("quiet duplicate at destination", {a: sleep}, {b: duplicate}, 1),
+            ("missing at base", {a: ("", 1)}, {b: sleep}, 1),
+            ("destination existed", {a: sleep, b: quiet}, {b: sleep}, 1),
+            ("two sources", {a: sleep, c: sleep}, {b: sleep}, 1),
+            ("two destinations", {a: sleep}, {b: sleep, c: sleep}, 1),
+        ):
+            with self.subTest(case=case):
+                self.assert_sleep_move("scenario", before, after, expected)
+
+    def test_python_moves_follow_the_declaration_charged_for_the_sleep(self):
+        a, b, c, d = (f"tests/{letter}.py" for letter in "abcd")
+        empty = ("", 0)
+        guarded = "if linux:\n    def scenario(): time.sleep(1)"
+        for name, text in (
+            ("scenario", guarded),
+            ("Case.run", "if linux:\n    class Case:\n        async def run(self): time.sleep(1)"),
+            ("outer.run", "def outer():\n    class Local:\n        def run(self): time.sleep(1)"),
+        ):
+            sleep, quiet = (text, 1), (text.replace("time.sleep(1)", "pass"), 0)
+            with self.subTest(owner=name):
+                self.assert_sleep_move(name, {a: sleep, b: empty}, {a: empty, b: sleep}, 0)
+                self.assert_sleep_move(name, {a: sleep}, {a: quiet, b: sleep}, 1)
+                self.assert_sleep_move(name, {a: sleep, b: quiet}, {b: sleep}, 1)
+
+        direct = ("def scenario(): time.sleep(1)", 1)
+        self.assert_sleep_move("scenario", {a: (guarded, 1), c: direct}, {b: (guarded, 1), d: direct}, 1)
+
+    def test_move_uniqueness_counts_declarations_separately_from_calls(self):
+        for suffix, single, first, second in (
+            ("zig", 'test "checks" { io.sleep(1); io.sleep(2); }',
+             'const A = struct { test "checks" { io.sleep(1); } };',
+             'const B = struct { test "checks" { io.sleep(2); } };'),
+            ("py", "def checks():\n    def peer(): time.sleep(1)\n    time.sleep(2)",
+             "def checks(): time.sleep(1)", "def checks(): time.sleep(2)"),
+        ):
+            a, b = f"tests/a.{suffix}", f"tests/b.{suffix}"
+            one, two = (single, 2), (first + "\n" + second, 2)
+            for case, before, after, expected in (
+                ("move", {a: one}, {b: one}, 0),
+                ("unchanged", {a: two}, {a: two}, 0),
+                ("combine", {a: two}, {b: one}, 1),
+                ("split", {a: one}, {b: two}, 1),
+            ):
+                with self.subTest(language=suffix, case=case):
+                    self.assert_sleep_move("checks", before, after, expected)
+
     def test_a_moved_test_keeps_only_its_own_allowance(self):
-        base = Counter({("a.zig", "t"): 2, ("a.zig", "u"): 1})
-        base_keys = {("a.zig", "t"), ("a.zig", "u"), ("c.zig", "t")}
-        moved = Counter({("b.zig", "t"): 2, ("a.zig", "u"): 1})
-        self.assertEqual(moved_ceiling(moved, base, set(moved), base_keys)[("b.zig", "t")], 2)
-        both = base + Counter({("b.zig", "t"): 1})
-        self.assertEqual(moved_ceiling(both, base, set(both), base_keys)[("b.zig", "t")], 0)
-        self.assertEqual(moved_ceiling(Counter({("b.zig", "v"): 1}), base, {("b.zig", "v")}, base_keys)[("b.zig", "v")], 0)
-        stayed = Counter({("b.zig", "t"): 2, ("a.zig", "u"): 1})
-        self.assertEqual(moved_ceiling(stayed, base, set(stayed) | {("a.zig", "t")}, base_keys)[("b.zig", "t")], 0)
-        deleted = Counter({("c.zig", "t"): 2, ("a.zig", "u"): 1})
-        self.assertEqual(moved_ceiling(deleted, base, set(deleted), base_keys)[("c.zig", "t")], 0)
+        t = 'test "t" { io.sleep(1); io.sleep(2); }'
+        u = 'test "u" { io.sleep(1); }'
+        quiet = 'test "t" {}'
+        base = {"a.zig": t + u, "c.zig": quiet}
+        trusted = Counter({("a.zig", "t"): 2, ("a.zig", "u"): 1})
+
+        def ceiling(tree):
+            return moved_ceiling(sleep_ordering(tree.items()), trusted, tree, base)
+
+        self.assertEqual(ceiling({"a.zig": u, "b.zig": t})["b.zig", "t"], 2)
+        self.assertEqual(ceiling({"a.zig": t + u, "b.zig": 'test "t" { io.sleep(1); }'})["b.zig", "t"], 0)
+        self.assertEqual(ceiling({"b.zig": 'test "v" { io.sleep(1); }'})["b.zig", "v"], 0)
+        self.assertEqual(ceiling({"a.zig": quiet + u, "b.zig": t})["b.zig", "t"], 0)
+        self.assertEqual(ceiling({"a.zig": u, "c.zig": t})["c.zig", "t"], 0)
 
     def test_sleep_keys_name_every_test_whether_or_not_it_sleeps(self):
         zig = 'test "quiet" {}\ntest "loud" { std.Thread.sleep(1); }\nfn helper() void {}\n'
         python = "def run():\n    pass\n\n\nclass Case:\n    def step(self):\n        pass\n"
-        self.assertEqual(sleep_keys([("src/a.zig", zig), ("src/x/tests.zig", zig),
-                                     ("tests/integration/a.py", python), ("docs/b.zig", zig)]), {
+        self.assertCountEqual(sleep_keys([("src/a.zig", zig), ("src/x/tests.zig", zig),
+                                          ("tests/integration/a.py", python), ("docs/b.zig", zig)]), {
             ("src/a.zig", "quiet"), ("src/a.zig", "loud"),
             ("src/x/tests.zig", "quiet"), ("src/x/tests.zig", "loud"), ("src/x/tests.zig", "helper"),
             ("docs/b.zig", "quiet"), ("docs/b.zig", "loud"),

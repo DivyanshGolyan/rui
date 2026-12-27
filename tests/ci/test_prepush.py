@@ -347,6 +347,21 @@ class PrepushTest(unittest.TestCase):
             self.assertEqual(without[name], command)
             self.assertNotIn("zig", command)
 
+    def test_store_boundary_scans_outside_store_keep_conformance_focused(self):
+        boundary = "tests/ci: test_store_engine_boundary.py"
+        conformance = "tests/ci: test_store_conformance.py"
+        for path in ("src/server.zig", "src/ui/probe.sql"):
+            with self.subTest(path=path):
+                commands = self.commands([path])
+                self.assertNotIn(conformance, commands)
+                self.assertIn("FormatWriteTest.test_format_writers_match_the_shrink_only_ratchet", commands[boundary])
+                baseline = "BaselineReferenceTest.test_baseline_references_match_the_shrink_only_ratchet"
+                self.assertEqual(baseline in commands[boundary], path.endswith(".zig"))
+        for path in ("src/store/domain/probe.zig", "tests/ci/caller_errors.py", "tests/ci/import_architecture.py"):
+            with self.subTest(path=path):
+                self.assertNotIn("-k", self.commands([path])[boundary])
+        self.assertNotIn(boundary, self.commands(["docs/example.md"]))
+
     def test_edits_select_the_tree_checks_that_read_them(self):
         locality = ("test_host_start_locality.py", "*")
         temporary = ("test_harness_contracts.py", "TemporaryDirectoryTest")
@@ -756,30 +771,57 @@ class PrepushTest(unittest.TestCase):
             prepush.leave_hook_repository()
             self.assertEqual(Path(self.git("rev-parse", "--absolute-git-dir")), (self.root / ".git").resolve())
 
-    def test_installed_hook_runs_quick_checks_for_each_push_but_not_a_deletion(self):
+    def installed_hook(self):
         self.git("init", "-q")
-        self.file("tests/ci/prepush.py", "import os, pathlib, sys\n"
-                  "pathlib.Path(__file__).with_name('ran').write_text(' '.join(sys.argv[1:]) + ':' + os.environ['RUI_PREPUSH_PUSHED'])\n")
         hooks = self.root / "hooks"
         self.git("config", "core.hooksPath", str(hooks))
         with redirect_stdout(io.StringIO()):
             prepush.install_hook()
-        hook = hooks / "pre-push"
+        return hooks / "pre-push"
+
+    def run_hook(self, hook, *local_shas, env=None):
+        rows = "".join(f"refs/heads/x {sha} refs/heads/x {'0' * 40}\n" for sha in local_shas)
+        return subprocess.run([hook, "origin", "url"], cwd=self.root, env=env, input=rows, text=True, capture_output=True)
+
+    def test_installed_hook_needs_a_checkout_only_for_nondeletions(self):
+        hook = self.installed_hook()
+        update, deletion = "a" * 40, "0" * 40
+        absent = self.run_hook(hook, update)
+        self.assertEqual(absent.returncode, 0, "a checkout without prepush.py needs no checks")
+
+        broken = dict(os.environ, GIT_DIR=str(self.root / "missing"))
+        lookup = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=self.root, env=broken,
+                                text=True, capture_output=True)
+        self.assertNotEqual(lookup.returncode, 0)
+        for refs in ((update,), (deletion, update)):
+            with self.subTest(refs=refs):
+                failed = self.run_hook(hook, *refs, env=broken)
+                self.assertEqual((failed.returncode, failed.stderr), (lookup.returncode, lookup.stderr))
+        skipped = self.run_hook(hook, deletion, env=broken)
+        self.assertEqual((skipped.returncode, skipped.stderr), (0, ""))
+
+    def test_installed_hook_runs_quick_checks_for_each_push_but_not_a_deletion(self):
+        hook = self.installed_hook()
+        self.file("tests/ci/prepush.py", "import os, pathlib, sys\n"
+                  "pathlib.Path(__file__).with_name('ran').write_text(' '.join(sys.argv[1:]) + ':' + os.environ['RUI_PREPUSH_PUSHED'])\n")
+        ran = self.root / "tests/ci/ran"
 
         def push(*local_shas):
-            (self.root / "tests/ci/ran").unlink(missing_ok=True)
-            subprocess.run([str(hook), "origin", "url"], cwd=self.root, check=True, text=True,
-                           input="".join(f"refs/heads/x {sha} refs/heads/x {'0' * 40}\n" for sha in local_shas))
-            ran = self.root / "tests/ci/ran"
+            ran.unlink(missing_ok=True)
+            self.run_hook(hook, *local_shas).check_returncode()
             return ran.read_text() if ran.exists() else None
 
         self.assertEqual(push("a" * 40), f"--quick: {'a' * 40}", "an older prepush.py sees only --quick")
         self.assertEqual(push("a" * 40, "0" * 40, "b" * 40), f"--quick: {'a' * 40} {'b' * 40}")
         self.assertIsNone(push("0" * 40), "deleting a remote branch pushes nothing to check")
-        hook.write_text(prepush.PREVIOUS_HOOKS[0])
-        with redirect_stdout(io.StringIO()):
-            prepush.install_hook()
-        self.assertEqual(hook.read_text(), prepush.HOOK, "an earlier Rui hook is upgraded")
+
+    def test_hook_installer_upgrades_only_known_rui_hooks(self):
+        hook = self.installed_hook()
+        for previous in prepush.PREVIOUS_HOOKS:
+            hook.write_text(previous)
+            with redirect_stdout(io.StringIO()):
+                prepush.install_hook()
+            self.assertEqual(hook.read_text(), prepush.HOOK, "an earlier Rui hook is upgraded")
         hook.write_text("#!/bin/sh\nexit 0\n")
         with self.assertRaises(SystemExit):
             prepush.install_hook()

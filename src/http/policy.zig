@@ -41,30 +41,17 @@ pub const Learned = union(enum) { nothing, h2: u32, http1 };
 
 pub const max_unprocessed_replays = 4;
 
-pub const ConnectionView = struct {
-    ready: bool,
-    draining: bool,
-    streams: u32,
-    peer_max_streams: u32,
+pub const LivePeers = struct {
+    setting_up: u32 = 0,
+    has_zero_limit: bool = false,
 };
 
-pub fn route(connections: []const ConnectionView) ?usize {
-    for (connections, 0..) |view, index| {
-        if (view.ready and !view.draining and view.streams < view.peer_max_streams) return index;
-    }
-    return null;
-}
-
-pub fn connectionsToOpen(pending: u32, setting_up: u32, learned_max_streams: ?u32) u32 {
-    if (pending == 0) return 0;
-    const per = learned_max_streams orelse return @intFromBool(setting_up == 0);
-    if (per == 0) return 0;
+pub fn connectionsToOpen(pending: u32, live: LivePeers, learned_max_streams: ?u32) u32 {
+    if (pending == 0 or live.has_zero_limit) return 0;
+    const per = learned_max_streams orelse 0;
+    if (per == 0) return @intFromBool(live.setting_up == 0);
     const wanted = std.math.divCeil(u32, pending, per) catch unreachable;
-    return wanted -| setting_up;
-}
-
-pub fn pendingAfterSetupFailure(other_setting_up: u32, other_ready_with_room: u32) enum { wait, end_all } {
-    return if (other_setting_up == 0 and other_ready_with_room == 0) .end_all else .wait;
+    return wanted -| live.setting_up;
 }
 
 pub const StreamFacts = struct {
@@ -120,10 +107,6 @@ fn replayOrRefused(facts: StreamFacts) Settle {
     return if (facts.replays < max_unprocessed_replays) .replay else .{ .end = .refused };
 }
 
-fn connection(ready: bool, draining: bool, streams: u32, peer_max_streams: u32) ConnectionView {
-    return .{ .ready = ready, .draining = draining, .streams = streams, .peer_max_streams = peer_max_streams };
-}
-
 test "only identity, in any case or list shape, is an accepted coding" {
     for ([_]struct { value: []const u8, accepted: bool }{
         .{ .value = "identity", .accepted = true },
@@ -136,37 +119,22 @@ test "only identity, in any case or list shape, is an accepted coding" {
     }) |case| try std.testing.expectEqual(case.accepted, identityOnly(case.value));
 }
 
-test "route packs streams onto the first connection with room" {
-    try std.testing.expectEqual(@as(?usize, null), route(&.{}));
-    try std.testing.expectEqual(@as(?usize, 2), route(&.{
-        connection(false, false, 0, 100),
-        connection(true, true, 3, 100),
-        connection(true, false, 99, 100),
-        connection(true, false, 0, 100),
-    }));
-    try std.testing.expectEqual(@as(?usize, 1), route(&.{ connection(true, false, 100, 100), connection(true, false, 0, 100) }));
-    try std.testing.expectEqual(@as(?usize, null), route(&.{ connection(true, false, 1, 1), connection(true, false, 0, 0) }));
-}
-
-test "connections open one at a time until the peer's limit is known" {
-    const rows = [_]struct { pending: u32, setting_up: u32, learned: ?u32, open: u32 }{
-        .{ .pending = 0, .setting_up = 0, .learned = null, .open = 0 },
-        .{ .pending = 5, .setting_up = 0, .learned = null, .open = 1 },
-        .{ .pending = 5, .setting_up = 1, .learned = null, .open = 0 },
-        .{ .pending = 3, .setting_up = 0, .learned = 1, .open = 3 },
-        .{ .pending = 3, .setting_up = 2, .learned = 1, .open = 1 },
-        .{ .pending = 101, .setting_up = 1, .learned = 100, .open = 1 },
-        .{ .pending = 1, .setting_up = 0, .learned = 100, .open = 1 },
-        .{ .pending = 1, .setting_up = 3, .learned = 100, .open = 0 },
-        .{ .pending = 4, .setting_up = 0, .learned = 0, .open = 0 },
+test "only a live zero blocks discovery and positive estimates account for setups" {
+    const rows = [_]struct { pending: u32, live: LivePeers = .{}, learned: ?u32, open: u32 }{
+        .{ .pending = 0, .learned = null, .open = 0 },
+        .{ .pending = 5, .learned = null, .open = 1 },
+        .{ .pending = 5, .live = .{ .setting_up = 1 }, .learned = null, .open = 0 },
+        .{ .pending = 3, .learned = 1, .open = 3 },
+        .{ .pending = 3, .live = .{ .setting_up = 2 }, .learned = 1, .open = 1 },
+        .{ .pending = 101, .live = .{ .setting_up = 1 }, .learned = 100, .open = 1 },
+        .{ .pending = 1, .learned = 100, .open = 1 },
+        .{ .pending = 1, .live = .{ .setting_up = 3 }, .learned = 100, .open = 0 },
+        .{ .pending = 4, .live = .{ .has_zero_limit = true }, .learned = 0, .open = 0 },
+        .{ .pending = 4, .live = .{ .has_zero_limit = true }, .learned = 1, .open = 0 },
+        .{ .pending = 4, .learned = 0, .open = 1 },
+        .{ .pending = 4, .live = .{ .setting_up = 1 }, .learned = 0, .open = 0 },
     };
-    for (rows) |row| try std.testing.expectEqual(row.open, connectionsToOpen(row.pending, row.setting_up, row.learned));
-}
-
-test "pending streams end on setup failure only when nothing else can carry them" {
-    try std.testing.expectEqual(.end_all, pendingAfterSetupFailure(0, 0));
-    try std.testing.expectEqual(.wait, pendingAfterSetupFailure(1, 0));
-    try std.testing.expectEqual(.wait, pendingAfterSetupFailure(0, 1));
+    for (rows) |row| try std.testing.expectEqual(row.open, connectionsToOpen(row.pending, row.live, row.learned));
 }
 
 const sent_stream: StreamFacts = .{

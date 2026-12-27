@@ -477,12 +477,13 @@ class RuleMatchTest(unittest.TestCase):
 class BuildModuleTest(unittest.TestCase):
 
     def test_ci_producer_changes_compile_and_execute_its_integration_products(self):
-        for path in ("tests/ci/build_artifact.py", "tests/ci/cache_snapshot.py"):
+        for path in ("tests/ci/build_artifact.py", "tests/ci/cache_snapshot.py", "tests/ci/tree_inventory.py"):
             result = select([path], "review", AVAILABLE)
             for platform in ("targets", "native_targets"):
                 with self.subTest(path=path, platform=platform):
                     self.assertTrue({"check-full", "admission-debug-integration", "test-full"}
                                     <= set(result[platform]))
+            self.assertEqual(result["fast_targets"], ["test-logic"], path)
             self.assertFalse(result["typecheck_macos"])
 
     def test_every_build_module_is_mapped(self):
@@ -1400,8 +1401,11 @@ class SelectionTest(unittest.TestCase):
         store = "store_engine_boundary"
         for paths, run in (
                 (["src/unnamed_probe.zig", "tests/integration/unnamed_probe.py", "docs/unnamed_probe.md"],
-                 {"client_locality"}),
+                 {"client_locality", store}),
                 (["src/store/unnamed_probe.zig"], {"client_locality", store}),
+                (["src/ui/unnamed_probe.sql"], {store}),
+                (["src/ui/unnamed_probe.txt"], set()),
+                (["docs/unnamed_probe.md"], set()),
                 (["tests/ci/unnamed_probe.py"], CI_CODE_UNITS),
                 ([".github/workflows/unnamed_probe.yml"], CI_CODE_UNITS),
                 (["tests/formal/unnamed_probe.tla"], {"formal_models"}),
@@ -2723,7 +2727,7 @@ class PolicySelfCheckTableTest(unittest.TestCase):
                 self.assertTrue({"tests/ci/*", ".github/*"} <= set(table[POLICY_UNITS[short]]))
 
     def test_source_only_change_skips_the_modules_that_do_not_read_src(self):
-        run = {"client_locality"}
+        run = {"client_locality", "store_engine_boundary"}
         for phase in ("development", "review"):
             with self.subTest(phase=phase):
                 self.assertEqual(self.skipped(["src/unnamed_probe.zig"], phase), set(POLICY_UNITS) - run)

@@ -1326,29 +1326,93 @@ fn sh103_a_transition_s_guard_that_it_does(case: *store_testing.Case) !void {
 }
 
 fn sh5_store_mysql_live_joined_access_rolls_back_its_group() !void {
+    const content = @import("engine/mysql_content.zig");
+    const Write = enum { ordinary, head, chunk };
+    for (std.enums.values(Write)) |write| {
+        errdefer std.debug.print("joined write {s}\n", .{@tagName(write)});
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var storage: mt.Store = undefined;
+        try mt.openLive(&storage, &tmp);
+        defer storage.close() catch |err| {
+            std.testing.expectEqual(error.StoreCloseFailed, err) catch unreachable;
+        };
+        const mysql = &engineOf(storage.testingLane()).mysql;
+        defer if (mysql.inTransaction()) mysql.control(.rollback) catch unreachable;
+        try mysql.control(.begin);
+        _ = try mt.liveWrite(&storage, mt.live_insert, .{ .id = 9000001, .digest = protocol.contentDigest("group-first") });
+        try mysql.control(.savepoint);
+        if (write == .chunk) {
+            const bytes = try std.testing.allocator.alloc(u8, content.chunk_bytes + 1);
+            defer std.testing.allocator.free(bytes);
+            @memset(bytes, 'x');
+            _ = try mt.liveWrite(&storage, Mysql.insert_head, .{ .content_id = 9000002, .digest = protocol.contentDigest(bytes), .length = bytes.len, .private = false, .form = 0, .slot = 0, .head = .{ .bytes = bytes[0..content.chunk_bytes] } });
+        } else _ = try mt.liveWrite(&storage, mt.live_noop, .{});
+        try mysql.control(.release);
+        try mysql.control(.savepoint);
+        switch (write) {
+            .ordinary => try mysql.bind(mt.live_insert, &.{ .id = 9000002, .digest = protocol.contentDigest("group-joined") }, 0),
+            .head, .chunk => {
+                const writer = if (write == .head)
+                    try mysql.beginHead(&.{ .content_id = 9000002, .digest = protocol.contentDigest("x"), .length = 1, .private = false, .form = 0 }, 0)
+                else
+                    try mysql.beginChunk(9000002, 1, 0);
+                try literal.writeHex(writer, "x");
+                try writer.writeAll(content.insert_suffix);
+            },
+        }
+        try mysql.startPass();
+        try std.testing.expectEqual(1, try mysql.stepWrite());
+        mysql.endStatement();
+        try mysql.finishPass();
+        const controls = mysql.state.testing_shape.controls;
+        try std.testing.expectError(error.GroupRolledBack, mysql.control(.rollback_to));
+        try std.testing.expectEqual(controls + 1, mysql.state.testing_shape.controls);
+        try std.testing.expect(!mysql.inTransaction());
+        try std.testing.expectError(error.GroupRolledBack, mysql.control(.commit));
+        try std.testing.expectEqual(0, try mt.queryU64(&storage, "SELECT count(*) FROM content WHERE content_id IN (9000001,9000002)", .{}));
+        try std.testing.expectEqual(0, try mt.queryU64(&storage, "SELECT count(*) FROM content_chunk WHERE content_id=9000002", .{}));
+        try std.testing.expect(!storage.isFenced());
+    }
+}
+
+fn sh5_store_mysql_live_unsent_writes_leave_the_group_open() !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: mt.Store = undefined;
     try mt.openLive(&storage, &tmp);
-    defer storage.close() catch |err| {
-        std.testing.expectEqual(error.StoreCloseFailed, err) catch unreachable;
-    };
+    defer storage.close() catch unreachable;
     const mysql = &engineOf(storage.testingLane()).mysql;
     defer if (mysql.inTransaction()) mysql.control(.rollback) catch unreachable;
+    const before = mysql.diagnostic().queries;
     try mysql.control(.begin);
-    _ = try mt.liveWrite(&storage, mt.live_insert, .{ .id = 9000001, .digest = protocol.contentDigest("group-first") });
+    try std.testing.expect(mysql.inTransaction());
+    try mysql.control(.rollback);
+    try std.testing.expect(!mysql.inTransaction());
+    try std.testing.expectEqual(before, mysql.diagnostic().queries);
+
+    try mysql.control(.begin);
+    _ = try mt.liveWrite(&storage, mt.live_insert, .{ .id = 9000001, .digest = protocol.contentDigest("first") });
     try mysql.control(.savepoint);
-    _ = try mt.liveWrite(&storage, mt.live_noop, .{});
+    const queries = mysql.diagnostic().queries;
+    try mysql.control(.rollback_to);
     try mysql.control(.release);
     try mysql.control(.savepoint);
+    try mysql.bind(mt.live_insert, &.{ .id = 9000002, .digest = protocol.contentDigest("second") }, 0);
+    const writer = try mysql.beginHead(&.{ .content_id = 9000003, .digest = protocol.contentDigest("x"), .length = 1, .private = false, .form = 0 }, 0);
+    try literal.writeHex(writer, "x");
+    try writer.writeAll(@import("engine/mysql_content.zig").insert_suffix);
+    try mysql.discardBatch();
+    try mysql.bind(mt.live_count, &.{ .id = 9000001 }, 0);
+    try mysql.startPass();
+    try mysql.finishPass();
     try mysql.control(.rollback_to);
+    try mysql.control(.release);
     try std.testing.expect(mysql.inTransaction());
-    try mysql.control(.savepoint);
-    _ = try mt.liveWrite(&storage, mt.live_insert, .{ .id = 9000002, .digest = protocol.contentDigest("group-joined") });
-    try std.testing.expectError(error.GroupRolledBack, mysql.control(.rollback_to));
-    try std.testing.expect(!mysql.inTransaction());
-    try std.testing.expectEqual(@as(u64, 0), try mt.queryU64(&storage, "SELECT count(*) FROM content WHERE content_id IN (9000001,9000002)", .{}));
-    try std.testing.expect(!storage.isFenced());
+    try std.testing.expectEqual(queries + 1, mysql.diagnostic().queries);
+    try mysql.control(.commit);
+    try std.testing.expectEqual(1, try mt.queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=9000001", .{}));
+    try std.testing.expectEqual(0, try mt.queryU64(&storage, "SELECT count(*) FROM content WHERE content_id IN (9000002,9000003)", .{}));
 }
 
 fn sh5_store_sqlite_reused_savepoint_nests_its(case: *store_testing.Case) !void {
@@ -3403,6 +3467,7 @@ fn sh2_store_mysql_live_a_blocking_write_that_loses(converted: bool) !void {
             state.testing_drop = drop;
             if (storage.queue().write(mt.insertHeld, storage.testingLane(), .{id})) |_| return error.TestUnexpectedResult else |_| {}
             try std.testing.expect(storage.isFenced());
+            if (drop == .after_commit) try std.testing.expectError(error.CommitOutcomeUnknown, storage.testingLane().engineOf().mysql.check());
             try std.testing.expectError(error.StoreFenced, storage.queue().write(mt.insertHeld, storage.testingLane(), .{id + 1}));
             try std.testing.expectEqual(@as(u64, 0), state.testing_shape.reconnects);
         }
@@ -3455,6 +3520,7 @@ fn sh2_store_mysql_live_a_connection_lost_after(converted: bool) !void {
     try std.testing.expectEqual(seq + 1, state.commit_seq);
     state.connection.disconnect();
     try std.testing.expectError(error.FailedAfterCommit, mt.countAfterCommit(&storage));
+    try std.testing.expectError(error.FailedAfterCommit, mysql.check());
     try std.testing.expectEqual(@as(u64, 1), try mt.queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=?1", .{@as(u64, 9000410)}));
     try std.testing.expectEqual(seq + 1, try mt.queryU64(&storage, "SELECT commit_seq FROM store_lane WHERE lane=0", .{}));
 }
@@ -3910,7 +3976,10 @@ test "SH-205 plan skips a repeated Session and answers the later member in place
 test "SH-5 concurrent commands derive distinct ranks; a reused SQLite savepoint keeps earlier writes, and a MySQL Access that sent writes in a group rolls the group back" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            if (case.engine == .mysql) try sh5_store_mysql_live_joined_access_rolls_back_its_group();
+            if (case.engine == .mysql) {
+                try sh5_store_mysql_live_unsent_writes_leave_the_group_open();
+                try sh5_store_mysql_live_joined_access_rolls_back_its_group();
+            }
             if (case.engine == .sqlite) try sh5_store_sqlite_reused_savepoint_nests_its(case);
             try sh5_session_pin_concurrent_commands_derive_distinct_ranks(case);
         }

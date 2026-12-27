@@ -10,12 +10,12 @@ from collections import Counter
 from functools import cached_property, lru_cache
 import io
 import json
-import os
 from pathlib import Path
 import re
 import sys
 import tokenize
 
+import tree_inventory
 import trusted_main
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -197,13 +197,13 @@ def read_sources(root=ROOT):
     root = Path(root)
     excluded = {'.git', '.zig-cache', 'zig-cache', 'zig-out', 'zig-pkg', 'node_modules', '__pycache__', '.venv'}
     sources = {}
-    for directory, dirs, files in os.walk(root):
+    for directory, dirs, files in tree_inventory.walk(root):
         dirs[:] = [name for name in dirs if name not in excluded]
         for name in files:
             path = Path(directory) / name
             relative = path.relative_to(root).as_posix()
             if name not in excluded and target(relative) and path.is_file():
-                sources[relative] = path.read_text()
+                sources[relative] = path.read_bytes().decode()
     return sources
 
 
@@ -273,6 +273,8 @@ class ReviewBase:
         return ceiling
 
 
+ZIG_UNNAMED_TEST = "<unnamed test>"
+ZIG_TOP_LEVEL = "<top level>"
 ZIG_POLL_HELPER = ("src/testing/poll.zig", "waitUntil")
 PYTHON_POLL_HELPER = ("tests/integration/host_process.py", "wait_for")
 ZIG_SLEEP = re.compile(r"\b(?:sleep|nanosleep|usleep)\s*\(|\bpoll\(\s*&\[_\][\w.]*pollfd\{\}\s*,\s*0\s*,")
@@ -294,7 +296,7 @@ def zig_blocks(text):
         elif char == "}":
             block_head, start = open_blocks.pop()
             if test := ZIG_TEST.fullmatch(names, block_head, start):
-                tests.append((start, index, test[1] or test[2] or "<unnamed test>"))
+                tests.append((start, index, test[1] or test[2] or ZIG_UNNAMED_TEST))
             if not open_blocks and not ZIG_EXPRESSION.search(code, top_head, start):
                 if declaration := ZIG_DECLARATION.search(code, top_head, start):
                     declarations.append((start, index, declaration[1]))
@@ -315,12 +317,12 @@ def sleep_python_tree(text):
 @lru_cache(maxsize=2048)
 def sleep_details(text, language, test_only=False):
     offenses = Counter()
-    names = set()
+    names = []
     if language == "zig":
         code, tests, declarations = zig_blocks(text)
-        names.update(name for _, _, name in tests)
+        names.extend(name for _, _, name in tests if name not in (ZIG_UNNAMED_TEST, ZIG_TOP_LEVEL))
         if test_only:
-            names.update(name for _, _, name in declarations)
+            names.extend(name for _, _, name in declarations)
         for match in ZIG_SLEEP.finditer(code):
             if code[:match.start()].rstrip().endswith("fn"):
                 continue
@@ -329,16 +331,8 @@ def sleep_details(text, language, test_only=False):
                 offenses[within[-1]] += 1
             elif test_only:
                 offenses[next((name for start, end, name in declarations if start < match.start() < end),
-                              "<top level>")] += 1
+                              ZIG_TOP_LEVEL)] += 1
     elif language == "py":
-        tree = sleep_python_tree(text)
-        for node in tree.body:
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                names.add(node.name)
-            if isinstance(node, ast.ClassDef):
-                names.update(f"{node.name}.{child.name}" for child in node.body
-                             if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)))
-
         def visit(node, name):
             for child in ast.iter_child_nodes(node):
                 child_name = name
@@ -347,20 +341,20 @@ def sleep_details(text, language, test_only=False):
                         child_name = child.name
                     elif isinstance(node, ast.ClassDef) and "." not in name:
                         child_name = f"{name}.{child.name}"
+                    if child_name != name:
+                        names.append(child_name)
                 elif (isinstance(child, ast.Call) and isinstance(child.func, ast.Attribute) and child.func.attr == "sleep"
                       and getattr(child.func.value, "id", None) in ("time", "asyncio")):
                     offenses[name or "<module>"] += 1
                 visit(child, child_name)
 
-        # CPython: non-ASCII identifiers are normalized before the AST is produced.
-        if "sleep" in text or not text.isascii():
-            visit(tree, None)
+        visit(sleep_python_tree(text), None)
     elif language == "ts":
         code = mask(text, "ts")
         count = len(re.findall(r'\b(?:await\s+setTimeout\s*\(|(?:await\s+)?new\s+Promise\s*\([^;]*?\bsetTimeout\s*\()', code))
         if count:
             offenses["<file>"] = count
-    return tuple(offenses.items()), frozenset(names)
+    return tuple(offenses.items()), tuple(names)
 
 
 def zig_sleep_ordering(path, text):
@@ -371,6 +365,9 @@ def zig_sleep_ordering(path, text):
 
 
 def python_sleep_ordering(path, text):
+    # CPython: non-ASCII identifiers are normalized before the AST is produced.
+    if "sleep" not in text and text.isascii():
+        return Counter()
     counts, _ = sleep_details(text, "py")
     offenses = Counter({(path, name): count for name, count in counts})
     offenses.pop(PYTHON_POLL_HELPER, None)
@@ -392,25 +389,44 @@ def sleep_ordering(sources):
 
 
 def sleep_keys(sources):
-    keys = set()
+    keys = []
     for path, text in sources:
         if path.endswith(".zig") and target(path):
             _, names = sleep_details(text, "zig", ZIG_TEST_ONLY.search(path) is not None)
-            keys.update((path, name) for name in names)
         elif path.startswith("tests/") and path.endswith(".py"):
             _, names = sleep_details(text, "py")
-            keys.update((path, name) for name in names)
+        else:
+            continue
+        keys.extend((path, name) for name in names)
     return keys
 
 
-def moved_ceiling(offenses, trusted, present, base):
+def moved_ceiling(offenses, trusted, tree, base):
+    removed = trusted.keys() - offenses.keys()
+    added = offenses.keys() - trusted.keys()
+    if not removed or not added:
+        return trusted
+
+    def unique_owners(keys, named, sources, other):
+        declarations = [key for key in named if key in keys]
+        counts = Counter(name for _, name in declarations)
+        owners = {name: (path, name) for path, name in declarations if counts[name] == 1}
+
+        paths = sources.keys() - other.keys()
+        copies = Counter(sources[path] for path in paths)
+        for path, name in keys.difference(declarations):
+            if path in paths and copies[sources[path]] == 1:
+                owners[name, sources[path]] = (path, name)
+        return owners
+
+    candidate_paths = {path for path, _ in removed | added}
+    before = sleep_keys((path, base[path]) for path in candidate_paths if path in base)
+    after = sleep_keys((path, tree[path]) for path in candidate_paths if path in tree)
+    departed = unique_owners(removed.difference(after), before, base, tree)
+    arrived = unique_owners(added.difference(before), after, tree, base)
     ceiling = Counter(trusted)
-    for (path, name), count in trusted.items():
-        if (path, name) in offenses or (path, name) in present:
-            continue
-        moved = [key for key in offenses if key[1] == name and key not in trusted and key not in base]
-        if len(moved) == 1:
-            ceiling[moved[0]] = max(ceiling[moved[0]], count)
+    for owner in departed.keys() & arrived.keys():
+        ceiling[arrived[owner]] = trusted[departed[owner]]
     return ceiling
 
 
@@ -460,14 +476,14 @@ def main(argv=None, root=ROOT):
     args = parser.parse_args(argv)
     try:
         base = ReviewBase(root)
-    except ValueError as error:
+        if args.seed:
+            print(json.dumps(base.allowance, indent=2, sort_keys=True))
+            return 0
+        allowed = validate(json.loads((root / ALLOWANCE).read_text()))
+        tree = read_sources(root)
+    except (OSError, ValueError) as error:
         print(f'Flake source gate failed: {error}', file=sys.stderr)
         return 1
-    if args.seed:
-        print(json.dumps(base.allowance, indent=2, sort_keys=True))
-        return 0
-    allowed = validate(json.loads((root / ALLOWANCE).read_text()))
-    tree = read_sources(root)
     actual = {(path, rule): count for path, rules in inventory_sources(tree).items()
               for rule, count in rules.items() if rule != 'fixed_sleep'}
     flat_allowed = {(path, rule): count for path, rules in allowed.items() for rule, count in rules.items()
@@ -475,9 +491,7 @@ def main(argv=None, root=ROOT):
     failures = check(actual, flat_allowed)
     failures.extend(message for message in compare(allowed, allowed, base.allowance) if 'exceeds trusted' in message)
     offenses = sleep_ordering(tree.items())
-    ceiling = base.sleep_ceiling()
-    if ceiling.keys() - offenses.keys():
-        ceiling = moved_ceiling(offenses, ceiling, sleep_keys(tree.items()), sleep_keys(base.sources.items()))
+    ceiling = moved_ceiling(offenses, base.sleep_ceiling(), tree, base.sources)
     failures.extend(sleep_allowlist_problems(offenses, sleep_allowances(allowed), ceiling))
     print('\n'.join(failures))
     return int(bool(failures))
