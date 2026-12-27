@@ -3258,34 +3258,67 @@ test "a document without connections adds none: OpenAI stays with the built-in s
     try std.testing.expectEqual(@as(usize, 0), connected.len);
 }
 
-test "SH-176 a connection under a non-built-in name is served at its own URL and key, and one under a built-in name supersedes that provider's entry" {
+test "SH-176 Host admission requires a built-in key only when no connection replaces that provider" {
     const gpa = std.testing.allocator;
     var environment: std.process.Environ.Map = .init(gpa);
     defer environment.deinit();
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
-    try environment.put("HOME", "/nonexistent-home");
     try environment.put("RUI_TEST_CONNECTION_KEY", "sk-synthetic-connection-key-0001");
+    try environment.put("RUI_TEST_PROVIDER_KEY", "sk-synthetic-provider-key");
     const init = initForTest(&arena, &environment);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = try testHostDir(&tmp, &root);
+    const path = try savedPath(init, arena.allocator(), dir);
+    const parsed = try parseForTest(arena.allocator(), &.{});
+    const settings = try gpa.create(hs.Settings);
+    defer gpa.destroy(settings);
+    settings.* = .{};
+    defer settings.deinit();
+    var failure: start_report.Failure = undefined;
     const connection_text = "{{\"name\":\"{s}\",\"label\":\"Alpha\",\"base_url\":\"https://alpha.example/v1\",\"credential\":{{\"kind\":\"key\",\"source\":{{\"kind\":\"env\",\"name\":\"RUI_TEST_CONNECTION_KEY\"}},\"placement\":\"bearer\"}},\"headers\":[],\"refusals\":[],\"formats\":[{{\"family\":\"responses\",\"dialect\":\"openai-responses/3\",\"web_search\":false}}],\"assign\":[],\"models\":{{\"list\":\"openai\"}}}}";
-    inline for (.{ "alpha", "openai" }) |name| {
-        const settings = try gpa.create(hs.Settings);
-        defer gpa.destroy(settings);
-        settings.* = .{};
-        defer settings.deinit();
-        var failure: start_report.Failure = undefined;
-        const document = try std.fmt.allocPrint(arena.allocator(), "{{\"providers\":{{\"openai\":{{\"key\":{{\"env\":\"RUI_TEST_UNSET_PROVIDER_KEY\"}}}}}},\"connections\":[" ++ connection_text ++ "]}}", .{name});
-        try hs.apply(settings, arena.allocator(), document, .file, checks, &failure);
-        var connected: providers.Connected = .{ .allocator = init.gpa };
-        defer connected.wipe();
-        try std.testing.expect((try resolveConnections(init, settings, &connected, .admission)) == null);
-        try std.testing.expectEqual(@as(usize, 1), connected.len);
-        const entry = &connected.entries[0];
-        try std.testing.expectEqualStrings(name, entry.name.slice());
-        try std.testing.expectEqualStrings("https://alpha.example/v1/responses", entry.formats.only().url);
-        try std.testing.expectEqualStrings("sk-synthetic-connection-key-0001", entry.key.bytes[0..entry.key.len]);
-        supersedeProviders(settings);
-        try std.testing.expectEqual(std.mem.eql(u8, name, "openai"), settings.providers.entries.openai == null);
+    const Case = struct { name: []const u8, key: []const u8, want: enum { replacement, both, missing } };
+    for ([_]Case{
+        .{ .name = "openai", .key = "RUI_TEST_UNSET_PROVIDER_KEY", .want = .replacement },
+        .{ .name = "alpha", .key = "RUI_TEST_UNSET_PROVIDER_KEY", .want = .missing },
+        .{ .name = "alpha", .key = "RUI_TEST_PROVIDER_KEY", .want = .both },
+    }) |case| {
+        const document = try std.fmt.allocPrint(arena.allocator(), "{{\"providers\":{{\"openai\":{{\"key\":{{\"env\":\"{s}\"}}}}}},\"connections\":[" ++ connection_text ++ "]}}", .{ case.key, case.name });
+        try private_file.publish(init.io, path, document);
+        var frame = try freezeStart(init, .{ .dir = dir }, settings, &failure);
+        defer frame.deinit(gpa);
+        settings.deinit();
+        const Door = enum { foreground, detached, frozen };
+        for (std.enums.values(Door)) |door| {
+            defer settings.deinit();
+            errdefer std.debug.print("{s} admission, expected {s}\n", .{ @tagName(door), @tagName(case.want) });
+            const loaded = switch (door) {
+                .foreground => intake(init, &parsed, dir, settings, &failure, .foreground),
+                .detached => intake(init, &parsed, dir, settings, &failure, .detached),
+                .frozen => intakeFrozen(init, frame.bytes, dir, settings, &failure),
+            };
+            if (case.want == .missing) {
+                try std.testing.expectError(error.SettingsInvalid, loaded);
+                try std.testing.expect(std.mem.startsWith(u8, failure.message.slice(), "providers.openai.key:"));
+                continue;
+            }
+            try loaded;
+            var connected: providers.Connected = .{ .allocator = init.gpa };
+            defer connected.wipe();
+            try std.testing.expect((try resolveConnections(init, settings, &connected, .admission)) == null);
+            try std.testing.expectEqual(@as(usize, 1), connected.len);
+            const entry = &connected.entries[0];
+            try std.testing.expectEqualStrings(case.name, entry.name.slice());
+            try std.testing.expectEqualStrings("https://alpha.example/v1/responses", entry.formats.only().url);
+            try std.testing.expectEqualStrings("sk-synthetic-connection-key-0001", entry.key.bytes[0..entry.key.len]);
+            const prepared = try admitSelected(init, dir, settings, &failure);
+            const builtin = prepared.get().providers.entries.openai;
+            if (case.want == .both) {
+                try std.testing.expectEqualStrings("sk-synthetic-provider-key", builtin.?.key.value());
+            } else try std.testing.expect(builtin == null);
+        }
     }
 }
 
