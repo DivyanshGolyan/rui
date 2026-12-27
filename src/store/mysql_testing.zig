@@ -34,17 +34,25 @@ pub fn available() !bool {
     return (try dialect.rootConfig()) != null;
 }
 
+const root_setup = [_][]const u8{ schema.mysql_session, "SET SESSION sql_log_bin=0" };
+
 pub fn connection() !*wire.Connection {
-    if (!opened) {
-        const config = try dialect.rootConfig() orelse return error.MysqlRequired;
-        var refusal: std.Io.Writer.Allocating = .init(std.testing.allocator);
-        defer refusal.deinit();
-        try root.open(.{ .address = .{ .unix_socket = config.socket }, .user = "root", .password = config.password, .database = "mysql" }, &refusal.writer);
-        opened = true;
-        try run(schema.mysql_session);
-        try run("SET SESSION sql_log_bin=0");
-    }
+    if (!opened) try openRoot(&root_setup);
     return &root;
+}
+
+fn openRoot(setup: []const []const u8) !void {
+    const config = try dialect.rootConfig() orelse return error.MysqlRequired;
+    var refusal: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer refusal.deinit();
+    try root.open(.{ .address = .{ .unix_socket = config.socket }, .user = "root", .password = config.password, .database = "mysql" }, &refusal.writer);
+    opened = true;
+    for (setup) |sql| try run(sql);
+}
+
+fn closeRoot() void {
+    root.close();
+    opened = false;
 }
 
 fn drain(source: anytype, changes: ?*i64) !void {
@@ -784,6 +792,83 @@ test "store.mysql row corruption keeps the schema reusable and restores foreign 
     defer storage.close() catch unreachable;
     try std.testing.expectEqualStrings(database_name.slice(), database(&storage));
     try std.testing.expectEqual(@as(u64, 0), try testing.queryU64(&storage, "SELECT count(*) FROM session_inbox", .{}));
+}
+
+test "store.mysql fixture retries all session settings after either setup refusal" {
+    if (!try available()) return error.SkipZigTest;
+    mutex.lockUncancelable(std.testing.io);
+    defer mutex.unlock(std.testing.io);
+    for (0..root_setup.len) |index| {
+        if (opened) closeRoot();
+        var setup = root_setup;
+        setup[index] = "SIGNAL SQLSTATE '45000'";
+        try std.testing.expectError(error.MysqlFixtureFailed, openRoot(&setup));
+        const retry = try connection();
+        try retry.query("SELECT @@session.transaction_isolation='READ-COMMITTED' AND @@session.sql_log_bin=0");
+        try std.testing.expectEqual(1, try readU64(retry));
+    }
+}
+
+test "store.mysql fixture scalar reads keep the first row and validate the rest before reuse" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try openLive(&storage, &tmp);
+    defer storage.close() catch unreachable;
+    try std.testing.expectError(error.QueryFailed, queryU64(&storage, "SELECT 7 WHERE 0", .{}));
+    try std.testing.expectEqual(7, try queryU64(&storage, "SELECT 7 UNION ALL SELECT 9", .{}));
+    const id = try rootU64("SELECT CONNECTION_ID()", .{});
+    inline for (.{ "SELECT 1,2", "SELECT NULL", "SELECT -1", "SELECT 7 UNION ALL SELECT NULL" }) |sql| {
+        try std.testing.expectError(error.CorruptStore, queryU64(&storage, sql, .{}));
+        try std.testing.expect((try connection()).isReady());
+        try std.testing.expectEqual(id, try rootU64("SELECT CONNECTION_ID()", .{}));
+    }
+}
+
+test "store.mysql fixture requires exactly one global value and completes rejected replies" {
+    if (!try available()) return error.SkipZigTest;
+    mutex.lockUncancelable(std.testing.io);
+    defer mutex.unlock(std.testing.io);
+    const source = try connection();
+    try std.testing.expectError(error.MysqlFixtureFailed, globalValue("log_bin WHERE 0"));
+    try std.testing.expectError(error.MysqlFixtureFailed, globalValue("no_such_fixture_variable"));
+    try std.testing.expectError(error.MysqlFixtureFailed, globalValue("log_bin UNION ALL SELECT 9"));
+    try std.testing.expectError(error.MysqlFixtureFailed, globalValue("log_bin;SELECT 9"));
+    try std.testing.expectError(error.CorruptStore, globalValue("log_bin,2"));
+    try std.testing.expect(source.isReady());
+    try std.testing.expectEqualStrings("1", (try globalValue("log_bin")).slice());
+}
+
+test "store.mysql fixture keeps a decode error when cleanup loses the session and configures a new root" {
+    if (!try available()) return error.SkipZigTest;
+    const id = lost: {
+        mutex.lockUncancelable(std.testing.io);
+        defer mutex.unlock(std.testing.io);
+        const source = try connection();
+        try source.query("SELECT CONNECTION_ID()");
+        const id = try readU64(source);
+        var buffer: [96]u8 = undefined;
+        try source.query(try std.fmt.bufPrint(&buffer, "SELECT NULL;KILL CONNECTION {d}", .{id}));
+        try std.testing.expectError(error.CorruptStore, readU64(source));
+        break :lost id;
+    };
+    try std.testing.expectEqual(1, try rootU64("SELECT CONNECTION_ID()<>{d} AND @@session.transaction_isolation='READ-COMMITTED' AND @@session.sql_log_bin=0", .{id}));
+}
+
+test "store.mysql fixture leaves a caller's connection and the root independent on a failed read" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try openLive(&storage, &tmp);
+    defer storage.close() catch unreachable;
+    const id = try rootU64("SELECT CONNECTION_ID()", .{});
+    const product = &engineOf(storage.testingLane()).mysql.state.connection;
+    try product.query("SELECT NULL;SIGNAL SQLSTATE '45000'");
+    try std.testing.expectError(error.CorruptStore, readU64(product));
+    try std.testing.expect(product.isReady());
+    try product.query("SELECT @@session.sql_log_bin");
+    try std.testing.expectEqual(1, try readU64(product));
+    try std.testing.expectEqual(id, try rootU64("SELECT CONNECTION_ID()", .{}));
 }
 
 test "store.mysql fixture disables binary logging only on its root session" {
