@@ -2,6 +2,28 @@ const std = @import("std");
 const testing = @import("testing.zig");
 const meter = @import("work_meter.zig");
 
+fn resolve(comptime names: []const []const u8) ![names.len]std.builtin.TestFn {
+    var cases: [names.len]std.builtin.TestFn = undefined;
+    for (names, 0..) |name, i| {
+        errdefer std.debug.print("neighbour scenario {s}\n", .{name});
+        for (cases[0..i]) |prior| if (std.mem.eql(u8, prior.name, name)) return error.DuplicateScenario;
+        var match: ?std.builtin.TestFn = null;
+        for (@import("builtin").test_functions) |scenario| {
+            if (!std.mem.eql(u8, scenario.name, name)) continue;
+            if (match != null) return error.AmbiguousScenario;
+            match = scenario;
+        }
+        cases[i] = match orelse return error.UnknownScenario;
+    }
+    return cases;
+}
+
+test "the full Store test registry contains each neighbour scenario exactly once" {
+    if (!@hasDecl(@import("unit_test_options"), "root")) return error.SkipZigTest;
+    _ = try resolve(waiting_cases);
+    _ = try resolve(mixed_cases);
+}
+
 fn run(mixed: bool, n: usize) !void {
     for (if (mixed) mixed_cases else waiting_cases) |name| {
         std.debug.print("CASE {d} {s} {s}\n", .{ n, if (mixed) "mixed" else "waiting", name });
