@@ -3697,7 +3697,7 @@ test "store.mysql a changed stream rolls back the held group and retries each me
     defer tmp.cleanup();
     var storage: Store = undefined;
     try openLive(&storage, &tmp);
-    defer storage.close() catch |err| std.testing.expectEqual(error.StoreCloseFailed, err) catch unreachable;
+    defer storage.close() catch unreachable;
     const earlier = try testing.configureTestSession(&storage, "earlier");
     const binding = try action_tests.admitTestBash(&storage, &tmp, earlier.slice(), "held");
     const session = try testing.configureTestSession(&storage, "stream");
