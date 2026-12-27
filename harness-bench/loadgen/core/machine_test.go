@@ -175,6 +175,25 @@ func TestMachineFinalAnswerBeforeToolReply(t *testing.T) {
 	}
 }
 
+func TestMachineDrainIncludesEarlierReplies(t *testing.T) {
+	plan := timedPlan(oneTool(shellAct("ls", 0)).Agents[0])
+	plan.Header.WarmupNs, plan.Header.WindowNs, plan.Header.DrainNs = 0, 45, 10
+	expired := failed(Failure{Phase: "drain", Reason: "drain deadline"})
+	for _, tc := range []stepCase{
+		{"sent at deadline", Sent{ResponseID: "r1", Now: 1055}, []Effect{Drained{At: 1055}}},
+		{"still owed after deadline", Tick{Now: 1056}, expired},
+		{"sent too late between ticks", Sent{ResponseID: "r1", Now: 1056}, expired},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runScript(t, NewMachine(plan, testProfile), append(answerBeforeToolSent(),
+				stepCase{"at deadline", Tick{Now: 1055}, nil},
+				tc,
+				stepCase{"later tick", Tick{Now: 1057}, nil},
+			))
+		})
+	}
+}
+
 func TestMachineAcceptedAfterFirstRequest(t *testing.T) {
 	plan := fixedPlan([]Step{row(0, 0, 0, 0, "go", nil)})
 	m := NewMachine(plan, testProfile)

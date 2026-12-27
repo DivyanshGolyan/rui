@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"harnessbench/loadgen/clock"
 	"harnessbench/loadgen/core"
@@ -109,6 +110,49 @@ func TestFailedRunKeepsCompletedWrites(t *testing.T) {
 				t.Errorf("unexpected control output %s", control)
 			}
 		})
+	}
+}
+
+type failedResetWriter struct{ flakyFlusher }
+
+func (w *failedResetWriter) SetWriteDeadline(at time.Time) error {
+	if at.IsZero() {
+		return errors.New("reset rejected")
+	}
+	return w.flakyFlusher.SetWriteDeadline(at)
+}
+
+func TestTrailerResetFailurePreservesBothFlushes(t *testing.T) {
+	d := shutdownDriver(t, true)
+	d.phase = "running"
+	now := clock.Now()
+	d.mach.Step(core.Start{Now: now})
+	d.mach.Step(core.Opened{Now: now})
+	d.mach.Step(core.Due{Now: now})
+	body := strings.NewReader(`{"input":[{"role":"user","content":"p0"}]}`)
+	w := &failedResetWriter{flakyFlusher{header: make(http.Header)}}
+	go d.serveCall(w, httptest.NewRequest(http.MethodPost, d.url, body))
+	d.handle(<-d.events)
+	reply := (<-d.events).(replyDone)
+	trailer := (<-d.events).(trailerDone)
+	d.post(reply)
+	d.post(trailer)
+	d.post(ctlMsg{Type: "abort", Reason: "missing reset error"})
+	if code := d.loop(); code != 1 {
+		t.Fatalf("exit %d, control %s", code, d.stdout)
+	}
+	run := readRun(t, d.out)
+	var msg failedOut
+	if err := json.Unmarshal(d.stdout.(*bytes.Buffer).Bytes(), &msg); err != nil || msg.Type != "failed" || msg.ResponseID != reply.id {
+		t.Errorf("control %s, error %v", d.stdout, err)
+	}
+	if f := run.Failure; f == nil || f.Phase != "serve" || !strings.Contains(f.Reason, "reset rejected") {
+		t.Errorf("failure %+v, control %s", f, d.stdout)
+	}
+	calls := readRows[callOut](t, filepath.Join(d.out, "calls.ndjson"))
+	if len(calls) != 1 || reply.t.SentNs == 0 || calls[0].SentNs != reply.t.SentNs ||
+		calls[0].DoneOutcome != "flushed" || calls[0].DoneFlushedNs < reply.t.SentNs || calls[0].DoneFlushedNs != trailer.t.DoneFlushedNs {
+		t.Errorf("calls %+v after reply %+v and trailer %+v", calls, reply, trailer)
 	}
 }
 
