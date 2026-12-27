@@ -11934,6 +11934,100 @@ test "Session reader wake requests the next history page while draw is gated" {
     try std.testing.expect(self.reader.thread == null);
 }
 
+test "row expansion requests the open message's Mermaid source on each new insertion" {
+    const diagram = @import("diagram_feed.zig");
+    const Renderer = struct {
+        requests: []const diagram.Request = &.{},
+
+        fn frame(raw: *anyopaque, _: *diagram.Diagrams, demand: *const diagram.Demand, _: ?diagram.Viewing, _: Caps) diagram.Diagrams.Submission {
+            const renderer: *@This() = @ptrCast(@alignCast(raw));
+            renderer.requests = demand.requests();
+            return .{};
+        }
+        fn start(_: *anyopaque, _: diagram.Diagrams.Ticket, _: diagram.Request) void {
+            unreachable;
+        }
+        fn cancel(_: *anyopaque, _: diagram.Diagrams.Ticket) void {
+            unreachable;
+        }
+    };
+    const fixture = try FeedFixture.create();
+    defer fixture.destroy();
+    const held = fixture.held;
+    const self = &held.self;
+    held.caps.images = true;
+    var renderer: Renderer = .{};
+    var previews: diagram.Diagrams = .{
+        .context = &renderer,
+        .frame = Renderer.frame,
+        .start = Renderer.start,
+        .cancel = Renderer.cancel,
+        .profile = .{ .renderer = "test", .backend = "test", .options = "", .fonts = "", .metrics = "" },
+    };
+    self.app_hooks.diagrams = &previews;
+    self.app_hooks.thumbnails = fakeThumbnails;
+    const heading = tool_fold.heading_marker ++ "Received message\n";
+    const code = "flowchart LR\nLoad --> Save\n";
+    try fixture.page(.opening, &.{.{ .key = 1, .text = heading }}, true, true);
+    _ = try drawPictured(held);
+    try held.keys("\x1b[Z");
+    for (std.enums.values(enum { superseded, open, close, reopen })) |step| {
+        try held.keys("\r");
+        const request = (try self.nextRead(.allow_margin)).?.open.target;
+        const job = self.freeze(.{ .tool = request });
+        const text: []const u8 = if (request.tool.open) heading ++ code else heading;
+        try fixture.file.writePositionalAll(std.testing.io, text, 0);
+        job.result.row_count = 1;
+        job.result.rows[0] = .{ .key = request.tool.key, .offset = 0, .length = text.len, .tight = true };
+        if (request.tool.open) job.env.diagrams.?.add(request.tool.key, 1, code);
+        try startReader(held, RowWorkers.ok);
+        if (step == .superseded) self.dropOpenRequest();
+        try self.settleReader();
+        _ = previews.beginRead();
+        _ = try drawPictured(held);
+        if (step == .open or step == .reopen) {
+            try std.testing.expectEqual(1, renderer.requests.len);
+            try std.testing.expectEqualStrings(code, renderer.requests[0].source);
+        } else try std.testing.expectEqual(0, renderer.requests.len);
+    }
+}
+
+test "row expansion holds the reading place only when a multi-piece replacement lands" {
+    const history = "earlier\n" ++ @as([30]u8, @splat('\n'));
+    const first = "expanded\n";
+    const text = first ++ @as([feed_window.row_capacity - first.len - 1]u8, @splat('x')) ++ "\n";
+    for (std.enums.values(enum { installed, absent, allocation, full })) |outcome| {
+        const fixture = try FeedFixture.create();
+        defer fixture.destroy();
+        const held = fixture.held;
+        const self = &held.self;
+        const filler = @as([feed_window.row_capacity - 1]u8, @splat('x')) ++ "\n";
+        const margin = @as([1200]u8, @splat('x')) ++ "\nrecent\n";
+        try fixture.page(.opening, &.{
+            .{ .key = 1, .text = if (outcome == .full) filler else history },
+            .{ .key = 2, .text = if (outcome == .full) margin else "recent\n" },
+            .{ .key = 3, .text = "collapsed\n" },
+        }, true, true);
+        _ = try held.draw();
+        const key: feed_window.Key = .{ .position = if (outcome == .absent) 4 else 3 };
+        try fixture.file.writePositionalAll(std.testing.io, text, 0);
+        const job = self.freeze(.{ .tool = .{ .tool = .{ .key = key, .open = true } } });
+        job.result.row_count = 1;
+        job.result.rows[0] = .{ .key = key, .length = text.len, .offset = 0, .tight = false, .pieces = 2 };
+        if (outcome == .allocation) held.screen.feed.tools.allocator = std.testing.failing_allocator;
+        try self.showTool(key, true, .{});
+        const shown = try held.shown();
+        if (outcome == .installed) {
+            try std.testing.expect(std.mem.indexOf(u8, shown, "recent") != null);
+            try std.testing.expect(std.mem.indexOf(u8, shown, "expanded") != null);
+        } else {
+            try std.testing.expect(std.mem.indexOf(u8, shown, "collapsed") != null);
+            try fixture.page(.scan, &.{.{ .key = 5, .text = "new arrival\n" }}, false, true);
+            try std.testing.expect(std.mem.indexOf(u8, try held.shown(), "new arrival") != null);
+        }
+    }
+}
+
 test "SessionFrontend steps fold: a group toggle starts no read and a step toggle queues its tool read" {
     const held = try HeldFrontend.create();
     defer held.destroy();
