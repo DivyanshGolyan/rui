@@ -288,10 +288,15 @@ fn consumeCancelledPointer(self: *Self, ctx: *vxfw.EventContext, kind: vaxis.Mou
     }
 }
 
+fn finishSelection(self: *Self, release: Selection.Release) void {
+    self.selection = null;
+    if (release != .click) self.reveal.interrupt();
+}
+
 fn retireCopyOnMotion(self: *Self) bool {
     const held = self.selection orelse return false;
     if (!held.retiredByMotion()) return false;
-    self.selection = null;
+    self.finishSelection(.none);
     self.retry_press = null;
     return true;
 }
@@ -302,7 +307,7 @@ fn retireForPress(self: *Self, button: vaxis.Mouse.Button) bool {
     const held = self.selection orelse return false;
     const wheel = @import("widgets/pointer.zig").isWheel(button);
     if (!held.replacedByPress(if (wheel) .scroll else .button)) return false;
-    self.selection = null;
+    self.finishSelection(.none);
     return true;
 }
 
@@ -331,6 +336,11 @@ pub fn cancelQuote(self: *Self) bool {
 
 fn quoteFrame(self: *const Self) QuoteFrame {
     return .{ .revision = self.window.revision, .size = self.size, .method = self.look.method, .presentation = self.presentation() };
+}
+
+fn drawnNow(self: *const Self) bool {
+    return self.drawn.width != 0 and self.drawn.height != 0 and
+        std.meta.eql(self.drawn.quote, self.quoteFrame()) and std.meta.eql(self.drawn.anchor, self.anchor.anchor);
 }
 
 fn current(self: *const Self, held: *const Selection) bool {
@@ -381,14 +391,11 @@ fn laidRows(self: *const Self) resident.Window.Rows {
 }
 
 fn spotAt(self: *const Self, gpa: std.mem.Allocator, at: Cell) !?Spot {
-    if (self.drawn.width == 0 or self.drawn.height == 0) return null;
+    if (!self.drawnNow()) return null;
     const last: i32 = self.drawn.height - 1;
     var row: u16 = @intCast(std.math.clamp(at.row, 0, last));
     var col: i32 = if (at.row < 0) 0 else if (at.row > last) self.drawn.width else at.col;
-    if (selecting.gridRow(self.drawn.grid, row)) |grid| {
-        if (self.drawn.quote.revision != self.window.revision) return null;
-        return self.keyed(selecting.gridSpot(grid, at.col));
-    }
+    if (selecting.gridRow(self.drawn.grid, row)) |grid| return self.keyed(selecting.gridSpot(grid, at.col));
     var position = self.rowPosition(row);
     if (position == null) {
         var next = row;
@@ -453,7 +460,7 @@ fn hitAt(self: *const Self, value: vaxis.Mouse) ?Hit {
     if (handler.on_image != null) if (self.tileAt(at)) |opened| return .{ .tile = opened };
     const retry = if (handler.on_retry != null) regionAt(self.drawn.retry_regions, at) else null;
     if (retry) |region| if (!region.padding) return .{ .retry = self.drawn.quote.presentation.retry.?.offer };
-    if (!std.meta.eql(self.drawn.quote, self.quoteFrame()) or !std.meta.eql(self.drawn.anchor, self.anchor.anchor)) return null;
+    if (!self.drawnNow()) return null;
     if (handler.on_error_copy != null) if (regionAt(self.drawn.errors, at)) |region| {
         return .{ .error_copy = .{ .region = region, .frame = self.drawn.quote, .anchor = self.drawn.anchor } };
     };
@@ -942,12 +949,9 @@ fn pressAt(self: *Self, ctx: *vxfw.EventContext, handler: Handler, value: vaxis.
         ctx.consumeEvent();
         return;
     }
-    const spot = try self.spotAt(ctx.alloc, at) orelse {
-        self.reveal.interrupt();
-        return;
-    };
+    const spot = try self.spotAt(ctx.alloc, at) orelse return self.reveal.interrupt();
     self.pressed_click = self.clickTarget(at, spot, hit);
-    self.selection = .begin(purpose, buttonOf(value), std.meta.eql(self.drawn.quote, self.quoteFrame()), at, self.size, spot, self.linkHit(hit));
+    self.selection = .begin(purpose, buttonOf(value), at, self.size, spot, self.linkHit(hit));
     ctx.consumeEvent();
 }
 
@@ -955,7 +959,6 @@ fn pressPurpose(self: *Self, handler: Handler, value: vaxis.Mouse) ?Purpose {
     if (!value.mods.alt or value.mods.shift or value.mods.ctrl) return .copy;
     const quote = handler.quote orelse return null;
     const target = quote.begin(handler.userdata) orelse return null;
-    if (!std.meta.eql(self.drawn.quote, self.quoteFrame())) return null;
     return .{ .quote = .{ .target = target, .frame = self.drawn.quote } };
 }
 
@@ -992,7 +995,7 @@ fn dragAt(self: *Self, ctx: *vxfw.EventContext, at: Cell) !void {
 fn releaseAt(self: *Self, ctx: *vxfw.EventContext, handler: Handler, value: vaxis.Mouse, at: Cell, hit: ?Hit) !void {
     var held = self.selection orelse return;
     const finished = held.release(at, buttonOf(value), self.linkHit(hit));
-    self.selection = null;
+    self.finishSelection(finished);
     ctx.consumeAndRedraw();
     if (finished == .none) return;
     if (finished == .copy) if (text_drag.releaseSample(held.pointer, at)) |cell| {
@@ -1000,14 +1003,8 @@ fn releaseAt(self: *Self, ctx: *vxfw.EventContext, handler: Handler, value: vaxi
         if (!selecting.valid(&self.window.document, previous)) return;
         held.follow(try self.spotAt(ctx.alloc, cell) orelse return);
     };
-    const anchor = self.resolved(held.anchor) orelse {
-        self.reveal.interrupt();
-        return;
-    };
-    const head = self.resolved(held.head) orelse {
-        self.reveal.interrupt();
-        return;
-    };
+    const anchor = self.resolved(held.anchor) orelse return self.reveal.interrupt();
+    const head = self.resolved(held.head) orelse return self.reveal.interrupt();
     switch (finished) {
         .none => {},
         .click => |click| try self.releaseClick(ctx, handler, at, click.plain, hit),
@@ -1017,7 +1014,6 @@ fn releaseAt(self: *Self, ctx: *vxfw.EventContext, handler: Handler, value: vaxi
 }
 
 fn releaseLink(self: *Self, ctx: *vxfw.EventContext, handler: Handler, target: ?Selection.LinkTarget) !void {
-    self.reveal.interrupt();
     const point = target orelse return;
     const offset = self.window.offsetOf(point) orelse return;
     const uri = self.window.document.messageWebLinkAt(offset) orelse return;
@@ -1030,7 +1026,7 @@ pub fn copyText(self: *Self, ctx: *vxfw.EventContext, text: []const u8) !void {
 }
 
 fn releaseCopy(self: *Self, ctx: *vxfw.EventContext, handler: Handler, held: Selection, anchor: text_drag.Spot, head: text_drag.Spot) !void {
-    self.reveal.interrupt();
+    if (self.window.insertedBetween(held.anchor.start.key, held.head.start.key, self.drawn.quote.revision)) return;
     const selected = self.window.selection(held.anchor.pinned, anchor, held.head.pinned, head) orelse return;
     const result = try self.window.extractSelection(ctx.alloc, selected, self.layout(), self.presentation(), if (held.isQuote()) .quote else .clipboard);
     if (held.quoted()) |quoted| {
@@ -1076,16 +1072,13 @@ fn clickTarget(self: *const Self, at: Cell, spot: Spot, hit: ?Hit) ClickTarget {
         .action => |action| return .{ .action = action },
         else => {},
     };
-    return if (self.window.said(point.key)) |said| .{ .message = .{ .key = point.key, .copyable = said.copyable and std.meta.eql(self.drawn.quote, self.quoteFrame()) } } else .{ .select = point };
+    return if (self.window.said(point.key)) |said| .{ .message = .{ .key = point.key, .copyable = said.copyable } } else .{ .select = point };
 }
 
 fn releaseClick(self: *Self, ctx: *vxfw.EventContext, handler: Handler, at: Cell, plain: bool, hit: ?Hit) !void {
-    const spot = try self.spotAt(ctx.alloc, at) orelse return;
+    const spot = try self.spotAt(ctx.alloc, at) orelse return self.reveal.interrupt();
     const target = self.clickTarget(at, spot, hit);
-    if (!std.meta.eql(self.pressed_click, target)) {
-        self.reveal.interrupt();
-        return;
-    }
+    if (!std.meta.eql(self.pressed_click, target)) return self.reveal.interrupt();
     if (target == .error_copy) {
         self.reveal.interrupt();
         if (plain) if (handler.on_error_copy) |copy| try copy(handler.userdata, ctx, target.error_copy.region.copy);
@@ -1378,7 +1371,7 @@ fn copySelected(self: *const Self, key: resident.Key) bool {
 }
 
 pub fn focusedError(self: *const Self) ?View.ErrorCopy {
-    if (!std.meta.eql(self.drawn.quote, self.quoteFrame()) or !std.meta.eql(self.drawn.anchor, self.anchor.anchor)) return null;
+    if (!self.drawnNow()) return null;
     for (self.drawn.errors) |region| if (region.focused and self.copySelected(region.key)) return region.copy;
     return null;
 }
@@ -3243,16 +3236,68 @@ test "FeedView code copy needs six cells and a fresh plain click on a complete h
     try expectTextAt(try testFrame(&view, alloc, 6, 20), row, 1, "sent");
 }
 
+const ClickClock = struct {
+    threadlocal var ms: u64 = 0;
+    fn now(_: ?*anyopaque, _: std.Io.Clock) std.Io.Timestamp {
+        return .fromNanoseconds(@as(i96, ms) * std.time.ns_per_ms);
+    }
+};
+
+test "FeedView only uninterrupted message clicks request the source, even across a redraw" {
+    const t = std.testing;
+    const Contact = enum { uninterrupted, stale_release, moved_release, replaced_press, lost_release };
+    var vtable = t.io.vtable.*;
+    vtable.now = ClickClock.now;
+    for (std.enums.values(Contact)) |contact| {
+        errdefer std.debug.print("contact={s}\n", .{@tagName(contact)});
+        const window = try testWindow();
+        defer t.allocator.destroy(window);
+        defer window.deinit();
+        const alpha: resident.Key = .{ .position = 1 };
+        try window.append(&.{
+            .{ .key = alpha, .has_source = true, .text = .{ .bytes = "Alpha\n" } },
+            .{ .key = .{ .position = 2 }, .has_source = true, .text = .{ .bytes = "Bravo\n" } },
+        });
+        var anchor: Feed = .{};
+        var fixture: CopyFixture = .{};
+        var view: Self = .{ .window = window, .anchor = &anchor, .handler = fixture.handler() };
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        var ctx: vxfw.EventContext = .{ .io = t.io, .alloc = arena.allocator(), .cmds = .empty };
+        ctx.io.vtable = &vtable;
+        var report: [32]u8 = undefined;
+        ClickClock.ms = 1000;
+        try expectTextAt(try testFrame(&view, ctx.alloc, 16, 5), 2, 0, "Alpha");
+        try clickCell(&view, &ctx, &report, 0, 2);
+        try expectTextAt(try testFrame(&view, ctx.alloc, 16, 5), 4, 0, "Bravo");
+        ClickClock.ms = 1100;
+        if (contact != .uninterrupted) try quoteReport(&view, &ctx, "\x1b[<0;1;5M");
+        try window.append(&.{.{ .key = .{ .position = 3 }, .text = .{ .bytes = "Extra\n" } }});
+        switch (contact) {
+            .uninterrupted, .replaced_press => {},
+            .stale_release => try quoteReport(&view, &ctx, "\x1b[<0;1;5m"),
+            .moved_release => try quoteReport(&view, &ctx, "\x1b[<0;4;5m"),
+            .lost_release => try quoteReport(&view, &ctx, "\x1b[<35;1;5M"),
+        }
+        try t.expectEqual(0, fixture.count);
+        try expectTextAt(try testFrame(&view, ctx.alloc, 16, 5), 0, 0, "Alpha");
+        ClickClock.ms = 1200;
+        try clickCell(&view, &ctx, &report, 0, 0);
+        try t.expectEqual(@as(usize, @intFromBool(contact == .uninterrupted)), fixture.count);
+        _ = try testFrame(&view, ctx.alloc, 16, 5);
+        ClickClock.ms = 1300;
+        try clickCell(&view, &ctx, &report, 0, 0);
+        try t.expectEqual(1, fixture.count);
+        try t.expectEqualDeep(alpha, fixture.last.?.key);
+        try t.expect(fixture.last.?.code_line == null);
+        try t.expectEqual(0, clipboardCommands(&ctx));
+    }
+}
+
 test "FeedView reveals a clicked message's time and copy mark in the blank row below it without moving any row" {
     const T = @import("TerminalText.zig");
-    const Clock = struct {
-        threadlocal var ms: u64 = 0;
-        fn now(_: ?*anyopaque, _: std.Io.Clock) std.Io.Timestamp {
-            return .fromNanoseconds(@as(i96, ms) * std.time.ns_per_ms);
-        }
-    };
     var vtable = std.testing.io.vtable.*;
-    vtable.now = Clock.now;
+    vtable.now = ClickClock.now;
     var io = std.testing.io;
     io.vtable = &vtable;
     const stamp: u64 = 1_800_000_000;
@@ -3343,20 +3388,20 @@ test "FeedView reveals a clicked message's time and copy mark in the blank row b
         }) |message| {
             ctx.cmds.clearRetainingCapacity();
             fixture.count = 0;
-            Clock.ms += 2000;
+            ClickClock.ms += 2000;
             try clickCell(&view, &ctx, &report, message.col, message.row);
             try std.testing.expectEqual(@as(usize, 0), clipboardCommands(&ctx));
             _ = try testFrame(&view, alloc, width, 12);
             if (message.row == bubble_row.?) try window.replace(.{ .position = 3 }, .{ .bytes = "more\n" });
             view.present(view.props);
             const updated = try testFrame(&view, alloc, width, 12);
-            Clock.ms += 300;
+            ClickClock.ms += 300;
             const at: Cell = .{ .row = message.row, .col = message.col };
             try retryMouse(&view, &ctx, at, .press);
             try retryMouse(&view, &ctx, at, .drag);
             try retryMouse(&view, &ctx, at, .release);
             try Check.frame(updated, try testFrame(&view, alloc, width, 12), .{ .row = message.gap, .col = message.confirm_col, .text = message.confirmation }, view.look.quiet);
-            Clock.ms += 1;
+            ClickClock.ms += 1;
             try clickCell(&view, &ctx, &report, message.col, message.row);
             try std.testing.expectEqual(@as(usize, 1), fixture.count);
             try std.testing.expectEqual(message.position, fixture.last.?.key.position);
@@ -4902,6 +4947,90 @@ test "FeedView a table above a backfilled pin keeps its drawn selection coordina
         .draft = "> | bb |\n> | dd |\n",
         .highlight = &.{ "", "", "........######", "", "........######", "", "", "", "" },
     });
+}
+
+test "FeedView samples copy and quote presses only on a current frame" {
+    const t = std.testing;
+    const key: resident.Key = .{ .position = 2 };
+    for ([_]bool{ false, true }) |scrolled| {
+        const window = try testWindow();
+        defer t.allocator.destroy(window);
+        defer window.deinit();
+        try window.append(&.{.{ .key = key, .text = .{ .bytes = "earlier\nvisible\n" } }});
+        const input = try t.allocator.create(SessionInput);
+        defer t.allocator.destroy(input);
+        input.init();
+        var anchor: Feed = .{};
+        var fixture: QuoteFixture = .{ .input = input };
+        var view: Self = .{ .window = window, .anchor = &anchor, .handler = fixture.handler() };
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const alloc = arena.allocator();
+        try expectTextAt(try testFrame(&view, alloc, 16, 1), 0, 0, "visible");
+        if (scrolled) view.scroll(-1) else try window.replace(key, .{ .bytes = "changed\n" });
+        const expected = if (scrolled) "earlier" else "changed";
+        for ([_]bool{ false, true }) |fresh| {
+            if (fresh) try expectTextAt(try testFrame(&view, alloc, 16, 1), 0, 0, expected);
+            var ctx: vxfw.EventContext = .{ .io = t.io, .alloc = alloc, .cmds = .empty };
+            try quoteReport(&view, &ctx, "\x1b[<0;1;1M");
+            const held = view.selectionHeld();
+            try quoteReport(&view, &ctx, "\x1b[<32;7;1M");
+            try quoteReport(&view, &ctx, "\x1b[<0;7;1m");
+            try t.expectEqual(@as(usize, @intFromBool(fresh)), clipboardCommands(&ctx));
+            try t.expectEqual(fresh, held);
+            for (ctx.cmds.items) |command| if (command == .copy_to_clipboard) try t.expectEqualStrings(expected, command.copy_to_clipboard);
+            try quoteReport(&view, &ctx, "\x1b[<8;1;1M");
+            try quoteReport(&view, &ctx, "\x1b[<40;7;1M");
+            try quoteReport(&view, &ctx, "\x1b[<8;7;1m");
+            try t.expectEqualStrings(if (!fresh) "" else if (scrolled) "> earlier\n" else "> changed\n", input.composition().bytes);
+        }
+    }
+}
+
+test "FeedView samples a moved endpoint again and keeps only displayed text at a stationary release" {
+    const t = std.testing;
+    const Case = enum { before_drag, moved_release, stationary_release, replaced, shortened, interior, redrawn };
+    for (std.enums.values(Case)) |case| {
+        errdefer std.debug.print("case={s}\n", .{@tagName(case)});
+        const window = try testWindow();
+        defer t.allocator.destroy(window);
+        defer window.deinit();
+        try window.append(&.{
+            .{ .key = .{ .position = 2 }, .text = .{ .bytes = "first\n" }, .tight = true },
+            .{ .key = .{ .position = 3 }, .text = .{ .bytes = "middle\n" }, .tight = true },
+            .{ .key = .{ .position = 4 }, .text = .{ .bytes = "last\n" }, .tight = true },
+        });
+        var anchor: Feed = .{};
+        var fixture: RetryClicks = .{};
+        var view: Self = .{ .window = window, .anchor = &anchor, .handler = fixture.handler() };
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        var ctx: vxfw.EventContext = .{ .io = t.io, .alloc = arena.allocator(), .cmds = .empty };
+        const frame = try testFrame(&view, ctx.alloc, 16, 3);
+        try expectTextAt(frame, 0, 0, "first");
+        try expectTextAt(frame, 1, 0, "middle");
+        try expectTextAt(frame, 2, 0, "last");
+        try quoteReport(&view, &ctx, if (case == .shortened) "\x1b[<0;4;1M" else "\x1b[<0;1;1M");
+        const older: resident.Entry = .{ .key = .{ .position = 1 }, .text = .{ .bytes = "older\n" } };
+        if (case == .before_drag) try window.prepend(&.{older});
+        try quoteReport(&view, &ctx, if (case == .moved_release) "\x1b[<32;2;3M" else "\x1b[<32;4;3M");
+        switch (case) {
+            .before_drag => {},
+            .moved_release, .stationary_release => try window.prepend(&.{older}),
+            .replaced => try window.replace(.{ .position = 4 }, .{ .bytes = "next\n" }),
+            .shortened => try window.replace(.{ .position = 2 }, .{ .bytes = "x\n" }),
+            .interior, .redrawn => try window.replace(.{ .position = 3 }, .{ .bytes = "edited\n" }),
+        }
+        if (case == .redrawn) try expectTextAt(try testFrame(&view, ctx.alloc, 16, 3), 1, 0, "edited");
+        try quoteReport(&view, &ctx, "\x1b[<0;4;3m");
+        const expected: ?[]const u8 = switch (case) {
+            .before_drag, .moved_release, .replaced, .shortened, .interior => null,
+            .stationary_release => "first\nmiddle\nlast",
+            .redrawn => "first\nedited\nlast",
+        };
+        try t.expectEqual(@as(usize, @intFromBool(expected != null)), clipboardCommands(&ctx));
+        for (ctx.cmds.items) |command| if (command == .copy_to_clipboard) try t.expectEqualStrings(expected.?, command.copy_to_clipboard);
+    }
 }
 
 test "FeedView drag release keeps the highlighted endpoint across a live append until the pointer moves" {

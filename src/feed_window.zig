@@ -1689,6 +1689,18 @@ pub const Window = struct {
         }
     };
 
+    pub fn insertedBetween(self: *const Window, anchor: Key, head: Key, since: u64) bool {
+        const frame_age = self.revision -% since;
+        if (frame_age == 0) return false;
+        const first, const last = if (anchor.order(head) == .gt) .{ head, anchor } else .{ anchor, head };
+        for (self.entries[0..self.count]) |entry| {
+            const age = self.revision -% entry.inserted;
+            if (age > frame_age) continue;
+            if (entry.key.order(first) != .lt and entry.key.order(last) != .gt) return true;
+        }
+        return false;
+    }
+
     pub fn extractSelection(self: *const Window, gpa: std.mem.Allocator, selected: selecting.Selection, layout: viewport.Layout, presentation: Presentation, format: selecting.Format) !selecting.Copy {
         var storage: [entry_capacity]TextRange = undefined;
         const gaps = if (selected.body == .text) self.selectionGaps(selected.body.text, layout, presentation, &storage) else &.{};
