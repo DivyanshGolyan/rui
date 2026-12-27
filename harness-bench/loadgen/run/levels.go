@@ -10,7 +10,6 @@ import (
 )
 
 type (
-	openedEvent struct{ err error }
 	windowEvent struct {
 		msg measuredMsg
 		err error
@@ -153,16 +152,7 @@ func rowAt(c callRow, end int64) windowRow {
 func (d *driver) openLevel(e core.Open) {
 	d.lv.level = e.Level
 	say(d.stdout, d.stderr, levelMsg{Type: "level", Level: e.Level, Agents: e.To})
-	client := d.client
-	go func() { d.post(openedEvent{err: client.Open(e.From, e.To)}) }()
-}
-
-func (d *driver) opened(e openedEvent) {
-	if e.err != nil {
-		d.fail(failure{Phase: "open", Reason: e.err.Error()})
-		return
-	}
-	d.apply(d.mach.Step(core.Opened{Now: clock.Now()}), nil)
+	d.openUsers(e.From, e.To)
 }
 
 func (d *driver) measuring(e core.Measuring) {
@@ -177,7 +167,7 @@ func (d *driver) closeWindow(e core.Measured) {
 	msg := measuredMsg{Type: "measured", Level: e.Level, Agents: e.Agents, BeginNs: e.BeginNs, EndNs: e.EndNs,
 		IdealCalls: e.IdealCalls, StoppedEarly: e.StoppedEarly, Rows: fmt.Sprintf("levels/%d-%d.ndjson", e.Level, e.Repeat)}
 	path := filepath.Join(d.out, msg.Rows)
-	go func() {
+	d.issue(func() any {
 		var sent []*callRow
 		for i := range rows {
 			if at := rows[i].SentNs; at >= msg.BeginNs && at < msg.EndNs {
@@ -201,8 +191,8 @@ func (d *driver) closeWindow(e core.Measured) {
 			}
 			err = writeNDJSON(path, all)
 		}
-		d.post(windowEvent{msg: msg, err: err})
-	}()
+		return windowEvent{msg: msg, err: err}
+	})
 }
 
 func (d *driver) windowWritten(e windowEvent) {
@@ -211,7 +201,9 @@ func (d *driver) windowWritten(e windowEvent) {
 		return
 	}
 	d.lv.measured = append(d.lv.measured, e.msg)
-	say(d.stdout, d.stderr, e.msg)
+	if d.phase != "stopping" {
+		say(d.stdout, d.stderr, e.msg)
+	}
 }
 
 func (d *driver) levelCommand(command string) {

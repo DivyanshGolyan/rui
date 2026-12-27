@@ -109,23 +109,33 @@ func encode(v any) []byte {
 	return append(b, '\n')
 }
 
+func (c *line) admissionErrorLocked() error {
+	if c.err != nil {
+		return c.err
+	}
+	if c.stopping {
+		return errClosed
+	}
+	return nil
+}
+
 func (c *line) Open(from, to int) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for i := from; i < to; i++ {
-		for len(c.opening) >= openWindow && c.err == nil {
-			c.cond.Wait()
+	for {
+		if err := c.admissionErrorLocked(); err != nil {
+			return err
 		}
-		if c.err != nil {
-			return c.err
+		for from < to && len(c.opening) < openWindow {
+			c.opening[from] = true
+			c.enqueueLocked(item{line: encode(agentMsg{Type: "open", Agent: from})})
+			from++
 		}
-		c.opening[i] = true
-		c.enqueueLocked(item{line: encode(agentMsg{Type: "open", Agent: i})})
-	}
-	for len(c.opening) > 0 && c.err == nil {
+		if len(c.opening) == 0 {
+			return nil
+		}
 		c.cond.Wait()
 	}
-	return c.err
 }
 
 func (c *line) Submit(agent, turn int, text string, done func(Outcome)) {
@@ -133,8 +143,8 @@ func (c *line) Submit(agent, turn int, text string, done func(Outcome)) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	o := Outcome{Agent: agent, Turn: turn, ReadyNs: ready}
-	if c.err != nil {
-		o.Err = c.err.Error()
+	if err := c.admissionErrorLocked(); err != nil {
+		o.Err = err.Error()
 		go done(o)
 		return
 	}
@@ -152,11 +162,6 @@ func (c *line) Close() error {
 
 func (c *line) closeWithTimeout(timeout <-chan time.Time) error {
 	c.mu.Lock()
-	if c.err == nil {
-		for _, a := range c.opened {
-			c.enqueueLocked(item{line: encode(agentMsg{Type: "close", Agent: a})})
-		}
-	}
 	c.stopping = true
 	c.cond.Broadcast()
 	c.mu.Unlock()
@@ -180,24 +185,39 @@ func (c *line) enqueueLocked(it item) {
 	c.cond.Broadcast()
 }
 
+func (c *line) nextLine() []byte {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for c.err == nil {
+		switch {
+		case len(c.queue) > 0:
+			it := c.queue[0]
+			c.queue = c.queue[1:]
+			if it.p != nil {
+				it.p.out.SubmittedNs = clock.Now()
+			}
+			return it.line
+		case c.stopping && len(c.opened) > 0:
+			agent := c.opened[0]
+			c.opened = c.opened[1:]
+			return encode(agentMsg{Type: "close", Agent: agent})
+		case c.stopping && len(c.opening) == 0:
+			return nil
+		default:
+			c.cond.Wait()
+		}
+	}
+	return nil
+}
+
 func (c *line) write() {
 	defer close(c.wdone)
 	for {
-		c.mu.Lock()
-		for len(c.queue) == 0 && !c.stopping && c.err == nil {
-			c.cond.Wait()
-		}
-		if c.err != nil || len(c.queue) == 0 {
-			c.mu.Unlock()
+		data := c.nextLine()
+		if data == nil {
 			return
 		}
-		it := c.queue[0]
-		c.queue = c.queue[1:]
-		if it.p != nil {
-			it.p.out.SubmittedNs = clock.Now()
-		}
-		c.mu.Unlock()
-		if _, err := c.conn.Write(it.line); err != nil {
+		if _, err := c.conn.Write(data); err != nil {
 			c.fail(err)
 			return
 		}
@@ -253,15 +273,16 @@ func (c *line) answer(m message, now int64) error {
 			return fmt.Errorf("harness answered turn %d of agent %d, which was not submitted", m.Turn, m.Agent)
 		}
 		delete(c.pending, k)
-		w.out.AcceptedNs = now
-		if m.Type == "error" {
+		if m.Type == "accepted" {
+			w.out.AcceptedNs = now
+			if c.settled != nil {
+				c.turns[k] = turnUnsettled
+			}
+		} else {
 			w.out.Err = m.Reason
 			if w.out.Err == "" {
 				w.out.Err = "rejected"
 			}
-		}
-		if m.Type == "accepted" && c.settled != nil {
-			c.turns[k] = turnUnsettled
 		}
 		go w.done(w.out)
 	default:
@@ -308,7 +329,7 @@ func (c *line) fail(err error) {
 func (c *line) close(err error) (lost []Settlement) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.err != nil || (c.stopping && err == errPeerClosed) {
+	if c.err != nil || (c.stopping && len(c.opening) == 0 && err == errPeerClosed) {
 		return nil
 	}
 	if !c.stopping {

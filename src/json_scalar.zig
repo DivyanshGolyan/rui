@@ -3,6 +3,11 @@ const std = @import("std");
 pub const Text = struct {
     slice: []const u8,
 
+    pub fn jsonParseFromValue(_: std.mem.Allocator, source: std.json.Value, _: std.json.ParseOptions) !Text {
+        if (source != .string) return error.UnexpectedToken;
+        return .{ .slice = source.string };
+    }
+
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !Text {
         return switch (try source.nextAllocMax(allocator, options.allocate.?, options.max_value_len.?)) {
             inline .string, .allocated_string => |slice| .{ .slice = slice },
@@ -81,6 +86,14 @@ fn digitRun(token: []const u8, start: usize) usize {
     var end = start;
     while (end < token.len and std.ascii.isDigit(token[end])) end += 1;
     return end - start;
+}
+
+test "Text borrows a parsed JSON string and rejects other values" {
+    var empty = std.heap.FixedBufferAllocator.init(&.{});
+    const a = empty.allocator();
+    const text = try std.json.parseFromValueLeaky(Text, a, .{ .string = "2fff" }, .{});
+    try std.testing.expectEqualStrings("2fff", text.slice);
+    try std.testing.expectError(error.UnexpectedToken, std.json.parseFromValueLeaky(Text, a, .{ .array = .init(a) }, .{}));
 }
 
 test "integers parse without a float spelling and text without byte arrays" {

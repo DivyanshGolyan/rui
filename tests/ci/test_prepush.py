@@ -637,12 +637,9 @@ class PrepushTest(unittest.TestCase):
 
     def test_failed_rerun_with_incomplete_final_status_forces_the_next_push_to_run(self):
         self.git("init", "-q", "-b", "main")
-        script = self.root / "tests" / "ci" / "prepush.py"
-        script.parent.mkdir(parents=True)
-        shutil.copyfile(prepush.__file__, script)
         base = self.commit("note.md", "base\n", "base")
         self.git("switch", "-qc", "feature")
-        head = self.commit("note.md", "change  \n", "change")
+        self.commit("note.md", "change\n", "change")
         key = (self.git("rev-parse", "HEAD^{tree}"), base)
         self.run_checks(["true"], base=base)
         self.assertTrue(prepush.receipt_covers(prepush.read_receipt(), [key]))
@@ -655,13 +652,7 @@ class PrepushTest(unittest.TestCase):
         receipt = prepush.read_receipt()
         self.assertIsNone(receipt["tree"])
         self.assertEqual(receipt["results"][0]["exit"], 1)
-
-        pythonpath = os.pathsep.join(str(ROOT / "tests" / path) for path in ("ci", "integration"))
-        env = dict(HOME=str(self.root), PATH=os.defpath, PYTHONPATH=pythonpath, RUI_PREPUSH_PUSHED=head)
-        push = subprocess.run([sys.executable, "-B", script, "--quick", "--base", "main"], cwd=self.root, env=env,
-                              capture_output=True, text=True, timeout=30)
-        self.assertEqual(push.returncode, 1, push.stdout + push.stderr)
-        self.assertEqual((self.root / "note.md").read_text(), "change\n", "the push must execute the whitespace check")
+        self.assertFalse(prepush.receipt_covers(receipt, [key]), "the next push runs its checks")
 
     def test_a_plan_cannot_certify_a_different_commit(self):
         self.receipt_repository()

@@ -578,6 +578,24 @@ const Driver = struct {
     fn start(self: *Driver) void {
         self.page.open(.{ .context = self, .allocator = std.testing.allocator, .submit = submit, .open_link = openLink });
     }
+    fn openStdio(self: *Driver, cwd: ?[]const u8) !void {
+        const a = self.arena.allocator();
+        var reply: std.Io.Writer.Allocating = .init(a);
+        try reply.writer.writeAll("{\"servers\":[" ++ local[0 .. local.len - 1] ++ ",\"tool_names\":[\"readDocs\"],\"config\":");
+        try settings.testing.writeMcpStdioConfig(a, "helper", cwd, &reply.writer);
+        try reply.writer.writeAll("}]}");
+        self.start();
+        self.page.receive("{\"servers\":[" ++ local ++ "]}");
+        try self.keys("\r");
+        self.page.receive(reply.written());
+    }
+    fn expectStdioUpdate(self: *Driver, command: []const u8, cwd_json: ?[]const u8) !void {
+        const a = self.arena.allocator();
+        const update = try std.json.parseFromSliceLeaky(std.json.Value, a, self.sent.?, .{});
+        try std.testing.expectEqualStrings("update", update.object.get("operation").?.string);
+        try std.testing.expectEqualStrings("local", update.object.get("name").?.string);
+        try settings.testing.expectMcpStdioConfig(a, update.object.get("config").?, command, cwd_json);
+    }
     fn deinit(self: *Driver) void {
         self.page.close();
         self.arena.deinit();
@@ -691,12 +709,74 @@ test "MCP panel saves HTTP and stdio drafts and preserves fields after a refused
         if (transport == .stdio) {
             const proc = parsed.value.config.stdio.?;
             try std.testing.expectEqualStrings("a b", proc.args[0]);
-            try std.testing.expectEqualStrings("/tmp", proc.cwd.?);
+            try std.testing.expectEqualStrings("/tmp", proc.cwd.?.string);
             try std.testing.expect(proc.env.?.object.contains("KEY"));
         } else try std.testing.expectEqualStrings("TOKEN", parsed.value.config.bearerToken.?.object.get("env").?.string);
         drive.page.receive("{\"servers\":[],\"error\":\"Already exists\"}");
         try drive.expectText("Already exists");
         try drive.expectText(if (transport == .stdio) "helper" else "https://x.test");
+    }
+}
+
+test "MCP panel opens tools and preserves byte directories while editing stdio servers" {
+    const longest = "/" ++ @as([settings.Path.max_bytes - 1]u8, @splat(0xff));
+    const Case = struct { path: ?[]const u8, shown: []const u8, edit: []const u8 = "", want: ?[]const u8 };
+    for ([_]Case{
+        .{ .path = "/tmp/x", .shown = "/tmp/x", .edit = "-new", .want = "\"/tmp/x-new\"" },
+        .{ .path = "/tmp/{x}  ", .shown = "/tmp/{x}", .want = "\"/tmp/{x}  \"" },
+        .{ .path = null, .shown = "Host directory", .edit = "  {\"hex\":\"2fff\"}  ", .want = "{\"hex\":\"2fff\"}" },
+        .{ .path = null, .shown = "Host directory", .edit = "/tmp/{x}", .want = "\"/tmp/{x}\"" },
+        .{ .path = "/tmp/\xff", .shown = "2f746d702fff", .want = "{\"hex\":\"2f746d702fff\"}" },
+        .{ .path = "/tmp/\xff", .shown = "2f746d702fff", .edit = "\x15/tmp/y", .want = "\"/tmp/y\"" },
+        .{ .path = "/tmp/\xff", .shown = "2f746d702fff", .edit = "\x15", .want = null },
+        .{ .path = "/tmp/\x1f", .shown = "2f746d702f1f", .want = "{\"hex\":\"2f746d702f1f\"}" },
+        .{ .path = longest, .shown = "2fffffff", .want = "{\"hex\":\"2f" ++ @as([2 * (settings.Path.max_bytes - 1)]u8, @splat('f')) ++ "\"}" },
+    }) |case| {
+        var drive: Driver = .{ .width = 75 };
+        defer drive.deinit();
+        try drive.openStdio(case.path);
+        try drive.expectText("Edit");
+        try drive.keys("\r");
+        try drive.expectText("readDocs");
+        try std.testing.expect(drive.page.back());
+        try drive.keys("\t\t\t\r");
+        try drive.expectText(case.shown);
+        try drive.keys("-new\t\t");
+        try drive.keys(case.edit);
+        try drive.keys("\t\t\r");
+        try drive.expectStdioUpdate("helper-new", case.want);
+    }
+}
+
+test "MCP panel retains invalid directories and sends only the corrected stdio edit" {
+    const partial = "{\"hex\":\"2f746d702ffe\"";
+    const corrected = partial ++ "}";
+    const Case = struct { draft: []const u8, fix: []const u8 = "\x15" ++ corrected };
+    for ([_]Case{
+        .{ .draft = partial, .fix = "}" },
+        .{ .draft = "  " ++ partial, .fix = "}" },
+        .{ .draft = "{\"hex\":{\"hex\":\"2f\"}}" },
+        .{ .draft = "{\"hex\":[50,102]}" },
+        .{ .draft = "{\"hex\":\"2f\",\"other\":0}" },
+        .{ .draft = "{\"hex\":\"2f\",\"hex\":\"2fff\"}" },
+    }) |case| {
+        var drive: Driver = .{ .width = 75 };
+        defer drive.deinit();
+        try drive.openStdio("/tmp/\xff");
+        try drive.keys("\t\t\t\r");
+        const before = drive.requests;
+        try drive.keys("-new\t\t\x15\x1b[200~");
+        try drive.keys(case.draft);
+        try drive.keys("\x1b[201~\t\t\r");
+        try std.testing.expectEqual(before, drive.requests);
+        try drive.expectText("hex bytes");
+        try drive.expectText("helper-new");
+        try drive.expectText(case.draft);
+        try drive.keys("\x1b[A\x1b[A");
+        try drive.keys(case.fix);
+        try drive.keys("\t\t\r");
+        try std.testing.expectEqual(before + 1, drive.requests);
+        try drive.expectStdioUpdate("helper-new", corrected);
     }
 }
 

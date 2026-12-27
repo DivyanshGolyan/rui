@@ -1694,7 +1694,7 @@ const rebuilt_tables = [_]struct { name: []const u8, step: u32 }{
     .{ .name = "action_value", .step = 118 },
     .{ .name = "turn", .step = 193 },
     .{ .name = "session", .step = 190 },
-    .{ .name = "session_revision", .step = 154 },
+    .{ .name = "session_revision", .step = 194 },
     .{ .name = "conversation_entry", .step = 182 },
     .{ .name = "model_call", .step = 193 },
     .{ .name = "model_output_item", .step = 182 },
@@ -3221,6 +3221,17 @@ test "catalog migration preserves tool sets and admits large catalogs in both SQ
         try sqlite.exec(database, "UPDATE tool_set SET member_count=2048,detail=json_object('mcp',printf('%070000d',1))");
         try std.testing.expectEqual(@as(u32, 2048), try sqlite.pragmaInt(database, "SELECT member_count FROM tool_set WHERE length(detail)>69697"));
     }
+}
+
+test "the step that bounds a revision's workspace and model leaves a plain SQLite Store untouched" {
+    var raw: ?*c.sqlite3 = null;
+    defer _ = c.sqlite3_close(raw);
+    try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_open(":memory:", &raw));
+    const database = raw.?;
+    try sqlite.exec(database, comptime std.fmt.comptimePrint("{s}", .{plainTable(plainObjects(.sqlite), "session_revision")}));
+    const before = try sqlite.pragmaInt(database, "PRAGMA schema_version");
+    try applySqliteStep(database, migrations[194 - migration_baseline]);
+    try std.testing.expectEqual(before, try sqlite.pragmaInt(database, "PRAGMA schema_version"));
 }
 
 test "SH-182 the plain form drops every CHECK and FOREIGN KEY and keeps each table, column, key and index on both engines" {

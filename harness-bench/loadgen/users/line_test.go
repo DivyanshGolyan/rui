@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -162,7 +163,7 @@ func closingLine(t *testing.T, agents ...int) (*line, net.Conn) {
 	t.Helper()
 	conn, peer := net.Pipe()
 	t.Cleanup(func() { peer.Close() })
-	c := &line{conn: conn, opened: agents, wdone: make(chan struct{}), rdone: make(chan struct{})}
+	c := &line{conn: conn, opening: map[int]bool{}, opened: agents, pending: map[key]*waiting{}, wdone: make(chan struct{}), rdone: make(chan struct{})}
 	c.cond = sync.NewCond(&c.mu)
 	return c, peer
 }
@@ -218,6 +219,100 @@ func TestCloseRequiresWriterToDrain(t *testing.T) {
 		default:
 			t.Errorf("%s still running after Close", worker)
 		}
+	}
+}
+
+func TestCloseDrainsOpensInFlight(t *testing.T) {
+	const ready, inFlight = 2, 32
+	const admitted = ready + inFlight
+	c, peer := closingLine(t)
+	go c.read()
+	go c.write()
+	opened := make(chan error, 1)
+	go func() { opened <- c.Open(0, admitted+1) }()
+	dec := json.NewDecoder(peer)
+	for agent := range admitted {
+		var msg wire
+		if err := dec.Decode(&msg); err != nil || msg.Type != "open" || msg.Agent != agent {
+			t.Fatalf("open %d = %+v, err = %v", agent, msg, err)
+		}
+		if agent < ready {
+			if _, err := io.WriteString(peer, answer(msg, nil)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	closed := make(chan error, 1)
+	go func() { closed <- c.Close() }()
+	var first wire
+	if err := dec.Decode(&first); err != nil || first.Type != "close" || first.Agent < 0 || first.Agent >= ready {
+		t.Fatalf("first close = %+v, err = %v", first, err)
+	}
+	late := make(chan Outcome, 1)
+	c.Submit(0, 0, "after close", func(o Outcome) { late <- o })
+	for agent := admitted - 1; agent >= ready; agent-- {
+		if _, err := io.WriteString(peer, answer(wire{Type: "open", Agent: agent}, nil)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seen := map[int]bool{first.Agent: true}
+	for {
+		var msg wire
+		if err := dec.Decode(&msg); err == io.EOF {
+			break
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		if msg.Type != "close" || msg.Agent < 0 || msg.Agent >= admitted || seen[msg.Agent] {
+			t.Errorf("unexpected message during close: %+v", msg)
+			continue
+		}
+		seen[msg.Agent] = true
+	}
+	if err := <-opened; !errors.Is(err, errClosed) {
+		t.Errorf("Open = %v, want interrupted open", err)
+	}
+	if err := <-closed; err != nil || len(seen) != admitted {
+		t.Errorf("Close = %v, got closes for %d of %d agents", err, len(seen), admitted)
+	}
+	if o := recvOutcome(t, late); o.Err == "" || o.ReadyNs == 0 || o.SubmittedNs != 0 || o.AcceptedNs != 0 {
+		t.Errorf("submit during close = %+v", o)
+	}
+}
+
+func TestCloseRequiresAnswersToIssuedOpens(t *testing.T) {
+	for _, peerExits := range []bool{false, true} {
+		t.Run(fmt.Sprintf("peerExits=%t", peerExits), func(t *testing.T) {
+			c, peer := closingLine(t, 0)
+			go c.read()
+			go c.write()
+			opened := make(chan error, 1)
+			go func() { opened <- c.Open(1, 2) }()
+			dec := json.NewDecoder(peer)
+			var msg wire
+			if err := dec.Decode(&msg); err != nil || msg.Type != "open" || msg.Agent != 1 {
+				t.Fatalf("open = %+v, err = %v", msg, err)
+			}
+			timeout := make(chan time.Time)
+			closed := make(chan error, 1)
+			go func() { closed <- c.closeWithTimeout(timeout) }()
+			if err := dec.Decode(&msg); err != nil || msg.Type != "close" || msg.Agent != 0 {
+				t.Fatalf("close = %+v, err = %v", msg, err)
+			}
+			want := os.ErrDeadlineExceeded
+			if peerExits {
+				want = errPeerClosed
+				peer.Close()
+			} else {
+				close(timeout)
+			}
+			if err := <-closed; !errors.Is(err, want) {
+				t.Errorf("Close = %v, want %v", err, want)
+			}
+			if err := <-opened; err == nil {
+				t.Error("Open succeeded without an answer")
+			}
+		})
 	}
 }
 
@@ -296,6 +391,9 @@ func TestErrorAnswerFailsOnlyThatMessage(t *testing.T) {
 	for range 2 {
 		o := recvOutcome(t, outs)
 		got[o.Agent] = o
+	}
+	if o := got[1]; o.ReadyNs == 0 || o.SubmittedNs < o.ReadyNs || o.AcceptedNs != 0 {
+		t.Errorf("rejected message timestamps = %+v", o)
 	}
 	if got[1].Err != "no such agent" {
 		t.Errorf("agent 1 Err = %q, want the harness reason", got[1].Err)

@@ -119,8 +119,7 @@ fn acquire(path: []const u8, io: std.Io, seed: ?*Store) ![40]u8 {
             else => return err,
         }
         const database_name = std.mem.sliceTo(&entry.name, 0);
-        try root.query(try std.fmt.bufPrint(&buffer, "SELECT IS_USED_LOCK('{s}') IS NULL", .{database_name}));
-        if (try readU64(&root) == 0) continue;
+        if (!try lanesFree(database_name)) continue;
         entry.dirty = true;
         try empty(database_name);
         if (seed) |source| try copy(source, database_name, path);
@@ -900,13 +899,34 @@ fn expectLockFree(name: []const u8) !void {
     try std.testing.expectEqual(@as(u64, 1), try readU64(&root));
 }
 
+fn lanesFree(name: []const u8) !bool {
+    for (0..store_core.compiled_lanes) |lane| {
+        var buffer: [512]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buffer);
+        try w.writeAll("SELECT IS_USED_LOCK(");
+        try mysql_open.lockName(&w, name, @intCast(lane));
+        try w.writeAll(") IS NULL");
+        try root.query(w.buffered());
+        if (try readU64(&root) == 0) return false;
+    }
+    return true;
+}
+
 pub fn awaitLockFree(name: []const u8) !void {
     mutex.lockUncancelable(std.testing.io);
     defer mutex.unlock(std.testing.io);
     _ = try connection();
-    var buffer: [256]u8 = undefined;
-    try root.query(try std.fmt.bufPrint(&buffer, "SELECT IF(GET_LOCK('{s}',60),RELEASE_LOCK('{s}'),0)", .{ name, name }));
-    try std.testing.expectEqual(@as(u64, 1), try readU64(&root));
+    for (0..store_core.compiled_lanes) |lane| {
+        var buffer: [512]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buffer);
+        try w.writeAll("SELECT IF(GET_LOCK(");
+        try mysql_open.lockName(&w, name, @intCast(lane));
+        try w.writeAll(",60),RELEASE_LOCK(");
+        try mysql_open.lockName(&w, name, @intCast(lane));
+        try w.writeAll("),0)");
+        try root.query(w.buffered());
+        try std.testing.expectEqual(@as(u64, 1), try readU64(&root));
+    }
 }
 
 fn refusesMetadata(name: []const u8, selector: []const u8, expected: anyerror) !void {

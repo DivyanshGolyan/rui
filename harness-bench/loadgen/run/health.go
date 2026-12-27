@@ -203,7 +203,9 @@ func assess(calls []*callRow, users []*userRow, s *sampler, limits limitsOut) he
 			continue
 		}
 		release = append(release, u.ReadyNs-u.DueNs)
-		queued = append(queued, u.SubmittedNs-u.ReadyNs)
+		if u.SubmittedNs != 0 {
+			queued = append(queued, u.SubmittedNs-u.ReadyNs)
+		}
 	}
 	h := healthOut{
 		Limits: limits,

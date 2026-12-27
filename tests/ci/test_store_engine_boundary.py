@@ -1,3 +1,4 @@
+from collections import Counter
 from pathlib import Path
 import re
 import shutil
@@ -5,6 +6,7 @@ import tempfile
 import unittest
 
 from caller_errors import lex, production
+from import_architecture import import_literal, relative_file
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -27,7 +29,7 @@ ALLOWED_DIRECTORIES = ("sqlite_tests/",)
 
 DOMAIN = "src/store/domain"
 DOMAIN_RULE = "src/store/domain reaches the engine or the Queue only through the transition runner"
-DOMAIN_IMPORTS = ('"../engine.zig"', '"../queue.zig"', '"../sqlite.zig"')
+DOMAIN_IMPORTS = {f"{STORE}/engine.zig", f"{STORE}/queue.zig", f"{STORE}/sqlite.zig"}
 STORE_REACH = ("enter", "fence")
 
 DOMAIN_REACH = {
@@ -177,31 +179,37 @@ def violations(root=ROOT):
     return messages
 
 
-def domain_reaches(source):
+def domain_reaches(path, source):
     tokens = [token.text for token in production(lex(source))]
-    store = {tokens[i - 1] for i in range(1, len(tokens) - 4)
-             if tokens[i:i + 5] == ["=", "@import", "(", '"../Store.zig"', ")"]}
-    found = {}
+    store = set()
+    found = Counter()
     for i, token in enumerate(tokens):
-        name = tokens[i + 1] if i + 1 < len(tokens) else ""
-        if token == "@import" and name == "(" and (tokens[i + 2] in DOMAIN_IMPORTS or tokens[i + 2].startswith('"../engine/')):
-            label = f"@import({tokens[i + 2]})"
-        elif token == "." and name == "engine":
-            label = ".engine"
-        elif token == "." and tokens[i + 1:i + 4] == ["queue", "(", ")"]:
-            label = ".queue()"
-        elif token == "." and name in STORE_REACH and tokens[i - 1] in store:
-            label = f"Store.{name}"
-        else:
+        if token != "@import":
             continue
-        found[label] = found.get(label, 0) + 1
+        literal, imported = import_literal(tokens, i)
+        target = relative_file(path, imported)
+        if target in DOMAIN_IMPORTS or target.startswith(f"{STORE}/engine/"):
+            found[f"@import({literal})"] += 1
+        elif target == f"{STORE}/Store.zig" and i >= 2 and tokens[i - 1] == "=":
+            store.add(tokens[i - 2])
+    for i, token in enumerate(tokens):
+        if token != "." or i + 1 == len(tokens):
+            continue
+        name = tokens[i + 1]
+        if name == "engine":
+            found[".engine"] += 1
+        elif name == "queue" and tokens[i + 2:i + 4] == ["(", ")"]:
+            found[".queue()"] += 1
+        elif name in STORE_REACH and tokens[i - 1] in store:
+            found[f"Store.{name}"] += 1
     return found
 
 
 def domain_violations(root=ROOT, allowed=None):
     allowed = DOMAIN_REACH if allowed is None else allowed
-    found = {(path.name, label): count for path in sorted((root / DOMAIN).glob("*.zig"))
-             for label, count in domain_reaches(path.read_text()).items()}
+    domain = root / DOMAIN
+    found = {(path.relative_to(domain).as_posix(), label): count for path in domain.rglob("*.zig")
+             for label, count in domain_reaches(path.relative_to(root), path.read_text()).items()}
     messages = []
     for (name, label) in sorted(set(found) | set(allowed)):
         count, listed = found.get((name, label), 0), allowed.get((name, label), 0)
@@ -375,13 +383,40 @@ class DomainReachTest(unittest.TestCase):
                   'fn f() void {\n    _ = a.store.engine.batches();\n    const g = a.store.engine;\n'
                   '    self.queue().run(x, .{});\n    _ = store_core.enter(self, .none);\n'
                   '    return core.fence(self.store, err);\n}\n')
-        self.assertEqual(domain_reaches(source), {'@import("../queue.zig")': 1, '@import("../engine/Sqlite.zig")': 1,
-                                                  ".engine": 2, ".queue()": 1, "Store.enter": 1, "Store.fence": 1})
+        self.assertEqual(domain_reaches(f"{DOMAIN}/example.zig", source), {
+            '@import("../queue.zig")': 1, '@import("../engine/Sqlite.zig")': 1,
+            ".engine": 2, ".queue()": 1, "Store.enter": 1, "Store.fence": 1})
         inert = ('const store_core = @import("../Store.zig");\n// a.store.engine.batches()\n'
                  'const s = "self.queue()";\nfn f() void {\n    read.queue(a);\n    _ = store_core.Faults;\n'
                  '    _ = store_core.readUnixMilliseconds(io);\n    _ = other.enter(x);\n}\n'
                  'test "fixture" {\n    _ = a.store.engine.batches();\n}\n')
-        self.assertEqual(domain_reaches(inert), {})
+        self.assertEqual(domain_reaches(f"{DOMAIN}/example.zig", inert), {})
+
+    def test_nested_files_have_their_own_production_counts_and_relative_imports(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            domain = root / DOMAIN
+            (domain / "a").mkdir(parents=True)
+            (domain / "b/deep").mkdir(parents=True)
+            (domain / "same.zig").write_text('const e = s.engine;')
+            (domain / "a/same.zig").write_text(
+                'const e = s.engine; const one = @import("../../engine.zig");\n'
+                'const two = @import("../../engine.zig"); const local = @import("../engine.zig");\n'
+                'const S = @import("../../Store.zig"); const start = S.enter;\n'
+                'test { _ = @import("../../engine.zig"); _ = s.engine; _ = S.fence; }')
+            (domain / "b/deep/same.zig").write_text(
+                'const q = @import("../../../queue.zig"); const db = @import("../../../sqlite.zig");\n'
+                'const S = @import("../../../Store.zig"); const stop = S.fence;\n'
+                'const e = @import("../../../engine/Sqlite.zig"); const own = @import("../Store.zig");\n'
+                'const start = own.enter; // @import("../../../queue.zig")\n')
+            allowed = {("same.zig", ".engine"): 1, ("a/same.zig", '@import("../../engine.zig")'): 1,
+                       ("a/same.zig", "Store.enter"): 1, ("b/deep/same.zig", "Store.fence"): 1,
+                       ("b/deep/same.zig", '@import("../../../queue.zig")'): 1,
+                       ("b/deep/same.zig", '@import("../../../sqlite.zig")'): 1,
+                       ("b/deep/same.zig", '@import("../../../engine/Sqlite.zig")'): 1}
+            self.assertEqual(domain_violations(root, allowed), [
+                f"{DOMAIN}/a/same.zig reaches through .engine 1 times, 0 allowed; {DOMAIN_RULE}",
+                f'{DOMAIN}/a/same.zig reaches through @import("../../engine.zig") 2 times, 1 allowed; {DOMAIN_RULE}'])
 
     def test_a_new_reach_fails_naming_file_reach_and_rule(self):
         with tempfile.TemporaryDirectory() as scratch:

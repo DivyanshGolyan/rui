@@ -26,6 +26,7 @@ placeholder: []const u8 = "",
 images: usize = 0,
 thumbnails: []const ?vaxis.Image = &.{},
 on_images: ?ImageActions = null,
+pressed_image: ?ImageAction = null,
 removers: [max_tiles]Remover = @splat(.{}),
 openers: [max_tiles]Opener = @splat(.{}),
 ascii: bool = false,
@@ -58,7 +59,10 @@ pub fn present(self: *Self, props: Props) void {
     self.editor = props.editor;
     self.images = props.images;
     self.thumbnails = props.thumbnails;
-    self.on_images = props.on_images;
+    if (!std.meta.eql(self.on_images, props.on_images)) {
+        self.pressed_image = null;
+        self.on_images = props.on_images;
+    }
     self.caret = props.caret;
     self.placeholder = props.placeholder;
     self.known_word = props.known_word;
@@ -73,19 +77,45 @@ pub fn present(self: *Self, props: Props) void {
     self.ascii = !caps.unicode;
 }
 
+pub const ImageAction = union(enum) { open: usize, remove: usize };
+
 pub const ImageActions = struct {
     userdata: *anyopaque,
-    removed: *const fn (*anyopaque, *vxfw.EventContext, index: usize) anyerror!void,
-    opened: *const fn (*anyopaque, *vxfw.EventContext, index: usize) anyerror!void,
+    draft_revision: u64,
+    activate: *const fn (*anyopaque, *vxfw.EventContext, draft_revision: u64, action: ImageAction) void,
 };
 
+fn imageEvent(self: *Self, ctx: *vxfw.EventContext, input: vxfw.Event, action: ImageAction) !void {
+    switch (input) {
+        .mouse => |mouse| {
+            if (mouse.button == .left and mouse.type == .press) {
+                self.pressed_image = action;
+                if (action == .remove) return ctx.consumeAndRedraw();
+                return ctx.consumeEvent();
+            }
+            if (!mouse.releases(.left)) return;
+            const pressed = self.pressed_image orelse return;
+            self.pressed_image = null;
+            if (!std.meta.eql(pressed, action)) return;
+            ctx.consumeAndRedraw();
+            const offer = self.on_images orelse return;
+            offer.activate(offer.userdata, ctx, offer.draft_revision, pressed);
+        },
+        .mouse_enter => if (self.on_images != null) try ctx.setMouseShape(.pointer),
+        .mouse_leave => {
+            self.pressed_image = null;
+            try ctx.setMouseShape(.default);
+        },
+        else => {},
+    }
+}
+
 const Remover = struct {
-    composer: *const Self = undefined,
+    composer: *Self = undefined,
     index: usize = 0,
     label: []const u8 = "",
     style: vaxis.Style = .{},
     hover: vaxis.Style = .{},
-    pressed: bool = false,
     hovered: bool = false,
 
     fn widget(self: *Remover) vxfw.Widget {
@@ -94,32 +124,11 @@ const Remover = struct {
 
     fn removerEvent(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
         const self: *Remover = @ptrCast(@alignCast(raw));
-        switch (input) {
-            .mouse => |mouse| {
-                if (mouse.button == .left and mouse.type == .press) {
-                    self.pressed = true;
-                    return ctx.consumeAndRedraw();
-                }
-                if (mouse.releases(.left) and self.pressed) {
-                    self.pressed = false;
-                    ctx.consumeAndRedraw();
-                    const actions = self.composer.on_images orelse return;
-                    return actions.removed(actions.userdata, ctx, self.index);
-                }
-            },
-            .mouse_enter => {
-                self.hovered = true;
-                try ctx.setMouseShape(.pointer);
-                ctx.redraw = true;
-            },
-            .mouse_leave => {
-                self.hovered = false;
-                self.pressed = false;
-                try ctx.setMouseShape(.default);
-                ctx.redraw = true;
-            },
-            else => {},
+        if (input == .mouse_enter or input == .mouse_leave) {
+            self.hovered = input == .mouse_enter;
+            ctx.redraw = true;
         }
+        return self.composer.imageEvent(ctx, input, .{ .remove = self.index });
     }
 
     fn removerDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
@@ -132,12 +141,11 @@ const Remover = struct {
 };
 
 const Opener = struct {
-    composer: *const Self = undefined,
+    composer: *Self = undefined,
     index: usize = 0,
     placement: vaxis.Image.Placement = undefined,
     size: vxfw.Size = .{},
     ground: vaxis.Style = .{},
-    pressed: bool = false,
 
     fn widget(self: *Opener) vxfw.Widget {
         return .{ .userdata = self, .eventHandler = openerEvent, .drawFn = openerDraw };
@@ -145,26 +153,7 @@ const Opener = struct {
 
     fn openerEvent(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
         const self: *Opener = @ptrCast(@alignCast(raw));
-        switch (input) {
-            .mouse => |mouse| {
-                if (mouse.button == .left and mouse.type == .press) {
-                    self.pressed = true;
-                    return ctx.consumeEvent();
-                }
-                if (mouse.releases(.left) and self.pressed) {
-                    self.pressed = false;
-                    ctx.consumeAndRedraw();
-                    const actions = self.composer.on_images orelse return;
-                    return actions.opened(actions.userdata, ctx, self.index);
-                }
-            },
-            .mouse_enter => if (self.composer.on_images != null) try ctx.setMouseShape(.pointer),
-            .mouse_leave => {
-                self.pressed = false;
-                try ctx.setMouseShape(.default);
-            },
-            else => {},
-        }
+        return self.composer.imageEvent(ctx, input, .{ .open = self.index });
     }
 
     fn openerDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
@@ -903,9 +892,9 @@ test "composer tiles replace the labels with a thumbnail or label and a ✕ each
     };
     var ignored: u8 = 0;
     const ignore = struct {
-        fn act(_: *anyopaque, _: *vxfw.EventContext, _: usize) !void {}
+        fn act(_: *anyopaque, _: *vxfw.EventContext, _: u64, _: ImageAction) void {}
     }.act;
-    const actions: ImageActions = .{ .userdata = &ignored, .removed = ignore, .opened = ignore };
+    const actions: ImageActions = .{ .userdata = &ignored, .draft_revision = 0, .activate = ignore };
     for (cases) |case| {
         var composer: Self = .{ .editor = &editor };
         composer.present(.{ .caps = .{ .unicode = true }, .editor = &editor, .images = 3, .thumbnails = case.thumbnails, .on_images = actions });
@@ -959,9 +948,9 @@ test "the selected tile draws its line on the reserved row under it with a stron
     const thumbnails = [_]?vaxis.Image{ wide, null, tall };
     var ignored: u8 = 0;
     const ignore = struct {
-        fn act(_: *anyopaque, _: *vxfw.EventContext, _: usize) !void {}
+        fn act(_: *anyopaque, _: *vxfw.EventContext, _: u64, _: ImageAction) void {}
     }.act;
-    const actions: ImageActions = .{ .userdata = &ignored, .removed = ignore, .opened = ignore };
+    const actions: ImageActions = .{ .userdata = &ignored, .draft_revision = 0, .activate = ignore };
     const draw_ctx: vxfw.DrawContext = .{ .arena = allocator, .cell_arena = allocator, .min = .{}, .max = .{ .width = 84, .height = 10 }, .cell_size = .{ .width = 10, .height = 20 } };
     const line_row = 4;
     var composer: Self = .{ .editor = &editor };
@@ -1008,15 +997,14 @@ test "clicking a tile's image opens it and its ✕ removes it; without actions t
     var bytes: [8]u8 = undefined;
     var editor: Editor = .init(&bytes);
     const Clicked = struct {
-        removed: ?usize = null,
-        opened: ?usize = null,
-        fn remove(raw: *anyopaque, _: *vxfw.EventContext, index: usize) !void {
+        const Call = struct { revision: u64, action: ImageAction };
+        calls: [2]Call = undefined,
+        count: usize = 0,
+
+        fn activate(raw: *anyopaque, _: *vxfw.EventContext, revision: u64, action: ImageAction) void {
             const self: *@This() = @ptrCast(@alignCast(raw));
-            self.removed = index;
-        }
-        fn open(raw: *anyopaque, _: *vxfw.EventContext, index: usize) !void {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            self.opened = index;
+            self.calls[self.count] = .{ .revision = revision, .action = action };
+            self.count += 1;
         }
     };
     var clicked: Clicked = .{};
@@ -1025,8 +1013,12 @@ test "clicking a tile's image opens it and its ✕ removes it; without actions t
     const draw_ctx: vxfw.DrawContext = .{ .arena = allocator, .cell_arena = allocator, .min = .{}, .max = .{ .width = 84, .height = 10 }, .cell_size = .{ .width = 10, .height = 20 } };
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = allocator, .cmds = .empty };
     const Click = struct {
+        fn send(event_ctx: *vxfw.EventContext, target: vxfw.Widget, kind: vaxis.Mouse.Type, button: vaxis.Mouse.Button) !void {
+            try target.handleEvent(event_ctx, .{ .mouse = .{ .col = 0, .row = 0, .button = button, .mods = .{}, .type = kind } });
+        }
         fn on(event_ctx: *vxfw.EventContext, target: vxfw.Widget) !void {
-            for ([_]vaxis.Mouse.Type{ .press, .release }) |kind| try target.handleEvent(event_ctx, .{ .mouse = .{ .col = 0, .row = 0, .button = .left, .mods = .{}, .type = kind } });
+            try send(event_ctx, target, .press, .left);
+            try send(event_ctx, target, .release, .left);
         }
     };
     var composer: Self = .{ .editor = &editor };
@@ -1035,20 +1027,28 @@ test "clicking a tile's image opens it and its ✕ removes it; without actions t
     try std.testing.expectEqual(2, inert.children.len);
     for (inert.children) |child| try std.testing.expect(child.surface.readCell(0, 0).image != null);
     try Click.on(&ctx, inert.children[1].surface.widget);
-    composer.present(.{ .caps = .{ .unicode = false }, .editor = &editor, .images = 2, .thumbnails = &thumbnails, .on_images = .{ .userdata = &clicked, .removed = Clicked.remove, .opened = Clicked.open } });
-    const surface = try composer.widget().draw(draw_ctx);
+    var props: Props = .{ .caps = .{ .unicode = false }, .editor = &editor, .images = 2, .thumbnails = &thumbnails, .on_images = .{ .userdata = &clicked, .draft_revision = 10, .activate = Clicked.activate } };
+    composer.present(props);
+    var surface = try composer.widget().draw(draw_ctx);
     try std.testing.expectEqual(4, surface.children.len);
     try std.testing.expectEqualStrings("x", surface.children[3].surface.readCell(0, 0).char.grapheme);
-    for (surface.children[2..4]) |child| {
-        const target = child.surface.widget;
-        try target.handleEvent(&ctx, .{ .mouse = .{ .col = 0, .row = 0, .button = .left, .mods = .{}, .type = .press } });
-        try target.handleEvent(&ctx, .{ .mouse = .{ .col = 0, .row = 0, .button = .right, .mods = .{}, .type = .release } });
-        try std.testing.expect(clicked.opened == null and clicked.removed == null);
+    for (2..4) |index| {
+        const target = surface.children[index].surface.widget;
+        try Click.send(&ctx, target, .press, .left);
+        try Click.send(&ctx, target, .release, .right);
         try target.handleEvent(&ctx, .mouse_leave);
+        try Click.send(&ctx, target, .release, .left);
+        try Click.send(&ctx, target, .press, .left);
+        props.on_images.?.draft_revision += 1;
+        composer.present(props);
+        surface = try composer.widget().draw(draw_ctx);
+        try Click.send(&ctx, surface.children[index].surface.widget, .release, .left);
+        try std.testing.expectEqual(0, clicked.count);
     }
     try Click.on(&ctx, surface.children[3].surface.widget);
-    try std.testing.expectEqual(@as(?usize, 1), clicked.removed);
-    try std.testing.expectEqual(@as(?usize, null), clicked.opened);
+    try std.testing.expectEqual(1, clicked.count);
+    try std.testing.expectEqual(Clicked.Call{ .revision = 12, .action = .{ .remove = 1 } }, clicked.calls[0]);
     try Click.on(&ctx, surface.children[2].surface.widget);
-    try std.testing.expectEqual(@as(?usize, 1), clicked.opened);
+    try std.testing.expectEqual(2, clicked.count);
+    try std.testing.expectEqual(Clicked.Call{ .revision = 12, .action = .{ .open = 1 } }, clicked.calls[1]);
 }

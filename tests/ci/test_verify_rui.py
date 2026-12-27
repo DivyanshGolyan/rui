@@ -1754,14 +1754,61 @@ while True:
                     self.assertIsNotNone(failure(state, f" ○ 9xt4vy  now {divider} chat"))
                     self.assertIsNone(failure(state, f" ○ New chat  now {divider} chat"))
 
-    def test_read_image_raw_id_guard_uses_shared_divider_glyphs(self):
+    @contextlib.contextmanager
+    def pinned_recipe(self, raw, **hooks):
+        with tempfile.TemporaryDirectory() as temp, contextlib.chdir(temp):
+            root = Path.cwd()
+            script = root / SCRIPT.relative_to(SCRIPT.parents[4])
+            script.parent.mkdir(parents=True)
+            script.with_name("frames.json").write_bytes(raw)
+            subprocess.check_call(["git", "init", "-q"])
+            subprocess.check_call(["git", "add", "."])
+            subprocess.check_call(["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false",
+                                   "commit", "-qm", "recipe"])
+            head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+            tree = subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], text=True).strip()
+            build = {"source": str(root), "tree": tree, "screen_library": "/test/library"}
+            with self.frame_commands(root, {"HERE": script, "load_build": lambda _: build, **hooks}):
+                yield head
+
+    def test_approval_guards_reject_raw_ids_in_file_and_revision_recipes(self):
         from terminal_screen import DIVIDER_GLYPHS
-        scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
-        state = next(state for state in scenario["states"] if state["name"] == "read-image-approval")
-        for divider in DIVIDER_GLYPHS:
-            with self.subTest(divider=divider):
-                self.assertIsNotNone(self.helper["frame_row_failure"](state, f" ○ 9xt4vy  2s {divider} chat"))
-                self.assertIsNone(self.helper["frame_row_failure"](state, f" ○ Named session  2s {divider} chat"))
+        failure = self.helper["frame_row_failure"]
+        path = SCRIPT.with_name("frames.json")
+        with self.pinned_recipe(path.read_bytes()) as head:
+            revision = self.helper["revision_scenario"](head, None)
+        for source, scenario in (("file", self.helper["load_scenario"](path)), ("revision", revision)):
+            states = {s["name"]: s for s in scenario["states"]}
+            for name in ("timer-approval", "read-image-approval"):
+                for suffix in ("", *(f" {glyph} chat" for glyph in DIVIDER_GLYPHS)):
+                    with self.subTest(source=source, name=name, suffix=suffix):
+                        self.assertIsNotNone(failure(states[name], f" ○ 9xt4vy  2s{suffix}"))
+                        self.assertIsNone(failure(states[name], f" ○ Named session  2s{suffix}"))
+
+    def test_recipe_glyphs_expand_once_and_json_escapes_stay_literal_in_captures(self):
+        recipe = r"""{"sizes": "80x24", "states": [{
+            "name": "example", "open": "overview", "steps": [],
+            "expect_regex": ["^{rule}+{divider}$", "^\u007bdivider}$", "^{r\u0075le}$"]
+        }]}"""
+
+        def allocate(args, *_):
+            run = types.SimpleNamespace(meta={"sha": args.sha}, evidence=Path(args.out), cleanup_failed=False)
+            return contextlib.nullcontext((run, None))
+
+        def capture(_args, run, _build, out, state, records, **_kwargs):
+            size, = state["sizes"]
+            frame = committed("──│\n{divider}\n{rule}", *size)
+            records.append(self.helper["frame_capture"](run, frame, out, state, size, None))
+            return not records[-1]["ok"]
+
+        with self.pinned_recipe(recipe.encode(), frame_run=allocate, frame_state=capture) as head:
+            for command in (["frames", head], ["frames", head, "--before", head], ["shots", head]):
+                with self.subTest(command=command), tempfile.TemporaryDirectory() as temp, contextlib.redirect_stdout(io.StringIO()):
+                    self.helper["main"]([*command, "--out", temp, "--no-png"])
+                    out = Path(temp)
+                    for folder in (out / "before", out / "after") if "--before" in command else (out,):
+                        record, = json.loads((folder / "frames.json").read_text())
+                        self.assertTrue(record["ok"], record["reason"])
 
     def test_empty_chat_roundtrips_and_current_chat_labels_exclude_raw_ids(self):
         scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
@@ -2184,16 +2231,20 @@ while True:
             with self.subTest(label):
                 self.assertEqual(source(build, scenario), expected)
 
+    @contextlib.contextmanager
+    def frame_commands(self, root, hooks):
+        replacements = {"CACHE": root, "load_build": lambda _sha: {"screen_library": "/test/library"}, **hooks}
+        with patch.dict(self.helper["cmd_frames"].__globals__, replacements), patch.dict(os.environ), \
+                patch("time.sleep", side_effect=AssertionError("frames must not sleep to settle")):
+            yield
+
     def run_frames_command(self, root, scenario, hooks, *, out=None, jobs=1, only=None, sizes=None):
-        command = self.helper["cmd_frames"]
         source = root / "scenario.json"
         source.write_text(scenario if isinstance(scenario, str) else json.dumps(scenario))
         args = types.SimpleNamespace(sha="a" * 40, scenario=str(source), only=only, sizes=sizes,
                                      out=out, jobs=jobs, no_png=True, keep=False, record=False)
-        replacements = {"CACHE": root, "load_build": lambda _sha: {"screen_library": "/test/library"}, **hooks}
-        with patch.dict(command.__globals__, replacements), patch.dict(os.environ), \
-                patch("time.sleep", side_effect=AssertionError("frames must not sleep to settle")):
-            command(args)
+        with self.frame_commands(root, hooks):
+            self.helper["cmd_frames"](args)
 
     def committed_terminal(self, initial, size):
         class Terminal(self.helper["FrameTerminal"]):
@@ -3607,8 +3658,8 @@ class EvidencePublicationTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             out = Path(directory) / "pairs"
             calls = []
-            def run(args):
-                calls.append((args.sha, args.only, args.sizes, args.record))
+            def run(args, scenario, selected):
+                calls.append((args.sha, selected, scenario["sizes"], args.record))
                 target = Path(args.out)
                 record = self.capture(target, sha=args.sha)
                 (target / "frames.json").write_text(json.dumps([record]))
@@ -3618,22 +3669,22 @@ class EvidencePublicationTest(unittest.TestCase):
             scenario.write_text(json.dumps({"sizes": "140x40,46x30", "states": [
                 {"name": "overview", "open": "overview", "steps": []}]}))
             args = types.SimpleNamespace(sha=self.head, before=self.base, out=str(out), only="overview",
-                                         sizes="140x40,46x30", record=True, scenario=str(scenario))
-            with (patch.dict(scope, run_frames=run, load_build=lambda sha: calls.append(("build", sha)),
+                                         sizes="140x40,46x30", record=True, scenario=str(scenario), no_png=False, keep=False)
+            with (patch.dict(scope, capture_scenario=run, load_build=lambda sha: calls.append(("build", sha)),
                              require_screen=lambda _: None),
                   patch("subprocess.check_output", side_effect=[self.head + "\n", self.base + "\n"]),
                   contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as result):
                 command(args)
             self.assertEqual(result.exception.code, 1)
             self.assertEqual(calls[:2], [("build", self.head), ("build", self.base)])
-            self.assertEqual([r[0] for r in calls[2:]], [self.base, self.head])
+            self.assertEqual(calls[2:], [(sha, {"overview"}, [(140, 40), (46, 30)], True) for sha in (self.base, self.head)])
             self.assertTrue((out / "pairs.json").is_file())
         with patch.dict(scope, run_frames=lambda args: "single"):
             self.assertEqual(command(types.SimpleNamespace(before=None)), "single")
         def missing(sha):
             self.assertEqual(sha, self.head)
             raise SystemExit(2)
-        with (patch.dict(scope, load_build=missing, run_frames=lambda args: self.fail("allocated run")),
+        with (patch.dict(scope, load_build=missing, capture_scenario=lambda *_: self.fail("allocated run")),
               patch("subprocess.check_output", side_effect=[self.head, self.base]), self.assertRaises(SystemExit)):
             command(args)
 
@@ -3648,9 +3699,7 @@ class EvidencePublicationTest(unittest.TestCase):
             head_path.write_text(json.dumps(head_recipe if checkout_recipe is None else checkout_recipe))
             calls = []
             shown = []
-            def run(args):
-                recipe = self.helper["load_scenario"](args.scenario or head_path, args.sizes)
-                chosen = set(args.only.split(",")) if args.only else {state["name"] for state in recipe["states"]}
+            def run(args, recipe, chosen):
                 self.assertTrue(chosen <= {state["name"] for state in recipe["states"]})
                 records = []
                 for state in recipe["states"]:
@@ -3670,7 +3719,7 @@ class EvidencePublicationTest(unittest.TestCase):
                     raise SystemExit(1)
             args = types.SimpleNamespace(sha=self.head, before=self.base, out=str(root / "out"),
                                          only=selected, sizes=None, scenario=str(head_path) if explicit else None,
-                                         record=False)
+                                         record=False, no_png=False, keep=False)
             def output(argv, **_kwargs):
                 if argv[1] == "rev-parse":
                     return self.head if argv[-1].startswith(self.head) else self.base
@@ -3679,8 +3728,8 @@ class EvidencePublicationTest(unittest.TestCase):
                 self.assertEqual(path, ".claude/skills/verify-rui/scripts/frames.json")
                 self.assertIn(revision, (self.head, self.base))
                 shown.append(revision)
-                return json.dumps(head_recipe if revision == self.head else base_recipe)
-            with (patch.dict(scope, HERE=fake_script, run_frames=run, load_build=lambda sha: {}, require_screen=lambda _: None),
+                return json.dumps(head_recipe if revision == self.head else base_recipe).encode()
+            with (patch.dict(scope, HERE=fake_script, capture_scenario=run, load_build=lambda sha: {}, require_screen=lambda _: None),
                   patch("subprocess.check_output", side_effect=output), contextlib.redirect_stdout(io.StringIO())):
                 if fail_before:
                     with self.assertRaises(SystemExit) as failure:
@@ -3766,7 +3815,7 @@ class EvidencePublicationTest(unittest.TestCase):
                 stderr = io.StringIO()
                 args = types.SimpleNamespace(sha=self.head, before=self.base, out=str(cache / "out"))
                 with (patch.dict(scope, CACHE=cache, require_screen=lambda _: None,
-                                 run_frames=lambda args: self.fail("allocated a run before checking builds")),
+                                 capture_scenario=lambda *_: self.fail("allocated a run before checking builds")),
                       patch("subprocess.check_output", side_effect=[self.head, self.base]),
                       contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit)):
                     command(args)

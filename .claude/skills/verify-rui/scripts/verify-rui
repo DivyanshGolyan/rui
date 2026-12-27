@@ -2729,9 +2729,15 @@ def validate_scenario(data, sizes=None):
     return {**data, "sizes": override or default_sizes, "states": normalized_states}
 
 
+def decode_recipe(raw):
+    text = raw.decode("utf-8")
+    for token, pattern in (("{divider}", DIVIDER_PATTERN), ("{rule}", RULE_PATTERN)):
+        text = text.replace(token, json.dumps(pattern)[1:-1])
+    return json.loads(text)
+
+
 def load_scenario(path, sizes=None):
-    text = pathlib.Path(path).read_text().replace("{divider}", json.dumps(DIVIDER_PATTERN)[1:-1]).replace("{rule}", json.dumps(RULE_PATTERN)[1:-1])
-    return validate_scenario(json.loads(text), sizes)
+    return validate_scenario(decode_recipe(pathlib.Path(path).read_bytes()), sizes)
 
 
 def scenario_snapshot(scenario):
@@ -4416,6 +4422,10 @@ def run_frames(args):
                              "; valid states: " + ", ".join(s["name"] for s in scenario["states"]))
     except (OSError, ValueError, TypeError, subprocess.CalledProcessError) as error:
         die(str(error))
+    return capture_scenario(args, scenario, selected)
+
+
+def capture_scenario(args, scenario, selected):
     upgrading = any(state.get("upgrade") for state in scenario["states"] if state["name"] in selected)
     if upgrading:
         require_upgrade_fixture_user()
@@ -4568,10 +4578,14 @@ def render_paired_frames(out, pairs):
         + "\n".join(sections))
 
 
+def git_recipe(source, revision):
+    return subprocess.check_output(["git", "-C", str(source), "show",
+                                    f"{revision}:.claude/skills/verify-rui/scripts/frames.json"])
+
+
 def revision_scenario(sha, sizes):
-    raw = subprocess.check_output(["git", "-C", str(HERE.parents[4]), "show",
-                                   f"{sha}:.claude/skills/verify-rui/scripts/frames.json"], text=True)
-    return validate_scenario(ordered_needs(json.loads(raw)), sizes)
+    raw = git_recipe(HERE.parents[4], sha)
+    return validate_scenario(ordered_needs(decode_recipe(raw)), sizes)
 
 
 def ordered_needs(data):
@@ -4591,55 +4605,42 @@ def cmd_frames(args):
     head, base = pinned(args.sha), pinned(args.before)
     for sha in (head, base):
         require_screen(load_build(sha))
-    with tempfile.TemporaryDirectory(prefix="verify-rui-before-") as temporary:
-        try:
-            head_scenario = (load_scenario(args.scenario, args.sizes) if getattr(args, "scenario", None)
-                             else revision_scenario(head, args.sizes))
-            states = {state["name"]: state for state in head_scenario["states"]}
-            selected = set(args.only.split(",")) if args.only else set(states)
-            unknown = selected - states.keys()
-            if unknown:
-                raise ValueError("unknown states: " + ", ".join(sorted(unknown)))
-            if getattr(args, "scenario", None):
-                before_scenario = head_scenario
-            else:
-                before_scenario = revision_scenario(base, args.sizes)
-            before_names = {state["name"] for state in before_scenario["states"]}
-            new_states = selected - before_names
-            for state in before_scenario["states"]:
-                if state["name"] in selected:
-                    state["sizes"] = states[state["name"]]["sizes"]
-            before_path = pathlib.Path(temporary) / "before.json"
-            after_path = pathlib.Path(temporary) / "after.json"
-            before_path.write_text(json.dumps(scenario_snapshot(before_scenario)))
-            after_path.write_text(json.dumps(scenario_snapshot(head_scenario)))
-        except (OSError, ValueError, TypeError, subprocess.CalledProcessError) as error:
-            die(f"cannot prepare comparison recipes: {error}")
-        try:
-            out = empty_capture_output(args.out or CACHE / "pairs" / f"{time.time_ns()}-{head[:7]}", "comparison")
-        except (OSError, ValueError) as error:
-            die(str(error))
-        failed = False
-        for side, sha in (("before", base), ("after", head)):
-            child = argparse.Namespace(**{**vars(args), "sha": sha, "out": str(out / side), "before": None, "jobs": 1})
-            child.comparison_side = side
-            child.scenario = str(before_path if side == "before" else after_path)
-            if side == "before":
-                child.only = ",".join(state["name"] for state in before_scenario["states"]
-                                      if state["name"] in selected)
-                if not child.only:
-                    (out / side).mkdir()
-                    frames_index(out / side, [], False)
-                    (out / side / "scenario.json").write_text(before_path.read_text())
-                    continue
-            with contextlib.redirect_stdout(sys.stderr):
-                try:
-                    run_frames(child)
-                except SystemExit as error:
-                    if error.code != 1:
-                        raise
-                    failed = True
-        paired_frames(out, head, base, new_states)
+    try:
+        explicit = getattr(args, "scenario", None)
+        head_scenario = load_scenario(explicit, args.sizes) if explicit else revision_scenario(head, args.sizes)
+        states = {state["name"]: state for state in head_scenario["states"]}
+        selected = set(args.only.split(",")) if args.only else set(states)
+        unknown = selected - states.keys()
+        if unknown:
+            raise ValueError("unknown states: " + ", ".join(sorted(unknown)))
+        before_scenario = head_scenario if explicit else revision_scenario(base, args.sizes)
+        new_states = selected - {state["name"] for state in before_scenario["states"]}
+        for state in before_scenario["states"]:
+            if state["name"] in selected:
+                state["sizes"] = states[state["name"]]["sizes"]
+    except (OSError, ValueError, TypeError, subprocess.CalledProcessError) as error:
+        die(f"cannot prepare comparison recipes: {error}")
+    try:
+        out = empty_capture_output(args.out or CACHE / "pairs" / f"{time.time_ns()}-{head[:7]}", "comparison")
+    except (OSError, ValueError) as error:
+        die(str(error))
+    failed = False
+    for side, sha, scenario, names in (("before", base, before_scenario, selected - new_states),
+                                       ("after", head, head_scenario, selected)):
+        child = argparse.Namespace(sha=sha, out=str(out / side), no_png=args.no_png, record=args.record,
+                                   keep=args.keep, comparison_side=side)
+        if not names:
+            frames_output(child, scenario)
+            frames_index(out / side, [], False)
+            continue
+        with contextlib.redirect_stdout(sys.stderr):
+            try:
+                capture_scenario(child, scenario, names)
+            except SystemExit as error:
+                if error.code != 1:
+                    raise
+                failed = True
+    paired_frames(out, head, base, new_states)
     print(out)
     if failed:
         raise SystemExit(1)
@@ -4765,14 +4766,11 @@ def cmd_shots(args):
                                              pkg_dir=None, force=False, no_screen=False, upgrade=True))
             identifier = json.loads(output.getvalue())["sha"]
         build = load_build(identifier)
-        if getattr(args, "scenario", None):
-            raw = pathlib.Path(args.scenario).read_text()
-        else:
-            raw = subprocess.check_output(["git", "-C", build["source"], "show",
-                                           f"{build['tree']}:.claude/skills/verify-rui/scripts/frames.json"], text=True)
-        scenario = validate_scenario(json.loads(raw), None)
+        raw = (pathlib.Path(args.scenario).read_bytes() if getattr(args, "scenario", None)
+               else git_recipe(build["source"], build["tree"]))
+        scenario = validate_scenario(decode_recipe(raw))
         metadata = {"build": build.get("sha", identifier), "tree": build["tree"],
-                    "recipe_sha256": hashlib.sha256(raw.encode("utf-8")).hexdigest()}
+                    "recipe_sha256": hashlib.sha256(raw).hexdigest()}
         states = scenario["states"]
         selected = set(args.only.split(",")) if args.only else {s["name"] for s in states}
         unknown = selected - {s["name"] for s in states}
@@ -4789,25 +4787,21 @@ def cmd_shots(args):
                 state["record"] = False
         out = shots_output(args.out)
         failed = run_failed = False
-        with tempfile.TemporaryDirectory(prefix="verify-rui-shots-") as temporary:
-            recipe = pathlib.Path(temporary) / "frames.json"
-            recipe.write_text(json.dumps(scenario_snapshot(scenario)))
-            if selected:
-                child = argparse.Namespace(sha=identifier, scenario=str(recipe), sizes=None,
-                    only=",".join(s["name"] for s in states if s["name"] in selected),
-                    out=str(out), no_png=args.no_png, record=False, keep=False, timing=True, shots_fixture=True)
-                with contextlib.redirect_stdout(sys.stderr):
-                    try:
-                        run_frames(child)
-                    except SystemExit as error:
-                        if error.code != 1:
-                            raise
-                        failed = True
-                        run_failed = isinstance(error, FrameRunFailed)
-                frames = json.loads((out / "frames.json").read_text())
-            else:
-                frames = []
-                frames_index(out, [], False)
+        if selected:
+            child = argparse.Namespace(sha=identifier, out=str(out), no_png=args.no_png, record=False,
+                                       keep=False, timing=True, shots_fixture=True)
+            with contextlib.redirect_stdout(sys.stderr):
+                try:
+                    capture_scenario(child, scenario, selected)
+                except SystemExit as error:
+                    if error.code != 1:
+                        raise
+                    failed = True
+                    run_failed = isinstance(error, FrameRunFailed)
+            frames = json.loads((out / "frames.json").read_text())
+        else:
+            frames = []
+            frames_index(out, [], False)
         records = [{"name": r["name"], "size": r["size"], "ok": r["ok"],
                     "reason": r["reason"], "fingerprint": r.get("cells_sha256"), "files": r["files"]}
                    for r in frames]
