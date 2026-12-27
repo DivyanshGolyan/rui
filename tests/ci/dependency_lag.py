@@ -60,37 +60,37 @@ def tracked(pin):
     return None
 
 
-def _first_digit(tag):
-    for index, char in enumerate(tag):
-        if char.isdigit():
-            return index
-    return None
+class Version(NamedTuple):
+    prefix: str
+    numbers: tuple[int, ...]
 
 
-def numbers(tag):
-    start = _first_digit(tag)
-    if start is None or PRERELEASE.search(tag[start:]):
+def version(tag):
+    match = NUMBERS.search(tag)
+    if match is None or PRERELEASE.search(tag, match.end()):
         return None
-    return tuple(int(part) for part in NUMBERS.match(tag[start:]).group().split("."))
-
-
-def _prefix(tag):
-    start = _first_digit(tag)
-    return None if start is None else tag[:start]
+    try:
+        numbers = tuple(int(part) for part in match[0].split("."))
+    except ValueError:
+        return None
+    return Version(tag[:match.start()], numbers)
 
 
 def newest(name, current, candidates):
-    current_numbers, current_prefix = numbers(current), _prefix(current)
-    best = None
+    pinned = version(current)
+    if pinned is None:
+        raise ValueError(f"unsupported pinned version {current!r}")
+    width = SERIES.get(name, 0)
+    best, latest = pinned.numbers, None
     for tag in candidates:
-        found = numbers(tag)
-        if found is None or _prefix(tag) != current_prefix:
+        found = version(tag)
+        if found is None or found.prefix != pinned.prefix:
             continue
-        if name in SERIES and found[:SERIES[name]] != current_numbers[:SERIES[name]]:
+        if found.numbers[:width] != pinned.numbers[:width]:
             continue
-        if found > current_numbers and (best is None or found > best[0]):
-            best = (found, tag)
-    return None if best is None else best[1]
+        if found.numbers > best:
+            best, latest = found.numbers, tag
+    return latest
 
 
 def _link(source, version):

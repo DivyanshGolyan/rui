@@ -9,10 +9,10 @@ from dependency_lag import (
     Pin,
     body,
     newest,
-    numbers,
     pins,
     run,
     tracked,
+    version,
 )
 
 MANIFEST = Path(__file__).resolve().parents[2] / "build.zig.zon"
@@ -104,15 +104,15 @@ class PinParsingTest(unittest.TestCase):
         self.assertEqual(set(real), {"yaml", "translate_c", "sqlite", "nghttp2", "openssl", "vaxis", "pele"})
         sources = {name: tracked(pin) for name, pin in real.items()}
         self.assertEqual((sources["yaml"].kind, sources["yaml"].repo), ("tags", "yaml/libyaml"))
-        self.assertIsNotNone(numbers(sources["yaml"].current))
+        self.assertIsNotNone(version(sources["yaml"].current))
         self.assertEqual((sources["sqlite"].kind, sources["sqlite"].repo), ("sqlite", None))
         self.assertRegex(sources["sqlite"].current, r"^\d{7}$")
         self.assertEqual((sources["nghttp2"].kind, sources["nghttp2"].repo), ("releases", "nghttp2/nghttp2"))
         self.assertTrue(sources["nghttp2"].current.startswith("v"))
-        self.assertIsNotNone(numbers(sources["nghttp2"].current))
+        self.assertIsNotNone(version(sources["nghttp2"].current))
         self.assertEqual((sources["openssl"].kind, sources["openssl"].repo), ("releases", "openssl/openssl"))
         self.assertTrue(sources["openssl"].current.startswith("openssl-3."))
-        self.assertIsNotNone(numbers(sources["openssl"].current))
+        self.assertIsNotNone(version(sources["openssl"].current))
         for name in ("yaml", "sqlite", "nghttp2", "openssl"):
             self.assertIn(sources[name].current, real[name].url)
         self.assertIsNone(sources["translate_c"])
@@ -150,15 +150,15 @@ class PinParsingTest(unittest.TestCase):
 
 
 class VersionTest(unittest.TestCase):
-    def test_numbers_and_prereleases(self):
-        self.assertEqual(numbers("v1.71.0"), (1, 71, 0))
-        self.assertEqual(numbers("openssl-3.6.5"), (3, 6, 5))
-        self.assertEqual(numbers("0.2.5"), (0, 2, 5))
-        self.assertEqual(numbers("3530400"), (3530400,))
-        self.assertIsNone(numbers("v1.71.0-rc1"))
-        self.assertIsNone(numbers("openssl-3.6.6-alpha1"))
-        self.assertIsNone(numbers("v2.0.0-Beta"))
-        self.assertIsNone(numbers("nightly"))
+    def test_prefix_numbers_and_prereleases(self):
+        self.assertEqual(version("v1.71.0"), ("v", (1, 71, 0)))
+        self.assertEqual(version("openssl-3.6.5"), ("openssl-", (3, 6, 5)))
+        self.assertEqual(version("0.2.5"), ("", (0, 2, 5)))
+        self.assertEqual(version("3530400"), ("", (3530400,)))
+        self.assertIsNone(version("v1.71.0-rc1"))
+        self.assertIsNone(version("openssl-3.6.6-alpha1"))
+        self.assertIsNone(version("v2.0.0-Beta"))
+        self.assertIsNone(version("nightly"))
 
     def test_an_unsupported_pin_is_an_error_even_without_candidates(self):
         for current in ("openssl-3.6.5-alpha1", "v²", "nightly"):
