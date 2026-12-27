@@ -14,6 +14,13 @@ from flake_sources import (ROOT, ZIG_POLL_HELPER, PYTHON_POLL_HELPER, zig_blocks
     ReviewBase, moved_ceiling, sleep_allowlist_problems, load_sleep_allowance)
 
 
+def commit_review_base(root):
+    for command in (('init', '-q'), ('add', '.'), ('commit', '-qm', 'base'),
+                    ('update-ref', 'refs/remotes/origin/main', 'HEAD')):
+        subprocess.run(['git', '-C', str(root), '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
+                        *command], check=True, capture_output=True)
+
+
 class FlakeSourcesTest(unittest.TestCase):
     def assert_rule_table(self, rule, samples):
         for path, text, expected in samples:
@@ -45,10 +52,7 @@ class FlakeSourcesTest(unittest.TestCase):
         allowance = root / flake.ALLOWANCE
         allowance.parent.mkdir(parents=True)
         allowance.write_text('{}')
-        for command in (('init', '-q'), ('add', '.'), ('commit', '-qm', 'base'),
-                        ('update-ref', 'refs/remotes/origin/main', 'HEAD')):
-            subprocess.run(['git', '-C', str(root), '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
-                            *command], check=True, capture_output=True)
+        commit_review_base(root)
         directory = root / 'tests/nested'
         directory.mkdir()
         (directory / 'test_new.py').write_text('time.sleep(1)\n')
@@ -307,6 +311,68 @@ class SleepOrderingTest(unittest.TestCase):
         ):
             with self.subTest(source=source):
                 self.assertEqual(python_sleep_ordering("tests/cases.py", source), expected)
+
+    def assert_sleep_move(self, name, before, after, expected):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / flake.ALLOWANCE).parent.mkdir(parents=True)
+
+            def write(files):
+                allowed = {}
+                for path, (text, count) in files.items():
+                    (root / path).parent.mkdir(exist_ok=True, parents=True)
+                    (root / path).write_text(text)
+                    if count:
+                        allowed[path] = {"fixed_sleep": {name: [count, "fixture"]}}
+                (root / flake.ALLOWANCE).write_text(json.dumps(allowed))
+
+            write(before)
+            commit_review_base(root)
+            for path in before.keys() - after.keys():
+                (root / path).unlink()
+            write(after)
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(flake.main([], root), expected, output.getvalue())
+            if expected:
+                self.assertIn("exceeds the 0 found at the review base", output.getvalue())
+
+    def test_anonymous_sleep_follows_only_a_unique_file_rename(self):
+        for pattern, name, text in (
+            ("clients/ts/test/{}.test.ts", "<file>", "await setTimeout(10);"),
+            ("tests/{}.py", "<module>", "time.sleep(10)"),
+            ("src/{}.zig", "<unnamed test>", "test { io.sleep(10); }"),
+            ("tests/{}.zig", "<top level>", "comptime { io.sleep(10); }"),
+        ):
+            a, b, c, d = (pattern.format(letter) for letter in "abcd")
+            sleep, quiet, other = (text, 1), ("", 0), (text.replace("10", "20"), 1)
+            for case, before, after, expected in (
+                ("both remain", {a: sleep, b: quiet}, {a: quiet, b: other}, 1),
+                ("source remains", {a: sleep}, {a: quiet, b: sleep}, 1),
+                ("destination existed", {a: sleep, b: quiet}, {b: sleep}, 1),
+                ("unrelated replacement", {a: sleep}, {b: other}, 1),
+                ("two sources", {a: sleep, c: sleep}, {b: sleep}, 1),
+                ("two copies", {a: sleep}, {b: sleep, c: sleep}, 1),
+                ("rename", {a: sleep}, {b: sleep}, 0),
+                ("measured at base", {a: (text, 0)}, {b: sleep}, 0),
+                ("distinct renames", {a: sleep, c: other}, {b: sleep, d: other}, 0),
+            ):
+                with self.subTest(owner=name, case=case):
+                    self.assert_sleep_move(name, before, after, expected)
+
+    def test_named_sleep_requires_one_departing_and_one_new_owner(self):
+        a, b, c = "tests/a.py", "tests/b.py", "tests/c.py"
+        sleep, quiet = ("def scenario(): time.sleep(1)", 1), ("def scenario(): pass", 0)
+        empty = ("", 0)
+        for case, before, after, expected in (
+            ("move across existing files", {a: sleep, b: empty}, {a: empty, b: sleep}, 0),
+            ("source stayed", {a: sleep}, {a: quiet, b: sleep}, 1),
+            ("missing at base", {a: ("", 1)}, {b: sleep}, 1),
+            ("destination existed", {a: sleep, b: quiet}, {b: sleep}, 1),
+            ("two sources", {a: sleep, c: sleep}, {b: sleep}, 1),
+            ("two destinations", {a: sleep}, {b: sleep, c: sleep}, 1),
+        ):
+            with self.subTest(case=case):
+                self.assert_sleep_move("scenario", before, after, expected)
 
     def test_a_moved_test_keeps_only_its_own_allowance(self):
         base = Counter({("a.zig", "t"): 2, ("a.zig", "u"): 1})
