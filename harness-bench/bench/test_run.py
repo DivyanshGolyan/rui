@@ -62,10 +62,38 @@ class PiecesTest(unittest.TestCase):
     def test_the_filesystem_is_the_deepest_mount_holding_the_path(self):
         mounts = ('20 1 8:1 / / rw - ext4 /dev/a rw\n'
                   '21 20 0:5 / /data rw shared:1 - btrfs /dev/b rw\n'
-                  '22 21 0:6 / /data/fast rw - tmpfs tmpfs rw\n')
+                  '22 21 0:6 / /data/fast rw - tmpfs tmpfs rw\n').encode()
         for path, kind in (('/var', 'ext4'), ('/data/x', 'btrfs'), ('/data/fast', 'tmpfs'), ('/database', 'ext4')):
             with self.subTest(path=path):
                 self.assertEqual(run.filesystem(path, mounts), kind)
+
+    def test_mount_names_preserve_literal_characters_and_component_boundaries(self):
+        mounts = ('20 1 8:1 / / rw - ext4 /dev/a rw\n'
+                  '23 21 8:2 / /café/測試\\040disk rw - xfs /dev/b rw\n'
+                  '21 20 0:5 / /café rw - tmpfs tmpfs rw\n'
+                  '22 20 0:6 / /a\\011b\\012c\\134040 rw - btrfs /dev/c rw\n'
+                  '24 20 0:7 / /a\u00a0b\u2028c rw - ramfs ramfs rw\n').encode('utf-8')
+        cases = (('/café/state', 'tmpfs'), ('/café/測試 disk/state', 'xfs'), ('/café/測試 disks', 'tmpfs'),
+                 ('/café2', 'ext4'), ('/cafÃ©', 'ext4'), ('/a\tb\nc\\040', 'btrfs'), ('/a\tb\nc ', 'ext4'),
+                 ('/a\u00a0b\u2028c/state', 'ramfs'))
+        for path, kind in cases:
+            with self.subTest(path=path):
+                self.assertEqual(run.filesystem(path.encode('utf-8'), mounts), kind)
+
+    def test_a_backslash_byte_inside_a_character_does_not_move_a_mount_to_its_sibling(self):
+        mounts = (b'20 1 0:5 / /scratch rw - tmpfs tmpfs rw\n'
+                  b'21 20 8:1 / /scratch/\x95\\134 rw - ext4 /dev/a rw\n')
+        with mock.patch.object(run, 'Path') as proc, mock.patch.object(run, 'os', wraps=os) as system:
+            proc.return_value.read_text.return_value = 'MemTotal: 8192 kB\n'
+            proc.return_value.read_bytes.return_value = mounts
+            for codec in ('shift_jis', 'gbk'):
+                system.fsencode.side_effect = lambda path: os.fspath(path).encode(codec)
+                system.fsdecode.side_effect = lambda data: data.decode(codec)
+                name = b'\x95\\'.decode(codec)
+                for suffix, kind in (('', 'ext4'), ('134', 'tmpfs')):
+                    with self.subTest(codec=codec, suffix=suffix):
+                        host = run.host_description(f'/scratch/{name}{suffix}/state')
+                        self.assertEqual(host['state_filesystem'], kind)
 
     def test_a_directory_at_the_file_or_a_file_at_its_parent_scores_zero(self):
         for case in ('directory at file', 'file at parent'):
@@ -290,6 +318,33 @@ class SamplingTest(unittest.TestCase):
 
 
 class AdmissionTest(unittest.TestCase):
+    def test_official_runs_refuse_the_state_mount_before_building(self):
+        class Accepted(Exception):
+            pass
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix='a b\tc\nd\\e'))).resolve()
+        (root / 'smaps_rollup').write_text('rollup\nPss_Anon: 0 kB\nPss_Shmem: 0 kB\n')
+        (root / 'cpuinfo').write_text('')
+        (root / 'meminfo').write_text('MemTotal: 8192 kB\n')
+        mounts = ('20 1 8:1 / / rw - ext4 /dev/a rw\n'
+                  '21 20 0:5 / %(root)s/café rw - tmpfs tmpfs rw\n'
+                  '22 20 0:6 / %(root)s/測試 rw - btrfs /dev/b rw\n'
+                  '23 20 0:7 / %(root)s/cache\\040dir rw - tmpfs tmpfs rw\n'
+                  '24 20 0:8 / %(root)s/a\rb rw - ramfs ramfs rw\n').encode('utf-8')
+        (root / 'mountinfo').write_bytes(mounts % {b'root': run.mount_field(os.fsencode(root))})
+
+        def fixture(name):
+            path = Path(name)
+            return root / path.name if path.is_relative_to('/proc') else path
+
+        cases = (('café', 'tmpfs'), ('測試', 'btrfs'), ('cache dir', 'tmpfs'), ('a\rb', 'ramfs'), ('café2', None))
+        with mock.patch.object(run, 'Path', fixture), mock.patch.object(run, 'programs', side_effect=Accepted):
+            for name, kind in cases:
+                verdict = self.assertRaisesRegex(run.UsageError, f'on {kind}') if kind else self.assertRaises(Accepted)
+                with self.subTest(name=name), verdict:
+                    state_root = root / os.fsdecode(name.encode('utf-8')) / 'state'
+                    run.run('null', [2], 'round-1-a', 'slurm', root / 'out', state_root=state_root)
+
     def test_the_adapter_must_be_in_a_group_known_to_exclude_the_generator_and_runner(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         group = root / 'group'
