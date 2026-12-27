@@ -363,8 +363,7 @@
         1,
         "Existing fixed sleep recorded at migration"
       ]
-    },
-    "test_double": 2
+    }
   },
   "tests/qualification/linux-memory/test_run.py": {
     "test_double": 7

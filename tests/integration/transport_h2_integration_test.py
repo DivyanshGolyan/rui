@@ -137,13 +137,18 @@ class ShapedWorkTests(unittest.TestCase):
         root = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         unrelated = root / "other"
         unrelated.mkdir()
-        with patch.dict(os.environ, SQLITE_TMPDIR=str(unrelated)):
-            rows, directory = self.later_wave_failure(root)
-            self.assertEqual(os.environ["SQLITE_TMPDIR"], str(unrelated))
-        self.assertEqual(directory, str(root / "sqlite-temp"))
-        self.assertTrue(pathlib.Path(directory).is_dir())
-        self.assertEqual(rows[0]["completed_idle_fds"], 2)
-        self.assertEqual(rows[1]["completed_idle_fds"], [2])
+        for inherited in (None, str(unrelated)):
+            with self.subTest(inherited=inherited), patch.dict(os.environ):
+                if inherited is None:
+                    os.environ.pop("SQLITE_TMPDIR", None)
+                else:
+                    os.environ["SQLITE_TMPDIR"] = inherited
+                rows, directory = self.later_wave_failure(root)
+                self.assertEqual(os.environ.get("SQLITE_TMPDIR"), inherited)
+                self.assertEqual(directory, str(root / "sqlite-temp"))
+                self.assertTrue(pathlib.Path(directory).is_dir())
+                self.assertEqual(rows[0]["completed_idle_fds"], 3)
+                self.assertEqual(rows[1]["completed_idle_fds"], [3])
 
     def test_later_wave_failure_preserves_completed_evidence(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -184,7 +189,7 @@ class ShapedWorkTests(unittest.TestCase):
         def descriptors(pid):
             self.assertFalse(reports, "H2 caller report remains open after EOF at idle sample")
             return [f"{root}/sqlite-temp/etilqs_temp", f"{root}/sqlite-temp/#123 (deleted)",
-                    f"{root}/sqlite-temp-other/file", f"{root}/other/etilqs_temp"]
+                    f"{root}/sqlite-temp-other/file", f"{root}/other/etilqs_temp", f"{root}/other/etilqs_more"]
 
         output = io.StringIO()
         with contextlib.ExitStack() as stack:
@@ -523,7 +528,8 @@ class HeldPopulationCleanupTests(unittest.TestCase):
 
         endpoint.retire = retire
 
-        def start(*args, **kwargs):
+        def start(store, *args, env, **kwargs):
+            self.assertEqual(env["SQLITE_TMPDIR"], str(store.parent / "sqlite-temp"))
             if fail_start:
                 raise primary
             return SimpleNamespace(pid=1, rui_ready_fields={"socket": "/fixture/socket"})
@@ -591,7 +597,8 @@ class HeldPopulationCleanupTests(unittest.TestCase):
                                 "caller has not reached EOF at first idle sample")
                 self.assertTrue(all(reply.report_released for _, reply in replies),
                                 "caller report remains open after EOF at idle sample")
-            return 11 if leaked_descriptor and len(samples) == 3 else 10
+            count = 11 if leaked_descriptor and len(samples) == 3 else 10
+            return [f"{root}/sqlite-temp/#123 (deleted)"] + ["socket"] * count
 
         def census(deadline, routes):
             if not eof_oracle:
@@ -607,7 +614,7 @@ class HeldPopulationCleanupTests(unittest.TestCase):
                     (transport, "HeldEndpoint", lambda **kwargs: endpoint),
                     (transport.time, "sleep", lambda _: None),
                     (transport.subprocess, "check_output", lambda *a, **k: "0"),
-                    (transport, "open_descriptors", descriptors),
+                    (transport.os_semantics, "open_descriptor_names", descriptors),
                     (transport, "closed_host_request", request),
                     (transport, "HostDiagnostics", lambda _: SimpleNamespace(
                         observations=SimpleNamespace(plan="transport"), borrower_census=census)),
@@ -624,23 +631,24 @@ class HeldPopulationCleanupTests(unittest.TestCase):
                 stack.enter_context(patch.object(owner, name, side_effect=value))
             output = stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
             stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
+            root = pathlib.Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()
             expected = primary if fail_body or fail_start else secondary
             if leaked_descriptor:
                 with self.assertRaisesRegex(AssertionError, r"\[10, 11\]"):
-                    getattr(transport, caller)(pathlib.Path("/fixture"))
+                    getattr(transport, caller)(root)
                 self.assertEqual(len(samples), 3)
             elif eof_oracle and omitted_eof is None:
-                getattr(transport, caller)(pathlib.Path("/fixture"))
+                getattr(transport, caller)(root)
                 self.assertEqual(len(samples), 3)
                 self.assertEqual({kind for kind, _ in replies},
                                  {"configure", "message", "observe_command", "read_result", "inspect_session"})
             elif eof_oracle:
                 with self.assertRaisesRegex(AssertionError, "caller has not reached EOF at first idle sample"):
-                    getattr(transport, caller)(pathlib.Path("/fixture"))
+                    getattr(transport, caller)(root)
                 self.assertEqual(len(samples), 2, "counterexample must fail at the first idle sample")
             else:
                 with self.assertRaises(type(expected)) as raised:
-                    getattr(transport, caller)(pathlib.Path("/fixture"))
+                    getattr(transport, caller)(root)
                 self.assertIs(raised.exception, expected)
         order = ["release", "stop"]
         if fail_start:
@@ -958,13 +966,13 @@ class ObservationDeadlineTests(unittest.TestCase):
                                 (transport.time, "monotonic", lambda: clock[0]), (transport.time, "sleep", lambda _: None),
                                 (transport.dispatch, "start_host", lambda *a, **k:
                                  SimpleNamespace(pid=1, rui_ready_fields={"socket": "socket"})),
-                                (transport.dispatch, "start_ready_process", lambda *a, **k: (SimpleNamespace(pid=1), {"socket": "socket"})),
                                 (transport.dispatch, "stop_host", lambda *a: None),
                                 (transport.dispatch, "configure", lambda *a: "abc123"), (transport.dispatch, "message", lambda *a: None),
                                 (transport.dispatch, "observe", observe), (transport.dispatch, "read_result", read),
                                 (transport.dispatch, "command", command), (transport, "closed_host_request", request),
                                 (transport, "wait_for_drain", drain), (transport, "HostDiagnostics", lambda *a: diagnostics),
-                                (transport, "HeldEndpoint", lambda: endpoint), (transport, "open_descriptors", lambda *a: 10),
+                                (transport, "HeldEndpoint", lambda: endpoint),
+                                (transport.os_semantics, "open_descriptor_names", lambda pid: ["socket"] * 10),
                                 (transport.subprocess, "check_output", lambda *a, **k: "0")):
                                 stack.enter_context(patch.object(owner, attribute, side_effect=value))
                             stack.enter_context(contextlib.redirect_stdout(io.StringIO()))

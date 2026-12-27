@@ -11,10 +11,10 @@ import sys
 import tempfile
 import threading
 import time
-from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "integration"))
 import h2_fixture
+from host_process import canonical_fixture_root
 import transport_h2_cases as fixture
 
 SAMPLE_INTERVAL_SECONDS = 0.1
@@ -73,7 +73,6 @@ def main():
     assert not args.trim_after or args.probe
     binary, out = args.binary.resolve(), args.output.resolve()
     out.mkdir(mode=0o700, parents=True, exist_ok=False)
-    fixture.dispatch.RUI = binary
     result = {"status": "failed", "scope": "Linux diagnostic; no macOS physical-footprint verdict",
               "requested_glibc_tunables": args.tunables, "capacity": args.capacity, "rounds": args.rounds,
               "sampling_interval_seconds": SAMPLE_INTERVAL_SECONDS, "instrumented": args.probe is not None,
@@ -134,7 +133,7 @@ def main():
             environment = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
             assert ("GLIBC_TUNABLES=" + args.tunables).encode() in environment
             if args.probe:
-                assert str(args.probe.resolve()) in Path(f"/proc/{pid}/maps").read_text()
+                assert str(library) in Path(f"/proc/{pid}/maps").read_text()
             worker = threading.Thread(target=monitor, args=(pid,), daemon=True)
             worker.start()
             sampling.callback(stop_sampling, worker)
@@ -146,25 +145,19 @@ def main():
                 result["trim"] = {"before": sample(pid), "malloc": probe(pid, wave + 2, b"t"), "after": sample(pid)}
         (out / "result.json").write_text(json.dumps(result, indent=2))
 
-    original = fixture.dispatch.start_ready_process
-
-    def start_host(*positional, **keywords):
-        additions = {"GLIBC_TUNABLES": args.tunables, "LD_PRELOAD": ""}
-        if args.probe:
-            additions.update(LD_PRELOAD=str(args.probe.resolve()), RUI_MALLOC_AUDIT_DIR=str(out))
-        with patch.dict(os.environ, additions):
-            return original(*positional, **keywords)
-
     try:
         result.update(platform=list(os.uname()), glibc=os.confstr("CS_GNU_LIBC_VERSION"),
                       binary_sha256=hashlib.sha256(binary.read_bytes()).hexdigest())
         result["before"] = system_snapshot()
         sources = [Path(__file__), Path(fixture.__file__), Path(h2_fixture.__file__), Path(fixture.dispatch.__file__), Path(__file__).with_name("malloc_probe.c")]
+        host_env = {"GLIBC_TUNABLES": args.tunables, "LD_PRELOAD": ""}
         if args.probe:
-            sources.append(args.probe.resolve())
+            library = args.probe.resolve()
+            sources.append(library)
+            host_env.update(LD_PRELOAD=str(library), RUI_MALLOC_AUDIT_DIR=str(out))
         result["source_sha256"] = {str(path.resolve()): hashlib.sha256(path.read_bytes()).hexdigest() for path in sources}
         with tempfile.TemporaryDirectory(prefix="rui-linux-memory-", dir="/tmp") as temporary:
-            root = Path(temporary)
+            root = canonical_fixture_root(temporary)
             subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", str(root / "key.pem"),
                             "-out", str(root / "cert.pem"), "-days", "1", "-subj", "/CN=localhost",
                             "-addext", "subjectAltName=DNS:localhost"], check=True, capture_output=True)
@@ -175,8 +168,9 @@ def main():
             server = threading.Thread(target=endpoint.serve_forever, daemon=True)
             server.start()
             try:
-                with patch.object(fixture.dispatch, "start_ready_process", start_host), ExitStack() as sampling:
-                    fixture.round_trip(root, endpoint, args.capacity, root / "cert.pem", args.rounds, observe=observe)
+                with ExitStack() as sampling:
+                    fixture.round_trip(root, endpoint, args.capacity, root / "cert.pem", args.rounds,
+                                       observe=observe, binary=binary, host_env=host_env)
                 result.update(streams=len(endpoint.streams), connections=len(endpoint.connections),
                               request_bytes=sum(len(body) for _, _, _, body in endpoint.streams), offered_sse_bytes=endpoint.offered_bytes)
             finally:
