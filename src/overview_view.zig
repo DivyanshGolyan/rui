@@ -2160,16 +2160,6 @@ pub fn restore(state: *State, saved: Snapshot) error{OutOfMemory}!void {
     state.restoring_top = saved.top;
 }
 
-pub fn cancelPendingPosition(state: *State) void {
-    state.pending_wheel = null;
-    cancelRestore(state);
-}
-
-fn cancelRestore(state: *State) void {
-    state.restoring_selection = null;
-    state.restoring_top = null;
-}
-
 fn reconcileView(state: *State, complete: bool) void {
     if (state.restoring_top) |top| {
         if (position(state, top.reference) != null) {
@@ -2315,9 +2305,15 @@ pub const State = struct {
         return if (self.showsArchived()) .archived else .active;
     }
 
+    pub fn cancelPendingPosition(self: *State) void {
+        self.pending_wheel = null;
+        self.restoring_selection = null;
+        self.restoring_top = null;
+    }
+
     pub fn queueWheel(self: *State, source: WheelSource) bool {
         if (!std.meta.eql(source, self.wheelSource())) return false;
-        cancelRestore(self);
+        self.cancelPendingPosition();
         self.pending_wheel = .queued;
         return true;
     }
@@ -3177,7 +3173,7 @@ fn stepEvent(gpa: Allocator, state: *State, event: Event) error{OutOfMemory}!Eff
                 if (interruptCarry(gpa, state, escape)) return effects;
             }
             if (input.list_origin and !input.pasted and !input.under and input.key != .ignored) {
-                cancelPendingPosition(state);
+                state.cancelPendingPosition();
                 const was_held = holding(state);
                 state.now_ms = @max(state.now_ms, input.at_ms orelse state.now_ms);
                 if (was_held and !holding(state)) try releaseOrder(state);
@@ -3194,7 +3190,7 @@ fn stepEvent(gpa: Allocator, state: *State, event: Event) error{OutOfMemory}!Eff
             if (was_held and !holding(state)) try releaseOrder(state);
         },
         .list_entered, .current_chat => {
-            if (event == .current_chat) cancelPendingPosition(state);
+            if (event == .current_chat) state.cancelPendingPosition();
             const before = state.cursor.selected;
             selectCursor(state, .{ .entered = if (event == .current_chat) state.conversing else null });
             if (!std.meta.eql(before, state.cursor.selected)) state.presentation_revision +%= 1;
@@ -3211,7 +3207,7 @@ fn stepEvent(gpa: Allocator, state: *State, event: Event) error{OutOfMemory}!Eff
         .archived => |answer| try archivedAnswer(gpa, state, answer, &effects),
         .pointer => |pointer| try carryPointer(gpa, state, pointer, &effects),
         .clicked => |input| {
-            cancelPendingPosition(state);
+            state.cancelPendingPosition();
             state.started(.engaged);
             endCarry(gpa, state);
             switch (input.target) {

@@ -758,7 +758,7 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event, delivery:
 
 fn searchStep(self: *Self, change: overview_search.Event) overview_search.Effect {
     const effect = self.search.stepWithAllocator(self.init.gpa, change);
-    if (change == .close or effect.follow) view.cancelPendingPosition(&self.state);
+    if (change == .close or effect.follow) self.state.cancelPendingPosition();
     return effect;
 }
 
@@ -767,7 +767,7 @@ pub fn takeSearchWork(self: *Self) ?overview_search.Work {
 }
 
 fn selectDestination(self: *Self, ctx: *vxfw.EventContext, opening: view.Opening.Destination) !void {
-    view.cancelPendingPosition(&self.state);
+    self.state.cancelPendingPosition();
     if (self.app_session) |current| if (current.frontend) |frontend| {
         if (std.mem.eql(u8, &current.session, &opening.reference)) {
             if (opening.landing) |goal| self.visits.request(goal);
@@ -827,7 +827,7 @@ fn closeSearch(self: *Self, ctx: *vxfw.EventContext) !void {
 }
 
 fn openSearch(self: *Self, ctx: *vxfw.EventContext) !void {
-    view.cancelPendingPosition(&self.state);
+    self.state.cancelPendingPosition();
     const in_front = if (self.root.switching != null) !self.holdingList() else view.Scene.chatInFront(self.root.session != null, self.root.input.listFocused());
     try self.cancelDestination(ctx);
     self.root.visit(.{ .restoring = true });
