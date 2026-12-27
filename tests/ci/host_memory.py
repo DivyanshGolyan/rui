@@ -397,11 +397,15 @@ def table_row(name, metric, runs, *, median=None):
 
 def summary(version, machine, readings, judged):
     ramps = readings.ramps
+    if judged.waiting_kib is None:
+        legend = "All rows are diagnostic. For even samples, they average the two middle values."
+    else:
+        legend = (f"For even samples, the gate uses the higher middle value for the measured {GATE_AGENTS:,}-agent "
+                  "rows and per-agent growth. Diagnostic rows average the two middle values.")
     lines = ["### Host memory", "",
              f"Measured on {version} on {machine['image']}, {machine['cpu']}, kernel {machine['kernel']}, "
              f"{machine['glibc']}. Values in KiB from /proc/PID/smaps_rollup. Each waiting run measures both counts "
-             f"on one Host. For even samples, the gate uses the higher middle value for the {GATE_AGENTS:,}-agent "
-             "rows and per-agent growth. Diagnostic rows average the two middle values.", "",
+             f"on one Host. {legend}", "",
              "| Scenario | Metric | Runs | Median | Range |", "| --- | --- | --- | --- | --- |",
              table_row("Empty Host", "Private_Dirty", readings.rows.get("Empty Host", "not run")),
              table_row(f"{RAMP_FROM:,} agents waiting on the model", "Private_Dirty",
