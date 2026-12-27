@@ -380,7 +380,20 @@ pub fn unanswered(mutation: Mutation) []const u8 {
 }
 
 const ViewRows = struct { first: Reference, last: Reference };
-const Wheel = union(enum) { chats: ViewRows, search: @import("overview_search.zig").Viewport };
+const ActiveRows = struct {
+    anchor: Reference,
+    before: u16,
+    after: u16,
+
+    fn focus(self: ActiveRows, state: *const State) ?Focus {
+        const at = position(state, self.anchor) orelse return null;
+        return .{ .first = at -| self.before, .end = @min(at + 1 + self.after, state.order.items.len) };
+    }
+};
+const Viewport = union(enum) { active: ActiveRows, archived: ViewRows };
+pub const WheelSource = union(enum) { active, archived, search: u64 };
+const PendingWheel = union(enum) { queued, applied: Wheel };
+const Wheel = union(enum) { chats: Viewport, search: @import("overview_search.zig").Viewport };
 const Focus = struct { first: usize, end: usize };
 
 pub const DefaultsWrite = struct {
@@ -434,7 +447,7 @@ pub const Event = union(enum) {
     current_chat,
     list_presence: struct { at_ms: u64, pointer_over: bool },
     pointer: Pointer,
-    viewport: ViewRows,
+    viewport: Viewport,
 
     layout: Laid,
     launch_start: LaunchIntent,
@@ -2169,6 +2182,7 @@ pub fn restore(state: *State, saved: Snapshot) error{OutOfMemory}!void {
     state.folded.items.len = saved.folds.len;
     @memcpy(state.folded.items, saved.folds);
     state.pending_wheel = null;
+    state.viewport = null;
     state.archive = saved.archive;
     state.band = saved.band;
     state.restoring_selection = saved.selected;
@@ -2180,7 +2194,7 @@ pub fn cancelPendingPosition(state: *State) void {
     cancelRestore(state);
 }
 
-pub fn cancelRestore(state: *State) void {
+fn cancelRestore(state: *State) void {
     state.restoring_selection = null;
     state.restoring_top = null;
 }
@@ -2188,7 +2202,10 @@ pub fn cancelRestore(state: *State) void {
 fn reconcileView(state: *State, complete: bool) void {
     if (state.restoring_top) |top| {
         if (position(state, top.reference) != null) {
-            state.viewport = .{ .first = top.reference, .last = top.reference };
+            state.viewport = if (state.showsArchived())
+                .{ .archived = .{ .first = top.reference, .last = top.reference } }
+            else
+                .{ .active = .{ .anchor = top.reference, .before = 0, .after = 0 } };
         } else if (complete) state.restoring_top = null;
     }
     const selected = state.restoring_selection orelse return;
@@ -2225,8 +2242,8 @@ pub const State = struct {
 
     rows: Vec(Row) = .{},
     archived: ArchivedWindow = .{},
-    viewport: ?ViewRows = null,
-    pending_wheel: ?Wheel = null,
+    viewport: ?Viewport = null,
+    pending_wheel: ?PendingWheel = null,
 
     by_reference: Vec(Keyed) = .{},
 
@@ -2322,9 +2339,33 @@ pub const State = struct {
         return self.multi.roster.get(ref);
     }
 
+    pub fn wheelSource(self: *const State) WheelSource {
+        if (self.searchPresentation()) |search| return .{ .search = search.generation };
+        return if (self.showsArchived()) .archived else .active;
+    }
+
+    pub fn queueWheel(self: *State, source: WheelSource) bool {
+        if (!std.meta.eql(source, self.wheelSource())) return false;
+        cancelRestore(self);
+        self.pending_wheel = .queued;
+        return true;
+    }
+
+    pub fn keepWheel(self: *State, source: WheelSource) bool {
+        const pending = self.pending_wheel orelse return false;
+        if (pending != .queued) return false;
+        if (std.meta.eql(source, self.wheelSource())) return true;
+        self.pending_wheel = null;
+        return false;
+    }
+
     pub fn takeWheel(self: *State) ?Wheel {
-        defer self.pending_wheel = null;
-        return self.pending_wheel;
+        const pending = self.pending_wheel orelse return null;
+        if (pending == .queued) return null;
+        const wheel = pending.applied;
+        if (wheel == .chats and wheel.chats == .active and self.walk.phase != .idle) return null;
+        self.pending_wheel = null;
+        return wheel;
     }
 
     fn searchPresentation(self: *const State) ?@import("overview_search.zig").Presentation {
@@ -3429,7 +3470,7 @@ fn stepEvent(gpa: Allocator, state: *State, event: Event) error{OutOfMemory}!Eff
     }
     if (state.multi.busy() and !state.multi.current().pending) drainBulk(state, &effects);
     try archivedReads(state, &effects);
-    rosterPages(state, &effects);
+    if (event == .viewport or state.viewport == null) rosterPages(state, &effects);
     for (effects.slice()) |effect| switch (effect) {
         .focus_chat, .compose, .compose_kept, .new_session, .open_search => state.multi.clear(),
         .open => |reference| {
@@ -3604,12 +3645,12 @@ fn rejectPage(state: *State, page: Page, effects: *Effects) void {
 }
 
 fn readListing(state: *State) error{OutOfMemory}!void {
-    const opening = state.walk.token() == null;
+    const baseline = state.walk.from != .since;
     state.arrivals.items.len = 0;
     for (state.walk.pending.items) |*incoming| {
         if (!incoming.hasMembership() or incoming.archive_state == .archived) continue;
         const settled = if (state.find(incoming.reference)) |row| row.work() else incoming.work();
-        try state.readListed(incoming.reference, settled, opening);
+        try state.readListed(incoming.reference, settled, baseline);
     }
     try state.settleArrivals();
 }
@@ -3624,7 +3665,7 @@ fn commit(state: *State, answer: Answer) error{OutOfMemory}!void {
     const summary = state.summary;
     const count = state.order.items.len;
     const stale = state.walk.stale;
-    const opening = state.walk.token() == null;
+    const opening = state.walk.from == .initial;
     if (answer.delta == .full) for (state.rows.items) |*row| {
         if (row.archive_state != .archived) row.listed = false;
     };
@@ -3949,9 +3990,13 @@ fn archivedReads(state: *State, effects: *Effects) error{OutOfMemory}!void {
 }
 
 fn archivedFocus(state: *const State) Focus {
-    if (state.viewport) |span| if (position(state, span.first)) |top| if (position(state, span.last)) |bottom| {
+    if (state.viewport) |span| if (position(state, span.archived.first)) |top| if (position(state, span.archived.last)) |bottom| {
         return .{ .first = @min(top, bottom), .end = @max(top, bottom) + 1 };
     };
+    return selectedFocus(state);
+}
+
+fn selectedFocus(state: *const State) Focus {
     if (state.cursor.selected == .session) if (position(state, state.cursor.selected.session)) |at| return .{ .first = at, .end = at + 1 };
     return .{ .first = 0, .end = 0 };
 }
@@ -3963,18 +4008,27 @@ fn readArchived(state: *State, effects: *Effects, from: session_list.ArchivedCur
 }
 
 pub fn rememberWheel(state: *State, drawn: Drawn) void {
-    state.pending_wheel = if (state.searchPresentation()) |search| .{
-        .search = .{ .generation = search.generation, .end = searchRowsBefore(search, drawn.end) },
-    } else if (viewportRows(state, drawn)) |rows| .{ .chats = rows } else null;
+    state.pending_wheel = if (state.searchPresentation()) |search|
+        .{ .applied = .{ .search = .{ .generation = search.generation, .end = searchRowsBefore(search, drawn.end) } } }
+    else if (viewportRows(state, drawn)) |rows|
+        .{ .applied = .{ .chats = rows } }
+    else
+        null;
 }
 
-fn viewportRows(state: *const State, drawn: Drawn) ?ViewRows {
+fn viewportRows(state: *const State, drawn: Drawn) ?Viewport {
     if (state.archive != .archived and !state.older and !state.newer) return null;
     const first = Lines.rowsBefore(state, drawn.first);
     const end = Lines.rowsBefore(state, @min(drawn.end, drawn.first +| max_view_rows));
     if (first >= end) return null;
     const refs = state.ordered_refs.items;
-    return .{ .first = refs[first], .last = refs[end - 1] };
+    if (state.showsArchived()) return .{ .archived = .{ .first = refs[first], .last = refs[end - 1] } };
+    const window = windowOf(state);
+    const anchor = for (state.order.items[first..end], first..) |index, at| {
+        const row = &state.rows.items[index];
+        if (row.pin_order == null and window.kept.hold(row) != .always and window.side(row) == .inside) break at;
+    } else first;
+    return .{ .active = .{ .anchor = refs[anchor], .before = @intCast(anchor - first), .after = @intCast(end - anchor - 1) } };
 }
 
 fn workChanged(old: session_work.Work, work: session_work.Work) bool {
@@ -4185,12 +4239,13 @@ fn rosterPages(state: *State, effects: *Effects) void {
     const order = state.order.items;
     if (order.len == 0) return;
     const screen = screenRows(state);
-    const focus = archivedFocus(state);
+    const focus = if (state.viewport) |span| span.active.focus(state) orelse return else selectedFocus(state);
     const half = max_rows / 2;
+    const upper_anchor = if (state.viewport != null) focus.end - 1 else focus.end;
     const next: Slice = if (state.older and order.len -| focus.end <= screen)
         .{ .below = edgeRank(state, focus.first -| half, .down) orelse return }
     else if (state.newer and focus.first < screen)
-        .{ .above = edgeRank(state, @min(focus.end + half, order.len - 1), .up) orelse return }
+        .{ .above = edgeRank(state, @min(upper_anchor + half, order.len - 1), .up) orelse return }
     else
         return;
     requestBand(state, effects, next);
@@ -4584,7 +4639,10 @@ fn cursorFacts(state: *const State) Shown {
         .selected_at = if (selected) |reference| position(state, reference) else null,
         .selected_included = state.selectedRow() != null,
         .selected_held = if (selected) |reference| state.archive == .archived and if (state.find(reference)) |row| row.archive_state == .archived else false else false,
-        .viewport_top = if (state.viewport) |span| position(state, span.first) else null,
+        .viewport_top = if (state.viewport) |span| switch (span) {
+            .archived => |rows| position(state, rows.first),
+            .active => |rows| if (rows.focus(state)) |focus| focus.first else null,
+        } else null,
     };
 }
 
@@ -5451,7 +5509,7 @@ pub const Lines = struct {
 
     fn loadingOlder(state: *const State) bool {
         const under_arrivals = state.walk.shown != 0 and state.archive == .active and state.order.items.len != 0;
-        return state.walk.phase == .walking and state.walk.token() == null and (state.band == .below or under_arrivals);
+        return state.walk.phase == .walking and state.walk.from != .since and (state.band == .below or under_arrivals);
     }
 
     fn gapAt(state: *const State) ?usize {
@@ -10909,7 +10967,7 @@ test "archived window: a selection move after a wheel scroll releases the wheel'
     for (0..20) |_| _ = try wheelRows(&state, &host, &top_ref, true);
     try std.testing.expect(state.viewport != null);
     try serveWindowWith(archived_page_rows, &state, &host, try press(&state, .next));
-    try std.testing.expectEqual(@as(?ViewRows, null), state.viewport);
+    try std.testing.expectEqual(@as(?Viewport, null), state.viewport);
     const at = selectedAt(&state);
     try std.testing.expectEqual(Focus{ .first = at, .end = at + 1 }, archivedFocus(&state));
 }
@@ -10922,7 +10980,7 @@ test "archived window: a trim that drops the selected row, then Down, selects fr
     for (0..4) |_| try serveWindowWith(archived_page_rows, &state, &host, try press(&state, .next));
     var top_ref = state.rows.items[state.order.items[0]].reference;
     for (0..100) |_| _ = try wheelRows(&state, &host, &top_ref, true);
-    const span = state.viewport orelse return error.TestExpectedEqual;
+    const span = (state.viewport orelse return error.TestExpectedEqual).archived;
     try std.testing.expectEqual(@as(?usize, null), position(&state, state.cursor.selected.session));
     const shown_top = position(&state, span.first) orelse return error.TestExpectedEqual;
     try serveWindowWith(archived_page_rows, &state, &host, try press(&state, .next));
@@ -10940,7 +10998,7 @@ fn sUI132ArchivedTrimCase() !void {
     const selected_key = selected_row.archive_seq orelse return error.TestExpectedEqual;
     var top_ref = state.rows.items[state.order.items[0]].reference;
     for (0..100) |_| _ = try wheelRows(&state, &host, &top_ref, true);
-    const span = state.viewport orelse return error.TestExpectedEqual;
+    const span = (state.viewport orelse return error.TestExpectedEqual).archived;
     try std.testing.expectEqual(@as(?usize, null), position(&state, selected));
     try std.testing.expect(state.find(selected) != null);
 

@@ -757,7 +757,9 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event, delivery:
 }
 
 fn searchStep(self: *Self, change: overview_search.Event) overview_search.Effect {
-    return self.search.stepWithAllocator(self.init.gpa, change);
+    const effect = self.search.stepWithAllocator(self.init.gpa, change);
+    if (change == .close or effect.follow) view.cancelPendingPosition(&self.state);
+    return effect;
 }
 
 pub fn takeSearchWork(self: *Self) ?overview_search.Work {
@@ -5359,13 +5361,22 @@ fn sui4NestedKeys() !void {
 }
 
 const Wheel = struct {
-    fn scroll(rig: *Rig, button: @FieldType(vaxis.Mouse, "button"), presses: usize) !void {
+    fn start(total: usize) !*Rig {
+        const rig = try openOverview();
+        errdefer rig.close();
+        rig.overview.ops.list = Wheel.list;
+        Seen.now.listed = total;
+        _ = try rig.overview.event(.{ .tick = test_now_s * 1000 });
+        return rig;
+    }
+
+    fn scroll(rig: *Rig, button: vaxis.Mouse.Button, presses: usize) !void {
         try Wheel.turn(rig, button, presses, 4);
         var drawn = try rig.shown(80, 12);
         drawn.deinit();
     }
 
-    fn turn(rig: *Rig, button: @FieldType(vaxis.Mouse, "button"), presses: usize, row: i16) !void {
+    fn turn(rig: *Rig, button: vaxis.Mouse.Button, presses: usize, row: i16) !void {
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         const draw: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 80, .height = 12 }, .cell_size = .{} };
@@ -5425,13 +5436,8 @@ const Wheel = struct {
 test "Overview wheel pages both ways with the highlight still at the first chat" {
     for ([_]bool{ false, true }) |early| {
         errdefer std.debug.print("selected during the opening walk: {}\n", .{early});
-        var ops = fake_operations;
-        ops.list = Wheel.list;
-        var cancellation: client.Cancellation = .{};
-        const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, ops, &cancellation);
+        const rig = try Wheel.start(view.max_rows + 8);
         defer rig.close();
-        Seen.now.listed = view.max_rows + 8;
-        _ = try rig.overview.event(.{ .tick = test_now_s * 1000 });
         if (early) {
             try rig.untilListQueued();
             rig.overview.walk.budget_ns = 0;
@@ -5475,12 +5481,9 @@ test "Overview wheel leaves New chat selected for Enter after Home" {
 }
 
 fn wheelRoundTrip(home: bool) !void {
-    const rig = try openOverview();
+    const rig = try Wheel.start(2000);
     defer rig.close();
     const overview = rig.overview;
-    overview.ops.list = Wheel.list;
-    Seen.now.listed = 2000;
-    _ = try overview.event(.{ .tick = test_now_s * 1000 });
     try rig.lend();
     try std.testing.expectEqual(1, Seen.now.lists);
     _ = try rig.press(if (home) "\x1b[H" else "\x1b[H\x1b[B\x1b[B");
@@ -5504,19 +5507,43 @@ fn wheelRoundTrip(home: bool) !void {
             try std.testing.expectEqual(selected, overview.state.selection());
         }
     }
-    const next = (try overview.event(.{ .input = .{ .key = .enter } })).?;
-    if (home) try std.testing.expect(next == .compose) else try std.testing.expectEqualStrings("m00000", &next.open.reference);
+    const next = (try overview.event(.{ .input = .{ .key = .enter } })) orelse return error.TestExpectedEqual;
+    if (home) {
+        try std.testing.expect(next == .compose);
+    } else {
+        try std.testing.expect(next == .open);
+        try std.testing.expectEqualStrings("m00000", &next.open.reference);
+    }
+}
+
+test "Overview wheel at an edge during a refresh pages once unless the user moves away" {
+    for ([_]bool{ false, true }) |move_away| {
+        const rig = try Wheel.start(view.max_rows + 8);
+        defer rig.close();
+        const overview = rig.overview;
+        _ = try rig.settle();
+        _ = try view.testWalk(&overview.state);
+        try Wheel.scroll(rig, .wheel_down, view.max_rows);
+        try Wheel.expectChat(rig, "m01023");
+        try Wheel.deliverTick(rig);
+        if (move_away) try Wheel.scroll(rig, .wheel_up, view.max_rows);
+        _ = try overview.event(.{ .list = .{ .page = .{ .rows = &.{}, .answer = .{ .delta = .not_modified, .since = .{ .instance = @splat(1), .generation = 1 } } } } });
+        try Wheel.deliverTick(rig);
+        try rig.lend();
+        try std.testing.expectEqual(@as(usize, if (move_away) 1 else 2), Seen.now.lists);
+        if (move_away) {
+            try Wheel.expectChat(rig, "m00001");
+        } else {
+            try Wheel.scroll(rig, .wheel_down, 4);
+            try Wheel.expectChat(rig, "m01031");
+        }
+    }
 }
 
 test "Overview wheel retires on a tab round trip while the staged roster still commits" {
-    var ops = fake_operations;
-    ops.list = Wheel.list;
-    var cancellation: client.Cancellation = .{};
-    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, ops, &cancellation);
+    const rig = try Wheel.start(view.max_rows + 8);
     defer rig.close();
     const overview = rig.overview;
-    Seen.now.listed = view.max_rows + 8;
-    _ = try overview.event(.{ .tick = test_now_s * 1000 });
     _ = try rig.settle();
     const version: view.Token = .{ .instance = @splat(1), .generation = 2 };
     var changed = try Wheel.chat(1, version);
@@ -5551,7 +5578,7 @@ test "Overview wheel on an unpaged list leaves a subsequent restoration intact" 
 }
 
 test "Overview wheel requests more only for the search results it showed" {
-    for ([_]enum { same, edited, retained }{ .same, .edited, .retained }) |query| {
+    for ([_]enum { same, queued, edited, retained }{ .same, .queued, .edited, .retained }) |query| {
         const rig = try openOverview();
         defer rig.close();
         const overview = rig.overview;
@@ -5559,10 +5586,11 @@ test "Overview wheel requests more only for the search results it showed" {
         const row: overview_search.Row = .{ .target = .{ .session = "aaaaaa".*, .position = 3, .ordinal = 1 }, .label = try .from("Old result"), .snippet = try .from("item"), .archived = false };
         try std.testing.expect(overview.acceptSearchPage(overview.takeSearchWork().?, .{ .rows = &.{row}, .next = try .from("old-page"), .catching_up = false }));
         if (query == .retained) _ = try rig.press("x");
-        try Wheel.scroll(rig, .wheel_down, 1);
         try Wheel.expectChat(rig, "Old result");
+        try Wheel.turn(rig, .wheel_down, 1, 4);
+        if (query != .queued) try Wheel.expectChat(rig, "Old result");
         if (query != .same) {
-            if (query == .edited) _ = try rig.press("x");
+            if (query != .retained) _ = try rig.press("x");
             var other = row;
             other.label = try .from("New result");
             try std.testing.expect(overview.acceptSearchPage(overview.takeSearchWork().?, .{ .rows = &.{other}, .next = try .from("new-page"), .catching_up = false }));
@@ -5662,6 +5690,11 @@ test "Overview wheel takes over an Archived restoration before the saved selecti
             _ = try overview.complete();
         }
         try Wheel.expectChat(rig, "x00080");
+        const selected = overview.state.selection();
+        try std.testing.expect(!std.meta.eql(saved.selected, selected));
+        try overview.dispatch(.all);
+        try rig.answered();
+        try std.testing.expectEqual(2, WheelArchive.requests);
         if (row) |at| {
             try Wheel.turn(rig, .wheel_down, 1, at);
             try Wheel.expectChat(rig, "x00089");
@@ -5670,7 +5703,7 @@ test "Overview wheel takes over an Archived restoration before the saved selecti
         _ = try rig.settle();
         try std.testing.expectEqual(2, WheelArchive.requests);
         if (row != null) {
-            try std.testing.expect(!std.meta.eql(saved.selected, overview.state.selection()));
+            try std.testing.expectEqual(selected, overview.state.selection());
             try Wheel.expectChat(rig, "x00089");
         } else {
             try std.testing.expectEqual(saved.selected, overview.state.selection());
@@ -5680,12 +5713,11 @@ test "Overview wheel takes over an Archived restoration before the saved selecti
 }
 
 test "Overview wheel queued before a tab switch cannot scroll retained Archived chats" {
-    const rig = try WheelArchive.open();
+    const rig = try Wheel.start(view.max_rows + 8);
     defer rig.close();
     const overview = rig.overview;
-    overview.ops.list = Wheel.list;
-    Seen.now.listed = view.max_rows + 8;
-    _ = try overview.event(.{ .tick = test_now_s * 1000 });
+    overview.ops.window = WheelArchive.window;
+    WheelArchive.requests = 0;
     _ = try rig.settle();
     _ = try overview.event(.{ .clicked = .{ .target = .archived } });
     _ = try rig.settle();
@@ -5778,7 +5810,7 @@ test "the Overview tick reports a wheel viewport once even if the list has left 
     _ = try overview.root.widget().draw(draw.withConstraints(.{}, .{ .width = 100, .height = 0 }));
     try overview.root.widget().handleEvent(&ctx, .tick);
     try std.testing.expect(overview.app_sessions.anchor == null);
-    const viewport = overview.state.viewport orelse return error.TestExpectedEqual;
+    const viewport = (overview.state.viewport orelse return error.TestExpectedEqual).archived;
     try std.testing.expectEqualStrings("k7m2qx", &viewport.first);
     try std.testing.expectEqualStrings("k7m2qx", &viewport.last);
     overview.state.viewport = null;

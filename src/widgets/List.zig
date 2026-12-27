@@ -421,6 +421,12 @@ pub fn List(comptime Target: type) type {
             return (try self.drawWithScroll(ctx)).surface;
         }
 
+        pub fn cancelWheel(self: *Self) void {
+            if (self.wheel_row == null) return;
+            self.wheel_row = null;
+            self.list.scroll.pending_lines = 0;
+        }
+
         pub fn drawWithScroll(self: *Self, ctx: vxfw.DrawContext) std.mem.Allocator.Error!Drawn {
             const surface = try self.drawRows(ctx);
             const row = self.wheel_row orelse return .{ .surface = surface };

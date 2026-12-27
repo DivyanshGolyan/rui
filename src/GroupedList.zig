@@ -8,6 +8,7 @@ const widget_style = @import("widget_style.zig");
 const List = @import("widgets/List.zig").List(overview_view.Target);
 const RowInset = @import("widgets/RowInset.zig");
 const lit = @import("widgets/lit.zig");
+const pointer = @import("widgets/pointer.zig");
 const Background = @import("overview_style.zig").Background;
 
 pub const Segment = overview_view.Segment;
@@ -71,6 +72,7 @@ shown_at: []const List.Span = &.{},
 anchor: ?struct { target: Target, index: u32, row: i17 } = null,
 anchor_after_scroll: ?i16 = null,
 pointer_row: ?i16 = null,
+wheel_source: overview_view.WheelSource = .active,
 
 pub const Tail = struct { widget: vxfw.Widget, rows: u16 };
 
@@ -136,7 +138,15 @@ fn tint(look: lit.Look) ?Background {
 
 pub fn widget(self: *Self) vxfw.Widget {
     self.list = &self.inner.list;
-    return .{ .userdata = self, .eventHandler = event, .drawFn = draw };
+    return .{ .userdata = self, .captureHandler = capture, .eventHandler = event, .drawFn = draw };
+}
+
+fn capture(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
+    const self: *Self = @ptrCast(@alignCast(raw));
+    if (self.props.view_state == null or input != .mouse or input.mouse.type != .press) return;
+    if (pointer.wheelDown(input.mouse.button) == null) return;
+    try event(raw, ctx, input);
+    ctx.consumeAndRedraw();
 }
 
 fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
@@ -147,8 +157,11 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
             self.pointer_row = mouse.row;
             self.anchor = null;
             self.anchor_after_scroll = null;
-            if (@import("widgets/pointer.zig").isWheel(mouse.button)) {
-                if (self.props.view_state) |state| overview_view.cancelRestore(state);
+            if (pointer.wheelDown(mouse.button) != null) {
+                if (self.props.view_state) |state| {
+                    if (!state.keepWheel(self.wheel_source)) self.inner.cancelWheel();
+                    if (!state.queueWheel(self.wheel_source)) return;
+                }
                 try self.inner.widget().handleEvent(ctx, input);
                 return;
             }
@@ -195,6 +208,10 @@ pub fn followSelection(self: *Self) void {
 
 fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
     const self: *Self = @ptrCast(@alignCast(raw));
+    if (self.props.view_state) |state| {
+        if (!state.keepWheel(self.wheel_source)) self.inner.cancelWheel();
+        self.wheel_source = state.wheelSource();
+    }
     self.inner.anchor = null;
     if (self.anchor) |*anchor| if (self.props.rows.findFn) |find| {
         if (find(self.props.rows.userdata, anchor.target)) |index| {
