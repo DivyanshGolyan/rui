@@ -107,7 +107,7 @@ pub const Table = struct {
     owned_through: []const ForeignKey = &.{},
     owner: ?[]const u8 = null,
     checks: []const r.Expr = &.{},
-    relation_checks: []const struct { name: []const u8, rule: r.Expr, engines: Engines = .all } = &.{},
+    relation_checks: []const struct { name: []const u8, rule: r.Expr } = &.{},
     without_rowid: bool = false,
     engines: Engines = .all,
 };
@@ -291,10 +291,6 @@ const written_tables = blk: {
             },
             .primary_key = &.{"content_id"},
             .uniques = &.{&.{ "digest", "byte_length", "private", "slot" }},
-            .relation_checks = &.{
-                .{ .name = "head", .rule = r.of("COALESCE(LENGTH(head),0)=LEAST(byte_length,{chunk})", .{ .chunk = content_chunk_bytes }), .engines = .mysql },
-                .{ .name = "chunks", .rule = r.of("(SELECT COUNT(*) FROM content_chunk x WHERE x.content_id=content.content_id)=GREATEST(0,(byte_length+{chunk}-1) DIV {chunk}-1)", .{ .chunk = content_chunk_bytes }), .engines = .mysql },
-            },
         },
         .{
             .name = "content_chunk",
@@ -306,9 +302,6 @@ const written_tables = blk: {
             },
             .primary_key = &.{ "content_id", "chunk_index" },
             .foreign_keys = &.{references("content_id", "content", content_reference)},
-            .relation_checks = &.{
-                .{ .name = "bytes", .rule = r.of("chunk_index>=1 AND NOT EXISTS(SELECT 1 FROM content c WHERE c.content_id=content_chunk.content_id AND LENGTH(content_chunk.bytes)<>LEAST({chunk},c.byte_length-chunk_index*{chunk}))", .{ .chunk = content_chunk_bytes }) },
-            },
             .engines = .mysql,
         },
         .{
@@ -381,7 +374,7 @@ const written_tables = blk: {
             .primary_key = &.{"tool_set_id"},
             .uniques = &.{&.{"digest"}},
             .relation_checks = &.{
-                .{ .name = "members", .rule = r.of("member_count=(SELECT COUNT(*) FROM tool_set_member m WHERE m.tool_set_id=tool_set.tool_set_id)", .{}) },
+                .{ .name = "members", .rule = r.of("member_count=(SELECT count(*) FROM tool_set_member m WHERE m.tool_set_id=tool_set.tool_set_id)", .{}) },
             },
         },
         .{
@@ -406,11 +399,14 @@ const written_tables = blk: {
                 .{ .name = "provider", .text_role = .exact, .type = .{ .text = .{ .min = 1, .max = 256 } } },
                 .{ .name = "model_id", .text_role = .exact, .type = .{ .text = .{ .min = 1, .max = 256 } } },
                 .{ .name = "generation", .type = .int },
-                .{ .name = "context_window", .type = .int, .nullable = true, .range = .{ .min = 0, .max = 4294967295 } },
+                .{ .name = "context_window", .type = .int, .nullable = true },
                 .{ .name = "output_limit", .type = .int, .nullable = true, .range = .{ .min = 0, .max = 4294967295 } },
                 .{ .name = "efforts", .type = .int, .range = .{ .min = 0, .max = 127 } },
             },
             .primary_key = &.{ "provider", "model_id" },
+            .relation_checks = &.{
+                .{ .name = "context_window_bound", .rule = r.of("context_window IS NULL OR (context_window>=0 AND context_window<=4294967295)", .{}) },
+            },
             .without_rowid = true,
         },
         .{
@@ -460,7 +456,7 @@ const written_tables = blk: {
                 references("pin_command_key", "command", command_reference),
             },
             .relation_checks = &.{
-                .{ .name = "store_row", .rule = r.of("EXISTS(SELECT 1 FROM store)", .{}) },
+                .{ .name = "store_row", .rule = r.of("EXISTS(SELECT 1 FROM store WHERE slot=1)", .{}) },
                 .{ .name = "state", .rule = r.of("EXISTS(SELECT 1 FROM session_state h WHERE h.session_ref=session.session_ref)", .{}) },
                 .{ .name = "current_revision", .rule = r.of("EXISTS(SELECT 1 FROM session_revision v WHERE v.session_ref=session.session_ref AND v.revision=session.revision)", .{}) },
             },
@@ -504,7 +500,7 @@ const written_tables = blk: {
             .relation_checks = &.{
                 .{ .name = "open_turn", .rule = r.of("(open_turn_id IS NULL AND NOT EXISTS(SELECT 1 FROM turn t WHERE t.session_ref=session_state.session_ref AND t.outcome_at IS NULL)) OR (open_turn_id IS NOT NULL AND EXISTS(SELECT 1 FROM turn t WHERE t.turn_id=session_state.open_turn_id AND t.session_ref=session_state.session_ref AND t.outcome_at IS NULL))", .{}) },
                 .{ .name = "open_call", .rule = r.of("(open_operation_id IS NULL AND NOT EXISTS(SELECT 1 FROM turn t JOIN model_call m ON m.operation_id=t.operation_id AND m.session_ref=t.session_ref AND m.turn_id=t.turn_id WHERE t.session_ref=session_state.session_ref AND t.outcome_at IS NULL AND m.resolution_code IS NULL)) OR (open_operation_id IS NOT NULL AND EXISTS(SELECT 1 FROM turn t JOIN model_call m ON m.operation_id=t.operation_id AND m.session_ref=t.session_ref AND m.turn_id=t.turn_id WHERE t.session_ref=session_state.session_ref AND t.outcome_at IS NULL AND m.resolution_code IS NULL AND m.operation_id=session_state.open_operation_id))", .{}) },
-                .{ .name = "next_position", .rule = r.of("NOT EXISTS(SELECT 1 FROM conversation_entry e WHERE e.session_ref=session_state.session_ref AND e.session_position>=session_state.next_position)", .{}) },
+                .{ .name = "history_end", .rule = r.of("NOT EXISTS(SELECT 1 FROM conversation_entry e WHERE e.session_ref=session_state.session_ref AND e.session_position>=session_state.next_position)", .{}) },
             },
         },
         .{
@@ -549,7 +545,7 @@ const written_tables = blk: {
                 r.of("(session_ref IS NULL AND selected_turn_id IS NULL AND stop_position IS NULL AND admission_cutoff IS NULL AND action_cutoff IS NULL AND stopped_at IS NULL AND parent_caused IS NULL) OR (session_ref IS NOT NULL AND admission_cutoff IS NOT NULL AND action_cutoff IS NOT NULL AND stopped_at IS NOT NULL AND parent_caused IS NOT NULL)", .{}),
             },
             .relation_checks = &.{
-                .{ .name = "stopper", .rule = r.of("session_ref IS NULL OR (accepted=1 AND (kind=3 OR (kind=6 AND COALESCE(archived,0)=1)))", .{}) },
+                .{ .name = "stopper", .rule = r.of("session_ref IS NULL OR (accepted=1 AND (kind=3 OR (kind=6 AND coalesce(archived,0)=1)))", .{}) },
             },
         },
         .{
@@ -634,9 +630,10 @@ const written_tables = blk: {
                 r.of("(retry_turn_id IS NULL)=(source_kind IS NOT NULL)", .{}),
                 r.of("(source_kind IS NULL)=(content_id IS NULL)", .{}),
                 r.of("source_action_id IS NULL OR sender_session_ref IS NULL", .{}),
-                r.of("(source_kind IS NULL AND admission_position IS NULL AND sender_session_ref IS NULL AND source_action_id IS NULL) OR (source_kind IS NOT NULL AND ((source_kind=1 AND sender_session_ref IS NULL AND source_action_id IS NULL) OR (source_kind=2 AND sender_session_ref IS NOT NULL) OR (source_kind=3 AND source_action_id IS NOT NULL) OR (source_kind IN (4,5) AND sender_session_ref IS NULL)))", .{}),
+                r.of("(source_kind IS NULL AND admission_position IS NULL AND sender_session_ref IS NULL AND source_action_id IS NULL) OR (source_kind=1 AND sender_session_ref IS NULL AND source_action_id IS NULL) OR (source_kind=2 AND sender_session_ref IS NOT NULL) OR (source_kind=3 AND source_action_id IS NOT NULL) OR (source_kind IN (4,5) AND sender_session_ref IS NULL)", .{}),
             },
             .relation_checks = &.{
+                .{ .name = "retry", .rule = r.of("source_kind IS NOT NULL OR (admission_position IS NULL AND sender_session_ref IS NULL AND source_action_id IS NULL)", .{}) },
                 .{ .name = "failed_turn", .rule = r.of("retry_turn_id IS NULL OR EXISTS(SELECT 1 FROM turn t WHERE t.turn_id=admission.retry_turn_id AND t.session_ref=admission.session_ref AND t.outcome_code IS NOT NULL AND t.outcome_code<>'completed' AND t.outcome_code<>'cancelled')", .{}) },
             },
         },
@@ -711,7 +708,7 @@ const written_tables = blk: {
                 .{ .name = "kind", .type = .{ .tag = &.{ "create", "stop", "ending", "input", "event", "owed", "message", "approval", "reply" } } },
                 .{ .name = "inline_value", .type = .{ .bytes = .{ .min = 3, .max = 256 } }, .nullable = true },
                 .{ .name = "content_id", .type = .int, .nullable = true, .range = .{ .min = 1 }, .holds = .value },
-                .{ .name = "delivered", .type = .flag, .nullable = true, .check = r.of("delivered=1", .{}), .after_stamps = true },
+                .{ .name = "delivered", .type = .flag, .nullable = true, .after_stamps = true },
             },
             .primary_key = &.{ "sender_ref", "target_ref", "outbox_id" },
             .uniques = &.{&.{"outbox_id"}},
@@ -719,6 +716,9 @@ const written_tables = blk: {
             .foreign_keys = &.{references("content_id", "content", content_reference)},
             .owned_through = &.{references("sender_ref", "session", session_reference)},
             .owner = "sender_ref",
+            .relation_checks = &.{
+                .{ .name = "delivered_once", .rule = r.of("delivered IS NULL OR delivered=1", .{}) },
+            },
             .without_rowid = true,
         },
         .{
@@ -747,12 +747,15 @@ const written_tables = blk: {
                 .{ .name = "kind", .type = .{ .tag = &.{ "ending", "input" } } },
                 .{ .name = "frame_content_id", .type = .int, .range = .{ .min = 1 } },
                 .{ .name = "since", .type = .int, .range = .{ .min = 1 } },
-                .{ .name = "delivered", .type = .flag, .nullable = true, .check = r.of("delivered=1", .{}), .after_stamps = true },
+                .{ .name = "delivered", .type = .flag, .nullable = true, .after_stamps = true },
             },
             .primary_key = &.{ "target_ref", "target_birth", "source_ref", "source_birth", "turn_id" },
             .foreign_keys = &.{references("frame_content_id", "content", content_reference)},
             .owned_through = &.{references("target_ref", "session", session_reference)},
             .owner = "target_ref",
+            .relation_checks = &.{
+                .{ .name = "delivered_once", .rule = r.of("delivered IS NULL OR delivered=1", .{}) },
+            },
             .without_rowid = true,
         },
         .{
@@ -953,7 +956,7 @@ const written_tables = blk: {
                 r.of("(entry_kind=1 AND source_admission_id IS NOT NULL AND source_revision IS NULL AND catalog_content_id IS NULL AND source_operation_id IS NULL) OR (entry_kind=2 AND source_admission_id IS NULL AND ((source_revision IS NOT NULL AND catalog_content_id IS NULL) OR (source_revision IS NULL AND catalog_content_id IS NOT NULL)) AND source_operation_id IS NULL) OR (entry_kind IN (3,6) AND source_admission_id IS NULL AND source_revision IS NULL AND catalog_content_id IS NULL AND source_operation_id IS NOT NULL) OR (entry_kind=4 AND source_admission_id IS NULL AND source_revision IS NULL AND catalog_content_id IS NULL AND source_operation_id IS NULL) OR (entry_kind=5 AND source_admission_id IS NULL AND source_revision IS NULL AND catalog_content_id IS NULL AND source_operation_id IS NULL) OR (entry_kind=7 AND source_admission_id IS NULL AND source_revision IS NULL AND catalog_content_id IS NULL AND source_operation_id IS NOT NULL)", .{}),
             },
             .relation_checks = &.{
-                .{ .name = "item", .rule = r.of("entry_kind NOT IN (3,6) OR EXISTS(SELECT 1 FROM model_output_item i JOIN model_call m ON m.operation_id=i.operation_id AND m.session_ref=i.session_ref WHERE i.operation_id=conversation_entry.source_operation_id AND i.item_ordinal=conversation_entry.source_item_ordinal AND i.session_position=conversation_entry.session_position AND i.session_ref=conversation_entry.session_ref AND m.turn_id=conversation_entry.turn_id)", .{}) },
+                .{ .name = "item", .rule = r.of("NOT (entry_kind IN (3,6)) OR EXISTS(SELECT 1 FROM model_output_item i JOIN model_call m ON m.operation_id=i.operation_id AND m.session_ref=i.session_ref WHERE i.operation_id=conversation_entry.source_operation_id AND i.item_ordinal=conversation_entry.source_item_ordinal AND i.session_position=conversation_entry.session_position AND i.session_ref=conversation_entry.session_ref AND m.turn_id=conversation_entry.turn_id)", .{}) },
                 .{ .name = "message", .rule = r.of("entry_kind<>1 OR EXISTS(SELECT 1 FROM admission a WHERE a.admission_id=conversation_entry.source_admission_id AND a.source_kind=conversation_entry.source_kind AND a.session_ref=conversation_entry.session_ref AND a.turn_id=conversation_entry.turn_id AND a.content_id=conversation_entry.content_id)", .{}) },
             },
             .without_rowid = true,

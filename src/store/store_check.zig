@@ -26,7 +26,6 @@ pub fn checks(comptime dialect: rsql.Dialect) []const Check {
                 result = result ++ .{violators(.table_rule, table.name, std.fmt.comptimePrint("{s}#{d}", .{ table.name, position }), "NOT (" ++ rule ++ ")")};
             }
             for (table.relation_checks) |check| {
-                if (!check.engines.on(dialect)) continue;
                 result = result ++ .{violators(.table_rule, table.name, table.name ++ "." ++ check.name, "NOT (" ++ @import("rules/rule.zig").render(check.rule) ++ ")")};
             }
             for (table.foreign_keys) |key| {
@@ -34,9 +33,19 @@ pub fn checks(comptime dialect: rsql.Dialect) []const Check {
                 result = result ++ .{reference(table.name, key)};
             }
         }
+        if (dialect == .mysql) result = result ++ mysql_content_checks;
         break :blk result;
     };
 }
+
+pub const mysql_content_checks = blk: {
+    const chunk = std.fmt.comptimePrint("{d}", .{schema.content_chunk_bytes});
+    break :blk [_]Check{
+        violators(.table_rule, "content", "content.head_length", "COALESCE(LENGTH(head),0)<>LEAST(byte_length," ++ chunk ++ ")"),
+        violators(.table_rule, "content", "content.chunk_count", "(SELECT COUNT(*) FROM content_chunk x WHERE x.content_id=content.content_id)<>GREATEST(0,(byte_length+" ++ chunk ++ "-1) DIV " ++ chunk ++ "-1)"),
+        violators(.table_rule, "content_chunk", "content_chunk.length", "chunk_index<1 OR EXISTS(SELECT 1 FROM content c WHERE c.content_id=content_chunk.content_id AND LENGTH(content_chunk.bytes)<>LEAST(" ++ chunk ++ ",c.byte_length-content_chunk.chunk_index*" ++ chunk ++ "))"),
+    };
+};
 
 fn violators(comptime kind: Kind, comptime table: []const u8, comptime name: []const u8, comptime condition: []const u8) Check {
     return .{ .kind = kind, .table = table, .name = name, .sql = "SELECT COUNT(*) FROM " ++ table ++ " WHERE " ++ condition };

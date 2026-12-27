@@ -511,12 +511,12 @@ test "SH-184 store check's statements run on MySQL and count the rows that break
     try std.testing.expect(try mysql_testing.takes("INSERT INTO content(content_id,digest,byte_length,private,head) VALUES(1,REPEAT('a',32),0,0,NULL),(2,REPEAT('b',32),3,0,'abc'),(3,REPEAT('c',32),131073,0,REPEAT('d',131072))"));
     try std.testing.expect(try mysql_testing.takes("INSERT INTO content_chunk(content_id,chunk_index,bytes) VALUES(3,1,'d')"));
     for ([_]struct { []const u8, []const u8 }{
-        .{ "UPDATE content SET head='ab' WHERE content_id=2", "content.head" },
-        .{ "UPDATE content SET head=NULL WHERE content_id=2", "content.head" },
-        .{ "DELETE FROM content_chunk", "content.chunks" },
-        .{ "UPDATE content_chunk SET bytes='dd'", "content_chunk.bytes" },
-        .{ "UPDATE content_chunk SET chunk_index=0", "content_chunk.bytes" },
-        .{ "UPDATE content_chunk SET chunk_index=2", "content_chunk.bytes" },
+        .{ "UPDATE content SET head='ab' WHERE content_id=2", "content.head_length" },
+        .{ "UPDATE content SET head=NULL WHERE content_id=2", "content.head_length" },
+        .{ "DELETE FROM content_chunk", "content.chunk_count" },
+        .{ "UPDATE content_chunk SET bytes='dd'", "content_chunk.length" },
+        .{ "UPDATE content_chunk SET chunk_index=0", "content_chunk.length" },
+        .{ "UPDATE content_chunk SET chunk_index=2", "content_chunk.length" },
     }) |case| {
         const sql = for (all) |check| {
             if (std.mem.eql(u8, check.name, case[1])) break check.sql;
@@ -694,22 +694,22 @@ test "Store check counts each kind of damage to the facts a chat opens and conti
         .{ "UPDATE session_state SET open_turn_id=2", "session_state.open_turn" },
         .{ "UPDATE session_state SET open_operation_id=NULL", "session_state.open_call" },
         .{ "UPDATE session_state SET open_operation_id=11", "session_state.open_call" },
-        .{ "UPDATE session_state SET next_position=2", "session_state.next_position" },
+        .{ "UPDATE session_state SET next_position=2", "session_state.history_end" },
         .{ "UPDATE turn SET operation_id=99 WHERE turn_id=2", "turn.call" },
         .{ "UPDATE turn SET first_admission_id=99 WHERE turn_id=2", "turn.first_message" },
         .{ "UPDATE admission SET turn_id=2", "turn.first_message" },
         .{ "DELETE FROM turn WHERE turn_id=2", "model_call.turn" },
         .{ "UPDATE model_output_item SET session_position=9", "conversation_entry.item" },
         .{ "UPDATE admission SET content_id=9", "conversation_entry.message" },
-        .{ "UPDATE admission SET source_kind=NULL,source_action_id=1", "admission#3" },
+        .{ "UPDATE admission SET source_kind=NULL,source_action_id=1", "admission.retry" },
         .{ "DELETE FROM model_output_item", "model_output_page.item" },
         .{ "DELETE FROM tool_set_member", "tool_set.members" },
         .{ "UPDATE command SET accepted=0", "command.stopper" },
         .{ "UPDATE command SET kind=6", "command.stopper" },
         .{ "UPDATE action_operation SET authorized=0", "action_operation.attempt" },
-        .{ "UPDATE session_mail SET delivered=0", "session_mail.delivered" },
-        .{ "UPDATE pending_child_result SET delivered=0", "pending_child_result.delivered" },
-        .{ "UPDATE provider_model_fact SET context_window=-1", "provider_model_fact.context_window" },
+        .{ "UPDATE session_mail SET delivered=0", "session_mail.delivered_once" },
+        .{ "UPDATE pending_child_result SET delivered=0", "pending_child_result.delivered_once" },
+        .{ "UPDATE provider_model_fact SET context_window=-1", "provider_model_fact.context_window_bound" },
     }) |case| {
         errdefer std.debug.print("{s}\n", .{case[0]});
         try std.testing.expectEqual(@as(u32, 0), try countOf(db, all, case[1]));
@@ -743,7 +743,6 @@ test "SH-184 store check holds exactly one statement per rule and reference the 
                 try std.testing.expect(names.contains(try std.fmt.allocPrint(arena, "{s}#{d}", .{ table.name, position })));
             }
             inline for (table.relation_checks) |check| {
-                if (comptime !check.engines.on(dialect)) continue;
                 expected += 1;
                 try std.testing.expect(names.contains(table.name ++ "." ++ check.name));
             }
@@ -752,6 +751,7 @@ test "SH-184 store check holds exactly one statement per rule and reference the 
                 try std.testing.expect(names.contains(try referenceName(arena, table, key)));
             }
         }
+        if (dialect == .mysql) expected += store_check.mysql_content_checks.len;
         try std.testing.expectEqual(expected, all.len);
         for (all) |check| try std.testing.expect(std.mem.startsWith(u8, check.sql, "SELECT COUNT(*) FROM "));
     }
