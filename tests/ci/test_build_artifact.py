@@ -140,6 +140,41 @@ else:
         self.assertEqual(self.receipt['runner'], ['ubuntu24', '20261012.334.1'])
         self.assertIn('Using verified producer artifact 101', (self.root / 'summary').read_text())
 
+    def deny_listing(self, directory):
+        self.addCleanup(directory.chmod, directory.stat().st_mode)
+        directory.chmod(0o300)
+        if os.access(directory, os.R_OK):
+            self.skipTest('requires directory read restrictions')
+
+    def test_an_incomplete_package_inventory_cannot_earn_a_receipt(self):
+        directory = build_artifact.roots()['packages'] / 'dep'
+        directory.mkdir()
+        (directory / 'required.zig').write_text('const required = true;')
+        self.deny_listing(directory)
+        destination = self.root / 'candidate'
+        with self.assertRaises(PermissionError) as denied:
+            build_artifact.package(['test'], destination)
+        self.assertEqual(Path(denied.exception.filename), directory)
+        self.assertFalse((destination / 'compiled.json').exists())
+
+    def test_verification_requires_the_package_root_even_without_package_executables(self):
+        packages = build_artifact.roots()['packages']
+        packages.rename(self.root / 'moved')
+        with self.assertRaises(FileNotFoundError) as missing:
+            build_artifact.verify([self.receipt])
+        self.assertEqual(Path(missing.exception.filename), packages)
+
+    def test_unpack_requires_a_complete_inventory_of_the_previous_part(self):
+        self.split_downloads()
+        build_artifact.clear()
+        build_artifact.fetch('201', ['test'])
+        binaries = build_artifact.roots()['binaries']
+        self.deny_listing(binaries)
+        with self.assertRaises(PermissionError) as denied:
+            build_artifact.fetch('202', ['test'])
+        self.assertEqual(Path(denied.exception.filename), binaries)
+        self.assertFalse((binaries / 'test-tests').exists())
+
     def test_single_executable_and_full_restore_share_origin_and_content_checks(self):
         archived = build_artifact.roots()['binaries'] / 'test-tests'
         original = archived.read_bytes()

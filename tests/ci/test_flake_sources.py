@@ -40,6 +40,26 @@ class FlakeSourcesTest(unittest.TestCase):
             finally:
                 os.scandir = scandir
 
+    def test_a_failed_source_inventory_names_the_unreadable_directory(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        allowance = root / flake.ALLOWANCE
+        allowance.parent.mkdir(parents=True)
+        allowance.write_text('{}')
+        for command in (('init', '-q'), ('add', '.'), ('commit', '-qm', 'base'),
+                        ('update-ref', 'refs/remotes/origin/main', 'HEAD')):
+            subprocess.run(['git', '-C', str(root), '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
+                            *command], check=True, capture_output=True)
+        directory = root / 'tests/nested'
+        directory.mkdir()
+        (directory / 'test_new.py').write_text('time.sleep(1)\n')
+        self.addCleanup(directory.chmod, directory.stat().st_mode)
+        directory.chmod(0o111)
+        if os.access(directory, os.R_OK):
+            self.skipTest('requires directory read restrictions')
+        with contextlib.redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(flake.main([], root), 1)
+        self.assertIn(str(directory), errors.getvalue())
+
     def test_every_rule_shares_the_zig_test_scope(self):
         helper = ('fn helper() void {\n'
                   '    while (std.time.milliTimestamp() < deadline) { _ = readState(); }\n'

@@ -435,7 +435,7 @@ RENDERER_HARNESSES = ("tests/integration/input_equivalence.py",)
 BOOTSTRAP_INPUTS = ("build.zig", "build.zig.zon", "install.sh", "src/fetch_dependencies.sh", "src/build_*",
                     "src/*.patch", "src/fetch_screen_dependencies.sh", "tests/integration/requirements.txt",
                     ".agents/setup", ".github/actions/setup/action.yml", "screen-emulator/*",
-                    "tests/ci/build_artifact.py", "tests/ci/cache_snapshot.py", LINK_TABLE)
+                    "tests/ci/build_artifact.py", "tests/ci/cache_snapshot.py", "tests/ci/tree_inventory.py", LINK_TABLE)
 
 RULES = (
     (INSTALLER_PATHS, ("installer-integration",), ("installer-integration",),
