@@ -843,6 +843,48 @@ class LevelsTest(unittest.TestCase):
                 self.assertEqual((result['outcome'], result['files_checked'], result['files_wrong'], score['score']),
                                  (outcome, outcome == 'pass', False, None))
 
+    def test_only_a_final_cutoff_answer_can_replace_a_planned_edit(self):
+        _, steps = workload.plan([2], climb.FIND_SEED)
+        prefix = []
+        for step in steps:
+            kind = step['action'] and step['action']['kind']
+            row = {key: step[key] for key in ('agent', 'turn', 'call')}
+            row.update(kind=kind, proof='verified' if kind else 'none')
+            if kind == 'edit':
+                break
+            prefix.append(row)
+        edit = row
+        cutoff = dict(edit, kind=None, cutoff=True, proof='none')
+        after = dict(cutoff, call=edit['call'] + 1)
+        cases = (
+            ('edited', [edit, after], True, 'pass'),
+            ('cut short', [cutoff], False, 'pass'),
+            ('substituted', [dict(edit, kind='read'), after], True, 'invalid'),
+            ('omitted', [prefix[-1], after], True, 'invalid'),
+            ('lost at end', [prefix[-1]], True, 'invalid'),
+            ('another agent', [dict(prefix[0], agent=1), after], True, 'invalid'),
+            ('duplicate edit', [edit, edit, after], True, 'invalid'),
+            ('ordinary answer', [dict(cutoff, cutoff=False)], True, 'invalid'),
+            ('not final', [cutoff, dict(after, cutoff=False)], True, 'invalid'),
+            ('tool cutoff', [dict(edit, cutoff=True)], True, 'invalid'),
+            ('proven cutoff', [dict(cutoff, proof='verified')], True, 'invalid'),
+            ('nonboolean cutoff', [dict(cutoff, cutoff=1)], True, 'invalid'),
+        )
+        for name, tail, applied, outcome in cases:
+            with self.subTest(name):
+                directory = self.root / name
+                rows = [*prefix, *tail]
+                seal = {'status': 'ok', 'calls': len(rows)}
+                script = {'levels': [OK], 'edit': 'applied' if applied else None,
+                          'calls_file': ''.join(json.dumps(call) + '\n' for call in reversed(rows)),
+                          'record': seal, 'receipt': {'type': 'finished', **seal}}
+                (self.root / 'bin/script.json').write_text(json.dumps(script))
+                score = report.find(self.harness, 'none', directory, start=2, top=2,
+                                    bin_dir=self.root / 'bin', say=lambda line: None)
+                result, = report.results(directory)
+                self.assertEqual((result['outcome'], result['files_checked'], result['files_wrong'], score['score']),
+                                 (outcome, outcome == 'pass', False, None))
+
     def test_an_adapter_exit_after_sealing_fails_the_level_but_keeps_the_file_check(self):
         result = self.played([OK], edit='applied', close='die')
         self.assertEqual((result['outcome'], result['adapter_exit'], result['files_checked'], result['files_wrong']),
