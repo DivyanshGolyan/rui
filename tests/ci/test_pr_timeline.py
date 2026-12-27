@@ -60,10 +60,10 @@ class TimelineTest(unittest.TestCase):
         self.assertIsNone(row["minutes"]["merged_to_released"])
         self.assertEqual(row["stages"]["codex_reviewed"], "2026-11-13T10:43:48Z")
 
-    def summary(self, commit, status="completed", findings=False, login=CODEX):
+    def summary(self, commit, status="completed", findings=False, login=CODEX, when="2026-11-13T10:50:00Z"):
         state = {"code_review": {"commit_sha": commit, "status": status, "has_unresolved_findings": findings}}
         return {"user": {"login": login}, "body": f'<!-- codex-review-state:v1 {json.dumps(state)} -->\n'
-                                                 '**Code Review** <relative-time datetime="2026-11-13T10:50:00Z">'}
+                                                 f'**Code Review** <relative-time datetime="{when}">'}
 
     def test_clean_requires_trusted_completed_summary(self):
         for fields, clean in (({}, "2026-11-13T10:50:00Z"), ({"status": "in_progress"}, None),
@@ -189,10 +189,12 @@ class TimelineTest(unittest.TestCase):
         review = {"user": bot, "state": "COMMENTED", "submitted_at": "2026-11-13T10:40:00Z", "commit_id": "a" * 40}
 
         bad = [self.summary(value) for value in (123, ["abc"], {"id": "abc"}, False, None, [])]
+        offset_free = when.removesuffix("Z")
+        quoted_request = self.interim(offset_free)
+        quoted_request["body"] += "\nA request looks like `@codex review`"
         bad.extend([self.summary("abc0123", findings="false"), self.summary("abc0123", status=[]),
-                    self.interim(when, findings=0), self.interim(None), self.interim(when.removesuffix("Z"))])
-        offset_free = self.summary("abc0123")
-        bad.append(dict(offset_free, body=offset_free["body"].replace(when, when.removesuffix("Z"))))
+                    self.interim(when, findings=0), self.interim(None), self.interim(offset_free),
+                    self.summary("abc0123", when=offset_free), quoted_request])
         for index, row in enumerate(bad):
             row["html_url"] = f"comment-{index}"
         pr = {"number": 7, "head": {"ref": "topic", "sha": "a" * 40}, "draft": False,

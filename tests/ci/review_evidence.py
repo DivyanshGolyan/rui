@@ -5,12 +5,12 @@ import re
 import sys
 from typing import Literal
 
-from pr_data import instant, utc
+from pr_data import format_utc, instant, parse_time, utc
 
 CODEX = "chatgpt-codex-connector[bot]"
 MAINTAINERS = ("OWNER", "MEMBER", "COLLABORATOR")
-SUMMARY = re.compile(r"<!--\s*codex-review-state:v1\s+(.*?)\s*-->", re.S)
-INTERIM = re.compile(r"\A<!--\s*interim-review-state:v1\s+(.*?)\s*-->", re.S)
+SUMMARY = re.compile(r"<!--\s*codex-review-state:v1(?=\s|-->|\Z)")
+INTERIM = re.compile(r"\A<!--\s*interim-review-state:v1(?=\s|-->|\Z)")
 REASONS = "### Reasons"
 WITHOUT_PART = "### Without this part"
 
@@ -63,7 +63,15 @@ def warning(message):
     print(f"warning: {message}", file=sys.stderr)
 
 
-def _marker_state(encoded, source):
+def _marker_state(body, source):
+    pattern = SUMMARY if source == "summary" else INTERIM
+    opening = pattern.search(body)
+    if not opening:
+        return None
+    end = body.find("-->", opening.end())
+    if end == -1:
+        raise ValueError("unterminated marker")
+    encoded = body[opening.end():end].strip()
     try:
         state = json.loads(html.unescape(encoded))
         if source == "summary":
@@ -85,33 +93,41 @@ def _interim_response(state, body):
     fixed, answered = state.get("fixed", False), state.get("answered", False)
     if type(fixed) is not bool or type(answered) is not bool:
         raise ValueError("fixed and answered must be booleans")
-    if not answered:
-        return "fixed" if fixed else None
-    reasons = body.partition(REASONS)[2].rpartition("\n---\n")[0].strip()
-    if state.get("no_race") is not True or fixed or state["has_unresolved_findings"] is not False or not reasons:
-        raise ValueError("an answer needs written reasons and the --no-race statement")
-    return "answered"
+    if fixed and answered:
+        raise ValueError("a review cannot be both fixed and answered")
+    if (fixed or answered) and state["has_unresolved_findings"] is not False:
+        raise ValueError("a fix or answer must have no unresolved findings")
+    if answered:
+        reasons = body.partition(REASONS)[2].rpartition("\n---\n")[0].strip()
+        if state.get("no_race") is not True or not reasons:
+            raise ValueError("an answer needs written reasons and the --no-race statement")
+        return "answered"
+    if "no_race" in state:
+        raise ValueError("no_race requires an answer")
+    return "fixed" if fixed else None
 
 
 def _marker_outcome(row, number, source: Literal["summary", "interim"], warn) -> Outcome | None:
     body = row.get("body") or ""
-    pattern = SUMMARY if source == "summary" else INTERIM
-    match = pattern.search(body)
-    if not match:
-        return None
     try:
-        state = _marker_state(match[1], source)
+        state = _marker_state(body, source)
+        if state is None:
+            return None
         if source == "summary":
             base = response = None
-            when = utc(code_review_time(body))
+            timestamp = code_review_time(body)
         else:
             response = _interim_response(state, body)
             base = state.get("base")
             if base is not None and not isinstance(base, str):
                 raise ValueError("base must be a string")
-            if not isinstance(row.get("created_at"), str) or not row["created_at"]:
+            timestamp = row.get("created_at")
+            if not isinstance(timestamp, str) or not timestamp:
                 raise ValueError("missing posting time")
-            when = utc(row["created_at"])
+        parsed = parse_time(timestamp)
+        if parsed.tzinfo is None:
+            raise ValueError("timestamp needs a UTC offset")
+        when = format_utc(parsed)
         status = state.get("status", "completed")
         if status is not None and not isinstance(status, str):
             raise ValueError("status must be a string or null")
