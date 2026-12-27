@@ -679,7 +679,7 @@ const written_tables = blk: {
             .relation_checks = &.{
                 .{ .name = "one_open_turn", .rule = r.of("outcome_at IS NOT NULL OR NOT EXISTS(SELECT 1 FROM turn o WHERE o.outcome_at IS NULL AND o.session_ref=turn.session_ref AND o.turn_id<>turn.turn_id)", .{}) },
                 .{ .name = "call", .rule = r.of("EXISTS(SELECT 1 FROM model_call m WHERE m.operation_id=turn.operation_id AND m.session_ref=turn.session_ref AND m.turn_id=turn.turn_id)", .{}) },
-                .{ .name = "first_message", .rule = r.of("EXISTS(SELECT 1 FROM admission a WHERE a.admission_id=turn.first_admission_id AND a.session_ref=turn.session_ref AND (a.turn_id=turn.turn_id OR turn.outcome_at IS NOT NULL))", .{}) },
+                .{ .name = "first_message", .rule = r.of("EXISTS(SELECT 1 FROM admission a WHERE a.admission_id=turn.first_admission_id AND a.session_ref=turn.session_ref AND (a.turn_id=turn.turn_id OR turn.outcome_at IS NOT NULL OR a.turn_id IS NULL AND EXISTS(SELECT 1 FROM model_call m WHERE m.operation_id=turn.operation_id AND m.purpose=1)))", .{}) },
             },
         },
         .{

@@ -517,6 +517,8 @@ test "SH-184 store check's statements run on MySQL and count the rows that break
         .{ "UPDATE content_chunk SET bytes='dd'", "content_chunk.length" },
         .{ "UPDATE content_chunk SET chunk_index=0", "content_chunk.length" },
         .{ "UPDATE content_chunk SET chunk_index=2", "content_chunk.length" },
+        .{ "UPDATE content_chunk SET chunk_index=9223372036854775807", "content_chunk.length" },
+        .{ "UPDATE content SET byte_length=9223372036854775807 WHERE content_id=3", "content.chunk_count" },
     }) |case| {
         const sql = for (all) |check| {
             if (std.mem.eql(u8, check.name, case[1])) break check.sql;
@@ -686,6 +688,9 @@ test "Store check counts each kind of damage to the facts a chat opens and conti
     try insertRow(db, arena, "session_mail", &.{int("delivered", 1)});
     try insertRow(db, arena, "pending_child_result", &.{int("delivered", 1)});
     try insertRow(db, arena, "provider_model_fact", &.{int("context_window", 200000)});
+    try sqlite.exec(db, "UPDATE admission SET turn_id=NULL; UPDATE model_call SET purpose=1 WHERE operation_id=10");
+    try std.testing.expectEqual(@as(u32, 0), try countOf(db, all, "turn.first_message"));
+    try sqlite.exec(db, "UPDATE admission SET turn_id=1; UPDATE model_call SET purpose=0");
     for ([_]struct { [:0]const u8, []const u8 }{
         .{ "DELETE FROM store", "session.store_row" },
         .{ "DELETE FROM session_state", "session.state" },
@@ -698,6 +703,7 @@ test "Store check counts each kind of damage to the facts a chat opens and conti
         .{ "UPDATE turn SET operation_id=99 WHERE turn_id=2", "turn.call" },
         .{ "UPDATE turn SET first_admission_id=99 WHERE turn_id=2", "turn.first_message" },
         .{ "UPDATE admission SET turn_id=2", "turn.first_message" },
+        .{ "UPDATE admission SET turn_id=NULL", "turn.first_message" },
         .{ "DELETE FROM turn WHERE turn_id=2", "model_call.turn" },
         .{ "UPDATE model_output_item SET session_position=9", "conversation_entry.item" },
         .{ "UPDATE admission SET content_id=9", "conversation_entry.message" },

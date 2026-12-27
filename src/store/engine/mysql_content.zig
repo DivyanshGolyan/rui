@@ -391,6 +391,6 @@ test "a raw read's reply is one binary column and one row per piece, each value 
 const chunk_text = std.fmt.comptimePrint("{d}", .{chunk_bytes});
 pub const damage = [_]struct { table: []const u8, name: []const u8, condition: []const u8 }{
     .{ .table = "content", .name = "content.head_length", .condition = "COALESCE(LENGTH(head),0)<>LEAST(byte_length," ++ chunk_text ++ ")" },
-    .{ .table = "content", .name = "content.chunk_count", .condition = "(SELECT COUNT(*) FROM content_chunk x WHERE x.content_id=content.content_id)<>GREATEST(0,(byte_length+" ++ chunk_text ++ "-1) DIV " ++ chunk_text ++ "-1)" },
-    .{ .table = "content_chunk", .name = "content_chunk.length", .condition = "chunk_index<1 OR EXISTS(SELECT 1 FROM content c WHERE c.content_id=content_chunk.content_id AND LENGTH(content_chunk.bytes)<>LEAST(" ++ chunk_text ++ ",c.byte_length-content_chunk.chunk_index*" ++ chunk_text ++ "))" },
+    .{ .table = "content", .name = "content.chunk_count", .condition = "(SELECT COUNT(*) FROM content_chunk x WHERE x.content_id=content.content_id)<>CASE WHEN byte_length>0 THEN (byte_length-1) DIV " ++ chunk_text ++ " ELSE 0 END" },
+    .{ .table = "content_chunk", .name = "content_chunk.length", .condition = "CASE WHEN chunk_index BETWEEN 1 AND " ++ std.fmt.comptimePrint("{d}", .{@divFloor(std.math.maxInt(u32), chunk_bytes)}) ++ " THEN EXISTS(SELECT 1 FROM content c WHERE c.content_id=content_chunk.content_id AND LENGTH(content_chunk.bytes)<>LEAST(" ++ chunk_text ++ ",c.byte_length-content_chunk.chunk_index*" ++ chunk_text ++ ")) ELSE 1 END" },
 };
