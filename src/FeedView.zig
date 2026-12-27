@@ -2447,8 +2447,8 @@ test "FeedView an open step folds from anywhere on its heading row through the h
     try read.prepare();
     var edit: viewport.Sized(512, true) = .{};
     try edit.append(fold.heading_marker ++ "Edit b.zig\n" ++
-        fold.input_marker ++ "  " ++ S ++ "Input" ++ R ++ "\n" ++ fold.input_marker ++ "  path: b.zig\n" ++ fold.input_marker ++ S ++ "┄ 4 more lines" ++ R ++ "\n" ++
-        fold.output_marker ++ "  " ++ S ++ "Output" ++ R ++ "\n" ++ fold.output_marker ++ "  edited\n" ++ fold.output_marker ++ S ++ "┄ 3 more lines" ++ R ++ "\n");
+        fold.input_marker ++ "  " ++ S ++ "Input" ++ R ++ "\n" ++ fold.input_marker ++ "  path: b.zig\n" ++ fold.input_marker ++ "  line: 2\n" ++ fold.input_marker ++ S ++ "┄ 4 more lines" ++ R ++ "\n" ++
+        fold.output_marker ++ "  " ++ S ++ "Output" ++ R ++ "\n" ++ fold.output_marker ++ "  edited\n" ++ fold.output_marker ++ "  saved\n" ++ fold.output_marker ++ S ++ "┄ 3 more lines" ++ R ++ "\n");
     try edit.prepare();
     const part = struct {
         fn of(side: fold.Side) View.Collapsed {
@@ -2478,7 +2478,7 @@ test "FeedView an open step folds from anywhere on its heading row through the h
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
-    const height = 12;
+    const height = 14;
     const surface = try testFrame(&view, arena.allocator(), 40, height);
     const Find = struct {
         fn row(frame: vxfw.Surface, words: []const u8) ?u16 {
@@ -2535,6 +2535,31 @@ test "FeedView an open step folds from anywhere on its heading row through the h
             .fold, .select => try std.testing.expect(actions.opened == null),
         }
         _ = try testFrame(&view, arena.allocator(), 40, height);
+    }
+
+    const key: resident.Key = .{ .position = 30 };
+    for ([_]u16{ input_label, output_label }, [_][]const u8{ "Input", "Output" }, written) |row, label, target| {
+        view.select(.{ .key = .{ .position = 10 } });
+        anchor.apply(.{ .pin = .{ .key = key, .line = row - step + 1 } });
+        const pinned = try testFrame(&view, ctx.alloc, 40, 3);
+        try std.testing.expectEqual(0, Find.row(pinned, "Edit b.zig").?);
+        try std.testing.expectEqual(1, Find.row(pinned, label).?);
+        try std.testing.expectEqual(2, Find.row(pinned, "more lines").?);
+
+        actions = .{};
+        const plain: Cell = .{ .row = 1, .col = Find.col(pinned, 1, label[0..1]) };
+        try retryMouse(&view, &ctx, plain, .motion);
+        try retryMouse(&view, &ctx, plain, .press);
+        try retryMouse(&view, &ctx, plain, .release);
+        try std.testing.expectEqualDeep(Actions{ .selected = 1 }, actions);
+        try std.testing.expectEqualDeep(Window.Spot{ .key = key }, view.selectedSpot().?);
+        try std.testing.expect(!view.hover.pointing);
+
+        const selected = try testFrame(&view, ctx.alloc, 40, 3);
+        const control: Cell = .{ .row = 2, .col = Find.col(selected, 2, "┄") };
+        try retryMouse(&view, &ctx, control, .press);
+        try retryMouse(&view, &ctx, control, .release);
+        try std.testing.expectEqualDeep(Actions{ .selected = 1, .opened = target }, actions);
     }
 }
 

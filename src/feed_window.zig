@@ -4249,7 +4249,10 @@ test "feed_window pins an open tool's heading and part label over the top rows o
     const below = rows.next().?.?.offset;
     try testing.expect(std.mem.indexOf(u8, text[below..window.document.lineEnd(below)], "four") != null);
     try testing.expectEqual(key, rows.pin.clicks[0].key.item());
-    try testing.expectEqualDeep(part, window.messageAt(rows.pin.clicks[1]).?);
+    try testing.expect(window.messageAt(window.pointAt(label).?) == null);
+    const control = rows.next().?.?.offset;
+    try testing.expect(std.mem.indexOf(u8, text[control..window.document.lineEnd(control)], "show less") != null);
+    try testing.expectEqualDeep(part, window.messageAt(window.pointAt(control).?).?);
 
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
