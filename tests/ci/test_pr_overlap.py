@@ -40,6 +40,23 @@ class BranchChangesTest(unittest.TestCase):
         self.assertEqual(pr_overlap.branch_changes(base),
                          ({"build.zig", "overview.zig"}, {"screen_build", "Member", "run"}))
 
+    def test_zig_modifiers_do_not_change_which_names_disappear(self):
+        Path("other.zig").write_text("pub fn open() void {}\n")
+        module = Path("api.zig")
+        module.write_text('pub fn save() void {}\n'
+                          'pub noinline fn open() void {}\n'
+                          'noinline fn rotate() void {}\n'
+                          'extern "c" fn launch() void;\n'
+                          'const Worker = struct {\n'
+                          '    pub noinline fn run() void {}\n'
+                          '    pub threadlocal var active = false;\n'
+                          '    noinline fn local() void {}\n};\n')
+        base = self.commit()
+        module.write_text('pub noinline fn save() void {}\nconst Worker = struct {};\n')
+        self.commit()
+        self.assertEqual(pr_overlap.branch_changes(base),
+                         ({"api.zig"}, {"open", "rotate", "launch", "run", "active"}))
+
     def test_python_removals_compare_committed_modules_from_the_fork(self):
         original = Path("old file.py")
         original.write_text("async def inspect_status(): pass\ndef helper(): pass\n")
