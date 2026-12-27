@@ -71,9 +71,7 @@ func Main(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		HarnessDigest: d.prof.Digest,
 	})
 	go readControl(stdin, d.post)
-	code := d.loop()
-	d.shutdown()
-	return code
+	return d.loop()
 }
 
 func absPaths(planDir, harness, out string) (string, string, string, error) {
@@ -142,7 +140,6 @@ func newDriver(planDir, harness, out, workDir string, cpus int, stdout, stderr i
 		caFile:  caFile,
 		events:  make(chan any, 256),
 		stop:    make(chan struct{}),
-		result:  -1,
 		phase:   "idle",
 		byID:    map[string]*callRow{},
 		byTurn:  map[[2]int]*userRow{},
@@ -155,9 +152,12 @@ func newDriver(planDir, harness, out, workDir string, cpus int, stdout, stderr i
 	protocols := new(http.Protocols)
 	protocols.SetHTTP1(true)
 	protocols.SetHTTP2(prof.TLS && prof.HTTP2)
+	requests, cancelHTTP := context.WithCancelCause(context.Background())
+	d.cancelHTTP = cancelHTTP
 	d.srv = &http.Server{
-		Handler:   http.HandlerFunc(d.serveCall),
-		Protocols: protocols,
+		BaseContext: func(net.Listener) context.Context { return requests },
+		Handler:     http.HandlerFunc(d.serveCall),
+		Protocols:   protocols,
 		HTTP2: &http.HTTP2Config{
 			MaxConcurrentStreams:          prof.MaxStreams,
 			MaxReceiveBufferPerStream:     4<<20 - 1,
@@ -171,7 +171,7 @@ func newDriver(planDir, harness, out, workDir string, cpus int, stdout, stderr i
 	}
 	go func() {
 		if err := serve(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			d.post(failEvent{f: failure{Phase: "serve", Reason: err.Error()}})
+			d.post(failure{Phase: "serve", Reason: err.Error()})
 		}
 	}()
 	return d, nil
@@ -181,6 +181,9 @@ func (d *driver) shutdown() {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	if err := d.srv.Shutdown(ctx); err != nil {
+		d.cancelHTTP(http.ErrServerClosed)
 		_ = d.srv.Close()
 	}
+	d.handlers.Lock()
+	d.handlers.Unlock()
 }

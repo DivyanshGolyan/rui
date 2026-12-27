@@ -2,7 +2,9 @@ package users
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -28,15 +30,22 @@ type RuiConfig struct {
 }
 
 type rui struct {
-	cfg   RuiConfig
-	slots chan struct{}
+	cfg    RuiConfig
+	ctx    context.Context
+	cancel context.CancelFunc
 
 	mu       sync.Mutex
 	sessions []string
+	queue    []func()
+	workers  int
+	idle     *sync.Cond
 }
 
 func NewRui(cfg RuiConfig) Client {
-	return &rui{cfg: cfg, slots: make(chan struct{}, ruiClients)}
+	ctx, cancel := context.WithCancel(context.Background())
+	r := &rui{cfg: cfg, ctx: ctx, cancel: cancel}
+	r.idle = sync.NewCond(&r.mu)
+	return r
 }
 
 type hostBody struct {
@@ -71,63 +80,119 @@ type hostReply struct {
 	} `json:"answer"`
 }
 
+func (r *rui) schedule(job func()) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.ctx.Err() != nil {
+		return false
+	}
+	if r.workers == ruiClients {
+		r.queue = append(r.queue, job)
+		return true
+	}
+	r.workers++
+	go func() {
+		for job != nil {
+			job()
+			job = r.next()
+		}
+	}()
+	return true
+}
+
+func (r *rui) next() func() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.queue) == 0 {
+		r.queue = nil
+		r.workers--
+		if r.workers == 0 {
+			r.idle.Broadcast()
+		}
+		return nil
+	}
+	job := r.queue[0]
+	r.queue[0] = nil
+	r.queue = r.queue[1:]
+	return job
+}
+
 func (r *rui) Open(from, to int) error {
+	ctx, cancel := context.WithCancel(r.ctx)
+	defer cancel()
 	sessions := make([]string, to-from)
-	var (
-		mu    sync.Mutex
-		wg    sync.WaitGroup
-		first error
-	)
-	for i := from; i < to; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	var first error
+	next := from
+	configure := func() {
+		defer wg.Done()
+		for {
 			mu.Lock()
-			stopped := first != nil
-			mu.Unlock()
-			if stopped {
+			if first != nil || next == to {
+				mu.Unlock()
 				return
 			}
-			session, err := r.configure(i)
-			mu.Lock()
-			defer mu.Unlock()
+			agent := next
+			next++
+			mu.Unlock()
+			session, err := r.configure(ctx, agent)
 			if err != nil {
+				mu.Lock()
 				if first == nil {
 					first = err
+					cancel()
 				}
+				mu.Unlock()
 				return
 			}
-			sessions[i-from] = session
-		}()
+			sessions[agent-from] = session
+		}
+	}
+	for range min(len(sessions), ruiClients) {
+		wg.Add(1)
+		if !r.schedule(configure) {
+			wg.Done()
+			break
+		}
 	}
 	wg.Wait()
 	if first != nil {
 		return first
 	}
 	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err := r.ctx.Err(); err != nil {
+		return err
+	}
 	r.sessions = append(r.sessions[:from], sessions...)
-	r.mu.Unlock()
 	return nil
 }
 
 func (r *rui) Submit(agent, turn int, text string, done func(Outcome)) {
 	ready := clock.Now()
-	go func() {
-		done(r.submit(agent, turn, text, ready))
-	}()
+	if !r.schedule(func() { done(r.submit(agent, turn, text, ready)) }) {
+		done(Outcome{Agent: agent, Turn: turn, ReadyNs: ready, Err: errClosed.Error()})
+	}
 }
 
 func (r *rui) Close() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.cancel()
+	for r.workers > 0 {
+		r.idle.Wait()
+	}
 	return nil
 }
 
-func (r *rui) configure(agent int) (string, error) {
+func (r *rui) configure(ctx context.Context, agent int) (string, error) {
 	body := configureBody{
 		hostBody:      r.header("configure"),
 		Key:           fmt.Sprintf("c%d", agent),
 		Configuration: r.cfg.Configuration,
 	}
-	reply, _, err := r.exchange("configure", body)
+	reply, _, err := r.exchange(ctx, "configure", body)
 	if err != nil {
 		return "", fmt.Errorf("configure agent %d: %w", agent, err)
 	}
@@ -147,8 +212,10 @@ func (r *rui) submit(agent, turn int, text string, ready int64) Outcome {
 			Session:  session,
 			Text:     hostText{State: "value", Value: text},
 		}
-		_, o.SubmittedNs, err = r.exchange("message", body)
-		o.AcceptedNs = clock.Now()
+		_, o.SubmittedNs, err = r.exchange(r.ctx, "message", body)
+		if err == nil {
+			o.AcceptedNs = clock.Now()
+		}
 	}
 	if err != nil {
 		o.Err = fmt.Sprintf("message agent %d turn %d: %v", agent, turn, err)
@@ -169,21 +236,30 @@ func (r *rui) header(kind string) hostBody {
 	return hostBody{Version: r.cfg.WireVersion, Kind: kind, Store: r.cfg.Store}
 }
 
-func (r *rui) exchange(kind string, body any) (hostReply, int64, error) {
+func (r *rui) exchange(ctx context.Context, kind string, body any) (reply hostReply, sent int64, err error) {
+	if err := ctx.Err(); err != nil {
+		return hostReply{}, 0, err
+	}
 	payload, err := json.Marshal(body)
 	if err != nil {
 		return hostReply{}, 0, err
 	}
 
-	r.slots <- struct{}{}
-	defer func() { <-r.slots }()
-
-	sent := clock.Now()
-	conn, err := net.DialTimeout("unix", r.cfg.Socket, ruiTimeout)
+	if err := ctx.Err(); err != nil {
+		return hostReply{}, 0, err
+	}
+	sent = clock.Now()
+	dialer := net.Dialer{Timeout: ruiTimeout}
+	conn, err := dialer.DialContext(ctx, "unix", r.cfg.Socket)
 	if err != nil {
 		return hostReply{}, sent, fmt.Errorf("dial host: %w", err)
 	}
-	defer conn.Close()
+	closeConn := sync.OnceValue(conn.Close)
+	stop := context.AfterFunc(ctx, func() { closeConn() })
+	defer func() {
+		stop()
+		err = errors.Join(err, closeConn())
+	}()
 	if err := conn.SetDeadline(time.Now().Add(ruiTimeout)); err != nil {
 		return hostReply{}, sent, err
 	}
@@ -203,7 +279,6 @@ func (r *rui) exchange(kind string, body any) (hostReply, int64, error) {
 	if resp.StatusCode != http.StatusOK {
 		return hostReply{}, sent, answerError(resp.Status, raw)
 	}
-	var reply hostReply
 	if err := json.Unmarshal(raw, &reply); err != nil {
 		return hostReply{}, sent, answerError(resp.Status, raw)
 	}
