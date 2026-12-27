@@ -80,6 +80,21 @@ class PiecesTest(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertEqual(run.filesystem(path, mounts), kind)
 
+    def test_a_backslash_byte_inside_a_character_does_not_move_a_mount_to_its_sibling(self):
+        mounts = (b'20 1 0:5 / /scratch rw - tmpfs tmpfs rw\n'
+                  b'21 20 8:1 / /scratch/\x95\\134 rw - ext4 /dev/a rw\n')
+        with mock.patch.object(run, 'Path') as proc, mock.patch.object(run, 'os', wraps=os) as system:
+            proc.return_value.read_text.return_value = 'MemTotal: 8192 kB\n'
+            proc.return_value.read_bytes.return_value = mounts
+            for codec in ('shift_jis', 'gbk'):
+                system.fsencode.side_effect = lambda path: os.fspath(path).encode(codec)
+                system.fsdecode.side_effect = lambda data: data.decode(codec)
+                name = b'\x95\\'.decode(codec)
+                for suffix, kind in (('', 'ext4'), ('134', 'tmpfs')):
+                    with self.subTest(codec=codec, suffix=suffix):
+                        host = run.host_description(f'/scratch/{name}{suffix}/state')
+                        self.assertEqual(host['state_filesystem'], kind)
+
     def test_a_directory_at_the_file_or_a_file_at_its_parent_scores_zero(self):
         for case in ('directory at file', 'file at parent'):
             with self.subTest(case), tempfile.TemporaryDirectory() as directory:
@@ -307,7 +322,7 @@ class AdmissionTest(unittest.TestCase):
         class Accepted(Exception):
             pass
 
-        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix='a b\tc\nd\\e'))).resolve()
         (root / 'smaps_rollup').write_text('rollup\nPss_Anon: 0 kB\nPss_Shmem: 0 kB\n')
         (root / 'cpuinfo').write_text('')
         (root / 'meminfo').write_text('MemTotal: 8192 kB\n')
