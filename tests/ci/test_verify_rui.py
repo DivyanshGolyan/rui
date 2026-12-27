@@ -415,6 +415,126 @@ class VerifyRuiTest(unittest.TestCase):
                 self.assertEqual(scratch.exists(), not removed)
 
 
+class SubmissionTest(unittest.TestCase):
+    def setUp(self):
+        self.module = runpy.run_path(str(SCRIPT))["cmd_wait"].__globals__
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        meta = {"home": str(root), "store": str(root / "store"), "scratch": str(root), "project": str(root),
+                "sha": "a" * 40, "binary": "/unused/rui", "sessions": {"demo": "k7m2qx", "approve": "a6hzpf"}}
+        (root / "run.json").write_text(json.dumps(meta))
+        self.run = self.module["Run"](root)
+        self.term = self.run.term_dir("test")
+        self.term.mkdir(parents=True)
+        self.requests = root / ".config/rui/requests"
+        self.requests.mkdir(parents=True)
+        self.keys = ["old"]
+        self.record = {"key": "new", "kind": "message", "session": "a6hzpf", "store": str(self.run.store),
+                       "text": {"state": "value", "value": "hello physical"}}
+        self.answer = 'Fixture answer 8: received "hello physical"'
+        self.state = "completed"
+        self.target = "a6hzpf"
+        self.elapsed = 0
+        self.events = []
+        self.enterContext(patch.dict(self.module, time=types.SimpleNamespace(
+            monotonic=lambda: self.elapsed, monotonic_ns=lambda: int(self.elapsed * 1e9), sleep=self.advance)))
+        self.enterContext(patch.object(self.module["Run"], "rui_cmd", self.command))
+        self.append = self.module["append_jsonl"]
+        self.provider(7, "earlier")
+
+    def advance(self, seconds):
+        self.elapsed += seconds
+        while self.events and self.events[0][0] <= self.elapsed:
+            self.events.pop(0)[1]()
+
+    def command(self, resource, verb, *args, **kwargs):
+        self.assertEqual(resource, "request")
+        if verb == "list":
+            value = json.dumps(self.keys)
+        else:
+            self.assertEqual(args, ("--store", self.run.store, "--key", "new"))
+            if verb == "inspect":
+                observation = {"state": self.state, "kind": "message", "target": self.target,
+                               "input": {"type": "text", "bytes": str(len(self.record["text"]["value"].encode()))}}
+                if self.state == "completed":
+                    observation["result"] = {"status": "completed"}
+                value = json.dumps({"key": "new", "observation": observation})
+            else:
+                self.assertEqual(verb, "read-result")
+                value = self.answer
+        return subprocess.CompletedProcess(args, 0, value, "")
+
+    def provider(self, n, text):
+        self.append(self.run.evidence / "provider.jsonl", {"n": n, "t_ns": n, "kind": "echo", "user_text": text})
+
+    def draw(self, gen, feed, draft=""):
+        rows = feed.splitlines() + drawn_composer(draft.split("\n"), width=70)
+        self.append(self.term / "frames.jsonl", {"gen": gen, "t_ns": 10 * gen, "screen": "\n".join(rows),
+                                                "cursor": [2, len(rows) - 2]})
+
+    def enter(self):
+        grader = self.module["Grader"](self.run, "test")
+        self.append(self.term / "input.jsonl", {"text": "\r", "hex": "0d", "t_ns": 11})
+        self.keys.append("new")
+        (self.requests / "new.json").write_text(json.dumps(self.record))
+        self.provider(8, self.record["text"]["value"])
+        return grader
+
+    def test_submit_waits_for_both_the_answer_and_success_of_the_original_message(self):
+        history = 'Fixture answer 7: received "earlier"'
+        self.draw(1, history, "hello physical")
+        grader = self.enter()
+        self.state = "processing"
+        self.draw(2, history + "\n\nhello physical")
+        self.events = [(1.2, lambda: self.draw(3, "hello physical\n\n" + self.answer)),
+                       (2, lambda: setattr(self, "state", "completed"))]
+        passed, facts = grader.submit()
+        self.assertTrue(passed, facts)
+        self.assertEqual(self.state, "completed")
+        self.assertEqual(facts["gen"], 3)
+
+    def test_repeated_realistic_reply_must_follow_the_new_input_in_the_chat(self):
+        self.run.meta["answers"] = "realistic"
+        self.answer = self.module["fixture_answer"]("hello tmux", 8, "realistic")
+        self.target = self.record["session"] = "k7m2qx"
+        self.record["text"]["value"] = "hello tmux"
+        visible = self.answer.replace("`", "").replace("and the test", "and\n the test")
+        prior = "hello tmux\n\n" + visible
+        self.draw(1, prior)
+        grader = self.enter()
+        self.draw(2, prior, "hello tmux")
+        self.draw(3, prior + "\n\nhello tmux")
+        self.events = [(1, lambda: self.draw(4, prior + "\n\nhello tmux\n\n" + visible))]
+        passed, facts = grader.tmux_submit()
+        self.assertTrue(passed, facts)
+        self.assertEqual(facts["gen"], 4)
+
+    def test_stale_echo_and_completed_request_without_displayed_result_do_not_pass(self):
+        history = 'Fixture answer 7: received "hello physical"'
+        self.draw(1, history, "hello physical")
+        grader = self.enter()
+        self.draw(2, history + "\n\nhello physical")
+        self.draw(3, history + "\n\nhello physical\n\nFixture answer 8: received \"other\"")
+        self.assertFalse(grader.submit()[0])
+
+    def test_submit_rejects_a_capture_for_another_session(self):
+        self.record["session"] = "k7m2qx"
+        grader = self.enter()
+        self.draw(2, "hello physical\n\n" + self.answer)
+        self.assertFalse(grader.submit()[0])
+
+    def test_submit_rejects_a_different_saved_result(self):
+        grader = self.enter()
+        self.draw(2, "hello physical\n\n" + self.answer)
+        self.answer = "unrelated result"
+        self.assertFalse(grader.submit()[0])
+
+    def test_duplicate_while_waiting_for_the_display_invalidates_the_submission(self):
+        grader = self.enter()
+        self.events = [(0.5, lambda: self.provider(9, "hello physical")),
+                       (1, lambda: self.draw(3, "hello physical\n\n" + self.answer))]
+        self.assertFalse(grader.submit()[0])
+
+
 class CleanupTest(unittest.TestCase):
     def setUp(self):
         self.module = runpy.run_path(str(SCRIPT))
@@ -662,6 +782,31 @@ esac
         self.assertEqual(summary["teardown"], "failed")
         listing = subprocess.check_output([sys.executable, SCRIPT, "list"], text=True, env=self.env)
         self.assertIn("cleanup failed", listing)
+
+    def test_physical_launch_uses_the_allocated_approve_session(self):
+        class LaunchObserved(Exception):
+            pass
+
+        def child(*argv, **kwargs):
+            if argv[0] == "term":
+                session = argv[argv.index("--session") + 1]
+                self.assertEqual(self.module["session_argv"](self.module["Run"](self.root), session)[-1], "a6hzpf")
+                raise LaunchObserved
+            return subprocess.CompletedProcess(argv, 0, str(self.root), "")
+
+        self.args.app = "test"
+        self.args.keep = self.args.no_tmux = True
+        for self.args.smoke, self.args.rehearse in ((True, False), (False, False), (False, True)):
+            with self.subTest(smoke=self.args.smoke, rehearse=self.args.rehearse), \
+                    patch.object(subprocess, "run", side_effect=LaunchObserved):
+                with self.assertRaises(LaunchObserved):
+                    self.module["cmd_physical"](self.args, verify=child)
+                (self.evidence / "physical").rename(self.evidence / f"physical-{self.args.smoke}-{self.args.rehearse}")
+                if not self.args.rehearse:
+                    term = self.evidence / "terms/phys"
+                    launch = json.loads((term / "term.json").read_text())["argv"]
+                    term.rename(term.with_name(f"gui-{self.args.smoke}"))
+                    self.assertEqual(launch[-1], "a6hzpf")
 
     def test_rehearsal_reports_cleanup_failure_even_after_all_steps_pass(self):
         def child(*argv, **kwargs):
