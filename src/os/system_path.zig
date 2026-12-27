@@ -93,11 +93,30 @@ test "read matches path_helper directories on macOS and the fixed list elsewhere
     const path = try read(io, scratch, &out);
     if (os.tag != .macos) return std.testing.expectEqualStrings(fixed, path);
     var expected: [max_bytes]u8 = undefined;
-    try expectPathHelperDirectories(try pathHelper(io, null, &expected), path);
+    var etc = try std.Io.Dir.cwd().openDir(io, "/etc", .{});
+    defer etc.close(io);
+    try expectPathHelperDirectories(etc, scratch, try pathHelper(io, null, &expected), path);
 }
 
-fn expectPathHelperDirectories(helper: []const u8, path: []const u8) !void {
-    try std.testing.expectEqualStrings(helper, path);
+fn expectPathHelperDirectories(etc: std.Io.Dir, scratch: *Buffer, helper: []const u8, path: []const u8) !void {
+    var defaults: [max_bytes]u8 = undefined;
+    const length = try appendFile(std.testing.io, etc, "paths", scratch, &defaults, 0);
+    for ([_][]const u8{ helper, path }) |list| {
+        try std.testing.expectStringStartsWith(list, defaults[0..length]);
+        try std.testing.expect(length == 0 or list.len == length or list[length] == ':');
+    }
+    try expectDirectoriesIn(helper, path);
+    try expectDirectoriesIn(path, helper);
+}
+
+fn expectDirectoriesIn(required: []const u8, path: []const u8) !void {
+    var entries = std.mem.splitScalar(u8, required, ':');
+    while (entries.next()) |entry| {
+        var candidates = std.mem.splitScalar(u8, path, ':');
+        while (candidates.next()) |candidate| {
+            if (std.mem.eql(u8, entry, candidate)) break;
+        } else return error.MissingPathDirectory;
+    }
 }
 
 test "read matches path_helper over name order, raw lines, links and subdirectories" {
@@ -152,7 +171,7 @@ fn expectPathOrder(dir: std.Io.Dir, helper_order: []const u8, rui_order: []const
     const path = try readFrom(io, etc, scratch, &out);
     try std.testing.expectEqualStrings(helper_order, helper);
     try std.testing.expectEqualStrings(rui_order, path);
-    try expectPathHelperDirectories(helper, path);
+    try expectPathHelperDirectories(etc, scratch, helper, path);
 }
 
 fn pathHelper(io: std.Io, root: ?[]const u8, out: *[max_bytes]u8) ![]const u8 {
