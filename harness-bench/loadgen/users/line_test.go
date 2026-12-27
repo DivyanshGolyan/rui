@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -162,7 +163,7 @@ func closingLine(t *testing.T, agents ...int) (*line, net.Conn) {
 	t.Helper()
 	conn, peer := net.Pipe()
 	t.Cleanup(func() { peer.Close() })
-	c := &line{conn: conn, opened: agents, wdone: make(chan struct{}), rdone: make(chan struct{})}
+	c := &line{conn: conn, opening: map[int]bool{}, opened: agents, wdone: make(chan struct{}), rdone: make(chan struct{})}
 	c.cond = sync.NewCond(&c.mu)
 	return c, peer
 }
@@ -218,6 +219,52 @@ func TestCloseRequiresWriterToDrain(t *testing.T) {
 		default:
 			t.Errorf("%s still running after Close", worker)
 		}
+	}
+}
+
+func TestCloseDrainsOpensInFlight(t *testing.T) {
+	c, peer := closingLine(t, 0, 1)
+	go c.read()
+	go c.write()
+	opened := make(chan error, 1)
+	go func() { opened <- c.Open(2, 35) }()
+	dec := json.NewDecoder(peer)
+	for agent := 2; agent < 34; agent++ {
+		var msg wire
+		if err := dec.Decode(&msg); err != nil || msg.Type != "open" || msg.Agent != agent {
+			t.Fatalf("open %d = %+v, err = %v", agent, msg, err)
+		}
+	}
+	closed := make(chan error, 1)
+	go func() { closed <- c.Close() }()
+	var first wire
+	if err := dec.Decode(&first); err != nil || first.Type != "close" || first.Agent != 0 {
+		t.Fatalf("first close = %+v, err = %v", first, err)
+	}
+	for agent := 33; agent >= 2; agent-- {
+		if _, err := io.WriteString(peer, answer(wire{Type: "open", Agent: agent}, nil)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seen := map[int]bool{first.Agent: true}
+	for {
+		var msg wire
+		if err := dec.Decode(&msg); err == io.EOF {
+			break
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		if msg.Type != "close" || msg.Agent < 0 || msg.Agent >= 34 || seen[msg.Agent] {
+			t.Errorf("unexpected message during close: %+v", msg)
+			continue
+		}
+		seen[msg.Agent] = true
+	}
+	if err := <-opened; !errors.Is(err, errClosed) {
+		t.Errorf("Open = %v, want interrupted open", err)
+	}
+	if err := <-closed; err != nil || len(seen) != 34 {
+		t.Errorf("Close = %v, got closes for %d of 34 agents", err, len(seen))
 	}
 }
 
@@ -296,6 +343,9 @@ func TestErrorAnswerFailsOnlyThatMessage(t *testing.T) {
 	for range 2 {
 		o := recvOutcome(t, outs)
 		got[o.Agent] = o
+	}
+	if o := got[1]; o.ReadyNs == 0 || o.SubmittedNs < o.ReadyNs || o.AcceptedNs != 0 {
+		t.Errorf("rejected message timestamps = %+v", o)
 	}
 	if got[1].Err != "no such agent" {
 		t.Errorf("agent 1 Err = %q, want the harness reason", got[1].Err)

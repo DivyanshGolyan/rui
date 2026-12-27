@@ -258,36 +258,131 @@ func TestAbortCollectsCallbacksWhileClosing(t *testing.T) {
 }
 
 func TestAbortWaitsForLastFlush(t *testing.T) {
-	for _, lost := range []bool{true, false} {
-		t.Run(fmt.Sprintf("lost=%t", lost), func(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		cause            error
+		flushError, lost bool
+		trailer          string
+	}{
+		{"success", nil, false, false, "skipped"},
+		{"flush error", nil, true, true, "skipped"},
+		{"client cancelled", context.Canceled, true, false, "cancelled"},
+		{"server forced closed", http.ErrServerClosed, true, true, "skipped"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			d := shutdownDriver(t, true)
 			d.events = make(chan any, 1)
 			now := clock.Now()
 			d.mach.Step(core.Start{Now: now})
 			d.mach.Step(core.Opened{Now: now})
 			d.mach.Step(core.Due{Agent: 0, Now: now})
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
+			ctx, cancel := context.WithCancelCause(context.Background())
+			defer cancel(nil)
 			r := httptest.NewRequestWithContext(ctx, http.MethodPost, d.url, strings.NewReader(`{"input":[{"role":"user","content":"p0"}]}`))
 			w := &flakyFlusher{header: make(http.Header), failFlush: func(_ []byte, _ int) bool {
 				d.post(ctlMsg{Type: "abort", Reason: "cancelled"})
 				<-d.stop
-				if lost {
-					cancel()
+				if tc.cause != nil {
+					cancel(tc.cause)
 				}
-				return lost
+				return tc.flushError
 			}}
 			served := make(chan struct{})
 			go func() { d.serveCall(w, r); close(served) }()
 			code := d.loop()
 			<-served
 			calls := readRows[callOut](t, filepath.Join(d.out, "calls.ndjson"))
-			if code != 1 || len(calls) != 1 || (calls[0].SentNs == 0) != lost || calls[0].DoneOutcome != "skipped" || calls[0].DoneFlushedNs != 0 {
+			if code != 1 || len(calls) != 1 || (calls[0].SentNs == 0) != tc.lost || calls[0].DoneOutcome != tc.trailer || calls[0].DoneFlushedNs != 0 {
 				t.Errorf("exit %d, calls %+v", code, calls)
 			}
-			if lost != strings.Contains(fmt.Sprint(d.stderr), errFlush.Error()) {
-				t.Errorf("lost=%t, flush diagnostic %q", lost, d.stderr)
+			if tc.lost != strings.Contains(fmt.Sprint(d.stderr), errFlush.Error()) {
+				t.Errorf("lost=%t, flush diagnostic %q", tc.lost, d.stderr)
 			}
 		})
+	}
+}
+
+func TestRejectedLineTiming(t *testing.T) {
+	for _, abortFirst := range []bool{false, true} {
+		t.Run(fmt.Sprintf("abortFirst=%t", abortFirst), func(t *testing.T) {
+			d := shutdownDriver(t, false)
+			host := startFakeHost(t, t.TempDir(), d.url, "", "reject")
+			client, err := users.DialLine(host.sock, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			d.client = client
+			if err := client.Open(0, 2); err != nil {
+				t.Fatal(err)
+			}
+			now := clock.Now()
+			d.mach.Step(core.Start{Now: now})
+			d.handle(core.Due{Agent: 1, Now: now})
+			if abortFirst {
+				answer := <-d.events
+				d.post(ctlMsg{Type: "abort", Reason: "cancelled"})
+				d.post(answer)
+			}
+			if code := d.loop(); code != 1 || !strings.Contains(fmt.Sprint(d.stdout, d.stderr), "busy") {
+				t.Fatalf("exit %d, control %s, stderr %s", code, d.stdout, d.stderr)
+			}
+			rows := readRows[userOut](t, filepath.Join(d.out, "users.ndjson"))
+			if len(rows) != 1 || rows[0].Agent != 1 || rows[0].ReadyNs == 0 || rows[0].SubmittedNs < rows[0].ReadyNs || rows[0].AcceptedNs != 0 {
+				t.Errorf("rejected submission %+v", rows)
+			}
+		})
+	}
+}
+
+func TestSealCountsAdmittedAuxiliaryCalls(t *testing.T) {
+	for _, sealFirst := range []bool{false, true} {
+		for _, over := range []bool{false, true} {
+			t.Run(fmt.Sprintf("sealFirst=%t/over=%t", sealFirst, over), func(t *testing.T) {
+				d := shutdownDriver(t, false)
+				d.phase = "drained"
+				d.sampler = startSampler(2)
+				d.prof.Aux = []core.Aux{{Name: "title", Match: core.AuxMatch{Path: "/responses", Model: "small"}, MaxPerAgent: 1, ReplyText: "Test title"}}
+				const body = `{"model":"small"}`
+				count := 1
+				if over {
+					for range 3 {
+						d.serveCall(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, d.url, strings.NewReader(body)))
+						count++
+					}
+				}
+				reader, writer := io.Pipe()
+				r := httptest.NewRequest(http.MethodPost, d.url, reader)
+				w := httptest.NewRecorder()
+				served := make(chan struct{})
+				go func() { d.serveCall(w, r); close(served) }()
+				if _, err := io.WriteString(writer, body[:1]); err != nil {
+					t.Fatal(err)
+				}
+				if sealFirst {
+					d.control(ctlMsg{Type: "seal"})
+				}
+				if _, err := io.WriteString(writer, body[1:]); err != nil {
+					t.Fatal(err)
+				}
+				writer.Close()
+				<-served
+				if !sealFirst {
+					d.post(ctlMsg{Type: "seal"})
+				}
+				code := d.loop()
+				run := readRun(t, d.out)
+				rows := readRows[auxRow](t, filepath.Join(d.out, "aux.ndjson"))
+				if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "Test title") || run.Calls != 0 || run.AuxCalls != count || len(rows) != count || rows[count-1].RequestBytes != len(body) {
+					t.Errorf("response %d %q, calls %d, aux %d, rows %+v", w.Code, w.Body.String(), run.Calls, run.AuxCalls, rows)
+				}
+				if over {
+					if code != 1 || run.Failure == nil || !strings.Contains(run.Failure.Reason, `aux "title" called more than 3 times`) {
+						t.Errorf("expected quota failure, exit %d, control %s", code, d.stdout)
+					}
+				} else if code != 0 || run.Status != "ok" {
+					t.Errorf("exit %d, control %s", code, d.stdout)
+				}
+			})
+		}
 	}
 }
