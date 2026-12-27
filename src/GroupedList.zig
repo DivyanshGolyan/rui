@@ -201,7 +201,12 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const self: *Self = @ptrCast(@alignCast(raw));
     if (self.props.view_state) |state| {
         self.reconcileWheel(state);
-        self.wheel_source = state.wheelSource();
+        const source = state.wheelSource();
+        if (!std.meta.eql(self.wheel_source, source)) {
+            self.inner.list.scroll = .{};
+            self.anchor = null;
+            self.wheel_source = source;
+        }
     }
     self.inner.anchor = null;
     if (self.anchor) |*anchor| if (self.props.rows.findFn) |find| {
@@ -244,7 +249,8 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const room = size.height - tail_rows;
     self.inner.group_spacing = if (room > 6) 1 else 0;
     if (room != 0 and size.width != 0) if (self.props.view_state) |state| {
-        const top = overview_view.takeRestoredTop(state) orelse if (self.inner.anchor == null and self.inner.wheel_row == null) overview_view.wheelTop(state) else null;
+        const placed = self.inner.anchor != null or self.inner.wheel_row != null;
+        const top = overview_view.takeRestoredTop(state) orelse if (!placed) overview_view.wheelTop(state) else null;
         if (top) |line| {
             self.inner.list.scroll = .{ .top = line };
             self.inner.anchor = .{ .index = line, .row = 0 };
