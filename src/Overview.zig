@@ -5372,16 +5372,20 @@ const Wheel = struct {
         return rig;
     }
 
+    fn width(rig: *Rig) u16 {
+        return if (rig.overview.root.session == null) 80 else 140;
+    }
+
     fn scroll(rig: *Rig, button: vaxis.Mouse.Button, presses: usize) !void {
         try Wheel.turn(rig, button, presses, 4);
-        var drawn = try rig.shown(80, 12);
+        var drawn = try rig.shown(width(rig), 12);
         drawn.deinit();
     }
 
     fn turn(rig: *Rig, button: vaxis.Mouse.Button, presses: usize, row: i16) !void {
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
-        const draw: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 80, .height = 12 }, .cell_size = .{} };
+        const draw: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width(rig), .height = 12 }, .cell_size = .{} };
         const root = rig.overview.root.widget();
         const frame = try root.draw(draw);
         var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
@@ -5397,7 +5401,7 @@ const Wheel = struct {
     }
 
     fn expectChat(rig: *Rig, name: []const u8) !void {
-        var shown = try rig.shown(80, 12);
+        var shown = try rig.shown(width(rig), 12);
         defer shown.deinit();
         const text = try shown.text();
         try std.testing.expect(std.mem.indexOf(u8, text, name) != null);
@@ -5429,7 +5433,7 @@ const Wheel = struct {
     }
 
     fn expectHovered(rig: *Rig, name: []const u8) !void {
-        var shown = try rig.shown(80, 12);
+        var shown = try rig.shown(width(rig), 12);
         defer shown.deinit();
         try std.testing.expect(std.mem.indexOf(u8, try shown.line(4), name) != null);
     }
@@ -5471,6 +5475,55 @@ test "Overview wheel pages both ways with the highlight still at the first chat"
         _ = try rig.settle();
         try std.testing.expectEqual(3, Seen.now.lists);
         try std.testing.expectEqualStrings("m00000", &rig.overview.state.selection().session);
+    }
+}
+
+test "Overview wheel pages a folded sidebar in both directions while the first chat stays open" {
+    const Tree = struct {
+        fn list(owner: *Self, requests: client.Requests, cursor: protocol_reply.SessionListCursor, filter: protocol.SessionArchiveFilter, page: *protocol_reply.SessionListPage) !?protocol_reply.ReadFailure {
+            if (try Wheel.list(owner, requests, cursor, filter, page)) |failure| return failure;
+            for (page.rows[0..page.count], cursor.before..) |*row, at| {
+                if (at >= 900) break;
+                if (at % 3 == 0) {
+                    row.descendant_count = 2;
+                } else {
+                    var parent: view.Reference = undefined;
+                    row.creator = try .from(try std.fmt.bufPrint(&parent, "m{d:0>5}", .{at - at % 3}));
+                }
+            }
+            return null;
+        }
+    };
+    const chat: vxfw.Text = .{ .text = "Open conversation", .width_basis = .parent };
+    const rig = try openOverview();
+    defer rig.close();
+    const overview = rig.overview;
+    overview.ops.list = Tree.list;
+    Seen.now.listed = 1032;
+    _ = try overview.event(.{ .tick = test_now_s * 1000 });
+    try rig.lend();
+    overview.root.session = chat.widget();
+    overview.root.input.area = .main;
+    _ = try overview.event(.{ .conversation = "m00000".* });
+    try Wheel.expectChat(rig, "m00003");
+    try std.testing.expectEqual(424, view.sessionsFrom(&overview.state, 0));
+    const movements = [_]struct { button: vaxis.Mouse.Button, reads: usize, shown: ?[]const u8 = null }{
+        .{ .button = .wheel_down, .reads = 2, .shown = "m01023" },
+        .{ .button = .wheel_down, .reads = 2, .shown = "m01031" },
+        .{ .button = .wheel_up, .reads = 3 },
+        .{ .button = .wheel_up, .reads = 3, .shown = "m00003" },
+    };
+    for (movements) |movement| {
+        try Wheel.scroll(rig, movement.button, view.max_rows);
+        if (movement.shown) |name| try Wheel.expectChat(rig, name);
+        for (0..2) |_| {
+            try Wheel.deliverTick(rig);
+            try rig.lend();
+            try std.testing.expectEqual(movement.reads, Seen.now.lists);
+            try std.testing.expect(overview.state.rows.items.len <= view.max_rows);
+            try std.testing.expect(overview.state.find("m00000".*) != null);
+            try std.testing.expectEqualStrings("m00000", &overview.state.conversing.?);
+        }
     }
 }
 
@@ -5739,6 +5792,11 @@ test "Overview wheel queued before a tab switch cannot scroll retained Archived 
 }
 
 test "Overview wheel keeps the drawn chats when a held Archived reply inserts a page above" {
+    for ([_]bool{ false, true }) |reply_before_draw| try archivedPrepend(reply_before_draw);
+}
+
+fn archivedPrepend(reply_before_draw: bool) !void {
+    errdefer std.debug.print("reply before wheel draw: {}\n", .{reply_before_draw});
     const rig = try WheelArchive.open();
     defer rig.close();
     const overview = rig.overview;
@@ -5756,11 +5814,14 @@ test "Overview wheel keeps the drawn chats when a held Archived reply inserts a 
     try Wheel.deliverTick(rig);
     try overview.dispatch(.all);
     try rig.answered();
-    try Wheel.scroll(rig, .wheel_down, 1);
+    try Wheel.turn(rig, .wheel_down, 1, 4);
+    if (reply_before_draw) try Wheel.deliverTick(rig);
     try Wheel.expectChat(rig, "x00156");
+    try Wheel.expectChat(rig, "x00162");
     try Wheel.deliverTick(rig);
     _ = try rig.settle();
     try Wheel.expectChat(rig, "x00156");
+    try Wheel.expectChat(rig, "x00162");
     try std.testing.expectEqual(8, WheelArchive.requests);
     try Wheel.scroll(rig, .wheel_up, 40);
     try Wheel.expectChat(rig, "x00113");
