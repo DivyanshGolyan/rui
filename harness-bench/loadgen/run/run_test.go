@@ -198,6 +198,56 @@ func TestRunFailures(t *testing.T) {
 	}
 }
 
+func TestRejectedRepliesLeaveOnlyIssuedCalls(t *testing.T) {
+	first := core.Reply{ResponseID: "first"}
+	second := core.Reply{ResponseID: "second"}
+	for _, tc := range []struct {
+		name      string
+		request   *requestEvent
+		replies   []core.Effect
+		wantCalls int
+	}{
+		{"no request", nil, []core.Effect{first}, 0},
+		{"no answer channel", &requestEvent{now: 25e6}, []core.Effect{first}, 0},
+		{"second reply", &requestEvent{now: 25e6, answer: make(chan core.Reply, 2)}, []core.Effect{first, second}, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := shutdownDriver(t, true)
+			var answer <-chan core.Reply
+			if tc.request != nil {
+				answer = tc.request.answer
+			}
+			d.apply(tc.replies, tc.request)
+			if len(answer) != tc.wantCalls {
+				t.Fatalf("got %d answers, want %d", len(answer), tc.wantCalls)
+			}
+			if tc.wantCalls == 1 {
+				id := (<-answer).ResponseID
+				if id != first.ResponseID {
+					t.Fatalf("answered %q, want %q", id, first.ResponseID)
+				}
+				tm := timing{ReceivedNs: 25e6, SentNs: 30e6}
+				d.handle(replyDone{id: id, t: tm, ev: core.Sent{ResponseID: id, Now: tm.SentNs}})
+				tm.DoneOutcome, tm.DoneFlushedNs = "flushed", 31e6
+				d.handle(trailerDone{id: id, t: tm})
+			}
+			code := d.loop()
+			run := readRun(t, d.out)
+			if code != 1 || run.Failure == nil || run.Failure.Phase != "internal" || run.Failure.Reason != "reply with no request" {
+				t.Errorf("exit %d, failure %+v", code, run.Failure)
+			}
+			calls := readRows[callOut](t, filepath.Join(d.out, "calls.ndjson"))
+			if run.Calls != tc.wantCalls || len(calls) != tc.wantCalls {
+				t.Fatalf("run.json calls = %d, saved %+v, want %d", run.Calls, calls, tc.wantCalls)
+			}
+			if len(calls) == 1 && (calls[0].ResponseID != first.ResponseID || calls[0].SentNs != 30e6 ||
+				calls[0].DoneOutcome != "flushed" || calls[0].DoneFlushedNs != 31e6) {
+				t.Errorf("first reply lost its completion: %+v", calls[0])
+			}
+		})
+	}
+}
+
 func TestNeighboursKeepsLatestToolResult(t *testing.T) {
 	plan := &core.Plan{Agents: [][]core.Step{{{Prompt: "go"}}}}
 	shell := "shell"
