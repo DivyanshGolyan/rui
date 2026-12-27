@@ -1586,7 +1586,7 @@ const Home = struct {
             .core => return !unit.discovering() and unit.lane.current() and try home.pickCore(native),
             .local => return home.link.local.start(unit, native.attempts, toolResults(native.run), native.now()),
             .recovery => return unit.submit(.{ .recover = .{ .actions = native.activeActions(), .models = native.activeOperations(), .hold_models = native.run.shared.probes.releaseRetryRecovery() } }),
-            .survey => return !unit.lane.current() and try unit.submit(.{ .survey = .{ .paused = native.turnsPaused(), .capacity = native.dispatchCapacity() } }),
+            .survey => return unit.survey(native.turnsPaused(), native.dispatchCapacity()),
             .message_read => return unit.submit(.{ .prepare = &home.messages }),
             .continuation_read => return unit.submit(.{ .prepare = &home.continuations }),
             .admission => unreachable,
@@ -9375,6 +9375,42 @@ test "a home with only future retries reserves no admission credit until one is 
     try LaunchHost.finish(unit);
     fixture.run.slots.giveBack(home.tokens.tokens[0..home.tokens.width]);
     _ = unit.completion();
+}
+
+test "a current dispatch pass keeps older continuations ahead of new lower operation ids" {
+    for ([_]bool{ false, true }) |grouped| {
+        const mapped = try pages.Mapped(PendingOverflowFixture).map();
+        defer mapped.unmap();
+        const fixture = mapped.value;
+        fixture.* = .{ .tmp = undefined, .storage = undefined, .root = undefined, .root_length = undefined, .lease = undefined, .host = undefined, .run = undefined, .work = undefined, .retention = undefined };
+        fixture.initForBurst(grouped) catch |err| switch (err) {
+            error.SkipZigTest => continue,
+            else => return err,
+        };
+        defer fixture.deinit();
+        const lane = &fixture.storage.lanes()[0];
+        var home: Home = .{ .link = .{ .unit = .{ .lane = lane } }, .scratch = &fixture.work.value.lane0 };
+        const unit = &home.link.unit;
+        unit.attach(fixture.run.shared.lifecycle.dispatchSender());
+        defer {
+            unit.stop();
+            unit.detach();
+        }
+        try LaunchHost.recoverAndSurvey(unit);
+        const ready = &lane.ready.set;
+        const gpa = std.testing.allocator;
+        try ready.apply(gpa, "before".*, .{ .provider = 0, .continuation = 90 });
+        var native: NativeTurn = .{ .run = &fixture.run, .workspace = fixture.work.value, .reactor = null, .hosted = undefined, .measurement = undefined, .attempts = undefined };
+        try std.testing.expect(lane.current());
+        try std.testing.expect(!try home.startClass(&native, .survey));
+        try ready.apply(gpa, "after1".*, .{ .provider = 0, .continuation = 20 });
+        try ready.apply(gpa, "after2".*, .{ .provider = 0, .continuation = 10 });
+        try ready.apply(gpa, "before".*, .{ .provider = 0, .continuation = 90 });
+        var picks: [3]@import("ready_set.zig").Pick = undefined;
+        const selected = ready.oldestModels(.continuation, .full, &picks);
+        try std.testing.expectEqual(3, selected.len);
+        for (selected, [_]u64{ 90, 10, 20 }) |pick, key| try std.testing.expectEqual(key, pick.key);
+    }
 }
 
 test "launch arbitration leaves two deferred models linked while a third home launches" {

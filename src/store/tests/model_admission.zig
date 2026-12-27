@@ -146,13 +146,15 @@ test "tool continuation selection leaves a ready Turn with queued input to messa
     }.run);
 }
 
-test "continuations are admitted in the order surveys found them ready, and by Store key when found together or after a rebuild" {
+test "continuations keep arrival order across a current dispatch pass or a refresh, with Store keys breaking ties" {
     try store_testing.forEachEngine(struct {
+        const Survey = enum { none, stale, ordinary };
+
         fn run(case: *store_testing.Case) !void {
-            for ([_]bool{ true, false }) |survey_between| try admitInOrder(case, survey_between);
+            for (std.enums.values(Survey)) |between| try admitInOrder(case, between);
         }
 
-        fn admitInOrder(case: *store_testing.Case, survey_between: bool) !void {
+        fn admitInOrder(case: *store_testing.Case, between: Survey) !void {
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;
@@ -168,8 +170,8 @@ test "continuations are admitted in the order surveys found them ready, and by S
             try std.testing.expect(lower.operation_id < higher.operation_id);
 
             try settleCallsForTesting(&storage, &tmp, higher, "higher-output", &calls);
-            if (survey_between) {
-                storage.testingLane().ready.through = 0;
+            if (between != .none) {
+                if (between == .stale) storage.testingLane().ready.through = 0;
                 _ = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
             }
             try settleCallsForTesting(&storage, &tmp, lower, "lower-output", &calls);
@@ -181,7 +183,7 @@ test "continuations are admitted in the order surveys found them ready, and by S
             const order = [2]u64{ first.turn_id, second.turn_id };
             const by_key = [2]u64{ lower.turn_id, higher.turn_id };
             const by_arrival = [2]u64{ higher.turn_id, lower.turn_id };
-            if (!survey_between) return std.testing.expectEqual(by_key, order);
+            if (between == .none) return std.testing.expectEqual(by_key, order);
             try std.testing.expectEqual(by_arrival, order);
         }
     }.run);
