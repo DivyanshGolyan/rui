@@ -545,6 +545,80 @@ fn poll(io: Io, path: []const u8, generation: *u64, batch: *Batch, recording: Re
     active.store(state.enabled and !stopping.load(.acquire), .release);
 }
 
+test "profile admits the requested sample and all attempt timings together at the capacity boundary" {
+    const t = std.testing;
+    if (!@import("os").supported) return error.SkipZigTest;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    var name: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try filePath(buf[0..try tmp.dir.realPath(t.io, &buf)], &name);
+    const initial = try storage.testConfigure(t.io, path, .memory);
+    testStart();
+    defer testStop();
+    try refreshSampling(t.io, path, initial.generation);
+    defer sampling.store(false, .release);
+    var batch: Batch = .{};
+    const Attempt = @import("client.zig").Attempt;
+    const first: Attempt = .{ .start = begin(), .id = 11, .timing = .{ .queue_ns = 1, .handler_ns = 2, .store_ns = 1 } };
+    for ([_]bool{ false, true }) |measured| {
+        const count: usize = if (measured) 4 else 2;
+        const attempt: Attempt = .{
+            .start = first.start + 10,
+            .id = 22,
+            .timing = if (measured) first.timing else null,
+            .memory = true,
+            .sample = if (measured) .{ .lifetime = 18 } else null,
+        };
+        for (0..5) |remaining| {
+            const generation = (try storage.testConfigure(t.io, path, .clear)).generation;
+            first.finish();
+            for (4..capacity - remaining) |_| span(first.start, .paint, 0, 1);
+            attempt.finish();
+            try t.expect(!flush(t.io, path, generation, &batch));
+            const fits = count <= remaining;
+            const timings = try storage.status(t.io, path);
+            try t.expectEqual(capacity - remaining + (if (fits) count else 0), timings.records);
+            try t.expectEqual(if (fits) 0 else count, timings.dropped);
+            try t.expectEqual(if (fits and !measured) storage.Host.mixed else .observed, timings.host);
+            const samples = try storage.memory(t.io, path, t.allocator, 1);
+            defer t.allocator.free(samples.records);
+            try t.expectEqual(@intFromBool(!fits), samples.status.dropped);
+            try t.expectEqual(1, samples.records.len);
+            const row = samples.records[0];
+            try t.expectEqual(timings.records, row.events);
+            try t.expectEqual(Phase.client_attempt, row.phase);
+            try t.expectEqual(if (fits) attempt.start else first.start, row.trigger_ns);
+            try t.expectEqual(if (fits) attempt.id else 0, row.attempt);
+            try t.expectEqual(@as(u64, if (fits and measured) 18 else 0), row.host.lifetime);
+        }
+    }
+}
+
+test "profile timing losses saturate and drain once across SDK reports and rejected attempts" {
+    const t = std.testing;
+    testStart();
+    defer testStop();
+    const max = std.math.maxInt(u64);
+    var batch: Batch = .{};
+    for ([_][3]u64{ .{ max, 1, max }, .{ 1, max, max }, .{ 2, 3, 5 } }) |pair| {
+        drop(pair[0]);
+        drop(pair[1]);
+        try t.expectEqual(pair[2], take(&batch));
+        try t.expectEqual(0, take(&batch));
+    }
+    const attempt: @import("client.zig").Attempt = .{ .start = begin(), .id = 22 };
+    for ([_]u64{ 3, max - 1 }) |gaps| {
+        drop(gaps);
+        busy.store(true, .release);
+        attempt.finish();
+        busy.store(false, .release);
+        try t.expectEqual(gaps +| 2, take(&batch));
+        try t.expectEqual(0, batch.len);
+        try t.expectEqual(0, take(&batch));
+    }
+}
+
 test "profile counts incoming gaps and failed records exactly once through recovery" {
     const t = std.testing;
     var changes: Changes = .{};
