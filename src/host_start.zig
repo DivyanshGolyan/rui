@@ -1388,8 +1388,11 @@ pub fn prepare(init: std.process.Init, settings: *hs.Settings, failure: *start_r
     if (settings.store == .mysql and settings.interface.dir.anchored)
         try anchorPlacement(init, settings, cwd[0..try std.Io.Dir.cwd().realPath(init.io, &cwd)], failure);
     hs.anchor(settings, cwd[0..try std.Io.Dir.cwd().realPath(init.io, &cwd)]) catch return invalid(failure, "store.sqlite.dir", "Host directory exceeds the path byte bound");
-    supersedeProviders(settings);
-    try resolveProviders(init, settings, failure);
+    try finishIntake(init, settings, .explicit, failure);
+    return sealAdmission(init, settings, failure);
+}
+
+fn sealAdmission(init: std.process.Init, settings: *hs.Settings, failure: *start_report.Failure) !hs.Prepared {
     if (settings.store == .mysql) resolve(init, &settings.store.mysql.url) catch |err| return resolutionFailure(failure, "store.mysql.url", settings.store.mysql.url.source, err);
     for (settings.tools.mcp.names[0..settings.tools.mcp.len], settings.tools.mcp.values[0..settings.tools.mcp.len]) |*name, *server| {
         try resolveMcp(init, name.slice(), server, failure);
@@ -1483,15 +1486,6 @@ fn connectionFailure(failure: *start_report.Failure, name: []const u8, field: []
     var message: [start_report.max_refusal_message_bytes]u8 = undefined;
     failure.* = .init(.settings_invalid, std.fmt.bufPrint(&message, "connections.{s}.{s}: {s}", .{ name, field, @errorName(err) }) catch "connections: a connection cannot be served");
     return error.SettingsInvalid;
-}
-
-fn supersedeProviders(settings: *hs.Settings) void {
-    suppressRetiredProviders(settings);
-    for (settings.connections.entries) |*entry| {
-        inline for (std.enums.values(protocol.Provider)) |named| {
-            if (std.mem.eql(u8, entry.value.name.slice(), @tagName(named))) @field(settings.providers.entries, @tagName(named)) = null;
-        }
-    }
 }
 
 fn suppressRetiredProviders(settings: *hs.Settings) void {
@@ -1658,19 +1652,27 @@ pub fn storeKind(settings: *const hs.Settings) start_report.Store {
 pub const Admission = enum { foreground, detached };
 
 pub fn intake(init: std.process.Init, parsed: *const cli_args.Parsed, dir: []const u8, settings: *hs.Settings, failure: *start_report.Failure, admission: Admission) !void {
-    switch (admission) {
-        .foreground => try fillAt(init, parsed, dir, settings, failure),
-        .detached => {
-            const intent = try readStart(init, .{ .dir = dir, .settings_file = parsed.get("settings"), .assignments = parsed.all("set") }, settings, failure);
-            try finishSources(init, settings, intent, failure);
-        },
+    const request: Spawn = .{ .dir = dir, .settings_file = parsed.get("settings"), .assignments = parsed.all("set") };
+    const intent = switch (admission) {
+        .foreground => try readSources(init, request, settings, failure),
+        .detached => try readStart(init, request, settings, failure),
+    };
+    try finishIntake(init, settings, intent, failure);
+}
+
+fn finishIntake(init: std.process.Init, settings: *hs.Settings, intent: ProviderIntent, failure: *start_report.Failure) !void {
+    try finishSources(init, settings, intent, failure);
+    for (settings.connections.entries) |*entry| {
+        inline for (std.enums.values(protocol.Provider)) |named| {
+            if (std.mem.eql(u8, entry.value.name.slice(), @tagName(named))) @field(settings.providers.entries, @tagName(named)) = null;
+        }
     }
     try resolveProviders(init, settings, failure);
 }
 
 pub fn admitSelected(init: std.process.Init, dir: []const u8, settings: *hs.Settings, failure: *start_report.Failure) !hs.Prepared {
     try anchorPlacement(init, settings, dir, failure);
-    return prepare(init, settings, failure);
+    return sealAdmission(init, settings, failure);
 }
 
 fn parseForTest(gpa: std.mem.Allocator, args: []const []const u8) !cli_args.Parsed {
@@ -3711,12 +3713,7 @@ pub fn decodeStart(init: std.process.Init, bytes: []const u8, selected: []const 
 
 pub fn intakeFrozen(init: std.process.Init, bytes: []const u8, selected: []const u8, settings: *hs.Settings, failure: *start_report.Failure) !void {
     const intent = try decodeStart(init, bytes, selected, settings, failure);
-    try finishDetached(init, settings, intent, failure);
-}
-
-pub fn finishDetached(init: std.process.Init, settings: *hs.Settings, intent: ProviderIntent, failure: *start_report.Failure) !void {
-    try finishSources(init, settings, intent, failure);
-    try resolveProviders(init, settings, failure);
+    try finishIntake(init, settings, intent, failure);
 }
 
 fn readStart(init: std.process.Init, request: Spawn, settings: *hs.Settings, failure: *start_report.Failure) !ProviderIntent {
