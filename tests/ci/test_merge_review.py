@@ -2,6 +2,7 @@ import argparse
 import copy
 import json
 import os
+import re
 import subprocess
 import tempfile
 from pathlib import Path
@@ -83,12 +84,54 @@ def posted(head, when, findings=False, **fields):
     return dict(verdict(findings, when), body=f"<!-- interim-review-state:v1 {json.dumps(state)} -->{reasons}")
 
 
+BASE_EVENTS = {
+    "BASE_REF_CHANGED_EVENT": "BaseRefChangedEvent",
+    "AUTOMATIC_BASE_CHANGE_SUCCEEDED_EVENT": "AutomaticBaseChangeSucceededEvent",
+    "BASE_REF_FORCE_PUSHED_EVENT": "BaseRefForcePushedEvent",
+}
+
+
+def pull_page(fields, pr, threads, changes=()):
+    variables = dict(fields)
+    query = variables["query"]
+    args = re.search(r"\breviewThreads\s*\(([^)]*)\)", query)[1]
+    first = int(re.search(r"\bfirst\s*:\s*(\d+)", args)[1])
+    if not 1 <= first <= 100:
+        raise AssertionError("Invalid GitHub page size")
+    after = re.search(r"\bafter\s*:\s*\$(\w+)", args)
+    cursor = variables.get(after[1]) if after else None
+    start = int(re.fullmatch(r"cursor/(\d+)", cursor)[1]) if cursor else 0
+    nodes = [dict(node) for node in threads[start:start + first]]
+    end = start + len(nodes)
+    page = {"totalCount": len(threads), "nodes": nodes}
+    if "pageInfo" in query:
+        required = {"totalCount", "nodes", "id", "isResolved", "hasNextPage", "endCursor"}
+        if missing := required.difference(re.findall(r"\w+", query)):
+            raise AssertionError(f"Missing thread fields {missing}")
+        page["pageInfo"] = {"hasNextPage": end < len(threads), "endCursor": f"cursor/{end}" if nodes else None}
+
+    timeline = re.search(r"\btimelineItems\s*\(([^)]*)\)\s*\{\s*nodes\s*\{", query)
+    if not timeline or not re.search(r"\blast\s*:\s*1\b", timeline[1]):
+        raise AssertionError("Expected the latest relevant timeline item")
+    selected = re.search(r"\bitemTypes\s*:\s*\[([^]]*)\]", timeline[1])
+    requested = re.findall(r"\w+", selected[1]) if selected else []
+    events = []
+    for event, when in reversed(changes):
+        if event in requested:
+            timestamp = rf"\.\.\.\s*on\s+{BASE_EVENTS[event]}\s*\{{[^}}]*\bcreatedAt\b"
+            events.append({"createdAt": when} if re.search(timestamp, query[timeline.end():]) else {})
+            break
+    pull = dict(pr, reviewThreads=page, timelineItems={"nodes": events})
+    return {"data": {"repository": {"pullRequest": pull}}}
+
+
 class CoverageTest(unittest.TestCase):
     def setUp(self):
         self.comments = [summary(REVIEWED)]
         self.reviews = []
-        self.pr = {"state": "OPEN", "isDraft": False, "headRefOid": HEAD, "baseRefName": "main", "baseRefOid": BASE,
-                   "reviewThreads": {"totalCount": 0, "nodes": []}, "timelineItems": {"nodes": []}}
+        self.pr = {"state": "OPEN", "isDraft": False, "headRefOid": HEAD, "baseRefName": "main", "baseRefOid": BASE}
+        self.threads = []
+        self.changes = []
         self.status = "ahead"
         self.tree = TREE
         self.forks = {}
@@ -100,7 +143,7 @@ class CoverageTest(unittest.TestCase):
     def api(self, method, path, fields=()):
         if path == "graphql":
             self.assertEqual(method, "POST")
-            return {"data": {"repository": {"pullRequest": self.pr}}}
+            return pull_page(fields, self.pr, self.threads, self.changes)
         self.assertEqual(method, "GET")
         if "/comments?" in path:
             return self.comments
@@ -181,17 +224,19 @@ class CoverageTest(unittest.TestCase):
         self.assertIsNone(self.reason())
         self.assertEqual(self.merges, [])
 
-    def test_the_latest_base_change_query_covers_manual_and_automatic_retargets_and_forced_updates(self):
-        query = " ".join(merge_review.CONTEXT.split())
-        for event, kind in (("BASE_REF_CHANGED_EVENT", "BaseRefChangedEvent"),
-                            ("AUTOMATIC_BASE_CHANGE_SUCCEEDED_EVENT", "AutomaticBaseChangeSucceededEvent"),
-                            ("BASE_REF_FORCE_PUSHED_EVENT", "BaseRefForcePushedEvent")):
+    def test_each_kind_of_base_change_requires_a_request_after_the_latest_event(self):
+        asked = "2026-11-25T09:56:00Z"
+        self.comments = [summary(HEAD), {"user": {"login": "owner"}, "author_association": "OWNER",
+                                        "body": "@codex review", "created_at": asked, "updated_at": asked}]
+        for event in BASE_EVENTS:
             with self.subTest(event=event):
-                self.assertRegex(query, rf"timelineItems\(last:1, itemTypes:\[[^]]*\b{event}\b")
-                self.assertIn(f"... on {kind} {{ createdAt }}", query)
+                self.changes = [(event, BEFORE)]
+                self.assertIsNone(self.reason())
+                self.changes.append((event, AFTER))
+                self.assertIn("base changed", self.reason())
 
     def test_a_retarget_requires_a_new_request_even_if_the_old_review_finishes_late(self):
-        self.pr["timelineItems"]["nodes"] = [{"createdAt": BEFORE}]
+        self.changes = [("BASE_REF_CHANGED_EVENT", BEFORE)]
         for sha in (REVIEWED, HEAD):
             with self.subTest(sha=sha):
                 self.comments = [summary(sha)]
@@ -206,18 +251,25 @@ class CoverageTest(unittest.TestCase):
                     self.assertIsNotNone(self.reason())
                 self.comments = [summary(sha), ask]
                 self.assertIsNone(self.reason())
-                self.pr["timelineItems"]["nodes"] = [{"createdAt": AFTER}]
+                self.changes = [("BASE_REF_CHANGED_EVENT", AFTER)]
                 self.assertIn("base", self.reason())
-                self.pr["timelineItems"]["nodes"] = [{"createdAt": BEFORE}]
+                self.changes = [("BASE_REF_CHANGED_EVENT", BEFORE)]
 
     def test_an_open_thread_blocks_even_the_same_head(self):
         self.comments = [summary(HEAD)]
         self.assertIsNone(self.reason())
-        for threads in ({"totalCount": 1, "nodes": [{"isResolved": False}]}, {"totalCount": 1, "nodes": []}):
-            self.pr["reviewThreads"] = threads
-            self.assertIn("thread", self.reason())
-        self.pr["reviewThreads"] = {"totalCount": 1, "nodes": [{"isResolved": True}]}
+        self.threads = [{"id": "first", "isResolved": False}]
+        self.assertIn("thread", self.reason())
+        self.threads[0]["isResolved"] = True
         self.assertIsNone(self.reason())
+
+        def truncated(method, path, fields=()):
+            result = self.api(method, path, fields)
+            if path == "graphql":
+                result["data"]["repository"]["pullRequest"]["reviewThreads"]["nodes"].clear()
+            return result
+
+        self.assertIn("thread", merge_review.pr_refusal(7, api=truncated))
         for field, value in (("headRefOid", REVIEWED), ("baseRefName", "parent"), ("state", "CLOSED"), ("isDraft", True)):
             with self.subTest(field=field):
                 old = self.pr[field]
@@ -233,7 +285,7 @@ class CoverageTest(unittest.TestCase):
         ):
             with self.subTest(fields=fields, changed=changed):
                 self.comments = [posted(HEAD, WHEN, **fields)]
-                self.pr["timelineItems"]["nodes"] = [{"createdAt": changed}] if changed else []
+                self.changes = [("BASE_REF_CHANGED_EVENT", changed)] if changed else []
                 self.assertEqual(self.reason() is None, accepted)
 
     def test_post_and_gate_agree_on_clean_reviews_and_corrections(self):
@@ -256,7 +308,7 @@ class CoverageTest(unittest.TestCase):
         ):
             with self.subTest(prior=prior, fixed=fixed, status=status, changed=changed):
                 self.comments, self.status = list(prior), status
-                self.pr["timelineItems"]["nodes"] = [{"createdAt": changed}] if changed else []
+                self.changes = [("BASE_REF_CHANGED_EVENT", changed)] if changed else []
                 self.check_verdict("fixed" if fixed else "clean", accepted)
 
     def check_verdict(self, kind, accepted, answers=None):
