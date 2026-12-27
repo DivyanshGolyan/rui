@@ -4,7 +4,7 @@ import unittest
 
 import land_reviewed
 import open_pr
-from pr_timeline import REPO
+from pr_data import REPO
 from test_merge_review import pull_page, summary
 
 HEAD = "e" * 40

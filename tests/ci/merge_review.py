@@ -7,8 +7,9 @@ from datetime import datetime
 from pathlib import Path
 
 from conflict_alert import COMMIT, github, merge_pair, pages
+from pr_data import REPO, instant
 from pr_overlap import pr_files
-from pr_timeline import MAINTAINERS, REPO, instant, review_outcomes
+from review_evidence import MAINTAINERS, Outcome, review_outcomes
 from strict_paths import STORE_AND_MIGRATIONS, strict
 
 THREAD_PAGE_SIZE = 100
@@ -40,15 +41,11 @@ REROLLED = "This head already has findings. Fix them on a new head or answer eli
 
 
 def simultaneous(outcomes):
-    return len(outcomes) > 1 and instant(outcomes[-2]["when"]) == instant(outcomes[-1]["when"])
+    return len(outcomes) > 1 and outcomes[-2].when == outcomes[-1].when
 
 
 def verdicts(outcomes):
-    return [outcome for outcome in outcomes if outcome["source"] != "receipt"]
-
-
-def unresolved(verdict):
-    return not verdict["clean"] and not verdict.get("answered")
+    return [outcome for outcome in outcomes if isinstance(outcome, Outcome)]
 
 
 def refusal(number, outcomes, ignored=()):
@@ -59,8 +56,8 @@ def refusal(number, outcomes, ignored=()):
     last = outcomes[-1]
     if simultaneous(outcomes):
         return f"PR #{number} has simultaneous review outcomes. Request a fresh review."
-    if unresolved(last):
-        return (f"PR #{number}'s latest review ({last['when']}) has unresolved findings.{note} "
+    if last.findings:
+        return (f"PR #{number}'s latest review ({last.when}) has unresolved findings.{note} "
                 "Fix them on a new head or answer eligible findings. See docs/agents/landing.md#review-evidence.")
     return None
 
@@ -121,29 +118,29 @@ def same_change(api, repo, reviewed, head, base, merged):
 
 
 def rerolled(prior, verdict, head):
-    return verdict["clean"] and any(o["head"] in (verdict["head"], head) and unresolved(o) for o in prior)
+    return verdict.clean and any(o.head in (verdict.head, head) and o.findings for o in prior)
 
 
 def reviewer_refusal(api, repo, number, prior, verdict, head, base):
-    if not full_id(verdict["head"]):
+    if not full_id(verdict.head):
         return "Review requires a full commit ID."
     if rerolled(prior, verdict, head):
         return REROLLED
     covered = [verdict]
-    answered = verdict.get("answered")
-    if verdict.get("fixed") or answered:
+    answered = verdict.response == "answered"
+    if verdict.response:
         last = prior[-1] if prior else None
-        if (not last or simultaneous(prior) or last["source"] != "interim" or not unresolved(last)
-                or last.get("fixed") or not full_id(last["head"])):
+        if (not last or simultaneous(prior) or last.source != "interim" or not last.findings
+                or last.response == "fixed" or not full_id(last.head)):
             return "--fixed and --answered must immediately follow a posted review with findings."
-        before, after = last["head"], verdict["head"]
+        before, after = last.head, verdict.head
         covers = answered if before == after else ancestor(api, repo, before, after)
         if not covers:
             return "Use a descendant of the reviewed head, or the same head with --answered."
         covered.append(last)
     for each in covered:
-        read = each.get("base")
-        if not full_id(read) or read != base and fork(api, repo, each["head"], read) != fork(api, repo, each["head"], base):
+        read = each.base
+        if not full_id(read) or read != base and fork(api, repo, each.head, read) != fork(api, repo, each.head, base):
             return "The reviewed diff differs on the current base. Request a fresh review."
     if answered:
         _, paths = pr_files(api, repo, number)
@@ -236,7 +233,7 @@ def checked(number, repo, api, expected_head, merged):
     if ignored:
         return f"PR #{number} has malformed review evidence. {NEXT_STEP}"
     last = outcomes[-1]
-    if not full_id(last["head"]):
+    if not full_id(last.head):
         return f"PR #{number}'s review lacks a full commit ID."
     thread_refusal = f"PR #{number} has unresolved or unread review threads."
     try:
@@ -252,12 +249,12 @@ def checked(number, repo, api, expected_head, merged):
         return thread_refusal
     if rerolled(outcomes[:-1], last, head):
         return f"PR #{number}: {REROLLED}"
-    if last["source"] == "interim":
+    if last.source == "interim":
         if reason := reviewer_refusal(api, repo, number, outcomes[:-1], last, head, base):
             return reason
-    elif pr.base_changed and not requested_on_base(comments, pr.base_changed, instant(last["when"])):
+    elif pr.base_changed and not requested_on_base(comments, pr.base_changed, instant(last.when)):
         return f"PR #{number}'s base changed. Request a fresh review on the current base."
-    if not same_change(api, repo, last["head"], head, base, merged):
+    if not same_change(api, repo, last.head, head, base, merged):
         return f"PR #{number}'s review does not cover {head[:10]}. Request a fresh review."
     return None
 

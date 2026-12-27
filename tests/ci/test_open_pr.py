@@ -12,7 +12,7 @@ from unittest.mock import call, patch
 import open_pr
 import pr_shape
 from git_command import git
-from pr_timeline import review_outcomes
+from review_evidence import Verdict, review_outcomes
 from test_pr_shape import GOAL
 
 
@@ -433,7 +433,7 @@ class OpenPrTest(unittest.TestCase):
                     row = {"user": {"login": "owner"}, "author_association": "OWNER",
                            "created_at": "2026-11-25T10:00:00Z", "body": body}
                     outcome, = review_outcomes([row], [], 9)
-                    self.assertEqual((outcome["head"], outcome["base"], outcome["clean"]), (head, base, not file))
+                    self.assertEqual((outcome.head, outcome.base, outcome.clean), (head, base, not file))
 
     def test_the_review_limit_asks_for_what_deleting_the_part_would_lose(self):
         for count, answered, without, refused in (
@@ -448,17 +448,18 @@ class OpenPrTest(unittest.TestCase):
                 else:
                     self.assertIn(refused, reason)
 
+    def findings_review(self, head, base, at):
+        verdict = Verdict(head, findings=True, base=base)
+        return {"user": {"login": "owner"}, "author_association": "OWNER", "html_url": f"https://x/{at}",
+                "created_at": f"2026-12-23T1{at}:00:00Z",
+                "body": open_pr.review_comment(verdict, "Example", "P2 `src/a.zig:3` is wrong")}
+
     def test_limit_advice_names_the_files_in_the_reviews_that_triggered_it(self):
         head, base = "c" * 40, "d" * 40
         pr = {"number": 9, "head": {"sha": head}, "base": {"ref": "main", "sha": base}}
         args = argparse.Namespace(head=head, base=base, reviewer="Example", findings=None, fixed=False,
                                   answered=None, no_race=False, without=None)
-        reviews = []
-        for i, commit in enumerate(("a" * 40, "b" * 40)):
-            verdict = {"head": commit, "base": base, "clean": False, "fixed": False, "answered": False}
-            reviews.append({"user": {"login": "owner"}, "author_association": "OWNER", "html_url": f"review-{i}",
-                            "created_at": f"2026-12-23T1{i}:00:00Z",
-                            "body": open_pr.review_comment(verdict, "Example", "P2 `src/a.zig` leaks")})
+        reviews = [self.findings_review("a" * 40, base, 0), self.findings_review("b" * 40, base, 1)]
         versions = iter([reviews, []])
 
         def api(method, path, fields=()):
@@ -474,18 +475,12 @@ class OpenPrTest(unittest.TestCase):
         first, second, base = "a" * 40, "c" * 40, "b" * 40
         pr = {"number": 9, "head": {"sha": second}, "base": {"ref": "parent", "sha": base}}
 
-        def review(head, at):
-            verdict = {"head": head, "clean": False, "fixed": False, "answered": False, "base": base}
-            return {"user": {"login": "owner"}, "author_association": "OWNER", "html_url": f"https://x/{at}",
-                    "created_at": f"2026-12-23T1{at}:00:00Z",
-                    "body": open_pr.review_comment(verdict, "Example", "P2 `src/a.zig:3` is wrong")}
-
-        comments = [review(first, 0), review(first, 1)]
+        comments = [self.findings_review(first, base, 0), self.findings_review(first, base, 1)]
 
         def api(method, path, fields=()):
             if method == "POST":
                 body = dict(fields)["body"]
-                comments.append(dict(review(second, len(comments)), body=body))
+                comments.append(dict(self.findings_review(second, base, len(comments)), body=body))
                 return None
             return comments if "/issues/9/comments?" in path else []
 

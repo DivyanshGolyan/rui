@@ -4,7 +4,7 @@ import sys
 from admission_notice import admission, newest_run
 from conflict_alert import github, pages
 from merge_review import READ_ERRORS, full_id, pr_refusal
-from pr_timeline import REPO, instant
+from pr_data import REPO, instant
 
 OWNER = REPO.split("/")[0]
 GENERATED = {"model-catalog/main", "statement-table/main"}

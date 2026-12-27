@@ -11,7 +11,7 @@ import unittest
 from conflict_alert import merge_pair
 import merge_review
 import open_pr
-from pr_timeline import CODEX, review_outcomes
+from review_evidence import CODEX, review_outcomes
 
 FIXTURES = json.loads(Path(__file__).with_name("merge_review_fixtures.json").read_text())
 
@@ -184,8 +184,10 @@ class CoverageTest(unittest.TestCase):
         self.reviews = [{"user": {"login": CODEX}, "state": "COMMENTED", "submitted_at": AFTER, "commit_id": HEAD}]
         self.assertIn("findings", self.reason())
 
-    def test_malformed_commits_block_posting_and_merging_even_with_a_clean_review(self):
-        for bad in (summary(123), posted(["bad"], BEFORE, base=BASE), posted({"id": HEAD}, BEFORE, True)):
+    def test_malformed_markers_block_posting_and_merging_even_with_a_clean_review(self):
+        for bad in (summary(123), posted(["bad"], BEFORE, base=BASE), posted({"id": HEAD}, BEFORE, True),
+                    posted(HEAD, BEFORE, base=BASE, answered=True, status="in_progress"),
+                    posted(HEAD, BEFORE, base=BASE, fixed="false"), posted(HEAD, BEFORE, base=[BASE])):
             with self.subTest(bad=bad):
                 self.comments = [bad, posted(HEAD, "2026-11-25T10:01:00Z", base=BASE)]
                 self.assertIsNotNone(self.reason())
@@ -372,7 +374,7 @@ class CoverageTest(unittest.TestCase):
         answer = posted(HEAD, WHEN, answered=True, no_race=True, base=BASE)
         self.comments = [found, answer]
         self.assertIsNone(self.reason())
-        self.assertFalse(review_outcomes(self.comments, [], 7)[-1]["clean"])
+        self.assertFalse(review_outcomes(self.comments, [], 7)[-1].clean)
         self.files = [{"filename": "new.zig", "previous_filename": "src/store/engine/Sqlite.zig"}]
         self.assertIn("Store", self.reason())
         self.files = [{"filename": "src/server.zig"}]
