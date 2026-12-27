@@ -1797,7 +1797,7 @@ pub const full_revisions = rsql.Page(.{
     .arms = &.{.{
         .on = .{ .primary_key = "session_revision" },
         .alias = "r",
-        .columns = "(SELECT max(revision) FROM session_revision WHERE session_ref=?1) AS newest,r.command_key,r.workspace,r.provider,r.model," ++
+        .columns = "(SELECT max(revision) FROM session_revision WHERE session_ref=?1) AS newest,r.command_key,(SELECT workspace FROM session WHERE session_ref=?1) AS workspace,r.provider,r.model," ++
             "r.compaction_trigger,r.output_reservation,r.reasoning_effort,r.label," ++ tool_set.namesSql("r.tool_set_id") ++ " AS tools," ++ tool_set.namesSql(tool_set.offeredSetSql("r")) ++ " AS loaded_tools," ++
             tool_set.namesSql("r.app_tool_set_id") ++ " AS app_tools,r.permission_mode," ++
             content_domain.Field.columns("instructions", "r.instructions_content_id") ++ "," ++ content_domain.Field.columns("output_schema", "r.output_schema_content_id") ++ "," ++
@@ -1954,9 +1954,7 @@ pub const full_messages = rsql.Page(.{
         .alias = "m",
         .columns = "m.admission_id,m.session_ref,m.command_key,m.content_id," ++ content_domain.Field.columns("input", "m.content_id") ++ "," ++
             "m.turn_id,t.operation_id,o.attempt_ordinal,t.outcome_code,t.outcome_content_id," ++ content_domain.Field.columns("outcome", "t.outcome_content_id") ++ "," ++
-            "CASE WHEN m.turn_id IS NULL THEN (SELECT stopped.command_key FROM command stopped " ++
-            "WHERE stopped.session_ref=m.session_ref AND stopped.admission_cutoff>=m.admission_id " ++
-            "ORDER BY stopped.admission_cutoff,stopped.stop_position LIMIT 1) END AS excluding_stop",
+            "CASE WHEN m.turn_id IS NULL THEN (" ++ stopAfterSql("command_key", "m.session_ref", "m.admission_id") ++ ") END AS excluding_stop",
         .joins = content_domain.Field.join("input", "m.content_id") ++
             "LEFT JOIN turn t ON t.turn_id=m.turn_id LEFT JOIN model_call o ON o.operation_id=t.operation_id " ++
             content_domain.Field.join("outcome", "t.outcome_content_id"),

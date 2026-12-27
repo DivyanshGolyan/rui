@@ -49,6 +49,35 @@ fn One(comptime S: type) type {
     };
 }
 
+fn otherCommands(db: *Store, size: usize) !void {
+    try testing.exec(db, "INSERT INTO command(command_key,kind,target,input_digest,accepted,code,revision,created,command_seq) " ++ sequence ++
+        "SELECT value+100000,2,value+100000,zeroblob(32),1,'accepted',0,0,value+100000 FROM sequence", .{size});
+}
+
+test "scoped lookups for Full Message exclusions ignore other Sessions' commands" {
+    const messages = @import("../domain/report.zig").full_messages;
+    try testing.forEachEngine(struct {
+        fn run(case: *testing.Case) !void {
+            var work: Work = .{};
+            for (sizes) |size| {
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var db: Store = undefined;
+                try testing.testingStore(case, &db, &tmp, std.testing.io);
+                defer db.close() catch unreachable;
+                const ref = try testing.configureTestSession(&db, "config");
+                try testing.submitTestMessage(&db, &tmp, "input", "queued", ref.slice(), "input");
+                try otherCommands(&db, size);
+                try testing.HistoryStats.analyzed.apply(&db);
+                var found: One(messages) = .{};
+                try read(case, &db, &work, messages, .{ .session = ref.slice(), .admission_position = 0 }, &found);
+                try std.testing.expectEqualStrings("queued", found.row.?.command_key.slice());
+                try std.testing.expect(found.row.?.excluding_stop == null);
+            }
+        }
+    }.run);
+}
+
 test "scoped lookups for continuation and head selection stay bounded with and without stops" {
     try testing.forEachEngine(struct {
         fn run(case: *testing.Case) !void {
@@ -70,8 +99,7 @@ test "scoped lookups for continuation and head selection stay bounded with and w
                         try testing.withoutForeignKeys(&db, "INSERT INTO command(command_key,kind,target,input_digest,accepted,code,revision,created,command_seq,session_ref,selected_turn_id,admission_cutoff,action_cutoff,stop_position,stopped_at,parent_caused) " ++ sequence ++
                             "SELECT value+100000,3,value+100000,zeroblob(32),1,'accepted',0,0,value+100000,value+100000,value+100000,0,0,1,1,0 FROM sequence", .{size});
                     } else {
-                        try testing.exec(&db, "INSERT INTO command(command_key,kind,target,input_digest,accepted,code,revision,created,command_seq) " ++ sequence ++
-                            "SELECT value+100000,2,value+100000,zeroblob(32),1,'accepted',0,0,value+100000 FROM sequence", .{size});
+                        try otherCommands(&db, size);
                     }
                     try testing.HistoryStats.analyzed.apply(&db);
                     var ready: One(readiness) = .{};

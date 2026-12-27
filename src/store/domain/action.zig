@@ -804,7 +804,7 @@ pub const BashOffer = struct {
     }
 };
 
-const local_fields = "action.bash_timeout_override_ms,permission.revision IS NOT NULL AS permitted,permission.workspace," ++ message_cutoff_sql ++ " AS message_cutoff,arguments.content_id AS arguments_content,arguments.form AS arguments_form," ++
+const local_fields = "action.bash_timeout_override_ms,permission.revision IS NOT NULL AS permitted,s.workspace," ++ message_cutoff_sql ++ " AS message_cutoff,arguments.content_id AS arguments_content,arguments.form AS arguments_form," ++
     reads_domain.certificationColumns("tool_call", "operation", "active", "action", .{ "name", "call_id", "arguments" });
 const local_offer = content_domain.Field.joinStored("name", "tool_call.name_content_id") ++
     permission_join ++
@@ -888,7 +888,7 @@ pub const AdmitNextBash = struct {
 fn localInput(comptime runner: tool_defs.Runner) type {
     return rsql.Read(.{
         .loop_debt = true,
-        .sql = "SELECT tool_call.session_position AS position,revision.workspace,action.session_ref AS session,action.sender_handle," ++
+        .sql = "SELECT tool_call.session_position AS position,(SELECT workspace FROM session WHERE session_ref=?4) AS workspace,action.session_ref AS session,action.sender_handle," ++
             "action.attempt_timeout_ms AS timeout_ms," ++ builtinCallSql(runner) ++ " AS runner_matches FROM action_operation action " ++
             "JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
             "JOIN session_revision revision ON revision.session_ref=action.session_ref AND revision.revision=action.permission_revision " ++

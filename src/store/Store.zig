@@ -4544,6 +4544,13 @@ pub const Lane = struct {
 
     const batch: Queue.Batch = .{ .offline = offline, .yielded = if (@import("builtin").is_test) yieldedForTesting else {}, .start = startBatch, .finish = finishBatch, .allow_inline_commit = allowInlineCommit, .request = requestBatch, .wait = waitBatch };
 
+    pub fn reuseSurvey(lane: *Lane) bool {
+        const fresh = if (@import("builtin").is_test) lane.currentForTesting() else lane.current();
+        if (!fresh) return false;
+        lane.ready.arrive();
+        return true;
+    }
+
     pub fn beginSurvey(lane: *Lane, reader: anytype, paused: bool, capacity: action_domain.Capacity) readiness_domain.Ready.Queued {
         lane.survey = .{ .asked = if (paused) .paused else .running, .capacity = capacity };
         return Store.catchUpReady(lane, reader, false, null);

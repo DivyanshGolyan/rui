@@ -1251,6 +1251,11 @@ pub const Unit = struct {
         return u.restart.scanning != null;
     }
 
+    pub fn survey(u: *Unit, paused: bool, capacity: action.Capacity) !bool {
+        if (u.lane.reuseSurvey()) return false;
+        return u.submit(.{ .survey = .{ .paused = paused, .capacity = capacity } });
+    }
+
     pub fn retryDeadline(u: *Unit, ms: u64) ?u64 {
         if (!u.lane.available() or !u.lane.current()) return null;
         return u.lane.nextAdmittedRetry(ms);

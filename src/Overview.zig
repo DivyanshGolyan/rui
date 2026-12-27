@@ -5991,26 +5991,22 @@ fn archivedPrepend(reply: enum { after_draw, before_draw, on_indicator, after_mo
     try std.testing.expectEqual(9, WheelArchive.requests);
 }
 
+fn archivedFirstChat(_: *Self, _: client.Requests, _: session_list.ArchivedWindow, page: *protocol_reply.ArchivedWindowPage) !?protocol_reply.ReadFailure {
+    const identity: content_value.Reference = .{ .length = 7, .digest = @splat(0x5c) };
+    const wire: protocol.ArchivedRow.Fields = .{ .reference = "k7m2qx", .archive_seq = 42, .stopped_at = test_now_s, .label = null, .first = .{ .position = 3, .admission = 9, .admitted_at = 1, .sender = null, .content = .{ .value = .{ .parts = .{ .identity = identity, .owner = .{ .message = 9 } } } } }, .first_prefix = null };
+    var json: [protocol.ArchivedRow.Fields.max_json_bytes]u8 = undefined;
+    var out = std.Io.Writer.fixed(&json);
+    try wire.writeJson(&out);
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    page.* = .{ .since = .{ .instance = @splat(1), .generation = Seen.now.lists + 1 }, .count = 1, .first = 42, .last = 42, .more_above = false, .more_below = false };
+    page.rows[0] = try std.json.parseFromSliceLeaky(protocol_reply.ArchivedRowRead, arena.allocator(), out.buffered(), .{});
+    return null;
+}
+
 test "the Overview tick reports a wheel viewport once even if the list has left the frame" {
-    const Window = struct {
-        fn window(self: *Self, requests: client.Requests, asked: session_list.ArchivedWindow, page: *protocol_reply.ArchivedWindowPage) !?protocol_reply.ReadFailure {
-            _ = self;
-            _ = requests;
-            _ = asked;
-            const identity: content_value.Reference = .{ .length = 7, .digest = @splat(0x5c) };
-            const wire: protocol.ArchivedRow.Fields = .{ .reference = "k7m2qx", .archive_seq = 42, .stopped_at = test_now_s, .label = null, .first = .{ .position = 3, .admission = 9, .admitted_at = 1, .sender = null, .content = .{ .value = .{ .parts = .{ .identity = identity, .owner = .{ .message = 9 } } } } }, .first_prefix = null };
-            var json: [protocol.ArchivedRow.Fields.max_json_bytes]u8 = undefined;
-            var out = std.Io.Writer.fixed(&json);
-            try wire.writeJson(&out);
-            var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-            defer arena.deinit();
-            page.* = .{ .since = .{ .instance = @splat(1), .generation = Seen.now.lists }, .count = 1, .first = 42, .last = 42, .more_above = false, .more_below = false };
-            page.rows[0] = try std.json.parseFromSliceLeaky(protocol_reply.ArchivedRowRead, arena.allocator(), out.buffered(), .{});
-            return null;
-        }
-    };
     var ops = fake_operations;
-    ops.window = Window.window;
+    ops.window = archivedFirstChat;
     var cancellation: client.Cancellation = .{};
     const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, ops, &cancellation);
     defer rig.close();
@@ -6048,20 +6044,9 @@ test "overview Archived window effect runs one job and its reply becomes the win
         var last: session_list.ArchivedCursor = .head;
 
         fn window(self: *Self, requests: client.Requests, asked: session_list.ArchivedWindow, page: *protocol_reply.ArchivedWindowPage) !?protocol_reply.ReadFailure {
-            _ = self;
-            _ = requests;
             calls += 1;
             last = asked.cursor;
-            const identity: content_value.Reference = .{ .length = 7, .digest = @splat(0x5c) };
-            const wire: protocol.ArchivedRow.Fields = .{ .reference = "k7m2qx", .archive_seq = 42, .stopped_at = test_now_s, .label = null, .first = .{ .position = 3, .admission = 9, .admitted_at = 1, .sender = null, .content = .{ .value = .{ .parts = .{ .identity = identity, .owner = .{ .message = 9 } } } } }, .first_prefix = null };
-            var json: [protocol.ArchivedRow.Fields.max_json_bytes]u8 = undefined;
-            var out = std.Io.Writer.fixed(&json);
-            try wire.writeJson(&out);
-            var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-            defer arena.deinit();
-            page.* = .{ .since = .{ .instance = @splat(1), .generation = Seen.now.lists }, .count = 1, .first = 42, .last = 42, .more_above = false, .more_below = false };
-            page.rows[0] = try std.json.parseFromSliceLeaky(protocol_reply.ArchivedRowRead, arena.allocator(), out.buffered(), .{});
-            return null;
+            return archivedFirstChat(self, requests, asked, page);
         }
     };
     var ops = fake_operations;

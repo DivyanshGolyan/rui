@@ -1,9 +1,10 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { addAbortListener, EventEmitter } from "node:events";
-import { mkdtemp, rm, stat, symlink } from "node:fs/promises";
-import type { Socket } from "node:net";
+import { mkdtemp, rm, symlink } from "node:fs/promises";
+import { Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import type { Writable } from "node:stream";
 import { StringDecoder } from "node:string_decoder";
 import { setTimeout as sleep } from "node:timers/promises";
 
@@ -56,6 +57,7 @@ const MAX_RESTART_MS = 30_000;
 const CLOSE_GRACE_MS = 15_000;
 const READY_POLL_MS = 25;
 const READINESS_RECEIPT_BYTES = Buffer.byteLength("ready instance=") + 32 + 1;
+const PIPE_FAILURE_GRACE_MS = 1_000;
 const OUTPUT_GRACE_MS = 1_000;
 const MAX_LINE_CHARS = 64 * 1024;
 const RETRYABLE_START_CODES = new Set<RuiStartError["code"]>(["store_locked", "mysql_unreachable"]);
@@ -78,11 +80,10 @@ interface Host extends Child {
 	instance: string;
 	info: HostInfo;
 	exitObserved: AbortSignal;
-	outputObserved: AbortSignal;
 }
 
 type CurrentChild =
-	| { phase: "starting"; run: Promise<Child | undefined> }
+	| { phase: "starting"; run: Promise<Child | undefined>; closing: AbortController }
 	| { phase: "serving" | "stopping"; run: Host; published: Promise<void> };
 
 interface Waiter {
@@ -241,6 +242,7 @@ export class Rui extends EventEmitter<{ exit: [ExitEvent] }> {
 		this.#current = undefined;
 		try {
 			if (!current) return;
+			if (current.phase === "starting") current.closing.abort();
 			const run = current.phase === "starting" ? await current.run : current.run;
 			if (!run) return;
 			const { child, exited } = run;
@@ -533,9 +535,10 @@ export class Rui extends EventEmitter<{ exit: [ExitEvent] }> {
 		if (!this.#canRestart) return;
 		let spawned!: (child: Child | undefined) => void;
 		const run = new Promise<Child | undefined>((resolve) => (spawned = resolve));
-		this.#current = { phase: "starting", run };
+		const closing = new AbortController();
+		this.#current = { phase: "starting", run, closing };
 		try {
-			const host = await start(this.#launch, (child) => {
+			const host = await start(this.#launch, closing.signal, (child) => {
 				if (child) this.#watchFence(child);
 				spawned(child);
 			});
@@ -570,8 +573,8 @@ function disposeLaunch(launch: Launch): void {
 	for (const name of Object.keys(launch.env)) delete launch.env[name];
 }
 
-async function start(launch: Launch, spawned?: (child: Child | undefined) => void): Promise<Host> {
-	let child: ChildProcess;
+async function start(launch: Launch, closing?: AbortSignal, spawned?: (child: Child | undefined) => void): Promise<Host> {
+	let child;
 	try {
 		child = spawn(launch.binary, ["host", "serve", "--settings", "-"], {
 			env: launch.env,
@@ -581,9 +584,15 @@ async function start(launch: Launch, spawned?: (child: Child | undefined) => voi
 		spawned?.(undefined);
 		throw new AttemptFailed(new RuiUnavailableError(`could not start ${launch.binary}`, { cause: error }), undefined);
 	}
+	const launchError = new Promise<RuiUnavailableError>((done) => child.once("error", (cause) => {
+		done(new RuiUnavailableError(`could not start ${launch.binary}: ${cause.message}`, { cause }));
+	}));
+	if (child.pid === undefined) {
+		spawned?.(undefined);
+		throw new AttemptFailed(await launchError, undefined);
+	}
 	const receipt = Buffer.alloc(READINESS_RECEIPT_BYTES);
 	let receiptBytes = 0;
-	let readyInstance: string | undefined;
 	let refusal: RuiStartError | undefined;
 	let fence!: (cause: RuiStartError) => void;
 	const fenced = new Promise<RuiStartError>((done) => (fence = done));
@@ -603,80 +612,96 @@ async function start(launch: Launch, spawned?: (child: Child | undefined) => voi
 		refusal = error;
 		if (error.code === "store_fenced") fence(error);
 	};
-	child.stdout?.on("data", (chunk: Buffer) => {
+	const announced = new Promise<string>((receive) => child.stdout.on("data", (chunk: Buffer) => {
 		if (receiptBytes < receipt.length) {
 			receiptBytes += chunk.copy(receipt, receiptBytes, 0, receipt.length - receiptBytes);
-			if (receiptBytes === receipt.length) readyInstance = readinessInstance(receipt);
+			if (receiptBytes === receipt.length) {
+				const instance = readinessInstance(receipt);
+				if (instance !== undefined) receive(instance);
+			}
 		}
 		const lines = (pending + decoder.write(chunk)).split("\n");
 		chunk.fill(0);
 		pending = lines.pop() ?? "";
 		if (pending.length > MAX_LINE_CHARS) pending = "";
 		for (const line of lines) observeLine(line);
-	});
-	const outputEnded = new Promise<void>((done) => child.stdout?.once("close", () => {
+	}));
+	const outputEnded = new Promise<void>((done) => child.stdout.once("close", () => {
 		observeLine(pending + decoder.end());
 		done();
 	}));
-	const launchError = new Promise<Error>((done) => child.once("error", done));
 	const exited = new Promise<Exit>((done) => child.once("exit", (code, signal) => done({ code, signal })));
 	const exitObserved = observe(exited);
 	const outputObserved = observe(outputEnded);
+	if (child.stdout instanceof Socket) child.stdout.unref();
+	if (child.stdin instanceof Socket) child.stdin.unref();
+
+	const failed = new AbortController();
+	void launchError.then((error) => failed.abort(error));
+	const exitOrClose = closing ? AbortSignal.any([exitObserved, closing]) : exitObserved;
+	const stopped = AbortSignal.any([exitOrClose, failed.signal]);
+	const interrupted = new Promise<undefined>((resolve) => addAbortListener(stopped, () => resolve(undefined)));
+	let pipeFailure: RuiUnavailableError | undefined;
+	const written = writeSettings(child.stdin, launch.document, (cause) => {
+		pipeFailure ??= new RuiUnavailableError("could not write the Rui Host settings", { cause });
+		failed.abort(pipeFailure);
+	});
 	const retired = exited.then(async (exit) => {
 		await waitForObservation(outputObserved, OUTPUT_GRACE_MS);
-		return { exit, refusal };
+		const result = { exit, refusal };
+		await written;
+		return result;
 	});
 	const run = { child, exited, retired, fenced };
-	const launched = child.pid !== undefined;
-	spawned?.(launched ? run : undefined);
-	const failAttempt = async (error: Error): Promise<never> => {
-		if (!launched) throw new AttemptFailed(error, undefined);
-		if (!exitObserved.aborted) {
-			// Node: an unref'd child does not hold the event loop, which can drain while its exit is awaited.
-			child.kill("SIGKILL");
-			await exitHoldingLoop(child, exited);
-		}
-		const result = await retired;
-		throw new AttemptFailed(result.refusal ?? error, result.exit);
-	};
-	child.unref();
-	(child.stdout as Socket | null)?.unref();
-	(child.stdin as unknown as Socket | null)?.unref();
-	child.stdin?.on("error", () => {});
-	const bytes = Buffer.from(launch.document);
-	const wipeWrite = () => bytes.fill(0);
-	child.stdin?.once("close", wipeWrite);
-	child.stdin?.write(bytes, () => {
-		bytes.fill(0);
-		child.stdin?.off("close", wipeWrite);
-	});
-
+	spawned?.(run);
 	try {
-		let ended: Exit | Error | undefined;
-		void exited.then((exit) => (ended ??= exit));
-		void launchError.then((error) => (ended ??= error));
-		while (ended === undefined) {
-			const info = readyInstance === undefined ? undefined : await probe(launch, readyInstance).catch(async (error: unknown) => {
-				if (error instanceof ConnectionError) return undefined;
-				if (error instanceof HostFenceReply && error.kind === "dispatch") {
-					await waitForObservation(exitObserved, CLOSE_GRACE_MS);
-				}
-				return failAttempt(error as Error);
-			});
-			if (info) return { ...run, instance: info.instance, info, exitObserved, outputObserved };
-			try {
-				await sleep(READY_POLL_MS, undefined, { signal: exitObserved });
-			} catch (error) {
-				if (!exitObserved.aborted) throw error;
+		const ready = Promise.all([announced, written]).then(([instance]) => instance);
+		const instance = await Promise.race([ready, interrupted]);
+		while (instance !== undefined && !stopped.aborted) {
+			const info = await probe(launch, instance, stopped);
+			if (info && !stopped.aborted) {
+				child.unref();
+				return { ...run, instance, info, exitObserved };
 			}
+			await waitForObservation(stopped, READY_POLL_MS);
 		}
-		if (ended instanceof Error) {
-			return await failAttempt(new RuiUnavailableError(`could not start ${launch.binary}: ${ended.message}`, { cause: ended }));
-		}
-		return await failAttempt(new RuiUnavailableError(`rui exited before it was ready (code ${ended.code}, signal ${ended.signal})`));
+	} catch (error) {
+		if (error !== stopped.reason) failed.abort(error);
 	} finally {
 		receipt.fill(0);
 	}
+	const reason: unknown = failed.signal.reason;
+	const disconnect = reason instanceof ConnectionError ? reason : undefined;
+	if (pipeFailure && reason === pipeFailure) await waitForObservation(exitOrClose, PIPE_FAILURE_GRACE_MS);
+	if (disconnect || (reason instanceof HostFenceReply && reason.kind === "dispatch")) await waitForObservation(exitOrClose, CLOSE_GRACE_MS);
+	const failure = disconnect && exitObserved.aborted
+		? new RuiUnavailableError("the Rui Host exited during its readiness probe", { cause: disconnect.cause })
+		: disconnect?.cause ?? reason;
+	if (!exitOrClose.aborted) child.kill("SIGKILL");
+	const result = await retired;
+	const { code, signal } = result.exit;
+	const cause = failure instanceof Error ? failure : pipeFailure;
+	throw new AttemptFailed(result.refusal ?? cause ?? new RuiUnavailableError(`rui exited before it was ready (code ${code}, signal ${signal})`), result.exit);
+}
+
+function writeSettings(input: Writable, document: Buffer, fail: (cause: unknown) => void): Promise<void> {
+	input.on("error", fail);
+	return new Promise((done) => {
+		const bytes = Buffer.from(document);
+		const closed = () => finish(new Error("the Host closed stdin before the settings write completed"));
+		const finish = (error?: unknown) => {
+			input.off("close", closed);
+			bytes.fill(0);
+			if (error != null) fail(error);
+			done();
+		};
+		input.once("close", closed);
+		try {
+			input.write(bytes, finish);
+		} catch (error) {
+			finish(error);
+		}
+	});
 }
 
 function observe(done: Promise<unknown>): AbortSignal {
@@ -687,7 +712,7 @@ function observe(done: Promise<unknown>): AbortSignal {
 
 async function settle(host: Host, signal?: AbortSignal): Promise<boolean> {
 	const gone = await waitForObservation(host.exitObserved, CLOSE_GRACE_MS, signal);
-	if (gone) await waitForObservation(host.outputObserved, OUTPUT_GRACE_MS, signal);
+	if (gone) await host.retired;
 	return gone;
 }
 
@@ -716,19 +741,25 @@ async function createInterfaceAlias(launch: Launch): Promise<void> {
 	await symlink(target, dirname(launch.socketPath));
 }
 
-async function probe(launch: Launch, instance: string): Promise<HostInfo | undefined> {
+async function probe(launch: Launch, instance: string, signal: AbortSignal): Promise<HostInfo | undefined> {
 	await (launch.aliasReady ??= createInterfaceAlias(launch));
-	try {
-		await stat(launch.socketPath);
-	} catch {
-		return undefined;
-	}
 	const body = JSON.stringify({
 		version: WIRE_VERSION,
 		kind: "host_info",
 		store: "",
 	} satisfies Schemas["HostInfoRequest"]);
-	const reply = await post({ socketPath: launch.socketPath, path: "/v1/host-info", body, instance });
+	const reply = await post({ socketPath: launch.socketPath, path: "/v1/host-info", body, instance, signal }).catch((error: unknown) => {
+		if (!(error instanceof ConnectionError && error.cause instanceof Error)) throw error;
+		switch ("code" in error.cause ? error.cause.code : undefined) {
+			case "ENOENT": return undefined;
+			case "ECONNREFUSED":
+			case "ECONNRESET":
+			case "ECONNABORTED":
+			case "EPIPE": throw error;
+			default: throw error.cause;
+		}
+	});
+	if (reply === undefined) return undefined;
 	const info = JSON.parse(reply.toString("utf8")) as HostInfo;
 	if (info.instance !== instance) throw new RuiUnavailableError("the Host socket did not match the started child's readiness instance");
 	return info;

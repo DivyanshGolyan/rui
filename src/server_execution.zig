@@ -1586,7 +1586,7 @@ const Home = struct {
             .core => return !unit.discovering() and unit.lane.current() and try home.pickCore(native),
             .local => return home.link.local.start(unit, native.attempts, toolResults(native.run), native.now()),
             .recovery => return unit.submit(.{ .recover = .{ .actions = native.activeActions(), .models = native.activeOperations(), .hold_models = native.run.shared.probes.releaseRetryRecovery() } }),
-            .survey => return !unit.lane.current() and try unit.submit(.{ .survey = .{ .paused = native.turnsPaused(), .capacity = native.dispatchCapacity() } }),
+            .survey => return unit.survey(native.turnsPaused(), native.dispatchCapacity()),
             .message_read => return unit.submit(.{ .prepare = &home.messages }),
             .continuation_read => return unit.submit(.{ .prepare = &home.continuations }),
             .admission => unreachable,
@@ -3123,7 +3123,7 @@ fn advanceBash(run: *Run, workspace: *Workspace, now: std.Io.Clock.Timestamp) bo
             made_progress = serviceBashGathering(run, slot, workspace, &checks) or made_progress;
         }
     }
-    return checks.answer(run) or made_progress;
+    return checks.submit(run, workspace) or made_progress;
 }
 
 fn serviceDueBash(run: *Run, workspace: *Workspace, now: std.Io.Clock.Timestamp, checks: *BashGroupChecks) bool {
@@ -3159,38 +3159,42 @@ fn takeBashGroupAnswers(run: *Run) bool {
 }
 
 fn serviceBashGathering(run: *Run, slot: *ExecutionSlot, workspace: *Workspace, checks: *BashGroupChecks) bool {
-    var made_progress = serviceBash(run, slot, workspace);
+    const made_progress = serviceBash(run, slot, workspace);
     if (slot.* != .bash) return made_progress;
     const check = slot.bash.execution.owedGroupCheck() orelse return made_progress;
-    if (run.bash_groups) |scanner| if (scanner.ask(@intCast(run.slots.indexOf(slot)), check)) {
-        run.slots.changeBash(slot, bash.Execution.askedGroupCheck, .{});
-        return made_progress;
-    };
-    if (checks.len == checks.checks.len) made_progress = checks.answer(run) or made_progress;
-    checks.add(slot, check);
-    return made_progress;
+    checks.add(@intCast(run.slots.indexOf(slot)), check);
+    return (checks.len == checks.checks.len and checks.submit(run, workspace)) or made_progress;
 }
 
 const BashGroupChecks = struct {
     checks: [bash.group_check_batch]bash.GroupCheck = undefined,
-    owners: [bash.group_check_batch]*ExecutionSlot = undefined,
+    tokens: [bash.group_check_batch]u32 = undefined,
     len: usize = 0,
 
-    fn add(self: *BashGroupChecks, slot: *ExecutionSlot, check: bash.GroupCheck) void {
+    fn add(self: *BashGroupChecks, token: u32, check: bash.GroupCheck) void {
         self.checks[self.len] = check;
-        self.owners[self.len] = slot;
+        self.tokens[self.len] = token;
         self.len += 1;
     }
 
-    fn answer(self: *BashGroupChecks, run: *Run) bool {
+    fn submit(self: *BashGroupChecks, run: *Run, workspace: *Workspace) bool {
         defer self.len = 0;
         if (self.len == 0) return false;
+        const checks = self.checks[0..self.len];
+        const tokens = self.tokens[0..self.len];
+        const accepted = if (run.bash_groups) |scanner| scanner.ask(tokens, checks) else 0;
+        for (tokens[0..accepted]) |token| run.slots.changeBash(run.slots.at(token), bash.Execution.askedGroupCheck, .{});
+        if (accepted == self.len) return false;
+
         var alone: [bash.group_check_batch]bool = undefined;
-        bash.groupsAlone(self.checks[0..self.len], alone[0..self.len]);
+        const remaining = alone[0 .. self.len - accepted];
+        bash.groupsAlone(checks[accepted..], remaining);
         const answered = std.Io.Clock.Timestamp.now(run.shared.io, .awake);
         var made_progress = false;
-        for (self.owners[0..self.len], alone[0..self.len]) |owner, is_alone| {
-            made_progress = run.slots.changeBash(owner, bash.Execution.answerGroupCheck, .{ is_alone, answered }) or made_progress;
+        for (tokens[accepted..], remaining) |token, is_alone| {
+            const slot = run.slots.at(token);
+            made_progress = run.slots.changeBash(slot, bash.Execution.answerGroupCheck, .{ is_alone, answered }) or made_progress;
+            if (is_alone) made_progress = serviceBash(run, slot, workspace) or made_progress;
         }
         return made_progress;
     }
@@ -9377,6 +9381,42 @@ test "a home with only future retries reserves no admission credit until one is 
     _ = unit.completion();
 }
 
+test "a current dispatch pass keeps older continuations ahead of new lower operation ids" {
+    for ([_]bool{ false, true }) |grouped| {
+        const mapped = try pages.Mapped(PendingOverflowFixture).map();
+        defer mapped.unmap();
+        const fixture = mapped.value;
+        fixture.* = .{ .tmp = undefined, .storage = undefined, .root = undefined, .root_length = undefined, .lease = undefined, .host = undefined, .run = undefined, .work = undefined, .retention = undefined };
+        fixture.initForBurst(grouped) catch |err| switch (err) {
+            error.SkipZigTest => continue,
+            else => return err,
+        };
+        defer fixture.deinit();
+        const lane = &fixture.storage.lanes()[0];
+        var home: Home = .{ .link = .{ .unit = .{ .lane = lane } }, .scratch = &fixture.work.value.lane0 };
+        const unit = &home.link.unit;
+        unit.attach(fixture.run.shared.lifecycle.dispatchSender());
+        defer {
+            unit.stop();
+            unit.detach();
+        }
+        try LaunchHost.recoverAndSurvey(unit);
+        const ready = &lane.ready.set;
+        const gpa = std.testing.allocator;
+        try ready.apply(gpa, "before".*, .{ .provider = 0, .continuation = 90 });
+        var native: NativeTurn = .{ .run = &fixture.run, .workspace = fixture.work.value, .reactor = null, .hosted = undefined, .measurement = undefined, .attempts = undefined };
+        try std.testing.expect(lane.current());
+        try std.testing.expect(!try home.startClass(&native, .survey));
+        try ready.apply(gpa, "after1".*, .{ .provider = 0, .continuation = 20 });
+        try ready.apply(gpa, "after2".*, .{ .provider = 0, .continuation = 10 });
+        try ready.apply(gpa, "before".*, .{ .provider = 0, .continuation = 90 });
+        var picks: [3]@import("ready_set.zig").Pick = undefined;
+        const selected = ready.oldestModels(.continuation, .full, &picks);
+        try std.testing.expectEqual(3, selected.len);
+        for (selected, [_]u64{ 90, 10, 20 }) |pick, key| try std.testing.expectEqual(key, pick.key);
+    }
+}
+
 test "launch arbitration leaves two deferred models linked while a third home launches" {
     const mapped = try pages.Mapped(LaunchHost).map();
     defer mapped.unmap();
@@ -9848,26 +9888,111 @@ test "durable launches visit only the calls waiting for a sync" {
     try std.testing.expect(!advanceDurableLaunches(&fixture.run, &reactor));
 }
 
-test "a quiet command with no pipe event is stopped once supplied time reaches its deadline, earliest first" {
-    const Sleeper = struct {
-        extern "c" fn pause() c_int;
+const TestBashChild = struct {
+    extern "c" fn pause() c_int;
+    extern fn rui_bash_exit_watch(pid: c_int) c_int;
 
-        fn start() !std.process.Child.Id {
-            const child = std.c.fork();
-            if (child < 0) return error.TestForkFailed;
-            if (child == 0) {
-                _ = std.c.setpgid(0, 0);
-                while (true) _ = pause();
-            }
-            _ = std.c.setpgid(child, child);
-            return child;
+    fn start() !std.process.Child.Id {
+        const child = std.c.fork();
+        if (child < 0) return error.TestForkFailed;
+        if (child == 0) {
+            _ = std.c.setpgid(0, 0);
+            while (true) _ = pause();
         }
+        _ = std.c.setpgid(child, child);
+        return child;
+    }
 
-        fn stop(child: std.process.Child.Id) void {
-            _ = std.c.kill(child, std.posix.SIG.KILL);
-            _ = std.c.waitpid(child, null, 0);
-        }
+    fn attach(run: *Run, index: usize, command: *bash.Execution) void {
+        const slot = run.slots.at(index);
+        run.slots.moveSlot(run.shared.lifecycle, slot, .bash_preparing, .{ .attempt = .{
+            .parts = undefined,
+            .token = .{ .index = @intCast(index), .generation = 1 },
+            .labels = undefined,
+            .background_after_ms = null,
+            .binding = .{ .session = "abcdef".*, .turn_id = 1, .parent_operation_id = 1, .action_id = index },
+        } });
+        run.slots.startBash(run.shared.lifecycle, slot, command, run.bash_ready);
+    }
+
+    fn detach(run: *Run, index: usize) void {
+        const slot = run.slots.at(index);
+        if (slot.* == .bash) run.slots.moveSlot(run.shared.lifecycle, slot, .free, {});
+    }
+
+    fn stop(child: std.process.Child.Id) void {
+        _ = std.c.kill(child, std.posix.SIG.KILL);
+        _ = std.c.waitpid(child, null, 0);
+    }
+};
+
+test "ready Bash exits that exceed scanner room settle their remaining checks synchronously" {
+    const mapped = try pages.Mapped(PendingOverflowFixture).map();
+    defer mapped.unmap();
+    const fixture = mapped.value;
+    fixture.* = .{ .tmp = undefined, .storage = undefined, .root = undefined, .root_length = undefined, .lease = undefined, .host = undefined, .run = undefined, .work = undefined, .retention = undefined };
+    try fixture.init();
+    defer fixture.deinit();
+    const run = &fixture.run;
+    var home: LaneLink = .{ .unit = .{ .lane = &fixture.storage.lanes()[0] } };
+    run.homes = &.{&home};
+    defer run.homes = &.{};
+    const ready = try bash.ReadySet.open();
+    defer ready.close();
+    run.bash_ready = ready;
+    defer run.bash_ready = null;
+    const started: std.Io.Clock.Timestamp = .now(std.testing.io, .awake);
+    var commands: [3]bash.Execution = undefined;
+    var count: usize = 0;
+    defer for (commands[0..count], 0..) |command, index| {
+        TestBashChild.detach(run, index);
+        if (command.leader) |pid| TestBashChild.stop(pid);
+        if (command.exit_watch) |watch| _ = std.c.close(watch);
     };
+    for (&commands, 0..) |*command, index| {
+        const pid = try TestBashChild.start();
+        const watch = TestBashChild.rui_bash_exit_watch(pid);
+        command.* = Slots.testExecution(pid, started, 30_000, if (watch < 0) null else watch);
+        count += 1;
+        try std.testing.expect(watch >= 0);
+        TestBashChild.attach(run, index, command);
+        try std.testing.expect(!run.slots.finishingBash(index, started));
+        try std.testing.expectEqual(0, std.c.kill(pid, std.posix.SIG.KILL));
+        var entry = [_]std.posix.pollfd{.{ .fd = watch, .events = std.posix.POLL.IN, .revents = 0 }};
+        try std.testing.expectEqual(1, try std.posix.poll(&entry, 10_000));
+        try std.testing.expect(run.slots.finishingBash(index, started));
+    }
+
+    var event = try DispatchWake.init();
+    defer event.deinit();
+    var scanner: bash_group_scan.Scanner = .{ .io = std.testing.io, .wake = event.sender() };
+    run.bash_groups = &scanner;
+    defer run.bash_groups = null;
+    const occupied = bash_group_scan.capacity - 2;
+    const tokens: [occupied]u32 = @splat(0);
+    const checks: [occupied]bash.GroupCheck = @splat(.{ .pgid = 1, .leader = 1 });
+    try std.testing.expectEqual(occupied, scanner.ask(&tokens, &checks));
+    try std.testing.expect(advanceBash(run, fixture.work.value, started));
+    try std.testing.expectEqual(0, scanner.ask(tokens[0..1], checks[0..1]));
+    for (commands[0..2]) |command| try std.testing.expectEqual(.asked, command.lifecycle.view().group_check);
+    try std.testing.expect(run.slots.finishingBash(2, started));
+    try std.testing.expect(commands[2].retired());
+    const completed = &run.slots.at(2).bash.completed.?;
+    try std.testing.expect(home.ready.popFirst() == &completed.node);
+    try std.testing.expect(home.ready.first == null);
+
+    const thread = try std.Thread.spawn(.{}, bash_group_scan.Scanner.run, .{&scanner});
+    defer scanner.stop(thread);
+    var wait = event.waitUntil(DispatchWake.afterMs(10_000));
+    try std.testing.expect(try wait.poll());
+    _ = takeBashGroupAnswers(run);
+    for (commands[0..2]) |command| {
+        try std.testing.expectEqual(.reaping, command.lifecycle.view().phase);
+        try std.testing.expectEqual(.none, command.lifecycle.view().group_check);
+    }
+}
+
+test "a quiet command with no pipe event is stopped once supplied time reaches its deadline, earliest first" {
     const mapped = try pages.Mapped(PendingOverflowFixture).map();
     defer mapped.unmap();
     const fixture = mapped.value;
@@ -9884,20 +10009,16 @@ test "a quiet command with no pipe event is stopped once supplied time reaches i
     const live = std.Io.Clock.Timestamp.now(std.testing.io, .awake);
     if (live.raw.nanoseconds < age.nanoseconds) return error.SkipZigTest;
     const started = live.subDuration(.{ .raw = age, .clock = .awake });
-    const later = try Sleeper.start();
-    defer Sleeper.stop(later);
-    const sooner = try Sleeper.start();
-    defer Sleeper.stop(sooner);
+    const later = try TestBashChild.start();
+    defer TestBashChild.stop(later);
+    const sooner = try TestBashChild.start();
+    defer TestBashChild.stop(sooner);
     var commands = [_]bash.Execution{ Slots.testExecution(later, started, 20, (try bash.ReadySet.open()).handle), Slots.testExecution(sooner, started, 10, (try bash.ReadySet.open()).handle) };
     defer for (commands) |command| if (command.exit_watch) |idle| {
         _ = std.c.close(idle);
     };
-    defer for (0..commands.len) |index| run.slots.table.set(run.slots.at(index), .free);
-    for (&commands, 0..) |*command, index| {
-        const slot = run.slots.at(index);
-        run.slots.table.set(slot, .{ .bash_preparing = .{ .attempt = .{ .parts = undefined, .token = .{ .index = @intCast(index), .generation = 1 }, .labels = undefined, .background_after_ms = null, .binding = .{ .session = "abcdef".*, .turn_id = 1, .parent_operation_id = 1, .action_id = index } } } });
-        run.slots.startBash(run.shared.lifecycle, slot, command, run.bash_ready);
-    }
+    defer for (0..commands.len) |index| TestBashChild.detach(run, index);
+    for (&commands, 0..) |*command, index| TestBashChild.attach(run, index, command);
     const later_deadline = commands[0].lifecycle.view().deadline.?;
     const sooner_deadline = commands[1].lifecycle.view().deadline.?;
     const tick: std.Io.Clock.Duration = .{ .raw = .fromNanoseconds(1), .clock = .awake };
@@ -9912,7 +10033,7 @@ test "a quiet command with no pipe event is stopped once supplied time reaches i
     try std.testing.expectEqual(run.slots.at(1), run.slots.table.first(.bash).?);
     try std.testing.expectEqual(run.slots.at(0), run.slots.table.first(.bash_quiet).?);
     try std.testing.expectEqual(commands[0].deadlineNs(), run.slots.quiet_deadline_ns);
-    run.slots.table.set(run.slots.at(1), .free);
+    TestBashChild.detach(run, 1);
 
     try std.testing.expect(!advanceBash(run, fixture.work.value, later_deadline.subDuration(tick)));
     try std.testing.expectEqual(.running, commands[0].lifecycle.view().phase);

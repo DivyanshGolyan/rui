@@ -26,22 +26,22 @@ pub const Approval = struct {
     certificate: @import("../../activity_read.zig").FieldCertificate.Bytes,
 
     const CallText = @import("../../activity_read.zig").CallText;
+    const max_tools = @import("../../tool_name.zig").max_tools;
     pub const Servers = rsql.Read(.{
-        .sql = "SELECT tool.name,tool.server FROM @rows(?1) k JOIN model_call op ON op.operation_id=k.operation " ++
-            "JOIN tool_set_member member ON member.tool_set_id=op.tool_set_id AND member.ordinal=k.ordinal " ++
-            "JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id WHERE tool.owner='mcp'",
-        .Args = rsql.RowListOf(struct { operation: u64, ordinal: u64 }, @import("../../tool_name.zig").max_tools),
+        .sql = "SELECT @ordered tool.name,tool.server FROM model_call op " ++
+            "JOIN tool_set_member member ON member.tool_set_id=op.tool_set_id " ++
+            "JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id " ++
+            "WHERE op.operation_id=?1 AND member.ordinal BETWEEN 0 AND " ++
+            @import("std").fmt.comptimePrint("{d}", .{max_tools - 1}) ++ " AND tool.owner='mcp' ORDER BY member.ordinal",
+        .Args = struct { operation: u64 },
         .Row = struct { name: CallText.Tool, server: CallText.Server },
-        .cardinality = .{ .at_most = @import("../../tool_name.zig").max_tools },
+        .cardinality = .{ .at_most = max_tools },
     });
 
     pub fn readServers(r: anytype, operation: u64) !*Servers.Result {
-        const keys = try r.declarationArena().create(Servers.Args.Buffer);
-        keys.* = .{};
-        for (0..Servers.Args.max) |ordinal| keys.add(.{ .operation = operation, .ordinal = ordinal });
         const servers = try r.declarationArena().create(Servers.Result);
         servers.* = .{};
-        r.read(Servers, keys.args(), servers);
+        r.read(Servers, .{ .operation = operation }, servers);
         return servers;
     }
 

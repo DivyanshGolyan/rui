@@ -146,13 +146,15 @@ test "tool continuation selection leaves a ready Turn with queued input to messa
     }.run);
 }
 
-test "continuations are admitted in the order surveys found them ready, and by Store key when found together or after a rebuild" {
+test "continuations keep arrival order across a current dispatch pass or a refresh, with Store keys breaking ties" {
     try store_testing.forEachEngine(struct {
+        const Survey = enum { none, stale, ordinary };
+
         fn run(case: *store_testing.Case) !void {
-            for ([_]bool{ true, false }) |survey_between| try admitInOrder(case, survey_between);
+            for (std.enums.values(Survey)) |between| try admitInOrder(case, between);
         }
 
-        fn admitInOrder(case: *store_testing.Case, survey_between: bool) !void {
+        fn admitInOrder(case: *store_testing.Case, between: Survey) !void {
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;
@@ -168,8 +170,8 @@ test "continuations are admitted in the order surveys found them ready, and by S
             try std.testing.expect(lower.operation_id < higher.operation_id);
 
             try settleCallsForTesting(&storage, &tmp, higher, "higher-output", &calls);
-            if (survey_between) {
-                storage.testingLane().ready.through = 0;
+            if (between != .none) {
+                if (between == .stale) storage.testingLane().ready.through = 0;
                 _ = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
             }
             try settleCallsForTesting(&storage, &tmp, lower, "lower-output", &calls);
@@ -181,7 +183,7 @@ test "continuations are admitted in the order surveys found them ready, and by S
             const order = [2]u64{ first.turn_id, second.turn_id };
             const by_key = [2]u64{ lower.turn_id, higher.turn_id };
             const by_arrival = [2]u64{ higher.turn_id, lower.turn_id };
-            if (!survey_between) return std.testing.expectEqual(by_key, order);
+            if (between == .none) return std.testing.expectEqual(by_key, order);
             try std.testing.expectEqual(by_arrival, order);
         }
     }.run);
@@ -1207,6 +1209,46 @@ test "picked tool continuation waits only for surviving input after the stop cut
                 try std.testing.expect(units > 0 and units <= first + 32);
                 try std.testing.expectEqual(turn.turn_id, continued.turn_id.?.get());
                 try std.testing.expectEqual(@as(u64, 0), continued.selected);
+            }
+        }
+    }.run);
+}
+
+test "picked continuation work stays within the requested Session among open Turns" {
+    const scoped = @import("scoped_lookups.zig");
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var miss: scoped.Work = .{};
+            var hit: scoped.Work = .{};
+            for (scoped.sizes) |size| {
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var storage: Store = undefined;
+                try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+                defer storage.close() catch unreachable;
+                var sessions: [3]Session = undefined;
+                var turns: [3]AttemptBinding = undefined;
+                try ModelOracle.seed(&storage, &tmp, &sessions, &turns);
+                const rejected = [_]TestingCall{.{ .item_id = "item", .name = "unknown", .encoded_call_id = "call", .decoded_call_id = "call", .encoded_arguments = "{}", .decoded_arguments = "{}" }};
+                for (turns, [_][]const u8{ "earlier", "waiting", "picked" }) |turn, key| {
+                    try settleCallsForTesting(&storage, &tmp, turn, key, &rejected);
+                }
+                try ModelOracle.submit(&storage, &tmp, sessions[1], "more", 1);
+                const prefixes = [_]u8{ turns[0].session[0], turns[1].session[0], turns[2].session[0] };
+                const peer_base = (std.mem.findNone(u8, "1234", &prefixes).? + 1) * 100000;
+                try store_testing.withoutForeignKeys(&storage, "INSERT INTO turn(turn_id,session_ref,first_admission_id,input_cutoff,operation_id) " ++ projection_sequence ++
+                    "SELECT i+?2,i+?2,i+?2,i+?2,i+?2 FROM seq", .{ size, peer_base });
+
+                var work: store_testing.ReadWork = .{};
+                try work.begin(case, &storage);
+                defer work.cancel();
+                try std.testing.expect((try agreedSelection(&storage, .tool_continuation, &turns[1].session)) == null);
+                try miss.check(try work.finish());
+                try work.begin(case, &storage);
+                const picked = (try agreedSelection(&storage, .tool_continuation, &turns[2].session)).?;
+                try hit.check(try work.finish());
+                try std.testing.expectEqual(turns[2].session, picked.session.ref);
+                try std.testing.expectEqual(turns[2].turn_id, picked.turn_id.?.get());
             }
         }
     }.run);

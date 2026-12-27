@@ -111,7 +111,16 @@ MySQL TCP connections require TLS and verify the certificate chain and host by d
 
 If a managed cluster cannot present a matching certificate, `?ssl-mode=encrypted-only` still requires TLS but skips both certificate chain and host verification. An active attacker can impersonate the database and read credentials and Store data. Use this mode only if you trust the network path. Rui never retries in plaintext. Choose at most one query option. Unix socket URLs accept neither.
 The MySQL database must already contain the DDL from `rui store schema --engine mysql`.
-The client waits for its own child's readiness instance and verifies that exact instance over the socket before adopting a Host; an existing Host in a caller-supplied interface directory is never substituted.
+
+The client waits for both the settings write and its own child's readiness receipt. It verifies that exact instance over the socket before adopting a Host.
+An existing Host in a caller-supplied interface directory is never substituted.
+Only a missing socket (`ENOENT`) makes the client poll again. An inaccessible path fails startup immediately.
+If the Host drops or refuses the readiness connection, the client waits up to 15 s for the child to exit and report a refusal.
+If the child exits during this wait, the startup attempt fails with `RuiUnavailableError` and keeps the socket error as its `cause`.
+If this was a replacement, waiting calls fail and the client schedules another restart.
+If the child stays alive, the client sends `SIGKILL`, reports the socket error, and stops restarting.
+A failed settings write gives the child up to 1 s to exit before `SIGKILL`. The attempt's `RuiUnavailableError` retains the write error as its `cause`.
+In each case the client drains stdout after exit. A structured Host refusal takes precedence.
 Readiness discovers the Host's canonical Store identity, which the client uses on subsequent requests; MySQL uses its stable opaque id, never the URL.
 MySQL readiness also reports `innodb_doublewrite`, including `OFF`.
 Shell commands the agent runs execute as your user; Rui is not a sandbox.

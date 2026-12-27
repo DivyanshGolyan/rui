@@ -19,11 +19,11 @@ const discover_response =
     \\printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"resultType":"complete","supportedVersions":["2026-07-28"],"capabilities":{},"ttlMs":0,"cacheScope":"private"}}'
     \\
 ;
-const probe_script = read_probe ++ discover_response;
+pub const probe_script = read_probe ++ discover_response;
 
 const caller: message.Caller = .{ .session_id = "child", .parent_session_id = null, .root_session_id = "root", .turn_id = "turn" };
 
-fn begin(script: [:0]const u8, cwd: ?[*:0]const u8, generation: u64) !*Connection {
+pub fn begin(script: [:0]const u8, cwd: ?[*:0]const u8, generation: u64) !*Connection {
     const argv = [_:null]?[*:0]const u8{ "sh", "-c", script.ptr };
     return Connection.start(testing.allocator, .{
         .generation = generation,
@@ -44,7 +44,7 @@ fn waitForPipe(connection: *Connection) !void {
     }
 }
 
-fn ready(connection: *Connection) !void {
+pub fn ready(connection: *Connection) !void {
     while (true) {
         connection.step(0);
         switch (connection.state()) {
@@ -89,7 +89,7 @@ fn dispatch(connection: *Connection, ticket: Connection.Ticket) !void {
     };
 }
 
-fn expectReply(connection: *Connection, ticket: Connection.Ticket, expected: []const u8) !void {
+pub fn expectReply(connection: *Connection, ticket: Connection.Ticket, expected: []const u8) !void {
     var completion = try take(connection, ticket);
     try testing.expect(completion == .reply);
     defer completion.reply.deinit();

@@ -370,14 +370,17 @@ const Driver = struct {
     fn run(d: Driver, lane: *Lane, request: Unit.Request) !?Unit.Result {
         const unit = &d.seats[lane.index].unit;
         if (!try unit.submit(request)) return null;
+        return settle(unit);
+    }
+
+    fn settle(unit: *Unit) Unit.Result {
         unit.settleUngroupedForTesting();
         return unit.completion();
     }
 
     fn survey(d: Driver, paused: bool, capacity: action_domain.Capacity) !void {
-        for (d.storage.lanes()) |*lane| {
-            if (lane.currentForTesting()) continue;
-            try (try d.run(lane, .{ .survey = .{ .paused = paused, .capacity = capacity } })).?.survey;
+        for (d.seats) |*seat| {
+            if (try seat.unit.survey(paused, capacity)) try settle(&seat.unit).survey;
         }
     }
 };

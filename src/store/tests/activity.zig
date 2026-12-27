@@ -2411,6 +2411,18 @@ test "call and forwarded approval rows expose saved identity description and ori
                 const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
                 const mcp = std.mem.eql(u8, tool, "fetch_page");
                 const bash = std.mem.eql(u8, tool, "bash");
+                if (mcp) {
+                    const last_ordinal: u64 = @import("../../tool_name.zig").max_tools - 1;
+                    const frozen_mcp_member = " WHERE tool_set_id=(SELECT tool_set_id FROM model_call WHERE operation_id=?1) " ++
+                        "AND tool_record_id IN (SELECT tool_record_id FROM tool_record WHERE name=?2 AND owner='mcp')";
+                    try store_testing.exec(&storage, "UPDATE tool_set_member SET ordinal=?3" ++ frozen_mcp_member, .{ model.operation_id, tool, last_ordinal });
+                    try std.testing.expectEqual(last_ordinal, try store_testing.queryU64(&storage, "SELECT ordinal FROM tool_set_member" ++ frozen_mcp_member, .{ model.operation_id, tool }));
+                    var update: @TypeOf(configure) = .{};
+                    try update.key.set("inline-remove-mcp");
+                    update.session = child;
+                    update.configuration.tools = try .of(&.{"bash"});
+                    try std.testing.expect(try storage.configure(&update, .{}) == .accepted);
+                }
                 const arguments = if (mcp) "{ \"rui_call_description\": \"Fetch inline\", \"url\": \"https://example.test\" }" else if (bash) "{ \"description\": \"Print inline\", \"cmd\": \"printf inline\", \"timeout_ms\": null }" else "{ \"task\": \"child task\" }";
                 const encoded = try std.json.Stringify.valueAlloc(std.testing.allocator, arguments, .{});
                 defer std.testing.allocator.free(encoded);

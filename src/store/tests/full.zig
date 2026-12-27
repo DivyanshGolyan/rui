@@ -130,6 +130,63 @@ test "Full revisions own repeated content once and render semantic settings" {
     }.run);
 }
 
+test "Full and both Work reads agree on the stop for each excluded Message" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try configureTestSession(&storage, "exclusions");
+            try answerTestTurn(&storage, &tmp, session.slice(), "applied", &.{.{ .encoded = "done", .decoded = "done" }});
+            const exclusions = [_]struct { message: []const u8, first: []const u8, repeat: []const u8 }{
+                .{ .message = "one", .first = "z-first", .repeat = "a-repeat" },
+                .{ .message = "two", .first = "y-next", .repeat = "b-repeat" },
+            };
+            for (exclusions) |input| {
+                try submitTestMessage(&storage, &tmp, input.message, input.message, session.slice(), input.message);
+                var first = try completeSessionStop(input.first, session.slice());
+                var repeat = try completeSessionStop(input.repeat, session.slice());
+                try std.testing.expect(storage.stopSession(&first, .{}) == .accepted);
+                try std.testing.expect(storage.stopSession(&repeat, .{}) == .accepted);
+                const stops = try store_core.activityPageForTesting(&storage, .{ .session = session, .kinds = .initOne(.stop), .direction = .backward, .limit = 2 });
+                try std.testing.expectEqual(2, stops.count);
+                const original = &stops.items[1];
+                try std.testing.expectEqualStrings(input.first, original.value.stop.key.slice());
+                try std.testing.expectEqual(original.value.stop.cutoff, stops.items[0].value.stop.cutoff);
+                const work = try shared_fixtures.compareWorkForTesting(&storage, session.slice());
+                try work.status;
+                try std.testing.expectEqual(original.position, work.staged.inputs.excluded.?.stop_position);
+                try std.testing.expectEqual(original.value.stop.cutoff, work.staged.inputs.excluded.?.admission);
+            }
+            try submitTestMessage(&storage, &tmp, "pending", "pending", session.slice(), "pending");
+            const pending = try shared_fixtures.compareWorkForTesting(&storage, session.slice());
+            try pending.status;
+            try std.testing.expect(pending.staged.inputs.oldest_pending != null and pending.staged.inputs.excluded == null);
+
+            const full = try testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1024 * 1024, .full);
+            defer std.testing.allocator.free(full);
+            var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, full, .{});
+            defer parsed.deinit();
+            const messages = parsed.value.object.get("full").?.object.get("messages").?.array.items;
+            try std.testing.expectEqual(exclusions.len + 2, messages.len);
+            for (exclusions, messages[1 .. messages.len - 1]) |input, message| {
+                try std.testing.expectEqualStrings(input.message, message.object.get("command_key").?.string);
+                try std.testing.expectEqualStrings(input.first, message.object.get("exclusion").?.object.get("command_key").?.string);
+            }
+            const applied = messages[0].object;
+            const last = messages[messages.len - 1].object;
+            try std.testing.expectEqualStrings("applied", applied.get("application").?.string);
+            try std.testing.expect(applied.get("exclusion").? == .null);
+            try std.testing.expectEqualStrings("pending", last.get("application").?.string);
+            try std.testing.expect(last.get("exclusion").? == .null);
+            try std.testing.expect((try store_testing.observeCommandForTesting(&storage, applied.get("command_key").?.string)).kind.message.?.queue.?.state == .completed);
+            try std.testing.expect((try store_testing.observeCommandForTesting(&storage, "pending")).kind.message.?.queue.?.state == .queued);
+        }
+    }.run);
+}
+
 test "Full attributes unbound Messages to the earliest covering stop" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {

@@ -291,21 +291,35 @@ fn settleText(parts: action_attempt.Parts, entry: *const Held, body: []const u8)
 fn needsCheck(entry: *Held, results: tool_result.Results, now: u64) bool {
     return entry.want == .poll and (now >= entry.due_ms or expired(entry.handed_at_s, entry.ttl_ms, unixMs(results.io)));
 }
-fn serviceEntry(entry: *Held, parts: action_attempt.Parts, results: tool_result.Results, now: u64, stopped: bool, driver: enum { serial, independent }) Next {
-    if (needsCheck(entry, results, now)) {
-        const elapsed = expired(entry.handed_at_s, entry.ttl_ms, unixMs(results.io));
-        if (stopped or elapsed) {
-            if (entry.request) |request| {
-                _ = request.running.step(now, .stop);
-                request.destroy(results.allocator);
-                entry.request = null;
-            }
-            if (stopped) return abandon(entry, text.stopped, now);
-            return .{ .failure = text.expired };
-        }
-        if (entry.request != null) entry.due_ms = now +| entry.delay_ms;
+
+const Interruption = enum {
+    stop,
+    expiry,
+
+    fn settle(self: Interruption, entry: *Held, now: u64) Next {
+        return switch (self) {
+            .stop => abandon(entry, text.stopped, now),
+            .expiry => .{ .failure = text.expired },
+        };
     }
-    if (entry.request) |request| return step(entry, request, results, now);
+};
+
+fn serviceEntry(entry: *Held, parts: action_attempt.Parts, results: tool_result.Results, now: u64, stopped: bool, driver: enum { serial, independent }) Next {
+    const interruption: ?Interruption = if (stopped) .stop else if (entry.want == .poll and expired(entry.handed_at_s, entry.ttl_ms, unixMs(results.io))) .expiry else null;
+    if (entry.request) |request| {
+        if (entry.want == .poll and now >= entry.due_ms) entry.due_ms = now +| entry.delay_ms;
+        const next = switch (request.running.step(now, if (interruption == null) .observe else .stop)) {
+            .waiting => return .wait,
+            .progress => return .keep,
+            .ended => |ended| afterPoll(entry, ended, interruption, now),
+        };
+        if (next != .answer) {
+            request.destroy(results.allocator);
+            entry.request = null;
+        }
+        return next;
+    }
+    if (interruption) |cause| return cause.settle(entry, now);
     if (now < entry.due_ms) return .wait;
     if (driver == .independent and !parts.lifecycle.beginSharedLaunch()) return .wait;
     defer if (driver == .independent) parts.lifecycle.endLaunch();
@@ -359,28 +373,13 @@ fn retry(entry: *Held, now: u64) Next {
     return .keep;
 }
 
-fn step(entry: *Held, request: *Request, results: tool_result.Results, now: u64) Next {
-    const ended = switch (request.running.step(now, .observe)) {
-        .waiting => return .wait,
-        .progress => return .keep,
-        .ended => |ended| ended,
-    };
-    var retain = false;
-    defer if (!retain) {
-        request.destroy(results.allocator);
-        entry.request = null;
-    };
-    const ending: ?result_text.Ending = switch (ended) {
-        .answer => |answer| answer.ended,
-        .stopped => null,
-    };
-    if (afterPoll(entry, ending, now)) |next| return next;
-    retain = true;
-    return .{ .answer = ended.answer };
-}
-
-fn afterPoll(entry: *Held, ending: ?result_text.Ending, now: u64) ?Next {
-    switch (task_poll.after(entry.want, ending, entry.ttl_ms)) {
+fn afterPoll(entry: *Held, ended: Running.Ended, interruption: ?Interruption, now: u64) Next {
+    const ending = if (ended == .answer) ended.answer.ended else null;
+    const decision = task_poll.after(entry.want, ending, entry.ttl_ms);
+    if (interruption) |cause| {
+        if (decision != .settle or result_text.classify(ended.answer.ended) == .indeterminate) return cause.settle(entry, now);
+    }
+    switch (decision) {
         .drop => return .drop,
         .retry => return retry(entry, now),
         .advised => |advice| {
@@ -389,7 +388,7 @@ fn afterPoll(entry: *Held, ending: ?result_text.Ending, now: u64) ?Next {
             return retry(entry, now);
         },
         .question => return abandon(entry, text.question, now),
-        .settle => return null,
+        .settle => return .{ .answer = ended.answer },
     }
 }
 
@@ -437,6 +436,73 @@ test "a held task keeps its address while other tasks join and leave" {
     try std.testing.expectEqual(borrowed.ptr, first.task_id.slice().ptr);
     try std.testing.expectEqualStrings("t-0", borrowed);
     try std.testing.expectEqual(@as(usize, 59), tasks.heldCount());
+}
+
+test "MCP held tasks deliver only a definite task result on stop and expiry" {
+    const stdio = @import("mcp/stdio_test.zig");
+    const Clock = struct {
+        var ms: i96 = 0;
+        fn now(_: ?*anyopaque, _: std.Io.Clock) std.Io.Timestamp {
+            return .{ .nanoseconds = ms * std.time.ns_per_ms };
+        }
+    };
+    var io = std.testing.io;
+    var vtable = io.vtable.*;
+    vtable.now = Clock.now;
+    io.vtable = &vtable;
+    const gpa = std.testing.allocator;
+    var used: std.atomic.Value(u64) = .init(0);
+    var retention = @import("output_retention.zig").Queue.initialize(io, "", .{ .used = &used, .limit = 1024 * 1024 }, &.{});
+    const results: tool_result.Results = .{ .allocator = gpa, .io = io, .retention = &retention };
+    var custody = try execution.CustodyPool.growing(1);
+    defer custody.deinit();
+    var lifecycle: @import("server_host.zig").Lifecycle = .init(io, undefined, false, null, null);
+    const parts: action_attempt.Parts = .{ .custody = &custody, .store = undefined, .lifecycle = &lifecycle, .probes = undefined, .background_after_ms = null };
+    const Poll = enum { completed, working, lost };
+    for ([_]bool{ true, false }) |stopped| inline for (std.enums.values(Poll)) |state| {
+        const response = switch (state) {
+            .completed => "\"result\":{\"resultType\":\"complete\",\"taskId\":\"t\",\"status\":\"completed\",\"ttlMs\":2000,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"done\"}]}}",
+            .working => "\"result\":{\"resultType\":\"complete\",\"taskId\":\"t\",\"status\":\"working\",\"ttlMs\":2000}",
+            .lost => "\"error\":{\"code\":-32602,\"message\":\"task not found\"}",
+        };
+        const connection = try stdio.begin(stdio.probe_script ++
+            \\IFS= read -r get && IFS= read -r list || exit 13
+            \\case "$get" in *'"method":"tasks/get"'*) ;; *) exit 14 ;; esac
+            \\
+        ++ "printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":2," ++ response ++ "}'\n" ++
+            \\printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"tools":[]}}'
+            \\wc -c >/dev/null
+        , null, 1);
+        defer connection.deinit();
+        try stdio.ready(connection);
+        var target: server_settings.Server = .{ .background_after_ms = null, .transport = .{ .stdio = .{ .launch = undefined, .connection = connection } } };
+        var tasks: Tasks = .{};
+        defer tasks.shutdown(results);
+        Clock.ms = 0;
+        try tasks.handedOff(results, .{
+            .target = &target,
+            .binding = .{ .session = "abcdef".*, .action_id = 1, .parent_operation_id = 1, .turn_id = 1 },
+            .task = .{ .id = "t", .status = .working, .ttl_ms = if (stopped) null else 2000, .poll_interval_ms = 1000 },
+        });
+        Clock.ms = 1000;
+        const entry = tasks.poll(parts, results, null, true).check;
+        try std.testing.expectEqual(.progress, tasks.poll(parts, results, .{ .entry = entry, .stopped = false }, true));
+        try stdio.expectReply(connection, try connection.queue(.{ .list = null }), "{\"tools\":[]}");
+        Clock.ms = 2000;
+        const check = tasks.poll(parts, results, null, true).check;
+        const observed = tasks.poll(parts, results, .{ .entry = check, .stopped = stopped }, true);
+        if (state == .completed) {
+            try std.testing.expect(observed == .answer);
+            try std.testing.expectEqualStrings("[{\"type\":\"text\",\"text\":\"done\"}]", observed.answer.result.ended.outcome.result.content);
+            tasks.remove(results, observed.answer.entry);
+            try std.testing.expectEqual(.wait, tasks.poll(parts, results, null, true));
+        } else {
+            try std.testing.expect(observed == .failure);
+            try std.testing.expectEqualStrings(if (stopped) text.stopped else text.expired, observed.failure.body);
+        }
+        try std.testing.expectEqual(0, custody.occupied());
+        try std.testing.expectEqual(0, used.load(.acquire));
+    };
 }
 
 test "MCP task cancellation shares custody with other work and releases all requests on shutdown" {
@@ -524,7 +590,8 @@ test "MCP tasks retain independent advised deadlines and TTLs through duplicate 
     for (intervals, 0..) |delay, i| {
         const entry = tasks.held.get(i + 1).?;
         const advice: result_text.Ending = .{ .outcome = .{ .task = .{ .id = "task", .status = .working, .ttl_ms = 80_000 + i, .poll_interval_ms = delay } } };
-        try std.testing.expect(afterPoll(entry, advice, now).? == .keep);
+        const ended: Running.Ended = .{ .answer = .{ .server_name = "docs", .ended = advice } };
+        try std.testing.expect(afterPoll(entry, ended, null, now) == .keep);
         try tasks.restore(results, .{}, .{
             .binding = entry.binding,
             .server = try .from("example"),

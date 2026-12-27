@@ -597,10 +597,10 @@ pub const CustodyPool = struct {
     }
 
     pub fn nextBackgroundDue(self: *CustodyPool, observed: std.Io.Clock.Timestamp) ?attempt.ActionAttemptBinding {
-        return self.nextBackgroundFor(observed, null);
+        return self.nextBackgroundFor(observed, null, null);
     }
 
-    pub fn nextBackgroundFor(self: *CustodyPool, observed: std.Io.Clock.Timestamp, home: ?store_slice.Home) ?attempt.ActionAttemptBinding {
+    pub fn nextBackgroundFor(self: *CustodyPool, observed: std.Io.Clock.Timestamp, home: ?store_slice.Home, slots: anytype) ?attempt.ActionAttemptBinding {
         const reserver = self.reserverOnly();
         var next = reserver.started.first;
         while (next.index()) |index| {
@@ -612,6 +612,9 @@ pub const CustodyPool = struct {
             }
             if (observed.durationTo(record.background_due.?).raw.nanoseconds > 0) return null;
             if (home) |target| if (!target.owns(&record.binding.action.session)) continue;
+            if (comptime @TypeOf(slots) != @TypeOf(null)) {
+                if (slots.finishingBash(index, observed)) continue;
+            }
             Started.remove(&reserver.started, self.records.usable(), index);
             record.background_checked = true;
             return record.binding.action;
@@ -1573,9 +1576,9 @@ test "background checks come due in due order, whatever the launch order, record
     try std.testing.expectEqual(0, pool.backgroundWaitMs(at(49), at(50), 25));
     try std.testing.expectEqual(25, pool.backgroundWaitMs(at(50), at(51), 25));
     const owner = store_slice.home("abcdef", 2);
-    try std.testing.expect(pool.nextBackgroundFor(at(50), .{ .index = 1 - owner, .count = 2 }) == null);
+    try std.testing.expect(pool.nextBackgroundFor(at(50), .{ .index = 1 - owner, .count = 2 }, null) == null);
     try std.testing.expect(pool.nextBackgroundDue(at(49)) == null);
-    try std.testing.expectEqual(@as(u64, 0), pool.nextBackgroundFor(at(50), .{ .index = owner, .count = 2 }).?.action_id);
+    try std.testing.expectEqual(@as(u64, 0), pool.nextBackgroundFor(at(50), .{ .index = owner, .count = 2 }, null).?.action_id);
     try std.testing.expect(pool.nextBackgroundDue(at(99)) == null);
     try std.testing.expectEqual(@as(u64, 3), pool.nextBackgroundDue(at(125)).?.action_id);
     try std.testing.expect(pool.nextBackgroundDue(at(125)) == null);

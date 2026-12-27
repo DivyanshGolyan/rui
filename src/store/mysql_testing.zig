@@ -1029,7 +1029,8 @@ test "store.mysql live store row repair rolls back with a refused ownership upda
     defer mutex.unlock(std.testing.io);
     var buffer: [128]u8 = undefined;
     try run(try std.fmt.bufPrint(&buffer, "USE {s}", .{name}));
-    try run("DELETE FROM store;UPDATE store_lane SET commit_seq=41 WHERE lane=0;CREATE TRIGGER refuse_owner_update BEFORE UPDATE ON store FOR EACH ROW SIGNAL SQLSTATE '45000'");
+    try run("DELETE FROM store;UPDATE store_lane SET commit_seq=41,content_id_mark=900 WHERE lane=0;" ++
+        "INSERT INTO provider_model_fact(provider,model_id,generation,efforts) VALUES('openai','old-model',7,0);CREATE TRIGGER refuse_owner_update BEFORE UPDATE ON store FOR EACH ROW SIGNAL SQLSTATE '45000'");
     {
         defer run("DROP TRIGGER refuse_owner_update") catch @panic("cannot restore ownership updates");
         try refusesMetadata(name, name, error.StatementFailed);
@@ -1047,9 +1048,13 @@ test "store.mysql live store row repair rolls back with a refused ownership upda
     try root.query("SELECT count(*) FROM store_lane WHERE lane=0 AND commit_seq<41");
     try std.testing.expectEqual(@as(u64, 1), try readU64(&root));
     inline for (schema.issued_identities) |issued| {
-        try root.query("SELECT " ++ comptime issued.mark() ++ "=(SELECT coalesce(max(" ++ issued.column ++ "),0) FROM " ++ issued.table ++ ") FROM store_lane");
+        try root.query("SELECT " ++ comptime issued.mark() ++ ">=(SELECT coalesce(max(" ++ issued.column ++ "),0) FROM " ++ issued.table ++ ") FROM store_lane");
         try std.testing.expectEqual(@as(u64, 1), try readU64(&root));
     }
+    try root.query("SELECT content_id_mark FROM store_lane WHERE lane=0");
+    try std.testing.expectEqual(@as(u64, 900), try readU64(&root));
+    try root.query("SELECT generation FROM provider_model_fact WHERE model_id='old-model'");
+    try std.testing.expectEqual(@as(u64, 0), try readU64(&root));
     try root.query("SELECT count(*) FROM session_publication WHERE last_seq>=(SELECT coalesce(max(created_seq),0) FROM session)");
     try std.testing.expectEqual(@as(u64, 1), try readU64(&root));
     var reopened = try admitMetadata(name, name);
@@ -1925,7 +1930,7 @@ test "L1 T04b a Store reopens with K, then one, then K lanes and keeps pending w
     try laneLifetime(store_core.compiled_lanes);
 }
 
-test "store.mysql live admission checks the index plan domain without pinning unforced key names" {
+test "store.mysql live admission checks column defaults and the index plan domain without pinning unforced key names" {
     const Alter = struct {
         fn index(name: []const u8, comptime table: []const u8, comptime alteration: []const u8) !void {
             mutex.lockUncancelable(std.testing.io);
@@ -1978,6 +1983,9 @@ test "store.mysql live admission checks the index plan domain without pinning un
     }
     try Alter.refuses(name, &tmp, "model_call", "DROP INDEX model_call_compaction_bases, ADD INDEX model_call_compaction_bases(session_ref,purpose,resolution_code(9),admission_position)", "DROP INDEX model_call_compaction_bases, ADD INDEX model_call_compaction_bases(session_ref,purpose,resolution_code(16),admission_position)", &epoch);
     try Alter.refuses(name, &tmp, "session", "DROP INDEX session_workspace_list, ADD INDEX session_workspace_list(workspace_digest(1),created_seq)", "DROP INDEX session_workspace_list, ADD INDEX session_workspace_list(workspace_digest,created_seq)", &epoch);
+
+    try Alter.refuses(name, &tmp, "session_child", "ALTER COLUMN retired SET DEFAULT 1", "ALTER COLUMN retired SET DEFAULT 0", &epoch);
+    try Alter.refuses(name, &tmp, "session_child", "ALTER COLUMN retired DROP DEFAULT", "ALTER COLUMN retired SET DEFAULT 0", &epoch);
 
     inline for (.{
         .{ "content", "digest" },
