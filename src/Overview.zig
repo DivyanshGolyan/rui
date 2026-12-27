@@ -5383,9 +5383,13 @@ const Wheel = struct {
     }
 
     fn turn(rig: *Rig, button: vaxis.Mouse.Button, presses: usize, row: i16, move_to: ?i16) !void {
+        try turnAt(rig, 12, button, presses, row, move_to);
+    }
+
+    fn turnAt(rig: *Rig, height: u16, button: vaxis.Mouse.Button, presses: usize, row: i16, move_to: ?i16) !void {
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
-        const draw: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width(rig), .height = 12 }, .cell_size = .{} };
+        const draw: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width(rig), .height = height }, .cell_size = .{} };
         const root = rig.overview.root.widget();
         const frame = try root.draw(draw);
         var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
@@ -5487,38 +5491,134 @@ test "Overview wheel pages past a pinned prefix while the first chat stays open"
     try sidebarRoundTrip(.pinned);
 }
 
-fn sidebarRoundTrip(comptime shape: enum { folded, pinned }) !void {
+fn wheelSidebar(comptime layout: struct { total: usize, families: usize = 0, size: usize = 1, pins: usize = 0 }) !*Rig {
     const Sidebar = struct {
         fn list(owner: *Self, requests: client.Requests, cursor: protocol_reply.SessionListCursor, filter: protocol.SessionArchiveFilter, page: *protocol_reply.SessionListPage) !?protocol_reply.ReadFailure {
             if (try Wheel.list(owner, requests, cursor, filter, page)) |failure| return failure;
             for (page.rows[0..page.count], cursor.before..) |*row, at| {
-                if (shape == .pinned) {
-                    if (at >= 700) break;
-                    row.pin_order = 700 - at;
-                    continue;
-                }
-                if (at >= 900) break;
-                if (at % 3 == 0) {
-                    row.descendant_count = 2;
+                if (at < layout.pins) row.pin_order = layout.pins - at;
+                if (at >= layout.families * layout.size) continue;
+                if (at % layout.size == 0) {
+                    row.descendant_count = layout.size - 1;
                 } else {
                     var parent: view.Reference = undefined;
-                    row.creator = try .from(try std.fmt.bufPrint(&parent, "m{d:0>5}", .{at - at % 3}));
+                    row.creator = try .from(try std.fmt.bufPrint(&parent, "m{d:0>5}", .{at - at % layout.size}));
                 }
             }
             return null;
         }
     };
-    const chat: vxfw.Text = .{ .text = "Open conversation", .width_basis = .parent };
-    const rig = try openOverview();
-    defer rig.close();
+    const rig = try Wheel.start(layout.total);
+    errdefer rig.close();
     const overview = rig.overview;
     overview.ops.list = Sidebar.list;
-    Seen.now.listed = 1032;
-    _ = try overview.event(.{ .tick = test_now_s * 1000 });
     try rig.lend();
-    overview.root.session = chat.widget();
+    overview.root.session = SidebarChat.child.widget();
     overview.root.input.area = .main;
     _ = try overview.event(.{ .conversation = "m00000".* });
+    return rig;
+}
+
+fn expectSidebarReads(rig: *Rig, reads: usize) !void {
+    const state = &rig.overview.state;
+    for (0..2) |_| {
+        try Wheel.deliverTick(rig);
+        try rig.lend();
+        try std.testing.expectEqual(reads, Seen.now.lists);
+        try std.testing.expect(state.rows.items.len <= view.max_rows);
+        try std.testing.expect(state.find("m00000".*) != null);
+        try std.testing.expectEqualStrings("m00000", &state.conversing.?);
+        try std.testing.expectEqualStrings("m00000", &state.selection().session);
+    }
+}
+
+test "Overview wheel follows the requested edge when both paging margins cover the sidebar" {
+    try wheelOverlapping(60);
+}
+
+test "Overview wheel pages only on input when the whole folded sidebar fits" {
+    try wheelOverlapping(90);
+}
+
+fn wheelOverlapping(height: u16) !void {
+    const rig = try wheelSidebar(.{ .total = 2048, .families = 128, .size = 16 });
+    defer rig.close();
+    const state = &rig.overview.state;
+    var first = try rig.shown(140, height);
+    defer first.deinit();
+    try std.testing.expect(std.mem.indexOf(u8, try first.text(), "m00016") != null);
+    try std.testing.expectEqual(64, view.sessionsFrom(state, 0));
+    try expectSidebarReads(rig, 1);
+    for ([_]struct { button: vaxis.Mouse.Button, reads: usize, has_older_chat: bool }{
+        .{ .button = .wheel_down, .reads = 2, .has_older_chat = true },
+        .{ .button = .wheel_up, .reads = 3, .has_older_chat = false },
+        .{ .button = .wheel_up, .reads = 3, .has_older_chat = false },
+    }) |movement| {
+        try Wheel.turnAt(rig, height, movement.button, view.max_rows, 4, null);
+        var frame = try rig.shown(140, height);
+        frame.deinit();
+        try expectSidebarReads(rig, movement.reads);
+        try std.testing.expectEqual(movement.has_older_chat, state.find("m01024".*) != null);
+        try std.testing.expectEqual(!movement.has_older_chat, state.find("m00016".*) != null);
+    }
+    var head = try rig.shown(140, height);
+    defer head.deinit();
+    try std.testing.expect(std.mem.indexOf(u8, try head.text(), "m00016") != null);
+}
+
+test "Overview wheel can reverse inside a folded family larger than the roster" {
+    const rig = try wheelSidebar(.{ .total = 2048, .families = 1, .size = 2048, .pins = 1 });
+    defer rig.close();
+    try Wheel.expectChat(rig, "m00000");
+    try expectSidebarReads(rig, 1);
+    const state = &rig.overview.state;
+    try Wheel.scroll(rig, .wheel_down, 1);
+    try expectSidebarReads(rig, 2);
+    try std.testing.expect(state.find("m01024".*) != null);
+    try std.testing.expect(state.find("m00001".*) == null);
+    try Wheel.scroll(rig, .wheel_up, 1);
+    try expectSidebarReads(rig, 3);
+    try std.testing.expect(state.find("m00001".*) != null);
+    try std.testing.expect(state.find("m01024".*) == null);
+    try Wheel.expectChat(rig, "m00000");
+}
+
+test "Overview wheel reaches older chats when one folded family fills the roster" {
+    try wheelPastFamily(false);
+}
+
+test "Overview wheel reaches older chats when one expanded family fills the roster" {
+    try wheelPastFamily(true);
+}
+
+fn wheelPastFamily(comptime expanded: bool) !void {
+    const rig = try wheelSidebar(.{ .total = view.max_rows + 8, .families = 1, .size = view.max_rows });
+    defer rig.close();
+    try Wheel.expectChat(rig, "m00000");
+    if (expanded) {
+        _ = try rig.overview.event(.{ .input = .{ .key = .{ .action = .expand_tree } } });
+        try Wheel.expectChat(rig, "m00001");
+    }
+    try std.testing.expectEqual(if (expanded) view.max_rows else 1, view.sessionsFrom(&rig.overview.state, 0));
+    try expectSidebarReads(rig, 1);
+    try Wheel.scroll(rig, .wheel_down, view.max_rows);
+    try Wheel.expectChat(rig, if (expanded) "m01023" else "m00000");
+    try expectSidebarReads(rig, 2);
+    try Wheel.scroll(rig, .wheel_down, view.max_rows);
+    try Wheel.expectChat(rig, "m01031");
+    try expectSidebarReads(rig, 2);
+    try Wheel.scroll(rig, .wheel_up, view.max_rows);
+    try expectSidebarReads(rig, 3);
+    try Wheel.expectChat(rig, "m00000");
+}
+
+fn sidebarRoundTrip(comptime shape: enum { folded, pinned }) !void {
+    const rig = try wheelSidebar(switch (shape) {
+        .folded => .{ .total = 1032, .families = 300, .size = 3 },
+        .pinned => .{ .total = 1032, .pins = 700 },
+    });
+    defer rig.close();
+    const overview = rig.overview;
     try Wheel.expectChat(rig, "m00003");
     try std.testing.expectEqual(if (shape == .folded) 424 else 1024, view.sessionsFrom(&overview.state, 0));
     const movements = [_]struct { button: vaxis.Mouse.Button, reads: usize, shown: ?[]const u8 = null }{
@@ -5530,14 +5630,7 @@ fn sidebarRoundTrip(comptime shape: enum { folded, pinned }) !void {
     for (movements) |movement| {
         try Wheel.scroll(rig, movement.button, view.max_rows);
         if (movement.shown) |name| try Wheel.expectChat(rig, name);
-        for (0..2) |_| {
-            try Wheel.deliverTick(rig);
-            try rig.lend();
-            try std.testing.expectEqual(movement.reads, Seen.now.lists);
-            try std.testing.expect(overview.state.rows.items.len <= view.max_rows);
-            try std.testing.expect(overview.state.find("m00000".*) != null);
-            try std.testing.expectEqualStrings("m00000", &overview.state.conversing.?);
-        }
+        try expectSidebarReads(rig, movement.reads);
     }
     try std.testing.expect(overview.state.find("m00700".*) != null);
 }
