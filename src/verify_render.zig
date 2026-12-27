@@ -99,3 +99,15 @@ pub fn main(init: std.process.Init) !void {
     }, .{}) else try std.json.Stringify.valueAlloc(gpa, try draft(gpa, size, req.text), .{});
     try std.Io.File.stdout().writeStreamingAll(init.io, output);
 }
+
+test "draft projection requires the entire draft to be visible" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const size: Size = .{ .width = 46, .height = 2 };
+    const visible = try draft(arena.allocator(), size, "second\nlast ");
+    try std.testing.expectEqual(2, visible.len);
+    try std.testing.expectEqualStrings("second", visible[0]);
+    try std.testing.expectEqualStrings("last ", visible[1]);
+    const clipped = try draft(arena.allocator(), size, "hidden\nsecond\nlast ");
+    try std.testing.expectEqual(0, clipped.len);
+}
