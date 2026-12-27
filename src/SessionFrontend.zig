@@ -11131,6 +11131,33 @@ fn keyedAcceptedHandoff() !void {
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, shown, "accepted keyed original"));
 }
 
+test "SessionFrontend a wrapped Message action appears once even when its last admission still says queued" {
+    const fixture = try FeedFixture.create();
+    defer fixture.destroy();
+    const held = fixture.held;
+    const self = &held.self;
+    const key: [36]u8 = @splat('K');
+    self.submission.core.intent = .{ .message = self.input.submitText("keyed original") };
+    self.submission.core.key = key;
+    self.submission.core.progress.state = .unconfirmed;
+    self.submission.core.queue.message = .{ .key = key, .before_newest = null, .watched = .{ .key = key, .admission = 7, .position = 10, .state = .queued, .end = 10 } };
+    try fixture.page(.opening, &.{
+        .{ .key = 10, .text = "keyed original\n", .message_key = key },
+        .{ .key = 11, .text = "later reply\n" ++ @as([10]u8, @splat(10)) },
+    }, true, true);
+    held.screen.anchor.apply(.{ .pin = .{ .key = .{ .position = 10 } } });
+    self.notice.update(.{ .show = .{ .say = Say.quiet("Copied"), .now_ms = self.nowMs() } });
+    for ([_]u16{ 7, 6, 5, 6, 7 }) |height| {
+        held.size = .{ .width = 23, .height = height };
+        const shown = try held.shown();
+        errdefer std.debug.print("{s}\n", .{shown});
+        try std.testing.expect(std.mem.indexOf(u8, shown, "keyed original") != null);
+        try std.testing.expect(std.mem.indexOf(u8, shown, "Not confirmed") != null);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, shown, keymap.retry_hint));
+        try std.testing.expectEqual(height == 5, std.mem.indexOf(u8, firstRows(shown, height - 1), keymap.retry_hint) == null);
+    }
+}
+
 fn uncertainAppliedHandoff() !void {
     const fixture = try FeedFixture.create();
     defer fixture.destroy();
