@@ -122,6 +122,18 @@ class PinParsingTest(unittest.TestCase):
     def test_only_dependency_entries_are_pins(self):
         self.assertEqual([pin.name for pin in pins(SMALL)], ["nghttp2", "openssl", "vaxis"])
 
+    def test_urls_come_from_named_fields_inside_dependencies(self):
+        manifest = r""".{
+            .dependencies=.{
+                .one = .{ .hash = "old", .url = "https://example.invalid/a\"b" },
+                .two=.{.lazy=true,.url="https://example.invalid/second",.hash="other"},
+            },
+            .other = .{ .url = "outside" },
+        }"""
+        for text in (manifest, manifest.replace('"old"', '"new"')):
+            self.assertEqual(pins(text), [Pin("one", 'https://example.invalid/a"b'),
+                                          Pin("two", "https://example.invalid/second")])
+
     def test_unknown_url_shapes_are_not_tracked(self):
         self.assertIsNone(tracked(Pin("x", "https://example.com/x-1.0.tar.gz")))
 
@@ -156,6 +168,33 @@ class RunTest(unittest.TestCase):
     def behind_fake(self, **extra):
         return FakeGitHub(releases={"nghttp2/nghttp2": ["v1.72.0", "v1.71.0"],
                                     "openssl/openssl": ["openssl-3.6.6", "openssl-3.6.5", "openssl-4.0.0"]}, **extra)
+
+    def test_missing_and_unsupported_urls_are_distinct_from_commit_pins(self):
+        manifest = SMALL.replace('.nghttp2 =', '.local = .{ .path = "../local" },\n'
+                                              '        .mirror = .{ .url = "https://example.invalid/archive" },\n'
+                                              '        .nghttp2 =')
+        github = self.behind_fake()
+        code, out = run_quietly(github, "o/r", manifest, SQLITE_OK, TODAY)
+        self.assertEqual(code, 0)
+        text = github.writes[0][2]["body"]
+        self.assertIn("Could not check: local (missing URL)", text)
+        self.assertIn("Could not check: mirror (unsupported URL)", text)
+        self.assertIn("Not checked (pinned to a commit): vaxis\n", text)
+        self.assertIn("| nghttp2 | v1.71.0 | [v1.72.0]", text)
+        self.assertNotIn("every upstream check failed", out)
+
+    def test_an_unreadable_manifest_never_reports_partial_or_current_results(self):
+        for text in (SMALL[:SMALL.index(".openssl")], SMALL.replace(".openssl =", ".nghttp2 ="),
+                     SMALL.replace('.hash = "x"', '.hash = ')):
+            with self.subTest(manifest=text):
+                github = self.behind_fake(issues=[{"number": 5, "body": "previous"}])
+                code, out = run_quietly(github, "o/r", text, SQLITE_OK, TODAY)
+                self.assertEqual(code, 0)
+                self.assertIn("::warning::build.zig.zon", out)
+                report = github.issues[0]["body"]
+                self.assertIn("Could not check: build.zig.zon", report)
+                self.assertNotIn("| Dependency |", report)
+                self.assertNotIn("All checked pins are current", report)
 
     def test_behind_without_issue_opens_one_labelled_issue(self):
         github = self.behind_fake()

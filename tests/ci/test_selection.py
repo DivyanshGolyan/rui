@@ -2939,6 +2939,26 @@ class LinkedDependencySelectionTest(unittest.TestCase):
         self.assertIn("build.zig.zon: a changed package the link table does not know, or an unreadable manifest: full PR set",
                       result["reasons"])
 
+    def test_dependency_fields_ignore_layout_but_include_hash_and_lazy(self):
+        original = '.{ .dependencies = .{ .yaml = .{ .url = "u", .hash = "old", .lazy = true } } }'
+        reordered = '.{.dependencies=.{.yaml=.{.hash="old",.lazy=true,.url="u",},},}'
+        self.assertEqual(changed_dependencies(original, reordered), [])
+        for edited in (reordered.replace('"old"', '"new"'), reordered.replace('true', 'false'),
+                       reordered.replace('.url="u"', '.path="../yaml"')):
+            with self.subTest(edited=edited):
+                self.assertEqual(changed_dependencies(original, edited), ["yaml"])
+                self.assertEqual(self.manifest_change(original, edited)["fast_targets"],
+                                 ["deep-modules", "test-logic", "test-native", "test-store"])
+
+    def test_partial_or_ambiguous_entries_select_the_full_pr_set(self):
+        original = '.{ .dependencies = .{ .yaml = .{ .url = "u", .hash = "old" } } }'
+        for broken in ('.hash = ', '.url = "other"', '.hash = "old" } , .bad = .{ .hash = ',
+                       '.hash = "old" } , .yaml = .{ .hash = "new"'):
+            with self.subTest(broken=broken):
+                after = original.replace('.hash = "old"', broken)
+                self.assertIsNone(changed_dependencies(original, after))
+                self.assertEqual(self.manifest_change(original, after)["fast_targets"], MANIFEST_PR_SET)
+
     def test_an_unreadable_manifest_selects_the_full_pr_set(self):
         truncated = MANIFEST[: MANIFEST.index(".vaxis")]
         self.assertEqual(self.manifest_change(MANIFEST, truncated)["fast_targets"], MANIFEST_PR_SET)
