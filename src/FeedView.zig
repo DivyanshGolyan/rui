@@ -4904,6 +4904,89 @@ test "FeedView a table above a backfilled pin keeps its drawn selection coordina
     });
 }
 
+test "FeedView samples copy and quote presses only on a current frame" {
+    const t = std.testing;
+    const key: resident.Key = .{ .position = 2 };
+    for ([_]bool{ false, true }) |scrolled| {
+        const window = try testWindow();
+        defer t.allocator.destroy(window);
+        defer window.deinit();
+        try window.append(&.{.{ .key = key, .text = .{ .bytes = "earlier\nvisible\n" } }});
+        const input = try t.allocator.create(SessionInput);
+        defer t.allocator.destroy(input);
+        input.init();
+        var anchor: Feed = .{};
+        var fixture: QuoteFixture = .{ .input = input };
+        var view: Self = .{ .window = window, .anchor = &anchor, .handler = fixture.handler() };
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const alloc = arena.allocator();
+        try expectTextAt(try testFrame(&view, alloc, 16, 1), 0, 0, "visible");
+        if (scrolled) view.scroll(-1) else try window.replace(key, .{ .bytes = "changed\n" });
+        const expected = if (scrolled) "earlier" else "changed";
+        for ([_]bool{ false, true }) |fresh| {
+            if (fresh) try expectTextAt(try testFrame(&view, alloc, 16, 1), 0, 0, expected);
+            var ctx: vxfw.EventContext = .{ .io = t.io, .alloc = alloc, .cmds = .empty };
+            try quoteReport(&view, &ctx, "\x1b[<0;1;1M");
+            const held = view.selectionHeld();
+            try quoteReport(&view, &ctx, "\x1b[<32;7;1M");
+            try quoteReport(&view, &ctx, "\x1b[<0;7;1m");
+            try t.expectEqual(@as(usize, @intFromBool(fresh)), clipboardCommands(&ctx));
+            try t.expectEqual(fresh, held);
+            for (ctx.cmds.items) |command| if (command == .copy_to_clipboard) try t.expectEqualStrings(expected, command.copy_to_clipboard);
+            try quoteReport(&view, &ctx, "\x1b[<8;1;1M");
+            try quoteReport(&view, &ctx, "\x1b[<40;7;1M");
+            try quoteReport(&view, &ctx, "\x1b[<8;7;1m");
+            try t.expectEqualStrings(if (!fresh) "" else if (scrolled) "> earlier\n" else "> changed\n", input.composition().bytes);
+        }
+    }
+}
+
+test "FeedView samples a moved endpoint again and keeps only displayed text at a stationary release" {
+    const t = std.testing;
+    const Case = enum { before_drag, moved_release, stationary_release, replaced, interior, redrawn };
+    for (std.enums.values(Case)) |case| {
+        errdefer std.debug.print("case={s}\n", .{@tagName(case)});
+        const window = try testWindow();
+        defer t.allocator.destroy(window);
+        defer window.deinit();
+        try window.append(&.{
+            .{ .key = .{ .position = 2 }, .text = .{ .bytes = "first\n" }, .tight = true },
+            .{ .key = .{ .position = 3 }, .text = .{ .bytes = "middle\n" }, .tight = true },
+            .{ .key = .{ .position = 4 }, .text = .{ .bytes = "last\n" }, .tight = true },
+        });
+        var anchor: Feed = .{};
+        var fixture: RetryClicks = .{};
+        var view: Self = .{ .window = window, .anchor = &anchor, .handler = fixture.handler() };
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        var ctx: vxfw.EventContext = .{ .io = t.io, .alloc = arena.allocator(), .cmds = .empty };
+        const frame = try testFrame(&view, ctx.alloc, 16, 3);
+        try expectTextAt(frame, 0, 0, "first");
+        try expectTextAt(frame, 1, 0, "middle");
+        try expectTextAt(frame, 2, 0, "last");
+        try quoteReport(&view, &ctx, "\x1b[<0;1;1M");
+        const older: resident.Entry = .{ .key = .{ .position = 1 }, .text = .{ .bytes = "older\n" } };
+        if (case == .before_drag) try window.prepend(&.{older});
+        try quoteReport(&view, &ctx, if (case == .moved_release) "\x1b[<32;2;3M" else "\x1b[<32;4;3M");
+        switch (case) {
+            .before_drag => {},
+            .moved_release, .stationary_release => try window.prepend(&.{older}),
+            .replaced => try window.replace(.{ .position = 4 }, .{ .bytes = "next\n" }),
+            .interior, .redrawn => try window.replace(.{ .position = 3 }, .{ .bytes = "edited\n" }),
+        }
+        if (case == .redrawn) try expectTextAt(try testFrame(&view, ctx.alloc, 16, 3), 1, 0, "edited");
+        try quoteReport(&view, &ctx, "\x1b[<0;4;3m");
+        const expected: ?[]const u8 = switch (case) {
+            .before_drag, .moved_release, .replaced, .interior => null,
+            .stationary_release => "first\nmiddle\nlast",
+            .redrawn => "first\nedited\nlast",
+        };
+        try t.expectEqual(@as(usize, @intFromBool(expected != null)), clipboardCommands(&ctx));
+        for (ctx.cmds.items) |command| if (command == .copy_to_clipboard) try t.expectEqualStrings(expected.?, command.copy_to_clipboard);
+    }
+}
+
 test "FeedView drag release keeps the highlighted endpoint across a live append until the pointer moves" {
     for ([_]bool{ false, true }) |append| for ([_]bool{ false, true }) |moved| {
         const window = try testWindow();
