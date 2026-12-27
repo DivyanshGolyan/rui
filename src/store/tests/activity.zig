@@ -1497,6 +1497,21 @@ test "stop selections, forwarded rows and import numbers upgraded from format 19
     }.run);
 }
 
+test "a Store from format 197 opens and imports although its only import number is damaged" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try old_store.openAt(case, &storage, &tmp, std.testing.io, &.{ .format = 197, .sql = .neutral("UPDATE session SET import_id=-5 WHERE session_ref='d8mv7p';") });
+            defer storage.close() catch unreachable;
+            const session = try store_testing.configureTestSession(&storage, "import-after-damage");
+            const begun = (try storage.beginHistoryImport(session.slice(), .{ .system = "pi-durable", .version = "1.6.0", .id = "next" }, 1, .{})).begun;
+            try std.testing.expectEqual(@as(u64, 1), begun.import_id);
+        }
+    }.run);
+}
+
 fn callLines97() old_store.Start {
     return .{ .format = 97, .sql = .{ .per_engine = .{
         .sqlite = "INSERT INTO content(content_id,digest,byte_length,private,payload) VALUES(100,X'2d872b97bcf4ee4694ca276ffe13d096a379706db977b411cd9a8c0f1fa011c8',13,0,X'6d6573736167655f6167656e74'),(101,X'0d38ecfd3259949a32faa2b7729ae39148750e83cca4a0477d1499c5f439c5b5',15,0,X'726561645f7472616e736372697074'),(102,X'59bdea1dc6d57f7e3449c2e9e2d80fcc83236681969ac401ccec2e5adbb99c9e',10,0,X'66657463685f70616765'),(103,X'19def275b4f6517f179272b70ba3c7bc3fd56069c4f50b04c0b8811d1d9693dd',10,0,X'66696e645f746f6f6c73'),(104,X'504f3efb93f8334c0c667ca164d6be548cc14d583d8f04cd037eb5e8861310ab',6,0,X'63616c6c2d30'),(105,X'6eb3318760b251c70e4da6f829f65508c756e4932ac1fb77c884210f43d3274c',6,0,X'63616c6c2d31'),(106,X'9f183c02ba21bb6312bfb58c5372fc8784e96e4e3904abf11d80e7e05d0ab92b',6,0,X'63616c6c2d32'),(107,X'a65a971eb71791a3de3c80887dbbe37a100a8870d66ab594eab25acc90b2858a',6,0,X'63616c6c2d33'),(108,X'960fb5898e77f51790604f705eacbde5f1a1b90a7539515906d737b62085a751',6,0,X'63616c6c2d34'),(109,X'ae305eb6f9697fbb744602086e4ca27648b6e090cff0db9602922d9dfa20381e',6,0,X'63616c6c2d35');" ++
