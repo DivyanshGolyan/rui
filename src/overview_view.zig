@@ -4069,7 +4069,7 @@ fn viewportRows(state: *const State, drawn: Drawn) ?Viewport {
     const window = windowOf(state);
     const anchor = for (state.order.items[first..end], first..) |index, at| {
         const row = &state.rows.items[index];
-        if (row.pin_order == null and window.kept.hold(row) != .always and window.side(row) == .inside) break at;
+        if (window.scrolling(row)) break at;
     } else first;
     return .{ .active = .{ .anchor = refs[anchor], .before = @intCast(anchor - first), .after = @intCast(end - anchor - 1) } };
 }
@@ -4189,6 +4189,10 @@ const Window = struct {
         };
     }
 
+    fn scrolling(self: Window, row: *const Row) bool {
+        return row.pin_order == null and self.droppable(row) and self.side(row) == .inside;
+    }
+
     fn leavesFirst(self: Window, a: *const Row, b: *const Row) bool {
         const hold_a = self.kept.hold(a);
         const hold_b = self.kept.hold(b);
@@ -4283,12 +4287,10 @@ fn rosterPages(state: *State, effects: *Effects) void {
     if (order.len == 0) return;
     const screen = screenRows(state);
     const focus = if (state.viewport) |span| activeFocus(state, span.active) orelse return else selectedFocus(state);
-    const half = max_rows / 2;
-    const upper_anchor = if (state.viewport != null) focus.end - 1 else focus.end;
     const next: Slice = if (state.older and order.len -| focus.end <= screen)
-        .{ .below = edgeRank(state, focus.first -| half, .down) orelse return }
+        .{ .below = edgeRank(state, focus, .below) orelse return }
     else if (state.newer and focus.first < screen)
-        .{ .above = edgeRank(state, @min(upper_anchor + half, order.len - 1), .up) orelse return }
+        .{ .above = edgeRank(state, focus, .above) orelse return }
     else
         return;
     requestBand(state, effects, next);
@@ -4301,15 +4303,27 @@ fn requestBand(state: *State, effects: *Effects, next: Slice) void {
     state.listSoon(effects);
 }
 
-fn edgeRank(state: *const State, at: usize, direction: enum { up, down }) ?Rank {
+fn edgeRank(state: *const State, focus: Focus, comptime edge: Edge) ?Rank {
+    const window = windowOf(state);
     const order = state.order.items;
-    var index = at;
-    while (index < order.len) {
-        const row = &state.rows.items[order[index]];
-        if (row.pin_order == null and row.active() and state.nodes.items[order[index]].parent == null) return Rank.of(row);
-        if (direction == .down) index += 1 else index = std.math.sub(usize, index, 1) catch return null;
+    var roots: std.StaticBitSet(max_rows) = .empty;
+    var outside: usize = 0;
+    for (order, 0..) |index, at| {
+        if (state.nodes.items[index].parent != null or !window.scrolling(&state.rows.items[index])) continue;
+        roots.set(at);
+        outside += @intFromBool(switch (edge) {
+            .below => at < focus.first,
+            .above => at >= focus.end,
+        });
     }
-    return null;
+    const overlap = if (state.viewport != null)
+        (roots.count() + 1) / 2
+    else
+        max_rows / 2 + @as(usize, @intFromBool(edge == .above));
+    var candidates = roots.iterator(.{ .direction = if (edge == .below) .forward else .reverse });
+    for (0..outside -| overlap) |_| _ = candidates.next();
+    const at = candidates.next() orelse return null;
+    return Rank.of(&state.rows.items[order[at]]);
 }
 
 fn retainRows(state: *State) error{OutOfMemory}!void {

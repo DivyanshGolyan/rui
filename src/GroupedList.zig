@@ -70,7 +70,6 @@ list: *vxfw.ListView = undefined,
 shown: List.Range = .{},
 shown_at: []const List.Span = &.{},
 anchor: ?struct { target: Target, index: u32, row: i17 } = null,
-anchor_after_scroll: ?i16 = null,
 pointer_row: ?i16 = null,
 wheel_source: overview_view.WheelSource = .active,
 
@@ -84,9 +83,8 @@ pub fn present(self: *Self, props: Props) void {
 }
 
 pub fn forgetPosition(self: *Self) void {
-    self.anchor = null;
-    self.anchor_after_scroll = null;
     self.pointer_row = null;
+    if (self.inner.wheel_row == null) self.anchor = null;
 }
 
 pub fn endFrame(self: *Self) void {
@@ -149,30 +147,27 @@ fn capture(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
     ctx.consumeAndRedraw();
 }
 
+fn reconcileWheel(self: *Self, state: *overview_view.State) void {
+    if (self.inner.wheel_row == null or state.keepWheel(self.wheel_source)) return;
+    self.inner.cancelWheel();
+    self.anchor = null;
+}
+
 fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     switch (input) {
         .mouse_leave => self.forgetPosition(),
         .mouse => |mouse| if (mouse.type == .motion or mouse.type == .press) {
-            self.pointer_row = mouse.row;
-            self.anchor = null;
-            self.anchor_after_scroll = null;
             if (pointer.wheelDown(mouse.button) != null) {
                 if (self.props.view_state) |state| {
-                    if (!state.keepWheel(self.wheel_source)) self.inner.cancelWheel();
-                    if (!state.queueWheel(self.wheel_source)) return;
+                    self.reconcileWheel(state);
+                    if (self.inner.wheel_row == null and !state.queueWheel(self.wheel_source)) return;
                 }
-                try self.inner.widget().handleEvent(ctx, input);
-                return;
+                self.recaptureAt(mouse.row, .nearest);
+            } else if (self.inner.wheel_row == null) {
+                self.recaptureAt(mouse.row, .exact);
             }
-            for (self.shown_at, 0..) |span, offset| {
-                if (mouse.row >= span.row and mouse.row < span.row + span.height) {
-                    if (span.target) |target| {
-                        self.anchor = .{ .target = target, .index = self.shown.first + @as(u32, @intCast(offset)), .row = span.row };
-                    }
-                    break;
-                }
-            }
+            self.pointer_row = mouse.row;
         },
         else => {},
     }
@@ -184,32 +179,28 @@ fn markTarget(target: Target, mouse: vaxis.Mouse) ?Target {
     return .{ .mark = .{ .reference = target.open, .range = mouse.mods.shift } };
 }
 
-fn recaptureAt(self: *Self, row: i32) void {
+fn recaptureAt(self: *Self, row: i32, match: enum { exact, nearest }) void {
     self.anchor = null;
-    var best: ?struct { offset: usize, distance: i32 } = null;
+    var closest: i32 = std.math.maxInt(i32);
     for (self.shown_at, 0..) |span, offset| {
-        if (span.target == null) continue;
+        const target = span.target orelse continue;
         const bottom = span.row + span.height - 1;
         const distance: i32 = if (row < span.row) span.row - row else if (row > bottom) row - bottom else 0;
-        if (best == null or distance < best.?.distance) best = .{ .offset = offset, .distance = distance };
-        if (distance == 0) break;
+        if (distance >= closest or (match == .exact and distance != 0)) continue;
+        self.anchor = .{ .target = target, .index = self.shown.first + @as(u32, @intCast(offset)), .row = span.row };
+        if (distance == 0) return;
+        closest = distance;
     }
-    const pick = best orelse return;
-    const span = self.shown_at[pick.offset];
-    self.anchor = .{ .target = span.target.?, .index = self.shown.first + @as(u32, @intCast(pick.offset)), .row = span.row };
 }
 
 pub fn followSelection(self: *Self) void {
-    if (self.pointer_row) |row| {
-        self.anchor = null;
-        self.anchor_after_scroll = row;
-    }
+    self.anchor = null;
 }
 
 fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
     const self: *Self = @ptrCast(@alignCast(raw));
     if (self.props.view_state) |state| {
-        if (!state.keepWheel(self.wheel_source)) self.inner.cancelWheel();
+        self.reconcileWheel(state);
         self.wheel_source = state.wheelSource();
     }
     self.inner.anchor = null;
@@ -269,19 +260,12 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     self.shown = self.inner.shown;
     self.shown_at = self.inner.shown_at;
     if (self.shown.first < self.shown.end) if (self.props.view_state) |state| overview_view.rememberTop(state, self.shown.first);
-    if (self.anchor_after_scroll) |pointer_row| {
-        self.anchor_after_scroll = null;
-        for (self.shown_at, 0..) |span, offset| {
-            if (pointer_row >= span.row and pointer_row < span.row + span.height) {
-                if (span.target) |target| self.anchor = .{ .target = target, .index = self.shown.first + @as(u32, @intCast(offset)), .row = span.row };
-                break;
-            }
-        }
-    }
     if (frame.scroll) |report| {
-        self.recaptureAt(report.pointer_row);
+        self.anchor = null;
+        if (self.pointer_row == report.pointer_row) self.recaptureAt(report.pointer_row, .nearest);
         if (self.props.view_state) |state| overview_view.rememberWheel(state, .{ .first = report.top, .end = report.top + report.height });
     }
+    if (self.anchor == null) if (self.pointer_row) |row| self.recaptureAt(row, .exact);
 
     return surface;
 }
