@@ -2350,8 +2350,7 @@ pub const State = struct {
         try rows.append(row);
     }
 
-    fn stageRow(self: *State, gpa: Allocator, row: Row) error{OutOfMemory}!void {
-        const window = windowOf(self);
+    fn stageRow(self: *State, gpa: Allocator, row: Row, window: Window) error{OutOfMemory}!void {
         const full = !self.walk.phase.walking.since;
         if (full and row.active() and !window.kept.holds(&row)) switch (window.side(&row)) {
             .above => {
@@ -3590,6 +3589,7 @@ fn listPage(gpa: Allocator, state: *State, page: Page, effects: *Effects) error{
         state.walk.clear();
         state.multi.staged.clearRetainingCapacity();
     }
+    const window = windowOf(state);
     for (page.rows) |listed| {
         if (!state.accepts(listed.read_version)) {
             rejectPage(state, page, effects);
@@ -3601,7 +3601,7 @@ fn listPage(gpa: Allocator, state: *State, page: Page, effects: *Effects) error{
             if (row.hasMembership()) if (row.archive_seq) |key| state.walk.archived.add(key);
             continue;
         }
-        try state.stageRow(gpa, row);
+        try state.stageRow(gpa, row, window);
     }
     const answer = page.answer orelse {
         if (!state.walk.showingDue()) return;
