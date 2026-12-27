@@ -40,7 +40,7 @@ class Reply:
     sent: threading.Event | None = None
 
 
-class Endpoint(socketserver.ThreadingTCPServer):
+class Endpoint(host_process.ServerThread, socketserver.ThreadingTCPServer):
     allow_reuse_address = True
     daemon_threads = True
 

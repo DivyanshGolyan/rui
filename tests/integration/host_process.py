@@ -673,9 +673,7 @@ def wait_for_execution_release(inspect, deadline):
                     ready=lambda observed: observed["custody_occupied"] == "0" and observed["scratch_used_bytes"] == "0")
 
 
-class TestHTTPServer(http.server.ThreadingHTTPServer):
-
-    h2_max_concurrent_streams = 100
+class ServerThread:
     thread = None
 
     def start(self):
@@ -706,6 +704,11 @@ class TestHTTPServer(http.server.ThreadingHTTPServer):
     @property
     def retired(self):
         return self.fileno() == -1 and (self.thread is None or not self.thread.is_alive())
+
+
+class TestHTTPServer(ServerThread, http.server.ThreadingHTTPServer):
+
+    h2_max_concurrent_streams = 100
 
     def server_bind(self):
         socketserver.TCPServer.server_bind(self)

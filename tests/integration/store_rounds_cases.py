@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 import asyncio
+from concurrent.futures import Future
+from contextlib import contextmanager
 import json
 import os
 import secrets
@@ -21,6 +23,7 @@ OPERATIONS = 4
 IDLE_AFTER = 2
 IDLE_SECONDS = 5
 IDLE_SAMPLE_TIMEOUT = 12
+RELAY_START_TIMEOUT = 10
 
 BUDGET = {
     "statements": 53,
@@ -41,24 +44,45 @@ class Relay:
         self.listen, self.upstream = listen, upstream
         self.queries = []
         self.lock = threading.Lock()
-        self.ready = threading.Event()
+        self.ready = Future()
+        self.stop = Future()
         self.failure = None
-        threading.Thread(target=self._run, daemon=True).start()
-        assert self.ready.wait(10), "the MySQL relay did not start within 10 s"
-        if self.failure is not None:
-            raise RuntimeError(f"the MySQL relay could not listen on {listen}") from self.failure
+        self.thread = threading.Thread(target=self._run, daemon=True)
+
+    def start(self):
+        self.thread.start()
+        try:
+            self.ready.result(timeout=RELAY_START_TIMEOUT)
+        except TimeoutError as error:
+            raise AssertionError(f"the MySQL relay did not start within {RELAY_START_TIMEOUT} s") from error
+        except Exception as error:
+            raise RuntimeError(f"the MySQL relay could not listen on {self.listen}") from error
 
     def _run(self):
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
         try:
-            loop.run_until_complete(os_semantics.start_unix_server(self._serve, self.listen))
+            asyncio.run(self._listen())
         except BaseException as error:
-            self.failure = error
-            self.ready.set()
+            if self.ready.done():
+                self.failure = error
+            else:
+                self.ready.set_exception(error)
+
+    async def _listen(self):
+        server = await asyncio.wait_for(os_semantics.start_unix_server(self._serve, self.listen), timeout=RELAY_START_TIMEOUT)
+        try:
+            self.ready.set_result(None)
+            await asyncio.wrap_future(self.stop)
+        finally:
+            server.close()
+
+    def close(self):
+        if self.thread.ident is None:
             return
-        self.ready.set()
-        loop.run_forever()
+        self.stop.set_result(None)
+        self.thread.join(timeout=5)
+        assert not self.thread.is_alive(), "the MySQL relay thread did not retire"
+        if self.failure is not None:
+            raise self.failure
 
     def count(self):
         with self.lock:
@@ -69,7 +93,11 @@ class Relay:
             return list(self.queries[start:])
 
     async def _serve(self, client_reader, client_writer):
-        server_reader, server_writer = await os_semantics.open_unix_connection(self.upstream)
+        try:
+            server_reader, server_writer = await os_semantics.open_unix_connection(self.upstream)
+        except BaseException:
+            host_process.dispose_all(client_writer.close)
+            raise
 
         async def upstream():
             buffer = b""
@@ -87,14 +115,19 @@ class Relay:
                 server_writer.write(data)
                 await server_writer.drain()
             server_writer.close()
+            await server_writer.wait_closed()
 
         async def downstream():
             while data := await server_reader.read(65536):
                 client_writer.write(data)
                 await client_writer.drain()
             client_writer.close()
+            await client_writer.wait_closed()
 
-        await asyncio.gather(upstream(), downstream(), return_exceptions=True)
+        try:
+            await asyncio.gather(upstream(), downstream(), return_exceptions=True)
+        finally:
+            host_process.dispose_all(server_writer.transport.abort, client_writer.transport.abort)
 
 
 def statements(text):
@@ -192,43 +225,83 @@ def idle_round_trips(count, clock):
     return sample_after(IDLE_SECONDS, "the idle window") - baseline
 
 
-def measure(rui, admin, socket, password, label):
+def wait_for_host_exit(host):
+    status = host.wait(timeout=30)
+    assert status == 0, f"the Host exited with status {status} after stdin closed"
+
+
+@contextmanager
+def round_trip_fixture(rui, admin, socket, password):
     import h2_fixture
 
-    root = host_process.canonical_fixture_root(tempfile.mkdtemp(prefix="rui-store-rounds-"))
+    database = "rui_rounds_" + secrets.token_hex(6)
 
     def sql(text):
         return subprocess.run([admin], input=text, text=True, capture_output=True, check=True).stdout.strip()
 
-    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", root / "key.pem", "-out", root / "cert.pem",
-                    "-days", "1", "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost"], check=True, capture_output=True)
-    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    tls.load_cert_chain(root / "cert.pem", root / "key.pem")
-    tls.set_alpn_protocols(["h2"])
-    endpoint = h2_fixture.Endpoint(tls, 1, sse=True)
-    threading.Thread(target=endpoint.serve_forever, daemon=True).start()
-    relay = Relay(str(root / "relay.sock"), socket)
+    def drop_database():
+        try:
+            sql(f"DROP DATABASE IF EXISTS {database}")
+        except subprocess.CalledProcessError as error:
+            error.add_note(f"Failed to drop the round-trip database {database}")
+            raise
 
-    database = "rui_rounds_" + secrets.token_hex(6)
-    ddl = subprocess.run([rui, "store", "schema", "--engine", "mysql"], check=True, capture_output=True, text=True).stdout
-    sql(f"CREATE DATABASE {database} CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin;USE {database};" + ddl)
-    runtime = root / "run"
-    runtime.mkdir(mode=0o700)
-    sock = runtime / "rui.sock"
-    preset = {"model": "gpt-6.1-sol", "effort": "low", "compactAt": 100000, "tools": [], "permissionMode": "ask", "label": "Rounds"}
-    value = {"store": {"mysql": {"url": {"value": f"mysql://root:{quote(password, safe='')}@{quote(str(root / 'relay.sock'), safe='')}/{database}"}}},
-             "interface": {"dir": str(runtime), "lifetime": "stdin"},
-             "presets": {"rounds": preset},
-             "network": {"caFile": str(root / "cert.pem")},
-             "providers": {"openai": {"endpoint": f"https://localhost:{endpoint.server_address[1]}/v1/responses", "key": {"value": "sk-rounds"}}}}
-    env = {key: os.environ[key] for key in ("PATH", "HOME", "TMPDIR") if key in os.environ}
-    host = subprocess.Popen([rui, "host", "serve", "--settings", "-", "--test-call-ceiling", "1"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                            stderr=open(root / "host.err", "wb"), env=env)
-    host.stdin.write(frame_host.frame(value))
-    host.stdin.flush()
-    measured = {}
+    directory = tempfile.TemporaryDirectory(prefix="rui-store-rounds-")
+    disposals = [directory.cleanup]
     try:
+        root = host_process.canonical_fixture_root(directory.name)
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", root / "key.pem", "-out", root / "cert.pem",
+                        "-days", "1", "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost"], check=True, capture_output=True)
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.load_cert_chain(root / "cert.pem", root / "key.pem")
+        tls.set_alpn_protocols(["h2"])
+        endpoint = h2_fixture.Endpoint(tls, 1, sse=True)
+        disposals.append(endpoint.retire)
+        endpoint.start()
+        relay = Relay(str(root / "relay.sock"), socket)
+        disposals.append(relay.close)
+        relay.start()
+
+        ddl = subprocess.run([rui, "store", "schema", "--engine", "mysql"], check=True, capture_output=True, text=True).stdout
+        sql(f"CREATE DATABASE {database} CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin")
+        disposals.append(drop_database)
+        sql(f"USE {database};" + ddl)
+        runtime = root / "run"
+        runtime.mkdir(mode=0o700)
+        sock = runtime / "rui.sock"
+        preset = {"model": "gpt-6.1-sol", "effort": "low", "compactAt": 100000, "tools": [], "permissionMode": "ask", "label": "Rounds"}
+        value = {"store": {"mysql": {"url": {"value": f"mysql://root:{quote(password, safe='')}@{quote(relay.listen, safe='')}/{database}"}}},
+                 "interface": {"dir": str(runtime), "lifetime": "stdin"},
+                 "presets": {"rounds": preset},
+                 "network": {"caFile": str(root / "cert.pem")},
+                 "providers": {"openai": {"endpoint": f"https://localhost:{endpoint.server_address[1]}/v1/responses", "key": {"value": "sk-rounds"}}}}
+        env = {key: os.environ[key] for key in ("PATH", "HOME", "TMPDIR") if key in os.environ}
+        log = open(root / "host.err", "wb")
+        disposals.append(log.close)
+        host = subprocess.Popen([rui, "host", "serve", "--settings", "-", "--test-call-ceiling", "1"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=log, env=env)
+        disposals.append(lambda: host_process.stop_process(host))
+        disposals.append(lambda: wait_for_host_exit(host))
+        disposals.append(lambda: host_process.close_stdin(host))
+        host.stdin.write(frame_host.frame(value))
+        host.stdin.flush()
         frame_host.wait_for_host(sock, "", host)
+
+        def completed(reference):
+            assert host.poll() is None, "the Host exited"
+            outcome = sql(f"SELECT t.outcome_code FROM {database}.admission a JOIN {database}.turn t "
+                          f"ON t.turn_id=a.turn_id WHERE a.admission_id={reference} AND t.outcome_code IS NOT NULL")
+            assert outcome in ("", "completed"), outcome
+            return outcome
+
+        yield root, sock, relay, completed
+    finally:
+        host_process.dispose_all(*reversed(disposals))
+
+
+def measure(rui, admin, socket, password, label):
+    with round_trip_fixture(rui, admin, socket, password) as (root, sock, relay, completed):
+        measured = {}
         store = frame_host.host_info(sock, "")["store"]
 
         def post(route, **fields):
@@ -252,15 +325,7 @@ def measure(rui, admin, socket, password, label):
                                    extra=b"X-Rui-Environment-Bytes: 0\r\n")
             assert sent["answer"]["status"] == "accepted", sent
             reference = sent["answer"]["admission"]
-
-            def completed():
-                assert host.poll() is None, "the Host exited"
-                outcome = sql(f"SELECT t.outcome_code FROM {database}.admission a JOIN {database}.turn t "
-                              f"ON t.turn_id=a.turn_id WHERE a.admission_id={reference} AND t.outcome_code IS NOT NULL")
-                assert outcome in ("", "completed"), outcome
-                return outcome
-
-            host_process.wait_for(completed, f"operation {index} to finish", timeout=60, interval=0.05)
+            host_process.wait_for(lambda: completed(reference), f"operation {index} to finish", timeout=60, interval=0.05)
             queries = relay.since(start)
             commits, write_round_trips = shape(queries)
             prepared_names(queries, prepared)
@@ -277,21 +342,11 @@ def measure(rui, admin, socket, password, label):
             assert len(values) == 1, f"later operations differ in {name}: {sorted(values)}"
             measured[name] = values.pop()
         measured["round_trips"] = max(operation["round_trips"] for operation in per_operation)
-    finally:
-        host_process.close_stdin(host)
-        try:
-            host.wait(timeout=30)
-        except subprocess.TimeoutExpired:
-            host.kill()
-        try:
-            sql(f"DROP DATABASE IF EXISTS {database}")
-        except subprocess.CalledProcessError:
-            pass
+        failures = []
+        for name, bound in BUDGET.items():
+            if measured[name] > bound:
+                failures.append(f"{name} is {measured[name]}, above its budget {bound}")
+            elif name not in VARYING and measured[name] < bound:
+                failures.append(f"{name} fell to {measured[name]}: lower its budget from {bound} so the saving stays")
+        assert not failures, f"{label}: " + "; ".join(failures)
     print(f"{label}: " + json.dumps(measured))
-    failures = []
-    for name, bound in BUDGET.items():
-        if measured[name] > bound:
-            failures.append(f"{name} is {measured[name]}, above its budget {bound}")
-        elif name not in VARYING and measured[name] < bound:
-            failures.append(f"{name} fell to {measured[name]}: lower its budget from {bound} so the saving stays")
-    assert not failures, f"{label}: " + "; ".join(failures)
