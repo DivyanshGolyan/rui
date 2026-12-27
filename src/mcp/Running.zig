@@ -291,7 +291,10 @@ pub fn poll(self: *Running, now_ms: u64) ?result_text.Ended {
 
 fn httpFailure(self: *Running, cause: Cause, err: Call.Error) Step {
     const http = &self.channel.http;
-    if (cause == .arrival and err == error.AnswerTooLarge) return self.finishReply(http.answerPrefix(), .oversized);
+    if (err == error.AnswerTooLarge) {
+        const prefix = http.answerPrefix();
+        if (cause == .arrival or self.definiteCall(prefix)) return self.finishReply(prefix, .oversized);
+    }
     if (cause == .timeout) {
         const prefix = http.current.interrupted(error.Timeout) catch http.answerPrefix();
         if (prefix) |evidence| return self.interrupted(evidence, cause);
@@ -299,9 +302,16 @@ fn httpFailure(self: *Running, cause: Cause, err: Call.Error) Step {
     return self.deliveryLoss(cause, http.requestSent(), err);
 }
 
+fn definiteCall(self: *const Running, answer: reply.Answer) bool {
+    return self.task == null and reply.judgeCall(answer) != .indeterminate;
+}
+
 fn interrupted(self: *Running, answer: reply.Answer, cause: Cause) Step {
-    if (cause == .stop or (self.task != null and !reply.accessDenied(answer.status)))
-        return self.deliveryLoss(cause, self.channel.http.requestSent(), answer.interruption orelse error.AnswerTooLarge);
+    const keep = switch (cause) {
+        .stop => self.definiteCall(answer),
+        .arrival, .timeout => self.task == null or reply.accessDenied(answer.status),
+    };
+    if (!keep) return self.deliveryLoss(cause, self.channel.http.requestSent(), answer.interruption orelse error.AnswerTooLarge);
     return self.finishReply(answer, if (answer.interruption != null) .truncated else .oversized);
 }
 
