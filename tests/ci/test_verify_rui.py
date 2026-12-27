@@ -3645,8 +3645,8 @@ class EvidencePublicationTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             out = Path(directory) / "pairs"
             calls = []
-            def run(args):
-                calls.append((args.sha, args.only, args.sizes, args.record))
+            def run(args, scenario, selected):
+                calls.append((args.sha, selected, scenario["sizes"], args.record))
                 target = Path(args.out)
                 record = self.capture(target, sha=args.sha)
                 (target / "frames.json").write_text(json.dumps([record]))
@@ -3656,22 +3656,22 @@ class EvidencePublicationTest(unittest.TestCase):
             scenario.write_text(json.dumps({"sizes": "140x40,46x30", "states": [
                 {"name": "overview", "open": "overview", "steps": []}]}))
             args = types.SimpleNamespace(sha=self.head, before=self.base, out=str(out), only="overview",
-                                         sizes="140x40,46x30", record=True, scenario=str(scenario))
-            with (patch.dict(scope, run_frames=run, load_build=lambda sha: calls.append(("build", sha)),
+                                         sizes="140x40,46x30", record=True, scenario=str(scenario), no_png=False, keep=False)
+            with (patch.dict(scope, capture_scenario=run, load_build=lambda sha: calls.append(("build", sha)),
                              require_screen=lambda _: None),
                   patch("subprocess.check_output", side_effect=[self.head + "\n", self.base + "\n"]),
                   contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as result):
                 command(args)
             self.assertEqual(result.exception.code, 1)
             self.assertEqual(calls[:2], [("build", self.head), ("build", self.base)])
-            self.assertEqual([r[0] for r in calls[2:]], [self.base, self.head])
+            self.assertEqual(calls[2:], [(sha, {"overview"}, [(140, 40), (46, 30)], True) for sha in (self.base, self.head)])
             self.assertTrue((out / "pairs.json").is_file())
         with patch.dict(scope, run_frames=lambda args: "single"):
             self.assertEqual(command(types.SimpleNamespace(before=None)), "single")
         def missing(sha):
             self.assertEqual(sha, self.head)
             raise SystemExit(2)
-        with (patch.dict(scope, load_build=missing, run_frames=lambda args: self.fail("allocated run")),
+        with (patch.dict(scope, load_build=missing, capture_scenario=lambda *_: self.fail("allocated run")),
               patch("subprocess.check_output", side_effect=[self.head, self.base]), self.assertRaises(SystemExit)):
             command(args)
 
@@ -3686,9 +3686,7 @@ class EvidencePublicationTest(unittest.TestCase):
             head_path.write_text(json.dumps(head_recipe if checkout_recipe is None else checkout_recipe))
             calls = []
             shown = []
-            def run(args):
-                recipe = self.helper["load_scenario"](args.scenario or head_path, args.sizes)
-                chosen = set(args.only.split(",")) if args.only else {state["name"] for state in recipe["states"]}
+            def run(args, recipe, chosen):
                 self.assertTrue(chosen <= {state["name"] for state in recipe["states"]})
                 records = []
                 for state in recipe["states"]:
@@ -3708,7 +3706,7 @@ class EvidencePublicationTest(unittest.TestCase):
                     raise SystemExit(1)
             args = types.SimpleNamespace(sha=self.head, before=self.base, out=str(root / "out"),
                                          only=selected, sizes=None, scenario=str(head_path) if explicit else None,
-                                         record=False)
+                                         record=False, no_png=False, keep=False)
             def output(argv, **_kwargs):
                 if argv[1] == "rev-parse":
                     return self.head if argv[-1].startswith(self.head) else self.base
@@ -3717,8 +3715,8 @@ class EvidencePublicationTest(unittest.TestCase):
                 self.assertEqual(path, ".claude/skills/verify-rui/scripts/frames.json")
                 self.assertIn(revision, (self.head, self.base))
                 shown.append(revision)
-                return json.dumps(head_recipe if revision == self.head else base_recipe)
-            with (patch.dict(scope, HERE=fake_script, run_frames=run, load_build=lambda sha: {}, require_screen=lambda _: None),
+                return json.dumps(head_recipe if revision == self.head else base_recipe).encode()
+            with (patch.dict(scope, HERE=fake_script, capture_scenario=run, load_build=lambda sha: {}, require_screen=lambda _: None),
                   patch("subprocess.check_output", side_effect=output), contextlib.redirect_stdout(io.StringIO())):
                 if fail_before:
                     with self.assertRaises(SystemExit) as failure:
@@ -3804,7 +3802,7 @@ class EvidencePublicationTest(unittest.TestCase):
                 stderr = io.StringIO()
                 args = types.SimpleNamespace(sha=self.head, before=self.base, out=str(cache / "out"))
                 with (patch.dict(scope, CACHE=cache, require_screen=lambda _: None,
-                                 run_frames=lambda args: self.fail("allocated a run before checking builds")),
+                                 capture_scenario=lambda *_: self.fail("allocated a run before checking builds")),
                       patch("subprocess.check_output", side_effect=[self.head, self.base]),
                       contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit)):
                     command(args)
