@@ -1095,6 +1095,37 @@ test "the ping timeout fires once: silence past the ping and its grace closes th
     try std.testing.expect(state.tickets.admit(line_ticket, .read) == .drop);
 }
 
+test "an unavailable Host backs off without starting, then watches and rereads the list" {
+    var state: State = .{ .instance = instance_a };
+    const first = dialTicket(step(&state, .{ .interest = .{ .list = true } }, 0)) orelse return error.TestUnexpectedResult;
+    answerAll(&state, step(&state, .{ .dialed = .{ .ticket = first, .outcome = .open } }, 0), 0);
+    var host = readHostTicket(step(&state, .{ .closed = first }, 0)) orelse return error.TestUnexpectedResult;
+    var now: u64 = 0;
+    for ([_]u64{ 250, 500, 1_000, 2_000, 4_000, 4_000 }) |delay| {
+        const busy = step(&state, .{ .host_read = .{ .ticket = host, .seen = .held, .instance = null, .start_available = true } }, now);
+        try std.testing.expectEqual(@as(usize, 0), busy.len);
+        now += delay;
+        try std.testing.expectEqual(@as(?u64, now), deadline(&state));
+        try std.testing.expectEqual(@as(usize, 0), step(&state, .tick, now - 1).len);
+        const retry = step(&state, .tick, now);
+        try std.testing.expectEqual(@as(usize, 1), retry.len);
+        const dial = dialTicket(retry) orelse return error.TestUnexpectedResult;
+        const failed = step(&state, .{ .dialed = .{ .ticket = dial, .outcome = .unreachable_host } }, now);
+        host = readHostTicket(failed) orelse return error.TestUnexpectedResult;
+    }
+    const ready = step(&state, .{ .host_read = .{ .ticket = host, .seen = .up, .instance = instance_b, .start_available = true } }, now);
+    try std.testing.expectEqual(@as(usize, 0), ready.len);
+    now = deadline(&state) orelse return error.TestUnexpectedResult;
+    const dial = dialTicket(step(&state, .tick, now)) orelse return error.TestUnexpectedResult;
+    const opened = step(&state, .{ .dialed = .{ .ticket = dial, .outcome = .open } }, now);
+    try std.testing.expectEqual(@as(usize, 1), countOf(opened, .send_watch));
+    for (opened.slice()) |effect| if (effect == .send_watch) try std.testing.expect(effect.send_watch == .all);
+    try std.testing.expectEqual(@as(?[16]u8, instance_b), rereadInstance(opened));
+    answerAll(&state, opened, now);
+    const changed = step(&state, .{ .frame = .{ .ticket = dial, .frame = .{ .changed = alpha } } }, now);
+    try std.testing.expectEqual(@as(usize, 1), countOf(changed, .reread));
+}
+
 test "a probe that finds the Host stopped starts it once, then redials after the backoff" {
     var state: State = .{ .link = .{ .probing = .{ .failures = 0 } }, .instance = instance_a };
     state.watched[0] = .{ .target = .list, .phase = .clean };
@@ -1215,9 +1246,11 @@ test "Upgrade custody retires an outstanding probe, and after release a crash st
         const during = step(&state, .{ .host_read = .{ .ticket = host, .seen = stopped, .instance = null, .start_available = true } }, 2);
         try std.testing.expectEqual(@as(usize, 0), countOf(during, .start_host));
         try std.testing.expectEqual(host_restart.Allowance.unspent, state.allowance);
+        try std.testing.expectEqual(@as(?u64, null), deadline(&state));
+        try std.testing.expectEqual(@as(usize, 0), step(&state, .tick, 10_000).len);
         if (answer == .during_custody) continue;
-        host = readHostTicket(step(&state, .{ .upgrade = .released }, 3)) orelse return error.TestUnexpectedResult;
-        const after = step(&state, .{ .host_read = .{ .ticket = host, .seen = stopped, .instance = null, .start_available = true } }, 4);
+        host = readHostTicket(step(&state, .{ .upgrade = .released }, 10_001)) orelse return error.TestUnexpectedResult;
+        const after = step(&state, .{ .host_read = .{ .ticket = host, .seen = stopped, .instance = null, .start_available = true } }, 10_002);
         try std.testing.expectEqual(@as(usize, 1), countOf(after, .start_host));
         try std.testing.expectEqual(host_restart.Allowance.spent, state.allowance);
     }
@@ -1333,7 +1366,9 @@ test "while polling for an unknown instance, an answer naming no running Host re
                 try std.testing.expectEqual(View.reconnecting, view(&state));
                 try std.testing.expectEqual(@as(usize, 0), countOf(answered, .start_host));
                 try std.testing.expectEqual(host_restart.Allowance.unspent, state.allowance);
-                try std.testing.expectEqual(@as(?u64, null), deadline(&state));
+                try std.testing.expectEqual(@as(?u64, 1 + redial_min_ms), deadline(&state));
+                const retry = step(&state, .tick, 1 + redial_min_ms);
+                try std.testing.expectEqual(@as(usize, 1), countOf(retry, .dial));
             },
         }
     };
@@ -1383,6 +1418,13 @@ test "after a Store failure the Host is probed again until it is replaced, and a
     _ = step(&state, .{ .host_read = .{ .ticket = host, .seen = .up, .instance = instance_a, .start_available = true } }, 2);
     try std.testing.expectEqual(View.store_failed, view(&state));
     var now = deadline(&state) orelse return error.TestUnexpectedResult;
+    host = readHostTicket(step(&state, .tick, now)) orelse return error.TestUnexpectedResult;
+
+    const busy = step(&state, .{ .host_read = .{ .ticket = host, .seen = .held, .instance = null, .start_available = true } }, now);
+    try std.testing.expectEqual(@as(usize, 0), busy.len);
+    try std.testing.expectEqual(View.store_failed, view(&state));
+    try std.testing.expectEqual(@as(?u64, now + store_retry_ms), deadline(&state));
+    now += store_retry_ms;
     host = readHostTicket(step(&state, .tick, now)) orelse return error.TestUnexpectedResult;
 
     const crashed = step(&state, .{ .host_read = .{ .ticket = host, .seen = stopped, .instance = instance_a, .start_available = true } }, now);
