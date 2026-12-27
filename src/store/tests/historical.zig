@@ -654,17 +654,17 @@ test "the tool-group scan refuses a source with a call past its call items or on
                     try settleCallsForTesting(&seed, &seed_tmp, binding, try std.fmt.bufPrint(&prefix, "group-bounds-{d}", .{i}), calls[0..count]);
                     binding = (try seed.admitNextModelAttempt(.{})).?.permit.binding;
                 }
-                for ([_]bool{ true, false }) |past| {
+                for ([_]enum { moved_past, deleted, deleted_alone }{ .moved_past, .deleted, .deleted_alone }) |damage| {
                     var tmp = std.testing.tmpDir(.{});
                     defer tmp.cleanup();
                     var storage: Store = undefined;
                     try store_testing.StoreFork.openCurrent(case, &seed, &seed_tmp, &storage, &tmp);
                     defer storage.close() catch unreachable;
                     try std.testing.expectEqual(@as(usize, 3), try walk(&storage, binding));
-                    if (past) {
-                        try store_testing.withoutForeignKeys(&storage, "UPDATE model_output_item SET call_ordinal=?2 WHERE operation_id=?1 AND call_ordinal=0", .{ tampered, size });
-                    } else {
-                        try store_testing.withoutForeignKeys(&storage, "DELETE FROM model_output_item WHERE operation_id=?1 AND call_ordinal=?2", .{ tampered, size - 1 });
+                    switch (damage) {
+                        .moved_past => try store_testing.withoutForeignKeys(&storage, "UPDATE model_output_item SET call_ordinal=?2 WHERE operation_id=?1 AND call_ordinal=0", .{ tampered, size }),
+                        .deleted => try store_testing.withoutForeignKeys(&storage, "DELETE FROM model_output_item WHERE operation_id=?1 AND call_ordinal=?2", .{ tampered, size - 1 }),
+                        .deleted_alone => try store_testing.deleteCallKeepingEntry(&storage, tampered, size - 1),
                     }
                     try std.testing.expectError(error.SessionDamaged, walk(&storage, binding));
                     try std.testing.expect(!storage.isFenced());

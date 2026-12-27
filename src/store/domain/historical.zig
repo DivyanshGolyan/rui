@@ -1796,7 +1796,7 @@ const result_keys_where = "JOIN model_call source ON source.operation_id=e.sourc
     "ORDER BY e.session_position,item.source_item_ordinal " ++ std.fmt.comptimePrint("LIMIT {d}", .{result_batch});
 
 const result_rows_sql = std.fmt.comptimePrint("SELECT page_result.result_position,{d},", .{result_entry_kind}) ++ content_domain.Field.columns("content", output_reference) ++
-    ",NULL,NULL,NULL,tool_call.item_kind," ++ served_consistent_sql ++ nullColumns(7) ++ "," ++ pageBytesSql("content", "bytes") ++ ",source.operation_id,NULL,item.source_item_ordinal" ++
+    ",NULL,NULL,NULL,coalesce(tool_call.item_kind,3)," ++ served_consistent_sql ++ nullColumns(7) ++ "," ++ pageBytesSql("content", "bytes") ++ ",source.operation_id,NULL,item.source_item_ordinal" ++
     nullColumns(6 + 6 * 2) ++ "," ++ content_domain.Field.columns("call_id", "tool_call.call_id_content_id") ++ "," ++ pageBytesSql("call_id", "call_id_bytes") ++ nullColumns(6 * 3) ++
     ",tool_call.call_ordinal,source.output_item_count,action.action_id IS NULL " ++
     "FROM page_results page_result CROSS JOIN model_call current ON current.operation_id=?1 " ++
@@ -2785,7 +2785,7 @@ fn groupResultJoins(comptime output: []const u8) []const u8 {
 
 const group_results = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT item.source_item_ordinal AS item_ordinal,coalesce(tool_call.item_kind=3,0) AS is_call,source.output_item_count AS items,tool_call.call_ordinal," ++
+    .sql = "SELECT item.source_item_ordinal AS item_ordinal,coalesce(tool_call.item_kind,3)=3 AS is_call,source.output_item_count AS items,tool_call.call_ordinal," ++
         served_consistent_sql ++ " AS served_consistent," ++ content_domain.Field.columns("call_id", "tool_call.call_id_content_id") ++ "," ++ pageBytesSql("call_id", "call_id_bytes") ++ "," ++
         content_domain.Field.columns("output", output_reference) ++ "," ++ pageBytesSql("output", "output_bytes") ++ ",action.action_id IS NULL AS action_gone " ++
         "FROM model_call current " ++

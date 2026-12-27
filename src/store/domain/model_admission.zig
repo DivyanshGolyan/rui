@@ -1062,9 +1062,8 @@ const pressure_pending = rsql.Read(.{
 });
 const pressure_history = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT e.session_position AS position," ++ content_domain.Field.columns("c", content_domain.entryContentSql("e", "item")) ++ ",(e.entry_kind=1 AND e.source_admission_id<=?3) AS eligible " ++
-        "FROM conversation_entry e LEFT JOIN model_output_item item ON item.operation_id=e.source_operation_id AND item.item_ordinal=e.source_item_ordinal " ++
-        content_domain.Field.join("c", content_domain.entryContentSql("e", "item")) ++
+    .sql = "SELECT e.session_position AS position," ++ content_domain.Field.columns("c", "e.content_id") ++ ",(e.entry_kind=1 AND e.source_admission_id<=?3) AS eligible " ++
+        "FROM conversation_entry e " ++ content_domain.Field.join("c", "e.content_id") ++
         "WHERE e.session_ref=?1 AND e.session_position>?2 AND e.session_position<?4 AND e.entry_kind IN (1,2,3,4,5) ORDER BY e.session_position LIMIT 16",
     .Args = struct { session: []const u8, after: u64, cutoff: u64, boundary: u64 },
     .Row = PressurePart,

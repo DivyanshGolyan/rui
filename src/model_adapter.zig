@@ -6628,7 +6628,7 @@ test "historical accepted assistant output a database team deleted or moved read
     const sqlite = store.testingSqlite;
     const OutputMetadataWriter = output_format.OutputMetadataWriter;
     const Incompatibility = enum { none, model };
-    for ([_]struct { fault: ?[:0]const u8 = null, incompatible: Incompatibility = .none, tied_owners: bool = false, entries_stay: bool = false, failure: ?anyerror = error.SessionDamaged }{
+    for ([_]struct { fault: ?[:0]const u8 = null, incompatible: Incompatibility = .none, tied_owners: bool = false, entries_stay: bool = false, served: ?[2]usize = null, failure: ?anyerror = error.SessionDamaged }{
         .{ .tied_owners = true, .fault = "DELETE FROM model_output_item WHERE operation_id=(SELECT max(operation_id) FROM model_output_item)", .failure = null },
         .{ .tied_owners = true, .fault = "UPDATE model_call SET output_item_count=output_item_count+1 WHERE operation_id=(SELECT max(operation_id) FROM model_output_item)", .failure = null },
         .{ .tied_owners = true, .fault = "UPDATE model_call SET output_item_count=output_item_count-1 WHERE operation_id=(SELECT max(operation_id) FROM model_output_item)", .failure = null },
@@ -6644,10 +6644,10 @@ test "historical accepted assistant output a database team deleted or moved read
         .{ .fault = "UPDATE conversation_entry SET source_item_ordinal=source_item_ordinal+10 WHERE entry_kind IN (3,6); " ++
             "UPDATE conversation_entry SET source_item_ordinal=11-source_item_ordinal WHERE entry_kind IN (3,6)" },
         .{ .fault = "DELETE FROM model_output_item", .failure = null },
-        .{ .fault = "DELETE FROM model_output_item", .entries_stay = true, .failure = null },
-        .{ .fault = "DELETE FROM model_output_item WHERE item_ordinal=0", .entries_stay = true, .failure = null },
-        .{ .fault = "DELETE FROM model_output_item WHERE item_ordinal=1", .entries_stay = true, .failure = null },
-        .{ .fault = "UPDATE conversation_entry SET item_kind=1,item_attempt_ordinal=item_attempt_ordinal+1,item_extras_content_id=NULL WHERE entry_kind IN (3,6)", .failure = null },
+        .{ .fault = "DELETE FROM model_output_item", .entries_stay = true, .served = .{ 0, 0 }, .failure = null },
+        .{ .fault = "DELETE FROM model_output_item WHERE item_ordinal=0", .entries_stay = true, .served = .{ 0, 1 }, .failure = null },
+        .{ .fault = "DELETE FROM model_output_item WHERE item_ordinal=1", .entries_stay = true, .served = .{ 1, 0 }, .failure = null },
+        .{ .fault = "UPDATE conversation_entry SET item_kind=1,item_attempt_ordinal=item_attempt_ordinal+1,item_extras_content_id=NULL WHERE entry_kind IN (3,6)", .served = .{ 1, 1 }, .failure = null },
         .{ .fault = "DELETE FROM model_output_item WHERE item_ordinal=1", .failure = null },
         .{ .fault = "UPDATE model_output_item SET item_ordinal=9 WHERE item_ordinal=1" },
         .{ .fault = "UPDATE model_output_item SET session_position=session_position+100 WHERE item_ordinal=1; " ++
@@ -6751,8 +6751,15 @@ test "historical accepted assistant output a database team deleted or moved read
                     break;
                 },
                 .prepared => |request| {
-                    request.deinit(std.testing.io, preparation.writer.budget);
+                    defer request.deinit(std.testing.io, preparation.writer.budget);
                     if (case.failure != null) return error.MissingCorruptionFailure;
+                    const served = case.served orelse break;
+                    const bytes = try std.testing.allocator.alloc(u8, @intCast(request.length));
+                    defer std.testing.allocator.free(bytes);
+                    try std.testing.expectEqual(bytes.len, try request.file.readPositionalAll(std.testing.io, bytes, 0));
+                    for ([_][]const u8{ "\"encrypted_content\":\"opaque\"", "\"text\":\"answer\"" }, served) |item, count| {
+                        try std.testing.expectEqual(count, std.mem.count(u8, bytes, item));
+                    }
                     break;
                 },
             }
