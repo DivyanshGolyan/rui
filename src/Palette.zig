@@ -35,6 +35,8 @@ pub const Presentation = struct {
 };
 
 pub fn present(self: *Self, frame: Presentation) void {
+    self.hover.targets = &.{};
+    if (frame.frame == .ranked) self.menu.drew(0, frame.frame);
     const caps = frame.caps;
     self.caps = caps;
     self.max_height = frame.max_height;
@@ -76,24 +78,6 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
 
 const Ink = struct { style: vaxis.Style, matched: vaxis.Style };
 
-const Layout = struct {
-    panel: Hover.Rect,
-    content: Hover.Rect,
-
-    fn of(width: u16, height: u16, rows: usize) ?Layout {
-        if (width <= 2 or height == 0 or rows == 0) return null;
-        const body: u16 = @intCast(@min(rows, height));
-        return .{
-            .panel = .{ .row = 0, .width = width, .height = body },
-            .content = .{ .row = 0, .col = 0, .width = width, .height = body },
-        };
-    }
-
-    fn row(self: Layout, index: usize) Hover.Rect {
-        return .{ .row = self.content.row + @as(i17, @intCast(index)), .col = self.content.col, .width = self.content.width };
-    }
-};
-
 fn rowInk(self: *const Self, look: lit.Look, selected: Ink) Ink {
     return switch (look) {
         .cursor => selected,
@@ -106,61 +90,64 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const self: *Self = @ptrCast(@alignCast(raw));
     self.hover.targets = &.{};
     const frame = self.frame.?;
+    const surface = try self.paint(ctx, frame);
+    self.menu.drew(surface.size.height, frame);
+    return surface;
+}
+
+fn paint(self: *Self, ctx: vxfw.DrawContext, frame: slash_menu.Frame) std.mem.Allocator.Error!vxfw.Surface {
     const rows = switch (frame) {
         .ranked => |shown| shown.rows(),
         .waiting => |pending| pending.rows,
     };
-    const layout = Layout.of(ctx.max.width.?, @min(self.max_height, ctx.max.height.?), rows);
-    self.menu.drew(if (layout) |placed| placed.panel.height else 0, frame);
-    const placed = layout orelse return .empty(self.widget());
-    const width = placed.panel.width;
-    const height = placed.panel.height;
+    const width = ctx.max.width.?;
+    const bounds = RowInset.bounds(width);
+    const height: u16 = if (bounds.width() == 0) 0 else @intCast(@min(rows, self.max_height, ctx.max.height.?));
+    if (height == 0) return .empty(self.widget());
     const surface = try vxfw.Surface.init(ctx.cell_arena, self.widget(), .{ .width = width, .height = height });
     @memset(surface.buffer, .{ .style = self.style });
     var screen: vaxis.Screen = undefined;
     const window = surface.window(ctx.withWidthMethod(self.caps.width), &screen);
-    const body = window.child(.{ .x_off = @intCast(placed.content.col), .y_off = @intCast(placed.content.row), .width = placed.content.width, .height = placed.content.height });
-    const bounds = RowInset.bounds(placed.content.width);
+    const content = window.child(.{ .x_off = bounds.start, .width = bounds.width() });
     const list, const highlight = switch (frame) {
         .ranked => |shown| .{ @as(*const commands.List, &shown.list), shown.highlight },
         .waiting => |pending| if (pending.preview) |preview| .{ &preview.list, preview.highlight } else {
             const text = glyphs.text(self.caps.unicode, "Loading skills…");
-            _ = body.child(.{ .x_off = @intCast(bounds.start), .width = bounds.width(), .height = 1 }).printSegment(.{ .text = text, .style = self.quiet }, .{ .wrap = .none });
+            _ = content.child(.{ .height = 1 }).printSegment(.{ .text = text, .style = self.quiet }, .{ .wrap = .none });
             return surface;
         },
     };
     const interactive = frame == .ranked and self.on_select != null;
-    const count = commands.named(list.count, placed.content.height);
-    const first = list.firstShown(highlight, placed.content.height);
-    self.first = first;
+    const count = commands.named(list.count, height);
+    const first = list.firstShown(highlight, height);
     const targets = try ctx.arena.alloc(Hover.Rect, if (interactive) count else 0);
-    for (targets, 0..) |*rect, index| rect.* = placed.row(index);
-    self.hover.targets = targets;
-    const description_column = descriptionColumn(list, bounds.width(), self.caps.width);
+    const description_column = descriptionColumn(list, content.width, self.caps.width);
     const selected_style = widget_style.of(self.caps, .{ .background = .selection });
     const selected_matched = widget_style.of(self.caps, .{ .bold = true, .background = .selection });
-    for (list.shown()[first..][0..count], first..) |entry, index| {
-        const rect = placed.row(index - first);
-        const look = lit.row(.{ .live = .{ .cursor = if (index == highlight) .enter else .none, .hovered = interactive and self.hover.contains(rect) } });
+    for (list.shown()[first..][0..count], 0..) |entry, row| {
+        const rect: Hover.Rect = .{ .row = @intCast(row), .width = width };
+        if (interactive) targets[row] = rect;
+        const look = lit.row(.{ .live = .{ .cursor = if (first + row == highlight) .enter else .none, .hovered = interactive and self.hover.contains(rect) } });
         const ink = self.rowInk(look, .{ .style = selected_style, .matched = selected_matched });
-        const start = @as(usize, @intCast(rect.row)) * width + @as(usize, @intCast(rect.col));
-        if (look == .cursor or look == .hover) @memset(surface.buffer[start..][0..rect.width], .{ .style = ink.style });
-        const line = body.child(.{ .x_off = @intCast(bounds.start), .y_off = @intCast(index - first), .width = bounds.width(), .height = 1 });
+        if (look == .cursor or look == .hover) @memset(surface.buffer[row * width ..][0..rect.width], .{ .style = ink.style });
+        const line = content.child(.{ .y_off = rect.row, .height = 1 });
         const name_width = line.gwidth(entry.shown);
-        const cut = text_cut.fit(entry.shown, bounds.width(), .head, .of(self.caps.unicode), self.caps.width);
+        const cut = text_cut.fit(entry.shown, line.width, .head, .of(self.caps.unicode), self.caps.width);
         try printMarks(ctx.arena, line, try cut.text(ctx.arena), cut.kept.len, entry.matches.name, ink.style, ink.matched);
         const column = @max(description_column, @as(usize, name_width) + description_gap);
-        if (entry.description.len != 0 and column < bounds.width()) {
+        if (entry.description.len != 0 and column < line.width) {
             const source_span: ?overview.ByteSpan = if (entry.matches.description) |mark| .{ .start = mark.start, .len = mark.len } else null;
-            const fitted = try overview.fittedMarked(ctx.arena, self.caps, entry.description, bounds.width() - column, .head, source_span);
+            const fitted = try overview.fittedMarked(ctx.arena, self.caps, entry.description, line.width - column, .head, source_span);
             const span: ?commands.Span = if (fitted.span) |mark| .{ .start = mark.start, .len = mark.len } else null;
             printMarked(line.child(.{ .x_off = @intCast(column) }), fitted.piece.bytes, span, ink.style, ink.matched);
         }
     }
-    if (count < list.count and count < placed.content.height) {
+    if (count < list.count and count < height) {
         const label = try std.fmt.allocPrint(ctx.arena, commands.more, .{list.count - count});
-        _ = body.child(.{ .x_off = @intCast(bounds.start), .y_off = @intCast(count), .width = bounds.width(), .height = 1 }).printSegment(.{ .text = label, .style = self.quiet }, .{ .wrap = .none });
+        _ = content.child(.{ .y_off = @intCast(count), .height = 1 }).printSegment(.{ .text = label, .style = self.quiet }, .{ .wrap = .none });
     }
+    self.first = first;
+    self.hover.targets = targets;
     return surface;
 }
 
