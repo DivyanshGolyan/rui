@@ -252,41 +252,6 @@ func TestRuiSubmitUsesTheAgentSessionAndTimes(t *testing.T) {
 	}
 }
 
-func TestRuiReadyIsTakenBeforeTheSlotWait(t *testing.T) {
-	host := newRuiHost(t, accepted)
-	c := NewRui(ruiTestConfig(host.socket))
-	if err := c.Open(0, 1); err != nil {
-		t.Fatal(err)
-	}
-	slots := c.(*rui).slots
-	for range ruiClients {
-		slots <- struct{}{}
-	}
-	ch := make(chan Outcome, 1)
-	before := clock.Now()
-	c.Submit(0, 1, "hello", func(o Outcome) { ch <- o })
-	time.Sleep(20 * time.Millisecond)
-	released := clock.Now()
-	for range ruiClients {
-		<-slots
-	}
-	o := awaitRuiOutcome(t, ch)
-
-	if o.Err != "" {
-		t.Fatalf("Err = %q, want none", o.Err)
-	}
-	if o.ReadyNs < before || o.ReadyNs >= released {
-		t.Errorf("ReadyNs = %d, want in [%d, %d): taken before the wait for a slot", o.ReadyNs, before, released)
-	}
-	if o.SubmittedNs < released || o.SubmittedNs > o.AcceptedNs {
-		t.Errorf("SubmittedNs = %d, AcceptedNs = %d, want SubmittedNs at or after %d, at or before AcceptedNs",
-			o.SubmittedNs, o.AcceptedNs, released)
-	}
-	if err := c.Close(); err != nil {
-		t.Errorf("Close = %v", err)
-	}
-}
-
 func TestRuiRefusedRequestsFail(t *testing.T) {
 	cases := []struct {
 		name  string
@@ -329,42 +294,41 @@ func TestRuiRefusedRequestsFail(t *testing.T) {
 	}
 }
 
-func TestRuiHoldsAtMost32Requests(t *testing.T) {
-	host := newRuiHost(t, func(req ruiRequest) ruiReply {
-		time.Sleep(20 * time.Millisecond)
-		return accepted(req)
-	})
-	c := NewRui(ruiTestConfig(host.socket))
-	if err := c.Open(0, 1); err != nil {
-		t.Fatal(err)
-	}
-
-	const n = 100
-	outcomes := make(chan Outcome, n)
-	for turn := range n {
-		c.Submit(0, turn, "hello", func(o Outcome) { outcomes <- o })
-	}
-	for range n {
-		if o := awaitRuiOutcome(t, outcomes); o.Err != "" {
-			t.Errorf("turn %d: %s", o.Turn, o.Err)
-		}
-	}
-	if got := host.maxHeldAtOnce(); got > ruiClients || got < 2 {
-		t.Errorf("most requests held at once = %d, want between 2 and %d", got, ruiClients)
-	}
-	if err := c.Close(); err != nil {
-		t.Errorf("Close = %v", err)
-	}
-}
-
 func contains(s, sub string) bool {
 	return bytes.Contains([]byte(s), []byte(sub))
+}
+
+func TestRuiConfigurationStopsOnRejection(t *testing.T) {
+	const agents = 512
+	arrivals := make(chan struct{}, agents)
+	reject := make(chan struct{})
+	host := newRuiHost(t, func(req ruiRequest) ruiReply {
+		arrivals <- struct{}{}
+		<-reject
+		return ruiReply{400, `{"error":"declined"}`}
+	})
+	c := NewRui(ruiTestConfig(host.socket))
+	opened := make(chan error, 1)
+	go func() { opened <- c.Open(0, agents) }()
+	for range 32 {
+		<-arrivals
+	}
+	close(reject)
+	if err := <-opened; err == nil || !contains(err.Error(), "declined") {
+		t.Errorf("Open returned %v", err)
+	}
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got := len(host.requests()); got != 32 || host.maxHeldAtOnce() != 32 {
+		t.Errorf("Host received %d requests, held %d concurrently, want only the first 32", got, host.maxHeldAtOnce())
+	}
 }
 
 func TestRuiCloseSettlesActiveAndQueuedMessages(t *testing.T) {
 	for _, abort := range []bool{false, true} {
 		t.Run(fmt.Sprintf("abort=%t", abort), func(t *testing.T) {
-			const n = ruiClients + 1
+			const capacity, n = 32, 100
 			arrived := make(chan struct{}, n)
 			gate := make(chan struct{})
 			release := sync.OnceFunc(func() { close(gate) })
@@ -382,18 +346,22 @@ func TestRuiCloseSettlesActiveAndQueuedMessages(t *testing.T) {
 			}
 			out := make(chan Outcome, n)
 			submit := func(turn int) { c.Submit(0, turn, "hello", func(o Outcome) { out <- o }) }
-			for turn := range ruiClients {
+			for turn := range capacity {
 				submit(turn)
 			}
-			for range ruiClients {
+			for range capacity {
 				<-arrived
 			}
-			submit(ruiClients)
+			before := clock.Now()
+			for turn := capacity; turn < n; turn++ {
+				submit(turn)
+			}
 			if abort {
 				if err := c.Close(); err != nil || len(out) != n {
 					t.Errorf("Close returned %v with %d of %d outcomes", err, len(out), n)
 				}
 			}
+			released := clock.Now()
 			release()
 			seen := map[int]bool{}
 			for range n {
@@ -402,8 +370,17 @@ func TestRuiCloseSettlesActiveAndQueuedMessages(t *testing.T) {
 					t.Errorf("unexpected outcome %+v", o)
 				}
 				seen[o.Turn] = true
-				if abort && o.Turn == ruiClients && o.SubmittedNs != 0 {
+				if o.Turn < capacity {
+					continue
+				}
+				if o.ReadyNs < before || o.ReadyNs >= released {
+					t.Errorf("ready at %d, want between %d and %d", o.ReadyNs, before, released)
+				}
+				if abort && o.SubmittedNs != 0 {
 					t.Errorf("queued message dispatched at %d after close", o.SubmittedNs)
+				}
+				if !abort && (o.SubmittedNs < released || o.AcceptedNs < o.SubmittedNs) {
+					t.Errorf("released at %d, unexpected dispatch times %+v", released, o)
 				}
 			}
 			if !abort {
@@ -411,8 +388,12 @@ func TestRuiCloseSettlesActiveAndQueuedMessages(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if (len(arrived) == 0) != abort || len(out) != 0 {
-				t.Errorf("extra Host requests %d, extra outcomes %d", len(arrived), len(out))
+			want := n - capacity
+			if abort {
+				want = 0
+			}
+			if len(arrived) != want || host.maxHeldAtOnce() != capacity || len(out) != 0 {
+				t.Errorf("later Host requests %d, want %d, maximum held %d, extra outcomes %d", len(arrived), want, host.maxHeldAtOnce(), len(out))
 			}
 		})
 	}
