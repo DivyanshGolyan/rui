@@ -358,6 +358,18 @@ class TerminalProcessTest(unittest.TestCase):
         outside.view.cursor.y = 3
         self.assertFalse(outside.draft("kept", 4), "the cursor on the bottom rule is not in the composer")
 
+    def test_committed_graphemes_set_the_draft_edges_and_caret(self):
+        for prefix, column in (("", 2), ("👩‍🚀" * 20 + "│", 43)):
+            for glyph in ("🚀", "👩‍🚀", "👍🏽"):
+                with self.subTest(prefix=prefix, glyph=glyph):
+                    capture = ScreenCapture(90, 4)
+                    self.addCleanup(capture.free)
+                    rows = ["╭" + "─" * 28 + "╮", "│ " + glyph + " " * 25 + "│", "╰" + "─" * 28 + "╯"]
+                    screen = "\r\n".join(prefix + row for row in rows)
+                    for shift in (-1, 1, 0):
+                        capture.feed(f"\x1b[?2027h\x1b[?2026h\x1b[H{screen}\x1b[2;{column + 3 + shift}H\x1b[?2026l".encode())
+                        self.assertEqual(capture.draft(glyph, 2), shift == 0)
+
     def test_empty_composer_accepts_placeholder_in_the_focused_pane(self):
         from terminal_screen import composer_drawing, composer_empty
 

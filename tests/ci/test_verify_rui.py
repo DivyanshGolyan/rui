@@ -538,35 +538,98 @@ class SubmissionTest(RecordedRun):
                        "text": {"state": "value", "value": "hello physical"}}
         self.answer = 'Fixture answer 8: received "hello physical"'
         self.target = "a6hzpf"
-        self.provider(7, "earlier")
+        self.provider(7, "earlier", 7)
 
-    def provider(self, n, text):
+    def provider(self, n, text, received):
         from model_fixture import model_instructions
         prompt = model_instructions(self.run.project, store=self.run.store, session=self.target, model="gpt-5.5")
         body = self.run.evidence / "provider" / f"request-{n:04d}.json"
         body.parent.mkdir(exist_ok=True)
         body.write_text(json.dumps({"instructions": prompt}))
-        self.append(self.run.evidence / "provider.jsonl", {"n": n, "t_ns": n, "kind": "echo", "user_text": text})
+        self.append(self.run.evidence / "provider.jsonl", {"n": n, "t_ns": received, "kind": "echo", "user_text": text})
 
-    def draw(self, gen, feed, draft="", *, late=False, caret=None):
-        rows = feed.splitlines() + drawn_composer(draft.split("\n"), width=70)
+    def draw(self, gen, feed, draft="", *, late=False, caret=None, width=70, marker=""):
+        rows = feed.splitlines() + drawn_composer(draft.split("\n"), width=width)
+        if marker:
+            start = (width - len(marker)) // 2
+            rows[-3] = rows[-3][:start - 1] + " " + marker + " " + rows[-3][start + len(marker) + 1:]
         if caret is None:
             caret = cell_width(draft.split("\n")[-1])
         self.append(self.root / "reply" if late else self.log, {
             "gen": gen, "t_ns": 10 * gen, "screen": "\n".join(rows), "cursor": [2 + caret, len(rows) - 2]})
 
-    def enter(self, session="a6hzpf"):
+    def enter(self, session="a6hzpf", *, received=None):
         grader = self.module["Grader"](self.run, self.module["FrameReader"](self.term), session, time.monotonic() + 5)
-        self.append(self.term / "input.jsonl", {"text": "\r", "hex": "0d", "t_ns": 11})
+        when = grader.reader.last["t_ns"] + 1 if grader.reader.last else 1
+        self.append(self.term / "input.jsonl", {"text": "\r", "hex": "0d", "t_ns": when})
         (self.root / "list").write_text('["old", "new"]')
         (self.requests / "new.json").write_text(json.dumps(self.record))
         text = self.record["text"]["value"]
-        self.provider(8, text)
+        self.provider(8, text, when + 1 if received is None else received)
         observation = {"state": "completed", "kind": "message", "target": session, "result": {"status": "completed"},
                        "input": {"type": "text", "bytes": str(len(text.encode()))}}
         (self.root / "inspect").write_text(json.dumps({"key": "new", "observation": observation}))
         (self.root / "read-result").write_text(self.answer)
         return grader
+
+    def test_repaint_cannot_confirm_a_receipt_before_the_draft_or_enter(self):
+        text = "hello physical"
+        (self.term / "term.json").write_text(json.dumps({"session": "approve"}))
+        self.draw(3, "", text)
+        self.enter(received=10)
+        self.draw(4, text + "\n\n" + self.answer)
+        (self.term / "exit.json").write_text("{}")
+        path = self.run.evidence / "provider.jsonl"
+        records = self.module["read_jsonl"](path)
+        for when, passed in ((10, False), (30, False), (31, False), (32, True), (41, False)):
+            with self.subTest(received=when):
+                records[-1]["t_ns"] = when
+                path.write_text("".join(json.dumps(record) + "\n" for record in records))
+                proof = self.wait(3, "--submission", text, '["old"]', "1", success=passed)
+                if passed:
+                    self.assertEqual(proof["gen"], 4)
+
+    def test_only_the_live_copy_of_a_turn_can_confirm_submission(self):
+        self.draw(1, "", "hello physical")
+        grader = self.enter()
+        turn = "hello physical\n\n" + self.answer
+        self.draw(2, turn, marker="↓")
+        self.draw(3, turn, marker="↓ 12 new")
+        self.draw(4, "↓ 12 new\n\n" + turn)
+        (self.term / "exit.json").write_text("{}")
+        passed, facts = grader.submit()
+        self.assertTrue(passed, facts)
+        self.assertEqual(facts["gen"], 4)
+
+    @unittest.skipUnless(os.environ.get("RUI_TEST_VERIFY_RENDER"), "screen renderer not selected")
+    def test_complete_draft_follows_visual_rows_at_each_width(self):
+        self.run.rui.with_name("rui-verify-render").symlink_to(os.environ["RUI_TEST_VERIFY_RENDER"])
+        text = "hello\n\n  " + "a" * 43 + " "
+        wrapped = "hello\n\n  " + "a" * 38 + "\naaaaa "
+        self.draw(1, "", wrapped, width=44, caret=5)
+        self.draw(2, "", wrapped.replace("\n\n", "\n"), width=44)
+        self.draw(3, "", wrapped, width=44)
+        self.draw(4, "", text, width=78)
+        (self.term / "exit.json").write_text("{}")
+        self.assertEqual(self.wait(0, "--draft", text)["gen"], 3)
+        self.assertEqual(self.wait(3, "--draft", text)["gen"], 4)
+
+    @unittest.skipUnless(os.environ.get("RUI_TEST_VERIFY_RENDER"), "screen renderer not selected")
+    def test_rendered_prompt_and_echo_both_require_their_own_content(self):
+        self.run.rui.with_name("rui-verify-render").symlink_to(os.environ["RUI_TEST_VERIFY_RENDER"])
+        text = "Fix `main.py`"
+        self.record["text"]["value"] = text
+        self.answer = 'Fixture answer 8: received "Fix `main.py`"'
+        prompt = " " * 65 + "Fix main.py"
+        reply = 'Fixture answer 8: received "Fix main.py"'
+        self.draw(1, "", text, width=78)
+        grader = self.enter()
+        for gen, (sent, answer) in enumerate(((text, reply), (prompt, self.answer), (prompt, reply)), 2):
+            self.draw(gen, "\n" + sent + "\n\n\n" + answer, width=78)
+        (self.term / "exit.json").write_text("{}")
+        passed, facts = grader.submit(text)
+        self.assertTrue(passed, facts)
+        self.assertEqual(facts["gen"], 4)
 
     def test_draft_distinguishes_placeholder_literal_and_padding_at_the_caret(self):
         self.draw(1, "", PLACEHOLDER, caret=0)
@@ -775,6 +838,60 @@ class SubmissionTest(RecordedRun):
         passed, facts = grader.submit()
         self.assertFalse(passed)
         self.assertIn("provider requests changed", facts["error"])
+
+
+class ScrollTest(RecordedRun):
+    def draw(self, gen, feed, scrolled=False):
+        rows = drawn_composer([""], width=70)
+        if scrolled:
+            rows[0] = rows[0][:33] + " ↓ " + rows[0][36:]
+        self.append(self.log, {"gen": gen, "t_ns": 10 * gen, "cursor": [2, 3],
+                               "screen": "\n".join([*feed, *rows])})
+
+    def send(self, when, data):
+        self.append(self.term / "input.jsonl", {"t_ns": when, "hex": data.hex(), "text": data.decode()})
+
+    def grader(self):
+        return self.module["Grader"](self.run, self.module["FrameReader"](self.term), "a6hzpf", time.monotonic() + 5)
+
+    def test_wheel_requires_reports_in_direction_and_order_around_changed_feed(self):
+        up, down = b"\x1b[<64;12;5M", b"\x1b[<65;12;5M"
+        for first, last, moved, sent, passed in (
+                (up, down, True, 25, True), (b"\x1b[M`**", b"\x1b[Ma**", True, 25, True),
+                (down, up, True, 25, False), (b"\x1b[A", b"\x1b[B", True, 25, False),
+                (b"\x1b[<0;12;5M", down, True, 25, False), (up, down, False, 25, False),
+                (up, down, True, 15, False), (up, b"", True, 25, False)):
+            with self.subTest(first=first, last=last, moved=moved, sent=sent):
+                self.draw(1, "BC")
+                grade = self.grader()
+                self.send(11, first[:3])
+                self.send(12, first[3:])
+                self.draw(2, "AB" if moved else "BC", True)
+                self.send(sent, last)
+                self.draw(3, "BC")
+                ok, facts = grade.tmux_wheel()
+                self.assertEqual(ok, passed, facts)
+
+    def test_plain_page_and_wheel_each_move_into_history_and_return(self):
+        self.draw(1, "BC")
+        keys = self.module["KEYS"]
+        for i, (first, last, enter, leave) in enumerate(((keys["PgUp"] * 2, keys["Esc"], "pgup", "esc"),
+                                                        (keys["SGRWheelUp"], keys["SGRWheelDown"], "wheel_up", "wheel_down"))):
+            gen = 1 + 2 * i
+            grade = self.grader()
+            self.send(gen * 10 + 1, first)
+            self.draw(gen + 1, "AB", True)
+            ok, facts = getattr(grade, enter)()
+            self.assertTrue(ok, facts)
+            grade = self.grader()
+            self.send(gen * 10 + 11, last)
+            self.draw(gen + 2, "BC")
+            ok, facts = getattr(grade, leave)()
+            self.assertTrue(ok, facts)
+        grade = self.grader()
+        self.send(51, keys["Down"])
+        self.draw(6, "BC")
+        self.assertFalse(grade.wheel_down()[0])
 
 
 class CleanupTest(unittest.TestCase):
