@@ -12185,6 +12185,30 @@ fn expectMarkedArchive(state: *view.State, refs: [3]view.Reference, expected: [3
     try std.testing.expectEqual(expected, archived);
 }
 
+test "multi-select anchors Shift-click at a resumed chat even when its list arrives later" {
+    for ([_]bool{ false, true }) |removed| {
+        errdefer std.debug.print("removed after resume {}\n", .{removed});
+        const rig = try Wheel.start(.{ .total = 3, .pins = 1 });
+        defer rig.close();
+        const overview = rig.overview;
+        const refs = [3]view.Reference{ "m00000".*, "m00001".*, "m00002".* };
+        overview.ops.open = openSession;
+        overview.options.open = refs[2];
+        var ctx = rig.context();
+        defer ctx.cmds.deinit(std.testing.allocator);
+        try overview.root.widget().handleEvent(&ctx, .init);
+        _ = try rig.settle();
+        var first = try rig.shown(140, 30);
+        defer first.deinit();
+        for (refs, 0..) |ref, i| try std.testing.expectEqual(ref, shownRow(rig, i));
+        if (removed) try removeThirdChat(overview);
+        var frame = try rig.shown(140, 30);
+        defer frame.deinit();
+        try app_events.mouse(&ctx, frame.surface, try frame.rowPress(&overview.app_sessions, refs[1], .{ .shift = true }));
+        try expectMarkedArchive(&overview.state, refs, .{ false, true, !removed });
+    }
+}
+
 test "multi-select fresh Shift-click after removal starts at the pointed row" {
     try sidebarAfterRemoval(.fresh);
 }
@@ -12222,12 +12246,7 @@ fn sidebarAfterRemoval(gesture: enum { fresh, stale, publishing, keyboard, ctrl 
     try std.testing.expect(!overview.root.input.listFocused());
     try std.testing.expectEqual(refs[2], state.selection().session);
     const mouse = try before.rowPress(&overview.app_sessions, refs[1], .{ .shift = gesture != .ctrl, .ctrl = gesture == .ctrl });
-    const version: view.Token = .{ .instance = @splat(1), .generation = 2 };
-    var removed = try Wheel.chat(2, version);
-    removed.archive_state = .archived;
-    removed.archive_seq = 10;
-    _ = try view.testWalk(state);
-    _ = try overview.event(.{ .list = .{ .page = .{ .rows = &.{.of(&removed)}, .answer = .{ .delta = .changed, .since = version } } } });
+    try removeThirdChat(overview);
     try std.testing.expect(state.selection() == .none);
     var ctx = rig.context();
     defer ctx.cmds.deinit(std.testing.allocator);
@@ -12248,6 +12267,15 @@ fn sidebarAfterRemoval(gesture: enum { fresh, stale, publishing, keyboard, ctrl 
         .fresh, .ctrl => try std.testing.expectEqual(refs[1], state.selection().session),
     }
     try expectMarkedArchive(state, refs, .{ false, gesture == .fresh or gesture == .ctrl, false });
+}
+
+fn removeThirdChat(overview: *Self) !void {
+    const version: view.Token = .{ .instance = @splat(1), .generation = 2 };
+    var removed = try Wheel.chat(2, version);
+    removed.archive_state = .archived;
+    removed.archive_seq = 10;
+    _ = try view.testWalk(&overview.state);
+    _ = try overview.event(.{ .list = .{ .page = .{ .rows = &.{.of(&removed)}, .answer = .{ .delta = .changed, .since = version } } } });
 }
 
 test "multi-select Ctrl and Shift never open or pin, and Shift needs the drawn anchor" {

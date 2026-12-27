@@ -8392,11 +8392,18 @@ fn expectScreenLine(state: *State, line: usize, expected: []const u8) !void {
 }
 
 test "session resume opens its Session through the overview, which then keeps it selected" {
-    var state = try testState();
-    defer testRelease(&state);
-    try expectEffects(&.{ .{ .open = "c3d4e5".* }, .{ .list_models = .list } }, try step(&state, .{ .open = "c3d4e5".* }));
-    _ = try respond(&state, .full, testToken(1), &mixed);
-    try expectSelected(&state, "c3d4e5");
+    for ([_]bool{ false, true }) |attached_first| {
+        var state = try testState();
+        defer testRelease(&state);
+        try expectEffects(&.{ .{ .open = "c3d4e5".* }, .{ .list_models = .list } }, try step(&state, .{ .open = "c3d4e5".* }));
+        if (attached_first) _ = try step(&state, .{ .conversation = "c3d4e5".* });
+        _ = try respond(&state, .full, testToken(1), &mixed);
+        try expectSelected(&state, "c3d4e5");
+        if (!attached_first) {
+            _ = try step(&state, .{ .conversation = "c3d4e5".* });
+            try expectSelected(&state, "c3d4e5");
+        }
+    }
 }
 
 test "a first line read one byte past the kept bound shows it was cut" {
