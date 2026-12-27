@@ -152,6 +152,8 @@ const label_column: Column = .{ .name = "label", .text_role = .content, .type = 
 
 pub const content_chunk_bytes = 128 * 1024;
 
+pub const saved_member_count = "(SELECT count(*) FROM tool_set_member m WHERE m.tool_set_id=tool_set.tool_set_id)";
+
 pub const IssuedIdentity = struct {
     column: []const u8,
     table: []const u8,
@@ -374,7 +376,7 @@ const written_tables = blk: {
             .primary_key = &.{"tool_set_id"},
             .uniques = &.{&.{"digest"}},
             .relation_checks = &.{
-                .{ .name = "members", .rule = r.of("member_count=(SELECT count(*) FROM tool_set_member m WHERE m.tool_set_id=tool_set.tool_set_id)", .{}) },
+                .{ .name = "members", .rule = r.of("member_count=" ++ saved_member_count, .{}) },
             },
         },
         .{
