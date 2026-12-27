@@ -439,7 +439,7 @@ class RecordingTest(unittest.TestCase):
 
     def wait(self, after, marker):
         args = types.SimpleNamespace(run="run", name="term", after=after, marker=marker, composer=False,
-                                     absent="exclude", allow_exit=False, timeout=1, submission=None)
+                                     absent="exclude", allow_exit=False, timeout=1, submission=None, draft=None)
         self.out, self.error = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(self.out), contextlib.redirect_stderr(self.error):
             self.module["cmd_wait"](args)
@@ -532,6 +532,11 @@ class SubmissionTest(unittest.TestCase):
         return subprocess.CompletedProcess(args, 0, value, "")
 
     def provider(self, n, text):
+        from model_fixture import model_instructions
+        prompt = model_instructions(self.run.project, store=self.run.store, session=self.target, model="gpt-5.5")
+        body = self.run.evidence / "provider" / f"request-{n:04d}.json"
+        body.parent.mkdir(exist_ok=True)
+        body.write_text(json.dumps({"instructions": prompt}))
         self.append(self.run.evidence / "provider.jsonl", {"n": n, "t_ns": n, "kind": "echo", "user_text": text})
 
     def draw(self, gen, feed, draft=""):
@@ -641,6 +646,13 @@ class SubmissionTest(unittest.TestCase):
     def test_submit_rejects_a_capture_for_another_session(self):
         self.record["session"] = "k7m2qx"
         grader = self.enter()
+        self.draw(2, "hello physical\n\n" + self.answer)
+        self.assertFalse(grader.submit()[0])
+
+    def test_submit_rejects_provider_text_from_the_other_session(self):
+        self.target = "k7m2qx"
+        grader = self.enter()
+        self.target = "a6hzpf"
         self.draw(2, "hello physical\n\n" + self.answer)
         self.assertFalse(grader.submit()[0])
 
