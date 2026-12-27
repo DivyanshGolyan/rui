@@ -21,8 +21,14 @@ class DependencyManifestTest(unittest.TestCase):
         self.assertEqual(dependency_entries('.{ .name = .sample }'), {})
         self.assertIsNone(dependency_entries('.{ .dependencies = .{'))
 
+    def test_quoted_field_names_refer_to_the_same_entry(self):
+        text = r'.{ .@"dependenc\x69es" = .{ .@"some-lib" = .{ .@"url" = "one" } } }'
+        self.assertEqual(dependency_entries(text), {"some-lib": {"url": '"one"'}})
+        self.assertEqual(repin(text, "some-lib", "url"), text.replace('"one"', '"one-edited"'))
+        self.assertIsNone(dependency_entries(text.replace('"one"', '"one", .url = "two"')))
+
     def test_invalid_dependency_strings_make_the_manifest_unreadable(self):
-        for value in (r'"\b"', r'"\x1"', r'"\u1234"', r'"\u{d800}"', r'"\u{ffffffff}"', '"line\nbreak"'):
+        for value in ('"one" "two"', r'"\b"', r'"\x1"', r'"\u1234"', r'"\u{d800}"', r'"\u{ffffffff}"', '"line\nbreak"'):
             with self.subTest(value=value):
                 self.assertIsNone(dependency_entries('.{ .dependencies = .{ .a = .{ .url = ' + value + ' } } }'))
 

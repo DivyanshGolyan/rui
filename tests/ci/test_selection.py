@@ -2972,7 +2972,7 @@ class LinkedDependencySelectionTest(unittest.TestCase):
         packages = '.dependencies = .{ .sqlite = .{ .hash = "original" } }'
         original = '.{ ' + packages + ' }'
         for field in ('.fingerprint = 0xce12_3163_28c0_bfb1', r'.version = "0.1.\x30"',
-                      r'.version = "0.1.\u{30}"', r'.other = "\x7b,}\""'):
+                      '.name = .@"rui"', '.@"other name" = -1_200', r'.version = "0.1.\u{30}"', r'.other = "\x7b,}\""'):
             with self.subTest(field=field):
                 manifest = '.{ ' + field + ', ' + packages + ' }'
                 self.assertEqual(changed_dependencies(original, manifest), [])
