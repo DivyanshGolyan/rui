@@ -548,8 +548,8 @@ class PrepushTest(unittest.TestCase):
     def test_full_adds_the_unit_compile_and_live_mysql_only_with_a_server(self):
         paths = ["src/store/rsql.zig"]
         default = self.commands(paths)
-        without = dict(prepush.checks(paths, AVAILABLE, "BASE", "full"))
-        with_server = dict(prepush.checks(paths, AVAILABLE, "BASE", "full", mysql=True))
+        without = self.full_plan(paths, 1000)
+        with_server = self.full_plan(paths, 1000, mysql=True)
         for full in (without, with_server):
             focused = {name for name in default if name.startswith("tests/ci:")}
             self.assertEqual(set(full) - set(default), {"tests/ci (CI policy suite)", "generated files", "development selection", "macOS type check", "unfiltered unit compile", "live MySQL"})
@@ -578,7 +578,7 @@ class PrepushTest(unittest.TestCase):
         for path, (live, left) in cases.items():
             with self.subTest(path=path):
                 self.file(path)
-                full = dict(prepush.checks([path], AVAILABLE, "BASE", "full", mysql=True))
+                full = self.full_plan([path], 1000, mysql=True)
                 command = full.get("live MySQL")
                 self.assertEqual(command and command[4:-2], live)
                 skipped = full.get("live, CI only")

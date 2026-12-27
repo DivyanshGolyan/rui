@@ -222,7 +222,20 @@ class NeedsMySQL(NamedTuple):
     sqlite: bool
 
 
+class PolicyTest(NamedTuple):
+    module: str
+    test: str
+
+
+class FixtureTarget(NamedTuple):
+    target: str
+
+
 def red_record(name, command):
+    if isinstance(command, PolicyTest):
+        return {"name": name, "module": command.module, "test": command.test}
+    if isinstance(command, FixtureTarget):
+        return {"name": name, "fixture": command.target}
     if isinstance(command, NeedsMySQL):
         return {"name": name, "mysql": command.command, "sqlite": command.sqlite}
     if isinstance(command, Skipped):
@@ -230,23 +243,49 @@ def red_record(name, command):
     return {"name": name, "command": command}
 
 
+def cached_command(item):
+    if "module" in item:
+        return PolicyTest(item["module"], item["test"])
+    if "fixture" in item:
+        return FixtureTarget(item["fixture"])
+    if "mysql" in item:
+        return NeedsMySQL(item["mysql"], item["sqlite"])
+    if "skipped" in item:
+        return Skipped(item["skipped"])
+    return item["command"]
+
+
 FIXTURE_LANE = "prepush"
+POLICY_DISCOVERY = ("-m", "unittest", "discover", "-s", "tests/ci")
+UNFILTERED_FIXTURES = FIXTURES.keys() | {
+    gate for row in build_files.unit_root_rows() if "partition" in row
+    for gate, part in row["owners"] if part == "all"
+}
 
 
-def as_fixture_user(command, euid=None):
-    euid = os.geteuid() if euid is None else euid
-    if euid != 0 or command[:3] != ["zig", "build", "-j1"] or command[3] not in FIXTURES:
-        return command
-    return [str(ROOT / fixture_user.COMMAND), FIXTURE_LANE, "--ref", "HEAD", "--", *command]
-
-
-def policy_unittest(euid=None):
-    euid = os.geteuid() if euid is None else euid
+def fixture_prefix(euid, keep=()):
     if euid != 0:
-        pythonpath = os.pathsep.join(filter(None, (str(ROOT / "tests/integration"), os.environ.get("PYTHONPATH"))))
-        return ["env", f"PYTHONPATH={pythonpath}", sys.executable, "-B", "-m", "unittest", "discover", "-s", "tests/ci"]
-    return [str(ROOT / fixture_user.COMMAND), FIXTURE_LANE, "--ref", "HEAD", "--",
-            "env", "PYTHONPATH=tests/integration", "python3", "-B", "-m", "unittest", "discover", "-s", "tests/ci"]
+        return []
+    options = [arg for name in keep for arg in ("--keep", name)]
+    return [str(ROOT / fixture_user.COMMAND), FIXTURE_LANE, "--ref", "HEAD", *options, "--"]
+
+
+def policy_python(euid, pythonpath=None):
+    lane = fixture_prefix(euid)
+    if lane:
+        return [*lane, "env", "PYTHONPATH=tests/integration", "python3", "-B"]
+    pythonpath = os.pathsep.join(filter(None, (str(ROOT / "tests/integration"), pythonpath)))
+    return ["env", f"PYTHONPATH={pythonpath}", sys.executable, "-B"]
+
+
+def unfiltered_build(targets, euid, *options, engine=None):
+    command = ["zig", "build", *options, *targets, "--summary", "line"]
+    if engine:
+        command = ["env", f"{live_engines.REQUIRE}={engine}", *command]
+    if UNFILTERED_FIXTURES.isdisjoint(targets):
+        return command
+    keep = live_engines.ENGINES[engine] if engine else ()
+    return [*fixture_prefix(euid, keep), *command]
 
 
 def red_scope(planned, mode):
@@ -258,9 +297,14 @@ def red_scope(planned, mode):
 
 
 def local_red_checks(planned, mysql, euid=None):
+    euid = os.geteuid() if euid is None else euid
     for name, command in planned:
-        if not isinstance(command, NeedsMySQL):
-            yield name, command if isinstance(command, Skipped) else as_fixture_user(command, euid)
+        if isinstance(command, PolicyTest):
+            yield name, [*policy_python(euid), *POLICY_DISCOVERY, "-p", f"{command.module}.py", "-k", command.test]
+        elif isinstance(command, FixtureTarget):
+            yield name, unfiltered_build([command.target], euid, "-j1")
+        elif not isinstance(command, NeedsMySQL):
+            yield name, command
         elif mysql:
             yield name, ["env", f"{live_engines.REQUIRE}=mysql", *command.command]
         else:
@@ -350,8 +394,7 @@ def red_command(job, cause, available, *, compile_targets=(), graph=None):
         module, _, test = cause.python_test.partition(".")
         if f"tests/ci/{module}.py" not in cause.paths:
             return Skipped("unittest is not a tests/ci module")
-        return ["env", f"PYTHONPATH={ROOT / 'tests/integration'}", sys.executable, "-B", "-m", "unittest",
-                "discover", "-s", "tests/ci", "-p", f"{module}.py", "-k", test]
+        return PolicyTest(module, test)
     candidates = {target for target, (scripts, _, _) in FIXTURES.items()
                   if target in available and any(path in scripts for path in cause.paths)}
     selected = candidates.intersection(targets)
@@ -366,7 +409,7 @@ def red_command(job, cause, available, *, compile_targets=(), graph=None):
         return Skipped("Upgrade requires an exclusive ordinary hosted runner UID")
     if target in (graph or tree_graph()).live_mysql or any("mysql" in path for path in cause.paths):
         return Skipped("fixture requires CI's live MySQL server")
-    return [*zig, target, "--summary", "line"]
+    return FixtureTarget(target)
 
 
 def red_revision():
@@ -450,9 +493,7 @@ def remote_red(repository, ref, head, revision, available):
     except (OSError, ValueError):
         saved = {}
     if saved.get("identity") == identity:
-        return identity, [(item["name"], NeedsMySQL(item["mysql"], item["sqlite"]) if "mysql" in item
-                          else Skipped(item["skipped"]) if "skipped" in item else item["command"])
-                          for item in saved["checks"]]
+        return identity, [(item["name"], cached_command(item)) for item in saved["checks"]]
     derived, logs = [], {}
     def log_of(job):
         if job["id"] not in logs:
@@ -573,14 +614,14 @@ def checks(paths, available, base, mode="default", mysql=False, reach=None, whic
                                     "-Dtest-filter=functional cores stay within the core boundary"]
     if mode == "full" and generation.intersection(paths):
         yield "generated files", [sys.executable, "-B", "tests/ci/prepush.py", "--regenerate"]
-    pythonpath = os.pathsep.join(filter(None, (str(ROOT / "tests/integration"), os.environ.get("PYTHONPATH"))))
+    euid = os.geteuid()
+    policy = policy_python(euid, os.environ.get("PYTHONPATH"))
     if mode == "full":
         skips = select(paths, "development", available)["policy_skips"]
-        yield "tests/ci (CI policy suite)", ["env", f"PYTHONPATH={pythonpath}", sys.executable, "-B",
-                                             "tests/ci/policy_suite.py", "--skips", json.dumps(skips)]
+        yield "tests/ci (CI policy suite)", [*policy, "tests/ci/policy_suite.py", "--skips", json.dumps(skips)]
     else:
         for module, filters in sorted(policy_tests(paths).items()):
-            command = [*policy_unittest(), "-p", module]
+            command = [*policy, *POLICY_DISCOVERY, "-p", module]
             if "*" not in filters:
                 for test in sorted(filters):
                     command.extend(["-k", test])
@@ -606,7 +647,7 @@ def checks(paths, available, base, mode="default", mysql=False, reach=None, whic
     if deep_modules:
         targets = [target for target in targets if target != "deep-modules"]
     if targets:
-        yield "development selection", ["zig", "build", *targets, "--summary", "line"]
+        yield "development selection", unfiltered_build(targets, euid)
     zig_inputs = [path for path in paths if path.endswith((".zig", ".zon"))]
     if zig_inputs and select(zig_inputs, "review", available)["targets"]:
         yield "macOS type check", ["zig", "build", "typecheck-macos", "--summary", "line"]
@@ -615,7 +656,7 @@ def checks(paths, available, base, mode="default", mysql=False, reach=None, whic
     reads_mysql = LIVE_MYSQL_DIALECT_TARGETS | set(development["mysql_suites"])
     live = sorted({root for root, _ in development["live_needs"] if root in reads_mysql})
     if live and mysql:
-        yield "live MySQL", ["env", f"{live_engines.REQUIRE}=mysql", "zig", "build", *live, "--summary", "line"]
+        yield "live MySQL", unfiltered_build(live, euid, engine="mysql")
     elif live:
         yield "live MySQL", Skipped(f"no reachable MySQL in {live_engines.MYSQL_SOCKET} and "
                                     f"{live_engines.MYSQL_ROOT_PASSWORD}, so CI runs {' '.join(live)}")
