@@ -89,10 +89,11 @@ pub fn inFlight(self: *const Connection) u32 {
     } else 0;
 }
 
-pub fn maxStreams(self: *const Connection) u32 {
-    return if (self.session) |*session| switch (session.*) {
+pub fn readyLimit(self: *const Connection) ?u32 {
+    if (self.state != .ready) return null;
+    return switch ((&self.session.?).*) {
         inline else => |*s| s.maxStreams(),
-    } else 0;
+    };
 }
 
 pub fn settingUp(self: *const Connection) bool {
@@ -109,16 +110,8 @@ pub fn tlsPending(self: *const Connection) bool {
 }
 
 pub fn hasRoom(self: *const Connection) bool {
-    return self.state == .ready and self.inFlight() < self.maxStreams();
-}
-
-pub fn view(self: *const Connection) policy.ConnectionView {
-    return .{
-        .ready = self.state == .ready or self.state == .draining,
-        .draining = self.state == .draining,
-        .streams = self.inFlight(),
-        .peer_max_streams = self.maxStreams(),
-    };
+    const limit = self.readyLimit() orelse return false;
+    return self.inFlight() < limit;
 }
 
 pub fn register(self: *Connection, pollfds: []std.c.pollfd, used: usize) usize {
