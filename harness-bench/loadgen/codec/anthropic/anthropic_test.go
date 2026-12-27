@@ -123,3 +123,19 @@ func TestScan(t *testing.T) {
 		}
 	}
 }
+
+func TestScanRequiresToolUsePrefixForCallIDs(t *testing.T) {
+	body := `{"messages":[{"role":"user","content":[
+		{"type":"text","text":"go"},
+		{"type":"tool_result","tool_use_id":"toolu_r1","content":"ok"},
+		{"type":"tool_result","tool_use_id":"r1-call","content":"ok"},
+		{"type":"tool_result","content":"ok"}]}]}`
+	req, err := Codec{}.Scan(strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []core.Result{{CallID: "r1-call", Output: "ok"}, {Output: "ok"}, {Output: "ok"}}
+	if got := req.Latest().Results; !slices.Equal(got, want) {
+		t.Errorf("results %+v, want %+v", got, want)
+	}
+}
