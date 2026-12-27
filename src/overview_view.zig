@@ -15160,19 +15160,20 @@ test "Settings and Sign-in may save defaults only while the overview is here and
     }
 }
 
-test "SUI-138 folded Stop and Archive follow the newest membership even after the Archived window trims the child" {
+test "SUI-138 folded Stop and Archive spare a visible grandchild after its creator leaves the Archived window" {
     var host: [200]Listed = undefined;
     try fillRoster(&host);
     for (&host, 0..) |*row, i| {
         row.archive_state = .archived;
         row.archive_seq = host.len - i;
     }
-    const root = session("a1b2c3", .{ .working = ago(3) }, .{ .descendant_count = 1 });
-    const child = session(&host[1].reference, .{ .working = ago(2) }, .{ .creator = root.reference });
+    const root = session("a1b2c3", .{ .working = ago(1) }, .{ .label = "Parent", .descendant_count = 2 });
+    const child = session(&host[1].reference, .{ .working = ago(2) }, .{ .creator = root.reference, .descendant_count = 1 });
+    const leaf = session("k7m2qx", .{ .working = ago(3) }, .{ .label = "Leaf", .creator = child.reference });
     const Case = enum { loaded, trimmed, committed, newer_walk, newer_commit, restored };
     for (std.enums.values(Case)) |case| for ([_]Action{ .bulk_stop, .bulk_archive }) |action| {
         errdefer std.debug.print("{s} {s}\n", .{ @tagName(case), @tagName(action) });
-        var state = try opened(&.{ root, child });
+        var state = try opened(&.{ root, child, leaf });
         defer testRelease(&state);
         state.size = .{ .width = 80, .height = 10 };
         const committed = case == .committed or case == .newer_commit;
@@ -15197,10 +15198,13 @@ test "SUI-138 folded Stop and Archive follow the newest membership even after th
         }
         _ = try step(&state, .{ .clicked = .{ .target = .sessions } });
         if (case == .restored) _ = try refresh(&state, .changed, testToken(12), &.{child});
-        state.cursor.selected = .{ .session = root.reference };
+        _ = try press(&state, .next);
         _ = try press(&state, .collapse_tree);
         _ = try press(&state, .toggle_row);
-        const expected: []const Reference = if (newer or case == .restored) &.{ child.reference, root.reference } else &.{root.reference};
+        const linked = newer or case == .restored;
+        try expectOrder(&state, if (linked) &.{"Parent"} else &.{ "Parent", "Leaf" });
+        try std.testing.expect(state.marked(root.reference) and !state.marked(leaf.reference));
+        const expected: []const Reference = if (linked) &.{ leaf.reference, child.reference, root.reference } else &.{root.reference};
         var effects = try press(&state, action);
         for (expected) |ref| {
             var issued: Effects = .{};
