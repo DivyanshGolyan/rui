@@ -1032,7 +1032,7 @@ pub fn copyText(self: *Self, ctx: *vxfw.EventContext, text: []const u8) !void {
 
 fn releaseCopy(self: *Self, ctx: *vxfw.EventContext, handler: Handler, held: Selection, anchor: text_drag.Spot, head: text_drag.Spot) !void {
     self.reveal.interrupt();
-    if (!self.window.rangeRetainedSince(.of(anchor, head), self.drawn.quote.revision)) return;
+    if (self.window.insertedBetween(held.anchor.start.key, held.head.start.key, self.drawn.quote.revision)) return;
     const selected = self.window.selection(held.anchor.pinned, anchor, held.head.pinned, head) orelse return;
     const result = try self.window.extractSelection(ctx.alloc, selected, self.layout(), self.presentation(), if (held.isQuote()) .quote else .clipboard);
     if (held.quoted()) |quoted| {
