@@ -10,7 +10,6 @@ import threading
 import time
 from urllib.parse import quote
 
-import h2_fixture
 import os_semantics
 import host_process
 import live_engines
@@ -21,6 +20,7 @@ WIRE = frame_host.WIRE
 OPERATIONS = 4
 IDLE_AFTER = 2
 IDLE_SECONDS = 5
+IDLE_SAMPLE_TIMEOUT = 12
 
 BUDGET = {
     "statements": 53,
@@ -181,7 +181,20 @@ def run(rui, admin):
             config.close)
 
 
+def idle_round_trips(count, clock):
+    def sample_after(seconds, description):
+        started = clock.monotonic()
+        host_process.wait_for(lambda: clock.monotonic() - started >= seconds, description,
+                              timeout=IDLE_SAMPLE_TIMEOUT, clock=clock)
+        return count()
+
+    baseline = sample_after(IDLE_AFTER, "the idle warmup")
+    return sample_after(IDLE_SECONDS, "the idle window") - baseline
+
+
 def measure(rui, admin, socket, password, label):
+    import h2_fixture
+
     root = host_process.canonical_fixture_root(tempfile.mkdtemp(prefix="rui-store-rounds-"))
 
     def sql(text):
@@ -221,19 +234,7 @@ def measure(rui, admin, socket, password, label):
         def post(route, **fields):
             return frame_host.post(sock, route, {"version": WIRE, "kind": route.replace("-", "_"), "store": store, **fields})
 
-        ready = time.monotonic()
-        counts = {}
-
-        def window_closed():
-            elapsed = time.monotonic() - ready
-            if elapsed >= IDLE_AFTER:
-                counts.setdefault("start", relay.count())
-            if elapsed >= IDLE_AFTER + IDLE_SECONDS:
-                counts["end"] = relay.count()
-            return "end" in counts
-
-        host_process.wait_for(window_closed, "the idle window", timeout=IDLE_AFTER + IDLE_SECONDS + 5)
-        measured["idle_round_trips"] = counts["end"] - counts["start"]
+        measured["idle_round_trips"] = idle_round_trips(relay.count, time)
 
         configured = post("configure", key="config", session="", preset="rounds",
                           configuration={"label": None, "workspace": str(root)})
