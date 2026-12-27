@@ -2041,6 +2041,7 @@ fn unsimpleOf(comptime statement: Statement, comptime queries: []const Query) ?[
         .delete => return "a DELETE",
     };
     if (queries.len > own) return "a subquery";
+    if (statement == .select and pinsOneRange(statement.select.first)) return null;
     for (queries) |query| if (query.sources.len > 1) return "a join";
     for (queries) |query| if (query.sources.len == 1 and query.where == null) return "no WHERE, so it reads every row";
     return null;
@@ -2191,7 +2192,7 @@ const Select = struct {
     limit_one: bool,
 };
 
-const Core = struct { results: []const Result, sources: []const Source, where: ?Expr, query: usize };
+const Core = struct { results: []const Result, sources: []const Source, where: ?Expr, query: usize, ordered: bool };
 
 const Result = struct { value: Expr, alias: ?[]const u8 };
 
@@ -2231,6 +2232,7 @@ const Expr = union(enum) {
     session: usize,
     conjunction: []const Expr,
     equality: *const [2]Expr,
+    integer_range: Column,
     is_null: Column,
     after: struct { columns: []const Column, parameters: []const usize },
     other,
@@ -2589,7 +2591,8 @@ const Parser = struct {
 
     fn core(p: *Parser) Refused!Core {
         try p.expect("SELECT");
-        if (std.mem.eql(u8, p.peek().text, "@ordered")) _ = p.next();
+        const ordered = std.mem.eql(u8, p.peek().text, "@ordered");
+        if (ordered) _ = p.next();
         const opened = p.open();
         if (p.accept("DISTINCT")) p.notSimple("DISTINCT") else _ = p.accept("ALL");
         var results: []const Result = &.{};
@@ -2622,7 +2625,7 @@ const Parser = struct {
             if (p.accept("HAVING")) _ = try p.expr();
         }
         p.close(opened, sources, where);
-        return .{ .results = results, .sources = sources, .where = where, .query = opened.id };
+        return .{ .results = results, .sources = sources, .where = where, .query = opened.id, .ordered = ordered };
     }
 
     fn source(p: *Parser, join: Join) Refused!Source {
@@ -2743,12 +2746,14 @@ const Parser = struct {
                 const tested = left;
                 left = if (!negated and tested == .column) .{ .is_null = tested.column } else .other;
             } else if (p.peek().is("BETWEEN") or (p.peek().is("NOT") and p.peekAt(1).is("BETWEEN"))) {
-                _ = p.accept("NOT");
+                const negated = p.accept("NOT");
                 try p.expect("BETWEEN");
-                p.compare(left, try p.relation());
+                const first = try p.relation();
+                p.compare(left, first);
                 try p.expect("AND");
-                p.compare(left, try p.relation());
-                left = .other;
+                const last = try p.relation();
+                p.compare(left, last);
+                left = if (negated) .other else boundedIntegerRange(left, first, last);
             } else if (p.peek().is("IN") or (p.peek().is("NOT") and p.peekAt(1).is("IN"))) {
                 if (p.accept("NOT")) {}
                 try p.expect("IN");
@@ -2760,6 +2765,16 @@ const Parser = struct {
                 left = .other;
             } else return left;
         }
+    }
+
+    const max_join_range_rows = 128;
+
+    fn boundedIntegerRange(column: Expr, first: Expr, last: Expr) Expr {
+        if (column != .column or first != .constant or last != .constant) return .other;
+        const from = std.fmt.parseInt(i64, first.constant, 10) catch return .other;
+        const to = std.fmt.parseInt(i64, last.constant, 10) catch return .other;
+        const width = @as(i128, to) - from + 1;
+        return if (width > 0 and width <= max_join_range_rows) .{ .integer_range = column.column } else .other;
     }
 
     fn relation(p: *Parser) Refused!Expr {
@@ -3245,6 +3260,35 @@ fn returnsOneRow(comptime select: Select) bool {
 }
 
 fn pinsOneRow(comptime core: anytype, comptime fixed_source: ?usize) bool {
+    return pinsByKey(core, fixed_source, null);
+}
+
+fn pinsOneRange(comptime core: Core) bool {
+    if (!core.ordered or core.sources.len < 2) return false;
+    for (core.sources) |source| if (source.defined or source.index != null or source.join == .left or source.join == .cross) return false;
+    const where = core.where orelse return false;
+    for (conjuncts(where)) |term| {
+        if (term == .integer_range and pinsByKey(core, null, term.integer_range)) return true;
+    }
+    return false;
+}
+
+fn integerEquality(comptime term: Expr, comptime sources: []const Source) bool {
+    for (term.equality.*) |side| {
+        if (side == .parameter) continue;
+        if (side != .column) return false;
+        const alias = side.column.table orelse return false;
+        for (sources) |source| {
+            if (!std.mem.eql(u8, source.alias, alias)) continue;
+            const field = schemaColumn(source.table, side.column.name) orelse return false;
+            if (field.type != .int) return false;
+            break;
+        } else return false;
+    }
+    return true;
+}
+
+fn pinsByKey(comptime core: anytype, comptime fixed_source: ?usize, comptime range: ?Column) bool {
     comptime {
         @setEvalBranchQuota(100_000);
         const Term = struct { condition: Expr, only: ?usize };
@@ -3257,23 +3301,33 @@ fn pinsOneRow(comptime core: anytype, comptime fixed_source: ?usize) bool {
         };
         var pinned: [core.sources.len]bool = @splat(false);
         if (fixed_source) |fixed| pinned[fixed] = true;
+        var used_range = false;
         var changed = true;
         while (changed) {
             changed = false;
             for (core.sources, &pinned, 0..) |source, *done, index| {
                 if (done.* or source.defined) continue;
                 done.* = for (schema.keys(source.table)) |key| {
-                    const all = for (key) |column| {
+                    const all = for (key, 0..) |column, position| {
                         const fixed = for (terms) |term| {
-                            if ((term.only == null or term.only.? == index) and fixes(term.condition, core.sources, &pinned, index, column)) break true;
+                            if (term.only != null and term.only.? != index) continue;
+                            if (!fixes(term.condition, core.sources, &pinned, index, column)) continue;
+                            if (range == null or integerEquality(term.condition, core.sources)) break true;
                         } else false;
-                        if (!fixed) break false;
+                        if (fixed) continue;
+                        if (range == null or used_range or key.len < 2 or position + 1 != key.len) break false;
+                        if (!names(.{ .column = range.? }, core.sources, index, column)) break false;
+                        const field = schemaColumn(source.table, column) orelse break false;
+                        if (field.type != .int) break false;
+                        used_range = true;
                     } else true;
                     if (all) break true;
                 } else false;
+                if (range != null and !done.*) return false;
                 changed = changed or done.*;
             }
         }
+        if (range != null and !used_range) return false;
         return for (pinned) |done| {
             if (!done) break false;
         } else true;
@@ -5844,6 +5898,38 @@ test "a loop statement reads or writes one table by key or one index range, and 
             .accepted => |parsed| parsed,
         };
         if (case.holds) |holds| try std.testing.expectEqualStrings(holds, parsed.unsimple.?) else try std.testing.expectEqual(null, parsed.unsimple);
+    }
+}
+
+test "loop range joins fix one key prefix and find one row per key on every other table" {
+    const range_join = "SELECT @ordered t.name FROM model_call o JOIN tool_set_member m ON m.tool_set_id=o.tool_set_id ";
+    const tool_join = "JOIN tool_record t ON t.tool_record_id=m.tool_record_id ";
+    const operation = "WHERE o.operation_id=?1 AND ";
+    const bounds = "m.ordinal BETWEEN 0 AND 127";
+    const cases = [_]struct { []const u8, ?[]const u8 }{
+        .{ range_join ++ tool_join ++ operation ++ bounds, null },
+        .{ "SELECT t.name FROM model_call o JOIN tool_set_member m ON m.tool_set_id=o.tool_set_id " ++ tool_join ++ operation ++ bounds, "a join" },
+        .{ "SELECT @ordered t.name FROM tool_record t JOIN tool_set_member m ON m.tool_record_id=t.tool_record_id JOIN model_call o ON m.tool_set_id=o.tool_set_id " ++ operation ++ bounds, "a join" },
+        .{ range_join ++ tool_join ++ "JOIN provider_model_fact f ON f.provider=m.tool_record_id AND f.model_id=?2 " ++ operation ++ bounds, "a join" },
+        .{ "SELECT @ordered i.operation_id FROM model_call o JOIN model_output_item i ON i.operation_id=o.operation_id " ++ operation ++ "i.item_ordinal BETWEEN 0 AND 0", null },
+        .{ "SELECT @ordered i.operation_id FROM model_call o JOIN model_output_item i @index(model_output_kind_history) ON i.operation_id=o.operation_id " ++ operation ++ "i.item_ordinal BETWEEN 0 AND 0", "a join" },
+        .{ range_join ++ tool_join ++ "WHERE " ++ bounds, "a join" },
+        .{ range_join ++ tool_join ++ operation ++ "m.ordinal BETWEEN 0 AND ?2", "a join" },
+        .{ range_join ++ tool_join ++ operation ++ "m.ordinal BETWEEN 0 AND 128", "a join" },
+        .{ range_join ++ tool_join ++ operation ++ "m.ordinal NOT BETWEEN 0 AND 127", "a join" },
+        .{ range_join ++ tool_join ++ operation ++ "(" ++ bounds ++ " OR m.ordinal=999)", "a join" },
+        .{ range_join ++ tool_join ++ operation ++ "m.tool_record_id BETWEEN 0 AND 127", "a join" },
+        .{ range_join ++ "JOIN tool_record t ON t.owner='mcp' " ++ operation ++ bounds, "a join" },
+        .{ range_join ++ tool_join ++ "JOIN tool_set_member a ON a.tool_set_id=o.tool_set_id " ++ operation ++ bounds ++ " AND a.ordinal BETWEEN 0 AND 127", "a join" },
+        .{ range_join ++ "LEFT " ++ tool_join ++ operation ++ bounds, "a join" },
+        .{ "SELECT @ordered m.model FROM session s JOIN session_model_choice m ON m.session_ref=s.session_ref WHERE s.session_ref=?1 AND m.model BETWEEN 0 AND 127", "a join" },
+    };
+    inline for (cases) |case| {
+        const parsed = comptime switch (parse(case[0])) {
+            .refused => |message| @compileError(message ++ ": " ++ case[0]),
+            .accepted => |parsed| parsed,
+        };
+        try std.testing.expectEqualStrings(case[1] orelse "", parsed.unsimple orelse "");
     }
 }
 
