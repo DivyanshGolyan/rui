@@ -96,6 +96,25 @@ def admit(state, store, endpoint_url, name, fault=None, gated=False):
     return host, session
 
 
+def prove_failed_admission(root):
+    state = root / "refused"
+    state.mkdir(mode=0o700)
+    record = state / "refused-allow.json"
+    record.mkdir()
+    endpoint, url = endpoint_for("refused", "true")
+    try:
+        host, _ = admit(state, state / "store", url, "refused")
+    except AssertionError as error:
+        assert str(record) in str(error), error
+        assert not host_process.host_waits(), "refused approval left a live Host"
+        assert endpoint.thread.is_alive(), "admission retired its caller's endpoint"
+    else:
+        fixture.stop_host(host)
+        raise AssertionError("Bash approval accepted a directory as a request record")
+    finally:
+        endpoint.retire()
+
+
 def control_closed_while_host_alive(host, store, session):
     assert host.poll() is None, host.returncode
     try:
@@ -309,6 +328,7 @@ def main():
         if sys.argv[2:] == ["--pid-publication-only"]:
             completed = True
             return
+        prove_failed_admission(root)
         natural_exit_signaling(root)
         natural_exit_signaling(root, inherited_ignore=True)
         name = "lifecycle-observe"

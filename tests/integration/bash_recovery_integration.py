@@ -12,6 +12,7 @@ import bash_fixture as bash
 import model_fixture as fixture
 import human_cli_fixture as human
 import host_process
+import os_semantics
 from terminal_process import terminal_process
 from bash_fixture import finish_case, start_case
 
@@ -30,6 +31,22 @@ def assert_continuation(endpoint, name, result, stdin="x"):
     outputs = [item for item in continuation["input"] if item.get("type") == "function_call_output"]
     assert outputs == [{"type": "function_call_output", "call_id": f"{name}-call", "output": result}], outputs
     assert [item["content"][0]["text"] for item in continuation["input"] if item.get("role") == "user"] == ["run"]
+
+
+def prove_failed_recovery_setup(state):
+    root = state / "refused"
+    root.mkdir(mode=0o700)
+    record = root / "attempt-before-launch-message.json"
+    record.mkdir()
+    descriptors = len(os_semantics.open_descriptor_names(os.getpid()))
+    try:
+        prove_lost_bash_permit_becomes_indeterminate(root)
+    except AssertionError as error:
+        assert str(record) in str(error), error
+    else:
+        raise AssertionError("Bash submission accepted a directory as a request record")
+    assert not host_process.host_waits(), "refused submission left a live Host"
+    assert len(os_semantics.open_descriptor_names(os.getpid())) == descriptors, "recovery leaked descriptors"
 
 
 def prove_lost_bash_permit_becomes_indeterminate(state):
@@ -119,6 +136,7 @@ def prove_committed_bash_result_survives_restart(state):
 
 def main():
     state = pathlib.Path(tempfile.mkdtemp(prefix="rui-bash-recovery."))
+    prove_failed_recovery_setup(state)
     prove_lost_bash_permit_becomes_indeterminate(state)
     prove_effect_without_result_becomes_indeterminate(state)
     prove_committed_bash_result_survives_restart(state)
