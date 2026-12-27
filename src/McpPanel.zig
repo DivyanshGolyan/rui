@@ -691,7 +691,7 @@ test "MCP panel saves HTTP and stdio drafts and preserves fields after a refused
         if (transport == .stdio) {
             const proc = parsed.value.config.stdio.?;
             try std.testing.expectEqualStrings("a b", proc.args[0]);
-            try std.testing.expectEqualStrings("/tmp", proc.cwd.?);
+            try std.testing.expectEqualStrings("/tmp", proc.cwd.?.string);
             try std.testing.expect(proc.env.?.object.contains("KEY"));
         } else try std.testing.expectEqualStrings("TOKEN", parsed.value.config.bearerToken.?.object.get("env").?.string);
         drive.page.receive("{\"servers\":[],\"error\":\"Already exists\"}");
@@ -701,25 +701,34 @@ test "MCP panel saves HTTP and stdio drafts and preserves fields after a refused
 }
 
 test "MCP panel opens tools and preserves byte directories while editing stdio servers" {
-    const bytes = "{\"hex\":\"2f746d702fff\"}";
-    const longest = "{\"hex\":\"2f" ++ @as([2 * (settings.Path.max_bytes - 1)]u8, @splat('f')) ++ "\"}";
-    const Case = struct { cwd: []const u8, shown: []const u8, edit: []const u8 = "", want: []const u8 };
+    const longest = "/" ++ @as([settings.Path.max_bytes - 1]u8, @splat(0xff));
+    const Case = struct { path: ?[]const u8, shown: []const u8, edit: []const u8 = "", want: []const u8 };
     for ([_]Case{
-        .{ .cwd = "\"/tmp/x\"", .shown = "/tmp/x", .edit = "-new", .want = "\"/tmp/x-new\"" },
-        .{ .cwd = bytes, .shown = "2f746d702fff", .want = bytes },
-        .{ .cwd = longest, .shown = "2fffffff", .want = longest },
+        .{ .path = "/tmp/x", .shown = "/tmp/x", .edit = "-new", .want = "\"/tmp/x-new\"" },
+        .{ .path = null, .shown = "Host directory", .edit = "/tmp/{x}", .want = "\"/tmp/{x}\"" },
+        .{ .path = "/tmp/\xff", .shown = "2f746d702fff", .want = "{\"hex\":\"2f746d702fff\"}" },
+        .{ .path = "/tmp/\xff", .shown = "2f746d702fff", .edit = "\x15/tmp/y", .want = "\"/tmp/y\"" },
+        .{ .path = "/tmp/\x1f", .shown = "2f746d702f1f", .want = "{\"hex\":\"2f746d702f1f\"}" },
+        .{ .path = longest, .shown = "2fffffff", .want = "{\"hex\":\"2f" ++ @as([2 * (settings.Path.max_bytes - 1)]u8, @splat('f')) ++ "\"}" },
     }) |case| {
         var drive: Driver = .{ .width = 75 };
         defer drive.deinit();
         const a = drive.arena.allocator();
+        const server = try a.create(settings.McpStdio);
+        server.* = .{};
+        try server.command.set("helper");
+        if (case.path) |path| {
+            server.cwd = .{};
+            try server.cwd.?.text.set(path);
+        }
+        var reply: std.Io.Writer.Allocating = .init(a);
+        try reply.writer.writeAll("{\"servers\":[" ++ local[0 .. local.len - 1] ++ ",\"tool_names\":[\"readDocs\"],\"config\":");
+        try settings.writeMcp(&.{ .stdio = server }, &reply.writer);
+        try reply.writer.writeAll("}]}");
         drive.start();
         drive.page.receive("{\"servers\":[" ++ local ++ "]}");
         try drive.keys("\r");
-        drive.page.receive(try std.mem.concat(a, u8, &.{
-            "{\"servers\":[" ++ local[0 .. local.len - 1] ++ ",\"tool_names\":[\"readDocs\"],\"config\":{\"stdio\":{\"command\":\"helper\",\"cwd\":",
-            case.cwd,
-            "}}}]}",
-        }));
+        drive.page.receive(reply.written());
         try drive.expectText("Edit");
         try drive.keys("\r");
         try drive.expectText("readDocs");

@@ -428,7 +428,7 @@ fn quotedBound(bytes: usize) usize {
     return 2 + 6 * bytes;
 }
 fn osBytesBound(bytes: usize) usize {
-    return @max(quotedBound(bytes), "{\"hex\":\"\"}".len + 2 * bytes);
+    return @max(quotedBound(bytes), HexObject.bound(bytes));
 }
 fn composedBound(comptime T: type) usize {
     if (@typeInfo(T) == .optional) return @max(4, composedBound(Held(T)));
@@ -1886,11 +1886,23 @@ pub fn write(settings: *const Settings, out: *std.Io.Writer) std.Io.Writer.Error
 fn quoted(text: []const u8, out: *std.Io.Writer) std.Io.Writer.Error!void {
     try std.json.Stringify.encodeJsonString(text, .{}, out);
 }
+pub const HexObject = struct {
+    const prefix = "{\"hex\":\"";
+    const suffix = "\"}";
+
+    pub fn bound(bytes: usize) usize {
+        return prefix.len + 2 * bytes + suffix.len;
+    }
+
+    pub fn write(bytes: []const u8, out: *std.Io.Writer) std.Io.Writer.Error!void {
+        try out.writeAll(prefix);
+        try hex_value.write(bytes, out);
+        try out.writeAll(suffix);
+    }
+};
 fn writeOsBytes(bytes: []const u8, out: *std.Io.Writer) std.Io.Writer.Error!void {
     if (std.unicode.utf8ValidateSlice(bytes)) return quoted(bytes, out);
-    try out.writeAll("{\"hex\":\"");
-    try hex_value.write(bytes, out);
-    try out.writeAll("\"}");
+    try HexObject.write(bytes, out);
 }
 fn writeValue(comptime T: type, value: *const T, out: *std.Io.Writer) std.Io.Writer.Error!void {
     if (comptime isList(T)) return value.write(out);
