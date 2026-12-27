@@ -8,6 +8,7 @@ const widget_style = @import("widget_style.zig");
 const List = @import("widgets/List.zig").List(overview_view.Target);
 const RowInset = @import("widgets/RowInset.zig");
 const lit = @import("widgets/lit.zig");
+const pointer = @import("widgets/pointer.zig");
 const Background = @import("overview_style.zig").Background;
 
 pub const Segment = overview_view.Segment;
@@ -48,7 +49,7 @@ pub const Pointer = List.Pointer;
 pub const Held = List.Held;
 
 pub const Props = struct {
-    restore_state: ?*overview_view.State = null,
+    view_state: ?*overview_view.State = null,
     rows: Rows = .none,
     selected: ?u32 = null,
     kept: bool = false,
@@ -69,9 +70,8 @@ list: *vxfw.ListView = undefined,
 shown: List.Range = .{},
 shown_at: []const List.Span = &.{},
 anchor: ?struct { target: Target, index: u32, row: i17 } = null,
-anchor_after_scroll: ?i16 = null,
 pointer_row: ?i16 = null,
-wheel_report: ?List.Scroll = null,
+wheel_source: overview_view.WheelSource = .active,
 
 pub const Tail = struct { widget: vxfw.Widget, rows: u16 };
 
@@ -83,9 +83,8 @@ pub fn present(self: *Self, props: Props) void {
 }
 
 pub fn forgetPosition(self: *Self) void {
-    self.anchor = null;
-    self.anchor_after_scroll = null;
     self.pointer_row = null;
+    if (self.inner.wheel == null) self.anchor = null;
 }
 
 pub fn endFrame(self: *Self) void {
@@ -137,7 +136,21 @@ fn tint(look: lit.Look) ?Background {
 
 pub fn widget(self: *Self) vxfw.Widget {
     self.list = &self.inner.list;
-    return .{ .userdata = self, .eventHandler = event, .drawFn = draw };
+    return .{ .userdata = self, .captureHandler = capture, .eventHandler = event, .drawFn = draw };
+}
+
+fn capture(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
+    const self: *Self = @ptrCast(@alignCast(raw));
+    if (self.props.view_state == null or input != .mouse or input.mouse.type != .press) return;
+    if (pointer.wheelDown(input.mouse.button) == null) return;
+    try event(raw, ctx, input);
+    ctx.consumeAndRedraw();
+}
+
+fn reconcileWheel(self: *Self, state: *overview_view.State) void {
+    if (self.inner.wheel == null or state.keepWheel(self.wheel_source)) return;
+    self.inner.cancelWheel();
+    self.anchor = null;
 }
 
 fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
@@ -145,22 +158,16 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
     switch (input) {
         .mouse_leave => self.forgetPosition(),
         .mouse => |mouse| if (mouse.type == .motion or mouse.type == .press) {
-            self.pointer_row = mouse.row;
-            self.anchor = null;
-            self.anchor_after_scroll = null;
-            if (@import("widgets/pointer.zig").isWheel(mouse.button)) {
-                if (self.props.restore_state) |state| overview_view.cancelRestore(state);
-                try self.inner.widget().handleEvent(ctx, input);
-                return;
-            }
-            for (self.shown_at, 0..) |span, offset| {
-                if (mouse.row >= span.row and mouse.row < span.row + span.height) {
-                    if (span.target) |target| {
-                        self.anchor = .{ .target = target, .index = self.shown.first + @as(u32, @intCast(offset)), .row = span.row };
-                    }
-                    break;
+            if (pointer.wheelDown(mouse.button) != null) {
+                if (self.props.view_state) |state| {
+                    self.reconcileWheel(state);
+                    if (self.inner.wheel == null and !state.queueWheel(self.wheel_source)) return;
                 }
+                self.recaptureAt(mouse.row, .nearest);
+            } else if (self.inner.wheel == null) {
+                self.recaptureAt(mouse.row, .exact);
             }
+            self.pointer_row = mouse.row;
         },
         else => {},
     }
@@ -172,36 +179,35 @@ fn markTarget(target: Target, mouse: vaxis.Mouse) ?Target {
     return .{ .mark = .{ .reference = target.open, .range = mouse.mods.shift } };
 }
 
-pub fn scrollReport(self: *Self) ?List.Scroll {
-    const report = self.wheel_report;
-    self.wheel_report = null;
-    return report;
-}
-
-fn recaptureAt(self: *Self, row: i32) void {
+fn recaptureAt(self: *Self, row: i32, match: enum { exact, nearest }) void {
     self.anchor = null;
-    var best: ?struct { offset: usize, distance: i32 } = null;
+    var closest: i32 = std.math.maxInt(i32);
     for (self.shown_at, 0..) |span, offset| {
-        if (span.target == null) continue;
+        const target = span.target orelse continue;
         const bottom = span.row + span.height - 1;
         const distance: i32 = if (row < span.row) span.row - row else if (row > bottom) row - bottom else 0;
-        if (best == null or distance < best.?.distance) best = .{ .offset = offset, .distance = distance };
-        if (distance == 0) break;
+        if (distance >= closest or (match == .exact and distance != 0)) continue;
+        self.anchor = .{ .target = target, .index = self.shown.first + @as(u32, @intCast(offset)), .row = span.row };
+        if (distance == 0) return;
+        closest = distance;
     }
-    const pick = best orelse return;
-    const span = self.shown_at[pick.offset];
-    self.anchor = .{ .target = span.target.?, .index = self.shown.first + @as(u32, @intCast(pick.offset)), .row = span.row };
 }
 
 pub fn followSelection(self: *Self) void {
-    if (self.pointer_row) |row| {
-        self.anchor = null;
-        self.anchor_after_scroll = row;
-    }
+    self.anchor = null;
 }
 
 fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
     const self: *Self = @ptrCast(@alignCast(raw));
+    if (self.props.view_state) |state| {
+        self.reconcileWheel(state);
+        const source = state.wheelSource();
+        if (!std.meta.eql(self.wheel_source, source)) {
+            self.inner.list.scroll = .{};
+            self.anchor = null;
+            self.wheel_source = source;
+        }
+    }
     self.inner.anchor = null;
     if (self.anchor) |*anchor| if (self.props.rows.findFn) |find| {
         if (find(self.props.rows.userdata, anchor.target)) |index| {
@@ -242,9 +248,13 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const tail_rows = if (self.props.tail) |tail| @min(tail.rows, size.height) else 0;
     const room = size.height - tail_rows;
     self.inner.group_spacing = if (room > 6) 1 else 0;
-    if (room != 0 and size.width != 0) if (self.props.restore_state) |state| if (overview_view.takeRestoredTop(state)) |top| {
-        self.inner.list.scroll = .{ .top = top };
-        self.inner.anchor = .{ .index = top, .row = 0 };
+    if (room != 0 and size.width != 0) if (self.props.view_state) |state| {
+        const placed = self.inner.anchor != null or self.inner.wheel != null;
+        const top = overview_view.takeRestoredTop(state) orelse if (!placed) overview_view.wheelTop(state) else null;
+        if (top) |line| {
+            self.inner.list.scroll = .{ .top = line };
+            self.inner.anchor = .{ .index = line, .row = 0 };
+        }
     };
     const tail = if (self.props.tail) |pinned| try pinned.widget.draw(ctx.withConstraints(.{}, .{ .width = size.width, .height = tail_rows })) else null;
     const frame = try self.inner.drawWithScroll(ctx.withConstraints(.{}, .{ .width = size.width, .height = room }));
@@ -258,20 +268,16 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     surface.widget = self.widget();
     self.shown = self.inner.shown;
     self.shown_at = self.inner.shown_at;
-    if (self.shown.first < self.shown.end) if (self.props.restore_state) |state| overview_view.rememberTop(state, self.shown.first);
-    if (self.anchor_after_scroll) |pointer_row| {
-        self.anchor_after_scroll = null;
-        for (self.shown_at, 0..) |span, offset| {
-            if (pointer_row >= span.row and pointer_row < span.row + span.height) {
-                if (span.target) |target| self.anchor = .{ .target = target, .index = self.shown.first + @as(u32, @intCast(offset)), .row = span.row };
-                break;
-            }
-        }
-    }
+    if (self.shown.first < self.shown.end) if (self.props.view_state) |state| overview_view.rememberTop(state, self.shown.first);
     if (frame.scroll) |report| {
-        self.recaptureAt(report.pointer_row);
-        self.wheel_report = report;
+        self.anchor = null;
+        if (self.pointer_row == report.pointer_row) self.recaptureAt(report.pointer_row, .nearest);
+        if (self.props.view_state) |state| overview_view.rememberWheel(state, .{
+            .first = report.top,
+            .end = report.top + report.height,
+        }, if (report.edge == .below) .below else .above);
     }
+    if (self.anchor == null) if (self.pointer_row) |row| self.recaptureAt(row, .exact);
 
     return surface;
 }
@@ -757,7 +763,6 @@ fn anchorRecaptureCase() !void {
         } else {
             try deliverWheel(arena.allocator(), first, &events, 1, 1);
             _ = try list.widget().draw(ctx);
-            _ = list.scrollReport() orelse return error.TestExpectedEqual;
         }
         _ = try list.widget().draw(ctx);
         try std.testing.expect(list.shown.first > 0);
@@ -813,7 +818,7 @@ fn anchorHeadingCase() !void {
     try std.testing.expect(list.anchor == null);
     try deliverWheel(arena.allocator(), first, &events, 0, 1);
     _ = try list.widget().draw(ctx);
-    _ = list.scrollReport() orelse return error.TestExpectedEqual;
+    try std.testing.expect(list.shown.first > 0);
     const anchor = list.anchor orelse return error.TestExpectedEqual;
     _ = try list.widget().draw(ctx);
     const physical = for (list.shown_at) |span| {
@@ -1058,7 +1063,7 @@ test "upgrade list draws the saved origin while the highlight stays offscreen" {
     const rows: RowsForFrame = .{ .state = &state, .width = 28, .caps = .{}, .frame = 0 };
     var list: Self = .{};
     list.present(.{
-        .restore_state = &state,
+        .view_state = &state,
         .selected = @intCast(view.selectedLine(&state).?),
         .rows = .{ .userdata = &rows, .count = @intCast(view.listLength(&state)), .rowFn = RowsForFrame.row },
     });
