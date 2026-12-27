@@ -1,3 +1,4 @@
+import errno
 import hashlib
 import json
 import shlex
@@ -8,6 +9,33 @@ import time
 import model_fixture as fixture
 from host_process import HostDiagnostics, ReleaseGate, dispose_all, retain_failure_state
 from bash_fixture import action_for, add_exchange, allow, configure, execution_custody_idle, process_exists
+
+
+def gated_producer(gate):
+    producer = (
+        "import os,pathlib; "
+        "pathlib.Path('ready').write_text(str(os.getpid())); "
+        f"open({gate.path.name!r},'rb').read()"
+    )
+    return "exec " + shlex.join([sys.executable, "-c", producer])
+
+
+def prove_producer_readiness(state):
+    workspace = state / "producer-readiness"
+    workspace.mkdir()
+
+    def assert_unpublished(command, error):
+        result = subprocess.run(["bash", "-c", command], cwd=workspace, capture_output=True, timeout=8)
+        assert result.returncode != 0 and f"[Errno {error}]".encode() in result.stderr, result
+        assert not (workspace / "ready").exists(), result
+
+    gate = ReleaseGate(workspace / "producer-gate")
+    try:
+        command = gated_producer(gate)
+        assert_unpublished("ulimit -f 0 && " + command, errno.EFBIG)
+    finally:
+        gate.release()
+    assert_unpublished(command, errno.ENOENT)
 
 
 def prove_native_background(state, *, deadline=None):
@@ -383,12 +411,7 @@ def prove_message_background_and_stop(state, *, deadline=None):
     workspace.mkdir()
     store = case / "store"
     gate = ReleaseGate(workspace / "producer-gate")
-    producer = (
-        "import os,pathlib; "
-        "pathlib.Path('ready').write_text(str(os.getpid())); "
-        "open('producer-gate','rb').read()"
-    )
-    args = json.dumps({"cmd": "exec " + shlex.join([sys.executable, "-c", producer]),
+    args = json.dumps({"cmd": gated_producer(gate),
                        "description": "Wait for a new message", "timeout_ms": 60000})
     endpoint = fixture.SuccessEndpoint([
         fixture.sse_tool_calls("message-target-calls", [("bash", "message-target-call", args)]),
