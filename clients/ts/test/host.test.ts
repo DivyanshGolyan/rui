@@ -723,11 +723,75 @@ for (const source of ["process", "stdin"]) {
 	});
 }
 
+function observeSocketAttempts(t: TestContext) {
+	const connections = channel("net.client.socket");
+	const probe = t.mock.fn();
+	connections.subscribe(probe);
+	t.after(() => { connections.unsubscribe(probe); });
+	return probe;
+}
+
+async function holdReplacementWrite(t: TestContext) {
+	const children = observeChildren(t);
+	const { rui, receipt, close } = await openScripted([], [{ kind: "hold_ready" }]);
+	t.after(close);
+	const write = Socket.prototype.write;
+	let pending: { bytes: Buffer; complete: (error: Error) => void } | undefined;
+	t.mock.method(Socket.prototype, "write", function withholdCallback(this: Socket, ...args: Parameters<Socket["write"]>) {
+		if (this !== children[1]?.stdin || !Buffer.isBuffer(args[0])) return write.apply(this, args);
+		const complete = args.at(-1);
+		assert.ok(typeof complete === "function");
+		pending = { bytes: args[0], complete };
+		return write.call(this, pending.bytes);
+	});
+	assert.ok(rui.pid);
+	process.kill(rui.pid, "SIGKILL");
+	await receipt("ready", "held", t.signal);
+	const replacement = children[1];
+	assert.ok(replacement?.stdout);
+	assert.ok(pending);
+	assert.ok(pending.bytes.some((byte) => byte !== 0));
+	return { rui, replacement, stdout: replacement.stdout, ...pending };
+}
+
+test("a replacement receipt cannot outrun a failed settings callback", { timeout: 10_000 }, async (t) => {
+	const { rui, replacement, stdout, bytes, complete } = await holdReplacementWrite(t);
+	const probe = observeSocketAttempts(t);
+	const waiting = failureOf(info(rui));
+	const announced = once(stdout, "data");
+	replacement.kill("SIGUSR1");
+	await announced;
+	await turn();
+	const cause = new Error("settings write failed");
+	complete(cause);
+	const failure = await waiting;
+	assert.ok(failure instanceof RuiUnavailableError);
+	assert.ok(failure.cause instanceof RuiUnavailableError);
+	assert.equal(failure.cause.cause, cause);
+	assert.equal(probe.mock.callCount(), 0, "a receipt alone must not start a probe");
+	assert.equal(replacement.signalCode, "SIGKILL");
+	assert.ok(bytes.every((byte) => byte === 0));
+});
+
+test("closing at replacement exit erases a pending settings write before notification", { timeout: 10_000 }, async (t) => {
+	const { rui, replacement, stdout, bytes } = await holdReplacementWrite(t);
+	const drained = once(stdout, "close");
+	stdout.destroy();
+	await drained;
+	const notifications: boolean[] = [];
+	rui.on("exit", () => notifications.push(bytes.every((byte) => byte === 0)));
+	const closing = new Promise<void>((resolve) => replacement.once("exit", () => resolve(rui.close())));
+	replacement.kill("SIGTERM");
+	await closing;
+	assert.deepEqual(notifications, [true]);
+});
+
 test("close from a launch observer joins the replacement even before spawn returns", { timeout: 10_000 }, async (t) => {
 	const { rui, close } = await openScripted([], []);
 	t.after(close);
 	const exits: ExitEvent[] = [];
 	rui.on("exit", (exit) => exits.push(exit));
+	const probe = observeSocketAttempts(t);
 	const closed = new Promise<void>((resolve) => {
 		observeChildren(t, (child) => {
 			t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL"); });
@@ -737,6 +801,7 @@ test("close from a launch observer joins the replacement even before spawn retur
 	assert.ok(rui.pid);
 	process.kill(rui.pid, "SIGKILL");
 	await closed;
+	assert.equal(probe.mock.callCount(), 0, "a closing client must not probe the replacement socket");
 	assert.deepEqual(exits, [
 		{ code: null, signal: "SIGKILL", restarting: true },
 		{ code: 0, signal: null, restarting: false },
