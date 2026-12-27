@@ -18481,13 +18481,9 @@
                   "idle",
                   "pending",
                   "working",
-                  "retrying",
-                  "bash",
                   "approval",
                   "stopping",
-                  "finished",
-                  "failed",
-                  "stopped"
+                  "finished"
                 ]
               },
               "since": {

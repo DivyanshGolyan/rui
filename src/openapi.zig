@@ -906,15 +906,6 @@ pub const Document = struct {
             return d.anyOf(&values);
         }
         if (T == protocol.HostedActionJson) return d.shapeSchema(T.head ++ .{BoundedListOf(protocol.AvailableTextJson, T.max_served, false)} ++ T.tail);
-        if (T == protocol.WorkStateJson) return d.anyOf(&.{
-            try d.shapeSchema(T.plain_shape),
-            try d.shapeSchema(T.compacting_shape),
-            try d.shapeSchema(T.retrying_shape),
-            try d.shapeSchema(T.bash_shape),
-            try d.shapeSchema(T.older_bash_shape),
-            try d.shapeSchema(T.failed_shape),
-            try d.shapeSchema(T.stopped_shape),
-        });
         if (T == protocol.MessageRecoveryJson) {
             const Calls = struct {
                 pub const is_list = true;

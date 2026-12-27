@@ -251,6 +251,19 @@ pub fn DecoderWithPolicy(comptime shape: anytype, comptime universe: anytype, co
     return struct {
         pub const Value = NodeType(tree, 0, JsonTypes, Policy);
 
+        pub fn acceptsTag(comptime path: []const u8, tag: anytype) bool {
+            const member = comptime for (tree.nodes[0..tree.count]) |node| {
+                if (std.mem.eql(u8, node.path, path)) break node;
+            } else @compileError("unknown shape field " ++ path);
+            return switch (member.kind) {
+                .string => tag == @field(@TypeOf(tag), member.text),
+                .hole => switch (tag) {
+                    inline else => |value| @hasField(member.hole.tag, @tagName(value)),
+                },
+                else => @compileError("expected a string or tag at " ++ path),
+            };
+        }
+
         pub const Partial = struct {
             value: Value,
             missing_fields: bool,

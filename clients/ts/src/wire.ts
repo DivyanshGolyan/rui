@@ -4132,7 +4132,7 @@ export interface components {
         };
         WorkStateJson: {
             /** @enum {string} */
-            kind: "idle" | "pending" | "working" | "retrying" | "bash" | "approval" | "stopping" | "finished" | "failed" | "stopped";
+            kind: "idle" | "pending" | "working" | "approval" | "stopping" | "finished";
             since: components["schemas"]["Decimal"];
         } | {
             /** @constant */
