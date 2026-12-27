@@ -307,18 +307,21 @@ ServerForgetsLock ==
     /\ UNCHANGED <<dbEpoch, dbSeq, log, sess, nextSid, owner, pc, mode, epoch,
                    seq, conn, held, batch, gfrom, gto, outcome>>
 
-(* COMMIT's own OK arrives (`committed`): every Access the transaction      *)
-(* holds is saved together.                                                 *)
-HostCommitted(h) ==
-    /\ pc[h] = "committing" /\ conn[h] # None /\ sess[conn[h]].reply = "ok"
-    /\ sess' = [sess EXCEPT ![conn[h]].reply = "none"]
+RecordSavedGroup(h) ==
     /\ seq' = [seq EXCEPT ![h] = seq[h] + 1]
     /\ TellGroup(h, "saved")
     /\ gfrom' = [gfrom EXCEPT ![h] = None]
     /\ gto' = [gto EXCEPT ![h] = None]
     /\ pc' = [pc EXCEPT ![h] = "ready"]
-    /\ UNCHANGED <<dbEpoch, dbSeq, log, lock, nextSid, owner, mode, epoch, conn,
-                   held, batch, losses>>
+    /\ UNCHANGED <<batch, conn>>
+
+(* COMMIT's own OK arrives (`committed`): every Access the transaction      *)
+(* holds is saved together.                                                 *)
+HostCommitted(h) ==
+    /\ pc[h] = "committing" /\ conn[h] # None /\ sess[conn[h]].reply = "ok"
+    /\ sess' = [sess EXCEPT ![conn[h]].reply = "none"]
+    /\ RecordSavedGroup(h)
+    /\ UNCHANGED <<dbEpoch, dbSeq, log, lock, nextSid, owner, mode, epoch, held, losses>>
 
 (* The fence failed: OwnershipLost. Nothing of this run saved,           *)
 (* but an earlier run may have, so the Host claims nothing.                 *)
@@ -382,13 +385,7 @@ Decide(h, readEpoch, readSeq) ==
     ELSE IF readSeq = seq[h] \/ (BreakRedoCheck /\ mode[h] = "settle")
     THEN Redo(h)
     ELSE IF mode[h] = "settle" /\ readSeq = seq[h] + 1
-    THEN \* Landed: success, the reads after COMMIT are sent again.
-         /\ TellGroup(h, "saved")
-         /\ seq' = [seq EXCEPT ![h] = seq[h] + 1]
-         /\ gfrom' = [gfrom EXCEPT ![h] = None]
-         /\ gto' = [gto EXCEPT ![h] = None]
-         /\ pc' = [pc EXCEPT ![h] = "ready"]
-         /\ UNCHANGED <<batch, conn>>
+    THEN RecordSavedGroup(h)
     ELSE /\ FenceWith(h, "unknown")
          /\ UNCHANGED <<seq, batch, gfrom, gto>>
 

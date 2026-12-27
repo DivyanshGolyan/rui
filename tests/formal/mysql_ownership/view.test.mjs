@@ -1,10 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { step } from "./view.mjs";
+import { state, step } from "./view.mjs";
 
 const lost = { pc: { A: "lockWait" }, mode: { A: "settle" }, seq: { A: 1 }, gfrom: { A: 2 } };
 const interrupted = { ...lost, mode: { A: "rewind" } };
 const ready = { pc: { A: "ready" }, seq: { A: 1 }, gfrom: { A: 0 } };
+
+test("the chart separates checking COMMIT from reconnecting before COMMIT", () => {
+  assert.notEqual(state(lost), state(interrupted));
+});
 
 test("only the next sequence confirms a lost COMMIT", () => {
   assert.match(step("HostReclaimsLock", lost, { ...ready, seq: { A: 2 } }), /COMMIT had landed/);
