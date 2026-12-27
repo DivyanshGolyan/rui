@@ -10,7 +10,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
 
+import host_memory
 import loop_cost
 from host_memory import (COMPARABLE, FIXTURE_DESCRIPTORS, GATE_AGENTS, MIXED_BUDGET,
                          MIN_RAMP_RUNS, MIXED_ROW, PER_AGENT_BUDGET, RAMP_FROM, RAMP_RUNS, RAMP_TO, RUNS, Ramp, Readings,
@@ -195,6 +197,29 @@ class HeadlineTest(unittest.TestCase):
         agents, mb = found[0]
         self.assertIn(f"\nRun {agents} durable agents at once from your app in {mb} MB.\n", (root / "clients/ts/README.md").read_text())
         self.assertIn(f"The README says {agents} durable agents run at once in {mb} MB.", (root / "docs/memory.md").read_text())
+
+
+class HeldMeasurementTest(unittest.TestCase):
+    def test_received_requests_must_still_be_held(self):
+        for count in (RAMP_FROM, RAMP_TO):
+            with self.subTest(count=count):
+                received = frozenset((connection, 1) for connection in range(count))
+                live = set(received)
+                endpoint = SimpleNamespace(streams=received, held_posts=lambda: frozenset(live))
+                host_memory.held_exactly(endpoint, count)
+                live.remove((0, 1))
+                with self.assertRaises(AssertionError):
+                    host_memory.held_exactly(endpoint, count)
+
+    def test_a_replacement_cannot_complete_an_interrupted_measurement(self):
+        calls = {(0, 1)}
+        for after in (set(), {(0, 3)}, {(1, 1)}, calls):
+            with self.subTest(after=after):
+                live = set(calls)
+                expected = contextlib.nullcontext() if calls == after else self.assertRaises(AssertionError)
+                with expected, host_memory.stable_requests(lambda: frozenset(live), "listing"):
+                    live.clear()
+                    live.update(after)
 
 
 class CleanRampTest(unittest.TestCase):

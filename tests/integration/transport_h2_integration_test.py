@@ -14,6 +14,9 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import h2.connection
+import h2.events
+
 import codex_h2_cases as codex_h2
 import os_semantics
 import control_fixture
@@ -52,6 +55,107 @@ class HostReply:
 
     def __exit__(self, *args):
         pass
+
+
+class H2Peer:
+    def __init__(self):
+        self.client = h2.connection.H2Connection()
+        self.client.initiate_connection()
+        self.received = {}
+        self.ended = []
+
+    def run(self, endpoint, steps):
+        self.steps = steps
+        h2_fixture.StreamHandler(self, ("127.0.0.1", 1), endpoint)
+
+    def selected_alpn_protocol(self):
+        return "h2"
+
+    def settimeout(self, timeout):
+        pass
+
+    def recv(self, size):
+        next(self.steps, None)
+        return self.client.data_to_send()
+
+    def sendall(self, data):
+        for event in self.client.receive_data(data):
+            if isinstance(event, h2.events.DataReceived):
+                self.received.setdefault(event.stream_id, bytearray()).extend(event.data)
+                self.client.acknowledge_received_data(event.flow_controlled_length, event.stream_id)
+            elif isinstance(event, h2.events.StreamEnded):
+                self.ended.append(event.stream_id)
+
+    def request(self, stream, text=None, *, complete=True):
+        self.client.send_headers(stream, [
+            (":method", "GET" if text is None else "POST"), (":scheme", "https"),
+            (":authority", "localhost"), (":path", "/v1/models" if text is None else "/responses"),
+        ], end_stream=text is None)
+        if text is not None:
+            body = {"input": [{"role": "user", "content": [{"text": text}]}]}
+            self.client.send_data(stream, json.dumps(body).encode(), end_stream=complete)
+
+
+class StreamLifetimeTests(unittest.TestCase):
+    def test_reset_spares_the_next_request_and_keeps_received_history(self):
+        for phase in ("upload", "listing", "cohort", "prefix", "before flow release", "during flow"):
+            with self.subTest(phase=phase), h2_fixture.Endpoint(
+                None, 2 if phase == "cohort" else 1, sse=True, held=phase == "prefix", flow_probe=True,
+            ) as endpoint:
+                endpoint.models_release = threading.Event()
+                endpoint.held_bytes = 16
+                peer = H2Peer()
+
+                def exchange():
+                    text = "flow" if "flow" in phase else "target"
+                    peer.request(1, None if phase == "listing" else text, complete=phase != "upload")
+                    yield
+                    if phase == "during flow":
+                        endpoint.flow_release.set()
+                        peer.client.ping(b"continue")
+                        yield
+                    peer.client.reset_stream(1)
+                    yield
+                    endpoint.models_release.set()
+                    endpoint.flow_release.set()
+                    if endpoint.release is not None:
+                        endpoint.release.set()
+                    peer.request(3, "sibling")
+                    yield
+
+                peer.run(endpoint, exchange())
+                self.assertEqual(endpoint.resets, [1])
+                self.assertEqual(len(endpoint.request_headers), 2)
+                self.assertEqual([row[1] for row in endpoint.streams], [3] if phase in ("upload", "listing") else [1, 3])
+                self.assertEqual(peer.ended, [3])
+                self.assertIn(b"sibling", peer.received[3])
+                self.assertFalse(endpoint.flow_body_sent.is_set())
+                if phase in ("prefix", "during flow"):
+                    self.assertTrue(peer.received[1])
+                else:
+                    self.assertNotIn(1, peer.received)
+
+    def test_flow_success_follows_the_final_socket_write(self):
+        with h2_fixture.Endpoint(None, 1, sse=True, flow_probe=True) as endpoint:
+            class FlowPeer(H2Peer):
+                def sendall(peer, data):
+                    super().sendall(data)
+                    if 1 in peer.ended:
+                        self.assertFalse(endpoint.flow_body_sent.is_set())
+
+            peer = FlowPeer()
+
+            def exchange():
+                peer.request(1, "flow")
+                yield
+                endpoint.flow_release.set()
+                peer.client.ping(b"continue")
+                yield
+
+            peer.run(endpoint, exchange())
+            self.assertEqual(peer.ended, [1])
+            self.assertEqual(len(peer.received[1]), endpoint.offered_bytes)
+            self.assertTrue(endpoint.flow_body_sent.is_set())
 
 
 class RoundTripHistoryTests(unittest.TestCase):
