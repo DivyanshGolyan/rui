@@ -15145,6 +15145,67 @@ test "Settings and Sign-in may save defaults only while the overview is here and
     }
 }
 
+test "SUI-138 folded Stop and Archive follow the newest membership even after the Archived window trims the child" {
+    var host: [200]Listed = undefined;
+    try fillRoster(&host);
+    for (&host, 0..) |*row, i| {
+        row.archive_state = .archived;
+        row.archive_seq = host.len - i;
+    }
+    const root = session("a1b2c3", .{ .working = ago(3) }, .{ .descendant_count = 1 });
+    const child = session(&host[1].reference, .{ .working = ago(2) }, .{ .creator = root.reference });
+    const Case = enum { loaded, trimmed, committed, newer_walk, newer_commit, restored };
+    for (std.enums.values(Case)) |case| for ([_]Action{ .bulk_stop, .bulk_archive }) |action| {
+        errdefer std.debug.print("{s} {s}\n", .{ @tagName(case), @tagName(action) });
+        var state = try opened(&.{ root, child });
+        defer testRelease(&state);
+        state.size = .{ .width = 80, .height = 10 };
+        const committed = case == .committed or case == .newer_commit;
+        const newer = case == .newer_walk or case == .newer_commit;
+        var active = child;
+        active.read_version = testToken(if (newer) 12 else 10);
+        _ = try testWalk(&state);
+        _ = try step(&state, .{ .list = .{ .page = .{ .rows = &.{active}, .answer = null } } });
+        if (committed) _ = try respond(&state, .changed, testToken(10), &.{});
+
+        const read = try expectArchivedHead(try step(&state, .{ .clicked = .{ .target = .archived } }));
+        var buffer: [archived_page_rows]Listed = undefined;
+        var page = hostPage(&host, .head, &buffer);
+        page.since = testToken(11);
+        _ = try step(&state, .{ .archived = .{ .read = read, .page = page } });
+        if (!committed) _ = try respond(&state, .changed, testToken(10), &.{});
+        try std.testing.expectEqual(if (newer) ArchiveState.active else .archived, state.find(child.reference).?.archive_state);
+        if (case != .loaded) {
+            var top = host[0].reference;
+            for (0..40) |_| _ = try wheelRows(&state, &host, &top, true);
+            try std.testing.expectEqual(newer, state.find(child.reference) != null);
+        }
+        _ = try step(&state, .{ .clicked = .{ .target = .sessions } });
+        if (case == .restored) _ = try refresh(&state, .changed, testToken(12), &.{child});
+        state.cursor.selected = .{ .session = root.reference };
+        _ = try press(&state, .collapse_tree);
+        _ = try press(&state, .toggle_row);
+        const expected: []const Reference = if (newer or case == .restored) &.{ child.reference, root.reference } else &.{root.reference};
+        var effects = try press(&state, action);
+        for (expected) |ref| {
+            var issued: Effects = .{};
+            for (effects.slice()) |effect| if (effect == .stop or effect == .archive) {
+                issued.add(effect);
+            };
+            if (action == .bulk_stop) {
+                try expectEffects(&.{.{ .stop = ref }}, issued);
+                effects = try step(&state, .{ .stop = .{ .reference = ref, .outcome = .stopped } });
+            } else {
+                const request: ArchiveRequest = .{ .reference = ref };
+                try expectEffects(&.{.{ .archive = request }}, issued);
+                effects = try step(&state, .{ .archive = .{ .request = request, .outcome = .{ .requested = .completed } } });
+            }
+        }
+        try std.testing.expect(!hasEffect(effects, .stop) and !hasEffect(effects, .archive));
+        try std.testing.expect(!state.hasMarks());
+    };
+}
+
 test "SUI-138 Archived membership follows whichever Host read is newer, the window's or the walk's" {
     const archived_row = struct {
         fn of(ref: *const [6]u8, seq: u64) Listed {
