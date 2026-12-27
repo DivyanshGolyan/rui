@@ -39,12 +39,9 @@ pub fn checks(comptime dialect: rsql.Dialect) []const Check {
 }
 
 pub const mysql_content_checks = blk: {
-    const chunk = std.fmt.comptimePrint("{d}", .{schema.content_chunk_bytes});
-    break :blk [_]Check{
-        violators(.table_rule, "content", "content.head_length", "COALESCE(LENGTH(head),0)<>LEAST(byte_length," ++ chunk ++ ")"),
-        violators(.table_rule, "content", "content.chunk_count", "(SELECT COUNT(*) FROM content_chunk x WHERE x.content_id=content.content_id)<>GREATEST(0,(byte_length+" ++ chunk ++ "-1) DIV " ++ chunk ++ "-1)"),
-        violators(.table_rule, "content_chunk", "content_chunk.length", "chunk_index<1 OR EXISTS(SELECT 1 FROM content c WHERE c.content_id=content_chunk.content_id AND LENGTH(content_chunk.bytes)<>LEAST(" ++ chunk ++ ",c.byte_length-content_chunk.chunk_index*" ++ chunk ++ "))"),
-    };
+    var result: []const Check = &.{};
+    for (@import("engine/mysql_content.zig").damage) |rule| result = result ++ .{violators(.table_rule, rule.table, rule.name, rule.condition)};
+    break :blk result;
 };
 
 fn violators(comptime kind: Kind, comptime table: []const u8, comptime name: []const u8, comptime condition: []const u8) Check {
