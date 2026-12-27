@@ -321,7 +321,7 @@ pub const Presentation = struct {
 
 const NoteLine = struct {
     document: viewport.Sized(message_note_capacity, true) = .{},
-    fn init(self: *NoteLine, window: *const Window, entry: Window.Stored, offset: usize, presentation: Presentation) bool {
+    fn init(self: *NoteLine, window: *const Window, entry: Window.Stored, offset: usize, presentation: Presentation) ?enum { error_count, message } {
         if (window.errors.get(entry.key)) |copy| {
             if (copy.failed_updates > 1 and window.document.lineEnd(offset) + 1 == entry.shownEnd()) {
                 self.document = .{ .width_method = window.document.width_method };
@@ -329,11 +329,11 @@ const NoteLine = struct {
                 const text = std.fmt.bufPrint(&buffer, "\x1b[90m  " ++ View.ErrorCopy.count_text ++ "\x1b[0m\n", .{copy.failed_updates}) catch unreachable;
                 self.document.append(text) catch unreachable;
                 self.document.prepare() catch unreachable;
-                return true;
+                return .error_count;
             }
         }
-        const note = presentation.message_note orelse return false;
-        if (!carriesNote(entry, note.key) or window.document.lineEnd(offset) + 1 != entry.shownEnd()) return false;
+        const note = presentation.message_note orelse return null;
+        if (!carriesNote(entry, note.key) or window.document.lineEnd(offset) + 1 != entry.shownEnd()) return null;
         self.document = .{ .width_method = window.document.width_method };
         self.document.append("\x1b[90m  ") catch unreachable;
         self.document.append(note.say.sign()) catch unreachable;
@@ -343,7 +343,7 @@ const NoteLine = struct {
         self.document.append(words.buffered()) catch unreachable;
         self.document.append("\x1b[0m\n") catch unreachable;
         self.document.prepare() catch unreachable;
-        return true;
+        return .message;
     }
 };
 
@@ -1294,7 +1294,7 @@ pub const Window = struct {
             content.top +|= prefix.lineRows(layout, 0);
         };
         var note: NoteLine = .{};
-        if (note.init(self, entry, offset, presentation)) content.bottom +|= note.document.lineRows(layout, 0);
+        if (note.init(self, entry, offset, presentation) != null) content.bottom +|= note.document.lineRows(layout, 0);
         return content;
     }
 
@@ -1309,7 +1309,7 @@ pub const Window = struct {
         if (!leads) inset.width -|= fold.inset;
         const source: u16 = @intCast(self.document.lineRowsWithSuffix(inset, offset, self.endingSuffix(entry, offset, presentation), self.tileRows(entry, offset, inset.width, presentation)));
         var note: NoteLine = .{};
-        return rows +| source +| if (note.init(self, entry, offset, presentation)) note.document.lineRows(layout, 0) else 0;
+        return rows +| source +| if (note.init(self, entry, offset, presentation) != null) note.document.lineRows(layout, 0) else 0;
     }
 
     pub fn pointAt(self: *const Window, offset: usize) ?Point {
@@ -1572,18 +1572,23 @@ pub const Window = struct {
         _ = try self.drawWithPin(visible, window, colour, plain, colours, presentation, arena, null);
     }
 
-    pub fn drawWithPin(self: *const Window, visible: Feed.Visible, window: vaxis.Window, colour: bool, plain: vaxis.Style, colours: viewport.Colours, presentation: Presentation, arena: ?std.mem.Allocator, projection: ?*viewport.Grid.Projection) !?u16 {
+    pub const Projection = struct {
+        grid: viewport.Grid.Projection,
+        message_note: ?struct { text: []const u8, first: u16, end: u16 } = null,
+    };
+
+    pub fn drawWithPin(self: *const Window, visible: Feed.Visible, window: vaxis.Window, colour: bool, plain: vaxis.Style, colours: viewport.Colours, presentation: Presentation, arena: ?std.mem.Allocator, projection: ?*Projection) !?u16 {
         window.fill(.{ .style = plain });
         if (window.width == 0 or window.height == 0 or visible.first >= self.count) return null;
         std.debug.assert(self.document.width_method == window.screen.width_method);
         const layout: viewport.Layout = .{ .width = window.width, .method = window.screen.width_method };
         try self.drawRows(visible, window, layout, colour, plain, colours, presentation, arena, projection);
         const pin = self.pinOf(visible, layout, presentation);
-        if (projection) |map| map.hide(window, pin.count);
+        if (projection) |map| map.grid.hide(window, pin.count);
         return self.drawPin(pin, window, colour, plain, colours, presentation, arena);
     }
 
-    fn drawRows(self: *const Window, visible: Feed.Visible, window: vaxis.Window, layout: viewport.Layout, colour: bool, plain: vaxis.Style, colours: viewport.Colours, presentation: Presentation, arena: ?std.mem.Allocator, projection: ?*viewport.Grid.Projection) !void {
+    fn drawRows(self: *const Window, visible: Feed.Visible, window: vaxis.Window, layout: viewport.Layout, colour: bool, plain: vaxis.Style, colours: viewport.Colours, presentation: Presentation, arena: ?std.mem.Allocator, projection: ?*Projection) !void {
         var row: i32 = @intCast(visible.pad);
         var pass: Pass = .{};
         for (self.entries[visible.first..self.count], visible.first..) |entry, i| {
@@ -1781,12 +1786,12 @@ pub const Window = struct {
         _ = try self.drawLine(window, self.entries[index], &fold, position.offset, -@as(i17, @intCast(position.row)), false, .{}, .{}, presentation, arena, null);
     }
 
-    fn drawLine(self: *const Window, window: vaxis.Window, entry: Stored, fold: *const Fold, offset: usize, top: i17, colour: bool, plain: vaxis.Style, colours: viewport.Colours, presentation: Presentation, arena: ?std.mem.Allocator, projection: ?*viewport.Grid.Projection) !u16 {
+    fn drawLine(self: *const Window, window: vaxis.Window, entry: Stored, fold: *const Fold, offset: usize, top: i17, colour: bool, plain: vaxis.Style, colours: viewport.Colours, presentation: Presentation, arena: ?std.mem.Allocator, projection: ?*Projection) !u16 {
         var height: u16 = 0;
         const leads = fold.leads(entry, offset);
         if (leads) {
-            if (fold.prefix) |prefix| height += try self.printHeld(FoldDoc, prefix, null, window, top, colour, plain, colours, arena);
-            if (fold.first) |first| return height +| try self.printHeld(FoldDoc, first.doc, first.copied, window, top + height, colour, plain, colours, arena);
+            if (fold.prefix) |prefix| height += (try self.printHeld(FoldDoc, prefix, null, window, top, colour, plain, colours, arena)).rows;
+            if (fold.first) |first| return height +| (try self.printHeld(FoldDoc, first.doc, first.copied, window, top + height, colour, plain, colours, arena)).rows;
         }
         if (leads or fold.inset == 0) return height +| try self.printOwn(window, entry, offset, top + height, colour, plain, colours, presentation, arena, projection);
         const rows = try self.printOwn(window.child(.{ .x_off = fold.inset }), entry, offset, top, colour, plain, colours, presentation, arena, projection);
@@ -1814,12 +1819,12 @@ pub const Window = struct {
         }
     }
 
-    fn printHeld(self: *const Window, comptime Doc: type, doc: Doc, copied: ?Copied, window: vaxis.Window, top: i17, colour: bool, plain: vaxis.Style, colours: viewport.Colours, arena: ?std.mem.Allocator) !u16 {
+    fn printHeld(self: *const Window, comptime Doc: type, doc: Doc, copied: ?Copied, window: vaxis.Window, top: i17, colour: bool, plain: vaxis.Style, colours: viewport.Colours, arena: ?std.mem.Allocator) !struct { rows: u16, text: []const u8 } {
         const held = try arena.?.create(Doc);
         held.* = doc;
         const rows = held.printLineWithSuffix(window, top, 0, true, colour, plain, colours, "", 0, null, Copied.disclosureOf(copied) == .open);
         if (copied != null or std.mem.indexOfScalar(u8, held.text(), '\t') != null) self.adopt(window, top, rows, held, copied);
-        return rows;
+        return .{ .rows = rows, .text = held.text() };
     }
 
     fn adopt(self: *const Window, window: vaxis.Window, top: i17, rows: u16, held: anytype, copied: ?Copied) void {
@@ -1841,15 +1846,22 @@ pub const Window = struct {
         };
     }
 
-    fn printOwn(self: *const Window, window: vaxis.Window, entry: Stored, offset: usize, top: i17, colour: bool, plain: vaxis.Style, colours: viewport.Colours, presentation: Presentation, arena: ?std.mem.Allocator, projection: ?*viewport.Grid.Projection) !u16 {
+    fn printOwn(self: *const Window, window: vaxis.Window, entry: Stored, offset: usize, top: i17, colour: bool, plain: vaxis.Style, colours: viewport.Colours, presentation: Presentation, arena: ?std.mem.Allocator, projection: ?*Projection) !u16 {
         const line = self.activityHeading(entry, offset, presentation);
-        const height: u16 = @intCast(line.source.printLineWithSuffix(window, top, line.offset, true, colour, plain, colours, line.suffix, self.tileRows(entry, offset, window.width, presentation), projection, line.disclosure == .open));
+        const height: u16 = @intCast(line.source.printLineWithSuffix(window, top, line.offset, true, colour, plain, colours, line.suffix, self.tileRows(entry, offset, window.width, presentation), if (projection) |map| &map.grid else null, line.disclosure == .open));
         var note: NoteLine = .{};
-        const note_height: u16 = if (note.init(self, entry, offset, presentation))
-            try self.printHeld(@TypeOf(note.document), note.document, null, window, @intCast(top + height), colour, plain, colours, arena)
-        else
-            0;
-        return height + note_height;
+        const kind = note.init(self, entry, offset, presentation) orelse return height;
+        const start = top + height;
+        const printed = try self.printHeld(@TypeOf(note.document), note.document, null, window, start, colour, plain, colours, arena);
+        if (kind == .message) if (projection) |map| {
+            const end = @as(i32, start) + printed.rows;
+            if (start < window.height and end > 0) map.message_note = .{
+                .text = std.mem.trimEnd(u8, printed.text, "\n"),
+                .first = @intCast(@max(0, start)),
+                .end = @intCast(@min(window.height, end)),
+            };
+        };
+        return height + printed.rows;
     }
 
     pub fn gapAfter(self: *const Window, index: usize) u1 {
@@ -2222,11 +2234,6 @@ pub const Window = struct {
         if (found) |target| return .{ .act = .{ .message = target }, .open = self.tools.isOpen(key) };
         for (entry.offset..entry.offset + entry.length) |offset| if (self.document.sessionAt(offset)) |peer| if (peer.len == 6) return .{ .act = .{ .session = peer[0..6].* }, .open = false };
         return null;
-    }
-
-    pub fn drawsNote(self: *const Window, message_key: [36]u8) bool {
-        for (self.entries[0..self.count]) |entry| if (carriesNote(entry, message_key)) return true;
-        return false;
     }
 
     pub fn indexOf(self: *const Window, key: Key) ?usize {
@@ -3985,17 +3992,31 @@ test "feed draws a message's note only while it holds the message's last piece" 
     const window = try std.testing.allocator.create(Window);
     defer std.testing.allocator.destroy(window);
     window.* = .{};
+    window.bindWidth(.unicode);
     const sent: [36]u8 = @splat('s');
-    try std.testing.expect(!window.drawsNote(sent));
+    const painted = struct {
+        fn check(feed: *const Window, key: [36]u8, expected: bool) !void {
+            var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+            defer arena.deinit();
+            var screen: TestScreen = .{};
+            const note: MessageNote = .{ .key = key, .say = .quiet("Not confirmed") };
+            try feed.drawWith(.{ .first = 0 }, screen.window(40, 8), false, .{}, .{}, .{ .message_note = note }, arena.allocator());
+            var buffer: [80]u8 = undefined;
+            var count: usize = 0;
+            for (0..8) |i| count += std.mem.count(u8, screen.row(@intCast(i), &buffer), note.say.words);
+            try testing.expectEqual(@as(usize, @intFromBool(expected)), count);
+        }
+    }.check;
+    try painted(window, sent, false);
     try window.append(&.{
         .{ .key = .{ .position = 1 }, .text = .{ .bytes = "other\n" }, .message_key = @splat('o') },
         .{ .key = .{ .position = 2 }, .text = .{ .bytes = "first piece\n" }, .message_key = sent, .pieces = 2 },
     });
-    try std.testing.expect(!window.drawsNote(sent));
+    try painted(window, sent, false);
     try window.append(&.{.{ .key = .{ .position = 2, .piece = 1 }, .text = .{ .bytes = "last piece\n" }, .message_key = sent, .pieces = 2 }});
-    try std.testing.expect(window.drawsNote(sent));
+    try painted(window, sent, true);
     window.trim(0, 2);
-    try std.testing.expect(!window.drawsNote(sent));
+    try painted(window, sent, false);
 }
 
 test "content_links SUI-26 rendered links wrap, hit and leave with their content" {

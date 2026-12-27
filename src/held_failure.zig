@@ -1,4 +1,5 @@
 const std = @import("std");
+const View = @import("submission_core.zig").View;
 const submission = @import("submission_state.zig");
 const session_notice = @import("session_notice.zig");
 
@@ -32,6 +33,12 @@ pub fn Hold(comptime capacity: usize) type {
 
         pub fn release(self: *Self) void {
             self.kept = null;
+        }
+
+        pub fn original(self: *const Self, view: ?View) ?session_notice.Held {
+            const held = view orelse return null;
+            const failure = self.current(held.key, held.state);
+            return .{ .kind = held.kind, .state = held.state, .failure = if (failure) |kept| kept.bar else null };
         }
 
         pub fn current(self: *const Self, submitted: [36]u8, state: submission.State) ?Kept {

@@ -20,9 +20,13 @@ pub fn widget(self: *Self) vxfw.Widget {
 }
 
 pub fn offer(self: *Self, label: []const u8, on_click: @FieldType(Self, "on_click")) void {
-    if (self.on_click != on_click) self.pressed = false;
+    if (self.on_click != on_click) self.cancelPress();
     self.label = label;
     self.on_click = on_click;
+}
+
+pub fn cancelPress(self: *Self) void {
+    self.pressed = false;
 }
 
 pub fn width(self: *const Self) u16 {
@@ -44,7 +48,7 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
                 return ctx.consumeAndRedraw();
             }
             if (mouse.releases(.left) and self.pressed) {
-                self.pressed = false;
+                self.cancelPress();
                 ctx.consumeAndRedraw();
                 return self.on_click(self.userdata, ctx);
             }
@@ -56,7 +60,7 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
         },
         .mouse_leave => {
             self.hovered = false;
-            self.pressed = false;
+            self.cancelPress();
             try ctx.setMouseShape(.default);
             ctx.redraw = true;
         },
