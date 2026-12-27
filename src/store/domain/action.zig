@@ -804,7 +804,7 @@ pub const BashOffer = struct {
     }
 };
 
-const local_fields = "action.bash_timeout_override_ms,permission.revision IS NOT NULL AS permitted,(SELECT workspace FROM session WHERE session_ref=action.session_ref) AS workspace," ++ message_cutoff_sql ++ " AS message_cutoff,arguments.content_id AS arguments_content,arguments.form AS arguments_form," ++
+const local_fields = "action.bash_timeout_override_ms,permission.revision IS NOT NULL AS permitted,s.workspace," ++ message_cutoff_sql ++ " AS message_cutoff,arguments.content_id AS arguments_content,arguments.form AS arguments_form," ++
     reads_domain.certificationColumns("tool_call", "operation", "active", "action", .{ "name", "call_id", "arguments" });
 const local_offer = content_domain.Field.joinStored("name", "tool_call.name_content_id") ++
     permission_join ++
