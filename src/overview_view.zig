@@ -1786,9 +1786,10 @@ const Multi = struct {
         }
     };
     const Membership = struct { generation: u64, member: Member };
+    const Roster = std.AutoHashMapUnmanaged(Reference, Membership);
     roster_instance: ?[16]u8 = null,
-    roster: std.AutoHashMapUnmanaged(Reference, Membership) = .empty,
-    staged: std.array_hash_map.Auto(Reference, Membership) = .empty,
+    roster: Roster = .empty,
+    staged: Roster = .empty,
     marked: std.AutoHashMapUnmanaged(Reference, Marked) = .empty,
     anchor: ?Reference = null,
     selection: Batch = .{},
@@ -1883,7 +1884,10 @@ fn commitRoster(gpa: Allocator, state: *const State, delta: Delta) !void {
         state.multi.roster.clearRetainingCapacity();
         state.multi.roster_instance = state.read_instance;
     }
-    for (state.multi.staged.keys(), state.multi.staged.values()) |ref, item| {
+    var staged = state.multi.staged.iterator();
+    while (staged.next()) |entry| {
+        const ref = entry.key_ptr.*;
+        const item = entry.value_ptr.*;
         if (item.member.archive == .archived) {
             _ = state.multi.roster.remove(ref);
         } else try state.multi.roster.put(gpa, ref, item);
@@ -3967,7 +3971,7 @@ fn acceptArchivedMembership(state: *State, ref: Reference, version: Token) bool 
         _ = multi.roster.remove(ref);
     }
     if (multi.staged.get(ref)) |staged| {
-        if (staged.generation < version.generation) _ = multi.staged.swapRemove(ref);
+        if (staged.generation < version.generation) _ = multi.staged.remove(ref);
     }
     for (state.walk.pending.items) |*row| {
         if (std.meta.eql(row.reference, ref) and row.read_version.?.generation < version.generation) row.membership_superseded = true;
