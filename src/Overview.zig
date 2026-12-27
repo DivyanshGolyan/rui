@@ -12100,6 +12100,62 @@ test "multi-select exposes one clickable action row above Settings at wide and n
     }
 }
 
+test "multi-select uses the drawn range for marks and archive requests" {
+    const refs = [_]view.Reference{ "m00000".*, "m00001".*, "m00002".* };
+    const Change = enum { stable, before, ctrl, between };
+    for (std.enums.values(Change)) |change| {
+        errdefer std.debug.print("refresh {s}\n", .{@tagName(change)});
+        const rig = try Wheel.start(.{ .total = 3, .pins = 1 });
+        defer rig.close();
+        _ = try rig.settle();
+        const overview = rig.overview;
+        const state = &overview.state;
+        var ctx = rig.context();
+        defer ctx.cmds.deinit(std.testing.allocator);
+        try appClick(overview, &ctx, .{ .mark = .{ .reference = refs[0], .range = false } });
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        const frame = try overview.root.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 80, .height = 18 }, .cell_size = .{} });
+        const list = &overview.app_sessions;
+        const origin = testWidgetOrigin(frame, list.widget(), .{ .row = 0, .col = 0 }).?;
+        const row = for (list.shown_at) |span| {
+            if (span.target) |target| if (target == .open and std.meta.eql(target.open, refs[1])) break span.row;
+        } else return error.NoRow;
+        const mouse: vaxis.Mouse = .{ .button = .left, .type = .press, .col = @intCast(origin.col + 5), .row = @intCast(origin.row + row), .mods = .{ .shift = change != .ctrl, .ctrl = change == .ctrl } };
+        for (refs, 0..) |ref, i| try std.testing.expectEqual(ref, shownRow(rig, i));
+        const version: view.Token = .{ .instance = @splat(1), .generation = 2 };
+        var first = try Wheel.chat(0, version);
+        first.pin_order = 5;
+        var extra = try Wheel.chat(2, version);
+        extra.pin_order = switch (change) {
+            .stable => null,
+            .before => 6,
+            .between, .ctrl => 4,
+        };
+        _ = try view.testWalk(state);
+        _ = try overview.event(.{ .list = .{ .page = .{ .rows = &.{ .of(&first), .of(&extra) }, .answer = .{ .delta = .changed, .since = version } } } });
+        try app_events.mouse(&ctx, frame, mouse);
+        try std.testing.expect(ctx.consume_event);
+        const selected = [_]bool{ state.marked(refs[0]), state.marked(refs[1]), state.marked(refs[2]) };
+        const expected = [_]bool{ true, change != .between, false };
+        var effects = try view.step(state, .{ .input = .{ .key = .{ .action = .bulk_archive } } });
+        var archived: [refs.len]bool = @splat(false);
+        while (true) {
+            const request = for (effects.slice()) |effect| {
+                if (effect == .archive) break effect.archive;
+            } else break;
+            const index = for (refs, 0..) |ref, i| {
+                if (std.meta.eql(ref, request.reference)) break i;
+            } else return error.UnexpectedArchive;
+            try std.testing.expect(request.archived and !archived[index]);
+            archived[index] = true;
+            effects = try view.step(state, .{ .archive = .{ .request = request, .outcome = .{ .requested = .completed } } });
+        }
+        try std.testing.expectEqual(expected, selected);
+        try std.testing.expectEqual(expected, archived);
+    }
+}
+
 test "multi-select Ctrl and Shift mouse presses never open or pin" {
     const rig = try openListed();
     defer rig.close();
