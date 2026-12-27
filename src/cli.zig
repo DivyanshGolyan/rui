@@ -3650,7 +3650,7 @@ fn liveUsage(name: slash_commands.Name) []const u8 {
 
 const ReloadFixture = struct {
     const wire = @import("testing/fake_host.zig");
-    const End = enum { complete, invalid, timeout };
+    const End = enum { complete, invalid, canonical, timeout, late, expired_read };
     const head = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"instance\":\"11111111111111111111111111111111\",\"type\":\"";
     const asked = head ++ "tools_reload_reply\",\"asked\":[{\"server\":\"beta\",\"generation\":\"3\"},{\"server\":\"alpha\",\"generation\":\"3\"},{\"server\":\"gamma\",\"generation\":\"3\"}]}";
     const first = head ++ "tools_status\",\"servers\":[" ++
@@ -3664,33 +3664,42 @@ const ReloadFixture = struct {
         \\{"server":"gamma","state":"idle","last":"listed","finished":"4","tools":"5","left_out":"0","listen":"off"}]}
     ;
     end: End,
-    polled: bool = false,
-    threadlocal var jump: i96 = 0;
+    polls: usize = 0,
+    elapsed: *Clock,
+    const Clock = std.atomic.Value(u64);
+    threadlocal var elapsed_ns: Clock = .init(0);
 
     fn now(_: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
-        return .fromNanoseconds(std.Io.Timestamp.now(std.testing.io, clock).nanoseconds + jump);
+        if (clock != .awake) return std.Io.Timestamp.now(std.testing.io, clock);
+        return .fromNanoseconds(elapsed_ns.load(.acquire));
     }
 
-    fn advance(_: ?*anyopaque, _: std.Io.Timeout) std.Io.Cancelable!void {
-        jump += 61 * std.time.ns_per_s;
+    fn advance(_: ?*anyopaque, timeout: std.Io.Timeout) std.Io.Cancelable!void {
+        _ = elapsed_ns.fetchAdd(@intCast(timeout.duration.raw.nanoseconds), .acq_rel);
     }
-
-    fn skip(_: ?*anyopaque, _: std.Io.Timeout) std.Io.Cancelable!void {}
 
     pub fn answer(self: *ReloadFixture, fd: std.posix.fd_t) !void {
         var buffer: [8192]u8 = undefined;
         const request = try wire.readRequest(fd, &buffer) orelse return;
         if (request.is("/v1/control/tools-reload")) return wire.respond(fd, "200 OK", "application/json", "", asked);
         if (!request.is("/v1/tools-status")) return error.InvalidResponse;
-        if (!self.polled) {
-            self.polled = true;
-            return wire.respond(fd, "200 OK", "application/json", "", first);
-        }
+        self.polls += 1;
+        if (self.polls == 1) return wire.respond(fd, "200 OK", "application/json", "", first);
         switch (self.end) {
-            .complete => wire.respond(fd, "200 OK", "application/json", "", later),
-            .invalid => wire.respond(fd, "200 OK", "application/json", "", "{}"),
-            .timeout => wire.respond(fd, "503 Service Unavailable", "application/json", "", "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"busy\",\"code\":\"ordinary_capacity_exhausted\"}"),
+            .complete => {},
+            .invalid => return wire.respond(fd, "200 OK", "application/json", "", "{}"),
+            .canonical => return wire.respond(fd, "500 Internal Server Error", "application/json", "", "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"invocation_error\",\"code\":\"canonical_store_failure\"}"),
+            .timeout => if (self.polls == 2) {
+                self.elapsed.store(59_900 * std.time.ns_per_ms, .release);
+                return wire.respond(fd, "503 Service Unavailable", "application/json", "", "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"busy\",\"code\":\"ordinary_capacity_exhausted\"}");
+            },
+            .late => self.elapsed.store(61 * std.time.ns_per_s, .release),
+            .expired_read => {
+                self.elapsed.store(60 * std.time.ns_per_s, .release);
+                return;
+            },
         }
+        wire.respond(fd, "200 OK", "application/json", "", later);
     }
 
     fn cli(init: std.process.Init, _: client.ReadContext, store: []const u8, _: []const u8, _: []u8) !void {
@@ -3705,10 +3714,9 @@ const ReloadFixture = struct {
             const old_status = exit_status;
             defer exit_status = old_status;
             exit_status = .done;
-            jump = 0;
             var table = std.testing.io.vtable.*;
             table.now = now;
-            table.sleep = if (fixture.end == .timeout) advance else skip;
+            table.sleep = advance;
             var io = std.testing.io;
             io.vtable = &table;
             var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -3727,16 +3735,22 @@ const ReloadFixture = struct {
             const printed = bytes[0..try page.readPositionalAll(io, &bytes, 0)];
             errdefer std.debug.print("\n{s} {s}: {s}\n", .{ @tagName(observer), @tagName(fixture.end), printed });
             if (observer == .notice) {
+                if (fixture.end == .canonical) {
+                    try std.testing.expectError(error.CanonicalStoreFailure, result.outcome);
+                    try std.testing.expectEqual(0, printed.len);
+                    return;
+                }
                 try result.outcome;
                 for ([_][]const u8{ "beta unresolved", "alpha 7 (3 left out)", "gamma failed", "11 retained", "2 left out" }) |words|
                     try std.testing.expect(std.mem.indexOf(u8, printed, words) != null);
-                try std.testing.expect(std.mem.indexOf(u8, printed, if (fixture.end == .timeout) "60 seconds" else "status") != null);
+                try std.testing.expect(std.mem.indexOf(u8, printed, if (fixture.end == .invalid) "status" else "60 seconds [wait_timed_out]") != null);
                 return;
             }
             switch (fixture.end) {
                 .complete => try result.outcome,
                 .invalid => try std.testing.expectError(error.InvalidResponse, result.outcome),
-                .timeout => {
+                .canonical => try std.testing.expectError(error.CanonicalStoreFailure, result.outcome),
+                .timeout, .late, .expired_read => {
                     try std.testing.expectError(error.CallerFailure, result.outcome);
                     try std.testing.expectEqual(caller_exit.Status.later, exit_status);
                     try std.testing.expect(std.mem.indexOf(u8, printed, "[wait_timed_out]") != null);
@@ -3755,8 +3769,13 @@ const ReloadFixture = struct {
     };
 
     fn check(end: End, observer: Observer) !void {
-        var fixture: ReloadFixture = .{ .end = end };
+        elapsed_ns.store(0, .release);
+        var fixture: ReloadFixture = .{ .end = end, .elapsed = &elapsed_ns };
         try wire.withHost(&fixture, observer);
+        if (end == .timeout) {
+            try std.testing.expectEqual(2, fixture.polls);
+            try std.testing.expectEqual(60 * std.time.ns_per_s, elapsed_ns.load(.acquire));
+        }
     }
 };
 
@@ -3770,6 +3789,22 @@ test "MCP reload JSON reports completed and unresolved servers on a bad poll" {
 
 test "MCP reload JSON reports completed and unresolved servers on timeout after a busy poll" {
     try ReloadFixture.check(.timeout, .json);
+}
+
+test "MCP reload ignores a completion past the deadline and keeps earlier outcomes" {
+    try ReloadFixture.check(.late, .json);
+}
+
+test "MCP reload treats a status read ending without a byte at the deadline as a timeout" {
+    try ReloadFixture.check(.expired_read, .json);
+}
+
+test "MCP reload preserves the canonical Store failure after writing partial results" {
+    try ReloadFixture.check(.canonical, .json);
+}
+
+test "/reload-tools propagates a canonical Store failure instead of opening a page" {
+    try ReloadFixture.check(.canonical, .notice);
 }
 
 test "/reload-tools displays completed and unresolved servers when the status read fails" {
