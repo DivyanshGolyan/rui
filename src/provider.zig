@@ -1400,10 +1400,19 @@ test "a Transfer's credential use ends at its first response head, once" {
 
 test "a Transfer reports a rate limit from its stream's final status after refused headers or trailers" {
     const delayed: http.Field = .{ .name = "retry-after", .value = "7" };
+    const date: http.Field = .{ .name = "retry-after", .value = "Tue, 14 Nov 2023 22:13:31 GMT" };
+    const ms: http.Field = .{ .name = "retry-after-ms", .value = "3456" };
+    const shorter: http.Field = .{ .name = "retry-after-ms", .value = "5" };
     const oversized: http.Field = .{ .name = "correlation", .value = &@as([257]u8, @splat('x')) };
     const cases = [_]struct { status: ?u16, fields: []const http.Field = &.{}, verdict: http.Verdict = .accept, limit: ?RetryDelay }{
         .{ .status = 429, .fields = &.{delayed}, .limit = .{ .ms = 7000 } },
         .{ .status = 429, .fields = &.{ delayed, oversized }, .verdict = .refuse, .limit = .{ .ms = 7000 } },
+        .{ .status = 429, .fields = &.{ oversized, delayed }, .verdict = .refuse, .limit = .{ .ms = 7000 } },
+        .{ .status = 429, .fields = &.{ oversized, date }, .verdict = .refuse, .limit = .{ .deadline_ms = 1_700_000_011_000 } },
+        .{ .status = 429, .fields = &.{ date, oversized }, .verdict = .refuse, .limit = .{ .deadline_ms = 1_700_000_011_000 } },
+        .{ .status = 429, .fields = &.{ oversized, ms }, .verdict = .refuse, .limit = .{ .ms = 3456 } },
+        .{ .status = 429, .fields = &.{ ms, oversized }, .verdict = .refuse, .limit = .{ .ms = 3456 } },
+        .{ .status = 429, .fields = &.{ delayed, shorter, oversized, ms, date }, .verdict = .refuse, .limit = .{ .ms = 3456 } },
         .{ .status = 429, .fields = &.{oversized}, .verdict = .refuse, .limit = .{} },
         .{ .status = 503, .fields = &.{delayed}, .limit = null },
         .{ .status = null, .limit = null },
@@ -1424,11 +1433,13 @@ test "a Transfer reports a rate limit from its stream's final status after refus
         const record = http.test_access.recordOf(&transfer.stream);
         _ = record.apply(.{ .status = 103 });
         transfer.headers = .{};
+        const ignored = [_]http.Field{ oversized, .{ .name = "retry-after-ms", .value = "600000" } };
+        try std.testing.expectEqual(http.Verdict.accept, reactor.observe(&transfer.stream, .{ .head = .{ .kind = .interim, .status = 103, .fields = &ignored } }));
         if (case.status) |status| {
             _ = record.apply(.{ .status = status });
             try std.testing.expectEqual(case.verdict, reactor.observe(&transfer.stream, .{ .head = .{ .kind = .final, .status = status, .fields = case.fields } }));
             _ = record.apply(.{ .status = 200 });
-            _ = reactor.observe(&transfer.stream, .{ .head = .{ .kind = .trailers, .status = 0, .fields = &.{.{ .name = "retry-after", .value = "600" }} } });
+            try std.testing.expectEqual(http.Verdict.accept, reactor.observe(&transfer.stream, .{ .head = .{ .kind = .trailers, .status = 0, .fields = &ignored } }));
         }
         try std.testing.expectEqual(case.limit, transfer.rateLimit());
     }
