@@ -5458,6 +5458,15 @@ const Wheel = struct {
         return row;
     }
 
+    fn archive(rig: *Rig, at: usize) !void {
+        const version: view.Token = .{ .instance = @splat(1), .generation = 2 };
+        var removed = try chat(at, version);
+        removed.archive_state = .archived;
+        removed.archive_seq = 10;
+        _ = try view.testWalk(&rig.overview.state);
+        _ = try rig.overview.event(.{ .list = .{ .page = .{ .rows = &.{.of(&removed)}, .answer = .{ .delta = .changed, .since = version } } } });
+    }
+
     fn expectHovered(rig: *Rig, name: []const u8) !void {
         var shown = try rig.shown(width(rig), 12);
         defer shown.deinit();
@@ -12201,7 +12210,7 @@ test "multi-select anchors Shift-click at a resumed chat even when its list arri
         var first = try rig.shown(140, 30);
         defer first.deinit();
         for (refs, 0..) |ref, i| try std.testing.expectEqual(ref, shownRow(rig, i));
-        if (removed) try removeThirdChat(overview);
+        if (removed) try Wheel.archive(rig, 2);
         var frame = try rig.shown(140, 30);
         defer frame.deinit();
         try app_events.mouse(&ctx, frame.surface, try frame.rowPress(&overview.app_sessions, refs[1], .{ .shift = true }));
@@ -12246,7 +12255,7 @@ fn sidebarAfterRemoval(gesture: enum { fresh, stale, publishing, keyboard, ctrl 
     try std.testing.expect(!overview.root.input.listFocused());
     try std.testing.expectEqual(refs[2], state.selection().session);
     const mouse = try before.rowPress(&overview.app_sessions, refs[1], .{ .shift = gesture != .ctrl, .ctrl = gesture == .ctrl });
-    try removeThirdChat(overview);
+    try Wheel.archive(rig, 2);
     try std.testing.expect(state.selection() == .none);
     var ctx = rig.context();
     defer ctx.cmds.deinit(std.testing.allocator);
@@ -12267,15 +12276,6 @@ fn sidebarAfterRemoval(gesture: enum { fresh, stale, publishing, keyboard, ctrl 
         .fresh, .ctrl => try std.testing.expectEqual(refs[1], state.selection().session),
     }
     try expectMarkedArchive(state, refs, .{ false, gesture == .fresh or gesture == .ctrl, false });
-}
-
-fn removeThirdChat(overview: *Self) !void {
-    const version: view.Token = .{ .instance = @splat(1), .generation = 2 };
-    var removed = try Wheel.chat(2, version);
-    removed.archive_state = .archived;
-    removed.archive_seq = 10;
-    _ = try view.testWalk(&overview.state);
-    _ = try overview.event(.{ .list = .{ .page = .{ .rows = &.{.of(&removed)}, .answer = .{ .delta = .changed, .since = version } } } });
 }
 
 test "multi-select Ctrl and Shift never open or pin, and Shift needs the drawn anchor" {

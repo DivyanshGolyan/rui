@@ -759,7 +759,7 @@ const Cursor = struct {
         view_changed,
         adjacent: struct { next: bool, conversation_at: ?usize },
         listed: struct { opening: bool },
-        conversation: struct { was_at: ?usize },
+        conversation: ?usize,
         window_trimmed: Reference,
         entered: ?Reference,
     };
@@ -794,8 +794,9 @@ const Cursor = struct {
                 },
                 .none, .sessions, .archived, .settings => {},
             },
-            .conversation => |left| if (self.selected == .session and !shown.selected_included and !shown.selected_held) {
-                self.selected = if (left.was_at) |at| (if (at < count) .{ .session = shown.ref(at) } else .new_session) else .new_session;
+            .conversation => |was_at| {
+                const at = was_at orelse return;
+                if (!shown.selected_included and !shown.selected_held) self.selected = if (at < count) .{ .session = shown.ref(at) } else .new_session;
             },
             .window_trimmed => |reference| if (self.selected == .session and std.mem.eql(u8, &self.selected.session, &reference)) {
                 self.selected = .none;
@@ -3504,7 +3505,7 @@ fn stepEvent(gpa: Allocator, state: *State, event: Event) error{OutOfMemory}!Eff
             state.linked(.{ .interest = state.interest() }, &effects);
             try retainRows(state);
             try arrange(state);
-            selectCursor(state, .{ .conversation = .{ .was_at = selected_at } });
+            selectCursor(state, .{ .conversation = selected_at });
         },
         .open, .follow => |ref| {
             if (event == .open) selectCursor(state, .{ .row = ref });
