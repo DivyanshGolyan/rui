@@ -36,7 +36,9 @@ def text_cells(text):
     if text.isascii():
         return list(text)
     cells = []
-    lib = library() if os.environ.get("RUI_TEST_GHOSTTY_VT") else None
+    lib = _library
+    if lib is None and os.path.isfile(os.environ.get("RUI_TEST_GHOSTTY_VT", "")):
+        lib = library()
     if hasattr(lib, "ghostty_unicode_grapheme_width"):
         codepoints = (ctypes.c_uint32 * len(text))(*map(ord, text))
         width = ctypes.c_uint8()
