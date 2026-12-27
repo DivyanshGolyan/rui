@@ -122,10 +122,13 @@ If the child still runs after 15 s, the client sends `SIGKILL` and waits for exi
 `close()` has no completion deadline. Repeated calls share one promise that resolves after the exit event and client cleanup.
 The client removes only its own temporary directory and leaves a caller-supplied interface directory intact.
 
-After the child exits, the client waits up to 1 s for stdout to drain so it can check for a final Store fence.
+After each child exits, the client waits up to 1 s for stdout to drain so it can check for a final Store fence.
+This includes replacements that exit before readiness. Calling `close()` during that wait keeps the original deadline.
 The client emits `exit` once per child. The `restarting` flag reports its plan at that point. An exit listener can still cancel the restart with `rui.close()`.
 If the Host exits on its own, the client restarts it, waiting 0.5 s and doubling up to 30 s, and retries interrupted calls once the new Host is ready, except for MCP operations that change Host state.
-Automatic restarts retry `store_locked` and `mysql_unreachable`; calls waiting on a failed attempt receive `RuiUnavailableError`. A fenced Store is different: see `RuiStoreFailedError` below.
+Automatic restarts retry `store_locked` and `mysql_unreachable`.
+If the Store fails, the client remembers the first fence even during close. See `RuiStoreFailedError` below.
+For other failed attempts, waiting calls receive `RuiUnavailableError` with the startup error as its cause, even if an exit listener closes the client.
 Initial connect still rejects `mysql_unreachable` immediately.
 
 Errors:

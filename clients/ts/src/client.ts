@@ -62,17 +62,23 @@ const RETRYABLE_START_CODES = new Set<RuiStartError["code"]>(["store_locked", "m
 
 type Exit = Pick<ExitEvent, "code" | "signal">;
 
+interface Retirement {
+	exit: Exit;
+	refusal: RuiStartError | undefined;
+}
+
 interface Child {
 	child: ChildProcess;
 	exited: Promise<Exit>;
-	outputObserved: AbortSignal;
+	retired: Promise<Retirement>;
+	fenced: Promise<RuiStartError>;
 }
 
 interface Host extends Child {
 	instance: string;
 	info: HostInfo;
 	exitObserved: AbortSignal;
-	fenced: Promise<RuiStartError>;
+	outputObserved: AbortSignal;
 }
 
 type CurrentChild =
@@ -148,6 +154,7 @@ export class Rui extends EventEmitter<{ exit: [ExitEvent] }> {
 		this.#launch = launch;
 		this.#profile = profile;
 		this.#runtimeDir = runtimeDir;
+		this.#watchFence(host);
 		this.#adopt(host);
 	}
 
@@ -217,6 +224,7 @@ export class Rui extends EventEmitter<{ exit: [ExitEvent] }> {
 	 * Stops serving app tools and closes the child's stdin. A detached Host also receives SIGTERM.
 	 * If the child is still running after 15 s, the client sends SIGKILL and waits for exit.
 	 * Forced termination leaves Host cleanup unconfirmed. There is no completion deadline.
+	 * After exit the client waits up to 1 s for final stdout, even if the child never became ready.
 	 * Repeated calls share one promise. It resolves after the exit event and client cleanup.
 	 * Later requests fail with RuiUnavailableError unless the Store has failed.
 	 */
@@ -361,20 +369,26 @@ export class Rui extends EventEmitter<{ exit: [ExitEvent] }> {
 		});
 	}
 
+	#watchFence(child: Child): void {
+		void child.fenced.then((cause) => this.#latchStoreFailed(cause));
+	}
+
 	#adopt(host: Host): void {
 		const phase = this.#storeFailed ? "stopping" : "serving";
 		this.#current = { phase, run: host, published: this.#publishExit(host) };
 		if (phase === "stopping") return this.#requestShutdown(host.child);
 		this.#backoff = FIRST_RESTART_MS;
-		void host.fenced.then((cause) => this.#latchStoreFailed(cause));
 		for (const waiter of this.#waiters) waiter.resolve(host);
 	}
 
-	async #publishExit({ exited, outputObserved }: Child): Promise<void> {
-		const exit = await exited;
-		await waitForObservation(outputObserved, OUTPUT_GRACE_MS);
+	async #publishExit(child: Child): Promise<void> {
+		this.#finishAttempt(await child.retired);
+	}
+
+	#finishAttempt(outcome: Retirement | AttemptFailed): void {
 		this.#current = undefined;
-		this.emit("exit", { ...exit, restarting: this.#canRestart });
+		if (outcome instanceof AttemptFailed && !this.#storeFailed) this.#rejectRestart(outcome.error);
+		if (outcome.exit) this.emit("exit", { ...outcome.exit, restarting: this.#canRestart });
 		this.#scheduleRestart();
 	}
 
@@ -496,8 +510,15 @@ export class Rui extends EventEmitter<{ exit: [ExitEvent] }> {
 		this.#openLine();
 	}
 
+	#rejectRestart(error: Error): void {
+		this.#fail(new RuiUnavailableError(`the Rui Host could not restart: ${error.message}`, { cause: error }));
+		if (error instanceof RuiUnavailableError || (error instanceof RuiStartError && RETRYABLE_START_CODES.has(error.code))) return;
+		this.#dead = new RuiUnavailableError(`the Rui Host cannot restart: ${error.message}`, { cause: error });
+		this.#stopServing.abort(this.#dead);
+	}
+
 	get #canRestart(): boolean {
-		return !this.#closing && !this.#storeFailed;
+		return !this.#closing && !this.#storeFailed && !this.#dead;
 	}
 
 	#scheduleRestart(): void {
@@ -514,24 +535,15 @@ export class Rui extends EventEmitter<{ exit: [ExitEvent] }> {
 		const run = new Promise<Child | undefined>((resolve) => (spawned = resolve));
 		this.#current = { phase: "starting", run };
 		try {
-			const host = await start(this.#launch, spawned);
+			const host = await start(this.#launch, (child) => {
+				if (child) this.#watchFence(child);
+				spawned(child);
+			});
 			if (!this.#closing) this.#adopt(host);
 		} catch (failure) {
 			if (this.#closing) return;
-			this.#current = undefined;
-			const error = failure instanceof AttemptFailed ? failure.error : (failure as Error);
-			const exit = failure instanceof AttemptFailed ? failure.exit : undefined;
-			if (error instanceof RuiStartError && error.code === "store_fenced") this.#latchStoreFailed(error);
-			const retryable = this.#canRestart && (
-				error instanceof RuiUnavailableError || (error instanceof RuiStartError && RETRYABLE_START_CODES.has(error.code))
-			);
-			if (exit) this.emit("exit", { ...exit, restarting: retryable });
-			if (!this.#storeFailed) {
-				this.#fail(new RuiUnavailableError(`the Rui Host could not restart: ${error.message}`, { cause: error }));
-				if (retryable) return this.#scheduleRestart();
-				this.#dead = new RuiUnavailableError(`the Rui Host cannot restart: ${error.message}`, { cause: error });
-				this.#stopServing.abort(this.#dead);
-			}
+			this.#finishAttempt(failure instanceof AttemptFailed ? failure : new AttemptFailed(failure as Error, undefined));
+			if (this.#closing || this.#canRestart) return;
 			await this.#profile?.close();
 			disposeLaunch(this.#launch);
 		}
@@ -610,11 +622,22 @@ async function start(launch: Launch, spawned?: (child: Child | undefined) => voi
 	const exited = new Promise<Exit>((done) => child.once("exit", (code, signal) => done({ code, signal })));
 	const exitObserved = observe(exited);
 	const outputObserved = observe(outputEnded);
-	const run = { child, exited, outputObserved };
-	spawned?.(child.pid === undefined ? undefined : run);
-	const failAttempt = async (error: Error, exit?: Exit): Promise<never> => {
+	const retired = exited.then(async (exit) => {
 		await waitForObservation(outputObserved, OUTPUT_GRACE_MS);
-		throw new AttemptFailed(refusal ?? error, exit);
+		return { exit, refusal };
+	});
+	const run = { child, exited, retired, fenced };
+	const launched = child.pid !== undefined;
+	spawned?.(launched ? run : undefined);
+	const failAttempt = async (error: Error): Promise<never> => {
+		if (!launched) throw new AttemptFailed(error, undefined);
+		if (!exitObserved.aborted) {
+			// Node: an unref'd child does not hold the event loop, which can drain while its exit is awaited.
+			child.kill("SIGKILL");
+			await exitHoldingLoop(child, exited);
+		}
+		const result = await retired;
+		throw new AttemptFailed(result.refusal ?? error, result.exit);
 	};
 	child.unref();
 	(child.stdout as Socket | null)?.unref();
@@ -638,17 +661,19 @@ async function start(launch: Launch, spawned?: (child: Child | undefined) => voi
 				if (error instanceof HostFenceReply && error.kind === "dispatch") {
 					await waitForObservation(exitObserved, CLOSE_GRACE_MS);
 				}
-				// Node: an unref'd child does not hold the event loop, which can drain while its exit is awaited.
-				if (!exitObserved.aborted) child.kill("SIGKILL");
-				return failAttempt(error as Error, await exitHoldingLoop(child, exited));
+				return failAttempt(error as Error);
 			});
-			if (info) return { ...run, instance: info.instance, info, fenced, exitObserved };
-			await sleep(READY_POLL_MS);
+			if (info) return { ...run, instance: info.instance, info, exitObserved, outputObserved };
+			try {
+				await sleep(READY_POLL_MS, undefined, { signal: exitObserved });
+			} catch (error) {
+				if (!exitObserved.aborted) throw error;
+			}
 		}
 		if (ended instanceof Error) {
 			return await failAttempt(new RuiUnavailableError(`could not start ${launch.binary}: ${ended.message}`, { cause: ended }));
 		}
-		return await failAttempt(new RuiUnavailableError(`rui exited before it was ready (code ${ended.code}, signal ${ended.signal})`), ended);
+		return await failAttempt(new RuiUnavailableError(`rui exited before it was ready (code ${ended.code}, signal ${ended.signal})`));
 	} finally {
 		receipt.fill(0);
 	}
