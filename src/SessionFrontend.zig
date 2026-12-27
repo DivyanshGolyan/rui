@@ -11134,26 +11134,46 @@ fn keyedAcceptedHandoff() !void {
 fn uncertainAppliedHandoff() !void {
     const fixture = try FeedFixture.create();
     defer fixture.destroy();
-    const self = &fixture.held.self;
+    const held = fixture.held;
+    const self = &held.self;
+    const key: [36]u8 = @splat('K');
     const original = self.input.submitText("keyed original");
     self.submission.core.intent = .{ .message = original };
-    self.submission.core.key = @splat('K');
+    self.submission.core.key = key;
     self.submission.core.progress.state = .unconfirmed;
     self.submission.core.progress.update(.published);
     defer {
         self.submission.core.intent = null;
         self.input.release(original) catch unreachable;
     }
-    try fixture.page(.opening, &.{.{ .key = 10, .text = "keyed original\n", .message_key = @splat('K') }}, true, true);
+    try fixture.page(.opening, &.{
+        .{ .key = 9, .text = "earlier history\n" ++ @as([32]u8, @splat(10)) ++ "earlier reply\n" },
+        .{ .key = 10, .text = "keyed original\n", .message_key = key },
+    }, true, true);
     try std.testing.expect(!self.submission.facts().queueView(null, true).held);
     try std.testing.expect(self.submission.facts().view != null);
-    const shown = try fixture.held.shown();
+    const shown = try held.shown();
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, shown, "keyed original"));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, shown, "Not confirmed · ctrl+r retries original"));
+    try held.keys("\x1b[5~");
+    const away = try held.draw();
+    try std.testing.expect(std.mem.indexOf(u8, try held.rendered(away), "keyed original") == null);
+    var ctx = held.context();
+    try clickFooterWord(&ctx, away, keymap.retry_hint, held.size.height.? - 1);
+    try std.testing.expect(!self.panel.shown());
+    self.submission.directory = try std.fmt.allocPrint(held.arena.allocator(), "{s}/feed-page", .{self.directory});
+    _ = try self.submission.advance();
+    try std.testing.expect(self.submission.join() == .failed);
+    try std.testing.expectEqual(key, self.submission.facts().view.?.key);
+    try held.keys("\x1b[6~");
+    const returned = try held.shown();
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, returned, "Not confirmed · ctrl+r retries original"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, returned, keymap.retry_hint));
     self.screen.feed.trim(self.screen.feed.count, 0);
     self.screen.feed.at_end = true;
-    const evicted = try fixture.held.shown();
+    const evicted = try held.shown();
     try std.testing.expect(std.mem.indexOf(u8, evicted, "keyed original") == null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, evicted, keymap.retry_hint));
     try std.testing.expectEqualStrings("keyed original", try self.input.message(original));
 }
 
