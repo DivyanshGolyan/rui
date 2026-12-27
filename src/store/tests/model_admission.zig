@@ -1415,13 +1415,28 @@ test "the dispatch work read leaves out a Session whose blocked Operation's call
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            const session = try configureTestSessionAsk(&storage, "outcome-admission");
+            const queued = try store_testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE turn_id IS NULL", .{});
+            var command = try shared_fixtures.bashSessionConfiguration("outcome-admission", "ask");
+            const peer_provider = command.configuration.provider.value;
+            try command.configuration.provider.value.set("openai");
+            const reply = try storage.configure(&command, .{});
+            try std.testing.expect(reply == .accepted);
+            const session = reply.accepted.session;
             try submitTestMessage(&storage, &tmp, "outcome", "outcome", session.slice(), "start");
+            storage.changePauses(.{ .pause = .{ .name = peer_provider.slice(), .until_ms = std.math.maxInt(i64) } });
             const first = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
+            try std.testing.expectEqualStrings(session.slice(), &first.session);
             try settleTwoActionsForTesting(&storage, &tmp, first, "outcome-admission");
-            try store_testing.withoutForeignKeys(&storage, "UPDATE model_output_item SET " ++ store_testing.unwritten_call_set ++ " WHERE item_kind=3", .{});
+            try store_testing.withoutForeignKeys(&storage, "UPDATE model_output_item SET " ++ store_testing.unwritten_call_set ++ " WHERE session_ref=?1 AND item_kind=3", .{session.slice()});
+            try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_item WHERE item_kind=3 AND call_ordinal IS NULL", .{}));
             try std.testing.expect(!storage.isFenced());
             try expectNoModelWork(&storage);
+
+            storage.changePauses(.{ .lift = peer_provider.slice() });
+            const work = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
+            try std.testing.expectEqual(queued != 0, work.message);
+            try std.testing.expect(!work.tool_continuation);
+            try std.testing.expect(!storage.isFenced());
         }
     }.run);
 }
