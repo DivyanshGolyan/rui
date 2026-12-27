@@ -582,6 +582,31 @@ class SubmissionTest(RecordedRun):
             with self.subTest(after=after, draft=draft):
                 self.assertEqual(self.wait(after, "--draft", draft)["gen"], gen)
 
+    def test_draft_ignores_row_padding_but_preserves_indentation_blank_rows_and_the_end_caret(self):
+        self.draw(1, "", "one\n\ntwo ")
+        self.draw(2, "", "  one\ntwo ")
+        self.draw(3, "", "  one\n\ntwo")
+        self.draw(4, "", "  one\n\ntwo ")
+        (self.term / "exit.json").write_text("{}")
+        for text in ("  one\n\ntwo ", "  one \n\ntwo ", "  one\n \ntwo ", "  one  \n \ntwo "):
+            with self.subTest(text=text):
+                self.assertEqual(self.wait(0, "--draft", text)["gen"], 4)
+
+    def test_submission_distinguishes_messages_with_the_same_visible_draft(self):
+        text = "one \n \ntwo"
+        visible = "one\n\ntwo"
+        self.draw(1, "", visible)
+        (self.term / "term.json").write_text(json.dumps({"session": "approve"}))
+        self.record["text"]["value"] = text
+        self.answer = 'Fixture answer 8: received "one \\n \\ntwo"'
+        self.enter()
+        self.draw(2, visible + "\n\n" + self.answer)
+        (self.term / "exit.json").write_text("{}")
+        proof = self.wait(1, "--submission", text, '["old"]', "1")
+        self.assertEqual((proof["gen"], proof["provider"]), (2, [[8, text]]))
+        mismatch = self.wait(1, "--submission", visible, '["old"]', "1", success=False)
+        self.assertIn("expected a saved Message", mismatch.stderr)
+
     def test_empty_draft_skips_literal_at_home_and_hidden_caret(self):
         for gen, visible, placeholder in ((1, True, False), (2, False, True), (3, True, True)):
             self.append(self.log, {"gen": gen, "t_ns": gen, "cursor": [2, 1], "screen": COMPOSER,
