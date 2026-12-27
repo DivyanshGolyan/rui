@@ -439,6 +439,74 @@ test "a held task keeps its address while other tasks join and leave" {
     try std.testing.expectEqual(@as(usize, 59), tasks.heldCount());
 }
 
+test "MCP held tasks deliver a queued result on stop and expiry but still abandon a working task" {
+    const stdio = @import("mcp/stdio_test.zig");
+    const Clock = struct {
+        var ms: i96 = 0;
+        fn now(_: ?*anyopaque, _: std.Io.Clock) std.Io.Timestamp {
+            return .{ .nanoseconds = ms * std.time.ns_per_ms };
+        }
+    };
+    var io = std.testing.io;
+    var vtable = io.vtable.*;
+    vtable.now = Clock.now;
+    io.vtable = &vtable;
+    const gpa = std.testing.allocator;
+    var used: std.atomic.Value(u64) = .init(0);
+    var retention = @import("output_retention.zig").Queue.initialize(io, "", .{ .used = &used, .limit = 1024 * 1024 }, &.{});
+    const results: tool_result.Results = .{ .allocator = gpa, .io = io, .retention = &retention };
+    var custody = try execution.CustodyPool.growing(1);
+    defer custody.deinit();
+    var lifecycle: @import("server_host.zig").Lifecycle = .init(io, undefined, false, null, null);
+    const parts: action_attempt.Parts = .{ .custody = &custody, .store = undefined, .lifecycle = &lifecycle, .probes = undefined, .background_after_ms = null };
+    for ([_]bool{ true, false }) |stopped| for ([_]bool{ true, false }) |done| {
+        const read = stdio.probe_script ++
+            \\IFS= read -r get && IFS= read -r list || exit 13
+            \\
+        ;
+        const barrier =
+            \\printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"tools":[]}}'
+            \\wc -c >/dev/null
+        ;
+        const connection = try stdio.begin(if (done) read ++
+            \\printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"resultType":"complete","taskId":"t","status":"completed","ttlMs":2000,"result":{"content":[{"type":"text","text":"done"}]}}}'
+            \\
+        ++ barrier else read ++
+            \\printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"resultType":"complete","taskId":"t","status":"working","ttlMs":2000}}'
+            \\
+        ++ barrier, null, 1);
+        defer connection.deinit();
+        try stdio.ready(connection);
+        var target: server_settings.Server = .{ .background_after_ms = null, .transport = .{ .stdio = .{ .launch = undefined, .connection = connection } } };
+        var tasks: Tasks = .{};
+        defer tasks.shutdown(results);
+        Clock.ms = 0;
+        try tasks.handedOff(results, .{
+            .target = &target,
+            .binding = .{ .session = "abcdef".*, .action_id = 1, .parent_operation_id = 1, .turn_id = 1 },
+            .task = .{ .id = "t", .status = .working, .ttl_ms = if (stopped) null else 2000, .poll_interval_ms = 1000 },
+        });
+        Clock.ms = 1000;
+        const entry = tasks.poll(parts, results, null, true).check;
+        try std.testing.expectEqual(.progress, tasks.poll(parts, results, .{ .entry = entry, .stopped = false }, true));
+        try stdio.expectReply(connection, try connection.queue(.{ .list = null }), "{\"tools\":[]}");
+        Clock.ms = 2000;
+        const check = tasks.poll(parts, results, null, true).check;
+        const observed = tasks.poll(parts, results, .{ .entry = check, .stopped = stopped }, true);
+        if (done) {
+            try std.testing.expect(observed == .answer);
+            try std.testing.expectEqualStrings("[{\"type\":\"text\",\"text\":\"done\"}]", observed.answer.result.ended.outcome.result.content);
+            tasks.remove(results, observed.answer.entry);
+            try std.testing.expectEqual(.wait, tasks.poll(parts, results, null, true));
+        } else {
+            try std.testing.expect(observed == .failure);
+            try std.testing.expectEqualStrings(if (stopped) text.stopped else text.expired, observed.failure.body);
+        }
+        try std.testing.expectEqual(0, custody.occupied());
+        try std.testing.expectEqual(0, used.load(.acquire));
+    };
+}
+
 test "MCP task cancellation shares custody with other work and releases all requests on shutdown" {
     const allocator = std.testing.allocator;
     var transport: @import("mcp/Transport.zig") = undefined;

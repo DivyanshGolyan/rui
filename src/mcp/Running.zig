@@ -537,6 +537,75 @@ fn waitForSend(running: *Running, script: *Script) !void {
     try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(10)), &sent, Sent.check);
 }
 
+fn waitForSibling(driver: *Running, target: *Running, open_body_bytes: ?usize) !void {
+    const Collect = struct {
+        driver: *Running,
+        target: *Running,
+        open_body_bytes: ?usize,
+
+        fn check(self: @This()) !bool {
+            try std.testing.expectEqual(null, self.driver.poll(1));
+            const request = &self.target.channel.http.current;
+            if (self.open_body_bytes) |size| return request.received > size;
+            return request.exchange.stream.end() != null;
+        }
+    };
+    const collect: Collect = .{ .driver = driver, .target = target, .open_body_bytes = open_body_bytes };
+    try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(10)), collect, Collect.check);
+}
+
+test "Running preserves a sibling's received HTTP reply across stop and deadline without completing partial replies" {
+    const gpa = std.testing.allocator;
+    const transport = try testTransport();
+    defer freeTransport(transport);
+    var peer: Script = .{ .reply = "", .hold_reply = true };
+    try peer.start();
+    defer peer.stop();
+    var driver: Running = undefined;
+    try driver.start(gpa, testInput(transport, peer.port), 0);
+    defer driver.deinit();
+    try waitForSend(&driver, &peer);
+
+    const success = "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"kept\"}]}}";
+    const events = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 999\r\n\r\n";
+    const progress = "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progressToken\":7,\"progress\":1}}\n\n";
+    const final = progress ++ "data: " ++ success ++ "\n\n";
+    const partial = "{\"jsonrpc\":";
+    const Case = struct { response: []const u8, open_bytes: ?usize = null, expected: enum { result, failure, incomplete } };
+    for ([_]Case{
+        .{ .response = Script.jsonReply(success), .expected = .result },
+        .{ .response = Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":7,\"error\":{\"code\":-32000,\"message\":\"broken\"}}"), .expected = .failure },
+        .{ .response = events ++ final, .open_bytes = final.len, .expected = .result },
+        .{ .response = events ++ progress, .open_bytes = progress.len, .expected = .incomplete },
+        .{ .response = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 999\r\n\r\n" ++ partial, .open_bytes = partial.len, .expected = .incomplete },
+    }) |case| for ([_]Trigger{ .stop, .observe }) |trigger| {
+        var script: Script = .{ .reply = "", .gate_request = 1 };
+        try script.start();
+        defer script.stop();
+        var target: Running = undefined;
+        try target.start(gpa, testInput(transport, script.port), 0);
+        defer target.deinit();
+        try waitForSend(&target, &script);
+        try std.testing.expect(script.sendGated(case.response));
+        try waitForSibling(&driver, &target, case.open_bytes);
+        const now = if (trigger == .stop) 1 else target.deadlineMs();
+        const ended = target.step(now, trigger).ended;
+        if (case.expected == .incomplete) {
+            if (trigger == .stop) {
+                try std.testing.expectEqualDeep(Ended{ .stopped = true }, ended);
+            } else try std.testing.expectEqual(result_text.Code.indeterminate, result_text.classify(ended.answer.ended));
+        } else {
+            try std.testing.expect(ended == .answer and ended.answer.ended == .outcome);
+            const outcome = ended.answer.ended.outcome;
+            if (case.expected == .failure) {
+                try std.testing.expectEqualStrings("broken", outcome.server_error.message);
+            } else try std.testing.expectEqualStrings("[{\"type\":\"text\",\"text\":\"kept\"}]", outcome.result.content);
+        }
+        try std.testing.expectEqual(.waiting, target.step(now, .observe));
+        try std.testing.expectEqual(1, script.requests.load(.acquire));
+    };
+}
+
 const PollCase = enum { unsent, sent, stop, sibling };
 
 fn pollFailure(case: PollCase) !void {
@@ -559,17 +628,8 @@ fn pollFailure(case: PollCase) !void {
     defer running.deinit();
     if (case != .unsent) try waitForSend(&running, &peer);
     if (case == .sibling) {
-        const Collect = struct {
-            running: *Running,
-            sibling: *Running,
-            fn check(self: *@This()) !bool {
-                try std.testing.expectEqual(null, self.running.poll(1));
-                return self.sibling.channel.http.current.exchange.collected;
-            }
-        };
-        var collect: Collect = .{ .running = &running, .sibling = &sibling };
         try std.testing.expect(other.releaseGated(Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"content\":[]}}")));
-        try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(10)), &collect, Collect.check);
+        try waitForSibling(&running, &sibling, null);
     }
     engine.fail_poll = true;
     if (case == .sibling) {
