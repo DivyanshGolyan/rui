@@ -99,6 +99,10 @@ LEGACY_PROMPTS = ("›", ">")
 PLACEHOLDER = "What shall we work on?"
 
 
+def composer_row_text(text):
+    return screen_text(text).rstrip()
+
+
 class ComposerBox(collections.namedtuple("ComposerBox", "top bottom column rows boxed")):
     __slots__ = ()
 
@@ -111,7 +115,7 @@ class ComposerBox(collections.namedtuple("ComposerBox", "top bottom column rows 
             return False
         if not text:
             return caret == 0 and line in ("", PLACEHOLDER)
-        return line == screen_text(text).rstrip()
+        return line == composer_row_text(text)
 
 
 def box_rule(pane, corners=BOX_TOP_CORNERS + BOX_BOTTOM_CORNERS):
@@ -144,12 +148,12 @@ def composer_box(screen):
                 corners = text[edge:edge + 1] in BOX_TOP_LEFT_CORNERS and pane[edge:edge + 1] in BOX_BOTTOM_LEFT_CORNERS
                 if corners and all(row[edge:edge + 1] in BOX_SIDES for row in rows):
                     return ComposerBox(y, bottom, cell_width(sidebar) + len(divider) + edge + BOX_TEXT_INSET,
-                                       tuple(row[edge + BOX_TEXT_INSET:-1].rstrip() for row in reversed(rows)), True)
+                                       tuple(composer_row_text(row[edge + BOX_TEXT_INSET:-1]) for row in reversed(rows)), True)
                 if not corners:
                     edge = min(len(rule) - len(rule.lstrip(" ")) for rule in (text, pane))
                     if all(not row[:edge].strip() for row in rows):
                         return ComposerBox(y, bottom, cell_width(sidebar) + len(divider) + edge,
-                                           tuple(row[edge:-1].rstrip() for row in reversed(rows)), True)
+                                           tuple(composer_row_text(row[edge:-1]) for row in reversed(rows)), True)
                 break
             if text[-1] not in BOX_SIDES:
                 break

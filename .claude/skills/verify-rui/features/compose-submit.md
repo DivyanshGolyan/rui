@@ -56,7 +56,9 @@ $V rui "$RUN" request list | jq -e --argjson before "$KEYS" 'sort == ($before | 
 test "$(jq -s 'map(select(.kind)) | length' "$LOG")" = "$COUNT"
 ```
 
-`--draft` checks the visible rows and requires the caret at the end of the last row, including trailing spaces. It measures terminal cells, so `🚀` takes two. New recordings also distinguish the empty prompt from the same words typed out with the caret moved home. Drafts and markers accept canonically equivalent accents. The saved input and provider request must still match the original bytes.
+`--draft` checks the visible rows, including indentation and blank lines. On earlier rows, trailing whitespace blends into the padding. On the last row, the caret must follow all the text, including trailing spaces. `--draft` measures terminal cells, so `🚀` takes two.
+
+New recordings also distinguish the empty prompt from the same words typed out with the caret moved home. Drafts and markers accept canonically equivalent accents. The saved input and provider request must still match the original bytes.
 
 Check that the composer at `G2` shows `Investigate the failing testline1` and `line2` on separate lines. Both counts must still match. Submit once and save the response generation and frame.
 

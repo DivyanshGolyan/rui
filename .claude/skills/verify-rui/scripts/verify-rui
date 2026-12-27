@@ -44,8 +44,8 @@ HERE = pathlib.Path(__file__).resolve()
 if len(HERE.parents) > 4 and (HERE.parents[4] / "tests/integration/terminal_screen.py").is_file():
     sys.path.insert(0, str(HERE.parents[4] / "tests/integration"))
     from terminal_screen import (CELL_PIXELS, DIVIDER_GLYPHS, DIVIDER_PATTERN, PANE_COLUMN, PLACEHOLDER, RULE_GLYPHS,
-                                 RULE_PATTERN, Frame, active_composer, box_rule, cell_width, composer_box, footer_text,
-                                 overview_selected, pane_content, screen_text, split_pane_row)
+                                 RULE_PATTERN, Frame, active_composer, box_rule, cell_width, composer_box, composer_row_text,
+                                 footer_text, overview_selected, pane_content, screen_text, split_pane_row)
 REPO_URL = "https://github.com/DivyanshGolyan/rui.git"
 FRAME_MODEL = "gpt-6.1-sol"
 
@@ -1596,10 +1596,11 @@ def draft_shown(frame, text):
     x, y = frame["cursor"]
     if box is None or y != box.bottom - 1:
         return False
-    *prefix, last = screen_text(text).split("\n")
+    *prefix, last = text.split("\n")
     if not last and box.row(y) == PLACEHOLDER and (prefix or not frame.get("placeholder", True)):
         return False
-    return tuple(prefix) == box.rows[:-1] and box.matches_row(x, y, last, cell_width(last))
+    return (tuple(map(composer_row_text, prefix)) == box.rows[:-1]
+            and box.matches_row(x, y, last, cell_width(screen_text(last))))
 
 
 def provider_requests(run):
