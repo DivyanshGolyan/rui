@@ -301,7 +301,12 @@ class TerminalProcessTest(unittest.TestCase):
 
         capture = ScreenCapture(80, 4)
         self.addCleanup(capture.free)
-        for glyph, width in (("a", 1), ("界", 2), ("e\u0301", 1), ("👩‍🚀", 2), ("👍🏽", 2)):
+        for glyph, width in (("\u0301", 0), ("\u0301x", 1)):
+            capture.feed(f"\x1b[?2027h\x1b[?2026h\x1b[H{glyph}\x1b[?2026l".encode())
+            self.assertEqual(capture.frame.cursor.x, width)
+            self.assertEqual(cell_width(glyph), width)
+            self.assertEqual(split_pane_row(glyph), ("", "", glyph))
+        for glyph, width in (("a", 1), ("界", 2), ("e\u0301", 1), ("界\u0301", 2), ("👩‍🚀", 2), ("👍🏽", 2)):
             for start, column, divider in (("x", 40, "│"), ("│", 39, "│ ")):
                 with self.subTest(glyph=glyph, column=column):
                     left = start + " " * (column - width - 1) + glyph

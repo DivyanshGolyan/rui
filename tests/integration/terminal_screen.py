@@ -32,32 +32,41 @@ NEW_ICON = re.search(r'^pub const new_icon = "([^"]+)";$',
                      re.MULTILINE).group(1)
 
 
+def _text_clusters(text):
+    lib = _library
+    if lib is None and os.path.isfile(os.environ.get("RUI_TEST_GHOSTTY_VT", "")):
+        lib = library()
+    if not hasattr(lib, "ghostty_unicode_grapheme_width"):
+        for char in text:
+            if unicodedata.combining(char):
+                yield char, 0
+            else:
+                yield char, 2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
+        return
+    codepoints = (ctypes.c_uint32 * len(text))(*map(ord, text))
+    width = ctypes.c_uint8()
+    i = 0
+    while i < len(text):
+        remaining = ctypes.byref(codepoints, i * ctypes.sizeof(ctypes.c_uint32))
+        n = lib.ghostty_unicode_grapheme_width(remaining, len(text) - i, ctypes.byref(width))
+        yield text[i:i + n], width.value
+        i += n
+
+
 def text_cells(text):
     if text.isascii():
         return list(text)
     cells = []
-    lib = _library
-    if lib is None and os.path.isfile(os.environ.get("RUI_TEST_GHOSTTY_VT", "")):
-        lib = library()
-    if hasattr(lib, "ghostty_unicode_grapheme_width"):
-        codepoints = (ctypes.c_uint32 * len(text))(*map(ord, text))
-        width = ctypes.c_uint8()
-        i = 0
-        while i < len(text):
-            remaining = ctypes.byref(codepoints, i * ctypes.sizeof(ctypes.c_uint32))
-            n = lib.ghostty_unicode_grapheme_width(remaining, len(text) - i, ctypes.byref(width))
-            cells.append(text[i:i + n])
-            if width.value == 2:
-                cells.append("")
-            i += n
-    else:
-        for char in text:
-            if unicodedata.combining(char) and cells:
-                cells[-1] += char
-                continue
-            cells.append(char)
-            if unicodedata.east_asian_width(char) in ("W", "F"):
-                cells.append("")
+    lead = None
+    for glyph, width in _text_clusters(text):
+        if width == 0:
+            if lead is not None:
+                cells[lead] += glyph
+            continue
+        lead = len(cells)
+        cells.append(glyph)
+        if width == 2:
+            cells.append("")
     return cells
 
 
@@ -98,7 +107,10 @@ def _pane_edges(row, column=None):
 def split_pane_row(row, column=None):
     cells = text_cells(row)
     left, right = _pane_edges(cells, column)
-    return "".join(cells[:left]), "".join(cells[left:right]), "".join(cells[right:])
+    if not right:
+        return "", "", row
+    divider, pane = "".join(cells[left:right]), "".join(cells[right:])
+    return row.removesuffix(divider + pane), divider, pane
 
 
 def pane_content(row):
