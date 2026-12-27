@@ -444,8 +444,8 @@ class SleepOrderingTest(unittest.TestCase):
     def test_sleep_keys_name_every_test_whether_or_not_it_sleeps(self):
         zig = 'test "quiet" {}\ntest "loud" { std.Thread.sleep(1); }\nfn helper() void {}\n'
         python = "def run():\n    pass\n\n\nclass Case:\n    def step(self):\n        pass\n"
-        self.assertEqual(sleep_keys([("src/a.zig", zig), ("src/x/tests.zig", zig),
-                                     ("tests/integration/a.py", python), ("docs/b.zig", zig)]), {
+        self.assertCountEqual(sleep_keys([("src/a.zig", zig), ("src/x/tests.zig", zig),
+                                          ("tests/integration/a.py", python), ("docs/b.zig", zig)]), {
             ("src/a.zig", "quiet"), ("src/a.zig", "loud"),
             ("src/x/tests.zig", "quiet"), ("src/x/tests.zig", "loud"), ("src/x/tests.zig", "helper"),
             ("docs/b.zig", "quiet"), ("docs/b.zig", "loud"),
