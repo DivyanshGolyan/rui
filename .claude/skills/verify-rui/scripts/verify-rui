@@ -1522,7 +1522,6 @@ def cmd_signal(args):
 
 
 class FrameReader:
-    """An independent position in a tap's append-only recording."""
     def __init__(self, term):
         self.term = term
         self.path = term / "frames.jsonl"
@@ -1611,7 +1610,6 @@ def chat_messages(frame):
     box = composer_box(screen)
     if not box:
         return []
-    # The tap trims trailing spaces, including the gap after a sidebar on blank rows.
     feed = "\n".join(pane_content(row + " ").strip() for row in screen.split("\n")[:box.top])
     return [" ".join(block.split()) for block in re.split(r"\n{2,}", feed.strip()) if block]
 
@@ -1950,6 +1948,10 @@ def cmd_replay(args):
     print(json.dumps({"replayed_chunks": len(chunks), "term": args.name}))
 
 
+def open_terminal(app, script):
+    subprocess.run(["open", "-a", app, str(script)], check=True)
+
+
 def cmd_gui(args):
     run = Run(args.run)
     record = term_record(run, args.name)
@@ -1960,7 +1962,7 @@ def cmd_gui(args):
         args.name, shutil.which("tmux"), shlex.quote(str(run.sock)), shlex.quote(record["tmux_target"])))
     script.chmod(0o700)
     if args.open:
-        subprocess.run(["open", "-a", args.app, str(script)], check=True)
+        open_terminal(args.app, script)
     append_jsonl(run.evidence / "injections.jsonl", {"t_ns": now_ns(), "wall": wall(), "term": args.name, "via": "gui-open",
                                                      "app": args.app, "script": str(script), "opened": args.open})
     print(f"attach script: {script}")
@@ -1995,7 +1997,6 @@ DOWN = (b"\x1b[B", b"\x1bOB")
 
 
 class Grader:
-    """One physical step. Keep its first match even when other evidence arrives later."""
     def __init__(self, run, reader, session, deadline):
         self.run, self.reader = run, reader
         self.session, self.deadline = session, deadline
@@ -2196,7 +2197,7 @@ def verify_child(*args, **kwargs):
     return subprocess.run([sys.executable, str(HERE), *args], capture_output=True, **kwargs)
 
 
-def cmd_physical(args, *, verify=verify_child, physical_steps=None):
+def cmd_physical(args, *, verify=verify_child, physical_steps=None, launch=open_terminal):
     if physical_steps is None:
         physical_steps = PHYSICAL_STEPS
     created = verify("new", args.sha, "--seed", "4", "--label", "physical-rehearsal" if args.rehearse else "physical", text=True)
@@ -2230,7 +2231,7 @@ def cmd_physical(args, *, verify=verify_child, physical_steps=None):
         script.chmod(0o700)
         record = {"name": name, "surface": "gui", "session": session, "app": args.app, "argv": argv, "script": str(script)}
         atomic_write(term / "term.json", json.dumps(record, indent=1))
-        subprocess.run(["open", "-a", args.app, str(script)], check=True)
+        launch(args.app, script)
         wait_meta(term, timeout=30)
         meta = json.loads((term / "meta.json").read_text())
         run.own("tap", meta["tap_pid"], term=name)
@@ -2281,7 +2282,7 @@ def cmd_physical(args, *, verify=verify_child, physical_steps=None):
                 shlex.quote(python), shlex.quote(str(HERE)), shlex.quote(str(run.root))))
             coach_script.chmod(0o700)
             coach_write(run, ["verify-rui physical session", "", "Starting… the Rui window is the other new window."])
-            subprocess.run(["open", "-a", args.app, str(coach_script)], check=True)
+            launch(args.app, coach_script)
             deadline = time.monotonic() + 20
             while not (physical / "coach-view.pid").exists() and time.monotonic() < deadline:
                 time.sleep(0.1)

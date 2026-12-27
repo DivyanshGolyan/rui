@@ -13,6 +13,7 @@ import struct
 import sys
 import tempfile
 import threading
+import time
 import urllib.request
 import types
 import unittest
@@ -415,121 +416,111 @@ class VerifyRuiTest(unittest.TestCase):
                 self.assertEqual(scratch.exists(), not removed)
 
 
-class RecordingTest(unittest.TestCase):
+class RecordedRun(unittest.TestCase):
     def setUp(self):
-        self.module = runpy.run_path(str(SCRIPT))["cmd_wait"].__globals__
-        self.term = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.module = runpy.run_path(str(SCRIPT))
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        meta = {"home": str(self.root), "store": str(self.root / "store"), "scratch": str(self.root),
+                "project": str(self.root), "sha": "a" * 40, "binary": str(self.root / "rui"),
+                "sessions": {"demo": "k7m2qx", "approve": "a6hzpf"}}
+        (self.root / "run.json").write_text(json.dumps(meta))
+        build = self.root / "builds" / meta["sha"]
+        build.mkdir(parents=True)
+        (build / "manifest.json").write_text(json.dumps({"screen_library": "fixture"}))
+        self.run = self.module["Run"](self.root)
+        self.term = self.run.term_dir("test")
+        self.term.mkdir(parents=True)
         self.log = self.term / "frames.jsonl"
-        self.run = types.SimpleNamespace(meta={"sha": "pinned"}, term_dir=lambda name: self.term)
-        self.elapsed = 0
-        self.writes = []
-        self.enterContext(patch.dict(self.module, Run=lambda root: self.run,
-                                     load_build=lambda sha: {"screen_library": "fixture"},
-                                     time=types.SimpleNamespace(monotonic=lambda: self.elapsed, sleep=self.advance)))
+        self.append = self.module["append_jsonl"]
+        self.run.rui.write_text('''#!/bin/sh
+set -eu
+case "$1 $2" in
+    'request list') exec cat list ;;
+    'request inspect'|'request read-result')
+        test "$*" = "request $2 --store $HOME/store --key new" ;;
+    *) exit 64 ;;
+esac
+if [ "$2" = inspect ] && [ -f processing ]; then
+    cat processing
+    mv processing observed
+    exit
+fi
+if [ "$2" = read-result ]; then
+    if [ -f receipt ]; then cat receipt >> evidence/provider.jsonl; fi
+    if [ -f reply ]; then cat reply >> evidence/terms/test/frames.jsonl; mv reply displayed; fi
+fi
+cat "$2"
+''')
+        self.run.rui.chmod(0o700)
+        (self.root / "list").write_text('["old"]')
 
-    def advance(self, seconds):
-        self.elapsed += seconds
-        if self.writes:
-            with self.log.open("ab") as log:
-                log.write(self.writes.pop(0))
+    def wait(self, after, *args, success=True):
+        result = subprocess.run([sys.executable, SCRIPT, "wait", self.root, "test", "--after", str(after), *args],
+                                env=dict(os.environ, VERIFY_RUI_CACHE=str(self.root)), text=True, capture_output=True,
+                                timeout=20)
+        self.assertEqual(result.returncode, 0 if success else 1, result)
+        return json.loads(result.stdout.splitlines()[0]) if success else result
 
+
+class RecordingTest(RecordedRun):
     def record(self, generation, screen):
         frame = dict(screen=screen, gen=generation, t_ns=generation * 10, cursor=[0, 0])
         return json.dumps(frame, ensure_ascii=False).encode() + b"\n"
-
-    def wait(self, after, marker):
-        args = types.SimpleNamespace(run="run", name="term", after=after, marker=marker, composer=False,
-                                     absent="exclude", allow_exit=False, timeout=1, submission=None, draft=None)
-        self.out, self.error = io.StringIO(), io.StringIO()
-        with contextlib.redirect_stdout(self.out), contextlib.redirect_stderr(self.error):
-            self.module["cmd_wait"](args)
-        return json.loads(self.out.getvalue().splitlines()[0])["gen"]
 
     def test_independent_waits_catch_transient_markers_across_split_writes(self):
         late = self.record(4, "ready 🚀")
         split = late.index("🚀".encode()) + 1
         self.log.write_bytes(self.record(1, "ready") + self.record(2, "ready") + self.record(3, "ready exclude") + late[:5])
-        self.writes = [late[5:split], late[split:-1], late[-1:] + self.record(5, "gone")]
-        self.assertEqual(self.wait(2, "ready"), 4)
-        self.assertEqual(self.writes, [])
-        self.assertEqual(self.wait(1, "ready"), 2)
+        first, second = self.module["FrameReader"](self.term), self.module["FrameReader"](self.term)
+        self.assertEqual([f["gen"] for f in first.frames()], [1, 2, 3])
+        self.assertEqual(next(second.frames())["gen"], 1)
+        for chunk in (late[5:split], late[split:-1]):
+            with self.log.open("ab") as log:
+                log.write(chunk)
+            self.assertEqual(list(first.frames()), [])
+        with self.log.open("ab") as log:
+            log.write(late[-1:] + self.record(5, "gone"))
+        self.assertEqual([f["screen"] for f in first.frames()], ["ready 🚀", "gone"])
+        self.assertEqual([f["gen"] for f in second.frames()], [2, 3, 4, 5])
+        for after, expected in ((2, 4), (1, 2)):
+            self.assertEqual(self.wait(after, "--marker", "ready", "--absent", "exclude")["gen"], expected)
 
     def test_timeout_reports_last_complete_screen_and_rejects_malformed_complete_line(self):
         self.log.write_bytes(self.record(1, "last") + b'{"screen":')
-        with self.assertRaises(SystemExit):
-            self.wait(3, "missing")
-        self.assertEqual(self.out.getvalue(), "last\n")
-        self.assertIn("timeout", self.error.getvalue())
-        self.writes = [b"\n"]
-        with self.assertRaises(SystemExit):
-            self.wait(3, "missing")
-        self.assertIn("frames.jsonl", self.error.getvalue())
-        self.assertNotIn("timeout", self.error.getvalue())
+        miss = self.wait(3, "--marker", "missing", "--timeout", "1", success=False)
+        self.assertEqual(miss.stdout, "last\n")
+        self.assertIn("timeout", miss.stderr)
+        with self.log.open("ab") as log:
+            log.write(b"\n")
+        malformed = self.wait(3, "--marker", "missing", success=False)
+        self.assertIn("frames.jsonl", malformed.stderr)
+        self.assertNotIn("timeout", malformed.stderr)
 
     def test_grade_keeps_first_matching_evidence_through_repaints_and_rechecks(self):
-        self.run.evidence = self.term
-        self.run.rui_cmd = lambda *a, **kw: subprocess.CompletedProcess(a, 0, "[]", "")
         self.log.write_bytes(self.record(1, "Run Bash"))
-        grader = self.module["Grader"](self.run, self.module["FrameReader"](self.term), "a6hzpf", deadline=5)
+        grader = self.module["Grader"](self.run, self.module["FrameReader"](self.term), "a6hzpf", time.monotonic() + 5)
         self.assertIsNone(grader.consent_shown()[1]["prompt_frame_gen"])
-        self.writes = [self.record(2, "Run Bash") + self.record(3, "repaint"), self.record(4, "Run Bash")]
-        self.advance(0.1)
+        with self.log.open("ab") as log:
+            log.write(self.record(2, "Run Bash") + self.record(3, "repaint"))
         self.assertEqual(grader.consent_shown()[1]["prompt_frame_gen"], 2)
-        self.advance(0.1)
-        self.module["append_jsonl"](self.term / "provider.jsonl", {"kind": "consent-call", "n": 1})
+        with self.log.open("ab") as log:
+            log.write(self.record(4, "Run Bash"))
+        self.append(self.run.evidence / "provider.jsonl", {"kind": "consent-call", "n": 1})
         passed, facts = grader.consent_shown()
         self.assertTrue(passed, facts)
         self.assertEqual(facts["prompt_frame_gen"], 2)
 
 
-class SubmissionTest(unittest.TestCase):
+class SubmissionTest(RecordedRun):
     def setUp(self):
-        self.enterContext(patch.object(sys, "argv", [str(SCRIPT), "physical"]))
-        self.module = runpy.run_path(str(SCRIPT))["cmd_wait"].__globals__
-        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        meta = {"home": str(root), "store": str(root / "store"), "scratch": str(root), "project": str(root),
-                "sha": "a" * 40, "binary": "/unused/rui", "sessions": {"demo": "k7m2qx", "approve": "a6hzpf"}}
-        (root / "run.json").write_text(json.dumps(meta))
-        self.run = self.module["Run"](root)
-        self.term = self.run.term_dir("test")
-        self.term.mkdir(parents=True)
-        self.requests = root / ".config/rui/requests"
+        super().setUp()
+        self.requests = self.run.home / ".config/rui/requests"
         self.requests.mkdir(parents=True)
-        self.keys = ["old"]
         self.record = {"key": "new", "kind": "message", "session": "a6hzpf", "store": str(self.run.store),
                        "text": {"state": "value", "value": "hello physical"}}
         self.answer = 'Fixture answer 8: received "hello physical"'
-        self.state = "completed"
         self.target = "a6hzpf"
-        self.elapsed = 0
-        self.events = []
-        self.enterContext(patch.dict(self.module, time=types.SimpleNamespace(
-            monotonic=lambda: self.elapsed, monotonic_ns=lambda: int(self.elapsed * 1e9), sleep=self.advance)))
-        self.enterContext(patch.object(self.module["Run"], "rui_cmd", self.command))
-        self.append = self.module["append_jsonl"]
         self.provider(7, "earlier")
-
-    def advance(self, seconds):
-        self.elapsed += seconds
-        while self.events and self.events[0][0] <= self.elapsed:
-            self.events.pop(0)[1]()
-
-    def command(self, resource, verb, *args, **kwargs):
-        self.assertEqual(resource, "request")
-        if verb == "list":
-            value = json.dumps(self.keys)
-        else:
-            self.assertEqual(args, ("--store", self.run.store, "--key", "new"))
-            if verb == "inspect":
-                observation = {"state": self.state, "kind": "message", "target": self.target,
-                               "input": {"type": "text", "bytes": str(len(self.record["text"]["value"].encode()))}}
-                if self.state == "completed":
-                    observation["result"] = {"status": "completed"}
-                value = json.dumps({"key": "new", "observation": observation})
-            else:
-                self.assertEqual(verb, "read-result")
-                value = self.answer
-        return subprocess.CompletedProcess(args, 0, value, "")
 
     def provider(self, n, text):
         from model_fixture import model_instructions
@@ -539,24 +530,23 @@ class SubmissionTest(unittest.TestCase):
         body.write_text(json.dumps({"instructions": prompt}))
         self.append(self.run.evidence / "provider.jsonl", {"n": n, "t_ns": n, "kind": "echo", "user_text": text})
 
-    def draw(self, gen, feed, draft=""):
+    def draw(self, gen, feed, draft="", *, late=False):
         rows = feed.splitlines() + drawn_composer(draft.split("\n"), width=70)
-        self.append(self.term / "frames.jsonl", {"gen": gen, "t_ns": 10 * gen, "screen": "\n".join(rows),
-                                                "cursor": [2, len(rows) - 2]})
+        self.append(self.root / "reply" if late else self.log, {
+            "gen": gen, "t_ns": 10 * gen, "screen": "\n".join(rows), "cursor": [2, len(rows) - 2]})
 
     def enter(self, session="a6hzpf"):
-        grader = self.module["Grader"](self.run, self.module["FrameReader"](self.term), session, deadline=5)
+        grader = self.module["Grader"](self.run, self.module["FrameReader"](self.term), session, time.monotonic() + 5)
         self.append(self.term / "input.jsonl", {"text": "\r", "hex": "0d", "t_ns": 11})
-        self.keys.append("new")
+        (self.root / "list").write_text('["old", "new"]')
         (self.requests / "new.json").write_text(json.dumps(self.record))
-        self.provider(8, self.record["text"]["value"])
+        text = self.record["text"]["value"]
+        self.provider(8, text)
+        observation = {"state": "completed", "kind": "message", "target": session, "result": {"status": "completed"},
+                       "input": {"type": "text", "bytes": str(len(text.encode()))}}
+        (self.root / "inspect").write_text(json.dumps({"key": "new", "observation": observation}))
+        (self.root / "read-result").write_text(self.answer)
         return grader
-
-    def wait(self, after, *args):
-        out = io.StringIO()
-        with patch.dict(self.module, load_build=lambda sha: {"screen_library": "fixture"}), contextlib.redirect_stdout(out):
-            self.module["main"](["wait", str(self.run.root), "test", "--after", str(after), *args])
-        return json.loads(out.getvalue().splitlines()[0])
 
     def test_draft_wait_ignores_history_and_the_manual_wait_uses_the_post_paste_mark(self):
         draft = "Investigate the failing test"
@@ -573,36 +563,38 @@ class SubmissionTest(unittest.TestCase):
         self.answer = 'Fixture answer 8: received "Investigate the failing testline1\\nline2"'
         self.enter()
         self.draw(4, old + "\n\n" + text)
-        self.events = [(1.5, lambda: self.draw(5, text + "\n\n" + self.answer)), (1.5, lambda: self.draw(6, "repaint"))]
+        self.draw(5, text + "\n\n" + self.answer, late=True)
+        self.draw(6, "repaint", late=True)
         proof = self.wait(3, "--submission", text, '["old"]', "1")
         self.assertEqual((proof["gen"], proof["provider"]), (5, [[8, text]]))
-        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
-            self.wait(2, "--submission", text, '["old"]', "1")
+        earlier = self.wait(2, "--submission", text, '["old"]', "1", success=False)
+        self.assertIn("complete draft", earlier.stderr)
 
     def test_lost_acknowledgement_needs_the_confirmed_turn_and_keeps_the_first_matching_frame(self):
         self.draw(1, "", "hello physical")
         grader = self.enter()
         self.draw(2, "hello physical\n\nNot confirmed · ctrl+r retries original\n\n" + self.answer)
-        self.events = [(0.5, lambda: self.draw(3, "hello physical\n\n" + self.answer)), (0.5, lambda: self.draw(4, "repaint"))]
+        self.draw(3, "hello physical\n\n" + self.answer, late=True)
+        self.draw(4, "repaint", late=True)
         for attempt in range(2):
             with self.subTest(attempt=attempt):
                 passed, facts = grader.submit()
                 self.assertTrue(passed, facts)
                 self.assertEqual(facts["gen"], 3)
-        self.keys.append("duplicate")
+        (self.root / "list").write_text('["old", "new", "duplicate"]')
         self.assertFalse(grader.submit()[0])
 
     def test_submit_waits_for_both_the_answer_and_success_of_the_original_message(self):
         history = 'Fixture answer 7: received "earlier"'
         self.draw(1, history, "hello physical")
         grader = self.enter()
-        self.state = "processing"
+        (self.root / "processing").write_text(json.dumps({"key": "new", "observation": {
+            "kind": "message", "target": "a6hzpf", "state": "processing"}, "other": "completed"}))
         self.draw(2, history + "\n\nhello physical")
-        self.events = [(1.2, lambda: self.draw(3, "hello physical\n\n" + self.answer)),
-                       (2, lambda: setattr(self, "state", "completed"))]
+        self.draw(3, "hello physical\n\n" + self.answer, late=True)
         passed, facts = grader.submit()
         self.assertTrue(passed, facts)
-        self.assertEqual(self.state, "completed")
+        self.assertTrue((self.root / "observed").exists())
         self.assertEqual(facts["gen"], 3)
 
     def test_repeated_realistic_reply_must_follow_the_new_input_in_the_chat(self):
@@ -616,7 +608,7 @@ class SubmissionTest(unittest.TestCase):
         grader = self.enter("k7m2qx")
         self.draw(2, prior, "hello tmux")
         self.draw(3, prior + "\n\nhello tmux")
-        self.events = [(1, lambda: self.draw(4, prior + "\n\nhello tmux\n\n" + visible))]
+        self.draw(4, prior + "\n\nhello tmux\n\n" + visible, late=True)
         passed, facts = grader.tmux_submit()
         self.assertTrue(passed, facts)
         self.assertEqual(facts["gen"], 4)
@@ -641,7 +633,10 @@ class SubmissionTest(unittest.TestCase):
         grader = self.enter()
         self.draw(2, history + "\n\nhello physical")
         self.draw(3, history + "\n\nhello physical\n\nFixture answer 8: received \"other\"")
-        self.assertFalse(grader.submit()[0])
+        (self.term / "exit.json").write_text("{}")
+        passed, facts = grader.submit()
+        self.assertFalse(passed)
+        self.assertIn("exited before reply", facts["error"])
 
     def test_submit_rejects_a_capture_for_another_session(self):
         self.record["session"] = "k7m2qx"
@@ -652,21 +647,22 @@ class SubmissionTest(unittest.TestCase):
     def test_submit_rejects_provider_text_from_the_other_session(self):
         self.target = "k7m2qx"
         grader = self.enter()
-        self.target = "a6hzpf"
         self.draw(2, "hello physical\n\n" + self.answer)
         self.assertFalse(grader.submit()[0])
 
     def test_submit_rejects_a_different_saved_result(self):
         grader = self.enter()
         self.draw(2, "hello physical\n\n" + self.answer)
-        self.answer = "unrelated result"
+        (self.root / "read-result").write_text("unrelated result")
         self.assertFalse(grader.submit()[0])
 
     def test_duplicate_while_waiting_for_the_display_invalidates_the_submission(self):
         grader = self.enter()
-        self.events = [(0.5, lambda: self.provider(9, "hello physical")),
-                       (1, lambda: self.draw(3, "hello physical\n\n" + self.answer))]
-        self.assertFalse(grader.submit()[0])
+        self.append(self.root / "receipt", {"n": 9, "kind": "echo", "user_text": "hello physical"})
+        self.draw(3, "hello physical\n\n" + self.answer, late=True)
+        passed, facts = grader.submit()
+        self.assertFalse(passed)
+        self.assertIn("provider requests changed", facts["error"])
 
 
 class CleanupTest(unittest.TestCase):
@@ -936,19 +932,23 @@ esac
                 raise LaunchObserved
             return subprocess.CompletedProcess(argv, 0, str(self.root), "")
 
+        def launch(app, script):
+            self.assertEqual(app, "test")
+            self.assertTrue(script.read_text().rstrip().endswith(" a6hzpf"))
+            raise LaunchObserved
+
         self.args.app = "test"
         self.args.keep = self.args.no_tmux = True
         for self.args.smoke, self.args.rehearse in ((True, False), (False, False), (False, True)):
-            with self.subTest(smoke=self.args.smoke, rehearse=self.args.rehearse), \
-                    patch.object(subprocess, "run", side_effect=LaunchObserved):
+            with self.subTest(smoke=self.args.smoke, rehearse=self.args.rehearse):
                 with self.assertRaises(LaunchObserved):
-                    self.module["cmd_physical"](self.args, verify=child)
+                    self.module["cmd_physical"](self.args, verify=child, launch=launch)
                 (self.evidence / "physical").rename(self.evidence / f"physical-{self.args.smoke}-{self.args.rehearse}")
                 if not self.args.rehearse:
                     term = self.evidence / "terms/phys"
-                    launch = json.loads((term / "term.json").read_text())["argv"]
+                    argv = json.loads((term / "term.json").read_text())["argv"]
                     term.rename(term.with_name(f"gui-{self.args.smoke}"))
-                    self.assertEqual(launch[-1], "a6hzpf")
+                    self.assertEqual(argv[-1], "a6hzpf")
 
     def test_rehearsal_reports_cleanup_failure_even_after_all_steps_pass(self):
         def child(*argv, **kwargs):

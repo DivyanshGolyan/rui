@@ -4,7 +4,6 @@ import io
 import json
 from pathlib import Path
 import runpy
-import sys
 import tempfile
 import types
 import unittest
@@ -15,7 +14,6 @@ SCRIPT = Path(__file__).parents[2] / '.claude/skills/verify-rui/scripts/verify-r
 
 class SeedFixtureTest(unittest.TestCase):
     def setUp(self):
-        self.enterContext(patch.object(sys, 'argv', [str(SCRIPT), 'frames']))
         self.helper = runpy.run_path(str(SCRIPT))
 
     def test_seed_requires_the_expected_message_to_complete(self):
@@ -30,7 +28,7 @@ class SeedFixtureTest(unittest.TestCase):
                     return types.SimpleNamespace(returncode=0, stdout=json.dumps({
                         'key': 'key', 'observation': message, 'other': 'completed'}))
                 run.rui_cmd = inspect
-                with patch.object(wait.__globals__['time'], 'sleep'), contextlib.redirect_stderr(io.StringIO()) as errors:
+                with contextlib.redirect_stderr(io.StringIO()) as errors:
                     if outcome == 'completed':
                         wait(run, 'key', 'k7m2qx')
                     else:

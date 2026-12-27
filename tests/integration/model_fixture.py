@@ -14,7 +14,7 @@ from host_process import dispose_all
 from host_process import fixture_workspace
 
 
-RUI = pathlib.Path(sys.argv[1]).resolve()
+RUI = pathlib.Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else None
 ROOT = pathlib.Path.cwd()
 BACKGROUND_RECEIPT_NOTE = re.search(r'pub const note = "(.*)";', (pathlib.Path(__file__).resolve().parents[2] / "src" / "action_receipt.zig").read_text()).group(1)
 
