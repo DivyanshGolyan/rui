@@ -156,11 +156,9 @@ func (s *replyWriter) beginTrailer() bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	h := s.d.plan.Header
-	by := s.recv + h.TurnTimeoutNs
+	var by int64
 	for {
-		if t.by != 0 {
-			by = min(by, t.by)
-		}
+		by = s.d.trailerDeadline(s.recv)
 		if s.t.DoneDueNs >= by {
 			return false
 		}

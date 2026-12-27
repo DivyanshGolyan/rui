@@ -410,14 +410,14 @@ func (m *Machine) onAccepted(e Accepted) {
 
 func (m *Machine) completeTurn(i int, now int64) {
 	a := &m.agents[i]
-	if !a.answered || !a.accepted || (m.settle && !a.settled) {
-		return
+	if a.answered && a.accepted && (!m.settle || a.settled) {
+		due := now
+		if m.settle {
+			due = max(a.settledNs, a.answeredNs)
+		}
+		m.finishTurn(i, due, now)
 	}
-	due := now
-	if m.settle {
-		due = max(a.settledNs, a.answeredNs)
-	}
-	m.finishTurn(i, due, now)
+	m.checkDrained(now)
 }
 
 func (m *Machine) onSettled(e Settled) {
@@ -697,7 +697,6 @@ func (m *Machine) finishTurn(i int, due, now int64) {
 		return
 	}
 	m.setState(i, stDone, now)
-	m.checkDrained(now)
 }
 
 func (m *Machine) finishHistoryTurn(i int, due, now int64) {
