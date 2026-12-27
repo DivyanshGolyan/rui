@@ -256,7 +256,7 @@ pub fn DecoderWithPolicy(comptime shape: anytype, comptime universe: anytype, co
                 if (std.mem.eql(u8, node.path, path)) break node;
             } else @compileError("unknown shape field " ++ path);
             return switch (member.kind) {
-                .string => tag == @field(@TypeOf(tag), member.text),
+                .string => tag == comptime std.meta.stringToEnum(@TypeOf(tag), member.text).?,
                 .hole => switch (tag) {
                     inline else => |value| @hasField(member.hole.tag, @tagName(value)),
                 },

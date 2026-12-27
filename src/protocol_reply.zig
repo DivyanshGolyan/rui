@@ -2390,9 +2390,9 @@ pub const JsonWorkState = struct {
         const Field = std.meta.FieldEnum(Wire);
         const Fields = std.enums.EnumSet(Field);
         var present: Fields = .full;
-        inline for (comptime std.meta.tags(Field)) |field| {
-            const item = @field(wire, @tagName(field));
-            if (comptime std.meta.hasFn(@TypeOf(item), "isPresent")) present.setPresent(field, item.isPresent());
+        inline for (comptime std.meta.fieldNames(Wire)) |name| {
+            const item = @field(wire, name);
+            if (comptime std.meta.hasFn(@TypeOf(item), "isPresent")) present.setPresent(@field(Field, name), item.isPresent());
         }
         inline for (protocol.WorkStateJson.openapi_shapes) |shape| {
             const Variant = @import("command_reply.zig").Decoder(shape, .{});

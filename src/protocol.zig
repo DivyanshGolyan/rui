@@ -617,7 +617,10 @@ pub const WorkStateJson = struct {
             },
             .failed => |value| try writeShape(out, failed_shape, .{ value.since, value.code.slice(), value.resets_at }),
             .stopped => |value| try writeShape(out, stopped_shape, .{ value.since, value.cause }),
-            inline else => |value, kind| try writeShape(out, plain_shape, .{ @field(PlainKind, @tagName(kind)), value.since }),
+            inline else => |value, kind| {
+                const plain = comptime std.meta.stringToEnum(PlainKind, @tagName(kind)).?;
+                try writeShape(out, plain_shape, .{ plain, value.since });
+            },
         }
     }
 };
