@@ -81,6 +81,67 @@ test "Store admits a wire configuration with schema and app tools between other 
     }.run);
 }
 
+test "failed declaration reads leave the command key reusable and malformed declarations replay" {
+    try store_testing.forEachEngine(struct {
+        fn failRead(_: ?*anyopaque, _: std.Io.File, _: []const []u8, _: u64) std.Io.File.ReadPositionalError!usize {
+            return error.InputOutput;
+        }
+
+        fn run(case: *store_testing.Case) !void {
+            const io = std.testing.io;
+            var vtable = io.vtable.*;
+            vtable.fileReadPositional = failRead;
+            inline for (.{
+                .{ "metadata", "{\"k\":\"v\"}", "{\"k\":1}", .invalid_metadata },
+                .{ "app_tools", "[{\"name\":\"lookup\",\"description\":\"Find.\",\"input_schema\":{\"type\":\"object\"}}]", "[{}]", .invalid_app_tools },
+            }) |example| {
+                const name, const valid, const invalid, const refusal = example;
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var root: [protocol.max_workspace_bytes]u8 = undefined;
+                const workspace = root[0..try tmp.dir.realPath(io, &root)];
+                var command = try completeConfiguration("retry", "", workspace, "model-a");
+                const field = &@field(command.configuration, name);
+                field.* = try testingBytesContent(&tmp, "declaration", valid);
+                defer command.removeTemporaryContent(io) catch unreachable;
+                const file = field.file.?;
+                for ([_]enum { read_error, short_read }{ .read_error, .short_read }) |fault| {
+                    var storage: Store = undefined;
+                    try store_testing.testingStore(case, &storage, &tmp, io);
+                    defer storage.close() catch unreachable;
+                    switch (fault) {
+                        .read_error => storage.io.vtable = &vtable,
+                        .short_read => try file.setLength(io, valid.len - 1),
+                    }
+                    try std.testing.expect(try storage.configure(&command, .{}) == .infrastructure_failure);
+                }
+                try file.writePositionalAll(io, valid, 0);
+                var recovered: Store = undefined;
+                try store_testing.testingStore(case, &recovered, &tmp, io);
+                defer recovered.close() catch unreachable;
+                try std.testing.expect(!try recovered.commandExists(command.key.slice()));
+                try std.testing.expectEqual(0, try store_testing.queryU64(&recovered, "SELECT count(*) FROM session_revision", .{}));
+                for ([_]bool{ false, true }) |replayed| {
+                    const result = try recovered.configure(&command, .{});
+                    try std.testing.expect(result == .accepted);
+                    try std.testing.expectEqual(replayed, result.accepted.replayed);
+                }
+
+                var malformed = try completeConfiguration("invalid", "", workspace, "model-a");
+                @field(malformed.configuration, name) = try testingBytesContent(&tmp, "malformed", invalid);
+                defer malformed.removeTemporaryContent(io) catch unreachable;
+                for ([_]bool{ false, true }) |replayed| {
+                    const result = try recovered.configure(&malformed, .{});
+                    try std.testing.expect(result == .rejected);
+                    try std.testing.expectEqual(refusal, result.rejected.code);
+                    try std.testing.expectEqual(replayed, result.rejected.replayed);
+                }
+                try std.testing.expectEqual(1, try store_testing.queryU64(&recovered, "SELECT count(*) FROM session_revision", .{}));
+            }
+        }
+    }.run);
+}
+
 test "a configure whose instructions and output schema are the same new bytes imports one row and verifies both files" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
