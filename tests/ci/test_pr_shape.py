@@ -53,9 +53,6 @@ class GoalTest(unittest.TestCase):
                 with self.subTest(paths=paths, body=body):
                     reason = pr_shape.refusal(paths, body + "\n" + SKETCH)
                     self.assertEqual(reason is None, accepted, reason)
-                    if not accepted:
-                        self.assertIn("Body edits do not re-trigger", reason)
-                        self.assertIn("re-run the failed jobs", reason)
 
 
 class VisibleTextTest(unittest.TestCase):
@@ -96,11 +93,18 @@ class PrShapeTest(unittest.TestCase):
         self.assertIn("## Summary", reason)
         self.assertEqual(len(reason.splitlines()), 1)
 
-    def test_refusal_explains_edit_and_rerun(self):
-        reason = refusal(["src/cli.zig"], "")
-        self.assertIn("Add a fenced sketch under ## Summary in the PR body", reason)
-        self.assertIn("re-run the failed jobs of this run", reason)
-        self.assertIn("no push needed", reason)
+    def test_body_refusals_explain_when_an_edit_retries_the_failed_jobs(self):
+        sketch = refusal(["src/cli.zig"], "")
+        self.assertIn("Add a fenced sketch under ## Summary in the PR body", sketch)
+        for reason in (pr_shape.refusal([], ""), refusal([], "closes #42"), sketch, pr_shape.naming_refusal("")):
+            with self.subTest(reason=reason):
+                self.assertIn("draft", reason)
+                self.assertIn("ready PR", reason)
+                self.assertIn("run to finish", reason)
+                self.assertIn("only if admission failed", reason)
+                self.assertIn("plan", reason)
+                self.assertIn("neutral", reason)
+                self.assertIn("manually", reason)
 
     def test_only_the_statement_table_branch_edits_the_table(self):
         body = "No issue: regenerate.\n## Summary\n```\ntable\n```"
@@ -189,8 +193,6 @@ class ClosingReferenceTest(unittest.TestCase):
                 self.assertIsNotNone(reason)
                 self.assertIn(offending, reason)
                 self.assertIn("Reword it without the closing word", reason)
-                self.assertIn("Body edits do not re-trigger", reason)
-                self.assertIn("re-run the failed jobs", reason)
         for line in allowed:
             with self.subTest(line=line):
                 self.assertIsNone(refusal(["docs/guide.md"], line + "\n"))

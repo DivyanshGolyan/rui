@@ -121,14 +121,20 @@ def closing_reference(body) -> str | None:
     return None
 
 
+BODY_EDIT_RECOVERY = (
+    "Body edits don't retry drafts. On a ready PR, wait for the latest run to finish. "
+    "A body edit retries failed jobs only if admission failed, alone or with plan. "
+    "Every other job must have succeeded, been skipped, or been neutral. "
+    "If no retry starts, rerun failed jobs manually or push a fix.")
+
+
 def closing_refusal(body) -> str | None:
     if (found := closing_reference(body)) is None:
         return None
     return (f"'{' '.join(found.split())}' is a closing reference: GitHub would close that issue or PR on merge. "
             "Reword it without the closing word (for example \"#2723's job failed before this change\"), "
             "or move the issue into a 'Fixes #N <how this change finishes the issue>' goal line. "
-            "Body edits do not re-trigger the check; re-run the failed jobs of this run after editing the body; "
-            "no push needed.")
+            + BODY_EDIT_RECOVERY)
 
 
 STATEMENT_TABLE = "src/store/rsql_table.zig"
@@ -144,14 +150,13 @@ def refusal(changed_paths, body, *, base=None, head_ref=None) -> str | None:
         return ("Add a visible line 'Fixes #123 <how this change finishes the issue>' or "
                 "'Goal: #123 <how this change serves the issue>' (or use its full GitHub issue URL), "
                 "with at least three explanation words, "
-                "or 'No issue: <reason>' to the PR body. Body edits do not re-trigger the check; "
-                "re-run the failed jobs of this run after editing the body; no push needed.")
+                f"or 'No issue: <reason>' to the PR body. {BODY_EDIT_RECOVERY}")
     if reason := closing_refusal(body):
         return reason
     if any(path.startswith("src/") for path in changed_paths) and not summary_sketch(body):
         return ("PRs changing src/ need a nonempty fenced sketch in ## Summary "
-                "(CODING_STANDARDS.md#shape-before-code). Add a fenced sketch under ## Summary in the PR body, "
-                "then re-run the failed jobs of this run; no push needed.")
+                "(CODING_STANDARDS.md#shape-before-code). "
+                f"Add a fenced sketch under ## Summary in the PR body. {BODY_EDIT_RECOVERY}")
     return None
 
 
@@ -185,7 +190,7 @@ def naming_refusal(body) -> str | None:
         return None
     return ("UI PRs name the frames states CI captures in a line 'Screens: state-a, state-b' (states from "
             ".claude/skills/verify-rui/features/), or say 'No screen change: <reason>'. "
-            "Editing the PR body reruns this check.")
+            + BODY_EDIT_RECOVERY)
 
 
 def screen_refusal(body) -> str | None:
