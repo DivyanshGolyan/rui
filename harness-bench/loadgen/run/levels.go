@@ -219,9 +219,11 @@ func (d *driver) levelCommand(command string) {
 	case "repeat":
 		ev = core.Repeat{Now: now}
 	case "stop":
-		d.endNs = now
-		d.drainAfter(now)
 		ev = core.Stop{Now: now}
 	}
 	d.apply(d.mach.Step(ev), nil)
+	if command == "stop" && d.failure == nil {
+		d.endNs = now
+		d.drainAfter(now)
+	}
 }

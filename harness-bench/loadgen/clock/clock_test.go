@@ -25,3 +25,12 @@ func TestNowMatchesKernel(t *testing.T) {
 		}
 	}
 }
+
+func TestAtPreservesMonotonicTime(t *testing.T) {
+	before := time.Now().Add(time.Minute)
+	at := At(Now() + int64(time.Minute))
+	after := time.Now().Add(time.Minute)
+	if at.Before(before) || at.After(after) {
+		t.Fatalf("deadline %v outside %v..%v", at, before, after)
+	}
+}

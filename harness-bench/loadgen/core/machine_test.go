@@ -175,6 +175,25 @@ func TestMachineFinalAnswerBeforeToolReply(t *testing.T) {
 	}
 }
 
+func TestMachineDrainIncludesEarlierReplies(t *testing.T) {
+	plan := timedPlan(oneTool(shellAct("ls", 0)).Agents[0])
+	plan.Header.WarmupNs, plan.Header.WindowNs, plan.Header.DrainNs = 0, 45, 10
+	expired := failed(Failure{Phase: "drain", Reason: "drain deadline"})
+	for _, tc := range []stepCase{
+		{"sent at deadline", Sent{ResponseID: "r1", Now: 1055}, []Effect{Drained{At: 1055}}},
+		{"still owed after deadline", Tick{Now: 1056}, expired},
+		{"sent too late between ticks", Sent{ResponseID: "r1", Now: 1056}, expired},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runScript(t, NewMachine(plan, testProfile), append(answerBeforeToolSent(),
+				stepCase{"at deadline", Tick{Now: 1055}, nil},
+				tc,
+				stepCase{"later tick", Tick{Now: 1057}, nil},
+			))
+		})
+	}
+}
+
 func TestMachineAcceptedAfterFirstRequest(t *testing.T) {
 	plan := fixedPlan([]Step{row(0, 0, 0, 0, "go", nil)})
 	m := NewMachine(plan, testProfile)
@@ -676,6 +695,40 @@ func TestMachineTurnEndsAtSettlement(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			runScript(t, settling(t), tt.steps)
+		})
+	}
+}
+
+func TestMachineDrainChecksEachTurnCompletion(t *testing.T) {
+	const stop = 4800 * ms
+	const limit = stop + 50*ms
+	accepted := Accepted{Turn: 1, Now: stop + 1}
+	sent := Sent{ResponseID: "r2", Now: limit}
+	settled := Settled{Turn: 1, Now: limit}
+	expired := Fail{Failure{Phase: "drain", Reason: "drain deadline"}}
+	for _, tc := range []struct {
+		name       string
+		before     []Event
+		completion Event
+		want       Effect
+	}{
+		{"send before acceptance", nil, Sent{ResponseID: "r2", Now: limit + 1}, expired},
+		{"settlement before acceptance", []Event{sent}, Settled{Turn: 1, Now: limit + 1}, expired},
+		{"settlement before send", nil, Settled{Turn: 1, Now: limit + 1}, expired},
+		{"acceptance before send", nil, Accepted{Turn: 1, Now: limit + 1}, expired},
+		{"accepted last at limit", []Event{sent, settled}, Accepted{Turn: 1, Now: limit}, Drained{At: limit}},
+		{"send last at limit", []Event{settled, accepted}, sent, Drained{At: limit}},
+		{"settlement last at limit", []Event{accepted, sent}, settled, Drained{At: limit}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := joinedAgent(t, 0)
+			r.m.Step(Tick{Now: 2600 * ms})
+			r.expect(Stop{Now: stop})
+			r.request("a1", stop)
+			for _, ev := range tc.before {
+				r.expect(ev)
+			}
+			r.expect(tc.completion, tc.want)
 		})
 	}
 }

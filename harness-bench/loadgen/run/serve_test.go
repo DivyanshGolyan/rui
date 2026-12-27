@@ -20,6 +20,7 @@ const cancelled = "stream cancelled by the harness"
 
 type flakyFlusher struct {
 	deadline      time.Time
+	setDeadline   func(time.Time) error
 	header        http.Header
 	body          bytes.Buffer
 	pending       []byte
@@ -32,6 +33,11 @@ type flakyFlusher struct {
 }
 
 func (w *flakyFlusher) SetWriteDeadline(deadline time.Time) error {
+	if w.setDeadline != nil {
+		if err := w.setDeadline(deadline); err != nil {
+			return err
+		}
+	}
 	w.deadline = deadline
 	return nil
 }
@@ -161,36 +167,77 @@ func TestStreamFlushError(t *testing.T) {
 	}
 }
 
-func TestBlockedTrailerKeepsCompletion(t *testing.T) {
+func TestTrailerDeadlineKeepsCompletion(t *testing.T) {
 	for _, tc := range []struct {
-		name, mode    string
-		timeout, want int64
+		name, mode, block         string
+		history, stopWhileBlocked bool
+		timeout, want             time.Duration
 	}{
-		{"fixed", "fixed", 100, 110},
-		{"drain first", "timed", 100, 80},
-		{"reply first", "timed", 50, 60},
+		{"fixed request", "fixed", "flush", false, false, 120 * time.Second, 120 * time.Second},
+		{"timed drain", "timed", "flush", false, false, 120 * time.Second, 70 * time.Second},
+		{"timed request", "timed", "flush", false, false, 40 * time.Second, 40 * time.Second},
+		{"after stop", "levels", "flush", false, false, 120 * time.Second, 70 * time.Second},
+		{"history after stop", "levels", "flush", true, false, 120 * time.Second, 70 * time.Second},
+		{"stop during write", "levels", "write", false, true, 120 * time.Second, 70 * time.Second},
+		{"stop during flush", "levels", "flush", false, true, 120 * time.Second, 70 * time.Second},
+		{"stop during history", "levels", "flush", true, true, 120 * time.Second, 70 * time.Second},
+		{"stop with shorter request", "levels", "flush", false, true, 40 * time.Second, 40 * time.Second},
+		{"expired before attempt", "fixed", "flush", false, false, time.Second, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			header := core.Header{Mode: tc.mode, TurnTimeoutNs: tc.timeout, DrainNs: 30}
-			d := &driver{plan: &core.Plan{Header: header}}
-			if tc.mode == "timed" {
-				d.drainAfter(50)
+			header := core.Header{Mode: tc.mode, TurnTimeoutNs: int64(tc.timeout), DrainNs: int64(time.Minute)}
+			d := &driver{plan: &core.Plan{Header: header}, events: make(chan any, 2)}
+			recv := clock.Now() - int64(20*time.Second)
+			end := recv + int64(10*time.Second)
+			if tc.mode != "fixed" && !tc.stopWhileBlocked {
+				d.drainAfter(end)
 			}
-			tm := timing{SentNs: 20, DoneDueNs: 25, DoneOutcome: "skipped"}
+			blocked, expire := make(chan struct{}), make(chan struct{})
 			w := &flakyFlusher{}
-			stream := responses.NewStream(codec.Reply{ResponseID: "r1", Text: "ok"})
-			writer := replyWriter{d: d, recv: 10, ctx: context.Background(), w: w, rc: http.NewResponseController(w), t: &tm, sse: stream, n: stream.Len()}
-			now := time.Unix(0, 25)
-			w.failFlush = func(p []byte, _ int) bool {
-				if !bytes.Contains(p, []byte("[DONE]")) || w.deadline != time.Unix(0, tc.want) {
-					t.Fatalf("trailer %q deadline %v, want %d ns", p, w.deadline, tc.want)
+			var expired time.Time
+			block := func(p []byte) bool {
+				if !bytes.Contains(p, []byte("[DONE]")) {
+					return false
 				}
-				now = w.deadline
+				close(blocked)
+				<-expire
+				expired = w.deadline
 				return true
 			}
-			writer.flushDone(now.Add(time.Duration(writer.trailerDeadline() - now.UnixNano())))
-			if now.UnixNano() != tc.want || tm.DoneOutcome != "failed" || tm.DoneFlushedNs != 0 || tm.SentNs != 20 || !w.deadline.IsZero() {
-				t.Fatalf("end %v deadline %v timing %+v", now, w.deadline, tm)
+			if tc.block == "write" {
+				w.failWrite = block
+			} else {
+				w.failFlush = func(p []byte, _ int) bool { return block(p) }
+			}
+			stream := responses.NewStream(codec.Reply{ResponseID: "r1", Text: "ok"})
+			go d.stream(t.Context(), w, "r1", stream, recv, core.Step{History: tc.history}, &timing{}, 0)
+			reply := (<-d.events).(replyDone)
+			var trailer trailerDone
+			select {
+			case <-blocked:
+				if tc.stopWhileBlocked {
+					if !w.deadline.Equal(clock.At(recv).Add(tc.timeout)) {
+						t.Errorf("initial deadline %v, want request limit", w.deadline)
+					}
+					d.drainAfter(end)
+				}
+				close(expire)
+				trailer = (<-d.events).(trailerDone)
+			case e := <-d.events:
+				trailer = e.(trailerDone)
+			}
+			wantOutcome := "failed"
+			var want time.Time
+			if tc.want == 0 {
+				wantOutcome = "skipped"
+			} else {
+				want = clock.At(recv).Add(tc.want)
+			}
+			if !expired.Equal(want) || !w.deadline.IsZero() || trailer.t.DoneOutcome != wantOutcome || trailer.t.DoneFlushedNs != 0 {
+				t.Errorf("expired at %v, want %v, remaining deadline %v, trailer %+v", expired, want, w.deadline, trailer.t)
+			}
+			if sent, ok := reply.ev.(core.Sent); !ok || sent.Now == 0 || sent.Now != reply.t.SentNs || sent.Now != trailer.t.SentNs {
+				t.Errorf("reply %+v, trailer %+v", reply, trailer)
 			}
 		})
 	}

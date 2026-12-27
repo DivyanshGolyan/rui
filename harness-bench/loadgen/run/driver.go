@@ -40,8 +40,9 @@ type (
 		ev         core.Event
 	}
 	trailerDone struct {
-		id string
-		t  timing
+		id       string
+		t        timing
+		resetErr error
 	}
 	settledEvent struct {
 		s users.Settlement
@@ -70,11 +71,12 @@ type driver struct {
 	cancelHTTP context.CancelCauseFunc
 	handlers   sync.RWMutex
 
-	events  chan any
-	stop    chan struct{}
-	pending int
-	failure *failure
-	phase   string
+	events       chan any
+	stop         chan struct{}
+	pending      int
+	pendingCalls map[*callRow]struct{}
+	failure      *failure
+	phase        string
 
 	client   users.Client
 	sampler  *sampler
@@ -87,7 +89,7 @@ type driver struct {
 	auxCount map[string]int
 	auxIDs   atomic.Int64
 	detail   func() string
-	drainBy  atomic.Int64
+	trailers trailerDeadlines
 
 	drainedNs, startNs, beginNs, endNs int64
 }
@@ -106,10 +108,14 @@ func (d *driver) issue(work func() any) {
 	go func() { d.events <- work() }()
 }
 
+func (d *driver) busy() bool {
+	return d.pending != 0 || len(d.pendingCalls) != 0
+}
+
 func (d *driver) loop() int {
-	for d.phase != "stopping" || d.pending != 0 {
+	for d.phase != "stopping" || d.busy() {
 		d.handle(<-d.events)
-		if d.phase == "draining" && d.pending == 0 {
+		if d.phase == "draining" && !d.busy() {
 			d.phase = "drained"
 			d.sampler.finish()
 			say(d.stdout, d.stderr, drainedMsg{Type: "drained", AtNs: d.drainedNs})
@@ -190,12 +196,29 @@ func (d *driver) handle(e any) {
 		row.timing = e.t
 		row.dispatchNs = e.dispatchNs
 		if _, lost := e.ev.(core.Lost); lost {
-			d.pending--
+			delete(d.pendingCalls, row)
 		}
 		d.observe(e.ev)
 	case trailerDone:
-		d.byID[e.id].timing = e.t
-		d.pending--
+		row := d.byID[e.id]
+		row.timing = e.t
+		delete(d.pendingCalls, row)
+		if e.resetErr != nil {
+			d.fail(failure{Phase: "serve", ResponseID: e.id, Reason: "reset trailer write deadline: " + e.resetErr.Error()})
+		} else if d.phase != "stopping" && e.t.DoneFlushedNs > d.trailerDeadline(e.t.ReceivedNs) {
+			d.fail(failure{Phase: "drain", ResponseID: e.id, Reason: "trailer flushed after deadline"})
+		}
+	case core.Tick:
+		if d.phase != "draining" {
+			d.observe(e)
+			return
+		}
+		for row := range d.pendingCalls {
+			if row.DoneOutcome != "none" && e.Now > d.trailerDeadline(row.ReceivedNs) {
+				d.fail(failure{Phase: "drain", Reason: "trailer deadline"})
+				return
+			}
+		}
 	case userDone:
 		d.pending--
 		e.row.ReadyNs = e.o.ReadyNs
@@ -371,8 +394,42 @@ func (d *driver) start() {
 	d.apply(effs, nil)
 }
 
+type trailerDeadlines struct {
+	mu      sync.Mutex
+	by      int64
+	changed chan struct{}
+	active  map[*http.ResponseController]int64
+}
+
+func (d *driver) trailerDeadline(received int64) int64 {
+	by := received + d.plan.Header.TurnTimeoutNs
+	if d.trailers.by != 0 {
+		return min(by, d.trailers.by)
+	}
+	return by
+}
+
 func (d *driver) drainAfter(end int64) {
-	d.drainBy.Store(end + d.plan.Header.DrainNs)
+	t := &d.trailers
+	t.mu.Lock()
+	t.by = end + d.plan.Header.DrainNs
+	if t.changed != nil {
+		close(t.changed)
+		t.changed = nil
+	}
+	var errs []error
+	for rc, requestBy := range t.active {
+		if t.by < requestBy {
+			if err := rc.SetWriteDeadline(clock.At(t.by)); err != nil {
+				errs = append(errs, err)
+			}
+		}
+	}
+	t.active = nil
+	t.mu.Unlock()
+	if err := errors.Join(errs...); err != nil {
+		d.fail(failure{Phase: "serve", Reason: "shorten trailer write deadline: " + err.Error()})
+	}
 }
 
 func (d *driver) tick() {
@@ -429,7 +486,10 @@ func (d *driver) apply(effs []core.Effect, answer chan core.Reply) {
 				d.fail(failure{Phase: "internal", Reason: "reply with no request"})
 				return
 			}
-			d.pending++
+			if d.pendingCalls == nil {
+				d.pendingCalls = make(map[*callRow]struct{})
+			}
+			d.pendingCalls[row] = struct{}{}
 			answer <- e
 			answer = nil
 		case core.Proof:

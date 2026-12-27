@@ -14,8 +14,10 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"harnessbench/loadgen/clock"
+	"harnessbench/loadgen/codec"
 	"harnessbench/loadgen/core"
 	"harnessbench/loadgen/users"
 )
@@ -109,6 +111,247 @@ func TestFailedRunKeepsCompletedWrites(t *testing.T) {
 				t.Errorf("unexpected control output %s", control)
 			}
 		})
+	}
+}
+
+func checkTrailerDrain(t *testing.T, d *driver, phase string) (runOut, callOut) {
+	t.Helper()
+	code := d.loop()
+	run := readRun(t, d.out)
+	drained := strings.Contains(fmt.Sprint(d.stdout), `"type":"drained"`)
+	if phase == "" {
+		if code != 0 || run.Status != "ok" || !drained {
+			t.Errorf("exit %d, control %s", code, d.stdout)
+		}
+	} else if code != 1 || run.Failure == nil || run.Failure.Phase != phase || drained {
+		t.Errorf("exit %d, want %s failure, control %s", code, phase, d.stdout)
+	}
+	calls := readRows[callOut](t, filepath.Join(d.out, "calls.ndjson"))
+	if len(calls) != 1 {
+		t.Fatalf("calls %+v, want one", calls)
+	}
+	return run, calls[0]
+}
+
+type pacingContext struct {
+	context.Context
+	waiting chan struct{}
+}
+
+func (c pacingContext) Done() <-chan struct{} {
+	select {
+	case c.waiting <- struct{}{}:
+	default:
+	}
+	return c.Context.Done()
+}
+
+func TestStopDuringHistoryTrailer(t *testing.T) {
+	for _, tc := range []struct {
+		name, phase, outcome string
+		pace                 bool
+		shortenErr           error
+		stall, failFlush     bool
+	}{
+		{name: "paced history", pace: true, outcome: "skipped"},
+		{name: "shortening succeeds", outcome: "flushed"},
+		{name: "shortening refused", shortenErr: errors.New("shortening refused"), phase: "serve", outcome: "flushed"},
+		{name: "stalled flush", stall: true, failFlush: true, phase: "drain", outcome: "failed"},
+		{name: "flushed during shutdown", stall: true, phase: "drain", outcome: "flushed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := shutdownDriver(t, true)
+			d.phase = "running"
+			d.sampler = startSampler(2)
+			d.plan.Header.TurnTimeoutNs = int64(10 * time.Minute)
+			history := core.Step{Prompt: "past", History: true, HasFinish: true, ReplyBytes: 3}
+			stream := d.codec.Stream(codec.Reply{ResponseID: "r1", Text: "abc"})
+			waiting := make(chan struct{}, 1)
+			ctx := t.Context()
+			recv := clock.Now()
+			if tc.pace {
+				history.HasFinish, history.EventsPerS = false, 0.01
+				recv -= int64(stream.End()) * 100e9
+				ctx = pacingContext{ctx, waiting}
+			}
+			d.plan.Agents[0] = []core.Step{history, {Turn: 1, Prompt: "next", HasFinish: true}}
+			d.mach = core.NewMachine(d.plan, d.prof)
+			d.mach.Step(core.Start{Now: recv})
+			d.mach.Step(core.Opened{Now: recv})
+			d.mach.Step(core.Accepted{Now: recv})
+			answer := make(chan core.Reply, 1)
+			d.handle(requestEvent{parts: []core.Part{{Text: history.Prompt}}, now: recv, answer: answer})
+			rep := <-answer
+
+			var shortened time.Time
+			release := make(chan struct{})
+			w := &flakyFlusher{}
+			w.setDeadline = func(at time.Time) error {
+				if at.IsZero() || w.deadline.IsZero() {
+					return nil
+				}
+				shortened = at
+				if !tc.stall {
+					close(release)
+				}
+				return tc.shortenErr
+			}
+			w.failFlush = func(p []byte, _ int) bool {
+				if !bytes.Contains(p, []byte("[DONE]")) {
+					return false
+				}
+				waiting <- struct{}{}
+				select {
+				case <-release:
+				case <-d.stop:
+				}
+				return tc.failFlush
+			}
+			result := timing{ReceivedNs: recv}
+			go func() {
+				d.stream(ctx, w, rep.ResponseID, stream, recv, rep.Step, &result, 0)
+				d.post(ctlMsg{Type: "seal"})
+			}()
+			sent := (<-d.events).(replyDone)
+			d.handle(sent)
+			<-waiting
+			d.mach.Step(core.Settled{Now: clock.Now()})
+			d.handle(core.Tick{Now: clock.Now() + 2e9})
+			d.handle(<-d.events)
+			d.post(ctlMsg{Type: "stop"})
+			if tc.stall {
+				d.post(core.Tick{Now: clock.Now() + 10e9})
+				d.post(ctlMsg{Type: "abort", Reason: "missed deadline"})
+			}
+			go d.tick()
+			run, c := checkTrailerDrain(t, d, tc.phase)
+			if tc.shortenErr != nil && (run.Failure == nil || !strings.Contains(run.Failure.Reason, tc.shortenErr.Error())) {
+				t.Errorf("missing shortening error in %+v", run.Failure)
+			}
+			if tc.pace {
+				if bytes.Contains(w.body.Bytes(), []byte("[DONE]")) || result.DoneDueNs <= run.EndNs+d.plan.Header.DrainNs {
+					t.Errorf("sent or in-budget trailer %+v", result)
+				}
+			} else if !shortened.Equal(clock.At(run.EndNs + d.plan.Header.DrainNs)) {
+				t.Errorf("shortened to %v, stop %d", shortened, run.EndNs)
+			}
+			if !c.History || sent.t.SentNs == 0 || c.SentNs != sent.t.SentNs || c.DoneOutcome != tc.outcome ||
+				c.DoneFlushedNs != result.DoneFlushedNs || (c.DoneFlushedNs != 0) != (tc.outcome == "flushed") {
+				t.Errorf("saved call %+v, send %d, trailer %+v", c, sent.t.SentNs, result)
+			}
+		})
+	}
+}
+
+func TestTrailerRequestBoundsDrain(t *testing.T) {
+	for _, tc := range []struct {
+		name, block string
+		after       int64
+	}{
+		{"blocked past request", "flush", 1},
+		{"reset past request", "reset", 1},
+		{"flushed at request deadline", "", 0},
+		{"flushed after request deadline", "", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := shutdownDriver(t, false)
+			d.plan.Header.Agents = 1
+			d.plan.Agents = [][]core.Step{{{Prompt: "p", HasFinish: true, ReplyBytes: 3}}}
+			d.mach = core.NewMachine(d.plan, d.prof)
+			d.sampler = startSampler(2)
+			d.phase = "running"
+			now := clock.Now()
+			d.mach.Step(core.Start{Now: now})
+			d.mach.Step(core.Due{Now: now})
+			d.mach.Step(core.Accepted{Now: now})
+			blocked := make(chan struct{})
+			w := &flakyFlusher{header: http.Header{}}
+			w.failFlush = func(p []byte, _ int) bool {
+				if tc.block != "flush" || !bytes.Contains(p, []byte("[DONE]")) {
+					return false
+				}
+				close(blocked)
+				<-d.stop
+				return true
+			}
+			w.setDeadline = func(at time.Time) error {
+				if tc.block == "reset" && at.IsZero() {
+					close(blocked)
+					<-d.stop
+				}
+				return nil
+			}
+			body := strings.NewReader(`{"input":[{"role":"user","content":"p"}]}`)
+			go d.serveCall(w, httptest.NewRequest(http.MethodPost, d.url, body))
+			d.handle(<-d.events)
+			sent := (<-d.events).(replyDone)
+			d.handle(sent)
+			at := sent.t.ReceivedNs + d.plan.Header.TurnTimeoutNs + tc.after
+			if tc.block != "" {
+				<-blocked
+				d.post(core.Tick{Now: at})
+				d.post(ctlMsg{Type: "abort", Reason: "missed request deadline"})
+			} else {
+				trailer := (<-d.events).(trailerDone)
+				trailer.t.DoneFlushedNs = at
+				d.post(trailer)
+				d.post(ctlMsg{Type: "seal"})
+			}
+			phase := ""
+			if tc.after > 0 {
+				phase = "drain"
+			}
+			_, c := checkTrailerDrain(t, d, phase)
+			if sent.t.SentNs == 0 || c.SentNs != sent.t.SentNs {
+				t.Fatalf("call %+v, want send %d", c, sent.t.SentNs)
+			}
+			if tc.block == "flush" {
+				if c.DoneOutcome != "failed" || c.DoneFlushedNs != 0 {
+					t.Errorf("failed trailer %+v", c)
+				}
+			} else if c.DoneOutcome != "flushed" || c.DoneFlushedNs < c.SentNs || tc.block == "" && c.DoneFlushedNs != at {
+				t.Errorf("flushed trailer %+v", c)
+			}
+		})
+	}
+}
+
+func TestTrailerResetFailurePreservesBothFlushes(t *testing.T) {
+	d := shutdownDriver(t, true)
+	d.phase = "running"
+	now := clock.Now()
+	d.mach.Step(core.Start{Now: now})
+	d.mach.Step(core.Opened{Now: now})
+	d.mach.Step(core.Due{Now: now})
+	body := strings.NewReader(`{"input":[{"role":"user","content":"p0"}]}`)
+	w := &flakyFlusher{header: make(http.Header), setDeadline: func(at time.Time) error {
+		if at.IsZero() {
+			return errors.New("reset rejected")
+		}
+		return nil
+	}}
+	go d.serveCall(w, httptest.NewRequest(http.MethodPost, d.url, body))
+	d.handle(<-d.events)
+	reply := (<-d.events).(replyDone)
+	trailer := (<-d.events).(trailerDone)
+	d.post(reply)
+	d.post(trailer)
+	d.post(ctlMsg{Type: "abort", Reason: "missing reset error"})
+	if code := d.loop(); code != 1 {
+		t.Fatalf("exit %d, control %s", code, d.stdout)
+	}
+	run := readRun(t, d.out)
+	var msg failedOut
+	if err := json.Unmarshal(d.stdout.(*bytes.Buffer).Bytes(), &msg); err != nil || msg.Type != "failed" || msg.ResponseID != reply.id {
+		t.Errorf("control %s, error %v", d.stdout, err)
+	}
+	if f := run.Failure; f == nil || f.Phase != "serve" || !strings.Contains(f.Reason, "reset rejected") {
+		t.Errorf("failure %+v, control %s", f, d.stdout)
+	}
+	calls := readRows[callOut](t, filepath.Join(d.out, "calls.ndjson"))
+	if len(calls) != 1 || reply.t.SentNs == 0 || calls[0].SentNs != reply.t.SentNs ||
+		calls[0].DoneOutcome != "flushed" || calls[0].DoneFlushedNs < reply.t.SentNs || calls[0].DoneFlushedNs != trailer.t.DoneFlushedNs {
+		t.Errorf("calls %+v after reply %+v and trailer %+v", calls, reply, trailer)
 	}
 }
 
