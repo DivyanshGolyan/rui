@@ -499,7 +499,7 @@ def main(client):
                 except Exception:
                     failed.append((lanes, moment))
                     traceback.print_exc()
-                    print("FAIL", lanes, moment, flush=True)
+                    print("FAIL", lanes, moment, file=sys.stderr, flush=True)
                 else:
                     print("PASS", lanes, moment, round(time.monotonic() - start, 2), flush=True)
     print(f"Matrix finished in {time.monotonic() - started:.2f}s", flush=True)

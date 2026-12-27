@@ -169,6 +169,32 @@ class CauseTest(unittest.TestCase):
         [cause] = report_issue.failure_causes(BASH, self.cases)
         self.assertEqual(cause.signature, 'tests/integration/bash_integration.py: assert process_exists(child_pid) raised AssertionError')
 
+    def test_one_fixture_reports_each_independent_exception_once(self):
+        path = self.cases["read-image"]
+
+        def raised(code, error):
+            return ["Traceback (most recent call last):", f'  File "/w/{path}", line 9, in main', f"    {code}", error]
+
+        first = raised("open(image)", "OSError: missing")
+        second = raised("assert ready", "AssertionError: empty")
+        output = [*first, *second, *first]
+        command = f"python3 {path} ./rui"
+        for log in (logged(*output, "error: process exited with code 1", f"failed command: {command}"),
+                    logged("read-image failed: exit=1", *output), logged(*output, "read-image failed: exit=1"),
+                    logged(steps.logged(steps.group_line("images", command)), *output, steps.logged(steps.END_GROUP),
+                           steps.logged(steps.failed_line("images", 1)))):
+            with self.subTest(log):
+                causes = report_issue.failure_causes(log, self.cases)
+                self.assertEqual([cause.signature for cause in causes], [
+                    f"{path}: open(image) raised OSError", f"{path}: assert ready raised AssertionError"])
+                self.assertEqual([cause.detail.splitlines()[-1] for cause in causes], [first[-1], second[-1]])
+        for link in ("During handling of the above exception, another exception occurred:",
+                     "The above exception was the direct cause of the following exception:"):
+            with self.subTest(link):
+                log = logged("read-image failed: exit=1", *first, "", link, "", *second)
+                [cause] = report_issue.failure_causes(log, self.cases)
+                self.assertEqual(cause.signature, f"{path}: assert ready raised AssertionError")
+
     def test_a_multi_line_raising_statement_keeps_the_whole_statement(self):
         log = logged(
             "Traceback (most recent call last):",
@@ -475,6 +501,19 @@ class CauseTest(unittest.TestCase):
         self.assertEqual([cause.signature for cause in report_issue.failure_causes(log, self.cases)],
                          ["zig test 'store.test.claims a position' failed (TestExpectedEqual)",
                           "zig test 'h2.test.sends goaway' failed (TestUnexpectedResult)"])
+
+    def test_a_wrapper_case_cannot_borrow_a_traceback_from_another_command(self):
+        path = self.cases["read-image"]
+        direct = logged("Traceback (most recent call last):",
+                        f'  File "/w/{path}", line 2, in main', "    assert ready", "AssertionError",
+                        "error: process exited with code 1", f"failed command: python3 {path} ./rui")
+        wrapped = logged("read-image failed: exit=1", "error: process exited with code 1",
+                         "failed command: sh tests/integration/check.sh ./rui")
+        for log in (direct + wrapped, wrapped + direct):
+            with self.subTest(log):
+                causes = report_issue.failure_causes(log, self.cases)
+                self.assertCountEqual([cause.signature for cause in causes], [
+                    f"{path}: assert ready raised AssertionError", f"{path}: exit without a parsed traceback"])
 
     def test_a_record_without_a_traceback_still_names_its_fixture(self):
         [cause] = report_issue.failure_causes(logged('host-stop failed: exit=124 elapsed=60.000s'), self.cases)
