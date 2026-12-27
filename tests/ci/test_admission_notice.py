@@ -166,11 +166,45 @@ class AttemptTest(unittest.TestCase):
         self.routes[f"{RUNS}/51"] = [run(51, 5, run_attempt=2)]
         self.assertEqual(self.invoke("rerun"), [])
 
-    def test_body_only_failure_excludes_other_failed_jobs_and_passing_admission(self):
-        for rows, expected in (([job(1, "plan", "failure"), ADMISSION, job(2, "linux pr", "skipped")], [RETRY]),
-                               ([ADMISSION, CHECK], []), ([job(7, "admission", "success")], [])):
-            self.jobs(51, rows)
-            self.assertEqual(self.invoke("rerun"), expected)
+    def test_body_edits_require_a_completed_failed_admission(self):
+        for rows in ([job(1, "plan", "failure")], [job(7, "admission", "success")],
+                     [dict(ADMISSION, status="in_progress")], [dict(ADMISSION, conclusion=None)]):
+            with self.subTest(rows=rows):
+                self.jobs(51, rows)
+                self.assertEqual(self.invoke("rerun"), [])
+                self.assertEqual(self.invoke("comment"), [])
+
+    def test_a_body_edit_can_retry_admission_alone_or_with_a_failed_plan(self):
+        self.jobs(51, [ADMISSION])
+        self.assertEqual(self.invoke("rerun"), [RETRY])
+        for result in ("success", "skipped", "neutral"):
+            with self.subTest(result=result):
+                self.jobs(51, [job(1, "plan", "failure"), ADMISSION, job(2, "linux pr", result)])
+                self.assertEqual(self.invoke("rerun"), [RETRY])
+
+    def test_every_peer_must_have_a_known_allowed_result(self):
+        missing = CHECK.copy()
+        del missing["conclusion"]
+        blocked = ("failure", "timed_out", "cancelled", "action_required", None, "unknown")
+        for peer in (missing, dict(CHECK, status="in_progress", conclusion="success"),
+                     job(1, "plan", "cancelled"), job(1, "plan", "timed_out"),
+                     *(job(9, "linux pr", result) for result in blocked)):
+            with self.subTest(peer=peer):
+                self.jobs(51, [ADMISSION, peer, job(10, "linux pr", "success")])
+                self.assertEqual(self.invoke("rerun"), [])
+
+    def test_admission_notice_explains_the_retry_for_this_attempt(self):
+        self.assertEqual(self.invoke("comment"), [NOTICE])
+        self.assertIn("edit the PR body to retry", self.posts[0][1]["body"])
+        filler = [job(n, "part", "success") for n in range(100, 199)]
+        timeout = dict(CHECK, conclusion="timed_out", html_url="https://x/linux")
+        self.jobs(51, [ADMISSION, *filler, timeout])
+        self.assertEqual(self.invoke("rerun"), [])
+        self.assertEqual(self.invoke("comment"), [NOTICE])
+        body = self.posts[0][1]["body"]
+        self.assertIn("https://x/linux", body)
+        self.assertIn("manually", body)
+        self.assertNotIn("edit the PR body to retry", body)
 
     def test_failed_admission_names_its_errors_once_per_attempt(self):
         self.routes["check-runs/7/annotations"] = [[
@@ -192,12 +226,12 @@ class AttemptTest(unittest.TestCase):
         self.assertEqual(self.invoke("comment", attempt=2), [NOTICE])
         self.assertIn("run=51 attempt=2", self.posts[0][1]["body"])
 
-    def test_comment_requires_run_and_admission_failure(self):
-        self.run51["conclusion"] = "success"
-        self.assertEqual(self.invoke("comment"), [])
-        self.run51["conclusion"] = "failure"
-        self.jobs(51, [job(7, "admission", "success")])
-        self.assertEqual(self.invoke("comment"), [])
+    def test_notices_and_body_edits_require_a_completed_failed_run(self):
+        for status, conclusion in (("completed", "success"), ("in_progress", None)):
+            with self.subTest(status=status):
+                self.run51.update(status=status, conclusion=conclusion)
+                self.assertEqual(self.invoke("comment"), [])
+                self.assertEqual(self.invoke("rerun"), [])
 
     def test_a_ready_trigger_can_select_one_association_but_cannot_replace_it(self):
         self.run51["pull_requests"] = [{"number": 5}, {"number": 6}]
