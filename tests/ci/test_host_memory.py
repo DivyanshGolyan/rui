@@ -11,7 +11,6 @@ import sys
 import tempfile
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
 
 import host_memory
 import loop_cost
@@ -213,23 +212,16 @@ class HeldMeasurementTest(unittest.TestCase):
                     host_memory.held_exactly(endpoint, count)
 
     def test_the_same_model_listing_must_stay_open_through_sampling(self):
-        root = Path("unused")
         calls = {(0, 1)}
-        for after in (set(), {(0, 3)}, {(1, 1)}, calls):
-            with self.subTest(after=after):
-                live = set(calls)
+        for before, after in ((set(), set()), (calls, set()), (calls, {(0, 3)}), (calls, {(1, 1)}), (calls, calls)):
+            with self.subTest(before=before, after=after):
+                live = set(before)
                 endpoint = SimpleNamespace(
-                    server_address=("localhost", 1), request_headers=[{b":path": b"/v1/models"}],
+                    request_headers=[{b":path": b"/v1/models"}],
                     held_listings=lambda path: frozenset(live) if path == b"/v1/models" else frozenset(),
                 )
-                host = contextlib.nullcontext((SimpleNamespace(pid=1), {}))
-                expected = contextlib.nullcontext() if calls == after else self.assertRaises(AssertionError)
-                with (
-                    patch.object(host_memory, "h2_endpoint", return_value=endpoint),
-                    patch.object(host_memory, "served", return_value=host),
-                    patch.object(host_memory.os_semantics, "system_trust", return_value={}),
-                    expected, host_memory.model_listing("unused", root, root),
-                ):
+                expected = contextlib.nullcontext() if before and before == after else self.assertRaises(AssertionError)
+                with expected, host_memory.held_model_listing(endpoint):
                     live.clear()
                     live.update(after)
 

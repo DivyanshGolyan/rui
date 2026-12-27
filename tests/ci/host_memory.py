@@ -199,6 +199,13 @@ def ramp(binary, root, store) -> Iterator[Ramp]:
         yield Ramp(sample(0, RAMP_FROM), sample(RAMP_FROM, RAMP_TO))
 
 
+def held_model_listing(endpoint):
+    path = b"/v1/models"
+    host_process.wait_for(lambda: any(headers[b":path"] == path for headers in list(endpoint.request_headers)),
+                          "the OpenAI model listing", timeout=10)
+    return stable_requests(lambda: endpoint.held_listings(path), "OpenAI model listing")
+
+
 @contextlib.contextmanager
 def model_listing(binary, root, store):
     endpoint = h2_endpoint(root)
@@ -207,10 +214,7 @@ def model_listing(binary, root, store):
                    **os_semantics.system_trust(root / "cert.pem")}
     with served(endpoint, [binary, "host", "serve", "--store", store, "--set", 'providers={"openai":{}}',
                            "--set", f"providers.openai.endpoint=https://localhost:{endpoint.server_address[1]}/v1/responses", "--test-call-ceiling", str(PUBLISH_AGENTS)], env=environment) as (host, _):
-        path = b"/v1/models"
-        host_process.wait_for(lambda: any(headers[b":path"] == path for headers in list(endpoint.request_headers)),
-                              "the OpenAI model listing", timeout=10)
-        with stable_requests(lambda: endpoint.held_listings(path), "OpenAI model listing"):
+        with held_model_listing(endpoint):
             yield host.pid
 
 
