@@ -96,8 +96,8 @@ class Chrome:
             shutil.rmtree(self.state)
 
     @contextlib.contextmanager
-    def inject(self, route, rewrite, *, before_forward=None):
-        gate = self.proxy.arm(route, rewrite, before_forward=before_forward)
+    def inject(self, route, rewrite, *, before_forward=None, match_record=None):
+        gate = self.proxy.arm(route, rewrite, before_forward=before_forward, match_record=match_record)
         try:
             yield gate
         finally:
@@ -387,10 +387,12 @@ def sidebar_switch_case():
 
 
 def search_landing_case():
-    def result_visible(frame):
-        return frame.count("historicalneedle") >= 2 and "Assistant · historicalneedle" not in frame
+    needle = "historicalneedle"
 
-    messages = ["historicalneedle", *(f"recent{i}" for i in range(10)), "sourcebody"]
+    def result_visible(frame):
+        return frame.count(needle) >= 2 and f"Assistant · {needle}" not in frame
+
+    messages = [needle, *(f"recent{i}" for i in range(10)), "sourcebody"]
     replies = [fixture.sse_answer(text, "reason-" + text, "message-" + text, text)[0] for text in messages]
     with Chrome("rui-landing.", replies, proxied=True) as chrome:
         verify_private_chrome(chrome)
@@ -401,53 +403,56 @@ def search_landing_case():
             private_chrome_command(chrome, "session", "send", *args, input=f"turn {index}")
             fixture.wait_for(lambda: json.loads(private_chrome_command(chrome, "session", "inspect", *args))
                              ["work"]["state"]["kind"] == "finished", "search fixture finished")
-        master, caller, _ = chrome.open(source, lambda frame: "sourcebody" in frame, columns=130, height=28)
-        chrome.frame(master, b"\x13historicalneedle", result_visible)
+
+        def search(master):
+            with chrome.inject("/v1/session-search", lambda response: response, match_record={"query": needle}) as proxy:
+                chrome.frame(master, b"\x13" + needle.encode(), result_visible)
+            _, response = proxy.exchanges[-1]
+            hit, = json.loads(response.split(b"\r\n\r\n", 1)[1])["hits"]
+            assert hit["session"] == target and hit["kind"] == "assistant" and hit["snippet"] == needle, hit
+            return {field: hit[field] for field in ("session", "position", "ordinal")}
+
+        reveal, confirmation = "/v1/activity-content", "/v1/inspect-session"
         captured, release = threading.Event(), threading.Event()
 
-        def hold_reveal(record):
-            page = json.loads(record)
-            if page.get("session") == target and page.get("direction") == "backward" and page.get("limit") == "8":
-                captured.set()
-                return release.wait(30)
-            return True
+        def hold_reply(response):
+            captured.set()
+            assert release.wait(30), "historical selection not released"
+            return response
 
         panes = []
         def observe(frame, *_):
             panes.append("\n".join(row[PANE_COLUMN:] for row in frame.splitlines()))
 
-        with chrome.inject("/v1/activity-page", lambda response: response, before_forward=hold_reveal) as proxy:
+        master, caller, _ = chrome.open(source, lambda frame: "sourcebody" in frame, columns=130, height=28)
+        selected = search(master)
+        with chrome.inject(reveal, hold_reply, match_record=selected):
             try:
                 capture = terminal_capture(master)
                 capture.listener = observe
                 chrome.send_while_held(master, b"\r")
                 fixture.wait_for(draining(master, captured.is_set), "historical reveal requested")
                 observe(capture.completed)
+                assert "sourcebody" in panes[-1], "source chat disappeared while the hit was held"
                 release.set()
-                fixture.wait_for(draining(master, lambda: "historicalneedle" in panes[-1]), "requested hit visible in chat")
+                fixture.wait_for(draining(master, lambda: needle in panes[-1]), "requested hit visible in chat")
                 chrome.await_release(master)
-                assert all(("sourcebody" in pane) != ("historicalneedle" in pane) and "recent9" not in pane for pane in panes), \
+                assert all(("sourcebody" in pane) != (needle in pane) and "recent9" not in pane for pane in panes), \
                     "search exposed an empty or unrelated page before the requested hit"
             finally:
                 release.set()
         chrome.leave(master, caller)
 
-        def hold_confirmation(record):
-            if target.encode() in record:
-                captured.set()
-                return release.wait(30)
-            return True
-
-        for origin, cancel, gate in ((source, True, hold_confirmation), (source, True, hold_reveal),
-                                     (target, True, hold_reveal), (target, False, hold_reveal)):
+        for origin, cancel, route in ((source, True, confirmation), (source, True, reveal),
+                                      (target, True, reveal), (target, False, reveal)):
             body = "sourcebody" if origin == source else "recent9"
             master, caller, _ = chrome.open(origin, lambda frame: body in frame, columns=75, height=28)
             chrome.frame(master, b"LEFT", lambda frame: composing(frame, "LEFT"))
-            chrome.frame(master, b"\x13historicalneedle", result_visible)
+            selected = search(master)
             captured.clear()
             release.clear()
-            route = "/v1/inspect-session" if gate is hold_confirmation else "/v1/activity-page"
-            with chrome.inject(route, lambda response: response, before_forward=gate) as proxy:
+            request = {"session": target} if route == confirmation else selected
+            with chrome.inject(route, hold_reply, match_record=request) as proxy:
                 try:
                     capture = terminal_capture(master)
                     frames = []
@@ -468,14 +473,14 @@ def search_landing_case():
                     chrome.await_release(master)
                     assert not proxy.mutations and all("IGNORED" not in frame and "PASTED" not in frame for frame in frames)
                     if origin == source:
-                        chrome.frame(master, b"EDIT", lambda frame: "historicalneedleEDIT" in frame)
+                        chrome.frame(master, b"EDIT", lambda frame: needle + "EDIT" in frame)
                         assert capture.frame.visible, "restored Search must own the terminal cursor"
                     elif cancel:
                         assert all(result_visible(frame) for frame in frames)
                         restored = chrome.frame(master, ESCAPE, lambda frame: composing(frame, "LEFT"))
-                        assert "recent9" in restored and "historicalneedle" not in restored
+                        assert "recent9" in restored and needle not in restored
                     else:
-                        assert "historicalneedle" in capture.completed and composing(capture.completed, "LEFT")
+                        assert needle in capture.completed and composing(capture.completed, "LEFT")
                     if origin == target:
                         chrome.frame(master, b"OK", lambda frame: composing(frame, "LEFTOK"))
                 finally:
