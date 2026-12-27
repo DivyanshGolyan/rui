@@ -2297,6 +2297,7 @@ fn runQueued(self: *Self, effects: view.Effects) EventResult {
             self.walk = .start(request);
             self.queue(.list);
         },
+        .continue_list => self.queue(.list),
         .read_host => |ticket| self.queueHost(ticket),
         .link => |link| self.runLink(link),
         .read_first_lines => |reads| self.queue(.{ .lines = reads }),
@@ -2343,7 +2344,10 @@ fn dispatch(self: *Self, jobs: enum { all, lent }) !void {
     const now = std.Io.Clock.Timestamp.now(self.init.io, .awake).raw.nanoseconds;
     const refresh = self.state.modelRefreshOpportunity(now, !self.commands.empty() or self.worker.thread != null);
     if (self.worker.thread != null) return;
-    const next: Job = self.commands.next(jobs == .lent) orelse if (refresh) |value|
+    const next: Job = while (self.commands.next(jobs == .lent)) |job| {
+        if (job != .list or !self.state.walk.discarding()) break job;
+        _ = try self.event(.{ .list = .discarded });
+    } else if (refresh) |value|
         .{ .models = .{ .refresh = value } }
     else if (view.lookupModel(&self.state, &self.models_menu, self.modelTarget())) |lookup|
         .{ .models = .{ .resolve = lookup } }
@@ -2521,9 +2525,7 @@ fn deliver(self: *Self, outcome: anyerror!void) !?Next {
         .list => {
             outcome catch return self.event(.{ .list = .failed });
             self.walk = answer.list.walk;
-            const page = answer.list.batch.page();
-            if (page.answer == null) self.queue(.list);
-            return self.event(.{ .list = .{ .page = page } });
+            return self.event(.{ .list = .{ .page = answer.list.batch.page() } });
         },
         .archived => |read| {
             outcome catch return self.event(.{ .archived = .{ .read = read, .page = null } });
@@ -4096,9 +4098,10 @@ test "a command queued during a walk runs before its next page" {
 
 test "a Host change ends the old cursor and never shows pages from both Hosts together" {
     const Script = struct {
+        const max_jobs = 20;
         const End = enum { failed, last, more, rejected };
         var ending: End = undefined;
-        var cursors: [12]u64 = undefined;
+        var cursors: [max_jobs]u64 = undefined;
 
         fn host(self: *Self) HostRead {
             var read = fake_operations.host(self);
@@ -4129,9 +4132,8 @@ test "a Host change ends the old cursor and never shows pages from both Hosts to
                     page.next = .{ .before = 8 };
                 },
                 8 => switch (ending) {
-                    .failed => return error.ConnectionRefused,
+                    .failed, .rejected => return error.ConnectionRefused,
                     .last => page.count = 0,
-                    .rejected => unreachable,
                     .more => {
                         page.count = 0;
                         page.next = .{ .before = 7 };
@@ -4158,7 +4160,7 @@ test "a Host change ends the old cursor and never shows pages from both Hosts to
         defer rig.close();
         const overview = rig.overview;
         _ = try overview.event(.{ .tick = test_now_s * 1000 });
-        for (0..20) |_| {
+        for (0..Script.max_jobs) |_| {
             overview.walk.budget_ns = 0;
             try overview.dispatch(.all);
             if (overview.worker.thread == null) break;
@@ -4176,7 +4178,9 @@ test "a Host change ends the old cursor and never shows pages from both Hosts to
                 defer shown.deinit();
                 const text = try shown.text();
                 errdefer std.debug.print("{s}\n", .{text});
-                if (std.mem.indexOf(u8, text, "Replacement") != null) try std.testing.expect(std.mem.indexOf(u8, text, "Original") == null);
+                const original = std.mem.indexOf(u8, text, "Original") != null;
+                const replacement = std.mem.indexOf(u8, text, "Replacement") != null;
+                try std.testing.expect(original != replacement);
             }
         }
         try std.testing.expectEqualSlices(u64, if (ending == .rejected) &.{ 0, 9, 0, 3 } else &.{ 0, 9, 8, 0, 3 }, Script.cursors[0..Seen.now.lists]);
@@ -5840,6 +5844,7 @@ test "Overview wheel retires on a tab round trip while the staged roster still c
     try Wheel.expectChat(rig, "m01023");
     _ = try overview.event(.{ .clicked = .{ .target = .archived } });
     _ = try overview.event(.{ .clicked = .{ .target = .sessions } });
+    try std.testing.expect(overview.commands.next(false).? == .list);
     _ = try overview.event(.{ .list = .{ .page = .{ .rows = &.{}, .answer = .{ .delta = .changed, .since = version } } } });
     try Wheel.deliverTick(rig);
     _ = try rig.settle();

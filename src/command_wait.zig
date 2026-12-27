@@ -114,7 +114,7 @@ const Waiter = struct {
         queue[0] = first;
         while (head < tail) : (head += 1) {
             var effects: host_link.Effects = .{};
-            host_link.update(&self.link, queue[head], nowMs(self.io), &effects);
+            host_link.update(&self.link, queue[head], nowMs(self.io), null, &effects);
             for (effects.slice()) |effect| {
                 const answer = try self.run(effect) orelse continue;
                 if (self.result != null) return;

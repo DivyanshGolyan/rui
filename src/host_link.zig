@@ -372,7 +372,7 @@ pub const State = struct {
     probe: ?Ticket = null,
 };
 
-pub fn update(state: *State, event: Event, now_ms: u64, out: *Effects) void {
+pub fn update(state: *State, event: Event, now_ms: u64, active_read: ?Ticket, out: *Effects) void {
     switch (event) {
         .interest => |interest| reconcile(state, interest, now_ms),
         .frame => |arrived| if (admits(state, arrived.ticket)) onFrame(state, arrived.frame, now_ms, out),
@@ -389,7 +389,7 @@ pub fn update(state: *State, event: Event, now_ms: u64, out: *Effects) void {
         },
         .tick => onTick(state, now_ms, out),
     }
-    settle(state, now_ms, out);
+    settle(state, now_ms, if (active_read) |ticket| ticket.slot else null, out);
 }
 
 pub fn deadline(state: *const State) ?u64 {
@@ -414,7 +414,7 @@ pub fn view(state: *const State) View {
     };
 }
 
-fn admits(state: *const State, ticket: Ticket) bool {
+pub fn admits(state: *const State, ticket: Ticket) bool {
     return state.tickets.admit(ticket, .read) == .apply;
 }
 
@@ -425,14 +425,14 @@ pub fn reads(state: *const State) bool {
     };
 }
 
-fn settle(state: *State, now_ms: u64, out: *Effects) void {
+fn settle(state: *State, now_ms: u64, occupied: ?Slot, out: *Effects) void {
     if (targetCount(state) == 0) {
         move(state, .no_targets, now_ms, out);
     } else if (std.meta.activeTag(state.link) == .idle) {
         move(state, .wanted, now_ms, out);
     }
     settleProbe(state, out);
-    flushDirty(state, now_ms, out);
+    flushDirty(state, now_ms, occupied, out);
     if (std.meta.activeTag(state.link) == .open) {
         const want = watchOf(state);
         const sent = state.link.open.sent;
@@ -469,12 +469,12 @@ fn settleProbe(state: *State, out: *Effects) void {
     }
 }
 
-fn flushDirty(state: *State, now_ms: u64, out: *Effects) void {
+fn flushDirty(state: *State, now_ms: u64, occupied: ?Slot, out: *Effects) void {
     if (!reads(state)) return;
     const instance = state.instance orelse return;
     for (target_slots, 0..) |slot, index| {
         if (state.watched[index]) |*watched| {
-            if (watched.phase != .dirty) continue;
+            if (watched.phase != .dirty or slot == occupied) continue;
             watched.on(.sent, now_ms);
             const ticket = state.tickets.issue(slot);
             out.push(.{ .reread = .{ .target = watched.target, .ticket = ticket, .instance = instance } });
@@ -810,7 +810,7 @@ const instance_b: [16]u8 = @splat('b');
 
 fn step(state: *State, event: Event, now_ms: u64) Effects {
     var out: Effects = .{};
-    update(state, event, now_ms, &out);
+    update(state, event, now_ms, null, &out);
     return out;
 }
 

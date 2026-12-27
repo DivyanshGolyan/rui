@@ -312,7 +312,7 @@ pub const Page = struct {
     }
 };
 
-pub const ListReply = union(enum) { page: Page, failed };
+pub const ListReply = union(enum) { page: Page, failed, discarded };
 
 pub const FirstLine = struct {
     reference: Reference,
@@ -996,7 +996,8 @@ const Startup = struct {
 const WalkEvent = union(enum) {
     request_band,
     start: host_link.Ticket,
-    page_rejected: struct { answered: bool },
+    page_rejected,
+    discarded,
     failed,
     answered: Token,
     restart,
@@ -1052,24 +1053,15 @@ const Walk = struct {
                 self.phase = .{ .walking = .{ .since = self.from == .since, .wanted = true, .ticket = ticket } };
                 break :blk .{ .start = .{ .since = self.token(), .archive = .active } };
             },
-            .page_rejected => |page| blk: {
+            .discarded => .{ .ended = self.ended(false) },
+            .page_rejected, .failed => blk: {
                 self.clear();
-                if (self.from == .since) self.from = .initial;
-                if (!page.answered) {
-                    self.phase.walking.wanted = false;
-                    break :blk self.goStale();
-                }
+                if (event == .page_rejected and self.from == .since) self.from = .initial;
                 var effect = self.goStale();
                 effect.ended = self.ended(false);
                 break :blk effect;
             },
-            .failed => blk: {
-                self.clear();
-                var effect = self.goStale();
-                effect.ended = self.ended(false);
-                break :blk effect;
-            },
-            .answered => |since| if (!self.phase.walking.wanted) .{ .ended = self.ended(false) } else blk: {
+            .answered => |since| blk: {
                 self.clear();
                 self.from = .{ .since = since };
                 self.listed = true;
@@ -1102,7 +1094,7 @@ const Walk = struct {
         return .{ .ticket = self.phase.walking.ticket, .read = read };
     }
 
-    fn discarding(self: *const Walk) bool {
+    pub fn discarding(self: *const Walk) bool {
         return self.phase == .walking and !self.phase.walking.wanted;
     }
 
@@ -1303,6 +1295,7 @@ pub const ProspectChange = union(enum) { kept, taken, left: struct { empty: bool
 
 pub const Effect = union(enum) {
     list: ListRequest,
+    continue_list,
     read_host: ?host_link.Ticket,
     link: host_link.Effect,
     read_first_lines: Reads,
@@ -2521,7 +2514,11 @@ pub const State = struct {
 
     fn linked(self: *State, event: host_link.Event, effects: *Effects) void {
         var out: host_link.Effects = .{};
-        host_link.update(&self.link, event, self.now_ms, &out);
+        const active = if (self.walk.phase == .walking) self.walk.phase.walking.ticket else null;
+        host_link.update(&self.link, event, self.now_ms, active, &out);
+        if (active) |ticket| if (!self.walk.discarding() and !host_link.admits(&self.link, ticket)) {
+            _ = self.walked(.host_changed, effects);
+        };
         for (out.slice()) |effect| switch (effect) {
             .reread => |read| switch (read.target) {
                 .list => if (self.walked(.{ .start = read.ticket }, effects).start) |list| {
@@ -3262,6 +3259,7 @@ fn stepEvent(gpa: Allocator, state: *State, event: Event) error{OutOfMemory}!Eff
             switch (reply) {
                 .page => |page| try listPage(gpa, state, page, &effects),
                 .failed => _ = state.walked(.failed, &effects),
+                .discarded => _ = state.walked(.discarded, &effects),
             }
             state.started(.{ .listed = .{ .listed = state.walk.listed, .stale = state.walk.stale } });
         },
@@ -3686,11 +3684,11 @@ pub fn admitsDefaultsEdit(state: *const State) bool {
 fn listPage(gpa: Allocator, state: *State, page: Page, effects: *Effects) error{OutOfMemory}!void {
     std.debug.assert(state.walk.phase == .walking);
     if (state.walk.discarding()) {
-        if (page.answer) |answer| _ = state.walked(.{ .answered = answer.since }, effects);
+        _ = state.walked(.discarded, effects);
         return;
     }
     if (page.answer) |answer| if (!state.accepts(answer.since)) {
-        rejectPage(state, page, effects);
+        _ = state.walked(.page_rejected, effects);
         return;
     };
     if (page.restarts) {
@@ -3700,7 +3698,7 @@ fn listPage(gpa: Allocator, state: *State, page: Page, effects: *Effects) error{
     const window = windowOf(state);
     for (page.rows) |listed| {
         if (!state.accepts(listed.read_version)) {
-            rejectPage(state, page, effects);
+            _ = state.walked(.page_rejected, effects);
             return;
         }
         const row = try pendingRow(state, listed);
@@ -3712,7 +3710,13 @@ fn listPage(gpa: Allocator, state: *State, page: Page, effects: *Effects) error{
         try state.stageRow(gpa, row, window);
     }
     const answer = page.answer orelse {
+        effects.add(.continue_list);
         if (!state.walk.showingDue()) return;
+        if (state.walk.stale) for (state.rows.items) |*row| {
+            if (!row.listed or row.archive_state == .archived) continue;
+            const version = row.clock_version orelse continue;
+            if (!state.accepts(version)) return;
+        };
         try showArrived(gpa, state);
         try readFirstLines(state, effects);
         return;
@@ -3740,10 +3744,6 @@ fn listPage(gpa: Allocator, state: *State, page: Page, effects: *Effects) error{
         }
         reconcileView(state, true);
     }
-}
-
-fn rejectPage(state: *State, page: Page, effects: *Effects) void {
-    _ = state.walked(.{ .page_rejected = .{ .answered = page.answer != null } }, effects);
 }
 
 fn readListing(state: *State) error{OutOfMemory}!void {
@@ -6490,7 +6490,8 @@ fn answerWalk(state: *State, delta: Delta, since: Token, rows: []const Listed) !
         }
         const effects = try step(state, .{ .list = .{ .page = .{ .rows = stamped[0 .. end - at], .answer = last } } });
         if (end == rows.len) return effects;
-        for (effects.slice()) |effect| try std.testing.expect(effect == .read_first_lines);
+        try std.testing.expect(effects.slice()[0] == .continue_list);
+        for (effects.slice()[1..]) |effect| try std.testing.expect(effect == .read_first_lines);
         at = end;
     }
 }
@@ -6573,7 +6574,7 @@ fn expectEffects(expected: []const Effect, actual: Effects) !void {
             .read_host => |ticket| try std.testing.expectEqual(ticket == null, got.read_host == null),
             .choose_startup_model => |provider| try std.testing.expect(provider.eql(got.choose_startup_model)),
             .list_models => |mode| try std.testing.expectEqual(mode, got.list_models),
-            .cancel_upgrade, .open_settings, .open_search, .focus_chat, .new_session, .exit, .link, .compose_kept, .drop_prospect => {},
+            .continue_list, .cancel_upgrade, .open_settings, .open_search, .focus_chat, .new_session, .exit, .link, .compose_kept, .drop_prospect => {},
             .compose => |binding| {
                 const actual_binding = got.compose;
                 try std.testing.expectEqual(binding == null, actual_binding == null);
@@ -8163,6 +8164,8 @@ test "a replacement Host gets one full listing when its dial and the old page se
         defer testRelease(&state);
         const old = session("aaaaaa", .{ .idle = ago(3) }, .{ .label = "Original" });
         _ = try step(&state, .{ .list = .{ .page = .{ .rows = &.{old}, .answer = null } } });
+        _ = try step(&state, .{ .conversation = "cccccc".* });
+        try std.testing.expect(state.takeChatRead() != null);
         const busy = probeOf(try step(&state, .{ .link = .lost })).?;
         _ = try step(&state, .{ .host = null });
         _ = try step(&state, .{ .host_seen = .{ .ticket = busy, .seen = .held, .instance = null, .start_available = false } });
@@ -8174,7 +8177,9 @@ test "a replacement Host gets one full listing when its dial and the old page se
         const connected: Event = .{ .link = .{ .dialed = .{ .ticket = dial, .outcome = .open } } };
         const delivered: Event = .{ .list = reply };
         const first = try step(&state, if (dial_first) connected else delivered);
+        try std.testing.expectEqual(dial_first, state.takeChatRead() != null);
         const second = try step(&state, if (dial_first) delivered else connected);
+        try std.testing.expectEqual(!dial_first, state.takeChatRead() != null);
         const request: Effect = .{ .list = .{ .since = null, .archive = .active } };
         const watch: Effect = .{ .link = .{ .send_watch = .all } };
         try expectEffects(if (dial_first) &.{watch} else &.{}, first);
@@ -8461,8 +8466,8 @@ test "a first line arriving titles its unlabelled row" {
     early.items[0] = first;
     var later: Reads = .{ .len = 2 };
     later.items[0..2].* = .{ second, third };
-    try expectEffects(&.{.{ .read_first_lines = early }}, try step(&state, .{ .list = .{ .page = .{ .rows = mixed[0..max_page_rows], .answer = null } } }));
-    try expectEffects(&.{.{ .read_first_lines = later }}, try step(&state, .{ .list = .{ .page = .{ .rows = mixed[max_page_rows .. 2 * max_page_rows], .answer = null } } }));
+    try expectEffects(&.{ .continue_list, .{ .read_first_lines = early } }, try step(&state, .{ .list = .{ .page = .{ .rows = mixed[0..max_page_rows], .answer = null } } }));
+    try expectEffects(&.{ .continue_list, .{ .read_first_lines = later } }, try step(&state, .{ .list = .{ .page = .{ .rows = mixed[max_page_rows .. 2 * max_page_rows], .answer = null } } }));
     try expectEffects(&.{}, try step(&state, .{ .list = .{ .page = .{ .rows = mixed[2 * max_page_rows ..], .answer = .{ .delta = .full, .since = testToken(1) } } } }));
     try expectEffects(&.{}, try step(&state, .{ .first_line = .{ .reference = "h8q2mz".*, .admission = 4, .line = "  summarize yesterday's CI failures\r\nand say which are new" } }));
     try expectEffects(&.{}, try step(&state, .{ .first_line = .{ .reference = "f6g7h8".*, .admission = 9, .line = null } }));
@@ -9108,7 +9113,7 @@ test "active and archived chats can both refresh without allocating when their r
 test "the roster walk owner decides every phase and freshness against every event" {
     const Phase = enum { idle, since_idle, walking, since_walking, discarding };
     const Freshness = enum { never, fresh, stale_never, stale_listed };
-    const Happening = enum { request_band, start, rejected_page, rejected_answer, failed, answered, restart, host_changed };
+    const Happening = enum { request_band, start, rejected_page, discarded, failed, answered, restart, host_changed };
     const ticket: host_link.Ticket = .{ .slot = .target0, .epoch = 7 };
     const known: Token = testToken(3);
     const good: Token = testToken(9);
@@ -9125,13 +9130,15 @@ test "the roster walk owner decides every phase and freshness against every even
         const idle = phase == .idle or phase == .since_idle;
         if (happening != .host_changed and idle != (happening == .start or happening == .request_band)) continue;
         if (happening == .restart and phase != .since_walking) continue;
+        if (happening == .discarded and phase != .discarding) continue;
+        if (phase == .discarding and (happening == .answered or happening == .rejected_page)) continue;
         errdefer std.debug.print("phase={s} freshness={s} happening={s} shown={d}\n", .{ @tagName(phase), @tagName(freshness), @tagName(happening), shown });
 
         const effect = walk.apply(switch (happening) {
             .request_band => .request_band,
             .start => .{ .start = ticket },
-            .rejected_page => .{ .page_rejected = .{ .answered = false } },
-            .rejected_answer => .{ .page_rejected = .{ .answered = true } },
+            .rejected_page => .page_rejected,
+            .discarded => .discarded,
             .failed => .failed,
             .answered => .{ .answered = good },
             .restart => .restart,
@@ -9149,25 +9156,18 @@ test "the roster walk owner decides every phase and freshness against every even
         switch (happening) {
             .request_band => token = null,
             .start => started = .{ .since = token, .archive = .active },
-            .rejected_page => {
-                wanted = false;
-                stale = true;
-                token = null;
-            },
-            .rejected_answer, .failed => {
+            .rejected_page, .discarded, .failed => {
                 walking = false;
-                stale = true;
-                if (happening == .rejected_answer) token = null;
+                if (happening != .discarded) stale = true;
+                if (happening == .rejected_page) token = null;
                 ended = .{ .ticket = ticket, .read = false };
             },
             .answered => {
                 walking = false;
-                ended = .{ .ticket = ticket, .read = phase != .discarding };
-                if (phase != .discarding) {
-                    stale = false;
-                    listed = true;
-                    token = good;
-                }
+                ended = .{ .ticket = ticket, .read = true };
+                stale = false;
+                listed = true;
+                token = good;
             },
             .restart => started = .{ .since = null, .archive = .active },
             .host_changed => {
