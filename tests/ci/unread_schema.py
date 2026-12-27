@@ -11,6 +11,7 @@ ALLOWED = {
     'index content_part_by_part': STRICT,
     'index session_obligation_parent': STRICT,
     'index session_revision_refused_operation': STRICT,
+    'session_revision.workspace': 'readers use session.workspace; a format step in the next release drops this copy',
     'store.epoch': 'the MySQL writer fence reads it in raw SQL, src/store/engine/mysql_open.zig and Mysql.zig',
     'store_lane.commit_seq': 'MySQL settles a lost COMMIT from it in raw SQL, src/store/engine/mysql_open.zig',
     'content.head': PAYLOAD,
