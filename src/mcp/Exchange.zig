@@ -55,7 +55,6 @@ transport: *Transport,
 stream: http.Stream,
 memory: []u8,
 state: State,
-collected: bool,
 status: u16,
 pending_reading: ?reply.Reading,
 authenticate_len: ?u16,
@@ -73,7 +72,6 @@ pub fn init(self: *Exchange, server: Transport.Server, request: @import("post.zi
         .stream = .idle,
         .memory = &.{},
         .state = .prepared,
-        .collected = false,
         .status = 0,
         .pending_reading = null,
         .authenticate_len = 0,
@@ -117,7 +115,7 @@ fn drive(transport: *Transport) http.DriveError!void {
     var routes: Routes = .{};
     defer routes.drain();
     const result = transport.client.drive(&routes);
-    while (transport.client.nextFinished()) |stream| ofStream(stream).collected = true;
+    while (transport.client.nextFinished() != null) {}
     return result;
 }
 
@@ -201,8 +199,8 @@ pub fn takeHead(self: *Exchange) ?Head {
     };
 }
 
-pub fn advance(self: *Exchange) Error!Event {
-    if (self.state == .done) return .end;
+pub fn pump(self: *Exchange) http.DriveError!void {
+    if (self.state == .done) return;
     if (self.given != 0) {
         self.transport.client.take(&self.stream, self.given);
         self.given = 0;
@@ -211,19 +209,28 @@ pub fn advance(self: *Exchange) Error!Event {
         self.transport.client.launch(&self.stream);
         self.state = self.state.next(.launched);
     }
+    if (self.stream.end() != null) return;
     drive(self.transport) catch |err| {
-        if (!self.collected) return err;
+        if (self.stream.end() == null) return err;
     };
+}
+
+pub fn advance(self: *Exchange) Error!Event {
+    try self.pump();
     if (self.takeHead()) |head| return .{ .head = head };
     const held: usize = @intCast(self.stream.responseLength());
     if (held != 0) {
         self.given = held;
         return .{ .body = self.memory[0..held] };
     }
-    if (!self.collected) return .waiting;
-    const end = self.stream.end().?;
+    return if (try self.ended()) .end else .waiting;
+}
+
+pub fn ended(self: *Exchange) Error!bool {
+    if (self.state == .done) return true;
+    const end = self.stream.end() orelse return false;
     self.state = self.state.next(.finished);
-    return if (end.cause == .complete) .end else failure(end);
+    return if (end.cause == .complete) true else failure(end);
 }
 
 fn failure(end: http.End) Error {
