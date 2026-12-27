@@ -147,6 +147,7 @@ def policy_tests(paths):
 
 
 GENERATED = ("openapi.json", "clients/ts/src/wire.ts", "clients/ts/src/settings-kinds.ts", "clients/ts/src/rejections.ts", "clients/ts/src/host-environment.ts", "clients/ts/src/turn-endings.ts", "clients/ts/src/session-update.ts")
+DIFF_CHECK_REPORT_EXIT = 2
 WHITESPACE_LINES = re.compile(r"^([^\s:][^:\n]*):(\d+): (trailing whitespace|new blank line at EOF)\.$", re.M)
 UNFIXABLE = ("*.patch", "*.diff")
 PUSHED = "RUI_PREPUSH_PUSHED"
@@ -691,12 +692,14 @@ def run(planned, mode, base, red=None, reusable=True, *, planned_head=None):
 
 
 def fix_whitespace(base):
-    report = subprocess.run(["git", "diff", "--check", base, "HEAD"], cwd=ROOT, capture_output=True, text=True).stdout
-    if not report:
-        return 0
-    print(report, end="")
+    check = subprocess.run(["git", "diff", "--check", base, "HEAD"], cwd=ROOT, capture_output=True, text=True)
+    if check.stderr:
+        print(check.stderr, end="", file=sys.stderr)
+    if check.returncode != DIFF_CHECK_REPORT_EXIT or not check.stdout:
+        return check.returncode
+    print(check.stdout, end="")
     lines = {}
-    for path, line, kind in WHITESPACE_LINES.findall(report):
+    for path, line, kind in WHITESPACE_LINES.findall(check.stdout):
         lines.setdefault(path, []).append((int(line), kind))
     fixed = []
     for path, problems in sorted(lines.items()):
