@@ -225,13 +225,13 @@ def idle_round_trips(count, clock):
     return sample_after(IDLE_SECONDS, "the idle window") - baseline
 
 
-def wait_for_host_exit(host):
-    status = host.wait(timeout=30)
+def wait_for_host_exit(host, timeout):
+    status = host.wait(timeout=timeout)
     assert status == 0, f"the Host exited with status {status} after stdin closed"
 
 
 @contextmanager
-def round_trip_fixture(rui, admin, socket, password):
+def round_trip_fixture(rui, admin, socket, password, *, parent=None, exit_timeout=30):
     import h2_fixture
 
     database = "rui_rounds_" + secrets.token_hex(6)
@@ -246,7 +246,7 @@ def round_trip_fixture(rui, admin, socket, password):
             error.add_note(f"Failed to drop the round-trip database {database}")
             raise
 
-    directory = tempfile.TemporaryDirectory(prefix="rui-store-rounds-")
+    directory = tempfile.TemporaryDirectory(prefix="rui-store-rounds-", dir=parent)
     disposals = [directory.cleanup]
     try:
         root = host_process.canonical_fixture_root(directory.name)
@@ -281,7 +281,7 @@ def round_trip_fixture(rui, admin, socket, password):
         host = subprocess.Popen([rui, "host", "serve", "--settings", "-", "--test-call-ceiling", "1"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                 stderr=log, env=env)
         disposals.append(lambda: host_process.stop_process(host))
-        disposals.append(lambda: wait_for_host_exit(host))
+        disposals.append(lambda: wait_for_host_exit(host, exit_timeout))
         disposals.append(lambda: host_process.close_stdin(host))
         host.stdin.write(frame_host.frame(value))
         host.stdin.flush()
