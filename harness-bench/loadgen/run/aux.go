@@ -42,9 +42,7 @@ func (d *driver) serveAux(w http.ResponseWriter, r *http.Request, req codec.Requ
 	id := fmt.Sprintf("aux%d", d.auxIDs.Add(1))
 	row := auxRow{Name: aux.Name, ID: id, Method: r.Method, Path: r.URL.Path, Model: req.Model, Tools: req.Tools,
 		HTTP: r.Proto, RequestBytes: req.Bytes, ReceivedNs: receivedNs}
-	if !d.post(auxEvent{row: row, aux: aux}) {
-		return
-	}
+	d.events <- auxEvent{row: row, aux: aux}
 	reply := codec.Reply{ResponseID: id, Model: req.Model, Text: aux.ReplyText, StreamUsage: req.StreamUsage}
 	contentType, body := "application/json", []byte(nil)
 	switch {

@@ -1,12 +1,14 @@
 package run
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -48,9 +50,6 @@ type (
 		row *userRow
 		o   users.Outcome
 	}
-	failEvent struct {
-		f failure
-	}
 )
 
 type driver struct {
@@ -64,9 +63,12 @@ type driver struct {
 	cpus    int
 	stdout  io.Writer
 	stderr  io.Writer
-	srv     *http.Server
 	url     string
 	caFile  string
+
+	srv        *http.Server
+	cancelHTTP context.CancelCauseFunc
+	handlers   sync.RWMutex
 
 	events  chan any
 	stop    chan struct{}
@@ -162,6 +164,21 @@ func (d *driver) handle(e any) {
 	case windowEvent:
 		d.pending--
 		d.windowWritten(e)
+	case failure:
+		d.fail(e)
+	case requestEvent:
+		detail := func() string { return e.detail() + d.neighbours(e.parts) }
+		if d.phase == "stopping" {
+			d.fail(failure{Phase: "request", Reason: "model request during shutdown: " + detail()})
+			return
+		}
+		n := len(d.calls)
+		d.detail = detail
+		d.apply(d.mach.Step(core.Request{Ev: d.mach.Match(e.parts, e.bytes), Now: e.now}), e.answer)
+		if d.lv != nil && len(d.calls) > n {
+			d.lv.received(d.calls[n], e.now)
+		}
+		d.detail = nil
 	case auxEvent:
 		d.auxCall(e)
 	case replyDone:
@@ -236,16 +253,6 @@ func (d *driver) dispatch(e any) {
 		d.runnerFail(e.reason)
 	case ctlEOF:
 		d.runnerFail("runner closed stdin before seal")
-	case requestEvent:
-		n := len(d.calls)
-		d.detail = func() string { return e.detail() + d.neighbours(e.parts) }
-		d.apply(d.mach.Step(core.Request{Ev: d.mach.Match(e.parts, e.bytes), Now: e.now}), e.answer)
-		if d.lv != nil && len(d.calls) > n {
-			d.lv.received(d.calls[n], e.now)
-		}
-		d.detail = nil
-	case failEvent:
-		d.fail(e.f)
 	case core.Event:
 		d.apply(d.mach.Step(e), nil)
 	default:

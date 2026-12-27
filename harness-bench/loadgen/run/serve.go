@@ -14,6 +14,12 @@ import (
 
 func (d *driver) serveCall(w http.ResponseWriter, r *http.Request) {
 	headersNs := clock.Now()
+	d.handlers.RLock()
+	defer d.handlers.RUnlock()
+	if d.stopped() {
+		http.Error(w, "runner stopped", http.StatusServiceUnavailable)
+		return
+	}
 	body := sha256.New()
 	scanned, err := d.codec.Scan(io.TeeReader(r.Body, body))
 	receivedNs := clock.Now()
@@ -25,19 +31,17 @@ func (d *driver) serveCall(w http.ResponseWriter, r *http.Request) {
 	onModelPath := r.URL.Path == d.prof.Route.Path
 	detail := describe(r, onModelPath, scanned, body)
 	if r.Method != http.MethodPost || !onModelPath {
-		d.post(failEvent{f: failure{Phase: "request", Reason: "undeclared call " + detail()}})
+		d.events <- failure{Phase: "request", Reason: "undeclared call " + detail()}
 		http.NotFound(w, r)
 		return
 	}
 	if err != nil {
-		d.post(failEvent{f: failure{Phase: "request", Reason: "request body: " + err.Error() + ": " + detail()}})
+		d.events <- failure{Phase: "request", Reason: "request body: " + err.Error() + ": " + detail()}
 		http.Error(w, "bad request body", http.StatusBadRequest)
 		return
 	}
 	answer := make(chan core.Reply)
-	if !d.post(requestEvent{parts: scanned.Parts, bytes: scanned.Bytes, now: receivedNs, detail: detail, answer: answer}) {
-		return
-	}
+	d.events <- requestEvent{parts: scanned.Parts, bytes: scanned.Bytes, now: receivedNs, detail: detail, answer: answer}
 	var rep core.Reply
 	select {
 	case rep = <-answer:
@@ -165,7 +169,7 @@ func (s *replyWriter) writeDone() {
 		return
 	}
 	if s.d.waitUntil(s.ctx, s.timer, s.t.DoneDueNs) != "" {
-		if s.ctx.Err() != nil {
+		if clientCancelled(s.ctx) {
 			s.t.DoneOutcome = "cancelled"
 		}
 		return
@@ -216,7 +220,7 @@ func (s *replyWriter) write(lo, hi int) string {
 	} else {
 		err = s.rc.Flush()
 	}
-	cancelledByClient := s.ctx.Err() != nil && !s.d.stopped()
+	cancelledByClient := clientCancelled(s.ctx)
 	if err != nil && cancelledByClient && hi == s.sse.End()+1 && core.ReportsSettlement(s.d.plan, s.d.prof) {
 		n, err = len(s.buf), nil
 	}
@@ -243,23 +247,25 @@ func (d *driver) waitUntil(ctx context.Context, timer *time.Timer, at int64) str
 		case <-timer.C:
 		case <-ctx.Done():
 			timer.Stop()
-			return "stream cancelled by the harness"
 		case <-d.stop:
 			timer.Stop()
-			return "runner stopped"
 		}
 	}
 	return d.stopReason(ctx)
 }
 
+func clientCancelled(ctx context.Context) bool {
+	return ctx.Err() == context.Canceled && context.Cause(ctx) != http.ErrServerClosed
+}
+
 func (d *driver) stopReason(ctx context.Context) string {
-	if ctx.Err() != nil {
+	if ctx.Err() == nil && !d.stopped() {
+		return ""
+	}
+	if clientCancelled(ctx) {
 		return "stream cancelled by the harness"
 	}
-	if d.stopped() {
-		return "runner stopped"
-	}
-	return ""
+	return "runner stopped"
 }
 
 func (d *driver) stopped() bool {

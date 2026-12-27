@@ -152,9 +152,12 @@ func newDriver(planDir, harness, out, workDir string, cpus int, stdout, stderr i
 	protocols := new(http.Protocols)
 	protocols.SetHTTP1(true)
 	protocols.SetHTTP2(prof.TLS && prof.HTTP2)
+	requests, cancelHTTP := context.WithCancelCause(context.Background())
+	d.cancelHTTP = cancelHTTP
 	d.srv = &http.Server{
-		Handler:   http.HandlerFunc(d.serveCall),
-		Protocols: protocols,
+		BaseContext: func(net.Listener) context.Context { return requests },
+		Handler:     http.HandlerFunc(d.serveCall),
+		Protocols:   protocols,
 		HTTP2: &http.HTTP2Config{
 			MaxConcurrentStreams:          prof.MaxStreams,
 			MaxReceiveBufferPerStream:     4<<20 - 1,
@@ -168,7 +171,7 @@ func newDriver(planDir, harness, out, workDir string, cpus int, stdout, stderr i
 	}
 	go func() {
 		if err := serve(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			d.post(failEvent{f: failure{Phase: "serve", Reason: err.Error()}})
+			d.post(failure{Phase: "serve", Reason: err.Error()})
 		}
 	}()
 	return d, nil
@@ -178,6 +181,9 @@ func (d *driver) shutdown() {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	if err := d.srv.Shutdown(ctx); err != nil {
+		d.cancelHTTP(http.ErrServerClosed)
 		_ = d.srv.Close()
 	}
+	d.handlers.Lock()
+	d.handlers.Unlock()
 }
