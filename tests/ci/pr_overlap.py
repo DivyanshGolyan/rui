@@ -12,7 +12,8 @@ from conflict_alert import github, pages
 from git_command import git
 
 DECLARATIONS = {
-    ".zig": re.compile(r"^(?:\s*pub\s+)?(?:(?:inline|export|extern)\s+)?(?:fn|const|var)\s+([A-Za-z_]\w*)"),
+    ".zig": re.compile(r'^(?:\s*pub\s+)?(?:(?:inline|noinline|export|extern(?:\s+"[^"]*")?)\s+)?'
+                       r'(?:fn|const|(?:threadlocal\s+)?var)\s+([A-Za-z_]\w*)'),
     ".py": re.compile(r"^(?:(?:async\s+)?def|class)\s+([A-Za-z_]\w*)"),
 }
 REMOTE = re.compile(r"[:/]([^/:]+)/([^/:]+?)(?:\.git)?/?$")
