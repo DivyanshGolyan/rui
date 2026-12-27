@@ -1,5 +1,6 @@
 import io
 import json
+import os
 from pathlib import Path
 import tempfile
 import threading
@@ -34,10 +35,10 @@ class CaptureTest(unittest.TestCase):
         self.assertEqual(len(result), 11)
         self.assertTrue(all(value["status"] == "unavailable" for name, value in result.items() if name != "cgroup_scope"))
 
-    def capture(self, out):
-        argv = ["run.py", __file__, "--output", str(out), "--capacity", "1", "--rounds", "2"]
-        with patch.multiple(run.sys, platform="linux", argv=argv), \
-             patch.object(run.os, "confstr", return_value="glibc test"):
+    def capture(self, out, *options, **fixtures):
+        argv = ["run.py", __file__, "--output", str(out), "--capacity", "1", "--rounds", "2", *options]
+        linux = SimpleNamespace(uname=os.uname, confstr=lambda name: "glibc test", environ=os.environ)
+        with patch.multiple(run.sys, platform="linux", argv=argv), patch.multiple(run, os=linux, **fixtures):
             run.main()
 
     def test_initial_capture_failure_is_serialized(self):
@@ -113,10 +114,28 @@ class CaptureTest(unittest.TestCase):
         endpoint = Mock(streams=[], connections=[], offered_bytes=0)
         fixture = SimpleNamespace(__file__=__file__, Endpoint=Mock(return_value=endpoint), round_trip=waves,
                                   dispatch=SimpleNamespace(__file__=__file__, start_ready_process=None))
-        with patch.object(Path, "open", open_path), \
-             patch.multiple(run, fixture=fixture, sample=sample, threading=threads, ssl=Mock(),
-                            subprocess=Mock(), system_snapshot=dict):
-            self.capture(out)
+        with patch.object(Path, "open", open_path):
+            self.capture(out, fixture=fixture, sample=sample, threading=threads, ssl=Mock(),
+                         subprocess=Mock(), system_snapshot=dict)
+
+    def test_only_the_host_gets_allocator_settings_even_when_startup_fails(self):
+        out = self.output()
+        tunables = "glibc.malloc.arena_max=2"
+        probe = Path(__file__).resolve()
+        expected = {"GLIBC_TUNABLES": tunables, "LD_PRELOAD": str(probe), "RUI_MALLOC_AUDIT_DIR": str(out.resolve())}
+        inherited = {key: os.environ.get(key) for key in expected}
+
+        def start(args, *, env=None, **kwargs):
+            self.assertEqual({key: os.environ.get(key) for key in expected}, inherited)
+            self.assertEqual({key: (env or os.environ).get(key) for key in expected}, expected)
+            raise OSError("Host failed to start")
+
+        with patch.multiple(run.fixture.dispatch, start_ready_process=start, RUI=probe), \
+             self.assertRaisesRegex(OSError, "Host failed to start"):
+            self.capture(out, "--tunables", tunables, "--probe", str(probe),
+                         ssl=Mock(), subprocess=Mock(), system_snapshot=dict)
+        self.assertEqual({key: os.environ.get(key) for key in expected}, inherited)
+        self.assertEqual(json.loads((out / "result.json").read_text())["error"], "Host failed to start")
 
     def test_sampler_start_failure_preserves_initial_drain(self):
         out = self.output()
