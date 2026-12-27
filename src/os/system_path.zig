@@ -85,7 +85,7 @@ fn skip(path: []const u8, err: anyerror, length: usize) error{Canceled}!usize {
     return length;
 }
 
-test "read matches path_helper on macOS and the fixed list elsewhere" {
+test "read matches path_helper directories on macOS and the fixed list elsewhere" {
     const io = std.testing.io;
     const scratch = try std.testing.allocator.create(Buffer);
     defer std.testing.allocator.destroy(scratch);
@@ -93,7 +93,11 @@ test "read matches path_helper on macOS and the fixed list elsewhere" {
     const path = try read(io, scratch, &out);
     if (os.tag != .macos) return std.testing.expectEqualStrings(fixed, path);
     var expected: [max_bytes]u8 = undefined;
-    try std.testing.expectEqualStrings(try pathHelper(io, null, &expected), path);
+    try expectPathHelperDirectories(try pathHelper(io, null, &expected), path);
+}
+
+fn expectPathHelperDirectories(helper: []const u8, path: []const u8) !void {
+    try std.testing.expectEqualStrings(helper, path);
 }
 
 test "read matches path_helper over name order, raw lines, links and subdirectories" {
@@ -115,17 +119,40 @@ test "read matches path_helper over name order, raw lines, links and subdirector
     };
     for (files) |file| try tmp.dir.writeFile(io, .{ .sub_path = file[0], .data = file[1] });
     try tmp.dir.symLink(io, "10-late", "etc/paths.d/zz-link", .{});
+    const expected = "/usr/bin:/bin:  /spaced:/dollar$x:/cr\r:/last:/minimum:/overflow:/negative:/hidden:/early:/late:/opt/homebrew/bin";
+    try expectPathOrder(tmp.dir, expected, expected);
+}
+
+test "read matches path_helper directories when .hidden precedes +10 in Rui" {
+    if (os.tag != .macos) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "etc/paths.d");
+    try tmp.dir.writeFile(io, .{ .sub_path = "etc/paths", .data = "/base\n/stays\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "etc/paths.d/+10", .data = "/ten\n/base\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "etc/paths.d/.hidden", .data = "/hidden\n/base\n" });
+    try expectPathOrder(tmp.dir, "/base:/stays:/ten:/hidden", "/base:/stays:/hidden:/ten");
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "etc/paths.d/+10", .data = "/ten\n/hidden:/second\n" });
+    try expectPathOrder(tmp.dir, "/base:/stays:/ten:/hidden:/second", "/base:/stays:/hidden:/ten:/hidden:/second");
+}
+
+fn expectPathOrder(dir: std.Io.Dir, helper_order: []const u8, rui_order: []const u8) !void {
+    const io = std.testing.io;
     var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const root = root_buffer[0..try tmp.dir.realPath(io, &root_buffer)];
-    var etc = try tmp.dir.openDir(io, "etc", .{});
+    const root = root_buffer[0..try dir.realPath(io, &root_buffer)];
+    var etc = try dir.openDir(io, "etc", .{});
     defer etc.close(io);
     const scratch = try std.testing.allocator.create(Buffer);
     defer std.testing.allocator.destroy(scratch);
     var out: [max_bytes]u8 = undefined;
     var expected: [max_bytes]u8 = undefined;
-    const want = try pathHelper(io, root, &expected);
-    try std.testing.expectEqualStrings("/usr/bin:/bin:  /spaced:/dollar$x:/cr\r:/last:/minimum:/overflow:/negative:/hidden:/early:/late:/opt/homebrew/bin", want);
-    try std.testing.expectEqualStrings(want, try readFrom(io, etc, scratch, &out));
+    const helper = try pathHelper(io, root, &expected);
+    const path = try readFrom(io, etc, scratch, &out);
+    try std.testing.expectEqualStrings(helper_order, helper);
+    try std.testing.expectEqualStrings(rui_order, path);
+    try expectPathHelperDirectories(helper, path);
 }
 
 fn pathHelper(io: std.Io, root: ?[]const u8, out: *[max_bytes]u8) ![]const u8 {
