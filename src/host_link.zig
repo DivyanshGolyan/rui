@@ -233,7 +233,6 @@ const LinkEvent = union(enum) {
 };
 
 const ProbeAnswer = struct {
-    held: bool,
     lost: bool,
     moved: bool,
 };
@@ -352,12 +351,12 @@ fn linkAfter(link: Link, event: LinkEvent, now_ms: u64) Link {
             else => link,
         },
         .read_answered => |answer| switch (link) {
-            .probing => |probing| if (answer.held) .held else backoffFrom(now_ms, probing.failures),
+            .probing => |probing| backoffFrom(now_ms, probing.failures),
             .store_failed => if (answer.moved)
                 .{ .dialing = .{ .failures = 0 } }
             else
                 .{ .store_failed = .{ .probe_at_ms = now_ms + store_retry_ms } },
-            .polling => if (answer.held) .held else if (answer.lost) backoffFrom(now_ms, 0) else link,
+            .polling => if (answer.lost) backoffFrom(now_ms, 0) else link,
             .idle, .dialing, .open, .backoff, .held => link,
         },
     };
@@ -612,7 +611,6 @@ fn onHostRead(state: *State, read: HostRead, now_ms: u64, out: *Effects) void {
         }
     }
     move(state, .{ .read_answered = .{
-        .held = std.meta.activeTag(read.seen) == .held,
         .lost = std.meta.activeTag(read.seen) != .up or read.instance == null,
         .moved = moved,
     } }, now_ms, out);
