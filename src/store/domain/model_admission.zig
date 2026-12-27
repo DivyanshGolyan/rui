@@ -504,6 +504,13 @@ fn historyBytesSql(comptime session: []const u8, comptime usage_position: []cons
 }
 
 fn uncoveredBytesUsingSql(comptime session: []const u8, comptime usage_position: []const u8, comptime frontier: []const u8, comptime result_admission: []const u8, comptime cutoff: []const u8, comptime batch_first: ?[]const u8, comptime classify: bool) []const u8 {
+    return prefixBytesSql(session, usage_position, frontier, result_admission, cutoff, batch_first, classify) ++ " + (" ++
+        agents_md_domain.pendingBytesSql(session) ++ " + " ++
+        session_facts.instructionsBytesSql(session_facts.unappliedInstructionsSql(session)) ++ " + " ++
+        session_facts.instructionsBytesSql("r.session_ref=" ++ session ++ " AND r.revision=1 AND " ++ usage_position ++ "=0") ++ ")";
+}
+
+fn prefixBytesSql(comptime session: []const u8, comptime usage_position: []const u8, comptime frontier: []const u8, comptime result_admission: []const u8, comptime cutoff: []const u8, comptime batch_first: ?[]const u8, comptime classify: bool) []const u8 {
     const pending_prefix = " AND m.admission_id<=" ++ cutoff;
     const pending_rule = if (batch_first) |first| "m.turn_id IS NULL AND m.admission_id>=" ++ first else queued_input_sql ++ " AND " ++ runnable_eligibility_sql;
     const aggregate = if (classify) "CASE WHEN @count_where(c.form<>0)=0 THEN coalesce(sum(c.byte_length),0) END" else "coalesce(sum(c.byte_length),0)";
@@ -526,15 +533,9 @@ fn uncoveredBytesUsingSql(comptime session: []const u8, comptime usage_position:
         "(SELECT " ++ aggregate ++ " FROM admission m @index(admission_session_order) " ++ content_domain.Field.joinStored("c", "m.content_id") ++
             "WHERE m.session_ref=" ++ session ++ pending_prefix ++ " AND m.source_kind IS NOT NULL AND " ++ pending_rule ++ ")",
         "(SELECT coalesce(sum(c.byte_length),0) FROM admission m @index(admission_session_order) CROSS JOIN context_capture k ON k.admission_id=m.admission_id AND k.session_ref=m.session_ref " ++
-            content_domain.Field.joinStored("c", "k.content_id") ++ "WHERE m.session_ref=" ++ session ++ pending_prefix ++ " AND " ++ pending_rule ++ ") + " ++
-            agents_md_domain.pendingBytesSql(session),
-        "(SELECT coalesce(sum(c.byte_length),0) FROM session_revision r " ++ content_domain.Field.joinStored("c", "r.instructions_content_id") ++
-            "WHERE r.session_ref=" ++ session ++ " AND r.revision>coalesce((SELECT max(e.source_revision) FROM conversation_entry e WHERE e.session_ref=" ++ session ++ "),1) " ++
-            "AND r.instructions_updated=1)",
-        "(SELECT coalesce(sum(c.byte_length),0) FROM session_revision r " ++ content_domain.Field.joinStored("c", "r.instructions_content_id") ++
-            "WHERE r.session_ref=" ++ session ++ " AND r.revision=1 AND " ++ usage_position ++ "=0)",
+            content_domain.Field.joinStored("c", "k.content_id") ++ "WHERE m.session_ref=" ++ session ++ pending_prefix ++ " AND " ++ pending_rule ++ ")",
     };
-    return "((" ++ terms[0] ++ " + " ++ terms[1] ++ ") + (" ++ terms[2] ++ " + " ++ terms[3] ++ ")) + ((" ++ terms[4] ++ " + " ++ terms[5] ++ ") + (" ++ terms[6] ++ " + " ++ terms[7] ++ "))";
+    return "((" ++ terms[0] ++ " + " ++ terms[1] ++ ") + (" ++ terms[2] ++ " + " ++ terms[3] ++ ")) + (" ++ terms[4] ++ " + " ++ terms[5] ++ ")";
 }
 
 fn baseCteSql(comptime session: []const u8, comptime boundary: []const u8) []const u8 {
@@ -1488,7 +1489,7 @@ const Measurement = struct { key: PressureKey, bytes: ?u64 };
 
 const candidate_bytes = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT " ++ uncoveredBytesUsingSql("?1", "?2", "?3", "?4", "?5", "?6", true) ++ " AS uncovered_bytes",
+    .sql = "SELECT " ++ prefixBytesSql("?1", "?2", "?3", "?4", "?5", "?6", true) ++ " AS uncovered_bytes",
     .Args = struct { session: []const u8, covered: u64, frontier: u64, results: u64, cutoff: u64, first: u64 },
     .Row = context_bytes.Row,
     .cardinality = .one,
@@ -1496,7 +1497,7 @@ const candidate_bytes = rsql.Read(.{
 
 const prepared_bytes = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT " ++ uncoveredBytesUsingSql("?1", "?2", "?3", "?4", "?5", "?6", false) ++ " AS uncovered_bytes",
+    .sql = "SELECT " ++ prefixBytesSql("?1", "?2", "?3", "?4", "?5", "?6", false) ++ " AS uncovered_bytes",
     .Args = candidate_bytes.Args,
     .Row = context_bytes.Row,
     .cardinality = .one,
@@ -2248,6 +2249,8 @@ pub const AdmitModel = struct {
             const rule = member.gate.served.binding(facts.provider.slice()).imageCostRule(facts.model.slice());
             var key: PressureKey = .{ .session = facts.head.ref, .covered = coverage.covered, .frontier = coverage.frontier, .results = coverage.results, .cutoff = selection.cutoff.get(), .first = first_admission };
             const measured = member.measurement;
+            const instruction_bytes = pending.agents_md_bytes +| pending.instructions_bytes +|
+                (if (coverage.covered == 0) facts.baseline_instructions_bytes else 0);
             switch (turn_policy.Weighing.of(purpose, turn_policy.compactingBytes(compaction), .{
                 .matching = if (slot) |prepared| prepared.matches(member.kind, selection, facts, coverage, rule) else false,
                 .ready = slot != null and slot.?.phase == .ready,
@@ -2269,7 +2272,8 @@ pub const AdmitModel = struct {
                             key.cutoff = selection.cutoff.get();
                             key.prepared = true;
                             if (measured == null or !std.meta.eql(measured.?.key, key)) return .{ .deferred = .{ .measure = key } };
-                            if (try prepared.read.total.correctedBytes(measured.?.bytes orelse return error.CorruptStore) >= limit) purpose = .compaction;
+                            const prefix_bytes = try prepared.read.total.correctedBytes(measured.?.bytes orelse return error.CorruptStore);
+                            if (prefix_bytes +| instruction_bytes >= limit) purpose = .compaction;
                         },
                     }
                 },
@@ -2279,15 +2283,15 @@ pub const AdmitModel = struct {
                         .frontier = coverage.frontier,
                         .snapshot = stored.snapshot,
                     }, .{
-                        .bytes = selection.message_bytes +| selection.skill_bytes +| pending.agents_md_bytes +| pending.instructions_bytes +|
-                            (if (coverage.covered == 0) facts.baseline_instructions_bytes else 0),
+                        .bytes = selection.message_bytes +| selection.skill_bytes,
                         .parts = selection.message_parts,
                     });
-                    const amount: ?u64 = switch (uncovered) {
+                    const prefix_bytes: ?u64 = switch (uncovered) {
                         .unknown => if (measured != null and std.meta.eql(measured.?.key, key)) measured.?.bytes else return .{ .deferred = .{ .measure = key } },
                         .parts => null,
                         .bytes => |bytes| bytes,
                     };
+                    const amount = if (prefix_bytes) |bytes| bytes +| instruction_bytes else null;
                     if (amount == null or amount.? >= limit) return .{ .deferred = .{ .pressure = Candidate.of(selection.*, facts, coverage, rule) } };
                     if (@import("builtin").is_test and @import("../self_checks.zig").testing_on and uncovered == .bytes) weighed = .{ .session = key.session, .covered = key.covered, .frontier = key.frontier, .results = key.results, .uncovered = amount, .cutoff = key.cutoff, .first = key.first };
                 },
