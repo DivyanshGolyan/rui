@@ -190,7 +190,7 @@ const choice_read = rsql.Read(.{
 });
 
 const creation_receipt_read = rsql.Read(.{
-    .sql = "SELECT r.provider,r.model,r.reasoning_effort,r.workspace," ++
+    .sql = "SELECT r.provider,r.model,r.reasoning_effort,(SELECT workspace FROM session WHERE session_ref=?1) AS workspace," ++
         "coalesce(" ++ configuration_domain.receiptNamesSql("r.tool_set_id") ++ ",'') AS tools," ++
         "coalesce(" ++ configuration_domain.receiptNamesSql(tool_set.offeredSetSql("r")) ++ ",'') AS loaded_tools," ++
         "r.permission_mode,r.compaction_trigger,configured.member_count AS tools_count,loaded.member_count AS loaded_count," ++

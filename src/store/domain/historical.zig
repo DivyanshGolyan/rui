@@ -824,7 +824,7 @@ fn historicalSettings(comptime first: bool) type {
     return rsql.Read(.{
         .loop_debt = true,
         .sql = "SELECT " ++ model_settlement_domain.standing_columns ++ ",r.model,o.tool_set_id AS tool_set_id,tool_set.member_count," ++
-            tool_set.providerCountSql("tool_set") ++ " AS provider_count,r.provider," ++ rsql.session_head_columns ++ ",s.parent_ref,r.workspace,o.compaction_trigger,o.output_reservation,o.output_limit," ++
+            tool_set.providerCountSql("tool_set") ++ " AS provider_count,r.provider," ++ rsql.session_head_columns ++ ",s.parent_ref,s.workspace,o.compaction_trigger,o.output_reservation,o.output_limit," ++
             operation_effort.effectiveSql("o") ++ " AS reasoning_effort,(" ++ operation_effort.emittedSql("o") ++ ") AS effort_update,r.codec,o.purpose," ++
             "o.starting_effort,state.prefix_seal," ++
             content_domain.Field.columns("instructions", "baseline.instructions_content_id") ++ "," ++ pageBytesSql("instructions", "instructions_bytes") ++ "," ++
