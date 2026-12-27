@@ -63,6 +63,7 @@ pub const AttemptSample = struct {
     current: []const workflow_attempt.Attempt = &.{},
     exact: []const workflow_attempt.Attempt = &.{},
     outstanding: []const workflow_attempt.Attempt.Key = &.{},
+    retained: []const workflow_attempt.Attempt.Key = &.{},
 };
 
 pub const AttemptTracker = workflow_baseline.Baseline(observation_page_size * observation_page_limit);

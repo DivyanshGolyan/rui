@@ -7,7 +7,6 @@ const State = poll.State;
 const WirePull = poll.WirePull;
 const sample = poll.sample;
 const Value = std.json.Value;
-const max_rows = watch.observation_page_size * watch.observation_page_limit;
 const exact_limit = 3;
 
 const poll_test_sha = "0123456789abcdef0123456789abcdef01234567";
@@ -136,7 +135,6 @@ test "PRW-ACTIONS fetch shares proof, refuses ambiguous histories and resolves o
     var tracker: watch.AttemptTracker = .{};
     var state: State = .{};
     var fixture: PollFixture = .{ .scratch = a };
-    const events = try a.create([max_rows]workflow.Attempt);
     for ([_]struct { rows: []const u8, link: ?[]const u8 }{
         .{ .rows = "[" ++ poll_test_candidate ++ "," ++ poll_test_competitor ++ "]", .link = null },
         .{ .rows = "[" ++ poll_test_candidate ++ "]", .link = "<https://api.github.com/repositories/10/pulls?head=fork%3Afeature&state=all&per_page=100&page=2>; rel=\"next\"" },
@@ -174,7 +172,7 @@ test "PRW-ACTIONS fetch shares proof, refuses ambiguous histories and resolves o
     fixture.second_candidate_rows = "[]";
     const initial = try sample(a, &fixture, pr, head, pull, &state, &tracker);
     try std.testing.expectEqual(@as(usize, 1), initial.current.len);
-    try std.testing.expectEqual(@as(usize, 0), (try tracker.observe(head, initial.coverage, initial.current, initial.exact, events)).len);
+    tracker = try watch.AttemptTracker.restore(a, head, initial.current);
     fixture.calls = @splat(0);
     _ = try sample(a, &fixture, pr, head, pull, &state, &tracker);
     try std.testing.expectEqual([4]usize{ 1, 0, 0, 0 }, fixture.calls);
@@ -183,13 +181,14 @@ test "PRW-ACTIONS fetch shares proof, refuses ambiguous histories and resolves o
     const advanced = try sample(a, &fixture, pr, head, pull, &state, &tracker);
     try std.testing.expectEqual(@as(usize, 0), advanced.exact.len);
     try std.testing.expectEqualDeep(@as([]const workflow.Attempt.Key, &.{initial.current[0].key}), advanced.outstanding);
-    const changes = try tracker.observe(head, advanced.coverage, advanced.current, advanced.exact, events);
-    try std.testing.expectEqual(workflow.Attempt.Conclusion.success, changes[0].conclusion.?);
+    try std.testing.expectEqual(workflow.Attempt.Conclusion.success, advanced.current[0].conclusion.?);
+    tracker = try watch.AttemptTracker.restore(a, head, &.{ initial.current[0], advanced.current[0] });
     fixture.exact_response = poll_test_exact;
     const retried = try sample(a, &fixture, pr, head, pull, &state, &tracker);
     try std.testing.expectEqual(0, retried.outstanding.len);
-    const resolved = try tracker.observe(head, retried.coverage, retried.current, retried.exact, events);
-    try std.testing.expectEqual(workflow.Attempt.Conclusion.failure, resolved[0].conclusion.?);
+    try std.testing.expectEqual(workflow.Attempt.Conclusion.failure, retried.exact[0].conclusion.?);
+    try std.testing.expectEqualDeep(@as([]const workflow.Attempt.Key, &.{advanced.current[0].key}), retried.retained);
+    tracker = try watch.AttemptTracker.restore(a, head, &.{ retried.exact[0], advanced.current[0] });
     fixture.calls = @splat(0);
     _ = try sample(a, &fixture, pr, head, pull, &state, &tracker);
     try std.testing.expectEqual([4]usize{ 1, 0, 0, 0 }, fixture.calls);
@@ -202,7 +201,6 @@ test "PRW-ACTIONS fetch keeps validated rows when empty associations need unavai
     const pr: watch.PrKey = .{ .owner = "base", .repo = "repo", .number = 2736 };
     const head = try workflow.sha(poll_test_sha);
     const pull = try std.json.parseFromSliceLeaky(WirePull, a, poll_test_pull, .{ .ignore_unknown_fields = true });
-    const events = try a.create([max_rows]workflow.Attempt);
     var tracker: watch.AttemptTracker = .{};
     var state: State = undefined;
     state.init();
@@ -214,7 +212,7 @@ test "PRW-ACTIONS fetch keeps validated rows when empty associations need unavai
     const first = try sample(a, &fixture, pr, head, pull, &state, &tracker);
     try std.testing.expectEqual(@as(usize, 1), first.current.len);
     try std.testing.expectEqual([4]usize{ 1, 0, 0, 0 }, fixture.calls);
-    _ = try tracker.observe(head, first.coverage, first.current, first.exact, events);
+    tracker = try watch.AttemptTracker.restore(a, head, first.current);
 
     fixture.calls = @splat(0);
     fixture.runs = poll_test_explicit ++ "\"run_attempt\":2,\"status\":\"completed\",\"conclusion\":\"success\"}";
@@ -225,7 +223,7 @@ test "PRW-ACTIONS fetch keeps validated rows when empty associations need unavai
     try std.testing.expectEqual(@as(usize, 1), advanced.current.len);
     try std.testing.expectEqual(@as(usize, 0), advanced.exact.len);
     try std.testing.expectEqual([4]usize{ 1, 1, 0, 1 }, fixture.calls);
-    _ = try tracker.observe(head, advanced.coverage, advanced.current, advanced.exact, events);
+    tracker = try watch.AttemptTracker.restore(a, head, &.{ first.current[0], advanced.current[0] });
 
     fixture.calls = @splat(0);
     fixture.runs = poll_test_second ++ "," ++ poll_test_other;
@@ -259,7 +257,7 @@ test "PRW-ACTIONS fetch keeps validated rows when empty associations need unavai
     fixture.candidate_rows = "[" ++ poll_test_candidate ++ "]";
     const recovered = try sample(a, &fixture, pr, head, pull, &state, &tracker);
     try std.testing.expect(!recovered.attribution_incomplete);
-    try std.testing.expectEqual(@as(usize, 1), recovered.current.len);
+    try std.testing.expectEqualDeep(@as([]const workflow.Attempt.Key, &.{advanced.current[0].key}), recovered.retained);
     try std.testing.expectEqual(@as(usize, 1), recovered.exact.len);
     try std.testing.expectEqual([4]usize{ 1, 1, 1, 1 }, fixture.calls);
 
@@ -269,10 +267,10 @@ test "PRW-ACTIONS fetch keeps validated rows when empty associations need unavai
     fixture.run_count = 1;
     const cached = try sample(a, &fixture, pr, head, pull, &state, &tracker);
     try std.testing.expect(!cached.attribution_incomplete);
-    try std.testing.expectEqual(@as(usize, 1), cached.current.len);
+    try std.testing.expectEqualDeep(@as([]const workflow.Attempt.Key, &.{advanced.current[0].key}), cached.retained);
     try std.testing.expectEqual(@as(usize, 1), cached.exact.len);
     try std.testing.expectEqual([4]usize{ 1, 0, 0, 1 }, fixture.calls);
-    _ = try tracker.observe(head, cached.coverage, cached.current, cached.exact, events);
+    tracker = try watch.AttemptTracker.restore(a, head, &.{ cached.exact[0], advanced.current[0] });
     fixture.calls = @splat(0);
     _ = try sample(a, &fixture, pr, head, pull, &state, &tracker);
     try std.testing.expectEqual([4]usize{ 1, 0, 0, 0 }, fixture.calls);
@@ -292,14 +290,13 @@ test "PRW-ACTIONS contradictory matching list or exact replies revoke prior corr
         const a = arena.allocator();
         const pull = try std.json.parseFromSliceLeaky(WirePull, a, poll_test_pull, .{ .ignore_unknown_fields = true });
         const tracker = try a.create(watch.AttemptTracker);
-        tracker.init();
+        tracker.* = .{};
         const state = try a.create(State);
         state.init();
         var fixture: PollFixture = .{ .scratch = a };
         const first = try sample(a, &fixture, watched, head, pull, state, tracker);
         try std.testing.expectEqual(@as(usize, 1), first.current.len);
-        var events: [2]workflow.Attempt = undefined;
-        _ = try tracker.observe(head, first.coverage, first.current, first.exact, &events);
+        tracker.* = try watch.AttemptTracker.restore(a, head, first.current);
 
         const restored = try a.create(State);
         restored.init();
@@ -319,6 +316,7 @@ test "PRW-ACTIONS contradictory matching list or exact replies revoke prior corr
         try std.testing.expectEqual(@as(usize, 0), contradicted.current.len);
         try std.testing.expectEqual(@as(usize, 0), contradicted.exact.len);
         try std.testing.expectEqual(0, contradicted.outstanding.len);
+        try std.testing.expectEqual(0, contradicted.retained.len);
 
         fixture.calls = @splat(0);
         try checkpointRoundTrip(a, restored, state);
@@ -354,15 +352,14 @@ test "PRW-ACTIONS checkpoint resumes exact-attempt rotation" {
     const head = try workflow.sha(poll_test_sha);
     const pull = try std.json.parseFromSliceLeaky(WirePull, a, poll_test_pull, .{ .ignore_unknown_fields = true });
     const tracker = try a.create(watch.AttemptTracker);
-    tracker.init();
+    tracker.* = .{};
     const state = try a.create(State);
     state.init();
     var exact_runs: [exact_limit]workflow.RunId = undefined;
     var fixture: PollFixture = .{ .scratch = a, .runs = comptime rotationTestRuns("1"), .run_count = 4, .exact_runs = &exact_runs };
     const first = try sample(a, &fixture, watched, head, pull, state, tracker);
     try std.testing.expectEqual(@as(usize, 4), first.current.len);
-    var events: [4]workflow.Attempt = undefined;
-    _ = try tracker.observe(head, first.coverage, first.current, first.exact, &events);
+    tracker.* = try watch.AttemptTracker.restore(a, head, first.current);
 
     const restored = try a.create(State);
     restored.init();

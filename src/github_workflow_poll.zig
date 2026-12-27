@@ -97,24 +97,24 @@ pub const State = struct {
         return if (known.isRevoked()) null else known;
     }
 
-    fn retainAttributed(self: *const State, rows: []workflow.Attempt, exact_only: []const workflow.Attempt.Key) []const workflow.Attempt {
+    fn retainAttributed(self: *const State, rows: []workflow.Attempt) []const workflow.Attempt {
         var kept: usize = 0;
         for (rows) |attempt| {
-            if (self.isRevoked(attempt.key.run) or attempt.key.isIn(exact_only)) continue;
+            if (self.isRevoked(attempt.key.run)) continue;
             rows[kept] = attempt;
             kept += 1;
         }
         return rows[0..kept];
     }
 
-    fn outstanding(self: *const State, due: []workflow.Attempt.Key, recovered: []const workflow.Attempt) []const workflow.Attempt.Key {
+    fn retainPrior(self: *const State, keys: []workflow.Attempt.Key, recovered: []const workflow.Attempt) []const workflow.Attempt.Key {
         var kept: usize = 0;
-        for (due) |key| {
+        for (keys) |key| {
             if (self.recoverable(key.run) == null or workflow.Attempt.indexOf(recovered, key) != null) continue;
-            due[kept] = key;
+            keys[kept] = key;
             kept += 1;
         }
-        return due[0..kept];
+        return keys[0..kept];
     }
 };
 
@@ -188,10 +188,12 @@ pub fn sample(a: std.mem.Allocator, reader: anytype, pr: watch.PrKey, head: watc
             current_len += 1;
         }
     }
-    const due_storage = try a.alloc(workflow.Attempt.Key, tracker.dueKeyCapacity(head));
-    const due = tracker.dueKeys(head, .complete, current[0..current_len], due_storage) catch return partial;
+    const plan = tracker.plan(a, head, current[0..current_len]) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        error.ConflictingCurrentAttempts, error.CapacityExceeded => return partial,
+    };
     var selected: [exact_limit]workflow.Attempt.Key = undefined;
-    const keys = exactReads(due, &state.rotation, &selected);
+    const keys = exactReads(plan.due, &state.rotation, &selected);
     const exact = try a.alloc(workflow.Attempt, keys.len);
     var exact_len: usize = 0;
     for (keys) |key| {
@@ -208,14 +210,15 @@ pub fn sample(a: std.mem.Allocator, reader: anytype, pr: watch.PrKey, head: watc
             exact_len += 1;
         }
     }
-    const admitted = state.retainAttributed(current[0..current_len], due);
-    const recovered = state.retainAttributed(exact[0..exact_len], &.{});
+    for (plan.current, 0..) |index, i| current[i] = current[index];
+    const recovered = state.retainAttributed(exact[0..exact_len]);
     return .{
         .coverage = .complete,
         .attribution_incomplete = attribution_incomplete,
-        .current = admitted,
+        .current = state.retainAttributed(current[0..plan.current.len]),
         .exact = recovered,
-        .outstanding = state.outstanding(due_storage[0..due.len], recovered),
+        .outstanding = state.retainPrior(plan.due, recovered),
+        .retained = state.retainPrior(plan.retained, &.{}),
     };
 }
 

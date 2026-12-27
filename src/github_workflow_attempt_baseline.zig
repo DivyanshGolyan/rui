@@ -3,229 +3,198 @@ const workflow = @import("github_workflow_attempt.zig");
 
 const Attempt = workflow.Attempt;
 const Key = Attempt.Key;
+const Allocator = std.mem.Allocator;
+
+const Plan = struct {
+    due: []Key,
+    current: []const usize,
+    retained: []Key,
+};
 
 pub fn Baseline(comptime capacity: usize) type {
     return struct {
         const Self = @This();
-        const Error = error{ CapacityExceeded, ConflictingCurrentAttempts };
+        const Index = std.math.IntFittingRange(0, capacity);
+        const Run = struct {
+            latest: ?Index = null,
+            completed: ?Index = null,
+            listed: ?workflow.AttemptNumber = null,
 
-        pub const empty: Self = .{ .len = 0 };
+            fn remember(self: *Run, previous: []const Attempt, i: usize) void {
+                const entry = previous[i];
+                if (self.latest == null or before(previous[self.latest.?], entry)) self.latest = @intCast(i);
+                if (entry.status != .completed) return;
+                if (self.completed == null or before(previous[self.completed.?], entry)) self.completed = @intCast(i);
+            }
+
+            fn owesExact(self: Run, i: usize, entry: Attempt) bool {
+                if (entry.status == .completed) return false;
+                if (entry.superseded or self.latest.? != i) return true;
+                const number = self.listed orelse return false;
+                return @backingInt(entry.key.number) < @backingInt(number);
+            }
+
+            const Choice = union(enum) { listed, prior: Key, exact };
+
+            fn choose(self: *Run, previous: []const Attempt, entry: Attempt) Choice {
+                const latest = self.latest orelse return .listed;
+                const old = previous[latest];
+                const advances = before(old, entry);
+                if (!advances and self.owesExact(latest, old)) return .exact;
+                if (advances or (old.key.number == entry.key.number and old.status != .completed)) {
+                    if (entry.status == .completed) self.completed = null;
+                    return .listed;
+                }
+                if (old.status == .completed) self.completed = null;
+                return .{ .prior = old.key };
+            }
+        };
 
         head: ?workflow.Digest = null,
-        entries: [capacity]Attempt = undefined,
-        len: usize = 0,
+        previous: []const Attempt = &.{},
+        positions: std.AutoHashMapUnmanaged(Key, Index) = .empty,
 
-        pub fn init(self: *Self) void {
-            self.selectHead(null);
-        }
-
-        pub fn seedHead(self: *Self, head: workflow.Digest) void {
-            self.selectHead(head);
-        }
-
-        pub fn hasHead(self: *const Self, head: workflow.Digest) bool {
-            return if (self.head) |saved| std.mem.eql(u8, &saved, &head) else false;
-        }
-
-        pub fn dueKeyCapacity(self: *const Self, head: workflow.Digest) usize {
-            return self.forHead(head).len;
-        }
-
-        pub fn dueKeys(self: *const Self, head: workflow.Digest, coverage: workflow.Coverage, current: []const Attempt, storage: []Key) Error![]const Key {
-            if (coverage == .partial) return storage[0..0];
-            return superseded(self.forHead(head), current, storage);
-        }
-
-        pub fn superseded(previous: []const Attempt, current: []const Attempt, storage: []Key) Error![]const Key {
-            try validateAdmission(previous, current);
-            std.debug.assert(storage.len >= previous.len);
-            var len: usize = 0;
-            for (previous) |entry| {
-                if (!owesExact(previous, current, entry)) continue;
-                storage[len] = entry.key;
-                len += 1;
+        pub fn restore(a: Allocator, head: ?workflow.Digest, previous: []const Attempt) !Self {
+            if (previous.len > capacity) return error.ObservationLimit;
+            var result: Self = .{ .head = head, .previous = previous };
+            try result.positions.ensureTotalCapacity(a, @intCast(previous.len));
+            for (previous, 0..) |entry, i| {
+                const slot = result.positions.getOrPutAssumeCapacity(entry.key);
+                if (slot.found_existing) return error.DuplicateIdentity;
+                slot.value_ptr.* = @intCast(i);
             }
-            return storage[0..len];
+            return result;
         }
 
-        fn validateAdmission(previous: []const Attempt, current: []const Attempt) Error!void {
-            var total = previous.len;
-            for (current, 0..) |row, i| {
-                if (findRun(current[0..i], row.key.run) != null) return error.ConflictingCurrentAttempts;
-                if (!isStale(previous, row.key) and Attempt.indexOf(previous, row.key) == null) {
-                    if (total == capacity) return error.CapacityExceeded;
-                    total += 1;
+        pub fn position(self: *const Self, key: Key) usize {
+            return self.positions.get(key).?;
+        }
+
+        pub fn plan(self: *const Self, a: Allocator, head: ?workflow.Digest, current: []const Attempt) !Plan {
+            if (current.len > capacity) return error.CapacityExceeded;
+            const previous = if (std.meta.eql(self.head, head)) self.previous else &.{};
+            var runs: std.AutoHashMapUnmanaged(workflow.RunId, Run) = .empty;
+            try runs.ensureTotalCapacity(a, @intCast(previous.len + current.len));
+            for (previous, 0..) |entry, i| {
+                const run = (try runs.getOrPutValue(a, entry.key.run, .{})).value_ptr;
+                run.remember(previous, i);
+            }
+            for (current) |entry| {
+                const run = (try runs.getOrPutValue(a, entry.key.run, .{})).value_ptr;
+                if (run.listed != null) return error.ConflictingCurrentAttempts;
+                run.listed = entry.key.number;
+            }
+
+            const keys = try a.alloc(Key, previous.len);
+            var due: std.ArrayList(Key) = .initBuffer(keys);
+            for (previous, 0..) |entry, i| {
+                if (runs.get(entry.key.run).?.owesExact(i, entry)) due.appendAssumeCapacity(entry.key);
+            }
+            var retained: std.ArrayList(Key) = .initBuffer(keys[due.items.len..]);
+            var selected: std.ArrayList(usize) = .initBuffer(try a.alloc(usize, current.len));
+            for (current, 0..) |entry, i| {
+                const run = runs.getPtr(entry.key.run).?;
+                switch (run.choose(previous, entry)) {
+                    .listed => selected.appendAssumeCapacity(i),
+                    .prior => |key| retained.appendAssumeCapacity(key),
+                    .exact => {},
                 }
             }
-        }
-
-        fn owesExact(previous: []const Attempt, current: []const Attempt, entry: Attempt) bool {
-            if (entry.status == .completed) return false;
-            return entry.superseded or isStale(current, entry.key) or isStale(previous, entry.key);
-        }
-
-        pub fn observe(self: *Self, head: workflow.Digest, coverage: workflow.Coverage, current: []const Attempt, exact: []const Attempt, events: []Attempt) Error![]const Attempt {
-            const same_head = self.hasHead(head);
-            if (coverage == .partial) {
-                if (!same_head) self.init();
-                return events[0..0];
-            }
-            try validateAdmission(self.forHead(head), current);
-            std.debug.assert(events.len >= @min(capacity, current.len + exact.len));
-            if (!same_head) self.seedHead(head);
-            var emitted: usize = 0;
-            if (exact.len != 0) {
-                const previous = self.entries[0..self.len];
-                for (previous) |*entry| {
-                    const reply = terminalReply(exact, entry.key) orelse continue;
-                    if (!owesExact(previous, current, entry.*)) continue;
-                    entry.* = reply;
-                    events[emitted] = reply;
-                    emitted += 1;
+            const required = due.items.len + selected.items.len;
+            if (required + retained.items.len > capacity) return error.CapacityExceeded;
+            if (head != null) {
+                for (previous, 0..) |entry, i| {
+                    if (required + retained.items.len == capacity) break;
+                    const latest = runs.get(entry.key.run).?.completed orelse continue;
+                    if (latest != i) continue;
+                    retained.appendAssumeCapacity(entry.key);
                 }
             }
-            for (current) |row| {
-                const rows = self.entries[0..self.len];
-                if (isStale(rows, row.key)) continue;
-                if (Attempt.indexOf(rows, row.key)) |i| {
-                    const previous = &self.entries[i];
-                    if (previous.status == .completed or std.meta.eql(previous.*, row)) continue;
-                    previous.* = row;
-                } else {
-                    self.entries[self.len] = row;
-                    self.len += 1;
-                }
-                if (same_head) {
-                    events[emitted] = row;
-                    emitted += 1;
-                }
-            }
-            return events[0..emitted];
-        }
-
-        fn selectHead(self: *Self, head: ?workflow.Digest) void {
-            self.head = head;
-            self.len = 0;
-        }
-
-        fn forHead(self: *const Self, head: workflow.Digest) []const Attempt {
-            if (self.hasHead(head)) return self.entries[0..self.len];
-            return &.{};
-        }
-
-        fn isStale(entries: []const Attempt, key: Key) bool {
-            for (entries) |entry| {
-                if (entry.key.run == key.run and before(key, entry.key)) return true;
-            }
-            return false;
+            return .{ .due = due.items, .current = selected.items, .retained = retained.items };
         }
     };
 }
 
-fn before(a: Key, b: Key) bool {
-    return @backingInt(a.number) < @backingInt(b.number);
-}
-
-fn findRun(attempts: []const Attempt, run: workflow.RunId) ?Attempt {
-    for (attempts) |attempt| if (attempt.key.run == run) return attempt;
-    return null;
-}
-
-fn terminalReply(exact: []const Attempt, key: Key) ?Attempt {
-    var result: ?Attempt = null;
-    for (exact) |reply| {
-        if (!std.meta.eql(reply.key, key)) continue;
-        if (reply.status != .completed or reply.conclusion == null) continue;
-        if (result) |prior| if (!std.meta.eql(prior, reply)) return null;
-        result = reply;
-    }
-    return result;
+fn before(a: Attempt, b: Attempt) bool {
+    return @backingInt(a.key.number) < @backingInt(b.key.number);
 }
 
 fn fixture(run: u64, number: u32, status: Attempt.Status, conclusion: ?Attempt.Conclusion) Attempt {
     return .{ .key = .{ .run = @fromBackingInt(run), .number = @fromBackingInt(number) }, .status = status, .conclusion = conclusion };
 }
 
-test "PRW-ACTIONS baseline emits independently observed attempts once and reads only superseded pending keys" {
-    var baseline: Baseline(8) = undefined;
-    baseline.init();
-    var due_storage: [8]Key = undefined;
-    var events: [8]Attempt = undefined;
+test "PRW-ACTIONS restore accepts complete checkpoints atomically and forgets other heads" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Tracker = Baseline(2);
     const head: workflow.Digest = @splat(1);
-    const pending = fixture(46859965472, 1, .in_progress, null);
-    const failure = fixture(46859965472, 1, .completed, .failure);
-    const success = fixture(46859965472, 2, .completed, .success);
-    const skipped_number = fixture(46859965472, 4, .completed, .cancelled);
-    const late = fixture(2, 2, .completed, .success);
-    const initial = try baseline.dueKeys(head, .complete, &.{pending}, due_storage[0..baseline.dueKeyCapacity(head)]);
-    try std.testing.expectEqual(@as(usize, 0), initial.len);
-    try std.testing.expectEqual(@as(usize, 0), (try baseline.observe(head, .complete, &.{pending}, &.{}, &events)).len);
-    const stable = try baseline.dueKeys(head, .complete, &.{pending}, due_storage[0..baseline.dueKeyCapacity(head)]);
-    try std.testing.expectEqual(@as(usize, 0), stable.len);
-    const advanced = try baseline.dueKeys(head, .complete, &.{ success, late }, due_storage[0..baseline.dueKeyCapacity(head)]);
-    try std.testing.expectEqualDeep(@as([]const Key, &.{pending.key}), advanced);
-    try std.testing.expectEqualDeep(@as([]const Attempt, &.{ failure, success, late }), try baseline.observe(head, .complete, &.{ success, late }, &.{failure}, &events));
-    const jumped = try baseline.dueKeys(head, .complete, &.{skipped_number}, due_storage[0..baseline.dueKeyCapacity(head)]);
-    try std.testing.expectEqual(@as(usize, 0), jumped.len);
-    try std.testing.expectEqualDeep(@as([]const Attempt, &.{skipped_number}), try baseline.observe(head, .complete, &.{skipped_number}, &.{failure}, &events));
-    try std.testing.expectEqual(@as(usize, 0), (try baseline.observe(head, .complete, &.{ success, late }, &.{failure}, &events)).len);
+    const other: workflow.Digest = @splat(2);
+    var first = fixture(7, 1, .in_progress, null);
+    first.superseded = true;
+    const second = fixture(7, 2, .completed, .failure);
+    const third = fixture(7, 3, .completed, .success);
+    const empty = try Tracker.restore(a, head, &.{});
+    try std.testing.expectEqual(0, (try empty.plan(a, head, &.{second})).due.len);
+    const encoded = try std.json.Stringify.valueAlloc(a, [_]Attempt{ first, second }, .{});
+    const saved = try std.json.parseFromSliceLeaky([]Attempt, a, encoded, .{});
+    const tracker = try Tracker.restore(a, head, saved);
+    try std.testing.expectError(error.ObservationLimit, Tracker.restore(a, head, &.{ first, second, third }));
+    try std.testing.expectError(error.DuplicateIdentity, Tracker.restore(a, head, &.{ second, second }));
+    const retry = try tracker.plan(a, head, &.{});
+    try std.testing.expectEqualDeep(@as([]const Key, &.{first.key}), retry.due);
+    try std.testing.expectEqualDeep(@as([]const Key, &.{second.key}), retry.retained);
+    const changed = try tracker.plan(a, other, &.{first});
+    try std.testing.expectEqual(1, changed.current.len);
+    try std.testing.expectEqual(0, changed.retained.len);
+    try std.testing.expectEqual(0, changed.due.len);
 }
 
-test "PRW-ACTIONS exact read failures retain due work across missing and partial lists until completion" {
-    var baseline: Baseline(4) = undefined;
-    baseline.init();
-    var due_storage: [4]Key = undefined;
-    var events: [4]Attempt = undefined;
-    const head: workflow.Digest = @splat(2);
-    const pending = fixture(4, 1, .queued, null);
-    const rerun = fixture(4, 2, .in_progress, null);
-    const failure = fixture(4, 1, .completed, .failure);
-    const conflicting = fixture(4, 1, .completed, .success);
-    const wrong_run = fixture(5, 1, .completed, .failure);
-    const success = fixture(4, 2, .completed, .success);
-    _ = try baseline.observe(head, .complete, &.{pending}, &.{}, &events);
-    const partial = try baseline.dueKeys(head, .partial, &.{rerun}, due_storage[0..baseline.dueKeyCapacity(head)]);
-    try std.testing.expectEqual(@as(usize, 0), partial.len);
-    try std.testing.expectEqual(@as(usize, 0), (try baseline.observe(head, .partial, &.{rerun}, &.{failure}, &events)).len);
-    const still_stable = try baseline.dueKeys(head, .complete, &.{pending}, due_storage[0..baseline.dueKeyCapacity(head)]);
-    try std.testing.expectEqual(@as(usize, 0), still_stable.len);
-    try std.testing.expectEqualDeep(@as([]const Attempt, &.{rerun}), try baseline.observe(head, .complete, &.{rerun}, &.{ pending, wrong_run }, &events));
-    const missing = try baseline.dueKeys(head, .complete, &.{}, due_storage[0..baseline.dueKeyCapacity(head)]);
-    try std.testing.expectEqualDeep(@as([]const Key, &.{pending.key}), missing);
-    try std.testing.expectEqual(@as(usize, 0), (try baseline.observe(head, .complete, &.{pending}, &.{ failure, conflicting }, &events)).len);
-    try std.testing.expectEqualDeep(@as([]const Attempt, &.{ failure, success }), try baseline.observe(head, .complete, &.{success}, &.{failure}, &events));
-    const confirmed = try baseline.dueKeys(head, .complete, &.{success}, due_storage[0..baseline.dueKeyCapacity(head)]);
-    try std.testing.expectEqual(@as(usize, 0), confirmed.len);
-}
-
-test "PRW-ACTIONS baseline bounds are atomic and the first complete sample of each head seeds silently" {
-    var baseline: Baseline(1) = undefined;
-    baseline.init();
-    var due_storage: [1]Key = undefined;
-    var events: [1]Attempt = undefined;
+test "PRW-ACTIONS one slot per current or superseded key leaves no space for stale attempts" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
     const head: workflow.Digest = @splat(3);
-    const next_head: workflow.Digest = @splat(4);
-    const pending = fixture(4, 1, .in_progress, null);
-    const done = fixture(4, 1, .completed, .failure);
-    const rerun = fixture(4, 2, .completed, .success);
-    _ = try baseline.observe(head, .complete, &.{pending}, &.{}, &events);
-    try std.testing.expectError(error.CapacityExceeded, baseline.dueKeys(head, .complete, &.{rerun}, due_storage[0..baseline.dueKeyCapacity(head)]));
-    try std.testing.expectError(error.ConflictingCurrentAttempts, baseline.observe(head, .complete, &.{ pending, rerun }, &.{}, &events));
-    try std.testing.expectError(error.CapacityExceeded, baseline.observe(head, .complete, &.{rerun}, &.{done}, &events));
-    try std.testing.expectEqualDeep(@as([]const Attempt, &.{done}), try baseline.observe(head, .complete, &.{done}, &.{}, &events));
-    _ = try baseline.observe(next_head, .partial, &.{rerun}, &.{}, &events);
-    try std.testing.expectEqual(@as(usize, 0), (try baseline.observe(next_head, .complete, &.{rerun}, &.{done}, &events)).len);
-    try std.testing.expectEqual(@as(usize, 0), (try baseline.observe(head, .complete, &.{pending}, &.{}, &events)).len);
+    const older = fixture(4, 1, .completed, .success);
+    var pending = fixture(4, 2, .queued, null);
+    const next = fixture(4, 3, .in_progress, null);
+    const other = fixture(5, 1, .completed, .failure);
+    const Tracker = Baseline(2);
+    const original = try Tracker.restore(a, head, &.{pending});
+    try std.testing.expectError(error.ConflictingCurrentAttempts, original.plan(a, head, &.{ pending, next }));
+    try std.testing.expectError(error.CapacityExceeded, original.plan(a, head, &.{ next, other }));
+    const advanced = try original.plan(a, head, &.{next});
+    try std.testing.expectEqualDeep(@as([]const Key, &.{pending.key}), advanced.due);
+    try std.testing.expectEqual(1, advanced.current.len);
+    pending.superseded = true;
+    const restored = try Tracker.restore(a, head, &.{pending});
+    for ([_]Attempt{ older, pending, fixture(4, 2, .completed, .failure) }) |listed| {
+        const result = try restored.plan(a, head, &.{ listed, other });
+        try std.testing.expectEqualDeep(@as([]const usize, &.{1}), result.current);
+        try std.testing.expectEqualDeep(@as([]const Key, &.{pending.key}), result.due);
+        try std.testing.expectEqual(0, result.retained.len);
+    }
 }
 
-test "PRW-ACTIONS an explicitly seeded empty head emits its first admitted attempt" {
-    var baseline: Baseline(1) = undefined;
-    baseline.init();
-    var events: [1]Attempt = undefined;
+test "PRW-ACTIONS keep only the latest completion per run and yield space to new work" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
     const head: workflow.Digest = @splat(5);
-    const done = fixture(4, 1, .completed, .failure);
-    try std.testing.expect(!baseline.hasHead(head));
-    baseline.seedHead(head);
-    try std.testing.expect(baseline.hasHead(head));
-    try std.testing.expectEqualDeep(@as([]const Attempt, &.{done}), try baseline.observe(head, .complete, &.{done}, &.{}, &events));
+    const old = fixture(1, 1, .completed, .failure);
+    const latest = fixture(1, 2, .completed, .success);
+    const tracker = try Baseline(2).restore(a, head, &.{ latest, old });
+    const missing = try tracker.plan(a, head, &.{});
+    try std.testing.expectEqualDeep(@as([]const Key, &.{latest.key}), missing.retained);
+    try std.testing.expectEqual(0, missing.due.len);
+    const next = try tracker.plan(a, head, &.{fixture(1, 4, .in_progress, null)});
+    try std.testing.expectEqual(1, next.current.len);
+    try std.testing.expectEqualDeep(@as([]const Key, &.{latest.key}), next.retained);
+    const active = try Baseline(2).restore(a, head, &.{ fixture(1, 4, .in_progress, null), latest });
+    const done = try active.plan(a, head, &.{fixture(1, 4, .completed, .success)});
+    try std.testing.expectEqual(1, done.current.len);
+    try std.testing.expectEqual(0, done.retained.len);
+    const full = try tracker.plan(a, head, &.{ fixture(2, 1, .queued, null), fixture(3, 1, .queued, null) });
+    try std.testing.expectEqual(2, full.current.len);
+    try std.testing.expectEqual(0, full.retained.len);
 }
