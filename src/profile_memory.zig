@@ -30,12 +30,7 @@ pub const Work = extern struct {
     held_tasks: u64 = absent,
 };
 
-pub const Roster = extern struct {
-    count: u32 = 0,
-    capacity: u32 = 0,
-    rows: u32 = 0,
-    row_capacity: u32 = 0,
-};
+pub const Roster = @import("process_memory.zig").Roster;
 
 pub const Reading = extern struct {
     at_ns: u64 = 0,

@@ -2592,7 +2592,7 @@ pub const State = struct {
         return self.cursor.selected;
     }
 
-    pub fn rosterUsage(self: *const State) @import("profile_memory.zig").Roster {
+    pub fn rosterUsage(self: *const State) @import("process_memory.zig").Roster {
         return .{
             .count = self.multi.roster.count(),
             .capacity = self.multi.roster.capacity(),
