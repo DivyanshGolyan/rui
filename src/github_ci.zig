@@ -569,6 +569,7 @@ const ScopedFixture = struct {
     jobs: ?Text = null,
     corroborate: bool = false,
     requests: ?*usize = null,
+    job_requests: ?*usize = null,
     fault: ?Fault = null,
     graphql_client: ?*@import("github_client.zig").Client = null,
 
@@ -589,6 +590,9 @@ const ScopedFixture = struct {
             \\{"number":3,"base":{"repo":{"id":10}},"head":{"sha":"0123456789abcdef0123456789abcdef01234567","ref":"topic","repo":{"id":20,"owner":{"login":"fork"}}}}
         ;
         const path = endpoint.resource;
+        if (self.job_requests) |count| {
+            if (std.mem.indexOf(u8, path, "/jobs?") != null) count.* += 1;
+        }
         if (self.fault != null and self.corroborate and std.mem.startsWith(u8, path, "/repos/a/b/pulls?")) return self.unavailable(a);
         const bytes = if (std.mem.eql(u8, path, "/repos/a/b/pulls/3"))
             pull
@@ -601,7 +605,7 @@ const ScopedFixture = struct {
                 \\{"total_count":1,"jobs":[{"id":9,"run_id":1,"name":"test","status":"completed","conclusion":"success","html_url":"job-url"}]}
             else
                 \\{"total_count":1,"jobs":[{"id":8,"run_id":2,"name":"test","status":"completed","conclusion":"success","html_url":"job-url"}]}
-        else if (std.mem.endsWith(u8, path, "/attempts/1")) blk: {
+        else if (std.mem.endsWith(u8, path, "/attempts/1") or std.mem.endsWith(u8, path, "/attempts/2")) blk: {
             if (self.requests) |count| count.* += 1;
             break :blk self.exact orelse return error.UnexpectedExact;
         } else if (std.mem.indexOf(u8, path, "/attempts/") != null)
@@ -760,7 +764,7 @@ test "GitHub CI run and job checkpoints retain superseded attempts until one exa
     const rerun = try std.mem.replaceOwned(u8, a, active, "\"run_attempt\":1", "\"run_attempt\":2");
     const empty = "{\"total_count\":0,\"workflow_runs\":[]}";
     const no_jobs = "{\"total_count\":0,\"jobs\":[]}";
-    const Step = struct { list: Text, exact: ?Text = null, jobs: ?Text = no_jobs, reads: usize, delivery: ?u64 = null };
+    const Step = struct { list: Text, exact: ?Text = null, jobs: ?Text = no_jobs, reads: usize, delivery: ?u64 = null, settled: bool = false };
     for ([_]Text{ "https://github.com/a/b/pull/3", "https://github.com/a/b/commit/" ++ test_sha }) |url| {
         const target = try @import("github_target.zig").parse(url);
         for ([_]Text{ "workflow_run", "workflow_job" }) |event| {
@@ -778,16 +782,21 @@ test "GitHub CI run and job checkpoints retain superseded attempts until one exa
                 .{ .list = empty, .exact = "{}", .reads = 1 },
                 .{ .list = page, .exact = "{}", .reads = 1 },
                 .{ .list = empty, .exact = done, .jobs = null, .reads = 1, .delivery = 1 },
-                .{ .list = empty, .reads = 0 },
+                .{ .list = empty, .reads = 0, .settled = true },
+                .{ .list = page, .jobs = null, .reads = 0, .settled = true },
+                .{ .list = active, .reads = 0, .settled = true },
+                .{ .list = page, .jobs = null, .reads = 0, .settled = true },
             }) |step| {
                 var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
                 defer arena.deinit();
                 const scratch = arena.allocator();
                 const previous = try source.previous(scratch, &history);
                 var reads: usize = 0;
-                var client: ScopedFixture = .{ .body = step.list, .exact = step.exact, .requests = &reads, .jobs = step.jobs };
+                var job_reads: usize = 0;
+                var client: ScopedFixture = .{ .body = step.list, .exact = step.exact, .requests = &reads, .jobs = step.jobs, .job_requests = &job_reads };
                 const current = try sources.observe(scratch, &client, target, event, previous);
                 try std.testing.expectEqual(step.reads, reads);
+                if (step.settled) try std.testing.expectEqual(0, job_reads);
                 const changes = try @import("github_sample.zig").compare(scratch, sub, if (previous) |old| old.rows else null, current.rows);
                 try std.testing.expectEqual(@as(usize, @intFromBool(step.delivery != null)), changes.deliveries.items.len);
                 if (step.delivery) |attempt| {
@@ -800,6 +809,62 @@ test "GitHub CI run and job checkpoints retain superseded attempts until one exa
                 }
                 try source.save(&history, 0, current);
             }
+        }
+    }
+}
+
+test "GitHub CI completed attempts reject stale and regressed listings but allow a rerun" {
+    const sources = @import("github_sources.zig");
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
+    const first = comptime "{\"total_count\":1,\"workflow_runs\":[" ++ linkedRun("2", "3") ++ "]}";
+    const second = try std.mem.replaceOwned(u8, a, first, "\"run_attempt\":1", "\"run_attempt\":2");
+    const active = try std.mem.replaceOwned(u8, a, second, "\"completed\",\"conclusion\":\"success\"", "\"in_progress\",\"conclusion\":null");
+    const third = try std.mem.replaceOwned(u8, a, active, "\"run_attempt\":2", "\"run_attempt\":3");
+    const changed = try std.mem.replaceOwned(u8, a, second, "success", "failure");
+    const base = "https://github.com/a/b/";
+    for ([_]Text{ base ++ "actions/workflows/ci.yml", base ++ "commit/" ++ test_sha, base ++ "pull/3" }) |url| {
+        const target = try @import("github_target.zig").parse(url);
+        const args = try std.json.parseFromSliceLeaky(Value, a, "{\"only\":[\"workflow_run\"]}", .{});
+        const sub = (try @import("github_selector.zig").parse(a, args, target.kind())).ok;
+        var previous: ?sources.Checkpoint = null;
+        var reads: usize = 0;
+        for ([_]Text{ second, first, second, second, active, changed, second, third }, [_]usize{ 0, 0, 0, 0, 0, 0, 0, 1 }) |list, count| {
+            var client: ScopedFixture = .{ .body = list, .requests = &reads };
+            const current = try sources.observe(a, &client, target, "workflow_run", previous);
+            const changes = try @import("github_sample.zig").compare(a, sub, if (previous) |old| old.rows else null, current.rows);
+            try std.testing.expectEqual(count, changes.deliveries.items.len);
+            if (count == 1) {
+                try std.testing.expectEqual(3, try wire.id(try wire.field(changes.deliveries.items[0].payload, "workflow_run"), "run_attempt"));
+            }
+            try std.testing.expectEqual(0, reads);
+            previous = current;
+        }
+    }
+}
+
+test "GitHub CI stale listings cannot displace an outstanding exact read or add a second one" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
+    const first = comptime "{\"total_count\":1,\"workflow_runs\":[" ++ linkedRun("2", "3") ++ "]}";
+    const active = try std.mem.replaceOwned(u8, a, first, "\"completed\",\"conclusion\":\"success\"", "\"in_progress\",\"conclusion\":null");
+    const second = try std.mem.replaceOwned(u8, a, active, "\"run_attempt\":1", "\"run_attempt\":2");
+    const third = try std.mem.replaceOwned(u8, a, active, "\"run_attempt\":1", "\"run_attempt\":3");
+    const empty = "{\"total_count\":0,\"workflow_runs\":[]}";
+    for ([_]Text{ "https://github.com/a/b/pull/3", "https://github.com/a/b/commit/" ++ test_sha }) |url| {
+        const target = try @import("github_target.zig").parse(url);
+        var progress: Progress = .{};
+        var previous: ?[]const Observation = null;
+        for ([_]Text{ second, third, empty, active, empty }, [_]usize{ 1, 2, 1, 1, 1 }) |list, count| {
+            var reads: usize = 0;
+            var client: ScopedFixture = .{ .body = list, .exact = "{}", .requests = &reads };
+            const current = try observeScoped(a, &client, target, "workflow_run", previous, &progress);
+            try std.testing.expectEqual(@intFromBool(previous != null), reads);
+            try std.testing.expectEqual(count, current.len);
+            try std.testing.expectEqualStrings("workflow_run/2/2", current[0].identity);
+            previous = current;
         }
     }
 }
