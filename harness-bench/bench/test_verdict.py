@@ -3,7 +3,7 @@ import unittest
 from bench import box
 from bench.ledger import NS
 from bench.report import shown_share
-from bench.verdict import RULES, judge, step_delays
+from bench.verdict import judge, step_delays
 
 BEGIN, END = 100, 140
 
@@ -33,23 +33,22 @@ def memory(peak=2 ** 30, kills=0, own=2 ** 20):
 
 
 class JudgeTest(unittest.TestCase):
-    def test_each_rule_fails_on_its_own_and_they_are_listed_in_rule_order(self):
+    def test_delay_and_memory_can_fail_independently_or_together_in_rule_order(self):
         limit = box.DEFAULT_SIZE.memory_bytes
         good, slow = calls([.1] * 50), calls([1.5] * 50)
         cases = (
-            ('all hold', measured(), good, memory(), (), []),
-            ('a failure', measured(), good, memory(), ('boom',), ['correct']),
-            ('few of the ideal calls', measured(calls=10), good, memory(), (), []),
-            ('slow', measured(), slow, memory(), (), ['delay']),
-            ('file cache at the limit without a kill', measured(), good, memory(limit + 8192), (), []),
-            ('own memory at the limit', measured(), good, memory(own=limit), (), []),
-            ('own memory over the limit', measured(), good, memory(own=limit + 1), (), ['memory']),
-            ('oom killed', measured(), good, memory(kills=1), (), ['memory']),
-            ('everything', measured(), slow, memory(own=limit + 1), ('x',), list(RULES)),
+            ('all hold', measured(), good, memory(), []),
+            ('few of the ideal calls', measured(calls=10), good, memory(), []),
+            ('slow', measured(), slow, memory(), ['delay']),
+            ('file cache at the limit without a kill', measured(), good, memory(limit + 8192), []),
+            ('own memory at the limit', measured(), good, memory(own=limit), []),
+            ('own memory over the limit', measured(), good, memory(own=limit + 1), ['memory']),
+            ('oom killed', measured(), good, memory(kills=1), ['memory']),
+            ('slow and over the limit', measured(), slow, memory(own=limit + 1), ['delay', 'memory']),
         )
-        for name, made, rows, held, correct, failed in cases:
+        for name, made, rows, held, failed in cases:
             with self.subTest(name):
-                verdict = judge(made, rows, held, correct)
+                verdict = judge(made, rows, held)
                 self.assertEqual((verdict['outcome'], verdict['failed']), ('fail' if failed else 'pass', failed))
                 self.assertEqual(len(verdict['reasons']), len(failed))
 

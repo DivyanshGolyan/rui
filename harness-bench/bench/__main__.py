@@ -77,15 +77,11 @@ def main(argv=None):
         times = {name: getattr(args, name) for name in TIMES if getattr(args, name) is not None}
         options = dict(settings=dict(args.set), state_root=args.state_root, bin_dir=args.bin_dir, keep=args.keep,
                        timing=times, size=args.size)
-        if args.command == 'run':
-            manifest = run.load_manifest(args.harness)
-            result = run.run(args.harness, args.levels, args.seed, args.box, args.out, hold=args.hold,
-                             say=lambda level: print(report.level_line(
-                                 manifest['name'], args.seed, level, args.size, manifest['embedded']), flush=True),
-                             **options)
-            print(report.run_line(result, args.size))
-            return {'pass': 0, 'fail': 1, 'invalid': 3}[result['outcome']]
         say = lambda line: print(line, flush=True)
+        if args.command == 'run':
+            result = report.run_levels(args.harness, args.seed, args.levels, args.box, args.out, say, hold=args.hold,
+                                       **options)
+            return {'pass': 0, 'fail': 1, 'invalid': 3}[result['outcome']]
         if args.command == 'find':
             report.find(args.harness, args.box, args.out, args.start, args.max, say=say, **options)
             finished = bool(climb.finished_find(report.results(args.out, size=args.size)))
