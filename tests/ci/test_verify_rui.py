@@ -485,6 +485,19 @@ class RecordingTest(RecordedRun):
         for after, expected in ((2, 4), (1, 2)):
             self.assertEqual(self.wait(after, "--marker", "ready", "--absent", "exclude")["gen"], expected)
 
+    def test_wait_reads_the_last_commit_when_the_terminal_exits_during_a_scan(self):
+        self.log.write_bytes(self.record(1, "open"))
+        reader = self.module["FrameReader"](self.term)
+
+        def received(frame):
+            if frame["screen"] == "open":
+                with self.log.open("ab") as log:
+                    log.write(self.record(2, "received"))
+                (self.term / "exit.json").write_text("{}")
+            return frame["screen"] == "received"
+
+        self.assertEqual(reader.wait(received, "reply", time.monotonic() + 5)["gen"], 2)
+
     def test_timeout_reports_last_complete_screen_and_rejects_malformed_complete_line(self):
         self.log.write_bytes(self.record(1, "last") + b'{"screen":')
         miss = self.wait(3, "--marker", "missing", "--timeout", "1", success=False)
@@ -568,6 +581,28 @@ class SubmissionTest(RecordedRun):
                                   (4, " ", 5), (4, "", 6), (4, "one\n\ntwo ", 7)):
             with self.subTest(after=after, draft=draft):
                 self.assertEqual(self.wait(after, "--draft", draft)["gen"], gen)
+
+    def test_empty_draft_skips_literal_at_home_and_hidden_caret(self):
+        for gen, visible, placeholder in ((1, True, False), (2, False, True), (3, True, True)):
+            self.append(self.log, {"gen": gen, "t_ns": gen, "cursor": [2, 1], "screen": COMPOSER,
+                                   "visible": visible, "placeholder": placeholder})
+        (self.term / "exit.json").write_text("{}")
+        self.assertEqual(self.wait(0, "--draft", "")["gen"], 3)
+
+    def test_draft_uses_normalized_text_and_terminal_cells_in_either_pane(self):
+        (self.term / "exit.json").write_text("{}")
+        for prefix, column in (("", 2), ("界" * 20 + "│", 43)):
+            for typed, drawn, width in (("abc", "abc", 3), ("🚀", "🚀", 2), ("é", "é", 1), ("e\u0301", "é", 1)):
+                with self.subTest(sidebar=bool(prefix), typed=typed):
+                    screen = "\n".join(prefix + row for row in drawn_composer([drawn]))
+                    self.log.unlink(missing_ok=True)
+                    for gen, shift in enumerate((-1, 1, 0), 1):
+                        self.append(self.log, {"gen": gen, "t_ns": gen, "screen": screen, "cursor": [column + width + shift, 1]})
+                    self.assertEqual(self.wait(0, "--draft", typed)["gen"], 3)
+                    self.assertEqual(self.wait(0, "--marker", typed)["gen"], 1)
+                    if typed != drawn:
+                        miss = self.wait(0, "--absent", typed, success=False)
+                        self.assertIn("exited before", miss.stderr)
 
     def test_submission_timeout_reports_newest_complete_screen_and_any_record_error(self):
         (self.term / "term.json").write_text(json.dumps({"session": "approve"}))
@@ -2368,6 +2403,7 @@ while True:
         for text in ("hello", "Seed history", "opened"):
             with self.subTest(text=text):
                 self.assertNotEqual(answer(text, 7, "realistic"), answer(text, 8, "realistic"))
+                self.assertIn("12345", answer(text, 12345, "realistic"))
         for mode in ("echo", "realistic"):
             rich = answer("rich answer", 1, mode)
             for marker in ("## What I changed", "1. `retry.zig`", "```zig", "| Case |", "https://example.com/"):
