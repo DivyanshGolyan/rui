@@ -2297,6 +2297,7 @@ fn runQueued(self: *Self, effects: view.Effects) EventResult {
             self.walk = .start(request);
             self.queue(.list);
         },
+        .continue_list => self.queue(.list),
         .read_host => |ticket| self.queueHost(ticket),
         .link => |link| self.runLink(link),
         .read_first_lines => |reads| self.queue(.{ .lines = reads }),
@@ -2343,7 +2344,12 @@ fn dispatch(self: *Self, jobs: enum { all, lent }) !void {
     const now = std.Io.Clock.Timestamp.now(self.init.io, .awake).raw.nanoseconds;
     const refresh = self.state.modelRefreshOpportunity(now, !self.commands.empty() or self.worker.thread != null);
     if (self.worker.thread != null) return;
-    const next: Job = self.commands.next(jobs == .lent) orelse if (refresh) |value|
+    const next: Job = while (self.commands.next(jobs == .lent)) |job| {
+        if (job != .list) break job;
+        var effects: view.Effects = .{};
+        if (self.state.admitListBatch(&effects)) break job;
+        _ = try self.runEffects(effects);
+    } else if (refresh) |value|
         .{ .models = .{ .refresh = value } }
     else if (view.lookupModel(&self.state, &self.models_menu, self.modelTarget())) |lookup|
         .{ .models = .{ .resolve = lookup } }
@@ -2521,9 +2527,7 @@ fn deliver(self: *Self, outcome: anyerror!void) !?Next {
         .list => {
             outcome catch return self.event(.{ .list = .failed });
             self.walk = answer.list.walk;
-            const page = answer.list.batch.page();
-            if (page.answer == null) self.queue(.list);
-            return self.event(.{ .list = .{ .page = page } });
+            return self.event(.{ .list = .{ .page = answer.list.batch.page() } });
         },
         .archived => |read| {
             outcome catch return self.event(.{ .archived = .{ .read = read, .page = null } });
@@ -4092,6 +4096,100 @@ test "a command queued during a walk runs before its next page" {
     try std.testing.expectEqual(2, ran_after);
     try std.testing.expectEqual(pages, Seen.now.lists);
     try std.testing.expectEqual(pages, view.Lines.count(&overview.state));
+}
+
+test "a Host change ends the old cursor and never shows pages from both Hosts together" {
+    const Script = struct {
+        const max_jobs = 20;
+        const End = enum { failed, last, more, rejected };
+        var ending: End = undefined;
+        var cursors: [max_jobs]u64 = undefined;
+
+        fn host(self: *Self) HostRead {
+            var read = fake_operations.host(self);
+            if (Seen.now.hosts == 2) return .{ .observation = .unavailable };
+            if (Seen.now.hosts > 2) read.observation.ready.facts.instance = @splat(2);
+            return read;
+        }
+
+        fn dial(_: *Self, _: client.Requests, instance: ?*const [16]u8) !Dialed {
+            return .{ .refused = if (instance != null and instance.?[0] == 1) .instance_changed else .no_line_route };
+        }
+
+        fn list(self: *Self, requests: client.Requests, cursor: protocol_reply.SessionListCursor, archive: protocol.SessionArchiveFilter, page: *protocol_reply.SessionListPage) !?protocol_reply.ReadFailure {
+            cursors[Seen.now.lists] = cursor.before;
+            _ = try fake_operations.list(self, requests, cursor, archive, page);
+            if (Seen.now.hosts >= 2) page.since.instance = @splat(2);
+            page.rows[0].read_version = page.since;
+            page.rows[0].label = try .from(if (cursor.before == 0 and Seen.now.hosts == 1) "Original" else "Replacement");
+            switch (cursor.before) {
+                0 => if (Seen.now.hosts == 1) {
+                    page.next = .{ .before = 9 };
+                } else {
+                    try page.rows[0].reference.set("bbbbbb");
+                    page.next = .{ .before = 3 };
+                },
+                9 => {
+                    if (ending == .rejected) try page.rows[0].reference.set("xxxxxx") else page.count = 0;
+                    page.next = .{ .before = 8 };
+                },
+                8 => switch (ending) {
+                    .failed, .rejected => return error.ConnectionRefused,
+                    .last => page.count = 0,
+                    .more => {
+                        page.count = 0;
+                        page.next = .{ .before = 7 };
+                    },
+                },
+                3 => try page.rows[0].reference.set("cccccc"),
+                else => {
+                    try page.rows[0].reference.set("xxxxxx");
+                    page.next = .{ .before = cursor.before - 1 };
+                },
+            }
+            return null;
+        }
+    };
+    for (std.enums.values(Script.End)) |ending| {
+        errdefer std.debug.print("old page {s}\n", .{@tagName(ending)});
+        Script.ending = ending;
+        var ops = fake_operations;
+        ops.host = Script.host;
+        ops.dial = Script.dial;
+        ops.list = Script.list;
+        var cancellation: client.Cancellation = .{};
+        const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, ops, &cancellation);
+        defer rig.close();
+        const overview = rig.overview;
+        _ = try overview.event(.{ .tick = test_now_s * 1000 });
+        for (0..Script.max_jobs) |_| {
+            overview.walk.budget_ns = 0;
+            try overview.dispatch(.all);
+            if (overview.worker.thread == null) break;
+            try rig.answered();
+            if (overview.job == .list) switch (Seen.now.lists) {
+                1 => _ = try overview.event(.{ .link = .lost }),
+                2 => _ = try overview.event(.{ .tick = view.testLinkDue(&overview.state) }),
+                else => {},
+            };
+            _ = try overview.complete();
+            if (overview.job == .host and Seen.now.hosts == 3) _ = try overview.event(.{ .tick = view.testLinkDue(&overview.state) });
+            try std.testing.expect(overview.state.find("xxxxxx".*) == null);
+            if (overview.job == .list) {
+                var shown = try rig.shown(106, 30);
+                defer shown.deinit();
+                const text = try shown.text();
+                errdefer std.debug.print("{s}\n", .{text});
+                const original = std.mem.indexOf(u8, text, "Original") != null;
+                const replacement = std.mem.indexOf(u8, text, "Replacement") != null;
+                try std.testing.expect(original != replacement);
+            }
+        }
+        try std.testing.expectEqualSlices(u64, if (ending == .rejected) &.{ 0, 9, 0, 3 } else &.{ 0, 9, 8, 0, 3 }, Script.cursors[0..Seen.now.lists]);
+        try std.testing.expect(overview.state.find("bbbbbb".*) != null);
+        try std.testing.expect(overview.state.find("cccccc".*) != null);
+        try std.testing.expectEqual(2, view.Lines.count(&overview.state));
+    }
 }
 
 test "a canonical Store failure in a listing ends the overview" {
@@ -5748,6 +5846,7 @@ test "Overview wheel retires on a tab round trip while the staged roster still c
     try Wheel.expectChat(rig, "m01023");
     _ = try overview.event(.{ .clicked = .{ .target = .archived } });
     _ = try overview.event(.{ .clicked = .{ .target = .sessions } });
+    try std.testing.expect(overview.commands.next(false).? == .list);
     _ = try overview.event(.{ .list = .{ .page = .{ .rows = &.{}, .answer = .{ .delta = .changed, .since = version } } } });
     try Wheel.deliverTick(rig);
     _ = try rig.settle();
