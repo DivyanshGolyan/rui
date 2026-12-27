@@ -9571,7 +9571,7 @@ const key_encodings = std.enums.EnumArray(keymap.Key, []const []const u8).init(.
     .ctrl_d = &.{ "\x04", "\x1b[100;5u", "\x1b[27;5;100~" },
     .ctrl_n = &.{ "\x0e", "\x1b[110;5u", "\x1b[27;5;110~" },
     .ctrl_r = &.{ "\x12", "\x1b[114;5u", "\x1b[27;5;114~" },
-    .ctrl_s = &.{ "\x13", "\x1b[115;5u", "\x1b[27;5;115~" },
+    .ctrl_s = &.{ "\x13", "\x1b[115;5u", "\x1b[27;5;115~", "\x1bs", "\x1b[115;3u", "\x1b[27;3;115~" },
     .ctrl_x = &.{ "\x18", "\x1b[120;5u", "\x1b[27;5;120~" },
     .alt_up = &.{ "\x1b[1;3A", "\x1b[1;3:1A" },
     .alt_down = &.{ "\x1b[1;3B", "\x1b[1;3:1B" },
@@ -11672,42 +11672,52 @@ fn cellOf(frame: *Shown, grapheme: []const u8) ?struct { col: u16, row: u16 } {
     return null;
 }
 
-test "search opens and closes by its button, Ctrl-S and Esc, from the list and from a chat" {
+test "search opens and closes from the list and chat, preserving the query on repeat and the draft on return" {
     const Leave = enum { button, escape };
-    const Enter = enum { button, ctrl_s };
-    for ([_]u16{ 46, 140 }) |width| for ([_]bool{ false, true }) |chat_open| for ([_]Leave{ .button, .escape }) |leave| for ([_]Enter{ .button, .ctrl_s }) |enter| {
-        errdefer std.debug.print("width={d} chat={} enter={s} leave={s}\n", .{ width, chat_open, @tagName(enter), @tagName(leave) });
-        const rig = try openListed();
-        defer rig.close();
-        const chat: vxfw.Text = .{ .text = "Chat" };
+    const shortcuts = [_]?[]const u8{ null, "\x13", "\x1bs", "\x1b[115;3u" };
+    for ([_]u16{ 46, 140 }) |width| for ([_]bool{ false, true }) |chat_open| for ([_]Leave{ .button, .escape }) |leave| for (shortcuts) |shortcut| {
+        errdefer std.debug.print("width={d} chat={} shortcut={x} leave={s}\n", .{ width, chat_open, shortcut orelse "button", @tagName(leave) });
+        const fixture = try EmptySessionOwner.create();
+        defer fixture.destroy();
+        const rig = fixture.rig;
+        _ = try fixture.resumeHistoricalEmpty();
         if (chat_open) {
-            rig.overview.root.session = chat.widget();
-            rig.overview.root.input.area = .main;
-        }
+            try std.testing.expect(try rig.press("unsnt\x1b[D\x1b[D") == null);
+        } else try fixture.leave();
         var start = try rig.shown(width, 24);
         const hidden = chat_open and width < Root.split_at;
         const button = cellOf(&start, "⌕");
         start.deinit();
         try std.testing.expectEqual(hidden, button == null);
-        if (hidden and enter == .button) continue;
-        switch (enter) {
-            .button => try std.testing.expect(try rig.click(button.?.col, button.?.row, width, 24) == null),
-            .ctrl_s => try std.testing.expect(try rig.press("\x13") == null),
-        }
+        if (shortcut) |bytes| {
+            try std.testing.expect(try rig.press(bytes) == null);
+        } else if (button) |at| {
+            try std.testing.expect(try rig.click(at.col, at.row, width, 24) == null);
+        } else continue;
         try std.testing.expect(rig.overview.search.presentation() != null);
         try std.testing.expect(rig.overview.root.input.listFocused());
-        var open = try rig.shown(width, 24);
+        try std.testing.expect(try rig.press("ac\x1b[D") == null);
+        if (shortcut) |bytes| try std.testing.expect(try rig.press(bytes) == null);
+        try std.testing.expect(try rig.press("b") == null);
+        try std.testing.expectEqualStrings("abc", rig.overview.search.presentation().?.query);
+        var open = try rig.shownTo(width, 24, rig.last_focus.?);
+        defer open.deinit();
         const close = cellOf(&open, "✕") orelse return error.NoCloseButton;
-        open.deinit();
+        try std.testing.expect(open.cursor() != null);
         if (button) |at| try std.testing.expectEqual(at, close);
         switch (leave) {
             .button => try std.testing.expect(try rig.click(close.col, close.row, width, 24) == null),
             .escape => try std.testing.expect(try rig.press("\x1b") == null),
         }
         try std.testing.expect(rig.overview.search.presentation() == null);
+        try std.testing.expectEqual(!chat_open, rig.overview.root.input.listFocused());
         var closed = try rig.shown(width, 24);
         defer closed.deinit();
         try std.testing.expectEqual(hidden, cellOf(&closed, "⌕") == null);
+        if (chat_open) {
+            try std.testing.expect(try rig.press("e") == null);
+            try std.testing.expectEqualStrings("unsent", fixture.frontend().input.composition().bytes);
+        }
     };
 }
 
