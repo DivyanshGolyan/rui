@@ -16,6 +16,7 @@ from unittest.mock import patch
 
 import h2.connection
 import h2.events
+import h2.settings
 
 import codex_h2_cases as codex_h2
 import os_semantics
@@ -97,6 +98,57 @@ class H2Peer:
 
 
 class StreamLifetimeTests(unittest.TestCase):
+    def test_matching_stream_numbers_have_independent_lifetimes(self):
+        with h2_fixture.Endpoint(None, 2, sse=True) as endpoint:
+            endpoint.models_release = threading.Event()
+            first, second = H2Peer(), H2Peer()
+
+            def holds():
+                return endpoint.held_posts(), endpoint.held_listings(b"/v1/models")
+
+            def overlap():
+                second.request(1, "second")
+                second.request(3)
+                yield
+                self.assertEqual(tuple(map(len, holds())), (2, 2))
+                second.client.reset_stream(1)
+                second.client.reset_stream(3)
+                yield
+                second.request(5, "sibling")
+                yield
+
+            def outer():
+                first.request(1, "first")
+                first.request(3)
+                yield
+                original = holds()
+                self.assertEqual(tuple(map(len, original)), (1, 1))
+                self.assertFalse(endpoint.held_listings(b"/api.json"))
+                second.run(endpoint, overlap())
+                self.assertEqual(holds(), original)
+
+            first.run(endpoint, outer())
+            self.assertEqual(second.ended, [5])
+            self.assertEqual(holds(), (set(), set()))
+            self.assertEqual(len(endpoint.streams), 3)
+            self.assertEqual(len(endpoint.request_headers), 5)
+
+    def test_reset_in_the_same_read_as_the_last_arrival_cancels_only_its_own_reply(self):
+        with h2_fixture.Endpoint(None, 2, sse=True) as endpoint:
+            peer = H2Peer()
+
+            def exchange():
+                peer.request(1, "target")
+                yield
+                peer.request(3, "sibling")
+                peer.client.reset_stream(1)
+                yield
+
+            peer.run(endpoint, exchange())
+            self.assertEqual(peer.ended, [3])
+            self.assertEqual(endpoint.resets, [1])
+            self.assertNotIn(1, peer.received)
+
     def test_reset_spares_the_next_request_and_keeps_received_history(self):
         for phase in ("upload", "listing", "cohort", "prefix", "before flow release", "during flow"):
             with self.subTest(phase=phase), h2_fixture.Endpoint(
@@ -110,12 +162,16 @@ class StreamLifetimeTests(unittest.TestCase):
                     text = "flow" if "flow" in phase else "target"
                     peer.request(1, None if phase == "listing" else text, complete=phase != "upload")
                     yield
+                    if phase in ("cohort", "prefix"):
+                        self.assertEqual(len(endpoint.held_posts()), 1)
                     if phase == "during flow":
                         endpoint.flow_release.set()
                         peer.client.ping(b"continue")
                         yield
                     peer.client.reset_stream(1)
                     yield
+                    self.assertFalse(endpoint.held_posts())
+                    self.assertFalse(endpoint.held_listings(b"/v1/models"))
                     endpoint.models_release.set()
                     endpoint.flow_release.set()
                     if endpoint.release is not None:
@@ -134,6 +190,24 @@ class StreamLifetimeTests(unittest.TestCase):
                     self.assertTrue(peer.received[1])
                 else:
                     self.assertNotIn(1, peer.received)
+
+    def test_release_preserves_the_unsent_part_of_a_flow_controlled_prefix(self):
+        with h2_fixture.Endpoint(None, 1, sse=True, held=True) as endpoint:
+            endpoint.held_bytes = 16
+            peer = H2Peer()
+            peer.client.update_settings({h2.settings.SettingCodes.INITIAL_WINDOW_SIZE: 8})
+
+            def exchange():
+                peer.request(1, "target")
+                yield
+                self.assertEqual(len(peer.received[1]), 8)
+                endpoint.release.set()
+                peer.client.increment_flow_control_window(65535, 1)
+                yield
+
+            peer.run(endpoint, exchange())
+            self.assertEqual(peer.ended, [1])
+            self.assertEqual(len(peer.received[1]), endpoint.offered_bytes)
 
     def test_flow_success_follows_the_final_socket_write(self):
         with h2_fixture.Endpoint(None, 1, sse=True, flow_probe=True) as endpoint:

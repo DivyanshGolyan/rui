@@ -169,8 +169,18 @@ def admit(ready, store, configuration, start, stop):
 
 def held_exactly(endpoint, count):
     host_process.wait_for(lambda: len(endpoint.streams) >= count, f"{count} model requests held open", timeout=120)
-    held = len(endpoint.streams)
-    assert held == count, f"{held} model requests held, expected exactly {count}"
+    held = endpoint.held_posts()
+    received = len(endpoint.streams)
+    assert received == len(held) == count, f"{received} model requests received, {len(held)} held, expected exactly {count}"
+    return held
+
+
+@contextlib.contextmanager
+def stable_requests(observe, description):
+    before = observe()
+    assert before, f"no {description} held open"
+    yield
+    assert observe() == before, f"{description} changed during the memory reading"
 
 
 @contextlib.contextmanager
@@ -180,15 +190,13 @@ def ramp(binary, root, store) -> Iterator[Ramp]:
     with served(endpoint, codex_args(binary, root, store, endpoint, RAMP_TO),
                 required_fields={"execution": "enabled"}) as (host, ready):
         configuration = h2_fixture.codex_wait_configuration(root)
-        admit(ready, store, configuration, 0, RAMP_FROM)
-        held_exactly(endpoint, RAMP_FROM)
-        at_from = steady(host.pid, "Private_Dirty")
-        held_exactly(endpoint, RAMP_FROM)
-        admit(ready, store, configuration, RAMP_FROM, RAMP_TO)
-        held_exactly(endpoint, RAMP_TO)
-        at_to = steady(host.pid, "Private_Dirty")
-        held_exactly(endpoint, RAMP_TO)
-        yield Ramp(at_from, at_to)
+
+        def sample(start, stop):
+            admit(ready, store, configuration, start, stop)
+            with stable_requests(lambda: held_exactly(endpoint, stop), "model requests"):
+                return steady(host.pid, "Private_Dirty")
+
+        yield Ramp(sample(0, RAMP_FROM), sample(RAMP_FROM, RAMP_TO))
 
 
 @contextlib.contextmanager
@@ -199,9 +207,11 @@ def model_listing(binary, root, store):
                    **os_semantics.system_trust(root / "cert.pem")}
     with served(endpoint, [binary, "host", "serve", "--store", store, "--set", 'providers={"openai":{}}',
                            "--set", f"providers.openai.endpoint=https://localhost:{endpoint.server_address[1]}/v1/responses", "--test-call-ceiling", str(PUBLISH_AGENTS)], env=environment) as (host, _):
-        host_process.wait_for(lambda: any(headers[b":path"] == b"/v1/models" for headers in list(endpoint.request_headers)),
-                              "the OpenAI model listing held open", timeout=10)
-        yield host.pid
+        path = b"/v1/models"
+        host_process.wait_for(lambda: any(headers[b":path"] == path for headers in list(endpoint.request_headers)),
+                              "the OpenAI model listing", timeout=10)
+        with stable_requests(lambda: endpoint.held_listings(path), "OpenAI model listing"):
+            yield host.pid
 
 
 @contextlib.contextmanager
