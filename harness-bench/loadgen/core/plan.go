@@ -112,7 +112,7 @@ func LoadPlan(dir string) (*Plan, error) {
 
 	sum := sha256.New()
 	sum.Write(planBytes)
-	b := &builder{count: hdr.Agents, v2: hdr.Version == 2, levels: hdr.Mode == "levels", prompts: map[string]bool{}, proofs: map[string]bool{}}
+	b := &builder{count: hdr.Agents, v2: hdr.Version == 2, levels: hdr.Mode == "levels", prompts: map[promptKey]bool{}, proofs: map[string]bool{}}
 	r := bufio.NewReader(io.TeeReader(f, sum))
 	for n := 1; ; n++ {
 		line, err := r.ReadBytes('\n')
@@ -271,7 +271,7 @@ type builder struct {
 	v2      bool
 	levels  bool
 	agents  [][]Step
-	prompts map[string]bool
+	prompts map[promptKey]bool
 	proofs  map[string]bool
 }
 
@@ -455,13 +455,14 @@ func (b *builder) prompt(s *Step, r *rawRow) error {
 		}
 		return nil
 	}
-	if r.Prompt == nil || *r.Prompt == "" {
+	if r.Prompt == nil || trimPrompt(*r.Prompt) == "" {
 		return errors.New("prompt is required on call 0")
 	}
-	if b.prompts[firstLine(*r.Prompt)] {
+	key := firstLine(*r.Prompt)
+	if b.prompts[key] {
 		return fmt.Errorf("duplicate prompt on agent %d turn %d", s.Agent, s.Turn)
 	}
-	b.prompts[firstLine(*r.Prompt)] = true
+	b.prompts[key] = true
 	s.Prompt = *r.Prompt
 	return nil
 }
