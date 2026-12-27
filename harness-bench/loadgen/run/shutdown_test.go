@@ -334,48 +334,57 @@ func TestRejectedLineTiming(t *testing.T) {
 	}
 }
 
+func readAcrossSeal(t *testing.T, d *driver, body string, sealFirst bool) *httptest.ResponseRecorder {
+	t.Helper()
+	d.phase = "drained"
+	d.sampler = startSampler(2)
+	d.sampler.finish()
+	reader, writer := io.Pipe()
+	r := httptest.NewRequest(http.MethodPost, d.url, reader)
+	w := httptest.NewRecorder()
+	served := make(chan struct{})
+	go func() { d.serveCall(w, r); close(served) }()
+	if _, err := io.WriteString(writer, body[:1]); err != nil {
+		t.Fatal(err)
+	}
+	if sealFirst {
+		d.control(ctlMsg{Type: "seal"})
+	}
+	if _, err := io.WriteString(writer, body[1:]); err != nil {
+		t.Fatal(err)
+	}
+	writer.Close()
+	<-served
+	if !sealFirst {
+		d.post(ctlMsg{Type: "seal"})
+	}
+	return w
+}
+
 func TestSealCountsAdmittedAuxiliaryCalls(t *testing.T) {
+	const body = `{"model":"small"}`
 	for _, sealFirst := range []bool{false, true} {
-		for _, over := range []bool{false, true} {
-			t.Run(fmt.Sprintf("sealFirst=%t/over=%t", sealFirst, over), func(t *testing.T) {
+		for _, count := range []int{3, 4} {
+			t.Run(fmt.Sprintf("sealFirst=%t/calls=%d", sealFirst, count), func(t *testing.T) {
 				d := shutdownDriver(t, false)
-				d.phase = "drained"
-				d.sampler = startSampler(2)
-				d.prof.Aux = []core.Aux{{Name: "title", Match: core.AuxMatch{Path: "/responses", Model: "small"}, MaxPerAgent: 1, ReplyText: "Test title"}}
-				const body = `{"model":"small"}`
-				count := 1
-				if over {
-					for range 3 {
-						d.serveCall(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, d.url, strings.NewReader(body)))
-						count++
-					}
+				d.prof.Aux = []core.Aux{{
+					Name: "title", Match: core.AuxMatch{Path: "/responses", Model: "small"},
+					MaxPerAgent: 1, ReplyText: "Test title",
+				}}
+				for range count - 1 {
+					d.serveCall(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, d.url, strings.NewReader(body)))
 				}
-				reader, writer := io.Pipe()
-				r := httptest.NewRequest(http.MethodPost, d.url, reader)
-				w := httptest.NewRecorder()
-				served := make(chan struct{})
-				go func() { d.serveCall(w, r); close(served) }()
-				if _, err := io.WriteString(writer, body[:1]); err != nil {
-					t.Fatal(err)
-				}
-				if sealFirst {
-					d.control(ctlMsg{Type: "seal"})
-				}
-				if _, err := io.WriteString(writer, body[1:]); err != nil {
-					t.Fatal(err)
-				}
-				writer.Close()
-				<-served
-				if !sealFirst {
-					d.post(ctlMsg{Type: "seal"})
-				}
+				w := readAcrossSeal(t, d, body, sealFirst)
 				code := d.loop()
 				run := readRun(t, d.out)
 				rows := readRows[auxRow](t, filepath.Join(d.out, "aux.ndjson"))
-				if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "Test title") || run.Calls != 0 || run.AuxCalls != count || len(rows) != count || rows[count-1].RequestBytes != len(body) {
-					t.Errorf("response %d %q, calls %d, aux %d, rows %+v", w.Code, w.Body.String(), run.Calls, run.AuxCalls, rows)
+				if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "Test title") {
+					t.Errorf("response %d %q", w.Code, w.Body.String())
 				}
-				if over {
+				if run.Calls != 0 || run.AuxCalls != count || len(rows) != count || rows[count-1].RequestBytes != len(body) {
+					t.Errorf("calls %d, aux %d, rows %+v", run.Calls, run.AuxCalls, rows)
+				}
+				if count > 3 {
 					if code != 1 || run.Failure == nil || !strings.Contains(run.Failure.Reason, `aux "title" called more than 3 times`) {
 						t.Errorf("expected quota failure, exit %d, control %s", code, d.stdout)
 					}
@@ -383,6 +392,18 @@ func TestSealCountsAdmittedAuxiliaryCalls(t *testing.T) {
 					t.Errorf("exit %d, control %s", code, d.stdout)
 				}
 			})
+		}
+	}
+}
+
+func TestSealKeepsAdmittedRequestFailures(t *testing.T) {
+	for _, body := range []string{`{!`, `{"input":[{"role":"user","content":"unknown"}]}`} {
+		d := shutdownDriver(t, false)
+		readAcrossSeal(t, d, body, true)
+		code := d.loop()
+		run := readRun(t, d.out)
+		if code != 1 || run.Failure == nil || run.Failure.Phase != "request" || run.Calls != 0 || !strings.Contains(run.Failure.Reason, "body sha256=") {
+			t.Errorf("body %q, exit %d, control %s", body, code, d.stdout)
 		}
 	}
 }
