@@ -673,6 +673,7 @@ type userOut struct {
 }
 
 type runOut struct {
+	EndNs  int64 `json:"end_ns"`
 	Levels []struct {
 		Rows string `json:"rows"`
 	} `json:"levels"`

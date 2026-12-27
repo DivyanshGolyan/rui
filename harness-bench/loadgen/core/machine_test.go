@@ -699,6 +699,40 @@ func TestMachineTurnEndsAtSettlement(t *testing.T) {
 	}
 }
 
+func TestMachineDrainChecksEachTurnCompletion(t *testing.T) {
+	const stop = 4800 * ms
+	const limit = stop + 50*ms
+	accepted := Accepted{Turn: 1, Now: stop + 1}
+	sent := Sent{ResponseID: "r2", Now: limit}
+	settled := Settled{Turn: 1, Now: limit}
+	expired := Fail{Failure{Phase: "drain", Reason: "drain deadline"}}
+	for _, tc := range []struct {
+		name       string
+		before     []Event
+		completion Event
+		want       Effect
+	}{
+		{"send before acceptance", nil, Sent{ResponseID: "r2", Now: limit + 1}, expired},
+		{"settlement before acceptance", []Event{sent}, Settled{Turn: 1, Now: limit + 1}, expired},
+		{"settlement before send", nil, Settled{Turn: 1, Now: limit + 1}, expired},
+		{"acceptance before send", nil, Accepted{Turn: 1, Now: limit + 1}, expired},
+		{"accepted last at limit", []Event{sent, settled}, Accepted{Turn: 1, Now: limit}, Drained{At: limit}},
+		{"send last at limit", []Event{settled, accepted}, sent, Drained{At: limit}},
+		{"settlement last at limit", []Event{accepted, sent}, settled, Drained{At: limit}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := joinedAgent(t, 0)
+			r.m.Step(Tick{Now: 2600 * ms})
+			r.expect(Stop{Now: stop})
+			r.request("a1", stop)
+			for _, ev := range tc.before {
+				r.expect(ev)
+			}
+			r.expect(tc.completion, tc.want)
+		})
+	}
+}
+
 func TestMachineSettlementFailures(t *testing.T) {
 	answer := []Event{Accepted{Agent: 0, Turn: 0, Now: 1005}, req("one", 1010), Sent{ResponseID: "r1", Now: 1020}}
 	settled := Settled{Agent: 0, Turn: 0, Now: 1030}

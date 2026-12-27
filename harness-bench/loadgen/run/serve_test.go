@@ -20,6 +20,7 @@ const cancelled = "stream cancelled by the harness"
 
 type flakyFlusher struct {
 	deadline      time.Time
+	setDeadline   func(time.Time) error
 	header        http.Header
 	body          bytes.Buffer
 	pending       []byte
@@ -32,6 +33,11 @@ type flakyFlusher struct {
 }
 
 func (w *flakyFlusher) SetWriteDeadline(deadline time.Time) error {
+	if w.setDeadline != nil {
+		if err := w.setDeadline(deadline); err != nil {
+			return err
+		}
+	}
 	w.deadline = deadline
 	return nil
 }
