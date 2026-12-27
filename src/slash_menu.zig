@@ -1,6 +1,7 @@
 const std = @import("std");
 const commands = @import("slash_commands.zig");
 const skills = @import("skill_completion.zig");
+const Refusal = @import("keymap.zig").Refusal;
 
 pub const Pick = commands.Shown.Pick;
 pub const Source = union(enum) {
@@ -28,10 +29,15 @@ pub const Tab = struct {
     }
 };
 
-pub fn rowTaken(offered: ?Accepted, rejected: bool) ?Accepted {
-    if (rejected) return null;
-    return offered;
-}
+pub const Row = union(enum) {
+    accepted: Accepted,
+    refused: Refusal,
+
+    pub fn resolve(offered: ?Accepted, rejected: ?Refusal) ?Row {
+        const value = offered orelse return null;
+        return if (rejected) |why| .{ .refused = why } else .{ .accepted = value };
+    }
+};
 
 const Word = struct {
     slash: usize,
@@ -887,14 +893,17 @@ test "Tab takes a drawn row only when the menu takes it, the draft holds somethi
     };
 }
 
-test "a rejected draft takes no drawn row with Enter or a pick, and an accepted one takes what the menu accepts" {
+test "only a current row can take the draft or report its refusal" {
     var held: MenuTest = undefined;
     held.init(.drawn);
-    const drawn = held.menu.drawnPick().?;
-    for ([_]How{ .enter, .{ .pick = drawn } }) |how| for ([_]bool{ false, true }) |rejected| {
-        errdefer std.debug.print("how={s} rejected={}\n", .{ @tagName(how), rejected });
-        const want = if (rejected) null else held.menu.accepting(held.source, how);
-        try std.testing.expect(rejected or want != null);
-        try std.testing.expectEqual(want, rowTaken(held.menu.accepting(held.source, how), rejected));
-    };
+    const pick = held.menu.drawnPick().?;
+    for ([_]How{ .enter, .{ .pick = pick } }) |how| {
+        const offer = held.menu.accepting(held.source, how);
+        try std.testing.expectEqual(pick, Row.resolve(offer, null).?.accepted.pick);
+        try std.testing.expectEqual(.invalid, Row.resolve(offer, .invalid).?.refused);
+    }
+    held.source = held.draft("Use /rev", "Use /rev".len, 8);
+    const stale = held.menu.accepting(held.source, .{ .pick = pick });
+    try std.testing.expectEqual(null, Row.resolve(stale, null));
+    try std.testing.expectEqual(null, Row.resolve(stale, .invalid));
 }

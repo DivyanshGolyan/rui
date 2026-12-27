@@ -88,6 +88,7 @@ pub const Intent = enum { up, down, left, right, escape, next, previous, delete_
 pub const Key = union(enum) {
     intent: Intent,
     enter,
+    pick,
     host_start,
     text,
     backspace,
@@ -142,7 +143,7 @@ pub const Facts = struct {
     settled: bool = false,
     clear_armed: bool = false,
     host_startable: bool = false,
-    shown_row: bool = false,
+    row: ?slash_menu.Row = null,
     refreshing: bool = false,
     first_pending: bool = false,
     image_attached: bool = false,
@@ -244,7 +245,7 @@ pub const Take = union(enum) {
     needs_decision,
     consent_draft,
     paste_image,
-    take_row,
+    take_row: slash_menu.Row,
     back_to_list,
     drop_image,
     tile_enter,
@@ -255,7 +256,7 @@ pub const Take = union(enum) {
 
 fn tileRoute(focus: *const @import("app_input.zig").State, facts: Facts, input: Input) ?Take {
     const tiles = facts.tiles orelse return null;
-    if (input.pasted or focus.field != .input or facts.first_pending or facts.shown_row or tiles.menu_pick) return null;
+    if (input.pasted or focus.field != .input or facts.first_pending or facts.row != null or tiles.menu_pick) return null;
     if (tiles.selected) |at| {
         const key: image_tiles.Key = switch (input.key) {
             .intent => |intent| switch (intent) {
@@ -275,10 +276,11 @@ fn tileRoute(focus: *const @import("app_input.zig").State, facts: Facts, input: 
 }
 
 pub fn step(state: State, facts: Facts, input: Input) Take {
+    if (input.key == .pick and (facts.row == null or facts.refreshing or facts.pasting or input.pasted or state.consent != null)) return .ignored;
     if (facts.tools_open and input.pasted) return .ignored;
     if (facts.quote_held and input.key == .intent and input.key.intent == .escape) return .quote_ended;
     if (facts.tools_open) switch (input.key) {
-        .paste_start, .paste_end => return .ignored,
+        .pick, .paste_start, .paste_end => return .ignored,
         .enter => return .{ .list = .enter },
         .intent => |intent| if (intent != .next) return .{ .list = switch (intent) {
             .up => .up,
@@ -295,29 +297,30 @@ pub fn step(state: State, facts: Facts, input: Input) Take {
     };
     if (!facts.info_open and facts.choice != .closed and input.closes()) return .close_choice;
     if (facts.info_open or facts.choice == .shown) {
+        if (input.key == .pick) return .ignored;
         if (action) |name| if (panelAction(name)) |panel| return input.screenAction(panel, facts);
         if (input.closes()) return if (facts.info_choice) .cancel_panel_choice else .close_info;
         return .panel;
     }
-    if (facts.refreshing and !input.pasted and state.focus.field == .input and state.consent == null and
-        (input.key == .enter or (input.key == .intent and input.key.intent == .next))) return .ignored;
-    if (input.key == .intent and input.key.intent == .next and !input.pasted and state.focus.field == .input and (slash_menu.Tab{ .row = facts.shown_row, .typed = facts.text_typed, .asking = state.consent != null }).takes()) return .take_row;
-    const tab_reverse: ?bool = if (input.key == .intent) switch (input.key.intent) {
-        .next => false,
-        .previous => true,
-        else => null,
-    } else null;
-    if (!input.pasted) if (tab_reverse) |reverse| {
-        _ = @import("app_input.zig").step(state.focus, .{}, .{ .footer_tab = .{ .has_effort = facts.has_effort, .reverse = reverse } });
-        _ = state.footer.update(.drop);
-        return .taken;
-    };
     if (!input.pasted and input.key == .undo and !state.focus.draftFocused()) return .taken;
     if (feedRoute(state.focus, input)) |take| return take;
     switch (footer(state.footer, state.focus, .{ .has_effort = facts.has_effort, .opens = !facts.info_open and !facts.saving }, footerKey(input))) {
         .open_choice => return .open_choice,
         .taken => return .taken,
         .forward => {},
+    }
+    if (!input.pasted) {
+        const tab = state.focus.field == .input and input.key == .intent and input.key.intent == .next;
+        const confirm = input.key == .enter or input.key == .pick;
+        if (facts.refreshing and state.consent == null and (tab or confirm)) return .ignored;
+        if (facts.row) |row| {
+            const completion: slash_menu.Tab = .{ .row = row == .accepted, .typed = facts.text_typed, .asking = state.consent != null };
+            if ((confirm and state.consent == null) or (tab and completion.takes())) return .{ .take_row = row };
+        }
+        if (input.key == .intent and (input.key.intent == .next or input.key.intent == .previous)) {
+            _ = @import("app_input.zig").step(state.focus, .{}, .{ .footer_tab = .{ .has_effort = facts.has_effort, .reverse = input.key.intent == .previous } });
+            return .taken;
+        }
     }
     if (input.key == .host_start and !input.pasted and facts.draft_empty and facts.host_startable) return .start_host;
     if (state.consent == null or state.consent.?.row == .draft) {
@@ -341,7 +344,6 @@ pub fn step(state: State, facts: Facts, input: Input) Take {
     if (!input.pasted and input.key == .paste_image and state.focus.field == .input) return .paste_image;
     const draft_key: @import("app_input.zig").DraftKey = if (input.key == .intent and input.key.intent == .left and state.focus.field == .input) .left else .other;
     if (!input.pasted and @import("app_input.zig").draftKey(facts.caret_at_start, draft_key) == .list) return .back_to_list;
-    if (input.key == .enter and !input.pasted and facts.shown_row) return .take_row;
     if (input.key == .backspace and !input.pasted and facts.image_attached and facts.caret_at_start and facts.insertable) return .drop_image;
     return .{ .edit = .{ .send = facts.send.allowed() } };
 }
@@ -355,7 +357,7 @@ pub fn rowKey(input: Input) ActionConsent.RowKey {
         .intent => |intent| if (intent == .left or intent == .right) .arrows else .other,
         .text, .host_start => .printable,
         .paste_start => .paste_open,
-        .backspace, .delete, .other, .paste_end, .paste_image, .undo => .other,
+        .pick, .backspace, .delete, .other, .paste_end, .paste_image, .undo => .other,
     };
 }
 
@@ -537,6 +539,8 @@ fn namedKey(intent: Intent, action: ?Action) Input {
     return .{ .key = .{ .intent = intent }, .action = action };
 }
 
+const drawn_row: slash_menu.Row = .{ .accepted = .{ .pick = .{ .revision = 7, .source = 1, .index = 2 } } };
+
 test "every key Root hands the Session means one thing in each Session state" {
     const Setup = enum { plain, selector, draft_row, footer_focused, choice_shown, choice_pending, info_open, info_choice, host_held, opening, preparing, command_active, submitting, shown_row };
     const Pressed = enum { printable, pasted_printable, enter, pasted_enter, escape, ctrl_c, ctrl_d, left, right, tab, shift_tab, host_start, paste_start, paste_end };
@@ -563,7 +567,7 @@ test "every key Root hands the Session means one thing in each Session state" {
         .{ .setups = &sends, .keys = &(edits ++ [_]Pressed{.host_start}), .take = send },
         .{ .setups = &held, .keys = &edits, .take = hold },
         .{ .setups = &.{ .plain, .choice_pending }, .keys = &.{.enter}, .take = send },
-        .{ .setups = &.{.shown_row}, .keys = &.{ .enter, .tab }, .take = .take_row },
+        .{ .setups = &.{.shown_row}, .keys = &.{ .enter, .tab }, .take = .{ .take_row = drawn_row } },
         .{ .setups = &held, .keys = &.{.enter}, .take = hold },
         .{ .setups = &.{ .plain, .shown_row }, .keys = &closing, .take = send },
         .{ .setups = &held, .keys = &closing, .take = hold },
@@ -633,7 +637,7 @@ test "every key Root hands the Session means one thing in each Session state" {
                 .text_typed = setup == .shown_row,
                 .caret_at_start = setup != .shown_row,
                 .host_startable = setup == .host_held,
-                .shown_row = setup == .shown_row,
+                .row = if (setup == .shown_row) drawn_row else null,
                 .send = .{
                     .host_held = setup == .host_held,
                     .opening = setup == .opening,
@@ -775,9 +779,9 @@ test "drawn slash Tab acceptance preserves modal consent paste and footer focus 
         after: session_chrome.FooterFocus,
     };
     for ([_]Case{
-        .{ .expected = .take_row, .after = .input },
+        .{ .expected = .{ .take_row = drawn_row }, .after = .input },
         .{ .empty = true, .expected = .taken, .after = .model },
-        .{ .choice = .pending, .expected = .take_row, .after = .input },
+        .{ .choice = .pending, .expected = .{ .take_row = drawn_row }, .after = .input },
         .{ .focus = .model, .expected = .taken, .after = .effort },
         .{ .focus = .effort, .expected = .taken, .after = .feed },
         .{ .info = true, .expected = .panel, .after = .input },
@@ -798,9 +802,31 @@ test "drawn slash Tab acceptance preserves modal consent paste and footer focus 
             .text_typed = !case.empty,
             .choice = case.choice,
             .has_effort = true,
-            .shown_row = true,
+            .row = drawn_row,
         }, .{ .key = case.key, .pasted = case.pasted }));
         try std.testing.expectEqual(case.after, focus_owner.field);
+    }
+}
+
+test "a palette pick takes only a live row and never activates the keyboard owner" {
+    const Case = struct { facts: Facts, asking: bool = false, expected: Take = .ignored };
+    for ([_]Case{
+        .{ .facts = .{} },
+        .{ .facts = .{ .row = drawn_row, .refreshing = true } },
+        .{ .facts = .{ .row = drawn_row, .pasting = true } },
+        .{ .facts = .{ .row = drawn_row, .tools_open = true } },
+        .{ .facts = .{ .row = drawn_row, .info_open = true } },
+        .{ .facts = .{ .row = drawn_row, .choice = .shown } },
+        .{ .facts = .{ .row = drawn_row }, .asking = true },
+        .{ .facts = .{ .row = drawn_row, .first_pending = true }, .expected = .busy },
+        .{ .facts = .{ .row = drawn_row }, .expected = .{ .take_row = drawn_row } },
+    }) |case| {
+        var focus: @import("app_input.zig").State = .{ .field = .feed };
+        var footer_state: session_chrome.Footer = .{};
+        var consent: ActionConsent = .{};
+        consent.apply(.{ .adopt = 17 });
+        const state: State = .{ .footer = &footer_state, .focus = &focus, .consent = if (case.asking) &consent else null };
+        try std.testing.expectEqual(case.expected, step(state, case.facts, .{ .key = .pick }));
     }
 }
 
@@ -884,7 +910,12 @@ test "a held Host starts on its key only from an empty draft, and a typed draft 
 }
 
 test "a footer choice waiting to open is dropped by the next key, Escape doing nothing more, and a click opens one only when nothing covers the chat and no save runs" {
-    const Case = struct { input: Input, take: Take, focus: session_chrome.FooterFocus = .input };
+    const Case = struct {
+        input: Input,
+        take: Take,
+        focus: session_chrome.FooterFocus = .input,
+        menu: enum { none, drawn, refreshing } = .none,
+    };
     const send: Take = .{ .edit = .{ .send = true } };
     const cases = [_]Case{
         .{ .input = .{ .key = .text }, .take = send },
@@ -895,14 +926,26 @@ test "a footer choice waiting to open is dropped by the next key, Escape doing n
         .{ .input = namedKey(.right, null), .take = send },
         .{ .input = namedKey(.next, null), .take = .taken, .focus = .model },
         .{ .input = namedKey(.previous, null), .take = .taken, .focus = .feed },
+        .{ .input = namedKey(.next, null), .menu = .drawn, .take = .{ .take_row = drawn_row } },
+        .{ .input = .{ .key = .enter }, .menu = .drawn, .take = .{ .take_row = drawn_row } },
+        .{ .input = .{ .key = .pick }, .menu = .drawn, .take = .{ .take_row = drawn_row } },
+        .{ .input = namedKey(.next, null), .menu = .refreshing, .take = .ignored },
+        .{ .input = .{ .key = .enter }, .menu = .refreshing, .take = .ignored },
     };
     for (cases) |case| {
         var focus: @import("app_input.zig").State = .{ .field = .input };
-        var footer_state: session_chrome.Footer = .{ .pending = .model };
-        const take = step(.{ .footer = &footer_state, .focus = &focus }, .{ .has_effort = true }, case.input);
+        var footer_state: session_chrome.Footer = .{};
+        _ = footer_state.step(&focus, true, .{ .click = .model });
+        const take = step(.{ .footer = &footer_state, .focus = &focus }, .{
+            .has_effort = true,
+            .draft_empty = case.menu == .none,
+            .text_typed = case.menu != .none,
+            .row = if (case.menu == .drawn) drawn_row else null,
+            .refreshing = case.menu == .refreshing,
+        }, case.input);
         try std.testing.expectEqual(case.take, take);
         try std.testing.expectEqual(case.focus, focus.field);
-        try std.testing.expectEqual(@as(?session_chrome.FooterField, null), footer_state.pending);
+        try std.testing.expectEqual(null, footer_state.update(.{ .settle = .{ .info_read = true, .busy = false, .models_ready = true } }));
     }
     for ([_]bool{ true, false }) |opens| {
         var focus: @import("app_input.zig").State = .{ .field = .input };
@@ -953,7 +996,7 @@ test "Tab takes a drawn row only over typed text, and an image alone in the draf
     for ([_]bool{ false, true }) |text| {
         var focus_owner: @import("app_input.zig").State = .{ .field = .input };
         var footer_state: session_chrome.Footer = .{};
-        const facts: Facts = .{ .draft_empty = false, .text_typed = text, .shown_row = true, .has_effort = true };
+        const facts: Facts = .{ .draft_empty = false, .text_typed = text, .row = drawn_row, .has_effort = true };
         const take = step(.{ .footer = &footer_state, .focus = &focus_owner, .consent = null }, facts, namedKey(.next, null));
         try std.testing.expectEqual(text, take == .take_row);
     }

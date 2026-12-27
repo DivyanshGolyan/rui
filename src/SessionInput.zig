@@ -329,8 +329,12 @@ test "Ctrl-J inserts at the caret without submitting, in every encoding" {
     }
 }
 
+pub fn refuse(self: *Self, why: keymap.Refusal) void {
+    if (why.endsLine()) self.clear();
+}
+
 fn accept(self: *Self, comptime Action: type, outcome: keymap.Outcome(Action), admits: Admits) Event(Action) {
-    if (outcome == .refused and outcome.refused.endsLine()) self.clear();
+    if (outcome == .refused) self.refuse(outcome.refused);
     if (outcome != .submit) return .{ .editor = outcome };
     const bytes = self.composition().bytes;
     if (self.draftEmpty()) return .{ .editor = outcome };
