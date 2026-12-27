@@ -1,5 +1,4 @@
 from contextlib import contextmanager
-import itertools
 import os
 import pathlib
 import select
@@ -8,7 +7,6 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest import mock
 
 import case_deadline
 
@@ -115,7 +113,8 @@ os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
     @unittest.skipUnless(sys.platform == "linux", "Linux reports an exited main thread as a zombie")
     def test_cleanup_stops_a_worker_whose_main_thread_has_exited(self):
         with self.ready_group(THREADED_CASE) as (leader, pid):
-            wait_for(lambda: process_state(pid), "main thread exit", ready=lambda state: state and state.startswith("Z"))
+            wait_for(lambda: process_state(pid), "main thread exit",
+                     ready=lambda state: state and state.startswith("Z"))
             leader.stdin.write(b"x")
             leader.stdin.flush()
             self.assertTrue(select.select([leader.stdout], [], [], 30)[0], "worker reply")
@@ -124,15 +123,23 @@ os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
             self.assert_retired(leader, pid)
 
     def test_successful_escalation_preserves_a_failed_term_observation(self):
-        for error in (subprocess.TimeoutExpired("ps", 1), subprocess.CalledProcessError(7, "ps")):
-            with self.subTest(error=error), self.ready_group(CASE, "SIG_IGN") as (leader, pid):
-                with mock.patch.object(subprocess, "run", wraps=subprocess.run) as observe:
-                    observe.side_effect = itertools.chain([error], itertools.repeat(mock.DEFAULT))
-                    failures = case_deadline.stop_group(leader, term_grace=1)
-                self.assert_retired(leader, pid)
-                self.assertEqual(len(failures), 1, failures)
-                self.assertIn("SIGTERM", failures[0])
-                self.assertIn(str(error), failures[0])
+        with tempfile.TemporaryDirectory() as directory:
+            ps = pathlib.Path(directory) / "ps"
+            os.mkfifo(ps.with_suffix(".fifo"))
+            search = os.environ["PATH"]
+            for command, error in (('read line < "$0.fifo"', "timed out"), ("exit 7", "exit status 7")):
+                with self.subTest(error=error), self.ready_group(CASE, "SIG_IGN") as (leader, pid):
+                    ps.write_text(f'#!/bin/sh\nrm "$0"\n{command}\n')
+                    ps.chmod(0o700)
+                    os.environ["PATH"] = f"{directory}{os.pathsep}{search}"
+                    try:
+                        failures = case_deadline.stop_group(leader, term_grace=1)
+                    finally:
+                        os.environ["PATH"] = search
+                    self.assert_retired(leader, pid)
+                    self.assertEqual(len(failures), 1, failures)
+                    self.assertIn("SIGTERM", failures[0])
+                    self.assertIn(error, failures[0])
 
 
 if __name__ == "__main__":
