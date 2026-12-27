@@ -101,12 +101,12 @@ const Env = struct {
         return Values.known(env.infer(node, result));
     }
 
-    fn infer(env: Env, node: Ast.Node.Index, result: TypeRef) TypeRef {
+    fn infer(env: Env, expression: Ast.Node.Index, result: TypeRef) TypeRef {
         const tree = env.ast();
+        const node = syntax.ungroup(tree, expression);
         const data = tree.nodeData(node);
         return switch (tree.nodeTag(node)) {
             .identifier => env.identifier(node),
-            .grouped_expression => env.value(data.node_and_token[0], result),
             .field_access => env.fieldAccess(node),
             .unwrap_optional => Types.unwrap(env.value(data.node_and_token[0], Types.unknown)),
             .deref => Values.pointee(env.value(data.node, Types.unknown)),

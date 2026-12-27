@@ -1,21 +1,10 @@
 const std = @import("std");
 const Ast = std.zig.Ast;
+const syntax = @import("ItemSyntax.zig");
 
 pub const Access = enum { copy, borrow, call, assign, reach };
 
-pub const Place = struct { roots: []const Ast.Node.Index, access: Access };
-
-pub fn classify(ast: *const Ast, context: Ast.Node.Index, field: Ast.Node.Index) Access {
-    var buffer: [1]Ast.Node.Index = undefined;
-    const place = placeOf(ast, context, &buffer) orelse return .copy;
-    for (place.roots) |root| {
-        var cur: ?Ast.Node.Index = root;
-        while (cur) |node| : (cur = placeStep(ast, place.access, node)) {
-            if (node == field) return place.access;
-        }
-    }
-    return .copy;
-}
+const Place = struct { roots: []const Ast.Node.Index, access: Access };
 
 pub fn placeOf(ast: *const Ast, node: Ast.Node.Index, buffer: *[1]Ast.Node.Index) ?Place {
     switch (ast.nodeTag(node)) {
@@ -48,16 +37,13 @@ pub fn placeOf(ast: *const Ast, node: Ast.Node.Index, buffer: *[1]Ast.Node.Index
 }
 
 pub fn placeStep(ast: *const Ast, access: Access, node: Ast.Node.Index) ?Ast.Node.Index {
-    if (access == .assign and ast.nodeTag(node) == .array_access) return ast.nodeData(node).node_and_node[0];
-    return suffixBase(ast, node);
-}
-
-pub fn suffixBase(ast: *const Ast, node: Ast.Node.Index) ?Ast.Node.Index {
-    return switch (ast.nodeTag(node)) {
+    const base = switch (ast.nodeTag(node)) {
         .field_access, .unwrap_optional => ast.nodeData(node).node_and_token[0],
         .deref => ast.nodeData(node).node,
-        else => null,
+        .array_access => if (access == .assign) ast.nodeData(node).node_and_node[0] else return null,
+        else => return null,
     };
+    return syntax.ungroup(ast, base);
 }
 
 pub fn isAssign(tag: Ast.Node.Tag) bool {

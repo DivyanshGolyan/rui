@@ -10,6 +10,12 @@ pub fn containerIn(ast: *const Ast, buffer: *[2]Ast.Node.Index, node: Ast.Node.I
     return .{ .members = decl.ast.members, .is_struct = ast.tokenTag(decl.ast.main_token) == .keyword_struct };
 }
 
+pub fn ungroup(ast: *const Ast, expression: Ast.Node.Index) Ast.Node.Index {
+    var node = expression;
+    while (ast.nodeTag(node) == .grouped_expression) node = ast.nodeData(node).node_and_token[0];
+    return node;
+}
+
 pub fn elementType(ast: *const Ast, node: Ast.Node.Index) Ast.Node.Index {
     var current = node;
     while (true) current = switch (ast.nodeTag(current)) {
