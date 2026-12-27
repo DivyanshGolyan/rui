@@ -1053,7 +1053,7 @@ test "store.mysql live store row repair rolls back with a refused ownership upda
     }
     try root.query("SELECT content_id_mark FROM store_lane WHERE lane=0");
     try std.testing.expectEqual(@as(u64, 900), try readU64(&root));
-    try root.query("SELECT count(*) FROM provider_model_fact");
+    try root.query("SELECT generation FROM provider_model_fact WHERE model_id='old-model'");
     try std.testing.expectEqual(@as(u64, 0), try readU64(&root));
     try root.query("SELECT count(*) FROM session_publication WHERE last_seq>=(SELECT coalesce(max(created_seq),0) FROM session)");
     try std.testing.expectEqual(@as(u64, 1), try readU64(&root));

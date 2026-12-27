@@ -77,7 +77,7 @@ pub fn open(conn: *wire.Connection, io: std.Io, options: Options, selector: []co
     if (!found_row) {
         store_id = schema.drawStoreId(io);
         try schema.writeStoreRow(batch, &store_id, selector);
-        try batch.writeAll("DELETE FROM provider_model_fact;");
+        try batch.writeAll("UPDATE provider_model_fact SET generation=0;");
     }
     try batch.writeAll("UPDATE store SET epoch=epoch+1 WHERE slot=1;");
     if (extra_lanes) try schema.writeExtraLanes(batch, options.count);
