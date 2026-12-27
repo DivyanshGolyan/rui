@@ -1610,11 +1610,6 @@ pub const Row = struct {
         return self.state.asOf(now_ms).since();
     }
 
-    fn supersedeMembership(self: *Row, reference: Reference, version: Token) void {
-        const read = self.read_version orelse return;
-        if (std.mem.eql(u8, &self.reference, &reference) and std.mem.eql(u8, &read.instance, &version.instance) and read.generation < version.generation) self.membership_superseded = true;
-    }
-
     fn active(self: *const Row) bool {
         return self.hasMembership() and self.archive_state != .archived;
     }
@@ -1790,8 +1785,10 @@ const Multi = struct {
             return self == .archive or self == .stop;
         }
     };
-    roster: std.AutoHashMapUnmanaged(Reference, Member) = .empty,
-    staged: std.ArrayList(struct { ref: Reference, member: Member }) = .empty,
+    const Membership = struct { generation: u64, member: Member };
+    roster_instance: ?[16]u8 = null,
+    roster: std.AutoHashMapUnmanaged(Reference, Membership) = .empty,
+    staged: std.array_hash_map.Auto(Reference, Membership) = .empty,
     marked: std.AutoHashMapUnmanaged(Reference, Marked) = .empty,
     anchor: ?Reference = null,
     selection: Batch = .{},
@@ -1847,7 +1844,7 @@ const Multi = struct {
 
     fn stage(self: *Multi, gpa: Allocator, row: *const Row, changes: bool) !void {
         if (!row.active() and (!changes or !self.roster.contains(row.reference))) return;
-        try self.staged.append(gpa, .{ .ref = row.reference, .member = .of(row) });
+        try self.staged.put(gpa, row.reference, .{ .generation = row.read_version.?.generation, .member = .of(row) });
     }
 
     fn rangeAnchor(self: *const Multi, from: Selection) ?Reference {
@@ -1882,11 +1879,14 @@ const Multi = struct {
 
 fn commitRoster(gpa: Allocator, state: *const State, delta: Delta) !void {
     if (delta == .not_modified) return;
-    if (delta == .full) state.multi.roster.clearRetainingCapacity();
-    for (state.multi.staged.items) |item| {
+    if (delta == .full) {
+        state.multi.roster.clearRetainingCapacity();
+        state.multi.roster_instance = state.read_instance;
+    }
+    for (state.multi.staged.keys(), state.multi.staged.values()) |ref, item| {
         if (item.member.archive == .archived) {
-            _ = state.multi.roster.remove(item.ref);
-        } else try state.multi.roster.put(gpa, item.ref, item.member);
+            _ = state.multi.roster.remove(ref);
+        } else try state.multi.roster.put(gpa, ref, item);
     }
     try pruneMarks(gpa, state, .unlisted);
 }
@@ -2340,7 +2340,7 @@ pub const State = struct {
 
     fn selectionMember(self: *const State, ref: Reference) ?Multi.Member {
         if (self.find(ref)) |row| if (row.listed) return if (row.active()) .of(row) else null;
-        return self.multi.roster.get(ref);
+        return (self.multi.roster.get(ref) orelse return null).member;
     }
 
     pub fn wheelSource(self: *const State) WheelSource {
@@ -2506,7 +2506,7 @@ pub const State = struct {
     }
 
     fn walked(self: *State, event: WalkEvent, effects: *Effects) WalkEffect {
-        self.multi.staged.clearRetainingCapacity();
+        if (self.multi.staged.count() != 0) self.multi.staged.clearRetainingCapacity();
         if (self.walk.shown != 0) self.presentation_revision +%= 1;
         const effect = self.walk.apply(event);
         if (effect.became_stale) self.presentation_revision +%= 1;
@@ -3960,6 +3960,21 @@ fn namesArchived(rows: []const Listed, reference: Reference) bool {
     return false;
 }
 
+fn acceptArchivedMembership(state: *State, ref: Reference, version: Token) bool {
+    const multi = state.multi;
+    if (multi.roster.get(ref)) |current| {
+        if (std.meta.eql(multi.roster_instance, state.read_instance) and current.generation >= version.generation) return false;
+        _ = multi.roster.remove(ref);
+    }
+    if (multi.staged.get(ref)) |staged| {
+        if (staged.generation < version.generation) _ = multi.staged.swapRemove(ref);
+    }
+    for (state.walk.pending.items) |*row| {
+        if (std.meta.eql(row.reference, ref) and row.read_version.?.generation < version.generation) row.membership_superseded = true;
+    }
+    return true;
+}
+
 fn placeArchived(gpa: Allocator, state: *State, read: ArchivedRead, page: ArchivedPage) error{OutOfMemory}!void {
     const selected_ref = if (state.cursor.selected == .session) state.cursor.selected.session else null;
     const selected_key = if (selected_ref) |reference| if (state.find(reference)) |row| row.archive_seq else null else null;
@@ -3984,7 +3999,7 @@ fn placeArchived(gpa: Allocator, state: *State, read: ArchivedRead, page: Archiv
         row.listed = false;
     }
     for (page.rows) |listed| {
-        for (state.walk.pending.items) |*staged| staged.supersedeMembership(listed.reference, page.since);
+        if (!acceptArchivedMembership(state, listed.reference, page.since)) continue;
         var incoming = try pendingRow(state, listed);
         incoming.read_version = null;
         if (lookup(state.by_reference.items, listed.reference)) |index| {
@@ -9865,7 +9880,7 @@ test "SUI-132 overview removal clears activation and arrows re-enter current row
     var effects: Effects = .{};
     try changeArchiveView(&views, .archived, &effects);
     const read = effects.slice()[0].read_archived;
-    _ = try step(&views, .{ .archived = .{ .read = read, .page = .{ .since = testToken(0), .rows = &.{archived}, .first = archived.archive_seq, .last = archived.archive_seq, .more_above = false, .more_below = false } } });
+    _ = try step(&views, .{ .archived = .{ .read = read, .page = .{ .since = testToken(2), .rows = &.{archived}, .first = archived.archive_seq, .last = archived.archive_seq, .more_above = false, .more_below = false } } });
     try std.testing.expect(views.find(archived.reference) != null);
     try std.testing.expect(views.cursor.selected == .new_session);
 
@@ -9879,7 +9894,7 @@ test "SUI-132 overview removal clears activation and arrows re-enter current row
     readArchived(&views, &reanchor_effects, .head);
     const reanchor = reanchor_effects.slice()[0].read_archived;
     try std.testing.expect(reanchor.from == .head);
-    _ = try step(&views, .{ .archived = .{ .read = reanchor, .page = .{ .since = testToken(0), .rows = &.{newer}, .first = 20, .last = 20, .more_above = false, .more_below = true } } });
+    _ = try step(&views, .{ .archived = .{ .read = reanchor, .page = .{ .since = testToken(3), .rows = &.{newer}, .first = 20, .last = 20, .more_above = false, .more_below = true } } });
     try std.testing.expectEqualStrings(&archived.reference, &views.cursor.selected.session);
     try std.testing.expect(views.find(archived.reference) != null);
 
@@ -9899,7 +9914,7 @@ test "SUI-132 overview removal clears activation and arrows re-enter current row
     try std.testing.expect(next_page.items[0].read_archived.from == .below);
     try std.testing.expectEqual(@as(u64, 20), next_page.items[0].read_archived.from.below);
     const below_read = next_page.items[0].read_archived;
-    _ = try step(&views, .{ .archived = .{ .read = below_read, .page = .{ .since = testToken(0), .rows = &.{ middle, tail }, .first = 14, .last = 11, .more_above = false, .more_below = false } } });
+    _ = try step(&views, .{ .archived = .{ .read = below_read, .page = .{ .since = testToken(3), .rows = &.{ middle, tail }, .first = 14, .last = 11, .more_above = false, .more_below = false } } });
     try std.testing.expect(views.cursor.selected == .none);
     try std.testing.expectEqualStrings("aaaaaa", &views.conversing.?);
     try expectEffects(&.{}, try submit(&views));
