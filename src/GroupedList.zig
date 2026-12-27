@@ -54,7 +54,7 @@ pub const Props = struct {
     selected: ?u32 = null,
     kept: bool = false,
     sidebar: bool = false,
-    markable: bool = false,
+    mark_order: ?*const overview_view.MarkOrder = null,
     edges: ?List.Edges = null,
     caps: Caps = .{},
     tail: ?Tail = null,
@@ -89,6 +89,7 @@ pub fn forgetPosition(self: *Self) void {
 
 pub fn endFrame(self: *Self) void {
     self.props.rows = .none;
+    self.props.mark_order = null;
     self.props.edges = null;
     self.props.tail = null;
 }
@@ -174,9 +175,9 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
     try self.inner.widget().handleEvent(ctx, input);
 }
 
-fn markTarget(target: Target, mouse: vaxis.Mouse) ?Target {
+fn markTarget(raw: *const anyopaque, target: Target, mouse: vaxis.Mouse) ?Target {
     if (target != .open or !(mouse.mods.ctrl or mouse.mods.shift)) return null;
-    return .{ .mark = .{ .reference = target.open, .range = mouse.mods.shift } };
+    return .{ .mark = .{ .reference = target.open, .range = if (mouse.mods.shift) @ptrCast(@alignCast(raw)) else null } };
 }
 
 fn recaptureAt(self: *Self, row: i32, match: enum { exact, nearest }) void {
@@ -228,7 +229,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     self.inner.selected = self.props.selected;
     self.inner.kept = self.props.kept;
     self.inner.on_press = self.props.on_press;
-    self.inner.modifiedTargetFn = if (self.props.markable) markTarget else null;
+    self.inner.modifier = if (self.props.mark_order) |drawn| .{ .userdata = drawn, .targetFn = markTarget } else null;
     self.inner.on_pointer = self.props.on_pointer;
     self.inner.base_style = widget_style.of(self.props.caps, .{});
     const marked = widget_style.marked(self.props.caps, false);
@@ -846,6 +847,10 @@ test "GroupedList presses use the drawn handler, target and markability until re
         .{ .segments = &.{.{ .text = "second", .style = .{} }}, .target = .{ .open = numbered(3) } },
     };
     const next: []const Row = &.{.{ .segments = &.{.{ .text = "next", .style = .{} }}, .target = .{ .open = numbered(2) } }};
+    const orders = [_]overview_view.MarkOrder{
+        .{ .refs = &.{ numbered(1), numbered(3) }, .anchor = numbered(3) },
+        .{ .refs = &.{numbered(2)}, .anchor = null },
+    };
     const FramePress = struct { handler: ?usize, markable: bool };
     const policies = [_]FramePress{
         .{ .handler = 0, .markable = false },
@@ -858,9 +863,9 @@ test "GroupedList presses use the drawn handler, target and markability until re
     for (policies) |before| for (policies) |after| {
         var list: Self = .{};
         var handlers = [_]Pressed{ .{}, .{} };
-        list.present(.{ .rows = .of(&first), .markable = before.markable, .on_press = if (before.handler) |h| handlers[h].press() else null });
+        list.present(.{ .rows = .of(&first), .mark_order = if (before.markable) &orders[0] else null, .on_press = if (before.handler) |h| handlers[h].press() else null });
         _ = try list.widget().draw(ctx);
-        list.present(.{ .rows = .of(&next), .markable = after.markable, .on_press = if (after.handler) |h| handlers[h].press() else null });
+        list.present(.{ .rows = .of(&next), .mark_order = if (after.markable) &orders[1] else null, .on_press = if (after.handler) |h| handlers[h].press() else null });
         for ([_]FramePress{ before, after }, 0..) |visible, index| {
             if (index == 1) try std.testing.expectEqual(@as(usize, 1), (try list.widget().draw(ctx)).children.len);
             for ([_]bool{ false, true }) |ctrl| for ([_]bool{ false, true }) |shift| {
@@ -871,7 +876,7 @@ test "GroupedList presses use the drawn handler, target and markability until re
                 try list.widget().handleEvent(&events, input);
                 try std.testing.expectEqual(visible.handler != null, events.consume_event);
                 const reference = numbered(index + 1);
-                const expected: Target = if (visible.markable and (ctrl or shift)) .{ .mark = .{ .reference = reference, .range = shift } } else .{ .open = reference };
+                const expected: Target = if (visible.markable and (ctrl or shift)) .{ .mark = .{ .reference = reference, .range = if (shift) &orders[index] else null } } else .{ .open = reference };
                 for (&handlers, 0..) |*handler, i| {
                     try std.testing.expectEqual(@as(usize, @intFromBool(visible.handler == i)), handler.count);
                     if (handler.count != 0) try std.testing.expectEqualDeep(expected, handler.targets[0]);
@@ -1095,7 +1100,12 @@ test "GroupedList rendered presses preserve row gestures across markers and pinn
     const tail: vxfw.Text = .{ .text = "Settings" };
     const fold: Target = .{ .fold = .{ .reference = numbered(0), .folded = true } };
     var data: [20]Row = undefined;
-    for (&data, 0..) |*row, i| row.* = .{ .segments = &.{.{ .text = "row", .style = .{} }}, .date = i % 2 == 0, .target = .{ .open = numbered(i) }, .alternate_target = .settings, .regions = &.{.{ .start = 0, .end = 2, .target = fold }} };
+    var refs: [data.len]overview_view.Reference = undefined;
+    for (&data, &refs, 0..) |*row, *ref, i| {
+        ref.* = numbered(i);
+        row.* = .{ .segments = &.{.{ .text = "row", .style = .{} }}, .date = i % 2 == 0, .target = .{ .open = ref.* }, .alternate_target = .settings, .regions = &.{.{ .start = 0, .end = 2, .target = fold }} };
+    }
+    const order: overview_view.MarkOrder = .{ .refs = &refs, .anchor = null };
     const rows: []const Row = &data;
     var source: Rows = .of(&rows);
     source.countFromFn = Source.count;
@@ -1107,7 +1117,7 @@ test "GroupedList rendered presses preserve row gestures across markers and pinn
     };
     for ([_]bool{ false, true }) |pinned| for (layouts) |layout| {
         var presses: Pressed = .{};
-        var list: Self = .{ .props = .{ .rows = source, .selected = layout.selected, .markable = true, .on_press = presses.press(), .tail = if (pinned) .{ .widget = tail.widget(), .rows = 1 } else null }, .aboveFn = Source.marker, .belowFn = Source.marker };
+        var list: Self = .{ .props = .{ .rows = source, .selected = layout.selected, .mark_order = &order, .on_press = presses.press(), .tail = if (pinned) .{ .widget = tail.widget(), .rows = 1 } else null }, .aboveFn = Source.marker, .belowFn = Source.marker };
         const height: u16 = if (layout.above or layout.below) 8 else 32;
         const frame = try list.widget().draw(.{ .arena = alloc, .cell_arena = alloc, .min = .{}, .max = .{ .width = 12, .height = height + @as(u16, @intFromBool(pinned)) }, .cell_size = .{} });
         try std.testing.expectEqual(layout.above, list.shown.first > 0);
@@ -1122,7 +1132,7 @@ test "GroupedList rendered presses preserve row gestures across markers and pinn
                 if (span.row != y or x >= 12) continue;
                 const target = span.target.?;
                 break switch (gesture) {
-                    .ctrl, .shift => .{ .mark = .{ .reference = target.open, .range = gesture == .shift } },
+                    .ctrl, .shift => .{ .mark = .{ .reference = target.open, .range = if (gesture == .shift) &order else null } },
                     .plain => if (x == 2) fold else target,
                     .alt, .right => .settings,
                 };

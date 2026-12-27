@@ -385,12 +385,11 @@ fn apply(self: *Self, ctx: *vxfw.EventContext, effects: app_input.Effects, route
     };
     if (effects.focus) |focus| try ctx.requestFocus(switch (focus) {
         .main => self.session orelse if (self.input.listCaret() and self.search != null and self.search.?.presentation() != null) self.widget() else self.overview,
-        .list, .current_chat => self.widget(),
+        .list, .current_chat, .pointed_list => self.widget(),
         .settings => self.settings_page.widget(),
         .sign_in => self.sign_in.?,
     });
-    const pointed = if (routed) |input| input == .mouse else false;
-    if (!pointed and (effects.focus == .list or effects.focus == .current_chat)) {
+    if (effects.focus == .list or effects.focus == .current_chat) {
         if (self.list_entered) |hook| try hook.entered(hook.context, effects.focus == .current_chat);
     }
     switch (effects.route) {
@@ -418,9 +417,13 @@ fn apply(self: *Self, ctx: *vxfw.EventContext, effects: app_input.Effects, route
 }
 
 pub fn focusList(self: *Self, ctx: *vxfw.EventContext) !bool {
-    const effect = app_input.step(&self.input, self.facts(null), .focus_sidebar);
+    const effect = app_input.step(&self.input, self.facts(null), .{ .focus_sidebar = .enter });
     try self.apply(ctx, effect, null);
     return effect.focus == .list;
+}
+
+pub fn pressList(self: *Self, ctx: *vxfw.EventContext) !void {
+    if (self.switching == null) try self.navigate(ctx, .{ .focus_sidebar = .point });
 }
 
 pub fn focusSearch(self: *Self, ctx: *vxfw.EventContext) !void {
