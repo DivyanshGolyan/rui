@@ -3692,9 +3692,79 @@ test "store.mysql independent lane admits four Sessions, reads two pages and pro
     try proveIndependent(0);
 }
 
+test "store.mysql a changed stream rolls back the held group and retries each member once" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try openLive(&storage, &tmp);
+    defer storage.close() catch |err| std.testing.expectEqual(error.StoreCloseFailed, err) catch unreachable;
+    const earlier = try testing.configureTestSession(&storage, "earlier");
+    const binding = try action_tests.admitTestBash(&storage, &tmp, earlier.slice(), "held");
+    const session = try testing.configureTestSession(&storage, "stream");
+    const bytes = try std.testing.allocator.alloc(u8, wire.batch_bytes + 1);
+    defer std.testing.allocator.free(bytes);
+    @memset(bytes, 'a');
+    const file = try tmp.dir.createFile(std.testing.io, "stream", .{ .read = true });
+    try file.writeStreamingAll(std.testing.io, bytes);
+    var command = try testing.completeMessage("stream-send", session.slice(), file, bytes);
+    defer command.removeTemporaryContent(std.testing.io) catch unreachable;
+    var reply: @import("domain/command.zig").MessageReply = undefined;
+    var submission: store_core.LaneMessage = .{ .input = .{
+        .io = std.testing.io,
+        .served = storage.servedSet(),
+        .tools = storage.hostTools(),
+        .command = &command,
+        .committed = null,
+        .initial_skills = null,
+        .captured = null,
+        .reply = &reply,
+        .receipt = null,
+    }, .faults = .{} };
+    var wake = try Wake.init();
+    defer wake.deinit();
+    var unit: LaneUnit = .{ .lane = storage.testingLane() };
+    unit.attach(wake.sender());
+    defer detachIndependent(&unit);
+    const seq = try laneSeq(database(&storage), unit.lane.index);
+    const digest = testing.Blob{ .bytes = &command.text.digest };
+    const heads = "SELECT count(*) FROM content WHERE digest=?1";
+    const chunks = "SELECT count(*) FROM content_chunk k JOIN content c ON k.content_id=c.content_id WHERE c.digest=?1";
+    try unit.settleAction(settleLaneItem(binding, "first"), false);
+    try holdMember(&unit);
+    const ticket = unit.lane.groupTicket().?;
+    try std.testing.expect(try unit.lane.enqueue(&submission.loan, session.slice(), .fixture));
+    const mysql = &engineOf(unit.lane).mysql;
+    const changes = mysql.totalChanges();
+    transition.Delay.watch(@import("domain/command.zig").SubmitMessage);
+    defer _ = transition.Delay.stop();
+    try std.testing.expect(unit.receive(false));
+    while (mysql.totalChanges() == changes) {
+        try std.testing.expect(!unit.advance());
+        unit.awaitForTesting();
+    }
+    try file.writePositionalAll(std.testing.io, "?", bytes.len - 1);
+    try holdLoss(&unit);
+    try std.testing.expectError(error.GroupRolledBack, mysql.check());
+    try std.testing.expect(!submission.loan.returned());
+    try std.testing.expectEqual(seq, try laneSeq(database(&storage), unit.lane.index));
+    try std.testing.expectEqual(0, try queryU64(&storage, heads, .{digest}));
+    try std.testing.expectEqual(0, try queryU64(&storage, chunks, .{digest}));
+
+    try file.writePositionalAll(std.testing.io, bytes[bytes.len - 1 ..], bytes.len - 1);
+    try recoverLoss(&unit);
+    try submission.loan.result;
+    try std.testing.expect(reply == .accepted and !reply.accepted.replayed);
+    try std.testing.expectEqual(store_core.TicketState.redone, storage.ticketState(ticket));
+    try std.testing.expectEqual(seq + 2, try laneSeq(database(&storage), unit.lane.index));
+    try action_tests.expectResolution(&storage, binding.action_id, "succeeded", "first");
+    try std.testing.expectEqual(1, try queryU64(&storage, heads, .{digest}));
+    try std.testing.expectEqual((bytes.len - 1) / schema.content_chunk_bytes, try queryU64(&storage, chunks, .{digest}));
+    try std.testing.expect(!storage.redoPending() and !storage.isFenced());
+}
+
 test "store.mysql independent lane replies to preflight and waits for Message proof" {
     if (store_core.compiled_lanes < 2 or !try available()) return error.SkipZigTest;
-    for ([_]Drop{ .none, .before_commit, .after_commit }) |drop| try proveMessageOrder(.normal, drop);
+    for ([_]Drop{ .none, .before_commit, .after_commit, .after_commit_answer }) |drop| try proveMessageOrder(.normal, drop);
     try proveMessageOrder(.{ .loss_first = true }, .none);
     try proveMessageOrder(.{ .loss_first = false }, .none);
 }
@@ -3858,7 +3928,7 @@ fn proveMessageOrder(order: MessageOrder, drop: Drop) !void {
     try submission.loan.result;
     try std.testing.expectEqual(if (drop == .before_commit) store_core.TicketState.redone else .durable, storage.ticketState(ticket));
     if (order == .normal) try action_tests.expectResolution(&storage, binding.action_id, "succeeded", "ahead of inbox");
-    try std.testing.expect(submission.loan.done.isSet() and reply == .accepted);
+    try std.testing.expect(submission.loan.done.isSet() and reply == .accepted and !reply.accepted.replayed);
 }
 
 test "store.mysql independent lane proves or replaces a ticket on either side of COMMIT" {

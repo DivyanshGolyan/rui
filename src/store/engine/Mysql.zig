@@ -1640,44 +1640,6 @@ test "MySQL error mapping clears only lost transactions" {
     try std.testing.expect(!mysql.inTransaction());
 }
 
-test "MySQL unsent transaction rollbacks and an Access leaving its group with no writes sent do not contact the server" {
-    const state = try std.testing.allocator.create(State);
-    defer std.testing.allocator.destroy(state);
-    state.* = .{ .connection = undefined };
-    state.connection.large_batch = null;
-    state.connection.writer.end = 0;
-    var mysql: Mysql = .{ .state = state };
-    try mysql.control(.begin);
-    try std.testing.expect(mysql.inTransaction());
-    try std.testing.expect(state.begin == .pending);
-    try mysql.control(.rollback);
-    try std.testing.expect(!mysql.inTransaction());
-    state.begin = .sent;
-    try mysql.control(.savepoint);
-    try mysql.control(.rollback_to);
-    try std.testing.expect(mysql.inTransaction());
-    try std.testing.expect(state.joined == .none);
-    try mysql.control(.release);
-}
-
-test "MySQL connection loss distinguishes ambiguous commit, a loss after the commit stood, and latches first fault" {
-    const state = try std.testing.allocator.create(State);
-    defer std.testing.allocator.destroy(state);
-    state.* = .{ .connection = undefined };
-    var mysql: Mysql = .{ .state = state };
-    try std.testing.expectEqual(error.StoreConnectionLost, mysql.lost());
-    try std.testing.expectError(error.StoreConnectionLost, mysql.check());
-    state.failure = null;
-    state.committing = true;
-    try std.testing.expectEqual(error.CommitOutcomeUnknown, mysql.lost());
-    try std.testing.expectError(error.CommitOutcomeUnknown, mysql.check());
-    state.failure = null;
-    state.committing = false;
-    state.commit_stood = true;
-    try std.testing.expectEqual(error.FailedAfterCommit, mysql.lost());
-    try std.testing.expectError(error.FailedAfterCommit, mysql.check());
-}
-
 test "MySQL ordinary deferred failures report once and never block rollback" {
     const state = try std.testing.allocator.create(State);
     defer std.testing.allocator.destroy(state);
@@ -1689,7 +1651,9 @@ test "MySQL ordinary deferred failures report once and never block rollback" {
     try mysql.check();
     state.failure = error.ContentWriteFailed;
     try mysql.control(.rollback);
-    try std.testing.expectEqual(null, state.failure);
+    try mysql.check();
+    try mysql.control(.begin);
+    try std.testing.expect(mysql.inTransaction());
     state.failure = error.OwnershipLost;
     try std.testing.expectError(error.OwnershipLost, mysql.control(.rollback));
     try std.testing.expectError(error.OwnershipLost, mysql.check());
@@ -1712,26 +1676,6 @@ test "MySQL an Access joins its group with nothing written, and only a sent writ
         .{ .from = .buffered, .event = .ended, .to = .none },
     };
     for (cases) |case| try std.testing.expectEqual(case.to, case.from.after(case.event));
-}
-
-test "MySQL an Access whose group writes are only buffered leaves the group by discarding them" {
-    const state = try std.testing.allocator.create(State);
-    defer std.testing.allocator.destroy(state);
-    state.* = .{ .connection = undefined, .begin = .sent, .joined = .buffered };
-    state.connection.settings = "";
-    state.connection.settings_applied = true;
-    state.connection.head = 5;
-    state.connection.large_batch = null;
-    state.connection.writer.end = 20;
-    var mysql: Mysql = .{ .state = state };
-    try std.testing.expectEqual(@as(usize, 15), state.connection.batchLen());
-    try mysql.discardBatch();
-    try std.testing.expect(state.joined == .joined);
-    try mysql.control(.rollback_to);
-    try std.testing.expect(mysql.inTransaction());
-    try std.testing.expect(state.joined == .none);
-    try std.testing.expectEqual(@as(usize, 0), state.connection.batchLen());
-    try std.testing.expectEqual(@as(u64, 0), state.testing_shape.controls);
 }
 
 test "MySQL discarding a sent long query propagates and latches connection loss" {
