@@ -9,6 +9,9 @@ import unittest
 
 REPO = "o/r"
 HEAD = "a" * 40
+BEFORE = "2026-12-01T11:59:59Z"
+START = "2026-12-01T12:00:00Z"
+AFTER = "2026-12-01T12:00:01Z"
 RUNS = "actions/runs"
 CHECKS = "actions/workflows/check.yml/runs"
 COMMITS = f"commits/{HEAD}/pulls"
@@ -47,14 +50,16 @@ def workflow_inputs(workflow, event):
 
 def run(number, *pulls, **changes):
     row = dict(id=number, name="Selected checks", event="pull_request", path=".github/workflows/check.yml",
-               head_sha=HEAD, head_branch="topic", head_repository={"full_name": REPO}, repository={"full_name": REPO},
+               created_at=START, head_sha=HEAD, head_branch="topic",
+               head_repository={"full_name": REPO}, repository={"full_name": REPO},
                run_number=number, run_attempt=1, status="completed", conclusion="failure",
                pull_requests=[{"number": n, "head": {"sha": HEAD}} for n in pulls])
     return {**row, **changes}
 
 
-def pull(number, sha=HEAD, state="open", draft=False, source=REPO):
-    return dict(number=number, state=state, draft=draft, base={"repo": {"full_name": REPO}},
+def pull(number, sha=HEAD, state="open", draft=False, source=REPO, created_at=BEFORE, closed_at=None):
+    return dict(number=number, state=state, draft=draft, created_at=created_at, closed_at=closed_at,
+                base={"repo": {"full_name": REPO}},
                 head={"sha": sha, "ref": "topic", "repo": {"full_name": source}})
 
 
@@ -141,6 +146,8 @@ class AttemptTest(unittest.TestCase):
         self.assertEqual(self.invoke("rerun"), [])
         self.jobs(62, [plan(6)])
         self.assertEqual(self.invoke("rerun"), [RETRY])
+        self.routes["pulls/6"] = [pull(6, state="closed", closed_at=AFTER)]
+        self.assertEqual(self.invoke("rerun"), [RETRY])
 
     def test_an_edit_sees_the_matching_run_on_a_later_page(self):
         self.runs(*(run(n, 6) for n in range(100, 200)), self.run51)
@@ -214,7 +221,7 @@ class AttemptTest(unittest.TestCase):
 
     def test_missing_associations_use_all_commit_pages_before_acting(self):
         self.run51["pull_requests"] = []
-        closed = [pull(n, state="closed") for n in range(100, 200)]
+        closed = [pull(n, state="closed", closed_at=BEFORE) for n in range(100, 200)]
         self.routes[COMMITS] = [closed, [pull(5)]]
         self.jobs(51, [ADMISSION, INFRA])
         self.assertEqual(self.invoke("retry"), [RETRY])
@@ -229,6 +236,46 @@ class AttemptTest(unittest.TestCase):
         self.assertEqual(self.invoke("retry"), [RETRY])
         self.routes[COMMITS] = [[]]
         self.jobs(51, [INFRA])
+        self.assertEqual(self.invoke("retry"), [])
+
+    def test_without_a_plan_trigger_only_one_possible_owner_at_run_creation_can_act(self):
+        self.run51["pull_requests"] = []
+        self.jobs(51, [job(1, "plan", "failure"), ADMISSION])
+        self.routes["check-runs/1/annotations"] = [[{"message": "The job was not acquired by Runner"}]]
+        closed = pull(5, state="closed", closed_at=AFTER)
+        successor = pull(6, created_at=AFTER)
+        for earlier, current, eligible in (
+                (closed, successor, False), (None, successor, False), (closed, pull(6), False),
+                (pull(5, state="closed", closed_at=START), pull(6), False),
+                (pull(5, "b" * 40), pull(6), False),
+                (pull(5, state="closed", closed_at=BEFORE), pull(6), True),
+                (None, pull(6, created_at=START), True)):
+            with self.subTest(earlier=earlier, current=current):
+                self.routes[COMMITS] = [[current, earlier] if earlier else [current]]
+                self.routes["pulls/5"] = [earlier]
+                self.routes["pulls/6"] = [current]
+                self.assertEqual(self.invoke("comment"), ["issues/6/comments"] if eligible else [])
+                self.assertEqual(self.invoke("retry"), [RETRY] if eligible else [])
+                self.assertEqual(self.invoke("rerun", pr=6), [RETRY] if eligible else [])
+
+    def test_late_plan_trigger_can_distinguish_historical_owners_but_cannot_transfer_a_run(self):
+        self.run51["pull_requests"] = []
+        closed = pull(5, state="closed", closed_at=AFTER)
+        self.routes["pulls/5"] = [closed]
+        filler = [job(n, "part", "success") for n in range(100, 200)]
+        for owner, current, eligible in ((6, pull(6), True), (5, pull(6), False), (6, pull(6, created_at=AFTER), False)):
+            with self.subTest(owner=owner, current=current):
+                self.jobs(51, [*filler, plan(owner), ADMISSION, INFRA])
+                self.routes[COMMITS] = [[closed, current]]
+                self.routes["pulls/6"] = [current]
+                self.assertEqual(self.invoke("comment"), ["issues/6/comments"] if eligible else [])
+                self.assertEqual(self.invoke("retry"), [RETRY] if eligible else [])
+
+    def test_a_direct_link_cannot_belong_to_a_pr_created_after_the_run(self):
+        self.routes["pulls/5"] = [pull(5, created_at=AFTER)]
+        self.assertEqual(self.invoke("comment"), [])
+        self.assertEqual(self.invoke("rerun"), [])
+        self.jobs(51, [ADMISSION, INFRA])
         self.assertEqual(self.invoke("retry"), [])
 
     def test_only_current_open_heads_match_and_draft_policy_belongs_to_admission(self):
