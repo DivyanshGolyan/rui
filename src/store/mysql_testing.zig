@@ -1925,7 +1925,7 @@ test "L1 T04b a Store reopens with K, then one, then K lanes and keeps pending w
     try laneLifetime(store_core.compiled_lanes);
 }
 
-test "store.mysql live admission checks the index plan domain without pinning unforced key names" {
+test "store.mysql live admission checks column defaults and the index plan domain without pinning unforced key names" {
     const Alter = struct {
         fn index(name: []const u8, comptime table: []const u8, comptime alteration: []const u8) !void {
             mutex.lockUncancelable(std.testing.io);
@@ -1978,6 +1978,9 @@ test "store.mysql live admission checks the index plan domain without pinning un
     }
     try Alter.refuses(name, &tmp, "model_call", "DROP INDEX model_call_compaction_bases, ADD INDEX model_call_compaction_bases(session_ref,purpose,resolution_code(9),admission_position)", "DROP INDEX model_call_compaction_bases, ADD INDEX model_call_compaction_bases(session_ref,purpose,resolution_code(16),admission_position)", &epoch);
     try Alter.refuses(name, &tmp, "session", "DROP INDEX session_workspace_list, ADD INDEX session_workspace_list(workspace_digest(1),created_seq)", "DROP INDEX session_workspace_list, ADD INDEX session_workspace_list(workspace_digest,created_seq)", &epoch);
+
+    try Alter.refuses(name, &tmp, "session_child", "ALTER COLUMN retired SET DEFAULT 1", "ALTER COLUMN retired SET DEFAULT 0", &epoch);
+    try Alter.refuses(name, &tmp, "session_child", "ALTER COLUMN retired DROP DEFAULT", "ALTER COLUMN retired SET DEFAULT 0", &epoch);
 
     inline for (.{
         .{ "content", "digest" },
