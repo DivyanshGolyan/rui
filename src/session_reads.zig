@@ -347,36 +347,49 @@ fn readTitleHint(job: Work, task: *Task, first: Line.First) !void {
 }
 
 fn reveal(job: Work, task: *Task, key: Key) !void {
+    var cursor = pageCursor(exactPage(key), null, null);
+    cursor.kinds = .full;
     const requests = task.requests();
-    const paths = try requests.resolveActivityRoute(job.env.store, job.env.session, .{ .position = key.position, .ordinal = key.ordinal, .direction = .backward, .limit = 1 });
+    const paths = try requests.resolveActivityRoute(job.env.store, job.env.session, cursor);
     const reads = client.SessionReads.bound(requests, &paths, job.env.session);
-    try landAt(job, task, reads, key);
-}
-
-fn exactCursor(previous: *const protocol.ActivityFacts) protocol_reply.ActivityCursor {
-    if (previous.count == 0) return .{ .position = 0, .limit = 1 };
-    return .{ .position = previous.items[0].position, .ordinal = previous.items[0].ordinal, .limit = 1 };
-}
-
-fn pageStart(previous: *const protocol.ActivityFacts) ?Key {
-    if (!previous.more) return null;
-    const first = previous.items[previous.count - 1];
-    return .{ .position = first.position, .ordinal = first.ordinal };
-}
-
-fn isCall(exact: *const protocol.ActivityFacts, key: Key) error{ActivityTargetMissing}!bool {
-    if (exact.count != 1 or exact.items[0].position != key.position or exact.items[0].ordinal != key.ordinal) return error.ActivityTargetMissing;
-    return exact.items[0].value == .call;
-}
-
-fn nearest(rows: []const RenderedRow, key: Key) ?Key {
-    var found: ?Key = null;
-    for (rows) |row| {
-        if (row.key.order(key) == .gt) break;
-        found = row.key;
+    var exact = switch (try reads.activityPage(cursor)) {
+        .page => |page| page,
+        .failure => |failure| return reads.failRead(failure),
+    };
+    if (exact.facts.count != 1) return error.ActivityTargetMissing;
+    const item = &exact.facts.items[0];
+    if (item.position != key.position or item.ordinal != key.ordinal) return error.ActivityTargetMissing;
+    if (item.value == .call) {
+        if (try resultOf(reads, &item.value.call, exact.facts.end)) |result| item.* = result;
     }
-    if (found == null and rows.len != 0) return rows[0].key;
-    return found;
+    if (FeedRole.of(&item.value) == .hidden) return landBefore(job, task, reads, key);
+
+    const target: Key = .{ .position = item.position, .ordinal = item.ordinal };
+    const members = try stepAt(reads, target, &exact.facts);
+    const start = beforeItem(target);
+    try scanAt(job, task, reads, .{ .direction = .forward, .kinds = .visible, .started_from = start, .from = start }, members);
+    if (job.result.row_count == 0 or job.result.rows[0].key.order(target) != .eq) return landBefore(job, task, reads, key);
+    job.result.landed = target;
+}
+
+fn landBefore(job: Work, task: *Task, reads: client.SessionReads, key: Key) !void {
+    const result = job.result;
+    var from = key;
+    var high: ?Key = null;
+    while (true) {
+        result.* = .{};
+        try scanAt(job, task, reads, .{ .direction = .backward, .kinds = .visible, .started_from = key, .from = from }, null);
+        high = high orelse result.high;
+        const rows = result.shownRows();
+        if (rows.len != 0) {
+            result.high = high;
+            result.landed = rows[rows.len - 1].key;
+            result.near = true;
+            return;
+        }
+        if (result.at_start) return;
+        from = result.low.?;
+    }
 }
 
 fn adjacentSteps(reads: client.SessionReads, end: u64, key: Key, direction: @FieldType(protocol.ActivityPage, "direction")) !?feed_window.StepRange {
@@ -398,32 +411,6 @@ fn stepAt(reads: client.SessionReads, key: Key, exact: *const protocol.ActivityF
     if (try adjacentSteps(reads, exact.end, key, .backward)) |previous| range = feed_window.Steps.join(previous, range);
     if (try adjacentSteps(reads, exact.end, key, .forward)) |next| range = feed_window.Steps.join(range, next);
     return if (range.count > 1) range else null;
-}
-
-fn landAt(job: Work, task: *Task, reads: client.SessionReads, key: Key) !void {
-    const previous = switch (try reads.activityPage(.{ .position = key.position, .ordinal = key.ordinal, .direction = .backward, .limit = 8 })) {
-        .page => |page| page,
-        .failure => |failure| return reads.failRead(failure),
-    };
-    var exact = switch (try reads.activityPage(exactCursor(&previous.facts))) {
-        .page => |page| page,
-        .failure => |failure| return reads.failRead(failure),
-    };
-    const call = try isCall(&exact.facts, key);
-    if (call) {
-        if (try resultOf(reads, &exact.facts.items[0].value.call, exact.facts.end)) |result| exact.facts.items[0] = result;
-    }
-    const item = &exact.facts.items[0];
-    const target: Key = .{ .position = item.position, .ordinal = item.ordinal };
-    const members = try stepAt(reads, target, &exact.facts);
-    const start = if (call or members != null) beforeItem(target) else pageStart(&previous.facts);
-    const plan: FeedPolicy.Page = if (item.value == .call)
-        .{ .direction = .backward, .kinds = .visible, .started_from = key, .from = key }
-    else
-        .{ .direction = .forward, .kinds = .visible, .started_from = start, .from = start };
-    try scanAt(job, task, reads, plan, members);
-    job.result.landed = nearest(job.result.shownRows(), target);
-    job.result.near = job.result.landed == null or job.result.landed.?.order(target) != .eq;
 }
 
 fn resultOf(reads: client.SessionReads, call: *const protocol.ActivityItem.Call, end: u64) !?protocol.ActivityItem {
@@ -537,15 +524,19 @@ fn scanAt(job: Work, task: *Task, reads: client.SessionReads, plan: FeedPolicy.P
     var captures: View.Captures = .{ .allocator = job.env.init.gpa, .page = &page.facts, .filtered = page.view != .raw or !page.kinds.contains(.skill) };
     var failures: @import("timer_failures.zig").Page = .{};
     var scan_page: PageScan = .{ .result = job.result, .plan = plan, .page = &page, .members = members };
+    const revealing = job.request.read == .reveal;
     while (scan_page.next()) |item| {
         const previous_failure = failures.observe(item);
-        var row = try scanItem(job, task, reads, &captures, holds_queue, item, job.result.output_length, toggled) orelse continue;
+        var row = try scanItem(job, task, reads, &captures, holds_queue, item, job.result.output_length, toggled) orelse {
+            if (revealing and plan.direction == .forward and job.result.row_count == 0) break;
+            continue;
+        };
         if (row.error_copy) |*copy| copy.previous_failure = try previousFailure(reads, page.view, previous_failure, item.position);
         if (FeedScan.restarts(plan, row.pieces)) {
             const room = job.env.pieces.?;
             row = try room.cache.copy(task.io, room.file, row.pieces - 1, job.env.files.inspection, row.offset);
         }
-        row.steps = scan_page.stepsFor(&row, job.request.read == .reveal) orelse if (try stepAt(reads, row.key.item(), &page.facts)) |range| .{ .member = range } else .single;
+        row.steps = scan_page.stepsFor(&row, revealing) orelse if (try stepAt(reads, row.key.item(), &page.facts)) |range| .{ .member = range } else .single;
         if (scan_page.place(row)) break;
     }
     closePage(job.result, plan, &page, scan_page.stopped, scan_page.clipped);
@@ -3396,7 +3387,10 @@ test "Activity reveal crosses empty pages to the preceding row and never picks a
         var job: Job = .{ .request = .{ .read = .{ .reveal = .{ .key = key } } } };
         try host.read(&job);
         try std.testing.expectEqual(expected, job.result.landed);
-        if (expected != null) try std.testing.expect(job.result.near and !job.result.at_end);
+        if (expected != null) {
+            try std.testing.expect(job.result.near and !job.result.at_end);
+            try std.testing.expectEqual(Key{ .position = size - 2 }, job.result.high.?);
+        }
         try std.testing.expect(host.pages <= 5);
         try std.testing.expect(host.contents <= size - 1);
     }
