@@ -1962,13 +1962,7 @@ fn drawAt(self: *Self, ctx: vxfw.DrawContext, now_ms: u64, awake_ns: @FieldType(
     const message_note = original_presentation.note;
     const at_latest = screen.view == .feed and screen.anchor.following();
     const presentation = submitted.queueView(self.queue.facts(), at_latest);
-    const held_preview = presentation.held;
-    const local_preview = held_preview and at_latest;
-    const queued_note: ?Say = if (message_note) |note| note: {
-        if (local_preview) break :note null;
-        if (screen.view == .feed and screen.feed.drawsNote(submitted.message_key.?)) break :note null;
-        break :note if (submitted.pendingNote()) note else null;
-    } else null;
+    const local_preview = presentation.held and at_latest;
     self.app_document.present(.{ .caps = caps, .document = screen.shownPage(), .colour = self.screen.colour });
     self.app_body.shown = if (screen.view != .feed) self.app_document.widget() else self.app_content.widget();
     const menu_source: slash_menu.Source = if (!self.app_consent.asking()) self.menuSource() else .none;
@@ -2054,13 +2048,12 @@ fn drawAt(self: *Self, ctx: vxfw.DrawContext, now_ms: u64, awake_ns: @FieldType(
         .recovery = if (original_presentation.action) |action| .{
             .original = submitted.view.?,
             .action = action,
-            .placement = if (local_notice == null and queued_note != null) .queued else .normal,
         } else null,
         .progress = if (self.upgradePhase() == .reobserving) Say.quiet(session_upgrade.rereading) else send.progress,
         .stoppable = said.stoppable,
         .details = original_presentation.details,
         .facts = .{ .current = self.footerFacts(), .archive = self.line.archive() },
-        .notice = if (original_presentation.decision_pending) null else local_notice orelse queued_note orelse said.notice orelse if (screen.view == .feed and self.app_content.labelsError()) Say.quiet("Copy error details") else if (unavailable) reader_policy.unavailable(.fill, .other).say else null,
+        .notice = if (original_presentation.decision_pending) null else local_notice orelse said.notice orelse if (screen.view == .feed and self.app_content.labelsError()) Say.quiet("Copy error details") else if (unavailable) reader_policy.unavailable(.fill, .other).say else null,
         .info_footer = if (self.panel.shown()) self.app_info.footerWidget() else null,
 
         .open = self.edgeShown(),
@@ -2079,12 +2072,18 @@ fn drawAt(self: *Self, ctx: vxfw.DrawContext, now_ms: u64, awake_ns: @FieldType(
     chrome.place(&self.app_screen, &self.app_input, chrome_view);
     self.app_screen.host = if (self.app_hooks.host) |host| host.notice(host.context) else null;
     var surface = try self.drawScreen(ctx);
-    if (held_preview and message_note != null and screen.view == .feed and (!local_preview or !chrome.noteVisible())) {
-        if (chrome_view.recovery) |*offer| {
+    if (message_note) |note| recovery: {
+        const offer = &chrome_view.recovery.?;
+        if (chrome.noteVisible() or self.app_content.showsMessageAction(offer.action)) break :recovery;
+        const queued = submitted.queuedNotePhase();
+        if (queued != null and local_notice == null and (screen.view != .feed or queued != .local)) {
+            offer.placement = .queued;
+            chrome_view.notice = note;
+        } else if (screen.view == .feed and queued != .represented) {
             offer.placement = .promoted;
-            chrome.place(&self.app_screen, &self.app_input, chrome_view);
-            surface = try self.drawScreen(ctx);
-        }
+        } else break :recovery;
+        chrome.place(&self.app_screen, &self.app_input, chrome_view);
+        surface = try self.drawScreen(ctx);
     }
     try self.menu.remember(self.init.gpa, menu_source);
     if (screen.view == .feed) self.app_content.findOnScreen(surface);
@@ -10681,7 +10680,7 @@ test "SessionFrontend an unconfirmed send's note shows once, under its row while
         self.submission.core.queue.message = .{ .key = key, .before_newest = null, .watched = .{ .key = key, .admission = 7, .position = 10, .state = .queued, .end = 10 } };
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, try fixture.held.shown(), "Not confirmed"));
         try fixture.page(.scan, &.{.{ .key = 10, .text = "waiting original\n", .message_key = key }}, false, true);
-        try std.testing.expect(self.submission.facts().pendingNote());
+        try std.testing.expect(self.submission.facts().queuedNotePhase() != null);
         if (evicted) self.screen.feed.trim(0, self.screen.feed.count);
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, try fixture.held.shown(), "Not confirmed"));
     }

@@ -79,11 +79,12 @@ pub fn Core(comptime Loan: type) type {
                 return message.preview;
             }
 
-            pub fn pendingNote(self: Facts) bool {
-                const key = self.message_key orelse return false;
-                const message = self.queue.message orelse return false;
-                const watched = message.watched orelse return false;
-                return std.mem.eql(u8, &message.key, &key) and watched.state == .queued;
+            pub fn queuedNotePhase(self: Facts) ?queue_lifecycle.Phase {
+                const key = self.message_key orelse return null;
+                const message = self.queue.message orelse return null;
+                const watched = message.watched orelse return null;
+                if (!std.mem.eql(u8, &message.key, &key) or watched.state != .queued) return null;
+                return message.phase;
             }
         };
 
