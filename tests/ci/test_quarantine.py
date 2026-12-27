@@ -49,6 +49,19 @@ ZIG_TEST = """\
 error: process exited with code 1
 failed command: ./.zig-cache/o/abc/test-http
 """
+WRAPPER = "error: process exited with code 1\nfailed command: sh tests/integration/check.sh ./rui\n"
+IMAGE = "tests/integration/read_image_integration.py"
+RESTORATION = "tests/integration/terminal_restoration_integration.py"
+
+
+def failed_case(case, path):
+    return (f"{case} failed: exit=1\nTraceback (most recent call last):\n"
+            f'  File "{ROOT / path}", line 2, in <module>\n'
+            "    assert ready\nAssertionError\n")
+
+
+def assertion_entry(path):
+    return dict(FLAKE, path=path, signature=f"{path}: assert ready raised AssertionError")
 
 
 def summary(failed, total=4):
@@ -95,9 +108,15 @@ class ListTest(unittest.TestCase):
         self.assertNotEqual(quarantine.problems([FLAKE, FLAKE], ROOT), [], "a signature is listed once")
         self.assertEqual(quarantine.problems([FLAKE], ROOT), [])
 
+    def test_a_fixture_exit_without_a_traceback_is_not_a_listable_signature(self):
+        for path in (CODEX, IMAGE):
+            with self.subTest(path):
+                fallback = dict(assertion_entry(path), signature=f"{path}: exit without a parsed traceback")
+                self.assertNotEqual(quarantine.problems([fallback], ROOT), [])
+                self.assertEqual(quarantine.problems([assertion_entry(path)], ROOT), [])
+
     def test_a_failing_line_that_mentions_a_store_does_not_make_a_store_test(self):
-        restoration = "tests/integration/terminal_restoration_integration.py"
-        entry = dict(FLAKE, path=restoration, signature=f'{restoration}: caller = spawn([str(fixture.RUI), '
+        entry = dict(FLAKE, path=RESTORATION, signature=f'{RESTORATION}: caller = spawn([str(fixture.RUI), '
                      '"session", "resume", "--store", str(store), "--", session]) raised PermissionError')
         self.assertEqual(quarantine.problems([entry], ROOT), [])
 
@@ -121,6 +140,40 @@ class ListedTest(unittest.TestCase):
             with self.subTest(name):
                 self.assertEqual(listed(output), [])
         self.assertEqual(listed(OTHER_FIXTURE + summary(1)), [])
+
+    def test_each_failed_command_needs_its_own_evidence(self):
+        image = failed_case("read-image", IMAGE)
+        both = image + failed_case("terminal-restoration", RESTORATION)
+        flakes = [FLAKE, assertion_entry(IMAGE), assertion_entry(RESTORATION)]
+        silent = f"error: process exited with code 1\nfailed command: python3 {CODEX} ./rui\n"
+        for name, log in (("silent wrapper", FLAKY_RUN + WRAPPER),
+                          ("silent direct fixture", FLAKY_RUN + silent),
+                          ("silent first wrapper", WRAPPER + image + WRAPPER),
+                          ("two cases in one wrapper", both + WRAPPER + WRAPPER),
+                          ("only passed cases", FLAKY_RUN + "read-image passed: exit=0\n" + WRAPPER),
+                          ("unknown case", FLAKY_RUN + "unknown failed: exit=1\n" + WRAPPER),
+                          ("record outside a wrapper", FLAKY_RUN + WRAPPER + image)):
+            with self.subTest(name):
+                self.assertEqual(listed(log + summary(2), flakes=flakes), [])
+        self.assertEqual(listed(both + WRAPPER + summary(1), flakes=flakes), flakes[1:])
+        self.assertEqual(listed(both + WRAPPER + summary(1), flakes=flakes[:2]), [])
+        self.assertEqual(listed(FLAKY_RUN * 2 + summary(2)), [FLAKE])
+        self.assertCountEqual(listed(FLAKY_RUN + image + WRAPPER + summary(2), flakes=flakes), flakes[:2])
+        repeated = (image + WRAPPER) * 2
+        self.assertEqual(listed(repeated + summary(2), flakes=flakes), [assertion_entry(IMAGE)])
+        self.assertEqual(listed(repeated + summary(1), flakes=flakes), [])
+        self.assertEqual(listed(repeated + summary(3), flakes=flakes), [])
+
+    def test_listing_fallback_text_cannot_explain_a_failed_command_or_case(self):
+        direct = f"error: process exited with code 1\nfailed command: python3 {IMAGE} ./rui\n"
+        record = "read-image failed: exit=1\n"
+        fallback = dict(assertion_entry(IMAGE), signature=f"{IMAGE}: exit without a parsed traceback")
+        flakes = [FLAKE, fallback, assertion_entry(RESTORATION)]
+        partial = failed_case("terminal-restoration", RESTORATION) + record
+        for log in (direct, record + WRAPPER, partial + WRAPPER):
+            with self.subTest(log):
+                self.assertEqual(listed(log + summary(1), flakes=flakes), [])
+                self.assertEqual(listed(FLAKY_RUN + log + summary(2), flakes=flakes), [])
 
     def test_a_listing_counts_only_from_its_first_to_its_last_day(self):
         self.assertEqual(listed(FLAKY_RUN + summary(1), day="2026-11-23"), [FLAKE])
@@ -175,20 +228,21 @@ class RunSelectedTest(unittest.TestCase):
         self.assertEqual(self.verdict("admission", self.REAL), (1, 1))
         self.assertEqual(self.verdict("off", self.FLAKY), (1, 1))
 
+    def test_an_unexplained_peer_blocks_quarantine_on_either_attempt(self):
+        mixed = (1, FLAKY_RUN + WRAPPER + summary(2))
+        for mode, runs, expected in (("promotion", (mixed, self.PASS), (1, 1)),
+                                     ("admission", (self.FLAKY, mixed), (1, 2))):
+            with self.subTest(mode):
+                self.assertEqual(self.verdict(mode, *runs), expected)
+
     def test_runtime_and_build_runner_apply_the_same_promotion_quarantine(self):
-        picker = "tests/integration/read_image_integration.py"
         today = date.fromisoformat(quarantine.today())
-        entry = dict(FLAKE, path=picker, signature=f"{picker}: assert ready raised AssertionError")
-        entry.update(added=(today - timedelta(days=1)).isoformat(), expires=(today + timedelta(days=1)).isoformat())
+        flake = dict(assertion_entry(IMAGE), added=(today - timedelta(days=1)).isoformat(),
+                     expires=(today + timedelta(days=1)).isoformat())
         actor = native_runtime.FIXTURES + native_runtime.compiled.RELEASE_EXECUTABLE
 
-        def failure(case, path):
-            return (f"{case} failed: exit=1\nTraceback (most recent call last):\n"
-                    f'  File "{ROOT / path}", line 2, in <module>\n'
-                    "    assert ready\nAssertionError\n")
-
-        listed_failure = failure("read-image", picker)
-        unlisted_failure = failure("terminal-restoration", "tests/integration/terminal_restoration_integration.py")
+        listed_failure = failed_case("read-image", IMAGE)
+        unlisted_failure = failed_case("terminal-restoration", RESTORATION)
         for log, attempts in (("read-image passed: exit=0\n", 1), (listed_failure, 2),
                               (unlisted_failure, 1), (listed_failure + unlisted_failure, 1)):
             status = int("failed: exit=" in log)
@@ -196,7 +250,7 @@ class RunSelectedTest(unittest.TestCase):
                 with self.subTest(log=log.splitlines()[0], runner=label), tempfile.TemporaryDirectory() as scratch:
                     directory = Path(scratch)
                     shutil.copy2(quarantine.__file__, directory / "quarantine.py")
-                    (directory / "quarantine.json").write_text(json.dumps({"flakes": [entry]}))
+                    (directory / "quarantine.json").write_text(json.dumps({"flakes": [flake]}))
                     plan = directory / native_runtime.PLAN
                     path = "tests/integration/check.sh"
                     argv = [sys.executable, "-c", f"print({log!r}, end=''); raise SystemExit({status})", path, actor]

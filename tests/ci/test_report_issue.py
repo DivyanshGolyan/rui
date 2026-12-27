@@ -476,6 +476,19 @@ class CauseTest(unittest.TestCase):
                          ["zig test 'store.test.claims a position' failed (TestExpectedEqual)",
                           "zig test 'h2.test.sends goaway' failed (TestUnexpectedResult)"])
 
+    def test_a_wrapper_case_cannot_borrow_a_traceback_from_another_command(self):
+        path = self.cases["read-image"]
+        direct = logged("Traceback (most recent call last):",
+                        f'  File "/w/{path}", line 2, in main', "    assert ready", "AssertionError",
+                        "error: process exited with code 1", f"failed command: python3 {path} ./rui")
+        wrapped = logged("read-image failed: exit=1", "error: process exited with code 1",
+                         "failed command: sh tests/integration/check.sh ./rui")
+        for log in (direct + wrapped, wrapped + direct):
+            with self.subTest(log):
+                causes = report_issue.failure_causes(log, self.cases)
+                self.assertCountEqual([cause.signature for cause in causes], [
+                    f"{path}: assert ready raised AssertionError", f"{path}: exit without a parsed traceback"])
+
     def test_a_record_without_a_traceback_still_names_its_fixture(self):
         [cause] = report_issue.failure_causes(logged('host-stop failed: exit=124 elapsed=60.000s'), self.cases)
         self.assertEqual(cause.signature, 'tests/integration/host_stop_integration.py: exit without a parsed traceback')
