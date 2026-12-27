@@ -663,28 +663,31 @@ class LauncherTest(unittest.TestCase):
         return subprocess.run(
             [sys.executable, "-B", str(ROOT / "tests/ci/store_shards.py"), *arguments],
             env=dict(os.environ, RUI_TEST_MYSQL_RECORD=str(record), RUI_TEST_REQUIRE_ENGINES="mysql", **overrides),
-            capture_output=True, text=True, timeout=30)
+            cwd=self.directory, capture_output=True, text=True, timeout=30)
 
     def test_store_cli_rejects_invalid_limits_without_leaving_accepted_proof(self):
         record = self.directory / "record"
         self.script("raise SystemExit(7)\n")
+        launch = ["run", self.binary]
         for arguments, overrides, code in (
-            (["--timeout"], {}, 2),
-            (["--timeout", "-inf"], {}, 2),
-            (["--timeout", "0"], {}, 2),
-            (["--timeout", "invalid"], {}, 2),
-            (["--timeout", "invalid", "--timeout", "5"], {}, 2),
-            (["--timeout=NaN", "--timeout=5"], {}, 2),
-            (["--timeout", "0", "--timeout", "5"], {}, 2),
-            (["--output"], {}, 2),
-            (["--timeout", "--help"], {}, 2),
-            (["--help=x"], {}, 2),
-            ([], {"RUI_UNIT_SHARD_COUNT": "0"}, 1),
-            ([], {"RUI_UNIT_TEST_TIMEOUT": "invalid"}, 1),
+            ([*launch, "--timeout"], {}, 2),
+            ([*launch, "--timeout", "-inf"], {}, 2),
+            (["--timeout", "-inf", *launch], {}, 2),
+            (["run", "--timeout", "-inf", self.binary], {}, 2),
+            ([*launch, "--timeout", "0"], {}, 2),
+            ([*launch, "--timeout", "invalid"], {}, 2),
+            ([*launch, "--timeout", "invalid", "--timeout", "5"], {}, 2),
+            ([*launch, "--timeout=NaN", "--timeout=5"], {}, 2),
+            ([*launch, "--timeout", "0", "--timeout", "5"], {}, 2),
+            ([*launch, "--output"], {}, 2),
+            ([*launch, "--timeout", "--help"], {}, 2),
+            ([*launch, "--help=x"], {}, 2),
+            (launch, {"RUI_UNIT_SHARD_COUNT": "0"}, 1),
+            (launch, {"RUI_UNIT_TEST_TIMEOUT": "invalid"}, 1),
         ):
             with self.subTest(arguments=arguments, overrides=overrides):
                 proof = self.previous_acceptance(record)
-                result = self.cli(record, "run", self.binary, *arguments, **overrides)
+                result = self.cli(record, *arguments, **overrides)
                 self.assertEqual(result.returncode, code, result.stdout + result.stderr)
                 self.assertFalse(proof.exists())
 
@@ -694,10 +697,11 @@ class LauncherTest(unittest.TestCase):
             (["--help"], 0),
             (["run", self.binary, "--help"], 0),
             (["run", self.binary, "--help", "--timeout"], 0),
+            (["run", self.binary, "--timeout", "bad", "--help"], 0),
             (["run"], 2),
             (["native", self.binary, "--timeout"], 2),
             (["aggregate", self.binary, "--timeout", "-inf"], 2),
-            (["measure", self.binary, "--output", self.directory / "times", "--timeout", "bad", "--timeout", "5"], 2),
+            (["measure", self.binary, "--timeout", "bad", "--timeout", "5"], 2),
         ):
             with self.subTest(arguments=arguments):
                 proof = self.previous_acceptance(record)
