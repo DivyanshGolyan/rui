@@ -1694,11 +1694,16 @@ fn appEvent(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) !void {
     try self.afterInput(ctx);
 }
 
-fn imageRemoved(raw: *anyopaque, ctx: *vxfw.EventContext, index: usize) !void {
+fn imageClicked(raw: *anyopaque, ctx: *vxfw.EventContext, draft_revision: u64, action: Composer.ImageAction) void {
     const self: *Self = @ptrCast(@alignCast(raw));
-    self.removeImage(index);
-    self.tiles.leave();
-    ctx.consumeAndRedraw();
+    if (draft_revision != self.input.revision) return;
+    switch (action) {
+        .open => |index| self.openViewer(ctx, .{ .draft = index }),
+        .remove => |index| {
+            self.removeImage(index);
+            self.tiles.leave();
+        },
+    }
 }
 
 fn removeImage(self: *Self, index: usize) void {
@@ -1757,11 +1762,6 @@ fn thumbnailAt(raw: *anyopaque, digest: [32]u8) ?vaxis.Image {
     const self: *Self = @ptrCast(@alignCast(raw));
     const at = self.app_hooks.thumbnail_at orelse return null;
     return at(self.app_hooks.context, digest);
-}
-
-fn imageOpened(raw: *anyopaque, ctx: *vxfw.EventContext, index: usize) !void {
-    const self: *Self = @ptrCast(@alignCast(raw));
-    self.openViewer(ctx, .{ .draft = index });
 }
 
 fn appImage(raw: *anyopaque, ctx: *vxfw.EventContext, opened: FeedView.Opened) !void {
@@ -1979,7 +1979,7 @@ fn drawAt(self: *Self, ctx: vxfw.DrawContext, now_ms: u64, awake_ns: @FieldType(
         .caps = caps,
         .images = self.input.images().len,
         .thumbnails = self.thumbnails_shown[0..@min(self.input.images().len, self.thumbnails_shown.len)],
-        .on_images = .{ .userdata = self, .removed = imageRemoved, .opened = imageOpened },
+        .on_images = .{ .userdata = self, .draft_revision = self.input.revision, .activate = imageClicked },
         .selected = self.tiles.selected(self.app_input.composer.tilesDrawn()),
         .caret = keyboard,
         .title = session_chrome.name(&name_buffer, self.titleName()),
@@ -2546,7 +2546,7 @@ test "a draft holding fewer, as many or more images than get thumbnails draws, a
         var ctx = held.context();
         for (0..count) |_| try held.self.input.addImage(image);
         _ = try held.shown();
-        try imageOpened(&held.self, &ctx, count - 1);
+        held.self.openViewer(&ctx, .{ .draft = count - 1 });
         try std.testing.expect((try rowWith(held, "Image")) != null);
         try std.testing.expectEqual(@as(?usize, count - 1), held.self.viewer.at);
     }
@@ -2650,7 +2650,7 @@ test "image viewer root sends SGR zoom and drag, shortcuts and keys to draft, se
         held.self.app_hooks.thumbnails = Fixture.thumbnails;
         _ = try Fixture.draw(held);
         if (source == .draft) {
-            try imageOpened(&held.self, &ctx, 0);
+            held.self.openViewer(&ctx, .{ .draft = 0 });
         } else {
             if (source == .diagram) held.self.app_hooks.diagrams = &previews else held.self.app_hooks.thumbnail_at = Fixture.at;
             try appImage(&held.self, &ctx, .{ .digest = image.digest(), .at = 0, .count = 2 });
@@ -2722,7 +2722,7 @@ test "an opened draft image takes the viewer's keys, and a place left by removal
     try held.settle();
     var ctx = held.context();
     for (0..3) |_| try held.self.attachImage(try std.heap.page_allocator.dupe(u8, png));
-    try imageOpened(&held.self, &ctx, 1);
+    held.self.openViewer(&ctx, .{ .draft = 1 });
     try held.keys("\x1b[Cx");
     try std.testing.expectEqual(@as(?usize, 2), held.self.viewer.at);
     try std.testing.expectEqualStrings("", held.self.input.composition().bytes);
@@ -2734,8 +2734,8 @@ test "an opened draft image takes the viewer's keys, and a place left by removal
     try held.keys("y");
     try std.testing.expectEqualStrings("y", held.self.input.composition().bytes);
     held.self.viewer.at = 1;
-    try imageRemoved(&held.self, &ctx, 1);
-    try imageRemoved(&held.self, &ctx, 0);
+    held.self.removeImage(1);
+    held.self.removeImage(0);
     for (0..2) |_| try held.self.attachImage(try std.heap.page_allocator.dupe(u8, png));
     try std.testing.expectEqual(@as(?usize, null), held.self.viewer.at);
     try held.keys("z");
