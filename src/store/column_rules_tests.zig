@@ -373,7 +373,7 @@ test "SH-179 a statement binding a value to a column the column refuses fails be
     try std.testing.expectError(error.ColumnRuleRefused, admit(Update, &update));
 
     const Owe = rsql.Write(.{
-        .sql = "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,source_id,position) SELECT 1,child.session_ref,?1,'ending',1,?2 FROM session child " ++
+        .sql = "INSERT INTO session_inbox(target_ref,source_ref,kind,source_id,position) SELECT child.session_ref,?1,'ending',1,?2 FROM session child " ++
             "WHERE child.parent_ref=?1 AND NOT EXISTS(SELECT 1 FROM session_inbox owed WHERE owed.kind='ending' AND owed.target_ref=child.session_ref)",
         .Args = struct { parent: []const u8, position: u64 },
         .expect = .{ .counted = .{ .otherwise = error.CorruptStore } },

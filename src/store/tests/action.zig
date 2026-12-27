@@ -340,7 +340,7 @@ test "an attempted Action skips earlier stops and reports the earliest selecting
                 if (count == 1) first = units;
                 errdefer std.debug.print("{d} stops used {d} reads, first used {d}\n", .{ count, units, first });
                 try std.testing.expect(units > 0 and units <= first + 16);
-                try store_testing.exec(&storage, "INSERT INTO action_stop(stop_key,source_action_id,target_action_id) VALUES('direct',?1,?2)", .{ fixed.action_id, action.action_id });
+                try store_testing.exec(&storage, "INSERT INTO action_stop(source_action_id,target_action_id) VALUES(?1,?2)", .{ fixed.action_id, action.action_id });
                 var direct: store_testing.ReadWork = .{};
                 try direct.begin(case, &storage);
                 defer direct.cancel();
@@ -348,7 +348,7 @@ test "an attempted Action skips earlier stops and reports the earliest selecting
                 const direct_units = try direct.finish();
                 if (count == 1) first_direct = direct_units;
                 try std.testing.expect(direct_units > 0 and direct_units <= first_direct + 16);
-                try store_testing.exec(&storage, "DELETE FROM action_stop WHERE stop_key='direct'", .{});
+                try store_testing.exec(&storage, "DELETE FROM action_stop WHERE source_action_id=?1", .{fixed.action_id});
                 for ([_][]const u8{ "turn", "cutoff" }, 0..) |earliest, order| {
                     const turn_first = order == 0;
                     try store_testing.exec(&storage, select, .{ "turn", @as(u64, if (turn_first) 1001001 else 1001002), 1, action.action_id - @intFromBool(turn_first), session.slice() });

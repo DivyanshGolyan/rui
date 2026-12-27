@@ -764,7 +764,7 @@ test "a refused current-schema fixture copy rolls back its earlier rows and rest
 }
 
 test "store.mysql row corruption keeps the schema reusable and restores foreign keys after refusal" {
-    const insert_pin = "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,source_id,position) VALUES(1,?1,'zzzzzz','ending',1,1)";
+    const insert_pin = "INSERT INTO session_inbox(target_ref,source_ref,kind,source_id,position) VALUES(?1,'zzzzzz','ending',1,1)";
     const database_name = scope: {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();

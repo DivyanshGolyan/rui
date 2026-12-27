@@ -266,8 +266,8 @@ test "K4 forwarded approval hydration steps exclude prior forward history" {
                 "INSERT INTO action_operation(action_id,parent_operation_id,call_ordinal,session_ref,tool_kind,permission_revision,authorized,approval_position) " ++
                 "SELECT value+1000000,value+1000000,0,session_ref,tool_kind,permission_revision,0,?3+3*(value-1)+2 FROM action_operation CROSS JOIN sequence WHERE parent_operation_id=?2 AND call_ordinal=0", .{ history, model.operation_id, child_start });
             try store_testing.sqlite_only.exec(&storage, sequence ++
-                "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,source_id,position) SELECT value,?2,?3,'approval',value+1000000,?4+value-1 FROM sequence", .{ history, parent.slice(), child.slice(), start });
-            try store_testing.sqlite_only.exec(&storage, "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,source_id,position) SELECT ?1+call_ordinal+1,?2,session_ref,'approval',action_id,?3+?1+call_ordinal FROM action_operation WHERE parent_operation_id=?4", .{ history, parent.slice(), start, model.operation_id });
+                "INSERT INTO session_inbox(target_ref,source_ref,kind,source_id,position) SELECT ?2,?3,'approval',value+1000000,?4+value-1 FROM sequence", .{ history, parent.slice(), child.slice(), start });
+            try store_testing.sqlite_only.exec(&storage, "INSERT INTO session_inbox(target_ref,source_ref,kind,source_id,position) SELECT ?2,session_ref,'approval',action_id,?3+?1+call_ordinal FROM action_operation WHERE parent_operation_id=?4", .{ history, parent.slice(), start, model.operation_id });
             try store_testing.sqlite_only.exec(&storage, "UPDATE session_state SET next_position=next_position+?1+2 WHERE session_ref=?2", .{ history, parent.slice() });
             try store_testing.sqlite_only.exec(&storage, "UPDATE session_state SET next_position=next_position+3*?1 WHERE session_ref=?2", .{ history, child.slice() });
             var verify: protocol.ActivityPage = .{ .session = parent, .kinds = .initOne(.approval_requested) };
@@ -320,7 +320,7 @@ test "K4 malformed delivered approval forwards damage their Session on page curs
         const action = try store_testing.sqlite_only.queryU64(&storage, "SELECT min(action_id) FROM action_operation WHERE session_ref=?1", .{child.slice()});
         try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND authorized=1 AND approval_position IS NULL", .{action}));
         const position = try store_testing.sqlite_only.queryU64(&storage, "SELECT next_position FROM session_state WHERE session_ref=?1", .{parent.slice()});
-        try store_testing.sqlite_only.exec(&storage, "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,source_id,position) VALUES(1,?1,?2,'approval',?3,?4)", .{ parent.slice(), child.slice(), action, position });
+        try store_testing.sqlite_only.exec(&storage, "INSERT INTO session_inbox(target_ref,source_ref,kind,source_id,position) VALUES(?1,?2,'approval',?3,?4)", .{ parent.slice(), child.slice(), action, position });
         try store_testing.sqlite_only.exec(&storage, "UPDATE session_state SET next_position=next_position+1 WHERE session_ref=?1", .{parent.slice()});
         const result: anyerror!void = switch (route) {
             0 => if (store_core.activityPageForTesting(&storage, .{ .session = parent, .kinds = .initOne(.approval_requested) })) |_| {} else |err| err,

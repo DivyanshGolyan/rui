@@ -263,7 +263,7 @@ fn activitySources(comptime range: ActivityRange, comptime kinds: []const u8, co
         "SELECT position,ordinal,kind,id FROM setting_changes" ++
             " UNION ALL SELECT session_position,0,CASE WHEN attempt_ordinal>0 THEN 14 END,operation_id FROM model_output_item @index(model_output_kind_history) " ++
             "WHERE session_ref=?1 AND item_kind=4 AND " ++ on(14) ++ " AND " ++ range("session_position", "0") ++
-            " UNION ALL SELECT position,0,CASE kind WHEN 'approval' THEN 12 ELSE 6 END,source_id FROM session_inbox @index(session_inbox_feed) " ++
+            " UNION ALL SELECT position,0,CASE kind WHEN 'approval' THEN 12 ELSE 6 END,source_id FROM session_inbox @mysql_primary(target_ref) " ++
             "WHERE target_ref=?1 AND (kind='approval' AND " ++ on(12) ++ " OR kind='ending' AND " ++ on(6) ++ ") AND " ++ range("position", "0") ++
             " UNION ALL SELECT admission_position,0,15,operation_id FROM model_call @index(model_call_admission) " ++
             "WHERE session_ref=?1 AND resolution_code IS NOT NULL AND " ++ on(15) ++ " AND " ++ range("admission_position", "0") ++ order,
@@ -426,7 +426,7 @@ fn Publications(comptime forward: bool) type {
             "UNION ALL SELECT position,ordinal,steps,at,NULL,NULL,NULL,NULL FROM events " ++
             "UNION ALL SELECT change_position,0,0,NULL,NULL,NULL,NULL,NULL FROM session_revision @index(session_revision_change) WHERE session_ref=?1 AND " ++ change ++ " AND change_position BETWEEN ?2 AND ?3 " ++
             "UNION ALL SELECT f.position,0,0,NULL,f.source_ref,CASE WHEN f.frame_content_id IS NOT NULL THEN f.source_id END," ++ forwarded_frame ++
-            "FROM session_inbox f @index(session_inbox_feed) " ++ content_domain.Field.join("c", "f.frame_content_id") ++
+            "FROM session_inbox f @mysql_primary(target_ref) " ++ content_domain.Field.join("c", "f.frame_content_id") ++
             "LEFT JOIN turn t ON f.frame_content_id IS NULL AND t.turn_id=f.source_id AND t.session_ref=f.source_ref " ++
             "WHERE f.target_ref=?1 AND f.kind='ending' AND f.position BETWEEN ?2 AND ?3 AND (t.outcome_code IS NULL OR t." ++ ended ++ ")" ++ (if (forward) " ORDER BY 1,2" else " ORDER BY 1 DESC,2 DESC"),
         .Args = PublicationArgs,
@@ -456,7 +456,7 @@ fn Occupied(comptime forward: bool) type {
             Nearest.of("turn @index(turn_outcome_position)", "session_ref", "outcome_position", "session_ref=?1") ++ " AS ended," ++
             Nearest.of("command @index(command_stop_position)", "session_ref", "stop_position", "session_ref=?1") ++ " AS stopped," ++
             Nearest.of("session_revision @index(session_revision_change)", "session_ref", "change_position", "session_ref=?1") ++ " AS changed," ++
-            Nearest.of("session_inbox @index(session_inbox_feed)", "target_ref", "position", "target_ref=?1") ++ " AS forwarded",
+            Nearest.of("session_inbox @mysql_primary(target_ref)", "target_ref", "position", "target_ref=?1") ++ " AS forwarded",
         .Args = PublicationArgs,
         .Row = struct { typed: ?u64, answered: ?u64, called: ?u64, hosted: ?u64, admitted: ?u64, ended: ?u64, stopped: ?u64, changed: ?u64, forwarded: ?u64 },
         .cardinality = .optional,
@@ -2330,7 +2330,7 @@ const turn_outcome = rsql.Read(.{
         "AND o.resolution_code IS NOT NULL AS consistent,o.resolution_content_id,t.outcome_at," ++
         "EXISTS(SELECT 1 FROM command stop @index(command_stop_turn) WHERE stop.selected_turn_id=t.turn_id) AS stopped " ++
         "FROM turn t LEFT JOIN model_call o ON o.operation_id=t.operation_id " ++
-        "WHERE t.turn_id=?3 AND ((t.session_ref=?1 AND t.outcome_position=?2) OR EXISTS(SELECT 1 FROM session_inbox f @index(session_inbox_feed) WHERE f.target_ref=?1 AND f.position=?2 AND f.kind='ending' AND f.source_id=t.turn_id AND f.source_ref=t.session_ref))",
+        "WHERE t.turn_id=?3 AND ((t.session_ref=?1 AND t.outcome_position=?2) OR EXISTS(SELECT 1 FROM session_inbox f @mysql_primary(target_ref) WHERE f.target_ref=?1 AND f.position=?2 AND f.kind='ending' AND f.source_id=t.turn_id AND f.source_ref=t.session_ref))",
     .Args = struct { session: []const u8, position: u64, turn: u64 },
     .Row = struct {
         session_ref: SessionText,

@@ -668,7 +668,7 @@ pub const Unit = struct {
         catalog: Job(ReadCatalog),
         transcript: Job(reads.ActivityQuery),
         parts: Job(PartStep),
-        stop: struct { scratch: stop_action.Stop.Scratch, t: stop_action.Stop, run: transition.Run(stop_action.Stop) },
+        stop: struct { t: stop_action.Stop, run: transition.Run(stop_action.Stop) },
         action_read: Job(action_read.Query),
         resolve_core: Job(commands.ResolveCoreCall),
         find_tools: Job(Find),
@@ -938,7 +938,7 @@ pub const Unit = struct {
                 assert(u.lane.homes(&input.binding.session));
                 u.select(.stop);
                 const job = &u.work.stop;
-                job.t = .{ .input = .{ .scratch = &job.scratch, .source = .{ .model = .{ .binding = input.binding, .target = input.target } } } };
+                job.t = .{ .input = .{ .source = .{ .model = .{ .binding = input.binding, .target = input.target } } } };
                 u.beginWrite(job, input.faults, false);
             },
             .action_read => |input| {

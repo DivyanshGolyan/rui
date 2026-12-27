@@ -121,7 +121,6 @@ fn takeEveryIdentityForTesting(storage: *Store) ![std.enums.values(store_core.Id
         "SELECT max(admission_id) FROM admission",
         "SELECT max(tool_record_id) FROM tool_record",
         "SELECT max(tool_set_id) FROM tool_set",
-        "SELECT max(inbox_id) FROM session_inbox",
         "SELECT max(outbox_id) FROM session_mail",
     };
     var taken: [maxima.len]u64 = undefined;

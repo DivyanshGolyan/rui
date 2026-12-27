@@ -170,7 +170,6 @@ pub const issued_identities = [_]IssuedIdentity{
     .{ .column = "admission_id", .table = "admission" },
     .{ .column = "tool_record_id", .table = "tool_record" },
     .{ .column = "tool_set_id", .table = "tool_set" },
-    .{ .column = "inbox_id", .table = "session_inbox" },
     .{ .column = "outbox_id", .table = "session_mail" },
 };
 const store_columns = blk: {
@@ -769,7 +768,6 @@ const written_tables = blk: {
         .{
             .name = "session_inbox",
             .columns = &.{
-                .{ .name = "inbox_id", .type = .int, .range = .{ .min = 1 } },
                 .{ .name = "target_ref", .text_role = .exact, .type = .{ .text = null } },
                 .{ .name = "source_ref", .text_role = .exact, .type = .{ .text = null } },
                 .{ .name = "kind", .text_role = .exact, .type = .{ .text = .{ .min = 4, .max = 8 } }, .check = r.of("kind IN ('approval','ending')", .{}) },
@@ -777,7 +775,7 @@ const written_tables = blk: {
                 .{ .name = "position", .type = .int, .range = .{ .min = 1 } },
                 .{ .name = "frame_content_id", .type = .int, .nullable = true, .range = .{ .min = 1 }, .after_stamps = true },
             },
-            .primary_key = &.{"inbox_id"},
+            .primary_key = &.{ "target_ref", "position" },
             .checks = &.{
                 r.of("target_ref<>source_ref", .{}),
             },
@@ -785,6 +783,7 @@ const written_tables = blk: {
                 references("target_ref", "session", session_reference),
                 references("frame_content_id", "content", content_reference),
             },
+            .without_rowid = true,
         },
         .{
             .name = "model_call",
@@ -1059,12 +1058,10 @@ const written_tables = blk: {
         .{
             .name = "action_stop",
             .columns = &.{
-                .{ .name = "stop_key", .text_role = .exact, .type = .{ .text = .{ .max = 130 } } },
                 .{ .name = "source_action_id", .type = .int },
                 .{ .name = "target_action_id", .type = .int },
             },
-            .primary_key = &.{"stop_key"},
-            .uniques = &.{&.{"source_action_id"}},
+            .primary_key = &.{"source_action_id"},
             .foreign_keys = &.{
                 references("source_action_id", "action_operation", &.{"action_id"}),
                 references("target_action_id", "action_operation", &.{"action_id"}),
@@ -1096,7 +1093,6 @@ const written_indexes = [_]Index{
     .{ .name = "conversation_entry_item", .table = "conversation_entry", .columns = &.{ "source_operation_id", "source_item_ordinal" }, .unique = true },
     .{ .name = "action_stop_target", .table = "action_stop", .columns = &.{"target_action_id"} },
     .{ .name = "action_operation_app_due", .table = "action_operation", .columns = &.{ "app_wait_until", "action_id" } },
-    .{ .name = "content_part_by_part", .table = "content_part", .columns = &.{"part_content_id"} },
     .{ .name = "session_obligation_parent", .table = "session", .columns = &.{ "parent_ref", "obligation_since", "session_ref" } },
     .{ .name = "session_workspace_list", .table = "session", .columns = &.{ "workspace_digest", "created_seq" } },
     .{ .name = "session_creator", .table = "session", .columns = &.{ "creator_ref", "session_ref" } },
@@ -1121,7 +1117,6 @@ const written_indexes = [_]Index{
     .{ .name = "pending_child_result_order", .table = "pending_child_result", .columns = &.{ "delivered", "target_ref", "target_birth", "order_id" } },
     .{ .name = "session_mail_target", .table = "session_mail", .columns = &.{ "delivered", "target_ref", "sender_ref", "outbox_id" } },
     .{ .name = "session_inbox_source", .table = "session_inbox", .columns = &.{ "target_ref", "kind", "source_id" }, .unique = true },
-    .{ .name = "session_inbox_feed", .table = "session_inbox", .columns = &.{ "target_ref", "position" } },
     .{ .name = "action_operation_session_order", .table = "action_operation", .columns = &.{ "session_ref", "action_id" } },
     .{ .name = "action_operation_sender_handle", .table = "action_operation", .columns = &.{"sender_handle"}, .unique = true, .where = "sender_handle IS NOT NULL" },
     .{ .name = "action_operation_acceptance", .table = "action_operation", .columns = &.{ "session_ref", "acceptance_position" } },
@@ -1139,7 +1134,6 @@ const written_indexes = [_]Index{
     .{ .name = "action_operation_background", .table = "action_operation", .columns = &.{ "session_ref", "background_position" } },
     .{ .name = "action_operation_background_results", .table = "action_operation", .columns = &.{ "session_ref", "parent_operation_id", "background_position" } },
     .{ .name = "model_call_turn_history", .table = "model_call", .columns = &.{ "turn_id", "operation_id" } },
-    .{ .name = "session_revision_refused_operation", .table = "session_revision", .columns = &.{ "refused_operation_id", "session_ref", "revision" } },
     .{ .name = "session_revision_change", .table = "session_revision", .columns = &.{ "session_ref", "change_position" } },
     .{ .name = "session_revision_refusal", .table = "session_revision", .columns = &.{ "session_ref", "refused_position" } },
     .{ .name = "model_call_admission", .table = "model_call", .columns = &.{ "session_ref", "admission_position" } },
