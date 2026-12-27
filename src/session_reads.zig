@@ -525,12 +525,9 @@ fn scanAt(job: Work, task: *Task, reads: client.SessionReads, plan: FeedPolicy.P
     var failures: @import("timer_failures.zig").Page = .{};
     var scan_page: PageScan = .{ .result = job.result, .plan = plan, .page = &page, .members = members };
     const revealing = job.request.read == .reveal;
-    while (scan_page.next()) |item| {
+    while (scan_page.next(revealing)) |item| {
         const previous_failure = failures.observe(item);
-        var row = try scanItem(job, task, reads, &captures, holds_queue, item, job.result.output_length, toggled) orelse {
-            if (revealing and plan.direction == .forward and job.result.row_count == 0) break;
-            continue;
-        };
+        var row = try scanItem(job, task, reads, &captures, holds_queue, item, job.result.output_length, toggled) orelse continue;
         if (row.error_copy) |*copy| copy.previous_failure = try previousFailure(reads, page.view, previous_failure, item.position);
         if (FeedScan.restarts(plan, row.pieces)) {
             const room = job.env.pieces.?;
@@ -551,7 +548,8 @@ const PageScan = struct {
     clipped: bool = false,
     stopped: ?Key = null,
 
-    fn next(self: *PageScan) ?*const activity_facts.Item {
+    fn next(self: *PageScan, revealing: bool) ?*const activity_facts.Item {
+        if (revealing and self.plan.direction == .forward and self.index != 0 and self.result.row_count == 0) return null;
         const facts = &self.page.facts;
         const count = ActivityRow.count(facts);
         while (self.index < count) {
