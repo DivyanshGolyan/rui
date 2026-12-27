@@ -394,7 +394,7 @@ class MeasurementWorkersTest(unittest.TestCase):
         rescue.start()
         before = set(threading.enumerate())
         with self.assertRaisesRegex(KeyboardInterrupt, "kill interrupted"), interrupt_at(subprocess.Popen.kill, "call"):
-            with loop_cost.serving_host(child, root):
+            with loop_cost.serving_host(lambda: (child, {}), root):
                 pass
         self.assertEqual(set(threading.enumerate()) - before, set())
         self.assertIsNone(child.poll())
@@ -410,7 +410,7 @@ class MeasurementWorkersTest(unittest.TestCase):
 
     def test_host_output_reaches_both_files_before_return(self):
         root, child = self.output(1024 * 1024)
-        with loop_cost.serving_host(child, root):
+        with loop_cost.serving_host(lambda: (child, {}), root):
             self.assertEqual(child.wait(timeout=5), 0)
         self.assertEqual((root / "host.stdout").read_bytes(), b"x" * (1024 * 1024))
         self.assertEqual((root / "host.stderr").read_bytes(), b"tail")
@@ -422,7 +422,7 @@ class MeasurementWorkersTest(unittest.TestCase):
                 root, child = self.output(size)
                 (root / "host.stdout").symlink_to("/dev/full")
                 with self.assertRaises(OSError) as failed:
-                    with loop_cost.serving_host(child, root):
+                    with loop_cost.serving_host(lambda: (child, {}), root):
                         self.assertEqual(child.wait(timeout=5), 0)
                 self.assertEqual(failed.exception.errno, errno.ENOSPC)
                 self.assertEqual((root / "host.stderr").read_bytes(), b"tail")
