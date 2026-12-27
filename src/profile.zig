@@ -21,6 +21,7 @@ var active: Atomic(bool) = .init(false);
 var busy: Atomic(bool) = .init(false);
 var lost: Atomic(u64) = .init(0);
 var pending: Batch = .{};
+var roster_available: Atomic(bool) = .init(false);
 var participant: u64 = 0;
 var since: Atomic(u64) = .init(0);
 var writing_generation: Atomic(u64) = .init(0);
@@ -31,9 +32,14 @@ var last_request: Atomic(u64) = .init(0);
 var memory_losses: Atomic(u64) = .init(0);
 
 pub fn publishRoster(current: memory.Roster) void {
-    if (!sampling.load(.acquire) or busy.swap(true, .acquire)) return;
+    if (!sampling.load(.acquire)) return;
+    if (busy.swap(true, .acquire)) {
+        roster_available.store(false, .release);
+        return;
+    }
     defer busy.store(false, .release);
     pending.roster = current;
+    roster_available.store(true, .release);
 }
 
 pub fn requestMemory(started: u64) bool {
@@ -127,7 +133,7 @@ fn take(batch: *Batch) u64 {
     pending.sampled_start = 0;
     batch.sampled_attempt = pending.sampled_attempt;
     batch.sample = pending.sample;
-    batch.roster = pending.roster;
+    batch.roster = if (roster_available.load(.acquire)) pending.roster else .{};
     pending.sampled_attempt = 0;
     pending.sample = .{};
     batch.len = pending.len;
@@ -379,7 +385,7 @@ fn refreshSampling(io: Io, path: []const u8, generation: u64) !void {
     last_request.store(0, .monotonic);
     while (busy.swap(true, .acquire)) std.atomic.spinLoopHint();
     defer busy.store(false, .release);
-    pending.roster = .{};
+    roster_available.store(false, .release);
     sampling.store(requested, .release);
 }
 
@@ -771,6 +777,54 @@ test "profile modes follow external memory changes while timings stay enabled" {
     poll(t.io, path, &generation, &batch, .follow);
     try t.expect(enabled());
     try t.expect(!requestMemory(begin() + memory.interval_ns));
+}
+
+test "memory profile never repeats a stale roster after an update overlaps a timing batch" {
+    if (!@import("os").supported) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const home = buf[0..try tmp.dir.realPath(t.io, &buf)];
+    var changes: Changes = .{};
+    try configure(t.io, home, .memory, &changes);
+    var name: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try filePath(home, &name);
+    const generation = (try storage.status(t.io, path)).generation;
+    testStart();
+    defer testStop();
+    try refreshSampling(t.io, path, generation);
+    defer sampling.store(false, .release);
+    const large: memory.Roster = .{ .count = 770, .capacity = 1024, .rows = 770, .row_capacity = 4692 };
+    const small: memory.Roster = .{ .count = 2, .capacity = 1024, .rows = 2, .row_capacity = 80 };
+    var batch: Batch = .{};
+    const frames = [_]struct { update: ?memory.Roster, contended: bool = false, expected: ?memory.Roster }{
+        .{ .update = large, .expected = large },
+        .{ .update = null, .expected = large },
+        .{ .update = small, .contended = true, .expected = null },
+        .{ .update = null, .expected = null },
+        .{ .update = small, .expected = small },
+    };
+    for (frames) |frame| {
+        if (frame.update) |update| {
+            busy.store(frame.contended, .release);
+            defer busy.store(false, .release);
+            publishRoster(update);
+        }
+        end(begin(), .paint, 0);
+        try t.expect(!flush(t.io, path, generation, &batch));
+    }
+    var bytes: Io.Writer.Allocating = .init(t.allocator);
+    defer bytes.deinit();
+    try writeMemory(t.io, home, t.allocator, frames.len, &bytes.writer);
+    var lines = std.mem.tokenizeScalar(u8, bytes.written(), '\n');
+    _ = lines.next().?;
+    for (frames) |frame| {
+        const sample = try std.json.parseFromSlice(struct { roster: ?memory.Roster }, t.allocator, lines.next().?, .{ .ignore_unknown_fields = true });
+        defer sample.deinit();
+        try t.expectEqual(frame.expected, sample.value.roster);
+    }
+    try t.expect(lines.next() == null);
 }
 
 test "memory profile coalesces Host requests and separates terminal bytes from timing history" {
