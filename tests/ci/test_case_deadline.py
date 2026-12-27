@@ -1,3 +1,5 @@
+from contextlib import contextmanager
+import itertools
 import os
 import pathlib
 import select
@@ -6,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 import case_deadline
 
@@ -23,6 +26,22 @@ if os.fork() == 0:
     signal.signal(signal.SIGTERM, getattr(signal, sys.argv[1]))
     print(os.getpid(), flush=True)
 os.read(0, 1)
+"""
+THREADED_CASE = """
+import ctypes, os, signal, threading
+
+if os.fork():
+    os.wait()
+else:
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+
+    def echo():
+        print(os.getpid(), flush=True)
+        while request := os.read(0, 1):
+            os.write(1, request)
+
+    threading.Thread(target=echo).start()
+    ctypes.CDLL(None).pthread_exit(None)
 """
 
 
@@ -65,25 +84,55 @@ os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
                     self.assertEqual(result.returncode, 124, result)
                     self.assertIn("group retirement unconfirmed", result.stderr)
 
+    @contextmanager
+    def ready_group(self, *case):
+        with subprocess.Popen([sys.executable, "-c", *case], process_group=0,
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE) as leader:
+            self.assertTrue(select.select([leader.stdout], [], [], 30)[0], "descendant readiness")
+            pid = int(leader.stdout.readline())
+            self.assertEqual(os.getpgid(pid), leader.pid)
+            yield leader, pid
+
+    def assert_retired(self, leader, pid):
+        self.assertTrue(select.select([leader.stdout], [], [], 0)[0], "worker still holds the pipe")
+        self.assertEqual(leader.stdout.read(1), b"")
+        self.assertEqual(leader.returncode, -signal.SIGTERM)
+        with self.assertRaises(ChildProcessError):
+            os.waitpid(leader.pid, os.WNOHANG)
+        state = process_state(pid)
+        self.assertTrue(state is None or state.startswith("Z"), (pid, state))
+
     def test_cleanup_reaps_the_leader_and_leaves_no_live_descendant(self):
         for disposition in ("SIG_DFL", "SIG_IGN"):
-            with self.subTest(disposition=disposition), subprocess.Popen(
-                    [sys.executable, "-c", CASE, disposition], process_group=0,
-                    stdin=subprocess.PIPE, stdout=subprocess.PIPE) as leader:
-                self.assertTrue(select.select([leader.stdout], [], [], 30)[0], "descendant readiness")
-                pid = int(leader.stdout.readline())
-                self.assertEqual(os.getpgid(pid), leader.pid)
+            with self.subTest(disposition=disposition), self.ready_group(CASE, disposition) as (leader, pid):
                 if disposition == "SIG_IGN":
                     leader.terminate()
                     wait_for(lambda: process_state(leader.pid), "leader exit before escalation",
                              ready=lambda state: state and state.startswith("Z"))
-                failures = case_deadline.stop_group(leader, term_grace=1)
-                self.assertEqual(failures, [])
-                self.assertEqual(leader.returncode, -signal.SIGTERM)
-                with self.assertRaises(ChildProcessError):
-                    os.waitpid(leader.pid, os.WNOHANG)
-                state = process_state(pid)
-                self.assertTrue(state is None or state.startswith("Z"), (pid, state))
+                self.assertEqual(case_deadline.stop_group(leader, term_grace=1), [])
+                self.assert_retired(leader, pid)
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux reports an exited main thread as a zombie")
+    def test_cleanup_stops_a_worker_whose_main_thread_has_exited(self):
+        with self.ready_group(THREADED_CASE) as (leader, pid):
+            wait_for(lambda: process_state(pid), "main thread exit", ready=lambda state: state and state.startswith("Z"))
+            leader.stdin.write(b"x")
+            leader.stdin.flush()
+            self.assertTrue(select.select([leader.stdout], [], [], 30)[0], "worker reply")
+            self.assertEqual(leader.stdout.read(1), b"x")
+            self.assertEqual(case_deadline.stop_group(leader, term_grace=1), [])
+            self.assert_retired(leader, pid)
+
+    def test_successful_escalation_preserves_a_failed_term_observation(self):
+        for error in (subprocess.TimeoutExpired("ps", 1), subprocess.CalledProcessError(7, "ps")):
+            with self.subTest(error=error), self.ready_group(CASE, "SIG_IGN") as (leader, pid):
+                with mock.patch.object(subprocess, "run", wraps=subprocess.run) as observe:
+                    observe.side_effect = itertools.chain([error], itertools.repeat(mock.DEFAULT))
+                    failures = case_deadline.stop_group(leader, term_grace=1)
+                self.assert_retired(leader, pid)
+                self.assertEqual(len(failures), 1, failures)
+                self.assertIn("SIGTERM", failures[0])
+                self.assertIn(str(error), failures[0])
 
 
 if __name__ == "__main__":
