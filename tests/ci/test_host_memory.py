@@ -351,6 +351,19 @@ class RestoredProcessStateTest(unittest.TestCase):
 
 
 class MemoryTableTest(unittest.TestCase):
+    def test_too_few_ramps_leave_all_medians_diagnostic(self):
+        ramps = [Ramp(5000, 8000), Ramp(5900, 8400)]
+        peaks = [11_000, 13_000]
+        judged = verdict(ramps, peaks)
+        text = summary("test", MACHINE, Readings({MIXED_ROW: peaks}, ramps), judged)
+        self.assertFalse(judged.within)
+        self.assertIn(f"| {RAMP_TO:,} agents waiting on the model | Private_Dirty | 2 | 8200 | 8000-8400 |", text)
+        self.assertIn(f"| {MIXED_ROW} | Private_Dirty | 2 | 12000 | 11000-13000 |", text)
+        self.assertIn("All rows are diagnostic", text)
+        self.assertIn("average the two middle values", text)
+        self.assertNotIn("higher middle", text)
+        self.assertTrue(text.endswith(judged.line))
+
     def test_waiting_total_and_paired_growth_use_their_own_upper_middles(self):
         ramps = [Ramp(5000, 8000), Ramp(5900, 8400), Ramp(6400, 8400), Ramp(3900, 8000)]
         readings = Readings({MIXED_ROW: MIXED_WITHIN, "Empty Host": [10, 20]}, ramps)
@@ -358,6 +371,8 @@ class MemoryTableTest(unittest.TestCase):
         text = summary("test", MACHINE, readings, judged)
         self.assertFalse(judged.within)
         self.assertIn(f"| {RAMP_TO:,} agents waiting on the model | Private_Dirty | 4 | 8400 | 8000-8400 |", text)
+        self.assertIn("higher middle value", text)
+        self.assertNotIn("All rows are diagnostic", text)
         self.assertIn(f"{RAMP_TO:,} waiting agents take {8400 * 1024:,} bytes", judged.line)
         self.assertEqual(judged.per_agent, 3000 * 1024 // ADDED_AGENTS)
         self.assertIn(f"{judged.per_agent:,} bytes median of 4", text)
