@@ -5377,12 +5377,12 @@ const Wheel = struct {
     }
 
     fn scroll(rig: *Rig, button: vaxis.Mouse.Button, presses: usize) !void {
-        try Wheel.turn(rig, button, presses, 4);
+        try Wheel.turn(rig, button, presses, 4, null);
         var drawn = try rig.shown(width(rig), 12);
         drawn.deinit();
     }
 
-    fn turn(rig: *Rig, button: vaxis.Mouse.Button, presses: usize, row: i16) !void {
+    fn turn(rig: *Rig, button: vaxis.Mouse.Button, presses: usize, row: i16, move_to: ?i16) !void {
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         const draw: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width(rig), .height = 12 }, .cell_size = .{} };
@@ -5390,6 +5390,7 @@ const Wheel = struct {
         const frame = try root.draw(draw);
         var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
         for (0..presses) |_| try app_events.mouse(&ctx, frame, .{ .col = 4, .row = row, .button = button, .type = .press, .mods = .{} });
+        if (move_to) |to| try app_events.mouse(&ctx, frame, .{ .col = 4, .row = to, .button = .none, .type = .motion, .mods = .{} });
     }
 
     fn deliverTick(rig: *Rig) !void {
@@ -5656,7 +5657,7 @@ test "Overview wheel requests more only for the search results it showed" {
         try std.testing.expect(overview.acceptSearchPage(overview.takeSearchWork().?, .{ .rows = &.{row}, .next = try .from("old-page"), .catching_up = false }));
         if (query == .retained) _ = try rig.press("x");
         try Wheel.expectChat(rig, "Old result");
-        try Wheel.turn(rig, .wheel_down, 1, 4);
+        try Wheel.turn(rig, .wheel_down, 1, 4, null);
         if (query != .queued) try Wheel.expectChat(rig, "Old result");
         if (query != .same) {
             if (query != .retained) _ = try rig.press("x");
@@ -5765,7 +5766,7 @@ test "Overview wheel takes over an Archived restoration before the saved selecti
         try rig.answered();
         try std.testing.expectEqual(2, WheelArchive.requests);
         if (row) |at| {
-            try Wheel.turn(rig, .wheel_down, 1, at);
+            try Wheel.turn(rig, .wheel_down, 1, at, null);
             try Wheel.expectChat(rig, "x00089");
         }
         try Wheel.deliverTick(rig);
@@ -5792,7 +5793,7 @@ test "Overview wheel queued before a tab switch cannot scroll retained Archived 
     _ = try rig.settle();
     try Wheel.expectChat(rig, "x00000");
     _ = try overview.event(.{ .clicked = .{ .target = .sessions } });
-    try Wheel.turn(rig, .wheel_down, 40, 4);
+    try Wheel.turn(rig, .wheel_down, 40, 4, null);
     _ = try overview.event(.{ .clicked = .{ .target = .archived } });
     try Wheel.expectChat(rig, "x00000");
     try Wheel.deliverTick(rig);
@@ -5806,11 +5807,15 @@ test "Overview wheel queued before a tab switch cannot scroll retained Archived 
 }
 
 test "Overview wheel keeps the drawn chats when a held Archived reply inserts a page above" {
-    for ([_]bool{ false, true }) |reply_before_draw| try archivedPrepend(reply_before_draw);
+    try archivedPrepend(.after_draw);
+    try archivedPrepend(.before_draw);
+    try archivedPrepend(.on_indicator);
+    try archivedPrepend(.after_motion);
+    try archivedPrepend(.after_leave);
 }
 
-fn archivedPrepend(reply_before_draw: bool) !void {
-    errdefer std.debug.print("reply before wheel draw: {}\n", .{reply_before_draw});
+fn archivedPrepend(reply: enum { after_draw, before_draw, on_indicator, after_motion, after_leave }) !void {
+    errdefer std.debug.print("reply order: {s}\n", .{@tagName(reply)});
     const rig = try WheelArchive.open();
     defer rig.close();
     const overview = rig.overview;
@@ -5828,8 +5833,13 @@ fn archivedPrepend(reply_before_draw: bool) !void {
     try Wheel.deliverTick(rig);
     try overview.dispatch(.all);
     try rig.answered();
-    try Wheel.turn(rig, .wheel_down, 1, 4);
-    if (reply_before_draw) try Wheel.deliverTick(rig);
+    try Wheel.turn(rig, .wheel_down, 1, if (reply == .on_indicator) 10 else 4, if (reply == .after_motion) 10 else null);
+    if (reply == .after_leave) {
+        var ctx = rig.context();
+        defer ctx.cmds.deinit(std.testing.allocator);
+        try overview.app_sessions.widget().handleEvent(&ctx, .mouse_leave);
+    }
+    if (reply != .after_draw) try Wheel.deliverTick(rig);
     try Wheel.expectChat(rig, "x00156");
     try Wheel.expectChat(rig, "x00162");
     try Wheel.deliverTick(rig);
