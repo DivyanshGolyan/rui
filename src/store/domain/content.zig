@@ -32,6 +32,10 @@ pub fn publicIdsOf(comptime digest: []const u8, comptime byte_length: []const u8
     return "(SELECT content_id FROM content WHERE digest=" ++ digest ++ " AND byte_length=" ++ byte_length ++ " AND private=0 AND slot=" ++ slot ++ ")";
 }
 
+pub fn entryContentSql(comptime entry: []const u8, comptime item: []const u8) []const u8 {
+    return "CASE WHEN " ++ entry ++ ".source_item_ordinal IS NULL THEN " ++ entry ++ ".content_id ELSE " ++ item ++ ".message_content_id END";
+}
+
 pub fn emptyPrivateId(comptime digest: []const u8) []const u8 {
     return "(SELECT MIN(content_id) FROM content WHERE digest=" ++ digest ++ " AND byte_length=0 AND private=1 AND form=0)";
 }

@@ -411,7 +411,8 @@ fn Publications(comptime forward: bool) type {
     return rsql.Read(.{
         .sql = "WITH messages(position,ordinal,steps,at) AS (SELECT e.session_position,0,CASE WHEN e.content_id IS NOT NULL THEN 0 END,NULL FROM conversation_entry e @index(conversation_entry_activity_user) " ++
             "WHERE e.session_ref=?1 AND e.entry_kind=1 AND e.source_kind IN (" ++ feedSources(true, false) ++ ") AND e.session_position BETWEEN ?2 AND ?3 " ++
-            "UNION ALL SELECT e.session_position,0,CASE WHEN e.content_id IS NOT NULL THEN 0 END,NULL FROM conversation_entry e @index(conversation_entry_activity_assistant) " ++
+            "UNION ALL SELECT e.session_position,0,CASE WHEN item.message_content_id IS NOT NULL THEN 0 END,NULL FROM conversation_entry e @index(conversation_entry_activity_assistant) " ++
+            "LEFT JOIN model_output_item item ON item.operation_id=e.source_operation_id AND item.item_ordinal=e.source_item_ordinal " ++
             "WHERE e.session_ref=?1 AND e.entry_kind=3 AND e.session_position BETWEEN ?2 AND ?3 " ++
             "UNION ALL SELECT e.session_position,1," ++ published_calls ++ "," ++
             "coalesce(b.background_at,a.resolved_at,op.resolved_at) " ++ publication_source ++ "BETWEEN ?2 AND ?3 " ++
@@ -649,7 +650,7 @@ pub const missing_assistant_entry = rsql.Read(.{
         "LEFT JOIN conversation_entry e ON e.session_ref=item.session_ref AND e.session_position=item.session_position " ++
         "WHERE item.session_ref=?1 AND item.session_position>=?2 AND item.session_position<=?3 AND item.item_kind=2 " ++
         "AND @same(op.operation_id,item.operation_id) AND CASE WHEN e.entry_kind=3 AND e.source_operation_id=item.operation_id AND e.source_item_ordinal=item.item_ordinal " ++
-        "AND e.content_id=item.message_content_id AND e.turn_id=op.turn_id AND op.session_ref=item.session_ref " ++
+        "AND e.turn_id=op.turn_id AND op.session_ref=item.session_ref " ++
         "AND item.attempt_ordinal=op.attempt_ordinal THEN 0 ELSE 1 END=1 LIMIT 1",
     .Args = struct { session: []const u8, lower: u64, upper: u64 },
     .Row = struct { missing: bool },
@@ -664,7 +665,7 @@ pub fn publicEntryColumns(comptime also: []const u8) []const u8 {
     return "CASE WHEN (c.content_id IS NULL OR c.private=0) AND (" ++ also ++ "(t.session_ref=e.session_ref AND " ++
         "((e.entry_kind=1 AND m.session_ref=e.session_ref AND m.turn_id=e.turn_id AND m.content_id=e.content_id AND " ++ rules.render(sourced_input.actionConsistent("m")) ++ ") OR " ++
         "(e.entry_kind=3 AND o.purpose=0 AND o.session_ref=e.session_ref AND o.turn_id=e.turn_id " ++
-        "AND item.item_kind=2 AND item.message_content_id=e.content_id AND item.session_ref=e.session_ref " ++
+        "AND item.item_kind=2 AND item.session_ref=e.session_ref " ++
         "AND item.session_position=e.session_position AND item.attempt_ordinal=o.attempt_ordinal " ++
         "AND " ++ store_schema.oneOf("o.resolution_code", &accepted_resolutions) ++ ")))) THEN 1 ELSE 0 END AS consistent";
 }
@@ -673,7 +674,7 @@ pub const public_entry_joins = "LEFT JOIN turn t ON t.turn_id=e.turn_id " ++
     "LEFT JOIN admission m ON m.admission_id=e.source_admission_id " ++
     "LEFT JOIN model_call o ON o.operation_id=e.source_operation_id " ++
     "LEFT JOIN model_output_item item ON item.operation_id=e.source_operation_id AND item.item_ordinal=e.source_item_ordinal " ++
-    content_domain.Field.join("c", "e.content_id");
+    content_domain.Field.join("c", content_domain.entryContentSql("e", "item"));
 
 const instruction_entry_consistent = "(e.entry_kind=2 AND ((e.catalog_content_id IS NULL AND e.turn_id IS NOT NULL AND t.session_ref=e.session_ref AND " ++
     "EXISTS(SELECT 1 FROM session_revision r WHERE r.session_ref=e.session_ref AND r.revision=e.source_revision AND r.instructions_content_id=e.content_id)) OR " ++ skills_domain.instructionConsistentSql("e") ++ ")) OR ";
@@ -685,7 +686,7 @@ pub const skill_entry_consistent = "(e.entry_kind=4 AND t.session_ref=e.session_
 fn entryRead(comptime hide_values: bool) type {
     return rsql.Read(.{
         .loop_debt = true,
-        .sql = publicEntryRead("e.content_id,e.turn_id,e.source_revision,CASE WHEN e.entry_kind=1 THEN m.admitted_at END AS admitted_at," ++
+        .sql = publicEntryRead(content_domain.entryContentSql("e", "item") ++ " AS content_id,e.turn_id,e.source_revision,CASE WHEN e.entry_kind=1 THEN m.admitted_at END AS admitted_at," ++
             "CASE WHEN e.entry_kind=1 THEN m.sender_session_ref END AS sender," ++
             "CASE WHEN e.entry_kind=1 THEN " ++ rules.render(sourced_input.actionId("m")) ++ " END AS source_action," ++
             "CASE WHEN e.entry_kind=1 THEN e.source_admission_id END AS admission,e.source_skill_admission_id AS skill_admission,e.source_skill_position AS skill_position," ++

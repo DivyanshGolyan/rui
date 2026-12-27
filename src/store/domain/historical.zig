@@ -1696,7 +1696,7 @@ pub const EntryQuery = struct {
 };
 
 const item_fields = [_][]const u8{ "bag", "name", "call_id", "arguments", "part_text", "part_bag" };
-const item_field_references = .{ "e.item_extras_content_id", "e.call_name_content_id", "e.call_id_content_id", "e.call_arguments_content_id", packed_parts.leadingReferenceSql("e.item_parts", .text_content_id), packed_parts.leadingReferenceSql("e.item_parts", .extras_content_id) };
+const item_field_references = .{ "produced.extras_content_id", "produced.name_content_id", "produced.call_id_content_id", "produced.arguments_content_id", packed_parts.leadingReferenceSql("e.item_parts", .text_content_id), packed_parts.leadingReferenceSql("e.item_parts", .extras_content_id) };
 
 fn itemFieldColumns() []const u8 {
     comptime var sql: []const u8 = "";
@@ -1719,10 +1719,11 @@ fn itemFieldJoins() []const u8 {
 }
 
 const item_consistent_sql = store_schema.oneOf("owner.resolution_code", &accepted_resolutions) ++ " AND owner.session_ref=e.session_ref " ++
-    "AND owner_turn.session_ref=e.session_ref AND owner.attempt_ordinal=e.item_attempt_ordinal AND owner.admission_position<e.session_position " ++
-    "AND owner.admission_position<current.admission_position AND (e.item_kind!=3 OR " ++ store_schema.resolutionIs("owner.resolution_code", .tool_proposals) ++ ") AND " ++
+    "AND owner_turn.session_ref=e.session_ref AND owner.attempt_ordinal=produced.attempt_ordinal AND owner.admission_position<e.session_position " ++
+    "AND produced.session_ref=e.session_ref AND produced.session_position=e.session_position " ++
+    "AND owner.admission_position<current.admission_position AND (produced.item_kind!=3 OR " ++ store_schema.resolutionIs("owner.resolution_code", .tool_proposals) ++ ") AND " ++
     "((" ++ store_schema.resolutionIs("owner.resolution_code", .tool_proposals) ++ ")=EXISTS(SELECT 1 FROM model_output_item tool_call WHERE tool_call.operation_id=owner.operation_id AND tool_call.item_kind=3)) AND " ++
-    "(e.item_kind<>3 OR EXISTS(SELECT 1 FROM conversation_entry tool_group @index(conversation_entry_item) WHERE tool_group.source_operation_id=owner.operation_id AND tool_group.source_item_ordinal IS NULL) " ++
+    "(produced.item_kind<>3 OR EXISTS(SELECT 1 FROM conversation_entry tool_group @index(conversation_entry_item) WHERE tool_group.source_operation_id=owner.operation_id AND tool_group.source_item_ordinal IS NULL) " ++
     "OR EXISTS(SELECT 1 FROM model_output_item called LEFT JOIN action_operation action ON action.parent_operation_id=called.operation_id AND action.call_ordinal=called.call_ordinal " ++
     "WHERE called.operation_id=owner.operation_id AND called.item_kind=3 AND coalesce(" ++ rules.render(tool_fulfillment.position("called", "action")) ++ ",current.admission_position)>=current.admission_position))";
 
@@ -1732,13 +1733,15 @@ const entry_consistent_sql = "(e.catalog_content_id IS NULL OR " ++ skills_domai
 const Paging = enum { scan, seek };
 
 const entry_from = "FROM model_call current JOIN conversation_entry e ON e.session_ref=current.session_ref LEFT JOIN model_call owner ON owner.operation_id=e.source_operation_id ";
+const kept_item_sql = "(SELECT 1 FROM model_output_item kept WHERE kept.operation_id=e.source_operation_id AND kept.item_ordinal=e.source_item_ordinal) IS NOT NULL";
 const entry_where = "WHERE current.operation_id=?1 AND e.session_position>?2 AND e.session_position<current.admission_position " ++
     "AND ((e.entry_kind IN (1,2,4,5) AND (e.entry_kind IN (2,5) OR e.session_position>?3 OR e.session_position=?4" ++
-    " OR " ++ history_floor_domain.firstMessageSkillSql("e", "?4") ++ ")) OR (e.entry_kind IN (3,6) AND " ++ servedItemSql("?3", "?5") ++ ") " ++
+    " OR " ++ history_floor_domain.firstMessageSkillSql("e", "?4") ++ ")) OR (e.entry_kind IN (3,6) AND " ++ servedItemSql("?3", "?5") ++ " AND " ++ kept_item_sql ++ ") " ++
     "OR (e.entry_kind=7 AND owner.admission_position>?3)) ";
 const entry_columns_joins = "LEFT JOIN turn owner_turn ON owner_turn.turn_id=owner.turn_id " ++
     "LEFT JOIN session_revision r ON e.entry_kind IN (3,6) AND r.session_ref=owner.session_ref AND r.revision=owner.settings_revision " ++
-    content_domain.Field.join("content", "e.content_id") ++ itemFieldJoins();
+    "LEFT JOIN model_output_item produced ON produced.operation_id=e.source_operation_id AND produced.item_ordinal=e.source_item_ordinal " ++
+    content_domain.Field.join("content", content_domain.entryContentSql("e", "produced")) ++ itemFieldJoins();
 const call_from = "FROM model_call current JOIN model_call earlier ON earlier.session_ref=current.session_ref " ++
     "JOIN session_revision revision ON revision.session_ref=earlier.session_ref AND revision.revision=earlier.settings_revision ";
 const call_where = "WHERE current.operation_id=?1 AND earlier.admission_position>?2 AND earlier.admission_position<current.admission_position " ++
@@ -1771,11 +1774,11 @@ fn entriesSql(comptime paging: Paging) []const u8 {
         .scan => call_from ++ call_where,
         .seek => "FROM page_calls earlier JOIN session_revision revision ON revision.session_ref=earlier.session_ref AND revision.revision=earlier.settings_revision ",
     };
-    return pages ++ "SELECT e.session_position,CASE e.entry_kind WHEN 4 THEN 5 WHEN 5 THEN 6 WHEN 6 THEN 3 ELSE e.entry_kind END AS entry_kind," ++ content_domain.Field.columns("content", "e.content_id") ++ ",r.model,r.provider,r.codec,e.item_kind," ++
+    return pages ++ "SELECT e.session_position,CASE e.entry_kind WHEN 4 THEN 5 WHEN 5 THEN 6 WHEN 6 THEN 3 ELSE e.entry_kind END AS entry_kind," ++ content_domain.Field.columns("content", content_domain.entryContentSql("e", "produced")) ++ ",r.model,r.provider,r.codec,produced.item_kind," ++
         "CASE WHEN e.entry_kind IN (3,6) THEN " ++ item_consistent_sql ++ " WHEN e.entry_kind=7 THEN owner.session_ref=e.session_ref AND " ++ store_schema.resolutionIs("owner.resolution_code", .tool_proposals) ++ " ELSE " ++ entry_consistent_sql ++ " END AS consistent," ++
         "(SELECT m.sender_session_ref FROM admission m WHERE e.entry_kind=1 AND m.admission_id=e.source_admission_id) AS sender,(SELECT " ++ rules.render(sourced_input.actionId("m")) ++ " FROM admission m WHERE e.entry_kind=1 AND m.admission_id=e.source_admission_id) AS source_action,e.session_ref AS source_session,NULL AS effort," ++
         "(SELECT v.ordinal FROM action_value v WHERE v.admission_id=e.source_admission_id) AS source_ordinal,NULL AS tool_set_id,NULL AS declares," ++ pageBytesSql("content", "bytes") ++ ",CASE WHEN e.entry_kind=7 THEN e.source_operation_id END AS group_source," ++
-        "e.source_operation_id AS operation_id,e.source_item_ordinal AS item_ordinal,e.item_phase AS phase,e.item_omits_reasoning_text AS replay_omits_reasoning_text,e.item_part_count AS part_count,e.item_parts," ++
+        "e.source_operation_id AS operation_id,e.source_item_ordinal AS item_ordinal,produced.phase AS phase,e.item_omits_reasoning_text AS replay_omits_reasoning_text,e.item_part_count AS part_count,e.item_parts," ++
         "(SELECT p.first_ordinal FROM model_output_page p WHERE p.operation_id=e.source_operation_id AND p.item_ordinal=e.source_item_ordinal ORDER BY p.first_ordinal DESC LIMIT 1) AS last_page," ++
         content_domain.emptyPrivateId("?7") ++ " AS empty_bag_id" ++ itemFieldColumns() ++ ",NULL AS call_ordinal,NULL AS group_items,NULL AS action_gone " ++ entries ++ "UNION ALL " ++
         "SELECT earlier.admission_position,4,NULL,NULL,NULL,NULL,NULL,revision.model,revision.provider,revision.codec,NULL,NULL,NULL,NULL,NULL," ++ operation_effort.effectiveSql("earlier") ++ ",NULL,earlier.tool_set_id," ++
@@ -1793,7 +1796,7 @@ const result_keys_where = "JOIN model_call source ON source.operation_id=e.sourc
     "ORDER BY e.session_position,item.source_item_ordinal " ++ std.fmt.comptimePrint("LIMIT {d}", .{result_batch});
 
 const result_rows_sql = std.fmt.comptimePrint("SELECT page_result.result_position,{d},", .{result_entry_kind}) ++ content_domain.Field.columns("content", output_reference) ++
-    ",NULL,NULL,NULL,item.item_kind," ++ served_consistent_sql ++ nullColumns(7) ++ "," ++ pageBytesSql("content", "bytes") ++ ",source.operation_id,NULL,item.source_item_ordinal" ++
+    ",NULL,NULL,NULL,coalesce(tool_call.item_kind,3)," ++ served_consistent_sql ++ nullColumns(7) ++ "," ++ pageBytesSql("content", "bytes") ++ ",source.operation_id,NULL,item.source_item_ordinal" ++
     nullColumns(6 + 6 * 2) ++ "," ++ content_domain.Field.columns("call_id", "tool_call.call_id_content_id") ++ "," ++ pageBytesSql("call_id", "call_id_bytes") ++ nullColumns(6 * 3) ++
     ",tool_call.call_ordinal,source.output_item_count,action.action_id IS NULL " ++
     "FROM page_results page_result CROSS JOIN model_call current ON current.operation_id=?1 " ++
@@ -2772,18 +2775,17 @@ fn partFits(item: OutputItemKind, array: output_format.PartArray, kind: output_f
 
 const output_reference = rules.render(tool_fulfillment.content("tool_call", "action"));
 
-const served_consistent_sql = "coalesce(item.call_name_content_id=tool_call.name_content_id AND item.call_id_content_id=tool_call.call_id_content_id " ++
-    "AND item.call_arguments_content_id=tool_call.arguments_content_id,0)";
+const served_consistent_sql = "coalesce(tool_call.session_ref=item.session_ref AND tool_call.session_position=item.session_position,0)";
 
 fn groupResultJoins(comptime output: []const u8) []const u8 {
-    return "LEFT JOIN model_output_item tool_call ON tool_call.operation_id=item.source_operation_id AND tool_call.item_ordinal=item.source_item_ordinal AND tool_call.item_kind=3 " ++
+    return "LEFT JOIN model_output_item tool_call ON tool_call.operation_id=item.source_operation_id AND tool_call.item_ordinal=item.source_item_ordinal " ++
         "LEFT JOIN action_operation action ON action.parent_operation_id=tool_call.operation_id AND action.call_ordinal=tool_call.call_ordinal " ++
         content_domain.Field.join("call_id", "tool_call.call_id_content_id") ++ content_domain.Field.join(output, output_reference);
 }
 
 const group_results = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT item.source_item_ordinal AS item_ordinal,item.item_kind=3 AS is_call,source.output_item_count AS items,tool_call.call_ordinal," ++
+    .sql = "SELECT item.source_item_ordinal AS item_ordinal,coalesce(tool_call.item_kind,3)=3 AS is_call,source.output_item_count AS items,tool_call.call_ordinal," ++
         served_consistent_sql ++ " AS served_consistent," ++ content_domain.Field.columns("call_id", "tool_call.call_id_content_id") ++ "," ++ pageBytesSql("call_id", "call_id_bytes") ++ "," ++
         content_domain.Field.columns("output", output_reference) ++ "," ++ pageBytesSql("output", "output_bytes") ++ ",action.action_id IS NULL AS action_gone " ++
         "FROM model_call current " ++

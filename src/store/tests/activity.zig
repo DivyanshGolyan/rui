@@ -2977,7 +2977,7 @@ test "Activity reports missing publication payloads in a migrated Store" {
             try store_testing.exec(&storage, "UPDATE session_state SET next_position=next_position+1", .{});
             inline for (.{
                 .{ .user, "conversation_entry", "content_id", "entry_kind=1 AND source_admission_id=(SELECT min(admission_id) FROM admission)" },
-                .{ .assistant, "conversation_entry", "content_id", "entry_kind=3" },
+                .{ .assistant, "model_output_item", "message_content_id", "item_kind=2" },
                 .{ .hosted_call, "model_output_item", "hosted_action", "item_kind=5" },
                 .{ .stop, "command", "stopped_at", "stop_position IS NOT NULL" },
                 .{ .instruction, "conversation_entry", "content_id", "entry_kind=2" },
