@@ -51,7 +51,11 @@ pub const Current = union(enum) {
         };
     }
 };
-pub const List = struct { labels: []const []const u8, current: Current };
+pub const List = struct {
+    labels: []const []const u8,
+    current: Current,
+    drawn: ?[]const Target = null,
+};
 pub const Cursor = panel_cursor.State(List);
 pub const CustomChoice = struct {
     field: usize,
@@ -67,7 +71,7 @@ pub const CustomChoice = struct {
         return .{ .rows = try self.widget.draw(ctx) };
     }
 };
-const Target = struct { row: u16, start: u16, end: u16, index: usize, choice: bool = false, toggle: ?bool = null };
+const Target = struct { row: u16, start: u16, end: u16, index: usize, toggle: ?bool = null };
 
 pub const Style = struct {
     ground: vaxis.Style = .{},
@@ -144,7 +148,7 @@ pub fn retireFrame(self: *Self) void {
     self.body = .{};
     self.custom_origin = 0;
     self.custom_height = 0;
-    self.hover.targets = &.{};
+    if (self.cursor.choice) |*choice| choice.list.drawn = null;
 }
 
 pub fn select(self: *Self, index: usize) void {
@@ -168,8 +172,14 @@ pub fn listCursor(self: *const Self, field: usize) ?usize {
     return if (choice.field == field) choice.selected else null;
 }
 
-pub fn cursorRow(self: *const Self) usize {
-    return self.cursor.current();
+fn focusTargets(self: *const Self) []const Target {
+    return if (self.cursor.choice) |choice| choice.list.drawn orelse &.{} else self.targets;
+}
+
+pub fn cursorShown(self: *const Self) bool {
+    const at = self.cursor.current();
+    for (self.focusTargets()) |target| if (target.index == at) return true;
+    return false;
 }
 
 pub fn style(self: *const Self) Style {
@@ -190,7 +200,7 @@ pub fn openChecklist(self: *Self, labels: []const []const u8, checked: []const b
 }
 
 fn openWith(self: *Self, labels: []const []const u8, current: Current, selected: usize) void {
-    self.cursor.open(self.cursorRows(), .{ .labels = labels, .current = current }, labels.len, selected);
+    self.cursor.open(self.cursorRows(), .{ .labels = labels, .current = current }, selected);
 }
 
 pub fn selectChoice(self: *Self, index: usize) void {
@@ -253,12 +263,13 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
 }
 
 pub fn traverse(self: *Self, ctx: *vxfw.EventContext, reverse: bool, comptime nextTarget: anytype) !void {
-    const order = try ctx.alloc.alloc(usize, self.targets.len);
+    self.cursor.fit(self.cursorRows());
+    const targets = self.focusTargets();
+    const order = try ctx.alloc.alloc(usize, targets.len);
     defer ctx.alloc.free(order);
     var count: usize = 0;
-    for (self.targets) |target| {
-        if (target.choice != self.choosing()) continue;
-        if (!target.choice and !self.selectable(target.index)) continue;
+    for (targets) |target| {
+        if (!self.choosing() and !self.selectable(target.index)) continue;
         if (target.end <= target.start) continue;
         if (std.mem.indexOfScalar(usize, order[0..count], target.index) != null) continue;
         order[count] = target.index;
@@ -280,7 +291,7 @@ fn eventFor(self: *Self, ctx: *vxfw.EventContext, input: vxfw.Event, only: ?usiz
         try choice.widget.handleEvent(ctx, local);
         return;
     }
-    try self.hover.handleEvent(ctx, input);
+    self.cursor.fit(self.cursorRows());
     switch (input) {
         .key_press => |key| {
             if (key.matches(vaxis.Key.up, .{})) {
@@ -292,29 +303,47 @@ fn eventFor(self: *Self, ctx: *vxfw.EventContext, input: vxfw.Event, only: ?usiz
             } else return;
             ctx.consumeAndRedraw();
         },
-        .mouse => |mouse| {
-            if (@import("pointer.zig").wheelDown(mouse.button)) |down| {
-                self.cursor.move(self.cursorRows(), down, only);
-            } else if (mouse.button == .left) {
-                if (mouse.type != .press) return;
-                for (self.targets) |target| {
-                    if (mouse.row != target.row or mouse.col < target.start or mouse.col >= target.end) continue;
-                    if (target.choice and !self.choosing()) return;
-                    try self.run(ctx, self.cursor.press(self.cursorRows(), target.index, target.choice, only));
-                    ctx.consumeAndRedraw();
-                    return;
-                }
-                if (self.props.overlay_choices and self.choosing()) {
-                    self.cursor.close();
-                    ctx.consumeAndRedraw();
-                }
-                return;
-            } else return;
-            ctx.consumeAndRedraw();
-        },
+        .mouse => |mouse| try self.hover.route(ctx, mouse, Pointer{ .panel = self, .only = only }, Pointer.hit, Pointer.dispatch),
+        .mouse_leave => try self.hover.handleEvent(ctx, input),
         else => {},
     }
 }
+
+const Pointer = struct {
+    panel: *Self,
+    only: ?usize,
+
+    fn at(targets: []const Target, mouse: vaxis.Mouse) ?usize {
+        for (targets) |target| {
+            if (mouse.row == target.row and mouse.col >= target.start and mouse.col < target.end) return target.index;
+        }
+        return null;
+    }
+
+    fn hit(self: Pointer, mouse: vaxis.Mouse) ?Cursor.Hit {
+        if (self.panel.cursor.choice) |choice| {
+            if (at(choice.list.drawn orelse &.{}, mouse)) |index| return .{ .choice = index };
+        }
+        if (at(self.panel.targets, mouse)) |index| return .{ .row = index };
+        return null;
+    }
+
+    fn dispatch(self: Pointer, ctx: *vxfw.EventContext, mouse: vaxis.Mouse, target: ?Cursor.Hit) !void {
+        const panel = self.panel;
+        if (@import("pointer.zig").wheelDown(mouse.button)) |down| {
+            panel.cursor.move(panel.cursorRows(), down, self.only);
+        } else if (mouse.button == .left and mouse.type == .press) {
+            if (target) |pressed| {
+                try panel.run(ctx, panel.cursor.press(panel.cursorRows(), pressed, self.only));
+            } else {
+                const choice = panel.cursor.choice orelse return;
+                if (!panel.props.overlay_choices or choice.list.drawn == null) return;
+                panel.closeChoice();
+            }
+        } else return;
+        ctx.consumeAndRedraw();
+    }
+};
 
 fn statusRows(self: *const Self) usize {
     if (self.props.status == null and self.props.status_spans.len == 0) return 0;
@@ -345,6 +374,7 @@ fn activeRow(self: *const Self) usize {
 fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
     const self: *Self = @ptrCast(@alignCast(raw));
     self.retireFrame();
+    self.cursor.fit(self.cursorRows());
     const room = ctx.max.size();
     const available: vxfw.Size = .{ .width = @intCast(@min(room.width, @max(ctx.min.width, try self.naturalWidth(ctx)))), .height = room.height };
     const title_row: u16 = @intFromBool(self.props.top_rule);
@@ -416,8 +446,6 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         surface.children = children.items;
         return surface;
     }
-    const count = self.props.fields.len + self.props.actions.len;
-    if (count > 0) self.cursor.fit(self.cursorRows());
     const active = self.activeRow();
     if (active < self.scroll) self.scroll = active;
     const active_end = if (self.props.custom_choice) |choice| self.rowOf(choice.field) + self.custom_height else active;
@@ -434,16 +462,6 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
             const value = if (custom) |drawn| if (self.props.custom_choice.?.field == index) drawn.value else null else null;
             try self.drawFieldValue(ctx, &surface, index, row, label_end, self.props.field_value_column, cell_style, value, &children, &targets);
         }
-        if (self.cursor.choice) |choice| if (choice.field == index and !self.props.overlay_choices) {
-            for (choice.list.labels, 0..) |label, at| {
-                const row = self.visible(self.rowOf(index) + 1 + at) orelse continue;
-                const cell_style = self.look(at == choice.selected, .{ .row = row, .width = size.width });
-                fillRow(surface, row, cell_style);
-                self.drawMark(ctx, surface, choice.list.current.has(at), 5, row, cell_style, RowInset.bounds(size.width).end);
-                _ = paintTo(ctx, surface, try displayText(ctx.arena, label, self.props.unicode), 7, row, cell_style, RowInset.bounds(size.width).end);
-                try targets.append(.{ .row = row, .start = 0, .end = size.width, .index = at, .choice = true });
-            }
-        };
     }
     if (self.props.custom_choice) |choice| if (self.custom_height > 0) {
         if (self.visible(self.rowOf(choice.field) + 1)) |row| {
@@ -484,11 +502,25 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
             for (0..@min(status.size.width, size.width -| 3)) |col| surface.writeCell(@intCast(3 + col), @intCast(row), status.readCell(@intCast(col), @intCast(line_at)));
         }
     }
-    if (self.props.overlay_choices) if (self.cursor.choice) |choice| {
-        targets.clearRetainingCapacity();
-        try self.drawFloatingList(ctx, surface, choice, &targets);
-    };
-    try self.bindTargets(ctx.arena, targets.items);
+    var ordinary = targets.items.len;
+    if (self.cursor.choice) |*choice| {
+        if (self.props.overlay_choices) {
+            targets.clearRetainingCapacity();
+            ordinary = 0;
+            try self.drawFloatingList(ctx, surface, choice.*, &targets);
+        } else {
+            for (choice.list.labels, 0..) |label, at| {
+                const row = self.visible(self.rowOf(choice.field) + 1 + at) orelse continue;
+                const cell_style = self.look(at == choice.selected, .{ .row = row, .width = size.width });
+                fillRow(surface, row, cell_style);
+                self.drawMark(ctx, surface, choice.list.current.has(at), 5, row, cell_style, RowInset.bounds(size.width).end);
+                _ = paintTo(ctx, surface, try displayText(ctx.arena, label, self.props.unicode), 7, row, cell_style, RowInset.bounds(size.width).end);
+                try targets.append(.{ .row = row, .start = 0, .end = size.width, .index = at });
+            }
+        }
+        choice.list.drawn = targets.items[ordinary..];
+    }
+    self.targets = targets.items[0..ordinary];
     surface.children = children.items;
     return surface;
 }
@@ -518,7 +550,7 @@ fn drawFloatingList(self: *Self, ctx: vxfw.DrawContext, surface: vxfw.Surface, c
         surface.writeCell(right, row, Rule.cell(self.props.unicode, .vertical, edge));
         self.drawMark(ctx, surface, choice.list.current.has(at), text - 2, row, cell_style, right);
         _ = paintTo(ctx, surface, try displayText(ctx.arena, label, self.props.unicode), text, row, cell_style, right);
-        try targets.append(.{ .row = row, .start = left, .end = right + 1, .index = at, .choice = true });
+        try targets.append(.{ .row = row, .start = left, .end = right + 1, .index = at });
     }
     if (self.visible(first + self.choiceOffset(choice.list.labels.len))) |row| {
         surface.writeCell(left, row, Rule.cell(self.props.unicode, .bottom_left, edge));
@@ -592,18 +624,13 @@ fn drawFieldValue(self: *Self, ctx: vxfw.DrawContext, surface: *vxfw.Surface, in
     if (field.selectable) try targets.append(.{ .row = row, .start = 0, .end = surface.size.width, .index = index, .toggle = toggle });
 }
 
-fn bindTargets(self: *Self, arena: std.mem.Allocator, targets: []const Target) std.mem.Allocator.Error!void {
-    self.targets = targets;
-    const hover_targets = try arena.alloc(Hover.Rect, if (self.props.custom_choice == null) targets.len else 0);
-    for (targets[0..hover_targets.len], hover_targets) |target, *rect| rect.* = .{ .row = target.row, .col = target.start, .width = target.end - target.start };
-    self.hover.targets = hover_targets;
-}
-
 pub fn drawChoice(self: *Self, ctx: vxfw.DrawContext, index: usize) std.mem.Allocator.Error!vxfw.Surface {
     self.retireFrame();
+    self.cursor.fit(self.cursorRows());
     const available = ctx.max.size();
     if (index >= self.props.fields.len or available.width == 0 or available.height == 0) return .empty(self.widget());
     const field = self.props.fields[index];
+    if (!field.visible) return .empty(self.widget());
     var children: std.array_list.Managed(vxfw.SubSurface) = .init(ctx.arena);
     var targets: std.array_list.Managed(Target) = .init(ctx.arena);
     var custom: ?CustomChoice.Drawn = null;
@@ -622,7 +649,7 @@ pub fn drawChoice(self: *Self, ctx: vxfw.DrawContext, index: usize) std.mem.Allo
         if (drawn.value) |value| try placeValue(&surface, &children, value, 1, 0);
         self.custom_origin = 1 + input_rows;
         if (self.custom_height > 0) try children.append(.{ .origin = .{ .row = self.custom_origin, .col = 0 }, .surface = drawn.rows });
-    } else if (self.cursor.choice) |choice| {
+    } else if (self.cursor.choice) |*choice| {
         const range = fixedRange(self.scroll, choice.selected, choice.list.labels.len, size.height -| 1);
         self.scroll = range.first;
         for (range.first..range.end, 0..) |at, offset| {
@@ -632,14 +659,15 @@ pub fn drawChoice(self: *Self, ctx: vxfw.DrawContext, index: usize) std.mem.Allo
             fillRow(surface, row, cell_style);
             self.drawMark(ctx, surface, choice.list.current.has(at), 3, row, cell_style, RowInset.bounds(size.width).end);
             _ = paintTo(ctx, surface, try displayText(ctx.arena, choice.list.labels[at], self.props.unicode), 5, row, cell_style, RowInset.bounds(size.width).end);
-            try targets.append(.{ .row = row, .start = 0, .end = size.width, .index = at, .choice = true });
+            try targets.append(.{ .row = row, .start = 0, .end = size.width, .index = at });
         }
+        choice.list.drawn = targets.items;
     } else if (size.height > 1) {
         const cell_style = self.look(if (field.selectable) false else null, .{ .row = 1, .width = size.width });
         fillRow(surface, 1, cell_style);
         try self.drawFieldValue(ctx, &surface, index, 1, 3, 3, cell_style, null, &children, &targets);
+        self.targets = targets.items;
     }
-    try self.bindTargets(ctx.arena, targets.items);
     surface.children = children.items;
     return surface;
 }
@@ -674,7 +702,7 @@ fn visible(self: *const Self, logical: usize) ?u16 {
 }
 
 pub fn drawnToggle(self: *const Self, index: usize) ?bool {
-    for (self.targets) |target| if (!target.choice and target.index == index) return target.toggle;
+    for (self.targets) |target| if (target.index == index) return target.toggle;
     return null;
 }
 
@@ -1641,14 +1669,14 @@ test "Panel hover highlights a floating choice and leaves the selected one" {
     var panel: Self = .{ .props = .{ .title = "Settings", .overlay_choices = true, .choice_divider = 1, .fields = &.{.{ .label = "Format", .value = "One" }}, .userdata = &fixture, .on_activate = Fixture.activateRow, .on_pick = Fixture.pickRow, .style = .{ .ground = .{ .bg = .{ .index = 1 } }, .selection = .{ .bg = .{ .index = 2 } }, .hover = .{ .bg = .{ .index = 5 } } } } };
     panel.openChoice(&.{ "One", "Two" }, 0);
     const draw_ctx: vxfw.DrawContext = .{ .arena = a, .cell_arena = a, .min = .{}, .max = .{ .width = 46, .height = 12 }, .cell_size = .{} };
-    _ = try panel.widget().draw(draw_ctx);
-    const target = panel.targets[panel.targets.len - 1];
-    try std.testing.expect(target.choice and target.index == 1);
+    const drawn = try panel.widget().draw(draw_ctx);
+    const first = findGrapheme(drawn, "✓") orelse return error.MissingChoice;
+    const second = findGrapheme(drawn, "T") orelse return error.MissingChoice;
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = a, .cmds = .empty };
-    try panel.widget().handleEvent(&ctx, .{ .mouse = .{ .row = @intCast(target.row), .col = @intCast(target.start + 2), .button = .none, .type = .motion, .mods = .{} } });
+    try panel.widget().handleEvent(&ctx, .{ .mouse = .{ .row = @intCast(second[1]), .col = @intCast(second[0]), .button = .none, .type = .motion, .mods = .{} } });
     const shown = try panel.widget().draw(draw_ctx);
-    try std.testing.expectEqual(panel.style().hover.bg, shown.readCell(target.start + 2, target.row).style.bg);
-    try std.testing.expectEqual(panel.style().selection.bg, shown.readCell(target.start + 2, target.row - 2).style.bg);
+    try std.testing.expectEqual(panel.style().hover.bg, shown.readCell(second[0], second[1]).style.bg);
+    try std.testing.expectEqual(panel.style().selection.bg, shown.readCell(first[0], first[1]).style.bg);
 }
 
 test "Panel hover highlights fields choices and actions without changing keyboard state" {
@@ -1879,8 +1907,8 @@ test "Panel retained standalone fields share field targets hover and clipping wi
         fixture.activated = null;
         panel.openChoice(&.{ "one", "two" }, 0);
         _ = try panel.drawChoice(draw_ctx.withConstraints(.{ .width = width }, .{ .width = width, .height = height }), 1);
-        try std.testing.expect(panel.targets.len > 0);
-        for (panel.targets) |target| try std.testing.expect(target.choice);
+        try std.testing.expect(panel.cursorShown());
+        try std.testing.expectEqual(0, panel.targets.len);
         panel.closeChoice();
         _ = try panel.drawChoice(draw_ctx.withConstraints(.{ .width = width }, .{ .width = width, .height = 1 }), 1);
         try std.testing.expectEqual(@as(usize, 0), panel.targets.len);
@@ -2069,8 +2097,8 @@ test "SUI-184 a Panel keeps its selection and open choice fitted to its inputs, 
     try std.testing.expectEqual(@as(usize, 1), panel.cursor.choice.?.selected);
     panel.closeChoice();
 
+    panel.openChoice(&.{ "x", "y" }, null);
     panel.select(4);
-    panel.cursor.choice = .{ .field = 3, .list = .{ .labels = &.{ "x", "y" }, .current = .{ .one = null } }, .count = 2, .selected = 0 };
     panel.present(.{ .fields = fields[0..4], .actions = &.{"Save"} });
     try std.testing.expect(panel.cursor.choice != null);
     try std.testing.expectEqual(@as(usize, 4), panel.selectedIndex());
@@ -2165,8 +2193,8 @@ test "Panel floating list covers the rows below without moving them, keeps the p
     try std.testing.expectEqualStrings("S", open.readCell(3, 4).char.grapheme);
     try std.testing.expectEqualStrings("╰", open.readCell(floating_left, 4).char.grapheme);
     try std.testing.expectEqualStrings("╯", open.readCell(value_column + 2, 4).char.grapheme);
-    try std.testing.expect(panel.targets.len == labels.len);
-    for (panel.targets) |target| try std.testing.expect(target.choice);
+    try std.testing.expectEqual(labels.len, panel.focusTargets().len);
+    try std.testing.expectEqual(0, panel.targets.len);
     try panel.widget().handleEvent(&ctx, .{ .mouse = .{ .button = .left, .type = .press, .mods = .{}, .row = 3, .col = value_column } });
     try std.testing.expectEqual(@as(?usize, 2), fixture.picked);
     panel.openChoice(labels, 1);

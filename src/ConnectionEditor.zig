@@ -317,13 +317,7 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
                 return ctx.consumeAndRedraw();
             }
         }
-        if (key.matches(vaxis.Key.enter, .{})) {
-            const choosing = self.panel.choosing();
-            const index = self.panel.cursorRow();
-            for (self.panel.targets) |target| {
-                if (target.index == index and target.choice == choosing) break;
-            } else return ctx.consumeEvent();
-        }
+        if (key.matches(vaxis.Key.enter, .{}) and !self.panel.cursorShown()) return ctx.consumeEvent();
     }
     if (input == .mouse and !self.panel.choosing() and input.mouse.button == .left and input.mouse.type == .press and input.mouse.col < Panel.value_column) {
         for (self.panel.targets) |target| {
