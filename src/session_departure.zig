@@ -118,9 +118,7 @@ pub const Exit = struct {
     pub fn advice(self: Exit) ?[]const u8 {
         const failure = self.failure orelse return null;
         return switch (failure) {
-            error.TerminalTooSmall => "rui: Enlarge the terminal and resume this Session. Required instructions do not fit; nothing was authorized by the clipped view.\n",
-            error.TerminalTooLarge => "rui: Rui supports at most 49,152 terminal cells (for example 256 × 192). Shrink the terminal and resume; saved content is unchanged.\n",
-            error.OutOfMemory, error.UnrepresentableTerminalGrapheme, error.DisplayGraphemeTooLarge => "rui: This frame exceeds Rui's bounded display. Shrink the terminal and resume; saved content is unchanged. One-shot session, request and action commands remain available.\n",
+            error.UnrepresentableTerminalGrapheme, error.DisplayGraphemeTooLarge => "rui: This frame exceeds Rui's bounded display. Shrink the terminal and resume; saved content is unchanged. One-shot session, request and action commands remain available.\n",
             else => null,
         };
     }
