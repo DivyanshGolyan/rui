@@ -5855,7 +5855,7 @@ test "store.mysql independent lane reselects after compound pressure and a stale
                 try std.testing.expect(try home.lane.enqueue(&change.loan, session.slice(), .fixture));
                 try driveClient(&home, &change.loan);
                 try std.testing.expect(reply == .accepted);
-                try exec(&storage, "UPDATE session_state SET offer_key=0", .{});
+                try exec(&storage, "UPDATE session_state SET offer_key=NULL", .{});
             }
             continue;
         }
@@ -5940,8 +5940,8 @@ test "store.mysql independent lanes freeze the same unseen offer while the first
         try finishIndependent(unit);
         try unit.completion().preparation;
     }
-    const winner = preparations[0].offer.set;
-    try std.testing.expectEqual(winner, preparations[1].offer.set);
+    const winner = preparations[0].offer.?.set;
+    try std.testing.expectEqual(winner, preparations[1].offer.?.set);
     try std.testing.expectEqual(before + 1, try queryU64(&storage, "SELECT count(*) FROM tool_set", .{}));
     for (&units, &preparations) |*unit, *prep| {
         if (!unit.lane.currentForTesting()) try surveyIndependent(unit);

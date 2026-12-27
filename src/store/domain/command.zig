@@ -1346,6 +1346,7 @@ pub const Publication = struct {
 
     pub fn freeze(self: *Publication, sender: [session_id.bytes]u8, turn: u64, row: *const Read.Row, stop: Publication.Stop.Row) !bool {
         const parent = row.parent_ref orelse return false;
+        const parent_birth = rsql.Positive.optional(row.parent_birth) orelse return false;
         var value: FrozenResult = .{ .origin = .{ .ref = sender, .id = row.birth_id.get() }, .turn = turn, .operation = row.operation_id.get(), .at = row.outcome_at.get(), .since = row.admitted_at.get(), .facts = undefined };
         inline for (comptime std.meta.fieldNames(OutcomeFacts)) |name| {
             if (@hasField(Read.Row, name)) @field(value.facts, name) = @field(row, name);
@@ -1358,7 +1359,7 @@ pub const Publication = struct {
         var arena: std.heap.FixedBufferAllocator = .init(&self.buf);
         self.bytes = @import("frozen_creation.zig").encode(arena.allocator(), &value) catch return error.CorruptStore;
         self.held = .ofBytes(self.bytes, true);
-        self.pair = .{ .from = value.origin, .to = .{ .ref = parent.bytes, .id = rsql.Positive.optional(row.parent_birth) orelse return error.CorruptStore } };
+        self.pair = .{ .from = value.origin, .to = .{ .ref = parent.bytes, .id = parent_birth } };
         return true;
     }
 };

@@ -262,7 +262,7 @@ test "the dispatch work read leaves out a Session holding a continuation for a T
             const binding = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
             try settleTwoActionsForTesting(&storage, &tmp, binding, "premature-config");
             try submitTestMessage(&storage, &tmp, "premature-input", "premature-input", session.slice(), "more");
-            try store_testing.exec(&storage, "UPDATE session_state SET turn_continues=1 WHERE open_turn_id<>0", .{});
+            try store_testing.exec(&storage, "UPDATE session_state SET turn_continues=1 WHERE open_turn_id IS NOT NULL", .{});
             try std.testing.expect(!storage.isFenced());
             try expectNoModelWork(&storage);
         }
@@ -1396,7 +1396,7 @@ test "the dispatch work read leaves out a Session whose blocked Operations are m
                     },
                     .premature => {
                         try settleTwoActionsForTesting(&storage, &tmp, first, "malformed-config");
-                        try store_testing.exec(&storage, "UPDATE session_state SET turn_continues=1 WHERE open_turn_id<>0", .{});
+                        try store_testing.exec(&storage, "UPDATE session_state SET turn_continues=1 WHERE open_turn_id IS NOT NULL", .{});
                     },
                 }
                 try std.testing.expect(!storage.isFenced());

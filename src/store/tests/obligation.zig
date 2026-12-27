@@ -256,6 +256,27 @@ test "every Session's saved obligation is what the recursive statement derives, 
     }.run);
 }
 
+test "a child whose parent's birth is unknown finishes its Turn and mails no one" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const parent = try configureTestSession(&storage, "unknown-parent");
+            const child = try configureTestSession(&storage, "unknown-child");
+            try store_testing.exec(&storage, "UPDATE session SET parent_ref=?1,parent_birth=NULL WHERE session_ref=?2", .{ parent.slice(), child.slice() });
+            const answer = [_]TestingAnswerPart{.{ .encoded = "done", .decoded = "done" }};
+            try answerTestTurn(&storage, &tmp, child.slice(), "unknown-answer", &answer);
+            try store_testing.drainPeerMail(&storage);
+            try std.testing.expect(!storage.isFenced());
+            try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM turn WHERE session_ref=?1 AND outcome_at>0", .{child.slice()}));
+            try std.testing.expectEqual(0, try store_testing.queryU64(&storage, "SELECT count(*) FROM session_mail WHERE kind='ending'", .{}));
+        }
+    }.run);
+}
+
 test "Session work includes only attached descendants with unfinished work" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {

@@ -73,7 +73,7 @@ pub fn instructionsBytesSql(comptime where: []const u8) []const u8 {
 }
 
 pub fn changedSinceStoredBaseSql(comptime session: []const u8, comptime base: []const u8) []const u8 {
-    return "(" ++ base ++ "=0 OR EXISTS(SELECT 1 FROM conversation_entry e WHERE e.session_ref=" ++ session ++ " " ++
+    return "(" ++ base ++ " IS NULL OR EXISTS(SELECT 1 FROM conversation_entry e WHERE e.session_ref=" ++ session ++ " " ++
         "AND e.entry_kind IN (1,2,4,5) AND e.session_position>" ++ base ++ ") " ++
         "OR EXISTS(SELECT 1 FROM model_output_item item @mysql_unique(session_ref) " ++
         "CROSS JOIN model_call suffix ON suffix.operation_id=item.operation_id " ++
@@ -104,7 +104,7 @@ fn SessionFacts() type {
             "opened AS (SELECT session_ref,count(*) AS actions,sum(CASE WHEN " ++ action_read.unstarted("") ++ " THEN 1 ELSE 0 END) AS unattempted FROM action_operation WHERE resolved_at=0 AND session_ref" ++ in_batch ++ " GROUP BY session_ref) " ++
             "SELECT s.session_ref,s.provider,s.import_id IS NOT NULL AND s.import_sealed_at IS NULL AS importing,queued.admission_id AS queued,queued.last AS queued_last,coalesce(queued.skills,0) AS queued_skills," ++
             "coalesce(queued.message_bytes,0) AS message_bytes,coalesce(queued.message_parts,0) AS message_parts,coalesce(queued.skill_bytes,0) AS skill_bytes," ++
-            "NOT " ++ changedSinceStoredBaseSql("s.session_ref", "coalesce(state.context_base_position,0)") ++ " AS at_base," ++
+            "NOT " ++ changedSinceStoredBaseSql("s.session_ref", "state.context_base_position") ++ " AS at_base," ++
             "CASE WHEN s.revision=1 THEN 0 ELSE (SELECT count(*) FROM session_revision r WHERE " ++ pendingInstructionsSql("s.session_ref", "s.revision") ++ ") END AS instructions," ++
             "CASE WHEN s.revision=1 THEN 0 ELSE " ++ instructionsBytesSql(unappliedInstructionsSql("s.session_ref")) ++ " END AS instructions_bytes," ++
             agents_md.pendingCountSql("s.session_ref") ++ " AS agents_md," ++
@@ -397,15 +397,15 @@ const stored_heads = rsql.Read(.{
 
 const state_invariants_sql = "WITH summary AS (SELECT s.session_ref,state.session_ref IS NOT NULL AS has_state," ++
     "COALESCE(state.next_position,0) AS stored_next,COALESCE((SELECT max(e.session_position) FROM conversation_entry e WHERE e.session_ref=s.session_ref),0) AS entry_end," ++
-    "COALESCE(state.open_turn_id,0) AS stored_turn,COALESCE((SELECT max(t.turn_id) FROM turn t WHERE t.session_ref=s.session_ref AND t.outcome_at=0),0) AS open_turn," ++
+    "state.open_turn_id AS stored_turn,(SELECT max(t.turn_id) FROM turn t WHERE t.session_ref=s.session_ref AND t.outcome_at=0) AS open_turn," ++
     "(SELECT count(*) FROM turn t WHERE t.session_ref=s.session_ref AND t.outcome_at=0) AS open_turns," ++
-    "COALESCE(state.open_operation_id,0) AS stored_call,COALESCE((SELECT max(m.operation_id) FROM turn t JOIN model_call m ON m.operation_id=t.operation_id AND m.session_ref=t.session_ref " ++
-    "WHERE t.session_ref=s.session_ref AND t.outcome_at=0 AND m.resolution_code IS NULL),0) AS open_call " ++
+    "state.open_operation_id AS stored_call,(SELECT max(m.operation_id) FROM turn t JOIN model_call m ON m.operation_id=t.operation_id AND m.session_ref=t.session_ref " ++
+    "WHERE t.session_ref=s.session_ref AND t.outcome_at=0 AND m.resolution_code IS NULL) AS open_call " ++
     "FROM session s LEFT JOIN session_state state ON state.session_ref=s.session_ref WHERE s.session_ref" ++ in_batch ++ ") " ++
     "SELECT touched_oracle.session_ref,touched_oracle.has_state,touched_oracle.stored_next,touched_oracle.entry_end,touched_oracle.stored_turn,touched_oracle.open_turn,touched_oracle.open_turns," ++
     "touched_oracle.stored_call,touched_oracle.open_call FROM summary touched_oracle " ++
-    "WHERE NOT touched_oracle.has_state OR touched_oracle.stored_next<=touched_oracle.entry_end OR touched_oracle.stored_turn<>touched_oracle.open_turn OR touched_oracle.open_turns>1 " ++
-    "OR touched_oracle.stored_call<>touched_oracle.open_call";
+    "WHERE NOT touched_oracle.has_state OR touched_oracle.stored_next<=touched_oracle.entry_end OR NOT @same(touched_oracle.stored_turn,touched_oracle.open_turn) OR touched_oracle.open_turns>1 " ++
+    "OR NOT @same(touched_oracle.stored_call,touched_oracle.open_call)";
 
 const effort_derived = operation_effort.Derived("selected_revision", "touched_oracle.admission_position", "touched_oracle.history_floor", "touched_oracle.reasoning_effort");
 const effort_expected = struct {
@@ -445,7 +445,7 @@ const effort_oracle = rsql.Read(.{
 const state_invariants = rsql.Read(.{
     .sql = state_invariants_sql,
     .Args = Named,
-    .Row = struct { session_ref: Ref, has_state: bool, stored_next: u64, entry_end: u64, stored_turn: u64, open_turn: u64, open_turns: u64, stored_call: u64, open_call: u64 },
+    .Row = struct { session_ref: Ref, has_state: bool, stored_next: u64, entry_end: u64, stored_turn: ?u64, open_turn: ?u64, open_turns: u64, stored_call: ?u64, open_call: ?u64 },
     .cardinality = .each,
 });
 

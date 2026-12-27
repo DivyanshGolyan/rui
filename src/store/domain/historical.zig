@@ -1432,7 +1432,7 @@ const saved_base_sql = "(SELECT saved.operation_id FROM model_call saved @index(
     "AND saved.admission_position<o.admission_position AND saved.purpose=1 AND " ++
     store_schema.resolutionIs("saved.resolution_code", .compacted) ++ " LIMIT 1)";
 
-const selected_base_sql = "CASE WHEN state.context_base_position=0 THEN NULL " ++
+const selected_base_sql = "CASE WHEN state.session_ref IS NOT NULL AND state.context_base_position IS NULL THEN NULL " ++
     "ELSE coalesce(" ++ saved_base_sql ++ "," ++ compaction_writer.newestBaseSql("o.session_ref", "o.admission_position") ++ ") END";
 
 const replay_base = compaction_writer.Replay("base", "base_revision", "o.admission_position", replay_wire.revisionSide("r"));
@@ -1465,7 +1465,7 @@ const boundary_joins = "LEFT JOIN model_call base ON base.operation_id=" ++ sele
 const base_replay_joins = "LEFT JOIN session_revision base_revision ON base_revision.session_ref=base.session_ref AND base_revision.revision=base.settings_revision " ++
     replay_base.joins;
 
-const base_oracle_sql = if (@import("builtin").is_test) "CASE WHEN state.context_base_position=0 THEN NULL ELSE " ++ saved_base_sql ++ " END" else "NULL";
+const base_oracle_sql = if (@import("builtin").is_test) saved_base_sql else "NULL";
 
 const stored_boundary_columns = "o.admission_position,state.context_base_position AS stored_base," ++ base_oracle_sql ++ " AS oracle_base,base.operation_id,coalesce(base.admission_position,0) AS frontier," ++
     "o.history_floor AS own_floor,base.history_floor AS base_floor," ++ compaction_writer.hostWroteSql("base", "base_revision") ++ " AS base_host," ++
@@ -1480,7 +1480,7 @@ const stored_boundary_joins = "LEFT JOIN model_call base ON base.operation_id=st
 
 const StoredBoundary = struct {
     admission_position: rsql.Positive,
-    stored_base: u64,
+    stored_base: ?u64,
     oracle_base: ?u64,
     operation_id: ?rsql.Positive,
     frontier: u64,
@@ -1502,7 +1502,7 @@ const StoredBoundary = struct {
 
     fn boundary(stored: *const StoredBoundary) error{CorruptStore}!?Boundary {
         if (@import("builtin").is_test and @import("../self_checks.zig").testing_on and stored.oracle_base != if (stored.operation_id) |id| id.get() else null) return error.CorruptStore;
-        if (stored.stored_base != 0 and stored.operation_id == null) return null;
+        if (stored.stored_base != null and stored.operation_id == null) return null;
         var out: Boundary = undefined;
         inline for (@typeInfo(Boundary).@"struct".field_names) |name| {
             if (comptime @hasField(StoredBoundary, name)) @field(out, name) = @field(stored, name);
@@ -1567,7 +1567,7 @@ const output_boundary = rsql.Read(.{
 });
 
 fn keepOutputBoundary(view: *RequestPage, row: anytype, request: replay_binding.Binding, compound: Compound) error{CorruptStore}!void {
-    const parts_before = if (row.first_parts) |first| first != 0 and first < row.admission_position.get() else true;
+    const parts_before = if (row.first_parts) |first| first < row.admission_position.get() else false;
     view.compound_inputs = switch (compound) {
         .read => row.compound_inputs,
         .oracle => if (parts_before) null else if (@import("builtin").is_test and @import("../self_checks.zig").testing_on and row.compound_inputs) return error.CorruptStore else false,

@@ -1703,7 +1703,7 @@ const rebuilt_tables = [_]struct { name: []const u8, step: u32 }{
     .{ .name = "session_inbox", .step = 176 },
     .{ .name = "session_child", .step = 176 },
     .{ .name = "store", .step = 168 },
-    .{ .name = "session_state", .step = 154 },
+    .{ .name = "session_state", .step = 192 },
 };
 
 fn rebuiltAfter(statement: []const u8, step: u32) bool {
@@ -2583,20 +2583,24 @@ fn modifiedAfter(allocator: std.mem.Allocator, later: []const Migration, engine:
     if (line.len == 0 or line[0] != ' ') return null;
     const column = std.mem.sliceTo(std.mem.trimStart(u8, line, " "), ' ');
     if (column.len == 0) return null;
+    const named = try withRenames(allocator, later, engine, table, try allocator.dupe(u8, column));
+    defer allocator.free(named);
     var definition: ?[]const u8 = null;
     for (later) |step| for (switch (engine) {
         .sqlite => step.sqlite,
         .mysql => step.mysql,
     }) |statement| {
         const prefix = "ALTER TABLE ";
-        if (!std.mem.startsWith(u8, statement, prefix) or !std.mem.startsWith(u8, statement[prefix.len..], table) or
-            statement.len <= prefix.len + table.len or statement[prefix.len + table.len] != ' ') continue;
-        var clauses = std.mem.splitSequence(u8, statement[prefix.len + table.len ..], ",");
+        const altered = statement[std.mem.indexOf(u8, statement, prefix) orelse continue ..];
+        if (!std.mem.startsWith(u8, altered[prefix.len..], table) or
+            altered.len <= prefix.len + table.len or altered[prefix.len + table.len] != ' ') continue;
+        const end = if (altered.len == statement.len) altered.len else std.mem.indexOfScalar(u8, altered, '\'') orelse altered.len;
+        var clauses = std.mem.splitSequence(u8, altered[prefix.len + table.len .. end], ",");
         while (clauses.next()) |clause| {
             const trimmed = std.mem.trim(u8, clause, " ");
             if (!std.mem.startsWith(u8, trimmed, "MODIFY ")) continue;
             const modified = trimmed["MODIFY ".len..];
-            if (std.mem.eql(u8, std.mem.sliceTo(modified, ' '), column)) definition = modified;
+            if (std.mem.eql(u8, std.mem.sliceTo(modified, ' '), named)) definition = modified;
         }
     };
     return if (definition) |modified| try allocator.dupe(u8, modified) else null;

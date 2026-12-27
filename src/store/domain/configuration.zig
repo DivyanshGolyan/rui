@@ -694,12 +694,12 @@ fn insertSession(a: anytype, head: rsql.SessionHead, creation: *const Creation, 
         .discover_mcp = next.discover_mcp,
         .follow_defaults = next.follow_defaults,
     });
-    a.write(insert_state, .{ .session = head, .detail = if (parent == null) session_state.detail.idle_text else session_state.detail.tree_text, .offer_key = creation.offer.key, .offer_set = creation.offer.set });
+    a.write(insert_state, .{ .session = head, .detail = if (parent == null) session_state.detail.idle_text else session_state.detail.tree_text, .offer_key = if (creation.offer) |offer| offer.key else null, .offer_set = if (creation.offer) |offer| offer.set else null });
 }
 
 const insert_state = rsql.Write(.{
-    .sql = "INSERT INTO session_state(session_ref,next_position,open_turn_id,open_operation_id,detail,offer_key,offer_set) VALUES(@session(?1),1,0,0,?2,?3,?4)",
-    .Args = struct { session: rsql.SessionHead, detail: []const u8, offer_key: u64, offer_set: u64 },
+    .sql = "INSERT INTO session_state(session_ref,next_position,open_turn_id,open_operation_id,detail,offer_key,offer_set) VALUES(@session(?1),1,NULL,NULL,?2,?3,?4)",
+    .Args = struct { session: rsql.SessionHead, detail: []const u8, offer_key: ?u64, offer_set: ?u64 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
@@ -1346,7 +1346,7 @@ pub const Creation = struct {
     parent: ?Birth,
     creator: ?[session_id.bytes]u8,
     lane: ?Bounded(session_id.bytes),
-    offer: tool_offer.Stored,
+    offer: ?tool_offer.Stored,
     compaction_choice: ?bool,
     catalog: ?skills_domain.Entry,
     supplied_instructions: bool,

@@ -199,9 +199,10 @@ pub const ReconcileSet = struct {
             const update = decide(found) orelse continue;
             changes.add(.{ .session = place.*, .since = update.since });
             const parent = found.parent_ref orelse continue;
+            const parent_birth = found.parent_birth orelse continue;
             const address = try @import("mail.zig").Posts.issue(writer, .{
                 .from = .{ .ref = place.*, .id = found.birth_id },
-                .to = .{ .ref = parent.bytes, .id = found.parent_birth orelse return error.CorruptStore },
+                .to = .{ .ref = parent.bytes, .id = parent_birth },
             });
             state.posts.append(address, .owed, .{ .small = if (update.since) |time| .{ .number = time } else .clear }) catch return error.CorruptStore;
         }
