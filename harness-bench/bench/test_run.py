@@ -67,6 +67,19 @@ class PiecesTest(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertEqual(run.filesystem(path, mounts), kind)
 
+    def test_mount_names_preserve_literal_characters_and_component_boundaries(self):
+        mounts = ('20 1 8:1 / / rw - ext4 /dev/a rw\n'
+                  '23 21 8:2 / /café/測試\\040disk rw - xfs /dev/b rw\n'
+                  '21 20 0:5 / /café rw - tmpfs tmpfs rw\n'
+                  '22 20 0:6 / /a\\011b\\012c\\134040 rw - btrfs /dev/c rw\n'
+                  '24 20 0:7 / /a\u00a0b\u2028c rw - ramfs ramfs rw\n')
+        cases = (('/café/state', 'tmpfs'), ('/café/測試 disk/state', 'xfs'), ('/café/測試 disks', 'tmpfs'),
+                 ('/café2', 'ext4'), ('/cafÃ©', 'ext4'), ('/a\tb\nc\\040', 'btrfs'), ('/a\tb\nc ', 'ext4'),
+                 ('/a\u00a0b\u2028c/state', 'ramfs'))
+        for path, kind in cases:
+            with self.subTest(path=path):
+                self.assertEqual(run.filesystem(path, mounts), kind)
+
     def test_a_directory_at_the_file_or_a_file_at_its_parent_scores_zero(self):
         for case in ('directory at file', 'file at parent'):
             with self.subTest(case), tempfile.TemporaryDirectory() as directory:
@@ -290,6 +303,32 @@ class SamplingTest(unittest.TestCase):
 
 
 class AdmissionTest(unittest.TestCase):
+    def test_official_runs_refuse_the_state_mount_before_building(self):
+        class Accepted(Exception):
+            pass
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        (root / 'smaps_rollup').write_text('rollup\nPss_Anon: 0 kB\nPss_Shmem: 0 kB\n')
+        (root / 'cpuinfo').write_text('')
+        (root / 'meminfo').write_text('MemTotal: 8192 kB\n')
+        (root / 'mountinfo').write_bytes(os.fsencode(
+            '20 1 8:1 / / rw - ext4 /dev/a rw\n'
+            f'21 20 0:5 / {root}/café rw - tmpfs tmpfs rw\n'
+            f'22 20 0:6 / {root}/測試 rw - btrfs /dev/b rw\n'
+            f'23 20 0:7 / {root}/cache\\040dir rw - tmpfs tmpfs rw\n'
+            f'24 20 0:8 / {root}/a\rb rw - ramfs ramfs rw\n'))
+
+        def fixture(name):
+            path = Path(name)
+            return root / path.name if path.is_relative_to('/proc') else path
+
+        cases = (('café', 'tmpfs'), ('測試', 'btrfs'), ('cache dir', 'tmpfs'), ('a\rb', 'ramfs'), ('café2', None))
+        with mock.patch.object(run, 'Path', fixture), mock.patch.object(run, 'programs', side_effect=Accepted):
+            for name, kind in cases:
+                verdict = self.assertRaisesRegex(run.UsageError, f'on {kind}') if kind else self.assertRaises(Accepted)
+                with self.subTest(name=name), verdict:
+                    run.run('null', [2], 'round-1-a', 'slurm', root / 'out', state_root=root / name / 'state')
+
     def test_the_adapter_must_be_in_a_group_known_to_exclude_the_generator_and_runner(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         group = root / 'group'
