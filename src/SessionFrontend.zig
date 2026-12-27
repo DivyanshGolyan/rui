@@ -4822,15 +4822,17 @@ fn installReveal(self: *Self, accepted: Asks.Acceptance) !void {
         return;
     }
     if (!reader_policy.answerShows(accepted.read.request, self.pageAsked())) return self.failReveal(accepted);
-    const key = self.job.result.landed.?;
-    if (self.job.result.near and key.order(asked) != .lt) return self.failReveal(accepted);
+    const landed = self.job.result.landed.?;
+    const near = self.job.result.near;
+    if (near and landed.order(asked) != .lt) return self.failReveal(accepted);
     self.showStaged() catch |err| switch (err) {
         error.ActivityTargetMissing => return self.failReveal(accepted),
         else => return err,
     };
+    const key = if (near) self.screen.anchor.anchor.at.key else landed;
     if (self.screen.feed.indexOf(key) == null) return self.failReveal(accepted);
     if (self.installReadingPosition()) return;
-    self.landOn(key, self.job.result.near);
+    self.landOn(key, near);
     _ = self.asks.update(.{ .installed = accepted });
 }
 
@@ -4955,7 +4957,6 @@ fn showStaged(self: *Self) !void {
             self.notice.update(.{ .post = Say.attention("Activity row could not be opened.") });
         };
     }
-    if (stage.revealed()) |key| self.screen.anchor.apply(.{ .pin = .{ .key = key } });
     if (stage.start == .opening) _ = self.installReadingPosition();
     if (stage.backward) {
         self.screen.anchor.prepend(window.anchored(&self.screen.anchor, self.screen.textLayout(), self.app_content.presentation()), self.screen.height, window.edges());
@@ -5276,6 +5277,51 @@ test "Activity reveal publishes only installed targets and discards superseded r
             },
             .stale_fatal => unreachable,
         }
+    }
+}
+
+test "Activity reveal follows a merged predecessor but requires an exact hit to survive" {
+    for ([_]bool{ false, true }) |near| {
+        const fixture = try FeedFixture.create();
+        defer fixture.destroy();
+        const held = fixture.held;
+        const self = &held.self;
+        const first: feed_window.Key = .{ .position = 17 };
+        const last: feed_window.Key = .{ .position = 25 };
+        const target: feed_window.Key = if (near) .{ .position = 26 } else last;
+        self.revealActivity(target);
+        const job = self.freeze(.{ .reveal = .{ .key = (try self.nextRead(.allow_margin)).?.reveal } });
+        const step = "Received message\n";
+        try fixture.file.writePositionalAll(std.testing.io, step ++ step, 0);
+        job.result.page = if (near) .{ .direction = .backward, .kinds = .visible, .started_from = target, .from = target } else forward_page;
+        job.result.low = first;
+        job.result.high = last;
+        job.result.landed = last;
+        job.result.near = near;
+        for ([_]feed_window.Key{ first, last }, 0..) |key, i| {
+            job.result.rows[i] = .{ .key = key, .offset = i * step.len, .length = step.len, .tight = true, .joins_group = true, .steps = .single };
+        }
+        job.result.row_count = 2;
+        try self.launchWith(job, struct {
+            fn complete(_: *anyopaque, _: *Task) !void {}
+        }.complete);
+        try self.settleReader();
+        try std.testing.expectEqual(if (near) Landing.ready else Landing.unavailable, landing(self, .{ .position = target.position, .ordinal = 0 }));
+        if (!near) continue;
+        try std.testing.expectEqualDeep(feed_window.Window.Spot{ .key = first }, self.app_content.selectedSpot().?);
+        var ctx = held.context();
+        self.presentState(&ctx);
+        try std.testing.expect(try rowWith(held, "That item has no row in the chat") != null);
+        try fixture.longPage(.fill_above, 1);
+        try fixture.longPage(.fill_below, 27);
+        try std.testing.expect(try rowWith(held, "2 steps") != null);
+        try std.testing.expect(try rowWith(held, "entry 16 line") == null);
+        try held.keys("\x1b[5~");
+        try std.testing.expect(try rowWith(held, "entry 16 line") != null);
+        try held.keys("\x1b[6~");
+        try std.testing.expect(try rowWith(held, "2 steps") != null);
+        try std.testing.expect(try rowWith(held, "entry 16 line") == null);
+        try std.testing.expect(try rowWith(held, "entry 27 line") != null);
     }
 }
 
