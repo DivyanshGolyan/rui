@@ -21,12 +21,16 @@ class CarriedTest(unittest.TestCase):
 
     def test_fixture_coverage_invalidates_passes_but_cannot_grant_them(self):
         for suite, covered in FIXTURE_COVERS.items():
+            broad = [suite, "test-logic"]
+            narrow = [*covered, "test-logic"]
             with self.subTest(suite=suite):
-                targets = [*covered, "test-logic"]
-                self.assertEqual(self.carried(targets, targets, [suite]), ["test-logic"])
-                self.assertEqual(self.carried([suite], [suite], targets), [suite])
-                self.assertEqual(self.carried(targets, [suite], []), [])
-                self.assertEqual(self.carried([suite], targets, []), [])
+                self.assertEqual(self.carried(narrow, narrow, [suite]), ["test-logic"])
+                self.assertEqual(self.carried(narrow, broad, []), ["test-logic"])
+                self.assertEqual(self.carried(broad, narrow, []), ["test-logic"])
+            for case in covered:
+                with self.subTest(suite=suite, case=case):
+                    self.assertEqual(self.carried(broad, broad, [case]), ["test-logic"])
+                    self.assertEqual(self.carried(narrow, narrow, [case]), sorted(set(narrow) - {case}))
 
     def test_never_carries_what_the_earlier_run_did_not_pass(self):
         self.assertEqual(self.carried(["check", "a-integration"], ["check"], []), ["check"])
