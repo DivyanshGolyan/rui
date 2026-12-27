@@ -384,7 +384,8 @@ const ActiveRows = struct { anchor: Reference, before: u16, after: u16 };
 const Viewport = union(enum) { active: ActiveRows, archived: ViewRows };
 pub const WheelSource = union(enum) { active, archived, search: u64 };
 const PendingWheel = union(enum) { queued, applied: Wheel };
-const Wheel = union(enum) { chats: Viewport, search: @import("overview_search.zig").Viewport };
+const Scroll = struct { rows: Viewport, edge: Edge };
+const Wheel = union(enum) { chats: Scroll, search: @import("overview_search.zig").Viewport };
 const Focus = struct { first: usize, end: usize };
 
 pub const DefaultsWrite = struct {
@@ -438,7 +439,7 @@ pub const Event = union(enum) {
     current_chat,
     list_presence: struct { at_ms: u64, pointer_over: bool },
     pointer: Pointer,
-    viewport: Viewport,
+    viewport: Scroll,
 
     layout: Laid,
     launch_start: LaunchIntent,
@@ -2341,7 +2342,7 @@ pub const State = struct {
         const pending = self.pending_wheel orelse return null;
         if (pending == .queued) return null;
         const wheel = pending.applied;
-        if (wheel == .chats and wheel.chats == .active and self.walk.phase != .idle) return null;
+        if (wheel == .chats and wheel.chats.rows == .active and self.walk.phase != .idle) return null;
         self.pending_wheel = null;
         return wheel;
     }
@@ -3193,7 +3194,7 @@ fn stepEvent(gpa: Allocator, state: *State, event: Event) error{OutOfMemory}!Eff
             if (input.key != .ignored) state.started(.engaged);
             try listInput(gpa, state, input, &effects);
         },
-        .viewport => |rows| state.viewport = rows,
+        .viewport => |scroll| state.viewport = scroll.rows,
         .list_presence => |presence| {
             const was_held = holding(state);
             state.now_ms = @max(state.now_ms, presence.at_ms);
@@ -3518,7 +3519,9 @@ fn stepEvent(gpa: Allocator, state: *State, event: Event) error{OutOfMemory}!Eff
     }
     if (state.multi.busy() and !state.multi.current().pending) drainBulk(state, &effects);
     try archivedReads(state, &effects);
-    if (event == .viewport or state.viewport == null) rosterPages(state, &effects);
+    if (event == .viewport) {
+        rosterPages(state, &effects, event.viewport.edge);
+    } else if (state.viewport == null) rosterPages(state, &effects, null);
     for (effects.slice()) |effect| switch (effect) {
         .focus_chat, .compose, .compose_kept, .new_session, .open_search => state.multi.clear(),
         .open => |reference| {
@@ -4061,13 +4064,18 @@ fn readArchived(state: *State, effects: *Effects, from: session_list.ArchivedCur
     effects.add(.{ .read_archived = read });
 }
 
-pub fn rememberWheel(state: *State, drawn: Drawn) void {
+pub fn rememberWheel(state: *State, drawn: Drawn, edge: Edge) void {
     state.pending_wheel = if (state.searchPresentation()) |search|
         .{ .applied = .{ .search = .{ .generation = search.generation, .end = searchRowsBefore(search, drawn.end) } } }
-    else if (viewportRows(state, drawn)) |rows|
-        .{ .applied = .{ .chats = rows } }
+    else if (drawnScroll(state, drawn, edge)) |scroll|
+        .{ .applied = .{ .chats = scroll } }
     else
         null;
+}
+
+fn drawnScroll(state: *const State, drawn: Drawn, edge: Edge) ?Scroll {
+    const rows = viewportRows(state, drawn) orelse return null;
+    return .{ .rows = rows, .edge = edge };
 }
 
 fn viewportRows(state: *const State, drawn: Drawn) ?Viewport {
@@ -4082,7 +4090,11 @@ fn viewportRows(state: *const State, drawn: Drawn) ?Viewport {
         const row = &state.rows.items[index];
         if (window.scrolling(row)) break at;
     } else first;
-    return .{ .active = .{ .anchor = refs[anchor], .before = @intCast(anchor - first), .after = @intCast(end - anchor - 1) } };
+    return .{ .active = .{
+        .anchor = refs[anchor],
+        .before = @intCast(anchor - first),
+        .after = @intCast(end - anchor - 1),
+    } };
 }
 
 fn workChanged(old: session_work.Work, work: session_work.Work) bool {
@@ -4204,11 +4216,6 @@ const Window = struct {
         return row.pin_order == null and self.droppable(row) and self.side(row) == .inside;
     }
 
-    fn scrollingRootRank(self: Window, row: *const Row, node: *const Node) ?Rank {
-        if (node.parent != null or !self.scrolling(row)) return null;
-        return Rank.of(row);
-    }
-
     fn leavesFirst(self: Window, a: *const Row, b: *const Row) bool {
         const hold_a = self.kept.hold(a);
         const hold_b = self.kept.hold(b);
@@ -4297,19 +4304,27 @@ fn capListed(state: *State) Dropped {
     return dropped;
 }
 
-fn rosterPages(state: *State, effects: *Effects) void {
+fn rosterPages(state: *State, effects: *Effects, movement: ?Edge) void {
     if (state.archive != .active or state.walk.phase != .idle or !(state.older or state.newer)) return;
-    const order = state.order.items;
-    if (order.len == 0) return;
-    const screen = screenRows(state);
+    if (state.pending_wheel != null or state.order.items.len == 0) return;
     const focus = if (state.viewport) |span| activeFocus(state, span.active) orelse return else selectedFocus(state);
-    const next: Slice = if (state.older and order.len -| focus.end <= screen)
-        .{ .below = edgeRank(state, focus, .below) orelse return }
-    else if (state.newer and focus.first < screen)
-        .{ .above = edgeRank(state, focus, .above) orelse return }
-    else
-        return;
-    requestBand(state, effects, next);
+    const above = focus.first;
+    const below = state.order.items.len -| focus.end;
+    const edge: Edge = movement orelse switch (std.math.order(above, below)) {
+        .lt => .above,
+        .gt => .below,
+        .eq => return,
+    };
+    const screen = screenRows(state);
+    switch (edge) {
+        .below => if (!state.older or below > screen) return,
+        .above => if (!state.newer or above >= screen) return,
+    }
+    const rank = edgeRank(state, focus, edge) orelse return;
+    requestBand(state, effects, switch (edge) {
+        .below => .{ .below = rank },
+        .above => .{ .above = rank },
+    });
 }
 
 fn requestBand(state: *State, effects: *Effects, next: Slice) void {
@@ -4319,34 +4334,47 @@ fn requestBand(state: *State, effects: *Effects, next: Slice) void {
     state.listSoon(effects);
 }
 
-fn edgeRank(state: *const State, focus: Focus, comptime edge: Edge) ?Rank {
+fn edgeRank(state: *State, focus: Focus, edge: Edge) ?Rank {
     const window = windowOf(state);
-    const order = state.order.items;
     const rows = state.rows.items;
-    const nodes = state.nodes.items;
-    var roots: usize = 0;
+    const candidates = &state.scratch;
+    candidates.items.len = 0;
     var outside: usize = 0;
-    for (order, 0..) |index, at| {
-        if (window.scrollingRootRank(&rows[index], &nodes[index]) == null) continue;
-        roots += 1;
-        outside += @intFromBool(switch (edge) {
-            .below => at < focus.first,
-            .above => at >= focus.end,
-        });
+    if (state.viewport != null) {
+        for (state.order.items, 0..) |index, at| {
+            if (state.nodes.items[index].parent != null or !window.scrolling(&rows[index])) continue;
+            candidates.appendAssumeCapacity(index);
+            outside += @intFromBool(switch (edge) {
+                .below => at < focus.first,
+                .above => at >= focus.end,
+            });
+        }
     }
+    if (candidates.items.len == 0) {
+        const selected = if (state.viewport == null and focus.first < focus.end) Rank.of(&rows[state.order.items[focus.first]]) else null;
+        for (rows, 0..) |*row, index| {
+            if (!row.listed or !window.scrolling(row)) continue;
+            candidates.appendAssumeCapacity(@intCast(index));
+            outside += @intFromBool(if (selected) |rank| switch (edge) {
+                .below => rank.below(Rank.of(row)),
+                .above => Rank.of(row).below(rank),
+            } else true);
+        }
+        if (candidates.items.len == 0) return null;
+        std.mem.sortUnstable(u32, candidates.items, rows, struct {
+            fn earlier(roster: []const Row, a: u32, b: u32) bool {
+                return Rank.of(&roster[b]).below(Rank.of(&roster[a]));
+            }
+        }.earlier);
+    }
+    const count = candidates.items.len;
     const overlap = if (state.viewport != null)
-        (roots + 1) / 2
+        (count + 1) / 2
     else
         max_rows / 2 + @as(usize, @intFromBool(edge == .above));
-    var skip = outside -| overlap;
-    for (0..order.len) |offset| {
-        const at = if (edge == .below) offset else order.len - 1 - offset;
-        const index = order[at];
-        const rank = window.scrollingRootRank(&rows[index], &nodes[index]) orelse continue;
-        if (skip == 0) return rank;
-        skip -= 1;
-    }
-    return null;
+    const skip = outside -| overlap;
+    const at = if (edge == .below) skip else count - 1 - skip;
+    return Rank.of(&rows[candidates.items[at]]);
 }
 
 fn retainRows(state: *State) error{OutOfMemory}!void {
@@ -10984,7 +11012,7 @@ test "wheel scrolling through the Archived window reads each page edge, stays bo
         const at = position(&state, top_ref) orelse return error.TestExpectedEqual;
         const next = @min(at + 4, state.order.items.len -| 1);
         top_ref = state.rows.items[state.order.items[next]].reference;
-        const asked = try step(&state, .{ .viewport = viewportRows(&state, .{ .first = next, .end = next + height }).? });
+        const asked = try step(&state, .{ .viewport = drawnScroll(&state, .{ .first = next, .end = next + height }, .below).? });
         try std.testing.expect(countReads(asked) <= 1);
         reads += countReads(asked);
         try serveWindowWith(page, &state, &host, asked);
@@ -10997,7 +11025,7 @@ test "wheel scrolling through the Archived window reads each page edge, stays bo
         const at = position(&state, top_ref) orelse return error.TestExpectedEqual;
         const next = at -| 4;
         top_ref = state.rows.items[state.order.items[next]].reference;
-        const asked = try step(&state, .{ .viewport = viewportRows(&state, .{ .first = next, .end = next + height }).? });
+        const asked = try step(&state, .{ .viewport = drawnScroll(&state, .{ .first = next, .end = next + height }, .above).? });
         try std.testing.expect(countReads(asked) <= 1);
         try serveWindowWith(page, &state, &host, asked);
         most = @max(most, heldArchived(&state));
@@ -11049,7 +11077,7 @@ fn wheelRows(state: *State, host: []const Listed, top_ref: *Reference, down: boo
     const at = position(state, top_ref.*) orelse return error.TestExpectedEqual;
     const next = if (down) @min(at + 4, state.order.items.len -| 1) else at -| 4;
     top_ref.* = state.rows.items[state.order.items[next]].reference;
-    const asked = try step(state, .{ .viewport = viewportRows(state, .{ .first = next, .end = next + 10 }).? });
+    const asked = try step(state, .{ .viewport = drawnScroll(state, .{ .first = next, .end = next + 10 }, if (down) .below else .above).? });
     try serveWindowWith(archived_page_rows, state, host, asked);
     return countReads(asked);
 }
@@ -11080,7 +11108,7 @@ test "archived window stays bounded on a terminal taller than the rows it reads 
         const next = @min(at + 64, state.order.items.len -| 1);
         top = state.rows.items[state.order.items[next]].reference;
         const line = Lines.lineOf(&state, next);
-        const asked = try step(&state, .{ .viewport = viewportRows(&state, .{ .first = line, .end = line + height }).? });
+        const asked = try step(&state, .{ .viewport = drawnScroll(&state, .{ .first = line, .end = line + height }, .below).? });
         try serveWindowRounds(window_test_page, 64, &state, host, asked);
         most = @max(most, heldArchived(&state));
     }
@@ -11196,7 +11224,7 @@ test "archived window: a viewport's lines map to rows past a pinned gap" {
     for (state.order.items[0..3], 0..) |index, i| state.rows.items[index].pin_order = 3 - i;
     try arrange(&state);
     try std.testing.expectEqual(@as(?usize, 3), Lines.gapAt(&state));
-    _ = try step(&state, .{ .viewport = viewportRows(&state, .{ .first = 2, .end = 6 }).? });
+    _ = try step(&state, .{ .viewport = drawnScroll(&state, .{ .first = 2, .end = 6 }, .below).? });
     try std.testing.expectEqual(Focus{ .first = 2, .end = 5 }, archivedFocus(&state));
 }
 
