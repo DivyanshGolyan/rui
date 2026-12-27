@@ -19,18 +19,24 @@ fn contains(list: []const u8, segment: []const u8) bool {
 }
 
 pub fn nameLessThan(_: void, a: []const u8, b: []const u8) bool {
-    if (numberPrefix(a)) |left| if (numberPrefix(b)) |right| {
-        if (left.value != right.value) return left.value < right.value;
-        return std.mem.lessThan(u8, left.rest, right.rest);
-    };
-    return std.mem.lessThan(u8, a, b);
+    const left = nameKey(a);
+    const right = nameKey(b);
+    const order = std.mem.order(u8, left.position, right.position).differ() orelse
+        std.math.order(left.value, right.value).differ() orelse
+        std.mem.order(u8, left.rest, right.rest).differ() orelse
+        std.mem.order(u8, a, b);
+    return order == .lt;
 }
 
-const Prefix = struct { value: i64, rest: []const u8 };
+const NameKey = struct {
+    position: []const u8,
+    value: i64 = 0,
+    rest: []const u8 = "",
+};
 
-fn numberPrefix(name: []const u8) ?Prefix {
+fn nameKey(name: []const u8) NameKey {
     var index: usize = 0;
-    while (index < name.len and std.mem.indexOfScalar(u8, " \t\n\x0b\x0c\r", name[index]) != null) index += 1;
+    while (index < name.len and std.ascii.isWhitespace(name[index])) index += 1;
     var negative = false;
     if (index < name.len and (name[index] == '+' or name[index] == '-')) {
         negative = name[index] == '-';
@@ -40,11 +46,14 @@ fn numberPrefix(name: []const u8) ?Prefix {
     var value: i64 = 0;
     while (index < name.len and std.ascii.isDigit(name[index])) : (index += 1) {
         const digit: i64 = name[index] - '0';
-        value = std.math.mul(i64, value, 10) catch std.math.maxInt(i64);
-        value = if (negative) std.math.sub(i64, value, digit) catch std.math.minInt(i64) else std.math.add(i64, value, digit) catch std.math.maxInt(i64);
+        value = value *| 10 +| (if (negative) -digit else digit);
     }
-    if (index == digits) return null;
-    return .{ .value = value, .rest = name[index..] };
+    if (index == digits) return .{ .position = name };
+    return .{
+        .position = if (value < 0) "-1" else "0",
+        .value = value,
+        .rest = name[index..],
+    };
 }
 
 test "append keeps order, skips empty and present entries, and refuses overflow" {
