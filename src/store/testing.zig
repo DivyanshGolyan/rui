@@ -31,6 +31,9 @@ const AttemptBinding = store_core.AttemptBinding;
 const OutputItemKind = historical_domain.OutputItemKind;
 const ValidatedOutput = model_settlement_domain.ValidatedOutput;
 
+pub const served_entries = "(SELECT entry.session_ref,entry.entry_kind," ++ @import("domain/content.zig").entryContentSql("entry", "item") ++ " AS content_id FROM conversation_entry entry " ++
+    "LEFT JOIN model_output_item item ON item.operation_id=entry.source_operation_id AND item.item_ordinal=entry.source_item_ordinal) e";
+
 pub const session_changes: []const u8 = blk: {
     const settings = @import("../session_settings.zig");
     break :blk "WITH RECURSIVE " ++ settings.revision_fields_cte ++ ", session_change AS (SELECT r.session_ref,r.revision," ++ settings.revisionFieldNameSql("f.bit") ++ " AS field,r.change_position AS position,NULL AS refused_operation_id FROM session_revision r " ++

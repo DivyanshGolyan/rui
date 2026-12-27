@@ -8089,10 +8089,10 @@ test "an encode failure or a damaged Session history settles unanswered and rele
         if (case == .damaged_content) {
             try store_module.testing.exec(
                 &storage,
-                "UPDATE content SET private=0 WHERE content_id IN (SELECT content_id FROM conversation_entry WHERE session_ref=?1)",
+                "UPDATE content SET private=0 WHERE content_id IN (SELECT content_id FROM " ++ store_module.testing.served_entries ++ " WHERE session_ref=?1)",
                 .{configured.accepted.session.slice()},
             );
-            try store_module.testing.zeroContent(&storage, "SELECT content_id FROM conversation_entry");
+            try store_module.testing.zeroContent(&storage, "SELECT content_id FROM " ++ store_module.testing.served_entries);
         }
         if (case == .replaced) try store_module.testing.exec(
             &storage,
