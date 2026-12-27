@@ -35,6 +35,7 @@ import types
 import unicodedata
 import zlib
 from dataclasses import dataclass
+from typing import NamedTuple
 from urllib.parse import quote
 
 CACHE = pathlib.Path(os.environ.get("VERIFY_RUI_CACHE", pathlib.Path.home() / ".cache/verify-rui"))
@@ -42,7 +43,7 @@ SCRATCH_PARENT = pathlib.Path("/private/tmp" if sys.platform == "darwin" else "/
 HERE = pathlib.Path(__file__).resolve()
 if len(HERE.parents) > 4 and (HERE.parents[4] / "tests/integration/terminal_screen.py").is_file():
     sys.path.insert(0, str(HERE.parents[4] / "tests/integration"))
-    from terminal_screen import (DIVIDER_GLYPHS, DIVIDER_PATTERN, RULE_GLYPHS, RULE_PATTERN, box_rule, composer_box,
+    from terminal_screen import (DIVIDER_GLYPHS, DIVIDER_PATTERN, RULE_GLYPHS, RULE_PATTERN, Frame, box_rule, composer_box,
                                  composer_ready as composer_takes_typing, footer_text, overview_selected, split_pane_row,
                                  PANE_COLUMN, CELL_PIXELS)
 REPO_URL = "https://github.com/DivyanshGolyan/rui.git"
@@ -2948,6 +2949,17 @@ def delete_stopped_content(run, sid, positions, answers, results):
                   "results": list(results), "result_content_ids": {n: tool_results[n] for n in results}})
 
 
+class FrameObservation(NamedTuple):
+    frame: "Frame"
+    generation: int
+
+    @classmethod
+    def from_capture(cls, capture):
+        if capture.frame is None:
+            raise FrameFailure("Rui produced no committed frame")
+        return cls(capture.frame, capture.generation)
+
+
 class FrameTerminal:
     def __init__(self, run, state, size):
         sys.path.insert(0, str(HERE.parents[4] / "tests/integration"))
@@ -3015,13 +3027,14 @@ class FrameTerminal:
             if not self.capture.synchronized:
                 self.capture.commit()
 
-    @property
-    def frame(self):
+    def observe(self):
         with self.condition:
             self.process.output.check()
-            if self.capture.frame is None:
-                raise FrameFailure("Rui produced no committed frame")
-            return self.capture.frame
+            return FrameObservation.from_capture(self.capture)
+
+    @property
+    def frame(self):
+        return self.observe().frame
 
     def write(self, data, kind="input"):
         remaining = memoryview(data)
@@ -3041,7 +3054,7 @@ class FrameTerminal:
                 if not allow_exit and self.status is not None:
                     raise FrameFailure(f"Rui exited with status {self.status} before {description}")
                 if self.capture.frame is not None and predicate(self.capture):
-                    return
+                    return FrameObservation.from_capture(self.capture)
                 if self.collected:
                     raise FrameFailure(f"Rui exited with status {self.status} before {description}")
                 remaining = deadline - time.monotonic()
@@ -3063,7 +3076,7 @@ class FrameTerminal:
                 quiet_since = max(started, self.last_commit_ns)
                 remaining = min(deadline - now, quiet_since + 300_000_000 - now)
                 if remaining <= 0:
-                    return self.capture.frame
+                    return FrameObservation.from_capture(self.capture)
                 self.condition.wait(remaining / 1_000_000_000)
 
     def resize(self, size):
@@ -3080,8 +3093,8 @@ class FrameTerminal:
             self.capture.resize(cols, rows)
             if self.collected:
                 self.capture.commit()
-        self.wait(lambda c: c.generation > generation and (self.collected or c.frame_reset_generation > reset_generation),
-                  "committed resize repaint", allow_exit=True)
+        return self.wait(lambda c: c.generation > generation and (self.collected or c.frame_reset_generation > reset_generation),
+                         "committed resize repaint", allow_exit=True)
 
     def mouse(self, step, *, repaint=True):
         with self.condition:
@@ -3128,9 +3141,12 @@ class FrameTerminal:
                 if raw:
                     emitted = True
                     self.write(raw, "mouse")
-        if emitted and repaint:
-            self.wait(lambda c: c.generation > generation and c.frame.cells != frame.cells,
-                      f"mouse {step['do']} at {step['at']} did not repaint")
+            if not emitted:
+                return FrameObservation.from_capture(self.capture)
+        if not repaint:
+            return None
+        return self.wait(lambda c: c.generation > generation and c.frame.cells != frame.cells,
+                         f"mouse {step['do']} at {step['at']} did not repaint")
 
     def close(self):
         self.scope.close()
@@ -3208,8 +3224,7 @@ def frame_wait(run, terminal, text, absent=False, timeout=20, allow_exit=False, 
         if not empty_composer:
             return True
         return capture.frame.visible and composer_row(capture.completed, capture.frame.cursor) == ""
-    terminal.wait(ready,
-                  f"{'absence of ' if absent else ''}{text!r}", timeout, allow_exit)
+    return terminal.wait(ready, f"{'absence of ' if absent else ''}{text!r}", timeout, allow_exit)
 
 
 def frame_host_suspension(run, suspend, *, settle_message=False):
@@ -3299,8 +3314,9 @@ def frame_resume_settled_shot(run):
             run._shot_suspended = None
 
 
-def frame_steps(run, terminal, steps, exiting=False, processes=PROCESSES):
+def frame_steps(run, terminal, steps, exiting=False, processes=PROCESSES, *, observed=None):
     for step in steps:
+        matched = None
         if "text" in step:
             terminal.write(step["text"].encode())
         elif "keys" in step:
@@ -3310,17 +3326,17 @@ def frame_steps(run, terminal, steps, exiting=False, processes=PROCESSES):
                 if key == "Esc":
                     time.sleep(.35)
         elif "mouse" in step:
-            terminal.mouse(step["mouse"], repaint=step.get("repaint", True))
+            matched = terminal.mouse(step["mouse"], repaint=step.get("repaint", True))
         elif "wait" in step or "gone" in step:
             action = "wait" if "wait" in step else "gone"
-            if "min_columns" in step and terminal.frame.columns < step["min_columns"]:
-                print(f"skip {action} {step[action]!r}: {terminal.frame.columns} columns < {step['min_columns']}",
+            if "min_columns" in step and (columns := terminal.frame.columns) < step["min_columns"]:
+                print(f"skip {action} {step[action]!r}: {columns} columns < {step['min_columns']}",
                       file=sys.stderr)
                 continue
-            frame_wait(run, terminal, step[action], action == "gone", step.get("timeout", 20), exiting,
-                       **({"empty_composer": step["empty_composer"]} if "empty_composer" in step else {}))
+            matched = frame_wait(run, terminal, step[action], action == "gone", step.get("timeout", 20), exiting,
+                                 **({"empty_composer": step["empty_composer"]} if "empty_composer" in step else {}))
         elif "exited" in step:
-            terminal.wait(lambda _c: terminal.collected, "Rui exit", step.get("timeout", 20), allow_exit=True)
+            matched = terminal.wait(lambda _c: terminal.collected, "Rui exit", step.get("timeout", 20), allow_exit=True)
             if terminal.status != step["exited"]:
                 raise FrameFailure(f"Rui exit status {terminal.status}, expected {step['exited']}")
             exiting = True
@@ -3339,7 +3355,7 @@ def frame_steps(run, terminal, steps, exiting=False, processes=PROCESSES):
             if any("needs you" in line or "more above" in line for line in between):
                 raise FrameFailure(f"cannot select {label!r} from a scrolled viewport")
             terminal.write(KEYS["Home"] + KEYS["S-Down"] * (1 + sum(bool(line.strip()) for line in between)))
-            terminal.wait(lambda c: overview_selected(c, label), f"selected overview row {label!r}")
+            matched = terminal.wait(lambda c: overview_selected(c, label), f"selected overview row {label!r}")
         elif "birth" in step:
             creator_birth(run, step["birth"])
         elif "send" in step:
@@ -3375,9 +3391,10 @@ def frame_steps(run, terminal, steps, exiting=False, processes=PROCESSES):
         else:
             launch_host(run, processes=processes)
             run.frame_served = None
+        observed = matched
         if not exiting and terminal.status is not None:
             raise FrameFailure(f"Rui exited with status {terminal.status} before the state was reached")
-    return exiting
+    return exiting, observed
 
 
 def frame_restart_host(run, serve, signed_in=False, processes=PROCESSES):
@@ -3409,8 +3426,8 @@ def frame_initial_ready(terminal, first_wait=None, allow_exit=False):
         return ((composer_box(text) is not None or ("Settings" in text and frame_wording_contains("Chats  Archived", text)) or guided)
                 and "Opening…" not in text and (not first_wait or frame_wording_contains(first_wait, text)))
 
-    terminal.wait(ready, "initial screen ready" + (f" with {first_wait!r}" if first_wait else ""),
-                  allow_exit=allow_exit)
+    return terminal.wait(ready, "initial screen ready" + (f" with {first_wait!r}" if first_wait else ""),
+                         allow_exit=allow_exit)
 
 
 def frame_row_failure(state, plain):
@@ -3544,22 +3561,22 @@ def frame_viewport_state(state, columns, rows):
     return {**state, **checks}
 
 
-def frame_ready(terminal, state, allow_exit=False, sessions=None):
+def frame_ready(terminal, state, allow_exit=False, sessions=None, *, observed=None):
+    if state.get("first_frame", False):
+        return observed or terminal.observe()
     if state.get("expect_viewport"):
         frame = terminal.frame
         state = frame_viewport_state(state, frame.columns, frame.lines)
-    if state.get("first_frame", False):
-        return
     expected, absent = frame_expectations(state), frame_absences(state, sessions)
-    terminal.wait(lambda c: (not state.get("final_full_overview", state.get("full_overview")) or is_full_overview(c.frame))
-                  and (not state.get("expect_image") or c.frame.images)
-                  and all(frame_contains(text, c.completed) for text in expected)
-                  and all(not frame_wording_contains(text, c.completed) for text in absent)
-                  and frame_row_failure(state, c.completed) is None,
-                  "state expectations: " + repr({
-                      "expect_image": state.get("expect_image", False),
-                      "expect": expected, "absent": absent, "absent_regex": frame_absent_regex(state)}),
-                  allow_exit=allow_exit)
+    return terminal.wait(lambda c: (not state.get("final_full_overview", state.get("full_overview")) or is_full_overview(c.frame))
+                         and (not state.get("expect_image") or c.frame.images)
+                         and all(frame_contains(text, c.completed) for text in expected)
+                         and all(not frame_wording_contains(text, c.completed) for text in absent)
+                         and frame_row_failure(state, c.completed) is None,
+                         "state expectations: " + repr({
+                             "expect_image": state.get("expect_image", False),
+                             "expect": expected, "absent": absent, "absent_regex": frame_absent_regex(state)}),
+                         allow_exit=allow_exit)
 
 
 def frame_files(name, size):
@@ -3571,11 +3588,9 @@ def failed_frame(state, size, sha, reason):
             "reason": reason, "sha": sha, "note": state.get("note", "")}
 
 
-def frame_capture(run, target, out, state, size, reason):
-    cols, rows = size
+def frame_capture(run, frame, out, state, size, reason):
     name = size_name(size)
     files = frame_files(state["name"], name)
-    frame = target.frame
     state = frame_viewport_state(state, frame.columns, frame.lines)
     plain, ansi, page = cells_render(frame)
     if state.get("final_full_overview", state.get("full_overview")) and not is_full_overview(frame) and reason is None:
@@ -3718,12 +3733,14 @@ def frame_upgrade_run(run, state, build):
 def frame_upgrade_viewport(run, terminal, state):
     if not state.get("upgrade") or state["upgrade"] == "chat":
         return
-    if terminal.frame.columns >= 100:
-        if terminal.frame.visible:
+    frame = terminal.frame
+    if frame.columns >= 100:
+        if frame.visible:
             frame_steps(run, terminal, [{"keys": ["Left"]}])
-            terminal.wait(lambda c: c.frame is not None and not c.frame.visible, "native list focus hid the input cursor")
-    elif "Settings" not in terminal.capture.completed:
-        frame_steps(run, terminal, [{"keys": ["Esc"]}, {"wait": "Settings"}])
+            return terminal.wait(lambda c: not c.frame.visible, "native list focus hid the input cursor")
+    elif "Settings" not in frame.text:
+        _, observed = frame_steps(run, terminal, [{"keys": ["Esc"]}, {"wait": "Settings"}])
+        return observed
 
 
 def frame_chat_ready(plain, witness=None, empty=False):
@@ -3746,8 +3763,8 @@ def frame_chat_ready(plain, witness=None, empty=False):
 
 def frame_failure_settled(terminal, before):
     marker = "! Couldn't reach GitHub; nothing changed" if before else "Update failed"
-    terminal.wait(lambda c: marker in c.completed and frame_chat_ready(c.completed, empty=True),
-                  "failed Upgrade reread the open conversation")
+    return terminal.wait(lambda c: marker in c.completed and frame_chat_ready(c.completed, empty=True),
+                         "failed Upgrade reread the open conversation")
 
 
 def frame_drive_upgrade(run, terminal, state, fixture, steps=None):
@@ -3756,13 +3773,12 @@ def frame_drive_upgrade(run, terminal, state, fixture, steps=None):
         return
     releases, gate, version = fixture
     if state["upgrade"] != "chat":
-        frame_wait(run, terminal, "What shall we work on?")
+        opened = frame_wait(run, terminal, "What shall we work on?")
     before = state.get("comparison_side") == "before"
     if state["upgrade"] in ("current", "available"):
         if before:
-            return
-        terminal.wait(lambda _c: "/releases/redirect" in releases.requests, "release discovery HTTP response")
-        return
+            return opened
+        return terminal.wait(lambda _c: "/releases/redirect" in releases.requests, "release discovery HTTP response")
     steps(run, terminal, [{"mouse": {"at": "Settings", "do": "click"}}, {"wait": "Notifications"},
                                 {"keys": ["Down"] * 4 + ["Enter"]}])
     if gate is not None:
@@ -3772,21 +3788,22 @@ def frame_drive_upgrade(run, terminal, state, fixture, steps=None):
     else:
         selected = run.home / ".local/bin/rui"
         import os_semantics
-        terminal.wait(lambda c: os_semantics.process_executable(terminal.process.pid) == selected.resolve()
-                      and frame_chat_ready(c.completed, state["open"])
-                      and (not before or f"Upgraded to {version}" in c.completed),
-                      "installed release relaunched the same conversation", timeout=40)
+        observed = terminal.wait(lambda c: os_semantics.process_executable(terminal.process.pid) == selected.resolve()
+                                 and frame_chat_ready(c.completed, state["open"])
+                                 and (not before or f"Upgraded to {version}" in c.completed),
+                                 "installed release relaunched the same conversation", timeout=40)
         status = json.loads(frame_command(run.rui_cmd("host", "status", "--store", run.store), "upgraded Host status").stdout)
         if status["instance"] == run.meta["upgrade_previous_instance"]:
             raise FrameFailure("Upgrade did not replace the original Host instance")
-        return
-    steps(run, terminal, [{"keys": ["Esc"]}, {"gone": "Notifications"}])
+        return observed
+    _, observed = steps(run, terminal, [{"keys": ["Esc"]}, {"gone": "Notifications"}])
     if gate is not None and not before:
         selected = run.home / ".local/bin/rui"
-        terminal.wait(lambda c: selected.resolve() != run.home / ".local/lib/rui/old/bin/rui"
-                      and "Updating…" in c.completed, "published release held before Host activation", timeout=40)
+        observed = terminal.wait(lambda c: selected.resolve() != run.home / ".local/lib/rui/old/bin/rui"
+                                 and "Updating…" in c.completed, "published release held before Host activation", timeout=40)
     if state["upgrade"] == "failure":
-        frame_failure_settled(terminal, before)
+        return frame_failure_settled(terminal, before)
+    return observed
 
 
 def frame_finish_held_upgrade(run, terminal, fixture):
@@ -3811,9 +3828,7 @@ def journey_path(name):
     return pathlib.Path("journeys") / name / "journey.json"
 
 
-def frame_upgrade_journey(run, terminal, state, fixture, out, size):
-    if not retry_journey(state):
-        return
+def frame_upgrade_journey(run, terminal, state, fixture, out, size, initial_generation):
     releases, _gate, version = fixture
     initial, updating, completed, settings = RETRY_STEPS
     manifest = journey_path(state["name"])
@@ -3823,15 +3838,15 @@ def frame_upgrade_journey(run, terminal, state, fixture, out, size):
     steps = []
     def shot(name, expected, absent, **oracles):
         specimen = {"name": name, "expect": expected, "absent": absent, **oracles}
-        frame_ready(terminal, specimen)
-        records.append(frame_capture(run, terminal, directory, specimen, size, None))
-        steps.append({"name": name, "generation": terminal.capture.generation})
+        observed = frame_ready(terminal, specimen)
+        records.append(frame_capture(run, observed.frame, directory, specimen, size, None))
+        steps.append({"name": name, "generation": observed.generation})
         if not records[-1]["ok"]:
             raise FrameFailure(records[-1]["reason"])
     gate = releases.gate_archive()
     try:
         releases.status.pop("/releases/latest", None)
-        steps.append({"name": initial, "generation": terminal.capture.generation})
+        steps.append({"name": initial, "generation": initial_generation})
         terminal.mouse({"at": "Update failed", "do": "click"})
         terminal.wait(lambda _c: gate.entered.is_set(), "retry archive HTTP gate")
         shot(updating, ["Updating…"], ["Update failed", "Notifications"])
@@ -3935,6 +3950,7 @@ def needed_states(states, selected):
 
 def frame_state(args, run, build, out, state, records, *, capture, shot_clock=None):
     failed = False
+    shots = getattr(args, "shots_fixture", False)
     timing = getattr(args, "timing", False)
     state_started = time.monotonic_ns()
     if shot_clock is not None:
@@ -3944,36 +3960,37 @@ def frame_state(args, run, build, out, state, records, *, capture, shot_clock=No
     state = {**state, **state.get("comparison", {}).get(getattr(args, "comparison_side", "after"), {}),
              "comparison_side": getattr(args, "comparison_side", "after")}
 
-    def capture_failure(target, state, size, reason):
-        try:
-            frame = target.frame
-        except (Exception, SystemExit):
-            with target.condition:
-                frame = target.capture.frame
-        if frame is None:
-            raise FrameFailure("Rui produced no committed frame")
+    def ready_viewport(observed, resize=None):
+        if resize is not None:
+            frame_upgrade_viewport(run, target, state)
+            observed = target.resize(resize)
+        observed = frame_upgrade_viewport(run, target, state) or observed
+        return frame_ready(target, state, allow_exit=exiting, sessions=run.meta.get("sessions", {}), observed=observed)
+
+    def diagnostic_observation():
+        with target.condition:
+            return FrameObservation.from_capture(target.capture)
+
+    def capture_viewport(size, frame, reason):
         actual = (frame.columns, frame.lines)
-        if actual != size:
+        if reason is not None and actual != size:
             reason = f"{reason} (last committed frame is {size_name(actual)}; requested {size_name(size)})"
-        return frame_capture(run, argparse.Namespace(frame=frame), out, state, size, reason)
+        return frame_capture(run, frame, out, state, size, reason)
 
     upgrade_scope = contextlib.ExitStack()
     parent_run = run
     state_sizes = state["sizes"]
-    cols, rows = state_sizes[0]
     target = None
     upgrade_fixture = None
     reason = None
     exiting = False
-    opened = False
-    failure_capture = None
     first_record = len(records)
     try:
         run, state, upgrade_fixture = upgrade_scope.enter_context(frame_upgrade_run(run, state, build))
         run._shot_clock = shot_clock
         try:
             if not getattr(run, "_upgrade_seeded", False):
-                seed_cast(run, state.get("cast", []), ordered=getattr(args, "shots_fixture", False))
+                seed_cast(run, state.get("cast", []), ordered=shots)
         finally:
             if shot_clock is not None:
                 shot_clock.reset()
@@ -3983,69 +4000,54 @@ def frame_state(args, run, build, out, state, records, *, capture, shot_clock=No
         if state.get("upgrade") and launch_size[0] < 100:
             launch_size = (140, launch_size[1])
         target = FrameTerminal(run, state, launch_size)
-        opened = True
         stopped_marker = next((step["wait"] for step in state["steps"]
                                if "The Host stopped." in step.get("wait", "")), None)
         first_wait = steps[0].get("wait") if steps else None
-        frame_initial_ready(target, None if state.get("full_overview") else first_wait,
-                            allow_exit=bool(stopped_marker))
+        observed = frame_initial_ready(target, None if state.get("full_overview") else first_wait,
+                                       allow_exit=bool(stopped_marker))
         if state.get("full_overview"):
             frame_steps(run, target, [{"keys": ["Esc"]}])
-            target.wait(lambda c: is_full_overview(c.frame), "committed full overview")
-        if getattr(args, "shots_fixture", False):
-            target.settle_shot(allow_exit=bool(stopped_marker))
-        frame_drive_upgrade(run, target, state, upgrade_fixture)
-        exiting = frame_steps(run, target, steps, exiting=bool(stopped_marker))
-        if launch_size != state_sizes[0]:
-            frame_upgrade_viewport(run, target, state)
-            target.resize(state_sizes[0])
-        frame_upgrade_viewport(run, target, state)
-        frame_ready(target, state, allow_exit=exiting, sessions=run.meta.get("sessions", {}))
+            observed = target.wait(lambda c: is_full_overview(c.frame), "committed full overview")
+        if shots:
+            observed = target.settle_shot(allow_exit=bool(stopped_marker))
+        observed = frame_drive_upgrade(run, target, state, upgrade_fixture) or observed
+        exiting, observed = frame_steps(run, target, steps, exiting=bool(stopped_marker), observed=observed)
+        initial = ready_viewport(observed, state_sizes[0] if launch_size != state_sizes[0] else None)
     except (Exception, SystemExit) as error:
         reason = str(error)
         failed = True
         print(f"verify-rui: {state['name']}: {reason}", file=sys.stderr)
-        if opened and capture:
-            try:
-                failure_capture = capture_failure(target, state, state_sizes[0], reason)
-            except (Exception, SystemExit):
-                pass
     try:
         if capture:
             for index, size in enumerate(state_sizes):
-                if failure_capture and index == 0:
-                    records.append(failure_capture)
+                selected = None
+                if target is None:
+                    records.append(failed_frame(state, size_name(size), args.sha, reason))
                     continue
                 try:
-                    if index > 0:
-                        if target is None:
-                            raise FrameFailure("terminal did not launch")
-                        frame_upgrade_viewport(run, target, state)
-                        target.resize(size)
-                        frame_upgrade_viewport(run, target, state)
-                        frame_ready(target, state, allow_exit=exiting, sessions=run.meta.get("sessions", {}))
-                    capture_target = target
-                    if getattr(args, "shots_fixture", False):
-                        capture_target = argparse.Namespace(frame=target.settle_shot(allow_exit=exiting))
-                    record = frame_capture(run, capture_target, out, state, size, reason)
+                    if index == 0 and reason is not None:
+                        selected = diagnostic_observation()
+                    else:
+                        ready = ready_viewport(None, size) if index else initial
+                        selected = target.settle_shot(allow_exit=exiting) if shots else ready
+                    record = capture_viewport(size, selected.frame, reason)
                 except (Exception, SystemExit) as error:
                     failed = True
                     failure_reason = reason or str(error)
                     try:
-                        if target is None:
-                            raise FrameFailure("terminal did not launch")
-                        record = capture_failure(target, state, size, failure_reason)
+                        if selected is None:
+                            selected = diagnostic_observation()
+                        record = capture_viewport(size, selected.frame, failure_reason)
                     except (Exception, SystemExit):
                         record = failed_frame(state, size_name(size), args.sha, failure_reason)
                 failed = failed or not record["ok"]
                 if not record["ok"] and reason is None:
                     print(f"verify-rui: {state['name']}@{record['size']}: {record['reason']}", file=sys.stderr)
                 records.append(record)
-            if reason is None:
+            if reason is None and selected is not None and retry_journey(state):
                 try:
-                    journey = frame_upgrade_journey(run, target, state, upgrade_fixture, out, state_sizes[-1])
-                    if journey:
-                        records[-1]["files"]["journey"] = journey
+                    records[-1]["files"]["journey"] = frame_upgrade_journey(
+                        run, target, state, upgrade_fixture, out, state_sizes[-1], selected.generation)
                 except (Exception, SystemExit) as error:
                     failed = True
                     for record in records[first_record:]:
@@ -4063,7 +4065,7 @@ def frame_state(args, run, build, out, state, records, *, capture, shot_clock=No
                     for record in records[first_record:]:
                         record.update(ok=False, status="failed", reason=record["reason"] or str(error))
                     print(f"verify-rui: {state['name']}: default Host restore failed: {error}", file=sys.stderr)
-                if opened:
+                if target is not None:
                     try:
                         try:
                             frame_finish_held_upgrade(run, target, upgrade_fixture)

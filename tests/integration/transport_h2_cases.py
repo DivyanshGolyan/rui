@@ -1,7 +1,6 @@
 import http.server
 import json
 import os
-import pathlib
 import sqlite3
 import ssl
 import subprocess
@@ -12,7 +11,7 @@ import time
 
 
 import model_fixture as dispatch
-from host_process import HostDiagnostics, PauseGate, READY_TRANSPORT, TestHTTPServer, TRANSPORT_EXCHANGE_LIMIT, _failure_destination, preserve_failure_metadata, wait_for_execution_release as wait_for_drain
+from host_process import HostDiagnostics, PauseGate, TestHTTPServer, TRANSPORT_EXCHANGE_LIMIT, _failure_destination, canonical_fixture_root, preserve_failure_metadata, wait_for_execution_release as wait_for_drain
 import os_semantics
 from h2_fixture import Endpoint, closed_host_request, codex_wait_configuration
 
@@ -77,20 +76,15 @@ class HeldHandler(http.server.BaseHTTPRequestHandler):
         pass
 
 
-SQLITE_TEMP = "SQLITE_TMPDIR"
+def sqlite_temp_directory(store):
+    return store.parent / "sqlite-temp"
 
 
-def place_sqlite_temp_files(root):
-    directory = root / "sqlite-temp"
-    directory.mkdir()
-    os.environ[SQLITE_TEMP] = str(directory)
-
-
-# SQLite 3.54: a spilling statement lazily opens a temp file, named etilqs_* or, on Linux,
-# an unnamed O_TMPFILE '#inode (deleted)'.
-def open_descriptors(pid):
-    directory = os.path.join(os.environ[SQLITE_TEMP], "")
-    return sum(directory not in name for name in os_semantics.open_descriptor_names(pid))
+def start_host(store, endpoint, *extra, host_env=None, **options):
+    directory = sqlite_temp_directory(store)
+    directory.mkdir(mode=0o700, exist_ok=True)
+    env = {**os.environ, **(host_env or {}), "SQLITE_TMPDIR": str(directory)}
+    return dispatch.start_host(store, endpoint, *extra, env=env, **options)
 
 
 def assert_round_trip_history(streams, capacity, rounds, answers, sessions):
@@ -119,8 +113,9 @@ def assert_round_trip_history(streams, capacity, rounds, answers, sessions):
 
 class HostRequests:
 
-    def __init__(self, host, socket_path, store):
-        self.host, self.socket_path, self.store = host, socket_path, store
+    def __init__(self, host, store):
+        self.host, self.store = host, store
+        self.socket_path = host.rui_ready_fields["socket"]
         self.diagnostics = HostDiagnostics(host)
         assert self.diagnostics.observations is not None and self.diagnostics.observations.plan == "transport", (
             "idle descriptors require native transport observation authority")
@@ -131,27 +126,28 @@ class HostRequests:
         self.routes.append({"observe_command": "observe", "inspect_session": "inspect"}.get(kind, kind))
         return closed_host_request(self.socket_path, self.store, kind, **fields)
 
+    # SQLite 3.54: a spilling statement lazily opens a temp file, named etilqs_* or, on Linux,
+    # an unnamed O_TMPFILE '#inode (deleted)'.
+    def open_descriptors(self):
+        directory = os.path.join(sqlite_temp_directory(self.store), "")
+        return sum(directory not in name for name in os_semantics.open_descriptor_names(self.host.pid))
+
     def idle_descriptors(self, deadline):
         self.diagnostics.borrower_census(deadline, self.routes)
         assert time.monotonic() < deadline, "exchange retirement exceeded original deadline"
-        return open_descriptors(self.host.pid)
+        return self.open_descriptors()
 
 
-def round_trip(root, endpoint, capacity, ca_file, rounds=2, *, observe=None):
+def round_trip(root, endpoint, capacity, ca_file, rounds=2, *, observe=None, binary=None, host_env=None):
     assert 0 < capacity <= 100 and 0 < rounds <= 20, "transport workload exceeds observed population"
     store = root / f"store-{capacity}"
-    host, ready = dispatch.start_ready_process(
-        dispatch.host_arguments(
-            store,
-            f"https://localhost:{endpoint.server_address[1]}/responses",
-            "--set", "network.caFile=" + str(ca_file),
-            call_ceiling=capacity,
-        ),
-        required_fields=READY_TRANSPORT,
-        observations="transport",
+    host = start_host(
+        store, f"https://localhost:{endpoint.server_address[1]}/responses",
+        "--set", "network.caFile=" + str(ca_file), call_ceiling=capacity,
+        observations="transport", binary=binary, host_env=host_env,
     )
     try:
-        requests = HostRequests(host, ready["socket"], store)
+        requests = HostRequests(host, store)
         idle_fds = []
         physical_peaks = []
         sessions = []
@@ -273,10 +269,9 @@ def held_population(root):
     store = root / "held-population-store"
     host = None
     try:
-        host = dispatch.start_host(store, f"http://127.0.0.1:{endpoint.server_port}/responses",
-                                   call_ceiling=capacity, observations="transport")
-        socket_path = host.rui_ready_fields["socket"]
-        requests = HostRequests(host, socket_path, store)
+        host = start_host(store, f"http://127.0.0.1:{endpoint.server_port}/responses",
+                          call_ceiling=capacity, observations="transport")
+        requests = HostRequests(host, store)
         idle_fds = []
         sessions = []
         held_cpu = held_fds = None
@@ -325,7 +320,7 @@ def held_population(root):
                 held_cpu = os_semantics.process_cpu_seconds(host.pid) - before_cpu
                 with endpoint.lock:
                     assert len(endpoint.requests) == capacity and endpoint.active == 1, endpoint.requests
-                held_fds = open_descriptors(host.pid)
+                held_fds = requests.open_descriptors()
                 assert held_cpu <= 1, f"held-stream Host used {held_cpu} CPU seconds in 3 wall seconds"
                 pending = requests.call("observe_command", key=held_key)["observation"]
                 assert (pending.get("binding") or {}).get("attempt") == "1", pending
@@ -372,7 +367,7 @@ def held_streams(root, endpoint, after_progress=False):
     records.mkdir(mode=0o700)
     store = root / f"held-streams-{phase}-store"
     endpoint.held_bytes = 10_000 if after_progress else 0
-    host = dispatch.start_host(
+    host = start_host(
         store, f"https://localhost:{endpoint.server_address[1]}/responses",
         "--set", "network.caFile=" + str(str(root / "cert.pem")),
         "--test-phase-trace", call_ceiling=100, observations="interrupt",
@@ -452,7 +447,7 @@ def held_streams(root, endpoint, after_progress=False):
 
 def write_failure_isolated(root, endpoint):
     store = root / "write-failure-store"
-    host = dispatch.start_host(
+    host = start_host(
         store, f"https://localhost:{endpoint.server_address[1]}/responses",
         "--set", "network.caFile=" + str(str(root / "cert.pem")),
         "--fault", "response-write-once", call_ceiling=20,
@@ -505,7 +500,7 @@ def write_failure_isolated(root, endpoint):
 
 def refused_stream(root, endpoint, phase):
     store = root / f"refused-{phase}-store"
-    host = dispatch.start_host(
+    host = start_host(
         store, f"https://localhost:{endpoint.server_address[1]}/responses",
         "--set", "network.caFile=" + str(str(root / "cert.pem")),
         "--test-retry-waits-ms", "60000,60000,60000",
@@ -541,7 +536,7 @@ def refused_stream(root, endpoint, phase):
 def flow_while_execution_held(root, endpoint):
     store = root / "flow-store"
     gate = PauseGate("model.result_ready", occurrence=1)
-    host = dispatch.start_host(
+    host = start_host(
         store, f"https://localhost:{endpoint.server_address[1]}/responses",
         "--set", "network.caFile=" + str(str(root / "cert.pem")),
         "--test-phase-trace", call_ceiling=2, pause=gate,
@@ -579,7 +574,7 @@ def flow_while_execution_held(root, endpoint):
 
 def dead_reused_connection(root, endpoint):
     store = root / "dead-reuse-store"
-    host = dispatch.start_host(
+    host = start_host(
         store, f"https://localhost:{endpoint.server_address[1]}/responses",
         "--set", "network.caFile=" + str(str(root / "cert.pem")),
         "--test-retry-waits-ms", "100,60000,60000",
@@ -613,7 +608,7 @@ def dead_reused_connection(root, endpoint):
 
 def isolated_bad_header(root, endpoint):
     store = root / "sibling-header-store"
-    host = dispatch.start_host(
+    host = start_host(
         store, f"https://localhost:{endpoint.server_address[1]}/responses",
         "--set", "network.caFile=" + str(str(root / "cert.pem")), call_ceiling=2,
     )
@@ -649,7 +644,7 @@ def isolated_bad_header(root, endpoint):
 def isolated_terminal_stream(root, endpoint, mode):
     store = root / f"isolation-{mode}-store"
     options = ("--test-request-scratch-limit", str(32 * 1024)) if mode == "capture" else ()
-    host = dispatch.start_host(
+    host = start_host(
         store, f"https://localhost:{endpoint.server_address[1]}/responses",
         "--set", "network.caFile=" + str(str(root / "cert.pem")), *options, call_ceiling=2,
     )
@@ -717,7 +712,7 @@ def isolated_terminal_stream(root, endpoint, mode):
 
 def connection_failure(root, endpoint):
     store = root / "connection-failure-store"
-    host = dispatch.start_host(
+    host = start_host(
         store, f"https://localhost:{endpoint.server_address[1]}/responses",
         "--set", "network.caFile=" + str(str(root / "cert.pem")),
         "--test-retry-waits-ms", "100,60000,60000", "--test-phase-trace", call_ceiling=2,
@@ -826,7 +821,7 @@ def http1_https(root):
     try:
         endpoint.start()
         store = root / "http1-store"
-        host = dispatch.start_host(
+        host = start_host(
             store, f"https://localhost:{endpoint.server_port}/responses",
             "--set", "network.caFile=" + str(str(root / "cert.pem")),
         )
@@ -861,7 +856,7 @@ def http1_gateway(root):
     try:
         endpoint.start()
         store = root / "http1-gateway-store"
-        host = dispatch.start_host(store, f"http://127.0.0.1:{endpoint.server_port}/responses")
+        host = start_host(store, f"http://127.0.0.1:{endpoint.server_port}/responses")
         processes.append(host)
         diagnostics = HostDiagnostics(host)
         session = dispatch.configure(root, store, "gateway-config", None, "gpt-6-sol")
@@ -898,7 +893,7 @@ def http1_gateway(root):
 
 def negotiated_h2_early_error(root, endpoint):
     store = root / "early-h2-error-store"
-    host = dispatch.start_host(
+    host = start_host(
         store, f"https://localhost:{endpoint.server_address[1]}/responses",
         "--set", "network.caFile=" + str(str(root / "cert.pem")), "--test-retry-waits-ms", "1,1,1",
     )
@@ -987,8 +982,7 @@ def main():
     if churn and not os_semantics.FOOTPRINT:
         raise RuntimeError("Observed-shape churn footprint qualification requires macOS")
     with tempfile.TemporaryDirectory(prefix="rui-h2-") as tmp:
-        root = pathlib.Path(tmp)
-        place_sqlite_temp_files(root)
+        root = canonical_fixture_root(tmp)
         if not observed_only and not churn and selected is None:
             held_population(root)
         subprocess.run([

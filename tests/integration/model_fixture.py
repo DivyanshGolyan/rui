@@ -507,10 +507,10 @@ def finish_command(process, expect=0):
     return json.loads(stdout)
 
 
-def host_arguments(store, endpoint, *extra, accelerated_retries=True, call_ceiling=1):
+def host_arguments(store, endpoint, *extra, accelerated_retries=True, call_ceiling=1, binary=None):
     explicit = {str(argument) for argument in extra}
     args = [
-        str(RUI),
+        str(RUI if binary is None else binary),
         "host", "serve",
         "--store",
         str(store),
@@ -527,16 +527,19 @@ def host_arguments(store, endpoint, *extra, accelerated_retries=True, call_ceili
     return args
 
 
-def start_host(store, endpoint, *extra, accelerated_retries=True, call_ceiling=1, observations=None, stderr_pipe=None, pause=None):
+def start_host(store, endpoint, *extra, accelerated_retries=True, call_ceiling=1, observations=None,
+               stderr_pipe=None, pause=None, binary=None, env=None):
     args = host_arguments(
         store,
         endpoint,
         *extra,
         accelerated_retries=accelerated_retries,
         call_ceiling=call_ceiling,
+        binary=binary,
     )
     process, _ = start_ready_process(
         args,
+        env=env,
         observations=observations,
         stderr_pipe=stderr_pipe,
         pause=pause,

@@ -1398,13 +1398,8 @@ pub const Window = struct {
 
     pub const Pin = struct {
         rows: [2]viewport.Position = undefined,
-        clicks: [2]Point = undefined,
         count: u2 = 0,
-        mark: bool = false,
-
-        pub fn clickAt(pin: Pin, row: i32) ?Point {
-            return if (row >= 0 and row < pin.count) pin.clicks[@intCast(row)] else null;
-        }
+        caret_target: ?Point = null,
     };
 
     fn pinOf(self: *const Window, visible: Feed.Visible, layout: viewport.Layout, presentation: Presentation) Pin {
@@ -1441,11 +1436,8 @@ pub const Window = struct {
         const part = label orelse return .{};
         if (part.line == visible.line) return .{};
         const heading_row: u16 = if (heading != entry.offset) 0 else if (fold.prefix) |*prefix| prefix.lineRows(layout, 0) else 0;
-        const lit = if (part.line == null) null else self.partLine(entry.key, part.side);
-        const mark = if (lit) |at| at.offset else part.offset;
         return .{
             .rows = .{ .{ .offset = heading, .row = heading_row }, .{ .offset = part.offset, .row = 0 } },
-            .clicks = .{ .{ .key = entry.key, .offset = heading - entry.offset }, .{ .key = entry.key, .offset = mark - entry.offset } },
             .count = 2,
         };
     }
@@ -1459,7 +1451,7 @@ pub const Window = struct {
         for (self.targets[0..self.target_count]) |target| {
             if (target.point.key.order(entry.key) == .eq and target.target.part == null) mark = target.point;
         }
-        return .{ .rows = .{ .{ .offset = lead, .row = text_row }, undefined }, .clicks = .{ mark, undefined }, .count = 1, .mark = true };
+        return .{ .rows = .{ .{ .offset = lead, .row = text_row }, undefined }, .count = 1, .caret_target = mark };
     }
 
     fn openMessage(self: *const Window, entry: Stored) bool {
@@ -1622,7 +1614,7 @@ pub const Window = struct {
             const index = self.indexOf(point.key).?;
             const fold = self.foldFor(index, .{ .width = window.width, .method = window.screen.width_method }, presentation);
             _ = try self.drawLine(line, self.entries[index], &fold, at.offset, -@as(i17, @intCast(at.row)), colour, plain, colours, presentation, arena, null);
-            if (!pin.mark) continue;
+            if (pin.caret_target == null) continue;
             for (0..line.width) |col| {
                 const cell = line.readCell(@intCast(col), 0) orelse break;
                 if (std.meta.eql(cell.style.bg, plain.bg) and cell.style.reverse == plain.reverse) continue;
@@ -4243,13 +4235,17 @@ test "feed_window pins an open tool's heading and part label over the top rows o
     try testing.expectEqual(@as(u2, 0), window.rowsWith(.{ .first = 0, .line = 1 }, layout, .{}).pin.count);
     var rows = window.rowsWith(.{ .first = 0, .line = 3 }, layout, .{});
     try testing.expectEqual(@as(u2, 2), rows.pin.count);
-    try testing.expectEqual(window.entries[0].offset, rows.next().?.?.offset);
+    const heading = rows.next().?.?.offset;
+    try testing.expectEqual(window.entries[0].offset, heading);
+    try testing.expectEqual(key, window.pointAt(heading).?.key.item());
     const label = rows.next().?.?.offset;
     try testing.expect(std.mem.indexOf(u8, text[label..window.document.lineEnd(label)], "Output") != null);
     const below = rows.next().?.?.offset;
     try testing.expect(std.mem.indexOf(u8, text[below..window.document.lineEnd(below)], "four") != null);
-    try testing.expectEqual(key, rows.pin.clicks[0].key.item());
-    try testing.expectEqualDeep(part, window.messageAt(rows.pin.clicks[1]).?);
+    try testing.expect(window.messageAt(window.pointAt(label).?) == null);
+    const control = rows.next().?.?.offset;
+    try testing.expect(std.mem.indexOf(u8, text[control..window.document.lineEnd(control)], "show less") != null);
+    try testing.expectEqualDeep(part, window.messageAt(window.pointAt(control).?).?);
 
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -4280,7 +4276,7 @@ test "feed_window pins a sent message opened in place by its first line, marked 
     var rows = window.rowsWith(.{ .first = 0, .line = 2 }, layout, .{});
     try testing.expectEqual(@as(u2, 1), rows.pin.count);
     try testing.expectEqual(viewport.Position{ .offset = window.entries[0].offset, .row = 1 }, rows.next().?.?);
-    try testing.expectEqualDeep(target, window.messageAt(rows.pin.clicks[0]).?);
+    try testing.expectEqualDeep(target, window.messageAt(rows.pin.caret_target.?).?);
 
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -4350,7 +4346,6 @@ test "feed_window pins a later piece of an open tool or message by the lines it 
         try testing.expectEqual(@as(usize, 4), window.heights(layout)[0].lines.len);
         const rows = window.rowsWith(.{ .first = 0, .line = 1 }, layout, .{});
         try testing.expectEqual(@as(u2, @intCast(case.pinned.len)), rows.pin.count);
-        try testing.expectEqual(item, rows.pin.clicks[0].key.item());
 
         var arena = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena.deinit();
@@ -4366,6 +4361,7 @@ test "feed_window pins a later piece of an open tool or message by the lines it 
         var cursor = rows;
         for (0..case.pinned.len + 1) |row| {
             const position = cursor.next().?.?;
+            try testing.expectEqual(item, window.pointAt(position.offset).?.key.item());
             cursor.recordPin(&pinned, row, position, screen.cells[row * 30 ..][0..30]);
         }
         const pin = pinned.at(0).?;
