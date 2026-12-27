@@ -113,6 +113,13 @@ const EnabledController = struct {
         consumed: bool = false,
         work: ?u64 = null,
         wake: ?Wake = null,
+
+        fn consume(self: *Entry) !?Decision {
+            if (self.consumed) return error.AlreadyConsumed;
+            const decision = self.decision orelse return null;
+            self.consumed = true;
+            return decision;
+        }
     };
 
     pub fn init(io: std.Io, allocator: std.mem.Allocator) EnabledController {
@@ -251,15 +258,30 @@ const EnabledController = struct {
         }
         self.mutex.unlock(self.io);
     }
-    pub fn reach(self: *EnabledController, point: Point, context: Context) !Decision {
+    const Parked = struct {
+        owner: *EnabledController,
+        index: usize,
+
+        pub fn wait(self: Parked) !Decision {
+            const owner = self.owner;
+            owner.mutex.lockUncancelable(owner.io);
+            defer owner.mutex.unlock(owner.io);
+            while (!owner.closed) {
+                if (try owner.arrivals.items[self.index].consume()) |decision| return decision;
+                owner.changed.waitUncancelable(owner.io, &owner.mutex);
+            }
+            return error.Closed;
+        }
+    };
+    pub fn beginReach(self: *EnabledController, point: Point, context: Context) !?Parked {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        const i = (try self.register(point, context, null, null)) orelse return .proceed;
-        while (self.arrivals.items[i].decision == null and !self.closed)
-            self.changed.waitUncancelable(self.io, &self.mutex);
-        if (self.closed) return error.Closed;
-        self.arrivals.items[i].consumed = true;
-        return self.arrivals.items[i].decision.?;
+        const index = try self.register(point, context, null, null) orelse return null;
+        return .{ .owner = self, .index = index };
+    }
+    pub fn reach(self: *EnabledController, point: Point, context: Context) !Decision {
+        const parked = try self.beginReach(point, context) orelse return .proceed;
+        return parked.wait();
     }
     pub fn poll(self: *EnabledController, work: u64, point: Point, context: Context, wake: Wake) !Poll {
         self.mutex.lockUncancelable(self.io);
@@ -267,11 +289,7 @@ const EnabledController = struct {
         if (self.closed) return error.Closed;
         for (self.arrivals.items) |*entry| if (entry.work != null and entry.work.? == work) {
             if (entry.arrival.point != point or !std.meta.eql(entry.arrival.context, context)) return error.WorkIdentityMismatch;
-            if (entry.consumed) return error.AlreadyConsumed;
-            if (entry.decision) |decision| {
-                entry.consumed = true;
-                return .{ .ready = decision };
-            }
+            if (try entry.consume()) |decision| return .{ .ready = decision };
             return .{ .pending = entry.arrival };
         };
         const i = (try self.register(point, context, work, wake)) orelse return .{ .ready = .proceed };
@@ -474,6 +492,30 @@ test "pause PAU-5 rejects unsupported faults before arming" {
         for (faults) |fault| try std.testing.expectError(error.InvalidFault, owner.arm(.{ .point = point, .decision = .{ .fault = fault } }));
         try owner.arm(.{ .point = point });
     }
+}
+
+test "pause blocking registration returns failure before there is work to wait for" {
+    var fault = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var owner = EnabledController.init(std.testing.io, fault.allocator());
+    defer owner.deinit();
+    try owner.arm(.{ .point = .action_before_handoff });
+    fault.fail_index = fault.alloc_index;
+    try std.testing.expectError(error.OutOfMemory, owner.beginReach(.action_before_handoff, .{}));
+    owner.close();
+    try std.testing.expectError(error.Closed, owner.beginReach(.action_before_handoff, .{}));
+}
+
+test "pause blocking work consumes an early release once" {
+    var owner = EnabledController.init(std.testing.io, std.testing.allocator);
+    defer owner.deinit();
+    defer owner.close();
+    const selection: Selection = .{ .point = .action_before_handoff };
+    try owner.arm(selection);
+    const parked = (try owner.beginReach(selection.point, selection.context)).?;
+    const arrival = try owner.wait(selection);
+    try owner.release(arrival.id, .proceed);
+    try std.testing.expectEqualDeep(Decision.proceed, try parked.wait());
+    try std.testing.expectError(error.AlreadyConsumed, parked.wait());
 }
 
 test "pause PAU-6 close releases parked workers with closed" {

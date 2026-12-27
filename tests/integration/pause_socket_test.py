@@ -51,9 +51,12 @@ class Fixture(unittest.TestCase):
         self.assertTrue(select.select([output], [], [], 5)[0], f"missing {expected!r}")
         self.assertEqual(os.read(output.fileno(), 1), expected)
 
-    def arrive(self, action):
+    def send_action(self, action):
         self.process.stdin.write(bytes([action]))
         self.process.stdin.flush()
+
+    def arrive(self, action):
+        self.send_action(action)
         self.expect_byte(b"A")
 
 
@@ -82,7 +85,7 @@ class SocketTest(Fixture):
     def test_unarmed_blocking_action_leaves_the_next_command_runnable(self):
         self.client.arm(POINT, {"action": 0})
         self.client.start()
-        self.process.stdin.write(b"\xff")
+        self.send_action(255)
         self.arrive(0)
         arrival = self.client.wait(POINT, {"action": 0})
         self.client.release(arrival["id"])
@@ -94,8 +97,7 @@ class SocketTest(Fixture):
         self.arrive(1)
         self.client.close()
         self.expect_byte(b"R")
-        self.process.stdin.write(b"\xff")
-        self.process.stdin.flush()
+        self.send_action(255)
         self.assertEqual(self.client.wait_child_exit(timeout=5)["returncode"], 1)
         self.assertEqual(self.process.stdout.read(), b"")
 
@@ -103,8 +105,7 @@ class SocketTest(Fixture):
         self.client.arm(POINT)
         self.client.start()
         self.process.stdout.close()
-        self.process.stdin.write(b"\xff")
-        self.process.stdin.flush()
+        self.send_action(255)
         self.assertEqual(self.client.wait_child_exit(timeout=5)["returncode"], 1)
 
     def test_failed_wake_interrupts_the_input_wait(self):
@@ -113,6 +114,40 @@ class SocketTest(Fixture):
         self.arrive(1)
         self.process.stdout.close()
         self.client.close()
+        self.assertEqual(self.client.wait_child_exit(timeout=5)["returncode"], 1)
+
+    def test_arrival_precedes_release_even_when_driver_waits_on_the_socket_first(self):
+        self.client.arm(POINT)
+        self.client.start()
+        self.send_action(1)
+        first = self.client.wait(POINT, {"action": 1})
+        self.client.release(first["id"])
+        self.expect_byte(b"A")
+        self.expect_byte(b"R")
+
+    def test_wake_can_release_other_work_while_blocked(self):
+        self.client.arm(POINT)
+        self.client.start()
+        self.arrive(1)
+        first = self.client.wait(POINT, {"action": 1})
+        self.arrive(255)
+        self.client.release(first["id"])
+        self.expect_byte(b"R")
+        self.client.close()
+        self.expect_byte(b"C")
+
+    def test_failed_wake_aborts_a_blocking_wait(self):
+        self.client.arm(POINT)
+        self.client.start()
+        self.arrive(1)
+        first = self.client.wait(POINT, {"action": 1})
+        self.arrive(255)
+        self.process.stdout.close()
+        try:
+            self.client.release(first["id"])
+        except PauseError as exc:
+            if not isinstance(exc, ChildExited):
+                self.assertIsInstance(exc.__cause__, (EOFError, OSError))
         self.assertEqual(self.client.wait_child_exit(timeout=5)["returncode"], 1)
 
     def test_pau_8_arm_ack_then_repeated_arrivals(self):
