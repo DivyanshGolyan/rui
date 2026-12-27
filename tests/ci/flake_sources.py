@@ -10,12 +10,12 @@ from collections import Counter
 from functools import cached_property, lru_cache
 import io
 import json
-import os
 from pathlib import Path
 import re
 import sys
 import tokenize
 
+import tree_inventory
 import trusted_main
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -197,7 +197,7 @@ def read_sources(root=ROOT):
     root = Path(root)
     excluded = {'.git', '.zig-cache', 'zig-cache', 'zig-out', 'zig-pkg', 'node_modules', '__pycache__', '.venv'}
     sources = {}
-    for directory, dirs, files in os.walk(root):
+    for directory, dirs, files in tree_inventory.walk(root):
         dirs[:] = [name for name in dirs if name not in excluded]
         for name in files:
             path = Path(directory) / name
@@ -460,14 +460,14 @@ def main(argv=None, root=ROOT):
     args = parser.parse_args(argv)
     try:
         base = ReviewBase(root)
-    except ValueError as error:
+        if args.seed:
+            print(json.dumps(base.allowance, indent=2, sort_keys=True))
+            return 0
+        allowed = validate(json.loads((root / ALLOWANCE).read_text()))
+        tree = read_sources(root)
+    except (OSError, ValueError) as error:
         print(f'Flake source gate failed: {error}', file=sys.stderr)
         return 1
-    if args.seed:
-        print(json.dumps(base.allowance, indent=2, sort_keys=True))
-        return 0
-    allowed = validate(json.loads((root / ALLOWANCE).read_text()))
-    tree = read_sources(root)
     actual = {(path, rule): count for path, rules in inventory_sources(tree).items()
               for rule, count in rules.items() if rule != 'fixed_sleep'}
     flat_allowed = {(path, rule): count for path, rules in allowed.items() for rule, count in rules.items()

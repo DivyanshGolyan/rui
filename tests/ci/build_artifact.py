@@ -18,6 +18,7 @@ import zipfile
 
 import git_command
 import release_under_test
+import tree_inventory
 
 
 RELEASE_EXECUTABLE = "rui-release-under-test"
@@ -44,9 +45,11 @@ def api(path, *, timeout=90):
     return json.loads(subprocess.check_output(["gh", "api", path], stderr=subprocess.PIPE, timeout=timeout))
 
 
-def roots():
-    return {"binaries": Path(".zig-cache/o/ci-compiled").resolve(),
-            "packages": Path("zig-pkg").resolve()}
+def roots(*, unit_only=False):
+    paths = {"binaries": Path(".zig-cache/o/ci-compiled").resolve()}
+    if not unit_only:
+        paths["packages"] = Path("zig-pkg").resolve()
+    return paths
 
 
 def pr_ci():
@@ -188,14 +191,12 @@ def package(targets, destination, binaries=None, part="all", *, external_release
     archive = destination / "compiled.tar.gz"
     inputs = identity(targets, part, external_release)
     executables = {}
-    sources = roots()
+    sources = roots(unit_only=part == "unit")
     if binaries is not None:
         sources["binaries"] = binaries
-    if part == "unit":
-        del sources["packages"]
     with tarfile.open(archive, "w:gz", compresslevel=1) as output:
         for label, root in sources.items():
-            for directory, children, files in os.walk(root, followlinks=False):
+            for directory, children, files in tree_inventory.walk(root):
                 children.sort()
                 for child in children[:]:
                     if (Path(directory) / child).is_symlink():
@@ -245,11 +246,9 @@ def unpack(archive, receipt, targets, *, external_release=False):
     verify_compiled_origin(receipt, range(1, int(os.environ["GITHUB_RUN_ATTEMPT"]) + 1))
     verify_compiled_identity(receipt, identity(targets, receipt["inputs"].get("part"), external_release))
     verify_compiled_digest(archive, receipt)
-    destinations = roots()
-    if receipt["inputs"]["part"] == "unit":
-        del destinations["packages"]
+    destinations = roots(unit_only=receipt["inputs"]["part"] == "unit")
     present = {PurePosixPath(label, path.relative_to(root))
-               for label, root in destinations.items() for path in root.rglob("*") if path.is_file()}
+               for label, root in destinations.items() for path in tree_inventory.files(root) if path.is_file()}
     directories = {parent for path in present for parent in path.parents}
     with tempfile.TemporaryDirectory(prefix="rui-compiled-", dir=destinations["binaries"].parent) as scratch:
         staged = []
@@ -281,9 +280,7 @@ def unpack(archive, receipt, targets, *, external_release=False):
 
 
 def clear(*, unit_only=False):
-    for label, root in roots().items():
-        if unit_only and label == "packages":
-            continue
+    for root in roots(unit_only=unit_only).values():
         if root.is_symlink():
             raise ValueError("Compiled root is a symlink")
         if root.exists():
@@ -302,14 +299,10 @@ def verify(receipts, *, unit_only=False):
             raise ValueError("Compiled parts overlap")
         expected.update(receipt["executables"])
     actual = {}
-    for label, root in roots().items():
-        if unit_only and label == "packages":
-            continue
-        for directory, _, files in os.walk(root, followlinks=False):
-            for name in files:
-                path = Path(directory) / name
-                if not path.is_symlink() and path.stat().st_mode & 0o111:
-                    actual[str(PurePosixPath(label, path.relative_to(root)))] = executable_identity(path)
+    for label, root in roots(unit_only=unit_only).items():
+        for path in tree_inventory.files(root):
+            if not path.is_symlink() and path.stat().st_mode & 0o111:
+                actual[str(PurePosixPath(label, path.relative_to(root)))] = executable_identity(path)
     if not actual or actual != expected:
         raise ValueError("Compiled executable identity mismatch")
 
