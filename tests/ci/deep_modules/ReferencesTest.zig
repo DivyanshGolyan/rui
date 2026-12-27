@@ -1,5 +1,4 @@
 const std = @import("std");
-const Ast = std.zig.Ast;
 const Fixture = @import("Fixture.zig");
 const Items = @import("Items.zig");
 const References = @import("References.zig");
@@ -9,67 +8,75 @@ const Access = References.Access;
 const testing = std.testing;
 
 const holder_source =
-    \\const Holder = struct { f: u8, g: u8 };
-    \\fn g(x: Holder, v: u8, i: usize, a: usize, b: usize, f: anytype) void {
-    \\    {STMT}
-    \\}
+    \\const Inner = struct {{ fn m(self: *Inner) void {{ _ = self; }} }};
+    \\const State = enum {{ open, closed }};
+    \\const Holder = struct {{ f: {s} }};
+    \\fn g(x: *Holder, v: u8, i: usize, a: usize, b: usize, f: anytype) void {{
+    \\    {s}
+    \\}}
     \\
 ;
 
-const Row = struct { stmt: []const u8, expect: Access };
+const Row = struct {
+    stmt: []const u8,
+    field_type: []const u8 = "u8",
+    expect: Access,
+    sets: References.Sets = .none,
+    branches: bool = false,
+};
 
 const rows = [_]Row{
     .{ .stmt = "x.f = v;", .expect = .assign },
     .{ .stmt = "x.f += 1;", .expect = .assign },
-    .{ .stmt = "x.f.g = v;", .expect = .assign },
-    .{ .stmt = "x.f[i] = v;", .expect = .assign },
-    .{ .stmt = "x.f[i] += 1;", .expect = .assign },
-    .{ .stmt = "x.f.g[i] = v;", .expect = .assign },
-    .{ .stmt = "_ = x.f[i];", .expect = .reach },
-    .{ .stmt = "_ = x.f[a..b];", .expect = .reach },
+    .{ .stmt = "x.f.g = v;", .field_type = "struct { g: u8 }", .expect = .assign },
+    .{ .stmt = "x.f[i] = v;", .field_type = "[4]u8", .expect = .assign },
+    .{ .stmt = "x.f[i] += 1;", .field_type = "[4]u8", .expect = .assign },
+    .{ .stmt = "x.f.g[i] = v;", .field_type = "struct { g: [4]u8 }", .expect = .assign },
+    .{ .stmt = "_ = x.f[i];", .field_type = "[4]u8", .expect = .reach },
+    .{ .stmt = "_ = x.f[a..b];", .field_type = "[4]u8", .expect = .reach },
     .{ .stmt = "_ = &x.f;", .expect = .borrow },
-    .{ .stmt = "_ = &x.f.g;", .expect = .borrow },
-    .{ .stmt = "x.f.m();", .expect = .call },
-    .{ .stmt = "x.f.g.m();", .expect = .call },
+    .{ .stmt = "_ = &x.f.g;", .field_type = "struct { g: u8 }", .expect = .borrow },
+    .{ .stmt = "x.f.m();", .field_type = "Inner", .expect = .call },
+    .{ .stmt = "(x.f.cb)(v);", .field_type = "struct { cb: *const fn (u8) void }", .expect = .copy },
+    .{ .stmt = "x.f.g.m();", .field_type = "struct { g: Inner }", .expect = .call },
     .{ .stmt = "_ = x.f;", .expect = .copy },
-    .{ .stmt = "_ = x.f.g;", .expect = .copy },
+    .{ .stmt = "_ = x.f.g;", .field_type = "struct { g: u8 }", .expect = .copy },
     .{ .stmt = "f(x.f);", .expect = .copy },
-    .{ .stmt = "x.f.* = v;", .expect = .assign },
+    .{ .stmt = "x.f.* = v;", .field_type = "*u8", .expect = .assign },
+    .{ .stmt = "x.f, _ = .{ v, v };", .expect = .assign },
+    .{ .stmt = "x.f.g = true;", .field_type = "struct { g: bool }", .expect = .assign },
+    .{ .stmt = "x.f = ((true));", .field_type = "bool", .expect = .assign, .sets = .fixed },
+    .{ .stmt = "x.f |= 4;", .expect = .assign, .sets = .fixed },
+    .{ .stmt = "(x.f[i]) = true;", .field_type = "[4]bool", .expect = .assign },
+    .{ .stmt = "(x.f.*) = true;", .field_type = "*bool", .expect = .assign },
+    .{ .stmt = "(x.f.?) = true;", .field_type = "?bool", .expect = .assign },
+    .{ .stmt = "x.f = ((.closed));", .field_type = "State", .expect = .assign, .sets = .state },
+    .{ .stmt = "x.f = (.{ .sent = v });", .field_type = "union(enum) { sent: u8 }", .expect = .assign, .sets = .state },
+    .{ .stmt = "_ = x.f != .closed;", .field_type = "State", .expect = .copy, .branches = true },
+    .{ .stmt = "_ = .open == x.f;", .field_type = "State", .expect = .copy, .branches = true },
+    .{ .stmt = "switch (x.f) { .open => {}, .closed => {} }", .field_type = "State", .expect = .copy, .branches = true },
+    .{ .stmt = "_ = (x.f[i]) != .closed;", .field_type = "[4]State", .expect = .reach },
+    .{ .stmt = "_ = (x.f.*) == .open;", .field_type = "*State", .expect = .copy },
 };
 
-fn accessIn(tree: *const Ast, field: Ast.Node.Index) Access {
-    var found: Access = .copy;
-    for (0..tree.nodes.len) |i| {
-        const context: Ast.Node.Index = @fromBackingInt(@intCast(i));
-        const access = References.classify(tree, context, field);
-        if (access != .copy) found = access;
-    }
-    return found;
-}
-
-fn fieldNode(tree: *const Ast) ?Ast.Node.Index {
-    for (0..tree.nodes.len) |i| {
-        const node: Ast.Node.Index = @fromBackingInt(@intCast(i));
-        if (tree.nodeTag(node) != .field_access) continue;
-        const base, const name = tree.nodeData(node).node_and_token;
-        if (!std.mem.eql(u8, tree.tokenSlice(name), "f")) continue;
-        if (tree.nodeTag(base) == .identifier and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(base)), "x")) return node;
-    }
-    return null;
-}
-
-test "classify gives each place form its access, and copy when the place is only read" {
-    for (rows) |row| {
-        errdefer std.debug.print("statement: {s}\n", .{row.stmt});
-        const replaced = try std.mem.replaceOwned(u8, testing.allocator, holder_source, "{STMT}", row.stmt);
-        defer testing.allocator.free(replaced);
-        const with_stmt = try std.fmt.allocPrintSentinel(testing.allocator, "{s}", .{replaced}, 0);
-        defer testing.allocator.free(with_stmt);
-        var tree = try Ast.parse(testing.allocator, with_stmt, .{});
-        defer tree.deinit(testing.allocator);
-        try testing.expectEqual(@as(usize, 0), tree.errors.len);
-        const field = fieldNode(&tree) orelse return error.TestNoField;
-        try testing.expectEqual(row.expect, accessIn(&tree, field));
+test "collect reports each place through parentheses and marks only exact field assignments and branch subjects" {
+    for ([_][]const u8{ "x.f", "((x.f))" }) |field| {
+        for (rows) |row| {
+            var arena = std.heap.ArenaAllocator.init(testing.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            const stmt = try std.mem.replaceOwned(u8, a, row.stmt, "x.f", field);
+            errdefer std.debug.print("statement: {s}\n", .{stmt});
+            const text = try std.fmt.allocPrint(a, holder_source, .{ row.field_type, stmt });
+            const path = "src/main.zig";
+            const loaded = try Fixture.load(a, &.{.{ .path = path, .text = text }}, path);
+            const refs = try References.collect(a, &loaded.sources, &loaded.items);
+            const ref = referenceTo(refs, loaded.item(path, "Holder.f"), loaded.item(path, "g")) orelse return error.MissingFieldReference;
+            try testing.expectEqual(row.expect, ref.access);
+            if (row.expect == .call) try testing.expectEqual(loaded.item(path, "Inner.m"), ref.callee);
+            try testing.expectEqual(row.sets, ref.sets);
+            try testing.expectEqual(row.branches, ref.branches);
+        }
     }
 }
 
@@ -87,6 +94,7 @@ const main_source =
     \\pub fn idx(c: *Cell) void { c.list[0] = 1; }
     \\pub fn ptr(c: *Cell) *u8 { return &c.n; }
     \\pub fn lit() Cell { return .{ .n = 1, .list = undefined }; }
+    \\pub fn assign(c: *Cell) void { c.* = ((.{ .n = 1, .list = undefined })); }
     \\pub fn decl() void { const c: Cell = .{ .n = 2, .list = undefined }; _ = c; }
     \\test "t" { var p: Probe = undefined; _ = p.q; }
     \\
@@ -101,9 +109,9 @@ fn load(arena: std.mem.Allocator) !Fixture.Loaded {
     }, "src/main.zig");
 }
 
-fn accessOf(refs: []const References.Reference, item: ItemId, holder: ItemId) ?Access {
+fn referenceTo(refs: []const References.Reference, item: ItemId, holder: ItemId) ?References.Reference {
     for (refs) |ref| {
-        if (ref.item == item and ref.holder == holder) return ref.access;
+        if (ref.item == item and ref.holder == holder) return ref;
     }
     return null;
 }
@@ -121,15 +129,17 @@ test "collect finds decls across files, methods on typed params, field writes th
     const list = loaded.item("src/main.zig", "Cell.list");
     const cell = loaded.item("src/main.zig", "Cell");
 
-    try testing.expectEqual(Access.copy, accessOf(refs, thing, loaded.item("src/main.zig", "g")).?);
-    try testing.expectEqual(Access.copy, accessOf(refs, bump, loaded.item("src/main.zig", "g")).?);
-    try testing.expectEqual(Access.assign, accessOf(refs, n, bump).?);
-    try testing.expectEqual(Access.copy, accessOf(refs, n, loaded.item("src/main.zig", "Cell.read")).?);
-    try testing.expectEqual(Access.assign, accessOf(refs, list, loaded.item("src/main.zig", "idx")).?);
-    try testing.expectEqual(Access.borrow, accessOf(refs, n, loaded.item("src/main.zig", "ptr")).?);
-    try testing.expectEqual(Access.copy, accessOf(refs, n, loaded.item("src/main.zig", "lit")).?);
-    try testing.expectEqual(Access.copy, accessOf(refs, list, loaded.item("src/main.zig", "decl")).?);
-    try testing.expectEqual(Access.copy, accessOf(refs, cell, loaded.item("src/main.zig", "decl")).?);
+    try testing.expectEqual(Access.copy, referenceTo(refs, thing, loaded.item("src/main.zig", "g")).?.access);
+    try testing.expectEqual(Access.copy, referenceTo(refs, bump, loaded.item("src/main.zig", "g")).?.access);
+    try testing.expectEqual(Access.assign, referenceTo(refs, n, bump).?.access);
+    try testing.expectEqual(Access.copy, referenceTo(refs, n, loaded.item("src/main.zig", "Cell.read")).?.access);
+    try testing.expectEqual(Access.assign, referenceTo(refs, list, loaded.item("src/main.zig", "idx")).?.access);
+    try testing.expectEqual(Access.borrow, referenceTo(refs, n, loaded.item("src/main.zig", "ptr")).?.access);
+    try testing.expectEqual(Access.copy, referenceTo(refs, n, loaded.item("src/main.zig", "lit")).?.access);
+    const assigned = referenceTo(refs, n, loaded.item("src/main.zig", "assign")) orelse return error.MissingFieldReference;
+    try testing.expectEqual(Access.copy, assigned.access);
+    try testing.expectEqual(Access.copy, referenceTo(refs, list, loaded.item("src/main.zig", "decl")).?.access);
+    try testing.expectEqual(Access.copy, referenceTo(refs, cell, loaded.item("src/main.zig", "decl")).?.access);
 }
 
 test "references in test blocks and receivers of unknown type record nothing" {
@@ -189,7 +199,7 @@ test "a function nested in a function body binds its params and locals in the ho
     const refs = try References.collect(a, &loaded.sources, &loaded.items);
 
     const n = loaded.item("src/main.zig", "Cell.n");
-    try testing.expectEqual(Access.copy, accessOf(refs, n, loaded.item("src/main.zig", "outer")).?);
+    try testing.expectEqual(Access.copy, referenceTo(refs, n, loaded.item("src/main.zig", "outer")).?.access);
 }
 
 const anytype_source =
@@ -213,7 +223,7 @@ test "an anytype parameter takes the one type its production calls agree on, and
     const refs = try References.collect(a, &loaded.sources, &loaded.items);
 
     const n = loaded.item("src/main.zig", "Cell.n");
-    try testing.expectEqual(Access.copy, accessOf(refs, n, loaded.item("src/main.zig", "show")).?);
+    try testing.expectEqual(Access.copy, referenceTo(refs, n, loaded.item("src/main.zig", "show")).?.access);
     for (refs) |ref| {
         try testing.expect(ref.holder != loaded.item("src/main.zig", "other"));
         try testing.expect(ref.holder != loaded.item("src/main.zig", "esc"));
@@ -280,6 +290,7 @@ const AliasRow = struct { stmt: []const u8, item: []const u8, hit: bool };
 const alias_rows = [_]AliasRow{
     .{ .stmt = "const T = ns.Thing; _ = T;", .item = "Thing", .hit = true },
     .{ .stmt = "const T = ns.Thing; T.method();", .item = "Thing.method", .hit = true },
+    .{ .stmt = "const T = ((ns).Thing); (T).method();", .item = "Thing.method", .hit = true },
     .{ .stmt = "const T = ns.Thing; var v: T.Inner = undefined; _ = &v;", .item = "Thing.Inner", .hit = true },
     .{ .stmt = "const T = ns.Thing; const U = T; U.method();", .item = "Thing.method", .hit = true },
     .{ .stmt = "{ const T = ns.Thing; _ = T; } T.method();", .item = "Thing.method", .hit = false },
@@ -302,45 +313,59 @@ test "a function-local alias refers to what its path names" {
         const refs = try References.collect(a, &loaded.sources, &loaded.items);
         const item = loaded.item("src/other.zig", row.item);
         const body = loaded.item("src/main.zig", "body");
-        try testing.expectEqual(row.hit, accessOf(refs, item, body) != null);
+        try testing.expectEqual(row.hit, referenceTo(refs, item, body) != null);
     }
 }
 
 const receiver_source =
     \\pub const Input = struct { flag: bool };
+    \\pub const Other = struct { more: bool };
     \\pub const Worker = struct {
     \\    n: u8,
-    \\    pub fn consume(self: Worker, input: Input) void { _ = self; _ = input; }
-    \\    pub fn make(input: Input) Worker { _ = input; return .{ .n = 0 }; }
-    \\    pub fn feed(self: Worker, v: anytype) bool { _ = self; return v.flag; }
+    \\    pub fn consume(self: Worker, x: Input, y: anytype) bool { _ = self; return x.flag and y.more; }
+    \\    pub fn make(x: Input, y: anytype) Worker { return .{ .n = @intFromBool(x.flag and y.more) }; }
     \\};
-    \\pub const default_worker: Worker = .{ .n = 1 };
-    \\pub fn body(input: Input) void {
+    \\pub const Ops = struct {
+    \\    pub fn check(x: Input, y: anytype) bool { return x.flag and y.more; }
+    \\};
+    \\pub const worker: Worker = .{ .n = 1 };
+    \\pub const inferred = ((Worker){ .n = 1 });
+    \\pub fn body(input: Other) void {
     \\    {STMT}
     \\}
     \\
 ;
 
-const ReceiverRow = struct { stmt: []const u8, holder: []const u8 };
+const ReceiverRow = struct { stmt: []const u8, callee: []const u8 };
 
 const receiver_rows = [_]ReceiverRow{
-    .{ .stmt = "const w = default_worker; w.consume(.{ .flag = true });", .holder = "body" },
-    .{ .stmt = "const T = Worker; _ = T.make(.{ .flag = true });", .holder = "body" },
-    .{ .stmt = "default_worker.consume(.{ .flag = true });", .holder = "body" },
-    .{ .stmt = "const w = default_worker; _ = w.feed(input);", .holder = "Worker.feed" },
+    .{ .stmt = "_ = worker.consume(.{ .flag = true }, input);", .callee = "Worker.consume" },
+    .{ .stmt = "_ = (inferred).consume(.{ .flag = true }, input);", .callee = "Worker.consume" },
+    .{ .stmt = "const w = worker; _ = w.consume(.{ .flag = true }, input);", .callee = "Worker.consume" },
+    .{ .stmt = "const w = worker; _ = ((w)).consume((.{ .flag = true }), (input));", .callee = "Worker.consume" },
+    .{ .stmt = "_ = Worker.consume(worker, .{ .flag = true }, input);", .callee = "Worker.consume" },
+    .{ .stmt = "_ = (Worker).consume(worker, .{ .flag = true }, input);", .callee = "Worker.consume" },
+    .{ .stmt = "_ = (Worker.consume)(worker, .{ .flag = true }, input);", .callee = "Worker.consume" },
+    .{ .stmt = "const T = Worker; _ = T.make(.{ .flag = true }, input);", .callee = "Worker.make" },
+    .{ .stmt = "const T = (Worker); _ = (T).consume(worker, .{ .flag = true }, input);", .callee = "Worker.consume" },
+    .{ .stmt = "_ = Ops.check(.{ .flag = true }, input);", .callee = "Ops.check" },
+    .{ .stmt = "_ = ((Ops).check)(.{ .flag = true }, input);", .callee = "Ops.check" },
 };
 
-test "a receiver is passed as self when it is a value, and not when it names a type or a namespace" {
+test "typed and anytype arguments shift together only for an implicit value receiver" {
     for (receiver_rows) |row| {
         errdefer std.debug.print("statement: {s}\n", .{row.stmt});
         var arena = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena.deinit();
         const a = arena.allocator();
-        const text: []const u8 = try std.mem.replaceOwned(u8, a, receiver_source, "{STMT}", row.stmt);
-        const loaded: Fixture.Loaded = try Fixture.load(a, &.{.{ .path = "src/main.zig", .text = text }}, "src/main.zig");
-        const refs: []const References.Reference = try References.collect(a, &loaded.sources, &loaded.items);
-        const item: ItemId = loaded.item("src/main.zig", "Input.flag");
-        const holder: ItemId = loaded.item("src/main.zig", row.holder);
-        try testing.expect(accessOf(refs, item, holder) != null);
+        const text = try std.mem.replaceOwned(u8, a, receiver_source, "{STMT}", row.stmt);
+        const path = "src/main.zig";
+        const loaded = try Fixture.load(a, &.{.{ .path = path, .text = text }}, path);
+        const refs = try References.collect(a, &loaded.sources, &loaded.items);
+        const caller = loaded.item(path, "body");
+        const callee = loaded.item(path, row.callee);
+        try testing.expect(referenceTo(refs, callee, caller) != null);
+        try testing.expect(referenceTo(refs, loaded.item(path, "Input.flag"), caller) != null);
+        try testing.expect(referenceTo(refs, loaded.item(path, "Other.more"), callee) != null);
     }
 }

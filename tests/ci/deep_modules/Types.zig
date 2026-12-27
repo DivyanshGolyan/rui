@@ -24,8 +24,9 @@ pub const TypeRef = struct { container: ?ItemId, layers: Layers = .{} };
 
 pub const unknown: TypeRef = .{ .container = null };
 
-pub fn ofTypeExpr(items: *const Items.Items, sources: *const Sources, scope: ItemId, file: FileId, node: Ast.Node.Index) TypeRef {
+pub fn ofTypeExpr(items: *const Items.Items, sources: *const Sources, scope: ItemId, file: FileId, expression: Ast.Node.Index) TypeRef {
     const ast = &sources.files[@backingInt(file)].ast;
+    const node = syntax.ungroup(ast, expression);
     switch (ast.nodeTag(node)) {
         .optional_type => return wrap(.optional, ofTypeExpr(items, sources, scope, file, ast.nodeData(node).node)),
         .array_type, .array_type_sentinel => {

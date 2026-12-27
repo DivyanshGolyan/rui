@@ -176,15 +176,66 @@ test "a write through an anytype parameter is unknown, so it is no leak" {
     try testing.expectEqual(@as(usize, 0), keys.len);
 }
 
+test "a setter passes the write to its caller, so the record keeps no field" {
+    const record =
+        \\pub const Q = struct {
+        \\    items: u8,
+        \\    head: u8,
+        \\    pub fn setHead(self: *Q, v: u8) void { WRITE; }
+        \\};
+    ;
+    const writes = [_]struct { stmt: []const u8, keys: []const []const u8 }{
+        .{ .stmt = "self.head = v", .keys = &.{} },
+        .{ .stmt = "(self.head) = v", .keys = &.{} },
+        .{ .stmt = "((self).head) = ((v))", .keys = &.{} },
+        .{ .stmt = "(self.head) += v", .keys = &.{"q.Q.items"} },
+        .{ .stmt = "(self.head) = (v + 1)", .keys = &.{"q.Q.items"} },
+    };
+    for (writes) |write| {
+        errdefer std.debug.print("write: {s}\n", .{write.stmt});
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const keys = try keysOf(a, &.{
+            .{ .path = "src/main.zig", .text = main_text },
+            .{ .path = "src/q.zig", .text = try std.mem.replaceOwned(u8, a, record, "WRITE", write.stmt) },
+            .{ .path = "src/user.zig", .text =
+            \\const q = @import("q.zig");
+            \\pub fn use(x: *q.Q) void { x.setHead(1); x.items = 1; }
+            },
+        });
+        try expectKeys(write.keys, keys);
+    }
+}
+
 test "a getter's caller that writes through what it lends is a leak of the field" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const keys = try keysOf(arena.allocator(), &.{
-        .{ .path = "src/main.zig", .text = main_text },
-        .{ .path = "src/q.zig", .text = "pub const Inner = struct {\n    n: u8,\n    pub fn bump(self: *Inner) void {\n        self.n += 1;\n    }\n};\npub const Q = struct {\n    inner: Inner,\n    head: u8,\n    pub fn full(self: *Q) u8 {\n        self.head += 1;\n        return self.head;\n    }\n    pub fn innerRef(self: *Q) *Inner {\n        return &self.inner;\n    }\n};\n" },
-        .{ .path = "src/user.zig", .text = "const q = @import(\"q.zig\");\npub fn poke(x: *q.Q) void {\n    x.innerRef().bump();\n}\n" },
-    });
-    try expectKeys(&.{"q.Q.inner"}, keys);
+    const record =
+        \\pub const Inner = struct {
+        \\    n: u8,
+        \\    pub fn bump(self: *Inner) void { self.n += 1; }
+        \\};
+        \\pub const Q = struct {
+        \\    inner: Inner,
+        \\    head: u8,
+        \\    pub fn full(self: *Q) u8 { self.head += 1; return self.head; }
+        \\    pub fn innerRef(self: *Q) *Inner { GET; }
+        \\};
+    ;
+    for ([_][]const u8{ "return &self.inner", "return &(self.inner)", "return ((&((self).inner)))", "(return &self.inner)" }) |get| {
+        errdefer std.debug.print("getter: {s}\n", .{get});
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const keys = try keysOf(a, &.{
+            .{ .path = "src/main.zig", .text = main_text },
+            .{ .path = "src/q.zig", .text = try std.mem.replaceOwned(u8, a, record, "GET", get) },
+            .{ .path = "src/user.zig", .text =
+            \\const q = @import("q.zig");
+            \\pub fn poke(x: *q.Q) void { x.innerRef().bump(); }
+            },
+        });
+        try expectKeys(&.{"q.Q.inner"}, keys);
+    }
 }
 
 test "the report of a field two modules write, with its arms and the fields it keeps" {
@@ -219,9 +270,11 @@ const inner_text = "pub const Inner = struct {\n    n: u8,\n    pub fn peek(self
 const Path = struct { text: []const u8, field: []const u8 };
 const paths = [_]Path{
     .{ .text = "x.inner", .field = "q.Q.inner" },
+    .{ .text = "((x.inner))", .field = "q.Q.inner" },
     .{ .text = "x.maybe.?", .field = "q.Q.maybe" },
     .{ .text = "x.ptr.*", .field = "q.Q.ptr" },
     .{ .text = "x.outer.inner", .field = "q.Q.outer" },
+    .{ .text = "(x.outer).inner", .field = "q.Q.outer" },
 };
 
 fn callKeys(arena: Allocator, receiver: []const u8, method: []const u8) ![]const []const u8 {

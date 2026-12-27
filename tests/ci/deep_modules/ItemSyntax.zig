@@ -10,14 +10,31 @@ pub fn containerIn(ast: *const Ast, buffer: *[2]Ast.Node.Index, node: Ast.Node.I
     return .{ .members = decl.ast.members, .is_struct = ast.tokenTag(decl.ast.main_token) == .keyword_struct };
 }
 
+pub fn ungroup(ast: *const Ast, expression: Ast.Node.Index) Ast.Node.Index {
+    var node = expression;
+    while (ast.nodeTag(node) == .grouped_expression) node = ast.nodeData(node).node_and_token[0];
+    return node;
+}
+
+pub fn calleeToken(ast: *const Ast, node: Ast.Node.Index) ?Ast.TokenIndex {
+    return switch (ast.nodeTag(node)) {
+        .identifier => ast.nodeMainToken(node),
+        .field_access => ast.nodeData(node).node_and_token[1],
+        else => null,
+    };
+}
+
 pub fn elementType(ast: *const Ast, node: Ast.Node.Index) Ast.Node.Index {
     var current = node;
-    while (true) current = switch (ast.nodeTag(current)) {
-        .optional_type => ast.nodeData(current).node,
-        .array_type, .array_type_sentinel => (ast.fullArrayType(current) orelse return current).ast.elem_type,
-        .ptr_type_aligned, .ptr_type_sentinel, .ptr_type, .ptr_type_bit_range => (ast.fullPtrType(current) orelse return current).ast.child_type,
-        else => return current,
-    };
+    while (true) {
+        const target = ungroup(ast, current);
+        current = switch (ast.nodeTag(target)) {
+            .optional_type => ast.nodeData(target).node,
+            .array_type, .array_type_sentinel => (ast.fullArrayType(target) orelse return target).ast.elem_type,
+            .ptr_type_aligned, .ptr_type_sentinel, .ptr_type, .ptr_type_bit_range => (ast.fullPtrType(target) orelse return target).ast.child_type,
+            else => return target,
+        };
+    }
 }
 
 pub fn isEnumOrUnion(ast: *const Ast, node: Ast.Node.Index) bool {
@@ -52,7 +69,7 @@ fn purePath(ast: *const Ast, node: Ast.Node.Index) bool {
             const name = ast.tokenSlice(ast.nodeMainToken(node));
             return !std.mem.eql(u8, name, "true") and !std.mem.eql(u8, name, "false") and !std.mem.eql(u8, name, "null") and !std.mem.eql(u8, name, "undefined");
         },
-        .field_access => purePath(ast, ast.nodeData(node).node_and_token[0]),
+        .field_access => purePath(ast, ungroup(ast, ast.nodeData(node).node_and_token[0])),
         else => isBuiltinNamed(ast, node, "@import"),
     };
 }
@@ -65,14 +82,19 @@ pub fn protoNode(ast: *const Ast, decl: Ast.Node.Index) Ast.Node.Index {
     return if (ast.nodeTag(decl) == .fn_decl) ast.nodeData(decl).node_and_node[0] else decl;
 }
 
+pub fn returnValue(ast: *const Ast, statement: Ast.Node.Index) ?Ast.Node.Index {
+    const node = ungroup(ast, statement);
+    if (ast.nodeTag(node) != .@"return") return null;
+    return ungroup(ast, ast.nodeData(node).opt_node.unwrap() orelse return null);
+}
+
 pub fn typeReturningContainer(ast: *const Ast, proto: Ast.full.FnProto, body: ?Ast.Node.Index) ?Ast.Node.Index {
-    const return_type = proto.ast.return_type.unwrap() orelse return null;
+    const return_type = ungroup(ast, proto.ast.return_type.unwrap() orelse return null);
     if (ast.nodeTag(return_type) != .identifier or !std.mem.eql(u8, ast.tokenSlice(ast.nodeMainToken(return_type)), "type")) return null;
     var buffer: [2]Ast.Node.Index = undefined;
     const statements = ast.blockStatements(&buffer, body orelse return null) orelse return null;
     for (statements) |statement| {
-        if (ast.nodeTag(statement) != .@"return") continue;
-        const value = ast.nodeData(statement).opt_node.unwrap() orelse continue;
+        const value = returnValue(ast, statement) orelse continue;
         var container_buffer: [2]Ast.Node.Index = undefined;
         if (ast.fullContainerDecl(&container_buffer, value) != null) return value;
     }
@@ -94,7 +116,8 @@ fn scalarName(name: []const u8) Plain {
     return if (std.mem.eql(u8, name, "u0") or std.mem.eql(u8, name, "i0")) .nothing else .scalar;
 }
 
-pub fn plainOf(ast: *const Ast, node: Ast.Node.Index) Plain {
+pub fn plainOf(ast: *const Ast, expression: Ast.Node.Index) Plain {
+    const node = ungroup(ast, expression);
     switch (ast.nodeTag(node)) {
         .identifier => return scalarName(ast.tokenSlice(ast.nodeMainToken(node))),
         .optional_type => return dataOf(plainOf(ast, ast.nodeData(node).node)),

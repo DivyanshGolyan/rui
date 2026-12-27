@@ -48,15 +48,10 @@ const Ctx = struct {
         if (statements.len != 1) return null;
         const sig = (try cx.signature(id)) orelse return null;
         const statement = statements[0];
-        return switch (tree.nodeTag(statement)) {
-            .@"return" => blk: {
-                const value = tree.nodeData(statement).opt_node.unwrap() orelse break :blk null;
-                if (try cx.forwarder(id, value, sig)) |wrapper| break :blk wrapper;
-                break :blk try cx.handsOut(id, value, sig);
-            },
-            .assign => try cx.setter(id, statement, sig),
-            else => null,
-        };
+        if (tree.nodeTag(statement) == .assign) return cx.setter(id, statement, sig);
+        const value = syntax.returnValue(tree, statement) orelse return null;
+        if (try cx.forwarder(id, value, sig)) |wrapper| return wrapper;
+        return cx.handsOut(id, value, sig);
     }
 
     fn signature(cx: Ctx, id: ItemId) Allocator.Error!?Signature {
@@ -74,61 +69,48 @@ const Ctx = struct {
         return cx.by_token.get(tokenKey(file, token));
     }
 
-    fn isFunction(cx: Ctx, id: ItemId) bool {
-        return cx.items.get(id).kind == .function;
-    }
-
     fn forwarder(cx: Ctx, id: ItemId, value: Ast.Node.Index, sig: Signature) Allocator.Error!?Wrapper {
         const item = cx.items.get(id);
         const tree = &cx.sources.files[@backingInt(item.file)].ast;
         var buffer: [1]Ast.Node.Index = undefined;
         const call = tree.fullCall(&buffer, value) orelse return null;
-        const callee = call.ast.fn_expr;
-        switch (tree.nodeTag(callee)) {
-            .identifier => {
-                const target = cx.named(item.file, tree.nodeMainToken(callee)) orelse return null;
-                if (!cx.isFunction(target) or !argsAre(tree, call.ast.params, sig.names)) return null;
-                return .{ .forwarder = .{ .target = target, .fields = &.{} } };
-            },
-            .field_access => {
-                const base, const method = tree.nodeData(callee).node_and_token;
-                const target = cx.named(item.file, method) orelse return null;
-                if (!cx.isFunction(target)) return null;
-                if (cx.selfField(id, base)) |field| {
-                    if (!item.takesSelf() or !argsAre(tree, call.ast.params, sig.names[1..])) return null;
-                    return .{ .forwarder = .{ .target = target, .fields = try cx.arena.dupe(ItemId, &.{field}) } };
-                }
-                if (Names.isValueReceiver(cx.items, cx.sources, item.parent orelse return null, item.file, base)) return null;
-                if (!argsAre(tree, call.ast.params, sig.names)) return null;
-                return .{ .forwarder = .{ .target = target, .fields = &.{} } };
-            },
-            else => return null,
+        const callee = syntax.ungroup(tree, call.ast.fn_expr);
+        const token = syntax.calleeToken(tree, callee) orelse return null;
+        const target = cx.named(item.file, token) orelse return null;
+        if (cx.items.get(target).kind != .function) return null;
+        if (tree.nodeTag(callee) == .field_access) {
+            const base = tree.nodeData(callee).node_and_token[0];
+            if (cx.selfField(id, base, sig)) |field| {
+                if (callee != call.ast.fn_expr or !argsAre(tree, call.ast.params, sig.names[1..])) return null;
+                return .{ .forwarder = .{ .target = target, .fields = try cx.arena.dupe(ItemId, &.{field}) } };
+            }
+            if (Names.isValueReceiver(cx.items, cx.sources, item.parent orelse return null, item.file, base)) return null;
         }
+        if (!argsAre(tree, call.ast.params, sig.names)) return null;
+        return .{ .forwarder = .{ .target = target, .fields = &.{} } };
     }
 
     fn handsOut(cx: Ctx, id: ItemId, value: Ast.Node.Index, sig: Signature) Allocator.Error!?Wrapper {
         const item = cx.items.get(id);
         const tree = &cx.sources.files[@backingInt(item.file)].ast;
         if (tree.nodeTag(value) == .address_of) {
-            const field = cx.selfField(id, tree.nodeData(value).node) orelse return null;
+            const field = cx.selfField(id, tree.nodeData(value).node, sig) orelse return null;
             return .{ .accessor = .{
                 .lent = try cx.arena.dupe(ItemId, &.{field}),
                 .copied = &.{},
                 .to_read = returnsConst(tree, sig),
             } };
         }
-        const field = cx.selfField(id, value) orelse return null;
+        const field = cx.selfField(id, value, sig) orelse return null;
         return .{ .accessor = .{ .lent = &.{}, .copied = try cx.arena.dupe(ItemId, &.{field}), .to_read = false } };
     }
 
     fn setter(cx: Ctx, id: ItemId, statement: Ast.Node.Index, sig: Signature) Allocator.Error!?Wrapper {
         const item = cx.items.get(id);
         const tree = &cx.sources.files[@backingInt(item.file)].ast;
-        if (tree.nodeTag(statement) != .assign) return null;
         const lhs, const rhs = tree.nodeData(statement).node_and_node;
-        const field = cx.selfField(id, lhs) orelse return null;
-        if (tree.nodeTag(rhs) != .identifier or sig.names.len < 2) return null;
-        const value_name = tree.tokenSlice(tree.nodeMainToken(rhs));
+        const field = cx.selfField(id, lhs, sig) orelse return null;
+        const value_name = identifier(tree, rhs) orelse return null;
         for (sig.names[1..]) |name| {
             if (std.mem.eql(u8, tree.tokenSlice(name), value_name)) {
                 return .{ .accessor = .{ .lent = try cx.arena.dupe(ItemId, &.{field}), .copied = &.{}, .to_read = false } };
@@ -137,29 +119,25 @@ const Ctx = struct {
         return null;
     }
 
-    fn selfField(cx: Ctx, id: ItemId, node: Ast.Node.Index) ?ItemId {
+    fn selfField(cx: Ctx, id: ItemId, expression: Ast.Node.Index, sig: Signature) ?ItemId {
         const item = cx.items.get(id);
         if (!item.takesSelf()) return null;
         const tree = &cx.sources.files[@backingInt(item.file)].ast;
+        const node = syntax.ungroup(tree, expression);
         if (tree.nodeTag(node) != .field_access) return null;
         const base, const name = tree.nodeData(node).node_and_token;
-        if (tree.nodeTag(base) != .identifier) return null;
-        const self_name = cx.selfToken(id) orelse return null;
-        if (!std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(base)), tree.tokenSlice(self_name))) return null;
+        const receiver = identifier(tree, base) orelse return null;
+        if (!std.mem.eql(u8, receiver, tree.tokenSlice(sig.names[0]))) return null;
         const field = cx.named(item.file, name) orelse return null;
         return if (cx.items.get(field).kind == .field) field else null;
     }
-
-    fn selfToken(cx: Ctx, id: ItemId) ?Ast.TokenIndex {
-        const item = cx.items.get(id);
-        const tree = &cx.sources.files[@backingInt(item.file)].ast;
-        var buffer: [1]Ast.Node.Index = undefined;
-        const proto = tree.fullFnProto(&buffer, syntax.protoNode(tree, item.decl)) orelse return null;
-        var params = proto.iterate(tree);
-        const first = params.next() orelse return null;
-        return first.name_token;
-    }
 };
+
+fn identifier(tree: *const Ast, expression: Ast.Node.Index) ?[]const u8 {
+    const node = syntax.ungroup(tree, expression);
+    if (tree.nodeTag(node) != .identifier) return null;
+    return tree.tokenSlice(tree.nodeMainToken(node));
+}
 
 fn returnsConst(tree: *const Ast, sig: Signature) bool {
     const return_type = sig.return_type orelse return false;
@@ -172,8 +150,8 @@ fn returnsConst(tree: *const Ast, sig: Signature) bool {
 fn argsAre(tree: *const Ast, args: []const Ast.Node.Index, names: []const Ast.TokenIndex) bool {
     if (args.len != names.len) return false;
     for (args, names) |arg, name| {
-        if (tree.nodeTag(arg) != .identifier) return false;
-        if (!std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(arg)), tree.tokenSlice(name))) return false;
+        const value = identifier(tree, arg) orelse return false;
+        if (!std.mem.eql(u8, value, tree.tokenSlice(name))) return false;
     }
     return true;
 }

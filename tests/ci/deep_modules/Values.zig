@@ -3,6 +3,7 @@ const Ast = std.zig.Ast;
 const Items = @import("Items.zig");
 const Sources = @import("Sources.zig");
 const Types = @import("Types.zig");
+const syntax = @import("ItemSyntax.zig");
 const ItemId = Items.ItemId;
 const Layer = Types.Layer;
 const TypeRef = Types.TypeRef;
@@ -14,7 +15,7 @@ pub fn declType(items: *const Items.Items, sources: *const Sources, id: ItemId) 
     if (item.type_expr) |type_node| return Types.ofTypeExpr(items, sources, scope, item.file, type_node);
     const tree = &sources.files[@backingInt(item.file)].ast;
     const decl = tree.fullVarDecl(item.decl) orelse return Types.unknown;
-    const init = decl.ast.init_node.unwrap() orelse return Types.unknown;
+    const init = syntax.ungroup(tree, decl.ast.init_node.unwrap() orelse return Types.unknown);
     var buffer: [2]Ast.Node.Index = undefined;
     const type_node = (tree.fullStructInit(&buffer, init) orelse return Types.unknown).ast.type_expr.unwrap() orelse return Types.unknown;
     return Types.ofTypeExpr(items, sources, scope, item.file, type_node);
