@@ -52,10 +52,27 @@ pub const Auth = enum {
     }
 };
 const OAuth = struct { id: []const u8, secret: ?Json = null };
+const Directory = union(enum) {
+    string: []const u8,
+    object: settings.HexObject,
+
+    pub fn jsonParse(a: Allocator, tokens: anytype, options: std.json.ParseOptions) !Directory {
+        if (try tokens.peekNextTokenType() == .string) return .{ .string = try std.json.innerParse([]const u8, a, tokens, options) };
+        var strict = options;
+        strict.ignore_unknown_fields = false;
+        return .{ .object = try std.json.innerParse(settings.HexObject, a, tokens, strict) };
+    }
+
+    pub fn jsonStringify(self: Directory, writer: anytype) !void {
+        switch (self) {
+            inline else => |value| try writer.write(value),
+        }
+    }
+};
 const Stdio = struct {
     command: []const u8,
     args: []const []const u8 = &.{},
-    cwd: ?Json = null,
+    cwd: ?Directory = null,
     env: ?Json = null,
 };
 pub const Config = struct {
@@ -167,15 +184,14 @@ pub const Draft = struct {
         if (self.editors[at].set(text, text.len) != null) return error.FieldTooLong;
     }
 
-    fn fillDirectory(self: *Draft, a: Allocator, cwd: Json) !void {
+    fn fillDirectory(self: *Draft, a: Allocator, cwd: Directory) !void {
         var encoded: std.Io.Writer.Allocating = .init(a);
         switch (cwd) {
             .string => |path| {
                 if (self.editors[3].set(path, path.len) == null) return;
                 try settings.HexObject.write(path, &encoded.writer);
             },
-            .object => try std.json.Stringify.value(cwd, .{}, &encoded.writer),
-            else => return error.InvalidDirectory,
+            .object => |bytes| try std.json.Stringify.value(bytes, .{}, &encoded.writer),
         }
         try self.fill(3, encoded.written());
     }
@@ -212,10 +228,10 @@ pub const Draft = struct {
     }
 };
 
-fn directory(a: Allocator, text: []const u8) !?Json {
+fn directory(a: Allocator, text: []const u8) !?Directory {
     if (text.len == 0) return null;
-    if (text[0] != '{') return .{ .string = text };
-    return std.json.parseFromSliceLeaky(Json, a, text, .{}) catch |err| switch (err) {
+    if (!std.mem.startsWith(u8, std.mem.trimStart(u8, text, " \t\r\n"), "{")) return .{ .string = text };
+    return std.json.parseFromSliceLeaky(Directory, a, text, .{}) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.InvalidDirectory,
     };

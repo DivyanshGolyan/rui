@@ -1333,8 +1333,12 @@ fn validEnv(text: []const u8) bool {
 fn readOsBytes(comptime capacity: usize, value: std.json.Value, at: []const u8, read: *const Read) Error![]const u8 {
     if (value == .string) return value.string;
     const fields = try object(value, at, read);
-    if (fields.count() != 1 or !fields.contains("hex")) return refuse(read.failure, at, "must be a string or an object containing only hex");
-    const encoded = try string(fields.get("hex").?, at, read);
+    const bytes = std.json.parseFromValueLeaky(HexObject, read.arena, value, .{}) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        if (err == error.UnexpectedToken and fields.count() == 1) return refuse(read.failure, at, "must be text");
+        return refuse(read.failure, at, "must be a string or an object containing only hex");
+    };
+    const encoded = bytes.hex.slice;
     if (encoded.len / 2 > capacity) return refuse(read.failure, at, "hex exceeds the byte bound");
     const buffer = try read.arena.alloc(u8, encoded.len / 2);
     return hex_value.decodeInto(buffer, encoded, .lower) catch return refuse(read.failure, at, "hex must have even length and lowercase hex digits");
@@ -1887,6 +1891,12 @@ fn quoted(text: []const u8, out: *std.Io.Writer) std.Io.Writer.Error!void {
     try std.json.Stringify.encodeJsonString(text, .{}, out);
 }
 pub const HexObject = struct {
+    hex: @import("json_scalar.zig").Text,
+
+    pub fn jsonStringify(self: HexObject, writer: anytype) !void {
+        try writer.write(.{ .hex = self.hex.slice });
+    }
+
     const prefix = "{\"hex\":\"";
     const suffix = "\"}";
 
@@ -3114,7 +3124,7 @@ test "Host settings every Path leaf round trips OS bytes and allowed path rules"
             try expectSame(Settings, a, b);
             try std.testing.expect(std.unicode.utf8ValidateSlice(out.written()));
         }
-        for ([_][]const u8{ "{\"hex\":\"FF\"}", "{\"hex\":\"0\"}", "{\"hex\":\"gg\"}", "{\"hex\":\"00\"}", "{\"hex\":\"2fff\",\"unknown\":true}" }) |bad| {
+        for ([_][]const u8{ "{\"hex\":\"FF\"}", "{\"hex\":\"0\"}", "{\"hex\":\"gg\"}", "{\"hex\":\"00\"}", "{\"hex\":[50,102]}", "{\"hex\":\"2fff\",\"unknown\":true}" }) |bad| {
             a.* = .{};
             defer a.deinit();
             var failure: start_report.Failure = undefined;
