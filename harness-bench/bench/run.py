@@ -802,13 +802,24 @@ def run(harness, levels, seed, box_kind, out, settings=None, state_root=None, bi
     }
     if cleanup_errors:
         result['cleanup_errors'] = cleanup_errors
+
+    def discard_files():
+        if keep or result['broke_rule'] == 'correct' or result['outcome'] == 'invalid':
+            return
+        shutil.rmtree(root)
+        if state_root == out / 'state':
+            state_root.rmdir()
+        shutil.rmtree(out / 'plan')
+
     (out / 'result.json').write_text(json.dumps(result, indent=1) + '\n')
-    if not keep:
-        if result['broke_rule'] != 'correct' and result['outcome'] != 'invalid':
-            shutil.rmtree(root)
-            if state_root == out / 'state':
-                state_root.rmdir()
-            shutil.rmtree(out / 'plan')
-    if reached[-1] != provisional:
-        say(reached[-1])
+    try:
+        if reached[-1] != provisional:
+            say(reached[-1])
+    except BaseException as error:
+        try:
+            discard_files()
+        except OSError as cleanup:
+            error.add_note(f'cleanup failed: {type(cleanup).__name__}: {cleanup}')
+        raise
+    discard_files()
     return result
