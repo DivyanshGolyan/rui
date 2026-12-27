@@ -1501,10 +1501,12 @@ test "Connection editor Anthropic takes text and paste on opening without enabli
     var fixture: TestBackend = .{ .want = .{ .anthropic = "" } };
     var drive = try TestDriver.init(.anthropic, &fixture);
     defer drive.deinit();
+    try drive.send(.mouse_enter);
+    try drive.send(.mouse_leave);
     try drive.send(.{ .key_press = .{ .codepoint = 'a', .text = "a" } });
     try drive.send(.{ .key_press = .{ .codepoint = vaxis.Key.enter } });
     try drive.paste("bc");
-    try std.testing.expectEqual(@as(usize, 3), drive.editor.source.text().len);
+    try std.testing.expectEqualStrings("abc", drive.editor.source.text());
     try std.testing.expect(!drive.editor.form.submitted);
 }
 
@@ -1586,17 +1588,32 @@ test "Connection draft Test shows each model's format, listing failure and provi
     }
 }
 
-test "Connection editor keeps Enter on the drawn choice rows" {
+test "Connection editor keeps Enter and Tab on the drawn choice rows" {
     var backend: TestBackend = .{ .want = undefined };
     var drive = try TestDriver.init(.add, &backend);
     defer drive.deinit();
+    const tab: vxfw.Event = .{ .key_press = .{ .codepoint = vaxis.Key.tab } };
+    const previous: vxfw.Event = .{ .key_press = .{ .codepoint = vaxis.Key.tab, .mods = .{ .shift = true } } };
     const fields = try drive.frame(46, 30);
     try drive.send(try TestDriver.clickOn(fields, "Authentication"));
     try drive.send(.{ .key_press = .{ .codepoint = vaxis.Key.enter } });
     try std.testing.expect(drive.editor.panel.choosing());
+    try drive.send(tab);
+    try std.testing.expectEqual(0, drive.editor.panel.listCursor(@backingInt(Field.authentication)));
+    try drive.send(.{ .key_press = .{ .codepoint = vaxis.Key.down } });
+    try drive.send(previous);
+    try std.testing.expectEqual(1, drive.editor.panel.listCursor(@backingInt(Field.authentication)));
+
     _ = try drive.frame(46, 30);
+    try drive.send(previous);
+    try drive.send(previous);
     try drive.key(vaxis.Key.enter);
     try std.testing.expect(!drive.editor.panel.choosing());
+    try std.testing.expectEqual(Authentication.command, drive.editor.form.authentication);
+    try drive.row("Authentication");
+    try drive.send(tab);
+    try drive.key(vaxis.Key.enter);
+    try std.testing.expectEqual(Authentication.keyless, drive.editor.form.authentication);
 }
 
 test "Connection rule rows validate, scroll and remove through the drawn picker" {

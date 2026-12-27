@@ -883,6 +883,15 @@ fn clickCell(panel: *Self, ctx: *vxfw.EventContext, cell: [2]u16) !void {
     try panel.widget().handleEvent(ctx, .{ .mouse = .{ .button = .left, .type = .press, .mods = .{}, .col = @intCast(cell[0]), .row = @intCast(cell[1]) } });
 }
 
+test "Panel traversal without drawn rows preserves focus placed for the next form" {
+    var panel: Self = .{};
+    var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = std.testing.allocator, .cmds = .empty };
+    panel.place(1);
+    try panel.traverse(&ctx, false, Fixture.wrapTarget);
+    panel.present(.{ .fields = &.{ .{ .label = "First", .value = "a" }, .{ .label = "Second", .value = "b" } } });
+    try std.testing.expectEqual(1, panel.selectedIndex());
+}
+
 test "Panel choices close when their field becomes hidden or read-only" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
