@@ -56,18 +56,18 @@ class PrepushTest(unittest.TestCase):
         caller = ["env", f"PYTHONPATH={self.root / 'tests/integration'}{os.pathsep}extra", sys.executable, "-B"]
         lane = [str(self.root / prepush.fixture_user.COMMAND), "prepush", "--ref", "HEAD", "--",
                 "env", "PYTHONPATH=tests/integration", "python3", "-B"]
+        environment = {"PYTHONPATH": "extra"}
         for uid, python in ((1000, caller), (0, lane)):
-            with self.subTest(uid=uid), patch.object(os, "geteuid", return_value=uid), patch.dict(os.environ, PYTHONPATH="extra"):
-                quick = dict(prepush.checks(paths, AVAILABLE, "BASE", "quick"))
+            with self.subTest(uid=uid):
+                quick = dict(prepush.checks(paths, AVAILABLE, "BASE", "quick", euid=uid, environ=environment))
                 self.assertEqual(quick["tests/ci: test_previous_release_upgrade.py"],
                                  [*python, "-m", "unittest", "discover", "-s", "tests/ci", "-p", "test_previous_release_upgrade.py"])
-                suite = dict(prepush.checks(paths, AVAILABLE, "BASE", "full"))["tests/ci (CI policy suite)"]
+                suite = self.full_plan(paths, uid, environ=environment)["tests/ci (CI policy suite)"]
                 self.assertEqual(suite[:-1], [*python, "tests/ci/policy_suite.py", "--skips"])
                 self.assertEqual(json.loads(suite[-1]), select_tests.select(paths, "development", AVAILABLE)["policy_skips"])
 
-    def full_plan(self, paths, uid, mysql=False):
-        with patch.object(os, "geteuid", return_value=uid):
-            return dict(prepush.checks(paths, AVAILABLE, "BASE", "full", mysql=mysql))
+    def full_plan(self, paths, uid, *, mysql=False, environ=None):
+        return dict(prepush.checks(paths, AVAILABLE, "BASE", "full", mysql=mysql, euid=uid, environ=environ))
 
     def test_full_development_uses_the_lane_for_process_fixtures_and_unfiltered_shards(self):
         for path, target in (("tests/integration/installer_integration.py", "installer-integration"),
@@ -90,13 +90,14 @@ class PrepushTest(unittest.TestCase):
         settings = "tests/integration/settings_integration.py"
         store = "src/store/rsql.zig"
         variables = prepush.live_engines.ENGINES["mysql"]
+        environment = {name: "private value" for name in variables}
         for paths, targets in (([settings], ["settings-integration"]), ([store], ["test-store"]),
                                ([settings, store], ["settings-integration", "test-store"])):
-            with self.subTest(paths=paths), patch.dict(os.environ, {name: "private value" for name in variables}):
-                direct = self.full_plan(paths, 1000, mysql=True)["live MySQL"]
+            with self.subTest(paths=paths):
+                direct = self.full_plan(paths, 1000, mysql=True, environ=environment)["live MySQL"]
                 self.assertEqual(direct, ["env", prepush.live_engines.REQUIRE + "=mysql", "zig", "build", *targets, "--summary", "line"])
                 self.assertIsInstance(self.full_plan(paths, 0)["live MySQL"], prepush.Skipped)
-                command = self.full_plan(paths, 0, mysql=True)["live MySQL"]
+                command = self.full_plan(paths, 0, mysql=True, environ=environment)["live MySQL"]
                 self.assertNotIn("private value", " ".join(command))
                 self.assertEqual(command[0], str(self.root / prepush.fixture_user.COMMAND))
                 action, lane, ref, keep, payload = prepush.fixture_user.parse(command[1:])

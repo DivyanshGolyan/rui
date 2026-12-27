@@ -565,10 +565,11 @@ def harness_bench_check():
     return [sys.executable, "-B", "-m", "unittest", "discover", "-s", "harness-bench/bench", "-t", "harness-bench"]
 
 
-def checks(paths, available, base, mode="default", mysql=False, reach=None, which=shutil.which):
+def checks(paths, available, base, mode="default", mysql=False, reach=None, which=shutil.which, *, euid=None, environ=None):
     paths = sorted(set(paths))
     if not paths:
         return
+    environ = os.environ if environ is None else environ
     existing = [path for path in paths if (ROOT / path).is_file()]
     build_paths = [path for path in paths if not path.startswith("clients/ts/")]
     development = select(build_paths, "development", available, reach=reach)
@@ -582,7 +583,7 @@ def checks(paths, available, base, mode="default", mysql=False, reach=None, whic
             "zig is not on PATH: PR CI runs it on build.zig, build, src and tests/ci/deep_modules")
     deep_modules = any(deep_modules_input(path) for path in paths)
     if deep_modules:
-        yield "deep-modules", deep_modules_check(zig_path, missing_packages(os.environ))
+        yield "deep-modules", deep_modules_check(zig_path, missing_packages(environ))
     if TRUSTED_MAIN in paths or any(inventory_path(path) for path in paths):
         yield "caller errors", [sys.executable, "-B", "tests/ci/caller_errors.py"]
     if any(path.endswith(".zig")
@@ -614,8 +615,8 @@ def checks(paths, available, base, mode="default", mysql=False, reach=None, whic
                                     "-Dtest-filter=functional cores stay within the core boundary"]
     if mode == "full" and generation.intersection(paths):
         yield "generated files", [sys.executable, "-B", "tests/ci/prepush.py", "--regenerate"]
-    euid = os.geteuid()
-    policy = policy_python(euid, os.environ.get("PYTHONPATH"))
+    euid = os.geteuid() if euid is None else euid
+    policy = policy_python(euid, environ.get("PYTHONPATH"))
     if mode == "full":
         skips = select(paths, "development", available)["policy_skips"]
         yield "tests/ci (CI policy suite)", [*policy, "tests/ci/policy_suite.py", "--skips", json.dumps(skips)]
