@@ -263,7 +263,7 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
 }
 
 pub fn traverse(self: *Self, ctx: *vxfw.EventContext, reverse: bool, comptime nextTarget: anytype) !void {
-    self.cursor.fit(self.cursorRows());
+    self.cursor.fitChoice(self.cursorRows());
     const targets = self.focusTargets();
     const order = try ctx.alloc.alloc(usize, targets.len);
     defer ctx.alloc.free(order);
@@ -291,7 +291,7 @@ fn eventFor(self: *Self, ctx: *vxfw.EventContext, input: vxfw.Event, only: ?usiz
         try choice.widget.handleEvent(ctx, local);
         return;
     }
-    self.cursor.fit(self.cursorRows());
+    self.cursor.fitChoice(self.cursorRows());
     switch (input) {
         .key_press => |key| {
             if (key.matches(vaxis.Key.up, .{})) {

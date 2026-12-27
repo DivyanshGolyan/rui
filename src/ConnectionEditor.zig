@@ -305,6 +305,7 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
     if (input == .key_press) {
         const key = input.key_press;
         if (key.matchExact(vaxis.Key.tab, .{}) or key.matchExact(vaxis.Key.tab, .{ .shift = true })) {
+            if (self.panel.choosing()) return self.panel.traverse(ctx, key.mods.shift, @import("app_input.zig").tabNextValue);
             return self.move(ctx, key.mods.shift);
         }
         if (self.activeEditor()) |field| {

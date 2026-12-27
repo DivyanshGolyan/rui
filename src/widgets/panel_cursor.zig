@@ -26,6 +26,10 @@ pub fn State(comptime List: type) type {
 
         pub fn fit(self: *Self, shape: anytype) void {
             self.selected = @min(self.selected, shape.count() -| 1);
+            self.fitChoice(shape);
+        }
+
+        pub fn fitChoice(self: *Self, shape: anytype) void {
             if (self.choice) |choice| if (!eligible(shape, choice.field)) self.close();
         }
 
