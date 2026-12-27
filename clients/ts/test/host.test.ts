@@ -4,13 +4,16 @@ import { channel } from "node:diagnostics_channel";
 import { once } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
+import { createServer as createSocketServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import { test, type TestContext } from "node:test";
+import { setImmediate as turn } from "node:timers/promises";
 
-import { Rui, RuiStartError, RuiUnavailableError, type HostSettings, type ClientOptions, type ExitEvent } from "../src/index.ts";
+import { Rui, RuiStartError, RuiStoreFailedError, RuiUnavailableError, type HostSettings, type ClientOptions, type ExitEvent } from "../src/index.ts";
 import { WIRE_VERSION } from "../src/transport.ts";
 import { INHERITED_ENVIRONMENT } from "../src/client.ts";
+import { failureOf, fenceLine, info, openScripted } from "./scripted-host.ts";
 
 const binary = process.env.RUI_BINARY;
 const skip = binary ? false : "set RUI_BINARY to a built rui";
@@ -135,7 +138,10 @@ async function hostInfo(rui: Rui) {
 }
 
 test("connect starts a ready Host and close stops it", { skip }, async (t) => {
+	const children = observeChildren(t);
 	const { rui, store, root } = await connectInPrivateTemp(t);
+	const child = children.find((child) => child.pid === rui.pid);
+	assert.ok(child);
 	const info = await hostInfo(rui);
 	assert.ok(Number(info.active_capacity) >= 1, info.active_capacity);
 	assert.equal(info.capabilities.connections.find((entry: { name: string }) => entry.name === "openai")?.route, "key_file");
@@ -151,9 +157,8 @@ test("connect starts a ready Host and close stops it", { skip }, async (t) => {
 
 	const exits: ExitEvent[] = [];
 	rui.on("exit", (exit) => exits.push(exit));
-	const started = Date.now();
 	await rui.close();
-	assert.ok(Date.now() - started < 10_000);
+	assert.equal(child.exitCode, 0);
 	assert.deepEqual(exits, [{ code: 0, signal: null, restarting: false }]);
 	assert.deepEqual(readdirSync(root), [], "runtimeDir left behind");
 	await assert.rejects(hostInfo(rui), RuiUnavailableError);
@@ -454,16 +459,22 @@ test("a Host opened paused holds Turns until resume, and a restarted one opens p
 	}
 });
 
-function observeRestart(t: TestContext, rui: Rui) {
+function observeChildren(t: TestContext, onLaunch?: (child: ChildProcess) => void) {
 	const children: ChildProcess[] = [];
 	const launches = channel("child_process");
 	function record(message: unknown) {
 		if (message && typeof message === "object" && "process" in message && message.process instanceof ChildProcess) {
 			children.push(message.process);
+			onLaunch?.(message.process);
 		}
 	}
 	launches.subscribe(record);
 	t.after(() => { launches.unsubscribe(record); });
+	return children;
+}
+
+function observeRestart(t: TestContext, rui: Rui) {
+	const children = observeChildren(t);
 	rui.once("exit", () => t.mock.timers.enable({ apis: ["setTimeout"] }));
 	return () => {
 		t.mock.timers.tick(1_500);
@@ -471,6 +482,226 @@ function observeRestart(t: TestContext, rui: Rui) {
 		return children.filter((child) => child.spawnfile === binary).map((child) => child.pid);
 	};
 }
+
+async function inheritedOutput(t: TestContext) {
+	const directory = mkdtempSync(join(tmpdir(), "rui-output-"));
+	const socket = join(directory, "out.sock");
+	const output = createSocketServer();
+	let writer: Socket | undefined;
+	t.after(() => {
+		writer?.destroy();
+		output.close();
+		rmSync(directory, { recursive: true, force: true });
+	});
+	output.listen(socket);
+	await once(output, "listening");
+	const connected = new Promise<Socket>((resolve) => output.once("connection", (stream) => {
+		writer = stream;
+		resolve(stream);
+	}));
+	return { hold: { kind: "hold_stdout", socket } as const, connected };
+}
+
+async function exitWithInheritedOutput(t: TestContext, when: "before readiness" | "after readiness") {
+	const children = observeChildren(t);
+	const { hold, connected } = await inheritedOutput(t);
+	const starting = when === "before readiness";
+	const { rui, receipt, close } = starting ? await openScripted([], [hold, { kind: "hold_ready" }]) : await openScripted([hold]);
+	t.after(close);
+	if (starting) {
+		assert.ok(rui.pid);
+		const first = once(rui, "exit");
+		process.kill(rui.pid, "SIGKILL");
+		assert.deepEqual(await first, [{ code: null, signal: "SIGKILL", restarting: true }]);
+		await receipt("ready", "held", t.signal);
+	}
+	const writer = await connected;
+	const child = children.at(-1);
+	assert.ok(child?.stdout);
+	assert.equal(rui.pid, starting ? undefined : child.pid);
+	const observed: (ExitEvent | "stdout closed")[] = [];
+	child.stdout.once("close", () => observed.push("stdout closed"));
+	rui.on("exit", (exit) => observed.push(exit));
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const exited = once(child, "exit");
+	child.kill("SIGTERM");
+	assert.deepEqual(await exited, [7, null]);
+	assert.deepEqual(observed, []);
+	return { rui, writer, stdout: child.stdout, observed };
+}
+
+for (const when of ["before readiness", "after readiness"] as const) {
+	test(`close joins one exit after inherited stdout drains (${when})`, { timeout: 10_000 }, async (t) => {
+		const { rui, writer, observed } = await exitWithInheritedOutput(t, when);
+		const closing = rui.close();
+		assert.equal(rui.close(), closing);
+		writer.end();
+		await closing;
+		assert.deepEqual(observed, ["stdout closed", { code: 7, signal: null, restarting: false }]);
+		assert.equal(rui.close(), closing);
+	});
+
+	test(`close keeps the inherited stdout deadline set at exit (${when})`, { timeout: 10_000 }, async (t) => {
+		const { rui, writer, stdout, observed } = await exitWithInheritedOutput(t, when);
+		t.mock.timers.tick(750);
+		const closing = rui.close();
+		await turn();
+		t.mock.timers.tick(249);
+		await turn();
+		assert.deepEqual(observed, []);
+		t.mock.timers.tick(1);
+		await turn();
+		assert.deepEqual(observed, [{ code: 7, signal: null, restarting: false }]);
+		await closing;
+		assert.equal(stdout.closed, false);
+		const drained = once(stdout, "close");
+		writer.end();
+		await drained;
+		assert.deepEqual(observed, [{ code: 7, signal: null, restarting: false }, "stdout closed"]);
+	});
+
+	test(`a final Store fence on inherited stdout reaches exit listeners during close (${when})`, { timeout: 10_000 }, async (t) => {
+		const { rui, writer, observed } = await exitWithInheritedOutput(t, when);
+		const atExit = new Promise<unknown>((resolve) => rui.once("exit", () => resolve(failureOf(info(rui)))));
+		const closing = rui.close();
+		writer.end(fenceLine.trimEnd());
+		await closing;
+		assert.deepEqual(observed, ["stdout closed", { code: 7, signal: null, restarting: false }]);
+		const failure = await atExit;
+		assert.ok(failure instanceof RuiStoreFailedError);
+		assert.ok(failure.cause instanceof RuiStartError);
+		assert.equal(failure.cause.code, "store_fenced");
+		assert.equal(await failureOf(info(rui)), failure);
+	});
+}
+
+test("a replacement's first Store fence on inherited stdout settles pending calls before close", { timeout: 10_000 }, async (t) => {
+	const { rui, writer, stdout } = await exitWithInheritedOutput(t, "before readiness");
+	const pending = failureOf(info(rui));
+	const received = once(stdout, "data");
+	writer.write(JSON.stringify({ rui_start_error: { code: "store_fenced", message: "first fence" } }) + "\n");
+	await received;
+	const closing = rui.close();
+	writer.end(fenceLine);
+	await closing;
+	const failure = await pending;
+	assert.ok(failure instanceof RuiStoreFailedError);
+	assert.ok(failure.cause instanceof RuiStartError);
+	assert.equal(failure.cause.code, "store_fenced");
+	assert.equal(failure.cause.message, "first fence");
+	assert.equal(await failureOf(info(rui)), failure);
+});
+
+for (const [code, restarting] of [["store_locked", true], ["settings_invalid", false]] as const) {
+	test(`an exit listener can close without replacing a ${code} startup failure`, { timeout: 10_000 }, async (t) => {
+		const { rui, writer, observed } = await exitWithInheritedOutput(t, "before readiness");
+		const launches = observeChildren(t);
+		const pending = failureOf(info(rui));
+		const closed = new Promise<void>((resolve) => rui.once("exit", () => resolve(rui.close())));
+		writer.end(JSON.stringify({ rui_start_error: { code, message: "startup refused" } }));
+		await closed;
+		t.mock.timers.tick(30_000);
+		assert.equal(launches.length, 0);
+		assert.deepEqual(observed, ["stdout closed", { code: 7, signal: null, restarting }]);
+		const failure = await pending;
+		assert.ok(failure instanceof RuiUnavailableError);
+		assert.ok(failure.cause instanceof RuiStartError);
+		assert.equal(failure.cause.code, code);
+	});
+}
+
+test("a replacement process error preserves the cause and still reports the child's exit", { timeout: 10_000 }, async (t) => {
+	const children = observeChildren(t);
+	const { rui, receipt, close } = await openScripted([], [{ kind: "hold_ready" }]);
+	t.after(close);
+	assert.ok(rui.pid);
+	const first = once(rui, "exit");
+	process.kill(rui.pid, "SIGKILL");
+	await first;
+	const pending = failureOf(info(rui));
+	await receipt("ready", "held", t.signal);
+	const replacement = children[1];
+	assert.ok(replacement?.pid);
+	t.after(() => { if (replacement.exitCode === null && replacement.signalCode === null) replacement.kill("SIGKILL"); });
+	const exits: ExitEvent[] = [];
+	rui.on("exit", (event) => exits.push(event));
+	const cause = new Error("child process operation failed");
+	replacement.emit("error", cause);
+	const failure = await pending;
+	assert.ok(failure instanceof RuiUnavailableError);
+	assert.ok(failure.cause instanceof RuiUnavailableError);
+	assert.equal(failure.cause.cause, cause);
+	assert.equal(replacement.signalCode, "SIGKILL");
+	assert.deepEqual(exits, [{ code: null, signal: "SIGKILL", restarting: true }]);
+});
+
+test("close from a launch observer joins the replacement even before spawn returns", { timeout: 10_000 }, async (t) => {
+	const { rui, close } = await openScripted([], []);
+	t.after(close);
+	const exits: ExitEvent[] = [];
+	rui.on("exit", (exit) => exits.push(exit));
+	const closed = new Promise<void>((resolve) => {
+		observeChildren(t, (child) => {
+			t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL"); });
+			resolve(rui.close());
+		});
+	});
+	assert.ok(rui.pid);
+	process.kill(rui.pid, "SIGKILL");
+	await closed;
+	assert.deepEqual(exits, [
+		{ code: null, signal: "SIGKILL", restarting: true },
+		{ code: 0, signal: null, restarting: false },
+	]);
+});
+
+test("a Store fence during restart still reports the replacement's exit", { timeout: 10_000 }, async (t) => {
+	const children = observeChildren(t);
+	const { hold, connected } = await inheritedOutput(t);
+	const { rui, receipt, close } = await openScripted([hold], [{ kind: "hold_ready" }, { kind: "hold_shutdown" }]);
+	t.after(close);
+	const writer = await connected;
+	const exits: ExitEvent[] = [];
+	rui.on("exit", (exit) => exits.push(exit));
+	assert.ok(rui.pid);
+	process.kill(rui.pid, "SIGTERM");
+	await receipt("ready", "held", t.signal);
+	assert.deepEqual(exits, [{ code: 7, signal: null, restarting: true }]);
+	const waiting = assert.rejects(info(rui), RuiStoreFailedError);
+	writer.end(fenceLine);
+	await waiting;
+	const replacement = children[1];
+	assert.ok(replacement);
+	replacement.kill("SIGUSR1");
+	await receipt("stdin", "closed", t.signal);
+	assert.equal(rui.pid, undefined);
+	assert.equal(rui.hostInfo, undefined);
+	const retired = once(rui, "exit", { signal: t.signal });
+	replacement.kill("SIGKILL");
+	await retired;
+	await rui.close();
+	assert.deepEqual(exits, [
+		{ code: 7, signal: null, restarting: true },
+		{ code: null, signal: "SIGKILL", restarting: false },
+	]);
+});
+
+test("close waits for the exit signal when stdin closure does not stop the Host", { timeout: 10_000 }, async (t) => {
+	const { rui, receipt, close } = await openScripted([{ kind: "hold_shutdown" }]);
+	t.after(close);
+	const exits: ExitEvent[] = [];
+	rui.on("exit", (exit) => exits.push(exit));
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const closing = rui.close();
+	try {
+		await receipt("stdin", "closed", t.signal);
+		assert.deepEqual(exits, []);
+	} finally {
+		t.mock.timers.runAll();
+	}
+	await closing;
+	assert.deepEqual(exits, [{ code: null, signal: "SIGKILL", restarting: false }]);
+});
 
 test("a crashed Host restarts and the call in flight is sent again", { skip }, async (t) => {
 	const rui = await connect(newStore());

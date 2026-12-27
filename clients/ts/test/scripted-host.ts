@@ -16,6 +16,9 @@ export type Step =
 	| { kind: "legacy_ready"; store: string }
 	| { kind: "echo" }
 	| { kind: "exit" }
+	| { kind: "hold_stdout"; socket: string }
+	| { kind: "hold_ready" }
+	| { kind: "hold_shutdown" }
 	| { kind: "exit_before_ready" }
 	| { kind: "late_fence" };
 
@@ -86,6 +89,12 @@ process.stdin.on("data", chunk => {
   const fence = steps[0]?.kind === "fence" ? steps[0].when : undefined;
   if (fence === "before_ready") return fenceAndExit();
   if (steps[0]?.kind === "exit_before_ready") return exit(1);
+  if (steps[0]?.kind === "hold_stdout") {
+    const step = steps.shift();
+    const writer = 'require("node:net").createConnection(process.argv[1]).pipe(process.stdout)';
+    require("node:child_process").spawn(process.execPath, ["-e", writer, step.socket], { stdio: ["ignore", "inherit", "inherit"] }).unref();
+    process.once("SIGTERM", () => exit(7));
+  }
   const socketPath = path.join(frame.interface.dir, "rui.sock");
   fs.rmSync(socketPath, { force: true });
   server = net.createServer(socket => {
@@ -180,6 +189,11 @@ process.stdin.on("data", chunk => {
     });
   }).listen(socketPath, () => {
     const ready = "ready instance=" + instance + " store=" + store + " socket=" + socketPath + " active_capacity=2\n";
+    if (steps[0]?.kind === "hold_ready") {
+      steps.shift();
+      process.once("SIGUSR1", () => process.stdout.write(ready));
+      return record("ready", "held");
+    }
     if (!fence || fence === "after_ready") return process.stdout.write(ready);
     steps.shift();
     const split = fence === "with_ready" ? fenceLine.length : fenceLine.indexOf("store_fenced");
@@ -187,7 +201,12 @@ process.stdin.on("data", chunk => {
     process.stdout.write(ready + fenceLine.slice(0, split));
   });
 });
-process.stdin.on("end", () => { if (!server) return exit(0); for (const socket of sockets) socket.destroy(); server.close(() => exit(0)); });
+process.stdin.on("end", () => {
+  if (!server) return exit(0);
+  if (steps[0]?.kind === "hold_shutdown") return record("stdin", "closed");
+  for (const socket of sockets) socket.destroy();
+  server.close(() => exit(0));
+});
 `;
 }
 

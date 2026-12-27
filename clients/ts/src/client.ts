@@ -36,7 +36,10 @@ export interface ClientOptions {
 	binary?: string;
 }
 
-/** Fires on every child exit, including one the client restarts from (D129). */
+/**
+ * Fires once per Host child exit. `restarting` reports the client's plan when it emits the event.
+ * An exit listener can still cancel that restart by calling `close()`.
+ */
 export interface ExitEvent {
 	code: number | null;
 	signal: NodeJS.Signals | null;
@@ -57,20 +60,30 @@ const OUTPUT_GRACE_MS = 1_000;
 const MAX_LINE_CHARS = 64 * 1024;
 const RETRYABLE_START_CODES = new Set<RuiStartError["code"]>(["store_locked", "mysql_unreachable"]);
 
-interface Exit {
-	code: number | null;
-	signal: NodeJS.Signals | null;
+type Exit = Pick<ExitEvent, "code" | "signal">;
+
+interface Retirement {
+	exit: Exit;
+	refusal: RuiStartError | undefined;
 }
 
-interface Host {
+interface Child {
 	child: ChildProcess;
-	instance: string;
-	info: HostInfo;
 	exited: Promise<Exit>;
-	exitObserved: AbortSignal;
-	outputObserved: AbortSignal;
+	retired: Promise<Retirement>;
 	fenced: Promise<RuiStartError>;
 }
+
+interface Host extends Child {
+	instance: string;
+	info: HostInfo;
+	exitObserved: AbortSignal;
+	outputObserved: AbortSignal;
+}
+
+type CurrentChild =
+	| { phase: "starting"; run: Promise<Child | undefined> }
+	| { phase: "serving" | "stopping"; run: Host; published: Promise<void> };
 
 interface Waiter {
 	resolve: (host: Host) => void;
@@ -102,8 +115,7 @@ export class Rui extends EventEmitter<{ exit: [ExitEvent] }> {
 	readonly #launch: Launch;
 	readonly #profile: Recorder | undefined;
 	readonly #runtimeDir: string;
-	#host: Host | undefined;
-	#child: ChildProcess | undefined;
+	#current: CurrentChild | undefined;
 	readonly #waiters = new Set<Waiter>();
 	readonly #exchanges = new Set<(error: Error) => void>();
 	#backoff = FIRST_RESTART_MS;
@@ -142,6 +154,7 @@ export class Rui extends EventEmitter<{ exit: [ExitEvent] }> {
 		this.#launch = launch;
 		this.#profile = profile;
 		this.#runtimeDir = runtimeDir;
+		this.#watchFence(host);
 		this.#adopt(host);
 	}
 
@@ -156,7 +169,7 @@ export class Rui extends EventEmitter<{ exit: [ExitEvent] }> {
 			const deadline = Date.now() + (options.lockWaitMs ?? DEFAULT_LOCK_WAIT_MS);
 			for (;;) {
 				try {
-					return new Rui(launch, runtimeDir, await start(launch, () => {}), profile);
+					return new Rui(launch, runtimeDir, await start(launch), profile);
 				} catch (failure) {
 					const error = failure instanceof AttemptFailed ? failure.error : (failure as Error);
 					const remaining = deadline - Date.now();
@@ -208,8 +221,12 @@ export class Rui extends EventEmitter<{ exit: [ExitEvent] }> {
 	}
 
 	/**
-	 * Stops serving app tools and closes the child's stdin. Resolves when the child exits,
-	 * bounded by the Host's 10 s shutdown (D129). Later calls fail with RuiUnavailableError.
+	 * Stops serving app tools and closes the child's stdin. A detached Host also receives SIGTERM.
+	 * If the child is still running after 15 s, the client sends SIGKILL and waits for exit.
+	 * Forced termination leaves Host cleanup unconfirmed. There is no completion deadline.
+	 * After exit the client waits up to 1 s for final stdout, even if the child never became ready.
+	 * Repeated calls share one promise. It resolves after the exit event and client cleanup.
+	 * Later requests fail with RuiUnavailableError unless the Store has failed.
 	 */
 	close(): Promise<void> {
 		this.#closing ??= this.#close();
@@ -220,23 +237,30 @@ export class Rui extends EventEmitter<{ exit: [ExitEvent] }> {
 	async #close(): Promise<void> {
 		clearTimeout(this.#restart);
 		this.#fail(new RuiUnavailableError("the Rui client is closed"));
-		const child = this.#child;
-		this.#host = undefined;
+		const current = this.#current;
+		this.#current = undefined;
 		try {
-			if (child && child.exitCode === null && child.signalCode === null) {
-				const exited = exitOf(child);
-				child.stdin?.end();
-				if (this.#launch.detached) child.kill("SIGTERM");
+			if (!current) return;
+			const run = current.phase === "starting" ? await current.run : current.run;
+			if (!run) return;
+			const { child, exited } = run;
+			if (child.exitCode === null && child.signalCode === null) {
+				if (current.phase !== "stopping") this.#requestShutdown(child);
 				const timer = setTimeout(() => child.kill("SIGKILL"), CLOSE_GRACE_MS);
-				const exit = await exitHoldingLoop(child, exited);
+				await exitHoldingLoop(child, exited);
 				clearTimeout(timer);
-				this.emit("exit", { ...exit, restarting: false });
 			}
+			await (current.phase === "starting" ? this.#publishExit(run) : current.published);
 		} finally {
 			await this.#profile?.close();
 			disposeLaunch(this.#launch);
 			await rm(this.#runtimeDir, { recursive: true, force: true });
 		}
+	}
+
+	#requestShutdown(child: ChildProcess): void {
+		child.stdin?.end();
+		if (this.#launch.detached) child.kill("SIGTERM");
 	}
 
 	call(path: string, body: string, environment?: Buffer, limits?: ReplyLimits): Promise<Buffer> {
@@ -309,6 +333,10 @@ export class Rui extends EventEmitter<{ exit: [ExitEvent] }> {
 		if (!gone || retried) throw new RuiUnavailableError("the Rui Host did not answer", { cause: error });
 	}
 
+	get #host(): Host | undefined {
+		return this.#current?.phase === "serving" ? this.#current.run : undefined;
+	}
+
 	get pid(): number | undefined {
 		return this.#host?.child.pid;
 	}
@@ -321,7 +349,8 @@ export class Rui extends EventEmitter<{ exit: [ExitEvent] }> {
 		if (this.#storeFailed) return Promise.reject(this.#storeFailed);
 		if (signal?.aborted) return Promise.reject(signal.reason);
 		if (this.#closing) return Promise.reject(new RuiUnavailableError("the Rui client is closed"));
-		if (this.#host) return Promise.resolve(this.#host);
+		const host = this.#host;
+		if (host) return Promise.resolve(host);
 		const failed = this.#dead;
 		if (failed) return Promise.reject(failed);
 		this.#restart?.ref();
@@ -340,19 +369,27 @@ export class Rui extends EventEmitter<{ exit: [ExitEvent] }> {
 		});
 	}
 
+	#watchFence(child: Child): void {
+		void child.fenced.then((cause) => this.#latchStoreFailed(cause));
+	}
+
 	#adopt(host: Host): void {
-		this.#host = host;
-		this.#child = host.child;
+		const phase = this.#storeFailed ? "stopping" : "serving";
+		this.#current = { phase, run: host, published: this.#publishExit(host) };
+		if (phase === "stopping") return this.#requestShutdown(host.child);
 		this.#backoff = FIRST_RESTART_MS;
-		void host.fenced.then((cause) => this.#latchStoreFailed(cause));
 		for (const waiter of this.#waiters) waiter.resolve(host);
-		void host.exited.then(async (exit) => {
-			await waitForObservation(host.outputObserved, OUTPUT_GRACE_MS);
-			if (this.#closing || this.#host !== host) return;
-			this.#host = undefined;
-			this.emit("exit", { ...exit, restarting: this.#storeFailed === undefined });
-			this.#scheduleRestart();
-		});
+	}
+
+	async #publishExit(child: Child): Promise<void> {
+		this.#finishAttempt(await child.retired);
+	}
+
+	#finishAttempt(outcome: Retirement | AttemptFailed): void {
+		this.#current = undefined;
+		if (outcome instanceof AttemptFailed && !this.#storeFailed) this.#rejectRestart(outcome.error);
+		if (outcome.exit) this.emit("exit", { ...outcome.exit, restarting: this.#canRestart });
+		this.#scheduleRestart();
 	}
 
 	#checkStoreFence(error: unknown): void {
@@ -473,8 +510,19 @@ export class Rui extends EventEmitter<{ exit: [ExitEvent] }> {
 		this.#openLine();
 	}
 
+	#rejectRestart(error: Error): void {
+		this.#fail(new RuiUnavailableError(`the Rui Host could not restart: ${error.message}`, { cause: error }));
+		if (error instanceof RuiUnavailableError || (error instanceof RuiStartError && RETRYABLE_START_CODES.has(error.code))) return;
+		this.#dead = new RuiUnavailableError(`the Rui Host cannot restart: ${error.message}`, { cause: error });
+		this.#stopServing.abort(this.#dead);
+	}
+
+	get #canRestart(): boolean {
+		return !this.#closing && !this.#storeFailed && !this.#dead;
+	}
+
 	#scheduleRestart(): void {
-		if (this.#closing || this.#storeFailed) return;
+		if (!this.#canRestart) return;
 		const delay = this.#backoff;
 		this.#backoff = Math.min(this.#backoff * 2, MAX_RESTART_MS);
 		this.#restart = setTimeout(() => void this.#restartNow(), delay);
@@ -482,36 +530,20 @@ export class Rui extends EventEmitter<{ exit: [ExitEvent] }> {
 	}
 
 	async #restartNow(): Promise<void> {
-		if (this.#storeFailed) return;
+		if (!this.#canRestart) return;
+		let spawned!: (child: Child | undefined) => void;
+		const run = new Promise<Child | undefined>((resolve) => (spawned = resolve));
+		this.#current = { phase: "starting", run };
 		try {
 			const host = await start(this.#launch, (child) => {
-				this.#child = child;
+				if (child) this.#watchFence(child);
+				spawned(child);
 			});
-			if (this.#closing) {
-				host.child.stdin?.end();
-				return;
-			}
-			if (this.#storeFailed) {
-				host.child.stdin?.end();
-				if (this.#launch.detached) host.child.kill("SIGTERM");
-				return;
-			}
-			this.#adopt(host);
+			if (!this.#closing) this.#adopt(host);
 		} catch (failure) {
 			if (this.#closing) return;
-			const error = failure instanceof AttemptFailed ? failure.error : (failure as Error);
-			const exit = failure instanceof AttemptFailed ? failure.exit : undefined;
-			if (error instanceof RuiStartError && error.code === "store_fenced") this.#latchStoreFailed(error);
-			const retryable = !this.#storeFailed && (
-				error instanceof RuiUnavailableError || (error instanceof RuiStartError && RETRYABLE_START_CODES.has(error.code))
-			);
-			if (exit) this.emit("exit", { ...exit, restarting: retryable });
-			if (!this.#storeFailed) {
-				this.#fail(new RuiUnavailableError(`the Rui Host could not restart: ${error.message}`, { cause: error }));
-				if (retryable) return this.#scheduleRestart();
-				this.#dead = new RuiUnavailableError(`the Rui Host cannot restart: ${error.message}`, { cause: error });
-				this.#stopServing.abort(this.#dead);
-			}
+			this.#finishAttempt(failure instanceof AttemptFailed ? failure : new AttemptFailed(failure as Error, undefined));
+			if (this.#closing || this.#canRestart) return;
 			await this.#profile?.close();
 			disposeLaunch(this.#launch);
 		}
@@ -538,7 +570,7 @@ function disposeLaunch(launch: Launch): void {
 	for (const name of Object.keys(launch.env)) delete launch.env[name];
 }
 
-async function start(launch: Launch, spawned: (child: ChildProcess) => void): Promise<Host> {
+async function start(launch: Launch, spawned?: (child: Child | undefined) => void): Promise<Host> {
 	let child: ChildProcess;
 	try {
 		child = spawn(launch.binary, ["host", "serve", "--settings", "-"], {
@@ -546,9 +578,9 @@ async function start(launch: Launch, spawned: (child: ChildProcess) => void): Pr
 			stdio: ["pipe", "pipe", "inherit"],
 		});
 	} catch (error) {
+		spawned?.(undefined);
 		throw new AttemptFailed(new RuiUnavailableError(`could not start ${launch.binary}`, { cause: error }), undefined);
 	}
-	spawned(child);
 	const receipt = Buffer.alloc(READINESS_RECEIPT_BYTES);
 	let receiptBytes = 0;
 	let readyInstance: string | undefined;
@@ -587,12 +619,25 @@ async function start(launch: Launch, spawned: (child: ChildProcess) => void): Pr
 		done();
 	}));
 	const launchError = new Promise<Error>((done) => child.once("error", done));
-	const exited = exitOf(child);
+	const exited = new Promise<Exit>((done) => child.once("exit", (code, signal) => done({ code, signal })));
 	const exitObserved = observe(exited);
 	const outputObserved = observe(outputEnded);
-	const failAttempt = async (error: Error, exit?: Exit): Promise<never> => {
+	const retired = exited.then(async (exit) => {
 		await waitForObservation(outputObserved, OUTPUT_GRACE_MS);
-		throw new AttemptFailed(refusal ?? error, exit);
+		return { exit, refusal };
+	});
+	const run = { child, exited, retired, fenced };
+	const launched = child.pid !== undefined;
+	spawned?.(launched ? run : undefined);
+	const failAttempt = async (error: Error): Promise<never> => {
+		if (!launched) throw new AttemptFailed(error, undefined);
+		if (!exitObserved.aborted) {
+			// Node: an unref'd child does not hold the event loop, which can drain while its exit is awaited.
+			child.kill("SIGKILL");
+			await exitHoldingLoop(child, exited);
+		}
+		const result = await retired;
+		throw new AttemptFailed(result.refusal ?? error, result.exit);
 	};
 	child.unref();
 	(child.stdout as Socket | null)?.unref();
@@ -616,17 +661,19 @@ async function start(launch: Launch, spawned: (child: ChildProcess) => void): Pr
 				if (error instanceof HostFenceReply && error.kind === "dispatch") {
 					await waitForObservation(exitObserved, CLOSE_GRACE_MS);
 				}
-				// Node: an unref'd child does not hold the event loop, which can drain while its exit is awaited.
-				if (!exitObserved.aborted) child.kill("SIGKILL");
-				return failAttempt(error as Error, await exitHoldingLoop(child, exited));
+				return failAttempt(error as Error);
 			});
-			if (info) return { child, instance: info.instance, info, exited, fenced, exitObserved, outputObserved };
-			await sleep(READY_POLL_MS);
+			if (info) return { ...run, instance: info.instance, info, exitObserved, outputObserved };
+			try {
+				await sleep(READY_POLL_MS, undefined, { signal: exitObserved });
+			} catch (error) {
+				if (!exitObserved.aborted) throw error;
+			}
 		}
 		if (ended instanceof Error) {
 			return await failAttempt(new RuiUnavailableError(`could not start ${launch.binary}: ${ended.message}`, { cause: ended }));
 		}
-		return await failAttempt(new RuiUnavailableError(`rui exited before it was ready (code ${ended.code}, signal ${ended.signal})`), ended);
+		return await failAttempt(new RuiUnavailableError(`rui exited before it was ready (code ${ended.code}, signal ${ended.signal})`));
 	} finally {
 		receipt.fill(0);
 	}
@@ -714,13 +761,6 @@ export function startError(line: string): RuiStartError | undefined {
 	} catch {
 	}
 	return undefined;
-}
-
-function exitOf(child: ChildProcess): Promise<Exit> {
-	if (child.exitCode !== null || child.signalCode !== null) {
-		return Promise.resolve({ code: child.exitCode, signal: child.signalCode });
-	}
-	return new Promise((done) => child.once("exit", (code, signal) => done({ code, signal })));
 }
 
 function exitHoldingLoop(child: ChildProcess, exited: Promise<Exit>): Promise<Exit> {
