@@ -868,6 +868,91 @@ func addProof(t *testing.T, planDir, proof string) {
 	}
 }
 
+func levelRequest(t *testing.T, d *driver, at int64, parts []core.Part) string {
+	t.Helper()
+	answer := make(chan core.Reply, 1)
+	d.handle(requestEvent{parts: parts, now: at, answer: answer, detail: func() string {
+		t.Error("rendered a successful request's diagnostic")
+		return ""
+	}})
+	if len(answer) != 1 {
+		t.Fatalf("no reply at %d, failure %+v", at, d.failure)
+	}
+	return (<-answer).ResponseID
+}
+
+func TestMeasuredRequestsBeforeWindowEnd(t *testing.T) {
+	type link struct {
+		received, sent, next int64
+		owed                 string
+	}
+	for _, tc := range []struct {
+		name          string
+		at, end, next int64
+		early         bool
+	}{
+		{"on time", 8e6, 1001e6, 8e6, false},
+		{"behind tick", 25e6, 40e6, 25e6, true},
+		{"at tick", 40e6, 40e6, 0, true},
+		{"ahead of tick", 45e6, 45e6, 0, true},
+	} {
+		for _, from := range []string{"message", "tool"} {
+			t.Run(from+"/"+tc.name, func(t *testing.T) {
+				d := shutdownDriver(t, true)
+				d.plan.Header.DelayLimitNs = 10e6
+				d.prof.Tools["read"] = core.Tool{Name: "read", Arguments: "{}", ResultContains: "ok"}
+				d.plan.Agents[0][0].Action = &core.Action{Kind: "read"}
+				d.plan.Agents[0] = append(d.plan.Agents[0], core.Step{Call: 1, HasFinish: true})
+				d.mach = core.NewMachine(d.plan, d.prof)
+				d.mach.Step(core.Start{Now: 1e6})
+				d.mach.Step(core.Opened{Now: 1e6})
+				d.client = &closingClient{}
+				d.handle(core.Due{Now: 1e6})
+				t.Cleanup(d.lv.window.finish)
+
+				parts := []core.Part{{Text: "p0"}}
+				want := map[string]link{"message": {sent: 1e6, next: tc.next}}
+				if from == "tool" {
+					id := levelRequest(t, d, 2e6, parts)
+					d.handle(core.ArgsWriting{ResponseID: id, Now: 3e6})
+					tm := timing{ReceivedNs: 2e6, SentNs: 3e6, DoneOutcome: "none"}
+					d.handle(replyDone{id: id, t: tm, ev: core.Sent{ResponseID: id, Now: 3e6}})
+					d.handle(trailerDone{id: id, t: tm})
+					parts = append(parts, core.Part{Result: &core.Result{CallID: id + "-call", Output: "ok"}})
+					want["message"] = link{sent: 1e6, next: 2e6}
+					tool := link{received: 2e6, sent: 3e6, next: tc.next}
+					if tc.next == 0 {
+						tool.owed = "request"
+					}
+					want[id] = tool
+				}
+				d.handle(core.Tick{Now: 40e6})
+				id := levelRequest(t, d, tc.at, parts)
+				if tc.next != 0 {
+					want[id] = link{received: tc.at, owed: "reply"}
+				}
+				d.handle(core.Tick{Now: 1100e6})
+				w := (<-d.events).(windowEvent)
+				if w.err != nil || w.msg.EndNs != tc.end || w.msg.StoppedEarly != tc.early {
+					t.Fatalf("window %+v, error %v", w.msg, w.err)
+				}
+				rows := readRows[windowRow](t, filepath.Join(d.out, w.msg.Rows))
+				got := make(map[string]link)
+				for _, row := range rows {
+					key := row.ResponseID
+					if row.Kind != nil && *row.Kind == "message" {
+						key = "message"
+					}
+					got[key] = link{row.ReceivedNs, row.SentNs, row.NextNs, row.Owed}
+				}
+				if len(rows) != len(want) || !maps.Equal(got, want) {
+					t.Errorf("saved rows %+v, want %+v", got, want)
+				}
+			})
+		}
+	}
+}
+
 func TestLevelSnapshot(t *testing.T) {
 	kind := "shell"
 	row := func(agent, turn, call int, tool bool, received, sent int64) *callRow {
