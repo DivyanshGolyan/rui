@@ -345,6 +345,7 @@ class SleepOrderingTest(unittest.TestCase):
         ):
             a, b, c, d = (pattern.format(letter) for letter in "abcd")
             sleep, quiet, other = (text, 1), ("", 0), (text.replace("10", "20"), 1)
+            crlf = (text + "\r\n", 1)
             for case, before, after, expected in (
                 ("both remain", {a: sleep, b: quiet}, {a: quiet, b: other}, 1),
                 ("source remains", {a: sleep}, {a: quiet, b: sleep}, 1),
@@ -353,6 +354,8 @@ class SleepOrderingTest(unittest.TestCase):
                 ("two sources", {a: sleep, c: sleep}, {b: sleep}, 1),
                 ("two copies", {a: sleep}, {b: sleep, c: sleep}, 1),
                 ("rename", {a: sleep}, {b: sleep}, 0),
+                ("rename with CRLF", {a: crlf}, {b: crlf}, 0),
+                ("changed line endings", {a: (text + "\n", 1)}, {b: crlf}, 1),
                 ("measured at base", {a: (text, 0)}, {b: sleep}, 0),
                 ("distinct renames", {a: sleep, c: other}, {b: sleep, d: other}, 0),
             ):
@@ -370,10 +373,13 @@ class SleepOrderingTest(unittest.TestCase):
     def test_named_sleep_requires_one_departing_and_one_new_owner(self):
         a, b, c = "tests/a.py", "tests/b.py", "tests/c.py"
         sleep, quiet = ("def scenario(): time.sleep(1)", 1), ("def scenario(): pass", 0)
+        duplicate = (sleep[0] + "\n" + quiet[0], 1)
         empty = ("", 0)
         for case, before, after, expected in (
             ("move across existing files", {a: sleep, b: empty}, {a: empty, b: sleep}, 0),
             ("source stayed", {a: sleep}, {a: quiet, b: sleep}, 1),
+            ("quiet duplicate at source", {a: duplicate}, {b: sleep}, 1),
+            ("quiet duplicate at destination", {a: sleep}, {b: duplicate}, 1),
             ("missing at base", {a: ("", 1)}, {b: sleep}, 1),
             ("destination existed", {a: sleep, b: quiet}, {b: sleep}, 1),
             ("two sources", {a: sleep, c: sleep}, {b: sleep}, 1),
@@ -381,6 +387,43 @@ class SleepOrderingTest(unittest.TestCase):
         ):
             with self.subTest(case=case):
                 self.assert_sleep_move("scenario", before, after, expected)
+
+    def test_python_moves_follow_the_declaration_charged_for_the_sleep(self):
+        a, b, c, d = (f"tests/{letter}.py" for letter in "abcd")
+        empty = ("", 0)
+        guarded = "if linux:\n    def scenario(): time.sleep(1)"
+        for name, text in (
+            ("scenario", guarded),
+            ("Case.run", "if linux:\n    class Case:\n        async def run(self): time.sleep(1)"),
+            ("outer.run", "def outer():\n    class Local:\n        def run(self): time.sleep(1)"),
+        ):
+            sleep, quiet = (text, 1), (text.replace("time.sleep(1)", "pass"), 0)
+            with self.subTest(owner=name):
+                self.assert_sleep_move(name, {a: sleep, b: empty}, {a: empty, b: sleep}, 0)
+                self.assert_sleep_move(name, {a: sleep}, {a: quiet, b: sleep}, 1)
+                self.assert_sleep_move(name, {a: sleep, b: quiet}, {b: sleep}, 1)
+
+        direct = ("def scenario(): time.sleep(1)", 1)
+        self.assert_sleep_move("scenario", {a: (guarded, 1), c: direct}, {b: (guarded, 1), d: direct}, 1)
+
+    def test_move_uniqueness_counts_declarations_separately_from_calls(self):
+        for suffix, single, first, second in (
+            ("zig", 'test "checks" { io.sleep(1); io.sleep(2); }',
+             'const A = struct { test "checks" { io.sleep(1); } };',
+             'const B = struct { test "checks" { io.sleep(2); } };'),
+            ("py", "def checks():\n    def peer(): time.sleep(1)\n    time.sleep(2)",
+             "def checks(): time.sleep(1)", "def checks(): time.sleep(2)"),
+        ):
+            a, b = f"tests/a.{suffix}", f"tests/b.{suffix}"
+            one, two = (single, 2), (first + "\n" + second, 2)
+            for case, before, after, expected in (
+                ("move", {a: one}, {b: one}, 0),
+                ("unchanged", {a: two}, {a: two}, 0),
+                ("combine", {a: two}, {b: one}, 1),
+                ("split", {a: one}, {b: two}, 1),
+            ):
+                with self.subTest(language=suffix, case=case):
+                    self.assert_sleep_move("checks", before, after, expected)
 
     def test_a_moved_test_keeps_only_its_own_allowance(self):
         t = 'test "t" { io.sleep(1); io.sleep(2); }'
