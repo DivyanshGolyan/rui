@@ -181,8 +181,9 @@ fn anytypeTypes(arena: Allocator, sources: *const Sources, items: *const Items.I
         for (0..tree.nodes.len) |ni| {
             const node = nodeAt(ni);
             const call = tree.fullCall(&buffer, node) orelse continue;
-            is_callee[@backingInt(call.ast.fn_expr)] = true;
-            const name = calleeName(tree, call.ast.fn_expr) orelse continue;
+            const called = syntax.ungroup(tree, call.ast.fn_expr);
+            is_callee[@backingInt(called)] = true;
+            const name = tree.tokenSlice(syntax.calleeToken(tree, called) orelse continue);
             if (!names.contains(name)) continue;
             const holder = bodies.holder(file_id, tree.firstToken(node)) orelse continue;
             const scope = items.get(holder).parent orelse holder;
@@ -202,8 +203,7 @@ fn anytypeTypes(arena: Allocator, sources: *const Sources, items: *const Items.I
         for (0..tree.nodes.len) |ni| {
             const node = nodeAt(ni);
             if (callees[fi][ni]) continue;
-            if (tree.nodeTag(node) != .identifier and tree.nodeTag(node) != .field_access) continue;
-            const name = calleeName(tree, node) orelse continue;
+            const name = tree.tokenSlice(syntax.calleeToken(tree, node) orelse continue);
             if (!names.contains(name)) continue;
             const scope = if (bodies.holder(file_id, tree.firstToken(node))) |holder| items.get(holder).parent orelse holder else items.files[fi];
             const item = Names.resolvePath(items, sources, scope, file_id, node) orelse continue;
@@ -246,14 +246,6 @@ fn anytypeTypes(arena: Allocator, sources: *const Sources, items: *const Items.I
         list.* = types;
     }
     return out;
-}
-
-fn calleeName(tree: *const Ast, node: Ast.Node.Index) ?[]const u8 {
-    return switch (tree.nodeTag(node)) {
-        .identifier => tree.tokenSlice(tree.nodeMainToken(node)),
-        .field_access => tree.tokenSlice(tree.nodeData(node).node_and_token[1]),
-        else => null,
-    };
 }
 
 fn receiverShift(items: *const Items.Items, sources: *const Sources, scope: ItemId, file: FileId, fn_expr: Ast.Node.Index, callee: ItemId) usize {
@@ -440,18 +432,12 @@ const Pass = struct {
             if (self.expected.get(node)) |t| changed = (try self.setExpected(call.ast.fn_expr, t)) or changed;
         }
         const callee = Infer.calleeOf(at.locals, self.items, self.sources, at.scope, self.file, call.ast.fn_expr, self.resultOf(node)) orelse return changed;
-        const offset = self.receiverOffset(at, call.ast.fn_expr, callee);
+        const offset = receiverShift(self.items, self.sources, at.scope, self.file, call.ast.fn_expr, callee);
         for (call.ast.params, 0..) |arg, i| {
             const t = paramType(self.items, self.sources, callee, i + offset) orelse continue;
             changed = (try self.setExpected(arg, t)) or changed;
         }
         return changed;
-    }
-
-    fn receiverOffset(self: *const Pass, at: Here, fn_expr: Ast.Node.Index, callee: ItemId) usize {
-        if (self.ast.nodeTag(fn_expr) != .field_access or !self.items.get(callee).takesSelf()) return 0;
-        const base = self.ast.nodeData(fn_expr).node_and_token[0];
-        return if (Names.isValueReceiver(self.items, self.sources, at.scope, self.file, base)) 1 else 0;
     }
 
     fn expectFields(self: *Pass, at: Here, node: Ast.Node.Index) Allocator.Error!bool {

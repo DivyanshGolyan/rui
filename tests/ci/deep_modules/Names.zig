@@ -37,7 +37,7 @@ pub fn localAliases(arena: Allocator, ast: *const Ast) Allocator.Error![]const L
         for (statements) |statement| {
             const decl = ast.fullVarDecl(statement) orelse continue;
             if (ast.tokenTag(decl.ast.mut_token) != .keyword_const or decl.ast.type_node.unwrap() != null) continue;
-            const init = decl.ast.init_node.unwrap() orelse continue;
+            const init = syntax.ungroup(ast, decl.ast.init_node.unwrap() orelse continue);
             if (!syntax.isAlias(ast, init)) continue;
             try found.append(arena, .{ .name = ast.tokenSlice(decl.ast.mut_token + 1), .token = decl.ast.mut_token, .last = ast.lastToken(block), .init = init });
         }
@@ -89,8 +89,9 @@ pub fn resolveToLastAlias(items: *const Items.Items, sources: *const Sources, sc
     return found;
 }
 
-fn resolveOneHop(items: *const Items.Items, sources: *const Sources, scope: ItemId, file: FileId, node: Ast.Node.Index, hops: u32) ?ItemId {
+fn resolveOneHop(items: *const Items.Items, sources: *const Sources, scope: ItemId, file: FileId, expression: Ast.Node.Index, hops: u32) ?ItemId {
     const ast = &sources.files[@backingInt(file)].ast;
+    const node = syntax.ungroup(ast, expression);
     return switch (ast.nodeTag(node)) {
         .identifier => {
             const token = ast.nodeMainToken(node);
@@ -127,8 +128,9 @@ fn settle(items: *const Items.Items, sources: *const Sources, found: ItemId, hop
     return resolveAlias(items, sources, found, hops);
 }
 
-fn resolveNode(items: *const Items.Items, sources: *const Sources, scope: ItemId, file: FileId, node: Ast.Node.Index, hops: u32) ?ItemId {
+fn resolveNode(items: *const Items.Items, sources: *const Sources, scope: ItemId, file: FileId, expression: Ast.Node.Index, hops: u32) ?ItemId {
     const ast = &sources.files[@backingInt(file)].ast;
+    const node = syntax.ungroup(ast, expression);
     switch (ast.nodeTag(node)) {
         .identifier => {
             const token = ast.nodeMainToken(node);

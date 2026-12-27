@@ -155,7 +155,8 @@ const Walker = struct {
     fn variable(self: *Walker, ctx: Ctx, owner: ItemId, node: Ast.Node.Index) Allocator.Error!void {
         const decl = ctx.ast.fullVarDecl(node) orelse return;
         const name = ctx.ast.tokenSlice(decl.ast.mut_token + 1);
-        if (decl.ast.init_node.unwrap()) |value| {
+        if (decl.ast.init_node.unwrap()) |init| {
+            const value = syntax.ungroup(ctx.ast, init);
             var container_buffer: [2]Ast.Node.Index = undefined;
             if (syntax.containerIn(ctx.ast, &container_buffer, value)) |found| {
                 _ = try self.container(ctx, name, owner, node, value, found.members, found.is_struct);
@@ -203,13 +204,13 @@ fn receiverOf(ast: *const Ast, items: *const Items, owner_id: ItemId, decl: Ast.
     const proto = ast.fullFnProto(&buffer, syntax.protoNode(ast, decl)) orelse return .none;
     var params = proto.iterate(ast);
     const first = params.next() orelse return .none;
-    const type_node = first.type_expr orelse return .none;
+    const type_node = syntax.ungroup(ast, first.type_expr orelse return .none);
     const owner = items.get(owner_id).*;
     var target = type_node;
     var mode: Receiver = .value;
     if (ast.fullPtrType(type_node)) |pointer| {
         if (pointer.size != .one) return .none;
-        target = pointer.ast.child_type;
+        target = syntax.ungroup(ast, pointer.ast.child_type);
         mode = if (pointer.const_token != null) .const_pointer else .pointer;
     }
     if (syntax.isBuiltinNamed(ast, target, "@This")) return mode;
@@ -238,6 +239,7 @@ const thing_source =
     \\    name: []const u8,
     \\    opt: ?u32,
     \\    arr: [4]u8,
+    \\    grouped: ([4](u8)),
     \\    flag: bool,
     \\    ptr: *u8,
     \\    kind: Kind,
@@ -283,6 +285,7 @@ const thing_rows = [_]Row{
     .{ .path = "Holder.name", .kind = .field, .plain = .data },
     .{ .path = "Holder.opt", .kind = .field, .plain = .data },
     .{ .path = "Holder.arr", .kind = .field, .plain = .data },
+    .{ .path = "Holder.grouped", .kind = .field, .plain = .data },
     .{ .path = "Holder.flag", .kind = .field, .plain = .scalar },
     .{ .path = "Holder.ptr", .kind = .field },
     .{ .path = "Holder.kind", .kind = .field },

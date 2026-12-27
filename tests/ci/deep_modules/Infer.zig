@@ -148,7 +148,7 @@ const Env = struct {
     fn headIsLocal(env: Env, node: Ast.Node.Index) bool {
         const tree = env.ast();
         var head = node;
-        while (tree.nodeTag(head) == .field_access) head = tree.nodeData(head).node_and_token[0];
+        while (tree.nodeTag(head) == .field_access) head = syntax.ungroup(tree, tree.nodeData(head).node_and_token[0]);
         if (tree.nodeTag(head) != .identifier) return false;
         return env.locals.get(tree.tokenSlice(tree.nodeMainToken(head))) != null;
     }
@@ -181,25 +181,21 @@ const Env = struct {
         return Types.returnType(env.items, env.sources, function);
     }
 
-    fn callee(env: Env, node: Ast.Node.Index, result: TypeRef) ?ItemId {
+    fn callee(env: Env, expression: Ast.Node.Index, result: TypeRef) ?ItemId {
         const tree = env.ast();
-        switch (tree.nodeTag(node)) {
-            .identifier => {
-                if (env.locals.get(tree.tokenSlice(tree.nodeMainToken(node))) != null) return null;
-                const item = Names.resolvePath(env.items, env.sources, env.scope, env.file, node) orelse return null;
-                return Values.asFunction(env.items, item);
-            },
+        const name = syntax.ungroup(tree, expression);
+        if (syntax.calleeToken(tree, name) != null and !env.headIsLocal(name)) {
+            if (Names.resolvePath(env.items, env.sources, env.scope, env.file, name)) |item| return Values.asFunction(env.items, item);
+        }
+        switch (tree.nodeTag(expression)) {
             .field_access => {
-                const base, const name_token = tree.nodeData(node).node_and_token;
-                if (!env.headIsLocal(node)) {
-                    if (Names.resolvePath(env.items, env.sources, env.scope, env.file, node)) |item| return Values.asFunction(env.items, item);
-                }
+                const base, const name_token = tree.nodeData(expression).node_and_token;
                 const owner = Values.instanceOwner(env.value(base, Types.unknown)) orelse return null;
                 return Values.method(env.items, owner, tree.tokenSlice(name_token));
             },
             .enum_literal => {
                 const owner = Values.literalOwner(result) orelse return null;
-                return Values.method(env.items, owner, tree.tokenSlice(tree.nodeMainToken(node)));
+                return Values.method(env.items, owner, tree.tokenSlice(tree.nodeMainToken(expression)));
             },
             else => return null,
         }

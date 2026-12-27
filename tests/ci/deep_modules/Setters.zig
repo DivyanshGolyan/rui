@@ -99,8 +99,8 @@ fn isTarget(sources: *const Sources, items: *const Items.Items, branched: std.Au
 fn isStateType(sources: *const Sources, items: *const Items.Items, field: ItemId) bool {
     const item = items.get(field);
     const ast = &sources.files[@backingInt(item.file)].ast;
-    var node = item.type_expr orelse return false;
-    while (ast.nodeTag(node) == .optional_type) node = ast.nodeData(node).node;
+    var node = syntax.ungroup(ast, item.type_expr orelse return false);
+    while (ast.nodeTag(node) == .optional_type) node = syntax.ungroup(ast, ast.nodeData(node).node);
     if (syntax.isEnumOrUnion(ast, node)) return true;
     const t = Types.fieldType(items, sources, field);
     for (t.layers.slice()) |layer| {
@@ -110,7 +110,8 @@ fn isStateType(sources: *const Sources, items: *const Items.Items, field: ItemId
     if (container.kind != .type) return false;
     const container_ast = &sources.files[@backingInt(container.file)].ast;
     const decl = container_ast.fullVarDecl(container.decl) orelse return false;
-    return syntax.isEnumOrUnion(container_ast, decl.ast.init_node.unwrap() orelse return false);
+    const value = syntax.ungroup(container_ast, decl.ast.init_node.unwrap() orelse return false);
+    return syntax.isEnumOrUnion(container_ast, value);
 }
 
 fn isFlag(items: *const Items.Items, field: ItemId) bool {
