@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 import re
 
-from report_issue import COMMAND, SCRIPT, failure_causes, untimed
+from report_issue import failure_evidence, untimed
 from strict_paths import strict
 
 LIST = Path(__file__).with_name("quarantine.json")
@@ -41,8 +41,11 @@ def problems(listed, root):
             found.append(f"{name} names {entry['path']}, which does not exist")
         if strict([entry["path"]]) or NEVER.search(entry["path"]) or NEVER.search(subject(entry["signature"])):
             found.append(f"{name} is a Store, recovery or upgrade test, which always fails for real")
-        if entry["path"].startswith("tests/integration/") and not entry["signature"].startswith(entry["path"] + ": "):
-            found.append(f"{name}: a fixture's signature starts with its path, as report_issue.py names it")
+        if entry["path"].startswith("tests/integration/"):
+            path, _, detail = entry["signature"].partition(": ")
+            line, _, exception = detail.rpartition(" raised ")
+            if path != entry["path"] or not line.strip() or not exception.strip():
+                found.append(f"{name}: a fixture's signature needs its path, raising line and exception")
         if not (isinstance(entry["issue"], int) and entry["issue"] > 0):
             found.append(f"{name} needs its tracking issue's number")
         if not (isinstance(entry["owner"], str) and OWNER.fullmatch(entry["owner"])):
@@ -64,16 +67,22 @@ def today():
 def listed(output, flakes, day, cases):
     log = untimed(output)
     active = {flake["signature"]: flake for flake in flakes if flake["added"] <= day <= flake["expires"]}
-    paths = {flake["path"] for flake in active.values()}
-    commands = COMMAND.findall(log)
     summary = SUMMARY.search(log)
-    if not active or not commands or not summary or int(summary[1]) != len(commands):
+    if not active or not summary:
         return []
-    for command in commands:
-        script = SCRIPT.search(command)
-        if "check.sh" not in command and not (script and script[0] in paths):
+    evidence = failure_evidence(log, cases)
+    if evidence.standalone or evidence.other or len(evidence.commands) != int(summary[1]):
+        return []
+    matched = {}
+    for command in evidence.commands:
+        if not command.fixtures:
             return []
-    causes = failure_causes(log, cases, keep_unexplained=True)
-    if not causes or any(cause.signature not in active for cause in causes):
-        return []
-    return [active[cause.signature] for cause in causes]
+        for fixture in command.fixtures:
+            if not fixture.assertion or (command.first_script and command.first_script != fixture.path):
+                return []
+            signature = fixture.assertion.signature
+            entry = active.get(signature)
+            if not entry or entry["path"] != fixture.path:
+                return []
+            matched[signature] = entry
+    return list(matched.values())

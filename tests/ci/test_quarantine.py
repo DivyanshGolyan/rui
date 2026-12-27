@@ -152,7 +152,8 @@ class ListedTest(unittest.TestCase):
                           ("two cases in one wrapper", both + WRAPPER + WRAPPER),
                           ("only passed cases", FLAKY_RUN + "read-image passed: exit=0\n" + WRAPPER),
                           ("unknown case", FLAKY_RUN + "unknown failed: exit=1\n" + WRAPPER),
-                          ("record outside a wrapper", FLAKY_RUN + WRAPPER + image)):
+                          ("record outside a wrapper", FLAKY_RUN + WRAPPER + image),
+                          ("record after a complete batch", FLAKY_RUN + image + WRAPPER + image)):
             with self.subTest(name):
                 self.assertEqual(listed(log + summary(2), flakes=flakes), [])
         self.assertEqual(listed(both + WRAPPER + summary(1), flakes=flakes), flakes[1:])
@@ -163,6 +164,24 @@ class ListedTest(unittest.TestCase):
         self.assertEqual(listed(repeated + summary(2), flakes=flakes), [assertion_entry(IMAGE)])
         self.assertEqual(listed(repeated + summary(1), flakes=flakes), [])
         self.assertEqual(listed(repeated + summary(3), flakes=flakes), [])
+
+    def test_a_failed_command_must_name_the_listed_script_or_the_check_driver(self):
+        for command in (f"tests/integration/host_process.py exec python3 {CODEX}",
+                        "tests/integration/subdir/../codex_h2_integration.py"):
+            with self.subTest(command):
+                log = FLAKY_RUN.replace(f"failed command: python3 /home/runner/work/rui/rui/{CODEX}",
+                                        f"failed command: python3 {command}")
+                self.assertEqual(listed(log + summary(1)), [])
+        unrelated = WRAPPER.replace("check.sh", "othercheck.sh")
+        self.assertEqual(listed(failed_case("read-image", IMAGE) + unrelated + summary(1),
+                                flakes=[assertion_entry(IMAGE)]), [])
+
+    def test_an_exception_without_a_raising_line_cannot_be_listed(self):
+        log = (f'Traceback (most recent call last):\n  File "/w/{IMAGE}", line 2, in main\nAssertionError\n'
+               f'error: process exited with code 1\nfailed command: python3 {IMAGE} ./rui\n')
+        incomplete = dict(FLAKE, path=IMAGE, signature=f"{IMAGE}:  raised AssertionError")
+        self.assertEqual(listed(log + summary(1), flakes=[incomplete]), [])
+        self.assertNotEqual(quarantine.problems([incomplete], ROOT), [])
 
     def test_listing_fallback_text_cannot_explain_a_failed_command_or_case(self):
         direct = f"error: process exited with code 1\nfailed command: python3 {IMAGE} ./rui\n"

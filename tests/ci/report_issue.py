@@ -63,6 +63,7 @@ RECORD = re.compile(r"^([a-z0-9-]+) (passed|failed): exit=\d+.*$", re.M)
 # before it marks the step failed.
 COMMAND = re.compile(r"^error: process (?:exited with code \d+|terminated with signal \w+)(?: \(expected exited with code 0\))?\n"
                      r"failed command: (.+)$", re.M)
+CHECK_SH = re.compile(r"""(?:^|[/\s'"])check\.sh(?=$|[\s'"])""")
 SCRIPT = re.compile(r"tests/integration/[\w./-]+\.py")
 LAUNCHER = "tests/integration/host_process.py"
 LAUNCHED = re.compile(r"tests/integration/host_process\.py (\S+) (?:\w+=\S+ )*(?:env )?(?:\w+=\S+ )*(\S+)")
@@ -220,47 +221,90 @@ def case_output(log, records, index):
     return after, log[records[index - 1].end():record.start()]
 
 
-def fixture_cause(path, spans):
+@dataclass(frozen=True)
+class FixtureFailure:
+    path: str | None
+    assertion: Cause | None
+    case: str = ""
+
+    def report(self):
+        return self.assertion or Cause(f"{self.path or self.case}: exit without a parsed traceback",
+                                       [self.path] if self.path else [])
+
+
+def fixture_failure(path, spans, case=""):
+    if not path:
+        return FixtureFailure(None, None, case)
     for span in spans:
-        if raised := raising_line(list(tracebacks(span)), path):
+        if raised := raising_line(tracebacks(span), path):
             code, error = raised
-            return Cause(f"{path}: {code} raised {error.split(':', 1)[0]}", [path], error)
-    return None
+            exception = error.split(":", 1)[0]
+            if code.strip() and exception.strip():
+                return FixtureFailure(path, Cause(f"{path}: {code} raised {exception}", [path], error))
+    return FixtureFailure(path, None, case)
 
 
-def fixture_command_cause(command, output):
-    scripts = [script for script in SCRIPT.findall(command) if fixture_path(script) != LAUNCHER]
-    if scripts and (path := fixture_path(scripts[0])):
-        return fixture_cause(path, (output,)) or Cause(f"{path}: exit without a parsed traceback", [path])
-    return None
-
-
-def failure_causes(log, cases, keep_unexplained=False):
-    log = untimed(log)
-    found, unparsed = [], []
-    records = list(RECORD.finditer(log))
+def case_failures(output, records, cases):
     for index, record in enumerate(records):
         name, verdict = record.groups()
         if verdict != "failed":
             continue
         path = cases.get(name)
-        after, before = case_output(log, records, index)
+        after, before = case_output(output, records, index)
         neighbour = cases.get(records[index - 1][1]) if index else None
         spans = (after,) if neighbour == path else (after, before)
-        cause = fixture_cause(path, spans) if path else None
-        if cause:
-            found.append(cause)
+        yield fixture_failure(path, spans, name)
+
+
+def direct_fixture(command, output):
+    scripts = SCRIPT.findall(command)
+    for script in scripts:
+        path = fixture_path(script)
+        if path != LAUNCHER:
+            return scripts[0], fixture_failure(path, (output,)) if path else None
+    return None, None
+
+
+def command_outputs(log):
+    start = 0
+    for marker in FAILED_COMMAND.finditer(log):
+        if failed := COMMAND.search(log, start, marker.end()):
+            yield failed[1], log[start:failed.start()]
         else:
-            unparsed.append(Cause(f"{path or name}: exit without a parsed traceback", [path] if path else []))
-    for command in COMMAND.finditer(log):
-        if "check.sh" in command[1]:
+            yield None, log[start:marker.start()]
+        start = marker.end()
+    yield None, log[start:]
+
+
+@dataclass(frozen=True)
+class FailedCommand:
+    first_script: str | None
+    fixtures: list[FixtureFailure]
+
+
+@dataclass(frozen=True)
+class FailureEvidence:
+    commands: list[FailedCommand]
+    standalone: list[FixtureFailure]
+    other: list[Cause]
+
+
+def failure_evidence(log, cases):
+    commands, standalone, found = [], [], []
+    for command, output in command_outputs(log):
+        records = list(RECORD.finditer(output))
+        failures = list(case_failures(output, records, cases))
+        if command and CHECK_SH.search(command):
+            commands.append(FailedCommand(None, failures))
             continue
-        output = log[step_start(log, command.start()):command.start()]
-        scripts = [script for script in SCRIPT.findall(command[1]) if fixture_path(script) != LAUNCHER]
-        if scripts:
-            if cause := fixture_command_cause(command[1], output):
-                found.append(cause)
-        elif launched := LAUNCHED.search(command[1]):
+        standalone.extend(failures)
+        if not command:
+            continue
+        if records:
+            output = output[records[-1].end():]
+        script, failure = direct_fixture(command, output)
+        commands.append(FailedCommand(script, [failure] if failure else []))
+        if not script and (launched := LAUNCHED.search(command)):
             nodes = [Cause(f"node test '{failure[2]}' failed", [failure[3]]) for failure in NODE_FAIL.finditer(output)]
             found += nodes or [Cause(f"{LAUNCHER} {launched[1]} {launched[2]}: exit without a parsed failure")]
     for end in ZIG_COMPILE_END.finditer(log):
@@ -270,7 +314,9 @@ def failure_causes(log, cases, keep_unexplained=False):
     for group in STEP_GROUP.finditer(log):
         output = group["output"]
         if not COMMAND.search(output) and not RECORD.search(output):
-            if cause := fixture_command_cause(group["command"], output):
+            _, failure = direct_fixture(group["command"], output)
+            if failure:
+                cause = failure.report()
                 cause.steps = [group["name"]]
                 found.append(cause)
     for crash in ZIG_CRASH.finditer(log):
@@ -295,7 +341,16 @@ def failure_causes(log, cases, keep_unexplained=False):
         detail = "\n".join(f"{path}: {kind}" for path, kind in problems[:5])
         found.append(Cause("whitespace check (git diff --check) failed", paths[:WHITESPACE_PATHS],
                            f"{len(problems)} problems in {len(paths)} files, first:\n{detail}"))
-    found += [cause for cause in unparsed if keep_unexplained or cause.paths or not found]
+    return FailureEvidence(commands, standalone, found)
+
+
+def failure_causes(log, cases, keep_unexplained=False):
+    evidence = failure_evidence(untimed(log), cases)
+    failures = evidence.standalone + [fixture for command in evidence.commands for fixture in command.fixtures]
+    found = [fixture.assertion for fixture in failures if fixture.assertion]
+    found += evidence.other
+    found += [fixture.report() for fixture in failures
+              if not fixture.assertion and (keep_unexplained or fixture.path or not found)]
     unique = {}
     for cause in found:
         kept = unique.setdefault((cause.signature, cause.zig_binary), cause)
