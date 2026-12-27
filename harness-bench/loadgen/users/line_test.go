@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -164,8 +165,65 @@ func closingLine(t *testing.T, agents ...int) (*line, net.Conn) {
 	conn, peer := net.Pipe()
 	t.Cleanup(func() { peer.Close() })
 	c := &line{conn: conn, opening: map[int]bool{}, opened: agents, pending: map[key]*waiting{}, wdone: make(chan struct{}), rdone: make(chan struct{})}
+	c.turns = map[key]turnState{}
 	c.cond = sync.NewCond(&c.mu)
 	return c, peer
+}
+
+func TestSettlementDuringWriteFailure(t *testing.T) {
+	c, peer := closingLine(t, 0, 1, 2)
+	started, resume := make(chan struct{}), make(chan struct{})
+	got := make(chan Settlement, 4)
+	c.settled = func(s Settlement) {
+		if s.Agent == 0 {
+			close(started)
+			<-resume
+		}
+		got <- s
+	}
+	go c.read()
+	go c.write()
+	submitted := make(chan Outcome, 1)
+	submit := func(agent int) { c.Submit(agent, 0, "go", func(o Outcome) { submitted <- o }) }
+	dec := json.NewDecoder(peer)
+	for a := range 2 {
+		submit(a)
+		var w wire
+		if err := dec.Decode(&w); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.WriteString(peer, answer(w, nil)); err != nil {
+			t.Fatal(err)
+		}
+		if o := recvOutcome(t, submitted); o.Err != "" || o.Agent != a {
+			t.Fatal(o)
+		}
+	}
+	if _, err := io.WriteString(peer, `{"type":"settled","agent":0,"turn":0,"status":"done"}
+{"type":"settled","agent":1,"turn":0,"status":"done"}
+`); err != nil {
+		t.Fatal(err)
+	}
+	<-started
+	peer.Close()
+	submit(2)
+	rejected := recvOutcome(t, submitted)
+	close(resume)
+	if err := c.Close(); err == nil || rejected.Err == "" || rejected.Agent != 2 {
+		t.Fatalf("Close = %v, submit = %+v", err, rejected)
+	}
+	close(got)
+	var agents []int
+	for s := range got {
+		if s.Err != "" && (s.Agent != 1 || !strings.Contains(s.Err, "never settled")) {
+			t.Errorf("unexpected settlement %+v", s)
+		}
+		agents = append(agents, s.Agent)
+	}
+	slices.Sort(agents)
+	if !slices.Equal(agents, []int{0, 1}) {
+		t.Errorf("settled agents %v, want 0 and 1 once each", agents)
+	}
 }
 
 func TestCloseRequiresAllLinesWritten(t *testing.T) {
@@ -431,19 +489,17 @@ func TestHostClosingSocketFailsPendingSubmits(t *testing.T) {
 	waitEnded(t, log)
 }
 
-func scriptedHost(t *testing.T, afterSubmit ...string) string {
+func scriptedHost(t *testing.T, reply func(wire) string) (string, <-chan struct{}) {
 	t.Helper()
 	sock := filepath.Join(t.TempDir(), "users.sock")
 	ln, err := net.Listen("unix", sock)
 	if err != nil {
 		t.Fatal(err)
 	}
-	done := make(chan struct{})
-	t.Cleanup(func() {
-		close(done)
-		ln.Close()
-	})
+	ended := make(chan struct{})
+	t.Cleanup(func() { ln.Close() })
 	go func() {
+		defer close(ended)
 		conn, err := ln.Accept()
 		if err != nil {
 			return
@@ -457,19 +513,13 @@ func scriptedHost(t *testing.T, afterSubmit ...string) string {
 			}
 			switch w.Type {
 			case "open":
-				conn.Write([]byte(answer(w, nil)))
+				io.WriteString(conn, answer(w, nil))
 			case "submit":
-				for _, line := range afterSubmit {
-					conn.Write([]byte(line + "\n"))
-				}
-				if len(afterSubmit) == 0 {
-					return
-				}
+				io.WriteString(conn, reply(w))
 			}
 		}
-		<-done
 	}()
-	return sock
+	return sock, ended
 }
 
 func TestSettled(t *testing.T) {
@@ -490,7 +540,7 @@ func TestSettled(t *testing.T) {
 		{"before accepted", []string{done}, []string{"harness settled turn 0 of agent 0 before accepting it"}},
 		{"twice", []string{accepted, done, done}, []string{"", "harness settled turn 0 of agent 0 twice"}},
 		{"never submitted", []string{accepted, `{"type":"settled","agent":0,"turn":7,"status":"done"}`},
-			[]string{"harness settled turn 7 of agent 0, which was not submitted"}},
+			[]string{"harness settled turn 7 of agent 0, which was not submitted", "turn 0 of agent 0 never settled"}},
 		{"unknown status", []string{accepted, `{"type":"settled","agent":0,"turn":0}`},
 			[]string{`harness settled turn 0 of agent 0 with unknown status ""`}},
 		{"socket lost while unsettled", []string{accepted, "not json"}, []string{"turn 0 of agent 0 never settled"}},
@@ -498,11 +548,11 @@ func TestSettled(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			got := make(chan Settlement, 8)
-			c, err := DialLine(scriptedHost(t, tt.lines...), func(s Settlement) { got <- s })
+			sock, ended := scriptedHost(t, func(wire) string { return strings.Join(tt.lines, "\n") + "\n" })
+			c, err := DialLine(sock, func(s Settlement) { got <- s })
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer c.Close()
 			if err := c.Open(0, 1); err != nil {
 				t.Fatal(err)
 			}
@@ -517,12 +567,97 @@ func TestSettled(t *testing.T) {
 					t.Fatal("no settlement within 5 s")
 				}
 			}
+			failed := tt.errs[len(tt.errs)-1] != ""
+			if failed {
+				<-ended
+			}
+			if err := c.Close(); (err != nil) != failed {
+				t.Errorf("Close = %v, want failure %t", err, failed)
+			}
+			close(got)
+			for extra := range got {
+				t.Errorf("extra settlement %+v", extra)
+			}
+		})
+	}
+}
+
+func TestSettlementHistory(t *testing.T) {
+	const turns = 64
+	for _, tt := range []struct {
+		name, last, diagnostic string
+		missing                []int
+	}{
+		{"close", "", "", []int{0}},
+		{"earlier turn", `{"type":"settled","agent":0,"turn":0,"status":"done"}`, "settled turn 0 of agent 0 twice", []int{0, 1}},
+		{"future turn", `{"type":"settled","agent":0,"turn":65,"status":"done"}`, "turn 65 of agent 0, which was not submitted", []int{0, 1}},
+		{"failed", `{"type":"settled","agent":1,"turn":64,"status":"failed","reason":"offline"}`, "as failed: offline", []int{0}},
+		{"unknown", `{"type":"settled","agent":1,"turn":64,"status":"other"}`, `unknown status "other"`, []int{0}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			sock, ended := scriptedHost(t, func(w wire) string {
+				reply := answer(w, nil)
+				if w.Turn < turns {
+					return reply + fmt.Sprintf(`{"type":"settled","agent":%d,"turn":%d,"status":"done"}`+"\n", w.Agent, w.Turn)
+				}
+				if w.Agent == 1 {
+					return reply + tt.last + "\n"
+				}
+				return reply
+			})
+			got := make(chan Settlement, 8)
+			c, err := DialLine(sock, func(s Settlement) { got <- s })
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := c.Open(0, 2); err != nil {
+				t.Fatal(err)
+			}
+			accepted := make(chan Outcome, 1)
+			submit := func(a, n int) {
+				c.Submit(a, n, "go", func(o Outcome) { accepted <- o })
+				if o := recvOutcome(t, accepted); o.Err != "" || o.Agent != a || o.Turn != n {
+					t.Fatal(o)
+				}
+			}
+			for n := range turns {
+				for a := range 2 {
+					submit(a, n)
+					if s := <-got; s.Agent != a || s.Turn != n || s.Err != "" || s.At == 0 {
+						t.Fatalf("settlement %+v, want agent %d turn %d done", s, a, n)
+					}
+				}
+			}
+			submit(0, turns)
+			if tt.last != "" {
+				submit(1, turns)
+				<-ended
+				if s := <-got; s.At == 0 || !strings.Contains(s.Err, tt.diagnostic) {
+					t.Fatalf("settlement %+v, want %q", s, tt.diagnostic)
+				}
+			}
+			if err := c.Close(); (err != nil) != (tt.last != "") {
+				t.Errorf("Close = %v", err)
+			}
+			close(got)
+			var missing []int
+			for s := range got {
+				if s.Turn != turns || s.At != 0 || !strings.Contains(s.Err, "never settled") {
+					t.Errorf("unexpected settlement %+v", s)
+				}
+				missing = append(missing, s.Agent)
+			}
+			slices.Sort(missing)
+			if !slices.Equal(missing, tt.missing) {
+				t.Errorf("agents with missing settlements %v, want %v", missing, tt.missing)
+			}
 		})
 	}
 }
 
 func TestSettledIsUnknownWithoutSettlement(t *testing.T) {
-	c := dial(t, scriptedHost(t, `{"type":"settled","agent":0,"turn":0,"status":"done"}`))
+	sock, _ := scriptedHost(t, func(wire) string { return `{"type":"settled","agent":0,"turn":0,"status":"done"}` + "\n" })
+	c := dial(t, sock)
 	defer c.Close()
 	if err := c.Open(0, 1); err != nil {
 		t.Fatal(err)
