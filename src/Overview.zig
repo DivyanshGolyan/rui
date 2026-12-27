@@ -5812,9 +5812,11 @@ test "Overview wheel keeps the drawn chats when a held Archived reply inserts a 
     try archivedPrepend(.on_indicator);
     try archivedPrepend(.after_motion);
     try archivedPrepend(.after_leave);
+    try archivedPrepend(.draw_then_leave);
+    try archivedPrepend(.draw_then_motion);
 }
 
-fn archivedPrepend(reply: enum { after_draw, before_draw, on_indicator, after_motion, after_leave }) !void {
+fn archivedPrepend(reply: enum { after_draw, before_draw, on_indicator, after_motion, after_leave, draw_then_leave, draw_then_motion }) !void {
     errdefer std.debug.print("reply order: {s}\n", .{@tagName(reply)});
     const rig = try WheelArchive.open();
     defer rig.close();
@@ -5834,7 +5836,11 @@ fn archivedPrepend(reply: enum { after_draw, before_draw, on_indicator, after_mo
     try overview.dispatch(.all);
     try rig.answered();
     try Wheel.turn(rig, .wheel_down, 1, if (reply == .on_indicator) 10 else 4, if (reply == .after_motion) 10 else null);
-    if (reply == .after_leave) {
+    if (reply == .draw_then_leave or reply == .draw_then_motion) {
+        try Wheel.expectChat(rig, "x00156");
+        if (reply == .draw_then_motion) try Wheel.turn(rig, .wheel_down, 0, 4, 10);
+    }
+    if (reply == .after_leave or reply == .draw_then_leave) {
         var ctx = rig.context();
         defer ctx.cmds.deinit(std.testing.allocator);
         try overview.app_sessions.widget().handleEvent(&ctx, .mouse_leave);
