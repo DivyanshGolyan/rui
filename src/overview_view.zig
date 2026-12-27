@@ -1610,11 +1610,6 @@ pub const Row = struct {
         return self.state.asOf(now_ms).since();
     }
 
-    fn supersedeMembership(self: *Row, reference: Reference, version: Token) void {
-        const read = self.read_version orelse return;
-        if (std.mem.eql(u8, &self.reference, &reference) and std.mem.eql(u8, &read.instance, &version.instance) and read.generation < version.generation) self.membership_superseded = true;
-    }
-
     fn active(self: *const Row) bool {
         return self.hasMembership() and self.archive_state != .archived;
     }
@@ -1790,8 +1785,11 @@ const Multi = struct {
             return self == .archive or self == .stop;
         }
     };
-    roster: std.AutoHashMapUnmanaged(Reference, Member) = .empty,
-    staged: std.ArrayList(struct { ref: Reference, member: Member }) = .empty,
+    const Membership = struct { generation: u64, member: Member };
+    const Roster = std.AutoHashMapUnmanaged(Reference, Membership);
+    roster_instance: ?[16]u8 = null,
+    roster: Roster = .empty,
+    staged: Roster = .empty,
     marked: std.AutoHashMapUnmanaged(Reference, Marked) = .empty,
     anchor: ?Reference = null,
     selection: Batch = .{},
@@ -1847,7 +1845,7 @@ const Multi = struct {
 
     fn stage(self: *Multi, gpa: Allocator, row: *const Row, changes: bool) !void {
         if (!row.active() and (!changes or !self.roster.contains(row.reference))) return;
-        try self.staged.append(gpa, .{ .ref = row.reference, .member = .of(row) });
+        try self.staged.put(gpa, row.reference, .{ .generation = row.read_version.?.generation, .member = .of(row) });
     }
 
     fn rangeAnchor(self: *const Multi, from: Selection) ?Reference {
@@ -1882,26 +1880,39 @@ const Multi = struct {
 
 fn commitRoster(gpa: Allocator, state: *const State, delta: Delta) !void {
     if (delta == .not_modified) return;
-    if (delta == .full) state.multi.roster.clearRetainingCapacity();
-    for (state.multi.staged.items) |item| {
+    if (delta == .full) {
+        state.multi.roster.clearRetainingCapacity();
+        state.multi.roster_instance = state.read_instance;
+    }
+    var staged = state.multi.staged.iterator();
+    while (staged.next()) |entry| {
+        const ref = entry.key_ptr.*;
+        const item = entry.value_ptr.*;
         if (item.member.archive == .archived) {
-            _ = state.multi.roster.remove(item.ref);
-        } else try state.multi.roster.put(gpa, item.ref, item.member);
+            _ = state.multi.roster.remove(ref);
+        } else try state.multi.roster.put(gpa, ref, item);
     }
     try pruneMarks(gpa, state, .unlisted);
 }
 
 fn visualParent(state: *const State, ref: Reference) ?Reference {
-    const member = state.selectionMember(ref) orelse return null;
-    return if (member.pinned or onCreatorCycle(state, ref)) null else member.creator;
+    const parent = if (state.listedIndex(ref)) |index| listed: {
+        const at = state.nodes.items[index].parent orelse return null;
+        break :listed state.rows.items[at].reference;
+    } else unloaded: {
+        const member = (state.multi.roster.get(ref) orelse return null).member;
+        if (member.pinned) return null;
+        break :unloaded member.creator orelse return null;
+    };
+    return if (onCreatorCycle(state, ref, parent)) null else parent;
 }
 
-fn onCreatorCycle(state: *const State, ref: Reference) bool {
-    var cursor = ref;
+fn onCreatorCycle(state: *const State, ref: Reference, creator: Reference) bool {
+    var cursor = creator;
     for (0..state.multi.roster.count()) |_| {
+        if (std.meta.eql(cursor, ref)) return true;
         const member = state.selectionMember(cursor) orelse return false;
         cursor = member.creator orelse return false;
-        if (std.meta.eql(cursor, ref)) return true;
     }
     return false;
 }
@@ -2338,9 +2349,17 @@ pub const State = struct {
         return self.multi.marked.contains(ref);
     }
 
+    fn listedIndex(self: *const State, ref: Reference) ?u32 {
+        const index = lookup(self.by_reference.items, ref) orelse return null;
+        return if (self.rows.items[index].listed) index else null;
+    }
+
     fn selectionMember(self: *const State, ref: Reference) ?Multi.Member {
-        if (self.find(ref)) |row| if (row.listed) return if (row.active()) .of(row) else null;
-        return self.multi.roster.get(ref);
+        if (self.listedIndex(ref)) |index| {
+            const row = &self.rows.items[index];
+            return if (row.active()) .of(row) else null;
+        }
+        return (self.multi.roster.get(ref) orelse return null).member;
     }
 
     pub fn wheelSource(self: *const State) WheelSource {
@@ -2506,7 +2525,7 @@ pub const State = struct {
     }
 
     fn walked(self: *State, event: WalkEvent, effects: *Effects) WalkEffect {
-        self.multi.staged.clearRetainingCapacity();
+        if (self.multi.staged.count() != 0) self.multi.staged.clearRetainingCapacity();
         if (self.walk.shown != 0) self.presentation_revision +%= 1;
         const effect = self.walk.apply(event);
         if (effect.became_stale) self.presentation_revision +%= 1;
@@ -3960,6 +3979,21 @@ fn namesArchived(rows: []const Listed, reference: Reference) bool {
     return false;
 }
 
+fn acceptArchivedMembership(state: *State, ref: Reference, version: Token) bool {
+    const multi = state.multi;
+    if (multi.roster.get(ref)) |current| {
+        if (std.meta.eql(multi.roster_instance, state.read_instance) and current.generation >= version.generation) return false;
+        _ = multi.roster.remove(ref);
+    }
+    if (multi.staged.get(ref)) |staged| {
+        if (staged.generation < version.generation) _ = multi.staged.remove(ref);
+    }
+    for (state.walk.pending.items) |*row| {
+        if (std.meta.eql(row.reference, ref) and row.read_version.?.generation < version.generation) row.membership_superseded = true;
+    }
+    return true;
+}
+
 fn placeArchived(gpa: Allocator, state: *State, read: ArchivedRead, page: ArchivedPage) error{OutOfMemory}!void {
     const selected_ref = if (state.cursor.selected == .session) state.cursor.selected.session else null;
     const selected_key = if (selected_ref) |reference| if (state.find(reference)) |row| row.archive_seq else null else null;
@@ -3984,7 +4018,7 @@ fn placeArchived(gpa: Allocator, state: *State, read: ArchivedRead, page: Archiv
         row.listed = false;
     }
     for (page.rows) |listed| {
-        for (state.walk.pending.items) |*staged| staged.supersedeMembership(listed.reference, page.since);
+        if (!acceptArchivedMembership(state, listed.reference, page.since)) continue;
         var incoming = try pendingRow(state, listed);
         incoming.read_version = null;
         if (lookup(state.by_reference.items, listed.reference)) |index| {
@@ -9865,7 +9899,7 @@ test "SUI-132 overview removal clears activation and arrows re-enter current row
     var effects: Effects = .{};
     try changeArchiveView(&views, .archived, &effects);
     const read = effects.slice()[0].read_archived;
-    _ = try step(&views, .{ .archived = .{ .read = read, .page = .{ .since = testToken(0), .rows = &.{archived}, .first = archived.archive_seq, .last = archived.archive_seq, .more_above = false, .more_below = false } } });
+    _ = try step(&views, .{ .archived = .{ .read = read, .page = .{ .since = testToken(2), .rows = &.{archived}, .first = archived.archive_seq, .last = archived.archive_seq, .more_above = false, .more_below = false } } });
     try std.testing.expect(views.find(archived.reference) != null);
     try std.testing.expect(views.cursor.selected == .new_session);
 
@@ -9879,7 +9913,7 @@ test "SUI-132 overview removal clears activation and arrows re-enter current row
     readArchived(&views, &reanchor_effects, .head);
     const reanchor = reanchor_effects.slice()[0].read_archived;
     try std.testing.expect(reanchor.from == .head);
-    _ = try step(&views, .{ .archived = .{ .read = reanchor, .page = .{ .since = testToken(0), .rows = &.{newer}, .first = 20, .last = 20, .more_above = false, .more_below = true } } });
+    _ = try step(&views, .{ .archived = .{ .read = reanchor, .page = .{ .since = testToken(3), .rows = &.{newer}, .first = 20, .last = 20, .more_above = false, .more_below = true } } });
     try std.testing.expectEqualStrings(&archived.reference, &views.cursor.selected.session);
     try std.testing.expect(views.find(archived.reference) != null);
 
@@ -9899,7 +9933,7 @@ test "SUI-132 overview removal clears activation and arrows re-enter current row
     try std.testing.expect(next_page.items[0].read_archived.from == .below);
     try std.testing.expectEqual(@as(u64, 20), next_page.items[0].read_archived.from.below);
     const below_read = next_page.items[0].read_archived;
-    _ = try step(&views, .{ .archived = .{ .read = below_read, .page = .{ .since = testToken(0), .rows = &.{ middle, tail }, .first = 14, .last = 11, .more_above = false, .more_below = false } } });
+    _ = try step(&views, .{ .archived = .{ .read = below_read, .page = .{ .since = testToken(3), .rows = &.{ middle, tail }, .first = 14, .last = 11, .more_above = false, .more_below = false } } });
     try std.testing.expect(views.cursor.selected == .none);
     try std.testing.expectEqualStrings("aaaaaa", &views.conversing.?);
     try expectEffects(&.{}, try submit(&views));
@@ -15143,6 +15177,147 @@ test "Settings and Sign-in may save defaults only while the overview is here and
         if (case.left) _ = try step(&state, .leave);
         try std.testing.expectEqual(case.admits, admitsDefaultsEdit(&state));
     }
+}
+
+test "SUI-138 folded Stop and Archive spare a visible grandchild after its creator leaves the Archived window" {
+    var host: [200]Listed = undefined;
+    try fillRoster(&host);
+    for (&host, 0..) |*row, i| {
+        row.archive_state = .archived;
+        row.archive_seq = host.len - i;
+    }
+    const root = session("a1b2c3", .{ .working = ago(1) }, .{ .label = "Parent", .descendant_count = 2 });
+    const child = session(&host[1].reference, .{ .working = ago(2) }, .{ .creator = root.reference, .descendant_count = 1 });
+    const leaf = session("k7m2qx", .{ .working = ago(3) }, .{ .label = "Leaf", .creator = child.reference });
+    const Case = enum { loaded, trimmed, committed, newer_walk, newer_commit, restored };
+    for (std.enums.values(Case)) |case| for ([_]Action{ .bulk_stop, .bulk_archive }) |action| {
+        errdefer std.debug.print("{s} {s}\n", .{ @tagName(case), @tagName(action) });
+        var state = try opened(&.{ root, child, leaf });
+        defer testRelease(&state);
+        state.size = .{ .width = 80, .height = 10 };
+        const committed = case == .committed or case == .newer_commit;
+        const newer = case == .newer_walk or case == .newer_commit;
+        var active = child;
+        active.read_version = testToken(if (newer) 12 else 10);
+        _ = try testWalk(&state);
+        _ = try step(&state, .{ .list = .{ .page = .{ .rows = &.{active}, .answer = null } } });
+        if (committed) _ = try respond(&state, .changed, testToken(10), &.{});
+
+        const read = try expectArchivedHead(try step(&state, .{ .clicked = .{ .target = .archived } }));
+        var buffer: [archived_page_rows]Listed = undefined;
+        var page = hostPage(&host, .head, &buffer);
+        page.since = testToken(11);
+        _ = try step(&state, .{ .archived = .{ .read = read, .page = page } });
+        if (!committed) _ = try respond(&state, .changed, testToken(10), &.{});
+        try std.testing.expectEqual(if (newer) ArchiveState.active else .archived, state.find(child.reference).?.archive_state);
+        if (case != .loaded) {
+            var top = host[0].reference;
+            for (0..40) |_| _ = try wheelRows(&state, &host, &top, true);
+            try std.testing.expectEqual(newer, state.find(child.reference) != null);
+        }
+        _ = try step(&state, .{ .clicked = .{ .target = .sessions } });
+        if (case == .restored) _ = try refresh(&state, .changed, testToken(12), &.{child});
+        _ = try press(&state, .next);
+        _ = try press(&state, .collapse_tree);
+        _ = try press(&state, .toggle_row);
+        const linked = newer or case == .restored;
+        try expectOrder(&state, if (linked) &.{"Parent"} else &.{ "Parent", "Leaf" });
+        try std.testing.expect(state.marked(root.reference) and !state.marked(leaf.reference));
+        const expected: []const Reference = if (linked) &.{ leaf.reference, child.reference, root.reference } else &.{root.reference};
+        try expectFoldedRequests(&state, action, expected);
+    };
+}
+
+test "SUI-138 folded Stop and Archive reach a restored chat's child only when the fold hides it" {
+    const parent = session("a1b2c3", .{ .working = ago(1) }, .{ .label = "Parent" });
+    const middle = session("b4n8wd", .{ .stopped = .{ .since = test_now_s - 3, .cause = .stop } }, .{ .label = "Middle", .creator = parent.reference, .descendant_count = 1 });
+    const leaf = session("k7m2qx", .{ .working = ago(2) }, .{ .label = "Leaf", .creator = middle.reference });
+    var archived = middle;
+    archived.archive_state = .archived;
+    archived.archive_seq = 10;
+    var parent_with_middle = parent;
+    parent_with_middle.descendant_count = 2;
+
+    const rows = try std.testing.allocator.alloc(Listed, max_rows);
+    defer std.testing.allocator.free(rows);
+    rows[0] = parent;
+    rows[1] = leaf;
+    for (rows[2..], 0..) |*row, i| {
+        var ref: Reference = undefined;
+        _ = try std.fmt.bufPrint(&ref, "r{d:0>5}", .{i});
+        row.* = session(&ref, .{ .approval = ago(10 + i) }, .{});
+    }
+    for ([_]usize{ 2, max_rows }) |count| for ([_]Action{ .bulk_stop, .bulk_archive }) |action| {
+        errdefer std.debug.print("{d} active chats, {s}\n", .{ count + 1, @tagName(action) });
+        var state = try opened(rows[0..count]);
+        defer testRelease(&state);
+        const read = try expectArchivedHead(try step(&state, .{ .clicked = .{ .target = .archived } }));
+        _ = try step(&state, .{ .archived = .{ .read = read, .page = .{
+            .since = testToken(2),
+            .rows = &.{archived},
+            .first = 10,
+            .last = 10,
+            .more_above = false,
+            .more_below = false,
+        } } });
+        try expectOrder(&state, &.{"Middle"});
+        _ = try step(&state, .{ .clicked = .{ .target = .sessions } });
+        _ = try refresh(&state, .changed, testToken(3), &.{ parent_with_middle, middle });
+        if (count == 2) try expectOrder(&state, &.{ "Parent", "Middle", "Leaf" });
+        _ = try press(&state, .next);
+        _ = try press(&state, .collapse_tree);
+        _ = try press(&state, .toggle_row);
+        try std.testing.expect(state.marked(parent.reference) and !state.marked(leaf.reference));
+        if (count == max_rows) {
+            try std.testing.expectEqual(0, lineOfReference(&state, parent.reference));
+            try std.testing.expectEqual(1, lineOfReference(&state, leaf.reference));
+            try expectFoldedRequests(&state, action, if (action == .bulk_stop) &.{parent.reference} else &.{ middle.reference, parent.reference });
+        } else {
+            try expectOrder(&state, &.{"Parent"});
+            try expectFoldedRequests(&state, action, if (action == .bulk_stop) &.{ leaf.reference, parent.reference } else &.{ leaf.reference, middle.reference, parent.reference });
+        }
+    };
+}
+
+test "SUI-138 folded actions spare creator cycle peers across the active window limit" {
+    const rows = try std.testing.allocator.alloc(Listed, max_rows + 1);
+    defer std.testing.allocator.free(rows);
+    try fillRoster(rows);
+    const parent = rows[0].reference;
+    const child = rows[1].reference;
+    const missing = rows[max_rows].reference;
+    rows[0] = session(&parent, .{ .working = ago(1) }, .{ .creator = missing, .descendant_count = 2 });
+    rows[1] = session(&child, .{ .working = ago(2) }, .{ .creator = parent, .descendant_count = 2 });
+    rows[max_rows].creator = child;
+    for ([_]Action{ .bulk_stop, .bulk_archive }) |action| {
+        var state = try opened(rows);
+        defer testRelease(&state);
+        try std.testing.expect(state.find(missing) == null);
+        state.cursor.selected = .{ .session = parent };
+        _ = try press(&state, .collapse_tree);
+        _ = try press(&state, .toggle_row);
+        try expectFoldedRequests(&state, action, &.{parent});
+    }
+}
+
+fn expectFoldedRequests(state: *State, action: Action, expected: []const Reference) !void {
+    var effects = try press(state, action);
+    for (expected) |ref| {
+        var issued: Effects = .{};
+        for (effects.slice()) |effect| if (effect == .stop or effect == .archive) {
+            issued.add(effect);
+        };
+        if (action == .bulk_stop) {
+            try expectEffects(&.{.{ .stop = ref }}, issued);
+            effects = try step(state, .{ .stop = .{ .reference = ref, .outcome = .stopped } });
+        } else {
+            const request: ArchiveRequest = .{ .reference = ref };
+            try expectEffects(&.{.{ .archive = request }}, issued);
+            effects = try step(state, .{ .archive = .{ .request = request, .outcome = .{ .requested = .completed } } });
+        }
+    }
+    try std.testing.expect(!hasEffect(effects, .stop) and !hasEffect(effects, .archive));
+    try std.testing.expect(!state.hasMarks());
 }
 
 test "SUI-138 Archived membership follows whichever Host read is newer, the window's or the walk's" {
