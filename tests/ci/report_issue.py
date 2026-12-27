@@ -449,11 +449,24 @@ def job_log(repository, job_id):
         time.sleep(delay)
 
 
+def action_rows(path, key):
+    pages = json.loads(gh("api", "--paginate", "--slurp", path))
+    rows = [row for page in pages for row in page[key]]
+    if (not pages or any(page.get("total_count") != len(rows) for page in pages)
+            or len({row["id"] for row in rows}) != len(rows)):
+        raise ValueError(f"incomplete {key} from {path}")
+    return rows
+
+
 def run_jobs(repository, run_id, attempt=None):
     suffix = f"/attempts/{attempt}" if attempt is not None else ""
-    pages = json.loads(gh("api", "--paginate", "--slurp",
-                          f"repos/{repository}/actions/runs/{run_id}{suffix}/jobs?per_page=100"))
-    return [job for page in pages for job in page["jobs"]]
+    path = f"repos/{repository}/actions/runs/{run_id}{suffix}/jobs?per_page=100"
+    jobs = action_rows(path, "jobs")
+    if attempt is not None:
+        run_id, attempt = int(run_id), int(attempt)
+        if any(job.get("run_id", run_id) != run_id or job.get("run_attempt", attempt) != attempt for job in jobs):
+            raise ValueError(f"jobs from another run or attempt in {path}")
+    return jobs
 
 
 def failed_steps(job):

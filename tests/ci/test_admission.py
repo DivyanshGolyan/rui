@@ -1313,6 +1313,31 @@ class JobGraphTest(unittest.TestCase):
         self.assertIn("github.event_name != 'pull_request' || !github.event.pull_request.draft", job(workflow, 'plan'))
         return jobs_running(workflow, output, event, root_result='skipped' if draft else 'success')
 
+    def test_selected_checks_only_supersede_pushes_to_the_same_pr(self):
+        from types import SimpleNamespace
+        group = re.search(r'(?m)^concurrency:\n  group: (.*)\n  cancel-in-progress: true$', CHECK.read_text())[1]
+
+        def key(number=None, sha='a', base='main', promotion=False, compile_only=False):
+            head = SimpleNamespace(sha=sha, repo=SimpleNamespace(full_name='o/r' if number else ''),
+                                   ref='topic' if number else '')
+            pull = SimpleNamespace(number=number, head=head, base=SimpleNamespace(ref=base))
+            github = SimpleNamespace(event=SimpleNamespace(pull_request=pull), repository='o/r', sha=sha,
+                                     event_name='pull_request' if number else 'workflow_dispatch',
+                                     ref_name=f'{number}/merge' if number else 'main',
+                                     workflow='Promote' if promotion else 'Selected checks')
+            inputs = SimpleNamespace(promotion=promotion, compile_only=compile_only)
+
+            def render(match):
+                expression = translate(match[1], 'plan', {}, {}, {})
+                return str(eval(expression, {'__builtins__': {}, 'github': github, 'inputs': inputs, 'format': str.format}))
+            return re.sub(r'\$\{\{ (.*?) \}\}', render, group).casefold()
+
+        self.assertNotEqual(key(5), key(6, base='stable'))
+        self.assertEqual(key(5), key(5, sha='b'))
+        self.assertEqual(key(), 'selected-workflow_dispatch-o/r-main')
+        self.assertEqual(key(promotion=True), 'selected-workflow_dispatch-o/r-main-promotion-promote')
+        self.assertEqual(key(compile_only=True), 'selected-workflow_dispatch-o/r-main-compile')
+
     def test_a_pull_request_push_runs_only_the_linux_part_and_admission(self):
         macos = {'macos_build', 'macos_suites', 'macos', 'linux'}
         with PlanFixture() as fixture:
