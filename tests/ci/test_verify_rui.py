@@ -1754,12 +1754,29 @@ while True:
                     self.assertIsNotNone(failure(state, f" ○ 9xt4vy  now {divider} chat"))
                     self.assertIsNone(failure(state, f" ○ New chat  now {divider} chat"))
 
+    @contextlib.contextmanager
+    def pinned_recipe(self, raw, **hooks):
+        with tempfile.TemporaryDirectory() as temp, contextlib.chdir(temp):
+            root = Path.cwd()
+            script = root / SCRIPT.relative_to(SCRIPT.parents[4])
+            script.parent.mkdir(parents=True)
+            script.with_name("frames.json").write_bytes(raw)
+            subprocess.check_call(["git", "init", "-q"])
+            subprocess.check_call(["git", "add", "."])
+            subprocess.check_call(["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false",
+                                   "commit", "-qm", "recipe"])
+            head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+            tree = subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], text=True).strip()
+            build = {"source": str(root), "tree": tree, "screen_library": "/test/library"}
+            with self.frame_commands(root, {"HERE": script, "load_build": lambda _: build, **hooks}):
+                yield head
+
     def test_approval_guards_reject_raw_ids_in_file_and_revision_recipes(self):
         from terminal_screen import DIVIDER_GLYPHS
         failure = self.helper["frame_row_failure"]
         path = SCRIPT.with_name("frames.json")
-        with patch("subprocess.check_output", return_value=path.read_bytes()):
-            revision = self.helper["revision_scenario"]("a" * 40, None)
+        with self.pinned_recipe(path.read_bytes()) as head:
+            revision = self.helper["revision_scenario"](head, None)
         for source, scenario in (("file", self.helper["load_scenario"](path)), ("revision", revision)):
             states = {s["name"]: s for s in scenario["states"]}
             for name in ("timer-approval", "read-image-approval"):
@@ -1773,8 +1790,10 @@ while True:
             "name": "example", "open": "overview", "steps": [],
             "expect_regex": ["^{rule}+{divider}$", "^\u007bdivider}$", "^{r\u0075le}$"]
         }]}"""
-        head, base = "a" * 40, "b" * 40
-        main = self.helper["main"]
+
+        def allocate(args, *_):
+            run = types.SimpleNamespace(meta={"sha": args.sha}, evidence=Path(args.out), cleanup_failed=False)
+            return contextlib.nullcontext((run, None))
 
         def capture(_args, run, _build, out, state, records, **_kwargs):
             size, = state["sizes"]
@@ -1782,24 +1801,14 @@ while True:
             records.append(self.helper["frame_capture"](run, frame, out, state, size, None))
             return not records[-1]["ok"]
 
-        def git(argv, **kwargs):
-            if argv[1] == "rev-parse":
-                return argv[-1].split("^")[0]
-            return recipe if kwargs.get("text") else recipe.encode()
-
-        for command in (["frames", head], ["frames", head, "--before", base], ["shots", head]):
-            with self.subTest(command=command), tempfile.TemporaryDirectory() as temp:
-                root = Path(temp)
-                out = root / "out"
-                run = types.SimpleNamespace(meta={"sha": head}, evidence=root, cleanup_failed=False)
-                hooks = {"frame_run": lambda *_: contextlib.nullcontext((run, None)), "frame_state": capture,
-                         "load_build": lambda _: {"screen_library": "/test/library", "tree": "tree", "source": temp}}
-                with patch.dict(main.__globals__, hooks), patch.dict(os.environ), contextlib.redirect_stdout(io.StringIO()), \
-                        patch("subprocess.check_output", side_effect=git):
-                    main([*command, "--out", str(out), "--no-png"])
-                for folder in (out / "before", out / "after") if "--before" in command else (out,):
-                    record, = json.loads((folder / "frames.json").read_text())
-                    self.assertTrue(record["ok"], record["reason"])
+        with self.pinned_recipe(recipe.encode(), frame_run=allocate, frame_state=capture) as head:
+            for command in (["frames", head], ["frames", head, "--before", head], ["shots", head]):
+                with self.subTest(command=command), tempfile.TemporaryDirectory() as temp, contextlib.redirect_stdout(io.StringIO()):
+                    self.helper["main"]([*command, "--out", temp, "--no-png"])
+                    out = Path(temp)
+                    for folder in (out / "before", out / "after") if "--before" in command else (out,):
+                        record, = json.loads((folder / "frames.json").read_text())
+                        self.assertTrue(record["ok"], record["reason"])
 
     def test_empty_chat_roundtrips_and_current_chat_labels_exclude_raw_ids(self):
         scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
@@ -2222,16 +2231,20 @@ while True:
             with self.subTest(label):
                 self.assertEqual(source(build, scenario), expected)
 
+    @contextlib.contextmanager
+    def frame_commands(self, root, hooks):
+        replacements = {"CACHE": root, "load_build": lambda _sha: {"screen_library": "/test/library"}, **hooks}
+        with patch.dict(self.helper["cmd_frames"].__globals__, replacements), patch.dict(os.environ), \
+                patch("time.sleep", side_effect=AssertionError("frames must not sleep to settle")):
+            yield
+
     def run_frames_command(self, root, scenario, hooks, *, out=None, jobs=1, only=None, sizes=None):
-        command = self.helper["cmd_frames"]
         source = root / "scenario.json"
         source.write_text(scenario if isinstance(scenario, str) else json.dumps(scenario))
         args = types.SimpleNamespace(sha="a" * 40, scenario=str(source), only=only, sizes=sizes,
                                      out=out, jobs=jobs, no_png=True, keep=False, record=False)
-        replacements = {"CACHE": root, "load_build": lambda _sha: {"screen_library": "/test/library"}, **hooks}
-        with patch.dict(command.__globals__, replacements), patch.dict(os.environ), \
-                patch("time.sleep", side_effect=AssertionError("frames must not sleep to settle")):
-            command(args)
+        with self.frame_commands(root, hooks):
+            self.helper["cmd_frames"](args)
 
     def committed_terminal(self, initial, size):
         class Terminal(self.helper["FrameTerminal"]):
