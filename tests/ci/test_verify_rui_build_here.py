@@ -46,6 +46,8 @@ if '--prefix' in sys.argv:
     lib = pathlib.Path(sys.argv[sys.argv.index('--prefix') + 1]) / 'lib'
     lib.mkdir(parents=True, exist_ok=True)
     (lib / 'screen.so').write_text('screen')
+    (lib.parent / 'bin').mkdir(exist_ok=True)
+    (lib.parent / 'bin/rui-verify-render').write_text('renderer')
 out = pathlib.Path('zig-out/bin')
 out.mkdir(parents=True, exist_ok=True)
 (out / 'rui').write_text('binary')
@@ -292,10 +294,16 @@ class BuildHereTests(unittest.TestCase):
     def test_screen_cache_upgrade_and_source_change(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo, tmp, env = setup(Path(tmp))
-            build(repo, env)
+            stale = repo / 'zig-out/bin/rui-verify-render'
+            stale.parent.mkdir(parents=True)
+            stale.write_text('earlier build')
+            self.assertNotIn(stale.name, json.loads(build(repo, env).stdout)['files_sha256'])
             result = subprocess.run([sys.executable, str(SCRIPT), 'build', '--here'],
                                     cwd=repo, env=env, text=True, capture_output=True, check=True)
-            self.assertTrue(Path(json.loads(result.stdout)['screen_library']).is_file())
+            record = json.loads(result.stdout)
+            self.assertTrue(Path(record['screen_library']).is_file())
+            self.assertEqual(Path(record['binary']).with_name(stale.name).read_text(), 'renderer')
+            self.assertIn(stale.name, record['files_sha256'])
             self.assertIn('screen-emulator', (tmp / 'calls').read_text())
         with tempfile.TemporaryDirectory() as tmp:
             repo, tmp, env = setup(Path(tmp))

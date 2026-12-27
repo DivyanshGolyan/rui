@@ -44,8 +44,9 @@ HERE = pathlib.Path(__file__).resolve()
 if len(HERE.parents) > 4 and (HERE.parents[4] / "tests/integration/terminal_screen.py").is_file():
     sys.path.insert(0, str(HERE.parents[4] / "tests/integration"))
     from terminal_screen import (CELL_PIXELS, DIVIDER_GLYPHS, DIVIDER_PATTERN, PANE_COLUMN, PLACEHOLDER, RULE_GLYPHS,
-                                 RULE_PATTERN, Frame, active_composer, box_rule, cell_width, composer_box, composer_row_text,
-                                 footer_text, overview_selected, pane_content, screen_text, split_pane_row)
+                                 RULE_PATTERN, BOX_TEXT_INSET, ComposerBox, Frame, active_composer, box_rule, cell_spans, cell_width,
+                                 composer_box, composer_row_text, footer_text, overview_selected, screen_rows, screen_text,
+                                 split_pane_row)
 REPO_URL = "https://github.com/DivyanshGolyan/rui.git"
 FRAME_MODEL = "gpt-6.1-sol"
 
@@ -313,7 +314,10 @@ def cmd_build(args):
     bin_dir = build / "bin"
     if bin_dir.exists():
         shutil.rmtree(bin_dir)
-    shutil.copytree(source / "zig-out/bin", bin_dir, symlinks=False)
+    shutil.copytree(source / "zig-out/bin", bin_dir, symlinks=False, ignore=shutil.ignore_patterns("rui-verify-render"))
+    renderer = build / "screen/bin/rui-verify-render"
+    if not args.no_screen and renderer.is_file():
+        shutil.copy2(renderer, bin_dir)
     files = {p.name: sha256(p) for p in sorted(bin_dir.iterdir())}
     record = {"sha": sha, "tree": tree, "release_tag": tag, "source": str(source), "binary": str(bin_dir / "rui"),
               "screen_library": str(screen_library) if screen_library else None,
@@ -803,7 +807,8 @@ def tap_main(args):
     def commit(screen, x, y):
         record = {"t_ns": now_ns(), "gen": capture.generation, "cursor": [x, y], "visible": capture.frame.visible,
                   "out_offset": offset["out"], "screen": screen}
-        if PLACEHOLDER in screen and composer_row(screen, (x, y)) == PLACEHOLDER:
+        record["spans"] = cell_spans(capture.frame.cells)
+        if PLACEHOLDER in screen:
             record["placeholder"] = capture.draft("", 0)
         frames.write(json.dumps(record, ensure_ascii=False) + "\n")
         frames.flush()
@@ -1163,13 +1168,18 @@ def cmd_new(args):
                                  "--model", model, "--reasoning-effort", "low")
         if configured.returncode != 0:
             die(f"configure fixture defaults failed: {configured.stderr}")
-    for index in range(args.seed):
+    if args.seed:
+        seed_history(run, run.sid("demo"), args.seed)
+    print(root)
+
+
+def seed_history(run, session, count):
+    for index in range(count):
         text = f"Seed history message {index + 1}: " + "lorem ipsum dolor sit amet " * 12
-        result = run.rui_cmd("session", "send", "--store", run.store, "--session", run.sid("demo"), input=text)
+        result = run.rui_cmd("session", "send", "--store", run.store, "--session", session, input=text)
         if result.returncode != 0:
             die(f"seed send failed: {result.stderr}")
-        wait_request(run, json.loads(result.stdout)["context"]["key"], run.sid("demo"))
-    print(root)
+        wait_request(run, json.loads(result.stdout)["context"]["key"], session)
 
 
 def macos_version():
@@ -1241,6 +1251,9 @@ def cmd_doctor(args):
     build = load_build(run.meta["sha"])
     check("binary matches pinned build", run.rui.exists() and sha256(run.rui) == build["files_sha256"]["rui"] == run.meta["binary_sha256"],
           f"{run.rui} sha256={sha256(run.rui) if run.rui.exists() else 'missing'}")
+    renderer = run.rui.with_name("rui-verify-render")
+    if renderer.name in build["files_sha256"]:
+        check("renderer matches pinned build", renderer.is_file() and sha256(renderer) == build["files_sha256"][renderer.name])
     head = subprocess.run(["git", "-C", run.meta["source"], "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
     check("source is pinned SHA", head == build.get("head", build.get("sha", run.meta["sha"])), f"{run.meta['source']} HEAD={head}")
     if args.expect_sha:
@@ -1581,9 +1594,34 @@ class FrameReader:
         return wait_evidence(observe, description, deadline, interval=0.05)
 
 
+class ChatView(NamedTuple):
+    box: "ComposerBox"
+    cells: list
+
+    @property
+    def left(self):
+        return max(0, self.box.column - BOX_TEXT_INSET) if self.box.boxed else self.box.column
+
+    @property
+    def width(self):
+        return len(self.cells[self.box.top]) - self.left
+
+    @property
+    def feed(self):
+        return tuple("".join(row[self.left:]).rstrip() for row in self.cells[:self.box.top])
+
+    @property
+    def scrolled(self):
+        rule = "".join(self.cells[self.box.top][self.left:])
+        return any(m.start() == (self.width - len(m[0])) // 2 for m in re.finditer(r" ↓(?: [0-9]+ new)? ", rule))
+
+
 def recorded_composer(frame):
-    if frame.get("visible", True):
-        return active_composer(frame["screen"], *frame["cursor"])
+    if frame and frame.get("visible", True):
+        cells = screen_rows(frame["screen"], frame.get("spans"))
+        box = active_composer(frame["screen"], *frame["cursor"], cells)
+        if box is not None:
+            return ChatView(box, cells)
 
 
 def composer_row(screen, cursor):
@@ -1591,16 +1629,42 @@ def composer_row(screen, cursor):
     return None if box is None else box.row(cursor[1])
 
 
-def draft_shown(frame, text):
-    box = recorded_composer(frame)
+def drawing(run, text, deadline, answer=None):
+    renderer = run.rui.with_name("rui-verify-render")
+    if not renderer.is_file():
+        return None
+
+    @functools.lru_cache(maxsize=1)
+    def render(width, height):
+        query = {"size": {"width": width, "height": height}, "text": text, "answer": answer}
+        result = subprocess.run([renderer], input=json.dumps(query, ensure_ascii=False), text=True,
+                                capture_output=True, timeout=remaining(deadline))
+        if result.returncode:
+            raise FrameFailure(f"render at {width}x{height}: {result.stderr.strip()}")
+        return json.loads(result.stdout)
+
+    return render
+
+
+def draft_shown(frame, text, render=None):
+    view = recorded_composer(frame)
     x, y = frame["cursor"]
-    if box is None or y != box.bottom - 1:
+    if view is None or y != view.box.bottom - 1:
         return False
-    *prefix, last = text.split("\n")
-    if not last and box.row(y) == PLACEHOLDER and (prefix or not frame.get("placeholder", True)):
+    rows = render(view.width, len(view.cells)) if render else text.split("\n")
+    if not rows or len(rows) != len(view.box.rows):
         return False
-    return (tuple(map(composer_row_text, prefix)) == box.rows[:-1]
-            and box.matches_row(x, y, last, cell_width(screen_text(last))))
+    *prefix, last = rows
+    if tuple(map(composer_row_text, prefix)) != view.box.rows[:-1]:
+        return False
+    if not last and view.box.row(y) == PLACEHOLDER and (prefix or not frame.get("placeholder", True)):
+        return False
+    if not view.box.matches_text(y, last):
+        return False
+    if not view.box.boxed:
+        return x - view.box.column == cell_width(screen_text(last))
+    line = view.cells[y]
+    return x < len(line) and bool(line[x]) and screen_text("".join(line[view.box.column:x])) == screen_text(last)
 
 
 def provider_requests(run):
@@ -1626,23 +1690,29 @@ def chat_text(text):
     return re.sub(r"(?<!\n)\n(?!\n)", " ", screen_text(rows))
 
 
-def reply_frame(reader, after, text, answer, received, deadline):
-    prompt = chat_text(text)
-    reply = chat_text(answer.replace("`", ""))
+def reply_frame(run, reader, after, text, answer, received, deadline):
+    render = drawing(run, text, deadline, answer)
 
     def matches(frame):
-        screen = frame["screen"]
-        if frame["gen"] <= after or frame["t_ns"] < received or screen.startswith("Browsing"):
+        if frame["gen"] <= after or frame["t_ns"] <= received:
             return False
-        box = recorded_composer(frame)
-        if box is None:
+        view = recorded_composer(frame)
+        if view is None or view.scrolled:
             return False
-        rows = screen.split("\n")[:box.top]
-        feed = chat_text("\n".join(pane_content(row + " ") for row in rows))
-        history, gap, shown = feed.rpartition("\n\n")
-        if not gap or shown != reply:
+        if render:
+            turn = render(view.width, len(view.cells))
+            if not turn["prompt"] or not turn["reply"]:
+                return False
+            prompt = screen_text("\n".join(turn["prompt"])).strip("\n")
+            reply = screen_text("\n".join(turn["reply"])).strip("\n")
+            feed = "\n".join(view.feed).strip("\n")
+        else:
+            prompt = chat_text(text)
+            reply = chat_text(answer.replace("`", ""))
+            feed = chat_text("\n".join(view.feed))
+        if not prompt or not reply or not feed.endswith("\n\n" + reply):
             return False
-        history = history.rstrip()
+        history = feed[:-len(reply)].rstrip("\n")
         return history == prompt or history.endswith("\n\n" + prompt)
 
     if reader.last and matches(reader.last):
@@ -1658,7 +1728,7 @@ def captured_message(run, key, session):
         return capture
 
 
-def wait_submission(run, reader, session, text, before, after, deadline):
+def wait_submission(run, reader, session, text, before, mark, deadline):
     from model_fixture import instructions_session, request_system_prompt
 
     def new_key():
@@ -1680,6 +1750,10 @@ def wait_submission(run, reader, session, text, before, after, deadline):
     if len(provider) != 1 or provider[0]["user_text"] != text:
         raise FrameFailure(f"request {key}: expected one provider request for {text!r}, got {provider!r}")
     request = provider[0]
+    entered = next((chunk["t_ns"] for chunk in read_jsonl(reader.term / "input.jsonl")
+                    if chunk["t_ns"] > mark["t_ns"] and b"\r" in bytes.fromhex(chunk["hex"])), mark["t_ns"])
+    if request["t_ns"] <= entered:
+        raise FrameFailure(f"request {key}: receipt {request['n']} does not follow the marked frame and Enter")
     body = run.evidence / "provider" / f"request-{request['n']:04d}.json"
     if instructions_session(request_system_prompt(json.loads(body.read_text()))) != session:
         raise FrameFailure(f"request {key}: provider request {request['n']} belongs to another Session")
@@ -1688,7 +1762,7 @@ def wait_submission(run, reader, session, text, before, after, deadline):
                                       timeout=remaining(deadline)), f"read result for {key}")
     if saved.stdout != answer:
         raise FrameFailure(f"request {key}: saved result differs from fixture answer {request['n']}")
-    frame = reply_frame(reader, after, text, answer, request["t_ns"], deadline)
+    frame = reply_frame(run, reader, mark["gen"], text, answer, request["t_ns"], deadline)
     if new_key() != key or provider_requests(run)[before.provider_count:] != provider:
         raise FrameFailure(f"request {key}: capture or provider requests changed while waiting for the reply")
     return frame, {"gen": frame["gen"], "provider": [(request["n"], text)], "captures": [{"key": key, "capture": capture}],
@@ -1703,10 +1777,11 @@ def cmd_wait(args):
     after = args.after if args.after is not None else -1
     marker = screen_text(args.marker)
     absent = screen_text(args.absent) if args.absent is not None else None
+    render = drawing(run, args.draft, deadline) if args.draft is not None else None
 
     def matches(frame):
         return (frame["gen"] > after and marker in frame["screen"]
-                and (args.draft is None or draft_shown(frame, args.draft))
+                and (args.draft is None or draft_shown(frame, args.draft, render))
                 and (not args.composer or recorded_composer(frame) is not None)
                 and (absent is None or absent not in frame["screen"]))
 
@@ -1721,10 +1796,10 @@ def cmd_wait(args):
                 die("--submission expects a JSON array of request keys and a nonnegative provider count")
             session = run.sid(term_record(run, args.name)["session"])
             draft = reader.wait(lambda f: f["gen"] >= after, f"draft at gen {after}", deadline)
-            if draft["gen"] != after or not draft_shown(draft, text):
+            if draft["gen"] != after or not draft_shown(draft, text, drawing(run, text, deadline)):
                 raise FrameFailure(f"expected the complete draft {text!r} at gen {after}")
             before = SubmissionStart(frozenset(keys), count)
-            frame, facts = wait_submission(run, reader, session, text, before, after, deadline)
+            frame, facts = wait_submission(run, reader, session, text, before, draft, deadline)
         else:
             wanted = f"draft {args.draft!r}" if args.draft is not None else f"marker {args.marker!r}"
             frame = reader.wait(matches, f"{wanted} after gen {after}", deadline, allow_exit=args.allow_exit)
@@ -1904,12 +1979,14 @@ def cmd_journey(args):
         step("no input received before first injection", not initial_input or not [i for i in initial_input if not i["text"].startswith("\x1b[")],
              received=[i["text"] for i in initial_input])
         helper("send", str(run.root), name, "--text", text)
-        frame = reader.wait(lambda f: f["gen"] > gen and draft_shown(f, text), f"draft {text!r}", time.monotonic() + 10)
+        deadline = time.monotonic() + 10
+        render = drawing(run, text, deadline)
+        frame = reader.wait(lambda f: f["gen"] > gen and draft_shown(f, text, render), f"draft {text!r}", deadline)
         step("draft cells show the typed text with the caret at the end", True, gen=frame["gen"],
-             line=composer_row(frame["screen"], frame["cursor"]), cursor=frame["cursor"])
+             line=recorded_composer(frame).box.row(frame["cursor"][1]), cursor=frame["cursor"])
         helper("screen", str(run.root), name, "--label", "02-draft")
         helper("send", str(run.root), name, "--keys", "Enter")
-        answer, facts = wait_submission(run, reader, session, text, before, frame["gen"], time.monotonic() + 20)
+        answer, facts = wait_submission(run, reader, session, text, before, frame, time.monotonic() + 20)
         step("answer shown and composer ready", True, gen=answer["gen"], frame_ns=answer["t_ns"])
         helper("screen", str(run.root), name, "--label", "03-answered")
         step("exactly one provider request, carrying the exact text", True, requests=facts["provider"])
@@ -1995,10 +2072,10 @@ PHYSICAL_STEPS = [
     ("type", "Click once inside the Rui window, then TYPE exactly:  hello physical\n(do not press Enter yet)", "type", 60),
     ("enter", "Press  Enter  once.", "submit", 40),
     ("pgup", "Press  Page Up  twice  (laptop: fn + Up arrow).", "pgup", 40),
-    ("wheel-up", "Over the Rui window, scroll the mouse wheel or trackpad UP a few notches.", "wheel_up", 40),
+    ("esc", "Press Esc to return to the latest message.", "esc", 40),
+    ("wheel-up", "Over the chat, scroll the mouse wheel or trackpad UP a few notches.", "wheel_up", 40),
     ("wheel-down", "Scroll DOWN until you are back at the bottom (the input box is live).", "wheel_down", 40),
     ("arrows", "Press  Up arrow  three times, then  Down arrow  three times.", "arrows", 40),
-    ("esc", "Press  Page Up  once, then  Esc.", "esc", 40),
     ("consent", "TYPE:  consent check   then press  Enter.", "consent_shown", 60),
     ("read", "Press  Page Down  until this coach says the choices are enabled.", "consent_read", 60),
     ("allow", "TYPE  a  then press  Enter  (allow once).", "allow", 60),
@@ -2007,7 +2084,7 @@ PHYSICAL_STEPS = [
 ]
 TMUX_STEPS = [
     ("tmux-type", "In the NEW tmux window: click inside it, TYPE  hello tmux  and press  Enter.", "tmux_submit", 90),
-    ("tmux-wheel", "Over the tmux window, scroll the wheel UP a few notches, then scroll DOWN until the input box is live.", "tmux_wheel", 60),
+    ("tmux-wheel", "Over the tmux chat, scroll UP until ↓ appears on the box, then scroll DOWN until it disappears.", "tmux_wheel", 60),
     ("tmux-info", "Click the chat footer's right end to open chat info.", "tmux_info", 40),
     ("tmux-exit", "Press  Esc, then  Control-C.", "tmux_exit", 40),
 ]
@@ -2015,13 +2092,41 @@ UP = (b"\x1b[A", b"\x1bOA")
 DOWN = (b"\x1b[B", b"\x1bOB")
 
 
+SCROLL_REPORT = re.compile(rb"\x1b\[(?:<(\d{1,3});[1-9]\d*;[1-9]\d*M|M([\x20-\xff])[\x21-\xff]{2}|(5(?:;2)?~))")
+
+
+def scroll_times(chunks, data):
+    events = {"page": [], "up": [], "down": []}
+    end = 0
+    it = iter(chunks)
+    for match in SCROLL_REPORT.finditer(data):
+        while end < match.end():
+            chunk = next(it)
+            end += len(chunk["hex"]) // 2
+        sgr, legacy, page = match.groups()
+        if page:
+            events["page"].append(chunk["t_ns"])
+        else:
+            button = (int(sgr) if sgr else legacy[0] - 32) & ~0x1c
+            if button in (64, 65):
+                events["up" if button == 64 else "down"].append(chunk["t_ns"])
+    return events
+
+
+def moved(before, frame, times, scrolled):
+    if not before or frame["gen"] <= before["gen"] or not any(before["t_ns"] < t < frame["t_ns"] for t in times):
+        return False
+    start, end = recorded_composer(before), recorded_composer(frame)
+    return (start is not None and end is not None and start.scrolled != scrolled and end.scrolled == scrolled
+            and start.width == end.width and len(start.feed) == len(end.feed) and start.feed != end.feed)
+
+
 class Grader:
     def __init__(self, run, reader, session, deadline):
         self.run, self.reader = run, reader
         self.session, self.deadline = session, deadline
         self.inputs_at = len(read_jsonl(reader.term / "input.jsonl"))
-        last = reader.latest()
-        self.after = last["gen"] if last else -1
+        self.start = reader.latest()
         self.first = None
         self.before = SubmissionStart.take(run)
 
@@ -2032,14 +2137,11 @@ class Grader:
     def observed(self, matches):
         for frame in self.reader.frames():
             if self.first is None and matches(frame):
-                self.first = frame["gen"]
-        return self.first
+                self.first = frame
+        return self.first["gen"] if self.first is not None else None
 
     def provider(self):
         return provider_requests(self.run)[self.before.provider_count:]
-
-    def live(self, frame):
-        return frame and not frame["screen"].startswith("Browsing") and recorded_composer(frame) is not None
 
     def progress_lines(self):
         path = self.run.project / "progress.log"
@@ -2048,7 +2150,8 @@ class Grader:
     def type(self):
         chunks, data = self.received()
         typed = [c for c in chunks if not c["text"].startswith("\x1b")]
-        shown = self.observed(lambda f: draft_shown(f, "hello physical")) is not None
+        render = drawing(self.run, "hello physical", self.deadline)
+        shown = self.observed(lambda f: draft_shown(f, "hello physical", render)) is not None
         return (b"hello physical" in data and shown and len(typed) >= 5 and b"\x1b[200~" not in data,
                 {"typed_chunks": len(typed), "paste_marker": b"\x1b[200~" in data, "draft_shown": shown,
                  "non_key_bytes": [c["text"] for c in chunks if c["text"].startswith("\x1b")]})
@@ -2058,44 +2161,39 @@ class Grader:
         if count != 1:
             return False, {"cr_received": count}
         try:
-            _, facts = wait_submission(self.run, self.reader, self.session, text, self.before, self.after, self.deadline)
+            _, facts = wait_submission(self.run, self.reader, self.session, text, self.before, self.start or {"gen": -1, "t_ns": 0}, self.deadline)
         except (FrameFailure, ValueError, OSError, subprocess.TimeoutExpired) as error:
             return False, {"cr_received": count, "error": str(error)}
         count = self.received()[1].count(b"\r")
         return count == 1, {"cr_received": count, **facts}
 
     def pgup(self):
-        _, data = self.received()
-        browsing = self.observed(lambda f: f["screen"].startswith("Browsing")) is not None
-        count = data.count(b"\x1b[5~") + data.count(b"\x1b[5;2~")
-        return count >= 2 and browsing, {"pgup_sequences": count, "browsing_frame": browsing, "bytes": data.hex()}
+        pages = scroll_times(*self.received())["page"]
+        gen = self.observed(lambda f: moved(self.start, f, pages, True))
+        return len(pages) >= 2 and gen is not None, {"pgup_sequences": len(pages), "history_gen": gen}
 
     def wheel_up(self):
-        _, data = self.received()
-        ups = sum(data.count(seq) for seq in UP)
-        mouse = data.count(b"\x1b[<") + data.count(b"\x1b[M")
-        moved = self.observed(lambda f: f["screen"].startswith("Browsing")) is not None
-        return (ups + mouse) >= 1 and moved, {"arrow_up_sequences": ups, "mouse_reports": mouse, "scrolled": moved,
-                                              "bytes": data.hex()[:400]}
+        ups = scroll_times(*self.received())["up"]
+        gen = self.observed(lambda f: moved(self.start, f, ups, True))
+        return gen is not None, {"wheel_up": len(ups), "history_gen": gen}
 
     def wheel_down(self):
-        _, data = self.received()
-        downs = sum(data.count(seq) for seq in DOWN)
-        last = self.reader.latest()
-        return downs >= 1 and bool(self.live(last)), {"arrow_down_sequences": downs, "live": bool(self.live(last))}
+        downs = scroll_times(*self.received())["down"]
+        gen = self.observed(lambda f: moved(self.start, f, downs, False))
+        return gen is not None, {"wheel_down": len(downs), "live_gen": gen}
 
     def arrows(self):
         _, data = self.received()
         ups, downs = sum(data.count(s) for s in UP), sum(data.count(s) for s in DOWN)
-        last = self.reader.latest()
-        return ups >= 3 and downs >= 3 and bool(self.live(last)), {"up": ups, "down": downs, "live": bool(self.live(last))}
+        view = recorded_composer(self.reader.latest())
+        live = view is not None and not view.scrolled
+        return ups >= 3 and downs >= 3 and live, {"up": ups, "down": downs, "live": live}
 
     def esc(self):
-        chunks, data = self.received()
-        lone_esc = any(c["hex"] == "1b" for c in chunks)
-        browsed = self.observed(lambda f: f["screen"].startswith("Browsing")) is not None
-        last = self.reader.last
-        return lone_esc and browsed and bool(self.live(last)), {"lone_esc": lone_esc, "browsed": browsed, "live": bool(self.live(last))}
+        chunks, _ = self.received()
+        escape = [c["t_ns"] for c in chunks if c["hex"] == "1b"]
+        gen = self.observed(lambda f: moved(self.start, f, escape, False))
+        return gen is not None, {"lone_esc": bool(escape), "live_gen": gen}
 
     def consent_shown(self):
         shown = self.observed(lambda f: "Run Bash" in f["screen"])
@@ -2137,12 +2235,17 @@ class Grader:
         return self.submit("hello tmux")
 
     def tmux_wheel(self):
-        _, data = self.received()
-        ups = sum(data.count(seq) for seq in UP)
-        moved = self.observed(lambda f: f["screen"].startswith("Browsing")) is not None
-        last = self.reader.last
-        return ups >= 1 and moved and bool(self.live(last)), {
-            "arrow_up_sequences": ups, "scrolled": moved, "back_live": bool(self.live(last)), "bytes": data.hex()[:400]}
+        times = scroll_times(*self.received())
+        live = None
+        for frame in self.reader.frames():
+            if self.first is None:
+                if moved(self.start, frame, times["up"], True):
+                    self.first = frame
+            elif moved(self.first, frame, times["down"], False) and recorded_composer(frame).feed == recorded_composer(self.start).feed:
+                live = frame["gen"]
+                break
+        return live is not None, {"wheel_up": len(times["up"]), "wheel_down": len(times["down"]),
+                                  "history_gen": self.first and self.first["gen"], "live_gen": live}
 
     def tmux_info(self):
         page = self.observed(lambda f: "Permissions" in f["screen"] and "Copy last answer" in f["screen"])
@@ -2174,16 +2277,18 @@ def cmd_coach_view(args):
 
 REHEARSAL_INPUT = {
     "type": [b"hello physical"], "enter": [b"\r"], "pgup": [b"\x1b[5~", b"\x1b[5~"],
-    "wheel-up": [b"\x1b[A"] * 3, "wheel-down": [b"\x1b[B"] * 3, "arrows": [b"\x1b[A"] * 3 + [b"\x1b[B"] * 3,
-    "esc": [b"\x1b[5~", b"\x1b"], "consent": [b"consent check", b"\r"], "read": [b"\x1b[6~"] * 4,
+    "wheel-up": [b"\x1b[<64;60;10M"], "wheel-down": [b"\x1b[<65;60;10M"],
+    "arrows": [b"\x1b[A"] * 3 + [b"\x1b[B"] * 3,
+    "esc": [b"\x1b"], "consent": [b"consent check", b"\r"], "read": [b"\x1b[6~"] * 4,
     "allow": [b"a", b"\r"], "deny": [b"consent check", b"\r", b"WAIT:Run Bash"] + [b"\x1b[6~"] * 4 + [b"d", b"\r"],
-    "ctrl-c": [b"\x03"], "tmux-type": [b"hello tmux", b"\r"], "tmux-wheel": [b"\x1b[A"] * 3 + [b"\x1b[B"] * 3,
+    "ctrl-c": [b"\x03"], "tmux-type": [b"hello tmux", b"\r"],
     "tmux-info": [], "tmux-exit": [b"\x1b", b"\x03"],
 }
 
 
 def rehearse_inject(run, term, step, via):
-    for payload in REHEARSAL_INPUT[step]:
+    steps = ("wheel-up", "wheel-down") if step == "tmux-wheel" else (step,)
+    for payload in itertools.chain.from_iterable(REHEARSAL_INPUT[key] for key in steps):
         if payload.startswith(b"WAIT:"):
             marker = payload[5:].decode()
             deadline = time.monotonic() + 20
@@ -2322,6 +2427,8 @@ def cmd_physical(args, *, verify=verify_child, physical_steps=None, launch=open_
                                                "terminal_replies_received": [c["text"] for c in received]}})
             print(json.dumps(results["steps"][-1], ensure_ascii=False))
         else:
+            if any(step in ("pgup", "wheel-up") for step, *_ in physical_steps):
+                seed_history(run, approve, 4)
             run_steps("phys", approve, physical_steps, "fifo")
         if not args.smoke and not args.no_tmux:
             demo = run.sid("demo")

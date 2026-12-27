@@ -56,7 +56,7 @@ $V rui "$RUN" request list | jq -e --argjson before "$KEYS" 'sort == ($before | 
 test "$(jq -s 'map(select(.kind)) | length' "$LOG")" = "$COUNT"
 ```
 
-`--draft` checks the visible rows, including indentation and blank lines. On earlier rows, trailing whitespace blends into the padding. On the last row, the caret must follow all the text, including trailing spaces. `--draft` measures terminal cells, so `🚀` takes two.
+`--draft` compares the visible rows with the editor drawing at the recorded pane width. Soft wraps, indentation and explicit blank lines count. On earlier rows, trailing spaces blend into padding. The final caret must follow every visible cell, including trailing spaces. In a terminal using Unicode grapheme mode, `🚀`, `👩‍🚀` and `👍🏽` each advance two cells.
 
 New recordings also distinguish the empty prompt from the same words typed out with the caret moved home. Drafts and markers accept canonically equivalent accents. The saved input and provider request must still match the original bytes.
 
@@ -69,7 +69,9 @@ $V screen "$RUN" c1 --label 04-submitted
 $V evidence "$RUN"
 ```
 
-`--submission` requires one new key for the allocated Session, the exact saved input, and one provider request carrying that text and Session ID. It checks `request inspect` for completion and `request read-result` for the expected answer. The committed chat must show the submitted paragraphs followed immediately by that reply. `input.sha256` is Rui's domain-separated digest.
+`--submission` requires one new key for the allocated Session, the exact saved input, and one provider request carrying that text and Session ID. It checks `request inspect` for completion and `request read-result` for the expected answer. The provider receipt must follow `G2` and the recorded Enter. A later committed frame must show the submitted paragraphs followed immediately by that reply, with the composer back at the latest message. A matching turn in scrolled history cannot pass.
+
+The screen fixture uses Rui’s renderer for both Messages. For example, when you submit ``Fix `main.py` ``, look for `Fix main.py` in the chat and the original backticks in both saved inputs. Older pins without the fixture support simple unwrapped drafts and plain prompts only. Old text-only recordings lack the cell boundaries needed to prove the width of a joined emoji without libghostty-vt.
 
 Use an ordinary prompt that fits on screen with its answer. In echo mode the reply quotes the input after `Fixture answer N`. In realistic mode the prose includes the run or revision number. Both use the provider receipt's `n`, so the same prompt can be submitted repeatedly. Use `frames` for the rich and long examples.
 

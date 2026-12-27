@@ -296,6 +296,23 @@ class TerminalProcessTest(unittest.TestCase):
                      " " * 39 + "│ a tree guide one column early", " " * 40 + "+ plain text"):
             self.assertEqual(split_pane_row(text), ("", "", text))
 
+    def test_terminal_columns_agree_at_card_and_ordinary_dividers(self):
+        from terminal_screen import cell_width, split_pane_row
+
+        capture = ScreenCapture(80, 4)
+        self.addCleanup(capture.free)
+        for glyph, width in (("a", 1), ("界", 2), ("e\u0301", 1), ("👩‍🚀", 2), ("👍🏽", 2)):
+            for start, column, divider in (("x", 40, "│"), ("│", 39, "│ ")):
+                with self.subTest(glyph=glyph, column=column):
+                    left = start + " " * (column - width - 1) + glyph
+                    row = left + divider + "chat"
+                    capture.feed(f"\x1b[?2027h\x1b[?2026h\x1b[H{row}\x1b[?2026l".encode())
+                    self.assertEqual(capture.frame.cells[0][column].data, "│")
+                    self.assertEqual(capture.frame.cursor.x, 45)
+                    self.assertEqual(cell_width(left), column)
+                    self.assertEqual(cell_width(row), 45)
+                    self.assertEqual(split_pane_row(row), (left, divider, "chat"))
+
     def test_conversation_text_preserves_content_across_panes(self):
         from human_cli_fixture import conversation_text
 

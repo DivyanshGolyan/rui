@@ -604,9 +604,9 @@ class SubmissionTest(RecordedRun):
     @unittest.skipUnless(os.environ.get("RUI_TEST_VERIFY_RENDER"), "screen renderer not selected")
     def test_complete_draft_follows_visual_rows_at_each_width(self):
         self.run.rui.with_name("rui-verify-render").symlink_to(os.environ["RUI_TEST_VERIFY_RENDER"])
-        text = "hello\n\n  " + "a" * 43 + " "
-        wrapped = "hello\n\n  " + "a" * 38 + "\naaaaa "
-        self.draw(1, "", wrapped, width=44, caret=5)
+        text = "  hello\n\n" + "a" * 43 + " "
+        wrapped = "  hello\n\n" + "a" * 40 + "\naaa "
+        self.draw(1, "", wrapped, width=44, caret=3)
         self.draw(2, "", wrapped.replace("\n\n", "\n"), width=44)
         self.draw(3, "", wrapped, width=44)
         self.draw(4, "", text, width=78)
@@ -869,8 +869,11 @@ class ScrollTest(RecordedRun):
                 self.draw(2, "AB" if moved else "BC", True)
                 self.send(sent, last)
                 self.draw(3, "BC")
+                self.draw(4, "CD")
                 ok, facts = grade.tmux_wheel()
                 self.assertEqual(ok, passed, facts)
+                if passed:
+                    self.assertEqual((facts["history_gen"], facts["live_gen"]), (2, 3))
 
     def test_plain_page_and_wheel_each_move_into_history_and_return(self):
         self.draw(1, "BC")

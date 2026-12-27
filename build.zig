@@ -204,8 +204,20 @@ pub fn build(b: *std.Build) void {
     _ = product.useOs(b, pause_fixture.root_module);
     const screen_emulator = screen_module.addScreenEmulator(b, ci, ci_mode, ci_screen_observer);
     const screen = screen_emulator.library;
-    const screen_emulator_step = b.step("screen-emulator", "Install the PTY screen observer's libghostty-vt, for harnesses outside build steps");
+    const screen_emulator_step = b.step("screen-emulator", "Install the PTY screen observer and the verification renderer");
     screen_emulator_step.dependOn(&b.addInstallLibFile(screen_emulator.library, screen_emulator.name).step);
+    const verify_render = b.addExecutable(.{
+        .name = "rui-verify-render",
+        .use_llvm = test_actor_llvm,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/verify_render.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+        }),
+    });
+    product.configureTerminalEditor(b, verify_render);
+    product.configureSettingsImports(b, verify_render.root_module);
+    screen_emulator_step.dependOn(&b.addInstallArtifact(verify_render, .{}).step);
     const terminal_restoration = screen_module.screenCommand(b, screen, &.{});
     terminal_restoration.addPrefixedFileArg("RUI_TEST_TERMINAL_NOTICE=", ci.path(terminal_notice));
     terminal_restoration.addArg("python3");
@@ -217,8 +229,15 @@ pub fn build(b: *std.Build) void {
 
     const renderer_selftests = b.step(
         "renderer-contracts-selftest",
-        "Run the direct-PTY and mutation harness self-tests (nonblocking)",
+        "Run the direct-PTY, verifier and mutation harness self-tests (nonblocking)",
     );
+    const render_tests = screen_module.screenCommand(b, screen, &.{});
+    render_tests.addPrefixedFileArg("RUI_TEST_VERIFY_RENDER=", verify_render.getEmittedBin());
+    render_tests.addArgs(&.{ "python3", "-B" });
+    render_tests.addFileArg(b.path("tests/ci/test_verify_rui.py"));
+    render_tests.addArg("SubmissionTest");
+    render_tests.has_side_effects = true;
+    renderer_selftests.dependOn(&render_tests.step);
     for ([_][]const u8{
         "tests/qualification/direct-pty/test_driver.py",
         "tests/ci/renderer_mutation_test.py",

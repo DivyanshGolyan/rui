@@ -46,7 +46,7 @@ Run `$V frames FULLSHA --only markdown-fence --sizes 140x40,46x30`. The code ban
 
 Action frames: after a failed save the field keeps focus, so the user can correct it and press Enter again. Refreshing facts while info is open keeps an open choice; a late refresh must not reopen a closed panel. At narrow width the longer labels stack, and Down follows their drawn order.
 
-Synthetic wheel: `--keys SGRWheelUp` and `--keys SGRWheelDown` send mouse reports at cell 10,10. Save `screen` snapshots and `wait --after GEN` generations for each step.
+In a seeded 80×24 chat, `--keys SGRWheelUp` and `--keys SGRWheelDown` send synthetic mouse reports at cell 10,10. On a wider screen that cell may be in the sidebar. Aim at the chat. Save `screen` snapshots and `wait --after GEN` generations for each step. Check the feed rows and the centered `↓` on the composer rule as described in [Hardware input](./hardware-input.md#check-scrolling).
 
 ## Gotchas
 

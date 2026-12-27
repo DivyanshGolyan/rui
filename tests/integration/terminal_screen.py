@@ -32,40 +32,71 @@ NEW_ICON = re.search(r'^pub const new_icon = "([^"]+)";$',
                      re.MULTILINE).group(1)
 
 
-def split_pane_row(row, column=None):
-    if column is None and row.startswith((" ›", " >")):
-        return "", "", row
-    card = _split_card_row(row)
-    if card is not None:
-        return card
+def text_cells(text):
+    if text.isascii():
+        return list(text)
+    cells = []
+    lib = library() if os.environ.get("RUI_TEST_GHOSTTY_VT") else None
+    if hasattr(lib, "ghostty_unicode_grapheme_width"):
+        codepoints = (ctypes.c_uint32 * len(text))(*map(ord, text))
+        width = ctypes.c_uint8()
+        i = 0
+        while i < len(text):
+            remaining = ctypes.byref(codepoints, i * ctypes.sizeof(ctypes.c_uint32))
+            n = lib.ghostty_unicode_grapheme_width(remaining, len(text) - i, ctypes.byref(width))
+            cells.append(text[i:i + n])
+            if width.value == 2:
+                cells.append("")
+            i += n
+    else:
+        for char in text:
+            if unicodedata.combining(char) and cells:
+                cells[-1] += char
+                continue
+            cells.append(char)
+            if unicodedata.east_asian_width(char) in ("W", "F"):
+                cells.append("")
+    return cells
+
+
+def cell_spans(cells):
+    return [(y, x, len(cell.data)) for y, row in enumerate(cells) for x, cell in enumerate(row) if len(cell.data) != 1]
+
+
+def screen_rows(screen, spans=None):
+    lines = [line.rstrip() for line in screen.split("\n")]
+    if spans is None:
+        return [text_cells(line) for line in lines]
+    for y, group in itertools.groupby(spans, lambda entry: entry[0]):
+        line, cells, start = lines[y], [], 0
+        for _, x, size in group:
+            end = start + x - len(cells)
+            cells.extend(line[start:end])
+            cells.append(line[end:end + size])
+            start = end + size
+        cells.extend(line[start:])
+        lines[y] = cells
+    return lines
+
+
+def _pane_edges(row, column=None):
+    if column is None and "".join(row[:2]) in (" ›", " >"):
+        return 0, 0
+    if (len(row) > PANE_COLUMN and row[0] in CARD_LEFT_GLYPHS
+            and row[PANE_COLUMN - 1] in CARD_RIGHT_GLYPHS and row[PANE_COLUMN] == " "):
+        return PANE_COLUMN - 1, PANE_COLUMN + 1
     at = PANE_COLUMN if column is None else column
-    offset = 0
-    for index, char in enumerate(row):
-        if offset == at:
-            left = row[:index]
-            joins_rule = len(left) >= 2 and set(left) <= set(RULE_GLYPHS)
-            if char in DIVIDER_GLYPHS or (char in JUNCTION_GLYPHS and (column is not None or joins_rule)):
-                return left, char, row[index + 1:]
-            break
-        offset += _character_width(char)
-        if offset > at:
-            break
-    return "", "", row
+    if at < len(row):
+        char = row[at]
+        if char in DIVIDER_GLYPHS or (char in JUNCTION_GLYPHS and (column is not None or set(row[:at]) <= set(RULE_GLYPHS))):
+            return at, at + 1
+    return 0, 0
 
 
-def _split_card_row(row):
-    if not row.startswith(CARD_LEFT_GLYPHS):
-        return None
-    offset = 0
-    for index, char in enumerate(row):
-        if offset == PANE_COLUMN - 1:
-            if char in CARD_RIGHT_GLYPHS and row[index + 1:index + 2] == " ":
-                return row[:index], row[index:index + 2], row[index + 2:]
-            return None
-        offset += _character_width(char)
-        if offset > PANE_COLUMN - 1:
-            return None
-    return None
+def split_pane_row(row, column=None):
+    cells = text_cells(row)
+    left, right = _pane_edges(cells, column)
+    return "".join(cells[:left]), "".join(cells[left:right]), "".join(cells[right:])
 
 
 def pane_content(row):
@@ -81,12 +112,8 @@ def screen_text(text):
     return unicodedata.normalize("NFC", text)
 
 
-def _character_width(char):
-    return 0 if unicodedata.combining(char) else 2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
-
-
 def cell_width(text):
-    return sum(map(_character_width, text))
+    return len(text_cells(text))
 
 
 BOX_TOP_CORNERS = (BOX_TOP_RIGHT, "+")
@@ -109,13 +136,9 @@ class ComposerBox(collections.namedtuple("ComposerBox", "top bottom column rows 
     def row(self, y):
         return self.rows[y - self.top - 1] if self.top < y < self.bottom else None
 
-    def matches_row(self, x, y, text, caret):
+    def matches_text(self, y, text):
         line = self.row(y)
-        if line is None or x - self.column != caret:
-            return False
-        if not text:
-            return caret == 0 and line in ("", PLACEHOLDER)
-        return line == composer_row_text(text)
+        return line == composer_row_text(text) if text else line in ("", PLACEHOLDER)
 
 
 def box_rule(pane, corners=BOX_TOP_CORNERS + BOX_BOTTOM_CORNERS):
@@ -128,43 +151,43 @@ def _uniform_rule(pane):
     return bool(pane) and len(set(pane)) == 1 and pane[0] in RULE_GLYPHS
 
 
-def composer_box(screen):
-    lines = screen.split("\n")
+def composer_box(screen, cells=None):
+    lines = cells if cells is not None else screen_rows(screen)
     for bottom in range(len(lines) - 1, 0, -1):
-        sidebar, divider, pane = split_pane_row(lines[bottom])
-        pane = pane.rstrip()
+        split, start = _pane_edges(lines[bottom])
+        pane = "".join(lines[bottom][start:]).rstrip()
         if not box_rule(pane, BOX_BOTTOM_CORNERS):
             continue
-        split, right, rows = cell_width(sidebar) if divider else None, cell_width(pane), []
+        right, rows = len(lines[bottom]), []
         for y in range(bottom - 1, -1, -1):
-            _, found, text = split_pane_row(lines[y], split) if split is not None else ("", "", lines[y])
-            text = text.rstrip()
-            if (split is not None and not found) or cell_width(text) != right:
+            line = lines[y]
+            if len(line) != right or (start and _pane_edges(line, split)[1] != start):
                 break
+            text = "".join(line[start:])
             if box_rule(text, BOX_TOP_CORNERS):
                 if LIST_TABS in text:
                     break
                 edge = len(text) - len(text.lstrip(" "))
                 corners = text[edge:edge + 1] in BOX_TOP_LEFT_CORNERS and pane[edge:edge + 1] in BOX_BOTTOM_LEFT_CORNERS
                 if corners and all(row[edge:edge + 1] in BOX_SIDES for row in rows):
-                    return ComposerBox(y, bottom, cell_width(sidebar) + len(divider) + edge + BOX_TEXT_INSET,
+                    return ComposerBox(y, bottom, start + edge + BOX_TEXT_INSET,
                                        tuple(composer_row_text(row[edge + BOX_TEXT_INSET:-1]) for row in reversed(rows)), True)
                 if not corners:
                     edge = min(len(rule) - len(rule.lstrip(" ")) for rule in (text, pane))
                     if all(not row[:edge].strip() for row in rows):
-                        return ComposerBox(y, bottom, cell_width(sidebar) + len(divider) + edge,
+                        return ComposerBox(y, bottom, start + edge,
                                            tuple(composer_row_text(row[edge:-1]) for row in reversed(rows)), True)
                 break
-            if text[-1] not in BOX_SIDES:
+            if not text or text[-1] not in BOX_SIDES:
                 break
             rows.append(text)
-    rules = [index for index in range(len(lines)) if _uniform_rule(composer_line(screen, index))]
+    rules = [index for index, row in enumerate(lines) if _uniform_rule("".join(row[_pane_edges(row)[1]:]))]
     if len(rules) < 2:
         return None
     top, bottom = rules[-2:]
-    sidebar, divider, _ = split_pane_row(lines[top])
-    return ComposerBox(top, bottom, cell_width(sidebar) + len(divider),
-                       tuple(_legacy_row(composer_line(screen, index)) for index in range(top + 1, bottom)), False)
+    _, start = _pane_edges(lines[top])
+    return ComposerBox(top, bottom, start,
+                       tuple(_legacy_row("".join(row[start:])) for row in lines[top + 1:bottom]), False)
 
 
 def _legacy_row(pane):
@@ -196,8 +219,8 @@ def composer_text(screen):
     return None if box is None else "\n".join(box.rows)
 
 
-def active_composer(screen, x, y):
-    box = composer_box(screen)
+def active_composer(screen, x, y, cells=None):
+    box = composer_box(screen, cells)
     if "Opening…" not in screen and box is not None and box.row(y) is not None and x >= box.column:
         return box
 
@@ -371,6 +394,9 @@ def library():
                 ("ghostty_mouse_event_set_position", [Handle, MousePosition], ctypes.c_int)):
             function = getattr(lib, name)
             function.argtypes, function.restype = arguments, result
+        if hasattr(lib, "ghostty_unicode_grapheme_width"):
+            lib.ghostty_unicode_grapheme_width.argtypes = [Handle, ctypes.c_size_t, ctypes.POINTER(ctypes.c_uint8)]
+            lib.ghostty_unicode_grapheme_width.restype = ctypes.c_size_t
         _library = lib
     return _library
 
@@ -800,8 +826,14 @@ class ScreenCapture:
         if self.synchronized or self.generation == 0:
             return False
         cursor = self.screen.cursor
-        box = active_composer(self.completed, cursor.x, cursor.y)
-        if box is None or not box.matches_row(cursor.x, cursor.y, text, caret):
+        cells = None
+        if getattr(self, "frame", None):
+            cells = [[cell.data for cell in row] for row in self.frame.cells]
+            for row in cells:
+                while row and row[-1] == " ":
+                    row.pop()
+        box = active_composer(self.completed, cursor.x, cursor.y, cells)
+        if box is None or not box.matches_text(cursor.y, text) or cursor.x - box.column != caret or (not text and caret):
             return False
         if text or box.row(cursor.y) != PLACEHOLDER:
             return True
