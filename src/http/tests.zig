@@ -325,9 +325,32 @@ fn setLimit(harness: *Harness, index: usize, limit: u32) !void {
     try waitForLimit(harness, index, limit);
 }
 
+fn wakesImmediately(armed: http.Client.Armed) !bool {
+    return armed.timeout_ms == 0 or try std.posix.poll(armed.pollfds, 0) != 0;
+}
+
+fn driveThroughIdleDeadline(harness: *Harness) !void {
+    const waiting = harness.client.armWait(std.math.maxInt(u32));
+    try std.testing.expect(!try wakesImmediately(waiting));
+    const elapsed = @as(u64, waiting.timeout_ms) * ns_per_ms;
+    try std.testing.expectEqual(std.time.ns_per_s, elapsed);
+    TestClock.advance(elapsed);
+    try harness.client.drive(&harness.receiver);
+
+    const next = harness.client.armWait(std.math.maxInt(u32));
+    if (try wakesImmediately(next)) {
+        try next.block();
+        try harness.client.drive(&harness.receiver);
+    }
+}
+
 test "a zero stream limit delays requests only while the peer can raise it" {
-    for (std.enums.values(enum { raise, close, retire })) |action| {
-        const harness = try Harness.create(.{ .peer = .{ .max_concurrent_streams = 0 } });
+    for (std.enums.values(enum { raise, close, retire, idle })) |action| {
+        const harness = try Harness.create(.{
+            .peer = .{ .max_concurrent_streams = 0 },
+            .io = TestClock.start(),
+            .liveness = .{ .idle_close_ns = std.time.ns_per_s },
+        });
         defer harness.destroy();
         var stream: http.Stream = .idle;
         var sink: [8]u8 = undefined;
@@ -343,6 +366,10 @@ test "a zero stream limit delays requests only while the peer can raise it" {
             .raise => try setLimit(harness, 0, 1),
             .close => harness.peer.closeConnection(harness.peer.connections.items[0]),
             .retire => harness.client.retireConnections(harness.endpoint),
+            .idle => {
+                try driveThroughIdleDeadline(harness);
+                try std.testing.expect(harness.client.hasConnections());
+            },
         }
         try harness.runUntilFinished(1);
         try std.testing.expectEqual(http.End{ .cause = .complete, .request_sent = true }, try harness.collect(&stream));
@@ -357,7 +384,11 @@ test "a zero stream limit delays requests only while the peer can raise it" {
 }
 
 test "one silent peer at zero still blocks new dials for its origin until it drains" {
-    const harness = try Harness.create(.{ .peer = .{ .max_concurrent_streams = 1, .on_request = hold } });
+    const harness = try Harness.create(.{
+        .peer = .{ .max_concurrent_streams = 1, .on_request = hold },
+        .io = TestClock.start(),
+        .liveness = .{ .idle_close_ns = std.time.ns_per_s },
+    });
     defer harness.destroy();
     const peer = harness.peer;
     var url: [128]u8 = undefined;
@@ -373,15 +404,18 @@ test "one silent peer at zero still blocks new dials for its origin until it dra
     const second = peer.streams.items[1];
     try harness.launch(&streams[2], bytesRequest(harness.endpoint, "queued", &sinks[2]));
     try harness.launch(&streams[3], bytesRequest(same, "queued", &sinks[3]));
+    defer for (streams[0..4]) |*stream| harness.client.cancel(stream);
     peer.respond(second, 200, "ok");
     try harness.runUntilFinished(1);
     try std.testing.expectEqual(.complete, (try harness.collect(&streams[1])).cause);
-    peer.closeConnection(second.connection);
+    try driveThroughIdleDeadline(harness);
+    try std.testing.expect(!try wakesImmediately(harness.client.armWait(std.math.maxInt(u32))));
 
     peer.options.max_concurrent_streams = 2;
     try harness.launch(&streams[4], bytesRequest(other, "other", &sinks[4]));
-    defer for (&streams) |*stream| harness.client.cancel(stream);
+    defer harness.client.cancel(&streams[4]);
     try harness.runUntilPeerStreams(3);
+    try std.testing.expect(second.connection.closed);
     try std.testing.expectEqualStrings("/other", peer.streams.items[2].path.items);
     try std.testing.expectEqual(@as(u32, 3), peer.seen.connections);
     try std.testing.expect(!streams[2].requestSent() and !streams[3].requestSent());
