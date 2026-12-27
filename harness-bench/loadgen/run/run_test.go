@@ -198,6 +198,56 @@ func TestRunFailures(t *testing.T) {
 	}
 }
 
+func TestRejectedRepliesLeaveOnlyIssuedCalls(t *testing.T) {
+	first := core.Reply{ResponseID: "first"}
+	second := core.Reply{ResponseID: "second"}
+	for _, tc := range []struct {
+		name      string
+		request   *requestEvent
+		replies   []core.Effect
+		wantCalls int
+	}{
+		{"no request", nil, []core.Effect{first}, 0},
+		{"no answer channel", &requestEvent{now: 25e6}, []core.Effect{first}, 0},
+		{"second reply", &requestEvent{now: 25e6, answer: make(chan core.Reply, 2)}, []core.Effect{first, second}, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := shutdownDriver(t, true)
+			var answer <-chan core.Reply
+			if tc.request != nil {
+				answer = tc.request.answer
+			}
+			d.apply(tc.replies, tc.request)
+			if len(answer) != tc.wantCalls {
+				t.Fatalf("got %d answers, want %d", len(answer), tc.wantCalls)
+			}
+			if tc.wantCalls == 1 {
+				id := (<-answer).ResponseID
+				if id != first.ResponseID {
+					t.Fatalf("answered %q, want %q", id, first.ResponseID)
+				}
+				tm := timing{ReceivedNs: 25e6, SentNs: 30e6}
+				d.handle(replyDone{id: id, t: tm, ev: core.Sent{ResponseID: id, Now: tm.SentNs}})
+				tm.DoneOutcome, tm.DoneFlushedNs = "flushed", 31e6
+				d.handle(trailerDone{id: id, t: tm})
+			}
+			code := d.loop()
+			run := readRun(t, d.out)
+			if code != 1 || run.Failure == nil || run.Failure.Phase != "internal" || run.Failure.Reason != "reply with no request" {
+				t.Errorf("exit %d, failure %+v", code, run.Failure)
+			}
+			calls := readRows[callOut](t, filepath.Join(d.out, "calls.ndjson"))
+			if run.Calls != tc.wantCalls || len(calls) != tc.wantCalls {
+				t.Fatalf("run.json calls = %d, saved %+v, want %d", run.Calls, calls, tc.wantCalls)
+			}
+			if len(calls) == 1 && (calls[0].ResponseID != first.ResponseID || calls[0].SentNs != 30e6 ||
+				calls[0].DoneOutcome != "flushed" || calls[0].DoneFlushedNs != 31e6) {
+				t.Errorf("first reply lost its completion: %+v", calls[0])
+			}
+		})
+	}
+}
+
 func TestNeighboursKeepsLatestToolResult(t *testing.T) {
 	plan := &core.Plan{Agents: [][]core.Step{{{Prompt: "go"}}}}
 	shell := "shell"
@@ -865,6 +915,91 @@ func addProof(t *testing.T, planDir, proof string) {
 	b = bytes.ReplaceAll(b, []byte(`"kind":"shell"`), []byte(`"kind":"shell","proof":"`+proof+`"`))
 	if err := os.WriteFile(path, b, 0o644); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func levelRequest(t *testing.T, d *driver, at int64, parts []core.Part) string {
+	t.Helper()
+	answer := make(chan core.Reply, 1)
+	d.handle(requestEvent{parts: parts, now: at, answer: answer, detail: func() string {
+		t.Error("rendered a successful request's diagnostic")
+		return ""
+	}})
+	if len(answer) != 1 {
+		t.Fatalf("no reply at %d, failure %+v", at, d.failure)
+	}
+	return (<-answer).ResponseID
+}
+
+func TestMeasuredRequestsBeforeWindowEnd(t *testing.T) {
+	type link struct {
+		received, sent, next int64
+		owed                 string
+	}
+	for _, tc := range []struct {
+		name          string
+		at, end, next int64
+		early         bool
+	}{
+		{"on time", 8e6, 1001e6, 8e6, false},
+		{"behind tick", 25e6, 40e6, 25e6, true},
+		{"at tick", 40e6, 40e6, 0, true},
+		{"ahead of tick", 45e6, 45e6, 0, true},
+	} {
+		for _, from := range []string{"message", "tool"} {
+			t.Run(from+"/"+tc.name, func(t *testing.T) {
+				d := shutdownDriver(t, true)
+				d.plan.Header.DelayLimitNs = 10e6
+				d.prof.Tools["read"] = core.Tool{Name: "read", Arguments: "{}", ResultContains: "ok"}
+				d.plan.Agents[0][0].Action = &core.Action{Kind: "read"}
+				d.plan.Agents[0] = append(d.plan.Agents[0], core.Step{Call: 1, HasFinish: true})
+				d.mach = core.NewMachine(d.plan, d.prof)
+				d.mach.Step(core.Start{Now: 1e6})
+				d.mach.Step(core.Opened{Now: 1e6})
+				d.client = &closingClient{}
+				d.handle(core.Due{Now: 1e6})
+				t.Cleanup(d.lv.window.finish)
+
+				parts := []core.Part{{Text: "p0"}}
+				want := map[string]link{"message": {sent: 1e6, next: tc.next}}
+				if from == "tool" {
+					id := levelRequest(t, d, 2e6, parts)
+					d.handle(core.ArgsWriting{ResponseID: id, Now: 3e6})
+					tm := timing{ReceivedNs: 2e6, SentNs: 3e6, DoneOutcome: "none"}
+					d.handle(replyDone{id: id, t: tm, ev: core.Sent{ResponseID: id, Now: 3e6}})
+					d.handle(trailerDone{id: id, t: tm})
+					parts = append(parts, core.Part{Result: &core.Result{CallID: id + "-call", Output: "ok"}})
+					want["message"] = link{sent: 1e6, next: 2e6}
+					tool := link{received: 2e6, sent: 3e6, next: tc.next}
+					if tc.next == 0 {
+						tool.owed = "request"
+					}
+					want[id] = tool
+				}
+				d.handle(core.Tick{Now: 40e6})
+				id := levelRequest(t, d, tc.at, parts)
+				if tc.next != 0 {
+					want[id] = link{received: tc.at, owed: "reply"}
+				}
+				d.handle(core.Tick{Now: 1100e6})
+				w := (<-d.events).(windowEvent)
+				if w.err != nil || w.msg.EndNs != tc.end || w.msg.StoppedEarly != tc.early {
+					t.Fatalf("window %+v, error %v", w.msg, w.err)
+				}
+				rows := readRows[windowRow](t, filepath.Join(d.out, w.msg.Rows))
+				got := make(map[string]link)
+				for _, row := range rows {
+					key := row.ResponseID
+					if row.Kind != nil && *row.Kind == "message" {
+						key = "message"
+					}
+					got[key] = link{row.ReceivedNs, row.SentNs, row.NextNs, row.Owed}
+				}
+				if len(rows) != len(want) || !maps.Equal(got, want) {
+					t.Errorf("saved rows %+v, want %+v", got, want)
+				}
+			})
+		}
 	}
 }
 
