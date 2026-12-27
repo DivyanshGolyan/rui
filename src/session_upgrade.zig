@@ -75,6 +75,7 @@ pub const Upgrade = struct {
     release: upgrade_status.Release = .{},
     run: ?upgrade_status.Run = null,
     after: After = .open,
+    relaunch_held: bool = false,
 
     pub fn going(self: Upgrade) bool {
         return if (self.run) |run| run.going() else false;
