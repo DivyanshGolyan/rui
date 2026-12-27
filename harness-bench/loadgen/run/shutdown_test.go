@@ -148,7 +148,6 @@ func TestAttachmentClosesAcquiredClientOnce(t *testing.T) {
 				}
 				return nil
 			}}
-			done := make(chan struct{})
 			dial := func() (users.Client, error) {
 				if when == "dialing" {
 					d.post(abort)
@@ -156,14 +155,13 @@ func TestAttachmentClosesAcquiredClientOnce(t *testing.T) {
 				}
 				return c, nil
 			}
-			go func() { d.attach(dial); close(done) }()
+			d.attach(dial)
 			if when == "queued" {
 				acquired := <-d.events
 				d.post(abort)
 				d.post(acquired)
 			}
 			code := d.loop()
-			<-done
 			phase, reason := "runner", "cancelled"
 			if when == "open failed" {
 				phase, reason = "attach", "open failed"
@@ -286,6 +284,9 @@ func TestAbortWaitsForLastFlush(t *testing.T) {
 			calls := readRows[callOut](t, filepath.Join(d.out, "calls.ndjson"))
 			if code != 1 || len(calls) != 1 || (calls[0].SentNs == 0) != lost || calls[0].DoneOutcome != "skipped" || calls[0].DoneFlushedNs != 0 {
 				t.Errorf("exit %d, calls %+v", code, calls)
+			}
+			if lost != strings.Contains(fmt.Sprint(d.stderr), errFlush.Error()) {
+				t.Errorf("lost=%t, flush diagnostic %q", lost, d.stderr)
 			}
 		})
 	}

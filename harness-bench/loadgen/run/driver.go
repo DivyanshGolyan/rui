@@ -7,7 +7,6 @@ import (
 	"io"
 	"net/http"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -22,7 +21,10 @@ type (
 		client users.Client
 		err    error
 	}
-	requestEvent struct {
+	openedEvent   struct{ err error }
+	closedEvent   struct{ err error }
+	serverStopped struct{}
+	requestEvent  struct {
 		parts  []core.Part
 		bytes  int
 		now    int64
@@ -66,11 +68,11 @@ type driver struct {
 	url     string
 	caFile  string
 
-	events   chan any
-	stop     chan struct{}
-	stopOnce sync.Once
-	result   int
-	phase    string
+	events  chan any
+	stop    chan struct{}
+	pending int
+	failure *failure
+	phase   string
 
 	client   users.Client
 	sampler  *sampler
@@ -85,9 +87,6 @@ type driver struct {
 	detail   func() string
 	drainBy  atomic.Int64
 
-	drained                            bool
-	pendingTrailers                    int
-	turnsFinished                      bool
 	drainedNs, startNs, beginNs, endNs int64
 }
 
@@ -100,37 +99,71 @@ func (d *driver) post(e any) bool {
 	}
 }
 
+func (d *driver) issue(work func() any) {
+	d.pending++
+	go func() { d.events <- work() }()
+}
+
 func (d *driver) loop() int {
-	for d.result < 0 {
+	for d.phase != "stopping" || d.pending != 0 {
 		d.handle(<-d.events)
+		if d.phase == "draining" && d.pending == 0 {
+			d.phase = "drained"
+			d.sampler.finish()
+			say(d.stdout, d.stderr, drainedMsg{Type: "drained", AtNs: d.drainedNs})
+		}
 	}
-	return d.result
+	return d.publish()
 }
 
 func (d *driver) handle(e any) {
 	switch e := e.(type) {
-	case ctlMsg:
-		d.control(e)
-	case ctlBad:
-		d.runnerFail(e.reason)
-	case ctlEOF:
-		d.runnerFail("runner closed stdin before seal")
 	case attachedEvent:
-		d.attached(e)
+		d.pending--
+		d.client = e.client
+		if d.phase == "stopping" {
+			d.closeUsers()
+		}
+		if e.err != nil {
+			d.fail(failure{Phase: "attach", Reason: e.err.Error()})
+		} else if d.phase != "stopping" {
+			if d.lv == nil {
+				d.openUsers(0, len(d.plan.Agents))
+			} else {
+				d.prepared()
+			}
+		}
+	case openedEvent:
+		d.pending--
+		if e.err != nil {
+			phase := "open"
+			if d.lv == nil {
+				phase = "attach"
+			}
+			d.fail(failure{Phase: phase, Reason: e.err.Error()})
+		} else if d.phase != "stopping" {
+			if d.lv == nil {
+				d.prepared()
+			} else {
+				d.apply(d.mach.Step(core.Opened{Now: clock.Now()}), nil)
+			}
+		}
+	case closedEvent:
+		d.pending--
+		if e.err != nil {
+			if d.failure == nil {
+				d.fail(failure{Phase: "close", Reason: e.err.Error()})
+			} else {
+				fmt.Fprintf(d.stderr, "loadgen run: close users: %v\n", e.err)
+			}
+		}
+	case serverStopped:
+		d.pending--
+	case windowEvent:
+		d.pending--
+		d.windowWritten(e)
 	case auxEvent:
 		d.auxCall(e)
-	case requestEvent:
-		n := len(d.calls)
-		d.detail = func() string { return e.detail() + d.neighbours(e.parts) }
-		d.apply(d.mach.Step(core.Request{Ev: d.mach.Match(e.parts, e.bytes), Now: e.now}), e.answer)
-		if d.lv != nil && len(d.calls) > n {
-			d.lv.received(d.calls[n], e.now)
-		}
-		d.detail = nil
-	case openedEvent:
-		d.opened(e)
-	case windowEvent:
-		d.windowWritten(e)
 	case replyDone:
 		row := d.byID[e.id]
 		if row == nil {
@@ -139,15 +172,15 @@ func (d *driver) handle(e any) {
 		}
 		row.timing = e.t
 		row.dispatchNs = e.dispatchNs
-		if _, ok := e.ev.(core.Sent); ok {
-			d.pendingTrailers++
+		if _, lost := e.ev.(core.Lost); lost {
+			d.pending--
 		}
-		d.apply(d.mach.Step(e.ev), nil)
+		d.observe(e.ev)
 	case trailerDone:
 		d.byID[e.id].timing = e.t
-		d.pendingTrailers--
-		d.drainIfReady()
+		d.pending--
 	case userDone:
+		d.pending--
 		e.row.ReadyNs = e.o.ReadyNs
 		e.row.SubmittedNs = e.o.SubmittedNs
 		e.row.AcceptedNs = e.o.AcceptedNs
@@ -155,7 +188,7 @@ func (d *driver) handle(e any) {
 		if e.o.Err != "" {
 			ev = core.Rejected{Agent: e.row.Agent, Turn: e.row.Turn, Reason: e.o.Err}
 		}
-		d.apply(d.mach.Step(ev), nil)
+		d.observe(ev)
 	case settledEvent:
 		now := e.s.At
 		if row := d.byTurn[[2]int{e.s.Agent, e.s.Turn}]; row != nil && e.s.Err == "" {
@@ -164,15 +197,55 @@ func (d *driver) handle(e any) {
 				d.lv.settled(e.s.Agent, e.s.Turn, now)
 			}
 		}
-		d.apply(d.mach.Step(core.Settled{Agent: e.s.Agent, Turn: e.s.Turn, Now: now, Err: e.s.Err}), nil)
-	case failEvent:
-		d.fail(e.f)
+		d.observe(core.Settled{Agent: e.s.Agent, Turn: e.s.Turn, Now: now, Err: e.s.Err})
 	case core.ArgsWriting:
 		if row := d.byID[e.ResponseID]; row != nil {
 			now := e.Now
 			row.ArgsNs = &now
 		}
-		d.apply(d.mach.Step(e), nil)
+		d.observe(e)
+	default:
+		if d.phase != "stopping" {
+			d.dispatch(e)
+		}
+	}
+}
+
+func (d *driver) observe(ev core.Event) {
+	if d.phase != "stopping" {
+		d.apply(d.mach.Step(ev), nil)
+		return
+	}
+	switch e := ev.(type) {
+	case core.Lost:
+		fmt.Fprintf(d.stderr, "loadgen run: reply %s: %s\n", e.ResponseID, e.Reason)
+	case core.Rejected:
+		fmt.Fprintf(d.stderr, "loadgen run: submit agent %d turn %d: %s\n", e.Agent, e.Turn, e.Reason)
+	case core.Settled:
+		if e.Err != "" {
+			fmt.Fprintf(d.stderr, "loadgen run: settle agent %d turn %d: %s\n", e.Agent, e.Turn, e.Err)
+		}
+	}
+}
+
+func (d *driver) dispatch(e any) {
+	switch e := e.(type) {
+	case ctlMsg:
+		d.control(e)
+	case ctlBad:
+		d.runnerFail(e.reason)
+	case ctlEOF:
+		d.runnerFail("runner closed stdin before seal")
+	case requestEvent:
+		n := len(d.calls)
+		d.detail = func() string { return e.detail() + d.neighbours(e.parts) }
+		d.apply(d.mach.Step(core.Request{Ev: d.mach.Match(e.parts, e.bytes), Now: e.now}), e.answer)
+		if d.lv != nil && len(d.calls) > n {
+			d.lv.received(d.calls[n], e.now)
+		}
+		d.detail = nil
+	case failEvent:
+		d.fail(e.f)
 	case core.Event:
 		d.apply(d.mach.Step(e), nil)
 	default:
@@ -193,7 +266,7 @@ func (d *driver) control(m ctlMsg) {
 			return
 		}
 		d.phase = "attaching"
-		go d.attach(dial)
+		d.attach(dial)
 	case "go":
 		if d.phase != "prepared" {
 			d.runnerFail("go before the generator was prepared")
@@ -204,11 +277,14 @@ func (d *driver) control(m ctlMsg) {
 	case "next", "repeat", "stop":
 		d.levelCommand(m.Type)
 	case "seal":
-		if d.phase != "running" {
+		switch d.phase {
+		case "drained":
+			d.stopRun()
+		case "running", "draining":
+			d.runnerFail("runner sealed before the run drained")
+		default:
 			d.runnerFail("seal before go")
-			return
 		}
-		d.seal()
 	case "abort":
 		reason := m.Reason
 		if reason == "" {
@@ -231,7 +307,7 @@ func (d *driver) usersDialer(raw json.RawMessage) (func() (users.Client, error),
 		}
 		var settled func(users.Settlement)
 		if core.ReportsSettlement(d.plan, d.prof) {
-			settled = func(s users.Settlement) { d.post(settledEvent{s: s}) }
+			settled = func(s users.Settlement) { d.events <- settledEvent{s: s} }
 		}
 		return func() (users.Client, error) { return users.DialLine(l.Socket, settled) }, nil
 	case "rui":
@@ -245,24 +321,18 @@ func (d *driver) usersDialer(raw json.RawMessage) (func() (users.Client, error),
 }
 
 func (d *driver) attach(dial func() (users.Client, error)) {
-	client, err := dial()
-	if err == nil && d.lv == nil {
-		if perr := client.Open(0, len(d.plan.Agents)); perr != nil {
-			_ = client.Close()
-			client, err = nil, perr
-		}
-	}
-	if !d.post(attachedEvent{client: client, err: err}) && client != nil {
-		_ = client.Close()
-	}
+	d.issue(func() any {
+		client, err := dial()
+		return attachedEvent{client: client, err: err}
+	})
 }
 
-func (d *driver) attached(e attachedEvent) {
-	if e.err != nil {
-		d.fail(failure{Phase: "attach", Reason: e.err.Error()})
-		return
-	}
-	d.client = e.client
+func (d *driver) openUsers(from, to int) {
+	client := d.client
+	d.issue(func() any { return openedEvent{err: client.Open(from, to)} })
+}
+
+func (d *driver) prepared() {
 	d.phase = "prepared"
 	say(d.stdout, d.stderr, preparedMsg{Type: "prepared", Agents: len(d.plan.Agents)})
 }
@@ -315,7 +385,7 @@ func (d *driver) tick() {
 
 func (d *driver) apply(effs []core.Effect, answer chan core.Reply) {
 	for _, eff := range effs {
-		if d.result >= 0 {
+		if d.phase == "stopping" {
 			return
 		}
 		switch e := eff.(type) {
@@ -335,8 +405,9 @@ func (d *driver) apply(effs []core.Effect, answer chan core.Reply) {
 				d.lv.submitted(row)
 			}
 			d.byTurn[[2]int{e.Agent, e.Turn}] = row
+			d.pending++
 			d.client.Submit(e.Agent, e.Turn, e.Text, func(o users.Outcome) {
-				d.post(userDone{row: row, o: o})
+				d.events <- userDone{row: row, o: o}
 			})
 		case core.Reply:
 			row := &callRow{Agent: e.Agent, Turn: e.Turn, Call: e.Call, ResponseID: e.ResponseID, Cutoff: e.Cutoff, Proof: "none", History: e.Step.History}
@@ -351,12 +422,8 @@ func (d *driver) apply(effs []core.Effect, answer chan core.Reply) {
 				d.fail(failure{Phase: "internal", Reason: "reply with no request"})
 				return
 			}
-			select {
-			case answer <- e:
-			default:
-				d.fail(failure{Phase: "internal", Reason: "two replies for one request"})
-				return
-			}
+			d.pending++
+			answer <- e
 			answer = nil
 		case core.Proof:
 			if row := d.byID[e.ResponseID]; row != nil {
@@ -371,9 +438,8 @@ func (d *driver) apply(effs []core.Effect, answer chan core.Reply) {
 		case core.Seeded:
 			d.start()
 		case core.Drained:
-			d.turnsFinished = true
+			d.phase = "draining"
 			d.drainedNs = e.At
-			d.drainIfReady()
 		case core.Fail:
 			f := failureFrom(e.Failure)
 			if f.Phase == "request" && !e.Explained && d.detail != nil {
@@ -384,15 +450,6 @@ func (d *driver) apply(effs []core.Effect, answer chan core.Reply) {
 			d.fail(failure{Phase: "internal", Reason: fmt.Sprintf("unexpected effect %T", eff)})
 		}
 	}
-}
-
-func (d *driver) drainIfReady() {
-	if !d.turnsFinished || d.pendingTrailers != 0 {
-		return
-	}
-	d.drained = true
-	d.sampler.finish()
-	say(d.stdout, d.stderr, drainedMsg{Type: "drained", AtNs: d.drainedNs})
 }
 
 func (d *driver) neighbours(parts []core.Part) string {
@@ -432,13 +489,44 @@ func (d *driver) neighbours(parts []core.Part) string {
 }
 
 func (d *driver) fail(f failure) {
-	if d.result >= 0 {
+	if d.failure != nil {
+		fmt.Fprintf(d.stderr, "loadgen run: %s: %s\n", f.Phase, f.Reason)
 		return
 	}
-	d.result = 1
-	if err := d.stopUsers(); err != nil {
-		fmt.Fprintf(d.stderr, "loadgen run: close users: %v\n", err)
+	d.failure = &f
+	if d.phase != "stopping" {
+		d.stopRun()
 	}
+}
+
+func (d *driver) runnerFail(reason string) {
+	d.fail(failure{Phase: "runner", Reason: reason})
+}
+
+func (d *driver) stopRun() {
+	d.phase = "stopping"
+	close(d.stop)
+	d.closeUsers()
+	d.issue(func() any {
+		d.shutdown()
+		return serverStopped{}
+	})
+	if d.sampler != nil {
+		d.sampler.finish()
+	}
+	if d.lv != nil && d.lv.window != nil {
+		d.lv.window.finish()
+	}
+}
+
+func (d *driver) closeUsers() {
+	if client := d.client; client != nil {
+		d.client = nil
+		d.issue(func() any { return closedEvent{err: client.Close()} })
+	}
+}
+
+func (d *driver) reportFailure(f failure) {
 	if d.lv != nil && d.lv.level >= 0 {
 		level := d.lv.level
 		f.Level = &level
@@ -455,48 +543,23 @@ func (d *driver) fail(f failure) {
 	say(d.stdout, d.stderr, fo)
 }
 
-func (d *driver) runnerFail(reason string) {
-	d.fail(failure{Phase: "runner", Reason: reason})
-}
-
-func (d *driver) seal() {
-	if !d.drained {
-		d.fail(failure{Phase: "runner", Reason: "runner sealed before the run drained"})
-		return
-	}
-	if err := d.stopUsers(); err != nil {
-		d.fail(failure{Phase: "close", Reason: err.Error()})
-		return
+func (d *driver) publish() int {
+	if d.failure != nil {
+		d.reportFailure(*d.failure)
+		return 1
 	}
 	h := assess(d.calls, d.userRows, d.sampler, d.limits())
-	d.result = 0
 	if err := d.finish("ok", nil, &h); err != nil {
-		d.result = 1
 		fmt.Fprintf(d.stderr, "loadgen run: %v\n", err)
 		say(d.stdout, d.stderr, &failedOut{
 			Type:    "failed",
 			failure: failure{Phase: "ledger", Reason: err.Error()},
 			Cursors: cursorsOut{List: []cursorOut{}},
 		})
-		return
+		return 1
 	}
 	say(d.stdout, d.stderr, finishedMsg{Type: "finished", Status: "ok", Calls: len(d.calls), Health: h.Verdict})
-}
-
-func (d *driver) stopUsers() error {
-	d.stopOnce.Do(func() { close(d.stop) })
-	if d.sampler != nil {
-		d.sampler.finish()
-	}
-	if d.lv != nil && d.lv.window != nil {
-		d.lv.window.finish()
-	}
-	if d.client == nil {
-		return nil
-	}
-	client := d.client
-	d.client = nil
-	return client.Close()
+	return 0
 }
 
 func (d *driver) finish(status string, fo *failedOut, h *healthOut) error {

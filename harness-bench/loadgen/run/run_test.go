@@ -130,8 +130,9 @@ func TestRunRequiresUsersCloseBeforeSuccess(t *testing.T) {
 			d.client = failingClose{}
 			d.sampler = startSampler(2)
 			d.sampler.finish()
-			d.phase, d.drained = "running", true
-			d.control(ctlMsg{Type: command, Reason: "cancelled"})
+			d.phase = "drained"
+			d.post(ctlMsg{Type: command, Reason: "cancelled"})
+			code := d.loop()
 			phase, reason := "close", os.ErrDeadlineExceeded.Error()
 			if command == "abort" {
 				phase, reason = "runner", "cancelled"
@@ -141,8 +142,8 @@ func TestRunRequiresUsersCloseBeforeSuccess(t *testing.T) {
 				}
 			}
 			var msg failedOut
-			if err := json.Unmarshal(stdout.Bytes(), &msg); err != nil || d.result != 1 || msg.Type != "failed" || msg.Phase != phase || !strings.Contains(msg.Reason, reason) {
-				t.Errorf("exit %d, control %s, stderr %s", d.result, stdout.String(), stderr.String())
+			if err := json.Unmarshal(stdout.Bytes(), &msg); err != nil || code != 1 || msg.Type != "failed" || msg.Phase != phase || !strings.Contains(msg.Reason, reason) {
+				t.Errorf("exit %d, control %s, stderr %s", code, stdout.String(), stderr.String())
 			}
 			r := readRun(t, d.out)
 			if r.Status != "failed" || r.Failure == nil || r.Failure.Phase != phase || r.Failure.Reason != msg.Reason {

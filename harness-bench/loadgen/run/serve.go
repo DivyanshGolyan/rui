@@ -34,7 +34,7 @@ func (d *driver) serveCall(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad request body", http.StatusBadRequest)
 		return
 	}
-	answer := make(chan core.Reply, 1)
+	answer := make(chan core.Reply)
 	if !d.post(requestEvent{parts: scanned.Parts, bytes: scanned.Bytes, now: receivedNs, detail: detail, answer: answer}) {
 		return
 	}
@@ -111,14 +111,12 @@ func (d *driver) stream(ctx context.Context, w http.ResponseWriter, id string, s
 		t.DoneDueNs = s.dueAt(n - 1)
 	}
 	term := s.writeReply()
-	if !d.post(replyDone{id: id, t: *t, dispatchNs: dispatchNs, ev: term}) {
-		return
-	}
+	d.events <- replyDone{id: id, t: *t, dispatchNs: dispatchNs, ev: term}
 	if _, ok := term.(core.Sent); !ok {
 		return
 	}
 	s.writeDone()
-	d.post(trailerDone{id: id, t: *t})
+	d.events <- trailerDone{id: id, t: *t}
 }
 
 func (s *replyWriter) dueAt(k int) int64 {
@@ -198,8 +196,8 @@ func (s *replyWriter) write(lo, hi int) string {
 	for j := lo; j < hi; j++ {
 		s.buf = s.sse.Append(s.buf, j)
 	}
-	if idx := s.sse.ArgsIndex(); idx >= lo && idx < hi && !s.d.post(core.ArgsWriting{ResponseID: s.id, Now: clock.Now()}) {
-		return "runner stopped"
+	if idx := s.sse.ArgsIndex(); idx >= lo && idx < hi {
+		s.d.events <- core.ArgsWriting{ResponseID: s.id, Now: clock.Now()}
 	}
 	begin := clock.Now()
 	if lo == 0 {
@@ -218,8 +216,8 @@ func (s *replyWriter) write(lo, hi int) string {
 	} else {
 		err = s.rc.Flush()
 	}
-	closedAfterReading := hi == s.sse.End()+1 && s.ctx.Err() != nil && core.ReportsSettlement(s.d.plan, s.d.prof)
-	if err != nil && closedAfterReading {
+	cancelledByClient := s.ctx.Err() != nil && !s.d.stopped()
+	if err != nil && cancelledByClient && hi == s.sse.End()+1 && core.ReportsSettlement(s.d.plan, s.d.prof) {
 		n, err = len(s.buf), nil
 	}
 	s.t.ReplyBytes += n
@@ -227,7 +225,10 @@ func (s *replyWriter) write(lo, hi int) string {
 	s.t.BlockedNs += done - begin
 	s.prevEnd = done
 	if err != nil {
-		return lostReason(s.ctx, err)
+		if cancelledByClient {
+			return "stream cancelled by the harness"
+		}
+		return err.Error()
 	}
 	return ""
 }
@@ -255,17 +256,17 @@ func (d *driver) stopReason(ctx context.Context) string {
 	if ctx.Err() != nil {
 		return "stream cancelled by the harness"
 	}
-	select {
-	case <-d.stop:
+	if d.stopped() {
 		return "runner stopped"
-	default:
-		return ""
 	}
+	return ""
 }
 
-func lostReason(ctx context.Context, err error) string {
-	if ctx.Err() != nil {
-		return "stream cancelled by the harness"
+func (d *driver) stopped() bool {
+	select {
+	case <-d.stop:
+		return true
+	default:
+		return false
 	}
-	return err.Error()
 }

@@ -71,9 +71,7 @@ func Main(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		HarnessDigest: d.prof.Digest,
 	})
 	go readControl(stdin, d.post)
-	code := d.loop()
-	d.shutdown()
-	return code
+	return d.loop()
 }
 
 func absPaths(planDir, harness, out string) (string, string, string, error) {
@@ -142,7 +140,6 @@ func newDriver(planDir, harness, out, workDir string, cpus int, stdout, stderr i
 		caFile:  caFile,
 		events:  make(chan any, 256),
 		stop:    make(chan struct{}),
-		result:  -1,
 		phase:   "idle",
 		byID:    map[string]*callRow{},
 		byTurn:  map[[2]int]*userRow{},
