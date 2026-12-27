@@ -32,7 +32,6 @@ import threading
 import time
 import tempfile
 import types
-import unicodedata
 import zlib
 from collections import deque
 from dataclasses import dataclass
@@ -44,9 +43,9 @@ SCRATCH_PARENT = pathlib.Path("/private/tmp" if sys.platform == "darwin" else "/
 HERE = pathlib.Path(__file__).resolve()
 if len(HERE.parents) > 4 and (HERE.parents[4] / "tests/integration/terminal_screen.py").is_file():
     sys.path.insert(0, str(HERE.parents[4] / "tests/integration"))
-    from terminal_screen import (DIVIDER_GLYPHS, DIVIDER_PATTERN, RULE_GLYPHS, RULE_PATTERN, Frame, box_rule, composer_box,
-                                 composer_ready as composer_takes_typing, composer_text, footer_text, overview_selected, split_pane_row,
-                                 PANE_COLUMN, CELL_PIXELS)
+    from terminal_screen import (CELL_PIXELS, DIVIDER_GLYPHS, DIVIDER_PATTERN, PANE_COLUMN, PLACEHOLDER, RULE_GLYPHS,
+                                 RULE_PATTERN, Frame, active_composer, box_rule, cell_width, composer_box, footer_text,
+                                 overview_selected, pane_content, screen_text, split_pane_row)
 REPO_URL = "https://github.com/DivyanshGolyan/rui.git"
 FRAME_MODEL = "gpt-6.1-sol"
 
@@ -461,11 +460,17 @@ See the [retry policy notes](https://example.com/docs/retry-policy) for the reas
 """
     if "long answer" in text:
         return "\n\n".join(f"Step {i}. " + "The Host keeps each Session in its Store and wakes it only when a model reply or a tool result arrives, so an idle Session costs no CPU. " * 2 for i in range(1, 15))
+    return submission_answer(text, n, answers)
+
+
+def submission_answer(text, n, answers):
     if answers == "echo":
         return f"Fixture answer {n}: received {json.dumps(text, ensure_ascii=False)}"
     if "Seed" in text or "opened" in text:
-        return "Ready. The project has a README and an empty `src` folder."
-    return "The deadline check now runs before the backoff sleep, and the test suite passes (214 tests). I did not touch `fetch.zig`."
+        return f"Ready. The project has a README and an empty `src` folder at revision {n}."
+    return ("The deadline check now runs before the backoff sleep, and the test suite passes "
+            f"(214 tests in run {n}). I did not touch `fetch.zig`.")
+
 
 def fixture_bash_stdout(result):
     output = result.get("output", "")
@@ -796,7 +801,10 @@ def tap_main(args):
     offset = {"out": 0, "in": 0}
 
     def commit(screen, x, y):
-        record = {"t_ns": now_ns(), "gen": capture.generation, "cursor": [x, y], "out_offset": offset["out"], "screen": screen}
+        record = {"t_ns": now_ns(), "gen": capture.generation, "cursor": [x, y], "visible": capture.frame.visible,
+                  "out_offset": offset["out"], "screen": screen}
+        if PLACEHOLDER in screen and composer_row(screen, (x, y)) == PLACEHOLDER:
+            record["placeholder"] = capture.draft("", 0)
         frames.write(json.dumps(record, ensure_ascii=False) + "\n")
         frames.flush()
         atomic_write(term / "committed.txt", f"gen={capture.generation} cursor={x},{y}\n{screen}\n")
@@ -1529,12 +1537,14 @@ class FrameReader:
         self.partial = bytearray()
         self.last = None
 
-    def records(self):
+    def frames(self, *, report_invalid=None):
         if not self.path.exists():
             return
         with self.path.open("rb") as stream:
+            end = os.fstat(stream.fileno()).st_size
             stream.seek(self.offset)
-            for line in stream:
+            while self.offset < end:
+                line = stream.readline(end - self.offset)
                 self.offset += len(line)
                 if not line.endswith(b"\n"):
                     self.partial.extend(line)
@@ -1542,39 +1552,38 @@ class FrameReader:
                 if self.partial:
                     self.partial.extend(line)
                     line, self.partial = self.partial, bytearray()
-                if line.strip():
-                    yield line
+                if not line.strip():
+                    continue
+                try:
+                    self.last = json.loads(line)
+                except ValueError as error:
+                    message = f"invalid record in {self.path} at byte {self.offset - len(line)}: {error}"
+                    if report_invalid is None:
+                        raise FrameFailure(message) from error
+                    report_invalid(message)
+                    continue
+                yield self.last
 
-    def decode(self, line):
-        try:
-            return json.loads(line)
-        except ValueError as error:
-            raise FrameFailure(f"invalid record in {self.path} at byte {self.offset - len(line)}: {error}") from error
-
-    def frames(self):
-        for line in self.records():
-            self.last = self.decode(line)
-            yield self.last
-
-    def latest(self):
-        tail = deque(self.records(), maxlen=1)
-        if tail:
-            self.last = self.decode(tail[0])
+    def latest(self, *, report_invalid=None):
+        for _ in self.frames(report_invalid=report_invalid):
+            pass
         return self.last
 
     def wait(self, matches, description, deadline, *, allow_exit=False):
         def observe():
+            exited = not allow_exit and (self.term / "exit.json").exists()
             for frame in self.frames():
                 if matches(frame):
                     return frame
-            if not allow_exit and (self.term / "exit.json").exists():
+            if exited:
                 raise FrameFailure(f"terminal exited before {description}: {self.term / 'exit.json'}")
 
         return wait_evidence(observe, description, deadline, interval=0.05)
 
 
-def composer_ready(screen, cursor):
-    return composer_takes_typing(screen, *cursor)
+def recorded_composer(frame):
+    if frame.get("visible", True):
+        return active_composer(frame["screen"], *frame["cursor"])
 
 
 def composer_row(screen, cursor):
@@ -1583,7 +1592,14 @@ def composer_row(screen, cursor):
 
 
 def draft_shown(frame, text):
-    return composer_ready(frame["screen"], frame["cursor"]) and composer_text(frame["screen"]) == text
+    box = recorded_composer(frame)
+    x, y = frame["cursor"]
+    if box is None or y != box.bottom - 1:
+        return False
+    *prefix, last = screen_text(text).split("\n")
+    if not last and box.row(y) == PLACEHOLDER and (prefix or not frame.get("placeholder", True)):
+        return False
+    return tuple(prefix) == box.rows[:-1] and box.matches_row(x, y, last, cell_width(last))
 
 
 def provider_requests(run):
@@ -1604,34 +1620,29 @@ class SubmissionStart(NamedTuple):
         return cls(request_keys(run), len(provider_requests(run)))
 
 
-def chat_messages(frame):
-    from terminal_screen import pane_content
-    screen = frame["screen"]
-    box = composer_box(screen)
-    if not box:
-        return []
-    feed = "\n".join(pane_content(row + " ").strip() for row in screen.split("\n")[:box.top])
-    return [" ".join(block.split()) for block in re.split(r"\n{2,}", feed.strip()) if block]
+def chat_text(text):
+    rows = "\n".join(row.strip() for row in text.split("\n")).strip()
+    return re.sub(r"(?<!\n)\n(?!\n)", " ", screen_text(rows))
 
 
 def reply_frame(reader, after, text, answer, received, deadline):
-    turn = [" ".join(text.split()), " ".join(answer.replace("`", "").split())]
-    previous = 0
+    prompt = chat_text(text)
+    reply = chat_text(answer.replace("`", ""))
 
     def matches(frame):
-        nonlocal previous
-        if frame["gen"] < after:
+        screen = frame["screen"]
+        if frame["gen"] <= after or frame["t_ns"] < received or screen.startswith("Browsing"):
             return False
-        messages = chat_messages(frame)
-        count = sum(messages[i:i + 2] == turn for i in range(len(messages) - 1))
-        if frame["gen"] == after:
-            previous = count
+        box = recorded_composer(frame)
+        if box is None:
             return False
-        if frame["screen"].startswith("Browsing") or not composer_ready(frame["screen"], frame["cursor"]):
+        rows = screen.split("\n")[:box.top]
+        feed = chat_text("\n".join(pane_content(row + " ") for row in rows))
+        history, gap, shown = feed.rpartition("\n\n")
+        if not gap or shown != reply:
             return False
-        if messages[-1:] == turn[:1]:
-            previous = min(previous, count)
-        return frame["t_ns"] >= received and messages[-2:] == turn and count > previous
+        history = history.rstrip()
+        return history == prompt or history.endswith("\n\n" + prompt)
 
     if reader.last and matches(reader.last):
         return reader.last
@@ -1671,7 +1682,7 @@ def wait_submission(run, reader, session, text, before, after, deadline):
     body = run.evidence / "provider" / f"request-{request['n']:04d}.json"
     if instructions_session(request_system_prompt(json.loads(body.read_text()))) != session:
         raise FrameFailure(f"request {key}: provider request {request['n']} belongs to another Session")
-    answer = fixture_answer(text, request["n"], run.meta.get("answers", "echo"))
+    answer = submission_answer(text, request["n"], run.meta.get("answers", "echo"))
     saved = frame_command(run.rui_cmd("request", "read-result", "--store", run.store, "--key", key,
                                       timeout=remaining(deadline)), f"read result for {key}")
     if saved.stdout != answer:
@@ -1689,12 +1700,14 @@ def cmd_wait(args):
     deadline = time.monotonic() + args.timeout
     reader = FrameReader(run.term_dir(args.name))
     after = args.after if args.after is not None else -1
+    marker = screen_text(args.marker)
+    absent = screen_text(args.absent) if args.absent is not None else None
 
     def matches(frame):
-        return (frame["gen"] > after and args.marker in frame["screen"]
+        return (frame["gen"] > after and marker in frame["screen"]
                 and (args.draft is None or draft_shown(frame, args.draft))
-                and (not args.composer or composer_ready(frame["screen"], frame["cursor"]))
-                and (args.absent is None or args.absent not in frame["screen"]))
+                and (not args.composer or recorded_composer(frame) is not None)
+                and (absent is None or absent not in frame["screen"]))
 
     facts = {}
     try:
@@ -1715,6 +1728,10 @@ def cmd_wait(args):
             wanted = f"draft {args.draft!r}" if args.draft is not None else f"marker {args.marker!r}"
             frame = reader.wait(matches, f"{wanted} after gen {after}", deadline, allow_exit=args.allow_exit)
     except (FrameFailure, ValueError, OSError, subprocess.TimeoutExpired) as error:
+        try:
+            reader.latest(report_invalid=functools.partial(print, file=sys.stderr))
+        except OSError as read_error:
+            print(read_error, file=sys.stderr)
         print(reader.last["screen"] if reader.last else "(no committed frame)")
         die(str(error), 1)
     print(json.dumps({"gen": frame["gen"], "t_ns": frame["t_ns"], "cursor": frame["cursor"], **facts}))
@@ -1765,7 +1782,10 @@ def session_export_name(label):
 
 
 def cmd_evidence(args):
-    export_evidence(Run(args.run))
+    try:
+        export_evidence(Run(args.run))
+    except FrameFailure as error:
+        die(str(error), 1)
 
 
 def export_evidence(run):
@@ -1828,7 +1848,7 @@ def export_evidence(run):
     for term in sorted((run.evidence / "terms").glob("*")) if (run.evidence / "terms").exists() else []:
         inputs = read_jsonl(term / "input.jsonl")
         terms[term.name] = {"input_chunks": len(inputs), "input_bytes": sum(i["n"] for i in inputs),
-                            "frames": sum(1 for _ in FrameReader(term).records()),
+                            "frames": sum(1 for _ in FrameReader(term).frames()),
                             "exit": json.loads((term / "exit.json").read_text()) if (term / "exit.json").exists() else None}
     timeline = []
     for i in injections:
@@ -1875,7 +1895,7 @@ def cmd_journey(args):
         before = SubmissionStart.take(run)
         helper("term", str(run.root), name, "--surface", args.surface, "--session", session, "--size", args.size)
         reader = FrameReader(run.term_dir(name))
-        opened = reader.wait(lambda f: composer_ready(f["screen"], f["cursor"]), "composer", time.monotonic() + 20)
+        opened = reader.wait(recorded_composer, "composer", time.monotonic() + 20)
         gen = opened["gen"]
         step("open: composer ready", True, gen=gen)
         helper("screen", str(run.root), name, "--label", "01-opened")
@@ -1884,10 +1904,8 @@ def cmd_journey(args):
              received=[i["text"] for i in initial_input])
         helper("send", str(run.root), name, "--text", text)
         frame = reader.wait(lambda f: f["gen"] > gen and draft_shown(f, text), f"draft {text!r}", time.monotonic() + 10)
-        screen = frame["screen"]
-        draft_line, box = composer_row(screen, frame["cursor"]), composer_box(screen)
-        step("draft cells show exactly the typed text at the caret row",
-             draft_line == text and frame["cursor"][0] - box.column == len(text), gen=frame["gen"], line=draft_line, cursor=frame["cursor"])
+        step("draft cells show the typed text with the caret at the end", True, gen=frame["gen"],
+             line=composer_row(frame["screen"], frame["cursor"]), cursor=frame["cursor"])
         helper("screen", str(run.root), name, "--label", "02-draft")
         helper("send", str(run.root), name, "--keys", "Enter")
         answer, facts = wait_submission(run, reader, session, text, before, frame["gen"], time.monotonic() + 20)
@@ -2020,7 +2038,7 @@ class Grader:
         return provider_requests(self.run)[self.before.provider_count:]
 
     def live(self, frame):
-        return frame and not frame["screen"].startswith("Browsing") and composer_ready(frame["screen"], frame["cursor"])
+        return frame and not frame["screen"].startswith("Browsing") and recorded_composer(frame) is not None
 
     def progress_lines(self):
         path = self.run.project / "progress.log"
@@ -2029,7 +2047,7 @@ class Grader:
     def type(self):
         chunks, data = self.received()
         typed = [c for c in chunks if not c["text"].startswith("\x1b")]
-        shown = self.observed(lambda f: composer_row(f["screen"], f["cursor"]) == "hello physical") is not None
+        shown = self.observed(lambda f: draft_shown(f, "hello physical")) is not None
         return (b"hello physical" in data and shown and len(typed) >= 5 and b"\x1b[200~" not in data,
                 {"typed_chunks": len(typed), "paste_marker": b"\x1b[200~" in data, "draft_shown": shown,
                  "non_key_bytes": [c["text"] for c in chunks if c["text"].startswith("\x1b")]})
@@ -3341,11 +3359,6 @@ class FrameTerminal:
         self.process.output.check()
 
 
-def frame_cell_width(text):
-    return sum(0 if unicodedata.combining(char) else
-               2 if unicodedata.east_asian_width(char) in ("W", "F") else 1 for char in text)
-
-
 def frame_split_row(line, column=None):
     if column is not None:
         return split_pane_row(line, column)
@@ -3355,13 +3368,13 @@ def frame_split_row(line, column=None):
             left = line[:index]
             if (left and any(set(left) <= {glyph} for glyph in RULE_GLYPHS)) or (right and any(set(right) <= {glyph} for glyph in RULE_GLYPHS)) \
                     or box_rule(right):
-                return split_pane_row(line, frame_cell_width(left))
+                return split_pane_row(line, cell_width(left))
         elif char in "┼┤+":
             left, right = line[:index], line[index + 1:]
-            if char == "+" and not right and frame_cell_width(left) != PANE_COLUMN:
+            if char == "+" and not right and cell_width(left) != PANE_COLUMN:
                 continue
             if left and any(set(left) <= {glyph} for glyph in RULE_GLYPHS):
-                return split_pane_row(line, frame_cell_width(left))
+                return split_pane_row(line, cell_width(left))
     return "", "", line
 
 
@@ -3369,7 +3382,7 @@ def frame_divider_column(lines):
     for line in lines:
         left, divider, _ = frame_split_row(line)
         if divider:
-            return frame_cell_width(left)
+            return cell_width(left)
     return None
 
 
@@ -5309,7 +5322,7 @@ def main(argv=None):
     p.add_argument("run"); p.add_argument("name")
     group = p.add_mutually_exclusive_group()
     group.add_argument("--marker", default="")
-    group.add_argument("--draft", metavar="TEXT", help="require the exact composer contents and a live caret")
+    group.add_argument("--draft", metavar="TEXT", help="require the visible draft with a live caret at its end")
     group.add_argument("--submission", nargs=3, metavar=("TEXT", "KEYS_JSON", "PROVIDER_COUNT"),
                        help="verify this draft's new Message, provider request and displayed reply after --after GEN")
     p.add_argument("--absent"); p.add_argument("--composer", action="store_true"); p.add_argument("--after", type=int)

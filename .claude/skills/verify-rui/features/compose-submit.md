@@ -56,6 +56,8 @@ $V rui "$RUN" request list | jq -e --argjson before "$KEYS" 'sort == ($before | 
 test "$(jq -s 'map(select(.kind)) | length' "$LOG")" = "$COUNT"
 ```
 
+`--draft` checks the visible rows and requires the caret at the end of the last row, including trailing spaces. It measures terminal cells, so `🚀` takes two. New recordings also distinguish the empty prompt from the same words typed out with the caret moved home. Drafts and markers accept canonically equivalent accents. The saved input and provider request must still match the original bytes.
+
 Check that the composer at `G2` shows `Investigate the failing testline1` and `line2` on separate lines. Both counts must still match. Submit once and save the response generation and frame.
 
 ```bash
@@ -65,7 +67,9 @@ $V screen "$RUN" c1 --label 04-submitted
 $V evidence "$RUN"
 ```
 
-`--submission` requires one new key for the allocated Session, the exact saved input, and one provider request carrying that text and Session ID. It checks `request inspect` for completion and `request read-result` for the fixture answer selected by that request number and the run's answer mode. The committed chat must show the new reply after the submitted text. `input.sha256` is Rui's domain-separated digest.
+`--submission` requires one new key for the allocated Session, the exact saved input, and one provider request carrying that text and Session ID. It checks `request inspect` for completion and `request read-result` for the expected answer. The committed chat must show the submitted paragraphs followed immediately by that reply. `input.sha256` is Rui's domain-separated digest.
+
+Use an ordinary prompt that fits on screen with its answer. In echo mode the reply quotes the input after `Fixture answer N`. In realistic mode the prose includes the run or revision number. Both use the provider receipt's `n`, so the same prompt can be submitted repeatedly. Use `frames` for the rich and long examples.
 
 ### Input matrix
 
