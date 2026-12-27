@@ -24,7 +24,7 @@ def wait_for_group_exit(group, deadline):
     try:
         wait_for(live_members, f"process group {group} to stop", deadline=deadline, interval=.25,
                  ready=lambda live: not live, drain=False, hosts=False)
-    except (WaitTimeout, subprocess.TimeoutExpired) as error:
+    except WaitTimeout as error:
         return str(error)
 
 
