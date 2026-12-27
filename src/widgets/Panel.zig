@@ -758,6 +758,10 @@ const Fixture = struct {
     activated: ?usize = null,
     picked_field: ?usize = null,
     picked: ?usize = null,
+    fn wrapTarget(comptime T: type, order: []const T, _: T, reverse: bool) ?T {
+        if (order.len == 0) return null;
+        return if (reverse) order[order.len - 1] else order[0];
+    }
     fn activateRow(raw: *anyopaque, _: *vxfw.EventContext, index: usize) !void {
         const self: *Fixture = @ptrCast(@alignCast(raw));
         self.activated = index;
@@ -928,15 +932,15 @@ test "Panel choice clicks and Tab follow only the rows drawn for this opening" {
         const old = findGrapheme(try panel.widget().draw(dc), "C") orelse return error.MissingChoice;
         panel.select(field);
         panel.openChoice(labels[0..count], 0);
-        try panel.traverse(&ctx, true, @import("../app_input.zig").tabNextValue);
+        try panel.traverse(&ctx, true, Fixture.wrapTarget);
         try std.testing.expectEqual(0, panel.listCursor(field));
         try clickCell(&panel, &ctx, old);
         try std.testing.expectEqual(null, fixture.picked);
         try std.testing.expectEqual(0, panel.listCursor(field));
         const fresh = findGrapheme(try panel.widget().draw(dc), labels[count - 1]) orelse return error.MissingChoice;
-        try panel.traverse(&ctx, true, @import("../app_input.zig").tabNextValue);
+        try panel.traverse(&ctx, true, Fixture.wrapTarget);
         try std.testing.expectEqual(count - 1, panel.listCursor(field));
-        try panel.traverse(&ctx, false, @import("../app_input.zig").tabNextValue);
+        try panel.traverse(&ctx, false, Fixture.wrapTarget);
         try std.testing.expectEqual(0, panel.listCursor(field));
         try clickCell(&panel, &ctx, fresh);
         try std.testing.expectEqual(field, fixture.picked_field);
