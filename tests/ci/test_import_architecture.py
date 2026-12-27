@@ -3,8 +3,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from import_architecture import (TOKEN, production_imports, server_overview_boundary, store_boundary,
-                                 tests_reached, widgets_boundary)
+from import_architecture import (TOKEN, production_imports, scoped_imports, server_overview_boundary,
+                                 store_boundary, tests_reached, widgets_boundary)
 
 tests_reached.__test__ = False
 
@@ -174,6 +174,60 @@ class ImportArchitectureTest(unittest.TestCase):
                     self.assertEqual([line.strip() for line in str(error.exception).splitlines()[1:]], missing)
             module.write_text(declarations + 'test { _ = A.deep; _ = B.deep; }')
             tests_reached(root, (), ("src/module.zig",))
+
+    def test_numbers_do_not_name_import_aliases(self):
+        source = 'const cpu = @import("leaf.zig"); const x86 = cpu;'
+        self.assertEqual(scoped_imports(source + 'test { _ = 0x86; }'), ({"leaf.zig"}, set(), True))
+        self.assertEqual(scoped_imports(source + 'test { _ = x86; }'), ({"leaf.zig"}, {"leaf.zig"}, True))
+
+    def test_bounds_before_colons_still_name_imports(self):
+        source = 'const size = @import("leaf.zig").size;'
+        for body, expected in (
+                ('_ = [size:0]u8;', {"leaf.zig"}),
+                ('const a = [_]u8{1,0}; _ = a[0..size :0];', {"leaf.zig"}),
+                ('_ = *align(1:size:1) u1;', {"leaf.zig"}),
+                ('_ = [size: { break :size 1; }]u8;', set()),
+                ('size: while (true) { break :size; }', set()),
+                ('const T = struct { size: u8 = 0 }; _ = T{};', set())):
+            with self.subTest(body=body):
+                self.assertEqual(scoped_imports(source + 'test { ' + body + ' }')[1], expected)
+
+    def test_grouping_preserves_a_namespace_but_calls_change_the_receiver(self):
+        source = ('const A = struct { pub const deep = @import("leaf.zig"); };'
+                  'fn other(comptime _: type) type { return struct { pub const deep = 1; }; }')
+        for body, expected in (
+                ('try (A).deep.run();', {"leaf.zig"}),
+                ('_ = 1 + (A).deep.size;', {"leaf.zig"}),
+                ('_ = if (true) (A).deep.size else 0;', {"leaf.zig"}),
+                ('_ = [1](A).deep.T;', {"leaf.zig"}),
+                ('_ = other((A).deep).deep;', {"leaf.zig"}),
+                ('_ = other(A).deep;', set()),
+                ('_ = (other)((A)).deep;', set()),
+                ('const f = &other; _ = f.*(A).deep;', set())):
+            with self.subTest(body=body):
+                self.assertEqual(scoped_imports(source + 'test { ' + body + ' }')[1], expected)
+
+    def test_parentheses_preserve_an_import_initializer(self):
+        source = 'const size = (@import("leaf.zig")).size;'
+        self.assertEqual(scoped_imports(source + 'test { _ = size; }')[1], {"leaf.zig"})
+        self.assertEqual(scoped_imports(source + 'test { _ = .size; }')[1], set())
+
+    def test_only_unfinished_aliases_form_cycles(self):
+        namespace = ('const A = struct { pub const Self = A; pub const Loop = A.Loop; '
+                     'pub const deep = @import("leaf.zig"); };')
+        for path, expected in (('A.Self.deep', {"leaf.zig"}), ('A.Self.Self.deep', {"leaf.zig"}),
+                               ('A.Self', set()), ('A.Loop.deep', set())):
+            with self.subTest(path=path):
+                self.assertEqual(scoped_imports(namespace + 'test { _ = ' + path + '; }')[1], expected)
+        cycle = 'const C = D.x; const D = C.y;'
+        self.assertEqual(scoped_imports(namespace + cycle + 'test { _ = C.deep; }')[1], set())
+
+    def test_each_member_visits_both_conditional_namespaces(self):
+        source = ('const A = if (builtin.os.tag == .linux) '
+                  'struct { pub const Self = A; pub const deep = @import("a.zig"); } else '
+                  'struct { pub const Self = A; pub const deep = @import("b.zig"); };')
+        path = 'A' + '.Self' * 32
+        self.assertEqual(scoped_imports(source + 'test { _ = ' + path + '.deep; }')[1], {"a.zig", "b.zig"})
 
     def test_nested_tests_resolve_names_in_their_own_namespace(self):
         with tempfile.TemporaryDirectory() as directory:
