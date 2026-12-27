@@ -664,6 +664,10 @@ def fixture_main(args):
             elif user_text and "invalid output" in user_text:
                 kind = "invalid-output"
                 payload = b"data: {not json\n\n"
+            elif user_text and "MCP configuration consent check" in user_text:
+                kind = "mcp-configuration-consent-call"
+                payload = fixture.sse_tool_calls(f"r{n}", [
+                    ("configure_mcp_server", f"c{n}", json.dumps({"operation": "reload"}))])
             elif user_text and "timer consent check" in user_text:
                 kind = "timer-consent-call"
                 payload = fixture.sse_tool_calls(f"r{n}", [

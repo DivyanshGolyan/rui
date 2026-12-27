@@ -5874,6 +5874,52 @@
       ]
     },
     {
+      "name": "mcp-configuration-approval",
+      "note": "Ask shows the saved MCP configuration arguments and both choices before the Host reloads any servers",
+      "open": "Review the server reload",
+      "cast": [
+        {
+          "label": "Review the server reload",
+          "workspace": "code/rui",
+          "mode": "ask",
+          "messages": [
+            "Request a reload with an MCP configuration consent check."
+          ],
+          "settle": "pending"
+        }
+      ],
+      "steps": [
+        {
+          "wait": "Tool: configure_mcp_server"
+        },
+        {
+          "wait": "Deny"
+        }
+      ],
+      "expect": [
+        "Configure an MCP server",
+        "Tool: configure_mcp_server",
+        "Arguments:",
+        "{\"operation\": \"reload\"}",
+        "Allow once",
+        "Deny"
+      ],
+      "expect_viewport": {
+        "140x40": {
+          "expect_regex": [
+            "● Review the server reload"
+          ]
+        }
+      },
+      "absent": [
+        "Server:",
+        "enter sends"
+      ],
+      "absent_regex": [
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[smhd]) *(?:{divider}.*)?$"
+      ]
+    },
+    {
       "name": "timer-approval",
       "note": "The built-in timer asks for normal Action approval with its exact interval and reminder",
       "open": "Review the hourly timer",

@@ -1779,7 +1779,7 @@ while True:
             revision = self.helper["revision_scenario"](head, None)
         for source, scenario in (("file", self.helper["load_scenario"](path)), ("revision", revision)):
             states = {s["name"]: s for s in scenario["states"]}
-            for name in ("timer-approval", "read-image-approval"):
+            for name in ("mcp-configuration-approval", "timer-approval", "read-image-approval"):
                 for suffix in ("", *(f" {glyph} chat" for glyph in DIVIDER_GLYPHS)):
                     with self.subTest(source=source, name=name, suffix=suffix):
                         self.assertIsNotNone(failure(states[name], f" ○ 9xt4vy  2s{suffix}"))

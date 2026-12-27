@@ -5,17 +5,145 @@ const protocol_reply = @import("protocol_reply.zig");
 const tool_defs = @import("tools.zig");
 const store = @import("store.zig");
 
+const Approval = struct {
+    action: u64,
+    tool: @import("session_view.zig").ActionTool,
+    bytes: [512]u8 = undefined,
+    len: usize = 0,
+
+    pub fn feed(self: *@This(), bytes: []const u8) !void {
+        @memcpy(self.bytes[self.len..][0..bytes.len], bytes);
+        self.len += bytes.len;
+    }
+
+    fn text(self: *const @This()) []const u8 {
+        return @import("testing/row_text.zig").visible(self.bytes[0..self.len]);
+    }
+};
+
+fn captureCurrent(storage: *store.Store, tmp: *std.testing.TmpDir, session: []const u8, scratch: std.Io.File) !protocol_reply.Current {
+    const report = try store.testingSessionReportWithProfile(storage, tmp, session, 1024 * 1024, .current);
+    defer std.testing.allocator.free(report);
+    try scratch.setLength(std.testing.io, 0);
+    try scratch.writePositionalAll(std.testing.io, report, 0);
+    const decoded = try protocol_reply.CurrentReply.decode(std.testing.io, scratch, session, .{ .report = .{ .bytes = report.len } });
+    return decoded.current;
+}
+
+fn pendingApproval(storage: *store.Store, tmp: *std.testing.TmpDir, session: []const u8, expected_arguments: []const u8) !?Approval {
+    const View = @import("session_view.zig");
+    const scratch = try tmp.dir.createFile(std.testing.io, "approval-scratch", .{ .read = true });
+    defer scratch.close(std.testing.io);
+    const observed = try captureCurrent(storage, tmp, session, scratch);
+    const action = observed.first_action orelse return null;
+    try std.testing.expectEqual(1, observed.actionable_count);
+    const tool = (try View.actionToolFromCapture(&observed, std.testing.io, scratch, action)).?;
+    const reference = try storage.actionArguments(session, action);
+    var saved_arguments: store.ContentReader = undefined;
+    saved_arguments.open(try storage.openContent(storage.bind(), reference));
+    defer saved_arguments.close();
+    var arguments: [64]u8 = undefined;
+    const count = try saved_arguments.read(0, &arguments);
+    try std.testing.expectEqualStrings(expected_arguments, arguments[0..count]);
+    try scratch.setLength(std.testing.io, 0);
+    try scratch.writePositionalAll(std.testing.io, arguments[0..count], 0);
+    var card: Approval = .{ .action = action, .tool = tool };
+    try View.renderPermissionArguments(std.testing.io, scratch, &card, false, true, &tool, "/w");
+    return card;
+}
+
+fn mcpSession(storage: *store.Store, tmp: *std.testing.TmpDir, mode: []const u8) !protocol.Bounded(protocol.max_session_bytes) {
+    var workspace: [protocol.max_workspace_bytes]u8 = undefined;
+    var config = try store.testingCompleteConfiguration("config", "", try store.testingCanonicalCwd(std.testing.io, &workspace), "model-a");
+    config.configuration.tools = try .of(&.{ "configure_mcp_server", "list_mcp_servers" });
+    config.configuration.permission_mode.state = .value;
+    try config.configuration.permission_mode.value.set(mode);
+    const session = (try storage.configure(&config, .{})).accepted.session;
+    try store.testingSubmitMessage(storage, tmp, "input", "message", session.slice(), "List and reload servers.");
+    return session;
+}
+
+test "MCP ask approval skips already allowed and withdrawn Actions without retargeting a sibling" {
+    const View = @import("session_view.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: store.Store = undefined;
+    try store.testing.testingSqliteStore(&storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    const session = try mcpSession(&storage, &tmp, "ask");
+    const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+    try store.settleCallsForTesting(&storage, &tmp, model, "calls", &.{
+        .{ .item_id = "first", .name = "configure_mcp_server", .encoded_call_id = "first", .decoded_call_id = "first", .encoded_arguments = "{\\\"operation\\\":\\\"reload\\\"}", .decoded_arguments = "{\"operation\":\"reload\"}" },
+        .{ .item_id = "next", .name = "configure_mcp_server", .encoded_call_id = "next", .decoded_call_id = "next", .encoded_arguments = "{\\\"operation\\\":\\\"reload\\\"}", .decoded_arguments = "{\"operation\":\"reload\"}" },
+    });
+    const scratch = try tmp.dir.createFile(std.testing.io, "current", .{ .read = true });
+    defer scratch.close(std.testing.io);
+    const before = try captureCurrent(&storage, &tmp, session.slice(), scratch);
+    try std.testing.expectEqual(2, before.actionable_count);
+    const first = before.first_action.?;
+    var allow: protocol.PermissionDecisionCommand = .{ .session = session, .action_id = first, .decision = .allow_once };
+    try allow.key.set("allow");
+    try std.testing.expect(storage.decidePermission(&allow, .{}) == .accepted);
+    const after = try captureCurrent(&storage, &tmp, session.slice(), scratch);
+    try std.testing.expectEqual(1, after.actionable_count);
+    const next = after.first_action.?;
+    try std.testing.expect(first != next);
+    try std.testing.expect(try View.actionToolFromCapture(&after, std.testing.io, scratch, next) != null);
+    const queued = try View.actionToolFromCapture(&after, std.testing.io, scratch, first);
+    try store.testingSubmitMessage(&storage, &tmp, "follow-up", "cancel", session.slice(), "Leave the remaining servers alone.");
+    const withdrawn = try captureCurrent(&storage, &tmp, session.slice(), scratch);
+    try std.testing.expectEqual(0, withdrawn.actionable_count);
+    try std.testing.expectEqual(null, try View.actionToolFromCapture(&withdrawn, std.testing.io, scratch, next));
+    try std.testing.expectEqual(null, queued);
+}
+
+test "MCP ask approval binds both choices to the saved configuration Action and bypass has no card" {
+    const reload = "{ \"operation\" : \"reload\" }";
+    for ([_]?protocol.PermissionDecision{ null, .allow_once, .deny }) |choice| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var storage: store.Store = undefined;
+        try store.testing.testingSqliteStore(&storage, &tmp, std.testing.io);
+        defer storage.close() catch unreachable;
+        const session = try mcpSession(&storage, &tmp, if (choice == null) "bypass" else "ask");
+        const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+        try store.settleCallsForTesting(&storage, &tmp, model, "calls", &.{
+            .{ .item_id = "list", .name = "list_mcp_servers", .encoded_call_id = "list", .decoded_call_id = "list", .encoded_arguments = "{}", .decoded_arguments = "{}" },
+            .{ .item_id = "reload", .name = "configure_mcp_server", .encoded_call_id = "reload", .decoded_call_id = "reload", .encoded_arguments = "{ \\\"operation\\\" : \\\"reload\\\" }", .decoded_arguments = reload },
+        });
+        const pending = try pendingApproval(&storage, &tmp, session.slice(), reload);
+        const expected = choice orelse {
+            try std.testing.expect(pending == null);
+            continue;
+        };
+        const card = pending.?;
+        try std.testing.expectEqualStrings("\n● Configure an MCP server\n  Tool: configure_mcp_server\n  Arguments:\n  │ " ++ reload ++ "\n", card.text());
+        var consent: @import("ActionConsent.zig") = .{};
+        consent.apply(.{ .adopt = card.action });
+        try std.testing.expect(consent.draw());
+        if (expected == .deny) try std.testing.expectEqual(null, consent.handle(.right, false));
+        const decision = consent.handle(.enter, false).?;
+        try std.testing.expectEqual(expected, decision.choice);
+        var answer: protocol.PermissionDecisionCommand = .{ .session = session, .action_id = decision.action, .decision = decision.choice };
+        try answer.key.set("decision");
+        try std.testing.expect(storage.decidePermission(&answer, .{}) == .accepted);
+        var read: @import("action_read.zig").Read = undefined;
+        try storage.readAction(&.{ .session = session, .action_id = card.action }, &read);
+        switch (expected) {
+            .allow_once => try std.testing.expectEqual(.queued, read.status.pending),
+            .deny => try std.testing.expectEqualStrings("denied", read.status.resolved.resolution.code.slice()),
+        }
+    }
+}
+
 test "MCP ask approval uses the frozen server after its Session offer changes" {
     const Store = store.Store;
     const testingStoreToolSet = store.testing.testingStoreToolSet;
     const hostToolRecordsWith = store.testing.hostToolRecordsWith;
     const submitTestMessage = store.testingSubmitMessage;
     const settleCallsForTesting = store.settleCallsForTesting;
-    const ContentReader = store.ContentReader;
-    const testingSessionReportWithProfile = store.testingSessionReportWithProfile;
     const canonicalCwd = store.testingCanonicalCwd;
     const completeConfiguration = store.testingCompleteConfiguration;
-    const View = @import("session_view.zig");
     const tools = tool_defs;
     const records = comptime hostToolRecordsWith(&.{.{
         .name = "fetch_page",
@@ -54,38 +182,12 @@ test "MCP ask approval uses the frozen server after its Session offer changes" {
     update.session = session;
     update.configuration.tools = try .of(&.{"bash"});
     try std.testing.expect(try storage.configure(&update, .{}) == .accepted);
-    const report = try testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1024 * 1024, .current);
-    defer std.testing.allocator.free(report);
-    const scratch = try tmp.dir.createFile(std.testing.io, "approval-scratch", .{ .read = true });
-    defer scratch.close(std.testing.io);
-    try scratch.writePositionalAll(std.testing.io, report, 0);
-    const decoded = try protocol_reply.CurrentReply.decode(std.testing.io, scratch, session.slice(), .{ .report = .{ .bytes = report.len } });
-    const observed = &decoded.current;
-    const action = observed.first_action.?;
-    const tool = (try View.actionToolFromCapture(observed, std.testing.io, scratch, action)).?;
-    try std.testing.expect(try tool.runner() == .mcp);
-    try std.testing.expectEqualStrings("fetch_page", tool.name.slice());
-    try std.testing.expectEqualStrings("docs", tool.server.?.slice());
-    const reference = try storage.actionArguments(session.slice(), action);
-    var saved_arguments: ContentReader = undefined;
-    saved_arguments.open(try storage.openContent(storage.bind(), reference));
-    defer saved_arguments.close();
-    var arguments: [16]u8 = undefined;
-    const count = try saved_arguments.read(0, &arguments);
-    try std.testing.expectEqualStrings("{}", arguments[0..count]);
-    try scratch.setLength(std.testing.io, 0);
-    try scratch.writePositionalAll(std.testing.io, arguments[0..count], 0);
-    const Sink = struct {
-        bytes: [512]u8 = undefined,
-        len: usize = 0,
-        pub fn feed(self: *@This(), bytes: []const u8) !void {
-            @memcpy(self.bytes[self.len..][0..bytes.len], bytes);
-            self.len += bytes.len;
-        }
-    };
-    var sink: Sink = .{};
-    try View.renderPermissionArguments(std.testing.io, scratch, &sink, false, true, &tool, "/w");
-    try std.testing.expectEqualStrings("\n● fetch_page\n  Tool: fetch_page\n  Server: docs\n  Arguments:\n  │ {}\n", @import("testing/row_text.zig").visible(sink.bytes[0..sink.len]));
+    const card = (try pendingApproval(&storage, &tmp, session.slice(), "{}")).?;
+    const action = card.action;
+    try std.testing.expect(try card.tool.runner() == .mcp);
+    try std.testing.expectEqualStrings("fetch_page", card.tool.name.slice());
+    try std.testing.expectEqualStrings("docs", card.tool.server.?.slice());
+    try std.testing.expectEqualStrings("\n● fetch_page\n  Tool: fetch_page\n  Server: docs\n  Arguments:\n  │ {}\n", card.text());
     try std.testing.expect((try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })) == null);
     try std.testing.expect(!(try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true })).mcp);
     var allow: protocol.PermissionDecisionCommand = .{ .action_id = action, .decision = .allow_once };
