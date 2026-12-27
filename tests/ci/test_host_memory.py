@@ -20,12 +20,12 @@ from host_memory import (COMPARABLE, FIXTURE_DESCRIPTORS, GATE_AGENTS, MIXED_BUD
                          verdict)
 
 MACHINE = {"image": "ubuntu24 20261101.1", "cpu": "Example CPU @ 2.10GHz", "kernel": "6.8.0", "glibc": "glibc 2.39"}
-BUDGET_KIB = (RAMP_TO - RAMP_FROM) * PER_AGENT_BUDGET // 1024
+ADDED_AGENTS = RAMP_TO - RAMP_FROM
+LAST_DELTA_KIB = (PER_AGENT_BUDGET * ADDED_AGENTS - 1) // 1024
+SMALL_DELTA = LAST_DELTA_KIB // 2
 BASE = 3_000
-WAITING_KIB = WAITING_BUDGET // 1024
 TEST_MIXED_BUDGET = 12_000_000
-MIXED_KIB = TEST_MIXED_BUDGET // 1024
-MIXED_WITHIN = [10_000] * RUNS
+MIXED_WITHIN = [MIXED_BUDGET // 1024] * RUNS
 
 HOST_REFUSAL = ("rui: Host cannot start: descriptor soft limit 64 is below the minimum intake requirement 4,311 "
                 "(10 ordinary clients). Rui already tried raising it.")
@@ -87,40 +87,63 @@ def raise_once(soft, hard, refuse=False):
 
 
 class PerAgentVerdictTest(unittest.TestCase):
+    def test_growth_per_added_agent_must_be_below_budget(self):
+        for budget, last in ((PER_AGENT_BUDGET, LAST_DELTA_KIB), (3 * 1024, 3 * ADDED_AGENTS - 1)):
+            for delta, passes, relation in ((last, True, "below"), (last + 1, False, "at or above"),
+                                            (last + 2, False, "at or above")):
+                with self.subTest(budget=budget, delta=delta):
+                    ramps = [ramp_of(delta)] * RAMP_RUNS
+                    judged = verdict(ramps, MIXED_WITHIN, budget=budget)
+                    self.assertEqual(judged.within, passes)
+                    self.assertEqual(judged.per_agent, delta * 1024 // ADDED_AGENTS)
+                    self.assertIn(f"{relation} the {budget:,}-byte budget", judged.line)
+                    if budget != PER_AGENT_BUDGET:
+                        text = summary("test", MACHINE, Readings({MIXED_ROW: MIXED_WITHIN}, ramps), judged)
+                        self.assertNotIn(f"budget {PER_AGENT_BUDGET:,} bytes", text)
+
+    def test_waiting_total_must_be_below_budget_even_with_small_growth(self):
+        for budget in (WAITING_BUDGET, 8000 * 1024):
+            last = (budget - 1) // 1024
+            for total, passes, relation in ((last, True, "below"), (last + 1, False, "at or above"),
+                                            (last + 2, False, "at or above")):
+                with self.subTest(budget=budget, total=total):
+                    ramps = [Ramp(total - SMALL_DELTA, total)] * RAMP_RUNS
+                    judged = verdict(ramps, MIXED_WITHIN, waiting_budget=budget)
+                    self.assertEqual(judged.within, passes)
+                    self.assertEqual(judged.per_agent, SMALL_DELTA * 1024 // ADDED_AGENTS)
+                    self.assertIn(f"{total * 1024:,} bytes, {relation} the {budget:,}-byte waiting budget", judged.line)
+
     def test_ci_90_per_agent_verdict_over_its_whole_domain(self):
-        over_by_one = BUDGET_KIB + 1
+        under = LAST_DELTA_KIB
+        over = under + 2
+        high_total = WAITING_BUDGET // 1024 + 1
         cases = (
-            ("median well within budget", runs(3000, 3000, 3000, 3000, 3000), True, 3000 * 1024 // 900, "median of 5"),
-            ("median exactly at budget", runs(*[BUDGET_KIB] * 5), True, PER_AGENT_BUDGET, "within"),
-            ("median 1 KiB of slope over budget", runs(*[over_by_one] * 5), False, 4097, "4,096-byte budget"),
-            ("bimodal step at ramp_from cannot lower an over-budget median", runs(
-                over_by_one, over_by_one, over_by_one, over_by_one, over_by_one - 200), False, 4097, "4,096-byte budget"),
-            ("bimodal step at ramp_to cannot raise a within median", runs(
-                BUDGET_KIB, BUDGET_KIB, BUDGET_KIB, BUDGET_KIB, BUDGET_KIB + 200), True, PER_AGENT_BUDGET, "within"),
-            (f"{MIN_RAMP_RUNS} of {RAMP_RUNS} runs is measured", runs(3000, 3100, 2900), True, 3000 * 1024 // 900,
-             f"median of {MIN_RAMP_RUNS}"),
+            ("median well within budget", [ramp_of(SMALL_DELTA)] * RAMP_RUNS, True, SMALL_DELTA,
+             f"median of {RAMP_RUNS}"),
+            ("one low run cannot lower an over-budget median", runs(over, over, over, over, over - 200),
+             False, over, f"at or above the {PER_AGENT_BUDGET:,}-byte budget"),
+            ("one high run cannot raise a within-budget median", runs(under, under, under, under, under + 200),
+             True, under, f"below the {PER_AGENT_BUDGET:,}-byte budget"),
+            (f"{MIN_RAMP_RUNS} of {RAMP_RUNS} runs is measured", runs(SMALL_DELTA, SMALL_DELTA + 100, SMALL_DELTA - 100),
+             True, SMALL_DELTA, f"median of {MIN_RAMP_RUNS}"),
             (f"one run short of {MIN_RAMP_RUNS}", runs(*[3000] * (MIN_RAMP_RUNS - 1)), False, None,
              f"{MIN_RAMP_RUNS - 1} of {RAMP_RUNS} ramp runs completed"),
             ("no ramp completed", [], False, None, f"0 of {RAMP_RUNS} ramp runs completed"),
             ("negative slope is measured and reported as is", runs(-1000, -1000, -1000, -1000, -1000), True,
-             -1000 * 1024 // 900, "bytes"),
-            ("an even run count takes the upper middle", runs(BUDGET_KIB, BUDGET_KIB, over_by_one, over_by_one),
-             False, 4097, "4,097 bytes"),
+             -1000, "bytes"),
+            ("an even run count takes the upper middle", runs(under, under, over, over),
+             False, over, f"{over * 1024 // ADDED_AGENTS:,} bytes"),
             ("a not-measured reason fails and is quoted", "the model listing never held", False, None,
              "per-agent cost not measured: the model listing never held"),
-            ("total exactly at the waiting budget", [Ramp(WAITING_KIB - 3000, WAITING_KIB)] * 5, True,
-             3000 * 1024 // 900, "within the 8,500,000-byte waiting budget"),
-            ("total 1 KiB over the waiting budget fails though per agent is within",
-             [Ramp(WAITING_KIB - 2999, WAITING_KIB + 1)] * 5, False, 3000 * 1024 // 900,
-             "past the 8,500,000-byte waiting budget"),
-            ("one low run cannot pull an over-waiting median under", [Ramp(4000, WAITING_KIB + 1)] * 4 +
-             [Ramp(1000, 4000)], False, (WAITING_KIB + 1 - 4000) * 1024 // 900, "past the 8,500,000-byte waiting budget"),
+            ("one low run cannot pull an over-budget total under",
+             [Ramp(high_total - SMALL_DELTA, high_total)] * 4 + [ramp_of(SMALL_DELTA)],
+             False, SMALL_DELTA, f"at or above the {WAITING_BUDGET:,}-byte waiting budget"),
         )
-        for name, ramps, passes, per_agent, fragment in cases:
+        for name, ramps, passes, delta, fragment in cases:
             with self.subTest(case=name):
                 judged = verdict(ramps, MIXED_WITHIN)
                 self.assertEqual(judged.within, passes)
-                self.assertEqual(judged.per_agent, per_agent)
+                self.assertEqual(judged.per_agent, None if delta is None else delta * 1024 // ADDED_AGENTS)
                 self.assertIn(fragment, judged.line)
                 self.assertTrue(judged.line.startswith("Host memory gate " + ("passed" if passes else "failed")), judged.line)
 
@@ -153,16 +176,21 @@ class MixedVerdictTest(unittest.TestCase):
                 self.assertIn("host.stderr", detail)
                 self.assertGreaterEqual(detail.count(os.strerror(errno.EISDIR)), 2)
 
+    def test_mixed_peak_may_equal_its_budget(self):
+        for budget in (MIXED_BUDGET, TEST_MIXED_BUDGET, 8000 * 1024):
+            last = budget // 1024
+            for peak, passes, relation in ((last - 1, True, "within"), (last, True, "within"), (last + 1, False, "past")):
+                with self.subTest(budget=budget, peak=peak):
+                    judged = verdict([ramp_of(SMALL_DELTA)] * RAMP_RUNS, [peak] * RUNS, mixed_budget=budget)
+                    self.assertEqual(judged.within, passes)
+                    self.assertIn(f"{peak * 1024:,} bytes, {relation} the {budget:,}-byte mixed-workload budget.", judged.line)
+
     def test_ci_95_mixed_budget_verdict_over_its_whole_domain(self):
-        good = runs(3000, 3000, 3000, 3000, 3000)
+        good = [ramp_of(SMALL_DELTA)] * RAMP_RUNS
         peak = f"At {GATE_AGENTS:,} agents on the mixed workload, the Host's peak private memory is "
         cases = (
             ("peak well within budget", good, [10_000] * RUNS, True,
-             f"{peak}10,240,000 bytes, within the 12,000,000-byte mixed-workload budget."),
-            ("peak exactly at budget", good, [MIXED_KIB] * RUNS, True,
-             f"{peak}11,999,232 bytes, within the 12,000,000-byte mixed-workload budget."),
-            ("peak 1 KiB over budget fails though the waiting agents pass", good, [MIXED_KIB + 1] * RUNS, False,
-             f"{peak}12,000,256 bytes, past the 12,000,000-byte mixed-workload budget."),
+             f"{peak}10,240,000 bytes, within the {TEST_MIXED_BUDGET:,}-byte mixed-workload budget."),
             ("one high peak cannot fail a within median", good, [10_000] * 4 + [12_000] * 3, True,
              f"{peak}10,240,000 bytes, within"),
             ("one low peak cannot pass an over-budget median", good, [12_000] * 4 + [1_000] * 3, False,
@@ -174,7 +202,7 @@ class MixedVerdictTest(unittest.TestCase):
             ("failed per-agent measure fails whatever the mixed workload reads", "the model listing never held", [10_000] * RUNS,
              False, "per-agent cost not measured: the model listing never held"),
             ("too few ramp runs fails whatever the mixed workload reads", runs(3000), [10_000] * RUNS, False,
-             "1 of 5 ramp runs completed"),
+             f"1 of {RAMP_RUNS} ramp runs completed"),
         )
         for name, ramps, mixed_runs, passes, fragment in cases:
             with self.subTest(case=name):
@@ -323,45 +351,70 @@ class RestoredProcessStateTest(unittest.TestCase):
 
 
 class MemoryTableTest(unittest.TestCase):
+    def test_waiting_total_and_paired_growth_use_their_own_upper_middles(self):
+        ramps = [Ramp(5000, 8000), Ramp(5900, 8400), Ramp(6400, 8400), Ramp(3900, 8000)]
+        readings = Readings({MIXED_ROW: MIXED_WITHIN, "Empty Host": [10, 20]}, ramps)
+        judged = verdict(ramps, MIXED_WITHIN, budget=6 * 1024, waiting_budget=8300 * 1024)
+        text = summary("test", MACHINE, readings, judged)
+        self.assertFalse(judged.within)
+        self.assertIn(f"| {RAMP_TO:,} agents waiting on the model | Private_Dirty | 4 | 8400 | 8000-8400 |", text)
+        self.assertIn(f"{RAMP_TO:,} waiting agents take {8400 * 1024:,} bytes", judged.line)
+        self.assertEqual(judged.per_agent, 3000 * 1024 // ADDED_AGENTS)
+        self.assertIn(f"{judged.per_agent:,} bytes median of 4", text)
+        self.assertIn("| Empty Host | Private_Dirty | 2 | 15 | 10-20 |", text)
+        self.assertTrue(text.endswith(judged.line))
+
+    def test_mixed_row_reports_the_peak_that_decides_the_verdict(self):
+        ramps = [ramp_of(SMALL_DELTA)] * RAMP_RUNS
+        peaks = [11_000, 13_000, 11_000, 13_000]
+        budget = 12_500 * 1024
+        judged = verdict(ramps, peaks, mixed_budget=budget)
+        text = summary("test", MACHINE, Readings({MIXED_ROW: peaks}, ramps), judged)
+        self.assertFalse(judged.within)
+        self.assertIn(f"| {MIXED_ROW} | Private_Dirty | 4 | 13000 | 11000-13000 |", text)
+        self.assertIn(f"{13_000 * 1024:,} bytes, past the {budget:,}-byte mixed-workload budget", text)
+
     def test_ci_92_memory_table_and_exit_status_over_its_rows(self):
         version = "rui 0.70.0 (abc123)"
-        ramps = runs(3000, 3000, 3000, 3000, 3000)
-        judged = verdict(ramps, MIXED_WITHIN)
+        ramps = [ramp_of(SMALL_DELTA)] * RAMP_RUNS
+        peak = MIXED_BUDGET // 1024
+        mixed = [peak]
+        judged = verdict(ramps, mixed)
 
         with self.subTest(case="measured ramp with every publish-only row measured"):
             readings = Readings({"Empty Host": [2188, 2184, 2192], "Model listing held at start": [10, 20],
-                                 "MCP tool listing held at start": [30, 40], MIXED_ROW: [10000]}, ramps)
+                                 "MCP tool listing held at start": [30, 40], MIXED_ROW: mixed}, ramps)
             text = summary(version, MACHINE, readings, judged)
             self.assertIn(f"Measured on {version} on ubuntu24 20261101.1, Example CPU @ 2.10GHz, "
                           "kernel 6.8.0, glibc 2.39.", text)
             self.assertIn("| Empty Host | Private_Dirty | 3 | 2188 | 2184-2192 |", text)
-            self.assertIn("| 100 agents waiting on the model | Private_Dirty | 5 |", text)
-            self.assertIn("| 1,000 agents waiting on the model | Private_Dirty | 5 |", text)
-            self.assertIn(f"| {MIXED_ROW} | Private_Dirty | 1 | 10000 | 10000-10000 |", text)
+            self.assertIn(f"| {RAMP_FROM:,} agents waiting on the model | Private_Dirty | {RAMP_RUNS} |", text)
+            self.assertIn(f"| {RAMP_TO:,} agents waiting on the model | Private_Dirty | {RAMP_RUNS} |", text)
+            self.assertIn(f"| {MIXED_ROW} | Private_Dirty | 1 | {peak} | {peak}-{peak} |", text)
             self.assertIn("| Model listing held at start | Anonymous | 2 | 15 | 10-20 |", text)
             self.assertIn(f"Per agent ({RAMP_FROM:,} -> {RAMP_TO:,} waiting agents, same Host): {judged.per_agent:,} bytes "
-                          "median of 5", text)
+                          f"median of {RAMP_RUNS}", text)
             self.assertIn(COMPARABLE, text)
             self.assertTrue(text.endswith(judged.line))
 
         with self.subTest(case="ramp did not run"):
             not_run = verdict("no ramp run started")
             text = summary(version, MACHINE, Readings({}, "no ramp run started"), not_run)
-            self.assertIn("| 1,000 agents waiting on the model | Private_Dirty | not measured: no ramp run started | | |", text)
+            self.assertIn(f"| {RAMP_TO:,} agents waiting on the model | Private_Dirty | not measured: no ramp run started | | |", text)
             self.assertIn(f"Per agent ({RAMP_FROM:,} -> {RAMP_TO:,} waiting agents, same Host): not measured.", text)
             self.assertTrue(text.endswith(not_run.line))
 
         with self.subTest(case="publish-only failure leaves the verdict and its line as they were"):
-            text = summary(version, MACHINE, Readings({"Empty Host": "timed out | twice"}, ramps), judged)
+            text = summary(version, MACHINE, Readings({"Empty Host": "timed out | twice", MIXED_ROW: mixed}, ramps), judged)
             self.assertIn("| Empty Host | Private_Dirty | not measured: timed out / twice | | |", text)
             self.assertTrue(judged.within)
             self.assertTrue(text.endswith(judged.line))
 
-        with self.subTest(case="mixed row follows the 1,000 agent row"):
+        with self.subTest(case="mixed row follows the final waiting row"):
             self.assertEqual(SCENARIOS[1].name, MIXED_ROW)
-            readings = Readings({}, ramps)
+            readings = Readings({MIXED_ROW: mixed}, ramps)
             text = summary(version, MACHINE, readings, judged)
-            self.assertLess(text.index("| 1,000 agents waiting on the model |"), text.index(f"| {MIXED_ROW} |"))
+            self.assertLess(text.index(f"| {RAMP_TO:,} agents waiting on the model |"), text.index(f"| {MIXED_ROW} |"))
 
         with self.subTest(case="scenario rows have distinct names and smaps fields"):
             self.assertEqual(len({scenario.name for scenario in SCENARIOS}), len(SCENARIOS))
