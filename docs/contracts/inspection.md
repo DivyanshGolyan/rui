@@ -53,7 +53,8 @@ Descriptions grant neither execution nor permission authority.
 The frontend commits the snapshot and its cursor together only after successful joined presentation.
 D219: a resolved `model_call` appears at its original admission position even within an earlier captured end, and a forward follower already past it must reread that range.
 Host wall-clock times order nothing and can repeat or step back.
-Core built-in tools never request permission.
+`core` authorization means the Action needs no approval.
+The core runner handles both `list_mcp_servers` and `configure_mcp_server`. In `ask` mode, [only the configuration change needs approval](../using-rui.md#managing-mcp-servers).
 Forwarding never alters the child's row or backfills a captured ancestor feed prefix.
 `out_of_quota`'s `resets_at` is the provider's estimate, not a lock.
 An assistant row's `final`, stop selection and pending or completed status are judged only on a page whose `end` reaches the `turn_ended` row.

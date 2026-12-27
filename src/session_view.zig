@@ -17,6 +17,7 @@ const row_text = @import("testing/row_text.zig");
 const Renderer = @import("AnswerRenderer.zig");
 pub const Destination = Renderer.Destination;
 const tools = @import("tools.zig");
+const tool_record = @import("tool_record.zig");
 const failure_class = @import("failure_class.zig");
 const marks = @import("marks.zig");
 const tool_presentation = @import("tool_presentation.zig");
@@ -909,9 +910,9 @@ pub const ActionTool = struct {
         if (self.server) |server| {
             if (!protocol.validToolName(server.slice())) return error.InvalidObservation;
             const record: tools.Record = .{ .name = self.name.slice(), .owner = .mcp, .server = server.slice() };
-            return @import("tool_record.zig").runnerOf(&record);
+            return tool_record.runnerOf(&record);
         }
-        return @import("tool_record.zig").storedRunner(self.name.slice()) orelse error.InvalidObservation;
+        return tool_record.storedRunner(self.name.slice()) orelse error.InvalidObservation;
     }
 };
 
@@ -919,9 +920,13 @@ pub fn actionToolFromCapture(observed: *const protocol_reply.Current, io: std.Io
     const Selection = struct {
         action: u64,
         selected: ?ActionTool = null,
+        actionable: bool = false,
         pub fn visit(self: *@This(), attention: protocol_reply.Current.Attention) !void {
             switch (attention) {
-                .unresolved => |row| if (row.action.value == self.action) {
+                .actionable => |row| if (row.action.value == self.action) {
+                    self.actionable = true;
+                },
+                .unresolved => |row| if (row.action.value == self.action and row.authorization.value == .pending) {
                     if (self.selected != null) return error.InvalidObservation;
                     const name = row.tool.name() orelse return;
                     var tool: ActionTool = .{ .name = .{}, .description = (row.presentation.value.line orelse return error.InvalidObservation).description() orelse return error.InvalidObservation };
@@ -938,7 +943,7 @@ pub fn actionToolFromCapture(observed: *const protocol_reply.Current, io: std.Io
     };
     var selection: Selection = .{ .action = action };
     try observed.traverse(io, scratch, &selection);
-    return selection.selected;
+    return if (selection.actionable) selection.selected else null;
 }
 
 fn actionToolWith(reads: client.SessionReads, action: u64, scratch: std.Io.File) !?ActionTool {
@@ -987,11 +992,16 @@ const ArgumentSource = struct {
 };
 
 pub fn renderPermissionArguments(io: std.Io, scratch: std.Io.File, sink: anytype, colour: bool, unicode_script: bool, tool: *const ActionTool, workspace: []const u8) !void {
-    return switch (try tool.runner()) {
-        .bash => request(io, scratch, sink, colour, unicode_script, workspace),
-        .mcp, .read_image, .github_pr_watch, .timer, .app => toolRequest(io, scratch, sink, colour, unicode_script, tool),
-        .core, .provider, .imported => error.InvalidObservation,
-    };
+    switch (try tool.runner()) {
+        .bash => return request(io, scratch, sink, colour, unicode_script, workspace),
+        .core => {
+            const row = tool_record.activeRow(tool.name.slice()) orelse return error.InvalidObservation;
+            if (!tool_record.asksFirst(row.record)) return error.InvalidObservation;
+        },
+        .mcp, .read_image, .github_pr_watch, .timer, .app => {},
+        .provider, .imported => return error.InvalidObservation,
+    }
+    return toolRequest(io, scratch, sink, colour, unicode_script, tool);
 }
 
 pub fn bashCommand(io: std.Io, scratch: std.Io.File, tool: *const ActionTool, buffer: []u8) !?[]const u8 {
