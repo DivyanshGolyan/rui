@@ -1212,6 +1212,44 @@ test "picked tool continuation waits only for surviving input after the stop cut
     }.run);
 }
 
+test "picked continuation work stays within the requested Session among open Turns" {
+    const scoped = @import("scoped_lookups.zig");
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var miss: scoped.Work = .{};
+            var hit: scoped.Work = .{};
+            for (scoped.sizes) |size| {
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var storage: Store = undefined;
+                try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+                defer storage.close() catch unreachable;
+                var sessions: [3]Session = undefined;
+                var turns: [3]AttemptBinding = undefined;
+                try ModelOracle.seed(&storage, &tmp, &sessions, &turns);
+                const rejected = [_]TestingCall{.{ .item_id = "item", .name = "unknown", .encoded_call_id = "call", .decoded_call_id = "call", .encoded_arguments = "{}", .decoded_arguments = "{}" }};
+                for (turns, [_][]const u8{ "earlier", "waiting", "picked" }) |turn, key| {
+                    try settleCallsForTesting(&storage, &tmp, turn, key, &rejected);
+                }
+                try ModelOracle.submit(&storage, &tmp, sessions[1], "more", 1);
+                try store_testing.withoutForeignKeys(&storage, "INSERT INTO turn(turn_id,session_ref,first_admission_id,input_cutoff,operation_id) " ++ projection_sequence ++
+                    "SELECT i+100000,i+100000,i+100000,i+100000,i+100000 FROM seq", .{size});
+
+                var work: store_testing.ReadWork = .{};
+                try work.begin(case, &storage);
+                defer work.cancel();
+                try std.testing.expect((try agreedSelection(&storage, .tool_continuation, &turns[1].session)) == null);
+                try miss.check(try work.finish());
+                try work.begin(case, &storage);
+                const picked = (try agreedSelection(&storage, .tool_continuation, &turns[2].session)).?;
+                try hit.check(try work.finish());
+                try std.testing.expectEqual(turns[2].session, picked.session.ref);
+                try std.testing.expectEqual(turns[2].turn_id, picked.turn_id.?.get());
+            }
+        }
+    }.run);
+}
+
 test "the plain reads and the admission rule select what the scoped selection statements derive, Session by Session, in every admission state" {
     try store_testing.forEachEngine(struct {
         const rejected = [_]TestingCall{.{ .item_id = "item", .name = "unknown", .encoded_call_id = "call", .decoded_call_id = "call", .encoded_arguments = "{}", .decoded_arguments = "{}" }};
