@@ -12,8 +12,8 @@ import shlex
 import unittest
 
 import build_files
-from dependency_replay import sqlite_bump, with_entry
-from select_tests import BROAD_HELPER_IMPORTERS, FIXTURES, PR_OWN_FILE_TARGETS, dependency_entries, select, shared_helper_importers
+from dependency_replay import MANIFEST, repin, sqlite_bump
+from select_tests import BROAD_HELPER_IMPORTERS, FIXTURES, PR_OWN_FILE_TARGETS, select, shared_helper_importers
 import steps
 from strict_paths import STRICT, strict
 
@@ -807,14 +807,9 @@ class CandidatePlanTest(unittest.TestCase):
         'core with no fixture owner (Mac path)': (['src/client.zig'], {'deep-modules', 'test-logic', 'test-native'}),
     }
 
-    _vaxis_before = (ROOT / 'build.zig.zon').read_text()
-    _vaxis_entry = dependency_entries(_vaxis_before)['vaxis']
-    _vaxis_after = with_entry(_vaxis_before, 'vaxis', '        .vaxis = .{\n'
-                              f"            .url = {_vaxis_entry['url']},\n"
-                              '            .hash = "vaxis-repinned",\n        },\n')
     PR_TIER_CONTENTS = {
         'dependency pins': {'build.zig.zon': sqlite_bump()},
-        'vaxis repin': {'build.zig.zon': (_vaxis_before, _vaxis_after)},
+        'vaxis repin': {'build.zig.zon': (MANIFEST, repin(MANIFEST, 'vaxis', 'hash'))},
     }
 
     def test_ready_candidate_runs_its_pr_tier_and_promotion_the_full_selection(self):

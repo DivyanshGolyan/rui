@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 from conflict_alert import github, pages
+from dependency_manifest import dependency_entries, string_field
 
 ISSUE_LABEL = "deps-behind"
 MARKER = "<!-- deps-behind -->"
@@ -20,12 +21,12 @@ RELEASE_URL = re.compile(r"https://github\.com/([^/]+/[^/]+)/releases/download/(
 TAG_URL = re.compile(r"https://github\.com/([^/]+/[^/]+)/archive/refs/tags/(.+)\.tar\.gz")
 SQLITE_URL = re.compile(r"https://www\.sqlite\.org/\d{4}/sqlite-amalgamation-(\d{7})\.zip")
 SQLITE_CANDIDATE = re.compile(r"sqlite-amalgamation-(\d{7})\.zip")
-ENTRY = re.compile(r'\.([A-Za-z_]\w*) = \.\{\s*\.url = "([^"]+)"')
+COMMIT_URL = re.compile(r"git\+.+#[0-9a-fA-F]{40}")
 
 
 class Pin(NamedTuple):
     name: str
-    url: str
+    url: str | None
 
 
 class Source(NamedTuple):
@@ -41,11 +42,15 @@ class Behind(NamedTuple):
 
 
 def pins(manifest):
-    section = manifest.split(".dependencies = .{", 1)[1].split("\n    },", 1)[0]
-    return [Pin(name, url) for name, url in ENTRY.findall(section)]
+    entries = dependency_entries(manifest)
+    if entries is None:
+        raise ValueError("malformed dependency entries")
+    return [Pin(name, string_field(fields, "url")) for name, fields in entries.items()]
 
 
 def tracked(pin):
+    if not pin.url:
+        return None
     if match := RELEASE_URL.fullmatch(pin.url):
         return Source("releases", match.group(1), match.group(2))
     if match := TAG_URL.fullmatch(pin.url):
@@ -128,22 +133,35 @@ def _reason(failure):
 
 
 def run(api, repo, manifest, fetch_text, today):
-    behind, unchecked, failed, checked = [], [], [], 0
-    for pin in pins(manifest):
+    behind, unchecked, failed, unavailable = [], [], [], []
+    checked = 0
+    try:
+        declared = pins(manifest)
+    except ValueError as failure:
+        declared = []
+        unavailable.append(("build.zig.zon", str(failure)))
+    for pin in declared:
         source = tracked(pin)
         if source is None:
-            unchecked.append(pin.name)
+            if pin.url and COMMIT_URL.fullmatch(pin.url):
+                unchecked.append(pin.name)
+            else:
+                unavailable.append((pin.name, "unsupported URL" if pin.url else "missing URL"))
             continue
         checked += 1
         try:
             latest = newest(pin.name, source.current, candidates(api, source, fetch_text))
         except (subprocess.CalledProcessError, OSError, ValueError) as failure:
-            print(f"::warning::{pin.name}: {_reason(failure)}")
             failed.append((pin.name, _reason(failure)))
             continue
         if latest is not None:
             behind.append(Behind(pin.name, source, latest))
 
+    if checked and len(failed) == checked:
+        print("::warning::every upstream check failed")
+    failed.extend(unavailable)
+    for name, reason in failed:
+        print(f"::warning::{name}: {reason}")
     text = body(behind, unchecked, failed, today)
     issues = [issue for issue in pages(api, f"repos/{repo}/issues?labels={ISSUE_LABEL}&state=open")
               if "pull_request" not in issue]
@@ -161,8 +179,6 @@ def run(api, repo, manifest, fetch_text, today):
         action = "nothing behind, no issue"
     print(f"behind: {len(behind)} of {checked} checked; not checked: {len(unchecked)}; "
           f"could not check: {len(failed)}; {action}")
-    if checked and len(failed) == checked:
-        print("::warning::every upstream check failed")
     return 0
 
 

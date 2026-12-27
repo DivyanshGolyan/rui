@@ -21,6 +21,7 @@ from typing import NamedTuple
 import build_files
 import fixture_reach
 import trusted_main
+from dependency_manifest import dependency_entries
 from import_architecture import direct_imports, production_imports, relative_file, zig_tokens
 from platform_boundary import mac_path
 from strict_paths import strict
@@ -909,42 +910,6 @@ def fast_tier(targets, paths, bootstrap_only=False, linked=frozenset(), unclassi
         if broad in fast:
             fast -= covered
     return sorted(fast)
-
-
-ZON_BLOCK_ENTRY = re.compile(r"\.(\w+)\s*=\s*\.\{([^{}]*)\}")
-ZON_FIELD = re.compile(r'\.(\w+)\s*=\s*("(?:[^"\\]|\\.)*"|\w+)')
-
-
-def dependency_entries(text):
-    if text is None:
-        return None
-    start = text.find(".dependencies")
-    if start < 0:
-        return {}
-    open_brace = text.find("{", start)
-    if open_brace < 0:
-        return None
-    depth, end = 0, None
-    for index in range(open_brace, len(text)):
-        if text[index] == "{":
-            depth += 1
-        elif text[index] == "}":
-            depth -= 1
-            if depth == 0:
-                end = index
-                break
-    if end is None:
-        return None
-    block = text[open_brace:end + 1]
-    entries = {}
-    for name, body in ZON_BLOCK_ENTRY.findall(block):
-        fields = dict(ZON_FIELD.findall(body))
-        if name in entries or not fields:
-            return None
-        entries[name] = fields
-    if block.count(".{") != len(entries):
-        return None
-    return entries
 
 
 def changed_dependencies(before, after):
