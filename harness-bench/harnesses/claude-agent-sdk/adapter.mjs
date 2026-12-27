@@ -74,6 +74,10 @@ function settle(a, outcome) {
   send({ type: 'settled', agent: a.id, turn: number, ...outcome });
 }
 
+function diagnostic(detail, fallback) {
+  return typeof detail === 'string' && detail.trim() ? detail : fallback;
+}
+
 function receive(a, message) {
   if (message.type === 'system' && message.subtype === 'init') {
     a.session = message.session_id;
@@ -83,7 +87,8 @@ function receive(a, message) {
       const reason = `${message.subtype}: ${(message.errors ?? []).join('; ')}`;
       settle(a, { status: 'failed', reason });
     } else if (message.is_error) {
-      settle(a, { status: 'failed', reason: String(message.result ?? '') || 'is_error' });
+      const reason = diagnostic(String(message.result ?? ''), 'is_error');
+      settle(a, { status: 'failed', reason });
     } else {
       settle(a, { status: 'done' });
     }
@@ -96,8 +101,7 @@ async function consume(a, stream) {
   try {
     for await (const message of stream) receive(a, message);
   } catch (error) {
-    const detail = error?.message ?? error;
-    reason = typeof detail === 'string' && detail.trim() ? detail : 'the SDK stream failed';
+    reason = diagnostic(error?.message ?? error, 'the SDK stream failed');
     log(a.id, reason);
   }
   if (!persistent && a.turn !== resumedTurn) return;
