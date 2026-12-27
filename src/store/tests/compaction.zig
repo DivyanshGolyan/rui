@@ -1300,6 +1300,124 @@ fn configureCompoundPressureForTesting(storage: *Store, tmp: *std.testing.TmpDir
     return session;
 }
 
+const DeferredPressure = struct {
+    const admission = @import("../domain/model_admission.zig");
+    const Preparation = admission.AdmissionPreparation;
+    const live = @import("../testing_live.zig");
+
+    fn measure(storage: *Store, session: []const u8, preparation: *Preparation) !void {
+        var out: [1]admission.AttemptAdmission = undefined;
+        var batch: Store.ModelAdmissions = .{ .out = &out };
+        const lane = storage.bindToRef(session);
+        try std.testing.expectEqual(0, try @import("model_admission.zig").admitUnit(lane, .message, .{}, preparation, &batch));
+        try std.testing.expect(preparation.next() == .measure);
+        try live.prepareModels(std.testing.allocator, storage, preparation);
+    }
+
+    fn finish(storage: *Store, preparation: *Preparation) !ModelOperationKind {
+        while (true) switch (try live.admitModelAttemptStep(std.testing.allocator, storage, .message, .{}, null, preparation)) {
+            .progress => {},
+            .done => |attempt| return storage.modelOperationKind((attempt orelse return error.TestUnexpectedResult).permit.binding),
+        };
+    }
+};
+
+test "after a compaction base without usage, deferred admission weighs the current instructions and input" {
+    try store_testing.forEachEngine(struct {
+        const Change = enum { unchanged, message, instructions, agents_md };
+
+        fn run(case: *store_testing.Case) !void {
+            for (std.enums.values(Change)) |change| {
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var storage: Store = undefined;
+                try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+                const result = check(&storage, &tmp, change);
+                try storage.close();
+                try result;
+            }
+        }
+
+        fn check(storage: *Store, tmp: *std.testing.TmpDir, change: Change) !void {
+            const session = try configureTestSession(storage, "pressure");
+            var patch: wire_request.ConfigureCommand = .{ .session = session };
+            try patch.key.set("limit");
+            patch.configuration.compaction_trigger.state = .value;
+            try patch.configuration.compaction_trigger.value.set("1000");
+            try std.testing.expect(try storage.configure(&patch, .{}) == .accepted);
+            try submitTestMessage(storage, tmp, "one", "one", session.slice(), "small question");
+            const first = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            try storage.settleModelAttemptFailure(first, .{ .uncorrelated = "overflow" }, .context_overflow, .{});
+            const base = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            try settleCompactionForTesting(storage, tmp, base, &.{.compaction});
+            const successor = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            try store_testing.settleAnswerTestTurn(storage, tmp, successor, "answered", &.{.{ .encoded = "ok", .decoded = "ok" }});
+            try submitTestMessage(storage, tmp, "two", "two", session.slice(), "suffix");
+            const before = (try testingContextEstimate(storage, tmp, session.slice())).?;
+            try std.testing.expect(before < 1000);
+
+            var preparation: DeferredPressure.Preparation = .{};
+            defer preparation.deinit();
+            try DeferredPressure.measure(storage, session.slice(), &preparation);
+            const large: [12000]u8 = @splat('x');
+            switch (change) {
+                .unchanged => {},
+                .instructions => {
+                    var update: wire_request.ConfigureCommand = .{ .session = session };
+                    try update.key.set("instructions");
+                    update.configuration.instructions = try testingBytesContent(tmp, "instructions", &large);
+                    const reply = try storage.configure(&update, .{});
+                    try update.removeTemporaryContent(std.testing.io);
+                    try std.testing.expect(reply == .accepted);
+                },
+                .agents_md => {
+                    var reload: wire_request.ConfigureCommand = .{ .session = session, .reload_skills = true };
+                    try reload.key.set("reload");
+                    const capture: @import("../domain/skills.zig").Capture = .{ .reload = .{ .catalog = .{ .entries = &.{} }, .agents_md = &.{.{ .directory = "/repo", .text = &large }} } };
+                    try std.testing.expect(try storage.configureWithCapturedSkills(&reload, null, null, &capture, std.testing.allocator, .{}) == .accepted);
+                },
+                .message => try submitTestMessage(storage, tmp, "later", "later", session.slice(), &large),
+            }
+            const expected = if (change == .unchanged) before else before + large.len / 4;
+            try std.testing.expectEqual(expected, (try testingContextEstimate(storage, tmp, session.slice())).?);
+            try std.testing.expectEqual(if (change == .unchanged) ModelOperationKind.assistant_response else ModelOperationKind.compaction, try DeferredPressure.finish(storage, &preparation));
+        }
+    }.run);
+}
+
+test "prepared compaction pressure keeps the message prefix but counts new AGENTS.md at the exact trigger" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            for ([_]bool{ false, true }) |capture| {
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var storage: Store = undefined;
+                try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+                const result = check(&storage, &tmp, capture);
+                try storage.close();
+                try result;
+            }
+        }
+
+        fn check(storage: *Store, tmp: *std.testing.TmpDir, capture: bool) !void {
+            const session = try configureCompoundPressureForTesting(storage, tmp, false);
+            try std.testing.expectEqual(@as(?u64, 999), try testingContextEstimate(storage, tmp, session.slice()));
+            var preparation: DeferredPressure.Preparation = .{};
+            defer preparation.deinit();
+            while (!preparation.pendingReady()) {
+                try std.testing.expect(try DeferredPressure.live.admitModelAttemptStep(std.testing.allocator, storage, .message, .{}, null, &preparation) == .progress);
+            }
+            try DeferredPressure.measure(storage, session.slice(), &preparation);
+            if (capture) {
+                try store_testing.submitTestMessageBound(storage, tmp, "later", "later", session.slice(), "", .{ .agents_md = &.{.{ .directory = "/repo", .text = "x" }} });
+                try std.testing.expectEqual(@as(?u64, 1000), try testingContextEstimate(storage, tmp, session.slice()));
+            } else try submitTestMessage(storage, tmp, "later", "later", session.slice(), "x");
+            try std.testing.expectEqual(if (capture) ModelOperationKind.compaction else ModelOperationKind.assistant_response, try DeferredPressure.finish(storage, &preparation));
+            try std.testing.expectEqual(@as(u64, if (capture) 2 else 1), (try storage.inspectSessionForTesting(session.slice())).pending_messages);
+        }
+    }.run);
+}
+
 test "bounded compound admission freezes its pending prefix while later input arrives at every step" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
