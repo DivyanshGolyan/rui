@@ -402,7 +402,8 @@ for (const outcome of ["exit", "refusal", "still running"] as const) {
 const fs = require("node:fs");
 const path = require("node:path");
 const refusal = JSON.stringify({ rui_start_error: { code: "settings_invalid", message: "refused" } });
-process.once("SIGUSR2", () => ${outcome === "refusal" ? "process.stdout.write(refusal, () => process.exit(3))" : "process.exit(4)"});
+const stdout = process.stdout;
+process.once("SIGUSR2", () => ${outcome === "refusal" ? "stdout.write(refusal, () => process.exit(3))" : "process.exit(4)"});
 require("node:net").createServer().listen(path.join(__dirname, "hold"), () => fs.closeSync(0));`;
 		const { dir, executable, children } = startupFixture(t, program, (child) => {
 			child.once("spawn", () => child.stdin?.once("error", (cause) => {
