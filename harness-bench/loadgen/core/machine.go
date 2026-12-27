@@ -3,6 +3,7 @@ package core
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"unicode/utf8"
 )
@@ -145,7 +146,7 @@ type agent struct {
 	next       int
 	state      agentState
 	since      int64
-	turn, call int
+	turn       int
 	prompt     string
 	accepted   bool
 	answered   bool
@@ -155,9 +156,11 @@ type agent struct {
 	settled    bool
 	settledNs  int64
 	streaming  *reply
-	owedTool   *reply
 	lastID     string
 	lastCall   int
+
+	toolResponseIDs []string
+	owedTool        *reply
 
 	messageDeadline    int64
 	toolResultDeadline int64
@@ -479,7 +482,7 @@ func (m *Machine) onRequest(e Request) {
 		m.onFollowUp(i, e)
 		return
 	}
-	if a.call > 0 || len(e.Ev.Results) > 0 {
+	if a.lastID != "" || len(e.Ev.Results) > 0 {
 		m.failAgent(i, "request", "unexpected request")
 		return
 	}
@@ -494,7 +497,9 @@ func (m *Machine) onFollowUp(i int, e Request) {
 		return
 	}
 	res := e.Ev.Results
-	if len(res) == 0 || len(res) != a.call || res[len(res)-1].CallID != r.id+"-call" {
+	if !slices.EqualFunc(res, a.toolResponseIDs, func(result Result, id string) bool {
+		return result.CallID == id+"-call"
+	}) {
 		m.failAgent(i, "request", "tool result missing")
 		return
 	}
@@ -562,7 +567,7 @@ func (m *Machine) startReply(i int, now int64) {
 	a := &m.agents[i]
 	m.endWait(&a.messageDeadline, now)
 	if m.started && m.ended(now) {
-		cutoff := Step{Agent: i, Turn: a.turn, Call: a.call, HasFinish: true, ReplyBytes: m.hdr.CutoffReplyBytes}
+		cutoff := Step{Agent: i, Turn: a.turn, Call: len(a.toolResponseIDs), HasFinish: true, ReplyBytes: m.hdr.CutoffReplyBytes}
 		m.sendReply(i, cutoff, true, now)
 		return
 	}
@@ -578,8 +583,8 @@ func (m *Machine) startReply(i int, now int64) {
 func (m *Machine) sendReply(i int, s Step, cutoff bool, now int64) {
 	a := &m.agents[i]
 	m.replies++
-	r := &reply{id: fmt.Sprintf("r%d", m.replies), seq: m.replies, agent: i, turn: a.turn, call: a.call, sentNs: now}
-	eff := Reply{Agent: i, Turn: a.turn, Call: a.call, ResponseID: r.id, Step: s, Cutoff: cutoff}
+	r := &reply{id: fmt.Sprintf("r%d", m.replies), seq: m.replies, agent: i, turn: a.turn, call: s.Call, sentNs: now}
+	eff := Reply{Agent: i, Turn: a.turn, Call: s.Call, ResponseID: r.id, Step: s, Cutoff: cutoff}
 	if s.Action != nil {
 		tool, ok := m.tool(s.Action.Kind)
 		if !ok {
@@ -594,8 +599,10 @@ func (m *Machine) sendReply(i int, s Step, cutoff bool, now int64) {
 		r.isTool, r.tool, r.kind, r.sleepNs, r.proof = true, tool, s.Action.Kind, s.Action.SleepNs, s.Action.Proof
 		eff.ToolName, eff.Arguments = tool.Name, args
 		a.owedTool = r
+		a.toolResponseIDs = append(a.toolResponseIDs, r.id)
+	} else {
+		a.toolResponseIDs = nil
 	}
-	a.call++
 	a.lastID, a.lastCall = r.id, eff.Call
 	a.streaming = r
 	m.inflight[r.id] = r
@@ -714,7 +721,6 @@ func (m *Machine) finishHistoryTurn(i int, due, now int64) {
 
 func (a *agent) nextTurn() {
 	a.turn++
-	a.call = 0
 	a.accepted, a.answered, a.settled = false, false, false
 	a.lastID, a.lastCall = "", 0
 }
@@ -833,7 +839,7 @@ func (a *agent) owedText(settle bool) string {
 		return "history"
 	}
 	var parts []string
-	if a.call == 0 {
+	if a.lastID == "" {
 		parts = append(parts, "first request")
 	}
 	if !a.accepted {
