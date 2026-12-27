@@ -4924,8 +4924,7 @@ fn showStaged(self: *Self) !void {
                 break;
             },
         }
-        self.showImageFailure(row);
-        if (self.app_hooks.diagrams) |diagrams| diagrams.install(window, entry.key);
+        self.rowInstalled(row);
         if (keep_open) |key| {
             window.openGroupContaining(key) catch {
                 self.notice.update(.{ .post = Say.attention("Activity row could not be opened.") });
@@ -4972,6 +4971,11 @@ fn retainFeedViewport(self: *Self) void {
     }
 }
 
+fn rowInstalled(self: *Self, row: *const reads.RenderedRow) void {
+    self.showImageFailure(row);
+    if (self.app_hooks.diagrams) |diagrams| diagrams.install(&self.screen.feed, row.key);
+}
+
 fn showImageFailure(self: *Self, row: *const reads.RenderedRow) void {
     const failure = row.images.failure orelse return;
     const say = Say.attention(switch (failure) {
@@ -5005,25 +5009,26 @@ fn stagedRow(self: *Self, row: *const reads.RenderedRow, document: *viewport.Doc
     return .fromDocument(document);
 }
 
-fn holdPlace(self: *Self, pieces: u32) void {
-    if (pieces < 2 or !self.screen.anchor.following()) return;
-    const shown = self.screen.feed.anchored(&self.screen.anchor, self.screen.textLayout(), self.app_content.presentation());
-    const at = self.screen.anchor.visible(shown, self.screen.height, self.screen.feed.edges());
-    if (at.first < shown.len) self.screen.anchor.apply(.{ .pin = .{ .key = shown[at.first].key, .line = at.line, .row = at.row } });
+fn expansionAnchor(self: *Self) feed_window.Feed {
+    var anchor = self.screen.anchor;
+    if (!anchor.following()) return anchor;
+    const window = &self.screen.feed;
+    const shown = window.anchored(&anchor, self.screen.textLayout(), self.app_content.presentation());
+    const at = anchor.visible(shown, self.screen.height, window.edges());
+    if (at.first < shown.len) anchor.apply(.{ .pin = .{ .key = shown[at.first].key, .line = at.line, .row = at.row } });
+    return anchor;
 }
 
-fn pinIfGone(self: *Self, key: feed_window.Key) void {
-    if (self.screen.anchor.anchor == .at and self.screen.feed.indexOf(self.screen.anchor.anchor.at.key) == null) self.screen.anchor.apply(.{ .pin = .{ .key = key } });
+fn adoptExpansionAnchor(self: *Self, proposed: feed_window.Feed, fallback: feed_window.Key) void {
+    self.screen.anchor = proposed;
+    if (proposed.anchor == .at and self.screen.feed.indexOf(proposed.anchor.at.key) == null) self.screen.anchor.apply(.{ .pin = .{ .key = fallback } });
 }
 
 fn stagedEntry(self: *Self, row: *const reads.RenderedRow, document: *viewport.Document, targets: *[16]feed_window.MessageTarget) !feed_window.Entry {
     if (row.steps == .collapsed) return .summary(row.steps.collapsed);
     const text = try self.stagedRow(row, document);
-    return .{ .key = row.key, .text = text, .tight = row.tight, .messages = rowTargets(row, document, targets), .message_key = row.message_key, .has_source = row.has_source, .ended_turn = row.ended_turn, .error_copy = row.error_copy, .at = row.at, .joins_group = row.joins_group, .steps = row.steps, .images = row.residentImages(), .pieces = row.pieces };
-}
-
-fn rowTargets(row: *const reads.RenderedRow, document: *const viewport.Document, targets: *[16]feed_window.MessageTarget) []const feed_window.MessageTarget {
-    return feed_window.markTargets(document, row.collapsed_targets[0..row.collapsed_count], targets);
+    const messages = feed_window.markTargets(document, row.collapsed_targets[0..row.collapsed_count], targets);
+    return .{ .key = row.key, .text = text, .tight = row.tight, .messages = messages, .message_key = row.message_key, .has_source = row.has_source, .ended_turn = row.ended_turn, .error_copy = row.error_copy, .at = row.at, .joins_group = row.joins_group, .steps = row.steps, .images = row.residentImages(), .pieces = row.pieces };
 }
 
 fn stagedEntries(self: *Self, temporary: std.mem.Allocator, rows: []const reads.RenderedRow) ![]feed_window.Entry {
@@ -5045,19 +5050,10 @@ fn showMembers(self: *Self, range: feed_window.StepRange) !void {
     defer arena.deinit();
     const rows = self.job.result.shownRows();
     const entries = try self.stagedEntries(arena.allocator(), rows);
-    const window = &self.screen.feed;
-    const anchor = &self.screen.anchor;
-    const before = anchor.*;
-    self.holdPlace(2);
-    const taken = window.showMembers(range, entries) orelse {
-        anchor.* = before;
-        return;
-    };
-    self.pinIfGone(entries[0].key);
-    for (rows[0..taken]) |*row| {
-        self.showImageFailure(row);
-        if (self.app_hooks.diagrams) |diagrams| diagrams.install(window, row.key);
-    }
+    const anchor = self.expansionAnchor();
+    const taken = self.screen.feed.showMembers(range, entries) orelse return;
+    self.adoptExpansionAnchor(anchor, entries[0].key);
+    for (rows[0..taken]) |*row| self.rowInstalled(row);
     self.reading.fills = .{};
     self.retainFeedViewport();
     self.observeFeed();
@@ -5079,14 +5075,13 @@ fn showRefreshedRows(self: *Self, refresh: feed_window.Window.RowRefresh) !void 
     const entries = try self.stagedEntries(temporary, rows);
     while (true) {
         window.refreshRows(index, refresh, entries, &self.screen.anchor, self.screen.textLayout(), self.app_content.presentation()) catch {
-            if (!self.makeFeedRoom(.{ .replace = refresh.key.item() })) return window.stopRowRefresh(index, refresh, .full);
+            if (!self.makeFeedRoom(&self.screen.anchor, .{ .replace = refresh.key.item() })) return window.stopRowRefresh(index, refresh, .full);
             index = window.indexOf(refresh.key).?;
             continue;
         };
         break;
     }
-    if (self.app_hooks.diagrams) |diagrams| diagrams.install(window, refresh.key.item());
-    self.showImageFailure(&rows[0]);
+    self.rowInstalled(&rows[0]);
 }
 
 fn showTool(self: *Self, key: feed_window.Key, open: bool, parts: tool_fold.Parts) !void {
@@ -5094,26 +5089,26 @@ fn showTool(self: *Self, key: feed_window.Key, open: bool, parts: tool_fold.Part
     const document = try self.init.gpa.create(viewport.Document);
     defer self.init.gpa.destroy(document);
     const row = &self.job.result.shownRows()[0];
-    const text = try self.stagedRow(row, document);
-    self.holdPlace(row.pieces);
-    defer self.pinIfGone(key);
-    while (true) {
-        var targets: [16]feed_window.MessageTarget = undefined;
-        if (window.showTool(key, open, parts, text, row.residentImages(), rowTargets(row, document, &targets), row.pieces)) |shown| {
-            const index = shown orelse return;
-            self.showImageFailure(row);
-            self.screen.anchor.replace(window.anchored(&self.screen.anchor, self.screen.textLayout(), self.app_content.presentation())[index]);
-            break;
-        } else |err| switch (err) {
+    var targets: [16]feed_window.MessageTarget = undefined;
+    const entry = try self.stagedEntry(row, document, &targets);
+    var anchor = if (entry.pieces > 1) self.expansionAnchor() else self.screen.anchor;
+    const index = while (true) {
+        const installed = window.showTool(key, open, parts, entry.text, entry.images, entry.messages, entry.pieces) catch |err| switch (err) {
             error.OutOfMemory => return self.notice.update(.{ .post = Say.attention("Not enough memory to open this row.") }),
-            error.WindowFull => {},
-        }
-        if (!self.makeFeedRoom(.{ .replace = key })) break;
-    }
+            error.WindowFull => {
+                if (!self.makeFeedRoom(&anchor, .{ .replace = key })) return;
+                continue;
+            },
+        };
+        break installed orelse return;
+    };
+    anchor.replace(window.anchored(&anchor, self.screen.textLayout(), self.app_content.presentation())[index]);
+    self.adoptExpansionAnchor(anchor, key);
+    self.rowInstalled(row);
 }
 
-fn makeFeedRoom(self: *Self, need: feed_window.Window.Room) bool {
-    if (self.screen.feed.makeRoom(need, &self.screen.anchor, self.screen.height, self.screen.textLayout(), self.app_content.presentation())) return true;
+fn makeFeedRoom(self: *Self, anchor: *feed_window.Feed, need: feed_window.Window.Room) bool {
+    if (self.screen.feed.makeRoom(need, anchor, self.screen.height, self.screen.textLayout(), self.app_content.presentation())) return true;
     if (need == .replace) self.notice.update(.{ .show = .{ .say = Say.attention("This row does not fit this view; scroll and try again."), .now_ms = self.nowMs() } });
     return false;
 }
@@ -5123,7 +5118,7 @@ fn insertFeed(self: *Self, entry: feed_window.Entry, backward: bool) bool {
     while (true) {
         const inserted = if (backward) window.prepend(&.{entry}) else window.append(&.{entry});
         if (inserted) |_| return true else |_| {}
-        if (!self.makeFeedRoom(if (backward) .prepend else .append)) return false;
+        if (!self.makeFeedRoom(&self.screen.anchor, if (backward) .prepend else .append)) return false;
     }
 }
 
@@ -11932,6 +11927,100 @@ test "Session reader wake requests the next history page while draw is gated" {
     }
     try std.testing.expect(held.screen.feed.at_start);
     try std.testing.expect(self.reader.thread == null);
+}
+
+test "row expansion requests the open message's Mermaid source on each new insertion" {
+    const diagram = @import("diagram_feed.zig");
+    const Renderer = struct {
+        requests: []const diagram.Request = &.{},
+
+        fn frame(raw: *anyopaque, _: *diagram.Diagrams, demand: *const diagram.Demand, _: ?diagram.Viewing, _: Caps) diagram.Diagrams.Submission {
+            const renderer: *@This() = @ptrCast(@alignCast(raw));
+            renderer.requests = demand.requests();
+            return .{};
+        }
+        fn start(_: *anyopaque, _: diagram.Diagrams.Ticket, _: diagram.Request) void {
+            unreachable;
+        }
+        fn cancel(_: *anyopaque, _: diagram.Diagrams.Ticket) void {
+            unreachable;
+        }
+    };
+    const fixture = try FeedFixture.create();
+    defer fixture.destroy();
+    const held = fixture.held;
+    const self = &held.self;
+    held.caps.images = true;
+    var renderer: Renderer = .{};
+    var previews: diagram.Diagrams = .{
+        .context = &renderer,
+        .frame = Renderer.frame,
+        .start = Renderer.start,
+        .cancel = Renderer.cancel,
+        .profile = .{ .renderer = "test", .backend = "test", .options = "", .fonts = "", .metrics = "" },
+    };
+    self.app_hooks.diagrams = &previews;
+    self.app_hooks.thumbnails = fakeThumbnails;
+    const heading = tool_fold.heading_marker ++ "Received message\n";
+    const code = "flowchart LR\nLoad --> Save\n";
+    try fixture.page(.opening, &.{.{ .key = 1, .text = heading }}, true, true);
+    _ = try drawPictured(held);
+    try held.keys("\x1b[Z");
+    for (std.enums.values(enum { superseded, open, close, reopen })) |step| {
+        try held.keys("\r");
+        const request = (try self.nextRead(.allow_margin)).?.open.target;
+        const job = self.freeze(.{ .tool = request });
+        const text: []const u8 = if (request.tool.open) heading ++ code else heading;
+        try fixture.file.writePositionalAll(std.testing.io, text, 0);
+        job.result.row_count = 1;
+        job.result.rows[0] = .{ .key = request.tool.key, .offset = 0, .length = text.len, .tight = true };
+        if (request.tool.open) job.env.diagrams.?.add(request.tool.key, 1, code);
+        try startReader(held, RowWorkers.ok);
+        if (step == .superseded) self.dropOpenRequest();
+        try self.settleReader();
+        _ = previews.beginRead();
+        _ = try drawPictured(held);
+        if (step == .open or step == .reopen) {
+            try std.testing.expectEqual(1, renderer.requests.len);
+            try std.testing.expectEqualStrings(code, renderer.requests[0].source);
+        } else try std.testing.expectEqual(0, renderer.requests.len);
+    }
+}
+
+test "row expansion holds the reading place only when a multi-piece replacement lands" {
+    const history = "earlier\n" ++ @as([30]u8, @splat('\n'));
+    const first = "expanded\n";
+    const text = first ++ @as([feed_window.row_capacity - first.len - 1]u8, @splat('x')) ++ "\n";
+    for (std.enums.values(enum { installed, absent, allocation, full })) |outcome| {
+        const fixture = try FeedFixture.create();
+        defer fixture.destroy();
+        const held = fixture.held;
+        const self = &held.self;
+        const filler = @as([feed_window.row_capacity - 1]u8, @splat('x')) ++ "\n";
+        const margin = @as([1200]u8, @splat('x')) ++ "\nrecent\n";
+        try fixture.page(.opening, &.{
+            .{ .key = 1, .text = if (outcome == .full) filler else history },
+            .{ .key = 2, .text = if (outcome == .full) margin else "recent\n" },
+            .{ .key = 3, .text = "collapsed\n" },
+        }, true, true);
+        _ = try held.draw();
+        const key: feed_window.Key = .{ .position = if (outcome == .absent) 4 else 3 };
+        try fixture.file.writePositionalAll(std.testing.io, text, 0);
+        const job = self.freeze(.{ .tool = .{ .tool = .{ .key = key, .open = true } } });
+        job.result.row_count = 1;
+        job.result.rows[0] = .{ .key = key, .length = text.len, .offset = 0, .tight = false, .pieces = 2 };
+        if (outcome == .allocation) held.screen.feed.tools.allocator = std.testing.failing_allocator;
+        try self.showTool(key, true, .{});
+        const shown = try held.shown();
+        if (outcome == .installed) {
+            try std.testing.expect(std.mem.indexOf(u8, shown, "recent") != null);
+            try std.testing.expect(std.mem.indexOf(u8, shown, "expanded") != null);
+        } else {
+            try std.testing.expect(std.mem.indexOf(u8, shown, "collapsed") != null);
+            try fixture.page(.scan, &.{.{ .key = 5, .text = "new arrival\n" }}, false, true);
+            try std.testing.expect(std.mem.indexOf(u8, try held.shown(), "new arrival") != null);
+        }
+    }
 }
 
 test "SessionFrontend steps fold: a group toggle starts no read and a step toggle queues its tool read" {
