@@ -11,7 +11,13 @@ from fresh_candidate import Stale, download_bundle, fresh_merge, git, prepare, r
 REPO = "o/r"
 
 
-def api_for(states, main="m2", head="h"):
+def pull(head, base="main", state="open"):
+    return {"state": state, "base": {"ref": base, "repo": {"full_name": REPO}}, "head": {"sha": head}}
+
+
+def api_for(states, main="m2", *, pr=None, below=()):
+    if pr is None:
+        pr = pull("h")
     polls = iter(states)
     current = {}
 
@@ -23,7 +29,11 @@ def api_for(states, main="m2", head="h"):
             if isinstance(current["state"], Exception):
                 raise current["state"]
             mergeable, merge, _ = current["state"]
-            return {"mergeable": mergeable, "merge_commit_sha": merge, "head": {"sha": head}}
+            return {**pr, "mergeable": mergeable, "merge_commit_sha": merge}
+        if path.endswith(f"/pulls?state=open&head=o:{pr['base']['ref']}"):
+            return below
+        if path.endswith(f"/compare/{main}...h"):
+            return {"behind_by": 0}
         if "/commits/" in path:
             return {"parents": [{"sha": current["state"][2]}, {"sha": "h"}]}
         raise AssertionError(path)
@@ -33,6 +43,19 @@ def api_for(states, main="m2", head="h"):
 class FreshMergeTest(unittest.TestCase):
     def test_merge_on_current_main_is_used_at_once(self):
         self.assertEqual(fresh_merge(api_for([(True, "x", "m2")]), REPO, 1, "h", sleep=lambda _: None), ("x", "m2"))
+
+    def test_current_preview_requires_an_open_pr_on_main_or_a_contained_stack(self):
+        error = subprocess.CalledProcessError(1, "gh", stderr="HTTP 502")
+        for retry in (False, True):
+            states = ([error] if retry else []) + [(True, "x", "m2")]
+            for pr, reason in ((pull("h", state="closed"), "closed"), (pull("h", "other"), "neither main nor")):
+                with self.subTest(retry=retry, pr=pr), self.assertRaisesRegex(Stale, reason):
+                    prepare(api_for(states, pr=pr), REPO, "1", "h", None)
+            with self.subTest(retry=retry, base="lower"):
+                api = api_for(states, pr=pull("h", "lower"), below=[pull("m2")])
+                self.assertEqual(prepare(api, REPO, "1", "h", None), {"ref": "x", "base": "m2"})
+            with self.subTest(retry=retry, base="main"):
+                self.assertEqual(prepare(api_for(states), REPO, "1", "h", None), {"ref": "x", "base": "m2"})
 
     def test_stale_merge_waits_for_github_to_rebuild_it(self):
         sleeps = []
@@ -51,7 +74,7 @@ class FreshMergeTest(unittest.TestCase):
 
     def test_pushed_pr_fails_instead_of_testing_another_head(self):
         with self.assertRaisesRegex(Stale, "moved"):
-            fresh_merge(api_for([(True, "x", "m2")], head="h2"), REPO, 1, "h", sleep=lambda _: None)
+            fresh_merge(api_for([(True, "x", "m2")], pr=pull("h2")), REPO, 1, "h", sleep=lambda _: None)
 
     def test_conflict_with_current_main_fails(self):
         with self.assertRaisesRegex(Stale, "conflicts with main"):
@@ -149,23 +172,20 @@ class LocalCandidateTest(unittest.TestCase):
         return prepare(api, REPO, '1', self.head, self.root / 'candidate.bundle')
 
     def test_a_stacked_pr_is_checked_merged_onto_main(self):
-        lower = {'state': 'open', 'base': {'ref': 'main', 'repo': {'full_name': REPO}}, 'head': {'sha': 'lh'}}
-        receipt = self.stacked([lower])
+        receipt = self.stacked([pull("lh")])
         self.assertEqual(git('show', '-s', '--format=%P', receipt['ref']), f'{self.main} {self.head}')
 
     def test_a_stack_must_reach_main_through_open_prs_it_contains(self):
-        lower = {'state': 'open', 'base': {'ref': 'main', 'repo': {'full_name': REPO}}, 'head': {'sha': 'lh'}}
         with self.assertRaisesRegex(Stale, 'neither main nor'):
             self.stacked([])
         os.chdir(self.root)
         shutil.rmtree(self.root / 'planner')
         with self.assertRaisesRegex(Stale, 'behind lower'):
-            self.stacked([lower], behind=1)
+            self.stacked([pull("lh")], behind=1)
 
     def test_a_stacked_pr_fails_at_once_without_a_local_merge(self):
-        lower = {'state': 'open', 'base': {'ref': 'main', 'repo': {'full_name': REPO}}, 'head': {'sha': 'lh'}}
         with self.assertRaisesRegex(Stale, 'stacked PR onto main locally'):
-            self.stacked([lower], behind=None)
+            self.stacked([pull("lh")], behind=None)
 
     def test_fetched_head_must_match_the_pr(self):
         self.head = self.conflict
@@ -178,6 +198,21 @@ class LocalCandidateTest(unittest.TestCase):
         with self.assertRaisesRegex(Stale, 'conflicts with main'):
             self.planned()
         self.assertFalse((self.root / 'candidate.bundle').exists())
+
+    def test_retargeting_during_the_local_merge_invalidates_the_candidate(self):
+        targets = iter(('main', 'other'))
+
+        def retargeted(method, path):
+            if path.endswith('/pulls?state=open&head=o:other'):
+                return []
+            result = self.api(method, path)
+            if path.endswith('/pulls/1'):
+                result['base']['ref'] = next(targets)
+            return result
+
+        self.clone('planner')
+        with self.assertRaisesRegex(Stale, 'neither main nor'):
+            prepare(retargeted, REPO, '1', self.head, self.root / 'candidate.bundle')
 
     def test_main_moving_during_the_local_merge_refuses_the_old_candidate(self):
         calls = 0
