@@ -1896,16 +1896,23 @@ fn commitRoster(gpa: Allocator, state: *const State, delta: Delta) !void {
 }
 
 fn visualParent(state: *const State, ref: Reference) ?Reference {
-    const member = state.selectionMember(ref) orelse return null;
-    return if (member.pinned or onCreatorCycle(state, ref)) null else member.creator;
+    const parent = if (state.listedIndex(ref)) |index| listed: {
+        const at = state.nodes.items[index].parent orelse return null;
+        break :listed state.rows.items[at].reference;
+    } else unloaded: {
+        const member = (state.multi.roster.get(ref) orelse return null).member;
+        if (member.pinned) return null;
+        break :unloaded member.creator orelse return null;
+    };
+    return if (onCreatorCycle(state, ref, parent)) null else parent;
 }
 
-fn onCreatorCycle(state: *const State, ref: Reference) bool {
-    var cursor = ref;
+fn onCreatorCycle(state: *const State, ref: Reference, creator: Reference) bool {
+    var cursor = creator;
     for (0..state.multi.roster.count()) |_| {
+        if (std.meta.eql(cursor, ref)) return true;
         const member = state.selectionMember(cursor) orelse return false;
         cursor = member.creator orelse return false;
-        if (std.meta.eql(cursor, ref)) return true;
     }
     return false;
 }
@@ -2342,8 +2349,16 @@ pub const State = struct {
         return self.multi.marked.contains(ref);
     }
 
+    fn listedIndex(self: *const State, ref: Reference) ?u32 {
+        const index = lookup(self.by_reference.items, ref) orelse return null;
+        return if (self.rows.items[index].listed) index else null;
+    }
+
     fn selectionMember(self: *const State, ref: Reference) ?Multi.Member {
-        if (self.find(ref)) |row| if (row.listed) return if (row.active()) .of(row) else null;
+        if (self.listedIndex(ref)) |index| {
+            const row = &self.rows.items[index];
+            return if (row.active()) .of(row) else null;
+        }
         return (self.multi.roster.get(ref) orelse return null).member;
     }
 
@@ -15262,6 +15277,27 @@ test "SUI-138 folded Stop and Archive reach a restored chat's child only when th
             try expectFoldedRequests(&state, action, if (action == .bulk_stop) &.{ leaf.reference, parent.reference } else &.{ leaf.reference, middle.reference, parent.reference });
         }
     };
+}
+
+test "SUI-138 folded actions spare creator cycle peers across the active window limit" {
+    const rows = try std.testing.allocator.alloc(Listed, max_rows + 1);
+    defer std.testing.allocator.free(rows);
+    try fillRoster(rows);
+    const parent = rows[0].reference;
+    const child = rows[1].reference;
+    const missing = rows[max_rows].reference;
+    rows[0] = session(&parent, .{ .working = ago(1) }, .{ .creator = missing, .descendant_count = 2 });
+    rows[1] = session(&child, .{ .working = ago(2) }, .{ .creator = parent, .descendant_count = 2 });
+    rows[max_rows].creator = child;
+    for ([_]Action{ .bulk_stop, .bulk_archive }) |action| {
+        var state = try opened(rows);
+        defer testRelease(&state);
+        try std.testing.expect(state.find(missing) == null);
+        state.cursor.selected = .{ .session = parent };
+        _ = try press(&state, .collapse_tree);
+        _ = try press(&state, .toggle_row);
+        try expectFoldedRequests(&state, action, &.{parent});
+    }
 }
 
 fn expectFoldedRequests(state: *State, action: Action, expected: []const Reference) !void {
