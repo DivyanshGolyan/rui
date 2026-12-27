@@ -2,15 +2,19 @@
 """List open PRs sharing files with the committed branch before opening a PR,
 and those whose added lines use a name the branch renames or removes."""
 import argparse
+from pathlib import PurePosixPath
 import re
 import subprocess
 import sys
 
+import trusted_main
 from conflict_alert import github, pages
+from git_command import git
 
-DECLARATION = re.compile(r"^(?:(?:pub\s+)?(?:inline\s+|export\s+|extern\s+)?(?:fn|const|var)|def|class|\s+pub\s+(?:inline\s+)?(?:fn|const|var))"
-                         r"\s+([A-Za-z_]\w*)")
-SOURCES = ("*.zig", "*.py")
+DECLARATIONS = {
+    ".zig": re.compile(r"^(?:\s*pub\s+)?(?:(?:inline|export|extern)\s+)?(?:fn|const|var)\s+([A-Za-z_]\w*)"),
+    ".py": re.compile(r"^(?:(?:async\s+)?def|class)\s+([A-Za-z_]\w*)"),
+}
 REMOTE = re.compile(r"[:/]([^/:]+)/([^/:]+?)(?:\.git)?/?$")
 
 
@@ -25,9 +29,9 @@ def origin_repo():
     return repo_from_remote(subprocess.check_output(["git", "remote", "get-url", "origin"], text=True))
 
 
-def removed_names(diff, declared):
-    return {match[1] for line in diff.splitlines() if line.startswith("-") and not line.startswith("---")
-            for match in [DECLARATION.match(line[1:])] if match} - declared
+def declarations(pattern, blob):
+    lines = (blob or b"").decode("utf-8", "surrogateescape").splitlines()
+    return {(match[1], line[0].isspace()) for line in lines if (match := pattern.match(line))}
 
 
 def used_names(patch, names):
@@ -57,13 +61,17 @@ def overlaps(api, repo, branch, paths, removed=frozenset()):
 
 
 def branch_changes(base):
-    paths = set(subprocess.check_output(
-        ["git", "diff", "--name-only", "--no-renames", "-z", f"{base}...HEAD"]).decode().split("\0")) - {""}
-    diff = subprocess.check_output(["git", "diff", "--no-renames", "-U0", f"{base}...HEAD", "--", *SOURCES], text=True)
-    tree = subprocess.run(["git", "grep", "-h", "-E", r"^\s*(pub\s+)?(inline\s+|export\s+|extern\s+)?(fn|const|var|def|class)\s",
-                           "HEAD", "--", *SOURCES], capture_output=True, text=True).stdout
-    declared = {match[1] for line in tree.splitlines() for match in [DECLARATION.match(line)] if match}
-    return paths, removed_names(diff, declared)
+    head = git("rev-parse", "--verify", "HEAD")
+    ancestor = git("merge-base", "--", base, head)
+    raw = trusted_main.git(".", "diff", "--name-only", "--no-renames", "-z", ancestor, head, "--")
+    paths = {path.decode("utf-8", "surrogateescape") for path in raw.split(b"\0") if path}
+    removed = set()
+    for path in paths:
+        if pattern := DECLARATIONS.get(PurePosixPath(path).suffix):
+            before = declarations(pattern, trusted_main.blob(".", ancestor, path))
+            after = declarations(pattern, trusted_main.blob(".", head, path))
+            removed.update(name for name, _ in before - after)
+    return paths, removed
 
 
 def report(found):
@@ -84,8 +92,11 @@ def main():
         branch = subprocess.check_output(["git", "branch", "--show-current"], text=True).strip()
         paths, removed = branch_changes(args.base)
         found = overlaps(github, repo, branch, paths, removed)
-    except (subprocess.CalledProcessError, ValueError, KeyError) as error:
-        print(f"Cannot check PR overlap: {error}", file=sys.stderr)
+    except (subprocess.CalledProcessError, OSError, ValueError, KeyError) as error:
+        detail = getattr(error, "stderr", None) or error
+        if isinstance(detail, bytes):
+            detail = detail.decode(errors="replace").strip()
+        print(f"Cannot check PR overlap: {detail}", file=sys.stderr)
         return 1
     report(found)
     if not found:
