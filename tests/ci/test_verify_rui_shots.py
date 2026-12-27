@@ -86,22 +86,22 @@ class ShotsTest(unittest.TestCase):
             out = Path(tmp) / 'out'
             args = argparse.Namespace(build='tree-build', only=None, shard='2/2', out=str(out), no_png=True, baseline=None)
             captured = {}
-            def frames(child):
-                captured['only'] = child.only
+            def frames(child, recipe, selected):
+                captured['only'] = selected
                 captured['timing'] = child.timing
                 captured['shots_fixture'] = child.shots_fixture
-                captured['recipe'] = json.loads(Path(child.scenario).read_text())
+                captured['recipe'] = recipe
                 Path(child.out, 'frames.json').write_text(json.dumps([{
                     'name': selected_name, 'size': '80x24', 'ok': False, 'reason': 'failed',
                     'cells_sha256': 'abc', 'files': {}}]))
                 raise SystemExit(1)
             with patch.dict(self.globals, {'load_build': lambda _: {'source': '/repo', 'tree': 'tree123'},
-                                          'run_frames': frames}), \
-                 patch('subprocess.check_output', return_value=json.dumps(scenario)) as git, \
+                                          'capture_scenario': frames}), \
+                 patch('subprocess.check_output', return_value=json.dumps(scenario).encode()) as git, \
                  contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as error:
                 self.module['cmd_shots'](args)
             self.assertEqual(error.exception.code, 1)
-            self.assertEqual(captured['only'], selected_name)
+            self.assertEqual(captured['only'], {selected_name})
             self.assertTrue(captured['timing'])
             self.assertTrue(captured['shots_fixture'])
             self.assertIn('tree123:.claude/skills/verify-rui/scripts/frames.json', git.call_args.args[0])
@@ -109,12 +109,12 @@ class ShotsTest(unittest.TestCase):
             self.assertEqual(json.loads((out / 'shots.json').read_text())[0]['fingerprint'], 'abc')
 
     def test_explicit_scenario_uses_tool_recipe_instead_of_build_source(self):
-        scenario = json.loads(SCRIPT.with_name('frames.json').read_text())
-        scenario['states'] = scenario['states'][:1]
+        scenario = {'sizes': '80x24', 'states': [
+            {'name': 'screen', 'open': 'overview', 'steps': [], 'expect_regex': ['{rule}+{divider}']}]}
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             trusted_recipe = root / 'trusted.json'
-            trusted_recipe.write_text(json.dumps(scenario))
+            trusted_recipe.write_bytes((json.dumps(scenario) + '\r\n').encode())
             args = argparse.Namespace(build='tree-build', only=None, shard='2/2', out=str(root / 'out'),
                                       no_png=True, baseline=None, scenario=str(trusted_recipe))
             with patch.dict(self.globals, {'load_build': lambda _: {'source': '/untrusted', 'tree': 'tree123'}}), \
@@ -134,11 +134,11 @@ class ShotsTest(unittest.TestCase):
             def build(options):
                 built.append(options)
                 print(json.dumps({'sha': 'tree-123'}))
-            def unexpected(_):
+            def unexpected(*_):
                 self.fail('empty shard must not launch a run')
             with patch.dict(self.globals, {'cmd_build': build,
-                    'load_build': lambda _: {'source': '/repo', 'tree': '123'}, 'run_frames': unexpected}), \
-                 patch('subprocess.check_output', return_value=json.dumps(scenario)), \
+                    'load_build': lambda _: {'source': '/repo', 'tree': '123'}, 'capture_scenario': unexpected}), \
+                 patch('subprocess.check_output', return_value=json.dumps(scenario).encode()), \
                  contextlib.redirect_stdout(io.StringIO()):
                 self.module['cmd_shots'](args)
             self.assertTrue(built[0].here)
@@ -170,15 +170,15 @@ class ShotsTest(unittest.TestCase):
                 write_shots(baseline, records + [extra])
                 args = argparse.Namespace(build='tree-build', only=only, shard=shard, out=str(root / 'out'),
                                           no_png=True, baseline=str(baseline))
-                def frames(child):
-                    self.assertEqual(child.only, first)
+                def frames(child, _scenario, selected):
+                    self.assertEqual(selected, {first})
                     (Path(child.out) / 'current.html').write_text('current')
                     Path(child.out, 'frames.json').write_text(json.dumps([{
                         'name': first, 'size': '80x24', 'ok': True, 'reason': None,
                         'cells_sha256': 'new', 'files': {'html': 'current.html'}}]))
                 with patch.dict(self.globals, {'load_build': lambda _: {'source': '/repo', 'tree': 'tree'},
-                                              'run_frames': frames}), \
-                     patch('subprocess.check_output', return_value=json.dumps(scenario)), \
+                                              'capture_scenario': frames}), \
+                     patch('subprocess.check_output', return_value=json.dumps(scenario).encode()), \
                      contextlib.redirect_stdout(io.StringIO()):
                     self.module['cmd_shots'](args)
                 diff = json.loads((root / 'out/diff.json').read_text())
@@ -270,7 +270,7 @@ class ShotsTest(unittest.TestCase):
             recipe = root / 'recipe.json'
             recipe.write_text(json.dumps({'sizes': ['80x24'], 'states': [
                 {'name': 'screen', 'open': 'overview', 'steps': []}]}))
-            def frames(child):
+            def frames(child, _scenario, _selected):
                 record = shot('screen', 'current', child.sha != 'capture')
                 record['cells_sha256'] = record.pop('fingerprint')
                 (Path(child.out) / 'screen.html').write_text(child.sha)
@@ -281,7 +281,7 @@ class ShotsTest(unittest.TestCase):
             def build(name):
                 return {'sha': name, 'tree': 'tree-' + name}
             options = ['--scenario', recipe, '--no-png']
-            with patch.dict(self.globals, load_build=build, run_frames=frames):
+            with patch.dict(self.globals, load_build=build, capture_scenario=frames):
                 head, _ = self.check_shots(root / 'candidate', 'shots', 'head', *options, failed=False)
                 self.assertEqual((head['build'], head['tree']), ('head', 'tree-head'))
                 self.assertEqual(len(head['recipe_sha256']), 64)
@@ -319,7 +319,7 @@ class ShotsTest(unittest.TestCase):
                     write_shots(baseline, [])
                     args = argparse.Namespace(build='tree-build', only=None, shard=None, out=str(root / 'out'),
                                               no_png=True, baseline=None)
-                    def frames(child):
+                    def frames(child, _scenario, _selected):
                         rows = []
                         if has_capture:
                             rows.append({'name': name, 'size': '80x24', 'ok': True, 'reason': None,
@@ -327,8 +327,8 @@ class ShotsTest(unittest.TestCase):
                         Path(child.out, 'frames.json').write_text(json.dumps(rows))
                         raise SystemExit(1)
                     with patch.dict(self.globals, {'load_build': lambda _: {'source': '/repo', 'tree': 'tree'},
-                                                  'run_frames': frames}), \
-                         patch('subprocess.check_output', return_value=json.dumps(scenario)), \
+                                                  'capture_scenario': frames}), \
+                         patch('subprocess.check_output', return_value=json.dumps(scenario).encode()), \
                          contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as error:
                         self.module['cmd_shots'](args)
                     self.assertEqual(error.exception.code, 1)
@@ -444,11 +444,11 @@ class ShotsTest(unittest.TestCase):
             recipe = root / 'recipe.json'
             recipe.write_text(json.dumps({'sizes': ['80x24'], 'states': [
                 {'name': name, 'open': 'overview', 'steps': []} for name in ('one', 'two')]}))
-            def frames(child):
+            def frames(child, _scenario, selected):
                 Path(child.out, 'frames.json').write_text(json.dumps([
-                    dict(name=name, size='80x24', ok=True, reason=None, files={}) for name in child.only.split(',')]))
+                    dict(name=name, size='80x24', ok=True, reason=None, files={}) for name in sorted(selected)]))
             command = ['shots', 'head', '--scenario', recipe, '--no-png']
-            with patch.dict(self.globals, load_build=lambda _: {'tree': 'head'}, run_frames=frames):
+            with patch.dict(self.globals, load_build=lambda _: {'tree': 'head'}, capture_scenario=frames):
                 one, two = root / 'one', root / 'two'
                 write_shots(one, [shot('one', 'a')])
                 write_shots(two, [shot('two', 'b', False)])

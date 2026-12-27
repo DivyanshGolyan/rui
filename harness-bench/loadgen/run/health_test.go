@@ -47,10 +47,10 @@ func TestAssessSeparatesGeneratorLatenessFromSubmitWait(t *testing.T) {
 
 func TestAssessIgnoresUnfinishedRows(t *testing.T) {
 	calls := []*callRow{{}}
-	users := []*userRow{{DueNs: 1e9}}
+	users := []*userRow{{DueNs: 1e9}, {DueNs: 2e9, ReadyNs: 2e9}}
 	h := assess(calls, users, &sampler{}, timingLimits)
 	if h.Verdict != "valid" || h.Measured != (measuredOut{}) {
-		t.Fatalf("health = %+v, want rows with no timings left out", h)
+		t.Fatalf("health = %+v, want unfinished intervals left out", h)
 	}
 }
 

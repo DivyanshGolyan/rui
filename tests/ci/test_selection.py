@@ -100,6 +100,11 @@ def named_paths(patterns):
 
 
 class AssertedTextSelectionTest(unittest.TestCase):
+    def text_graph(self):
+        return SimpleNamespace(targets=lambda path: {"test-logic"}, host=set(), store_test_importers={},
+                               live_conformance=set(), reached={"test-store": set()},
+                               compiled=set(), live_mysql=set(), cores=set())
+
     def test_fixture_reader_collects_python_fstring_and_shell_literals(self):
         from select_tests import tree_fixture_literals
 
@@ -192,9 +197,7 @@ class AssertedTextSelectionTest(unittest.TestCase):
     def test_asserted_text_ownership_domain(self):
         from select_tests import script_literals
 
-        graph = SimpleNamespace(targets=lambda path: {"test-logic"}, host=set(),
-                                live_conformance=set(), reached={"test-store": set()},
-                                compiled=set(), live_mysql=set(), cores=set())
+        graph = self.text_graph()
         text = "A fixture waits for this message"
         path = "src/render.zig"
         cases = [
@@ -250,9 +253,7 @@ class AssertedTextSelectionTest(unittest.TestCase):
         ]))
 
     def test_only_changed_source_prose_gets_a_prevalence_scan(self):
-        graph = SimpleNamespace(targets=lambda path: {"test-logic"}, host=set(),
-                                live_conformance=set(), reached={"test-store": set()},
-                                compiled=set(), live_mysql=set(), cores=set())
+        graph = self.text_graph()
         text = "A fixture waits for this message"
         table = {"host-launch-integration": {text, "Other unrelated screen prose"}}
         with (patch("select_tests.tree_fixture_literals", return_value=table) as scripts,
@@ -3052,58 +3053,83 @@ class PolicyPrepushTest(unittest.TestCase):
 
 
 class MysqlTestModulesTest(unittest.TestCase):
+    def graph(self, files):
+        sources = {"src/logic_tests.zig": "const cores = .{\n};\n", **files}
+        return Graph(sources, sources.__getitem__)
+
     def test_always_listed_changed_sources_and_their_importing_tests(self):
-        import tempfile
-        from pathlib import Path
         from select_tests import MYSQL_ALWAYS, mysql_test_modules
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            (root / "src/store/tests").mkdir(parents=True)
-            (root / "src/store/tests/tool_set.zig").write_text('const o = @import("../domain/tool_offer.zig");')
-            (root / "src/store/tests/other.zig").write_text('const o = @import("../domain/tool_offering.zig");')
-            self.assertEqual(mysql_test_modules(["src/store/domain/tool_offer.zig", "src/tool_name.zig", "docs/x.md"], root),
-                             sorted({"store.domain.tool_offer.", "store.tests.tool_set.", *MYSQL_ALWAYS}))
-            self.assertEqual(mysql_test_modules([], root), sorted(MYSQL_ALWAYS))
+        graph = self.graph({"src/store/tests/tool_set.zig": 'const o = @import("../domain/tool_offer.zig");',
+                            "src/store/tests/other.zig": 'const o = @import("../domain/tool_offering.zig");'})
+        paths = ["src/store/domain/tool_offer.zig", "src/tool_name.zig", "docs/x.md"]
+        self.assertEqual(mysql_test_modules(paths, graph.store_test_importers),
+                         sorted({"store.domain.tool_offer.", "store.tests.tool_set.", *MYSQL_ALWAYS}))
+        self.assertEqual(mysql_test_modules([], graph.store_test_importers), sorted(MYSQL_ALWAYS))
 
     def test_the_store_plan_tests_run_on_mysql_whatever_store_source_changed(self):
         from select_tests import mysql_test_modules
         for path in ("src/store/schema.zig", "src/store/domain/action.zig", "src/store/rsql_table.zig"):
             with self.subTest(path=path):
-                self.assertIn("store.archive_tests.", mysql_test_modules([path]))
-                self.assertIn("store.engine.Mysql.", mysql_test_modules([path]))
+                selection = mysql_test_modules([path], tree_graph().store_test_importers)
+                self.assertIn("store.archive_tests.", selection)
+                self.assertIn("store.engine.Mysql.", selection)
 
     def test_an_importer_reached_only_through_a_hub_keeps_just_its_quick_and_unrecorded_tests(self):
         from select_tests import MYSQL_HUB_IMPORTERS, STORE_MYSQL_TIMES, mysql_test_modules, mysql_test_names
         speeds = {"quick": 0.999, "slow": 1.0, "unrecorded": None}
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            (root / "src/store/tests").mkdir(parents=True)
             (root / "tests/ci").mkdir(parents=True)
-            importers = {"plain_user": '@import("../plain.zig"); @import("../hub.zig");'}
-            importers.update({f"hub_user_{index}": '@import("../hub.zig");' for index in range(MYSQL_HUB_IMPORTERS - 1)})
-            for name, source in importers.items():
-                (root / f"src/store/tests/{name}.zig").write_text(source)
+            files = {f"src/store/tests/hub_user_{index}.zig": '@import("../hub.zig");'
+                     for index in range(MYSQL_HUB_IMPORTERS - 1)}
+            files["src/store/tests/plain_user.zig"] = '@import("../plain.zig"); @import("../hub.zig");'
             modules = {"changed": "store.hub.", "non-hub importer": "store.tests.plain_user.",
                        "hub importer": "store.tests.hub_user_0."}
             inventory = [f"{module}test.{speed} case" for module in modules.values() for speed in speeds]
             (root / STORE_MYSQL_TIMES).write_text(json.dumps(
                 {f"{module}test.{speed} case": seconds for module in modules.values()
                  for speed, seconds in speeds.items() if seconds is not None}))
-            selection = mysql_test_modules(["src/store/hub.zig", "src/store/plain.zig"], root)
+            selection = mysql_test_modules(["src/store/hub.zig", "src/store/plain.zig"],
+                                           self.graph(files).store_test_importers)
             chosen = set(mysql_test_names(selection, inventory, root))
             for source, module in modules.items():
                 for speed in speeds:
                     with self.subTest(source=source, speed=speed):
                         self.assertEqual(f"{module}test.{speed} case" in chosen,
                                          (source, speed) != ("hub importer", "slow"))
-            (root / "src/store/tests/hub_user_0.zig").unlink()
-            self.assertNotIn("~", "".join(mysql_test_modules(["src/store/hub.zig"], root)))
+            del files["src/store/tests/hub_user_0.zig"]
+            self.assertNotIn("~", "".join(mysql_test_modules(["src/store/hub.zig"], self.graph(files).store_test_importers)))
+
+    def test_only_distinct_direct_importers_in_the_selected_tree_count_toward_a_hub(self):
+        from select_tests import MYSQL_ALWAYS, MYSQL_HUB_IMPORTERS
+        target = "src/store/domain/action.zig"
+        users = {f"user_{i}" for i in range(MYSQL_HUB_IMPORTERS - 1)}
+        files = {target: "pub const x = 1;",
+                 "src/store/tests/other.zig": 'const other = @import("../sqlite_tests/action.zig");',
+                 "src/store/tests/inert.zig": 'const s = "action.zig"; // @import("../domain/action.zig")\n'
+                                              '\\\\@import("../domain/action.zig")\n',
+                 "src/store/tests/embed.zig": 'const data = @embedFile("../domain/action.zig");',
+                 "src/store/tests/via.zig": 'const via = @import("user_0.zig");',
+                 "src/store/sqlite_tests/only.zig": 'const x = @import("../domain/action.zig");'}
+        for user in users:
+            files[f"src/store/tests/{user}.zig"] = ('const a = @import("../domain/action.zig");\n'
+                                                    'test { _ = @import("../domain/action.zig"); }\n')
+        files["src/store/tests/user_0.zig"] += 'const text = @embedFile("../domain/action.zig");'
+
+        def selected():
+            return select([target], "review", AVAILABLE, graph=self.graph(files), fixture_literals={},
+                          contents={target: ("", files[target])}, reach=fixture_reach.load("none"))["mysql_tests"]
+
+        full = {*MYSQL_ALWAYS, "store.domain.action."}
+        importers = {f"store.tests.{user}." for user in users}
+        self.assertEqual(selected(), sorted(full | importers))
+        files["src/store/tests/nested/user_0.zig"] = 'test { _ = @import("../../domain/./action.zig"); }'
+        self.assertEqual(selected(), sorted(full) + sorted("~" + name for name in importers | {"store.tests.nested.user_0."}))
 
     def test_the_hubs_of_the_tree(self):
-        from select_tests import MYSQL_HUB_IMPORTERS, STORE_TESTS, importing_tests
-        tests = {path.name: path.read_text(encoding="utf-8") for path in (ROOT / STORE_TESTS).glob("*.zig")}
-        hubs = {str(path.relative_to(ROOT)) for path in (ROOT / "src/store").rglob("*.zig")
-                if len(importing_tests(str(path), tests)) >= MYSQL_HUB_IMPORTERS}
+        from select_tests import MYSQL_HUB_IMPORTERS
+        hubs = {path for path, tests in tree_graph().store_test_importers.items()
+                if path.startswith("src/store/") and len(tests) >= MYSQL_HUB_IMPORTERS}
         self.assertEqual(hubs, {"src/store/Store.zig", "src/store/testing.zig", "src/store/tests.zig"})
 
     def test_a_hub_alone_selects_no_slow_test_of_an_unrelated_module(self):
@@ -3116,7 +3142,7 @@ class MysqlTestModulesTest(unittest.TestCase):
                 "src/store/tests.zig": "store.tests.test"}
         for path, own in hubs.items():
             with self.subTest(path=path):
-                chosen = mysql_test_names(mysql_test_modules([path]), inventory)
+                chosen = mysql_test_names(mysql_test_modules([path], tree_graph().store_test_importers), inventory)
                 related = (own, *MYSQL_ALWAYS)
                 self.assertEqual([name for name in chosen if name in slow and not name.startswith(related)], [])
                 self.assertTrue(any(not name.startswith(related) for name in slow))

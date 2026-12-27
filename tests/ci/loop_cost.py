@@ -58,6 +58,7 @@ import tempfile
 import threading
 import time
 from concurrent.futures import Future
+from fractions import Fraction
 from pathlib import Path
 from typing import NamedTuple
 from urllib.parse import urlsplit, urlunsplit
@@ -176,22 +177,22 @@ def generator_refusal(verdict: str, reasons: list, timing_claim: bool) -> str | 
     return "load generator was the limit: " + "; ".join(reasons)
 
 
-def per_call(run: dict) -> dict:
+def _per_call_values(run: dict) -> dict:
     calls = run["calls"]
     row = {"calls": calls, "elapsed_s": round(run["elapsed_s"], 1),
            "calls_per_s": round(calls / run["elapsed_s"], 1),
-           "loop_ms_per_call": round(run["loop_cpu_s"] * 1000 / calls, 3),
+           "loop_ms_per_call": Fraction(str(run["loop_cpu_s"])) * 1000 / calls,
            "host_ms_per_call": round(run["host_cpu_s"] * 1000 / calls, 3)}
     if run.get("server") is not None:
         server = run["server"]
-        row |= {"connection_ms_per_call": round(run["elapsed_s"] * 1000 / calls, 3),
-                "server_cpu_ms_per_call": round(server["cpu_ms"] / calls, 3),
+        row |= {"connection_ms_per_call": Fraction(str(run["elapsed_s"])) * 1000 / calls,
+                "server_cpu_ms_per_call": Fraction(str(server["cpu_ms"])) / calls,
                 "server_wait_ms_per_call": round(server["wait_ms"] / calls, 3),
-                "statements_per_call": round((server["statements"] - run.get("plumbing", 0)) / calls, 1)}
+                "statements_per_call": Fraction(server["statements"] - run.get("plumbing", 0), calls)}
         if run.get("plumbing") is not None:
             row["prepared_plumbing_per_call"] = round(run["plumbing"] / calls, 1)
     if run.get("off_list") is not None:
-        row |= {"off_list_statements_per_call": round(run["off_list"]["statements"] / calls, 1),
+        row |= {"off_list_statements_per_call": Fraction(run["off_list"]["statements"], calls),
                 "off_list_cpu_ms_per_call": round(run["off_list"]["cpu_ms"] / calls, 3)}
         if run.get("server") is not None:
             row["on_list_cpu_ms_per_call"] = round((run["server"]["cpu_ms"] - run["off_list"]["cpu_ms"]) / calls, 3)
@@ -223,6 +224,14 @@ def per_call(run: dict) -> dict:
     return row
 
 
+def per_call(run: dict) -> dict:
+    row = _per_call_values(run)
+    for key in GATED + COUNTED:
+        if key in row:
+            row[key] = round(float(row[key]), 3 if key in GATED else 1)
+    return row
+
+
 def server_delta(before: dict, after: dict) -> dict:
     return {k: after[k] - before[k] for k in ("statements", "cpu_ms", "wait_ms")}
 
@@ -246,29 +255,36 @@ def compare(base: list, head: list, tolerance=TOLERANCE) -> Comparison:
     if len(workloads) != 1:
         raise ValueError(f"base and head runs must share one engine and workload, got {sorted(workloads, key=str)}")
     mixed = base[0].get('profile') in mixed_workload.TIMED
-    rows = [per_call(r) for r in base], [per_call(r) for r in head]
+    tolerance = Fraction(str(tolerance))
+    rows = [[_per_call_values(r) for r in side] for side in (base, head)]
     keys = dict.fromkeys(key for side in rows for row in side for key in row)
-    width = max(26, max(map(len, keys)) + 1)
     duration = 'timed window' if mixed else f"{base[0]['turns']} turns"
     lines = [(f"{base[0]['engine']}, {base[0].get('profile', 'bench')} profile, "
               f"{base[0]['agents']} agents x {duration}, "
-             f"{len(base)} base and {len(head)} head runs (medians)"),
-             f"{'measure':<{width}}{'base':>10}{'head':>10}{'change':>9}"]
+              f"{len(base)} base and {len(head)} head runs (medians)")]
+    table = [("measure", "base", "head", "change", "")]
     regressed = []
     for key in keys:
         b, h = (statistics.median(row[key] for row in side) if all(key in row for row in side) else None
                 for side in rows)
-        if b is None or h is None:
-            values = ''.join(f"{value:>10g}" if value is not None else f"{'n/a':>10}" for value in (b, h))
-            lines.append(f"{key:<{width}}{values}{'n/a':>9}")
-            continue
-        change = (h - b) / b if b else 0.0
-        flag = ""
-        if not mixed and ((key in GATED and change > tolerance) or (key in COUNTED and h > b + STATEMENT_SLACK)):
-            regressed.append(key)
-            flag = "  regressed"
-        target = f"  target {TARGET[key]:g}" if not mixed and key in TARGET else ""
-        lines.append(f"{key:<{width}}{b:>10g}{h:>10g}{change:>+8.1%}{flag}{target}")
+        percent = "n/a"
+        suffix = ""
+        if b is not None and h is not None:
+            delta = h - b
+            change = delta / b if b else 0.0
+            if not mixed and ((key in GATED and change > tolerance) or (key in COUNTED and delta > STATEMENT_SLACK)):
+                regressed.append(key)
+                suffix = "  regressed"
+            if not mixed and key in TARGET:
+                suffix += f"  target {TARGET[key]:g}"
+            percent = f"{float(change):+.1%}"
+        values = ["n/a" if value is None else f"{float(value):g}" for value in (b, h)]
+        table.append((key, *values, percent, suffix))
+
+    name_width, base_width, head_width, change_width = (
+        max(minimum, max(len(row[i]) for row in table)) for i, minimum in enumerate((25, 9, 9, 7)))
+    lines.extend(f"{name:<{name_width}}  {before:>{base_width}} {after:>{head_width}} {percent:>{change_width}}{suffix}"
+                 for name, before, after, percent, suffix in table)
     return Comparison(lines, regressed)
 
 
@@ -781,8 +797,8 @@ def main(argv=None):
     comparison = compare([json.loads(p.read_text()) for p in opts.base], [json.loads(p.read_text()) for p in opts.head])
     print("\n".join(comparison.lines))
     if comparison.regressed:
-        print(f"Loop cost regressed (CPU or connection time per call more than {TOLERANCE:.0%}, or more statements per call): "
-              f"{', '.join(comparison.regressed)}")
+        print(f"Loop cost regressed (per-call increase over {TOLERANCE:.0%} for CPU or connection time, "
+              f"or over {STATEMENT_SLACK:g} statements): {', '.join(comparison.regressed)}")
         return 1
     return 0
 

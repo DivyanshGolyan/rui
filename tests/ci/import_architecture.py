@@ -9,6 +9,7 @@ The Store's boundary is checked over every file under src/, tests included.
 """
 import argparse
 import json
+import os
 from pathlib import Path
 import re
 
@@ -28,6 +29,19 @@ TOKEN = re.compile(r'//[^\n]*|\\\\[^\n]*|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|
 def zig_tokens(source):
     return [m.group() for m in TOKEN.finditer(source)
             if not m.group().startswith(("//", "\\\\"))]
+
+
+def import_literal(tokens, i):
+    if tokens[i + 1:i + 2] != ["("] or i + 3 >= len(tokens):
+        raise ValueError("unrecognized @import syntax")
+    literal = tokens[i + 2]
+    if not literal.startswith('"') or tokens[i + 3] != ")":
+        raise ValueError("architecture check requires literal @import")
+    return literal, json.loads(literal)
+
+
+def relative_file(source, imported):
+    return os.path.normpath(Path(source).parent / imported)
 
 
 def scoped_imports(source):
@@ -51,14 +65,10 @@ def scoped_imports(source):
                 test_depth = None
             depth -= 1
         elif token == "@import":
-            if tokens[i + 1:i + 2] != ["("] or i + 3 >= len(tokens):
-                raise ValueError("unrecognized @import syntax")
-            literal = tokens[i + 2]
-            if not literal.startswith('"') or tokens[i + 3] != ")":
-                raise ValueError("architecture check requires literal @import")
-            (production if test_depth is None else tested).add(json.loads(literal))
+            _, imported = import_literal(tokens, i)
+            (production if test_depth is None else tested).add(imported)
             if test_depth is None and i >= 3 and tokens[i - 3] == "const" and tokens[i - 1] == "=":
-                aliases[tokens[i - 2]] = json.loads(literal)
+                aliases[tokens[i - 2]] = imported
         elif test_depth is not None:
             named.add(token)
     tested.update(target for name, target in aliases.items() if name in named)

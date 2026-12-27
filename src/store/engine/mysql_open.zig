@@ -264,7 +264,7 @@ const release_limit_ms = 1024;
 const reclaim_lock_wait_s = 10;
 
 // MySQL: lock names are at most 64 characters, as are database names.
-fn lockName(w: *std.Io.Writer, database: []const u8, lane: Lane) !void {
+pub fn lockName(w: *std.Io.Writer, database: []const u8, lane: Lane) !void {
     if (lane == 0) return text(w, database);
     try w.writeAll("SHA2(CONCAT(");
     try text(w, database);

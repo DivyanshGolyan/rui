@@ -6,6 +6,7 @@ from pathlib import Path
 import carry_results
 from ci_plan import plan
 from docs_only import ChangeKind
+from select_tests import FIXTURE_COVERS
 
 
 class CarriedTest(unittest.TestCase):
@@ -17,6 +18,19 @@ class CarriedTest(unittest.TestCase):
         self.assertEqual(self.carried(["check", "a-integration", "b-integration"],
                                       ["check", "a-integration", "b-integration"], ["check"]),
                          ["a-integration", "b-integration"])
+
+    def test_fixture_coverage_invalidates_passes_but_cannot_grant_them(self):
+        for suite, covered in FIXTURE_COVERS.items():
+            broad = [suite, "test-logic"]
+            narrow = [*covered, "test-logic"]
+            with self.subTest(suite=suite):
+                self.assertEqual(self.carried(narrow, narrow, [suite]), ["test-logic"])
+                self.assertEqual(self.carried(narrow, broad, []), ["test-logic"])
+                self.assertEqual(self.carried(broad, narrow, []), ["test-logic"])
+            for case in covered:
+                with self.subTest(suite=suite, case=case):
+                    self.assertEqual(self.carried(broad, broad, [case]), ["test-logic"])
+                    self.assertEqual(self.carried(narrow, narrow, [case]), sorted(set(narrow) - {case}))
 
     def test_never_carries_what_the_earlier_run_did_not_pass(self):
         self.assertEqual(self.carried(["check", "a-integration"], ["check"], []), ["check"])

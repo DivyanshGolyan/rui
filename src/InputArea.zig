@@ -426,13 +426,13 @@ test "InputArea sets the tile keys into the box's bottom edge while a tile is se
     const thumbnails = [_]?vaxis.Image{ .init(7, 1920, 1080), null };
     var ignored: u8 = 0;
     const ignore = struct {
-        fn act(_: *anyopaque, _: *vxfw.EventContext, _: usize) !void {}
+        fn act(_: *anyopaque, _: *vxfw.EventContext, _: u64, _: Composer.ImageAction) void {}
     }.act;
     const facts: vxfw.RichText = .{ .text = &.{.{ .text = "new Session" }}, .softwrap = false, .width_basis = .parent };
     var input: Self = .{ .composer = .{ .editor = &editor }, .facts = facts.widget() };
     const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 60, .height = 20 }, .cell_size = .{ .width = 10, .height = 20 } };
     for ([_]?usize{ 1, null }) |selected| {
-        input.composer.present(.{ .caps = .{ .unicode = true }, .editor = &editor, .images = 2, .thumbnails = &thumbnails, .on_images = .{ .userdata = &ignored, .removed = ignore, .opened = ignore }, .selected = selected });
+        input.composer.present(.{ .caps = .{ .unicode = true }, .editor = &editor, .images = 2, .thumbnails = &thumbnails, .on_images = .{ .userdata = &ignored, .draft_revision = 0, .activate = ignore }, .selected = selected });
         const drawn = try input.widget().draw(ctx);
         const foot = drawn.children[1].surface;
         if (selected == null) {
