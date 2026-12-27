@@ -3,6 +3,7 @@ import errno
 import json
 import os
 import re
+import signal
 import ssl
 import subprocess
 import sys
@@ -492,6 +493,22 @@ class FailingMysql:
         self.dropped = True
 
 
+class Affinity:
+    def __init__(self, cpus, *, refuse=None):
+        self.cpus = cpus
+        self.refuse = refuse
+
+    def sched_getaffinity(self, pid):
+        assert pid == 0
+        return self.cpus
+
+    def sched_setaffinity(self, pid, cpus):
+        assert pid == 0
+        if (self.cpus, cpus) == self.refuse:
+            raise OSError("affinity refused")
+        self.cpus = cpus
+
+
 class SetupFailureTest(unittest.TestCase):
     def setUp(self):
         stub_dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -502,13 +519,14 @@ class SetupFailureTest(unittest.TestCase):
 
     def measure(self, rui, mysql=None):
         scratch = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        every = os.sched_getaffinity(0) if hasattr(os, "sched_getaffinity") else None
+        argv = sys.argv
+        affinity = Affinity({0, 1, 2})
         refused = []
 
         def attempt():
             try:
-                loop_cost.measure(Path(rui), "mysql" if mysql else "sqlite", 1, 1, (every, every), mysql, scratch,
-                                  binary=self.stub)
+                loop_cost.measure(Path(rui), "mysql" if mysql else "sqlite", 1, 1, ({0}, {1}), mysql, scratch,
+                                  binary=self.stub, scheduler=affinity)
             except RuntimeError as error:
                 refused.append(error)
 
@@ -518,6 +536,8 @@ class SetupFailureTest(unittest.TestCase):
         self.assertFalse(thread.is_alive(), "measure hung after a setup failure")
         self.assertEqual(list(scratch.iterdir()), [])
         self.assertEqual(len(refused), 1)
+        self.assertEqual(affinity.cpus, {0, 1, 2})
+        self.assertIs(sys.argv, argv)
         return refused[0]
 
     def test_generator_failure_keeps_both_output_errors_through_host_cleanup(self):
@@ -536,15 +556,68 @@ print('ready execution=enabled socket=fixture store=fixture', flush=True)
 signal.pause()
 """)
         host.chmod(0o755)
-        original = sys.argv
-        try:
-            with self.assertRaisesRegex(AssertionError, "preparation failed") as failed:
-                loop_cost.measure(host, "sqlite", 1, 1, (None, None), profile="mixed", binary=self.stub)
-        finally:
-            sys.argv = original
+        argv = sys.argv
+        with self.assertRaisesRegex(AssertionError, "preparation failed") as failed:
+            loop_cost.measure(host, "sqlite", 1, 1, (None, None), profile="mixed", binary=self.stub)
+        self.assertIs(sys.argv, argv)
         detail = str(getattr(failed.exception, "__notes__", ()))
         self.assertIn("host.stdout", detail)
         self.assertIn("host.stderr", detail)
+
+    def test_database_refusal_stays_primary_when_caller_affinity_cannot_be_restored(self):
+        affinity = Affinity({0, 1, 2}, refuse=({1}, {0, 1, 2}))
+        with self.assertRaisesRegex(RuntimeError, "database refused") as failed:
+            loop_cost.measure(Path("/usr/bin/false"), "mysql", 1, 1, ({0}, {1}), FailingMysql(),
+                              binary=self.stub, scheduler=affinity)
+        self.assertIn("affinity refused", str(getattr(failed.exception, "__notes__", ())))
+        self.assertEqual(affinity.cpus, {1})
+
+    def test_readiness_failure_keeps_both_the_launch_and_restoration_errors(self):
+        affinity = Affinity({0, 1, 2}, refuse=({0}, {1}))
+        mysql = FailingMysql()
+        mysql.create = lambda rui: None
+        with self.assertRaisesRegex(RuntimeError, "Host exited before ready") as failed:
+            loop_cost.measure(Path("/usr/bin/true"), "mysql", 1, 1, ({0}, {1}), mysql, binary=self.stub, scheduler=affinity)
+        self.assertIn("affinity refused", str(getattr(failed.exception, "__notes__", ())))
+        self.assertTrue(mysql.dropped)
+        self.assertEqual(affinity.cpus, {0, 1, 2})
+
+    def test_workload_restore_failure_reaps_the_ready_host_before_database_drop(self):
+        Path(self.stub).write_text(GENERATOR_STUB + "sys.stdin.readline()\n")
+        host = Path(self.stub).parent / "host"
+        host.write_text(f"#!{sys.executable}\n" + """
+import os, signal, sys
+from pathlib import Path
+if sys.argv[2] == 'serve':
+    Path(__file__).with_suffix('.pid').write_text(str(os.getpid()))
+    print('ready execution=enabled socket=fixture store=fixture', flush=True)
+    signal.pause()
+""")
+        host.chmod(0o755)
+        affinity = Affinity({0, 1, 2}, refuse=({0}, {1}))
+
+        class Database(FailingMysql):
+            reaped = False
+
+            def create(self, rui):
+                pass
+
+            def drop(self):
+                pid = int(host.with_suffix(".pid").read_text())
+                try:
+                    if os.waitpid(pid, os.WNOHANG)[0] == 0:
+                        os.kill(pid, signal.SIGKILL)
+                        os.waitpid(pid, 0)
+                except ChildProcessError:
+                    self.reaped = True
+                raise OSError("drop failed")
+
+        mysql = Database()
+        with self.assertRaisesRegex(OSError, "affinity refused") as failed:
+            loop_cost.measure(host, "mysql", 1, 1, ({0}, {1}), mysql, binary=self.stub, scheduler=affinity)
+        self.assertTrue(mysql.reaped)
+        self.assertIn("drop failed", str(getattr(failed.exception, "__notes__", ())))
+        self.assertEqual(affinity.cpus, {0, 1, 2})
 
     def test_database_disposal_preserves_the_measurement_error(self):
         class FailedDrop(FailingMysql):

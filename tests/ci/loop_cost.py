@@ -562,7 +562,7 @@ def stop_generator(generator) -> None:
 
 
 def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile="bench", mysql_metrics_dir=None,
-            binary=None, timing_claim=True):
+            binary=None, timing_claim=True, *, scheduler=os):
     sys.argv = [sys.argv[0], str(rui)]
     import h2_fixture
     import host_process
@@ -590,7 +590,7 @@ def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile=
             binary = loadgen_binary()
         generator_cpus = len(workload_cpus) if workload_cpus is not None else os.cpu_count()
         if workload_cpus is not None:
-            os.sched_setaffinity(0, workload_cpus)
+            scheduler.sched_setaffinity(0, workload_cpus)
         errors = open(root / "loadgen.err", "w")
         cleanup.append(errors.close)
         generator = subprocess.Popen([binary, "run", "--plan", str(root / "plan"), "--harness",
@@ -641,13 +641,13 @@ def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile=
             cleanup.append(runtime.cleanup)
             args.extend(["--set", f"interface.dir={runtime.name}"])
         if host_cpus is not None:
-            os.sched_setaffinity(0, host_cpus)
+            scheduler.sched_setaffinity(0, host_cpus)
         try:
             host, ready = host_process.start_ready_process(args, env=env, required_fields={"execution": "enabled"},
                                                            observations="mixed_timing" if trace else None, timeout=60)
         finally:
             if workload_cpus is not None:
-                os.sched_setaffinity(0, workload_cpus)
+                scheduler.sched_setaffinity(0, workload_cpus)
         with serving_host(host, root):
             stopped = threading.Event()
             with worker("Host memory", stopped.set, measure_memory,
@@ -664,7 +664,7 @@ def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile=
                 def baseline():
                     base = {}
                     if mysql_metrics_dir is not None:
-                        if os.sched_getaffinity(host.pid) != host_cpus:
+                        if scheduler.sched_getaffinity(host.pid) != host_cpus:
                             raise ValueError("Host CPU affinity does not match requested allocation")
                         base["stages"] = mysql_cost.snapshot(mysql)
                         base["commit_ms"] = mysql.commit_ms()
