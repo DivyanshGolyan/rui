@@ -19,38 +19,66 @@ def inventory(binary):
                 re.findall(rb'rui-growth\x1f([^\x00\x1c]+)\x1c', data)}
 
 
-def evaluate(engine, output, statements, allowed):
-    slack = {'sqlite': 128, 'mysql': 32}[engine]
-    calls = {}
+def case_peaks(engine, output, statements):
+    cases, problems = {}, []
+    peaks = None
     for line in output.splitlines():
         if line.startswith('CASE ') or '...CASE ' in line:
-            size, fixture, name = line.partition('CASE ')[2].split(maxsplit=2)
+            header = line.partition('CASE ')[2]
+            peaks = {}
+            match = re.fullmatch(r'\s*(32|512)\s+(waiting|mixed)\s+(\S.*)', header)
+            if not match:
+                problems.append(f'{engine}: unexpected CASE {header}')
+                continue
+            size, fixture, name = match.groups()
+            pair = cases.setdefault((fixture, name), {})
+            if size in pair:
+                problems.append(f'{engine}: duplicate CASE {header}')
+                continue
+            pair[size] = peaks
         elif line.startswith('W '):
+            if peaks is None:
+                problems.append(f'{engine}: work before the first CASE: {line}')
+                continue
             _, key, steps, rows = line.split()
             if key not in statements:
-                raise ValueError(f'{name} ran statement {key}, which the test-store binary does not list')
-            pair = calls.setdefault((key, fixture, name), {})
+                problems.append(f'{engine}: CASE {header} ran statement {key}, which the test-store binary does not list')
+                continue
             rate = int(steps) / max(1, int(rows))
-            pair[size] = max(pair.get(size, ()), (rate, f'{steps}/{rows}'))
+            peaks[key] = max(peaks.get(key, ()), (rate, f'{steps}/{rows}'))
+    return cases, problems
+
+
+def evaluate(engine, output, statements, allowed):
+    slack = {'sqlite': 128, 'mysql': 32}[engine]
+    cases, problems = case_peaks(engine, output, statements)
     covered, found = {}, {}
-    for (key, fixture, name), pair in calls.items():
+    for (fixture, name), pair in cases.items():
         if len(pair) != 2:
+            missing = '512' if '32' in pair else '32'
+            problems.append(f'{engine}: missing CASE {missing} {fixture} {name}')
             continue
-        covered[key] = name
-        (small, a), (large, b) = pair['32'], pair['512']
-        if large > 2 * small + slack:
-            pin = f'{engine} {key} {fixture}'
-            detail = (f'in {name}: work/rows {a} at 32 -> {b} at 512. Work per row {large:g} exceeds '
-                      f'{allowed.get(pin, 2 * small + slack):g}. Bound the lookup to the requested chat. {statements[key][:240]}')
-            found[pin] = max(found.get(pin, ()), (large, detail))
+        for key, (small, a) in pair['32'].items():
+            if key not in pair['512']:
+                continue
+            covered[key] = name
+            large, b = pair['512'][key]
+            if large > 2 * small + slack:
+                pin = f'{engine} {key} {fixture}'
+                detail = (f'in {name}: work/rows {a} at 32 -> {b} at 512. Work per row {large:g} exceeds '
+                          f'{allowed.get(pin, 2 * small + slack):g}. Bound the lookup to the requested chat. {statements[key][:240]}')
+                found[pin] = max(found.get(pin, ()), (large, detail))
     if not covered:
-        raise ValueError(f'No paired {engine} measurements. Check the test-store binary and replay selection.')
+        problems.append(f'No paired {engine} measurements. Check the test-store binary and replay selection.')
+        raise ValueError('\n'.join(problems))
     print(f'{engine}: {len(covered)}/{len(statements)} statements paired', flush=True)
     errors = [f'{pin} {detail}' for pin, (rate, detail) in found.items() if rate > allowed.get(pin, -1)]
     for pin in allowed.keys() - found.keys():
         owner, key, _ = pin.split()
         if owner == engine or key not in statements:
             errors.append(f'Remove {pin} from {LIST}. {covered.get(key, "No current pair")}.')
+    if problems:
+        raise ValueError('\n'.join(problems + errors))
     return errors
 
 
