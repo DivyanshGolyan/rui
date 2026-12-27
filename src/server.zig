@@ -1215,6 +1215,7 @@ fn serveOpened(
     const scratch_used = mcp_relist.catalog_storage.budget.used;
     try offerMcpTools(io, allocator, storage, mcp_relist, startup_lifetime.cancellation());
     try storage.validateRetryWaits(limits.retry_waits_ms);
+    try @import("host_launch_transfer.zig").requireReadinessReader(1);
     try lease.clearStopRecord();
     host_endpoint.sweepNeighbors(allocator, endpoint);
 

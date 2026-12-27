@@ -912,23 +912,6 @@ fn lanesFree(name: []const u8) !bool {
     return true;
 }
 
-pub fn awaitLockFree(name: []const u8) !void {
-    mutex.lockUncancelable(std.testing.io);
-    defer mutex.unlock(std.testing.io);
-    _ = try connection();
-    for (0..store_core.compiled_lanes) |lane| {
-        var buffer: [512]u8 = undefined;
-        var w: std.Io.Writer = .fixed(&buffer);
-        try w.writeAll("SELECT IF(GET_LOCK(");
-        try mysql_open.lockName(&w, name, @intCast(lane));
-        try w.writeAll(",60),RELEASE_LOCK(");
-        try mysql_open.lockName(&w, name, @intCast(lane));
-        try w.writeAll("),0)");
-        try root.query(w.buffered());
-        try std.testing.expectEqual(@as(u64, 1), try readU64(&root));
-    }
-}
-
 fn refusesMetadata(name: []const u8, selector: []const u8, expected: anyerror) !void {
     const admission = admitMetadata(name, selector);
     if (admission) |engine| {
@@ -1191,6 +1174,74 @@ test "L1 L10 live join returns lane 1's commit seq and leaves the primary holdin
     try primary_connection.query("SELECT CONNECTION_ID()");
     try std.testing.expectEqual(primary.connection_id, try readU64(&primary_connection));
 }
+
+test "a live open waits for each lane lock its dead Host's connection still holds" {
+    if (!try available()) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try openLive(&storage, &tmp);
+    const name_buffer = engineOf(storage.testingLane()).mysql.state.testing_database;
+    const name = std.mem.sliceTo(&name_buffer, 0);
+    var selector_buffer: [protocol.max_store_bytes]u8 = undefined;
+    const selector = selector_buffer[0..try tmp.dir.realPath(std.testing.io, &selector_buffer)];
+    try storage.close();
+    mutex.lockUncancelable(std.testing.io);
+    defer mutex.unlock(std.testing.io);
+    var dying: DyingHolder = .{ .connection = try connection(), .name = name, .lane = 0 };
+    try dying.hold();
+    const primary = primary: {
+        const releasing = try std.Thread.spawn(.{}, DyingHolder.releaseToWaiter, .{&dying});
+        defer releasing.join();
+        break :primary try openPrimary(name, selector);
+    };
+    defer mysql_open.closeOwned(&primary_connection);
+    try dying.outcome;
+    dying.lane = 1;
+    try dying.hold();
+    try connectLane(&follower_connection, name);
+    defer mysql_open.closeOwned(&follower_connection);
+    {
+        const releasing = try std.Thread.spawn(.{}, DyingHolder.releaseToWaiter, .{&dying});
+        defer releasing.join();
+        _ = try mysql_open.join(&follower_connection, name, 1, &primary.store_id, primary.epoch);
+    }
+    try dying.outcome;
+}
+
+const DyingHolder = struct {
+    connection: *wire.Connection,
+    name: []const u8,
+    lane: u8,
+    outcome: anyerror!void = {},
+
+    fn hold(self: *DyingHolder) !void {
+        try std.testing.expectEqual(@as(u64, 1), try self.lockValue("SELECT GET_LOCK(", ",0)"));
+    }
+
+    fn releaseToWaiter(self: *DyingHolder) void {
+        self.outcome = self.release();
+    }
+
+    fn release(self: *DyingHolder) !void {
+        const started = std.Io.Clock.awake.now(std.testing.io).nanoseconds;
+        while (try self.lockValue("SELECT COUNT(*) FROM performance_schema.metadata_locks WHERE OBJECT_TYPE='USER LEVEL LOCK' AND LOCK_STATUS='PENDING' AND OBJECT_NAME=", "") == 0) {
+            if (std.Io.Clock.awake.now(std.testing.io).nanoseconds - started > 5 * std.time.ns_per_s) return error.LaneLockWaitMissing;
+            try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+        }
+        try std.testing.expectEqual(@as(u64, 1), try self.lockValue("SELECT RELEASE_LOCK(", ")"));
+    }
+
+    fn lockValue(self: *DyingHolder, before: []const u8, after: []const u8) !u64 {
+        var buffer: [512]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buffer);
+        try w.writeAll(before);
+        try mysql_open.lockName(&w, self.name, self.lane);
+        try w.writeAll(after);
+        try self.connection.query(w.buffered());
+        return readU64(self.connection);
+    }
+};
 
 test "L1 L10 live join refuses a busy lane, a wrong store id, a changed epoch and a missing lane row" {
     var tmp = std.testing.tmpDir(.{});

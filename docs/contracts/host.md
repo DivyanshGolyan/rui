@@ -24,6 +24,7 @@ Process-group cleanup promises neither detached-descendant containment nor rollb
 #### Exclusive Store ownership
 
 On SQLite, `rui host serve` takes the exclusive Store lock before recovery, stale-endpoint reclamation or dispatch.
+On both engines, startup waits up to 2 s for a held Store lock before refusing with `store_locked`, because a Host that just died keeps it for a moment.
 No Linux abstract sockets.
 Clients never auto-start a Host or touch SQLite.
 For this release the residual race is a previous-release Host that creates `rui.lock` after the ownership check, since it does not take the directory's lock; so a previous-release Host must not share a MySQL Store with a current Host.

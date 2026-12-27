@@ -356,14 +356,12 @@ fn planLostRead(case: *store_testing.Case) !void {
     const contents = try store_testing.queryU64(&storage, "SELECT count(*) FROM content", .{});
     const positions = try store_testing.queryU64(&storage, "SELECT sum(next_position) FROM session_state", .{});
     var answers: [inputs.len]transition.Plan(T).Answer = @splat(.{ .verdict = .gone });
-    const name = engineOf(storage.testingLane()).mysql.state.testing_database;
     engineOf(storage.testingLane()).mysql.state.testing_drop = .next_pass;
     try std.testing.expectError(error.StoreConnectionLost, transition.applyGroup(storage.testingLane(), T, &inputs, &answers, .{}));
     for (answers) |answer| try std.testing.expect(answer.verdict == .gone and answer.effect == null);
     open = false;
     try std.testing.expect(storage.isFenced());
     try std.testing.expectError(error.StoreCloseFailed, storage.close());
-    try mt.awaitLockFree(std.mem.sliceTo(&name, 0));
     try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
     open = true;
     try std.testing.expectEqual(contents, try store_testing.queryU64(&storage, "SELECT count(*) FROM content", .{}));
@@ -3459,11 +3457,9 @@ fn sh2_store_mysql_live_a_blocking_write_that_loses(converted: bool) !void {
         var storage: mt.Store = undefined;
         try openCrashStore(&storage, &tmp, converted);
         const id: u64 = 9000100;
-        var name: [40]u8 = undefined;
         {
             defer storage.close() catch {};
             const state = storage.testingLane().engineOf().mysql.state;
-            name = state.testing_database;
             state.testing_drop = drop;
             if (storage.queue().write(mt.insertHeld, storage.testingLane(), .{id})) |_| return error.TestUnexpectedResult else |_| {}
             try std.testing.expect(storage.isFenced());
@@ -3471,7 +3467,6 @@ fn sh2_store_mysql_live_a_blocking_write_that_loses(converted: bool) !void {
             try std.testing.expectError(error.StoreFenced, storage.queue().write(mt.insertHeld, storage.testingLane(), .{id + 1}));
             try std.testing.expectEqual(@as(u64, 0), state.testing_shape.reconnects);
         }
-        try mt.awaitLockFree(std.mem.sliceTo(&name, 0));
         if (converted) try @import("old_store.zig").reopen(&.{ .engine = .mysql }, &storage, &tmp, std.testing.io) else try testing.openMysql(&storage, &tmp, std.testing.io, .{});
         defer storage.close() catch unreachable;
         const saved = drop == .after_commit or drop == .after_commit_answer;

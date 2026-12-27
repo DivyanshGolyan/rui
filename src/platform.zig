@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const store_destination = @import("store_destination.zig");
 const protocol = @import("protocol.zig");
 const named_scratch = @import("named_scratch.zig");
@@ -46,6 +47,9 @@ pub const Paths = struct {
 };
 
 const stop_record_name = "host.stopped";
+
+fn noRefusedHook() void {}
+var refused_hook: if (builtin.is_test) *const fn () void else void = if (builtin.is_test) noRefusedHook else {};
 
 pub const StoreLease = struct {
     io: std.Io,
@@ -110,16 +114,7 @@ pub const StoreLease = struct {
         try validatePrivateDirectory(store_dir, io);
 
         const paths = try pathsFromOpenStore(store_dir, io);
-        var lock_file = store_dir.createFile(io, "host.lock", .{
-            .read = true,
-            .truncate = false,
-            .lock = .exclusive,
-            .lock_nonblocking = true,
-            .permissions = .fromMode(0o600),
-        }) catch |err| switch (err) {
-            error.WouldBlock => return error.StoreAlreadyOwned,
-            else => return err,
-        };
+        const lock_file = try lockStore(io, store_dir, .fromNanoseconds(host_endpoint.dying_holder_patience_ns));
         errdefer lock_file.close(io);
 
         return .{
@@ -128,6 +123,27 @@ pub const StoreLease = struct {
             .store_dir = store_dir,
             .lock_file = lock_file,
         };
+    }
+
+    fn lockStore(io: std.Io, store_dir: std.Io.Dir, patience: std.Io.Duration) !std.Io.File {
+        const started = std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds;
+        while (true) {
+            return store_dir.createFile(io, "host.lock", .{
+                .read = true,
+                .truncate = false,
+                .lock = .exclusive,
+                .lock_nonblocking = true,
+                .permissions = .fromMode(0o600),
+            }) catch |err| switch (err) {
+                error.WouldBlock => {
+                    if (builtin.is_test) refused_hook();
+                    if (std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds - started >= patience.nanoseconds) return error.StoreAlreadyOwned;
+                    try std.Io.sleep(io, .fromMilliseconds(5), .awake);
+                    continue;
+                },
+                else => return err,
+            };
+        }
     }
 
     pub noinline fn acquireMysql(self: *StoreLease, io: std.Io, runtime_path: []const u8, socket_path: []const u8) !void {
@@ -997,6 +1013,28 @@ test "Store target paths keep SQLite routing with a separately launched runtime"
     try std.testing.expectEqual(@as(?[]const u8, null), lease.paths.runtimeHint());
     try std.testing.expectEqualStrings(lease.paths.store_identity.slice(), lease.paths.diagnosticsDirectory());
     try std.testing.expectEqualStrings(socket, lease.paths.socket.slice());
+}
+
+test "a Store lock is waited for while its last Host dies, and refused while a Host keeps it" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const Dying = struct {
+        var host: ?std.Io.File = null;
+        fn exit() void {
+            const file = host orelse return;
+            host = null;
+            file.close(std.testing.io);
+        }
+    };
+    const held = try StoreLease.lockStore(io, tmp.dir, .zero);
+    try std.testing.expectError(error.StoreAlreadyOwned, StoreLease.lockStore(io, tmp.dir, .fromMilliseconds(20)));
+    Dying.host = held;
+    refused_hook = Dying.exit;
+    defer refused_hook = noRefusedHook;
+    const next = try StoreLease.lockStore(io, tmp.dir, .fromSeconds(60));
+    try std.testing.expectEqual(null, Dying.host);
+    next.close(io);
 }
 
 test "Host scratch path is absolute, so spill footers name absolute files" {
