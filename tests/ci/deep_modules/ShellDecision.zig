@@ -26,8 +26,7 @@ const values = [_][]const u8{
 
 const Reason = union(enum) { names: []const u8, calls: ItemId };
 
-pub fn check(arena: Allocator, sources: *const Sources, items: *const Items.Items, refs: []const References.Reference, test_functions: []const bool, scope: ?NodeId, limit: usize) Allocator.Error![]const Diagnostic.Diagnostic {
-    const bodies = try Bodies.collect(arena, sources, items);
+pub fn check(arena: Allocator, sources: *const Sources, items: *const Items.Items, bodies: *const Bodies, refs: []const References.Reference, test_functions: []const bool, scope: ?NodeId, limit: usize) Allocator.Error![]const Diagnostic.Diagnostic {
     const reasons = try doesIo(arena, sources, items, refs);
     const helpers = try foldedHelpers(arena, sources, items, refs, reasons, test_functions);
     const own = try arena.alloc(usize, items.list.len);

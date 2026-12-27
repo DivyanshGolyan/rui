@@ -1,13 +1,14 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const Ast = std.zig.Ast;
 const Bodies = @import("Bodies.zig");
+const Names = @import("Names.zig");
+const syntax = @import("ItemSyntax.zig");
 const Items = @import("Items.zig");
 const References = @import("References.zig");
 const Sources = @import("Sources.zig");
 
-pub fn production(arena: Allocator, sources: *const Sources, items: *const Items.Items, refs: []const References.Reference) Allocator.Error![]const References.Reference {
-    const bodies = try Bodies.collect(arena, sources, items);
-    const marked = try mark(arena, sources, items, &bodies);
+pub fn production(arena: Allocator, marked: []const bool, refs: []const References.Reference) Allocator.Error![]const References.Reference {
     var kept: std.ArrayList(References.Reference) = .empty;
     for (refs) |reference| {
         if (!marked[@backingInt(reference.holder)]) try kept.append(arena, reference);
@@ -15,11 +16,9 @@ pub fn production(arena: Allocator, sources: *const Sources, items: *const Items
     return kept.items;
 }
 
-pub fn reachedOnlyFromTests(arena: Allocator, sources: *const Sources, items: *const Items.Items, refs: []const References.Reference) Allocator.Error![]bool {
-    const bodies = try Bodies.collect(arena, sources, items);
-    const named = try mark(arena, sources, items, &bodies);
+pub fn reachedOnlyFromTests(arena: Allocator, sources: *const Sources, items: *const Items.Items, bodies: *const Bodies, named: []const bool, refs: []const References.Reference) Allocator.Error![]bool {
     const only = try arena.dupe(bool, named);
-    const from_tests = try References.fromTests(arena, sources, items);
+    const from_tests = try References.fromTests(arena, sources, items, bodies);
     for (from_tests) |reference| only[@backingInt(reference.item)] = true;
     var changed = true;
     while (changed) {
@@ -33,7 +32,7 @@ pub fn reachedOnlyFromTests(arena: Allocator, sources: *const Sources, items: *c
     for (items.list, only, named) |item, *flag, testing_named| {
         if (!testing_named and !holdsCode(item.kind)) flag.* = false;
     }
-    const unresolved = try unresolvedMembers(arena, sources, &bodies, refs, from_tests);
+    const unresolved = try unresolvedMembers(arena, sources, bodies, refs, from_tests);
     changed = true;
     while (changed) {
         changed = false;
@@ -86,39 +85,21 @@ fn holdsCode(kind: Items.Kind) bool {
     };
 }
 
-fn namesStdTesting(ast: *const std.zig.Ast, items: *const Items.Items, bodies: *const Bodies, function: Items.Item, id: Items.ItemId) bool {
-    const aliased = fileAliasesTesting(ast, items, function);
-    var token = ast.firstToken(function.decl);
-    const last = ast.lastToken(function.decl);
-    while (token <= last) : (token += 1) {
-        if (ast.tokenTag(token) != .identifier or !std.mem.eql(u8, ast.tokenSlice(token), "testing")) continue;
-        if (bodies.holder(function.file, token) != id) continue;
-        if (token >= 2 and ast.tokenTag(token - 1) == .period) {
-            if (ast.tokenTag(token - 2) == .identifier and std.mem.eql(u8, ast.tokenSlice(token - 2), "std")) return true;
-            continue;
-        }
-        const declared = token + 1 <= last and ast.tokenTag(token + 1) == .colon;
-        const named = token >= 1 and (ast.tokenTag(token - 1) == .keyword_fn or ast.tokenTag(token - 1) == .keyword_const or ast.tokenTag(token - 1) == .keyword_var);
-        if (aliased and !declared and !named) return true;
-    }
-    return false;
-}
-
-fn fileAliasesTesting(ast: *const std.zig.Ast, items: *const Items.Items, function: Items.Item) bool {
-    const file_item = items.files[@backingInt(function.file)];
-    const found = Items.lookup(items, file_item, "testing") orelse return false;
-    const alias = items.get(found);
-    if (alias.kind != .alias) return false;
-    return std.mem.eql(u8, ast.getNodeSource(alias.alias_of orelse return false), "std.testing");
-}
-
-fn mark(arena: Allocator, sources: *const Sources, items: *const Items.Items, bodies: *const Bodies) Allocator.Error![]bool {
+pub fn direct(arena: Allocator, sources: *const Sources, items: *const Items.Items, bodies: *const Bodies) Allocator.Error![]const bool {
     const marked = try arena.alloc(bool, items.list.len);
-    for (items.list, marked, 0..) |item, *flag, index| {
-        flag.* = false;
-        if (item.kind != .function) continue;
-        const ast = &sources.files[@backingInt(item.file)].ast;
-        flag.* = namesStdTesting(ast, items, bodies, item, @fromBackingInt(@intCast(index)));
+    @memset(marked, false);
+    for (sources.files, 0..) |*file, i| {
+        const id: Sources.FileId = @fromBackingInt(@intCast(i));
+        const ast = &file.ast;
+        for (0..ast.nodes.len) |index| {
+            const node: Ast.Node.Index = @fromBackingInt(@intCast(index));
+            const token = syntax.calleeToken(ast, node) orelse continue;
+            if (!std.mem.eql(u8, ast.tokenSlice(token), "testing")) continue;
+            const holder = bodies.holder(id, token) orelse continue;
+            if (marked[@backingInt(holder)] or items.get(holder).kind != .function) continue;
+            const member = Names.importedMember(items, sources, holder, node) orelse continue;
+            marked[@backingInt(holder)] = std.mem.eql(u8, member.module, "std") and std.mem.eql(u8, member.name, "testing");
+        }
     }
     return marked;
 }
@@ -137,14 +118,14 @@ fn leaks(arena: Allocator, user: []const u8) !usize {
         .{ .path = "src/q.zig", .text = q_text },
         .{ .path = "src/user.zig", .text = user },
     }, "src/main.zig");
-    const refs = try References.collect(arena, &loaded.sources, &loaded.items);
-    const kept = try production(arena, &loaded.sources, &loaded.items, refs);
+    const kept = try loaded.production(arena);
     var wrappers = try Wrappers.find(arena, &loaded.items, &loaded.sources, kept);
     const graph = try Graph.build(arena, &loaded.items, kept, &wrappers);
     return (try FieldLeak.check(arena, &loaded.sources, &loaded.items, kept, &graph, null)).len;
 }
 
-const header = "const std = @import(\"std\");\nconst q = @import(\"q.zig\");\n";
+const q_import = "const q = @import(\"q.zig\");\n";
+const header = "const std = @import(\"std\");\n" ++ q_import;
 
 test "a helper that names std.testing is test code, and what it calls is not" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -160,7 +141,90 @@ test "a parameter, field or function named testing is not std.testing, an aliase
     const a = arena.allocator();
     try testing.expectEqual(@as(usize, 1), try leaks(a, header ++ "pub fn run(testing: bool, x: *q.Q) void {\n    if (testing) x.items = 1;\n}\n"));
     try testing.expectEqual(@as(usize, 1), try leaks(a, header ++ "pub fn run(x: *q.Q, o: anytype) void {\n    if (o.testing) x.items = 1;\n}\n"));
+    try testing.expectEqual(@as(usize, 1), try leaks(a, header ++ "pub fn run(x: *q.Q, o: anytype) void {\n    if (o.std.testing) x.items = 1;\n}\n"));
     try testing.expectEqual(@as(usize, 0), try leaks(a, header ++ "const testing = std.testing;\npub fn stage(x: *q.Q) !void {\n    try testing.expect(true);\n    x.items = 1;\n}\n"));
+}
+
+test "a parameter named std holds data, including inside a nested function" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try testing.expectEqual(@as(usize, 1), try leaks(a, q_import ++ "pub fn run(x: *q.Q, std: anytype) void {\n    if (std.testing) x.items = 1;\n}\n"));
+    try testing.expectEqual(@as(usize, 1), try leaks(a, q_import ++
+        \\pub fn run() void {
+        \\    const Local = struct {
+        \\        fn write(x: *q.Q, std: anytype) void {
+        \\            if (std.testing) x.items = 1;
+        \\        }
+        \\    };
+        \\    _ = Local;
+        \\}
+    ));
+}
+
+test "the testing alias follows the import through grouping" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const writer = "pub fn run(x: *q.Q) void {\n    _ = testing;\n    x.items = 1;\n}\n";
+    try testing.expectEqual(@as(usize, 1), try leaks(a, q_import ++ "const std = struct { const testing = true; };\nconst testing = std.testing;\n" ++ writer));
+    try testing.expectEqual(@as(usize, 0), try leaks(a, header ++ "const testing = (std).testing;\n" ++ writer));
+}
+
+test "a member declaration does not use testing, but a field type or expression can" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const start = q_import ++ "const testing = @import(\"std\").testing;\npub fn run(x: *q.Q) !void {\n    const Stage = ";
+    const finish = ";\n    _ = Stage;\n    x.items = 1;\n}\n";
+    for ([_][]const u8{ "enum { testing, done }", "enum(u8) { testing = 1, done }", "union(enum) { testing, done: u8 }", "struct { testing: bool }" }) |decl| {
+        try testing.expectEqual(@as(usize, 1), try leaks(a, try std.mem.concat(a, u8, &.{ start, decl, finish })));
+    }
+    try testing.expectEqual(@as(usize, 0), try leaks(a, start ++ "struct { testing, u8 }" ++ finish));
+    try testing.expectEqual(@as(usize, 0), try leaks(a, start ++ "enum { testing, done };\n    try testing.expect(true)" ++ finish));
+}
+
+test "an import chain uses each alias's declaration scope" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const imported = q_import ++ "const lib = @import(\"std\");\n";
+    const use = "try std.testing.expect(true); x.items = 1; }\n";
+    try testing.expectEqual(@as(usize, 0), try leaks(a, imported ++ "const std = lib;\npub fn run(x: *q.Q, lib: anytype) !void { " ++ use));
+    try testing.expectEqual(@as(usize, 0), try leaks(a, imported ++ "pub fn run(x: *q.Q) !void { const inner = lib; { const std = (inner); " ++ use ++ "}\n"));
+    try testing.expectEqual(@as(usize, 1), try leaks(a, imported ++ "pub fn run(x: *q.Q, lib: anytype) !void { const std = lib; " ++ use));
+}
+
+test "cyclic aliases do not prove a testing import" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const writer = "pub fn run(x: *q.Q) void { _ = std.testing; x.items = 1; }\n";
+    try testing.expectEqual(@as(usize, 1), try leaks(a, q_import ++ "const std = std;\n" ++ writer));
+    try testing.expectEqual(@as(usize, 1), try leaks(a, q_import ++ "const std = lib;\nconst lib = std;\n" ++ writer));
+}
+
+test "an explicit type annotation preserves file and local testing imports" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const imported = "const std: type = @import(\"std\");\n";
+    const writer = "pub fn run(x: *q.Q) !void {\n";
+    const use = "try std.testing.expect(true); x.items = 1; }\n";
+    try testing.expectEqual(@as(usize, 0), try leaks(a, q_import ++ imported ++ writer ++ use));
+    try testing.expectEqual(@as(usize, 0), try leaks(a, q_import ++ writer ++ imported ++ use));
+    try testing.expectEqual(@as(usize, 0), try leaks(a, q_import ++ imported ++ "const lib: type = std; const testing: type = lib.testing;\n" ++ writer ++ "try testing.expect(true); x.items = 1; }\n"));
+}
+
+test "a data binding hides an outer testing import only in its scope" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const start = header ++ "pub fn run(x: *q.Q, data: Data) void {\n";
+    const finish = "x.items = 1; }\n";
+    try testing.expectEqual(@as(usize, 1), try leaks(a, start ++ "const std: Data = data; _ = std.testing; " ++ finish));
+    try testing.expectEqual(@as(usize, 1), try leaks(a, start ++ "const Box = struct { fn inspect(std: anytype) bool { return std.testing; } }; _ = Box; " ++ finish));
+    try testing.expectEqual(@as(usize, 0), try leaks(a, start ++ "{ const std: Data = data; _ = std; } _ = std.testing; " ++ finish));
 }
 
 test "a test declaration nested in a production function does not make it test code" {
@@ -176,4 +240,35 @@ test "a helper a test declaration calls, and a function nobody calls, stay produ
     const a = arena.allocator();
     try testing.expectEqual(@as(usize, 1), try leaks(a, header ++ "fn set(x: *q.Q) void {\n    x.items = 1;\n}\ntest \"t\" {\n    var v: q.Q = undefined;\n    set(&v);\n}\n"));
     try testing.expectEqual(@as(usize, 1), try leaks(a, header ++ "pub fn orphan(x: *q.Q) void {\n    x.items = 1;\n}\n"));
+}
+
+test "a local container's testing aliases belong to its own declaration scope" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const start = q_import ++
+        \\pub fn run(x: *q.Q) void {
+        \\    const Local = struct {
+        \\        fn check() !void { try std.testing.expect(true); }
+        \\        const std = lib;
+        \\        const lib =
+    ;
+    const finish = "; }; _ = Local; x.items = 1; }\n";
+    try testing.expectEqual(@as(usize, 0), try leaks(a, start ++ " @import(\"std\")" ++ finish));
+    try testing.expectEqual(@as(usize, 1), try leaks(a, start ++ " @import(\"other\")" ++ finish));
+}
+
+test "a mutable path keeps its production writes and cannot prove a testing import" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try testing.expectEqual(@as(usize, 1), try leaks(a, q_import ++
+        \\const seed: q.Q = undefined;
+        \\var value = seed;
+        \\pub fn run() void { value.items = 1; }
+    ));
+    try testing.expectEqual(@as(usize, 1), try leaks(a, q_import ++
+        \\var std = @import("std");
+        \\pub fn run(x: *q.Q) void { _ = std.testing; x.items = 1; }
+    ));
 }

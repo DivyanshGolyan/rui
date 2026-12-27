@@ -1,7 +1,6 @@
 const std = @import("std");
 const Fixture = @import("Fixture.zig");
 const Items = @import("Items.zig");
-const References = @import("References.zig");
 const Wrappers = @import("Wrappers.zig");
 const ItemId = Items.ItemId;
 const testing = std.testing;
@@ -60,7 +59,7 @@ const Found = struct {
 
 fn findAll(arena: std.mem.Allocator) !Found {
     const loaded = try Fixture.load(arena, &.{.{ .path = "src/main.zig", .text = source }}, "src/main.zig");
-    const refs = try References.collect(arena, &loaded.sources, &loaded.items);
+    const refs = try loaded.references(arena);
     const wrappers = try Wrappers.find(arena, &loaded.items, &loaded.sources, refs);
     return .{ .loaded = loaded, .wrappers = wrappers };
 }

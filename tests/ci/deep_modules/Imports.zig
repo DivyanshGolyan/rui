@@ -1,6 +1,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Ast = std.zig.Ast;
+const syntax = @import("ItemSyntax.zig");
 
 pub const Reader = struct {
     context: ?*const anyopaque,
@@ -65,6 +66,14 @@ pub fn resolve(arena: Allocator, from: []const u8, imported: []const u8, root: [
     return null;
 }
 
+pub fn literalArgument(ast: *const Ast, node: Ast.Node.Index) ?[]const u8 {
+    var buffer: [2]Ast.Node.Index = undefined;
+    const args = ast.builtinCallParams(&buffer, node) orelse return null;
+    if (args.len != 1 or ast.nodeTag(args[0]) != .string_literal) return null;
+    const literal = ast.tokenSlice(ast.nodeMainToken(args[0]));
+    return literal[1 .. literal.len - 1];
+}
+
 const TokenSpan = struct { first: Ast.TokenIndex, last: Ast.TokenIndex };
 
 pub fn targets(arena: Allocator, ast: *const Ast, path: []const u8, root: []const u8, modules: []const NamedModule, failure: *Failure) Error![]const Import {
@@ -78,21 +87,12 @@ pub fn targets(arena: Allocator, ast: *const Ast, path: []const u8, root: []cons
     var found: std.ArrayList(Import) = .empty;
     for (0..ast.nodes.len) |i| {
         const node: Ast.Node.Index = @fromBackingInt(@intCast(i));
-        switch (ast.nodeTag(node)) {
-            .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => {},
-            else => continue,
-        }
-        const token = ast.nodeMainToken(node);
-        if (!std.mem.eql(u8, ast.tokenSlice(token), "@import")) continue;
-        var buffer: [2]Ast.Node.Index = undefined;
-        const args = ast.builtinCallParams(&buffer, node) orelse continue;
-        if (args.len != 1 or ast.nodeTag(args[0]) != .string_literal) {
+        if (!syntax.isBuiltinNamed(ast, node, "@import")) continue;
+        const name = literalArgument(ast, node) orelse {
             failure.* = .{ .path = path, .reason = "@import needs one string literal" };
             return error.NonLiteralImport;
-        }
-        const literal = ast.tokenSlice(ast.nodeMainToken(args[0]));
-        if (inTest(tests.items, token)) continue;
-        const name = literal[1 .. literal.len - 1];
+        };
+        if (inTest(tests.items, ast.nodeMainToken(node))) continue;
         if (try resolve(arena, path, name, root, modules)) |target| {
             try found.append(arena, .{ .literal = name, .path = target });
         }

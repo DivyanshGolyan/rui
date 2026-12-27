@@ -33,21 +33,20 @@ pub const Sets = enum { none, fixed, state };
 
 pub const Stats = struct { receivers: u32 = 0, typed: u32 = 0, found: u32 = 0 };
 
-pub fn collect(arena: Allocator, sources: *const Sources, items: *const Items.Items) Allocator.Error![]Reference {
+pub fn collect(arena: Allocator, sources: *const Sources, items: *const Items.Items, bodies: *const Bodies) Allocator.Error![]Reference {
     var stats: Stats = .{};
-    return collectWithStats(arena, sources, items, &stats);
+    return collectWithStats(arena, sources, items, bodies, &stats);
 }
 
-pub fn collectWithStats(arena: Allocator, sources: *const Sources, items: *const Items.Items, stats: *Stats) Allocator.Error![]Reference {
-    const bodies = try Bodies.collect(arena, sources, items);
-    const locals = try bindLocals(arena, sources, items, &bodies);
+pub fn collectWithStats(arena: Allocator, sources: *const Sources, items: *const Items.Items, bodies: *const Bodies, stats: *Stats) Allocator.Error![]Reference {
+    const locals = try bindLocals(arena, sources, items, bodies);
     var refs: std.ArrayList(Reference) = .empty;
     for (sources.files, 0..) |*file, i| {
         var pass: Pass = .{
             .arena = arena,
             .items = items,
             .sources = sources,
-            .bodies = &bodies,
+            .bodies = bodies,
             .locals = locals,
             .file = @fromBackingInt(@intCast(i)),
             .from = file.node,
@@ -59,8 +58,7 @@ pub fn collectWithStats(arena: Allocator, sources: *const Sources, items: *const
     return refs.items;
 }
 
-pub fn fromTests(arena: Allocator, sources: *const Sources, items: *const Items.Items) Allocator.Error![]Reference {
-    const bodies = try Bodies.collect(arena, sources, items);
+pub fn fromTests(arena: Allocator, sources: *const Sources, items: *const Items.Items, bodies: *const Bodies) Allocator.Error![]Reference {
     var refs: std.ArrayList(Reference) = .empty;
     var stats: Stats = .{};
     for (sources.files, bodies.tests, 0..) |*file, tests, i| {
@@ -84,7 +82,7 @@ pub fn fromTests(arena: Allocator, sources: *const Sources, items: *const Items.
             .arena = arena,
             .items = items,
             .sources = sources,
-            .bodies = &bodies,
+            .bodies = bodies,
             .locals = &.{},
             .file = file_id,
             .from = file.node,
@@ -314,11 +312,9 @@ const Pass = struct {
     sets: std.AutoHashMapUnmanaged(Ast.Node.Index, Sets) = .empty,
     branches: std.AutoHashMapUnmanaged(Ast.Node.Index, void) = .empty,
     expected: std.AutoHashMapUnmanaged(Ast.Node.Index, TypeRef) = .empty,
-    member_names: std.AutoHashMapUnmanaged(Ast.Node.Index, void) = .empty,
     in_tests: ?InTests = null,
 
     fn run(self: *Pass, refs: *std.ArrayList(Reference)) Allocator.Error!void {
-        try self.markMemberNames();
         try self.markAccess();
         for (0..max_rounds) |_| {
             var changed = false;
@@ -462,30 +458,12 @@ const Pass = struct {
         return if (self.items.get(field).kind == .field) field else null;
     }
 
-    fn markMemberNames(self: *Pass) Allocator.Error!void {
-        for (0..self.ast.nodes.len) |i| {
-            var buffer: [2]Ast.Node.Index = undefined;
-            const decl = self.ast.fullContainerDecl(&buffer, nodeAt(i)) orelse continue;
-            switch (self.ast.tokenTag(decl.ast.main_token)) {
-                .keyword_enum, .keyword_union => {},
-                else => continue,
-            }
-            for (decl.ast.members) |member| {
-                const field = self.ast.fullContainerField(member) orelse continue;
-                if (!field.ast.tuple_like) continue;
-                const name = field.ast.type_expr.unwrap() orelse continue;
-                try self.member_names.put(self.arena, name, {});
-            }
-        }
-    }
-
     fn emit(self: *Pass, refs: *std.ArrayList(Reference)) Allocator.Error!void {
         for (0..self.ast.nodes.len) |i| {
             const node = nodeAt(i);
             const at = self.here(node) orelse continue;
             switch (self.ast.nodeTag(node)) {
                 .identifier => {
-                    if (self.member_names.contains(node)) continue;
                     if (Names.resolvePath(self.items, self.sources, at.scope, self.file, node)) |item| {
                         try self.add(refs, at, item, self.ast.nodeMainToken(node), .copy);
                     }

@@ -70,7 +70,7 @@ test "collect reports each place through parentheses and marks only exact field 
             const text = try std.fmt.allocPrint(a, holder_source, .{ row.field_type, stmt });
             const path = "src/main.zig";
             const loaded = try Fixture.load(a, &.{.{ .path = path, .text = text }}, path);
-            const refs = try References.collect(a, &loaded.sources, &loaded.items);
+            const refs = try loaded.references(a);
             const ref = referenceTo(refs, loaded.item(path, "Holder.f"), loaded.item(path, "g")) orelse return error.MissingFieldReference;
             try testing.expectEqual(row.expect, ref.access);
             if (row.expect == .call) try testing.expectEqual(loaded.item(path, "Inner.m"), ref.callee);
@@ -121,7 +121,7 @@ test "collect finds decls across files, methods on typed params, field writes th
     defer arena.deinit();
     const a = arena.allocator();
     const loaded = try load(a);
-    const refs = try References.collect(a, &loaded.sources, &loaded.items);
+    const refs = try loaded.references(a);
 
     const thing = loaded.item("src/a.zig", "Thing");
     const bump = loaded.item("src/main.zig", "Cell.bump");
@@ -147,7 +147,7 @@ test "references in test blocks and receivers of unknown type record nothing" {
     defer arena.deinit();
     const a = arena.allocator();
     const loaded = try load(a);
-    const refs = try References.collect(a, &loaded.sources, &loaded.items);
+    const refs = try loaded.references(a);
 
     const probe = loaded.item("src/main.zig", "Probe");
     const probe_q = loaded.item("src/main.zig", "Probe.q");
@@ -164,7 +164,7 @@ test "a reference is held by the innermost item and comes from its file's module
     defer arena.deinit();
     const a = arena.allocator();
     const loaded = try load(a);
-    const refs = try References.collect(a, &loaded.sources, &loaded.items);
+    const refs = try loaded.references(a);
 
     const bump = loaded.item("src/main.zig", "Cell.bump");
     for (refs) |ref| {
@@ -196,7 +196,7 @@ test "a function nested in a function body binds its params and locals in the ho
     defer arena.deinit();
     const a = arena.allocator();
     const loaded = try Fixture.load(a, &.{.{ .path = "src/main.zig", .text = nested_source }}, "src/main.zig");
-    const refs = try References.collect(a, &loaded.sources, &loaded.items);
+    const refs = try loaded.references(a);
 
     const n = loaded.item("src/main.zig", "Cell.n");
     try testing.expectEqual(Access.copy, referenceTo(refs, n, loaded.item("src/main.zig", "outer")).?.access);
@@ -220,7 +220,7 @@ test "an anytype parameter takes the one type its production calls agree on, and
     defer arena.deinit();
     const a = arena.allocator();
     const loaded = try Fixture.load(a, &.{.{ .path = "src/main.zig", .text = anytype_source }}, "src/main.zig");
-    const refs = try References.collect(a, &loaded.sources, &loaded.items);
+    const refs = try loaded.references(a);
 
     const n = loaded.item("src/main.zig", "Cell.n");
     try testing.expectEqual(Access.copy, referenceTo(refs, n, loaded.item("src/main.zig", "show")).?.access);
@@ -251,7 +251,7 @@ test "an enum member named like a function in the same file is not a use of that
     defer arena.deinit();
     const a = arena.allocator();
     const loaded = try Fixture.load(a, &.{.{ .path = "src/main.zig", .text = member_source }}, "src/main.zig");
-    const refs = try References.collect(a, &loaded.sources, &loaded.items);
+    const refs = try loaded.references(a);
 
     const begin = loaded.item("src/main.zig", "begin");
     try testing.expect(!hasRef(refs, begin));
@@ -262,7 +262,7 @@ test "a tuple struct's field type is still a use" {
     defer arena.deinit();
     const a = arena.allocator();
     const loaded = try Fixture.load(a, &.{.{ .path = "src/main.zig", .text = member_source }}, "src/main.zig");
-    const refs = try References.collect(a, &loaded.sources, &loaded.items);
+    const refs = try loaded.references(a);
 
     const thing = loaded.item("src/main.zig", "Thing");
     try testing.expect(hasRef(refs, thing));
@@ -310,7 +310,7 @@ test "a function-local alias refers to what its path names" {
             .{ .path = "src/main.zig", .text = text },
             .{ .path = "src/other.zig", .text = alias_other_source },
         }, "src/main.zig");
-        const refs = try References.collect(a, &loaded.sources, &loaded.items);
+        const refs = try loaded.references(a);
         const item = loaded.item("src/other.zig", row.item);
         const body = loaded.item("src/main.zig", "body");
         try testing.expectEqual(row.hit, referenceTo(refs, item, body) != null);
@@ -361,7 +361,7 @@ test "typed and anytype arguments shift together only for an implicit value rece
         const text = try std.mem.replaceOwned(u8, a, receiver_source, "{STMT}", row.stmt);
         const path = "src/main.zig";
         const loaded = try Fixture.load(a, &.{.{ .path = path, .text = text }}, path);
-        const refs = try References.collect(a, &loaded.sources, &loaded.items);
+        const refs = try loaded.references(a);
         const caller = loaded.item(path, "body");
         const callee = loaded.item(path, row.callee);
         try testing.expect(referenceTo(refs, callee, caller) != null);

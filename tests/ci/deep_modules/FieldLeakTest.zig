@@ -4,7 +4,6 @@ const Diagnostic = @import("Diagnostic.zig");
 const FieldLeak = @import("FieldLeak.zig");
 const Fixture = @import("Fixture.zig");
 const Graph = @import("Graph.zig");
-const References = @import("References.zig");
 const Report = @import("Report.zig");
 const Sources = @import("Sources.zig");
 const Wrappers = @import("Wrappers.zig");
@@ -15,7 +14,7 @@ const main_text = "const q = @import(\"q.zig\");\nconst user = @import(\"user.zi
 
 fn checked(arena: Allocator, entries: []const Sources.Memory.Entry) ![]const Diagnostic.Diagnostic {
     const loaded = try Fixture.load(arena, entries, "src/main.zig");
-    const refs = try References.collect(arena, &loaded.sources, &loaded.items);
+    const refs = try loaded.references(arena);
     var wrappers = try Wrappers.find(arena, &loaded.items, &loaded.sources, refs);
     const graph = try Graph.build(arena, &loaded.items, refs, &wrappers);
     return FieldLeak.check(arena, &loaded.sources, &loaded.items, refs, &graph, null);

@@ -2,7 +2,6 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Diagnostic = @import("Diagnostic.zig");
 const Fixture = @import("Fixture.zig");
-const References = @import("References.zig");
 const ShellDecision = @import("ShellDecision.zig");
 const Sources = @import("Sources.zig");
 const TestCode = @import("TestCode.zig");
@@ -52,9 +51,11 @@ fn foundWith(arena: Allocator, shell: []const u8, other: []const u8) ![]const Di
         .{ .path = "src/shell.zig", .text = shell },
         .{ .path = "src/other.zig", .text = other },
     }, "src/main.zig");
-    const all = try References.collect(arena, &loaded.sources, &loaded.items);
-    const refs = try TestCode.production(arena, &loaded.sources, &loaded.items, all);
-    return ShellDecision.check(arena, &loaded.sources, &loaded.items, refs, try TestCode.reachedOnlyFromTests(arena, &loaded.sources, &loaded.items, all), null, limit);
+    const direct = try TestCode.direct(arena, &loaded.sources, &loaded.items, &loaded.bodies);
+    const all = try loaded.references(arena);
+    const refs = try TestCode.production(arena, direct, all);
+    const only = try TestCode.reachedOnlyFromTests(arena, &loaded.sources, &loaded.items, &loaded.bodies, direct, all);
+    return ShellDecision.check(arena, &loaded.sources, &loaded.items, &loaded.bodies, refs, only, null, limit);
 }
 
 fn expectKeys(arena: Allocator, want: []const []const u8, shell: []const u8) !void {
@@ -197,6 +198,17 @@ test "a function only test code runs is not flagged" {
     try expectKeys(arena.allocator(), &.{}, "const std = @import(\"std\");\n" ++
         "pub fn go() void {}\n" ++
         "pub fn fixture(io: std.Io, n: u8) !u8 {\n    _ = io;\n    try std.testing.expect(true);\n" ++ eleven ++ "\n    return 0;\n}\n");
+}
+
+test "only a real testing binding makes a caller and its private helper test-only" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const body = "    _ = io;\n" ++ eleven ++ "\n    return 0;\n}\n";
+    try expectKeys(arena.allocator(), &.{"shell.data"}, "const std = @import(\"std\");\nconst testing = std.testing;\n" ++
+        "pub fn go() void {}\nfn data(o: anytype) void {\n    if (o.std.testing) _ = work(undefined, 1);\n}\n" ++
+        "fn work(io: std.Io, n: u8) u8 {\n" ++ body ++
+        "fn check() !void {\n    try testing.expect(true);\n    _ = fixture(undefined, 1);\n}\n" ++
+        "fn fixture(io: std.Io, n: u8) u8 {\n" ++ body);
 }
 
 test "the finding names the count, the limit and why the function does I/O" {

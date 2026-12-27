@@ -152,7 +152,7 @@ test "each token is held by its innermost item; tests hold nothing" {
     defer arena.deinit();
     const a = arena.allocator();
     const loaded = try Fixture.load(a, &.{.{ .path = "src/main.zig", .text = fixture }}, "src/main.zig");
-    const bodies = try collect(a, &loaded.sources, &loaded.items);
+    const bodies = loaded.bodies;
     const file = loaded.file("src/main.zig");
     const ast = &loaded.sources.files[@backingInt(file)].ast;
     const outer = loaded.item("src/main.zig", "outer");
@@ -167,7 +167,7 @@ test "a function's nodes exclude the nested function and include its locals" {
     defer arena.deinit();
     const a = arena.allocator();
     const loaded = try Fixture.load(a, &.{.{ .path = "src/main.zig", .text = fixture }}, "src/main.zig");
-    const bodies = try collect(a, &loaded.sources, &loaded.items);
+    const bodies = loaded.bodies;
     const file = loaded.file("src/main.zig");
     const ast = &loaded.sources.files[@backingInt(file)].ast;
     const outer = loaded.item("src/main.zig", "outer");
