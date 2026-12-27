@@ -1404,6 +1404,7 @@ class SelectionTest(unittest.TestCase):
                  {"client_locality", store}),
                 (["src/store/unnamed_probe.zig"], {"client_locality", store}),
                 (["src/ui/unnamed_probe.sql"], {store}),
+                (["src/ui/unnamed_probe.txt"], set()),
                 (["docs/unnamed_probe.md"], set()),
                 (["tests/ci/unnamed_probe.py"], CI_CODE_UNITS),
                 ([".github/workflows/unnamed_probe.yml"], CI_CODE_UNITS),

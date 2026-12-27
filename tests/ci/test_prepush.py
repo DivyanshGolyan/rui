@@ -350,17 +350,17 @@ class PrepushTest(unittest.TestCase):
     def test_store_boundary_scans_outside_store_keep_conformance_focused(self):
         boundary = "tests/ci: test_store_engine_boundary.py"
         conformance = "tests/ci: test_store_conformance.py"
-        for path in ("src/cli.zig", "src/ui/probe.sql"):
+        for path in ("src/server.zig", "src/ui/probe.sql"):
             with self.subTest(path=path):
                 commands = self.commands([path])
                 self.assertNotIn(conformance, commands)
                 self.assertIn("FormatWriteTest.test_format_writers_match_the_shrink_only_ratchet", commands[boundary])
-                if path.endswith(".zig"):
-                    self.assertIn("BaselineReferenceTest.test_baseline_references_match_the_shrink_only_ratchet", commands[boundary])
+                baseline = "BaselineReferenceTest.test_baseline_references_match_the_shrink_only_ratchet"
+                self.assertEqual(baseline in commands[boundary], path.endswith(".zig"))
         for path in ("src/store/domain/probe.zig", "tests/ci/caller_errors.py", "tests/ci/import_architecture.py"):
             with self.subTest(path=path):
                 self.assertNotIn("-k", self.commands([path])[boundary])
-        self.assertNotIn(boundary, self.commands(["docs/probe.md"]))
+        self.assertNotIn(boundary, self.commands(["docs/example.md"]))
 
     def test_edits_select_the_tree_checks_that_read_them(self):
         locality = ("test_host_start_locality.py", "*")

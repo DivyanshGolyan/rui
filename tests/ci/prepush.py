@@ -39,7 +39,7 @@ import report_issue
 from qualification import matrix_targets
 from pr_overlap import repo_from_remote
 from release_numbers import SCHEMA_SOURCES
-from select_tests import FIXTURES
+from select_tests import FIXTURES, SRC_ZIG, STORE_FORMAT_SOURCES
 
 import build_artifact
 import build_files
@@ -89,9 +89,10 @@ SOURCE_POLICY = (
      (("test_harness_contracts.py", "ObservationCodecTest"),)),
     (("src/store/*.zig", "src/store.zig"), (("test_store_engine_boundary.py", "*"),
                                           ("test_store_conformance.py", "*"))),
-    (("tests/ci/caller_errors.py",), (("test_store_engine_boundary.py", "*"),)),
-    (("src/*.zig",), (("test_host_start_locality.py", "*"),
-                      ("test_harness_contracts.py", "TemporaryDirectoryTest"))),
+    (("tests/ci/caller_errors.py", "tests/ci/import_architecture.py"), (("test_store_engine_boundary.py", "*"),)),
+    (STORE_FORMAT_SOURCES, (("test_store_engine_boundary.py", "FormatWriteTest.test_format_writers_match_the_shrink_only_ratchet"),)),
+    (SRC_ZIG, (("test_store_engine_boundary.py", "BaselineReferenceTest.test_baseline_references_match_the_shrink_only_ratchet"),
+               ("test_host_start_locality.py", "*"), ("test_harness_contracts.py", "TemporaryDirectoryTest"))),
     (("src/*.zig", "build.zig", "build/*.zig", "tests/ci/build_files.py", "tests/ci/select_tests.py"),
      (("test_prepush.py", "PrepushTest.test_full_runs_a_live_need_only_through_its_own_root_and_skips_every_other"),
       ("test_selection.py", "SelectionTest.test_bash_lifecycle_values_keep_portable_checks"),
