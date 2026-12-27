@@ -1003,7 +1003,7 @@ test "a saved configuration for a report reads its label as one line and fails w
 fn metadataRejection(request: *const Request) !?configuration_admission.Rejection {
     const field = &request.configuration.metadata;
     if (field.length > session_metadata.max_bytes) return .invalid_metadata;
-    const bytes = declarationBytes(request.io, field, request.declarations) catch return .invalid_metadata;
+    const bytes = try declarationBytes(request.io, field, request.declarations);
     return if (try session_metadata.valid(request.declarations, bytes)) null else .invalid_metadata;
 }
 
@@ -1011,7 +1011,7 @@ fn declareAppTools(request: *const Request, reads: *ConfigurationReads) !?config
     if (isChild(request, reads)) return .app_tools_on_child;
     const field = &request.configuration.app_tools;
     if (field.length > app_tools.max_document_bytes) return .app_tools_too_large;
-    const bytes = declarationBytes(request.io, field, request.declarations) catch return .invalid_app_tools;
+    const bytes = try declarationBytes(request.io, field, request.declarations);
     const declaration = switch (app_tools.parse(request.declarations, bytes)) {
         .refused => |refusal| return switch (refusal) {
             inline else => |tag| @field(configuration_admission.Rejection, @tagName(tag)),
