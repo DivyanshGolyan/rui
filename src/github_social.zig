@@ -4,7 +4,8 @@ const Pages = @import("github_pages.zig").Pages;
 const decode = @import("github_pages.zig").decode;
 const github = @import("github_target.zig");
 const Target = github.Target;
-const Observation = @import("github_sample.zig").Observation;
+const sample = @import("github_sample.zig");
+const Observation = sample.Observation;
 const Allocator = std.mem.Allocator;
 const Text = []const u8;
 const Value = std.json.Value;
@@ -85,20 +86,17 @@ const Source = struct {
         const item = try decode(Issue, self.arena, reply);
         if (item.number != number or item.pull_request != null) return invalid;
         try verifyUrl(item.html_url, self.target.subject);
-        const prior = self.previous orelse &.{};
-        return single(self.arena, try self.issueItem(item, if (prior.len == 0) null else prior[0]));
+        return single(self.arena, try self.issueItem(item));
     }
 
-    fn issueItem(self: Source, item: Issue, previous: ?Observation) !Observation {
+    fn issueItem(self: Source, item: Issue) !Observation {
         const closed = eql(item.state, "closed");
         if (item.number == 0 or (!closed and !eql(item.state, "open"))) return invalid;
         std.mem.sort(Assignee, item.assignees, {}, Assignee.less);
         const action: Text = if (closed) "closed" else "opened";
-        const change: Text = if (closing(previous, closed)) "closed" else if (previous) |old| assignment(old, item.assignees) else "edited";
         return .{
             .identity = try fmt(self.arena, "issues/{d}", .{item.number}),
             .payload = try payload(self.arena, .{ .event = self.event, .action = action, .issue = item }),
-            .on_change = change,
             .terminal = self.target.subject == .issue and closed,
         };
     }
@@ -121,20 +119,6 @@ const Issue = struct {
     assignees: []Assignee,
     pull_request: ?struct {} = null,
 };
-
-fn closing(previous: ?Observation, closed: bool) bool {
-    return closed and (previous == null or eql(previous.?.payload.object.get("action").?.string, "opened"));
-}
-
-fn assignment(previous: Observation, current: []const Assignee) Text {
-    const old = previous.payload.object.get("issue").?.object.get("assignees").?.array.items;
-    for (current) |person| {
-        for (old) |other| {
-            if (eql(person.login, other.object.get("login").?.string)) break;
-        } else return "assigned";
-    }
-    return if (old.len > current.len) "unassigned" else "edited";
-}
 
 const Pull = struct {
     number: u64,
@@ -181,7 +165,7 @@ fn repository(source: Source, client: anytype, comptime T: type) ![]const Observ
             if (row.number <= newest and previous == null) continue;
             if (row.number >= newest) checkpoint = null;
             if (T == Issue) {
-                try result.append(arena, try source.issueItem(row, previous));
+                try result.append(arena, try source.issueItem(row));
             } else {
                 try pullItems(source, &result, raw, row, previous);
             }
@@ -209,7 +193,7 @@ fn pullItems(source: Source, result: *std.ArrayList(Observation), raw: Value, pu
     try metadata.object.put(arena, "state", .{ .string = pull.state });
     try result.append(arena, .{
         .identity = try fmt(arena, "pull_request/{d}", .{pull.number}),
-        .on_change = if (closing(previous, closed)) "closed" else "edited",
+        .on_change = if (sample.closing(previous, closed)) "closed" else "edited",
         .comparison = metadata,
         .payload = data,
     });
