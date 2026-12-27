@@ -1,89 +1,234 @@
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
 import unittest
 
-from admission_notice import comment, rerun
 
 REPO = "o/r"
+HEAD = "a" * 40
+RUNS = "actions/runs"
+CHECKS = "actions/workflows/check.yml/runs"
+COMMITS = f"commits/{HEAD}/pulls"
+RETRY = f"{RUNS}/51/rerun-failed-jobs"
+NOTICE = "issues/5/comments"
+CI = Path(__file__).resolve().parent
 
 
-class Api:
-    def __init__(self, routes):
-        self.routes, self.posts = routes, []
+GH = '''import json, sys
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+args = sys.argv[1:]
+url = urlsplit(next(a for a in args if a.startswith("repos/o/r/")))
+path = url.path.removeprefix("repos/o/r/")
+if "POST" in args:
+    fields = dict(a.split("=", 1) for a in args if a.startswith("body="))
+    with Path("writes").open("a") as out:
+        print(json.dumps([path, fields]), file=out)
+    sys.exit(0)
+pages = json.loads(Path("responses").read_text())[path]
+if "--paginate" in args:
+    assert "--slurp" in args
+    response = pages
+else:
+    page = int(parse_qs(url.query).get("page", [1])[0])
+    response = pages[page-1]
+print(json.dumps(response))
+'''
 
-    def __call__(self, method, path, fields=()):
-        if method == "POST":
-            self.posts.append((path, dict(fields)))
-            return {}
-        for prefix, value in self.routes.items():
-            if path.startswith(prefix):
-                return value
-        raise AssertionError(path)
+
+def run(number, *pulls, **changes):
+    row = dict(id=number, name="Selected checks", event="pull_request", path=".github/workflows/check.yml",
+               head_sha=HEAD, head_branch="topic", head_repository={"full_name": REPO}, repository={"full_name": REPO},
+               run_number=number, run_attempt=1, status="completed", conclusion="failure",
+               pull_requests=[{"number": n, "head": {"sha": HEAD}} for n in pulls])
+    return {**row, **changes}
 
 
-def job(name, conclusion, id=7):
-    return {"name": name, "conclusion": conclusion, "id": id, "html_url": "https://x/job"}
+def pull(number, sha=HEAD, state="open", draft=False, source=REPO):
+    return dict(number=number, state=state, draft=draft, base={"repo": {"full_name": REPO}},
+                head={"sha": sha, "ref": "topic", "repo": {"full_name": source}})
 
 
-def comment_api(conclusion="failure", jobs=None, pr=None, comments=()):
-    return Api({
-        f"repos/{REPO}/actions/runs/1/jobs": {"jobs": jobs or [job("plan", "success", 1), job("admission", "failure")]},
-        f"repos/{REPO}/actions/runs/1": {"id": 1, "run_attempt": 1, "event": "pull_request", "conclusion": conclusion,
-                                         "head_sha": "a" * 40, "pull_requests": [{"number": 5}]},
-        f"repos/{REPO}/pulls/5": pr or {"state": "open", "draft": False, "head": {"sha": "a" * 40}},
-        f"repos/{REPO}/check-runs/7/annotations": [
+def job(number, name, conclusion, *steps):
+    return dict(id=number, name=name, status="completed", conclusion=conclusion, html_url="https://x/job",
+                steps=[dict(name=step, conclusion=conclusion) for step in steps])
+
+
+def plan(*numbers):
+    return job(1, "plan", "success", *(f"PR admission trigger {n} ready" for n in numbers))
+
+
+ADMISSION = job(7, "admission", "failure")
+INFRA = job(8, "worker", "cancelled")
+CHECK = job(9, "linux pr", "failure", "Run tests")
+
+
+def inventory(key, rows):
+    return [{key: rows[i:i + 100], "total_count": len(rows)} for i in range(0, max(1, len(rows)), 100)]
+
+
+class AttemptTest(unittest.TestCase):
+    def setUp(self):
+        self.run51 = run(51, 5)
+        self.routes = {f"{RUNS}/51": [self.run51], "pulls/5": [pull(5)], "pulls/6": [pull(6)],
+                       "check-runs/7/annotations": [[]], "check-runs/8/annotations": [[]],
+                       "check-runs/9/annotations": [[]], NOTICE: [[]], "issues/6/comments": [[]]}
+        self.runs(self.run51)
+        self.jobs(51, [plan(5), ADMISSION])
+
+    def runs(self, *rows):
+        self.routes[RUNS] = self.routes[CHECKS] = inventory("workflow_runs", rows)
+
+    def jobs(self, number, rows, attempt=1):
+        path = f"{RUNS}/{number}"
+        self.routes[f"{path}/jobs"] = self.routes[f"{path}/attempts/{attempt}/jobs"] = inventory("jobs", rows)
+
+    def invoke(self, command, *, pr=5, attempt=1, fails=False):
+        script = "failure_cause.py" if command in ("retry", "explain") else "admission_notice.py"
+        args = [sys.executable, "-B", CI / script, command]
+        if command == "retry":
+            args.extend(["--run-id", "51"])
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            gh = directory / "gh"
+            gh.write_text(f"#!{sys.executable}\n" + GH)
+            gh.chmod(0o755)
+            (directory / "responses").write_text(json.dumps(self.routes))
+            writes = directory / "writes"
+            writes.touch()
+            env = dict(PATH=tmp, GITHUB_REPOSITORY=REPO, RUN_ID="51", RUN_ATTEMPT=str(attempt),
+                       GITHUB_RUN_ID="51", GITHUB_RUN_ATTEMPT=str(attempt), PR=str(pr), HEAD_SHA=HEAD)
+            result = subprocess.run(args, env=env, cwd=tmp, text=True, capture_output=True)
+            self.assertEqual(result.returncode != 0, fails, result.stderr)
+            if fails:
+                self.assertIn("incomplete", result.stderr)
+            self.posts = [json.loads(line) for line in writes.read_text().splitlines()]
+            self.output = result.stdout
+            return [path for path, _ in self.posts]
+
+    def test_edit_uses_the_newest_run_of_the_edited_pr_even_when_heads_are_shared(self):
+        other = run(62, 6)
+        self.runs(self.run51, other, run(71, 5, name="Other"))
+        for conclusion in ("failure", "success"):
+            other["conclusion"] = conclusion
+            self.jobs(62, [plan(6), job(17, "admission", conclusion)])
+            self.assertEqual(self.invoke("rerun"), [RETRY])
+        self.runs(other, self.run51)
+        self.assertEqual(self.invoke("rerun", pr=6), [])
+        self.jobs(62, [plan(5), job(17, "admission", "success")])
+        self.runs(self.run51, run(62, 5, conclusion="success"))
+        self.assertEqual(self.invoke("rerun"), [])
+        self.runs(self.run51, run(62, 5, status="in_progress", conclusion=None))
+        self.assertEqual(self.invoke("rerun"), [])
+
+    def test_an_edit_sees_the_matching_run_on_a_later_page(self):
+        self.runs(*(run(n, 6) for n in range(100, 200)), self.run51)
+        self.jobs(199, [plan(6), ADMISSION])
+        self.assertEqual(self.invoke("rerun"), [RETRY])
+
+    def test_body_only_failure_excludes_other_failed_jobs_and_passing_admission(self):
+        for rows, expected in (([job(1, "plan", "failure"), ADMISSION, job(2, "linux pr", "skipped")], [RETRY]),
+                               ([ADMISSION, CHECK], []), ([job(7, "admission", "success")], [])):
+            self.jobs(51, rows)
+            self.assertEqual(self.invoke("rerun"), expected)
+
+    def test_failed_admission_names_its_errors_once_per_attempt(self):
+        self.routes["check-runs/7/annotations"] = [[
             {"annotation_level": "failure", "message": "UI PRs need screen evidence"},
             {"annotation_level": "failure", "message": "Process completed with exit code 1."},
             {"annotation_level": "warning", "message": "slow"},
-            {"annotation_level": "failure", "message": "ping @someone"}],
-        f"repos/{REPO}/issues/5/comments": list(comments),
-    })
+            {"annotation_level": "failure", "message": "ping @someone"}]]
+        self.assertEqual(self.invoke("comment"), [NOTICE])
+        body = self.posts[0][1]["body"]
+        self.assertIn("- UI PRs need screen evidence", body)
+        self.assertNotIn("exit code", body)
+        self.assertNotIn("slow", body)
+        self.assertIn("ping @\u200bsomeone", body)
+        self.routes[NOTICE] = [[{"body": body}]]
+        self.assertEqual(self.invoke("comment"), [])
+        self.run51["run_attempt"] = 2
+        self.jobs(51, [ADMISSION], attempt=2)
+        self.assertEqual(self.invoke("comment", attempt=1), [])
+        self.assertEqual(self.invoke("comment", attempt=2), [NOTICE])
+        self.assertIn("run=51 attempt=2", self.posts[0][1]["body"])
 
+    def test_comment_requires_run_and_admission_failure(self):
+        self.run51["conclusion"] = "success"
+        self.assertEqual(self.invoke("comment"), [])
+        self.run51["conclusion"] = "failure"
+        self.jobs(51, [job(7, "admission", "success")])
+        self.assertEqual(self.invoke("comment"), [])
 
-class CommentTest(unittest.TestCase):
-    def test_failed_admission_names_its_errors_once(self):
-        api = comment_api()
-        self.assertEqual(comment(api, REPO, 1), 5)
-        (path, fields), = api.posts
-        self.assertEqual(path, f"repos/{REPO}/issues/5/comments")
-        self.assertIn("- UI PRs need screen evidence", fields["body"])
-        self.assertNotIn("exit code", fields["body"])
-        self.assertNotIn("slow", fields["body"])
-        self.assertIn("ping @\u200bsomeone", fields["body"])
-        again = comment_api(comments=[{"body": fields["body"]}])
-        self.assertIsNone(comment(again, REPO, 1))
-        self.assertEqual(again.posts, [])
+    def test_a_ready_trigger_can_select_one_association_but_cannot_replace_it(self):
+        self.run51["pull_requests"] = [{"number": 5}, {"number": 6}]
+        self.jobs(51, [plan(6), ADMISSION])
+        self.assertEqual(self.invoke("comment"), ["issues/6/comments"])
+        self.assertEqual(self.invoke("rerun"), [])
+        self.assertEqual(self.invoke("rerun", pr=6), [RETRY])
+        self.run51["pull_requests"] = [{"number": 5}]
+        for trigger in (plan(6), plan(5, 6)):
+            self.jobs(51, [trigger, ADMISSION])
+            self.assertEqual(self.invoke("comment"), [])
+            self.assertEqual(self.invoke("rerun"), [])
+            self.jobs(51, [trigger, ADMISSION, INFRA])
+            self.assertEqual(self.invoke("retry"), [])
 
-    def test_quiet_when_nothing_to_say(self):
-        for api in (comment_api(conclusion="success"),
-                    comment_api(jobs=[job("admission", "success")]),
-                    comment_api(pr={"state": "open", "draft": True, "head": {"sha": "a" * 40}}),
-                    comment_api(pr={"state": "open", "draft": False, "head": {"sha": "b" * 40}})):
-            self.assertIsNone(comment(api, REPO, 1))
-            self.assertEqual(api.posts, [])
+    def test_missing_associations_use_all_commit_pages_before_acting(self):
+        self.run51["pull_requests"] = []
+        closed = [pull(n, state="closed") for n in range(100, 200)]
+        self.routes[COMMITS] = [closed, [pull(5)]]
+        self.jobs(51, [ADMISSION, INFRA])
+        self.assertEqual(self.invoke("retry"), [RETRY])
+        self.assertEqual(self.invoke("comment"), [NOTICE])
+        self.routes[COMMITS] = [[pull(5), *closed[1:]], [pull(6)]]
+        self.assertEqual(self.invoke("retry"), [])
+        self.assertEqual(self.invoke("comment"), [])
+        self.jobs(51, [ADMISSION])
+        self.assertEqual(self.invoke("rerun"), [])
+        self.jobs(51, [plan(6), ADMISSION, INFRA])
+        self.assertEqual(self.invoke("comment"), ["issues/6/comments"])
+        self.assertEqual(self.invoke("retry"), [RETRY])
+        self.routes[COMMITS] = [[]]
+        self.jobs(51, [INFRA])
+        self.assertEqual(self.invoke("retry"), [])
 
+    def test_only_current_open_heads_match_and_draft_policy_belongs_to_admission(self):
+        self.jobs(51, [ADMISSION, INFRA])
+        for links in ([{"number": 5}], []):
+            self.run51["pull_requests"] = links
+            self.routes[COMMITS] = [[pull(5)]]
+            for pr in (pull(5, "b" * 40), pull(5, state="closed"), pull(5, source="fork/r"), pull(5, draft=True)):
+                with self.subTest(links=links, pr=pr):
+                    self.routes["pulls/5"] = [pr]
+                    self.assertEqual(self.invoke("comment"), [])
+                    self.assertEqual(self.invoke("rerun"), [])
+                    self.assertEqual(self.invoke("retry"), [RETRY] if pr["draft"] else [])
 
-def rerun_api(jobs, status="completed"):
-    return Api({
-        f"repos/{REPO}/actions/runs?head_sha=h": {"workflow_runs": [
-            {"id": 1, "run_number": 1, "name": "Selected checks", "event": "pull_request", "status": "completed"},
-            {"id": 2, "run_number": 2, "name": "Selected checks", "event": "pull_request", "status": status},
-            {"id": 3, "run_number": 9, "name": "Other", "event": "pull_request", "status": "completed"}]},
-        f"repos/{REPO}/actions/runs/2/jobs": {"jobs": jobs},
-    })
+    def test_only_the_requested_attempt_contributes_jobs_including_late_pages(self):
+        filler = [job(n, "part", "success") for n in range(100, 200)]
+        self.jobs(51, [CHECK])
+        self.jobs(51, [*filler, INFRA], attempt=2)
+        self.invoke("explain", attempt=2)
+        self.assertIn("worker: unassigned", self.output)
+        self.assertNotIn("linux pr", self.output)
+        self.jobs(51, [ADMISSION, *filler, plan(6), INFRA])
+        self.assertEqual(self.invoke("comment"), [])
+        self.assertEqual(self.invoke("retry"), [])
+        self.jobs(51, [])
+        self.assertEqual(self.invoke("retry"), [])
+        self.jobs(51, [*filler, INFRA])
+        self.assertEqual(self.invoke("retry"), [RETRY])
 
-
-class RerunTest(unittest.TestCase):
-    def test_body_only_failure_reruns_the_newest_run(self):
-        for failed in (["admission"], ["plan", "admission"]):
-            api = rerun_api([job(name, "failure") for name in failed] + [job("linux pr", "skipped")])
-            self.assertEqual(rerun(api, REPO, "h"), 2)
-            self.assertEqual(api.posts, [(f"repos/{REPO}/actions/runs/2/rerun-failed-jobs", {})])
-
-    def test_no_rerun_for_test_failures_running_or_passing_runs(self):
-        for api in (rerun_api([job("linux pr", "failure"), job("admission", "failure")]),
-                    rerun_api([job("admission", "success")]),
-                    rerun_api([job("admission", "failure")], status="in_progress")):
-            self.assertIsNone(rerun(api, REPO, "h"))
-            self.assertEqual(api.posts, [])
+    def test_partial_run_or_attempt_evidence_never_authorizes_a_write(self):
+        self.routes[CHECKS][0]["total_count"] += 1
+        self.assertEqual(self.invoke("rerun", fails=True), [])
+        self.runs(self.run51)
+        self.jobs(51, [ADMISSION, INFRA])
+        self.routes[f"{RUNS}/51/attempts/1/jobs"][0]["total_count"] += 1
+        self.assertEqual(self.invoke("comment", fails=True), [])
+        self.assertEqual(self.invoke("retry", fails=True), [])
 
 
 if __name__ == "__main__":
