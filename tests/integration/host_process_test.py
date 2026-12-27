@@ -224,6 +224,7 @@ def main():
     prove_dispose_all()
     prove_peer_disconnects()
     prove_peer_census()
+    prove_borrower_census_growth()
     prove_one_reply()
     prove_terminal_stop_budget()
     prove_renderer_comparison_retention()
@@ -633,12 +634,47 @@ def prove_short_optional_receipt():
     print("Host optional receipt: short write visible with writer open and no filler, no native evidence")
 
 
-def prove_peer_census():
-    def record(phase, sequence, subject="0"):
-        return dict(rui_test_phase=phase, process=str(os.getpid()), run="37", clock="awake_ns",
-                    sequence=str(sequence), at_ns=str(time.monotonic_ns()), trace_lost=False,
-                    subject_kind="request_number", subject=subject)
+def borrower_record(phase, sequence, subject="0"):
+    return dict(rui_test_phase=phase, process=str(os.getpid()), run="37", clock="awake_ns",
+                sequence=str(sequence), at_ns=str(time.monotonic_ns()), trace_lost=False,
+                subject_kind="request_number", subject=subject)
 
+
+def prove_borrower_census_growth():
+    class Receipts:
+        def __init__(self, records):
+            self.records = records
+            self.reads = 0
+
+        def __len__(self):
+            return len(self.records)
+
+        def __getitem__(self, index):
+            value = self.records[index]
+            self.reads += len(value) if isinstance(index, slice) else 1
+            return value
+
+    def census_reads(count):
+        routes = ["configure", "inspect"] * (count // 2)
+        starts = [borrower_record("connection_request_" + routes[number], sequence, str(number))
+                  for sequence, number in enumerate(reversed(range(count)), 1)]
+        releases = [borrower_record("connection_resources_released", count + number + 1, str(number))
+                    for number in range(count)]
+        receipts = Receipts(starts + releases)
+        observations = SimpleNamespace(plan="transport", records=receipts, condition=threading.Condition(), error=None)
+        process = SimpleNamespace(pid=os.getpid(), stderr=io.BytesIO(), poll=lambda: 0, rui_observations=observations)
+        diagnostics = HostDiagnostics(process)
+        try:
+            assert diagnostics.borrower_census(time.monotonic(), routes) == releases[::-1], "releases left start order"
+        finally:
+            diagnostics.close()
+        return receipts.reads
+
+    small, large = census_reads(100), census_reads(200)
+    assert large <= 3 * small, ("doubling the borrower population more than tripled receipt reads", small, large)
+
+
+def prove_peer_census():
     observations = SimpleNamespace(plan="control_peers", records=[], condition=threading.Condition(), error=None)
     process = SimpleNamespace(pid=os.getpid(), stderr=io.BytesIO(), poll=lambda: 0, rui_observations=observations)
     diagnostics = HostDiagnostics(process)
@@ -651,7 +687,7 @@ def prove_peer_census():
     diagnostics.condition.wait = wait
     result = []
     def invoke():
-        observations.records.append(record("connection_request_inspect", 1))
+        observations.records.append(borrower_record("connection_request_inspect", 1))
         return b"complete reply"
     def call():
         try:
@@ -664,7 +700,7 @@ def prove_peer_census():
         assert waiting.wait(1), "reply bypassed native retirement"
         with diagnostics.condition:
             assert not result, "complete reply supplied admission retirement"
-            observations.records.append(record("connection_resources_released", 2))
+            observations.records.append(borrower_record("connection_resources_released", 2))
             diagnostics.condition.notify_all()
         worker.join(1)
         assert not worker.is_alive() and result == [b"complete reply"], result
@@ -678,9 +714,9 @@ def prove_peer_census():
         observations.records.clear()
         peers = PeerCensus(diagnostics)
         def faulty_reply():
-            observations.records.append(record("connection_request_inspect", 1))
+            observations.records.append(borrower_record("connection_request_inspect", 1))
             if fault != "missing":
-                release = record("connection_resources_released", 2, "1" if fault == "wrong-owner" else "0")
+                release = borrower_record("connection_resources_released", 2, "1" if fault == "wrong-owner" else "0")
                 if fault == "late":
                     release["at_ns"] = str(time.monotonic_ns() + 1_000_000_000)
                 observations.records.append(release)
@@ -693,8 +729,8 @@ def prove_peer_census():
             pass
         else:
             raise AssertionError(f"{fault} release accepted as retirement")
-    observations.records[:] = [record("connection_request_inspect", 1),
-                              dict(record("connection_resources_released", 2),
+    observations.records[:] = [borrower_record("connection_request_inspect", 1),
+                              dict(borrower_record("connection_resources_released", 2),
                                    at_ns=str(time.monotonic_ns() + 1_000_000_000))]
     peers = PeerCensus(diagnostics)
     peers.expect("inspect")
@@ -704,7 +740,7 @@ def prove_peer_census():
         pass
     else:
         raise AssertionError("final census accepted a late retirement")
-    observations.records[:] = [record("connection_request_inspect", 1), record("connection_resources_released", 2)]
+    observations.records[:] = [borrower_record("connection_request_inspect", 1), borrower_record("connection_resources_released", 2)]
     peers = PeerCensus(diagnostics)
     try:
         peers.finish(time.monotonic())
@@ -719,8 +755,8 @@ def prove_peer_census():
     for request, route in enumerate(routes):
         def reply():
             observations.records.extend([
-                record("connection_request_" + route, 2 * request + 1, str(request)),
-                record("connection_resources_released", 2 * request + 2, str(request)),
+                borrower_record("connection_request_" + route, 2 * request + 1, str(request)),
+                borrower_record("connection_resources_released", 2 * request + 2, str(request)),
             ])
             return b"complete reply"
         assert peers.call(route, reply, deadline=deadline) == b"complete reply"
