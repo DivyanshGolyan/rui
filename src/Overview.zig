@@ -5479,10 +5479,23 @@ test "Overview wheel pages both ways with the highlight still at the first chat"
 }
 
 test "Overview wheel pages a folded sidebar in both directions while the first chat stays open" {
-    const Tree = struct {
+    try sidebarRoundTrip(.folded);
+}
+
+test "Overview wheel pages past a pinned prefix while the first chat stays open" {
+    try sidebarRoundTrip(.pinned);
+}
+
+fn sidebarRoundTrip(comptime shape: enum { folded, pinned }) !void {
+    const Sidebar = struct {
         fn list(owner: *Self, requests: client.Requests, cursor: protocol_reply.SessionListCursor, filter: protocol.SessionArchiveFilter, page: *protocol_reply.SessionListPage) !?protocol_reply.ReadFailure {
             if (try Wheel.list(owner, requests, cursor, filter, page)) |failure| return failure;
             for (page.rows[0..page.count], cursor.before..) |*row, at| {
+                if (shape == .pinned) {
+                    if (at >= 700) break;
+                    row.pin_order = 700 - at;
+                    continue;
+                }
                 if (at >= 900) break;
                 if (at % 3 == 0) {
                     row.descendant_count = 2;
@@ -5498,7 +5511,7 @@ test "Overview wheel pages a folded sidebar in both directions while the first c
     const rig = try openOverview();
     defer rig.close();
     const overview = rig.overview;
-    overview.ops.list = Tree.list;
+    overview.ops.list = Sidebar.list;
     Seen.now.listed = 1032;
     _ = try overview.event(.{ .tick = test_now_s * 1000 });
     try rig.lend();
@@ -5506,7 +5519,7 @@ test "Overview wheel pages a folded sidebar in both directions while the first c
     overview.root.input.area = .main;
     _ = try overview.event(.{ .conversation = "m00000".* });
     try Wheel.expectChat(rig, "m00003");
-    try std.testing.expectEqual(424, view.sessionsFrom(&overview.state, 0));
+    try std.testing.expectEqual(if (shape == .folded) 424 else 1024, view.sessionsFrom(&overview.state, 0));
     const movements = [_]struct { button: vaxis.Mouse.Button, reads: usize, shown: ?[]const u8 = null }{
         .{ .button = .wheel_down, .reads = 2, .shown = "m01023" },
         .{ .button = .wheel_down, .reads = 2, .shown = "m01031" },
@@ -5525,6 +5538,7 @@ test "Overview wheel pages a folded sidebar in both directions while the first c
             try std.testing.expectEqualStrings("m00000", &overview.state.conversing.?);
         }
     }
+    try std.testing.expect(overview.state.find("m00700".*) != null);
 }
 
 test "Overview wheel settles after each page with a distant highlight" {
