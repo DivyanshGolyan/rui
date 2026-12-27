@@ -412,7 +412,8 @@ fn replaceForm(self: *Self, form: form_core.State) void {
 }
 
 fn perform(self: *Self, action: Submission) !void {
-    if ((action == .check or action == .find) and self.form.check.running()) return;
+    if (action == .check and self.form.check.running()) return;
+    if (action == .find and !form_core.Check.canFind(&self.form)) return;
     if (self.form.blank()) |at| {
         self.panel.place(at);
         self.issue = "Enter a model name, such as claude-*";
@@ -1761,6 +1762,34 @@ test "Connection editor keeps a catalog paste on its row when Find formats answe
     try std.testing.expectEqual(1, backend.cancelled_checks);
     try std.testing.expectEqual(null, page.form.changes());
     try std.testing.expectEqualStrings("x", page.catalog_provider.text());
+}
+
+test "Editing the URL before redraw retires Find formats but keeps Save changes" {
+    const target = try testTarget();
+    var backend: TestBackend = .{ .want = .{ .edit = .{ .expected = target.revision, .patch = .{} } } };
+    var drive = try TestDriver.init(.{ .edit = .{
+        .target = target,
+        .base_url = try .from("http://127.0.0.1:410"),
+        .keyless = true,
+        .rules = &.{.{ .pattern = "*", .family = .responses }},
+    } }, &backend);
+    defer drive.deinit();
+    drive.editor.backend.check = .{ .submit = TestBackend.checkDraft, .cancel = TestBackend.cancelCheck };
+    try drive.row("Test connection");
+    var result: check_frame.Result = .{ .listing = .available };
+    result.append(.{ .model = try .from("one"), .codec = .@"open-responses/1", .answer = .no_answer });
+    drive.editor.observed(result);
+    try drive.row("Base URL");
+    const surface = try drive.frame(46, 30);
+    const find = try TestDriver.clickOn(surface, "Find formats");
+    const save = try TestDriver.clickOn(surface, "Save changes");
+    backend.want.edit.patch.base_url = "http://127.0.0.1:41017";
+    try drive.send(.{ .key_press = .{ .codepoint = '1', .text = "1" } });
+    try drive.send(.{ .key_press = .{ .codepoint = '7', .text = "7" } });
+    try drive.send(find);
+    try std.testing.expectEqual(1, backend.checks);
+    try drive.send(save);
+    try std.testing.expectEqual(1, backend.submitted);
 }
 
 test "Connection rule failure keeps the draft until Find formats and a successful answer" {
