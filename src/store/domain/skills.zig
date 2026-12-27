@@ -207,7 +207,7 @@ pub const Reading = struct {
         const bytes = reading.bytes;
         const row = &reading.row;
         if (reading.offset < bytes.len) {
-            const end = @min(reading.offset + content.verified_window_bytes, bytes.len);
+            const end = @min(reading.offset + content.Windows.max_bytes, bytes.len);
             try a.readRaw(row.catalog_ref.?.get(), reading.offset, bytes[reading.offset..end]);
             reading.offset = end;
             return .{ .round = .window };
