@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -170,58 +171,96 @@ func closingLine(t *testing.T, agents ...int) (*line, net.Conn) {
 }
 
 func TestSettlementDuringWriteFailure(t *testing.T) {
-	c, peer := closingLine(t, 0, 1, 2)
+	c, peer := closingLine(t, 0, 1, 2, 3, 4, 5, 6)
 	started, resume := make(chan struct{}), make(chan struct{})
 	got := make(chan Settlement, 4)
-	settled := func(s Settlement) {
+	go c.read(func(s Settlement) {
 		if s.Agent == 0 {
 			close(started)
 			<-resume
 		}
 		got <- s
-	}
-	go c.read(settled)
+	})
 	go c.write()
-	submitted := make(chan Outcome, 1)
-	submit := func(agent int) { c.Submit(agent, 0, "go", func(o Outcome) { submitted <- o }) }
+	var results [7]chan Outcome
+	submit := func(a int) {
+		out := make(chan Outcome, 1)
+		results[a] = out
+		var answered atomic.Bool
+		c.Submit(a, 0, "go", func(o Outcome) {
+			if answered.Swap(true) {
+				t.Errorf("duplicate outcome for agent %d: %+v", a, o)
+				return
+			}
+			out <- o
+		})
+	}
+	outcome := func(a int) Outcome {
+		t.Helper()
+		o := recvOutcome(t, results[a])
+		if o.Agent != a || o.Turn != 0 || o.ReadyNs == 0 {
+			t.Errorf("submission %d = %+v", a, o)
+		}
+		if (o.AcceptedNs != 0) != (o.Err == "") || (o.SubmittedNs == 0) != (a == 6) {
+			t.Errorf("wrong submission timestamps %+v", o)
+		}
+		return o
+	}
 	dec := json.NewDecoder(peer)
-	for a := range 2 {
+	for a := range 5 {
 		submit(a)
 		var w wire
-		if err := dec.Decode(&w); err != nil {
-			t.Fatal(err)
+		if err := dec.Decode(&w); err != nil || w.Agent != a {
+			t.Fatalf("submit %d = %+v, err = %v", a, w, err)
 		}
-		if _, err := io.WriteString(peer, answer(w, nil)); err != nil {
-			t.Fatal(err)
-		}
-		if o := recvOutcome(t, submitted); o.Err != "" || o.Agent != a {
-			t.Fatal(o)
+		if a < 2 {
+			if _, err := io.WriteString(peer, answer(w, nil)); err != nil {
+				t.Fatal(err)
+			}
+			if o := outcome(a); o.Err != "" {
+				t.Fatal(o)
+			}
 		}
 	}
 	if _, err := io.WriteString(peer, `{"type":"settled","agent":0,"turn":0,"status":"done"}
+{"type":"accepted","agent":2,"turn":0}
+{"type":"error","agent":3,"turn":0,"reason":"busy"}
 {"type":"settled","agent":1,"turn":0,"status":"done"}
 `); err != nil {
 		t.Fatal(err)
 	}
 	<-started
+	submit(5)
+	if _, err := io.ReadFull(peer, make([]byte, 1)); err != nil {
+		t.Fatal(err)
+	}
+	submit(6)
 	peer.Close()
-	submit(2)
-	rejected := recvOutcome(t, submitted)
+	partial, queued := outcome(5), outcome(6)
 	close(resume)
-	if err := c.Close(); err == nil || rejected.Err == "" || rejected.Agent != 2 {
-		t.Fatalf("Close = %v, submit = %+v", err, rejected)
+	err := c.Close()
+	accepted, rejected, unanswered := outcome(2), outcome(3), outcome(4)
+	if err == nil || partial.Err != err.Error() || queued.Err != err.Error() || unanswered.Err != err.Error() {
+		t.Errorf("Close = %v, partial = %+v, queued = %+v, unanswered = %+v", err, partial, queued, unanswered)
+	}
+	if accepted.Err != "" || rejected.Err != "busy" {
+		t.Errorf("buffered acceptance = %+v, rejection = %+v", accepted, rejected)
 	}
 	close(got)
 	var agents []int
 	for s := range got {
-		if s.Err != "" || s.At == 0 || s.Turn != 0 {
+		if s.Agent == 2 {
+			if s.Turn != 0 || s.At != 0 || !strings.Contains(s.Err, "never settled") {
+				t.Errorf("missing settlement %+v", s)
+			}
+		} else if s.Err != "" || s.At == 0 || s.Turn != 0 {
 			t.Errorf("unexpected settlement %+v", s)
 		}
 		agents = append(agents, s.Agent)
 	}
 	slices.Sort(agents)
-	if !slices.Equal(agents, []int{0, 1}) {
-		t.Errorf("settled agents %v, want 0 and 1 once each", agents)
+	if !slices.Equal(agents, []int{0, 1, 2}) {
+		t.Errorf("settled agents %v, want 0, 1 and 2 once each", agents)
 	}
 }
 
