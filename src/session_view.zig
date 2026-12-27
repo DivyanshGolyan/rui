@@ -1098,6 +1098,23 @@ fn request(io: std.Io, scratch: std.Io.File, sink: anytype, colour: bool, unicod
     try indented.finish();
 }
 
+test "permission cards reject non-asking built-ins, providers and unknown tools before drawing" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const scratch = try tmp.dir.createFile(std.testing.io, "arguments", .{ .read = true });
+    defer scratch.close(std.testing.io);
+    try scratch.writePositionalAll(std.testing.io, "{}", 0);
+    const NoOutput = struct {
+        pub fn feed(_: @This(), _: []const u8) !void {
+            return error.UnexpectedCard;
+        }
+    };
+    for ([_][]const u8{ "list_mcp_servers", "curr_time", "web_search", "unknown_tool" }) |name| {
+        const tool: ActionTool = .{ .name = try .from(name), .description = .{} };
+        try std.testing.expectError(error.InvalidObservation, renderPermissionArguments(std.testing.io, scratch, NoOutput{}, false, true, &tool, "/w"));
+    }
+}
+
 test "APPROVAL-1 permission headings use the shared glyph and tone in both scripts" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1117,6 +1134,7 @@ test "APPROVAL-1 permission headings use the shared glyph and tone in both scrip
         .{ .name = "read_image", .arguments = "{\"path\":\"image.png\"}" },
         .{ .name = "fetch_page", .server = "docs", .arguments = "{}" },
         .{ .name = "watch_github", .server = "notes", .arguments = "{}" },
+        .{ .name = "list_mcp_servers", .server = "docs", .arguments = "{}" },
     }) |case| for ([_]bool{ false, true }) |unicode_script| for ([_]bool{ false, true }) |colour| {
         var tool: ActionTool = .{ .name = .{}, .description = .{} };
         try tool.name.set(case.name);

@@ -10,13 +10,15 @@ Use Session `approve`, as in the steps below.
 
 ## Driving it with verify-rui
 
-Frame states: `approval`, `approval-hover`, `approval-typing`, `approval-after-esc`, `read-image-approval`, `timer-approval`
+Frame states: `approval`, `approval-hover`, `approval-typing`, `approval-after-esc`, `read-image-approval`, `timer-approval`, `mcp-configuration-approval`
 
 Run `$V frames FULLSHA --only approval,approval-hover,approval-typing,approval-after-esc`.
 
 `read-image-approval` needs a revision that offers the built-in `read_image` tool; it cannot run on an earlier one. The source file need not exist while approval is pending.
 
 `timer-approval` shows the interval and reminder on the ordinary Action approval screen.
+
+`mcp-configuration-approval` shows a pending `configure_mcp_server` reload in Ask mode. The fixture leaves the decision open.
 
 Use a fresh terminal on `--session approve` with `doctor` PASS, so side effects are attributable:
 
