@@ -370,7 +370,13 @@ func TestRuiCloseSettlesActiveAndQueuedMessages(t *testing.T) {
 					t.Errorf("unexpected outcome %+v", o)
 				}
 				seen[o.Turn] = true
+				if abort && o.AcceptedNs != 0 {
+					t.Errorf("no Host answer, got acceptance at %d", o.AcceptedNs)
+				}
 				if o.Turn < capacity {
+					if o.SubmittedNs < o.ReadyNs || o.SubmittedNs > before {
+						t.Errorf("Host received message before %d, unexpected times %+v", before, o)
+					}
 					continue
 				}
 				if o.ReadyNs < before || o.ReadyNs >= released {
