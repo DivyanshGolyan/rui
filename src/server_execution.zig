@@ -1586,7 +1586,7 @@ const Home = struct {
             .core => return !unit.discovering() and unit.lane.current() and try home.pickCore(native),
             .local => return home.link.local.start(unit, native.attempts, toolResults(native.run), native.now()),
             .recovery => return unit.submit(.{ .recover = .{ .actions = native.activeActions(), .models = native.activeOperations(), .hold_models = native.run.shared.probes.releaseRetryRecovery() } }),
-            .survey => return !unit.lane.current() and try unit.submit(.{ .survey = .{ .paused = native.turnsPaused(), .capacity = native.dispatchCapacity() } }),
+            .survey => return unit.survey(native.turnsPaused(), native.dispatchCapacity()),
             .message_read => return unit.submit(.{ .prepare = &home.messages }),
             .continuation_read => return unit.submit(.{ .prepare = &home.continuations }),
             .admission => unreachable,
