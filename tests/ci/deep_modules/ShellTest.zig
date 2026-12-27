@@ -2,11 +2,9 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Diagnostic = @import("Diagnostic.zig");
 const Fixture = @import("Fixture.zig");
-const References = @import("References.zig");
 const Roles = @import("Roles.zig");
 const Shell = @import("Shell.zig");
 const Sources = @import("Sources.zig");
-const TestCode = @import("TestCode.zig");
 
 const testing = std.testing;
 
@@ -87,8 +85,7 @@ fn checked(arena: Allocator, members: []const u8, functions: []const u8) !Checke
 fn checkedFiles(arena: Allocator, files: []const Sources.Memory.Entry) !Checked {
     const loaded = try Fixture.load(arena, files, "src/main.zig");
     const roles = try Roles.parse(arena, roles_text);
-    const all = try References.collect(arena, &loaded.sources, &loaded.items);
-    const refs = try TestCode.production(arena, &loaded.sources, &loaded.items, all);
+    const refs = try loaded.production(arena);
     return .{
         .state = try Shell.state(arena, &loaded.sources, &loaded.items, refs, &roles, null),
         .read = try Shell.read(arena, &loaded.sources, &loaded.items, refs, &roles, null),
@@ -303,7 +300,7 @@ test "a file outside the shells list may keep state and read a core" {
     const a = arena.allocator();
     const loaded = try Fixture.load(a, try entries(a, "    dirty: bool = false,", "    pub fn peek(self: *Shell) u32 {\n        return self.state.count;\n    }"), "src/main.zig");
     const roles = try Roles.parse(a, "const cores = .{ .{ \"core.zig\", 0 } };\nconst shells = .{};\nconst per_client = .{};\n");
-    const refs = try References.collect(a, &loaded.sources, &loaded.items);
+    const refs = try loaded.references(a);
     try testing.expectEqual(@as(usize, 0), (try Shell.state(a, &loaded.sources, &loaded.items, refs, &roles, null)).len);
     try testing.expectEqual(@as(usize, 0), (try Shell.read(a, &loaded.sources, &loaded.items, refs, &roles, null)).len);
 }

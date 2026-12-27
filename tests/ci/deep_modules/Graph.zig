@@ -212,7 +212,7 @@ test "a method is part of its type, a nested type is a thing of its own, a names
         \\pub const flag = true;
         \\
     }}, "src/main.zig");
-    const refs = try References.collect(a, &loaded.sources, &loaded.items);
+    const refs = try loaded.references(a);
     var wrappers: WrapperMap = .empty;
     const graph = try build(a, &loaded.items, refs, &wrappers);
 
@@ -248,7 +248,7 @@ test "a use of a forwarder is a use of what is behind it, and the forwarder's ow
         \\pub fn report(q: *Queue) u8 { return q.items(); }
         \\
     }}, "src/main.zig");
-    const refs = try References.collect(a, &loaded.sources, &loaded.items);
+    const refs = try loaded.references(a);
     var wrappers = try Wrappers.find(a, &loaded.items, &loaded.sources, refs);
     const graph = try build(a, &loaded.items, refs, &wrappers);
 

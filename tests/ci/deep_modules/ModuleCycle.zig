@@ -133,7 +133,7 @@ const Report = @import("Report.zig");
 
 fn checked(arena: Allocator, entries: []const Sources.Memory.Entry) ![]const Diagnostic.Diagnostic {
     const loaded = try Fixture.load(arena, entries, "src/main.zig");
-    const refs = try References.collect(arena, &loaded.sources, &loaded.items);
+    const refs = try loaded.references(arena);
     return check(arena, &loaded.sources, &loaded.items, refs, null);
 }
 

@@ -157,7 +157,7 @@ const main_text = "const store = @import(\"store.zig\");\nconst app = @import(\"
 
 fn checked(arena: Allocator, entries: []const Sources.Memory.Entry) ![]const Diagnostic.Diagnostic {
     const loaded = try Fixture.load(arena, entries, "src/main.zig");
-    const refs = try References.collect(arena, &loaded.sources, &loaded.items);
+    const refs = try loaded.references(arena);
     var wrappers = try Wrappers.find(arena, &loaded.items, &loaded.sources, refs);
     const graph = try Graph.build(arena, &loaded.items, refs, &wrappers);
     return check(arena, &loaded.sources, &loaded.items, refs, &graph, &wrappers, null);

@@ -2,7 +2,6 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Diagnostic = @import("Diagnostic.zig");
 const Fixture = @import("Fixture.zig");
-const References = @import("References.zig");
 const ShellDecision = @import("ShellDecision.zig");
 const Sources = @import("Sources.zig");
 const TestCode = @import("TestCode.zig");
@@ -52,9 +51,11 @@ fn foundWith(arena: Allocator, shell: []const u8, other: []const u8) ![]const Di
         .{ .path = "src/shell.zig", .text = shell },
         .{ .path = "src/other.zig", .text = other },
     }, "src/main.zig");
-    const all = try References.collect(arena, &loaded.sources, &loaded.items);
-    const refs = try TestCode.production(arena, &loaded.sources, &loaded.items, all);
-    return ShellDecision.check(arena, &loaded.sources, &loaded.items, refs, try TestCode.reachedOnlyFromTests(arena, &loaded.sources, &loaded.items, all), null, limit);
+    const direct = try TestCode.direct(arena, &loaded.sources, &loaded.items, &loaded.bodies);
+    const all = try loaded.references(arena);
+    const refs = try TestCode.production(arena, direct, all);
+    const only = try TestCode.reachedOnlyFromTests(arena, &loaded.sources, &loaded.items, &loaded.bodies, direct, all);
+    return ShellDecision.check(arena, &loaded.sources, &loaded.items, &loaded.bodies, refs, only, null, limit);
 }
 
 fn expectKeys(arena: Allocator, want: []const []const u8, shell: []const u8) !void {

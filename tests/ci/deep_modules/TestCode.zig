@@ -1,13 +1,15 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const Ast = std.zig.Ast;
 const Bodies = @import("Bodies.zig");
+const Imports = @import("Imports.zig");
+const Names = @import("Names.zig");
+const syntax = @import("ItemSyntax.zig");
 const Items = @import("Items.zig");
 const References = @import("References.zig");
 const Sources = @import("Sources.zig");
 
-pub fn production(arena: Allocator, sources: *const Sources, items: *const Items.Items, refs: []const References.Reference) Allocator.Error![]const References.Reference {
-    const bodies = try Bodies.collect(arena, sources, items);
-    const marked = try mark(arena, sources, items, &bodies);
+pub fn production(arena: Allocator, marked: []const bool, refs: []const References.Reference) Allocator.Error![]const References.Reference {
     var kept: std.ArrayList(References.Reference) = .empty;
     for (refs) |reference| {
         if (!marked[@backingInt(reference.holder)]) try kept.append(arena, reference);
@@ -15,11 +17,9 @@ pub fn production(arena: Allocator, sources: *const Sources, items: *const Items
     return kept.items;
 }
 
-pub fn reachedOnlyFromTests(arena: Allocator, sources: *const Sources, items: *const Items.Items, refs: []const References.Reference) Allocator.Error![]bool {
-    const bodies = try Bodies.collect(arena, sources, items);
-    const named = try mark(arena, sources, items, &bodies);
+pub fn reachedOnlyFromTests(arena: Allocator, sources: *const Sources, items: *const Items.Items, bodies: *const Bodies, named: []const bool, refs: []const References.Reference) Allocator.Error![]bool {
     const only = try arena.dupe(bool, named);
-    const from_tests = try References.fromTests(arena, sources, items);
+    const from_tests = try References.fromTests(arena, sources, items, bodies);
     for (from_tests) |reference| only[@backingInt(reference.item)] = true;
     var changed = true;
     while (changed) {
@@ -33,7 +33,7 @@ pub fn reachedOnlyFromTests(arena: Allocator, sources: *const Sources, items: *c
     for (items.list, only, named) |item, *flag, testing_named| {
         if (!testing_named and !holdsCode(item.kind)) flag.* = false;
     }
-    const unresolved = try unresolvedMembers(arena, sources, &bodies, refs, from_tests);
+    const unresolved = try unresolvedMembers(arena, sources, bodies, refs, from_tests);
     changed = true;
     while (changed) {
         changed = false;
@@ -86,41 +86,37 @@ fn holdsCode(kind: Items.Kind) bool {
     };
 }
 
-fn namesStdTesting(ast: *const std.zig.Ast, items: *const Items.Items, bodies: *const Bodies, function: Items.Item, id: Items.ItemId) bool {
-    const aliased = fileAliasesTesting(ast, items, function);
-    var token = ast.firstToken(function.decl);
-    const last = ast.lastToken(function.decl);
-    while (token <= last) : (token += 1) {
-        if (ast.tokenTag(token) != .identifier or !std.mem.eql(u8, ast.tokenSlice(token), "testing")) continue;
-        if (bodies.holder(function.file, token) != id) continue;
-        if (token >= 2 and ast.tokenTag(token - 1) == .period) {
-            if (ast.tokenTag(token - 2) == .identifier and std.mem.eql(u8, ast.tokenSlice(token - 2), "std")) return true;
-            continue;
-        }
-        const declared = token + 1 <= last and ast.tokenTag(token + 1) == .colon;
-        const named = token >= 1 and (ast.tokenTag(token - 1) == .keyword_fn or ast.tokenTag(token - 1) == .keyword_const or ast.tokenTag(token - 1) == .keyword_var);
-        if (aliased and !declared and !named) return true;
-    }
-    return false;
-}
-
-fn fileAliasesTesting(ast: *const std.zig.Ast, items: *const Items.Items, function: Items.Item) bool {
-    const file_item = items.files[@backingInt(function.file)];
-    const found = Items.lookup(items, file_item, "testing") orelse return false;
-    const alias = items.get(found);
-    if (alias.kind != .alias) return false;
-    return std.mem.eql(u8, ast.getNodeSource(alias.alias_of orelse return false), "std.testing");
-}
-
-fn mark(arena: Allocator, sources: *const Sources, items: *const Items.Items, bodies: *const Bodies) Allocator.Error![]bool {
+pub fn direct(arena: Allocator, sources: *const Sources, items: *const Items.Items, bodies: *const Bodies) Allocator.Error![]const bool {
     const marked = try arena.alloc(bool, items.list.len);
-    for (items.list, marked, 0..) |item, *flag, index| {
-        flag.* = false;
-        if (item.kind != .function) continue;
-        const ast = &sources.files[@backingInt(item.file)].ast;
-        flag.* = namesStdTesting(ast, items, bodies, item, @fromBackingInt(@intCast(index)));
+    @memset(marked, false);
+    for (sources.files, 0..) |*file, i| {
+        const id: Sources.FileId = @fromBackingInt(@intCast(i));
+        const ast = &file.ast;
+        for (0..ast.nodes.len) |index| {
+            const node: Ast.Node.Index = @fromBackingInt(@intCast(index));
+            const token = syntax.calleeToken(ast, node) orelse continue;
+            if (!std.mem.eql(u8, ast.tokenSlice(token), "testing")) continue;
+            const holder = bodies.holder(id, token) orelse continue;
+            if (marked[@backingInt(holder)] or items.get(holder).kind != .function) continue;
+            const access = unalias(ast, items, bodies, id, node);
+            if (ast.nodeTag(access) != .field_access) continue;
+            const base, const field = ast.nodeData(access).node_and_token;
+            if (!std.mem.eql(u8, ast.tokenSlice(field), "testing")) continue;
+            const root = unalias(ast, items, bodies, id, base);
+            if (!syntax.isBuiltinNamed(ast, root, "@import")) continue;
+            const name = Imports.literalArgument(ast, root) orelse continue;
+            marked[@backingInt(holder)] = std.mem.eql(u8, name, "std");
+        }
     }
     return marked;
+}
+
+fn unalias(ast: *const Ast, items: *const Items.Items, bodies: *const Bodies, file: Sources.FileId, expression: Ast.Node.Index) Ast.Node.Index {
+    const node = syntax.ungroup(ast, expression);
+    if (ast.nodeTag(node) != .identifier) return node;
+    const token = ast.nodeMainToken(node);
+    const holder = bodies.holder(file, token) orelse return node;
+    return Names.aliasValue(items, ast, holder, token) orelse node;
 }
 
 const testing = std.testing;
@@ -137,8 +133,7 @@ fn leaks(arena: Allocator, user: []const u8) !usize {
         .{ .path = "src/q.zig", .text = q_text },
         .{ .path = "src/user.zig", .text = user },
     }, "src/main.zig");
-    const refs = try References.collect(arena, &loaded.sources, &loaded.items);
-    const kept = try production(arena, &loaded.sources, &loaded.items, refs);
+    const kept = try loaded.production(arena);
     var wrappers = try Wrappers.find(arena, &loaded.items, &loaded.sources, kept);
     const graph = try Graph.build(arena, &loaded.items, kept, &wrappers);
     return (try FieldLeak.check(arena, &loaded.sources, &loaded.items, kept, &graph, null)).len;

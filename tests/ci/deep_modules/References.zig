@@ -33,21 +33,20 @@ pub const Sets = enum { none, fixed, state };
 
 pub const Stats = struct { receivers: u32 = 0, typed: u32 = 0, found: u32 = 0 };
 
-pub fn collect(arena: Allocator, sources: *const Sources, items: *const Items.Items) Allocator.Error![]Reference {
+pub fn collect(arena: Allocator, sources: *const Sources, items: *const Items.Items, bodies: *const Bodies) Allocator.Error![]Reference {
     var stats: Stats = .{};
-    return collectWithStats(arena, sources, items, &stats);
+    return collectWithStats(arena, sources, items, bodies, &stats);
 }
 
-pub fn collectWithStats(arena: Allocator, sources: *const Sources, items: *const Items.Items, stats: *Stats) Allocator.Error![]Reference {
-    const bodies = try Bodies.collect(arena, sources, items);
-    const locals = try bindLocals(arena, sources, items, &bodies);
+pub fn collectWithStats(arena: Allocator, sources: *const Sources, items: *const Items.Items, bodies: *const Bodies, stats: *Stats) Allocator.Error![]Reference {
+    const locals = try bindLocals(arena, sources, items, bodies);
     var refs: std.ArrayList(Reference) = .empty;
     for (sources.files, 0..) |*file, i| {
         var pass: Pass = .{
             .arena = arena,
             .items = items,
             .sources = sources,
-            .bodies = &bodies,
+            .bodies = bodies,
             .locals = locals,
             .file = @fromBackingInt(@intCast(i)),
             .from = file.node,
@@ -59,8 +58,7 @@ pub fn collectWithStats(arena: Allocator, sources: *const Sources, items: *const
     return refs.items;
 }
 
-pub fn fromTests(arena: Allocator, sources: *const Sources, items: *const Items.Items) Allocator.Error![]Reference {
-    const bodies = try Bodies.collect(arena, sources, items);
+pub fn fromTests(arena: Allocator, sources: *const Sources, items: *const Items.Items, bodies: *const Bodies) Allocator.Error![]Reference {
     var refs: std.ArrayList(Reference) = .empty;
     var stats: Stats = .{};
     for (sources.files, bodies.tests, 0..) |*file, tests, i| {
@@ -84,7 +82,7 @@ pub fn fromTests(arena: Allocator, sources: *const Sources, items: *const Items.
             .arena = arena,
             .items = items,
             .sources = sources,
-            .bodies = &bodies,
+            .bodies = bodies,
             .locals = &.{},
             .file = file_id,
             .from = file.node,

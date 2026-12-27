@@ -2,10 +2,8 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Diagnostic = @import("Diagnostic.zig");
 const Fixture = @import("Fixture.zig");
-const References = @import("References.zig");
 const Setters = @import("Setters.zig");
 const Sources = @import("Sources.zig");
-const TestCode = @import("TestCode.zig");
 
 const testing = std.testing;
 
@@ -17,8 +15,7 @@ fn count(arena: Allocator, entries: []const Sources.Memory.Entry) !usize {
 
 fn checked(arena: Allocator, entries: []const Sources.Memory.Entry) ![]const Diagnostic.Diagnostic {
     const loaded = try Fixture.load(arena, entries, "src/main.zig");
-    const all = try References.collect(arena, &loaded.sources, &loaded.items);
-    const refs = try TestCode.production(arena, &loaded.sources, &loaded.items, all);
+    const refs = try loaded.production(arena);
     return Setters.check(arena, &loaded.sources, &loaded.items, refs, null, .state);
 }
 

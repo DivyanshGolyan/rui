@@ -1,5 +1,6 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const Bodies = @import("Bodies.zig");
 const Sources = @import("Sources.zig");
 const Items = @import("Items.zig");
 const Diagnostic = @import("Diagnostic.zig");
@@ -17,8 +18,10 @@ const TestCode = @import("TestCode.zig");
 const Wrappers = @import("Wrappers.zig");
 
 pub fn run(arena: Allocator, sources: *const Sources, items: *const Items.Items, roles: *const Roles.Roles, scope: ?Sources.NodeId) Allocator.Error![]Diagnostic.Diagnostic {
-    const all = try References.collect(arena, sources, items);
-    const refs = try TestCode.production(arena, sources, items, all);
+    const bodies = try Bodies.collect(arena, sources, items);
+    const direct = try TestCode.direct(arena, sources, items, &bodies);
+    const all = try References.collect(arena, sources, items, &bodies);
+    const refs = try TestCode.production(arena, direct, all);
     var wrappers = try Wrappers.find(arena, items, sources, refs);
     const graph = try Graph.build(arena, items, refs, &wrappers);
     var found: std.ArrayList(Diagnostic.Diagnostic) = .empty;
@@ -30,7 +33,8 @@ pub fn run(arena: Allocator, sources: *const Sources, items: *const Items.Items,
     try found.appendSlice(arena, try Shallow.check(arena, sources, items, refs, &graph, &wrappers, scope));
     try found.appendSlice(arena, try Shell.state(arena, sources, items, refs, roles, scope));
     try found.appendSlice(arena, try Shell.read(arena, sources, items, refs, roles, scope));
-    try found.appendSlice(arena, try ShellDecision.check(arena, sources, items, refs, try TestCode.reachedOnlyFromTests(arena, sources, items, all), scope, ShellDecision.most_decisions));
+    const only = try TestCode.reachedOnlyFromTests(arena, sources, items, &bodies, direct, all);
+    try found.appendSlice(arena, try ShellDecision.check(arena, sources, items, &bodies, refs, only, scope, ShellDecision.most_decisions));
     return sorted(arena, found.items);
 }
 

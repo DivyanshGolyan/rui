@@ -1,5 +1,8 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const Bodies = @import("Bodies.zig");
+const References = @import("References.zig");
+const TestCode = @import("TestCode.zig");
 const Items = @import("Items.zig");
 const Sources = @import("Sources.zig");
 const FileId = Sources.FileId;
@@ -8,6 +11,16 @@ const ItemId = Items.ItemId;
 pub const Loaded = struct {
     sources: Sources,
     items: Items.Items,
+    bodies: Bodies,
+
+    pub fn references(self: *const Loaded, arena: Allocator) ![]const References.Reference {
+        return References.collect(arena, &self.sources, &self.items, &self.bodies);
+    }
+
+    pub fn production(self: *const Loaded, arena: Allocator) ![]const References.Reference {
+        const direct = try TestCode.direct(arena, &self.sources, &self.items, &self.bodies);
+        return TestCode.production(arena, direct, try self.references(arena));
+    }
 
     pub fn file(self: *const Loaded, path: []const u8) FileId {
         return self.sources.findFile(path).?;
@@ -27,5 +40,5 @@ pub fn load(arena: Allocator, entries: []const Sources.Memory.Entry, root: []con
     var failure: Sources.Failure = .{};
     const sources = try Sources.load(arena, memory.reader(), root, &.{}, &failure);
     const items = try Items.collect(arena, &sources);
-    return .{ .sources = sources, .items = items };
+    return .{ .sources = sources, .items = items, .bodies = try Bodies.collect(arena, &sources, &items) };
 }

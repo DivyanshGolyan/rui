@@ -1,5 +1,6 @@
 const std = @import("std");
 const Ast = std.zig.Ast;
+const Imports = @import("Imports.zig");
 const Items = @import("Items.zig");
 const Sources = @import("Sources.zig");
 const syntax = @import("ItemSyntax.zig");
@@ -76,6 +77,23 @@ fn localAliasAt(items: *const Items.Items, file: FileId, use: Ast.TokenIndex, na
         if (best == null or alias.token > best.?.token) best = alias;
     }
     return best;
+}
+
+pub fn aliasValue(items: *const Items.Items, ast: *const Ast, holder: ItemId, token: Ast.TokenIndex) ?Ast.Node.Index {
+    const owner = items.get(holder);
+    const name = ast.tokenSlice(token);
+    if (localAliasAt(items, owner.file, token, name)) |alias| return alias.init;
+    const decl = lookupName(items, holder, name) orelse return null;
+    const value = items.get(decl).alias_of orelse return null;
+    if (owner.kind != .function) return value;
+    var buffer: [1]Ast.Node.Index = undefined;
+    const proto = ast.fullFnProto(&buffer, syntax.protoNode(ast, owner.decl)) orelse return null;
+    var params = proto.iterate(ast);
+    while (params.next()) |param| {
+        const declared = param.name_token orelse continue;
+        if (std.mem.eql(u8, ast.tokenSlice(declared), name)) return null;
+    }
+    return value;
 }
 
 pub fn resolveToLastAlias(items: *const Items.Items, sources: *const Sources, scope: ItemId, file: FileId, node: Ast.Node.Index) ?ItemId {
@@ -170,11 +188,8 @@ fn lookupName(items: *const Items.Items, scope: ItemId, name: []const u8) ?ItemI
 
 fn importedFile(items: *const Items.Items, sources: *const Sources, file: FileId, node: Ast.Node.Index) ?ItemId {
     const ast = &sources.files[@backingInt(file)].ast;
-    var buffer: [2]Ast.Node.Index = undefined;
-    const args = ast.builtinCallParams(&buffer, node) orelse return null;
-    if (args.len != 1 or ast.nodeTag(args[0]) != .string_literal) return null;
-    const literal = ast.tokenSlice(ast.nodeMainToken(args[0]));
-    const target = sources.importTarget(file, literal[1 .. literal.len - 1]) orelse return null;
+    const name = Imports.literalArgument(ast, node) orelse return null;
+    const target = sources.importTarget(file, name) orelse return null;
     return items.files[@backingInt(target)];
 }
 
