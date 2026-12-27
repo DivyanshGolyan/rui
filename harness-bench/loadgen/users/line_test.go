@@ -165,7 +165,6 @@ func closingLine(t *testing.T, agents ...int) (*line, net.Conn) {
 	conn, peer := net.Pipe()
 	t.Cleanup(func() { peer.Close() })
 	c := &line{conn: conn, opening: map[int]bool{}, opened: agents, pending: map[key]*waiting{}, wdone: make(chan struct{}), rdone: make(chan struct{})}
-	c.turns = map[key]turnState{}
 	c.cond = sync.NewCond(&c.mu)
 	return c, peer
 }
@@ -174,14 +173,14 @@ func TestSettlementDuringWriteFailure(t *testing.T) {
 	c, peer := closingLine(t, 0, 1, 2)
 	started, resume := make(chan struct{}), make(chan struct{})
 	got := make(chan Settlement, 4)
-	c.settled = func(s Settlement) {
+	settled := func(s Settlement) {
 		if s.Agent == 0 {
 			close(started)
 			<-resume
 		}
 		got <- s
 	}
-	go c.read()
+	go c.read(settled)
 	go c.write()
 	submitted := make(chan Outcome, 1)
 	submit := func(agent int) { c.Submit(agent, 0, "go", func(o Outcome) { submitted <- o }) }
@@ -215,7 +214,7 @@ func TestSettlementDuringWriteFailure(t *testing.T) {
 	close(got)
 	var agents []int
 	for s := range got {
-		if s.Err != "" && (s.Agent != 1 || !strings.Contains(s.Err, "never settled")) {
+		if s.Err != "" || s.At == 0 || s.Turn != 0 {
 			t.Errorf("unexpected settlement %+v", s)
 		}
 		agents = append(agents, s.Agent)
@@ -242,7 +241,7 @@ func TestCloseRequiresAllLinesWritten(t *testing.T) {
 				<-c.rdone
 				return n, err
 			}}
-			go c.read()
+			go c.read(nil)
 			go c.write()
 			done := make(chan error, 1)
 			go func() { done <- c.Close() }()
@@ -266,7 +265,7 @@ func TestCloseRequiresWriterToDrain(t *testing.T) {
 		close(timeout)
 		return conn.Write(p)
 	}}
-	go c.read()
+	go c.read(nil)
 	go c.write()
 	if err := c.closeWithTimeout(timeout); !errors.Is(err, os.ErrDeadlineExceeded) {
 		t.Errorf("Close with a blocked writer = %v, want deadline exceeded", err)
@@ -284,7 +283,7 @@ func TestCloseDrainsOpensInFlight(t *testing.T) {
 	const ready, inFlight = 2, 32
 	const admitted = ready + inFlight
 	c, peer := closingLine(t)
-	go c.read()
+	go c.read(nil)
 	go c.write()
 	opened := make(chan error, 1)
 	go func() { opened <- c.Open(0, admitted+1) }()
@@ -342,7 +341,7 @@ func TestCloseRequiresAnswersToIssuedOpens(t *testing.T) {
 	for _, peerExits := range []bool{false, true} {
 		t.Run(fmt.Sprintf("peerExits=%t", peerExits), func(t *testing.T) {
 			c, peer := closingLine(t, 0)
-			go c.read()
+			go c.read(nil)
 			go c.write()
 			opened := make(chan error, 1)
 			go func() { opened <- c.Open(1, 2) }()
@@ -535,6 +534,8 @@ func TestSettled(t *testing.T) {
 	}{
 		{"done", []string{accepted, done}, []string{""}},
 		{"a line of nearly 1 MiB", []string{accepted, long}, []string{""}},
+		{"failed without reason", []string{accepted, `{"type":"settled","agent":0,"turn":0,"status":"failed"}`},
+			[]string{"harness settled turn 0 of agent 0 as failed"}},
 		{"failed", []string{accepted, `{"type":"settled","agent":0,"turn":0,"status":"failed","reason":"boom"}`},
 			[]string{"harness settled turn 0 of agent 0 as failed: boom"}},
 		{"before accepted", []string{done}, []string{"harness settled turn 0 of agent 0 before accepting it"}},
@@ -590,6 +591,7 @@ func TestSettlementHistory(t *testing.T) {
 	}{
 		{"close", "", "", []int{0}},
 		{"earlier turn", `{"type":"settled","agent":0,"turn":0,"status":"done"}`, "settled turn 0 of agent 0 twice", []int{0, 1}},
+		{"negative turn", `{"type":"settled","agent":0,"turn":-1,"status":"done"}`, "turn -1 of agent 0, which was not submitted", []int{0, 1}},
 		{"future turn", `{"type":"settled","agent":0,"turn":65,"status":"done"}`, "turn 65 of agent 0, which was not submitted", []int{0, 1}},
 		{"failed", `{"type":"settled","agent":1,"turn":64,"status":"failed","reason":"offline"}`, "as failed: offline", []int{0}},
 		{"unknown", `{"type":"settled","agent":1,"turn":64,"status":"other"}`, `unknown status "other"`, []int{0}},

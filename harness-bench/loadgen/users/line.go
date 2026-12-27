@@ -33,25 +33,16 @@ func DialLine(socket string, settled func(Settlement)) (Client, error) {
 		conn:    conn,
 		opening: map[int]bool{},
 		pending: map[key]*waiting{},
-		settled: settled,
-		turns:   map[key]turnState{},
 		wdone:   make(chan struct{}),
 		rdone:   make(chan struct{}),
 	}
 	c.cond = sync.NewCond(&c.mu)
 	go c.write()
-	go c.read()
+	go c.read(settled)
 	return c, nil
 }
 
 type key struct{ agent, turn int }
-
-type turnState int
-
-const (
-	turnUnsettled turnState = iota + 1
-	turnSettled
-)
 
 type waiting struct {
 	out  Outcome
@@ -74,9 +65,6 @@ type line struct {
 	pending  map[key]*waiting
 	stopping bool
 	err      error
-
-	settled func(Settlement)
-	turns   map[key]turnState
 
 	wdone, rdone chan struct{}
 }
@@ -224,38 +212,52 @@ func (c *line) write() {
 	}
 }
 
-func (c *line) read() {
+type lineReader struct {
+	*line
+	settled        func(Settlement)
+	outstanding    map[key]bool
+	settledThrough map[int]int
+}
+
+func (c *line) read(settled func(Settlement)) {
 	defer close(c.rdone)
+	r := lineReader{
+		line:           c,
+		settled:        settled,
+		outstanding:    map[key]bool{},
+		settledThrough: map[int]int{},
+	}
+	reason := c.fail(r.receive())
+	for k := range r.outstanding {
+		settled(Settlement{Agent: k.agent, Turn: k.turn,
+			Err: fmt.Sprintf("turn %d of agent %d never settled: %v", k.turn, k.agent, reason)})
+	}
+}
+
+func (c *lineReader) receive() error {
 	sc := bufio.NewScanner(c.conn)
 	sc.Buffer(make([]byte, 0, 64<<10), maxLineBytes+1)
 	for sc.Scan() {
 		now := clock.Now()
 		var m message
 		if err := json.Unmarshal(sc.Bytes(), &m); err != nil {
-			c.fail(fmt.Errorf("harness sent a bad line: %w", err))
-			return
+			return fmt.Errorf("harness sent a bad line: %w", err)
 		}
 		if m.Type == "settled" && c.settled != nil {
-			err := c.settle(m, now)
-			if err != nil {
-				c.fail(err)
-				return
+			if err := c.settle(m, now); err != nil {
+				return err
 			}
-			continue
-		}
-		if err := c.answer(m, now); err != nil {
-			c.fail(err)
-			return
+		} else if err := c.answer(m, now); err != nil {
+			return err
 		}
 	}
-	err := sc.Err()
-	if err == nil {
-		err = errPeerClosed
+	if err := sc.Err(); err != nil {
+		return err
 	}
-	c.fail(err)
+	return errPeerClosed
 }
 
-func (c *line) answer(m message, now int64) error {
+func (c *lineReader) answer(m message, now int64) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	switch m.Type {
@@ -276,7 +278,7 @@ func (c *line) answer(m message, now int64) error {
 		if m.Type == "accepted" {
 			w.out.AcceptedNs = now
 			if c.settled != nil {
-				c.turns[k] = turnUnsettled
+				c.outstanding[k] = true
 			}
 		} else {
 			w.out.Err = m.Reason
@@ -291,28 +293,23 @@ func (c *line) answer(m message, now int64) error {
 	return nil
 }
 
-func (c *line) settle(m message, now int64) error {
+func (c *lineReader) settle(m message, now int64) error {
 	k := key{m.Agent, m.Turn}
-	s := Settlement{Agent: m.Agent, Turn: m.Turn, At: now}
-	c.mu.Lock()
-	_, submitting := c.pending[k]
-	state := c.turns[k]
 	var violation error
-	switch {
-	case submitting:
-		violation = fmt.Errorf("harness settled turn %d of agent %d before accepting it", m.Turn, m.Agent)
-	case state == turnSettled:
-		violation = fmt.Errorf("harness settled turn %d of agent %d twice", m.Turn, m.Agent)
-	case state != turnUnsettled:
-		violation = fmt.Errorf("harness settled turn %d of agent %d, which was not submitted", m.Turn, m.Agent)
-	case m.Status == "failed":
-		violation = fmt.Errorf("harness settled turn %d of agent %d as failed: %s", m.Turn, m.Agent, m.Reason)
-	case m.Status != "done":
-		violation = fmt.Errorf("harness settled turn %d of agent %d with unknown status %q", m.Turn, m.Agent, m.Status)
-	default:
-		c.turns[k] = turnSettled
+	if c.outstanding[k] {
+		delete(c.outstanding, k)
+		c.settledThrough[m.Agent] = m.Turn
+		switch m.Status {
+		case "done":
+		case "failed":
+			violation = fmt.Errorf("harness settled turn %d of agent %d as failed: %s", m.Turn, m.Agent, m.Reason)
+		default:
+			violation = fmt.Errorf("harness settled turn %d of agent %d with unknown status %q", m.Turn, m.Agent, m.Status)
+		}
+	} else {
+		violation = c.unexpectedSettlement(k)
 	}
-	c.mu.Unlock()
+	s := Settlement{Agent: m.Agent, Turn: m.Turn, At: now}
 	if violation != nil {
 		s.Err = violation.Error()
 	}
@@ -320,25 +317,27 @@ func (c *line) settle(m message, now int64) error {
 	return violation
 }
 
-func (c *line) fail(err error) {
-	for _, s := range c.close(err) {
-		c.settled(s)
+func (c *lineReader) unexpectedSettlement(k key) error {
+	c.mu.Lock()
+	_, submitting := c.pending[k]
+	c.mu.Unlock()
+	if submitting {
+		return fmt.Errorf("harness settled turn %d of agent %d before accepting it", k.turn, k.agent)
 	}
+	if last, ok := c.settledThrough[k.agent]; ok && k.turn >= 0 && k.turn <= last {
+		return fmt.Errorf("harness settled turn %d of agent %d twice", k.turn, k.agent)
+	}
+	return fmt.Errorf("harness settled turn %d of agent %d, which was not submitted", k.turn, k.agent)
 }
 
-func (c *line) close(err error) (lost []Settlement) {
+func (c *line) fail(err error) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.err != nil || (c.stopping && len(c.opening) == 0 && err == errPeerClosed) {
-		return nil
+	if c.err != nil {
+		return c.err
 	}
-	if !c.stopping {
-		for k, state := range c.turns {
-			if state == turnUnsettled {
-				lost = append(lost, Settlement{Agent: k.agent, Turn: k.turn,
-					Err: fmt.Sprintf("turn %d of agent %d never settled: %v", k.turn, k.agent, err)})
-			}
-		}
+	if c.stopping && len(c.opening) == 0 && err == errPeerClosed {
+		return err
 	}
 	c.err = err
 	c.queue = nil
@@ -349,5 +348,5 @@ func (c *line) close(err error) (lost []Settlement) {
 	}
 	c.cond.Broadcast()
 	c.conn.Close()
-	return lost
+	return err
 }
