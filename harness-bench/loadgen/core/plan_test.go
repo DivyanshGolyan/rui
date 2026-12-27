@@ -151,7 +151,10 @@ func TestLoadPlanRejects(t *testing.T) {
 
 		{"prompt missing on call 0", validHeader, lines(edit(row0, `"prompt":"p0",`, ``), row1, row2), "prompt is required on call 0"},
 		{"prompt empty on call 0", validHeader, lines(edit(row0, `"prompt":"p0"`, `"prompt":""`), row1, row2), "prompt is required on call 0"},
+		{"prompt only spaces and newlines", validHeader, lines(edit(row0, `"p0"`, `" \n "`), row1, row2), "prompt is required on call 0"},
 		{"prompt on call 1", validHeader, lines(row0, edit(row1, `"call":1,`, `"call":1,"prompt":"x",`), row2), "prompt is only allowed on call 0"},
+		{"duplicate after trimming", validHeader, lines(row0, row1, edit(row2, `"p1"`, `"p0 "`)), "duplicate prompt on agent 1 turn 0"},
+		{"duplicate first line", validHeader, lines(edit(row0, `"p0"`, `"p1  \nmore"`), row1, row2), "duplicate prompt on agent 1 turn 0"},
 		{"duplicate prompt", validHeader, lines(row0, row1, edit(row2, `"prompt":"p1"`, `"prompt":"p0"`)), "duplicate prompt on agent 1 turn 0"},
 
 		{"finish_ns and events_per_s", validHeader, lines(row0, edit(row1, `"events_per_s":5`, `"finish_ns":30,"events_per_s":5`), row2), "give finish_ns or events_per_s, not both"},
