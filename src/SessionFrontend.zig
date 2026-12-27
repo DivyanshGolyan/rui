@@ -5279,6 +5279,49 @@ test "Activity reveal publishes only installed targets and discards superseded r
     }
 }
 
+test "Activity reveal follows a merged predecessor but requires an exact hit to survive" {
+    for ([_]bool{ false, true }) |near| {
+        const fixture = try FeedFixture.create();
+        defer fixture.destroy();
+        const held = fixture.held;
+        const self = &held.self;
+        const first: feed_window.Key = .{ .position = 17 };
+        const last: feed_window.Key = .{ .position = 25 };
+        const target: feed_window.Key = if (near) .{ .position = 26 } else last;
+        self.revealActivity(target);
+        const job = self.freeze(.{ .reveal = .{ .key = (try self.nextRead(.allow_margin)).?.reveal } });
+        const step = "Received message\n";
+        try fixture.file.writePositionalAll(std.testing.io, step ++ step, 0);
+        job.result.page = if (near) .{ .direction = .backward, .kinds = .visible, .started_from = target, .from = target } else forward_page;
+        job.result.low = first;
+        job.result.high = last;
+        job.result.landed = last;
+        job.result.near = near;
+        for ([_]feed_window.Key{ first, last }, 0..) |key, i| {
+            job.result.rows[i] = .{ .key = key, .offset = i * step.len, .length = step.len, .tight = true, .joins_group = true, .steps = .single };
+        }
+        job.result.row_count = 2;
+        try self.launchWith(job, struct {
+            fn complete(_: *anyopaque, _: *Task) !void {}
+        }.complete);
+        try self.settleReader();
+        try std.testing.expectEqual(if (near) Landing.ready else Landing.unavailable, landing(self, .{ .position = target.position, .ordinal = 0 }));
+        if (!near) continue;
+        try std.testing.expectEqualDeep(feed_window.Window.Spot{ .key = first }, self.app_content.selectedSpot().?);
+        try std.testing.expect(try rowWith(held, "That item has no row in the chat") != null);
+        try fixture.longPage(.fill_above, 1);
+        try fixture.longPage(.fill_below, 27);
+        try std.testing.expect(try rowWith(held, "2 steps") != null);
+        try std.testing.expect(try rowWith(held, "entry 16 line") == null);
+        try held.keys("\x1b[5~");
+        try std.testing.expect(try rowWith(held, "entry 16 line") != null);
+        try held.keys("\x1b[6~");
+        try std.testing.expect(try rowWith(held, "2 steps") != null);
+        try std.testing.expect(try rowWith(held, "entry 16 line") == null);
+        try std.testing.expect(try rowWith(held, "entry 27 line") != null);
+    }
+}
+
 test "Activity reveal at the end fills the chat through resize without following" {
     const held = try HeldFrontend.create();
     defer held.destroy();
