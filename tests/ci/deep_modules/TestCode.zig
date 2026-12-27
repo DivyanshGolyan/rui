@@ -186,6 +186,62 @@ test "the testing alias follows the import through grouping" {
     try testing.expectEqual(@as(usize, 0), try leaks(a, header ++ "const testing = (std).testing;\n" ++ writer));
 }
 
+test "a member declaration does not use testing, but a field type or expression can" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const start = q_import ++ "const testing = @import(\"std\").testing;\npub fn run(x: *q.Q) !void {\n    const Stage = ";
+    const finish = ";\n    _ = Stage;\n    x.items = 1;\n}\n";
+    for ([_][]const u8{ "enum { testing, done }", "enum(u8) { testing = 1, done }", "union(enum) { testing, done: u8 }", "struct { testing: bool }" }) |decl| {
+        try testing.expectEqual(@as(usize, 1), try leaks(a, try std.mem.concat(a, u8, &.{ start, decl, finish })));
+    }
+    try testing.expectEqual(@as(usize, 0), try leaks(a, start ++ "struct { testing, u8 }" ++ finish));
+    try testing.expectEqual(@as(usize, 0), try leaks(a, start ++ "enum { testing, done };\n    try testing.expect(true)" ++ finish));
+}
+
+test "an import chain uses each alias's declaration scope" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const imported = q_import ++ "const lib = @import(\"std\");\n";
+    const use = "try std.testing.expect(true); x.items = 1; }\n";
+    try testing.expectEqual(@as(usize, 0), try leaks(a, imported ++ "const std = lib;\npub fn run(x: *q.Q, lib: anytype) !void { " ++ use));
+    try testing.expectEqual(@as(usize, 0), try leaks(a, imported ++ "pub fn run(x: *q.Q) !void { const inner = lib; { const std = (inner); " ++ use ++ "}\n"));
+    try testing.expectEqual(@as(usize, 1), try leaks(a, imported ++ "pub fn run(x: *q.Q, lib: anytype) !void { const std = lib; " ++ use));
+}
+
+test "cyclic aliases do not prove a testing import" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const writer = "pub fn run(x: *q.Q) void { _ = std.testing; x.items = 1; }\n";
+    try testing.expectEqual(@as(usize, 1), try leaks(a, q_import ++ "const std = std;\n" ++ writer));
+    try testing.expectEqual(@as(usize, 1), try leaks(a, q_import ++ "const std = lib;\nconst lib = std;\n" ++ writer));
+}
+
+test "an explicit type annotation preserves file and local testing imports" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const imported = "const std: type = @import(\"std\");\n";
+    const writer = "pub fn run(x: *q.Q) !void {\n";
+    const use = "try std.testing.expect(true); x.items = 1; }\n";
+    try testing.expectEqual(@as(usize, 0), try leaks(a, q_import ++ imported ++ writer ++ use));
+    try testing.expectEqual(@as(usize, 0), try leaks(a, q_import ++ writer ++ imported ++ use));
+    try testing.expectEqual(@as(usize, 0), try leaks(a, q_import ++ imported ++ "const lib: type = std; const testing: type = lib.testing;\n" ++ writer ++ "try testing.expect(true); x.items = 1; }\n"));
+}
+
+test "a data binding hides an outer testing import only in its scope" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const start = header ++ "pub fn run(x: *q.Q, data: Data) void {\n";
+    const finish = "x.items = 1; }\n";
+    try testing.expectEqual(@as(usize, 1), try leaks(a, start ++ "const std: Data = data; _ = std.testing; " ++ finish));
+    try testing.expectEqual(@as(usize, 1), try leaks(a, start ++ "const Box = struct { fn inspect(std: anytype) bool { return std.testing; } }; _ = Box; " ++ finish));
+    try testing.expectEqual(@as(usize, 0), try leaks(a, start ++ "{ const std: Data = data; _ = std; } _ = std.testing; " ++ finish));
+}
+
 test "a test declaration nested in a production function does not make it test code" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
