@@ -8,11 +8,12 @@ import { createServer as createSocketServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import { test, type TestContext } from "node:test";
+import { setImmediate as turn } from "node:timers/promises";
 
 import { Rui, RuiStartError, RuiStoreFailedError, RuiUnavailableError, type HostSettings, type ClientOptions, type ExitEvent } from "../src/index.ts";
 import { WIRE_VERSION } from "../src/transport.ts";
 import { INHERITED_ENVIRONMENT } from "../src/client.ts";
-import { fenceLine, info, openScripted } from "./scripted-host.ts";
+import { failureOf, fenceLine, info, openScripted } from "./scripted-host.ts";
 
 const binary = process.env.RUI_BINARY;
 const skip = binary ? false : "set RUI_BINARY to a built rui";
@@ -501,7 +502,7 @@ async function inheritedOutput(t: TestContext) {
 	return { hold: { kind: "hold_stdout", socket } as const, connected };
 }
 
-for (const when of ["before readiness", "after readiness"] as const) test(`close joins one exit after inherited stdout drains (${when})`, { timeout: 10_000 }, async (t) => {
+async function exitWithInheritedOutput(t: TestContext, when: "before readiness" | "after readiness") {
 	const children = observeChildren(t);
 	const { hold, connected } = await inheritedOutput(t);
 	const starting = when === "before readiness";
@@ -526,12 +527,69 @@ for (const when of ["before readiness", "after readiness"] as const) test(`close
 	child.kill("SIGTERM");
 	assert.deepEqual(await exited, [7, null]);
 	assert.deepEqual(observed, []);
+	return { rui, writer, stdout: child.stdout, observed };
+}
+
+for (const when of ["before readiness", "after readiness"] as const) {
+	test(`close joins one exit after inherited stdout drains (${when})`, { timeout: 10_000 }, async (t) => {
+		const { rui, writer, observed } = await exitWithInheritedOutput(t, when);
+		const closing = rui.close();
+		assert.equal(rui.close(), closing);
+		writer.end();
+		await closing;
+		assert.deepEqual(observed, ["stdout closed", { code: 7, signal: null, restarting: false }]);
+		assert.equal(rui.close(), closing);
+	});
+
+	test(`close keeps the inherited stdout deadline set at exit (${when})`, { timeout: 10_000 }, async (t) => {
+		const { rui, writer, stdout, observed } = await exitWithInheritedOutput(t, when);
+		t.mock.timers.tick(750);
+		const closing = rui.close();
+		await turn();
+		t.mock.timers.tick(249);
+		await turn();
+		assert.deepEqual(observed, []);
+		t.mock.timers.tick(1);
+		await turn();
+		assert.deepEqual(observed, [{ code: 7, signal: null, restarting: false }]);
+		await closing;
+		assert.equal(stdout.closed, false);
+		const drained = once(stdout, "close");
+		writer.end();
+		await drained;
+		assert.deepEqual(observed, [{ code: 7, signal: null, restarting: false }, "stdout closed"]);
+	});
+
+	test(`a final Store fence on inherited stdout reaches exit listeners during close (${when})`, { timeout: 10_000 }, async (t) => {
+		const { rui, writer, observed } = await exitWithInheritedOutput(t, when);
+		const atExit = new Promise<unknown>((resolve) => rui.once("exit", () => resolve(failureOf(info(rui)))));
+		const closing = rui.close();
+		writer.end(fenceLine.trimEnd());
+		await closing;
+		assert.deepEqual(observed, ["stdout closed", { code: 7, signal: null, restarting: false }]);
+		const failure = await atExit;
+		assert.ok(failure instanceof RuiStoreFailedError);
+		assert.ok(failure.cause instanceof RuiStartError);
+		assert.equal(failure.cause.code, "store_fenced");
+		assert.equal(await failureOf(info(rui)), failure);
+	});
+}
+
+test("a replacement's first Store fence on inherited stdout settles pending calls before close", { timeout: 10_000 }, async (t) => {
+	const { rui, writer, stdout } = await exitWithInheritedOutput(t, "before readiness");
+	const pending = failureOf(info(rui));
+	const received = once(stdout, "data");
+	writer.write(JSON.stringify({ rui_start_error: { code: "store_fenced", message: "first fence" } }) + "\n");
+	await received;
 	const closing = rui.close();
-	assert.equal(rui.close(), closing);
-	writer.end();
+	writer.end(fenceLine);
 	await closing;
-	assert.deepEqual(observed, ["stdout closed", { code: 7, signal: null, restarting: false }]);
-	assert.equal(rui.close(), closing);
+	const failure = await pending;
+	assert.ok(failure instanceof RuiStoreFailedError);
+	assert.ok(failure.cause instanceof RuiStartError);
+	assert.equal(failure.cause.code, "store_fenced");
+	assert.equal(failure.cause.message, "first fence");
+	assert.equal(await failureOf(info(rui)), failure);
 });
 
 test("close from a launch observer joins the replacement even before spawn returns", { timeout: 10_000 }, async (t) => {
