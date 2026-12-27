@@ -6,6 +6,7 @@ pub const Observation = struct {
     comparison: ?std.json.Value = null,
     workflow_rotation: usize = 0,
     workflow_pending: bool = false,
+    workflow_superseded: bool = false,
     terminal: bool = false,
     on_change: []const u8 = "",
     on_missing: []const u8 = "",
