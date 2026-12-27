@@ -2321,6 +2321,14 @@ pub const State = struct {
         return std.meta.eql(self.conversing, @as(?Reference, ref));
     }
 
+    fn displayedChat(self: *const State) ?Reference {
+        const origin = self.held_origin orelse return self.conversing;
+        return switch (origin) {
+            .chat => |ref| ref,
+            .prospect, .list => null,
+        };
+    }
+
     pub fn showsMarks(self: *const State) bool {
         return !self.publishing_chat and self.hasMarks();
     }
@@ -2380,7 +2388,10 @@ pub const State = struct {
     pub fn drawnMarkOrder(self: *const State, arena: Allocator) !?*const MarkOrder {
         if (!self.markable()) return null;
         const drawn = try arena.create(MarkOrder);
-        drawn.* = .{ .refs = try arena.dupe(Reference, self.ordered_refs.items), .anchor = self.multi.rangeAnchor(self.cursor.selected) };
+        drawn.* = .{
+            .refs = try arena.dupe(Reference, self.ordered_refs.items),
+            .anchor = if (self.publishing_chat) self.displayedChat() else self.multi.rangeAnchor(self.cursor.selected),
+        };
         return drawn;
     }
 
@@ -5712,7 +5723,7 @@ pub const Lines = struct {
     }
 
     fn namedSession(state: *const State) ?Reference {
-        if (state.held_origin != null) return displayedChat(state);
+        if (state.held_origin != null) return state.displayedChat();
         return state.conversing orelse switch (state.cursor.selected) {
             .session => |ref| ref,
             .none, .new_session, .sessions, .archived, .settings => null,
@@ -5931,16 +5942,8 @@ pub fn listLength(state: *const State) usize {
     return Lines.count(state);
 }
 
-fn displayedChat(state: *const State) ?Reference {
-    const origin = state.held_origin orelse return state.conversing;
-    return switch (origin) {
-        .chat => |ref| ref,
-        .prospect, .list => null,
-    };
-}
-
 fn rowOpen(state: *const State, row: *const Row) bool {
-    const ref = displayedChat(state) orelse return false;
+    const ref = state.displayedChat() orelse return false;
     return std.mem.eql(u8, &ref, &row.reference);
 }
 

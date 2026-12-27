@@ -985,7 +985,7 @@ fn appPresence(raw: *anyopaque, ctx: *vxfw.EventContext, over: bool) anyerror!vo
 
 fn appClick(raw: *anyopaque, ctx: *vxfw.EventContext, click: view.Click) anyerror!void {
     const self: *Self = @ptrCast(@alignCast(raw));
-    if (click.takesListFocus() and self.root.switching == null) _ = try self.root.focusList(ctx);
+    if (click.takesListFocus()) try self.root.pressList(ctx);
     if (click == .search) {
         const View = enum { search };
         switch (disclosure.press(View, if (self.search.presentation() != null) .search else null, .search)) {
