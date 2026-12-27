@@ -258,28 +258,33 @@ def compare(base: list, head: list, tolerance=TOLERANCE) -> Comparison:
     tolerance = Fraction(str(tolerance))
     rows = [[_per_call_values(r) for r in side] for side in (base, head)]
     keys = dict.fromkeys(key for side in rows for row in side for key in row)
-    width = max(26, max(map(len, keys)) + 1)
     duration = 'timed window' if mixed else f"{base[0]['turns']} turns"
     lines = [(f"{base[0]['engine']}, {base[0].get('profile', 'bench')} profile, "
               f"{base[0]['agents']} agents x {duration}, "
-             f"{len(base)} base and {len(head)} head runs (medians)"),
-             f"{'measure':<{width}}{'base':>10}{'head':>10}{'change':>9}"]
+              f"{len(base)} base and {len(head)} head runs (medians)")]
+    table = [("measure", "base", "head", "change", "")]
     regressed = []
     for key in keys:
         b, h = (statistics.median(row[key] for row in side) if all(key in row for row in side) else None
                 for side in rows)
-        if b is None or h is None:
-            values = ''.join(f"{float(value):>10g}" if value is not None else f"{'n/a':>10}" for value in (b, h))
-            lines.append(f"{key:<{width}}{values}{'n/a':>9}")
-            continue
-        delta = h - b
-        change = delta / b if b else 0.0
-        flag = ""
-        if not mixed and ((key in GATED and change > tolerance) or (key in COUNTED and delta > STATEMENT_SLACK)):
-            regressed.append(key)
-            flag = "  regressed"
-        target = f"  target {TARGET[key]:g}" if not mixed and key in TARGET else ""
-        lines.append(f"{key:<{width}}{float(b):>10g}{float(h):>10g}{float(change):>+8.1%}{flag}{target}")
+        percent = "n/a"
+        suffix = ""
+        if b is not None and h is not None:
+            delta = h - b
+            change = delta / b if b else 0.0
+            if not mixed and ((key in GATED and change > tolerance) or (key in COUNTED and delta > STATEMENT_SLACK)):
+                regressed.append(key)
+                suffix = "  regressed"
+            if not mixed and key in TARGET:
+                suffix += f"  target {TARGET[key]:g}"
+            percent = f"{float(change):+.1%}"
+        values = ["n/a" if value is None else f"{float(value):g}" for value in (b, h)]
+        table.append((key, *values, percent, suffix))
+
+    name_width, base_width, head_width, change_width = (
+        max(minimum, max(len(row[i]) for row in table)) for i, minimum in enumerate((25, 9, 9, 7)))
+    lines.extend(f"{name:<{name_width}}  {before:>{base_width}} {after:>{head_width}} {percent:>{change_width}}{suffix}"
+                 for name, before, after, percent, suffix in table)
     return Comparison(lines, regressed)
 
 
