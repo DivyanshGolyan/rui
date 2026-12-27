@@ -4,6 +4,7 @@ import io
 import json
 from pathlib import Path
 import runpy
+import sys
 import tempfile
 import types
 import unittest
@@ -14,6 +15,7 @@ SCRIPT = Path(__file__).parents[2] / '.claude/skills/verify-rui/scripts/verify-r
 
 class SeedFixtureTest(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.object(sys, 'argv', [str(SCRIPT), 'frames']))
         self.helper = runpy.run_path(str(SCRIPT))
 
     def test_seed_requires_the_expected_message_to_complete(self):
@@ -30,10 +32,10 @@ class SeedFixtureTest(unittest.TestCase):
                 run.rui_cmd = inspect
                 with patch.object(wait.__globals__['time'], 'sleep'), contextlib.redirect_stderr(io.StringIO()) as errors:
                     if outcome == 'completed':
-                        wait(run, 'key')
+                        wait(run, 'key', 'k7m2qx')
                     else:
                         with self.assertRaises(SystemExit):
-                            wait(run, 'key')
+                            wait(run, 'key', 'k7m2qx')
                         self.assertIn('key', errors.getvalue())
                         self.assertIn(outcome, errors.getvalue())
                 self.assertEqual(list(states), [])
@@ -394,7 +396,7 @@ class SeedFixtureTest(unittest.TestCase):
                         return types.SimpleNamespace(returncode=1 if case == 'recover-error' else 0, stderr='failed', stdout='')
                     observed = {'target': 'other' if case == 'wrong-target' else 'session1',
                                 'kind': 'message', 'state': 'completed'}
-                    return types.SimpleNamespace(returncode=0, stderr='', stdout=json.dumps({'observation': observed}))
+                    return types.SimpleNamespace(returncode=0, stderr='', stdout=json.dumps({'key': handle, 'observation': observed}))
                 run.rui_cmd = command
                 def suspension(_run, value):
                     self.assertFalse(value)
@@ -448,7 +450,7 @@ class SeedFixtureTest(unittest.TestCase):
                     self.assertIn(str(record_path), [str(arg) for arg in args])
                     return types.SimpleNamespace(returncode=0, stderr='', stdout='')
                 return types.SimpleNamespace(returncode=0, stderr='', stdout=json.dumps({
-                    'observation': {'target': 'session1', 'kind': 'message', 'state': 'completed'}}))
+                    'key': handle, 'observation': {'target': 'session1', 'kind': 'message', 'state': 'completed'}}))
             run.rui_cmd = command
             def suspension(_run, value):
                 self.assertFalse(value)
