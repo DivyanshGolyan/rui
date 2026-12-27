@@ -2387,17 +2387,22 @@ pub const JsonWorkState = struct {
         };
         const wire = try std.json.innerParse(Wire, allocator, source, options);
         const kind = wire.kind.value;
-        const present = [_]bool{ wire.due_at_ms.isPresent(), wire.cause.isPresent(), wire.attempt.isPresent(), wire.description.isPresent(), wire.running.isPresent(), wire.approvals.isPresent(), wire.code.isPresent(), wire.resets_at.isPresent() };
-        const owned: [present.len]bool = switch (kind) {
-            .retrying => .{ true, true, true, false, false, false, false, false },
-            .bash => .{ false, false, false, true, true, true, false, false },
-            .failed => .{ false, false, false, false, false, false, true, true },
-            .stopped => .{ false, true, false, false, false, false, false, false },
-            .idle, .pending, .working, .approval, .stopping, .finished => @splat(false),
-        };
-        if (!std.mem.eql(bool, &present, &owned)) return error.InvalidCharacter;
-        if (wire.compaction.isPresent() and kind != .working) return error.InvalidCharacter;
-        if (wire.call.isPresent() and kind != .bash) return error.InvalidCharacter;
+        const Field = std.meta.FieldEnum(Wire);
+        const Fields = std.enums.EnumSet(Field);
+        var present: Fields = .full;
+        inline for (comptime std.meta.fieldNames(Wire)) |name| {
+            const item = @field(wire, name);
+            if (comptime std.meta.hasFn(@TypeOf(item), "isPresent")) present.setPresent(@field(Field, name), item.isPresent());
+        }
+        inline for (protocol.WorkStateJson.openapi_shapes) |shape| {
+            const Variant = @import("command_reply.zig").Decoder(shape, .{});
+            const fields = comptime blk: {
+                var names: Fields = .empty;
+                for (std.meta.fieldNames(Variant.Value)) |name| names.insert(@field(Field, name));
+                break :blk names;
+            };
+            if (present.eql(fields) and Variant.acceptsTag(".kind", kind)) break;
+        } else return error.InvalidCharacter;
         const since = number(wire.since, false) catch return error.InvalidCharacter;
         const value: protocol.WorkState = switch (kind) {
             .working => .{ .working = .{ .since = since, .compaction = wire.compaction.value orelse false } },
@@ -2423,7 +2428,7 @@ pub const JsonWorkState = struct {
                 .since = since,
                 .cause = std.meta.stringToEnum(protocol.session_work.StopCause, wire.cause.value.?.slice()) orelse return error.InvalidCharacter,
             } },
-            inline .idle, .pending, .approval, .stopping, .finished => |tag| @unionInit(protocol.WorkState, @tagName(tag), .{ .since = since }),
+            inline else => |tag| @unionInit(protocol.WorkState, @tagName(tag), .{ .since = since }),
         };
         if (!value.valid()) return error.InvalidCharacter;
         return .{ .value = value };

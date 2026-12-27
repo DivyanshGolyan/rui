@@ -906,15 +906,6 @@ pub const Document = struct {
             return d.anyOf(&values);
         }
         if (T == protocol.HostedActionJson) return d.shapeSchema(T.head ++ .{BoundedListOf(protocol.AvailableTextJson, T.max_served, false)} ++ T.tail);
-        if (T == protocol.WorkStateJson) return d.anyOf(&.{
-            try d.shapeSchema(T.plain_shape),
-            try d.shapeSchema(T.compacting_shape),
-            try d.shapeSchema(T.retrying_shape),
-            try d.shapeSchema(T.bash_shape),
-            try d.shapeSchema(T.older_bash_shape),
-            try d.shapeSchema(T.failed_shape),
-            try d.shapeSchema(T.stopped_shape),
-        });
         if (T == protocol.MessageRecoveryJson) {
             const Calls = struct {
                 pub const is_list = true;
@@ -2571,6 +2562,66 @@ test "Host information has one schema with an omittable bounded diagnostic" {
     try std.testing.expect(digested_json.object.contains("settings_digest"));
     try digested_json.object.put(arena.allocator(), "settings_digest", .null);
     try std.testing.expect(!conforms(document.schemas, schema, digested_json));
+}
+
+test "work state schema and reader require exactly the fields of each variant" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var document: Document = .init(allocator);
+    const schema = try document.typeSchema(protocol.WorkStateJson);
+    const states = try std.json.parseFromSliceLeaky(Value, allocator,
+        \\[
+        \\  {"kind":"idle","since":"1"},
+        \\  {"kind":"pending","since":"2"},
+        \\  {"kind":"working","since":"3"},
+        \\  {"kind":"approval","since":"4"},
+        \\  {"kind":"stopping","since":"5"},
+        \\  {"kind":"finished","since":"6"},
+        \\  {"kind":"working","since":"7","compaction":true},
+        \\  {"kind":"retrying","since":"8","due_at_ms":"9000","cause":"busy","attempt":"1"},
+        \\  {"kind":"bash","since":"9","description":null,"running":"1","approvals":"0"},
+        \\  {"kind":"bash","since":"9","call":"0","description":"Build","running":"2","approvals":"1"},
+        \\  {"kind":"failed","since":"10","code":"busy","resets_at":null},
+        \\  {"kind":"failed","since":"11","code":"provider_quota","resets_at":"12"},
+        \\  {"kind":"stopped","since":"13","cause":"stop"}
+        \\]
+    , .{});
+    var fields: ObjectMap = .empty;
+    for (states.array.items) |state| {
+        const text = try std.json.Stringify.valueAlloc(allocator, state, .{});
+        errdefer std.debug.print("work state: {s}\n", .{text});
+        try std.testing.expect(conforms(document.schemas, schema, state));
+        const read = try std.json.parseFromSliceLeaky(protocol_reply.JsonWorkState, allocator, text, .{});
+        try std.testing.expectEqualStrings(text, try std.json.Stringify.valueAlloc(allocator, read, .{}));
+        for (state.object.keys(), state.object.values()) |name, value| try fields.put(allocator, name, value);
+    }
+    for ([_][]const u8{ "retrying", "bash", "failed", "stopped" }) |kind| {
+        const bare = try document.object(.{ .kind = Value{ .string = kind }, .since = Value{ .string = "1" } });
+        try rejectWorkState(&document, schema, bare);
+    }
+    for (states.array.items) |state| {
+        const kind = state.object.get("kind").?.string;
+        for (fields.keys(), fields.values()) |name, value| {
+            const optional = (std.mem.eql(u8, kind, "working") and std.mem.eql(u8, name, "compaction")) or
+                (std.mem.eql(u8, kind, "bash") and std.mem.eql(u8, name, "call"));
+            var changed: Value = .{ .object = try state.object.clone(allocator) };
+            if (!optional) {
+                if (!changed.object.orderedRemove(name)) try changed.object.put(allocator, name, value);
+                try rejectWorkState(&document, schema, changed);
+            }
+            if (state.object.contains(name) and (std.mem.eql(u8, name, "description") or std.mem.eql(u8, name, "resets_at"))) continue;
+            try changed.object.put(allocator, name, .null);
+            try rejectWorkState(&document, schema, changed);
+        }
+    }
+}
+
+fn rejectWorkState(document: *Document, schema: Value, state: Value) !void {
+    const text = try std.json.Stringify.valueAlloc(document.arena, state, .{});
+    errdefer std.debug.print("unexpected work state: {s}\n", .{text});
+    try std.testing.expect(std.meta.isError(std.json.parseFromSliceLeaky(protocol_reply.JsonWorkState, document.arena, text, .{})));
+    try std.testing.expect(!conforms(document.schemas, schema, state));
 }
 
 test "Message observation schema requires Host state and bounds recovery" {
