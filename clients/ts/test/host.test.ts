@@ -3,7 +3,7 @@ import { ChildProcess, execFileSync, spawn } from "node:child_process";
 import { channel } from "node:diagnostics_channel";
 import { once } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { createServer } from "node:http";
+import { ClientRequest, createServer } from "node:http";
 import { createServer as createSocketServer, Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
@@ -722,6 +722,82 @@ for (const source of ["process", "stdin"]) {
 		assert.equal(exits.length, 1);
 	});
 }
+
+async function droppedReplacementProbe(t: TestContext) {
+	const children = observeChildren(t);
+	const { rui, close } = await openScripted([], [{ kind: "drop_probe" }], [{ kind: "echo" }]);
+	t.after(close);
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const first = once(rui, "exit");
+	assert.ok(rui.pid);
+	process.kill(rui.pid, "SIGKILL");
+	await first;
+	const requests = channel("http.client.request.start");
+	const dropped = new Promise<Error>((resolve) => {
+		function observe(message: unknown) {
+			if (message && typeof message === "object" && "request" in message && message.request instanceof ClientRequest) {
+				requests.unsubscribe(observe);
+				message.request.once("error", resolve);
+			}
+		}
+		requests.subscribe(observe);
+		t.after(() => { requests.unsubscribe(observe); });
+	});
+	const waiting = failureOf(info(rui));
+	const exited = once(rui, "exit");
+	t.mock.timers.tick(500);
+	const cause = await dropped;
+	await turn();
+	const replacement = children[1];
+	assert.ok(replacement?.pid);
+	assert.equal(rui.pid, undefined);
+	return { rui, children, replacement, waiting, exited, cause };
+}
+
+test("a replacement that drops its probe can still report a final Store fence", { timeout: 10_000 }, async (t) => {
+	const { rui, replacement, waiting, exited } = await droppedReplacementProbe(t);
+	t.mock.timers.tick(14_999);
+	await turn();
+	replacement.kill("SIGUSR2");
+	const failure = await waiting;
+	assert.ok(failure instanceof RuiStoreFailedError);
+	assert.ok(failure.cause instanceof RuiStartError);
+	assert.equal(failure.cause.code, "store_fenced");
+	assert.deepEqual(await exited, [{ code: 1, signal: null, restarting: false }]);
+	assert.equal(await failureOf(info(rui)), failure);
+});
+
+test("a replacement that crashes during its probe fails waiting calls and the next Host serves later calls", { timeout: 10_000 }, async (t) => {
+	const { rui, children, replacement, waiting, exited, cause } = await droppedReplacementProbe(t);
+	replacement.kill("SIGTERM");
+	assert.deepEqual(await exited, [{ code: 9, signal: null, restarting: true }]);
+	const failure = await waiting;
+	assert.ok(failure instanceof RuiUnavailableError);
+	assert.ok(failure.cause instanceof RuiUnavailableError);
+	assert.equal(failure.cause.cause, cause);
+	const later = info(rui);
+	t.mock.timers.tick(1_000);
+	assert.equal(JSON.parse((await later).toString()).sentInstance, rui.hostInfo?.instance);
+	assert.equal(children.length, 3);
+	assert.ok(rui.pid);
+	assert.equal(rui.pid, children[2]?.pid);
+});
+
+test("a replacement still alive after a dropped probe is reaped at the shutdown deadline", { timeout: 10_000 }, async (t) => {
+	const { rui, replacement, waiting, exited, cause } = await droppedReplacementProbe(t);
+	t.mock.timers.tick(14_999);
+	await turn();
+	assert.equal(replacement.killed, false);
+	t.mock.timers.tick(1);
+	const failure = await waiting;
+	assert.ok(failure instanceof RuiUnavailableError);
+	assert.equal(failure.cause, cause);
+	assert.equal(replacement.signalCode, "SIGKILL");
+	assert.deepEqual(await exited, [{ code: null, signal: "SIGKILL", restarting: false }]);
+	const later = await failureOf(info(rui));
+	assert.ok(later instanceof RuiUnavailableError);
+	assert.equal(later.cause, cause);
+});
 
 function observeSocketAttempts(t: TestContext) {
 	const connections = channel("net.client.socket");
