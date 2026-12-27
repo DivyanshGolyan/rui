@@ -2266,7 +2266,7 @@ pub fn fenceForTesting(storage: *Store, err: anyerror) void {
 const growth = @import("work_meter.zig");
 pub const self_checks = @import("self_checks.zig");
 
-pub fn replay(engine: Engine, mixed: bool, n: usize, run: *const fn (bool, usize) anyerror!void) !void {
+pub fn replay(engine: Engine, mixed: bool, n: usize, cases: []const std.builtin.TestFn) !void {
     const helpers = @import("tests.zig");
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2336,5 +2336,8 @@ pub fn replay(engine: Engine, mixed: bool, n: usize, run: *const fn (bool, usize
         mysql_testing.neighbours = null;
         storage.close() catch unreachable;
     };
-    try run(mixed, n);
+    for (cases) |scenario| {
+        std.debug.print("CASE {d} {s} {s}\n", .{ n, if (mixed) "mixed" else "waiting", scenario.name });
+        try growth.measure(scenario.func);
+    }
 }

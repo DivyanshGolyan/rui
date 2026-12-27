@@ -239,6 +239,13 @@ pub fn configureTestSessionWithMode(
     key: []const u8,
     mode: []const u8,
 ) !protocol.Bounded(protocol.max_session_bytes) {
+    var command = try bashSessionConfiguration(key, mode);
+    const reply = try storage.configure(&command, .{});
+    try std.testing.expect(reply == .accepted);
+    return reply.accepted.session;
+}
+
+pub fn bashSessionConfiguration(key: []const u8, mode: []const u8) !wire_request.ConfigureCommand {
     var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
     const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
     var command = try completeConfiguration(key, "", workspace, "model-a");
@@ -246,9 +253,7 @@ pub fn configureTestSessionWithMode(
     command.configuration.tools = try .of(&.{"bash"});
     command.configuration.permission_mode.state = .value;
     try command.configuration.permission_mode.value.set(mode);
-    const reply = try storage.configure(&command, .{});
-    try std.testing.expect(reply == .accepted);
-    return reply.accepted.session;
+    return command;
 }
 
 pub fn proposeBash(storage: *Store, tmp: *std.testing.TmpDir, session: []const u8, arguments: []const u8) !u64 {
