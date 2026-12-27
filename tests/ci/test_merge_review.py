@@ -100,7 +100,7 @@ def pull_page(fields, pr, threads, changes=()):
         raise AssertionError("Invalid GitHub page size")
     after = re.search(r"\bafter\s*:\s*\$(\w+)", args)
     cursor = variables.get(after[1]) if after else None
-    start = int(cursor.removeprefix("cursor/")) if cursor else 0
+    start = int(re.fullmatch(r"cursor/(\d+)", cursor)[1]) if cursor else 0
     nodes = [dict(node) for node in threads[start:start + first]]
     end = start + len(nodes)
     page = {"totalCount": len(threads), "nodes": nodes}
@@ -118,7 +118,7 @@ def pull_page(fields, pr, threads, changes=()):
     events = []
     for event, when in reversed(changes):
         if event in requested:
-            timestamp = rf"\bon\s+{BASE_EVENTS[event]}\s*\{{[^}}]*\bcreatedAt\b"
+            timestamp = rf"\.\.\.\s*on\s+{BASE_EVENTS[event]}\s*\{{[^}}]*\bcreatedAt\b"
             events.append({"createdAt": when} if re.search(timestamp, query[timeline.end():]) else {})
             break
     pull = dict(pr, reviewThreads=page, timelineItems={"nodes": events})

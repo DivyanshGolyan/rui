@@ -135,15 +135,17 @@ class LandReviewedTest(unittest.TestCase):
             ("pr", "state", "CLOSED"), ("pr", "isDraft", True),
             ("pr", "timelineItems", {"nodes": [{"createdAt": "2026-11-25T09:55:00Z"}]}),
             ("threads", "totalCount", 202), ("threads", "nodes", []), ("node", "id", "1"),
-            ("node", "isResolved", 1), ("info", "hasNextPage", False), ("info", "endCursor", None),
-            ("info", "endCursor", "cursor/100"),
+            ("node", "id", ""), ("node", "isResolved", 1), ("info", "hasNextPage", False),
+            ("info", "hasNextPage", 1), ("info", "endCursor", None), ("info", "endCursor", "cursor/100"),
         ):
             with self.subTest(section=section, key=key, value=value):
+                self.thread_reads = 0
                 self.threads = [{"id": str(i), "isResolved": True} for i in range(1, 202)]
                 self.assertTrue(land_reviewed.attempt(broken, 7))
                 self.threads[0]["isResolved"] = False
                 with self.assertRaises((OSError, ValueError)):
                     open_pr.resolve(broken, REPO, self.pr, HEAD, ["1"])
+                self.assertEqual(self.thread_reads, 4)
 
     def test_resolving_first_still_waits_for_the_final_check_or_review(self):
         for pending in ("admission", "review"):

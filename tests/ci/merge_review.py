@@ -2,6 +2,8 @@
 import re
 import subprocess
 import sys
+from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 
 from conflict_alert import COMMIT, github, merge_pair, pages
@@ -9,12 +11,15 @@ from pr_overlap import pr_files
 from pr_timeline import MAINTAINERS, REPO, instant, review_outcomes
 from strict_paths import STORE_AND_MIGRATIONS, strict
 
+THREAD_PAGE_SIZE = 100
 CONTEXT = """
-query($owner:String!, $name:String!) {
+query($owner:String!, $name:String!, $cursor:String) {
   repository(owner:$owner, name:$name) {
-    pullRequest(number:NUMBER) {
+    pullRequest(number:%d) {
       state isDraft headRefOid baseRefName baseRefOid
-      reviewThreads(first:100) { totalCount nodes { id isResolved } }
+      reviewThreads(first:%d, after:$cursor) {
+        totalCount pageInfo { hasNextPage endCursor } nodes { id isResolved }
+      }
       timelineItems(last:1, itemTypes:[BASE_REF_CHANGED_EVENT, AUTOMATIC_BASE_CHANGE_SUCCEEDED_EVENT, BASE_REF_FORCE_PUSHED_EVENT]) {
         nodes {
           ... on BaseRefChangedEvent { createdAt }
@@ -159,13 +164,69 @@ def requested_on_base(comments, changed, answered):
     return False
 
 
-def pull_context(number, repo, api):
+@dataclass(frozen=True)
+class Pull:
+    state: str
+    draft: bool
+    head: str
+    base_name: str
+    base: str
+    base_changed: datetime | None
+
+
+class UnreadThreads(ValueError):
+    def __init__(self):
+        super().__init__("Could not confirm every thread on this PR.")
+
+
+def pull_state(pr):
+    events = pr["timelineItems"]["nodes"]
+    if (not isinstance(events, list) or len(events) > 1 or type(pr["isDraft"]) is not bool
+            or not isinstance(pr["baseRefName"], str) or not pr["baseRefName"]
+            or not full_id(pr["headRefOid"]) or not full_id(pr["baseRefOid"])):
+        raise ValueError("incomplete PR context")
+    return Pull(pr["state"], pr["isDraft"], pr["headRefOid"], pr["baseRefName"], pr["baseRefOid"],
+                instant(events[0]["createdAt"]) if events else None)
+
+
+def pull_context(number, repo, api) -> tuple[Pull, dict[str, bool]]:
     owner, name = repo.split("/")
-    query = CONTEXT.replace("NUMBER", str(int(number)))
-    result = api("POST", "graphql", [("query", query), ("owner", owner), ("name", name)])
-    if result.get("errors"):
-        raise ValueError("could not verify the current PR and its review threads")
-    return result["data"]["repository"]["pullRequest"]
+    query = CONTEXT % (int(number), THREAD_PAGE_SIZE)
+    fields = [("query", query), ("owner", owner), ("name", name)]
+    initial = None
+    cursor = None
+    cursors = set()
+    known = {}
+    while True:
+        result = api("POST", "graphql", fields + [("cursor", cursor)] if cursor else fields)
+        if result.get("errors"):
+            raise ValueError("could not verify the current PR and its review threads")
+        pr = result["data"]["repository"]["pullRequest"]
+        current = pull_state(pr)
+        page = pr["reviewThreads"]
+        total, nodes, info = page["totalCount"], page["nodes"], page["pageInfo"]
+        if initial is None:
+            initial = current, total
+        elif initial != (current, total):
+            raise ValueError("PR changed while reading review threads.")
+        if (type(total) is not int or not isinstance(nodes, list)
+                or len(nodes) != min(THREAD_PAGE_SIZE, total - len(known))):
+            raise UnreadThreads()
+        for node in nodes:
+            thread, resolved = node["id"], node["isResolved"]
+            if not isinstance(thread, str) or not thread or thread in known or type(resolved) is not bool:
+                raise UnreadThreads()
+            known[thread] = resolved
+        more = len(known) < total
+        if info["hasNextPage"] is not more:
+            raise UnreadThreads()
+        cursor = info["endCursor"]
+        if more or cursor is not None:
+            if not isinstance(cursor, str) or not cursor or cursor in cursors:
+                raise UnreadThreads()
+            cursors.add(cursor)
+        if not more:
+            return current, known
 
 
 def checked(number, repo, api, expected_head, merged):
@@ -177,21 +238,24 @@ def checked(number, repo, api, expected_head, merged):
     last = outcomes[-1]
     if not full_id(last["head"]):
         return f"PR #{number}'s review lacks a full commit ID."
-    pr = pull_context(number, repo, api)
-    if pr["state"] != "OPEN" or pr["isDraft"] is not False or pr["baseRefName"] != "main":
+    thread_refusal = f"PR #{number} has unresolved or unread review threads."
+    try:
+        pr, threads = pull_context(number, repo, api)
+    except UnreadThreads:
+        return thread_refusal
+    if pr.state != "OPEN" or pr.draft or pr.base_name != "main":
         return f"PR #{number} must be open and ready against main."
-    head, base = pr["headRefOid"], pr["baseRefOid"]
-    if not full_id(head) or not full_id(base) or (expected_head is not None and head != expected_head):
+    head, base = pr.head, pr.base
+    if expected_head is not None and head != expected_head:
         return f"PR #{number} no longer has the expected head or base."
-    threads = pr["reviewThreads"]
-    if len(threads["nodes"]) != threads["totalCount"] or any(t["isResolved"] is not True for t in threads["nodes"]):
-        return f"PR #{number} has unresolved or unread review threads."
+    if not all(threads.values()):
+        return thread_refusal
     if rerolled(outcomes[:-1], last, head):
         return f"PR #{number}: {REROLLED}"
     if last["source"] == "interim":
         if reason := reviewer_refusal(api, repo, number, outcomes[:-1], last, head, base):
             return reason
-    elif any(not requested_on_base(comments, instant(e["createdAt"]), instant(last["when"])) for e in pr["timelineItems"]["nodes"]):
+    elif pr.base_changed and not requested_on_base(comments, pr.base_changed, instant(last["when"])):
         return f"PR #{number}'s base changed. Request a fresh review on the current base."
     if not same_change(api, repo, last["head"], head, base, merged):
         return f"PR #{number}'s review does not cover {head[:10]}. Request a fresh review."

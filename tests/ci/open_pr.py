@@ -33,7 +33,7 @@ import git_command
 import trusted_main
 from conflict_alert import gh, github, pages
 from land_reviewed import missing_parents
-from merge_review import NEXT_STEP, READ_ERRORS, full_id, pull_context, record, reviewer_refusal, unresolved
+from merge_review import NEXT_STEP, READ_ERRORS, UnreadThreads, full_id, pull_context, record, reviewer_refusal, unresolved
 from pr_overlap import branch_changes, origin_repo, overlaps, report
 from pr_timeline import REASONS, WITHOUT_PART, repeated_findings
 from pr_shape import CLOSING, ready_refusal as shape_ready_refusal, screens_required, visible_lines
@@ -147,13 +147,11 @@ def land_clean(repo, pr, run=None, refuse=None):
 def resolve(api, repo, pr, head, ids):
     if not pr or pr["head"]["sha"] != head:
         raise ValueError("Resolve from the published head of this branch’s open PR.")
-    current = pull_context(pr["number"], repo, api)
-    if current["state"] != "OPEN" or current["headRefOid"] != head:
+    current, known = pull_context(pr["number"], repo, api)
+    if current.state != "OPEN" or current.head != head:
         raise ValueError("PR changed before resolving threads.")
-    threads = current["reviewThreads"]
-    known = {t["id"]: t["isResolved"] for t in threads["nodes"]}
-    if len(known) != threads["totalCount"] or not set(ids) <= known.keys():
-        raise ValueError("Could not confirm every thread on this PR.")
+    if not set(ids) <= known.keys():
+        raise UnreadThreads()
     query = """mutation($id:ID!) {
       resolveReviewThread(input:{threadId:$id}) { thread { id isResolved } }
     }"""
@@ -163,7 +161,7 @@ def resolve(api, repo, pr, head, ids):
         result = api("POST", "graphql", [("query", query), ("id", thread)])
         if result.get("errors") or result["data"]["resolveReviewThread"]["thread"] != {"id": thread, "isResolved": True}:
             raise ValueError(f"Could not confirm resolution of {thread}.")
-    if not current["isDraft"] and current["baseRefName"] == "main":
+    if not current.draft and current.base_name == "main":
         api("POST", f"repos/{repo}/actions/workflows/arm-reviewed.yml/dispatches", [("ref", "main")])
 
 
