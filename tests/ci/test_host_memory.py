@@ -10,7 +10,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
 
+import host_memory
 import loop_cost
 from host_memory import (COMPARABLE, FIXTURE_DESCRIPTORS, GATE_AGENTS, MIXED_BUDGET,
                          MIN_RAMP_RUNS, MIXED_ROW, PER_AGENT_BUDGET, RAMP_FROM, RAMP_RUNS, RAMP_TO, RUNS, Ramp, Readings,
@@ -195,6 +197,33 @@ class HeadlineTest(unittest.TestCase):
         agents, mb = found[0]
         self.assertIn(f"\nRun {agents} durable agents at once from your app in {mb} MB.\n", (root / "clients/ts/README.md").read_text())
         self.assertIn(f"The README says {agents} durable agents run at once in {mb} MB.", (root / "docs/memory.md").read_text())
+
+
+class HeldMeasurementTest(unittest.TestCase):
+    def test_received_requests_must_still_be_held(self):
+        for count in (RAMP_FROM, RAMP_TO):
+            with self.subTest(count=count):
+                received = frozenset((connection, 1) for connection in range(count))
+                live = set(received)
+                endpoint = SimpleNamespace(streams=received, held_posts=lambda: frozenset(live))
+                host_memory.held_exactly(endpoint, count)
+                live.remove((0, 1))
+                with self.assertRaises(AssertionError):
+                    host_memory.held_exactly(endpoint, count)
+
+    def test_the_same_model_listing_must_stay_open_through_sampling(self):
+        calls = {(0, 1)}
+        for before, after in ((set(), set()), (calls, set()), (calls, {(0, 3)}), (calls, {(1, 1)}), (calls, calls)):
+            with self.subTest(before=before, after=after):
+                live = set(before)
+                endpoint = SimpleNamespace(
+                    request_headers=[{b":path": b"/v1/models"}],
+                    held_listings=lambda path: frozenset(live) if path == b"/v1/models" else frozenset(),
+                )
+                expected = contextlib.nullcontext() if before and before == after else self.assertRaises(AssertionError)
+                with expected, host_memory.held_model_listing(endpoint):
+                    live.clear()
+                    live.update(after)
 
 
 class CleanRampTest(unittest.TestCase):

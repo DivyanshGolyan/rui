@@ -3,6 +3,7 @@ import os_semantics
 import socketserver
 import threading
 import time
+from dataclasses import dataclass
 from typing import NamedTuple
 
 import h2.config
@@ -23,6 +24,22 @@ class NamedAnswer(NamedTuple):
     request_id: str
 
 
+class Listing(NamedTuple):
+    headers: dict
+
+
+class WaitingPost(NamedTuple):
+    text: str
+
+
+@dataclass
+class Reply:
+    body: bytes
+    release: threading.Event | None = None
+    prefix: int = 0
+    sent: threading.Event | None = None
+
+
 class Endpoint(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
     daemon_threads = True
@@ -32,6 +49,7 @@ class Endpoint(socketserver.ThreadingTCPServer):
         self.tls = tls
         self.population = population
         self.connections = []
+        self._active = {}
         self.streams = []
         self.request_headers = []
         self.refuse_at = refuse_at
@@ -72,6 +90,18 @@ class Endpoint(socketserver.ThreadingTCPServer):
         self.isolation_release = threading.Event()
         self.ready = threading.Event()
         self.lock = threading.Lock()
+
+    def held_posts(self):
+        return self._held(lambda work: isinstance(work, WaitingPost) or (
+            isinstance(work, Reply) and work.release is not None))
+
+    def held_listings(self, path):
+        return self._held(lambda work: isinstance(work, Listing) and work.headers[b":path"] == path)
+
+    def _held(self, matches):
+        with self.lock:
+            return frozenset((connection, stream) for connection, requests in self._active.items()
+                             for stream, work in requests.items() if matches(work))
 
     def get_request(self):
         sock, address = super().get_request()
@@ -139,107 +169,60 @@ class StreamHandler(socketserver.BaseRequestHandler):
         if self.server.refuse_at == "headers" and not self.server.refused:
             conn.update_settings({h2.settings.SettingCodes.INITIAL_WINDOW_SIZE: 0})
         sock.sendall(conn.data_to_send())
-        bodies = {}
-        pending = []
-        outgoing_bodies = {}
-        held_bodies = {}
-        held_models = []
-        flow_bodies = {}
-        isolation_bodies = {}
-        flow_open = set()
-        get_headers = {}
-
-        def answer_models(stream_id):
-            headers = get_headers.pop(stream_id)
-            is_catalog = headers[b":path"] == b"/api.json"
-            with self.server.lock:
-                models = self.server.catalog if is_catalog else self.server.models
-                etag = self.server.catalog_etag if is_catalog else None
-            unchanged = etag is not None and headers.get(b"if-none-match") == etag.encode()
-            payload = b"" if unchanged else models if models is not None else b"{}"
-            status = "304" if unchanged else "200" if models is not None else "404"
-            if is_catalog:
-                with self.server.lock:
-                    self.server.catalog_responses.append({"headers": headers, "status": status, "etag": etag})
-            fields = [(":status", status), ("content-type", "application/json")]
-            if etag is not None:
-                fields.append(("etag", etag))
-            if not unchanged:
-                fields.append(("content-length", str(len(payload))))
-            conn.send_headers(stream_id, fields, end_stream=not payload)
-            if payload:
-                outgoing_bodies[stream_id] = payload
-        def listing_release(stream_id):
-            if get_headers[stream_id][b":path"] == b"/api.json" and self.server.catalog_release is not None:
-                return self.server.catalog_release
-            return self.server.models_release
-
+        streams: dict[int, bytearray | Listing | WaitingPost | Reply] = {}
         with self.server.lock:
+            connection = len(self.server.connections)
             self.server.connections.append(self.client_address)
+            self.server._active[connection] = streams
+        try:
+            self.exchange(conn, streams)
+        finally:
+            with self.server.lock:
+                del self.server._active[connection]
+
+    def exchange(self, conn, streams):
+        sock = self.request
+        arrivals = 0
+        isolation_target = None
+        polling = False
+
+        def queue_reply(stream, reply):
+            with self.server.lock:
+                streams[stream] = reply
+
         while True:
             read = fixture_socket.read_once(sock)
-            if read.kind == fixture_socket.CLOSED:
+            if read.kind == fixture_socket.CLOSED or (read.kind == fixture_socket.TIMEOUT and not polling):
                 return
-            if read.kind == fixture_socket.TIMEOUT:
-                if not held_bodies and not held_models and not flow_bodies and not isolation_bodies:
-                    return
-                data = None
-            elif read.kind == fixture_socket.RETRY:
-                data = None
-            else:
-                data = read.data
-            for stream_id in held_models[:]:
-                release = listing_release(stream_id)
-                if release is None or release.is_set():
-                    held_models.remove(stream_id)
-                    answer_models(stream_id)
-            if not held_models and not held_bodies and not isolation_bodies and not flow_bodies:
-                sock.settimeout(45)
-            if held_bodies and self.server.release.is_set():
-                outgoing_bodies.update(held_bodies)
-                held_bodies.clear()
-                sock.settimeout(45)
-            if isolation_bodies and self.server.isolation_release.is_set():
-                outgoing_bodies.update(isolation_bodies)
-                isolation_bodies.clear()
-                sock.settimeout(45)
-            if flow_bodies and self.server.flow_release.is_set():
-                outgoing_bodies.update(flow_bodies)
-                flow_open.update(flow_bodies)
-                flow_bodies.clear()
-                conn.ping(b"rui-flow")
-                sock.settimeout(45)
-            for event in conn.receive_data(data) if data else ():
+            events = conn.receive_data(read.data) if read.data else ()
+            terminated = any(isinstance(event, h2.events.ConnectionTerminated) for event in events)
+            resets = {event.stream_id for event in events if isinstance(event, h2.events.StreamReset)}
+            for event in events:
                 if isinstance(event, h2.events.RequestReceived):
-                    assert event.stream_id not in bodies
+                    headers = dict(event.headers)
                     with self.server.lock:
-                        self.server.request_headers.append(dict(event.headers))
+                        self.server.request_headers.append(headers)
                         refuse = self.server.refuse_at == "headers" and not self.server.refused
                         if refuse:
                             self.server.refused = True
                             self.server.streams.append((self.client_address, event.stream_id, None, b""))
-                    if refuse:
-                        conn.reset_stream(event.stream_id, error_code=h2.errors.ErrorCodes.REFUSED_STREAM)
+                        elif headers[b":method"] != b"GET":
+                            streams[event.stream_id] = bytearray()
+                        elif not terminated and event.stream_id not in resets:
+                            streams[event.stream_id] = Listing(headers)
+                    if refuse and not terminated:
+                        if event.stream_id not in resets:
+                            conn.reset_stream(event.stream_id, error_code=h2.errors.ErrorCodes.REFUSED_STREAM)
                         conn.update_settings({h2.settings.SettingCodes.INITIAL_WINDOW_SIZE: 65535})
-                        continue
-                    if dict(event.headers)[b":method"] == b"GET":
-                        get_headers[event.stream_id] = dict(event.headers)
-                        release = listing_release(event.stream_id)
-                        if release is not None and not release.is_set():
-                            held_models.append(event.stream_id)
-                            sock.settimeout(0.05)
-                        else:
-                            answer_models(event.stream_id)
-                        continue
-                    bodies[event.stream_id] = bytearray()
                 elif isinstance(event, h2.events.DataReceived):
-                    if event.stream_id in bodies:
-                        bodies[event.stream_id].extend(event.data)
-                    conn.acknowledge_received_data(event.flow_controlled_length, event.stream_id)
+                    if isinstance(streams.get(event.stream_id), bytearray):
+                        streams[event.stream_id].extend(event.data)
+                    if not terminated:
+                        conn.acknowledge_received_data(event.flow_controlled_length, event.stream_id)
                 elif isinstance(event, h2.events.StreamEnded):
-                    if event.stream_id not in bodies:
+                    if not isinstance(streams.get(event.stream_id), bytearray):
                         continue
-                    body = bytes(bodies.pop(event.stream_id))
+                    body = bytes(streams[event.stream_id])
                     request = json.loads(body)
                     text = next(
                         item["content"][0]["text"]
@@ -247,6 +230,8 @@ class StreamHandler(socketserver.BaseRequestHandler):
                         if item.get("role") == "user"
                     )
                     with self.server.lock:
+                        if not terminated and event.stream_id not in resets:
+                            streams[event.stream_id] = WaitingPost(text)
                         self.server.streams.append((self.client_address, event.stream_id, text, body))
                         self.server.stream_ids[text] = event.stream_id
                         if self.server.sse:
@@ -265,8 +250,14 @@ class StreamHandler(socketserver.BaseRequestHandler):
                         if refuse:
                             self.server.refused = True
                         dead = self.server.dead_reuse and len(self.server.streams) == 2
+                    if terminated:
+                        continue
                     if dead:
                         return
+                    if event.stream_id in resets and (
+                        self.server.script is not None or refuse or self.server.early_protocol_error or self.server.eager_sse
+                    ):
+                        continue
                     if self.server.script is not None:
                         payload = self.server.script(request, event.stream_id)
                         status, content_type, headers = "200", "text/event-stream", self.server.script_headers
@@ -280,10 +271,12 @@ class StreamHandler(socketserver.BaseRequestHandler):
                                 (":status", status), ("content-type", content_type),
                                 ("content-length", str(len(payload))), *headers,
                             ])
-                            outgoing_bodies[event.stream_id] = payload
+                            queue_reply(event.stream_id, Reply(payload))
                         continue
                     if refuse:
                         conn.reset_stream(event.stream_id, error_code=h2.errors.ErrorCodes.REFUSED_STREAM)
+                        with self.server.lock:
+                            del streams[event.stream_id]
                         continue
                     if self.server.early_protocol_error:
                         sock.sendall(b"\x00\x00\x01\x00\x00\x00\x00\x00\x00x")
@@ -297,115 +290,160 @@ class StreamHandler(socketserver.BaseRequestHandler):
                             (":status", "200"), ("content-type", "text/event-stream"),
                             ("content-length", str(len(payload))),
                         ])
-                        outgoing_bodies[event.stream_id] = payload
+                        queue_reply(event.stream_id, Reply(payload))
                         if len(self.server.streams) == self.server.population:
                             self.server.ready.set()
                         continue
-                    pending.append(event.stream_id)
-                    if len(pending) == self.server.population:
-                        self.server.ready.set()
-                        with self.server.lock:
-                            drop = self.server.drop_once and not self.server.dropped
-                            if drop:
-                                self.server.dropped = True
+                    arrivals += 1
+                    if arrivals != self.server.population:
+                        continue
+                    arrivals = 0
+                    self.server.ready.set()
+                    with self.server.lock:
+                        drop = self.server.drop_once and not self.server.dropped
                         if drop:
-                            return
+                            self.server.dropped = True
+                    if drop:
+                        return
+                    cohort = [(stream, post.text) for stream, post in streams.items()
+                              if isinstance(post, WaitingPost) and stream not in resets]
+                    for index, (stream, text) in enumerate(cohort):
                         if self.server.isolation:
-                            target = self.server.stream_ids["isolation-target"]
-                            sibling = self.server.stream_ids["isolation-sibling"]
-                            conn.send_headers(target, [(":status", "200"), ("content-type", "text/event-stream")])
-                            conn.send_headers(sibling, [(":status", "200"), ("content-type", "text/event-stream")])
-                            if self.server.isolation == "capture":
-                                payload, _, _ = dispatch.sse_answer("large", "reasoning-large", "message-large", "L" * 40_000)
-                                outgoing_bodies[target] = payload
-                            pending.clear()
-                            continue
-                        for stream in pending:
-                            if self.server.sse:
-                                text = next(
-                                    text for address, stream_id, text, _ in self.server.streams
-                                    if (address, stream_id) == (self.client_address, stream)
+                            conn.send_headers(stream, [(":status", "200"), ("content-type", "text/event-stream")])
+                            if text == "isolation-target":
+                                isolation_target = stream
+                                payload = b""
+                                if self.server.isolation == "capture":
+                                    payload, _, _ = dispatch.sse_answer("large", "reasoning-large", "message-large", "L" * 40_000)
+                                queue_reply(stream, Reply(payload))
+                            else:
+                                payload, _, _ = dispatch.sse_answer(
+                                    "sibling", "reasoning-sibling", "message-sibling", "unaffected sibling",
                                 )
-                                if self.server.observed_shape:
-                                    payload, answer = observed_shape_sse(stream, text)
-                                    assert answer.encode() == self.server.answers[text]
-                                    assert_observed_shape_work(payload)
-                                else:
-                                    payload, _, _ = dispatch.sse_answer(
-                                        f"response-{stream}", f"reasoning-{stream}",
-                                        f"message-{stream}", self.server.answers[text].decode(),
-                                    )
-                                with self.server.lock:
-                                    self.server.offered_bytes += len(payload)
-                                conn.send_headers(stream, [
-                                    (":status", "200"), ("content-type", "text/event-stream"),
-                                    ("content-length", str(len(payload))),
-                                ])
-                                if self.server.flow_probe and text == "flow":
-                                    flow_bodies[stream] = payload
-                                    sock.settimeout(0.05)
-                                    continue
-                                if self.server.release is not None and not self.server.release.is_set():
-                                    sent = min(self.server.held_bytes, len(payload) - 1)
-                                    with self.server.lock:
-                                        self.server.held_prefix_bytes += sent
-                                        self.server.held_prefixes[text] = sent
-                                    outgoing_bodies[stream] = payload[:sent]
-                                    held_bodies[stream] = payload[sent:]
-                                    continue
-                                outgoing_bodies[stream] = payload
-                                continue
+                                queue_reply(stream, Reply(payload, self.server.isolation_release))
+                        elif self.server.sse:
+                            queue_reply(stream, self.answer_sse(conn, stream, text))
+                        else:
                             headers = [
                                 (":status", "422"),
                                 ("content-length", "3"),
                                 ("x-request-id", f"fixture-{stream}"),
                             ]
-                            if self.server.bad_header and stream == pending[0]:
+                            if self.server.bad_header and index == 0:
                                 headers.append(("x-request-id", "contradictory"))
                             conn.send_headers(stream, headers)
-                            conn.send_data(stream, b"bad", end_stream=True)
-                        pending.clear()
+                            queue_reply(stream, Reply(b"bad"))
                 elif isinstance(event, h2.events.PingAckReceived):
                     if event.ping_data == b"rui-flow":
                         self.server.flow_ping_acked.set()
                 elif isinstance(event, h2.events.StreamReset):
                     with self.server.lock:
+                        streams.pop(event.stream_id, None)
                         self.server.resets.append(event.stream_id)
-                    outgoing_bodies.pop(event.stream_id, None)
-                    held_bodies.pop(event.stream_id, None)
-                    if event.stream_id in held_models:
-                        held_models.remove(event.stream_id)
-                    if self.server.isolation and event.stream_id == self.server.stream_ids["isolation-target"]:
-                        payload, _, _ = dispatch.sse_answer(
-                            "sibling", "reasoning-sibling", "message-sibling", "unaffected sibling",
-                        )
-                        isolation_bodies[self.server.stream_ids["isolation-sibling"]] = payload
-                        sock.settimeout(0.05)
-            for stream, body in list(outgoing_bodies.items()):
-                while body:
-                    credit = min(conn.local_flow_control_window(stream), conn.max_outbound_frame_size, len(body))
-                    if not credit:
-                        break
-                    hold_target_open = stream in held_bodies or (
-                        self.server.isolation == "capture" and
-                        stream == self.server.stream_ids["isolation-target"])
-                    conn.send_data(stream, body[:credit], end_stream=credit == len(body) and not hold_target_open)
-                    body = body[credit:]
-                if not body:
-                    del outgoing_bodies[stream]
+
+            if terminated:
+                return
+            polling = self.flush(conn, streams, isolation_target)
+            sock.settimeout(0.05 if polling else 45)
+
+    def answer_models(self, conn, stream_id, headers):
+        is_catalog = headers[b":path"] == b"/api.json"
+        with self.server.lock:
+            models = self.server.catalog if is_catalog else self.server.models
+            etag = self.server.catalog_etag if is_catalog else None
+        unchanged = etag is not None and headers.get(b"if-none-match") == etag.encode()
+        payload = b"" if unchanged else models if models is not None else b"{}"
+        status = "304" if unchanged else "200" if models is not None else "404"
+        if is_catalog:
+            with self.server.lock:
+                self.server.catalog_responses.append({"headers": headers, "status": status, "etag": etag})
+        fields = [(":status", status), ("content-type", "application/json")]
+        if etag is not None:
+            fields.append(("etag", etag))
+        if not unchanged:
+            fields.append(("content-length", str(len(payload))))
+        conn.send_headers(stream_id, fields, end_stream=not payload)
+        return Reply(payload)
+
+    def answer_sse(self, conn, stream, text):
+        if self.server.observed_shape:
+            payload, answer = observed_shape_sse(stream, text)
+            assert answer.encode() == self.server.answers[text]
+            assert_observed_shape_work(payload)
+        else:
+            payload, _, _ = dispatch.sse_answer(
+                f"response-{stream}", f"reasoning-{stream}",
+                f"message-{stream}", self.server.answers[text].decode(),
+            )
+        with self.server.lock:
+            self.server.offered_bytes += len(payload)
+        conn.send_headers(stream, [
+            (":status", "200"), ("content-type", "text/event-stream"),
+            ("content-length", str(len(payload))),
+        ])
+        if self.server.flow_probe and text == "flow":
+            return Reply(payload, self.server.flow_release, sent=self.server.flow_body_sent)
+        if self.server.release is not None and not self.server.release.is_set():
+            prefix = min(self.server.held_bytes, len(payload) - 1)
+            with self.server.lock:
+                self.server.held_prefix_bytes += prefix
+                self.server.held_prefixes[text] = prefix
+            return Reply(payload, self.server.release, prefix)
+        return Reply(payload)
+
+    def flush(self, conn, streams, isolation_target):
+        polling = held = blocked = False
+        completed = []
+        for stream, work in list(streams.items()):
+            if isinstance(work, Listing):
+                release = self.server.models_release
+                if work.headers[b":path"] == b"/api.json" and self.server.catalog_release is not None:
+                    release = self.server.catalog_release
+                if release is not None and not release.is_set():
+                    polling = True
+                    continue
+                work = self.answer_models(conn, stream, work.headers)
+                with self.server.lock:
+                    streams[stream] = work
+            if not isinstance(work, Reply):
+                continue
+            if work.release is not None:
+                if work.release is self.server.isolation_release and isolation_target in streams:
+                    continue
+                if work.release.is_set():
+                    if work.release is self.server.flow_release:
+                        conn.ping(b"rui-flow")
+                    with self.server.lock:
+                        work.release = None
                 else:
-                    outgoing_bodies[stream] = body
-            for stream in [stream for stream in flow_open if stream not in outgoing_bodies]:
-                flow_open.discard(stream)
-                self.server.flow_body_sent.set()
-            outgoing = conn.data_to_send()
-            if outgoing:
-                sock.sendall(outgoing)
-            if self.server.isolation and not pending and len(self.server.stream_ids) == 2:
-                self.server.ready.set()
-            if held_bodies and not outgoing_bodies:
-                self.server.held.set()
-                sock.settimeout(0.05)
+                    polling = True
+                    held = held or work.release is self.server.release
+            available = work.prefix if work.release is not None else len(work.body)
+            while available:
+                credit = min(conn.local_flow_control_window(stream), conn.max_outbound_frame_size, available)
+                if credit <= 0:
+                    blocked = True
+                    break
+                end = credit == len(work.body) and stream != isolation_target
+                conn.send_data(stream, work.body[:credit], end_stream=end)
+                work.body = work.body[credit:]
+                available -= credit
+                if end and work.sent is not None:
+                    completed.append(work.sent)
+            if work.release is not None:
+                work.prefix = available
+            if not work.body and stream != isolation_target:
+                with self.server.lock:
+                    del streams[stream]
+        outgoing = conn.data_to_send()
+        if outgoing:
+            self.request.settimeout(45)
+            self.request.sendall(outgoing)
+            for signal in completed:
+                signal.set()
+        if held and not blocked:
+            self.server.held.set()
+        return polling
 
 
 def closed_host_request(socket_path, store, kind, *, timeout=15, deadline=None, environment=b"", profile=None, **fields):
