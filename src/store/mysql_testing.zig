@@ -1188,9 +1188,7 @@ test "a live open waits for each lane lock its dead Host's connection still hold
     try storage.close();
     mutex.lockUncancelable(std.testing.io);
     defer mutex.unlock(std.testing.io);
-    try connectLane(&second_follower_connection, name);
-    defer mysql_open.closeOwned(&second_follower_connection);
-    var dying: DyingHolder = .{ .connection = &second_follower_connection, .name = name, .lane = 0 };
+    var dying: DyingHolder = .{ .connection = try connection(), .name = name, .lane = 0 };
     try dying.hold();
     const primary = primary: {
         const releasing = try std.Thread.spawn(.{}, DyingHolder.releaseToWaiter, .{&dying});
