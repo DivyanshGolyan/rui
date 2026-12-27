@@ -5360,14 +5360,19 @@ fn sui4NestedKeys() !void {
 
 const Wheel = struct {
     fn scroll(rig: *Rig, button: @FieldType(vaxis.Mouse, "button"), presses: usize) !void {
+        try Wheel.turn(rig, button, presses, 4);
+        var drawn = try rig.shown(80, 12);
+        drawn.deinit();
+    }
+
+    fn turn(rig: *Rig, button: @FieldType(vaxis.Mouse, "button"), presses: usize, row: i16) !void {
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         const draw: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 80, .height = 12 }, .cell_size = .{} };
         const root = rig.overview.root.widget();
         const frame = try root.draw(draw);
         var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
-        for (0..presses) |_| try app_events.mouse(&ctx, frame, .{ .col = 4, .row = 4, .button = button, .type = .press, .mods = .{} });
-        _ = try root.draw(draw);
+        for (0..presses) |_| try app_events.mouse(&ctx, frame, .{ .col = 4, .row = row, .button = button, .type = .press, .mods = .{} });
     }
 
     fn deliverTick(rig: *Rig) !void {
@@ -5387,7 +5392,7 @@ const Wheel = struct {
 
     fn list(_: *Self, _: client.Requests, cursor: protocol_reply.SessionListCursor, _: protocol.SessionArchiveFilter, page: *protocol_reply.SessionListPage) !?protocol_reply.ReadFailure {
         if (cursor.before == 0) Seen.now.lists += 1;
-        const total = view.max_rows + 8;
+        const total = Seen.now.listed;
         const end = @min(cursor.before + view.max_page_rows, total);
         page.* = .{ .since = .{ .instance = @splat(1), .generation = Seen.now.lists }, .count = end - cursor.before, .delta = .full, .next = if (end == total) null else .{ .before = end } };
         for (page.rows[0..page.count], cursor.before..) |*row, at| row.* = try chat(at, page.since);
@@ -5425,6 +5430,7 @@ test "Overview wheel pages both ways with the highlight still at the first chat"
         var cancellation: client.Cancellation = .{};
         const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, ops, &cancellation);
         defer rig.close();
+        Seen.now.listed = view.max_rows + 8;
         _ = try rig.overview.event(.{ .tick = test_now_s * 1000 });
         if (early) {
             try rig.untilListQueued();
@@ -5460,6 +5466,48 @@ test "Overview wheel pages both ways with the highlight still at the first chat"
     }
 }
 
+test "Overview wheel settles after each page with a distant highlight" {
+    try wheelRoundTrip(false);
+}
+
+test "Overview wheel leaves New chat selected for Enter after Home" {
+    try wheelRoundTrip(true);
+}
+
+fn wheelRoundTrip(home: bool) !void {
+    const rig = try openOverview();
+    defer rig.close();
+    const overview = rig.overview;
+    overview.ops.list = Wheel.list;
+    Seen.now.listed = 2000;
+    _ = try overview.event(.{ .tick = test_now_s * 1000 });
+    try rig.lend();
+    try std.testing.expectEqual(1, Seen.now.lists);
+    _ = try rig.press(if (home) "\x1b[H" else "\x1b[H\x1b[B\x1b[B");
+    const selected: view.Selection = if (home) .new_session else .{ .session = "m00000".* };
+    try std.testing.expectEqual(selected, overview.state.selection());
+    const movements = [_]struct { button: vaxis.Mouse.Button, reads: usize, shown: ?[]const u8 = null }{
+        .{ .button = .wheel_down, .reads = 2, .shown = "m01023" },
+        .{ .button = .wheel_down, .reads = 3 },
+        .{ .button = .wheel_down, .reads = 3, .shown = "m01999" },
+        .{ .button = .wheel_up, .reads = 4 },
+        .{ .button = .wheel_up, .reads = 5 },
+        .{ .button = .wheel_up, .reads = 5, .shown = "m00001" },
+    };
+    for (movements) |movement| {
+        try Wheel.scroll(rig, movement.button, view.max_rows);
+        if (movement.shown) |name| try Wheel.expectChat(rig, name);
+        for (0..2) |_| {
+            try Wheel.deliverTick(rig);
+            try rig.lend();
+            try std.testing.expectEqual(movement.reads, Seen.now.lists);
+            try std.testing.expectEqual(selected, overview.state.selection());
+        }
+    }
+    const next = (try overview.event(.{ .input = .{ .key = .enter } })).?;
+    if (home) try std.testing.expect(next == .compose) else try std.testing.expectEqualStrings("m00000", &next.open.reference);
+}
+
 test "Overview wheel retires on a tab round trip while the staged roster still commits" {
     var ops = fake_operations;
     ops.list = Wheel.list;
@@ -5467,6 +5515,7 @@ test "Overview wheel retires on a tab round trip while the staged roster still c
     const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, ops, &cancellation);
     defer rig.close();
     const overview = rig.overview;
+    Seen.now.listed = view.max_rows + 8;
     _ = try overview.event(.{ .tick = test_now_s * 1000 });
     _ = try rig.settle();
     const version: view.Token = .{ .instance = @splat(1), .generation = 2 };
@@ -5559,42 +5608,104 @@ test "Overview wheel counts new results past the last drawn match when the index
     }
 }
 
-test "Overview wheel keeps the drawn chats when a held Archived reply inserts a page above" {
-    const Archive = struct {
-        var requests: usize = 0;
+const WheelArchive = struct {
+    var requests: usize = 0;
 
-        fn window(_: *Self, _: client.Requests, asked: session_list.ArchivedWindow, page: *protocol_reply.ArchivedWindowPage) !?protocol_reply.ReadFailure {
-            const total = 400;
-            const start: usize = switch (asked.cursor) {
-                .head => 0,
-                .below => |seq| total + 1 - seq,
-                .above => |seq| total - seq -| asked.rows,
-                .tail => unreachable,
+    fn open() !*Rig {
+        const rig = try openOverview();
+        rig.overview.ops.window = window;
+        requests = 0;
+        return rig;
+    }
+
+    fn window(_: *Self, _: client.Requests, asked: session_list.ArchivedWindow, page: *protocol_reply.ArchivedWindowPage) !?protocol_reply.ReadFailure {
+        const total = 400;
+        const start: usize = switch (asked.cursor) {
+            .head => 0,
+            .below => |seq| total + 1 - seq,
+            .above => |seq| total - seq -| asked.rows,
+            .tail => unreachable,
+        };
+        requests += 1;
+        const end = @min(start + asked.rows, total);
+        page.* = .{ .since = .{ .instance = @splat(1), .generation = Seen.now.lists }, .count = end - start, .first = total - start, .last = total - end + 1, .more_above = start != 0, .more_below = end != total };
+        for (page.rows[0..page.count], start..) |*row, at| {
+            var ref: view.Reference = undefined;
+            _ = try std.fmt.bufPrint(&ref, "x{d:0>5}", .{at});
+            row.* = .{
+                .reference = .{ .value = try .from(&ref) },
+                .archive_seq = total - at,
+                .stopped_at = test_now_s - at,
+                .label = .{ .value = try .from(&ref) },
+                .first = .{ .position = 1, .admission = 4, .admitted_at = test_now_s - at, .sender = null, .content = .{ .value = .{ .text = .{ .length = 27, .digest = @splat(0) } } } },
+                .first_prefix = null,
+                .unreadable = false,
             };
-            requests += 1;
-            const end = @min(start + asked.rows, total);
-            page.* = .{ .since = .{ .instance = @splat(1), .generation = Seen.now.lists }, .count = end - start, .first = total - start, .last = total - end + 1, .more_above = start != 0, .more_below = end != total };
-            for (page.rows[0..page.count], start..) |*row, at| {
-                var ref: view.Reference = undefined;
-                _ = try std.fmt.bufPrint(&ref, "x{d:0>5}", .{at});
-                row.* = .{
-                    .reference = .{ .value = try .from(&ref) },
-                    .archive_seq = total - at,
-                    .stopped_at = test_now_s - at,
-                    .label = .{ .value = try .from(&ref) },
-                    .first = .{ .position = 1, .admission = 4, .admitted_at = test_now_s - at, .sender = null, .content = .{ .value = .{ .text = .{ .length = 27, .digest = @splat(0) } } } },
-                    .first_prefix = null,
-                    .unreadable = false,
-                };
-            }
-            return null;
         }
-    };
-    var ops = fake_operations;
-    ops.window = Archive.window;
-    Archive.requests = 0;
-    var cancellation: client.Cancellation = .{};
-    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, ops, &cancellation);
+        return null;
+    }
+};
+
+test "Overview wheel takes over an Archived restoration before the saved selection arrives" {
+    for ([_]?i16{ null, 10, 4 }) |row| {
+        errdefer std.debug.print("wheel row: {any}\n", .{row});
+        const rig = try WheelArchive.open();
+        defer rig.close();
+        const overview = rig.overview;
+        const saved: view.Snapshot = .{ .archive = .archived, .selected = .{ .session = "x00077".* }, .top = .{ .reference = "x00080".*, .archive_seq = 320, .heading = false } };
+        try view.restore(&overview.state, saved);
+        _ = try overview.event(.{ .tick = test_now_s * 1000 });
+        while (WheelArchive.requests == 0) {
+            try overview.dispatch(.all);
+            try std.testing.expect(overview.worker.thread != null);
+            try rig.answered();
+            _ = try overview.complete();
+        }
+        try Wheel.expectChat(rig, "x00080");
+        if (row) |at| {
+            try Wheel.turn(rig, .wheel_down, 1, at);
+            try Wheel.expectChat(rig, "x00089");
+        }
+        try Wheel.deliverTick(rig);
+        _ = try rig.settle();
+        try std.testing.expectEqual(2, WheelArchive.requests);
+        if (row != null) {
+            try std.testing.expect(!std.meta.eql(saved.selected, overview.state.selection()));
+            try Wheel.expectChat(rig, "x00089");
+        } else {
+            try std.testing.expectEqual(saved.selected, overview.state.selection());
+            try Wheel.expectChat(rig, "x00080");
+        }
+    }
+}
+
+test "Overview wheel queued before a tab switch cannot scroll retained Archived chats" {
+    const rig = try WheelArchive.open();
+    defer rig.close();
+    const overview = rig.overview;
+    overview.ops.list = Wheel.list;
+    Seen.now.listed = view.max_rows + 8;
+    _ = try overview.event(.{ .tick = test_now_s * 1000 });
+    _ = try rig.settle();
+    _ = try overview.event(.{ .clicked = .{ .target = .archived } });
+    _ = try rig.settle();
+    try Wheel.expectChat(rig, "x00000");
+    _ = try overview.event(.{ .clicked = .{ .target = .sessions } });
+    try Wheel.turn(rig, .wheel_down, 40, 4);
+    _ = try overview.event(.{ .clicked = .{ .target = .archived } });
+    try Wheel.expectChat(rig, "x00000");
+    try Wheel.deliverTick(rig);
+    _ = try rig.settle();
+    try std.testing.expectEqual(1, WheelArchive.requests);
+    try Wheel.scroll(rig, .wheel_down, 40);
+    try Wheel.expectChat(rig, "x00039");
+    try Wheel.deliverTick(rig);
+    _ = try rig.settle();
+    try std.testing.expectEqual(2, WheelArchive.requests);
+}
+
+test "Overview wheel keeps the drawn chats when a held Archived reply inserts a page above" {
+    const rig = try WheelArchive.open();
     defer rig.close();
     const overview = rig.overview;
     _ = try overview.event(.{ .tick = test_now_s * 1000 });
@@ -5616,12 +5727,12 @@ test "Overview wheel keeps the drawn chats when a held Archived reply inserts a 
     try Wheel.deliverTick(rig);
     _ = try rig.settle();
     try Wheel.expectChat(rig, "x00156");
-    try std.testing.expectEqual(8, Archive.requests);
+    try std.testing.expectEqual(8, WheelArchive.requests);
     try Wheel.scroll(rig, .wheel_up, 40);
     try Wheel.expectChat(rig, "x00113");
     try Wheel.deliverTick(rig);
     _ = try rig.settle();
-    try std.testing.expectEqual(9, Archive.requests);
+    try std.testing.expectEqual(9, WheelArchive.requests);
 }
 
 test "the Overview tick reports a wheel viewport once even if the list has left the frame" {
