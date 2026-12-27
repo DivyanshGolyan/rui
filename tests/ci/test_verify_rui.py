@@ -1506,8 +1506,6 @@ while True:
         from terminal_screen import RESIZE_RESET
         command = self.helper["cmd_frames"]
         terminal_type = self.helper["FrameTerminal"]
-        close = terminal_type.close
-        feed, collected = terminal_type._feed, terminal_type._collected
         failure = RuntimeError("final commit failed" if phase == "final-commit" else "collection failed")
         saved_when_failed = []
         program = rf"""
@@ -1525,16 +1523,24 @@ while True:
         break
 """
 
-        def failing_feed(terminal, data):
-            if getattr(terminal, "fail_feed", False):
-                raise failure
-            return feed(terminal, data)
+        class Terminal(terminal_type):
+            def _feed(self, data):
+                if getattr(self, "fail_feed", False):
+                    raise failure
+                return super()._feed(data)
 
-        def failing_commit(terminal, error):
-            if terminal.state["name"] == "failing" and phase == "final-commit":
-                with patch.object(terminal.capture, "commit", side_effect=failure):
-                    return collected(terminal, error)
-            return collected(terminal, error)
+            def _collected(self, error):
+                if self.state["name"] == "failing" and phase == "final-commit":
+                    with patch.object(self.capture, "commit", side_effect=failure):
+                        return super()._collected(error)
+                return super()._collected(error)
+
+            def close(self):
+                try:
+                    if phase != "before-capture" and self.state["name"] == "failing":
+                        fail_collection(self)
+                finally:
+                    super().close()
 
         def fail_collection(terminal):
             saved = (root / "out/failing@60x6.html").is_file()
@@ -1554,13 +1560,6 @@ while True:
                 fail_collection(terminal)
             return self.helper["frame_ready"](terminal, state, **kwargs)
 
-        def close_after_capture(terminal):
-            try:
-                if phase != "before-capture" and terminal.state["name"] == "failing":
-                    fail_collection(terminal)
-            finally:
-                close(terminal)
-
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             source = root / "scenario.json"
@@ -1576,11 +1575,8 @@ while True:
                             "cmd_cleanup": lambda _args: None,
                             "load_build": lambda _sha: {"screen_library": os.environ["RUI_TEST_GHOSTTY_VT"]},
                             "session_argv": lambda *_args: [sys.executable, "-c", program],
-                            "frame_ready": ready}
+                            "FrameTerminal": Terminal, "frame_ready": ready}
             with patch.dict(command.__globals__, replacements), patch.dict(os.environ), \
-                    patch.object(terminal_type, "close", close_after_capture), \
-                    patch.object(terminal_type, "_feed", failing_feed), \
-                    patch.object(terminal_type, "_collected", failing_commit), \
                     contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()), \
                     self.assertRaises(SystemExit) as result:
                 command(args)
@@ -2206,7 +2202,6 @@ while True:
                 self.condition.wait = unittest.mock.Mock(side_effect=AssertionError("no pending repaint"))
                 self.process = types.SimpleNamespace(output=types.SimpleNamespace(complete=False, check=lambda: None))
                 self.capture = types.SimpleNamespace(generation=0, reset_generation=0, resize=self.resized)
-                self.master = 41
                 self.output_events = io.StringIO()
                 self.size = size
                 self.paint(initial)
@@ -2218,8 +2213,18 @@ while True:
                     self.capture.generation += 1
                     self.capture.frame_reset_generation = self.capture.reset_generation
 
+            def resize(self, size):
+                self.master, slave = os.openpty()
+                try:
+                    return super().resize(size)
+                finally:
+                    os.close(slave)
+                    os.close(self.master)
+
             def resized(self, columns, rows):
-                self.size = columns, rows
+                self.size = tuple(os.get_terminal_size(self.master))
+                if self.size != (columns, rows):
+                    raise AssertionError("terminal and capture dimensions differ")
                 self.capture.reset_generation += 1
                 self.paint(f"Resized {columns}x{rows}")
 
@@ -2271,7 +2276,7 @@ while True:
                                 ("seed", [entry["label"] for entry in cast])),
                             "FrameTerminal": terminal, "frame_steps": steps, "frame_capture": capture}
             replacements.update(hooks or {})
-            with contextlib.redirect_stdout(io.StringIO()), patch("fcntl.ioctl"):
+            with contextlib.redirect_stdout(io.StringIO()):
                 self.run_frames_command(root, scenario, replacements, out=str(root / "out"), only=only, sizes=sizes)
             records = json.loads((root / "out/frames.json").read_text())
         return calls, records
@@ -2659,7 +2664,7 @@ while True:
             self.assertEqual(other.read_bytes(), b"unrelated")
             self.assertEqual(self.helper["load_scenario"](out / "scenario.json"), scenario)
 
-    def capture_retry_and_peers(self, root, out, worker=None, *, repaint_during=None):
+    def capture_retry_and_peers(self, root, out, worker=None, *, after_write=None):
         scenario = {"sizes": ["140x40", "46x30"], "states": [
             {"name": "retry", "upgrade": "failure", "open": "overview", "steps": []},
             {"name": "other", "open": "overview", "steps": []},
@@ -2681,8 +2686,8 @@ while True:
         write = Path.write_text
         def write_and_repaint(path, text, *args, **kwargs):
             result = write(path, text, *args, **kwargs)
-            if path.name == repaint_during:
-                run.terminal.paint("Update failed after capture")
+            if after_write and path.suffix == ".txt":
+                after_write(path, run.terminal)
             return result
 
         def upgrade(run, state, _build):
@@ -2717,7 +2722,10 @@ while True:
             root = Path(temp)
             def capture(name, repaint=None):
                 out = root / name
-                self.capture_retry_and_peers(root, out, repaint_during=repaint)
+                def advance(path, terminal):
+                    if path.name == repaint:
+                        terminal.paint("Update failed after capture")
+                self.capture_retry_and_peers(root, out, after_write=advance)
                 primary = next(row for row in json.loads((out / "frames.json").read_text()) if "journey" in row["files"])
                 path = out / primary["files"]["journey"]
                 journey = json.loads(path.read_text())
@@ -2736,23 +2744,21 @@ while True:
                     self.assertEqual(generations, expected)
 
     def test_failed_primary_output_keeps_the_retry_evidence_for_that_selection(self):
-        write = Path.write_text
-        def fail_ansi(path, text, *args, **kwargs):
-            if path.name == "retry@46x30.ansi":
-                raise OSError("primary ANSI unavailable")
-            return write(path, text, *args, **kwargs)
+        def block_ansi(path, terminal):
+            if path.name == "retry@46x30.txt":
+                path.with_suffix(".ansi").mkdir(exist_ok=True)
+                terminal.paint("Update failed after capture")
 
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             out = root / "retry"
-            with patch.object(Path, "write_text", fail_ansi), contextlib.redirect_stderr(io.StringIO()), \
-                    self.assertRaises(SystemExit) as failed:
-                self.capture_retry_and_peers(root, out, repaint_during="retry@46x30.txt")
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as failed:
+                self.capture_retry_and_peers(root, out, after_write=block_ansi)
             self.assertEqual(failed.exception.code, 1)
             primary = next(r for r in json.loads((out / "frames.json").read_text())
                            if r["name"] == "retry" and r["size"] == "46x30")
             self.assertFalse(primary["ok"])
-            self.assertEqual(primary["reason"], "primary ANSI unavailable")
+            self.assertIn("retry@46x30.ansi", primary["reason"])
             self.assertIn("Update failed\n", (out / "retry@46x30.txt").read_text())
             path = out / primary["files"]["journey"]
             journey = json.loads(path.read_text())
@@ -3330,13 +3336,27 @@ while True:
         with self.assertRaises(self.helper["FrameFailure"]):
             steps(None, terminal, [{"text": "/exit"}])
 
+    def capture_terminal(self, root, terminal, state, sizes, *, fails):
+        run = types.SimpleNamespace(meta={"sha": "a" * 40}, evidence=root, cleanup_failed=False)
+        hooks = {"FrameTerminal": lambda *_: terminal, "frame_run": lambda *_: contextlib.nullcontext((run, None))}
+        scenario = {"sizes": sizes, "states": [state]}
+        out = root / "out"
+        status = 0
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            try:
+                self.run_frames_command(root, scenario, hooks, out=str(out))
+            except SystemExit as error:
+                status = error.code
+        self.assertEqual(status, 1 if fails else 0)
+        return json.loads((out / "frames.json").read_text())
+
     def test_first_frame_asserts_and_writes_the_commit_that_finished_the_steps(self):
-        drive = self.helper["frame_state"]
         stale, fresh = "▪ Stopped\n   Stopping", "▪ Stopped\n   Stopped"
         for last in ({"wait": "▪ Stopped"}, {"gone": "Working"}):
             for first in (True, False):
                 with self.subTest(last=last, first=first), tempfile.TemporaryDirectory() as temp:
-                    out = Path(temp)
+                    root = Path(temp)
+                    out = root / "out"
                     size = (140, 40)
                     terminal = self.committed_terminal("Chats  Archived\nSettings\nWorking", size)
                     inputs = []
@@ -3357,16 +3377,11 @@ while True:
                             terminal.paint("Ready 46x30")
                         return result
                     terminal.wait = wait_and_repaint
-                    state = {"name": "stop", "open": "overview", "sizes": [size, (46, 30)], "first_frame": first,
+                    state = {"name": "stop", "open": "overview", "first_frame": first,
                              "steps": [{"keys": ["C-x"]}, last], "expect": ["▪ Stopped"], "absent": ["Stopping"],
                              "expect_viewport": {"46x30": {"expect": ["46x30"]}}}
-                    run = types.SimpleNamespace(meta={"sha": "a" * 40})
-                    records = []
-                    with patch.dict(drive.__globals__, FrameTerminal=lambda *_: terminal), patch("fcntl.ioctl"), \
-                            contextlib.redirect_stderr(io.StringIO()):
-                        failed = drive(types.SimpleNamespace(sha=run.meta["sha"]), run, {}, out, state, records, capture=True)
+                    records = self.capture_terminal(root, terminal, state, ["140x40", "46x30"], fails=first)
                     self.assertEqual(inputs, [b"\x18"])
-                    self.assertEqual(failed, first)
                     wide, narrow = records
                     self.assertEqual(wide["reason"], "unexpected on screen: Stopping" if first else None)
                     self.assertEqual((out / wide["files"]["txt"]).read_text(), (stale if first else fresh) + "\n")
@@ -3375,7 +3390,6 @@ while True:
                     self.assertIn("width:46ch;height:", (out / narrow["files"]["html"]).read_text())
 
     def test_interrupted_output_keeps_the_selected_frame_and_reports_the_failure(self):
-        drive = self.helper["frame_state"]
         size = (80, 24)
         initial = "Chats  Archived\nSettings\nOriginal"
         terminal = self.committed_terminal(initial, size)
@@ -3387,13 +3401,11 @@ while True:
                 raise OSError("interrupted write")
             return result
 
-        state = {"name": "first", "open": "overview", "sizes": [size], "first_frame": True, "steps": []}
-        run = types.SimpleNamespace(meta={"sha": "a" * 40})
-        records = []
-        with tempfile.TemporaryDirectory() as temp, patch.dict(drive.__globals__, FrameTerminal=lambda *_: terminal), \
-                patch.object(Path, "write_text", interrupt), contextlib.redirect_stderr(io.StringIO()):
-            out = Path(temp)
-            self.assertTrue(drive(types.SimpleNamespace(sha=run.meta["sha"]), run, {}, out, state, records, capture=True))
+        state = {"name": "first", "open": "overview", "first_frame": True, "steps": []}
+        with tempfile.TemporaryDirectory() as temp, patch.object(Path, "write_text", interrupt):
+            root = Path(temp)
+            out = root / "out"
+            records = self.capture_terminal(root, terminal, state, ["80x24"], fails=True)
             record, = records
             self.assertEqual(record["reason"], "interrupted write")
             self.assertEqual((out / record["files"]["txt"]).read_text(), initial + "\n")
