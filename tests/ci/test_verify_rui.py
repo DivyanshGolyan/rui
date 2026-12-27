@@ -470,7 +470,7 @@ class RecordingTest(unittest.TestCase):
         self.run.evidence = self.term
         self.run.rui_cmd = lambda *a, **kw: subprocess.CompletedProcess(a, 0, "[]", "")
         self.log.write_bytes(self.record(1, "Run Bash"))
-        grader = self.module["Grader"](self.run, "test", "a6hzpf", deadline=5)
+        grader = self.module["Grader"](self.run, self.module["FrameReader"](self.term), "a6hzpf", deadline=5)
         self.assertIsNone(grader.consent_shown()[1]["prompt_frame_gen"])
         self.writes = [self.record(2, "Run Bash") + self.record(3, "repaint"), self.record(4, "Run Bash")]
         self.advance(0.1)
@@ -540,12 +540,52 @@ class SubmissionTest(unittest.TestCase):
                                                 "cursor": [2, len(rows) - 2]})
 
     def enter(self, session="a6hzpf"):
-        grader = self.module["Grader"](self.run, "test", session, deadline=5)
+        grader = self.module["Grader"](self.run, self.module["FrameReader"](self.term), session, deadline=5)
         self.append(self.term / "input.jsonl", {"text": "\r", "hex": "0d", "t_ns": 11})
         self.keys.append("new")
         (self.requests / "new.json").write_text(json.dumps(self.record))
         self.provider(8, self.record["text"]["value"])
         return grader
+
+    def wait(self, after, *args):
+        out = io.StringIO()
+        with patch.dict(self.module, load_build=lambda sha: {"screen_library": "fixture"}), contextlib.redirect_stdout(out):
+            self.module["main"](["wait", str(self.run.root), "test", "--after", str(after), *args])
+        return json.loads(out.getvalue().splitlines()[0])
+
+    def test_draft_wait_ignores_history_and_the_manual_wait_uses_the_post_paste_mark(self):
+        draft = "Investigate the failing test"
+        text = draft + "line1\nline2"
+        old = text + '\n\nFixture answer 7: received "earlier"'
+        self.draw(1, old, "I")
+        self.draw(2, old, draft)
+        self.draw(3, old, text)
+        self.assertEqual(self.wait(0, "--marker", draft, "--composer")["gen"], 1)
+        self.assertEqual(self.wait(0, "--draft", draft)["gen"], 2)
+        self.assertEqual(self.wait(2, "--draft", text)["gen"], 3)
+        (self.term / "term.json").write_text(json.dumps({"session": "approve"}))
+        self.record["text"]["value"] = text
+        self.answer = 'Fixture answer 8: received "Investigate the failing testline1\\nline2"'
+        self.enter()
+        self.draw(4, old + "\n\n" + text)
+        self.events = [(1.5, lambda: self.draw(5, text + "\n\n" + self.answer)), (1.5, lambda: self.draw(6, "repaint"))]
+        proof = self.wait(3, "--submission", text, '["old"]', "1")
+        self.assertEqual((proof["gen"], proof["provider"]), (5, [[8, text]]))
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            self.wait(2, "--submission", text, '["old"]', "1")
+
+    def test_lost_acknowledgement_needs_the_confirmed_turn_and_keeps_the_first_matching_frame(self):
+        self.draw(1, "", "hello physical")
+        grader = self.enter()
+        self.draw(2, "hello physical\n\nNot confirmed · ctrl+r retries original\n\n" + self.answer)
+        self.events = [(0.5, lambda: self.draw(3, "hello physical\n\n" + self.answer)), (0.5, lambda: self.draw(4, "repaint"))]
+        for attempt in range(2):
+            with self.subTest(attempt=attempt):
+                passed, facts = grader.submit()
+                self.assertTrue(passed, facts)
+                self.assertEqual(facts["gen"], 3)
+        self.keys.append("duplicate")
+        self.assertFalse(grader.submit()[0])
 
     def test_submit_waits_for_both_the_answer_and_success_of_the_original_message(self):
         history = 'Fixture answer 7: received "earlier"'
@@ -669,6 +709,14 @@ esac
         self.env = dict(os.environ, VERIFY_RUI_CACHE=str(self.cache))
         self.output = self.enterContext(contextlib.redirect_stdout(io.StringIO()))
         self.errors = self.enterContext(contextlib.redirect_stderr(io.StringIO()))
+
+    def test_evidence_counts_only_complete_recorded_frames(self):
+        log = self.evidence / "terms/demo/frames.jsonl"
+        log.parent.mkdir(parents=True)
+        log.write_bytes(b'{"gen":1}\n\n{"gen":2}\n{"gen":3}')
+        self.module["cmd_evidence"](self.args)
+        summary = json.loads((self.evidence / "summary.json").read_text())
+        self.assertEqual(summary["terms"]["demo"]["frames"], 2)
 
     def test_evidence_saves_a_distinct_full_report_for_each_registered_session(self):
         sessions = {"Other": "c05f9p"}
