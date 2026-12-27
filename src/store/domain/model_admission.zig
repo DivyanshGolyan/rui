@@ -185,24 +185,24 @@ pub fn retryWaitSql(comptime column: []const u8, comptime session: []const u8) [
         rules.render(store_schema.retryAllowanceOpen("waiting")) ++ " AND NOT " ++ history_import_domain.importingSql(session) ++ ")";
 }
 
-const continuation_candidates = continuationCandidateSql("turn active @index(turn_open_operation)", "");
-const continuation_columns = "SELECT " ++ rsql.session_head_columns ++ ",active.first_admission_id AS first_admission,active.input_cutoff AS cutoff,NULL AS next_admission,0 AS selected,0 AS session_retry,0 AS skills,0 AS message_bytes,0 AS message_parts,0 AS skill_bytes,active.turn_id";
-
-fn continuationCandidateSql(comptime from: []const u8, comptime where: []const u8) []const u8 {
-    return " FROM " ++ from ++ " JOIN session s ON s.session_ref=active.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
-        "WHERE " ++ where ++ continuation_ready_sql ++ " AND " ++ admitsSql("active.session_ref", "s.provider") ++ " ORDER BY active.operation_id LIMIT 1";
+fn continuationSelectionSql(comptime session: ?[]const u8) []const u8 {
+    const index = if (session == null) "turn_open_operation" else "turn_open";
+    const scope = if (session) |ref| "active.session_ref=" ++ ref ++ " AND " else "";
+    return "SELECT " ++ rsql.session_head_columns ++ ",active.first_admission_id AS first_admission,active.input_cutoff AS cutoff,NULL AS next_admission,0 AS selected,0 AS session_retry,0 AS skills,0 AS message_bytes,0 AS message_parts,0 AS skill_bytes,active.turn_id" ++
+        " FROM turn active @index(" ++ index ++ ") JOIN session s ON s.session_ref=active.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
+        "WHERE " ++ scope ++ continuation_ready_sql ++ " AND " ++ admitsSql("active.session_ref", "s.provider") ++ " ORDER BY active.operation_id LIMIT 1";
 }
 
 pub const tool_continuation_selection = rsql.Read(.{
     .loop_debt = true,
-    .sql = continuation_columns ++ continuation_candidates,
+    .sql = continuationSelectionSql(null),
     .Args = struct {},
     .Row = Selection,
     .cardinality = .optional,
 });
 
 const tool_continuation_selection_in = rsql.Read(.{
-    .sql = continuation_columns ++ continuationCandidateSql("turn active", "active.session_ref=?1 AND "),
+    .sql = continuationSelectionSql("?1"),
     .Args = PickedSession,
     .Row = Selection,
     .cardinality = .optional,
