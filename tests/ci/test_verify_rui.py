@@ -3389,26 +3389,55 @@ while True:
                     self.assertEqual((out / narrow["files"]["txt"]).read_text(), "Resized 46x30\n" if first else "Ready 46x30\n")
                     self.assertIn("width:46ch;height:", (out / narrow["files"]["html"]).read_text())
 
-    def test_interrupted_output_keeps_the_selected_frame_and_reports_the_failure(self):
-        size = (80, 24)
+    def test_first_frame_after_mouse_input_without_a_wait_uses_the_current_commit(self):
         initial = "Chats  Archived\nSettings\nOriginal"
-        terminal = self.committed_terminal(initial, size)
-        write = Path.write_text
-        def interrupt(path, text, *args, **kwargs):
-            result = write(path, text, *args, **kwargs)
-            if path.suffix == ".txt" and terminal.frame.text == initial:
-                terminal.paint("Later repaint")
-                raise OSError("interrupted write")
-            return result
+        for repaint in (False, True):
+            with self.subTest(repaint=repaint), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                terminal = self.committed_terminal(initial, (80, 24))
+                terminal.log = root
+                terminal.pressed = None
+                terminal.capture.mouse = lambda action, *args, **kwargs: action.encode()
+                inputs = []
+                terminal.write = lambda data, kind: inputs.append(data)
+                mouse = terminal.mouse
+                def deliver(*args, **kwargs):
+                    result = mouse(*args, **kwargs)
+                    if repaint:
+                        terminal.paint("Clicked")
+                    return result
+                terminal.mouse = deliver
+                state = {"name": "click", "open": "overview", "first_frame": True, "expect": ["Original"],
+                         "steps": [{"mouse": {"at": "Settings", "do": "click"}, "repaint": False}]}
+                record, = self.capture_terminal(root, terminal, state, ["80x24"], fails=repaint)
+                self.assertEqual(inputs, [b"press", b"release"])
+                self.assertEqual(record["reason"], "state left before capture: Original" if repaint else None)
+                saved = (root / "out" / record["files"]["txt"]).read_text()
+                self.assertEqual(saved, "Clicked\n" if repaint else initial + "\n")
 
-        state = {"name": "first", "open": "overview", "first_frame": True, "steps": []}
-        with tempfile.TemporaryDirectory() as temp, patch.object(Path, "write_text", interrupt):
-            root = Path(temp)
-            out = root / "out"
-            records = self.capture_terminal(root, terminal, state, ["80x24"], fails=True)
-            record, = records
-            self.assertEqual(record["reason"], "interrupted write")
-            self.assertEqual((out / record["files"]["txt"]).read_text(), initial + "\n")
+    def test_interrupted_output_keeps_the_selected_frame_and_reports_the_failure(self):
+        initial = "Chats  Archived\nSettings\nOriginal"
+        timeout = [{"text": "start"}, {"wait": "Finished", "timeout": 0}]
+        for steps, selected, reason in (([], initial, "interrupted write"),
+                                        (timeout, "Pending", "timeout waiting for 'Finished'")):
+            with self.subTest(steps=steps), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                terminal = self.committed_terminal(initial, (80, 24))
+                terminal.write = lambda data: terminal.paint("Pending")
+                write = Path.write_text
+                def interrupt(path, text, *args, **kwargs):
+                    result = write(path, text, *args, **kwargs)
+                    if path.suffix == ".txt" and terminal.frame.text == selected:
+                        terminal.paint("Later repaint")
+                        raise OSError("interrupted write")
+                    return result
+
+                state = {"name": "first", "open": "overview", "first_frame": True, "steps": steps}
+                with patch.object(Path, "write_text", interrupt):
+                    record, = self.capture_terminal(root, terminal, state, ["80x24"], fails=True)
+                self.assertEqual(record["reason"], reason)
+                self.assertEqual((root / "out" / record["files"]["txt"]).read_text(), selected + "\n")
+                self.assertIn(selected.splitlines()[-1], (root / "out" / record["files"]["html"]).read_text())
 
     def test_delayed_stop_ending_with_stale_stopping_fails_saved_captures(self):
         state = next(state for state in self.helper["load_scenario"](SCRIPT.with_name("frames.json"))["states"]
