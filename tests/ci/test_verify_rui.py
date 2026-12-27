@@ -24,10 +24,10 @@ SCRIPT = Path(__file__).parents[2] / ".claude/skills/verify-rui/scripts/verify-r
 
 
 sys.path.insert(0, str(SCRIPT.parents[4] / "tests/integration"))
-from terminal_screen import Cell, Cursor, Frame, KittyGraphics, composer_drawing
+from terminal_screen import PLACEHOLDER, Cell, Cursor, Frame, KittyGraphics, cell_width, composer_drawing
 
 
-COMPOSER = "\n".join(composer_drawing(30, ["What shall we work on?"], "gpt-6.1-sol · low"))
+COMPOSER = "\n".join(composer_drawing(30, [PLACEHOLDER], "gpt-6.1-sol · low"))
 LEGACY_COMPOSER = "  ──────────────\n  › What shall we work on?\n  ──────────────\n gpt-6.1-sol · low"
 
 
@@ -496,6 +496,11 @@ class RecordingTest(RecordedRun):
         self.assertIn("frames.jsonl", malformed.stderr)
         self.assertNotIn("timeout", malformed.stderr)
 
+    def test_grade_rejects_a_corrupt_record_before_the_last_complete_frame(self):
+        self.log.write_bytes(self.record(1, "open") + b'{bad\n' + self.record(3, "ready") + b'{"gen":4}')
+        with self.assertRaisesRegex(self.module["FrameFailure"], "frames.jsonl"):
+            self.module["Grader"](self.run, self.module["FrameReader"](self.term), "a6hzpf", time.monotonic() + 5)
+
     def test_grade_keeps_first_matching_evidence_through_repaints_and_rechecks(self):
         self.log.write_bytes(self.record(1, "Run Bash"))
         grader = self.module["Grader"](self.run, self.module["FrameReader"](self.term), "a6hzpf", time.monotonic() + 5)
@@ -530,10 +535,12 @@ class SubmissionTest(RecordedRun):
         body.write_text(json.dumps({"instructions": prompt}))
         self.append(self.run.evidence / "provider.jsonl", {"n": n, "t_ns": n, "kind": "echo", "user_text": text})
 
-    def draw(self, gen, feed, draft="", *, late=False):
+    def draw(self, gen, feed, draft="", *, late=False, caret=None):
         rows = feed.splitlines() + drawn_composer(draft.split("\n"), width=70)
+        if caret is None:
+            caret = cell_width(draft.split("\n")[-1])
         self.append(self.root / "reply" if late else self.log, {
-            "gen": gen, "t_ns": 10 * gen, "screen": "\n".join(rows), "cursor": [2, len(rows) - 2]})
+            "gen": gen, "t_ns": 10 * gen, "screen": "\n".join(rows), "cursor": [2 + caret, len(rows) - 2]})
 
     def enter(self, session="a6hzpf"):
         grader = self.module["Grader"](self.run, self.module["FrameReader"](self.term), session, time.monotonic() + 5)
@@ -547,6 +554,35 @@ class SubmissionTest(RecordedRun):
         (self.root / "inspect").write_text(json.dumps({"key": "new", "observation": observation}))
         (self.root / "read-result").write_text(self.answer)
         return grader
+
+    def test_draft_distinguishes_placeholder_literal_and_padding_at_the_caret(self):
+        self.draw(1, "", PLACEHOLDER, caret=0)
+        self.draw(2, "", PLACEHOLDER)
+        self.draw(3, "", "x ")
+        self.draw(4, "", "x")
+        self.draw(5, "", " ")
+        self.draw(6, "", "")
+        self.draw(7, "", "one\n\ntwo ")
+        (self.term / "exit.json").write_text("{}")
+        for after, draft, gen in ((0, "", 1), (0, PLACEHOLDER, 2), (0, "x ", 3), (0, "x", 4),
+                                  (4, " ", 5), (4, "", 6), (4, "one\n\ntwo ", 7)):
+            with self.subTest(after=after, draft=draft):
+                self.assertEqual(self.wait(after, "--draft", draft)["gen"], gen)
+
+    def test_submission_timeout_reports_newest_complete_screen_and_any_record_error(self):
+        (self.term / "term.json").write_text(json.dumps({"session": "approve"}))
+        self.draw(1, "ready", "hello physical")
+        with self.log.open("ab") as stream:
+            stream.write(b"{bad\n")
+        self.draw(3, "input rejected")
+        with self.log.open("ab") as stream:
+            stream.write(b'{"screen":"unfinished"}')
+        miss = self.wait(1, "--submission", "hello physical", '["old"]', "1", "--timeout", "1", success=False)
+        self.assertIn("timeout", miss.stderr)
+        self.assertIn("new Message", miss.stderr)
+        self.assertIn("frames.jsonl", miss.stderr)
+        self.assertIn("input rejected", miss.stdout)
+        self.assertNotIn("unfinished", miss.stdout)
 
     def test_draft_wait_ignores_history_and_the_manual_wait_uses_the_post_paste_mark(self):
         draft = "Investigate the failing test"
@@ -569,6 +605,20 @@ class SubmissionTest(RecordedRun):
         self.assertEqual((proof["gen"], proof["provider"]), (5, [[8, text]]))
         earlier = self.wait(2, "--submission", text, '["old"]', "1", success=False)
         self.assertIn("complete draft", earlier.stderr)
+
+    def test_submission_preserves_paragraph_breaks_and_requires_the_answer_next(self):
+        text = "one\n\ntwo"
+        self.record["text"]["value"] = text
+        self.answer = 'Fixture answer 8: received "one\\n\\ntwo"'
+        self.draw(1, "", text)
+        grader = self.enter()
+        self.draw(2, "one two\n\n" + self.answer)
+        self.draw(3, text + "\n\nNot confirmed · ctrl+r retries original\n\n" + self.answer)
+        self.draw(4, text + "\n\n" + self.answer)
+        (self.term / "exit.json").write_text("{}")
+        passed, facts = grader.submit(text)
+        self.assertTrue(passed, facts)
+        self.assertEqual(facts["gen"], 4)
 
     def test_lost_acknowledgement_needs_the_confirmed_turn_and_keeps_the_first_matching_frame(self):
         self.draw(1, "", "hello physical")
@@ -603,11 +653,11 @@ class SubmissionTest(RecordedRun):
         self.target = self.record["session"] = "k7m2qx"
         self.record["text"]["value"] = "hello tmux"
         visible = self.answer.replace("`", "").replace("and the test", "and\n the test")
-        prior = "hello tmux\n\n" + visible
+        prior = "hello tmux\n\n" + self.module["fixture_answer"]("hello tmux", 7, "realistic").replace("`", "")
         self.draw(1, prior)
         grader = self.enter("k7m2qx")
-        self.draw(2, prior, "hello tmux")
-        self.draw(3, prior + "\n\nhello tmux")
+        self.draw(2, "hello tmux")
+        self.draw(3, prior)
         self.draw(4, prior + "\n\nhello tmux\n\n" + visible, late=True)
         passed, facts = grader.tmux_submit()
         self.assertTrue(passed, facts)
@@ -617,12 +667,14 @@ class SubmissionTest(RecordedRun):
         self.run.meta["answers"] = "realistic"
         self.answer = self.module["fixture_answer"]("hello physical", 8, "realistic")
         turn = "hello physical\n\n" + self.answer.replace("`", "")
-        self.draw(1, turn, "hello physical")
+        previous = self.module["fixture_answer"]("hello physical", 7, "realistic").replace("`", "")
+        self.draw(1, "hello physical\n\n" + previous, "hello physical")
         grader = self.enter()
         sidebar = "│" + " " * 38 + "│"
-        rows = (turn + "\n\n" + turn + "\n\n").splitlines() + drawn_composer([""], width=90)
+        rows = (previous + "\n\n" + turn + "\n\n").splitlines() + drawn_composer([""], width=90)
         screen = "\n".join((sidebar + " " + row).rstrip() for row in rows)
         self.append(self.term / "frames.jsonl", {"gen": 2, "t_ns": 20, "screen": screen, "cursor": [43, len(rows) - 2]})
+        (self.term / "exit.json").write_text("{}")
         passed, facts = grader.submit()
         self.assertTrue(passed, facts)
         self.assertEqual(facts["gen"], 2)
@@ -725,6 +777,11 @@ esac
         self.module["cmd_evidence"](self.args)
         summary = json.loads((self.evidence / "summary.json").read_text())
         self.assertEqual(summary["terms"]["demo"]["frames"], 2)
+        log.write_bytes(b'{"gen":1}\n{bad\n{"gen":3}\n')
+        with self.assertRaises(SystemExit) as failure:
+            self.module["cmd_evidence"](self.args)
+        self.assertEqual(failure.exception.code, 1)
+        self.assertIn("frames.jsonl", self.errors.getvalue())
 
     def test_evidence_saves_a_distinct_full_report_for_each_registered_session(self):
         sessions = {"Other": "c05f9p"}
@@ -2308,6 +2365,9 @@ while True:
         self.assertIn("deadline check now runs before", realistic)
         self.assertNotIn("Fixture answer", realistic)
         self.assertIn("Ready. The project", answer("Seed history", 3, "realistic"))
+        for text in ("hello", "Seed history", "opened"):
+            with self.subTest(text=text):
+                self.assertNotEqual(answer(text, 7, "realistic"), answer(text, 8, "realistic"))
         for mode in ("echo", "realistic"):
             rich = answer("rich answer", 1, mode)
             for marker in ("## What I changed", "1. `retry.zig`", "```zig", "| Case |", "https://example.com/"):
