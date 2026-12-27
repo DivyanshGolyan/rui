@@ -46,6 +46,7 @@ import build_files
 import comment_rule
 from caller_errors import inventory_path
 import fixture_user
+import git_command
 from platform_boundary import SCANNED as PLATFORM_SCANNED
 import fixture_reach
 from select_tests import ACCEPTANCE_INPUTS, CLIENT_LOCALITY_INPUTS, COMMENT_LINT_INPUTS, DEEP_MODULES_ALLOWANCE_INPUTS, LIVE_MYSQL_DIALECT_TARGETS, LOOP_DEBT_INPUTS, MIXED_WORKLOAD_IMPORTS, TRUSTED_MAIN, changed_paths, deep_modules_input, dependency_entries, matches, select, tree_graph
@@ -624,14 +625,14 @@ def git(*args):
     return subprocess.check_output(["git", *args], cwd=ROOT, text=True).strip()
 
 
-def merge_only_paths(remote_heads, base_ref):
-    parents = git("rev-list", "--parents", "-n", "1", "HEAD").split()[1:]
+def merge_only_paths(head, remote_heads, base_ref):
+    parents = git("rev-list", "--parents", "-n", "1", head).split()[1:]
     if len(parents) != 2 or parents[0] not in remote_heads:
         return None
     if subprocess.run(["git", "merge-base", "--is-ancestor", parents[1], base_ref], cwd=ROOT).returncode:
         return None
-    ours = set(git("diff", "--name-only", parents[0], "HEAD").splitlines())
-    theirs = set(git("diff", "--name-only", parents[1], "HEAD").splitlines())
+    ours = set(git("diff", "--name-only", parents[0], head).splitlines())
+    theirs = set(git("diff", "--name-only", parents[1], head).splitlines())
     return sorted(ours & theirs)
 
 
@@ -640,7 +641,7 @@ def receipt_path():
 
 
 def clean_tree():
-    return None if git("status", "--porcelain", "--untracked-files=all") else git("rev-parse", "HEAD^{tree}")
+    return git("rev-parse", "HEAD^{tree}") if git_command.is_clean(ROOT, paths=()) else None
 
 
 def read_receipt():
@@ -662,8 +663,12 @@ def receipt_covers(receipt, pushes):
     return bool(ran) and all(result.get("exit") == 0 for result in ran)
 
 
-def run(planned, mode, base, red=None, reusable=True):
+def run(planned, mode, base, red=None, reusable=True, *, planned_head=None):
+    path = receipt_path()
+    path.unlink(missing_ok=True)
     before = clean_tree()
+    if planned_head is not None and git("rev-parse", "HEAD") != planned_head:
+        raise SystemExit("prepush: HEAD changed while selecting checks. Run prepush again.")
     results = []
     for name, command in planned:
         if isinstance(command, Skipped):
@@ -673,9 +678,13 @@ def run(planned, mode, base, red=None, reusable=True):
         print(f"== {name}: {' '.join(command)}", flush=True)
         code = subprocess.run(command, cwd=ROOT).returncode
         results.append({"name": name, "command": command, "exit": code})
-    tree = before if clean_tree() == before and reusable else None
-    path = receipt_path()
-    path.write_text(json.dumps({"tree": tree, "base": base, "mode": mode, "scope": "local-feedback", "red": red, "results": results}, indent=2) + "\n")
+    tree = None
+    try:
+        if clean_tree() == before and reusable:
+            tree = before
+    finally:
+        receipt = {"tree": tree, "base": base, "mode": mode, "scope": "local-feedback", "red": red, "results": results}
+        path.write_text(json.dumps(receipt, indent=2) + "\n")
     if tree is None and reusable:
         print(f"The working tree differs from HEAD, so {path} matches no push.")
     return results
@@ -789,14 +798,15 @@ def main():
                 if "skipped" in result:
                     print(f"== {result['name']}: skipped: {result['skipped']}")
             raise SystemExit(0)
-        if refusal := other_checkout([git("rev-parse", sha + "^{commit}") for sha in pushed], git("rev-parse", "HEAD")):
-            raise SystemExit(refusal)
-    base = git("merge-base", "HEAD", args.base)
-    merged = merge_only_paths(set(os.environ.get(REMOTE_REFS, "").split()[1::2]), args.base) if pushed else None
+    head = git("rev-parse", "HEAD")
+    if pushed and (refusal := other_checkout([git("rev-parse", sha + "^{commit}") for sha in pushed], head)):
+        raise SystemExit(refusal)
+    base = git("merge-base", head, args.base)
+    merged = merge_only_paths(head, set(os.environ.get(REMOTE_REFS, "").split()[1::2]), args.base) if pushed else None
     if merged is not None:
         print(f"prepush: this push only merges {args.base}; checking the {len(merged)} paths the merge itself resolved.",
               flush=True)
-    paths = merged if merged is not None else changed_paths(base, "HEAD")[0]
+    paths = merged if merged is not None else changed_paths(base, head)[0]
     planned = list(checks(paths, available, base, mode, mode == "full" and mysql_reachable(os.environ),
                           reach_map(paths))) + list(red_scope(red_checks, mode))
     if args.plan:
@@ -805,7 +815,7 @@ def main():
             for name, command in planned]}, indent=2))
         raise SystemExit(0)
     print("Local feedback only. Hosted acceptance is not evaluated.", flush=True)
-    results = run(planned, mode, base, red, reusable=merged is None)
+    results = run(planned, mode, base, red, reusable=merged is None, planned_head=head)
     failed = [result["name"] for result in results if result.get("exit")]
     print(json.dumps({"failed": failed, "skipped": [result["name"] for result in results if "skipped" in result]}))
     raise SystemExit(1 if failed else 0)
