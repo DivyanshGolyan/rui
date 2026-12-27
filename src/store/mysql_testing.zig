@@ -899,16 +899,14 @@ fn expectLockFree(name: []const u8) !void {
     try std.testing.expectEqual(@as(u64, 1), try readU64(&root));
 }
 
-fn laneLock(buffer: []u8, name: []const u8, lane: usize) ![]const u8 {
-    if (lane == 0) return std.fmt.bufPrint(buffer, "'{s}'", .{name});
-    return std.fmt.bufPrint(buffer, "SHA2(CONCAT('{s}','#{d}'),224)", .{ name, lane });
-}
-
 fn lanesFree(name: []const u8) !bool {
     for (0..store_core.compiled_lanes) |lane| {
-        var lock: [96]u8 = undefined;
-        var buffer: [160]u8 = undefined;
-        try root.query(try std.fmt.bufPrint(&buffer, "SELECT IS_USED_LOCK({s}) IS NULL", .{try laneLock(&lock, name, lane)}));
+        var buffer: [512]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buffer);
+        try w.writeAll("SELECT IS_USED_LOCK(");
+        try mysql_open.lockName(&w, name, @intCast(lane));
+        try w.writeAll(") IS NULL");
+        try root.query(w.buffered());
         if (try readU64(&root) == 0) return false;
     }
     return true;
@@ -919,10 +917,14 @@ pub fn awaitLockFree(name: []const u8) !void {
     defer mutex.unlock(std.testing.io);
     _ = try connection();
     for (0..store_core.compiled_lanes) |lane| {
-        var lock: [96]u8 = undefined;
-        var buffer: [256]u8 = undefined;
-        const held = try laneLock(&lock, name, lane);
-        try root.query(try std.fmt.bufPrint(&buffer, "SELECT IF(GET_LOCK({s},60),RELEASE_LOCK({s}),0)", .{ held, held }));
+        var buffer: [512]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buffer);
+        try w.writeAll("SELECT IF(GET_LOCK(");
+        try mysql_open.lockName(&w, name, @intCast(lane));
+        try w.writeAll(",60),RELEASE_LOCK(");
+        try mysql_open.lockName(&w, name, @intCast(lane));
+        try w.writeAll("),0)");
+        try root.query(w.buffered());
         try std.testing.expectEqual(@as(u64, 1), try readU64(&root));
     }
 }
