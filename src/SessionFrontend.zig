@@ -2955,6 +2955,49 @@ test "up on a draft line below the first moves the caret, and up on a selected i
     try std.testing.expectEqual(@as(?usize, null), held.self.tiles.at);
 }
 
+test "a draft image click survives keyboard selection but cannot follow a replacement, even an identical copy" {
+    const mouse = @import("testing/app_events.zig").mouse;
+    const a = try Input.Image.validate(input_media.gif_fixture);
+    const b = try Input.Image.validate(@embedFile("codecs/fixtures/image-input/pixel.png"));
+    const c = try Input.Image.validate(input_media.webp_fixture);
+    const up = "\x1b[A";
+    const left = "\x1b[D";
+    const backspace = "\x7f";
+    const Case = struct { keys: []const u8, third: Input.Image, redraw: bool, remaining: ?[]const Input.Image };
+    const cases = [_]Case{
+        .{ .keys = up, .third = c, .redraw = true, .remaining = null },
+        .{ .keys = up ++ left ++ backspace, .third = c, .redraw = false, .remaining = &.{ a, c } },
+        .{ .keys = up ++ left ++ left ++ backspace, .third = b, .redraw = true, .remaining = &.{ b, b } },
+    };
+    for ([_]bool{ false, true }) |remove| for (cases) |case| {
+        errdefer std.debug.print("remove={} redraw={} keys={any}\n", .{ remove, case.redraw, case.keys });
+        const held = try HeldFrontend.create();
+        defer held.destroy();
+        try held.settle();
+        held.self.app_hooks.thumbnails = fakeThumbnails;
+        for ([_]Input.Image{ a, b, case.third }) |image| try held.self.input.addImage(image);
+        const frame = try drawPictured(held);
+        const screen = try held.renderScreen(frame);
+        var seen: usize = 0;
+        var click: vaxis.Mouse = for (screen.buf, 0..) |cell, offset| {
+            const hit = if (remove) std.mem.eql(u8, cell.char.grapheme, "✕") else cell.image != null;
+            if (!hit) continue;
+            seen += 1;
+            if (seen == 2) break .{ .row = @intCast(offset / screen.width), .col = @intCast(offset % screen.width), .type = .press, .button = .left, .mods = .{} };
+        } else return error.TestExpectedSecondImageControl;
+        var ctx = held.context();
+        try mouse(&ctx, frame, click);
+        try held.keys(case.keys);
+        click.type = .release;
+        try mouse(&ctx, if (case.redraw) try drawPictured(held) else frame, click);
+        const expected: []const Input.Image = case.remaining orelse if (remove) &.{ a, c } else &.{ a, b, c };
+        try std.testing.expectEqualSlices(Input.Image, expected, held.self.input.images());
+        try std.testing.expectEqual(case.remaining != null, std.mem.indexOf(u8, try shownPictured(held), "choose") != null);
+        const result = try held.shownThroughRoot();
+        try std.testing.expectEqual(!remove and case.remaining == null, std.mem.indexOf(u8, result, "Image 2 of ") != null);
+    };
+}
+
 test "an image tile's Enter opens the viewer on it, and its Backspace removes that image from the draft" {
     const image = try Input.Image.validate(@embedFile("codecs/fixtures/image-input/pixel.png"));
     const held = try HeldFrontend.create();
