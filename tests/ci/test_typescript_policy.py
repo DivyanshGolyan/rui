@@ -169,9 +169,9 @@ class TypescriptPolicyTest(unittest.TestCase):
     def test_live_native_client_tests_and_other_publishers_take_the_fresh_path(self):
         main = dict(RUI_CI_VERIFIED_TYPESCRIPT="true", GITHUB_REF="refs/heads/main", GITHUB_EVENT_NAME="schedule",
                     GITHUB_RUN_ATTEMPT="1", RUI_BINARY="./rui")
-        self.assertEqual((False, None), owner.previous(main))
-        self.assertEqual((False, None), owner.previous(main, verify_pr=True))
-        self.assertEqual((False, None), owner.previous(dict(main, RUI_BINARY="", GITHUB_REF="refs/heads/topic")))
+        self.assertEqual((None, None), owner.previous(main))
+        self.assertEqual((None, None), owner.previous(main, verify_pr=True))
+        self.assertEqual((None, None), owner.previous(dict(main, RUI_BINARY="", GITHUB_REF="refs/heads/topic")))
 
     def test_fresh_policy_propagates_each_npm_failure_and_stops_at_that_command(self):
         commands = (owner.INSTALL, *owner.CHECKS)

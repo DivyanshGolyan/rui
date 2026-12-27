@@ -94,14 +94,16 @@ class PrepushTest(unittest.TestCase):
         subprocess.run(["git", "merge", "-q", "main"], cwd=self.root, capture_output=True)
         self.file("shared", "resolved\n")
         run("commit", "-qam", "merge main")
-        self.assertEqual(prepush.merge_only_paths({pushed}, "main"), ["shared"])
-        self.assertIsNone(prepush.merge_only_paths({"0" * 40}, "main"), "a new branch, or its own commit is new too")
+        merge = run("rev-parse", "HEAD")
+        self.assertEqual(prepush.merge_only_paths(merge, {pushed}, "main"), ["shared"])
+        self.assertIsNone(prepush.merge_only_paths(merge, {"0" * 40}, "main"), "a new branch, or its own commit is new too")
         with redirect_stdout(io.StringIO()):
             prepush.run([], "quick", "BASE", reusable=False)
         self.assertIsNone(prepush.read_receipt()["tree"],
                           "a merge-scoped receipt covers no later push, such as the same HEAD to a new branch")
         run("checkout", "-q", "main")
-        self.assertIsNone(prepush.merge_only_paths({pushed}, "main"), "not a merge")
+        self.assertEqual(prepush.merge_only_paths(merge, {pushed}, "main"), ["shared"])
+        self.assertIsNone(prepush.merge_only_paths("main", {pushed}, "main"), "not a merge")
 
     def test_red_reruns_compile_no_zig_outside_full(self):
         planned = [("unit", ["env", "x", "zig", "build", "test"]), ("python", ["python3", "-m", "unittest"]),
@@ -649,6 +651,9 @@ class PrepushTest(unittest.TestCase):
         with patch.dict(os.environ), patch.object(subprocess, "run", trace_after_failure), \
                 self.assertRaisesRegex(subprocess.SubprocessError, "trace:"):
             self.run_checks(["false"], base=head)
+        receipt = prepush.read_receipt()
+        self.assertIsNone(receipt["tree"])
+        self.assertEqual(receipt["results"][0]["exit"], 1)
         marker = self.root / ".git" / "ran"
         with patch("sys.argv", ["prepush.py", "--quick", "--base", "HEAD"]), \
                 patch.dict(os.environ, {prepush.PUSHED: head}), contextlib.chdir(self.root), \

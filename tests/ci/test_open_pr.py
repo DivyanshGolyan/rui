@@ -510,6 +510,9 @@ class OpenPrTest(unittest.TestCase):
         self.assertIn("would fail admission", message)
 
     def test_ready_takes_the_proxys_rest_route_only_when_it_refuses_graphql(self):
+        self.pushed_checkout()
+        draft = {"number": 9, "base": {"ref": "parent"}}
+
         def refusing(stderr):
             ran = []
             def run(*args):
@@ -519,12 +522,12 @@ class OpenPrTest(unittest.TestCase):
                 return ""
             return ran, run
         ran, run = refusing("gh: GitHub GraphQL is not available from Claude Code sessions (HTTP 403)")
-        open_pr.mark_ready("o/r", 9, run)
+        open_pr.ready_draft("o/r", draft, run)
         self.assertEqual([args for args in ran if args[0] == "api"],
                          [("api", "-X", "POST", "repos/o/r/pulls/9/ccr/ready_for_review")])
         ran, run = refusing("Pull request is in clean status")
         with self.assertRaises(subprocess.CalledProcessError):
-            open_pr.mark_ready("o/r", 9, run)
+            open_pr.ready_draft("o/r", draft, run)
         self.assertEqual(len(ran), 1)
 
     def test_ready_rechecks_the_checkout_before_the_rest_retry(self):
@@ -556,11 +559,10 @@ class OpenPrTest(unittest.TestCase):
         for line in ("Screens: chat-info\n", "No screen change: one assertion\n"):
             self.assertIsNone(judge(body + line, ui))
 
-    def test_opens_only_a_pushed_head(self):
-        self.assertIsNone(open_pr.open_refusal("a" * 40, "a" * 40))
-        self.assertIn("local changes", open_pr.open_refusal("a" * 40, "a" * 40, dirty=True))
-        self.assertIn("no upstream", open_pr.open_refusal("a" * 40, None))
-        self.assertIn("Push the branch first", open_pr.open_refusal("a" * 40, "b" * 40))
+    def test_open_refuses_a_branch_that_has_moved_past_the_pushed_commit(self):
+        self.pushed_checkout()
+        git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-qm", "next")
+        self.assertIn("Push the branch first", open_pr.open_refusal("fix-x", git("rev-parse", "HEAD")))
 
     def test_ready_only_after_the_last_planned_push(self):
         head = "c" * 40

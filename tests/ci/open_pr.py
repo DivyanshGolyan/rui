@@ -48,9 +48,20 @@ def create_args(repo, title, body, base, branch, draft):
             "-f", f"base={base}", "-F", f"draft={str(draft).lower()}", "-f", f"body={body}"]
 
 
-def open_refusal(local_head, pushed_head, dirty=False):
-    if dirty:
-        return "Commit or discard local changes first: open requires a committed head."
+def local_checkout():
+    return git_command.git("branch", "--show-current"), git_command.git("rev-parse", "HEAD")
+
+
+def checkout_refusal(expected):
+    if expected is not None and local_checkout() != expected:
+        return "The checked-out branch or commit changed."
+    if not git_command.is_clean(Path.cwd(), paths=()):
+        return "Commit or discard local changes first."
+    return None
+
+
+def open_refusal(branch, local_head):
+    pushed_head = trusted_main.origin_branch(Path.cwd(), branch)
     if pushed_head is None:
         return "Push the branch first: it has no upstream on origin."
     if local_head != pushed_head:
@@ -94,17 +105,7 @@ def review_comment(verdict, reviewer, text, without=None):
 PROXY_REFUSAL = "GraphQL is not available"
 
 
-def mark_ready(repo, number, run=None):
-    run = run or gh
-    try:
-        return run("pr", "ready", str(number), "--repo", repo)
-    except subprocess.CalledProcessError as error:
-        if PROXY_REFUSAL not in (error.stderr or ""):
-            raise
-        return run("api", "-X", "POST", f"repos/{repo}/pulls/{number}/ccr/ready_for_review")
-
-
-def ready_draft(repo, pr, run=None):
+def ready_draft(repo, pr, run=None, *, checkout=None):
     number = pr["number"]
     if pr["base"]["ref"] == "main":
         if "commits" not in pr:
@@ -113,10 +114,18 @@ def ready_draft(repo, pr, run=None):
             parents = ", ".join(f"#{parent}" for parent in missing)
             return (f"PR #{number} is missing the final head of {parents}. Merge each missing head into the branch, "
                     "push, get a fresh review, then run `open_pr.py ready`.")
-    if dirty_checkout():
-        return f"PR #{number} remains a draft. Commit or discard local changes, then run `open_pr.py ready`."
-    mark_ready(repo, number, run)
-    return None
+
+    ready = ("pr", "ready", str(number), "--repo", repo)
+    fallback = ("api", "-X", "POST", f"repos/{repo}/pulls/{number}/ccr/ready_for_review")
+    for request in (ready, fallback):
+        if refusal := checkout_refusal(checkout):
+            return f"PR #{number} remains a draft. {refusal} Retry with `open_pr.py ready`."
+        try:
+            (run or gh)(*request)
+            return None
+        except subprocess.CalledProcessError as error:
+            if request == fallback or PROXY_REFUSAL not in (error.stderr or ""):
+                raise
 
 
 def pr_changes(repo, number):
@@ -275,10 +284,6 @@ def red_claim(api, repo, branch, title, body, now):
     return red_claim_refusal(targets, pages(api, f"repos/{repo}/pulls?state=open"), red, repo, branch, now)
 
 
-def dirty_checkout():
-    return not git_command.is_clean(Path.cwd(), paths=())
-
-
 def body_refusal(pr, repo, changes=None):
     base = f"origin/{pr['base']['ref']}"
     paths, _ = (changes or branch_changes)(base)
@@ -316,13 +321,12 @@ def main():
     number = args.pr if args.command == "review" else None
     try:
         repo = origin_repo()
-        if not number:
-            branch = git_command.git("branch", "--show-current")
         if args.command != "review":
-            head = git_command.git("rev-parse", "HEAD")
+            branch, head = local_checkout()
+        elif not number:
+            branch = git_command.git("branch", "--show-current")
         if args.command == "open":
-            pushed_head = trusted_main.origin_branch(Path.cwd(), branch)
-            if refusal := open_refusal(head, pushed_head, dirty_checkout()):
+            if refusal := open_refusal(branch, head):
                 print(refusal, file=sys.stderr)
                 return 1
             try:
@@ -341,6 +345,9 @@ def main():
                 print(refusal, file=sys.stderr)
                 return 1
             report(overlaps(github, repo, branch, paths, removed))
+            if refusal := open_refusal(branch, head) or checkout_refusal((branch, head)):
+                print(refusal, file=sys.stderr)
+                return 1
             pr = json.loads(gh(*create_args(repo, args.title, body, args.base, branch, draft=not args.ready)))
             print(pr["html_url"])
             if args.codex:
@@ -374,7 +381,7 @@ def main():
         if refusal := ready_refusal(pr, head):
             print(refusal, file=sys.stderr)
             return 1
-        if refusal := body_refusal(pr, repo) or ready_draft(repo, pr):
+        if refusal := body_refusal(pr, repo) or ready_draft(repo, pr, checkout=(branch, head)):
             print(refusal, file=sys.stderr)
             return 1
         print(f"PR #{pr['number']} is ready; its full selected suite now runs on {head[:10]}.")
