@@ -62,6 +62,24 @@ test "a comparison is a branch, and a field nothing branches on is a setting" {
     try testing.expectEqual(@as(usize, 0), try count(a, try fixture(a, field, "x.state = .closed;", 3, "")));
 }
 
+test "parentheses preserve inline and named states through optional types" {
+    for ([_][]const u8{ "(enum { open, closed })", "?(enum { open, closed })", "(?enum { open, closed })", "(Kind)" }) |ty| {
+        errdefer std.debug.print("type: {s}\n", .{ty});
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const members = try std.fmt.allocPrint(a,
+            \\    const Kind = (enum {{ open, closed }});
+            \\    state: {s},
+            \\    pub fn live(self: Q) bool {{ return self.state != .closed; }}
+            \\
+        , .{ty});
+        const got = try checked(a, try fixture(a, members, "x.state = .closed;", 2, ""));
+        try testing.expectEqual(@as(usize, 1), got.len);
+        try testing.expectEqualStrings("q.Q.state", got[0].key);
+    }
+}
+
 test "only the type's own file branching makes a field a state" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
