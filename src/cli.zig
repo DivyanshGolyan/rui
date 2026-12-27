@@ -3165,6 +3165,71 @@ test "configure reads every content setting's file from its option" {
     }
 }
 
+fn checkFreshCapture(command: cli_args.Command) !void {
+    const Change = struct {
+        var home: []const u8 = undefined;
+        var original: []const u8 = undefined;
+        var next: []const u8 = undefined;
+
+        fn emptyStdin(userdata: ?*anyopaque, operation: std.Io.Operation) std.Io.Cancelable!std.Io.Operation.Result {
+            if (operation == .file_read_streaming and operation.file_read_streaming.file.handle == std.Io.File.stdin().handle) return .{ .file_read_streaming = error.EndOfStream };
+            return std.testing.io.vtable.operate(userdata, operation);
+        }
+
+        fn openDir(userdata: ?*anyopaque, dir: std.Io.Dir, path: []const u8, options: std.Io.Dir.OpenOptions) std.Io.Dir.OpenError!std.Io.Dir {
+            if (std.mem.eql(u8, path, original)) {
+                original = "";
+                _ = preferences.update(home, .{ .store = .{ .set = next }, .model = .{ .set = "later" } }, &.initFill(.configured)) catch return error.Unexpected;
+            }
+            return std.testing.io.vtable.dirOpenDir(userdata, dir, path, options);
+        }
+    };
+    const previous = failure_held;
+    defer failure_held = previous;
+    const io = std.testing.io;
+    var tmp = try @import("socket_fixture.zig").Directory.init();
+    defer tmp.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const memory = arena.allocator();
+    const root = tmp.root[0..tmp.root_len];
+    const first = try std.fs.path.join(memory, &.{ root, "first" });
+    const second = try std.fs.path.join(memory, &.{ root, "second" });
+    try tmp.dir.createDir(io, "first", .fromMode(0o700));
+    try tmp.dir.createDir(io, "second", .fromMode(0o700));
+    _ = try preferences.update(root, .{ .store = .{ .set = first }, .provider = .{ .set = "openai" }, .model = .{ .set = "original" } }, &.initFill(.configured));
+    Change.home = root;
+    Change.original = first;
+    Change.next = second;
+    var vtable = io.vtable.*;
+    vtable.dirOpenDir = Change.openDir;
+    vtable.operate = Change.emptyStdin;
+    var environment: std.process.Environ.Map = .init(memory);
+    try environment.put("HOME", root);
+    const init: std.process.Init = .{ .minimal = .{ .args = .{ .vector = &.{} }, .environ = .empty }, .arena = &arena, .gpa = std.testing.allocator, .io = .{ .userdata = io.userdata, .vtable = &vtable }, .environ_map = &environment, .preopens = .empty };
+    const record = try std.fs.path.join(memory, &.{ root, "request.json" });
+    const args = [_][]const u8{ "--record", record, "--key", "request", "--text", "hello" };
+    var refusal: cli_args.Refusal = undefined;
+    const parsed = try command.definition().parse(if (command == .session_start) &args else args[0..4], memory, &refusal);
+    try std.testing.expectError(error.HostNotServing, configure(init, .{ .io = init.io }, &parsed, null, command == .session_start, null));
+    try std.testing.expectEqualStrings(second, (try preferences.load(root)).store.slice());
+    const bytes = try tmp.dir.readFileAlloc(io, "request.json", memory, .limited(4096));
+    const Request = struct { store: []const u8, configuration: struct { connection: []const u8, model: []const u8 } };
+    const saved = try std.json.parseFromSliceLeaky(Request, memory, bytes, .{ .ignore_unknown_fields = true });
+    try std.testing.expectEqualStrings("openai", saved.configuration.connection);
+    try std.testing.expectEqualStrings("original", saved.configuration.model);
+    try std.testing.expectEqualStrings(first, saved.store);
+    try std.testing.expectEqualStrings(first, failure_held.store.?);
+}
+
+test "fresh Session start captures the Store that supplied its binding" {
+    try checkFreshCapture(.session_start);
+}
+
+test "fresh Session configure captures the Store that supplied its binding" {
+    try checkFreshCapture(.session_configure);
+}
+
 fn configure(init: std.process.Init, requester: client.Requests, parsed: *const cli_args.Parsed, live: ?LiveAddress, start: bool, observed: ?*configure_outcome.Outcome) !bool {
     const io = init.io;
     const named = if (live) |address| address.session else parsed.get("session");
