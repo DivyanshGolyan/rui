@@ -1592,6 +1592,19 @@ test "Connection draft Test shows each model's format, listing failure and provi
     }
 }
 
+test "Connection editor keeps Enter on the drawn choice rows" {
+    var backend: TestBackend = .{ .want = undefined };
+    var drive = try TestDriver.init(.add, &backend);
+    defer drive.deinit();
+    const fields = try drive.frame(46, 30);
+    try drive.send(try TestDriver.clickOn(fields, "Authentication"));
+    try drive.send(.{ .key_press = .{ .codepoint = vaxis.Key.enter } });
+    try std.testing.expect(drive.editor.panel.choosing());
+    _ = try drive.frame(46, 30);
+    try drive.key(vaxis.Key.enter);
+    try std.testing.expect(!drive.editor.panel.choosing());
+}
+
 test "Connection rule rows validate, scroll and remove through the drawn picker" {
     var backend: TestBackend = .{ .want = undefined };
     var drive = try TestDriver.init(.add, &backend);

@@ -128,6 +128,7 @@ test "panel cursor moves over selectable rows, inside an open list, and pinned t
         .{ .name = "an open list stops at its top", .start = 2, .steps = &.{ .{ .open = .{ .count = 3, .at = 1 } }, .up, .up }, .selected = 2, .list = 0 },
         .{ .name = "a pinned panel moves inside its open list", .start = 2, .steps = &.{ .{ .open = .{ .count = 3, .at = 0 } }, .{ .down_only = 2 } }, .selected = 2, .list = 1 },
         .{ .name = "a list opens at the row in force, kept inside the list", .start = 3, .steps = &.{.{ .open = .{ .count = 2, .at = 9 } }}, .selected = 3, .list = 1 },
+        .{ .name = "a singleton stays on its only label", .start = 2, .steps = &.{ .{ .open = .{ .count = 1, .at = 9 } }, .down, .up }, .selected = 2, .list = 0 },
         .{ .name = "no list opens on an action", .start = 4, .steps = &.{.{ .open = .{ .count = 2, .at = 0 } }}, .selected = 4, .list = null },
         .{ .name = "no list opens empty", .start = 2, .steps = &.{.{ .open = .{ .count = 0, .at = 0 } }}, .selected = 2, .list = null },
     };
@@ -180,6 +181,17 @@ test "panel cursor: Enter and presses pick from the open list, activate a row, a
     cursor.land(2);
     try std.testing.expect(cursor.selected == 0 and cursor.choice.?.selected == 2 and cursor.current() == 2);
     cursor.close();
+    try std.testing.expect(cursor.choice == null);
+}
+
+test "panel cursor picks only an eligible field and a label inside its list" {
+    var cursor: Cursor = .{};
+    cursor.open(rows, 7, 2, 1);
+    try std.testing.expectEqual(Cursor.Activation.none, cursor.press(rows, 2, true, null));
+    cursor.land(2);
+    try std.testing.expectEqual(@as(usize, 1), cursor.current());
+    const disabled = TestShape{ .rows = &.{false}, .field_count = 1 };
+    try std.testing.expectEqual(Cursor.Activation.none, cursor.activate(disabled, null));
     try std.testing.expect(cursor.choice == null);
 }
 

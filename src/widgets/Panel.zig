@@ -847,6 +847,76 @@ test "Panel inline choices open pick cancel and scroll in the same field" {
     try std.testing.expectEqual(@as(?usize, 0), fixture.picked);
 }
 
+fn clickCell(panel: *Self, ctx: *vxfw.EventContext, cell: [2]u16) !void {
+    try panel.widget().handleEvent(ctx, .{ .mouse = .{ .button = .left, .type = .press, .mods = .{}, .col = @intCast(cell[0]), .row = @intCast(cell[1]) } });
+}
+
+test "Panel choices close when their field becomes hidden or read-only" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const dc = testContext(&arena, 10);
+    var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+    for ([_]bool{ false, true }) |hidden| {
+        var fixture: Fixture = .{};
+        var fields = [_]Field{ .{ .label = "Mode", .value = "auto" }, .{ .label = "Next", .value = "x" } };
+        var panel: Self = .{};
+        const props: Props = .{ .fields = &fields, .userdata = &fixture, .on_pick = Fixture.pickRow };
+        panel.present(props);
+        panel.openChoice(&.{ "A", "B" }, 0);
+        const old = findGrapheme(try panel.widget().draw(dc), "B") orelse return error.MissingChoice;
+        fields[0].visible = !hidden;
+        fields[0].selectable = hidden;
+        panel.present(props);
+        try clickCell(&panel, &ctx, old);
+        try std.testing.expectEqual(null, fixture.picked);
+        try std.testing.expect(!panel.choosing());
+        try std.testing.expect(findGrapheme(try panel.widget().draw(dc), "B") == null);
+        const standalone = try panel.drawChoice(dc, 0);
+        try std.testing.expectEqual(!hidden, findGrapheme(standalone, "M") != null);
+        try std.testing.expect(findGrapheme(standalone, "B") == null);
+        try pressKey(&panel, &ctx, vaxis.Key.enter);
+        try std.testing.expectEqual(null, fixture.picked);
+        fields[0].visible = true;
+        fields[0].selectable = true;
+        panel.present(props);
+        panel.openChoice(&.{ "A", "B" }, 1);
+        panel.present(props);
+        try pressKey(&panel, &ctx, vaxis.Key.enter);
+        try std.testing.expectEqual(1, fixture.picked);
+    }
+}
+
+test "Panel choice clicks and Tab follow only the rows drawn for this opening" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const dc = testContext(&arena, 10);
+    var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+    const labels = [_][]const u8{ "X", "Y", "Z" };
+    for ([_]bool{ false, true }) |overlay| for ([_]usize{ 0, 1 }) |field| for ([_]usize{ 1, 3 }) |count| {
+        var fixture: Fixture = .{};
+        var panel: Self = .{};
+        panel.present(.{ .fields = &.{ .{ .label = "First", .value = "a" }, .{ .label = "Second", .value = "b" } }, .overlay_choices = overlay, .userdata = &fixture, .on_pick = Fixture.pickRow });
+        panel.openChoice(&.{ "A", "B", "C" }, 0);
+        const old = findGrapheme(try panel.widget().draw(dc), "C") orelse return error.MissingChoice;
+        panel.select(field);
+        panel.openChoice(labels[0..count], 0);
+        try panel.traverse(&ctx, true, @import("../app_input.zig").tabNextValue);
+        try std.testing.expectEqual(0, panel.listCursor(field));
+        try clickCell(&panel, &ctx, old);
+        try std.testing.expectEqual(null, fixture.picked);
+        try std.testing.expectEqual(0, panel.listCursor(field));
+        const fresh = findGrapheme(try panel.widget().draw(dc), labels[count - 1]) orelse return error.MissingChoice;
+        try panel.traverse(&ctx, true, @import("../app_input.zig").tabNextValue);
+        try std.testing.expectEqual(count - 1, panel.listCursor(field));
+        try panel.traverse(&ctx, false, @import("../app_input.zig").tabNextValue);
+        try std.testing.expectEqual(0, panel.listCursor(field));
+        try clickCell(&panel, &ctx, fresh);
+        try std.testing.expectEqual(field, fixture.picked_field);
+        try std.testing.expectEqual(count - 1, fixture.picked);
+        try std.testing.expect(!panel.choosing());
+    };
+}
+
 test "Panel read-only fields skip navigation clicks and activation" {
     var fixture: Fixture = .{};
     var panel: Self = .{ .props = .{ .title = "Title", .fields = &.{ .{ .label = "One", .value = "1" }, .{ .label = "Read only", .value = "2", .selectable = false }, .{ .label = "Three", .value = "3" } }, .userdata = &fixture, .on_activate = Fixture.activateRow } };
