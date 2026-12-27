@@ -11,13 +11,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "integration"))
 def wait_for_group_exit(group, deadline):
     from host_process import WaitTimeout, wait_for
 
+    ps_options = "-eLo" if sys.platform == "linux" else "-axo"
+
     def live_members():
-        census = subprocess.run(["ps", "-axo", "pid=,pgid=,stat="], check=True, text=True,
+        census = subprocess.run(["ps", ps_options, "pid=,pgid=,stat="], check=True, text=True,
                                 stdout=subprocess.PIPE, timeout=max(0, deadline - time.monotonic()))
         if not census.stdout:
             raise ValueError("ps returned no processes")
-        return [int(pid) for pid, pgid, state in (row.split() for row in census.stdout.splitlines())
-                if int(pgid) == group and not state.startswith("Z")]
+        return {int(pid) for pid, pgid, state in (row.split() for row in census.stdout.splitlines())
+                if int(pgid) == group and not state.startswith("Z")}
 
     try:
         wait_for(live_members, f"process group {group} to stop", deadline=deadline, interval=.25,
