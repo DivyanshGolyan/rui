@@ -11,7 +11,6 @@ import threading
 import time
 
 import bash_fixture as bash
-import bash_fixture as recovery
 import canonical_fixture as canonical
 import host_process
 import os_semantics
@@ -283,27 +282,21 @@ def line_wake(state):
 
 
 def restarted_bash(state):
-    case = recovery.start_case(state, "wait-restart", "action.result_ready",
-                               lambda marker: f"cat >> {marker}", stdin="x")
-    store, marker, endpoint, keeper, original, diagnostics, session = case
-    recovered = None
-    try:
-        keeper.wait(action=1)
-        assert marker.read_text() == "x", "Bash effect must precede the crash"
-        fixture.crash_host(original, state, "wait-restart-crash", diagnostics)
-        recovered = fixture.start_host(store, f"http://127.0.0.1:{endpoint.server_port}/responses")
-        with waiter(store, "wait-restart-message") as process:
+    with bash.RecoveryCase(state, "wait-restart", "action.result_ready") as case:
+        case.pause.wait(action=1)
+        assert case.marker.read_text() == "x", "Bash effect must precede the crash"
+        case.crash()
+        case.restart()
+        with waiter(case.store, case.message_key) as process:
             observation, _ = result(process, 0, "completed")
         unknown = observation["recovery"]["unknown_outcomes"]
         assert len(unknown) == 1 and unknown[0]["action"] == "1", observation
         assert unknown[0]["description"] == "Run wait-restart command", unknown
         assert observation["recovery"]["more"] is False, observation
-        assert bash.resolution(store, session) == "indeterminate"
-        assert marker.read_text() == "x", "wait must not replay the recovered Bash"
-        assert fixture.read_result(store, "wait-restart-message") == b"wait-restart completed"
-        assert len(endpoint.requests) == 2, endpoint.requests
-    finally:
-        recovery.finish_case(original, recovered, keeper, endpoint)
+        assert bash.resolution(case.store, case.session) == "indeterminate"
+        assert case.marker.read_text() == "x", "wait must not replay the recovered Bash"
+        assert fixture.read_result(case.store, case.message_key) == b"wait-restart completed"
+        assert len(case.endpoint.requests) == 2, case.endpoint.requests
 
 
 def saved_capture_routes(state):

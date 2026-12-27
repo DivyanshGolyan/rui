@@ -85,15 +85,19 @@ def admit(state, store, endpoint_url, name, fault=None, gated=False):
     if gated:
         arguments += ["--fault", "bash-fault-gated"]
     host = fixture.start_host(store, endpoint_url, *arguments)
-    if gated:
-        (store / "scratch" / "bash-fault-gate").write_text("blocked")
-    session = bash_fixture.configure(state, store, f"{name}-config")
-    fixture.message(state, store, f"{name}-message", session, "execute")
-    action = fixture.wait_for(
-        lambda: bash_fixture.action_for(store, session), f"{name} Action"
-    )
-    bash_fixture.allow(state, store, f"{name}-allow", session, action["action"])
-    return host, session
+    try:
+        if gated:
+            (store / "scratch" / "bash-fault-gate").write_text("blocked")
+        session = bash_fixture.configure(state, store, f"{name}-config")
+        fixture.message(state, store, f"{name}-message", session, "execute")
+        action = fixture.wait_for(
+            lambda: bash_fixture.action_for(store, session), f"{name} Action"
+        )
+        bash_fixture.allow(state, store, f"{name}-allow", session, action["action"])
+        return host, session
+    except BaseException:
+        host_process.dispose_all(lambda: fixture.stop_host(host))
+        raise
 
 
 def prove_failed_admission(root):
