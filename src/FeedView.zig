@@ -333,6 +333,11 @@ fn quoteFrame(self: *const Self) QuoteFrame {
     return .{ .revision = self.window.revision, .size = self.size, .method = self.look.method, .presentation = self.presentation() };
 }
 
+fn drawnNow(self: *const Self) bool {
+    return self.drawn.width != 0 and self.drawn.height != 0 and
+        std.meta.eql(self.drawn.quote, self.quoteFrame()) and std.meta.eql(self.drawn.anchor, self.anchor.anchor);
+}
+
 fn current(self: *const Self, held: *const Selection) bool {
     const quote = held.quoted() orelse return true;
     return std.meta.eql(quote.frame, self.quoteFrame());
@@ -381,14 +386,11 @@ fn laidRows(self: *const Self) resident.Window.Rows {
 }
 
 fn spotAt(self: *const Self, gpa: std.mem.Allocator, at: Cell) !?Spot {
-    if (self.drawn.width == 0 or self.drawn.height == 0) return null;
+    if (!self.drawnNow()) return null;
     const last: i32 = self.drawn.height - 1;
     var row: u16 = @intCast(std.math.clamp(at.row, 0, last));
     var col: i32 = if (at.row < 0) 0 else if (at.row > last) self.drawn.width else at.col;
-    if (selecting.gridRow(self.drawn.grid, row)) |grid| {
-        if (self.drawn.quote.revision != self.window.revision) return null;
-        return self.keyed(selecting.gridSpot(grid, at.col));
-    }
+    if (selecting.gridRow(self.drawn.grid, row)) |grid| return self.keyed(selecting.gridSpot(grid, at.col));
     var position = self.rowPosition(row);
     if (position == null) {
         var next = row;
@@ -453,7 +455,7 @@ fn hitAt(self: *const Self, value: vaxis.Mouse) ?Hit {
     if (handler.on_image != null) if (self.tileAt(at)) |opened| return .{ .tile = opened };
     const retry = if (handler.on_retry != null) regionAt(self.drawn.retry_regions, at) else null;
     if (retry) |region| if (!region.padding) return .{ .retry = self.drawn.quote.presentation.retry.?.offer };
-    if (!std.meta.eql(self.drawn.quote, self.quoteFrame()) or !std.meta.eql(self.drawn.anchor, self.anchor.anchor)) return null;
+    if (!self.drawnNow()) return null;
     if (handler.on_error_copy != null) if (regionAt(self.drawn.errors, at)) |region| {
         return .{ .error_copy = .{ .region = region, .frame = self.drawn.quote, .anchor = self.drawn.anchor } };
     };
@@ -947,7 +949,7 @@ fn pressAt(self: *Self, ctx: *vxfw.EventContext, handler: Handler, value: vaxis.
         return;
     };
     self.pressed_click = self.clickTarget(at, spot, hit);
-    self.selection = .begin(purpose, buttonOf(value), std.meta.eql(self.drawn.quote, self.quoteFrame()), at, self.size, spot, self.linkHit(hit));
+    self.selection = .begin(purpose, buttonOf(value), at, self.size, spot, self.linkHit(hit));
     ctx.consumeEvent();
 }
 
@@ -955,7 +957,6 @@ fn pressPurpose(self: *Self, handler: Handler, value: vaxis.Mouse) ?Purpose {
     if (!value.mods.alt or value.mods.shift or value.mods.ctrl) return .copy;
     const quote = handler.quote orelse return null;
     const target = quote.begin(handler.userdata) orelse return null;
-    if (!std.meta.eql(self.drawn.quote, self.quoteFrame())) return null;
     return .{ .quote = .{ .target = target, .frame = self.drawn.quote } };
 }
 
@@ -1031,6 +1032,7 @@ pub fn copyText(self: *Self, ctx: *vxfw.EventContext, text: []const u8) !void {
 
 fn releaseCopy(self: *Self, ctx: *vxfw.EventContext, handler: Handler, held: Selection, anchor: text_drag.Spot, head: text_drag.Spot) !void {
     self.reveal.interrupt();
+    if (!self.window.rangeRetainedSince(.of(anchor, head), self.drawn.quote.revision)) return;
     const selected = self.window.selection(held.anchor.pinned, anchor, held.head.pinned, head) orelse return;
     const result = try self.window.extractSelection(ctx.alloc, selected, self.layout(), self.presentation(), if (held.isQuote()) .quote else .clipboard);
     if (held.quoted()) |quoted| {
@@ -1076,7 +1078,7 @@ fn clickTarget(self: *const Self, at: Cell, spot: Spot, hit: ?Hit) ClickTarget {
         .action => |action| return .{ .action = action },
         else => {},
     };
-    return if (self.window.said(point.key)) |said| .{ .message = .{ .key = point.key, .copyable = said.copyable and std.meta.eql(self.drawn.quote, self.quoteFrame()) } } else .{ .select = point };
+    return if (self.window.said(point.key)) |said| .{ .message = .{ .key = point.key, .copyable = said.copyable } } else .{ .select = point };
 }
 
 fn releaseClick(self: *Self, ctx: *vxfw.EventContext, handler: Handler, at: Cell, plain: bool, hit: ?Hit) !void {
@@ -1378,7 +1380,7 @@ fn copySelected(self: *const Self, key: resident.Key) bool {
 }
 
 pub fn focusedError(self: *const Self) ?View.ErrorCopy {
-    if (!std.meta.eql(self.drawn.quote, self.quoteFrame()) or !std.meta.eql(self.drawn.anchor, self.anchor.anchor)) return null;
+    if (!self.drawnNow()) return null;
     for (self.drawn.errors) |region| if (region.focused and self.copySelected(region.key)) return region.copy;
     return null;
 }

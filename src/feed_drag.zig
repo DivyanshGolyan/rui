@@ -38,9 +38,9 @@ pub fn Selection(comptime Spot: type, comptime Quote: type, comptime Link: type,
         row: u32 = 0,
         pointer: text_drag.Cell,
 
-        pub fn begin(purpose: Purpose, button: Button, fresh: bool, at: text_drag.Cell, size: Size, spot: Spot, hit: ?LinkHit) Self {
+        pub fn begin(purpose: Purpose, button: Button, at: text_drag.Cell, size: Size, spot: Spot, hit: ?LinkHit) Self {
             const plain = button.plain();
-            var self: Self = .{ .purpose = purpose, .plain = plain and fresh, .press = at, .pointer = at, .size = size, .anchor = spot, .head = spot, .phase = copy_gesture.step(.idle, .press).phase };
+            var self: Self = .{ .purpose = purpose, .plain = plain, .press = at, .pointer = at, .size = size, .anchor = spot, .head = spot, .phase = copy_gesture.step(.idle, .press).phase };
             _ = self.link.step(.{ .press = .{ .plain = plain, .cell = at, .hit = if (plain) hit else null } });
             return self;
         }
@@ -184,7 +184,7 @@ test "feed drag: a held press copies, clicks, or quotes, and a cancelled copy sw
         .{ .name = "dragged quote released by another button inserts nothing", .purpose = .{ .quote = 7 }, .steps = &.{ .{ .drag = away }, .{ .release = .{ .at = away, .left = false } } }, .want = &.{ .{ .drag = .start }, .{ .release = .none } } },
     };
     for (cases) |case| {
-        var held: Held = .begin(case.purpose, .{ .left = true }, true, press, .{ .width = 80, .height = 24 }, 1, null);
+        var held: Held = .begin(case.purpose, .{ .left = true }, press, .{ .width = 80, .height = 24 }, 1, null);
         try std.testing.expect(held.holding());
         for (case.steps, case.want) |step, want| switch (step) {
             .drag => |at| try std.testing.expectEqual(want.drag, held.drag(at)),
@@ -196,7 +196,7 @@ test "feed drag: a held press copies, clicks, or quotes, and a cancelled copy sw
 
 test "feed drag: what ends a held press" {
     const size: TestSize = .{ .width = 80, .height = 24 };
-    var copy: Held = .begin(.copy, .{ .left = true }, true, .{ .row = 0, .col = 0 }, size, 1, null);
+    var copy: Held = .begin(.copy, .{ .left = true }, .{ .row = 0, .col = 0 }, size, 1, null);
     try std.testing.expect(copy.retiredByMotion() and copy.replacedByPress(.button) and !copy.outdated(size, true));
     try std.testing.expect(copy.outdated(.{ .width = 40, .height = 24 }, true) and copy.outdated(size, false));
     try std.testing.expectEqual(interruption.Held.feed_copy, copy.held());
@@ -204,15 +204,15 @@ test "feed drag: what ends a held press" {
     try std.testing.expect(copy.cancelled() and !copy.holding());
     try std.testing.expect(!copy.replacedByPress(.scroll) and copy.replacedByPress(.button));
     try std.testing.expectEqual(Held.Stale.end, copy.stale(.motion));
-    var pressed: Held = .begin(.copy, .{ .left = true }, true, .{ .row = 0, .col = 0 }, size, 1, null);
+    var pressed: Held = .begin(.copy, .{ .left = true }, .{ .row = 0, .col = 0 }, size, 1, null);
     try std.testing.expectEqual(Held.Stale.pass, pressed.stale(.motion));
     _ = pressed.cancel();
     try std.testing.expectEqual(Held.Stale.end, pressed.stale(.press));
-    var released: Held = .begin(.copy, .{ .left = true }, true, .{ .row = 0, .col = 0 }, size, 1, null);
+    var released: Held = .begin(.copy, .{ .left = true }, .{ .row = 0, .col = 0 }, size, 1, null);
     _ = released.cancel();
     try std.testing.expectEqual(Held.Stale.consume_and_end, released.stale(.{ .release = false }));
 
-    var quote: Held = .begin(.{ .quote = 3 }, .{ .left = true }, true, .{ .row = 0, .col = 0 }, size, 1, null);
+    var quote: Held = .begin(.{ .quote = 3 }, .{ .left = true }, .{ .row = 0, .col = 0 }, size, 1, null);
     try std.testing.expect(!quote.retiredByMotion() and quote.replacedByPress(.button) and quote.isQuote() and quote.quoted().? == 3 and copy.quoted() == null);
     try std.testing.expect(!quote.outdated(.{ .width = 40, .height = 24 }, true) and quote.outdated(size, false));
     try std.testing.expectEqual(interruption.Held.feed_quote, quote.held());
@@ -220,7 +220,7 @@ test "feed drag: what ends a held press" {
 }
 
 test "feed drag: the head follows the pointer and the edge it is held at" {
-    var held: Held = .begin(.copy, .{ .left = true }, true, .{ .row = 1, .col = 1 }, .{ .width = 10, .height = 5 }, 1, null);
+    var held: Held = .begin(.copy, .{ .left = true }, .{ .row = 1, .col = 1 }, .{ .width = 10, .height = 5 }, 1, null);
     try std.testing.expectEqual(Held.Drag.start, held.drag(.{ .row = 9, .col = 1 }));
     held.reached(4, 12, 3, .{ .row = 9, .col = 1 }, 5, 1000);
     try std.testing.expect(held.dragging() and held.head == 4 and held.view.? == 12 and held.row == 3);
@@ -245,15 +245,13 @@ test "feed drag: a click at the press opens the pressed link or counts as plain 
         .{ .name = "modified press over a link is a click", .down = .{ .left = true, .modified = true }, .down_hit = link, .up = .{ .left = true }, .up_hit = link, .want = .{ .click = .{ .plain = false } } },
     };
     for (cases) |case| {
-        var held: Held = .begin(.copy, case.down, true, press, .{ .width = 80, .height = 24 }, 1, case.down_hit);
+        var held: Held = .begin(.copy, case.down, press, .{ .width = 80, .height = 24 }, 1, case.down_hit);
         try std.testing.expectEqual(case.want, held.release(press, case.up, case.up_hit));
     }
-    var stale_frame: Held = .begin(.copy, .{ .left = true }, false, press, .{ .width = 80, .height = 24 }, 1, null);
-    try std.testing.expectEqual(Held.Release{ .click = .{ .plain = false } }, stale_frame.release(press, .{ .left = true }, null));
 }
 
 test "feed drag: a redraw from a moved view sends the head to the held edge" {
-    var held: Held = .begin(.copy, .{ .left = true }, true, .{ .row = 1, .col = 1 }, .{ .width = 10, .height = 5 }, 1, null);
+    var held: Held = .begin(.copy, .{ .left = true }, .{ .row = 1, .col = 1 }, .{ .width = 10, .height = 5 }, 1, null);
     _ = held.drag(.{ .row = 9, .col = 1 });
     held.reached(4, 12, 3, .{ .row = 9, .col = 1 }, 5, 1000);
     try std.testing.expectEqual(text_drag.Edge.none, held.redrawn(12, 3));

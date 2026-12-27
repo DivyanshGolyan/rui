@@ -1689,6 +1689,17 @@ pub const Window = struct {
         }
     };
 
+    pub fn rangeRetainedSince(self: *const Window, range: TextRange, revision: u64) bool {
+        const edits = self.revision -% revision;
+        if (edits == 0) return true;
+        for (self.entries[0..self.count]) |entry| {
+            if (entry.offset >= range.to) break;
+            if (entry.offset + entry.length <= range.from) continue;
+            if (self.revision -% entry.inserted <= edits) return false;
+        }
+        return true;
+    }
+
     pub fn extractSelection(self: *const Window, gpa: std.mem.Allocator, selected: selecting.Selection, layout: viewport.Layout, presentation: Presentation, format: selecting.Format) !selecting.Copy {
         var storage: [entry_capacity]TextRange = undefined;
         const gaps = if (selected.body == .text) self.selectionGaps(selected.body.text, layout, presentation, &storage) else &.{};
