@@ -1,5 +1,6 @@
 import contextlib
 import errno
+import json
 import os
 import ssl
 import subprocess
@@ -107,13 +108,33 @@ class CostTest(unittest.TestCase):
                 self.assertEqual(loop_cost.compare([run()], [run(**head)]).regressed, regressed)
         self.assertEqual(loop_cost.compare([run("sqlite")], [run("sqlite", elapsed_s=30.0)]).regressed, [])
 
-    def test_compare_fails_any_rise_in_statements_per_call(self):
-        def statements(count):
-            return run(server_ms=400.0) | {"server": {"statements": count, "cpu_ms": 400.0, "wait_ms": 480.0}}
+    def test_compare_allows_exactly_ten_percent_growth_in_per_call_times(self):
+        times = ["loop_ms_per_call", "connection_ms_per_call", "server_cpu_ms_per_call"]
+        for seconds, ms, expected in ((0.4399, 439.9, []), (0.44, 440, []), (0.4401, 440.1, times), (0.44001, 440.01, times)):
+            with self.subTest(seconds=seconds):
+                head = run(loop_cpu_s=seconds, elapsed_s=seconds, server_ms=ms)
+                self.assertEqual(loop_cost.compare([run(elapsed_s=0.4)], [head]).regressed, expected)
 
-        for head, regressed in ((1200, []), (1240, []), (1260, ["statements_per_call"]), (900, [])):
-            with self.subTest(head=head):
-                self.assertEqual(loop_cost.compare([statements(1200)], [statements(head)]).regressed, regressed)
+    def test_compare_only_skips_relative_growth_at_a_zero_baseline(self):
+        for base, expected in ((0, []), (0.00001, ["loop_ms_per_call"])):
+            with self.subTest(base=base):
+                self.assertEqual(loop_cost.compare([run(loop_cpu_s=base)], [run(loop_cpu_s=0.000012)]).regressed, expected)
+
+    def test_compare_allows_half_a_statement_per_call_after_excluding_plumbing(self):
+        for count, expected in ((900, []), (1200, []), (1240, []), (1249, []), (1250, []),
+                                (1251, ["statements_per_call"]), (1260, ["statements_per_call"])):
+            with self.subTest(count=count):
+                head = run(plumbing=20)
+                head["server"]["statements"] = count + 20
+                self.assertEqual(loop_cost.compare([run()], [head]).regressed, expected)
+
+    def test_per_call_summary_rounds_only_for_display(self):
+        head = run(off_list={"statements": 51, "cpu_ms": 0}, loop_cpu_s=0.44001)
+        row = json.loads(json.dumps(loop_cost.per_call(head)))
+        self.assertEqual((row["off_list_statements_per_call"], row["loop_ms_per_call"]), (0.5, 4.4))
+        report = loop_cost.compare([run(off_list={"statements": 0, "cpu_ms": 0})], [head])
+        self.assertEqual(report.regressed, ["loop_ms_per_call", "off_list_statements_per_call"])
+        self.assertTrue(any(line.startswith("off_list_statements_per_call") and "0.51" in line for line in report.lines))
 
     def test_compare_shows_the_target_beside_its_measures(self):
         lines = loop_cost.compare([run()], [run()]).lines
@@ -186,13 +207,20 @@ class TargetListTest(unittest.TestCase):
         after = [setup, sample('b', 12, 2.5, 8, 9), new]
         self.assertEqual(loop_cost.digests_delta(before, after), [sample('b', 10, 2, 7, 4), new])
 
-    def test_compare_fails_any_rise_in_off_list_statements(self):
-        def counted(off):
-            return run(off_list={"statements": off, "cpu_ms": 100.0, "top": []})
+    def test_compare_allows_half_an_off_list_statement_per_call(self):
+        def counted(off, calls=100):
+            return run(calls=calls, off_list={"statements": off, "cpu_ms": 100.0, "top": []})
 
-        for head, regressed in ((1200, []), (1230, []), (1300, ["off_list_statements_per_call"]), (900, [])):
+        for head, regressed in ((1200, []), (1230, []), (1250, []), (1251, ["off_list_statements_per_call"]),
+                                (1300, ["off_list_statements_per_call"]), (900, [])):
             with self.subTest(head=head):
                 self.assertEqual(loop_cost.compare([counted(1200)], [counted(head)]).regressed, regressed)
+
+        base = [counted(1, 3), counted(1, 5)]
+        for count, expected in ((600, []), (601, ["off_list_statements_per_call"])):
+            with self.subTest(count=count):
+                head = [counted(1, 3), counted(count, 500)]
+                self.assertEqual(loop_cost.compare(base, head).regressed, expected)
 
 
 class HostMemoryTest(unittest.TestCase):
