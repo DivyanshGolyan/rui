@@ -11,6 +11,7 @@ import sys
 import tempfile
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import host_memory
 import loop_cost
@@ -211,13 +212,24 @@ class HeldMeasurementTest(unittest.TestCase):
                 with self.assertRaises(AssertionError):
                     host_memory.held_exactly(endpoint, count)
 
-    def test_a_replacement_cannot_complete_an_interrupted_measurement(self):
+    def test_the_same_model_listing_must_stay_open_through_sampling(self):
+        root = Path("unused")
         calls = {(0, 1)}
         for after in (set(), {(0, 3)}, {(1, 1)}, calls):
             with self.subTest(after=after):
                 live = set(calls)
+                endpoint = SimpleNamespace(
+                    server_address=("localhost", 1), request_headers=[{b":path": b"/v1/models"}],
+                    held_listings=lambda path: frozenset(live) if path == b"/v1/models" else frozenset(),
+                )
+                host = contextlib.nullcontext((SimpleNamespace(pid=1), {}))
                 expected = contextlib.nullcontext() if calls == after else self.assertRaises(AssertionError)
-                with expected, host_memory.stable_requests(lambda: frozenset(live), "listing"):
+                with (
+                    patch.object(host_memory, "h2_endpoint", return_value=endpoint),
+                    patch.object(host_memory, "served", return_value=host),
+                    patch.object(host_memory.os_semantics, "system_trust", return_value={}),
+                    expected, host_memory.model_listing("unused", root, root),
+                ):
                     live.clear()
                     live.update(after)
 

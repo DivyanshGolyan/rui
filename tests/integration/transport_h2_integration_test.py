@@ -133,6 +133,24 @@ class StreamLifetimeTests(unittest.TestCase):
             self.assertEqual(len(endpoint.streams), 3)
             self.assertEqual(len(endpoint.request_headers), 5)
 
+    def test_goaway_preserves_receipts_and_resets_in_the_same_read(self):
+        with h2_fixture.Endpoint(None, 2, sse=True) as endpoint:
+            peer = H2Peer()
+
+            def exchange():
+                peer.request(1, "target")
+                peer.request(3, "sibling")
+                peer.client.reset_stream(1)
+                peer.client.close_connection()
+                yield
+
+            peer.run(endpoint, exchange())
+            self.assertEqual(len(endpoint.request_headers), 2)
+            self.assertEqual([row[2] for row in endpoint.streams], ["target", "sibling"])
+            self.assertEqual(endpoint.resets, [1])
+            self.assertFalse(endpoint.held_posts())
+            self.assertFalse(peer.received)
+
     def test_reset_in_the_same_read_as_the_last_arrival_cancels_only_its_own_reply(self):
         with h2_fixture.Endpoint(None, 2, sse=True) as endpoint:
             peer = H2Peer()
