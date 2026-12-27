@@ -678,17 +678,23 @@ class LauncherTest(unittest.TestCase):
         record = self.directory / "record"
         proof = self.previous_acceptance(record)
         seen = self.directory / "seen"
+        socket = str(self.directory / "mysql.sock")
         self.script("from pathlib import Path\n"
                     "assert os.environ['RUI_NEIGHBOURS'] == 'mysql'\n"
+                    f"assert os.environ['RUI_TEST_MYSQL_SOCKET'] == {socket!r}\n"
+                    "assert 'RUI_TEST_MYSQL_RECORD' not in os.environ\n"
                     f"Path({str(seen)!r}).write_text(str(Path({str(proof)!r}).exists()))\n"
                     "raise SystemExit(17)\n")
         env = dict(RUI_TEST_MYSQL_RECORD=str(record), RUI_QUERY_GROWTH="mysql",
-                   RUI_TEST_MYSQL_SOCKET=str(self.directory / "mysql.sock"), RUI_TEST_MYSQL_ROOT_PASSWORD="fixture")
-        with self.subTest("main"), patch.dict(os.environ, env, clear=True), redirect_stderr(io.StringIO()):
-            self.assertEqual(shards.main(["run", str(self.binary)]), 1)
+                   RUI_TEST_MYSQL_SOCKET=socket, RUI_TEST_MYSQL_ROOT_PASSWORD="fixture")
+        with self.subTest("main"):
+            result = subprocess.run(
+                [sys.executable, "-B", "-c", "import store_shards; raise SystemExit(store_shards.main())",
+                 "run", str(self.binary)], cwd=ROOT / "tests/ci", env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
             self.assertEqual(seen.read_text(), "False")
             self.assertFalse(proof.exists())
-        with self.subTest("shared launcher"), patch.dict(os.environ, {}, clear=True):
+        with self.subTest("shared launcher"):
             proof = self.previous_acceptance(record)
             seen.unlink(missing_ok=True)
             with self.assertRaises(ValueError):
@@ -792,7 +798,7 @@ class LauncherTest(unittest.TestCase):
                             f"counts = {counts!r}\n"
                             "if counts: Path(os.environ['RUI_TEST_MYSQL_RECORD']).write_text(counts)\n"
                             "print('1/1 store.test.ok...OK')\n")
-                with patch("builtins.print"), self.assertRaises(error):
+                with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()), self.assertRaises(error):
                     shards.run(self.binary, [], 15, "run", env)
                 self.assertFalse(proof.exists())
 
