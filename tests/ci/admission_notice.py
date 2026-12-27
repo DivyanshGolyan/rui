@@ -4,7 +4,7 @@ import subprocess
 import sys
 
 from conflict_alert import github, pages
-from pr_run import current_attempt, open_pull, same_source, selected_checks
+from pr_run import current_attempt, open_head, run_owner, same_source, selected_checks
 from report_issue import action_rows
 
 MARKER = "<!-- admission-failure run={run} attempt={attempt} -->"
@@ -36,7 +36,7 @@ def comment_body(run, job, annotations):
 
 
 def ready(pr, head):
-    return pr is not None and pr["draft"] is False and pr["head"]["sha"] == head
+    return pr is not None and pr["draft"] is False and open_head(pr) == head
 
 
 def failed(attempt):
@@ -50,7 +50,7 @@ def comment(repo, run_id, run_attempt):
     job = admission(attempt.jobs)
     if job is None or job["conclusion"] != "failure":
         return None
-    pr = open_pull(repo, attempt)
+    pr = run_owner(repo, attempt)
     if not ready(pr, attempt.run["head_sha"]):
         return None
     number = pr["number"]
@@ -68,7 +68,7 @@ def newest_run(runs):
 
 def edited_attempt(repo, number, head):
     edited = github("GET", f"repos/{repo}/pulls/{number}")
-    if edited["state"] != "open" or not ready(edited, head):
+    if not ready(edited, head):
         return None
     path = f"repos/{repo}/actions/workflows/check.yml/runs?event=pull_request&head_sha={head}&per_page=100"
     runs = action_rows(path, "workflow_runs")
@@ -78,7 +78,7 @@ def edited_attempt(repo, number, head):
         attempt = current_attempt(repo, candidate["id"], candidate["run_attempt"])
         if attempt is None or attempt.run["head_sha"] != head:
             return None
-        pr = open_pull(repo, attempt)
+        pr = run_owner(repo, attempt)
         if pr is None:
             return None
         if pr["number"] == number:

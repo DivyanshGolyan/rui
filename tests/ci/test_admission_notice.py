@@ -14,7 +14,6 @@ START = "2026-12-01T12:00:00Z"
 AFTER = "2026-12-01T12:00:01Z"
 RUNS = "actions/runs"
 CHECKS = "actions/workflows/check.yml/runs"
-COMMITS = f"commits/{HEAD}/pulls"
 RETRY = f"{RUNS}/51/rerun-failed-jobs"
 NOTICE = "issues/5/comments"
 CI = Path(__file__).resolve().parent
@@ -26,6 +25,9 @@ from urllib.parse import parse_qs, urlsplit
 args = sys.argv[1:]
 url = urlsplit(next(a for a in args if a.startswith("repos/o/r/")))
 path = url.path.removeprefix("repos/o/r/")
+if path == "pulls":
+    query = parse_qs(url.query)
+    assert query["state"] == ["all"] and query["head"] == ["o:topic"]
 if "POST" in args:
     fields = dict(a.split("=", 1) for a in args if a.startswith("body="))
     with Path("writes").open("a") as out:
@@ -157,7 +159,7 @@ class AttemptTest(unittest.TestCase):
     def test_an_unassociated_run_on_another_branch_cannot_hide_the_edited_run(self):
         self.runs(self.run51, run(62, head_branch="old"))
         self.jobs(62, [plan(6), ADMISSION])
-        self.routes[COMMITS] = [[pull(5)]]
+        self.routes["pulls"] = [[pull(5)]]
         self.assertEqual(self.invoke("rerun"), [RETRY])
 
     def test_another_attempt_supersedes_the_body_failure(self):
@@ -213,20 +215,20 @@ class AttemptTest(unittest.TestCase):
 
     def test_a_direct_link_must_agree_with_the_run_even_if_the_commit_matches(self):
         self.run51["pull_requests"] = [{"number": 5, "head": {"sha": HEAD, "ref": "other"}}]
-        self.routes[COMMITS] = [[pull(5)]]
+        self.routes["pulls"] = [[pull(5)]]
         self.assertEqual(self.invoke("comment"), [])
         self.assertEqual(self.invoke("rerun"), [])
         self.jobs(51, [plan(5), ADMISSION, INFRA])
         self.assertEqual(self.invoke("retry"), [])
 
-    def test_missing_associations_use_all_commit_pages_before_acting(self):
+    def test_missing_associations_use_all_source_branch_pages_before_acting(self):
         self.run51["pull_requests"] = []
         closed = [pull(n, state="closed", closed_at=BEFORE) for n in range(100, 200)]
-        self.routes[COMMITS] = [closed, [pull(5)]]
+        self.routes["pulls"] = [closed, [pull(5)]]
         self.jobs(51, [ADMISSION, INFRA])
         self.assertEqual(self.invoke("retry"), [RETRY])
         self.assertEqual(self.invoke("comment"), [NOTICE])
-        self.routes[COMMITS] = [[pull(5), *closed[1:]], [pull(6)]]
+        self.routes["pulls"] = [[pull(5), *closed[1:]], [pull(6)]]
         self.assertEqual(self.invoke("retry"), [])
         self.assertEqual(self.invoke("comment"), [])
         self.jobs(51, [ADMISSION])
@@ -234,7 +236,7 @@ class AttemptTest(unittest.TestCase):
         self.jobs(51, [plan(6), ADMISSION, INFRA])
         self.assertEqual(self.invoke("comment"), ["issues/6/comments"])
         self.assertEqual(self.invoke("retry"), [RETRY])
-        self.routes[COMMITS] = [[]]
+        self.routes["pulls"] = [[]]
         self.jobs(51, [INFRA])
         self.assertEqual(self.invoke("retry"), [])
 
@@ -251,7 +253,7 @@ class AttemptTest(unittest.TestCase):
                 (pull(5, state="closed", closed_at=BEFORE), pull(6), True),
                 (None, pull(6, created_at=START), True)):
             with self.subTest(earlier=earlier, current=current):
-                self.routes[COMMITS] = [[current, earlier] if earlier else [current]]
+                self.routes["pulls"] = [[current, earlier] if earlier else [current]]
                 self.routes["pulls/5"] = [earlier]
                 self.routes["pulls/6"] = [current]
                 self.assertEqual(self.invoke("comment"), ["issues/6/comments"] if eligible else [])
@@ -266,7 +268,7 @@ class AttemptTest(unittest.TestCase):
         for owner, current, eligible in ((6, pull(6), True), (5, pull(6), False), (6, pull(6, created_at=AFTER), False)):
             with self.subTest(owner=owner, current=current):
                 self.jobs(51, [*filler, plan(owner), ADMISSION, INFRA])
-                self.routes[COMMITS] = [[closed, current]]
+                self.routes["pulls"] = [[closed, current]]
                 self.routes["pulls/6"] = [current]
                 self.assertEqual(self.invoke("comment"), ["issues/6/comments"] if eligible else [])
                 self.assertEqual(self.invoke("retry"), [RETRY] if eligible else [])
@@ -281,7 +283,7 @@ class AttemptTest(unittest.TestCase):
     def test_only_current_open_heads_match_and_draft_policy_belongs_to_admission(self):
         for links in ([{"number": 5}], []):
             self.run51["pull_requests"] = links
-            self.routes[COMMITS] = [[pull(5)]]
+            self.routes["pulls"] = [[pull(5)]]
             for pr in (pull(5, "b" * 40), pull(5, state="closed"), pull(5, source="fork/r"), pull(5, draft=True)):
                 with self.subTest(links=links, pr=pr):
                     self.routes["pulls/5"] = [pr]

@@ -76,7 +76,7 @@ env:
   R2_SECRET_ACCESS_KEY: ${{ secrets.R2_READ_SECRET_ACCESS_KEY }}
 
 concurrency:
-  group: selected-${{ github.event_name }}-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.event.pull_request.head.ref || github.ref_name }}${{ inputs.promotion && format('-promotion-{0}', github.workflow) || '' }}${{ inputs.compile_only && '-compile' || '' }}
+  group: selected-${{ github.event_name }}-${{ github.event.pull_request.number || format('{0}-{1}', github.repository, github.ref_name) }}${{ inputs.promotion && format('-promotion-{0}', github.workflow) || '' }}${{ inputs.compile_only && '-compile' || '' }}
   cancel-in-progress: true
 
 # Cache timeout accounting, not a setup deadline:

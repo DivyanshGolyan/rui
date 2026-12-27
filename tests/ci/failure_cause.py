@@ -18,7 +18,7 @@ import json
 import os
 
 from infra_cause import cause, needs_log
-from pr_run import current_attempt, open_pull
+from pr_run import current_attempt, open_head, run_owner
 from report_issue import annotations, gh, job_log, run_jobs
 
 AGGREGATES = frozenset({"linux", "macos", "admission"})
@@ -108,8 +108,7 @@ def current(repository, attempt):
     if promotion(run):
         runs = json.loads(gh("api", f"repos/{repository}/actions/workflows/{run['workflow_id']}/runs?per_page=1"))
         return runs["workflow_runs"][0]["id"] if runs["workflow_runs"] else None
-    pr = open_pull(repository, attempt)
-    return pr["head"]["sha"] if pr else None
+    return open_head(run_owner(repository, attempt))
 
 
 def retry(repository, run_id, dry_run, run_attempt=None):

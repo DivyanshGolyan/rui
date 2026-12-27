@@ -1,6 +1,8 @@
 from dataclasses import dataclass
+from urllib.parse import urlencode
 
 from conflict_alert import github, pages
+from pr_timeline import instant
 from report_issue import run_jobs
 
 
@@ -51,27 +53,34 @@ def matches_link(run, link):
             and ("repo" not in base or base["repo"]["id"] == run["repository"]["id"]))
 
 
-def open_source(repo, run, pr):
-    return pr["state"] == "open" and pr["base"]["repo"]["full_name"] == repo and same_source(run, pr)
+def possible_owner(repo, run, pr):
+    started = instant(run["created_at"])
+    return (pr["base"]["repo"]["full_name"] == repo and same_source(run, pr)
+            and instant(pr["created_at"]) <= started
+            and (pr["closed_at"] is None or started <= instant(pr["closed_at"])))
 
 
 def associated_numbers(repo, run):
     links = run.get("pull_requests")
     if links:
         return {link["number"] for link in links if matches_link(run, link)}
-    head = run["head_sha"]
+    source = (run.get("head_repository") or {}).get("full_name")
+    if not source or not run["head_branch"]:
+        return set()
+    owner = source.split("/", 1)[0]
+    query = urlencode({"state": "all", "head": f"{owner}:{run['head_branch']}"})
     seen, numbers = set(), set()
-    for pr in pages(github, f"repos/{repo}/commits/{head}/pulls?"):
+    for pr in pages(github, f"repos/{repo}/pulls?{query}"):
         number = pr["number"]
         if number in seen:
-            raise ValueError(f"repeated PR {number} in commit associations")
+            raise ValueError(f"repeated PR {number} in branch history")
         seen.add(number)
-        if open_source(repo, run, pr) and pr["head"]["sha"] == head:
+        if possible_owner(repo, run, pr):
             numbers.add(number)
     return numbers
 
 
-def open_pull(repo, attempt):
+def run_owner(repo, attempt):
     run = attempt.run
     if (not selected_checks(run) or run["path"] != ".github/workflows/check.yml"
             or run["repository"]["full_name"] != repo):
@@ -83,4 +92,8 @@ def open_pull(repo, attempt):
         return None
     number, = numbers
     pr = github("GET", f"repos/{repo}/pulls/{number}")
-    return pr if pr["number"] == number and open_source(repo, run, pr) else None
+    return pr if pr["number"] == number and possible_owner(repo, run, pr) else None
+
+
+def open_head(pr):
+    return pr["head"]["sha"] if pr and pr["state"] == "open" else None
