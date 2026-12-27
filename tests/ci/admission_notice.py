@@ -1,15 +1,22 @@
 #!/usr/bin/env python3
+from dataclasses import dataclass
 import os
 import subprocess
 import sys
 
 from conflict_alert import github, pages
+from failure_cause import BENIGN_CONCLUSIONS
 from pr_run import current_attempt, open_head, run_owner, same_source, selected_checks
 from report_issue import action_rows
 
 MARKER = "<!-- admission-failure run={run} attempt={attempt} -->"
 NOISE = "Process completed with exit code"
-BODY_JOBS = {"plan", "admission"}
+
+
+@dataclass(frozen=True)
+class AdmissionFailure:
+    job: dict
+    blocker: dict | None
 
 
 def admission(jobs):
@@ -27,34 +34,54 @@ def reasons(annotations):
     return found
 
 
-def comment_body(run, job, annotations):
+def comment_body(run, failure, annotations):
     marker = MARKER.format(run=run["id"], attempt=run["run_attempt"])
     lines = reasons(annotations) or ["No error annotation; open the job for its log."]
     listed = "\n".join(f"- {line}" for line in lines)
-    return (f"{marker}\nAdmission failed for `{run['head_sha'][:12]}` ([job]({job['html_url']})):\n\n{listed}\n\n"
-            "If only `plan` and `admission` failed, editing the PR body reruns them; otherwise push a fix.")
+    if failure.blocker is None:
+        recovery = "If this is still the latest attempt on the ready PR, edit the PR body to retry the failed jobs."
+    else:
+        url = failure.blocker.get("html_url")
+        blocker = f"[Another job]({url})" if url else "Another job"
+        recovery = (f"{blocker} prevents a body edit from retrying this run. "
+                    "Check its result, then rerun failed jobs manually or push a fix.")
+    return (f"{marker}\nAdmission failed for `{run['head_sha'][:12]}` ([job]({failure.job['html_url']})):\n\n"
+            f"{listed}\n\n{recovery}")
 
 
 def ready(pr, head):
     return pr is not None and pr["draft"] is False and open_head(pr) == head
 
 
-def failed(attempt):
-    return attempt is not None and attempt.run["status"] == "completed" and attempt.run["conclusion"] == "failure"
+def failed(result):
+    return result is not None and result.get("status") == "completed" and result.get("conclusion") == "failure"
+
+
+def admission_failure(attempt):
+    if attempt is None or not failed(attempt.run):
+        return None
+    job = admission(attempt.jobs)
+    if not failed(job):
+        return None
+    for peer in attempt.jobs:
+        if peer["id"] == job["id"] or (peer["name"] == "plan" and failed(peer)):
+            continue
+        if peer.get("status") != "completed" or peer.get("conclusion") not in BENIGN_CONCLUSIONS:
+            return AdmissionFailure(job, peer)
+    return AdmissionFailure(job, None)
 
 
 def comment(repo, run_id, run_attempt):
     attempt = current_attempt(repo, run_id, run_attempt)
-    if not failed(attempt):
-        return None
-    job = admission(attempt.jobs)
-    if job is None or job["conclusion"] != "failure":
+    failure = admission_failure(attempt)
+    if failure is None:
         return None
     pr = run_owner(repo, attempt)
     if not ready(pr, attempt.run["head_sha"]):
         return None
     number = pr["number"]
-    body = comment_body(attempt.run, job, list(pages(github, f"repos/{repo}/check-runs/{job['id']}/annotations?")))
+    annotations = pages(github, f"repos/{repo}/check-runs/{failure.job['id']}/annotations?")
+    body = comment_body(attempt.run, failure, annotations)
     marker = body.split("\n", 1)[0]
     if any(marker in (c.get("body") or "") for c in pages(github, f"repos/{repo}/issues/{number}/comments?")):
         return None
@@ -88,10 +115,8 @@ def edited_attempt(repo, number, head):
 
 def rerun(repo, number, head):
     attempt = edited_attempt(repo, number, head)
-    if not failed(attempt):
-        return None
-    failures = {job["name"] for job in attempt.jobs if job["conclusion"] == "failure"}
-    if "admission" not in failures or not failures <= BODY_JOBS:
+    failure = admission_failure(attempt)
+    if failure is None or failure.blocker is not None:
         return None
     run_id = attempt.run["id"]
     github("POST", f"repos/{repo}/actions/runs/{run_id}/rerun-failed-jobs")

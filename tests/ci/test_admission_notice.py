@@ -206,6 +206,12 @@ class AttemptTest(unittest.TestCase):
         self.assertIn("manually", body)
         self.assertNotIn("edit the PR body to retry", body)
 
+    def test_incomplete_peer_blocks_an_edit_but_preserves_the_notice(self):
+        self.jobs(51, [ADMISSION, {"id": 2, "name": "linux pr"}])
+        self.assertEqual(self.invoke("rerun"), [])
+        self.assertEqual(self.invoke("comment"), [NOTICE])
+        self.assertIn("manually", self.posts[0][1]["body"])
+
     def test_failed_admission_names_its_errors_once_per_attempt(self):
         self.routes["check-runs/7/annotations"] = [[
             {"annotation_level": "failure", "message": "UI PRs need screen evidence"},

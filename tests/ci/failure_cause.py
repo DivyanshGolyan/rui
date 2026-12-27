@@ -21,6 +21,7 @@ from infra_cause import cause, needs_log
 from pr_run import current_attempt, open_head, run_owner
 from report_issue import annotations, gh, job_log, run_jobs
 
+BENIGN_CONCLUSIONS = ("success", "skipped", "neutral")
 AGGREGATES = frozenset({"linux", "macos", "admission"})
 PROMOTE = "Promote"
 PROMOTE_EVENTS = frozenset({"workflow_dispatch", "schedule"})
@@ -32,7 +33,7 @@ INFRA = frozenset({"infra", "unassigned"})
 def causes(jobs, annotations_of, log_of, finished=True):
     found = []
     for job in jobs:
-        if job["name"].rsplit(" / ", 1)[-1] in AGGREGATES | PROMOTE_AGGREGATES or job["conclusion"] in ("success", "skipped", "neutral"):
+        if job["name"].rsplit(" / ", 1)[-1] in AGGREGATES | PROMOTE_AGGREGATES or job["conclusion"] in BENIGN_CONCLUSIONS:
             continue
         if job["status"] != "completed" and not finished:
             continue
