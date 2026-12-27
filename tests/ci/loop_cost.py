@@ -59,6 +59,7 @@ import threading
 import time
 from concurrent.futures import Future
 from fractions import Fraction
+from functools import partial
 from pathlib import Path
 from typing import NamedTuple
 from urllib.parse import urlsplit, urlunsplit
@@ -369,20 +370,49 @@ def drain(stream, path, stopped):
 
 
 @contextlib.contextmanager
-def serving_host(host, root):
+def on_exit(dispose, *, label=None):
+    import host_process
+    try:
+        yield
+    except BaseException as error:
+        host_process.dispose_all(partial(dispose, error), label=label)
+        raise
+    dispose(None)
+
+
+@contextlib.contextmanager
+def cleanup_scope():
+    with contextlib.ExitStack() as stack:
+        def defer(dispose):
+            stack.enter_context(on_exit(lambda _: dispose()))
+
+        yield defer
+
+
+def pin(cpus, scheduler, defer):
+    if cpus is not None:
+        original = scheduler.sched_getaffinity(0)
+        defer(lambda: scheduler.sched_setaffinity(0, original))
+        scheduler.sched_setaffinity(0, cpus)
+
+
+@contextlib.contextmanager
+def serving_host(launch, root, *, cpus=None, scheduler=os):
     import host_process
     stopped = threading.Event()
-    with contextlib.ExitStack() as readers:
-        try:
-            for name in ("stdout", "stderr"):
-                path = root / f"host.{name}"
-                stream = getattr(host, name)
-                readers.callback(host_process.dispose_all, stream.close, label=f"close {path.name}")
-                setattr(host, name, None)
-                readers.enter_context(worker(path.name, stopped.set, drain, stream, path, stopped))
-            yield
-        finally:
-            host_process.dispose_all(lambda: host_process.stop_process(host, timeout=120), stopped.set)
+    with contextlib.ExitStack() as readers, contextlib.ExitStack() as retire:
+        retire.enter_context(on_exit(lambda _: stopped.set()))
+        with cleanup_scope() as restore:
+            pin(cpus, scheduler, restore)
+            host, ready = launch()
+            retire.enter_context(on_exit(lambda error: host_process.stop_process(host, timeout=120, incoming_error=error)))
+        for name in ("stdout", "stderr"):
+            path = root / f"host.{name}"
+            stream = getattr(host, name)
+            readers.enter_context(on_exit(lambda _, stream=stream: stream.close(), label=f"close {path.name}"))
+            setattr(host, name, None)
+            readers.enter_context(worker(path.name, stopped.set, drain, stream, path, stopped))
+        yield host, ready
 
 
 def quiet(pid):
@@ -562,15 +592,13 @@ def stop_generator(generator) -> None:
 
 
 def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile="bench", mysql_metrics_dir=None,
-            binary=None, timing_claim=True):
-    sys.argv = [sys.argv[0], str(rui)]
-    import h2_fixture
+            binary=None, timing_claim=True, *, scheduler=os):
     import host_process
+    from product_defaults import codex_wait_configuration
 
-    cleanup = []
-    try:
+    with cleanup_scope() as defer:
         root = Path(tempfile.mkdtemp(prefix="rui-loop-cost-", dir=scratch))
-        cleanup.append(lambda: shutil.rmtree(root, ignore_errors=True))
+        defer(lambda: shutil.rmtree(root, ignore_errors=True))
         store = root / "store"
         store.mkdir(mode=0o700)
         host_cpus, workload_cpus = cpus
@@ -589,17 +617,16 @@ def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile=
         if binary is None:
             binary = loadgen_binary()
         generator_cpus = len(workload_cpus) if workload_cpus is not None else os.cpu_count()
-        if workload_cpus is not None:
-            os.sched_setaffinity(0, workload_cpus)
+        pin(workload_cpus, scheduler, defer)
         errors = open(root / "loadgen.err", "w")
-        cleanup.append(errors.close)
+        defer(errors.close)
         generator = subprocess.Popen([binary, "run", "--plan", str(root / "plan"), "--harness",
                                       str(ROOT / "harness-bench/loadgen/harness/rui.json"), "--out", str(ledger),
                                       "--cpus", str(generator_cpus)],
                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors, text=True, bufsize=1)
-        cleanup.append(generator.stdout.close)
-        cleanup.append(lambda: host_process.close_stdin(generator))
-        cleanup.append(lambda: stop_generator(generator))
+        defer(generator.stdout.close)
+        defer(lambda: host_process.close_stdin(generator))
+        defer(lambda: stop_generator(generator))
 
         def receive(want):
             line = generator.stdout.readline()
@@ -625,7 +652,7 @@ def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile=
             raise AssertionError("load generator read a different plan")
         env = dict(os.environ)
         if mysql is not None:
-            cleanup.append(mysql.drop)
+            defer(mysql.drop)
             mysql.create(rui)
             if mysql_metrics_dir is not None:
                 mysql_cost.enable(mysql)
@@ -638,21 +665,18 @@ def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile=
                 "--set", "providers.codex.unauthenticated=true", "--set", f"network.caFile={listening['ca_file']}"]
         if mysql is not None:
             runtime = tempfile.TemporaryDirectory(prefix="rui-loop-if-", dir="/var/tmp")
-            cleanup.append(runtime.cleanup)
+            defer(runtime.cleanup)
             args.extend(["--set", f"interface.dir={runtime.name}"])
-        if host_cpus is not None:
-            os.sched_setaffinity(0, host_cpus)
-        try:
-            host, ready = host_process.start_ready_process(args, env=env, required_fields={"execution": "enabled"},
-                                                           observations="mixed_timing" if trace else None, timeout=60)
-        finally:
-            if workload_cpus is not None:
-                os.sched_setaffinity(0, workload_cpus)
-        with serving_host(host, root):
+
+        def launch():
+            return host_process.start_ready_process(args, env=env, required_fields={"execution": "enabled"},
+                                                    observations="mixed_timing" if trace else None, timeout=60)
+
+        with serving_host(launch, root, cpus=host_cpus, scheduler=scheduler) as (host, ready):
             stopped = threading.Event()
             with worker("Host memory", stopped.set, measure_memory,
                         lambda: smaps_rollup(host.pid, "Private_Dirty"), stopped.wait) as memory:
-                configuration = {**h2_fixture.codex_wait_configuration(root), "permissionMode": "bypass"}
+                configuration = {**codex_wait_configuration(root), "permissionMode": "bypass"}
                 if timed:
                     (root / '.git').mkdir()
                     configuration['tools'] = ['bash', 'skill', 'read_transcript']
@@ -664,7 +688,7 @@ def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile=
                 def baseline():
                     base = {}
                     if mysql_metrics_dir is not None:
-                        if os.sched_getaffinity(host.pid) != host_cpus:
+                        if scheduler.sched_getaffinity(host.pid) != host_cpus:
                             raise ValueError("Host CPU affinity does not match requested allocation")
                         base["stages"] = mysql_cost.snapshot(mysql)
                         base["commit_ms"] = mysql.commit_ms()
@@ -760,8 +784,6 @@ def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile=
                                                      mixed_workload.trace_view(run_json, calls), operations,
                                                      require_group=True)
         return run
-    finally:
-        host_process.dispose_all(*reversed(cleanup))
 
 
 def main(argv=None):
