@@ -696,13 +696,16 @@ fn ReadFrom(comptime table: type, comptime spec: ReadSpec) type {
         pub const mysql: Template = if (hit) |found| found.mysql else typedTemplate(spec.sql, parsed.?.roles, Args);
         pub const uses_now = facts.uses_now;
         pub const single_row = facts.single_row;
-        pub const simple = facts.simple;
+        pub const simple = facts.simple and for (facts.bound) |key| {
+            const Field = @typeInfo(Args).@"struct".field_types[key.arg - 1];
+            if (@typeInfo(Field) != .int) break false;
+        } else true;
         pub const loop_debt = spec.loop_debt;
         pub const plan_debt = spec.plan_debt;
         pub const text = spec.sql;
     };
-    comptime if (facts.simple and spec.loop_debt) @compileError(simple_debt_message ++ spec.sql);
-    comptime if (!facts.simple and spec.plan_debt != .none) @compileError(plan_debt_message ++ spec.sql);
+    comptime if (Made.simple and spec.loop_debt) @compileError(simple_debt_message ++ spec.sql);
+    comptime if (!Made.simple and spec.plan_debt != .none) @compileError(plan_debt_message ++ spec.sql);
     if (collecting()) collect(.read, spec.sql, signature(.read, spec.Args, spec.Row, spec.compound), Made.sql, Made.mysql, facts);
     return Made;
 }
@@ -828,7 +831,7 @@ pub fn loopError(comptime S: type) ?[]const u8 {
         @setEvalBranchQuota(5000 * S.text.len + 1_000_000);
         const reason = switch (parse(S.text)) {
             .refused => |message| message,
-            .accepted => |parsed| parsed.unsimple.?,
+            .accepted => |parsed| parsed.loop.reason() orelse "a range join with a non-integer key argument",
         };
         return "rsql: a statement on the per-call loop reads or writes one table by key or by one index range, and this one has " ++ reason ++
             "; reshape it, or mark it .loop_debt while the loop still needs it: " ++ (if (S.text.len > 160) S.text[0..160] ++ "..." else S.text);
@@ -1710,7 +1713,13 @@ fn signature(comptime kind: StatementKind, comptime Args: type, comptime Row: ty
 
 fn factsOf(comptime parsed: Parsed) Facts {
     const shape = shapeOf(parsed.statement);
-    return .{ .uses_now = parsed.uses_now, .shape = shape, .single_row = shape == .select_one, .bound = boundOf(parsed.statement), .simple = parsed.unsimple == null };
+    return .{
+        .uses_now = parsed.uses_now,
+        .shape = shape,
+        .single_row = shape == .select_one,
+        .bound = if (parsed.loop == .range) parsed.loop.range else boundOf(parsed.statement),
+        .simple = parsed.loop != .complex,
+    };
 }
 
 fn shapeOf(comptime statement: Statement) Shape {
@@ -1992,7 +2001,7 @@ fn parseAs(comptime sql: []const u8, comptime fixture: bool) Checked {
             .uses_now = p.uses_now,
             .compounds = p.compounds,
             .queries = p.queries,
-            .unsimple = p.unsimple orelse unsimpleOf(statement, p.queries),
+            .loop = if (p.unsimple) |reason| .{ .complex = reason } else loopShape(statement, p.queries),
         } };
     }
 }
@@ -2030,21 +2039,31 @@ fn writesByKey(comptime parsed: Parsed) bool {
     }
 }
 
-fn unsimpleOf(comptime statement: Statement, comptime queries: []const Query) ?[]const u8 {
+const LoopShape = union(enum) {
+    simple,
+    range: []const BoundColumn,
+    complex: []const u8,
+
+    fn reason(self: LoopShape) ?[]const u8 {
+        return if (self == .complex) self.complex else null;
+    }
+};
+
+fn loopShape(comptime statement: Statement, comptime queries: []const Query) LoopShape {
     if (queries.len == 1) if (rowSource(statement, queries)) |fixed| {
-        if (pinsOneRow(queries[0], fixed.source)) return null;
+        if (pinsOneRow(queries[0], fixed.source)) return .simple;
     };
     const own: usize = switch (statement) {
-        .select => |select| if (select.compound) return "a compound SELECT" else 1,
-        .insert => |insert| if (insert.values == .select) return "an INSERT ... SELECT" else 0,
+        .select => |select| if (select.compound) return .{ .complex = "a compound SELECT" } else 1,
+        .insert => |insert| if (insert.values == .select) return .{ .complex = "an INSERT ... SELECT" } else 0,
         .update => 1,
-        .delete => return "a DELETE",
+        .delete => return .{ .complex = "a DELETE" },
     };
-    if (queries.len > own) return "a subquery";
-    if (statement == .select and pinsOneRange(statement.select.first)) return null;
-    for (queries) |query| if (query.sources.len > 1) return "a join";
-    for (queries) |query| if (query.sources.len == 1 and query.where == null) return "no WHERE, so it reads every row";
-    return null;
+    if (queries.len > own) return .{ .complex = "a subquery" };
+    if (statement == .select) if (rangeBindings(statement.select.first)) |keys| return .{ .range = keys };
+    for (queries) |query| if (query.sources.len > 1) return .{ .complex = "a join" };
+    for (queries) |query| if (query.sources.len == 1 and query.where == null) return .{ .complex = "no WHERE, so it reads every row" };
+    return .simple;
 }
 
 const written_read_message = "rsql: MySQL refuses a write whose subquery reads the table it writes (error 1093); read the value first and bind it";
@@ -2170,7 +2189,7 @@ const Parsed = struct {
     uses_now: bool,
     compounds: usize,
     queries: []const Query,
-    unsimple: ?[]const u8,
+    loop: LoopShape,
 };
 
 const Query = struct { id: usize, parent: ?usize, sources: []const Source, where: ?Expr };
@@ -3260,17 +3279,18 @@ fn returnsOneRow(comptime select: Select) bool {
 }
 
 fn pinsOneRow(comptime core: anytype, comptime fixed_source: ?usize) bool {
-    return pinsByKey(core, fixed_source, null);
+    return pinsByKey(core, fixed_source, null) != null;
 }
 
-fn pinsOneRange(comptime core: Core) bool {
-    if (!core.ordered or core.sources.len < 2) return false;
-    for (core.sources) |source| if (source.defined or source.index != null or source.join == .left or source.join == .cross) return false;
-    const where = core.where orelse return false;
+fn rangeBindings(comptime core: Core) ?[]const BoundColumn {
+    if (!core.ordered or core.sources.len < 2) return null;
+    for (core.sources) |source| if (source.defined or source.index != null or source.join == .left or source.join == .cross) return null;
+    const where = core.where orelse return null;
     for (conjuncts(where)) |term| {
-        if (term == .integer_range and pinsByKey(core, null, term.integer_range)) return true;
+        if (term != .integer_range) continue;
+        if (pinsByKey(core, null, term.integer_range)) |keys| return keys;
     }
-    return false;
+    return null;
 }
 
 fn integerEquality(comptime term: Expr, comptime sources: []const Source) bool {
@@ -3288,7 +3308,7 @@ fn integerEquality(comptime term: Expr, comptime sources: []const Source) bool {
     return true;
 }
 
-fn pinsByKey(comptime core: anytype, comptime fixed_source: ?usize, comptime range: ?Column) bool {
+fn pinsByKey(comptime core: anytype, comptime fixed_source: ?usize, comptime range: ?Column) ?[]const BoundColumn {
     comptime {
         @setEvalBranchQuota(100_000);
         const Term = struct { condition: Expr, only: ?usize };
@@ -3301,6 +3321,7 @@ fn pinsByKey(comptime core: anytype, comptime fixed_source: ?usize, comptime ran
         };
         var pinned: [core.sources.len]bool = @splat(false);
         if (fixed_source) |fixed| pinned[fixed] = true;
+        var bindings: []const BoundColumn = &.{};
         var used_range = false;
         var changed = true;
         while (changed) {
@@ -3308,11 +3329,17 @@ fn pinsByKey(comptime core: anytype, comptime fixed_source: ?usize, comptime ran
             for (core.sources, &pinned, 0..) |source, *done, index| {
                 if (done.* or source.defined) continue;
                 done.* = for (schema.keys(source.table)) |key| {
+                    var candidate = bindings;
                     const all = for (key, 0..) |column, position| {
                         const fixed = for (terms) |term| {
                             if (term.only != null and term.only.? != index) continue;
                             if (!fixes(term.condition, core.sources, &pinned, index, column)) continue;
-                            if (range == null or integerEquality(term.condition, core.sources)) break true;
+                            if (range == null) break true;
+                            if (!integerEquality(term.condition, core.sources)) continue;
+                            for (term.condition.equality.*) |side| if (side == .parameter) {
+                                candidate = candidate ++ .{BoundColumn{ .arg = side.parameter, .table = source.table, .column = column }};
+                            };
+                            break true;
                         } else false;
                         if (fixed) continue;
                         if (range == null or used_range or key.len < 2 or position + 1 != key.len) break false;
@@ -3321,16 +3348,18 @@ fn pinsByKey(comptime core: anytype, comptime fixed_source: ?usize, comptime ran
                         if (field.type != .int) break false;
                         used_range = true;
                     } else true;
-                    if (all) break true;
+                    if (all) {
+                        bindings = candidate;
+                        break true;
+                    }
                 } else false;
-                if (range != null and !done.*) return false;
+                if (range != null and !done.*) return null;
                 changed = changed or done.*;
             }
         }
-        if (range != null and !used_range) return false;
-        return for (pinned) |done| {
-            if (!done) break false;
-        } else true;
+        if (range != null and !used_range) return null;
+        for (pinned) |done| if (!done) return null;
+        return bindings;
     }
 }
 
@@ -5897,7 +5926,7 @@ test "a loop statement reads or writes one table by key or one index range, and 
             .refused => |message| @compileError(message ++ ": " ++ case.sql),
             .accepted => |parsed| parsed,
         };
-        if (case.holds) |holds| try std.testing.expectEqualStrings(holds, parsed.unsimple.?) else try std.testing.expectEqual(null, parsed.unsimple);
+        if (case.holds) |holds| try std.testing.expectEqualStrings(holds, parsed.loop.reason().?) else try std.testing.expectEqual(null, parsed.loop.reason());
     }
 }
 
@@ -5929,20 +5958,20 @@ test "loop range joins fix one key prefix and find one row per key on every othe
             .refused => |message| @compileError(message ++ ": " ++ case[0]),
             .accepted => |parsed| parsed,
         };
-        try std.testing.expectEqualStrings(case[1] orelse "", parsed.unsimple orelse "");
+        try std.testing.expectEqualStrings(case[1] orelse "", parsed.loop.reason() orelse "");
     }
 }
 
-test "loop range joins require integer arguments even when served from the statement table" {
-    const sql = "SELECT @ordered i.operation_id FROM model_call o JOIN model_output_item i ON i.operation_id=o.operation_id WHERE o.operation_id=?1 AND i.item_ordinal BETWEEN 0 AND 1";
-    const Id = struct { operation: u64 };
+test "loop range joins require integer key arguments even when served from the statement table" {
+    const sql = "SELECT @ordered i.operation_id FROM model_call o JOIN model_output_item i ON i.operation_id=o.operation_id WHERE o.operation_id=?2 AND i.item_ordinal BETWEEN 0 AND 1 AND i.session_ref=?1";
+    const Id = struct { session: []const u8, operation: u64 };
     const Row = struct { operation_id: u64 };
     const Uncached = struct {
         pub const entries = struct {};
     };
     const Cached = struct {
         pub const entries = struct {
-            pub const @"SELECT @ordered i.operation_id FROM model_call o JOIN model_output_item i ON i.operation_id=o.operation_id WHERE o.operation_id=?1 AND i.item_ordinal BETWEEN 0 AND 1": TableEntry = .{
+            pub const @"SELECT @ordered i.operation_id FROM model_call o JOIN model_output_item i ON i.operation_id=o.operation_id WHERE o.operation_id=?2 AND i.item_ordinal BETWEEN 0 AND 1 AND i.session_ref=?1": TableEntry = .{
                 .variants = &.{.{ .signature = signature(.read, Id, Row, false), .sqlite = "cached" }},
                 .mysql = .{ .parts = &.{"cached"}, .slots = &.{} },
                 .facts = factsOf(accepted(.read, sql, Id, Row, false)),
@@ -5952,8 +5981,11 @@ test "loop range joins require integer arguments even when served from the state
     };
     inline for (.{ Uncached, Cached }) |Table| {
         const by_id = ReadFrom(Table, .{ .sql = sql, .Args = Id, .Row = Row, .cardinality = .{ .at_most = 2 } });
-        const by_text = ReadFrom(Table, .{ .sql = sql, .Args = struct { operation: []const u8 }, .Row = Row, .cardinality = .{ .at_most = 2 } });
-        if (Table == Cached and !collecting()) try std.testing.expectEqualStrings("cached", by_id.sql);
+        const by_text = ReadFrom(Table, .{ .sql = sql, .Args = struct { session: []const u8, operation: []const u8 }, .Row = Row, .cardinality = .{ .at_most = 2 } });
+        if (Table == Cached and !collecting()) {
+            try std.testing.expectEqualStrings("cached", by_id.sql);
+            try std.testing.expectEqualStrings("cached", by_text.sql);
+        }
         try std.testing.expectEqual(null, comptime loopError(by_id));
         try std.testing.expect(comptime loopError(by_text) != null);
     }
