@@ -3283,7 +3283,19 @@ test "prospective composer lists workspace skills and attachment reads the Sessi
     }
 }
 
-test "a Session lists the skills it saved for the caret's /word, and Tab or Enter on a drawn row replaces the name" {
+fn highlightSlash(held: *HeldFrontend, label: []const u8) !void {
+    for (0..slash_commands_shared.List.capacity) |_| {
+        const frame = try held.draw();
+        if (screenTextPoint(frame, label, 0, 0)) |point| {
+            const screen = try held.renderScreen(frame);
+            if (screen.readCell(@intCast(point.col), @intCast(point.row)).?.style.reverse) return;
+        }
+        try held.keys("\x1b[B");
+    }
+    return error.MissingSlashHighlight;
+}
+
+test "a Session lists the skills it saved for the caret's /word, and Enter on a drawn skill replaces the name" {
     const Fake = struct {
         var calls: usize = 0;
         var session: [6]u8 = undefined;
@@ -3314,8 +3326,9 @@ test "a Session lists the skills it saved for the caret's /word, and Tab or Ente
     held.self.skill_read = Fake.read;
     try held.keys("/");
     try Fake.answered(held);
-    try std.testing.expectEqual(@as(usize, 16), held.self.menu.shown.?.list.count);
-    try held.keys("re\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\r");
+    try held.keys("re");
+    try highlightSlash(held, "/recap");
+    try held.keys("\r");
     try std.testing.expectEqualStrings("/recap ", held.self.input.composition().bytes);
     try std.testing.expect(held.self.submission.facts().view == null);
     try held.keys("\x15");
@@ -3346,6 +3359,7 @@ test "a Session lists the skills it saved for the caret's /word, and Tab or Ente
     try std.testing.expectEqual("please /review".len, held.self.input.composition().cursor);
     try held.keys("\x1b[F and /");
     try held.settle();
+    try highlightSlash(held, "/recap");
     try held.keys("\r");
     try std.testing.expectEqualStrings("please /review now and /recap ", held.self.input.composition().bytes);
     try std.testing.expect(held.self.submission.facts().view == null);
@@ -3387,14 +3401,11 @@ test "slash preview keeps its rows and exposes no picks while a capped page cann
         stage = "ranked frame";
         const before = try held.draw();
         const origin = FeedView.originIn(before, self.app_input.widget(), 0, 0).?;
-        const stale = self.menu.drawnPick().?;
-        const row: i16 = @intCast(self.app_palette.hover.targets[0].row);
+        const point = screenTextPoint(before, "/arc-first", 0, 0) orelse return error.MissingSkill;
         stage = "edited draft";
         _ = self.input.append("c");
         const read = self.skills.next("arc", false).?;
-        try std.testing.expect(self.menu.accepting(self.menuSource(), .enter) == null);
-        try std.testing.expect(self.menu.accepting(self.menuSource(), .{ .pick = stale }) == null);
-        try expectPreviewInert(held, row);
+        try expectPreviewInert(held, before, point);
         stage = "waiting frame";
         const waiting = try held.draw();
         try std.testing.expectEqual(origin, FeedView.originIn(waiting, self.app_input.widget(), 0, 0).?);
@@ -3403,27 +3414,27 @@ test "slash preview keeps its rows and exposes no picks while a capped page cann
         try std.testing.expect(std.mem.indexOf(u8, text, "use /arc") != null);
         try std.testing.expect(std.mem.indexOf(u8, text, "Loading skills") == null);
         try std.testing.expect(std.mem.indexOf(u8, text, "/arc-first") != null);
-        try std.testing.expect(self.menu.drawnPick() == null);
-        try expectPreviewInert(held, row);
+        try expectPreviewInert(held, waiting, point);
         stage = "settled reply";
         try std.testing.expect(self.skills.end(read, .{ .answered = .{ .entries = &answer, .total = answer.len } }, "arc") != .none);
-        try std.testing.expect(self.menu.accepting(self.menuSource(), .enter) == null);
-        try expectPreviewInert(held, row);
+        try expectPreviewInert(held, waiting, point);
         stage = "settled frame";
-        const settled = try held.shown();
+        const frame = try held.draw();
+        const settled = try held.rendered(frame);
         errdefer std.debug.print("settled frame:\n{s}\n", .{settled});
         try std.testing.expect(std.mem.indexOf(u8, settled, "/arc-new") != null);
         try std.testing.expect(std.mem.indexOf(u8, settled, "Loading skills") == null);
-        try std.testing.expect(self.menu.accepting(self.menuSource(), .enter) != null);
-        try std.testing.expect(self.menu.accepting(self.menuSource(), .{ .pick = stale }) == null);
+        const fresh = screenTextPoint(frame, "/arc-new", 0, 0) orelse return error.MissingSkill;
+        try held.clickAt(frame, fresh);
+        try std.testing.expectEqualStrings("use /arc-new ", self.input.composition().bytes);
     };
 }
 
-fn expectPreviewInert(held: *HeldFrontend, row: i16) !void {
+fn expectPreviewInert(held: *HeldFrontend, frame: vxfw.Surface, point: ScreenPoint) !void {
     const self = &held.self;
-    var events = held.context();
-    try self.app_palette.widget().handleEvent(&events, .{ .mouse = .{ .col = 2, .row = row, .button = .left, .type = .press, .mods = .{} } });
+    try held.clickAt(frame, point);
     try std.testing.expectEqualStrings("use /arc", self.input.composition().bytes);
+    try std.testing.expect(self.submission.facts().view == null);
     for ([_][]const u8{ "\t", "\r" }) |key| {
         try held.keys(key);
         try std.testing.expectEqualStrings("use /arc", self.input.composition().bytes);
@@ -3444,7 +3455,8 @@ test "slash preview survives held and superseded reads until cancellation, failu
         const initial = self.skills.next("", false).?;
         const page: skill_suggestions.Page = .{ .entries = &entries, .total = 25 };
         _ = self.skills.end(initial, .{ .answered = page }, "");
-        try std.testing.expect(std.mem.indexOf(u8, try held.shown(), "/stage") != null);
+        const ranked = try held.draw();
+        const point = screenTextPoint(ranked, "/stage", 0, 0) orelse return error.MissingSkill;
         _ = self.input.append("s");
         try std.testing.expect(self.skills.next("s", true) == null);
         try std.testing.expect(std.mem.indexOf(u8, try held.shown(), "/stage") != null);
@@ -3458,8 +3470,11 @@ test "slash preview survives held and superseded reads until cancellation, failu
         }
         try std.testing.expectEqualStrings("use /st", self.input.composition().bytes);
         try std.testing.expect(self.skills.end(older, .{ .answered = page }, "st") == .free);
-        try std.testing.expect(std.mem.indexOf(u8, try held.shown(), "/stage") != null);
+        const preview = try held.draw();
+        try std.testing.expectEqual(point, screenTextPoint(preview, "/stage", 0, 0).?);
         const current = self.skills.next("st", false).?;
+        try held.clickAt(preview, point);
+        try std.testing.expectEqualStrings("use /st", self.input.composition().bytes);
         if (result == .closed) try held.keys("\x1b");
         _ = self.skills.end(current, switch (result) {
             .cancelled, .failed => .{ .failed = .{ .cancelled = result == .cancelled } },
@@ -6345,11 +6360,15 @@ const HeldFrontend = struct {
     }
 
     fn click(held: *HeldFrontend, text: []const u8) !void {
-        var ctx = held.context();
         const surface = try held.root.widget().draw(.{ .arena = held.arena.allocator(), .cell_arena = held.arena.allocator(), .min = .{}, .max = held.size, .cell_size = .{} });
         const at = screenTextPoint(surface, text, 0, 0) orelse return error.TestUnexpectedResult;
-        for ([_]vaxis.Mouse.Type{ .press, .release }) |kind| try @import("testing/app_events.zig").mouse(&ctx, surface, .{ .col = at.col, .row = at.row, .button = .left, .type = kind, .mods = .{} });
+        try held.clickAt(surface, at);
         try held.settle();
+    }
+
+    fn clickAt(held: *HeldFrontend, surface: vxfw.Surface, at: ScreenPoint) !void {
+        var ctx = held.context();
+        for ([_]vaxis.Mouse.Type{ .press, .release }) |kind| try @import("testing/app_events.zig").mouse(&ctx, surface, .{ .col = at.col, .row = at.row, .button = .left, .type = kind, .mods = .{} });
     }
 
     fn withdrawAction(held: *HeldFrontend) !void {
@@ -13572,18 +13591,16 @@ test "App Session rejected editor clicks retain Enter refusal effects" {
         .{ .reason = .paste_overflow, .clears = false, .notice = "! Paste too long; draft unchanged." },
         .{ .reason = .edit_rejected, .clears = false, .notice = "! Input rejected; nothing sent. Enter plain text or paste again." },
     };
-    for (cases, 0..) |case, index| for ([_]bool{ false, true }) |pointer| {
-        if (pointer and index != 0) continue;
+    for (cases) |case| for ([_]bool{ false, true }) |pointer| {
         const held = try HeldFrontend.withEmptySkills();
         defer held.destroy();
         const self = &held.self;
         _ = self.input.append("/eff");
-        _ = try held.draw();
         self.input.editor().rejected = case.reason;
-        if (pointer) {
-            var ctx = held.context();
-            try appSelectCommand(self, &ctx, self.menu.drawnPick().?);
-        } else try held.keys("\r");
+        if (pointer) try held.click("/effort") else {
+            _ = try held.draw();
+            try held.keys("\r");
+        }
         try std.testing.expectEqualStrings(if (case.clears) "" else "/eff", self.input.composition().bytes);
         try std.testing.expectEqualStrings(case.notice, try barShows(held));
         try std.testing.expect(self.pending.command() == null);
@@ -13616,42 +13633,44 @@ test "App Session palette clicks requests rows with an empty draft as Enter does
     try std.testing.expectEqualStrings("", held.self.input.composition().bytes);
 }
 
-test "App Session palette clicks replace the caret skill without sending or moving focus on hover" {
-    const Fake = struct {
-        fn read(_: client.ReadContext, gpa: std.mem.Allocator, _: []const u8, _: skill_suggestions.Scope, _: []const u8) !skill_suggestions.Page {
-            const entries = try gpa.alloc(skill_suggestions.Entry, 2);
-            entries[0] = .{ .name = try gpa.dupe(u8, "recap"), .description = try gpa.dupe(u8, "Summarise") };
-            entries[1] = .{ .name = try gpa.dupe(u8, "review"), .description = try gpa.dupe(u8, "Review a change") };
-            return .{ .entries = entries, .total = 2 };
-        }
-        fn completed(self: *Self) bool {
-            return self.skill_task.completed();
-        }
+test "Tab, Enter and a click on a drawn skill replace only the caret word without sending" {
+    const entries = [_]skill_suggestions.Entry{
+        .{ .name = "read", .description = "Read a file" },
+        .{ .name = "recap", .description = "Summarise" },
+        .{ .name = "review", .description = "Review a change" },
     };
-    const held = try HeldFrontend.create();
-    defer held.destroy();
-    held.self.skill_read = Fake.read;
-    try held.keys("please /re");
-    try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(10)), &held.self, Fake.completed);
-    try held.settle();
-    try held.keys(" now\x1b[D\x1b[D\x1b[D\x1b[D");
-    _ = try held.draw();
-    try std.testing.expectEqualStrings("/review", held.self.menu.shown.?.list.entries[1].shown);
-    const widget_ = held.self.app_palette.widget();
-    var events = held.context();
-    const target = held.self.app_palette.hover.targets[1 - held.self.app_palette.first];
-    try widget_.handleEvent(&events, .mouse_enter);
-    try widget_.handleEvent(&events, .{ .mouse = .{ .col = @intCast(target.col), .row = @intCast(target.row), .button = .none, .type = .motion, .mods = .{} } });
-    _ = try held.draw();
-    try std.testing.expectEqual(@as(usize, 0), held.self.menu.shown.?.highlight);
-    try std.testing.expectEqualStrings("please /re now", held.self.input.composition().bytes);
-    for (events.cmds.items) |command| try std.testing.expect(command != .request_focus);
-    try widget_.handleEvent(&events, .mouse_leave);
-    try widget_.handleEvent(&events, .{ .mouse = .{ .col = @intCast(target.col), .row = @intCast(target.row), .button = .left, .type = .press, .mods = .{} } });
-    try std.testing.expectEqualStrings("please /review now", held.self.input.composition().bytes);
-    try std.testing.expectEqual("please /review".len, held.self.input.composition().cursor);
-    try std.testing.expectEqual(null, held.self.pending.command());
-    try std.testing.expectEqual(null, held.self.submission.facts().view);
+    const Select = enum { tab, enter, click };
+    for (std.enums.values(Select)) |select| {
+        const held = try HeldFrontend.create();
+        defer held.destroy();
+        const self = &held.self;
+        defer _ = self.skills.reset();
+        const ask = self.skills.next("", false).?;
+        _ = self.skills.end(ask, .{ .answered = .{ .entries = &entries, .total = entries.len } }, "");
+        try held.keys("please /re now\x1b[D\x1b[D\x1b[D\x1b[D");
+        switch (select) {
+            .tab, .enter => {
+                try highlightSlash(held, "/review");
+                try held.keys(if (select == .tab) "\t" else "\r");
+            },
+            .click => {
+                const frame = try held.draw();
+                const point = screenTextPoint(frame, "/review", 0, 0) orelse return error.MissingSkill;
+                var ctx = held.context();
+                try @import("testing/app_events.zig").mouse(&ctx, frame, .{ .col = point.col, .row = point.row, .button = .none, .type = .motion, .mods = .{} });
+                const hovered = try held.draw();
+                const screen = try held.renderScreen(hovered);
+                try std.testing.expect(!screen.readCell(@intCast(point.col), @intCast(point.row)).?.style.reverse);
+                try std.testing.expectEqualStrings("please /re now", self.input.composition().bytes);
+                for (ctx.cmds.items) |command| try std.testing.expect(command != .request_focus);
+                try held.clickAt(hovered, point);
+            },
+        }
+        try std.testing.expectEqualStrings("please /review now", self.input.composition().bytes);
+        try std.testing.expectEqual("please /review".len, self.input.composition().cursor);
+        try std.testing.expectEqual(null, self.pending.command());
+        try std.testing.expectEqual(null, self.submission.facts().view);
+    }
 }
 
 test "chat footer Tab focuses the model word without moving the draft, Enter opens its choice, and typing returns to the draft at its caret" {

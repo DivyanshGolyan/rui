@@ -884,7 +884,12 @@ test "a held Host starts on its key only from an empty draft, and a typed draft 
 }
 
 test "a footer choice waiting to open is dropped by the next key, Escape doing nothing more, and a click opens one only when nothing covers the chat and no save runs" {
-    const Case = struct { input: Input, take: Take, focus: session_chrome.FooterFocus = .input };
+    const Case = struct {
+        input: Input,
+        take: Take,
+        focus: session_chrome.FooterFocus = .input,
+        menu: enum { none, drawn, refreshing } = .none,
+    };
     const send: Take = .{ .edit = .{ .send = true } };
     const cases = [_]Case{
         .{ .input = .{ .key = .text }, .take = send },
@@ -895,14 +900,25 @@ test "a footer choice waiting to open is dropped by the next key, Escape doing n
         .{ .input = namedKey(.right, null), .take = send },
         .{ .input = namedKey(.next, null), .take = .taken, .focus = .model },
         .{ .input = namedKey(.previous, null), .take = .taken, .focus = .feed },
+        .{ .input = namedKey(.next, null), .menu = .drawn, .take = .take_row },
+        .{ .input = .{ .key = .enter }, .menu = .drawn, .take = .take_row },
+        .{ .input = namedKey(.next, null), .menu = .refreshing, .take = .ignored },
+        .{ .input = .{ .key = .enter }, .menu = .refreshing, .take = .ignored },
     };
     for (cases) |case| {
         var focus: @import("app_input.zig").State = .{ .field = .input };
-        var footer_state: session_chrome.Footer = .{ .pending = .model };
-        const take = step(.{ .footer = &footer_state, .focus = &focus }, .{ .has_effort = true }, case.input);
+        var footer_state: session_chrome.Footer = .{};
+        _ = footer_state.step(&focus, true, .{ .click = .model });
+        const take = step(.{ .footer = &footer_state, .focus = &focus }, .{
+            .has_effort = true,
+            .draft_empty = case.menu == .none,
+            .text_typed = case.menu != .none,
+            .shown_row = case.menu == .drawn,
+            .refreshing = case.menu == .refreshing,
+        }, case.input);
         try std.testing.expectEqual(case.take, take);
         try std.testing.expectEqual(case.focus, focus.field);
-        try std.testing.expectEqual(@as(?session_chrome.FooterField, null), footer_state.pending);
+        try std.testing.expectEqual(null, footer_state.update(.{ .settle = .{ .info_read = true, .busy = false, .models_ready = true } }));
     }
     for ([_]bool{ true, false }) |opens| {
         var focus: @import("app_input.zig").State = .{ .field = .input };
