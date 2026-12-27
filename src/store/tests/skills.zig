@@ -1138,7 +1138,9 @@ test "a saved skill catalog must match its digest through the last byte across w
             var path: [protocol.max_workspace_bytes]u8 = undefined;
             var create = try completeConfiguration("catalog-digest", "", try canonicalCwd(std.testing.io, &path), "model-a");
             const session = (try storage.configureWithInitialSkills(&create, null, &initial, .{})).accepted.session;
+            const rounds = shared_fixtures.ViewRounds.start(&storage);
             const actual = try storage.readSkills(allocator, session.slice());
+            try std.testing.expectEqual(@as(u16, 2), rounds.taken().content_rounds);
             try std.testing.expectEqualDeep(catalog, actual.catalog);
 
             try store_testing.exec(&storage, "UPDATE content SET digest=?1 WHERE content_id=(SELECT catalog_content_id FROM conversation_entry WHERE session_ref=?2 AND catalog_content_id IS NOT NULL)", .{
