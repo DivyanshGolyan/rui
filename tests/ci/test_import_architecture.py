@@ -124,6 +124,53 @@ class ImportArchitectureTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, r"no longer builds test roots \['src/module.zig'\]"):
                 tests_reached(root, *roots)
 
+    def test_only_a_reference_to_the_import_reaches_its_tests(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = self.store_tree(directory, {
+                "build.zig": 'b.path("src/module.zig");',
+                "src/leaf.zig": 'test "leaf" {}',
+            })
+            module = root / "src/module.zig"
+            declarations = ('const lazy = @import("leaf.zig");\n'
+                            'const S = struct { lazy: usize = 1, other: usize = 2 };\n')
+            for body in ("const s = S{}; _ = s.other;", "const s = S{}; _ = s.lazy;",
+                         "_ = S{ .lazy = 7 };", "_ = .lazy;",
+                         "const T = struct { lazy: u8 = 0 }; _ = T{};", "lazy: { break :lazy; }"):
+                with self.subTest(body=body):
+                    source = declarations + 'test "root" { ' + body + ' }'
+                    module.write_text(source)
+                    self.assertEqual(production_imports(source), {"leaf.zig"})
+                    with self.assertRaisesRegex(ValueError, r"\n  src/leaf\.zig$"):
+                        tests_reached(root, (), ("src/module.zig",))
+            for expression in ("lazy", '@"lazy"', "@This().lazy"):
+                with self.subTest(expression=expression):
+                    module.write_text('test { _ = ' + expression + '; }\n' + declarations)
+                    tests_reached(root, (), ("src/module.zig",))
+
+    def test_same_named_imports_belong_to_their_containers(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = self.store_tree(directory, {
+                "build.zig": 'b.path("src/module.zig");',
+                "src/a.zig": 'test "a" {}',
+                "src/b.zig": 'test "b" {}',
+            })
+            module = root / "src/module.zig"
+            declarations = ('const A = struct { pub const deep = @import("a.zig"); };\n'
+                            'const B = struct { pub const deep = @import("b.zig"); };\n')
+            for body, missing in (
+                    ("_ = A.deep;", ["src/b.zig"]),
+                    ("_ = B.deep;", ["src/a.zig"]),
+                    ("const Alias = A; _ = Alias.deep;", ["src/b.zig"]),
+                    ("const deep = 1; _ = deep;", ["src/a.zig", "src/b.zig"]),
+                    ("const n: ?u8 = 1; if (n) |deep| { _ = deep; }", ["src/a.zig", "src/b.zig"])):
+                with self.subTest(body=body):
+                    module.write_text(declarations + 'test { ' + body + ' }')
+                    with self.assertRaises(ValueError) as error:
+                        tests_reached(root, (), ("src/module.zig",))
+                    self.assertEqual([line.strip() for line in str(error.exception).splitlines()[1:]], missing)
+            module.write_text(declarations + 'test { _ = A.deep; _ = B.deep; }')
+            tests_reached(root, (), ("src/module.zig",))
+
     def test_lexical_noise_and_anonymous_tests_do_not_create_dependencies(self):
         source = r'''
 // @import("comment.zig") {
