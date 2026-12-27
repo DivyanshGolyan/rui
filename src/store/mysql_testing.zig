@@ -1029,6 +1029,12 @@ test "store.mysql live store row repair rolls back with a refused ownership upda
     defer mutex.unlock(std.testing.io);
     var buffer: [128]u8 = undefined;
     try run(try std.fmt.bufPrint(&buffer, "USE {s}", .{name}));
+    try run("DELETE FROM store;DELETE FROM store_lane;INSERT INTO session(session_ref,workspace,provider,revision,created_at,created_seq,birth_id,workspace_digest,workspace_key,import_id) " ++
+        "VALUES('zzzzzz','/w','openai',1,1,900001,900001,REPEAT('a',32),1,-5)");
+    var rebuilt = try admitMetadata(name, name);
+    try rebuilt.close();
+    try root.query("SELECT import_id_mark FROM store_lane WHERE lane=0");
+    try std.testing.expectEqual(@as(u64, 0), try readU64(&root));
     try run("DELETE FROM store;UPDATE store_lane SET commit_seq=41,content_id_mark=900 WHERE lane=0;" ++
         "INSERT INTO provider_model_fact(provider,model_id,generation,efforts) VALUES('openai','old-model',7,0);CREATE TRIGGER refuse_owner_update BEFORE UPDATE ON store FOR EACH ROW SIGNAL SQLSTATE '45000'");
     {

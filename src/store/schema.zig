@@ -323,7 +323,7 @@ const zero_marks = blk: {
 
 pub const marks_at_rows = blk: {
     var values: []const u8 = "";
-    for (issued_identities, 0..) |issued, index| values = values ++ (if (index == 0) "" else ",") ++ "(SELECT coalesce(max(" ++ issued.column ++ "),0) FROM " ++ issued.table ++ ") AS " ++ issued.mark();
+    for (issued_identities, 0..) |issued, index| values = values ++ (if (index == 0) "" else ",") ++ "(SELECT coalesce(max(" ++ issued.column ++ "),0) FROM " ++ issued.table ++ " WHERE " ++ issued.column ++ ">0) AS " ++ issued.mark();
     break :blk values;
 };
 
