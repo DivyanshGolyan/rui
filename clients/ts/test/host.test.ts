@@ -4,7 +4,7 @@ import { channel } from "node:diagnostics_channel";
 import { once } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
-import { createServer as createSocketServer, type Socket } from "node:net";
+import { createServer as createSocketServer, Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -346,6 +346,90 @@ process.stdin.on("data", chunk => {
 	}
 });
 
+function startupFixture(t: TestContext, program: string, onLaunch?: (child: ChildProcess) => void) {
+	const dir = realpathSync(mkdtempSync(join(tmpdir(), "rui-start-")));
+	const executable = join(dir, "child.cjs");
+	writeFileSync(executable, `#!/usr/bin/env node\n${program}\n`, { mode: 0o700 });
+	const children = observeChildren(t, onLaunch);
+	t.after(() => {
+		for (const child of children) if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+		rmSync(dir, { recursive: true, force: true });
+	});
+	return { dir, executable, children };
+}
+
+const receiptInstance = "a".repeat(32);
+const receiptOnly = `process.stdin.resume(); process.stdout.write("ready instance=${receiptInstance} store=child\\n");`;
+
+test("connect reaps a child whose socket path loops after its receipt", { timeout: 10_000 }, async (t) => {
+	const { dir, executable, children } = startupFixture(t, receiptOnly);
+	symlinkSync("rui.sock", join(dir, "rui.sock"));
+	await assert.rejects(Rui.connect({ providers: {}, interface: { dir } }, { binary: executable }), { code: "ELOOP" });
+	assert.equal(children.length, 1);
+	assert.equal(children[0]?.signalCode, "SIGKILL");
+});
+
+test("connect waits for a missing socket and checks the child's instance when it appears", { timeout: 10_000 }, async (t) => {
+	const { dir, executable } = startupFixture(t, receiptOnly);
+	const path = join(dir, "rui.sock");
+	writeFileSync(path, "");
+	const server = createServer((_request, reply) => reply.end(JSON.stringify({ instance: receiptInstance, store: "fixture" })));
+	const connections = channel("net.client.socket");
+	function removeBeforeConnect(message: unknown) {
+		if (!message || typeof message !== "object" || !("socket" in message) || !(message.socket instanceof Socket)) return;
+		connections.unsubscribe(removeBeforeConnect);
+		rmSync(path);
+		message.socket.once("error", (error: NodeJS.ErrnoException) => {
+			if (error.code === "ENOENT") server.listen(path);
+		});
+	}
+	connections.subscribe(removeBeforeConnect);
+	let rui: Rui | undefined;
+	try {
+		rui = await Rui.connect({ providers: {}, interface: { dir } }, { binary: executable });
+		assert.equal(rui.hostInfo?.instance, receiptInstance);
+	} finally {
+		connections.unsubscribe(removeBeforeConnect);
+		await rui?.close();
+		server.close();
+	}
+});
+
+for (const outcome of ["exit", "refusal", "still running"] as const) {
+	test(`an incomplete settings write preserves the startup cause and erases its bytes (${outcome})`, { timeout: 10_000 }, async (t) => {
+		let writeError: Error | undefined;
+		const program = `
+const fs = require("node:fs");
+const path = require("node:path");
+const refusal = JSON.stringify({ rui_start_error: { code: "settings_invalid", message: "refused" } });
+process.once("SIGUSR2", () => ${outcome === "refusal" ? "process.stdout.write(refusal, () => process.exit(3))" : "process.exit(4)"});
+require("node:net").createServer().listen(path.join(__dirname, "hold"), () => fs.closeSync(0));`;
+		const { dir, executable, children } = startupFixture(t, program, (child) => {
+			child.once("spawn", () => child.stdin?.once("error", (cause) => {
+				writeError = cause;
+				if (outcome !== "still running") child.kill("SIGUSR2");
+			}));
+		});
+		const writes = t.mock.method(Socket.prototype, "write");
+		const largerThanPipe = dir + "d".repeat(2 * 1024 * 1024);
+		const failure = await failureOf(Rui.connect({ providers: {}, store: { sqlite: { dir: largerThanPipe } } }, { binary: executable }));
+		const child = children[0];
+		assert.ok(child?.stdin);
+		assert.ok(writeError);
+		const bytes = writes.mock.calls.find((call) => call.this === child.stdin)?.arguments[0];
+		assert.ok(Buffer.isBuffer(bytes) && bytes.every((byte) => byte === 0));
+		if (outcome === "refusal") {
+			assert.ok(failure instanceof RuiStartError);
+			assert.equal(failure.code, "settings_invalid");
+		} else {
+			assert.ok(failure instanceof RuiUnavailableError);
+			assert.equal(failure.cause, writeError);
+		}
+		if (outcome === "still running") assert.equal(child.signalCode, "SIGKILL");
+		else assert.equal(child.exitCode, outcome === "refusal" ? 3 : 4);
+	});
+}
+
 test("without its child's readiness receipt connect never probes an existing socket", { timeout: 10_000 }, async () => {
 	const root = realpathSync(mkdtempSync(join(tmpdir(), "rui-ts-existing-interface-")));
 	const executable = join(root, "refuse.cjs");
@@ -371,11 +455,8 @@ test("without its child's readiness receipt connect never probes an existing soc
 	}
 });
 
-test("a child's receipt must match the socket's instance before adoption", { timeout: 10_000 }, async () => {
-	const root = realpathSync(mkdtempSync(join(tmpdir(), "rui-ts-instance-interface-")));
-	const executable = join(root, "receipt.cjs");
-	const instance = "a".repeat(32);
-	writeFileSync(executable, `#!/usr/bin/env node\nprocess.stdin.resume();\nprocess.stdout.write("ready instance=${instance} store=child\\n");\n`, { mode: 0o700 });
+test("a child's receipt must match the socket's instance before adoption", { timeout: 10_000 }, async (t) => {
+	const { dir: root, executable } = startupFixture(t, receiptOnly);
 	const seen: (string | string[] | undefined)[] = [];
 	const existing = createServer((request, reply) => {
 		seen.push(request.headers["x-rui-host-instance"]);
@@ -388,12 +469,11 @@ test("a child's receipt must match the socket's instance before adoption", { tim
 		await assert.rejects(async () => {
 			adopted = await connect(newStore(), { interface: { dir: root } }, { binary: executable });
 		}, (error: unknown) => error instanceof RuiUnavailableError && /readiness instance/.test(error.message));
-		assert.deepEqual(seen, [instance]);
+		assert.deepEqual(seen, [receiptInstance]);
 	} finally {
 		await adopted?.close();
 		existing.closeAllConnections();
 		await new Promise<void>((resolve, reject) => existing.close((error) => error ? reject(error) : resolve()));
-		rmSync(root, { recursive: true, force: true });
 	}
 });
 
@@ -610,30 +690,38 @@ for (const [code, restarting] of [["store_locked", true], ["settings_invalid", f
 	});
 }
 
-test("a replacement process error preserves the cause and still reports the child's exit", { timeout: 10_000 }, async (t) => {
-	const children = observeChildren(t);
-	const { rui, receipt, close } = await openScripted([], [{ kind: "hold_ready" }]);
-	t.after(close);
-	assert.ok(rui.pid);
-	const first = once(rui, "exit");
-	process.kill(rui.pid, "SIGKILL");
-	await first;
-	const pending = failureOf(info(rui));
-	await receipt("ready", "held", t.signal);
-	const replacement = children[1];
-	assert.ok(replacement?.pid);
-	t.after(() => { if (replacement.exitCode === null && replacement.signalCode === null) replacement.kill("SIGKILL"); });
-	const exits: ExitEvent[] = [];
-	rui.on("exit", (event) => exits.push(event));
-	const cause = new Error("child process operation failed");
-	replacement.emit("error", cause);
-	const failure = await pending;
-	assert.ok(failure instanceof RuiUnavailableError);
-	assert.ok(failure.cause instanceof RuiUnavailableError);
-	assert.equal(failure.cause.cause, cause);
-	assert.equal(replacement.signalCode, "SIGKILL");
-	assert.deepEqual(exits, [{ code: null, signal: "SIGKILL", restarting: true }]);
-});
+for (const source of ["process", "stdin"]) {
+	test(`a replacement ${source} error preserves the cause and still reports the child's exit`, { timeout: 10_000 }, async (t) => {
+		const children = observeChildren(t);
+		const { rui, receipt, close } = await openScripted([], [{ kind: "hold_ready" }]);
+		t.after(close);
+		assert.ok(rui.pid);
+		const first = once(rui, "exit");
+		process.kill(rui.pid, "SIGKILL");
+		await first;
+		const pending = failureOf(info(rui));
+		await receipt("ready", "held", t.signal);
+		const replacement = children[1];
+		assert.ok(replacement?.pid);
+		t.after(() => { if (replacement.exitCode === null && replacement.signalCode === null) replacement.kill("SIGKILL"); });
+		const exits: ExitEvent[] = [];
+		rui.on("exit", (event) => exits.push(event));
+		const cause = new Error("child process operation failed");
+		const emitter = source === "process" ? replacement : replacement.stdin;
+		assert.ok(emitter);
+		emitter.emit("error", cause);
+		const failure = await pending;
+		assert.ok(failure instanceof RuiUnavailableError);
+		assert.ok(failure.cause instanceof RuiUnavailableError);
+		assert.equal(failure.cause.cause, cause);
+		assert.equal(replacement.signalCode, "SIGKILL");
+		assert.deepEqual(exits, [{ code: null, signal: "SIGKILL", restarting: true }]);
+		const closing = rui.close();
+		assert.equal(rui.close(), closing);
+		await closing;
+		assert.equal(exits.length, 1);
+	});
+}
 
 test("close from a launch observer joins the replacement even before spawn returns", { timeout: 10_000 }, async (t) => {
 	const { rui, close } = await openScripted([], []);
