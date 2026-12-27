@@ -260,7 +260,7 @@ noinline fn clientCommand(init: std.process.Init, command: cli_args.Command, par
     switch (command) {
         .session_start => _ = try configure(init, .{ .io = init.io }, parsed, null, true, null),
         .session_configure => _ = try configure(init, .{ .io = init.io }, parsed, null, false, null),
-        .session_send => try message(init, parsed, null),
+        .session_send => try message(init, parsed, null, null),
         .session_inspect => try inspect(init, parsed),
         .session_list => try sessions(init, parsed),
         .session_search => try searchSessions(init, parsed),
@@ -1153,6 +1153,10 @@ fn homeRequired(comptime _: []const u8) error{HomeUnavailable} {
 }
 
 fn selectedStore(init: std.process.Init, explicit: ?[]const u8, buffer: []u8) ![]const u8 {
+    return selectedStoreWithDefaults(init, explicit, buffer, null);
+}
+
+fn selectedStoreWithDefaults(init: std.process.Init, explicit: ?[]const u8, buffer: []u8, defaults: ?*const preferences.Values) ![]const u8 {
     const home = init.environ_map.get("HOME");
     var saved: ?store_target.SavedStore = null;
     while (true) switch (store_target.next(.{
@@ -1163,7 +1167,7 @@ fn selectedStore(init: std.process.Init, explicit: ?[]const u8, buffer: []u8) ![
         .home = home,
         .saved = saved,
     })) {
-        .load_saved => saved = savedStore(home.?, buffer),
+        .load_saved => saved = if (defaults) |values| storeFromDefaults(values, buffer) else savedStore(home.?, buffer),
         .selected => |selected| {
             const path = switch (selected.path) {
                 .given => |given| given,
@@ -1185,6 +1189,10 @@ fn storeRefusal(refused: store_target.Refusal) anyerror {
 
 fn savedStore(home: []const u8, buffer: []u8) store_target.SavedStore {
     const defaults = preferences.load(home) catch |err| return .{ .failed = err };
+    return storeFromDefaults(&defaults, buffer);
+}
+
+fn storeFromDefaults(defaults: *const preferences.Values, buffer: []u8) store_target.SavedStore {
     if (defaults.store.len == 0) return .none;
     @memcpy(buffer[0..defaults.store.len], defaults.store.slice());
     return .{ .path = buffer[0..defaults.store.len] };
@@ -3165,6 +3173,35 @@ test "configure reads every content setting's file from its option" {
     }
 }
 
+test "fresh Session Store selection uses the same saved revision as creation defaults" {
+    const io = std.testing.io;
+    var tmp = try @import("socket_fixture.zig").Directory.init();
+    defer tmp.cleanup();
+    const home = tmp.root[0..tmp.root_len];
+    const first = try preferences.update(home, .{ .store = .{ .set = home } }, &.initFill(.configured));
+    var other_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const other = try std.fmt.bufPrint(&other_buffer, "{s}/other", .{home});
+    try tmp.dir.createDir(io, "other", .fromMode(0o700));
+    _ = try preferences.update(home, .{ .store = .{ .set = other } }, &.initFill(.configured));
+    var env: std.process.Environ.Map = .init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("HOME", home);
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const init: std.process.Init = .{ .minimal = .{ .args = .{ .vector = &.{} }, .environ = .empty }, .arena = &arena, .gpa = std.testing.allocator, .io = io, .environ_map = &env, .preopens = .empty };
+    const previous = failure_held;
+    defer failure_held = previous;
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    try std.testing.expectEqualStrings(home, try selectedStoreWithDefaults(init, null, &buffer, &first));
+    try std.testing.expectEqualStrings(other, try selectedStore(init, null, &buffer));
+    try env.put("RUI_STORE", other);
+    try std.testing.expectError(error.InvalidRuiAddress, selectedStoreWithDefaults(init, null, &buffer, &first));
+    try std.testing.expectEqualStrings(other, try selectedStoreWithDefaults(init, other, &buffer, &first));
+    try env.put("RUI_ADDRESS", "k7m2qx");
+    try env.put("RUI_SENDER_HANDLE", "synthetic");
+    try std.testing.expectEqualStrings(other, try selectedStoreWithDefaults(init, null, &buffer, &first));
+}
+
 fn checkFreshCapture(command: cli_args.Command) !void {
     const Change = struct {
         var home: []const u8 = undefined;
@@ -3239,16 +3276,20 @@ fn configure(init: std.process.Init, requester: client.Requests, parsed: *const 
     if (parsed.get("label")) |text| input.label = try labelArgument(text);
     var binding: new_session_selection.Binding = .{};
     var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
+    var store_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var operands: ?[]const client.MessageOperand = null;
     if (input.creation()) |creation| {
         const intent: new_session_selection.Intent = .{ .provider = creation.provider, .model = creation.model };
         const snapshot: new_session_selection.Snapshot = .{ .intent = intent, .defaults = if (creation.preferences) blk: {
             const home = init.environ_map.get("HOME") orelse return homeRequired("fresh configuration with omitted defaults reads saved preferences");
             break :blk preferences.load(home) catch |err| return preferenceFailure(err);
         } else .{} };
+        if (start and !creation.binding) operands = try messageOperands(init, parsed);
+        input.store = selectedStoreWithDefaults(init, parsed.get("store"), &store_buffer, if (creation.preferences) &snapshot.defaults else null) catch |err| {
+            return if (creation.binding) err else storeFailure(err);
+        };
         if (creation.binding) {
-            var store_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-            const store = try selectedStore(init, if (live) |address| address.store else parsed.get("store"), &store_buffer);
-            var usable = selectableReadiness(init, store);
+            const usable = selectableReadiness(init, input.store);
             binding = try snapshot.resolveUnprompted(&usable);
             input.bind(binding.provider.slice(), binding.model.slice());
         }
@@ -3261,7 +3302,7 @@ fn configure(init: std.process.Init, requester: client.Requests, parsed: *const 
         }
     }
     if (start) {
-        try message(init, parsed, input);
+        try message(init, parsed, input, operands);
         return false;
     }
     var step: ?client.Step = .store;
@@ -3275,7 +3316,7 @@ fn configureCaptured(init: std.process.Init, requester: client.Requests, parsed:
     const interactive = live != null;
     var input = configuration;
     var selected_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    input.store = try selectedStore(init, if (live) |address| address.store else parsed.get("store"), &selected_buffer);
+    if (input.creation() == null) input.store = try selectedStore(init, if (live) |address| address.store else parsed.get("store"), &selected_buffer);
 
     var directory_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const target = try captureTarget(init, parsed, &directory_buffer);
@@ -3311,22 +3352,24 @@ fn reportConfigurationFailure(report: configure_outcome.FailureReport) void {
     stderr.diagnostic("{f}", .{report});
 }
 
-fn message(init: std.process.Init, parsed: *const cli_args.Parsed, configuration: ?configure_input.ConfigureInput) !void {
-    var step: ?client.Step = .input_parse;
-    return messageWithStep(init, parsed, configuration, &step) catch |err| {
+fn messageOperands(init: std.process.Init, parsed: *const cli_args.Parsed) ![]const client.MessageOperand {
+    return @import("message_operands.zig").ofOptions(init.arena.allocator(), parsed);
+}
+
+fn message(init: std.process.Init, parsed: *const cli_args.Parsed, configuration: ?configure_input.ConfigureInput, operands: ?[]const client.MessageOperand) !void {
+    const input_operands = operands orelse try messageOperands(init, parsed);
+    var step: ?client.Step = .store;
+    return messageWithStep(init, parsed, configuration, input_operands, &step) catch |err| {
         return if (step == .store) storeFailure(err) else err;
     };
 }
 
-fn messageWithStep(init: std.process.Init, parsed: *const cli_args.Parsed, configuration: ?configure_input.ConfigureInput, step: *?client.Step) !void {
+fn messageWithStep(init: std.process.Init, parsed: *const cli_args.Parsed, configuration: ?configure_input.ConfigureInput, operands: []const client.MessageOperand, step: *?client.Step) !void {
     const io = init.io;
     const destination = if (configuration != null) "" else parsed.get("session").?;
-    const input_operands = try @import("message_operands.zig").ofOptions(init.arena.allocator(), parsed);
-    var input = client.MessageInput{ .store = "", .session = destination, .text_path = "-", .configuration = configuration, .operands = input_operands };
-
-    step.* = .store;
     var selected_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    input.store = try selectedStore(init, parsed.get("store"), &selected_buffer);
+    const store = if (configuration) |start| start.store else try selectedStore(init, parsed.get("store"), &selected_buffer);
+    const input = client.MessageInput{ .store = store, .session = destination, .text_path = "-", .configuration = configuration, .operands = operands };
     var directory_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const target = try captureTarget(init, parsed, &directory_buffer);
     var captured = try takeCapture(step, client.captureMessage(io, input, target));
