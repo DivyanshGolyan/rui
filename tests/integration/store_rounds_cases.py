@@ -20,6 +20,7 @@ WIRE = frame_host.WIRE
 OPERATIONS = 4
 IDLE_AFTER = 2
 IDLE_SECONDS = 5
+IDLE_SAMPLE_TIMEOUT = 12
 
 BUDGET = {
     "statements": 53,
@@ -181,19 +182,14 @@ def run(rui, admin):
 
 
 def idle_round_trips(count, clock):
-    ready = clock.monotonic()
-    counts = {}
+    def sample_after(seconds, description):
+        started = clock.monotonic()
+        host_process.wait_for(lambda: clock.monotonic() - started >= seconds, description,
+                              timeout=IDLE_SAMPLE_TIMEOUT, clock=clock)
+        return count()
 
-    def window_closed():
-        elapsed = clock.monotonic() - ready
-        if elapsed >= IDLE_AFTER:
-            counts.setdefault("start", count())
-        if elapsed >= IDLE_AFTER + IDLE_SECONDS:
-            counts["end"] = count()
-        return "end" in counts
-
-    host_process.wait_for(window_closed, "the idle window", timeout=IDLE_AFTER + IDLE_SECONDS + 5, clock=clock)
-    return counts["end"] - counts["start"]
+    baseline = sample_after(IDLE_AFTER, "the idle warmup")
+    return sample_after(IDLE_SECONDS, "the idle window") - baseline
 
 
 def measure(rui, admin, socket, password, label):
