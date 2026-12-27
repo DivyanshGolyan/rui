@@ -680,7 +680,8 @@ pub fn catalogSql(comptime database: []const u8) [:0]const u8 {
         const text = "SELECT CONCAT('t '," ++ binary("TABLE_NAME") ++ ",' '," ++ binary("ENGINE") ++ ",' '," ++ binary("TABLE_COLLATION") ++ ") FROM " ++ in ++
             "TABLES WHERE TABLE_SCHEMA=" ++ database ++ " AND TABLE_TYPE='BASE TABLE'" ++
             " UNION ALL SELECT CONCAT('c '," ++ binary("TABLE_NAME") ++ ",' '," ++ binary("COLUMN_NAME") ++ ",' '," ++ binary("COLUMN_TYPE") ++ ",' '," ++ binary("IS_NULLABLE") ++
-            ",' '," ++ binary("COALESCE(COLLATION_NAME,'-')") ++ ",IF(EXTRA IN ('STORED GENERATED','VIRTUAL GENERATED'),' generated','')) FROM " ++ in ++
+            ",' '," ++ binary("COALESCE(COLLATION_NAME,'-')") ++ ",IF(EXTRA IN ('STORED GENERATED','VIRTUAL GENERATED'),' generated','')," ++
+            "IF(COLUMN_DEFAULT IS NULL,'',CONCAT(' default '," ++ binary("COLUMN_DEFAULT") ++ "))) FROM " ++ in ++
             "COLUMNS WHERE TABLE_SCHEMA=" ++ database ++
             " UNION ALL SELECT CONCAT('i '," ++ binary("TABLE_NAME") ++ ",IF(MAX(NON_UNIQUE)=0,' u ',' n '),GROUP_CONCAT(" ++ binary("COALESCE(COLUMN_NAME,'*')") ++
             ",IF(SUB_PART IS NULL,'',CONCAT('(',SUB_PART,')')),CASE COLLATION WHEN 'A' THEN '' WHEN 'D' THEN ' desc' ELSE ' unordered' END," ++
@@ -775,7 +776,8 @@ fn catalogLines(comptime every: []const Table, comptime all_indexes: []const Ind
             var checks: usize = table.checks.len;
             for (table.columns) |column| {
                 const found = mysqlColumnType(all, all_indexes, table, column).type;
-                lines = lines ++ .{"c " ++ table.name ++ " " ++ column.name ++ " " ++ catalogType(found.name) ++ (if (column.nullable) " YES " else " NO ") ++ catalogCollation(found.name)};
+                lines = lines ++ .{"c " ++ table.name ++ " " ++ column.name ++ " " ++ catalogType(found.name) ++ (if (column.nullable) " YES " else " NO ") ++ catalogCollation(found.name) ++
+                    (if (column.default) |value| " default " ++ value else "")};
                 if (columnCheck(column) != null) checks += 1;
             }
             if (checks != 0 and form == .strict) lines = lines ++ .{std.fmt.comptimePrint("k {s} {d}", .{ table.name, checks })};
@@ -1628,7 +1630,7 @@ test "a catalog line names each table, column, index, foreign key and CHECK coun
         "t turn InnoDB utf8mb4_unicode_ci",
         "c turn turn_id bigint NO -",
         "c turn code varbinary(8) NO -",
-        "c turn live tinyint NO -",
+        "c turn live tinyint NO - default 0",
         "k turn 1",
         "f turn code content label",
         "i turn u turn_id BTREE YES",
