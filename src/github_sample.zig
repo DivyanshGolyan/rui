@@ -61,12 +61,17 @@ fn hasNewAssignee(sorted: []const Value, previous: []const Value) bool {
     return false;
 }
 
+pub fn closing(previous: ?Observation, closed: bool) bool {
+    return closed and (previous == null or std.mem.eql(u8, previous.?.payload.object.get("action").?.string, "opened"));
+}
+
 const IssueActions = std.EnumSet(enum { assigned, unassigned, edited, closed });
 
-fn issueActions(previous: Value, current: Value) IssueActions {
-    const before = previous.object.get("issue").?.object;
-    const after = current.object.get("issue").?.object;
-    if (std.mem.eql(u8, before.get("state").?.string, "open") and std.mem.eql(u8, after.get("state").?.string, "closed")) return .initOne(.closed);
+fn issueActions(previous: Observation, current: Observation) IssueActions {
+    const after = current.payload.object.get("issue").?.object;
+    const closed = std.mem.eql(u8, after.get("state").?.string, "closed");
+    if (closing(previous, closed)) return .initOne(.closed);
+    const before = previous.payload.object.get("issue").?.object;
     const old = before.get("assignees").?.array.items;
     const new = after.get("assignees").?.array.items;
     return .init(.{
@@ -112,7 +117,7 @@ pub fn compare(arena: Allocator, subscription: Subscription, previous: ?[]const 
             const before = old.?;
             if (equal(before.comparison orelse before.payload, item.comparison orelse item.payload)) continue;
             if (std.mem.eql(u8, item.payload.object.get("event").?.string, "issues")) {
-                var actions = issueActions(before.payload, item.payload).iterator();
+                var actions = issueActions(before.*, item).iterator();
                 while (actions.next()) |action| {
                     const payload = try withAction(arena, item.payload, @tagName(action));
                     if (try changes.consider(arena, subscription, payload, false)) return changes;

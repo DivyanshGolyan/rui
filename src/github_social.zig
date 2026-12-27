@@ -4,7 +4,8 @@ const Pages = @import("github_pages.zig").Pages;
 const decode = @import("github_pages.zig").decode;
 const github = @import("github_target.zig");
 const Target = github.Target;
-const Observation = @import("github_sample.zig").Observation;
+const sample = @import("github_sample.zig");
+const Observation = sample.Observation;
 const Allocator = std.mem.Allocator;
 const Text = []const u8;
 const Value = std.json.Value;
@@ -119,10 +120,6 @@ const Issue = struct {
     pull_request: ?struct {} = null,
 };
 
-fn closing(previous: ?Observation, closed: bool) bool {
-    return closed and (previous == null or eql(previous.?.payload.object.get("action").?.string, "opened"));
-}
-
 const Pull = struct {
     number: u64,
     html_url: Text,
@@ -196,7 +193,7 @@ fn pullItems(source: Source, result: *std.ArrayList(Observation), raw: Value, pu
     try metadata.object.put(arena, "state", .{ .string = pull.state });
     try result.append(arena, .{
         .identity = try fmt(arena, "pull_request/{d}", .{pull.number}),
-        .on_change = if (closing(previous, closed)) "closed" else "edited",
+        .on_change = if (sample.closing(previous, closed)) "closed" else "edited",
         .comparison = metadata,
         .payload = data,
     });
