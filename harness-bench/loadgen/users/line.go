@@ -49,6 +49,13 @@ type waiting struct {
 	done func(Outcome)
 }
 
+func (w *waiting) key() key { return key{w.out.Agent, w.out.Turn} }
+
+func (w *waiting) reject(err error) {
+	w.out.Err = err.Error()
+	go w.done(w.out)
+}
+
 type item struct {
 	line []byte
 	p    *waiting
@@ -130,14 +137,11 @@ func (c *line) Submit(agent, turn int, text string, done func(Outcome)) {
 	ready := clock.Now()
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	o := Outcome{Agent: agent, Turn: turn, ReadyNs: ready}
+	w := &waiting{out: Outcome{Agent: agent, Turn: turn, ReadyNs: ready}, done: done}
 	if err := c.admissionErrorLocked(); err != nil {
-		o.Err = err.Error()
-		go done(o)
+		w.reject(err)
 		return
 	}
-	w := &waiting{out: o, done: done}
-	c.pending[key{agent, turn}] = w
 	c.enqueueLocked(item{
 		line: encode(submitMsg{Type: "submit", Agent: agent, Turn: turn, Text: text}),
 		p:    w,
@@ -173,7 +177,7 @@ func (c *line) enqueueLocked(it item) {
 	c.cond.Broadcast()
 }
 
-func (c *line) nextLine() []byte {
+func (c *line) nextLine() item {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for c.err == nil {
@@ -183,33 +187,49 @@ func (c *line) nextLine() []byte {
 			c.queue = c.queue[1:]
 			if it.p != nil {
 				it.p.out.SubmittedNs = clock.Now()
+				c.pending[it.p.key()] = it.p
 			}
-			return it.line
+			return it
 		case c.stopping && len(c.opened) > 0:
 			agent := c.opened[0]
 			c.opened = c.opened[1:]
-			return encode(agentMsg{Type: "close", Agent: agent})
+			return item{line: encode(agentMsg{Type: "close", Agent: agent})}
 		case c.stopping && len(c.opening) == 0:
-			return nil
+			return item{}
 		default:
 			c.cond.Wait()
 		}
 	}
-	return nil
+	return item{}
 }
 
 func (c *line) write() {
 	defer close(c.wdone)
 	for {
-		data := c.nextLine()
-		if data == nil {
+		it := c.nextLine()
+		if it.line == nil {
 			return
 		}
-		if _, err := c.conn.Write(data); err != nil {
-			c.fail(err)
-			return
+		n, err := c.conn.Write(it.line)
+		if err == nil {
+			continue
 		}
+		reason := c.fail(err)
+		if it.p != nil && n < len(it.line) {
+			if w := c.takePending(it.p.key()); w != nil {
+				w.reject(reason)
+			}
+		}
+		return
 	}
+}
+
+func (c *line) takePending(k key) *waiting {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	w := c.pending[k]
+	delete(c.pending, k)
+	return w
 }
 
 type lineReader struct {
@@ -228,6 +248,13 @@ func (c *line) read(settled func(Settlement)) {
 		settledThrough: map[int]int{},
 	}
 	reason := c.fail(r.receive())
+	c.mu.Lock()
+	pending := c.pending
+	c.pending = nil
+	c.mu.Unlock()
+	for _, w := range pending {
+		w.reject(reason)
+	}
 	for k := range r.outstanding {
 		settled(Settlement{Agent: k.agent, Turn: k.turn,
 			Err: fmt.Sprintf("turn %d of agent %d never settled: %v", k.turn, k.agent, reason)})
@@ -258,10 +285,10 @@ func (c *lineReader) receive() error {
 }
 
 func (c *lineReader) answer(m message, now int64) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
 	switch m.Type {
 	case "opened":
+		c.mu.Lock()
+		defer c.mu.Unlock()
 		if !c.opening[m.Agent] {
 			return fmt.Errorf("harness opened agent %d, which was not being opened", m.Agent)
 		}
@@ -270,11 +297,10 @@ func (c *lineReader) answer(m message, now int64) error {
 		c.cond.Broadcast()
 	case "accepted", "error":
 		k := key{m.Agent, m.Turn}
-		w, ok := c.pending[k]
-		if !ok {
+		w := c.takePending(k)
+		if w == nil {
 			return fmt.Errorf("harness answered turn %d of agent %d, which was not submitted", m.Turn, m.Agent)
 		}
-		delete(c.pending, k)
 		if m.Type == "accepted" {
 			w.out.AcceptedNs = now
 			if c.settled != nil {
@@ -336,16 +362,16 @@ func (c *line) fail(err error) error {
 	if c.err != nil {
 		return c.err
 	}
+	for _, it := range c.queue {
+		if it.p != nil {
+			it.p.reject(err)
+		}
+	}
+	c.queue = nil
 	if c.stopping && len(c.opening) == 0 && err == errPeerClosed {
 		return err
 	}
 	c.err = err
-	c.queue = nil
-	for k, w := range c.pending {
-		delete(c.pending, k)
-		w.out.Err = err.Error()
-		go w.done(w.out)
-	}
 	c.cond.Broadcast()
 	c.conn.Close()
 	return err
