@@ -519,6 +519,7 @@ test "SH-184 store check's statements run on MySQL and count the rows that break
         .{ "UPDATE content_chunk SET chunk_index=2", "content_chunk.length" },
         .{ "UPDATE content_chunk SET chunk_index=9223372036854775807", "content_chunk.length" },
         .{ "UPDATE content SET byte_length=9223372036854775807 WHERE content_id=3", "content.chunk_count" },
+        .{ "UPDATE content SET byte_length=-9223372036854775808 WHERE content_id=3", "content_chunk.length" },
     }) |case| {
         const sql = for (all) |check| {
             if (std.mem.eql(u8, check.name, case[1])) break check.sql;
@@ -529,6 +530,10 @@ test "SH-184 store check's statements run on MySQL and count the rows that break
             try std.testing.expect(try mysql_testing.takes(try std.fmt.allocPrint(arena, "SELECT IF(({s})={d},1,(SELECT 1 UNION SELECT 2))", .{ sql, count })));
             if (count == 0) try std.testing.expect(try mysql_testing.takes("BEGIN"));
         }
+        for (all) |check| if (std.mem.startsWith(u8, check.name, "content")) {
+            errdefer std.debug.print("{s} fails after {s}\n", .{ check.name, case[0] });
+            try std.testing.expect(try mysql_testing.takes(check.sql));
+        };
         try std.testing.expect(try mysql_testing.takes("ROLLBACK"));
     }
 }
