@@ -162,6 +162,7 @@ class ImportArchitectureTest(unittest.TestCase):
                     ("_ = A.deep;", ["src/b.zig"]),
                     ("_ = B.deep;", ["src/a.zig"]),
                     ("const Alias = A; _ = Alias.deep;", ["src/b.zig"]),
+                    ("_ = (A).deep;", ["src/b.zig"]),
                     ("const C = struct { pub const A = B; }; _ = C.A.deep;", ["src/a.zig"]),
                     ("{ const T = A; _ = T.deep; } { const T = B; _ = T; }", ["src/b.zig"]),
                     ("const deep = 1; _ = deep;", ["src/a.zig", "src/b.zig"]),
@@ -173,6 +174,22 @@ class ImportArchitectureTest(unittest.TestCase):
                     self.assertEqual([line.strip() for line in str(error.exception).splitlines()[1:]], missing)
             module.write_text(declarations + 'test { _ = A.deep; _ = B.deep; }')
             tests_reached(root, (), ("src/module.zig",))
+
+    def test_nested_tests_resolve_names_in_their_own_namespace(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = self.store_tree(directory, {
+                "build.zig": 'b.path("src/module.zig");',
+                "src/module.zig": 'const Outer = struct {\n'
+                                  '    const deep = @import("a.zig");\n'
+                                  '    test { _ = deep; }\n'
+                                  '};\n'
+                                  'const Other = struct { pub const deep = @import("b.zig"); };\n'
+                                  'test { _ = Outer; }',
+                "src/a.zig": 'test "a" {}',
+                "src/b.zig": 'test "b" {}',
+            })
+            with self.assertRaisesRegex(ValueError, r"tests may never compile[^\n]*\n  src/b\.zig$"):
+                tests_reached(root, (), ("src/module.zig",))
 
     def test_lexical_noise_and_anonymous_tests_do_not_create_dependencies(self):
         source = r'''

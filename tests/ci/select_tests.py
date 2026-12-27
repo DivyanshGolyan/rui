@@ -21,7 +21,7 @@ from typing import NamedTuple
 import build_files
 import fixture_reach
 import trusted_main
-from import_architecture import production_imports, relative_file, scoped_imports, zig_tokens
+from import_architecture import direct_imports, production_imports, relative_file, zig_tokens
 from platform_boundary import mac_path
 from strict_paths import strict
 from release_numbers import STEPS_OWNER, SCHEMA_SOURCES, code_changed, touches_mysql_migration
@@ -247,7 +247,7 @@ class Graph:
                                    | self.closure(self.production, executables))
 
     def zig(self, name, source):
-        production, tested, _ = scoped_imports(source)
+        production, in_tests = direct_imports(source)
 
         def resolve(imported):
             if imported in self.modules:
@@ -260,7 +260,7 @@ class Graph:
             return {relative_file(name, imported)}
 
         production_files = set().union(*map(resolve, production))
-        direct = production_files.union(*map(resolve, tested - production))
+        direct = production_files.union(*map(resolve, in_tests - production))
         if name.startswith(STORE_TESTS):
             for target in direct:
                 self.store_test_importers.setdefault(target, set()).add(name)

@@ -11,9 +11,9 @@ import argparse
 import json
 import os
 from pathlib import Path
-import re
 
 import build_files
+from caller_errors import NAME, TOKEN
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -23,7 +23,9 @@ MODULE_TEST_ROOTS = ("src/http/http.zig", "src/url.zig", "src/http1/http1.zig", 
 STORE_DIRECTORY = "src/store/"
 STORE_FACADE = "src/store.zig"
 STORE_WIRE = "src/store/wire/"
-TOKEN = re.compile(r'//[^\n]*|\\\\[^\n]*|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|@[A-Za-z_][A-Za-z_0-9]*|[A-Za-z_][A-Za-z_0-9]*|[^\s]')
+ZIG_KEYWORDS = frozenset("""addrspace align allowzero and anyframe anytype asm break callconv catch comptime const
+continue defer else enum errdefer error export extern fn for if inline noalias noinline nosuspend opaque or orelse
+packed pub resume return linksection struct suspend switch test threadlocal try union unreachable var volatile while""".split())
 
 
 def zig_tokens(source):
@@ -44,40 +46,167 @@ def relative_file(source, imported):
     return os.path.normpath(Path(source).parent / imported)
 
 
-def scoped_imports(source):
-    tokens = zig_tokens(source)
+def import_sites(tokens):
     depth = 0
     test_depth = None
-    has_tests = False
-    production, tested, aliases, named = set(), set(), {}, set()
+    production, in_tests, bodies = {}, set(), []
     for i, token in enumerate(tokens):
-        if token == "test" and test_depth is None and (i == 0 or tokens[i - 1] != "@"):
+        if token == "test" and test_depth is None:
             following = i + 1
             if following < len(tokens) and tokens[following].startswith('"'):
                 following += 1
             if following < len(tokens) and tokens[following] == "{":
                 test_depth = depth + 1
-                has_tests = True
+                start = following + 1
         if token == "{":
             depth += 1
         elif token == "}":
             if test_depth == depth:
+                bodies.append(range(start, i))
                 test_depth = None
             depth -= 1
         elif token == "@import":
             _, imported = import_literal(tokens, i)
-            (production if test_depth is None else tested).add(imported)
-            if test_depth is None and i >= 3 and tokens[i - 3] == "const" and tokens[i - 1] == "=":
-                aliases[tokens[i - 2]] = imported
-        elif test_depth is not None:
-            named.add(token)
-    tested.update(target for name, target in aliases.items() if name in named)
-    return production, tested, has_tests
+            if test_depth is None:
+                production[i] = imported
+            else:
+                in_tests.add(imported)
+    return production, in_tests, bodies
+
+
+def direct_imports(source):
+    production, in_tests, _ = import_sites(zig_tokens(source))
+    return set(production.values()), in_tests
 
 
 def production_imports(source, tests=False):
-    production, tested, _ = scoped_imports(source)
-    return production | tested if tests else production
+    production, in_tests = direct_imports(source)
+    return production | in_tests if tests else production
+
+
+def identifier(token):
+    if token.startswith('@"') and NAME.fullmatch(token[2:-1]) and token[2:-1] not in ZIG_KEYWORDS:
+        return token[2:-1]
+    return token
+
+
+class ImportBindings:
+    def __init__(self, tokens):
+        self.tokens = tokens
+        self.enclosing = []
+        self.declarations = {}
+        self.containers = {}
+        self.namespaces = {}
+        self.declared_names = set()
+        current = {}
+        scope = -1
+        for i, token in enumerate(tokens):
+            self.enclosing.append(scope)
+            if token in ("{", "(", "["):
+                if token == "{":
+                    self.record_container(i, current.get(scope))
+                scope = i
+            elif token in ("}", ")", "]"):
+                scope = self.enclosing[scope]
+            elif token == ";":
+                current.pop(scope, None)
+            elif token == "=" and scope in current:
+                self.declarations.setdefault(current[scope], i + 1)
+            elif token in ("const", "var") and i + 2 < len(tokens) and tokens[i + 2] in ("=", ":"):
+                if not i or tokens[i - 1] not in ("*", "]", ")"):
+                    current[scope] = (scope, identifier(tokens[i + 1]))
+                    self.declared_names.add(i + 1)
+
+    def record_container(self, brace, declaration):
+        tokens = self.tokens
+        tag = self.enclosing[brace - 1] - 1 if brace and tokens[brace - 1] == ")" else brace - 1
+        if tag >= 0 and tokens[tag] in ("struct", "union", "enum", "opaque", "error"):
+            self.containers[brace] = tokens[tag]
+            if declaration in self.declarations:
+                self.namespaces.setdefault(self.declarations[declaration], []).append(brace)
+
+    def lookup(self, i):
+        name = identifier(self.tokens[i])
+        scope = self.enclosing[i]
+        while scope != -1 and (scope, name) not in self.declarations:
+            scope = self.enclosing[scope]
+        return self.declarations.get((scope, name))
+
+    def starts_reference(self, i):
+        tokens = self.tokens
+        before = tokens[i - 1]
+        if before == "." and tokens[i - 2] != ".":
+            return False
+        if i in self.declared_names or before == "fn" or tokens[i + 1] == ":":
+            return False
+        if before == ":" and tokens[i - 2] in ("break", "continue"):
+            return False
+        if before in ("{", ",") and tokens[i + 1] in (",", "}", "="):
+            return self.containers.get(self.enclosing[i]) not in ("enum", "union", "error")
+        return True
+
+    def member_path(self, start):
+        tokens = self.tokens
+        while tokens[start:start + 1] == ["("]:
+            start += 1
+        root = start
+        end = start + 3 if tokens[start:start + 1] == ["@This"] else start + 1
+        members = []
+        while end < len(tokens):
+            if tokens[end] == "." and end + 1 < len(tokens) and tokens[end + 1] != ".":
+                members.append(identifier(tokens[end + 1]))
+                end += 2
+            elif (tokens[end] == ")" and self.enclosing[end] == start - 1
+                  and tokens[start - 2] in ("=", "(", "[", "{", ",", "return", "=>")):
+                start -= 1
+                end += 1
+            else:
+                break
+        return root, tuple(members), end
+
+    def targets(self, use, production):
+        pending = [(use, ())]
+        seen = set()
+        while pending:
+            i, members = pending.pop()
+            if i is None or i in seen:
+                continue
+            seen.add(i)
+            if i in production:
+                yield production[i]
+                continue
+            if i in self.namespaces:
+                scopes = self.namespaces[i]
+            else:
+                root, path, end = self.member_path(i)
+                if i != use and self.tokens[end:end + 1] != [";"]:
+                    continue
+                members = path + members
+                if self.tokens[root] != "@This":
+                    pending.append((self.lookup(root), members))
+                    continue
+                scope = self.enclosing[root]
+                while scope != -1 and scope not in self.containers:
+                    scope = self.enclosing[scope]
+                scopes = [scope]
+            if members:
+                for scope in scopes:
+                    pending.append((self.declarations.get((scope, members[0])), members[1:]))
+
+    def imports_in(self, bodies, production):
+        names = {name for _, name in self.declarations}
+        for body in bodies:
+            for i in body:
+                if (self.tokens[i] == "@This" or identifier(self.tokens[i]) in names) and self.starts_reference(i):
+                    yield from self.targets(i, production)
+
+
+def scoped_imports(source):
+    tokens = zig_tokens(source)
+    production, tested, bodies = import_sites(tokens)
+    if production and bodies:
+        tested.update(ImportBindings(tokens).imports_in(bodies, production))
+    return set(production.values()), tested, bool(bodies)
 
 
 def tests_reached(root, test_only=TEST_ONLY_ROOTS, modules=MODULE_TEST_ROOTS):
