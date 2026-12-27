@@ -4,6 +4,7 @@ import select
 import signal
 import subprocess
 import sys
+import tempfile
 import unittest
 
 import case_deadline
@@ -28,7 +29,7 @@ os.read(0, 1)
 class CaseDeadlineTest(unittest.TestCase):
     def run_case(self, seconds, *command, env=None):
         return subprocess.run([sys.executable, str(SCRIPT), str(seconds), *command], env=env,
-                              capture_output=True, text=True, timeout=60)
+                              capture_output=True, text=True, timeout=60, process_group=0)
 
     def test_a_finished_case_keeps_its_exit_status(self):
         for status in (0, 3):
@@ -43,7 +44,8 @@ import os, signal, sys
 signal.signal(signal.SIGCHLD, signal.SIG_IGN)
 os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
 """
-        result = subprocess.run([sys.executable, "-c", launch, str(SCRIPT), "30", "sh", "-c", "exit 3"], timeout=60)
+        result = subprocess.run([sys.executable, "-c", launch, str(SCRIPT), "30", "sh", "-c", "exit 3"],
+                                timeout=60, process_group=0)
         self.assertEqual(result.returncode, 3)
 
     def test_an_expired_case_reports_the_deadline_and_exits_124(self):
@@ -52,9 +54,16 @@ os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
         self.assertIn("still running after 0s", result.stderr)
 
     def test_an_unconfirmed_group_stop_is_reported_alongside_the_timeout(self):
-        result = self.run_case(0, sys.executable, "-c", HANG, env=dict(os.environ, PATH=""))
-        self.assertEqual(result.returncode, 124, result)
-        self.assertIn("group retirement unconfirmed", result.stderr)
+        with tempfile.TemporaryDirectory() as directory:
+            for mode in ("missing", "empty"):
+                with self.subTest(mode=mode):
+                    if mode == "empty":
+                        ps = pathlib.Path(directory) / "ps"
+                        ps.write_text("#!/bin/sh\nexit 0\n")
+                        ps.chmod(0o700)
+                    result = self.run_case(0, sys.executable, "-c", HANG, env=dict(os.environ, PATH=directory))
+                    self.assertEqual(result.returncode, 124, result)
+                    self.assertIn("group retirement unconfirmed", result.stderr)
 
     def test_cleanup_reaps_the_leader_and_leaves_no_live_descendant(self):
         for disposition in ("SIG_DFL", "SIG_IGN"):
@@ -68,9 +77,8 @@ os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
                     leader.terminate()
                     wait_for(lambda: process_state(leader.pid), "leader exit before escalation",
                              ready=lambda state: state and state.startswith("Z"))
-                    case_deadline.stop_group(leader, term_grace=0)
-                else:
-                    case_deadline.stop_group(leader)
+                failures = case_deadline.stop_group(leader, term_grace=1)
+                self.assertEqual(failures, [])
                 self.assertEqual(leader.returncode, -signal.SIGTERM)
                 with self.assertRaises(ChildProcessError):
                     os.waitpid(leader.pid, os.WNOHANG)
