@@ -304,6 +304,165 @@ test "request bodies come from a file and responses go to one" {
     stream.deinit();
 }
 
+fn waitForLimit(harness: *Harness, index: usize, limit: u32) !void {
+    const Settings = struct {
+        index: usize,
+        limit: u32,
+
+        fn acknowledged(h: *Harness, expected: @This()) bool {
+            if (h.peer.connections.items.len <= expected.index) return false;
+            const session = h.peer.connections.items[expected.index].session orelse return false;
+            return c.nghttp2_session_get_local_settings(session, c.NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS) == expected.limit;
+        }
+    };
+    try harness.runUntil(Settings{ .index = index, .limit = limit }, Settings.acknowledged);
+}
+
+fn setLimit(harness: *Harness, index: usize, limit: u32) !void {
+    const session = harness.peer.connections.items[index].session;
+    const settings = [_]c.nghttp2_settings_entry{.{ .settings_id = c.NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS, .value = limit }};
+    try std.testing.expectEqual(@as(c_int, 0), c.nghttp2_submit_settings(session, 0, &settings, settings.len));
+    try waitForLimit(harness, index, limit);
+}
+
+fn wakesImmediately(armed: http.Client.Armed) !bool {
+    return armed.timeout_ms == 0 or try std.posix.poll(armed.pollfds, 0) != 0;
+}
+
+fn driveThroughIdleDeadline(harness: *Harness) !void {
+    const waiting = harness.client.armWait(std.math.maxInt(u32));
+    try std.testing.expect(!try wakesImmediately(waiting));
+    const elapsed = @as(u64, waiting.timeout_ms) * ns_per_ms;
+    try std.testing.expectEqual(std.time.ns_per_s, elapsed);
+    TestClock.advance(elapsed);
+    try harness.client.drive(&harness.receiver);
+
+    const next = harness.client.armWait(std.math.maxInt(u32));
+    if (try wakesImmediately(next)) {
+        try next.block();
+        try harness.client.drive(&harness.receiver);
+    }
+}
+
+test "a zero stream limit delays requests only while the peer can raise it" {
+    for (std.enums.values(enum { raise, close, retire, idle })) |action| {
+        const harness = try Harness.create(.{
+            .peer = .{ .max_concurrent_streams = 0 },
+            .io = TestClock.start(),
+            .liveness = .{ .idle_close_ns = std.time.ns_per_s },
+        });
+        defer harness.destroy();
+        var stream: http.Stream = .idle;
+        var sink: [8]u8 = undefined;
+        try harness.launch(&stream, bytesRequest(harness.endpoint, "queued", &sink));
+        defer harness.client.cancel(&stream);
+        try waitForLimit(harness, 0, 0);
+        try std.testing.expectEqual(@as(u32, 1), harness.peer.seen.connections);
+        try std.testing.expectEqual(@as(usize, 0), harness.peer.streams.items.len);
+        try std.testing.expect(!stream.requestSent());
+
+        harness.peer.options.max_concurrent_streams = 1;
+        switch (action) {
+            .raise => try setLimit(harness, 0, 1),
+            .close => harness.peer.closeConnection(harness.peer.connections.items[0]),
+            .retire => harness.client.retireConnections(harness.endpoint),
+            .idle => {
+                try driveThroughIdleDeadline(harness);
+                try std.testing.expect(harness.client.hasConnections());
+            },
+        }
+        try harness.runUntilFinished(1);
+        try std.testing.expectEqual(http.End{ .cause = .complete, .request_sent = true }, try harness.collect(&stream));
+        var later: http.Stream = .idle;
+        try harness.launch(&later, bytesRequest(harness.endpoint, "later", &sink));
+        defer harness.client.cancel(&later);
+        try harness.runUntilFinished(1);
+        try std.testing.expectEqual(http.End{ .cause = .complete, .request_sent = true }, try harness.collect(&later));
+        try std.testing.expectEqual(@as(u32, if (action == .raise) 1 else 2), harness.peer.seen.connections);
+        try std.testing.expectEqual(@as(usize, 2), harness.peer.streams.items.len);
+    }
+}
+
+test "one silent peer at zero still blocks new dials for its origin until it drains" {
+    const harness = try Harness.create(.{
+        .peer = .{ .max_concurrent_streams = 1, .on_request = hold },
+        .io = TestClock.start(),
+        .liveness = .{ .idle_close_ns = std.time.ns_per_s },
+    });
+    defer harness.destroy();
+    const peer = harness.peer;
+    var url: [128]u8 = undefined;
+    const same = try harness.client.addEndpoint(try std.fmt.bufPrint(&url, "{s}/next", .{peer.url()}));
+    const other = try harness.client.addEndpoint(try std.fmt.bufPrint(&url, "http://localhost:{d}/other", .{peer.port}));
+    var streams: [5]http.Stream = @splat(.idle);
+    var sinks: [streams.len][8]u8 = undefined;
+    for (0..2) |i| try harness.launch(&streams[i], bytesRequest(harness.endpoint, "held", &sinks[i]));
+    try harness.runUntilPeerStreams(2);
+    try setLimit(harness, 0, 0);
+    try setLimit(harness, 1, 0);
+    const first = peer.streams.items[0];
+    const second = peer.streams.items[1];
+    try harness.launch(&streams[2], bytesRequest(harness.endpoint, "queued", &sinks[2]));
+    try harness.launch(&streams[3], bytesRequest(same, "queued", &sinks[3]));
+    defer for (streams[0..4]) |*stream| harness.client.cancel(stream);
+    peer.respond(second, 200, "ok");
+    try harness.runUntilFinished(1);
+    try std.testing.expectEqual(.complete, (try harness.collect(&streams[1])).cause);
+    try driveThroughIdleDeadline(harness);
+    try std.testing.expect(!try wakesImmediately(harness.client.armWait(std.math.maxInt(u32))));
+
+    peer.options.max_concurrent_streams = 2;
+    try harness.launch(&streams[4], bytesRequest(other, "other", &sinks[4]));
+    defer harness.client.cancel(&streams[4]);
+    try harness.runUntilPeerStreams(3);
+    try std.testing.expect(second.connection.closed);
+    try std.testing.expectEqualStrings("/other", peer.streams.items[2].path.items);
+    try std.testing.expectEqual(@as(u32, 3), peer.seen.connections);
+    try std.testing.expect(!streams[2].requestSent() and !streams[3].requestSent());
+
+    peer.goaway(first.connection, first.id, 0);
+    try harness.runUntilPeerStreams(5);
+    try std.testing.expectEqual(@as(u32, 4), peer.seen.connections);
+    try std.testing.expectEqualStrings("/v1/responses", peer.streams.items[3].path.items);
+    try std.testing.expectEqualStrings("/v1/responses/next", peer.streams.items[4].path.items);
+    try std.testing.expectEqual(peer.connections.items[3], peer.streams.items[3].connection);
+    try std.testing.expectEqual(peer.connections.items[3], peer.streams.items[4].connection);
+    for (peer.streams.items) |stream| if (stream != second) peer.respond(stream, 200, "ok");
+    try harness.runUntilFinished(4);
+    while (harness.client.nextFinished()) |stream| try std.testing.expectEqual(.complete, stream.end().?.cause);
+}
+
+test "requests return to the first connection with room even when a later one has room" {
+    const harness = try Harness.create(.{ .peer = .{ .max_concurrent_streams = 2, .on_request = hold } });
+    defer harness.destroy();
+    var streams: [5]http.Stream = @splat(.idle);
+    var sinks: [streams.len][8]u8 = undefined;
+    for (streams[0..3], sinks[0..3]) |*stream, *sink| try harness.launch(stream, bytesRequest(harness.endpoint, "x", sink));
+    defer for (streams[0..3]) |*stream| harness.client.cancel(stream);
+    try harness.runUntilPeerStreams(3);
+    const first = harness.peer.streams.items[0];
+    try std.testing.expectEqual(first.connection, harness.peer.streams.items[1].connection);
+    try std.testing.expect(first.connection != harness.peer.streams.items[2].connection);
+    harness.peer.respond(first, 200, "ok");
+    try harness.runUntilFinished(1);
+    try std.testing.expectEqual(.complete, (try harness.collect(&streams[0])).cause);
+
+    try harness.launch(&streams[3], bytesRequest(harness.endpoint, "next", &sinks[3]));
+    defer harness.client.cancel(&streams[3]);
+    try harness.runUntilPeerStreams(4);
+    try std.testing.expectEqual(first.connection, harness.peer.streams.items[3].connection);
+
+    try setLimit(harness, 0, 0);
+    try harness.launch(&streams[4], bytesRequest(harness.endpoint, "last", &sinks[4]));
+    defer harness.client.cancel(&streams[4]);
+    try harness.runUntilPeerStreams(5);
+    try std.testing.expectEqual(harness.peer.streams.items[2].connection, harness.peer.streams.items[4].connection);
+    try std.testing.expectEqual(@as(u32, 2), harness.peer.seen.connections);
+    for (harness.peer.streams.items[1..]) |stream| harness.peer.respond(stream, 200, "ok");
+    try harness.runUntilFinished(4);
+    while (harness.client.nextFinished()) |stream| try std.testing.expectEqual(.complete, stream.end().?.cause);
+}
+
 test "a peer allowing one stream gets one connection per stream" {
     const harness = try Harness.create(.{ .peer = .{ .max_concurrent_streams = 1, .on_request = hold } });
     defer harness.destroy();
@@ -748,6 +907,44 @@ const TestClock = struct {
     }
 };
 
+test "a setup timeout ends pending streams only without a sibling setting up or ready with room" {
+    for (std.enums.values(enum { full, ready, setting_up })) |sibling| {
+        const harness = try Harness.create(.{
+            .peer = .{ .max_concurrent_streams = 1, .on_request = hold },
+            .io = TestClock.start(),
+            .connect_timeout_ns = 100 * ns_per_ms,
+        });
+        defer harness.destroy();
+        var held: http.Stream = .idle;
+        var pending: http.Stream = .idle;
+        var later: http.Stream = .idle;
+        var sinks: [3][8]u8 = undefined;
+        try harness.launch(&held, bytesRequest(harness.endpoint, "held", &sinks[0]));
+        defer harness.client.cancel(&held);
+        try harness.runUntilPeerStreams(1);
+        harness.peer.options.on_request = null;
+        try harness.launch(&pending, bytesRequest(harness.endpoint, "pending", &sinks[1]));
+        defer harness.client.cancel(&pending);
+        try harness.client.drive(&harness.receiver);
+        TestClock.advance(50 * ns_per_ms);
+        switch (sibling) {
+            .full => {},
+            .ready => harness.client.cancel(&held),
+            .setting_up => try harness.launch(&later, bytesRequest(harness.endpoint, "later", &sinks[2])),
+        }
+        defer if (sibling == .setting_up) harness.client.cancel(&later);
+        try harness.client.drive(&harness.receiver);
+        TestClock.advance(50 * ns_per_ms);
+        try harness.client.drive(&harness.receiver);
+        if (sibling == .full) {
+            try std.testing.expectEqual(http.End{ .cause = .connect_timeout, .request_sent = false }, try harness.collect(&pending));
+        } else {
+            try harness.runUntilFinished(if (sibling == .ready) 1 else 2);
+            while (harness.client.nextFinished()) |stream| try std.testing.expectEqual(.complete, stream.end().?.cause);
+        }
+    }
+}
+
 test "an overdue pending stream ends before it is sent, even with room on a warm connection" {
     const harness = try Harness.create(.{ .inactivity_ns = 100 * ns_per_ms, .io = TestClock.start() });
     defer harness.destroy();
@@ -955,6 +1152,7 @@ test "a refused connection fails its streams as never sent" {
     }
     try std.testing.expectEqual(&stream, client.nextFinished().?);
     try std.testing.expectEqual(http.End{ .cause = .connect_failed, .request_sent = false }, stream.end().?);
+    try std.testing.expect(!client.hasConnections());
     stream.deinit();
 }
 
@@ -1894,110 +2092,28 @@ test "exchange: a refused connection is positive evidence nothing was sent" {
     try std.testing.expectError(error.InvalidUrl, http.exchange(std.testing.io, exchangeRequest("://", &response)));
 }
 
-test "a large table stays unwritten until connections need it" {
-    var client: http.Client = undefined;
-    try client.init(std.heap.page_allocator, std.testing.io, .{
-        .stream_capacity = 10_000,
-        .inactivity_ns = std.time.ns_per_s,
-        .connect_timeout_ns = std.time.ns_per_s,
-    });
-    defer client.deinit();
-    const engine = http.test_access.engineOf(&client);
-    const page = std.heap.pageSize();
-    for ([_][]u8{ std.mem.sliceAsBytes(engine.connections.items), std.mem.sliceAsBytes(engine.views.items), std.mem.sliceAsBytes(engine.pollfds.items) }) |table| {
-        const start = std.mem.alignForward(usize, @intFromPtr(table.ptr), page);
-        const end = std.mem.alignBackward(usize, @intFromPtr(table.ptr) + table.len, page);
-        if (end <= start) continue;
-        const pages = (end - start) / page;
-        var residency: [4096]u8 = undefined;
-        const checked = @min(pages, residency.len);
-        try std.testing.expectEqual(@as(c_int, 0), std.c.mincore(@ptrFromInt(start), checked * page, &residency));
-        var resident: usize = 0;
-        for (residency[0..checked]) |flags| resident += flags & 1;
-        try std.testing.expectEqual(@as(usize, 0), resident);
-    }
-    try std.testing.expectEqual(@as(u32, 0), engine.connections_len);
-}
-
-test "a 100,000-stream engine commits one step of its tables and grows by steps" {
-    const harness = try Harness.create(.{ .capacity = 100_000, .peer = .{ .on_request = hold } });
+test "a sparse client keeps every stream across table growth and drains the last connection" {
+    const harness = try Harness.create(.{ .capacity = 100_000, .peer = .{ .max_concurrent_streams = 1, .on_request = hold } });
     defer harness.destroy();
-    const engine = http.test_access.engineOf(&harness.client);
-    try std.testing.expectEqual(@as(usize, 100_000), engine.connections.items.len);
-    try std.testing.expectEqual(@as(usize, 64), engine.connections.usable().len);
-    try std.testing.expectEqual(@as(usize, 64), engine.views.usable().len);
-    try std.testing.expectEqual(@as(usize, 2 * 64 + 1), engine.pollfds.usable().len);
-
-    var stream: http.Stream = .idle;
-    defer stream.deinit();
-    var sink: [8]u8 = undefined;
-    try harness.launch(&stream, bytesRequest(harness.endpoint, "x", &sink));
-    try harness.runUntilPeerStreams(1);
-    try std.testing.expectEqual(@as(u32, 1), engine.connections_len);
-    try std.testing.expectEqual(@as(usize, 64), engine.connections.usable().len);
-    harness.peer.respond(harness.peer.streams.items[0], 200, "ok");
-    try harness.runUntilFinished(1);
-    try std.testing.expectEqual(http.End{ .cause = .complete, .request_sent = true }, try harness.collect(&stream));
-}
-
-test "opening more connections than one step keeps earlier connection pointers valid" {
-    const harness = try Harness.create(.{ .capacity = 200, .peer = .{ .max_concurrent_streams = 1, .on_request = hold } });
-    defer harness.destroy();
-    const engine = http.test_access.engineOf(&harness.client);
-    var streams: [65]http.Stream = @splat(.idle);
-    var sinks: [65][8]u8 = undefined;
+    const count = Engine.growth_step + 1;
+    var streams: [count]http.Stream = @splat(.idle);
+    var sinks: [count][8]u8 = undefined;
+    try std.testing.expect(!harness.client.hasConnections());
     try harness.launch(&streams[0], bytesRequest(harness.endpoint, "x", &sinks[0]));
     try harness.runUntilPeerStreams(1);
-    const first = &engine.connections.usable()[0];
-    try std.testing.expectEqual(@as(usize, 64), engine.connections.usable().len);
-
     for (streams[1..], sinks[1..]) |*stream, *sink| try harness.launch(stream, bytesRequest(harness.endpoint, "x", sink));
-    try harness.runUntilPeerStreams(65);
-    try std.testing.expectEqual(@as(u32, 65), engine.connections_len);
-    try std.testing.expectEqual(@as(usize, 128), engine.connections.usable().len);
-    try std.testing.expectEqual(@as(usize, 128), engine.views.usable().len);
-    try std.testing.expectEqual(@as(usize, 2 * 128 + 1), engine.pollfds.usable().len);
-    try std.testing.expectEqual(first, &engine.connections.usable()[0]);
+    try harness.runUntilPeerStreams(count);
+    try std.testing.expectEqual(@as(u32, count), harness.peer.seen.connections);
+    harness.client.retireConnections(harness.endpoint);
+    try std.testing.expect(harness.client.hasConnections());
 
     for (harness.peer.streams.items) |stream| harness.peer.respond(stream, 200, "ok");
-    try harness.runUntilFinished(65);
-    while (harness.client.nextFinished()) |stream| {
+    try harness.runUntilFinished(count);
+    for (0..count) |_| {
+        const stream = harness.client.nextFinished().?;
         try std.testing.expectEqual(http.End{ .cause = .complete, .request_sent = true }, stream.end().?);
+        stream.deinit();
     }
-}
-
-test "drives walk only as far as the last connection not free" {
-    var client: http.Client = undefined;
-    try client.init(std.testing.allocator, std.testing.io, .{
-        .stream_capacity = 4,
-        .inactivity_ns = std.time.ns_per_s,
-        .connect_timeout_ns = std.time.ns_per_s,
-    });
-    defer client.deinit();
-    const peer = try @import("testing/Peer.zig").start(std.testing.allocator, .{});
-    var url_buffer: [64]u8 = undefined;
-    const url = try std.fmt.bufPrint(&url_buffer, "{s}", .{peer.url()});
-    peer.stop();
-    const endpoint = try client.addEndpoint(url);
-    var stream: http.Stream = .idle;
-    var sink: [8]u8 = undefined;
-    try client.prepare(&stream, .{ .endpoint = endpoint, .fields = &.{}, .body = .{ .bytes = "x" }, .sink = .{ .buffer = &sink } });
-    client.launch(&stream);
-    const Ignore = struct {
-        pub fn observe(_: *@This(), _: *http.Stream, _: http.Event) http.Verdict {
-            return .accept;
-        }
-    };
-    var receiver: Ignore = .{};
-    try client.drive(&receiver);
-    try std.testing.expectEqual(@as(u32, 1), http.test_access.engineOf(&client).connections_len);
-    var steps: u32 = 0;
-    while (client.finishedCount() == 0) : (steps += 1) {
-        if (steps > 2000) return error.Timeout;
-        try client.drive(&receiver);
-        try client.wait(1);
-    }
-    try std.testing.expectEqual(@as(u32, 0), http.test_access.engineOf(&client).connections_len);
-    _ = client.nextFinished();
-    stream.deinit();
+    for (&sinks) |*sink| try std.testing.expectEqualStrings("ok", sink[0..2]);
+    try std.testing.expect(!harness.client.hasConnections());
 }

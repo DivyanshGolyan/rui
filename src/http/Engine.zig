@@ -16,7 +16,7 @@ const Reserved = @import("os").reserved.Reserved;
 const tls = @import("tls.zig");
 const Engine = @This();
 
-const growth_step = 64;
+pub const growth_step = 64;
 
 allocator: std.mem.Allocator,
 options: http.Options,
@@ -28,7 +28,6 @@ origin_count: u8,
 endpoints: std.ArrayList(Endpoint) = .empty,
 connections: Reserved(Connection),
 connections_len: u32,
-views: Reserved(policy.ConnectionView),
 pollfds: Reserved(std.c.pollfd),
 timers: Record.List,
 finished: Record.List,
@@ -73,11 +72,9 @@ pub fn init(self: *Engine, allocator: std.mem.Allocator, io: std.Io, options: ht
     const capacity: usize = options.stream_capacity;
     var connections = Reserved(Connection).reserve(capacity) catch return error.OutOfMemory;
     errdefer connections.release();
-    var views = Reserved(policy.ConnectionView).reserve(capacity) catch return error.OutOfMemory;
-    errdefer views.release();
-    var pollfds = Reserved(std.c.pollfd).reserve(dial_policy.max_attempts * capacity + 1) catch return error.OutOfMemory;
+    var pollfds = Reserved(std.c.pollfd).reserve(pollCapacity(capacity)) catch return error.OutOfMemory;
     errdefer pollfds.release();
-    if (!commitTables(&connections, &views, &pollfds, growth_step)) return error.OutOfMemory;
+    if (!commitTables(&connections, &pollfds, growth_step)) return error.OutOfMemory;
     const scratch = &(try allocUnwritten(allocator, Env.Scratch, 1))[0];
     errdefer freeUnwritten(allocator, Env.Scratch, scratch[0..1]);
     scratch.chunk_count = 0;
@@ -96,7 +93,6 @@ pub fn init(self: *Engine, allocator: std.mem.Allocator, io: std.Io, options: ht
         .origin_count = 0,
         .connections = connections,
         .connections_len = 0,
-        .views = views,
         .pollfds = pollfds,
         .timers = .{},
         .finished = .{},
@@ -180,17 +176,56 @@ fn trimTable(self: *Engine) void {
         self.connections_len -= 1;
 }
 
+fn pollCapacity(connection_count: usize) usize {
+    return 1 + dial_policy.max_attempts * connection_count;
+}
+
 fn commitTables(
     connections: *Reserved(Connection),
-    views: *Reserved(policy.ConnectionView),
     pollfds: *Reserved(std.c.pollfd),
     count: usize,
 ) bool {
     const target = @min(std.mem.alignForward(usize, count, growth_step), connections.capacity());
     connections.grow(target) catch return false;
-    views.grow(target) catch return false;
-    pollfds.grow(dial_policy.max_attempts * target + 1) catch return false;
+    pollfds.grow(pollCapacity(target)) catch return false;
     return true;
+}
+
+test "connection and poll storage starts untouched and grows in capped steps" {
+    for ([_]u32{ 3, growth_step + 1, 100_000 }) |capacity| {
+        var engine: Engine = undefined;
+        try engine.init(std.testing.allocator, std.testing.io, .{
+            .stream_capacity = capacity,
+            .inactivity_ns = std.time.ns_per_s,
+            .connect_timeout_ns = std.time.ns_per_s,
+        });
+        defer engine.deinit();
+        try std.testing.expectEqual(capacity, engine.connections.capacity());
+        for ([_]usize{ 1, growth_step, growth_step + 1 }) |needed| {
+            if (needed > capacity) break;
+            if (needed > 1) try std.testing.expect(commitTables(&engine.connections, &engine.pollfds, needed));
+            const slots = engine.connections.usable().len;
+            try std.testing.expect(slots >= needed and slots - needed < growth_step);
+            try std.testing.expect(slots == capacity or slots % growth_step == 0);
+            const attempts = engine.pollfds.usable()[1..];
+            try std.testing.expectEqual(slots, attempts.len / dial_policy.max_attempts);
+        }
+        try expectUnwritten(std.mem.sliceAsBytes(engine.connections.items));
+        try expectUnwritten(std.mem.sliceAsBytes(engine.pollfds.items));
+    }
+}
+
+fn expectUnwritten(table: []const u8) !void {
+    const page = std.heap.pageSize();
+    var residency: [4096]u8 = undefined;
+    var offset: usize = 0;
+    while (offset < table.len) {
+        const bytes = @min(table.len - offset, residency.len * page);
+        try std.testing.expectEqual(@as(c_int, 0), std.c.mincore(@ptrFromInt(@intFromPtr(table.ptr) + offset), bytes, &residency));
+        const pages = std.mem.alignForward(usize, bytes, page) / page;
+        for (residency[0..pages]) |flags| try std.testing.expectEqual(@as(u8, 0), flags & 1);
+        offset += bytes;
+    }
 }
 
 /// std.mem: Allocator.alloc, create and free fill memory with 0xAA in safe builds, which makes every page
@@ -220,7 +255,6 @@ pub fn deinit(self: *Engine) void {
     if (self.proxy_route) |*via| via.deinit(self.allocator);
     freeUnwritten(self.allocator, Env.Scratch, self.scratch[0..1]);
     self.pollfds.release();
-    self.views.release();
     self.connections.release();
     c.nghttp2_option_del(self.session_options);
     c.nghttp2_session_callbacks_del(self.callbacks);
@@ -460,20 +494,24 @@ fn lose(self: *Engine, connection: *Connection, lost: Connection.Lost) void {
         const stream_id: u32 = @intCast(record.route.open.stream_id);
         self.settle(record, policy.connectionLost(lost.cause, stream_id, lost.goaway_last_stream_id, record.facts()));
     }
-    connection.close(.abrupt);
+    self.removePeer(connection, .abort);
+}
+
+fn removePeer(self: *Engine, connection: *Connection, mode: enum { retire, abort }) void {
+    const blocked = connection.blocksDiscovery() and self.pending[connection.origin].len != 0;
+    switch (mode) {
+        .retire => connection.retire(),
+        .abort => connection.close(.abrupt),
+    }
+    if (blocked) self.wake();
 }
 
 fn setupFailed(self: *Engine, connection: *Connection, cause: policy.Cause) void {
     const origin_index = connection.origin;
     connection.close(.abrupt);
-    var setting_up: u32 = 0;
-    var ready_with_room: u32 = 0;
     for (self.active()) |*other| {
-        if (other.origin != origin_index) continue;
-        if (other.settingUp()) setting_up += 1;
-        ready_with_room += @intFromBool(other.hasRoom());
+        if (other.origin == origin_index and (other.settingUp() or other.hasRoom())) return;
     }
-    if (policy.pendingAfterSetupFailure(setting_up, ready_with_room) == .wait) return;
     const pending = &self.pending[origin_index];
     while (pending.head) |record| self.endStream(record, cause);
 }
@@ -484,21 +522,25 @@ fn readAll(self: *Engine) void {
 
 fn submitPending(self: *Engine) void {
     for (self.pending[0..self.origin_count], 0..) |*pending, origin_index| {
+        if (pending.len == 0) continue;
         const origin = &self.origins[origin_index];
-        while (pending.head) |record| {
-            const connection = &self.connections.usable()[self.route(@intCast(origin_index)) orelse break];
-            const stream_id = connection.submit(record, origin, self.endpoints.items[record.endpoint].path) orelse {
-                self.endStream(record, .local_failure);
-                continue;
-            };
-            _ = pending.popHead();
-            connection.adopt(record, stream_id);
-        }
-        var setting_up: u32 = 0;
+        var live: policy.LivePeers = .{};
         for (self.active()) |*connection| {
-            if (connection.origin == origin_index and connection.settingUp()) setting_up += 1;
+            if (connection.origin != origin_index) continue;
+            if (connection.settingUp()) live.setting_up += 1;
+            if (connection.blocksDiscovery()) live.has_zero_limit = true;
+            while (pending.head) |record| {
+                if (!connection.hasRoom()) break;
+                const stream_id = connection.submit(record, origin, self.endpoints.items[record.endpoint].path) orelse {
+                    self.endStream(record, .local_failure);
+                    continue;
+                };
+                _ = pending.popHead();
+                connection.adopt(record, stream_id);
+            }
+            if (pending.len == 0) break;
         }
-        var opening = policy.connectionsToOpen(pending.len, setting_up, origin.maxStreams());
+        var opening = policy.connectionsToOpen(pending.len, live, origin.maxStreams());
         while (opening > 0 and pending.len > 0) : (opening -= 1) {
             const connection = self.freeConnection() orelse break;
             self.connection_serial += 1;
@@ -507,20 +549,12 @@ fn submitPending(self: *Engine) void {
     }
 }
 
-fn route(self: *Engine, origin_index: u8) ?usize {
-    const views = self.views.usable()[0..self.connections_len];
-    for (self.active(), views) |*connection, *view| {
-        view.* = if (connection.origin == origin_index) connection.view() else .{ .ready = false, .draining = false, .streams = 0, .peer_max_streams = 0 };
-    }
-    return policy.route(views);
-}
-
 fn freeConnection(self: *Engine) ?*Connection {
     for (self.active()) |*connection| {
         if (connection.available()) return connection;
     }
     if (self.connections_len < self.connections.capacity() and
-        commitTables(&self.connections, &self.views, &self.pollfds, @as(usize, self.connections_len) + 1))
+        commitTables(&self.connections, &self.pollfds, @as(usize, self.connections_len) + 1))
     {
         const connection = &self.connections.usable()[self.connections_len];
         connection.* = .vacant(&self.env, self.connections_len);
@@ -529,7 +563,7 @@ fn freeConnection(self: *Engine) ?*Connection {
     }
     for (self.active()) |*connection| {
         if (connection_state.reclaimable(connection.state, connection.inFlight())) {
-            connection.close(.goaway);
+            self.removePeer(connection, .retire);
             return connection;
         }
     }
@@ -542,7 +576,7 @@ pub fn retireConnections(self: *Engine, endpoint: http.Endpoint) void {
     for (self.active()) |*connection| {
         if (connection.origin != origin) continue;
         switch (connection.state) {
-            .ready, .draining => connection.retire(),
+            .ready, .draining => self.removePeer(connection, .retire),
             .free => {},
             else => {
                 if (self.pending[origin].len == 0) connection.close(.abrupt);
@@ -573,7 +607,7 @@ fn checkLiveness(self: *Engine) void {
             .none => {},
             .ping => connection.ping(time),
             .dead => self.lose(connection, connection.lost(.peer_silent)),
-            .close => connection.close(.goaway),
+            .close => self.removePeer(connection, .retire),
         }
     }
 }
