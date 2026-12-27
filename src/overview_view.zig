@@ -8149,6 +8149,42 @@ test "full and changed metadata supply every provider without replacing newer ac
     };
 }
 
+test "a replacement Host gets one full listing when its dial and the old page settle in either order" {
+    const next: Token = .{ .instance = @splat(2), .generation = 1 };
+    const stale = session("xxxxxx", .{ .idle = ago(1) }, .{ .read_version = next, .label = "Old cursor" });
+    const fresh = session("bbbbbb", .{ .idle = ago(2) }, .{ .label = "Replacement" });
+    for ([_]bool{ true, false }) |dial_first| for ([_]ListReply{
+        .failed,
+        .{ .page = .{ .rows = &.{stale}, .answer = .{ .delta = .full, .since = testToken(1) } } },
+        .{ .page = .{ .rows = &.{stale}, .answer = null } },
+    }) |reply| {
+        errdefer std.debug.print("dial_first={} reply={any}\n", .{ dial_first, reply });
+        var state = try testState();
+        defer testRelease(&state);
+        const old = session("aaaaaa", .{ .idle = ago(3) }, .{ .label = "Original" });
+        _ = try step(&state, .{ .list = .{ .page = .{ .rows = &.{old}, .answer = null } } });
+        const busy = probeOf(try step(&state, .{ .link = .lost })).?;
+        _ = try step(&state, .{ .host = null });
+        _ = try step(&state, .{ .host_seen = .{ .ticket = busy, .seen = .held, .instance = null, .start_available = false } });
+        const retry = dialOf(try step(&state, .{ .tick = testLinkDue(&state) })).?;
+        const probe = probeOf(try step(&state, .{ .link = .{ .dialed = .{ .ticket = retry, .outcome = .{ .refused = .instance_changed } } } })).?;
+        _ = try step(&state, .{ .host = .{ .instance = next.instance, .started_at = test_now_s, .slots = 2, .slots_in_use = 0 } });
+        _ = try step(&state, .{ .host_seen = .{ .ticket = probe, .seen = .up, .instance = next.instance, .start_available = false } });
+        const dial = dialOf(try step(&state, .{ .tick = testLinkDue(&state) })).?;
+        const connected: Event = .{ .link = .{ .dialed = .{ .ticket = dial, .outcome = .open } } };
+        const delivered: Event = .{ .list = reply };
+        const first = try step(&state, if (dial_first) connected else delivered);
+        const second = try step(&state, if (dial_first) delivered else connected);
+        const request: Effect = .{ .list = .{ .since = null, .archive = .active } };
+        const watch: Effect = .{ .link = .{ .send_watch = .all } };
+        try expectEffects(if (dial_first) &.{watch} else &.{}, first);
+        try expectEffects(if (dial_first) &.{request} else &.{ request, watch }, second);
+        try std.testing.expect(state.find(stale.reference) == null);
+        try expectEffects(&.{}, try respond(&state, .full, next, &.{fresh}));
+        try expectEachOnce(&state, &.{"bbbbbb"});
+    };
+}
+
 test "only a Host handshake rebases read revisions and rejects old traversals and replies" {
     const ref = "aaaaaa".*;
     var state = try opened(&.{session(&ref, .{ .stopping = ago(10) }, .{})});

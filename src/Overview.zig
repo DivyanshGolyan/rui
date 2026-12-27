@@ -4094,6 +4094,98 @@ test "a command queued during a walk runs before its next page" {
     try std.testing.expectEqual(pages, view.Lines.count(&overview.state));
 }
 
+test "a Host change ends the old cursor and never shows pages from both Hosts together" {
+    const Script = struct {
+        const End = enum { failed, last, more, rejected };
+        var ending: End = undefined;
+        var cursors: [12]u64 = undefined;
+
+        fn host(self: *Self) HostRead {
+            var read = fake_operations.host(self);
+            if (Seen.now.hosts == 2) return .{ .observation = .unavailable };
+            if (Seen.now.hosts > 2) read.observation.ready.facts.instance = @splat(2);
+            return read;
+        }
+
+        fn dial(_: *Self, _: client.Requests, instance: ?*const [16]u8) !Dialed {
+            return .{ .refused = if (instance != null and instance.?[0] == 1) .instance_changed else .no_line_route };
+        }
+
+        fn list(self: *Self, requests: client.Requests, cursor: protocol_reply.SessionListCursor, archive: protocol.SessionArchiveFilter, page: *protocol_reply.SessionListPage) !?protocol_reply.ReadFailure {
+            cursors[Seen.now.lists] = cursor.before;
+            _ = try fake_operations.list(self, requests, cursor, archive, page);
+            if (Seen.now.hosts >= 2) page.since.instance = @splat(2);
+            page.rows[0].read_version = page.since;
+            page.rows[0].label = try .from(if (cursor.before == 0 and Seen.now.hosts == 1) "Original" else "Replacement");
+            switch (cursor.before) {
+                0 => if (Seen.now.hosts == 1) {
+                    page.next = .{ .before = 9 };
+                } else {
+                    try page.rows[0].reference.set("bbbbbb");
+                    page.next = .{ .before = 3 };
+                },
+                9 => {
+                    if (ending == .rejected) try page.rows[0].reference.set("xxxxxx") else page.count = 0;
+                    page.next = .{ .before = 8 };
+                },
+                8 => switch (ending) {
+                    .failed => return error.ConnectionRefused,
+                    .last => page.count = 0,
+                    .rejected => unreachable,
+                    .more => {
+                        page.count = 0;
+                        page.next = .{ .before = 7 };
+                    },
+                },
+                3 => try page.rows[0].reference.set("cccccc"),
+                else => {
+                    try page.rows[0].reference.set("xxxxxx");
+                    page.next = .{ .before = cursor.before - 1 };
+                },
+            }
+            return null;
+        }
+    };
+    for (std.enums.values(Script.End)) |ending| {
+        errdefer std.debug.print("old page {s}\n", .{@tagName(ending)});
+        Script.ending = ending;
+        var ops = fake_operations;
+        ops.host = Script.host;
+        ops.dial = Script.dial;
+        ops.list = Script.list;
+        var cancellation: client.Cancellation = .{};
+        const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, ops, &cancellation);
+        defer rig.close();
+        const overview = rig.overview;
+        _ = try overview.event(.{ .tick = test_now_s * 1000 });
+        for (0..20) |_| {
+            overview.walk.budget_ns = 0;
+            try overview.dispatch(.all);
+            if (overview.worker.thread == null) break;
+            try rig.answered();
+            if (overview.job == .list) switch (Seen.now.lists) {
+                1 => _ = try overview.event(.{ .link = .lost }),
+                2 => _ = try overview.event(.{ .tick = view.testLinkDue(&overview.state) }),
+                else => {},
+            };
+            _ = try overview.complete();
+            if (overview.job == .host and Seen.now.hosts == 3) _ = try overview.event(.{ .tick = view.testLinkDue(&overview.state) });
+            try std.testing.expect(overview.state.find("xxxxxx".*) == null);
+            if (overview.job == .list) {
+                var shown = try rig.shown(106, 30);
+                defer shown.deinit();
+                const text = try shown.text();
+                errdefer std.debug.print("{s}\n", .{text});
+                if (std.mem.indexOf(u8, text, "Replacement") != null) try std.testing.expect(std.mem.indexOf(u8, text, "Original") == null);
+            }
+        }
+        try std.testing.expectEqualSlices(u64, if (ending == .rejected) &.{ 0, 9, 0, 3 } else &.{ 0, 9, 8, 0, 3 }, Script.cursors[0..Seen.now.lists]);
+        try std.testing.expect(overview.state.find("bbbbbb".*) != null);
+        try std.testing.expect(overview.state.find("cccccc".*) != null);
+        try std.testing.expectEqual(2, view.Lines.count(&overview.state));
+    }
+}
+
 test "a canonical Store failure in a listing ends the overview" {
     var ops = fake_operations;
     ops.list = struct {
