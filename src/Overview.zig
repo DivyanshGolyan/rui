@@ -3329,6 +3329,15 @@ const fake_operations: Operations = .{
 const Shown = struct {
     arena: std.heap.ArenaAllocator,
     screen: vaxis.Screen,
+    surface: vxfw.Surface,
+
+    fn rowPress(self: *const Shown, list: *GroupedList, ref: view.Reference, mods: @FieldType(vaxis.Mouse, "mods")) !vaxis.Mouse {
+        const origin = testWidgetOrigin(self.surface, list.widget(), .{ .row = 0, .col = 0 }) orelse return error.NoList;
+        const row = for (list.shown_at) |span| {
+            if (span.target) |target| if (target == .open and std.meta.eql(target.open, ref)) break span.row;
+        } else return error.NoRow;
+        return .{ .button = .left, .type = .press, .col = @intCast(origin.col + 5), .row = @intCast(origin.row + row), .mods = mods };
+    }
 
     fn deinit(self: *Shown) void {
         self.arena.deinit();
@@ -3498,7 +3507,7 @@ const Rig = struct {
         var screen: vaxis.Screen = try .init(arena.allocator(), .{ .rows = height, .cols = width, .x_pixel = 0, .y_pixel = 0 });
         const window: vaxis.Window = .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = width, .height = height, .screen = &screen };
         try surface.render(window, focused);
-        return .{ .arena = arena, .screen = screen };
+        return .{ .arena = arena, .screen = screen, .surface = surface };
     }
 
     fn hostStart(rig: *Rig) !?Ending {
@@ -10626,10 +10635,10 @@ test "App settings live memory follows Overview readings while chat info stays c
 }
 
 test "list switch keeps the range and cursor until a chat is published" {
-    const Outcome = enum { publish, escape, unavailable, missing, keyboard, replace };
+    const Outcome = enum { escape, unavailable, missing, keyboard, replace, redrawn, publish };
     for ([_]u16{ 80, 140 }) |width| for (std.enums.values(Outcome)) |outcome| {
         errdefer std.debug.print("width {d}, outcome {s}\n", .{ width, @tagName(outcome) });
-        const cancel = outcome != .publish;
+        const cancel = outcome != .publish and outcome != .redrawn;
         const marked = outcome != .keyboard;
         const rig = try openListed();
         defer rig.close();
@@ -10661,11 +10670,16 @@ test "list switch keeps the range and cursor until a chat is published" {
             overview.hooks.confirm = Missing.confirm;
         }
         if (marked) {
-            try appClick(overview, &ctx, .{ .mark = .{ .reference = source } });
-            try appClick(overview, &ctx, .{ .mark = .{ .reference = last, .range = (try overview.state.drawnMarkOrder(listing.arena.allocator())).? } });
-            const click: view.Click = .{ .open = target };
-            try appClick(overview, &ctx, click);
-            try overview.carryPointer(&ctx, .{ .over = click, .phase = .released });
+            try app_events.mouse(&ctx, listing.surface, try listing.rowPress(&overview.app_sessions, source, .{ .ctrl = true }));
+            var anchored = try rig.shown(width, 30);
+            defer anchored.deinit();
+            try app_events.mouse(&ctx, anchored.surface, try anchored.rowPress(&overview.app_sessions, last, .{ .shift = true }));
+            var marked_list = try rig.shown(width, 30);
+            defer marked_list.deinit();
+            var open = try marked_list.rowPress(&overview.app_sessions, target, .{});
+            try app_events.mouse(&ctx, marked_list.surface, open);
+            open.type = .release;
+            try app_events.mouse(&ctx, marked_list.surface, open);
         } else try app_events.send(&ctx, "\x1b[B\x1b[C", root, root);
         if (width == 140) {
             var checking = try rig.shown(width, 30);
@@ -10683,6 +10697,14 @@ test "list switch keeps the range and cursor until a chat is published" {
         try std.testing.expectEqual(cursor, state.selection().session);
         try std.testing.expectEqual(view.Lines.highlighted(state, true).?, overview.app_sessions.props.selected.?);
         try std.testing.expectEqual(marked, std.mem.indexOf(u8, try pending.text(), "A Archive") != null);
+        if (outcome == .escape and width == 140) {
+            try app_events.mouse(&ctx, pending.surface, try pending.rowPress(&overview.app_sessions, target, .{ .shift = true }));
+            try std.testing.expect(state.marked(source) and state.marked(target) and !state.marked(last));
+            var shorter = try rig.shown(width, 30);
+            defer shorter.deinit();
+            try app_events.mouse(&ctx, shorter.surface, try shorter.rowPress(&overview.app_sessions, last, .{ .shift = true }));
+            try std.testing.expect(state.marked(source) and state.marked(target) and state.marked(last));
+        }
         if (cancel and outcome != .missing) {
             try app_events.send(&ctx, "\x1b", root, root);
             try rig.finishOpen(&ctx);
@@ -10691,6 +10713,11 @@ test "list switch keeps the range and cursor until a chat is published" {
         try std.testing.expectEqualStrings(if (cancel) &source else &target, opened.session);
         opened.reading.opening.on(.{ .landed = .opening });
         opened.pace.update(.hold);
+        if (outcome == .redrawn) {
+            var first = try rig.shown(width, 30);
+            first.deinit();
+            try std.testing.expect(overview.root.switching == null);
+        }
         var ready = try rig.shown(width, 30);
         defer ready.deinit();
         try std.testing.expect(overview.root.switching == null);
@@ -10698,8 +10725,14 @@ test "list switch keeps the range and cursor until a chat is published" {
         try std.testing.expectEqual(cancel and marked, state.hasMarks());
         try std.testing.expectEqual(cancel and marked, std.mem.indexOf(u8, try ready.text(), "A Archive") != null);
         try std.testing.expectEqual(if (cancel) cursor else target, state.selection().session);
+        if (!cancel and width == 140) {
+            try app_events.mouse(&ctx, ready.surface, try ready.rowPress(&overview.app_sessions, last, .{ .shift = true }));
+            try std.testing.expect(overview.root.input.listFocused());
+            try std.testing.expectEqual(last, state.selection().session);
+            try expectMarkedArchive(state, .{ source, target, last }, .{ false, true, true });
+        }
         if (cancel and marked) {
-            try appClick(overview, &ctx, .{ .mark = .{ .reference = target, .range = (try state.drawnMarkOrder(ready.arena.allocator())).? } });
+            try app_events.mouse(&ctx, ready.surface, try ready.rowPress(&overview.app_sessions, target, .{ .shift = true }));
             try std.testing.expect(state.marked(source) and state.marked(target) and !state.marked(last));
             try overview.appNext(&ctx, .{ .open = .{ .reference = source } });
             try std.testing.expect(!state.hasMarks() and overview.root.input.draftFocused());
@@ -12113,15 +12146,9 @@ test "multi-select uses the drawn range for marks and archive requests" {
         var ctx = rig.context();
         defer ctx.cmds.deinit(std.testing.allocator);
         try appClick(overview, &ctx, .{ .mark = .{ .reference = refs[0] } });
-        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-        defer arena.deinit();
-        const frame = try overview.root.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 80, .height = 18 }, .cell_size = .{} });
-        const list = &overview.app_sessions;
-        const origin = testWidgetOrigin(frame, list.widget(), .{ .row = 0, .col = 0 }).?;
-        const row = for (list.shown_at) |span| {
-            if (span.target) |target| if (target == .open and std.meta.eql(target.open, refs[1])) break span.row;
-        } else return error.NoRow;
-        const mouse: vaxis.Mouse = .{ .button = .left, .type = .press, .col = @intCast(origin.col + 5), .row = @intCast(origin.row + row), .mods = .{ .shift = change != .ctrl, .ctrl = change == .ctrl } };
+        var frame = try rig.shown(80, 18);
+        defer frame.deinit();
+        const mouse = try frame.rowPress(&overview.app_sessions, refs[1], .{ .shift = change != .ctrl, .ctrl = change == .ctrl });
         for (refs, 0..) |ref, i| try std.testing.expectEqual(ref, shownRow(rig, i));
         const version: view.Token = .{ .instance = @splat(1), .generation = 2 };
         var first = try Wheel.chat(0, version);
@@ -12134,26 +12161,85 @@ test "multi-select uses the drawn range for marks and archive requests" {
         };
         _ = try view.testWalk(state);
         _ = try overview.event(.{ .list = .{ .page = .{ .rows = &.{ .of(&first), .of(&extra) }, .answer = .{ .delta = .changed, .since = version } } } });
-        try app_events.mouse(&ctx, frame, mouse);
+        try app_events.mouse(&ctx, frame.surface, mouse);
         try std.testing.expect(ctx.consume_event);
-        const selected = [_]bool{ state.marked(refs[0]), state.marked(refs[1]), state.marked(refs[2]) };
-        const expected = [_]bool{ true, change != .between, false };
-        var effects = try view.step(state, .{ .input = .{ .key = .{ .action = .bulk_archive } } });
-        var archived: [refs.len]bool = @splat(false);
-        while (true) {
-            const request = for (effects.slice()) |effect| {
-                if (effect == .archive) break effect.archive;
-            } else break;
-            const index = for (refs, 0..) |ref, i| {
-                if (std.meta.eql(ref, request.reference)) break i;
-            } else return error.UnexpectedArchive;
-            try std.testing.expect(request.archived and !archived[index]);
-            archived[index] = true;
-            effects = try view.step(state, .{ .archive = .{ .request = request, .outcome = .{ .requested = .completed } } });
-        }
-        try std.testing.expectEqual(expected, selected);
-        try std.testing.expectEqual(expected, archived);
+        try expectMarkedArchive(state, refs, .{ true, change != .between, false });
     }
+}
+
+fn expectMarkedArchive(state: *view.State, refs: [3]view.Reference, expected: [3]bool) !void {
+    for (refs, expected) |ref, marked| try std.testing.expectEqual(marked, state.marked(ref));
+    var effects = try view.step(state, .{ .input = .{ .key = .{ .action = .bulk_archive } } });
+    var archived: [refs.len]bool = @splat(false);
+    while (true) {
+        const request = for (effects.slice()) |effect| {
+            if (effect == .archive) break effect.archive;
+        } else break;
+        const index = for (refs, 0..) |ref, i| {
+            if (std.meta.eql(ref, request.reference)) break i;
+        } else return error.UnexpectedArchive;
+        try std.testing.expect(request.archived and !archived[index]);
+        archived[index] = true;
+        effects = try view.step(state, .{ .archive = .{ .request = request, .outcome = .{ .requested = .completed } } });
+    }
+    try std.testing.expectEqual(expected, archived);
+}
+
+test "multi-select fresh Shift-click after removal starts at the pointed row" {
+    try sidebarAfterRemoval(.fresh);
+}
+
+test "multi-select stale Shift-click across removal leaves the cursor empty" {
+    try sidebarAfterRemoval(.stale);
+}
+
+test "multi-select keyboard entry and Ctrl-click retain their own targets after removal" {
+    try sidebarAfterRemoval(.keyboard);
+    try sidebarAfterRemoval(.ctrl);
+}
+
+fn sidebarAfterRemoval(gesture: enum { fresh, stale, keyboard, ctrl }) !void {
+    const rig = try Wheel.start(.{ .total = 3 });
+    defer rig.close();
+    _ = try rig.settle();
+    const overview = rig.overview;
+    const state = &overview.state;
+    overview.ops.open = SidebarChat.open;
+    const refs = [3]view.Reference{ "m00000".*, "m00001".*, "m00002".* };
+    var listing = try rig.shown(140, 30);
+    defer listing.deinit();
+    _ = try rig.next(.{ .open = .{ .reference = refs[2] } });
+    var before = try rig.shown(140, 30);
+    defer before.deinit();
+    try std.testing.expect(!overview.root.input.listFocused());
+    try std.testing.expectEqual(refs[2], state.selection().session);
+    const mouse = try before.rowPress(&overview.app_sessions, refs[1], .{ .shift = gesture != .ctrl, .ctrl = gesture == .ctrl });
+    const version: view.Token = .{ .instance = @splat(1), .generation = 2 };
+    var removed = try Wheel.chat(2, version);
+    removed.archive_state = .archived;
+    removed.archive_seq = 10;
+    _ = try view.testWalk(state);
+    _ = try overview.event(.{ .list = .{ .page = .{ .rows = &.{.of(&removed)}, .answer = .{ .delta = .changed, .since = version } } } });
+    try std.testing.expect(state.selection() == .none);
+    var ctx = rig.context();
+    defer ctx.cmds.deinit(std.testing.allocator);
+    switch (gesture) {
+        .keyboard => try app_events.send(&ctx, "\x1b[17~", overview.root.widget(), overview.root.session.?),
+        .stale, .ctrl => try app_events.mouse(&ctx, before.surface, mouse),
+        .fresh => {
+            var after = try rig.shown(140, 30);
+            defer after.deinit();
+            try app_events.mouse(&ctx, after.surface, try after.rowPress(&overview.app_sessions, refs[1], .{ .shift = true }));
+        },
+    }
+    try std.testing.expect(ctx.consume_event);
+    try std.testing.expect(overview.root.input.listFocused());
+    switch (gesture) {
+        .keyboard => try std.testing.expectEqual(refs[0], state.selection().session),
+        .stale => try std.testing.expect(state.selection() == .none),
+        .fresh, .ctrl => try std.testing.expectEqual(refs[1], state.selection().session),
+    }
+    try expectMarkedArchive(state, refs, .{ false, gesture == .fresh or gesture == .ctrl, false });
 }
 
 test "multi-select Ctrl and Shift never open or pin, and Shift needs the drawn anchor" {
