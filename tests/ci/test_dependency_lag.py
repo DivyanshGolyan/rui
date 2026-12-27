@@ -134,6 +134,17 @@ class PinParsingTest(unittest.TestCase):
             self.assertEqual(pins(text), [Pin("one", 'https://example.invalid/a"b'),
                                           Pin("two", "https://example.invalid/second")])
 
+    def test_pin_urls_decode_zig_bytes_and_unicode_scalars(self):
+        manifest = r'''.{
+            .fingerprint = 0x1234_abcd,
+            .dependencies = .{
+                .one = .{ .url = "https\x3a//example.invalid/\xc3\xa9\u{1f41d}\'" },
+                .two = .{ .url = "https://example.invalid/\\x30" },
+            },
+        }'''
+        self.assertEqual(pins(manifest), [Pin("one", "https://example.invalid/é🐝'"),
+                                          Pin("two", r"https://example.invalid/\x30")])
+
     def test_unknown_url_shapes_are_not_tracked(self):
         self.assertIsNone(tracked(Pin("x", "https://example.com/x-1.0.tar.gz")))
 

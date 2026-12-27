@@ -2968,6 +2968,22 @@ class LinkedDependencySelectionTest(unittest.TestCase):
         self.assertEqual(changed_dependencies(MANIFEST, after), [])
         self.assertEqual(self.manifest_change(MANIFEST, after)["fast_targets"], ["deep-modules", "test-logic"])
 
+    def test_root_scalar_spellings_leave_selection_and_the_sqlite_replay_intact(self):
+        packages = '.dependencies = .{ .sqlite = .{ .hash = "original" } }'
+        original = '.{ ' + packages + ' }'
+        for field in ('.fingerprint = 0xce12_3163_28c0_bfb1', r'.version = "0.1.\x30"',
+                      r'.version = "0.1.\u{30}"', r'.other = "\x7b,}\""'):
+            with self.subTest(field=field):
+                manifest = '.{ ' + field + ', ' + packages + ' }'
+                self.assertEqual(changed_dependencies(original, manifest), [])
+                self.assertEqual(self.manifest_change(original, manifest)["fast_targets"], ["deep-modules", "test-logic"])
+                before, after = sqlite_bump(manifest)
+                self.assertIn(field, before)
+                self.assertIn(field, after)
+                self.assertEqual(changed_dependencies(before, after), ["sqlite"])
+                self.assertEqual(self.manifest_change(before, after)["fast_targets"],
+                                 ["deep-modules", "test-logic", "test-native", "test-store"])
+
     def test_every_manifest_dependency_is_linked_by_some_target(self):
         linked = {name for packages in tree_graph().links.values() for name in packages}
         self.assertEqual(set(dependency_entries(MANIFEST)), linked)
