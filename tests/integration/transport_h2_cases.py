@@ -13,7 +13,12 @@ import time
 import model_fixture as dispatch
 from host_process import HostDiagnostics, PauseGate, TestHTTPServer, TRANSPORT_EXCHANGE_LIMIT, _failure_destination, canonical_fixture_root, preserve_failure_metadata, wait_for_execution_release as wait_for_drain
 import os_semantics
-from h2_fixture import Endpoint, closed_host_request, codex_wait_configuration
+from h2_fixture import Endpoint, SHAPE_DELTAS, closed_host_request, codex_wait_configuration
+
+
+CHURN_SESSIONS = 100
+CHURN_WAVES = 20
+CHURN_DELTA_NS = 6_000_000_000 // SHAPE_DELTAS
 
 
 class HeldEndpoint(TestHTTPServer):
@@ -94,7 +99,7 @@ def assert_round_trip_history(streams, capacity, rounds, answers, sessions):
         for round_number in range(rounds) for index in range(capacity)
     }, "history request identities"
     requests = {text: (stream, body) for _, stream, text, body in streams}
-    assert len(sessions) == capacity, "history session population"
+    assert len(sessions) == len(set(sessions)) == capacity, "history session population"
     for index in range(capacity):
         prompt = dispatch.model_instructions(dispatch.fixture_workspace(), store=None, session=sessions[index], model="gpt-6-sol")
         baseline = {"role": "developer", "content": [{"type": "input_text", "text": prompt}]}
@@ -187,7 +192,7 @@ def round_trip(root, endpoint, capacity, ca_file, rounds=2, *, observe=None, bin
                 assert requests.call("read_result", key=key,
                                      deadline=result_deadline) == endpoint.answers[f"h2-{capacity}-{round_number}-{index}"]
             drain_deadline = min(result_deadline, time.monotonic() + 20)
-            wait_for_drain(
+            released = wait_for_drain(
                 lambda remaining: requests.call(
                     "inspect_session", session=sessions[0],
                     timeout=remaining, deadline=drain_deadline,
@@ -200,6 +205,8 @@ def round_trip(root, endpoint, capacity, ca_file, rounds=2, *, observe=None, bin
                 print(json.dumps({"case": "observed_shape_wave", "round": round_number + 1,
                                   "capacity": capacity, "host_physical_peak_bytes": physical_peaks[-1],
                                   "native_connection_observations": True,
+                                  "custody_occupied": released["custody_occupied"],
+                                  "scratch_used_bytes": released["scratch_used_bytes"],
                                   "completed_idle_fds": idle_fds[-1]}), flush=True)
             if observe is not None:
                 observe(host.pid, round_number + 1)
@@ -210,7 +217,7 @@ def round_trip(root, endpoint, capacity, ca_file, rounds=2, *, observe=None, bin
         assert_round_trip_history(streams, capacity, rounds, endpoint.answers, sessions)
         assert len(endpoint.connections) == 1, endpoint.connections
         if endpoint.observed_shape:
-            assert endpoint.offered_bytes >= rounds * capacity * (37_217 + 37_221 + 39_316 + 48 * 218)
+            assert endpoint.offered_bytes >= rounds * capacity * (37_217 + 37_221 + 39_316 + SHAPE_DELTAS * 218)
         peak = physical_peaks[-1] if physical_peaks else None
         print(json.dumps({
             "case": "observed_shape" if endpoint.observed_shape else "round_trip",
@@ -224,7 +231,7 @@ def round_trip(root, endpoint, capacity, ca_file, rounds=2, *, observe=None, bin
             "host_physical_peaks_by_round": physical_peaks,
             "completed_idle_fds": idle_fds,
         }), flush=True)
-        return peak
+        return physical_peaks
     except Exception as error:
         print(json.dumps({"case": "observed_shape" if endpoint.observed_shape else "round_trip",
                           "status": "failed", "error": str(error),
@@ -919,6 +926,40 @@ def negotiated_h2_early_error(root, endpoint):
                       "result": result["code"]}), flush=True)
 
 
+def check_churn(deliveries, peaks):
+    assert len(deliveries) == len(peaks) == CHURN_WAVES, (
+        f"incomplete churn evidence: {len(deliveries)} deliveries, {len(peaks)} peaks")
+    for wave, (times, peak) in enumerate(zip(deliveries, peaks), 1):
+        assert times is not None and len(times) == SHAPE_DELTAS, f"wave {wave}: incomplete delta delivery"
+        for tick, elapsed in enumerate(times, 1):
+            assert tick * CHURN_DELTA_NS <= elapsed < (tick + 1) * CHURN_DELTA_NS, (
+                f"wave {wave}: delta {tick} outside its delivery interval at {elapsed} ns")
+        assert peak is not None, f"wave {wave}: Host footprint unavailable"
+        assert peak <= 25_000_000, f"wave {wave}: Host footprint target miss: {peak} bytes"
+
+
+def observed_shape_churn(root, endpoint):
+    def observe(pid, wave):
+        if wave == 0:
+            return
+        timings = endpoint.delta_times_ns
+        times = timings[wave - 1] if len(timings) == wave else None
+        print(json.dumps({
+            "case": "observed_shape_churn_wave", "round": wave,
+            "delta_interval_ns": CHURN_DELTA_NS, "delta_times_ns": times,
+            "delivery_duration_ns": times[-1] if times else None,
+            "snapshots": os_semantics.footprint_snapshots(pid),
+        }), flush=True)
+
+    peaks = round_trip(root, endpoint, CHURN_SESSIONS, root / "cert.pem", rounds=CHURN_WAVES, observe=observe)
+    try:
+        check_churn(endpoint.delta_times_ns, peaks)
+    except AssertionError as error:
+        print(json.dumps({"case": "observed_shape_churn", "status": "failed", "error": str(error)}), flush=True)
+        raise
+    print(json.dumps({"case": "observed_shape_churn", "status": "passed"}), flush=True)
+
+
 def observed_shape_cases(root, tls):
     (root / "observed-shape").mkdir(mode=0o700)
     for capacity in (1, 100):
@@ -1000,12 +1041,12 @@ def main():
             held_case(root, tls, selected)
             return
         if churn:
-            endpoint = Endpoint(tls, 100, sse=True, observed_shape=True)
+            endpoint = Endpoint(tls, CHURN_SESSIONS, sse=True, observed_shape=True)
+            endpoint.delta_interval_ns = CHURN_DELTA_NS
             thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
             thread.start()
             try:
-                peak = round_trip(root, endpoint, 100, root / "cert.pem", rounds=20)
-                assert peak is not None and peak <= 25_000_000, f"Host footprint target miss: {peak} bytes"
+                observed_shape_churn(root, endpoint)
             finally:
                 endpoint.shutdown()
                 endpoint.server_close()

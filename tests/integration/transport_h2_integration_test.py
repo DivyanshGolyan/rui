@@ -192,14 +192,16 @@ class ChurnTests(unittest.TestCase):
         peaks = [25_000_000] * 20
         deliveries = [paced] * 20
         transport.check_churn(deliveries, peaks)
+        transport.check_churn([[elapsed + 124_999_999 for elapsed in paced]] * 20, peaks)
         for wave in (0, 9, 19):
             for peak in (25_000_001, None):
                 with self.subTest(wave=wave, peak=peak), self.assertRaises(AssertionError):
-                    transport.check_churn(deliveries, peaks[:wave] + [peak] + peaks[wave+1:])
-            for times in ([], paced[:-1], [10_000_000] * 48, paced[:-1] + [9_000_000_000],
+                    transport.check_churn(deliveries, peaks[:wave] + [peak] + peaks[wave + 1:])
+            for times in (None, [], paced[:-1], [10_000_000] * 48, paced[:-1] + [9_000_000_000],
+                          paced[:-1] + [5_999_999_999], paced[:-1] + [6_125_000_000],
                           paced[:10] + [paced[11]] + paced[11:]):
                 with self.subTest(wave=wave, times=times), self.assertRaises(AssertionError):
-                    transport.check_churn(deliveries[:wave] + [times] + deliveries[wave+1:], peaks)
+                    transport.check_churn(deliveries[:wave] + [times] + deliveries[wave + 1:], peaks)
         for waves, readings in ((deliveries[:-1], peaks), (deliveries, peaks[:-1])):
             with self.assertRaises(AssertionError):
                 transport.check_churn(waves, readings)
@@ -380,6 +382,13 @@ class RoundTripHistoryTests(unittest.TestCase):
                 )
                 del reasoning["created_by"]
                 histories[index] = [*request["input"][1:], reasoning, message]
+
+    def test_independent_histories_require_distinct_sessions(self):
+        first, second = self.sessions
+        streams = [(address, stream, text, body.replace(second.encode(), first.encode()))
+                   for address, stream, text, body in self.streams]
+        with self.assertRaises(AssertionError):
+            transport.assert_round_trip_history(streams, 2, 3, self.answers, [first, first])
 
     def test_ci_82_round_trip_history_oracle_rejects_corruption(self):
         transport.assert_round_trip_history(self.streams, 2, 3, self.answers, self.sessions)
