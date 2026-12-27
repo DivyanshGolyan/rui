@@ -1050,11 +1050,10 @@ const ClickTarget = union(enum) {
 fn clickTarget(self: *const Self, at: Cell, spot: Spot, hit: ?Hit) ClickTarget {
     if (at.row < 0 or at.row >= self.drawn.height or at.col < 0 or at.col >= self.drawn.width) return .elsewhere;
     if (hit) |target| if (target == .copy) return .{ .copy = target.copy };
-    const position = self.rowPosition(@intCast(at.row));
-    const pin = self.laidRows().pin.clickAt(at.row);
-    const point = pin orelse self.window.pointAt((position orelse return .elsewhere).offset) orelse return .elsewhere;
+    const position = self.rowPosition(@intCast(at.row)) orelse return .elsewhere;
+    const point = self.window.pointAt(position.offset) orelse return .elsewhere;
     if (hit) |target| switch (target) {
-        .peer => if (pin == null) {
+        .peer => if (spot.pinned == null) {
             if (self.resolved(spot)) |cell| if (selecting.opens(&self.window.document, cell)) |peer| return .{ .peer = peer[0..@import("session_id.zig").bytes].* };
         },
         .error_copy => |click| return .{ .error_copy = click },
@@ -1308,8 +1307,7 @@ fn gapBelow(self: *const Self, key: resident.Key, before_tail: bool) ?u16 {
 }
 
 fn actionRegion(self: *const Self, position: viewport.Position, source: ?resident.Point, pin: resident.Window.Pin, pin_caret: ?u16, cells: []const vaxis.Cell, row: usize) ?ActionRegion {
-    const pinned = pin.clickAt(@intCast(row));
-    const point = pinned orelse source orelse return null;
+    const point = source orelse return null;
     const full: Hover.Rect = .{ .row = @intCast(row), .width = @intCast(cells.len) };
     if (self.foldHit(position)) |hit| return .{
         .rect = full,
@@ -1325,17 +1323,17 @@ fn actionRegion(self: *const Self, position: viewport.Position, source: ?residen
         .heading = true,
         .lit = !(self.props.colour and self.window.toolOpenAt(position, self.layout(), self.presentation())),
     };
-    if (pin_caret) |col| return .{
-        .rect = .{ .row = full.row, .col = @intCast(col), .width = 1 },
-        .action = if (self.window.messageAt(point)) |target| .{ .collapsed = target } else .{ .tool = point.key.item() },
-        .offset = position.offset,
+    const pinned = row < pin.count;
+    if (pinned) if (pin.caret_target) |caret| {
+        const col = pin_caret orelse return null;
+        return .{
+            .rect = .{ .row = full.row, .col = @intCast(col), .width = 1 },
+            .action = if (self.window.messageAt(caret)) |target| .{ .collapsed = target } else .{ .tool = point.key.item() },
+            .offset = position.offset,
+        };
     };
-    if (pinned != null) {
-        if (pin.mark) return null;
-        const span = self.window.messageSpan(point) orelse return null;
-        return .{ .rect = full, .action = .{ .collapsed = span.target }, .offset = position.offset };
-    }
     const span = self.window.messageSpan(point) orelse return null;
+    if (pinned) return .{ .rect = full, .action = .{ .collapsed = span.target }, .offset = position.offset };
     var first: ?usize = null;
     var end: usize = 0;
     var col: usize = 0;
@@ -1433,7 +1431,7 @@ fn drawHover(self: *Self, ctx: vxfw.DrawContext, surface: vxfw.Surface, win: vax
                 if (self.look.selected_style.reverse) cell.style.reverse = true;
             };
         };
-        const region = if (handler.on_action != null) self.actionRegion(position, source, rows.pin, if (row == 0) pin_caret else null, cells, row) else null;
+        const region = if (handler.on_action != null) self.actionRegion(position, source, rows.pin, pin_caret, cells, row) else null;
         if (region) |action| {
             try actions.append(arena, action);
         } else if (handler.on_focus != null) {
