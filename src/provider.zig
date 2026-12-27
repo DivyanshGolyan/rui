@@ -830,14 +830,15 @@ const HeaderContext = struct {
         var retry: RetryFields = .{};
         var verdict: http.Verdict = .accept;
         var want_turn_state = head.status >= 200 and head.status < 300;
-        for (head.fields) |field| {
+        fields: for (head.fields) |field| {
             const value = std.mem.trim(u8, field.value, " \t");
             if (retry.consume(field.name, value, now_seconds)) continue;
             if (verdict == .refuse) continue;
             if (names.turn_state.len != 0 and std.mem.eql(u8, field.name, names.turn_state)) {
                 if (!want_turn_state) continue;
                 want_turn_state = false;
-                if (value.len == 0 or value.len > max_turn_state_bytes or !codec_abi.headerValue(value)) continue;
+                if (value.len == 0 or value.len > max_turn_state_bytes) continue;
+                for (value) |byte| if (!std.ascii.isPrint(byte)) continue :fields;
                 if (turn_state_sink) |sink| if (self.turn_state) |key| sink.capture(sink.context, key, value);
                 continue;
             }
@@ -1639,6 +1640,8 @@ test "turn state observation keeps only the first value of a successful final bl
         .{ .fields = &.{} },
         .{ .fields = &.{ responseField(name, " "), later } },
         .{ .fields = &.{ responseField(name, "a\x01b"), later } },
+        .{ .fields = &.{ responseField(name, "a\x7fb"), later } },
+        .{ .fields = &.{responseField(name, " \t! ~\t ")}, .expected = "! ~" },
         .{ .fields = &.{responseField(name, "caf\xc3\xa9")} },
         .{ .fields = &.{responseField(name, oversized)} },
         .{ .fields = &.{responseField(name, exact)}, .expected = exact },
