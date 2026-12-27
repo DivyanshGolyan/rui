@@ -576,16 +576,39 @@ test "Running preserves a sibling's received HTTP reply across stop and deadline
     const progress_only = std.fmt.comptimePrint("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {d}\r\n\r\n{s}", .{ progress.len, progress });
     const partial = "{\"jsonrpc\":";
     const short = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 999\r\n\r\n" ++ partial;
-    const Case = struct { response: []const u8, open_bytes: ?usize = null, expected: enum { result, failure, incomplete } };
+    const cut = "HTTP/1.1 502 Bad Gateway\r\nContent-Type: application/json\r\nContent-Length: 99\r\n\r\n";
+    const large = "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"resultType\":\"complete\",\"isError\":";
+    const text = ",\"content\":[{\"type\":\"text\",\"text\":\"";
+    const Case = struct {
+        response: []const u8,
+        open_bytes: ?usize = null,
+        code: result_text.Code,
+        retained: ?result_text.Ending = null,
+
+        fn oversized(comptime prefix: []const u8, code: result_text.Code) @This() {
+            const padding: [window_bytes + 1 - prefix.len]u8 = @splat('x');
+            const body = prefix ++ padding;
+            return .{
+                .response = Script.jsonReply(body),
+                .code = code,
+                .retained = .{ .oversized = .{ .id = 7, .extent = .cut, .bytes = body[0..window_bytes] } },
+            };
+        }
+    };
     for ([_]Case{
-        .{ .response = Script.jsonReply(success), .expected = .result },
-        .{ .response = Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":7,\"error\":{\"code\":-32000,\"message\":\"broken\"}}"), .expected = .failure },
-        .{ .response = events ++ final, .open_bytes = final.len, .expected = .result },
-        .{ .response = events ++ progress, .open_bytes = progress.len, .expected = .incomplete },
-        .{ .response = progress_only, .expected = .incomplete },
-        .{ .response = short, .open_bytes = partial.len, .expected = .incomplete },
-        .{ .response = short, .expected = .incomplete },
-    }) |case| for ([_]Trigger{ .stop, .observe }) |trigger| {
+        .{ .response = Script.jsonReply(success), .code = .succeeded },
+        .{ .response = Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":7,\"error\":{\"code\":-32000,\"message\":\"broken\"}}"), .code = .failed },
+        .{ .response = events ++ final, .open_bytes = final.len, .code = .succeeded },
+        .{ .response = events ++ progress, .open_bytes = progress.len, .code = .indeterminate },
+        .{ .response = progress_only, .code = .indeterminate },
+        .{ .response = short, .open_bytes = partial.len, .code = .indeterminate },
+        .{ .response = short, .code = .indeterminate },
+        .{ .response = cut ++ success, .code = .succeeded, .retained = .{ .truncated = .{ .id = 7, .status = 502, .extent = .cut, .interruption = error.ConnectionLost, .bytes = success } } },
+        Case.oversized(large ++ "false" ++ text, .succeeded),
+        Case.oversized(large ++ "true" ++ text, .failed),
+        Case.oversized("{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"", .indeterminate),
+    }) |case| for ([_]Cause{ .arrival, .stop, .timeout }) |cause| {
+        if (cause == .arrival and case.retained == null) continue;
         var script: Script = .{ .reply = "", .gate_request = 1 };
         try script.start();
         defer script.stop();
@@ -595,21 +618,22 @@ test "Running preserves a sibling's received HTTP reply across stop and deadline
         try waitForSend(&target, &script);
         try std.testing.expect(if (case.open_bytes == null) script.releaseGated(case.response) else script.sendGated(case.response));
         try waitForSibling(&driver, &target, case.open_bytes);
-        const now = if (trigger == .stop) 1 else target.deadlineMs();
-        const ended = target.step(now, trigger).ended;
-        if (case.expected == .incomplete) {
-            if (trigger == .stop) {
-                try std.testing.expectEqualDeep(Ended{ .stopped = true }, ended);
-            } else {
-                try std.testing.expect(ended == .answer and ended.answer.ended == .truncated);
-                try std.testing.expectEqual(result_text.Code.indeterminate, result_text.classify(ended.answer.ended));
-            }
+        const now = if (cause == .timeout) target.deadlineMs() else 1;
+        const ended = target.step(now, if (cause == .stop) .stop else .observe).ended;
+        if (case.code == .indeterminate and cause == .stop) {
+            try std.testing.expectEqualDeep(Ended{ .stopped = true }, ended);
         } else {
-            try std.testing.expect(ended == .answer and ended.answer.ended == .outcome);
-            const outcome = ended.answer.ended.outcome;
-            if (case.expected == .failure) {
-                try std.testing.expectEqualStrings("broken", outcome.server_error.message);
-            } else try std.testing.expectEqualStrings("[{\"type\":\"text\",\"text\":\"kept\"}]", outcome.result.content);
+            try std.testing.expect(ended == .answer);
+            const ending = ended.answer.ended;
+            try std.testing.expectEqual(case.code, result_text.classify(ending));
+            if (case.code == .indeterminate and cause == .timeout) {
+                try std.testing.expect(ending == .truncated);
+                if (case.retained) |expected| try std.testing.expectEqualStrings(expected.oversized.bytes, ending.truncated.bytes);
+            } else if (case.retained) |expected| {
+                try std.testing.expectEqualDeep(expected, ending);
+            } else if (case.code == .failed) {
+                try std.testing.expectEqualStrings("broken", ending.outcome.server_error.message);
+            } else try std.testing.expectEqualStrings("[{\"type\":\"text\",\"text\":\"kept\"}]", ending.outcome.result.content);
         }
         try std.testing.expectEqual(.waiting, target.step(now, .observe));
         try std.testing.expectEqual(1, script.requests.load(.acquire));
