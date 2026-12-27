@@ -1564,76 +1564,102 @@ fn offlineMcp(init: std.process.Init, selected: []const u8, command: mcp_command
 
 fn reloadTools(io: std.Io, gpa: std.mem.Allocator, selected: []const u8, name: ?[]const u8) !void {
     const sender: client.Requests = .{ .io = io };
-    const asked = try sender.reloadTools(gpa, selected, name);
+    var asked = try sender.reloadTools(gpa, selected, name);
     defer asked.deinit(gpa);
-    const outcomes = try awaitToolLists(sender, gpa, selected, &asked);
-    defer gpa.free(outcomes);
+    const end = awaitToolLists(sender, gpa, selected, &asked);
+    writeToolsJson(io, asked.items) catch |err| {
+        if (end == .landed) return err;
+        stderr.diagnostic("rui: could not write the MCP reload results [{s}]\n", .{@tagName(caller_error.of(@as(anyerror, err)))});
+    };
+    switch (end) {
+        .landed => {},
+        .failed => |err| return err,
+        .timed_out => {
+            for (asked.items) |*ask| {
+                if (ask.listing == .pending) stderr.diagnostic("rui: MCP server {s} is still listing its tools after 60 seconds; its tools are not yet reloaded\n", .{ask.server.slice()});
+            }
+            reportCallerCode(.wait_timed_out);
+            return error.CallerFailure;
+        },
+    }
+}
+
+fn writeToolsJson(io: std.Io, rows: []const client.ToolsAsked.Ask) !void {
     var output: JsonOutput = undefined;
     const writer = output.init(io, .stdout);
     try writer.print("{{\"version\":\"{s}\",\"type\":\"mcp_reload\",\"servers\":[", .{protocol.wire_version});
-    for (outcomes, 0..) |row, index| {
+    for (rows, 0..) |*ask, index| {
         if (index != 0) try writer.writeAll(",");
-        try writer.writeAll("{\"server\":");
-        try std.json.Stringify.value(row.server.slice(), .{}, writer);
-        try writer.print(",\"outcome\":\"{s}\",\"tools\":{d}}}", .{ @tagName(row.outcome), row.tools });
+        const server = ask.server.slice();
+        switch (ask.listing) {
+            .pending => try std.json.Stringify.value(.{ .server = server, .outcome = "unresolved" }, .{}, writer),
+            .landed => |row| try std.json.Stringify.value(.{ .server = server, .outcome = row.outcome, .tools = row.tools, .left_out = row.left_out }, .{}, writer),
+        }
     }
     try writer.writeAll("]}\n");
     try output.finish();
 }
 
-fn awaitToolLists(sender: client.Requests, gpa: std.mem.Allocator, selected: []const u8, asked: *const client.ToolsAsked) ![]client.ToolResult {
-    const outcomes = try gpa.alloc(client.ToolResult, asked.items.len);
-    errdefer gpa.free(outcomes);
+const ToolListWait = union(enum) { landed, timed_out, failed: anyerror };
+
+fn awaitToolLists(sender: client.Requests, gpa: std.mem.Allocator, selected: []const u8, asked: *client.ToolsAsked) ToolListWait {
+    if (asked.items.len == 0) return .landed;
     const io = sender.io;
-    const deadline = std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds + 60 * std.time.ns_per_s;
-    var status: ?client.ToolsStatus = null;
-    defer if (status) |read| read.deinit(gpa);
-    while (true) {
-        if (asked.items.len != 0) {
-            if (sender.toolsStatus(gpa, selected)) |read| {
-                if (status) |old| old.deinit(gpa);
-                status = read;
-            } else |err| switch (err) {
-                error.HostBusy => {},
-                else => |other| return other,
-            }
+    const deadline = std.Io.Clock.Timestamp.fromNow(io, .{ .raw = .fromSeconds(60), .clock = .awake });
+    while (deadline.durationFromNow(io).raw.nanoseconds > 0) {
+        if (sender.toolsStatus(gpa, selected, deadline.raw.nanoseconds)) |status| {
+            defer status.deinit(gpa);
+            if (deadline.durationFromNow(io).raw.nanoseconds <= 0) break;
+            const progress = asked.observe(&status) catch |err| return .{ .failed = err };
+            if (progress == .landed) return .landed;
+        } else |err| switch (err) {
+            error.HostBusy => {},
+            error.TransferInactive, error.ResponseInactive => break,
+            else => return .{ .failed = err },
         }
-        if (try client.toolsProgress(asked, if (status) |*read| read else null, outcomes) == .landed) return outcomes;
-        if (std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds >= deadline) {
-            for (asked.items) |ask| {
-                const landed = if (status) |*read| try client.serverLanded(asked, read, ask) else false;
-                if (!landed) stderr.diagnostic("rui: MCP server {s} is still listing its tools after 60 seconds; its tools are not yet reloaded\n", .{ask.server.slice()});
-            }
-            reportCallerCode(.wait_timed_out);
-            return error.CallerFailure;
-        }
-        try std.Io.sleep(io, .fromMilliseconds(250), .awake);
+        const remaining = deadline.durationFromNow(io).raw.nanoseconds;
+        if (remaining <= 0) break;
+        io.sleep(.fromNanoseconds(@min(remaining, 250 * std.time.ns_per_ms)), deadline.clock) catch |err| return .{ .failed = err };
     }
+    return .timed_out;
 }
 
 fn reloadToolsNotice(init: std.process.Init, sender: client.Requests, store: []const u8) !void {
-    const asked = try sender.reloadTools(init.gpa, store, null);
+    var asked = try sender.reloadTools(init.gpa, store, null);
     defer asked.deinit(init.gpa);
-    const outcomes = try awaitToolLists(sender, init.gpa, store, &asked);
-    defer init.gpa.free(outcomes);
+    const end = awaitToolLists(sender, init.gpa, store, &asked);
+    if (end == .failed) switch (end.failed) {
+        error.Cancelled, error.Canceled, error.CanonicalStoreFailure => |err| return err,
+        else => {},
+    };
     var buffer: [4096]u8 = undefined;
     var output = std.Io.File.stdout().writerStreaming(init.io, &buffer);
-    try writeToolsNotice(&output.interface, outcomes);
+    try writeToolsNotice(&output.interface, asked.items, end);
     try output.interface.flush();
 }
 
-fn writeToolsNotice(writer: *std.Io.Writer, outcomes: []const client.ToolResult) !void {
-    if (outcomes.len == 0) return writer.writeAll("No MCP servers to reload\n");
-    try writer.writeAll("Tools reloaded: ");
-    for (outcomes, 0..) |row, index| {
-        if (index != 0) try writer.writeAll(", ");
-        try writer.writeAll(row.server.slice());
-        switch (row.outcome) {
-            .listed => {
-                try writer.print(" {d}", .{row.tools});
-                if (row.left_out != 0) try writer.print(" ({d} left out)", .{row.left_out});
+fn writeToolsNotice(writer: *std.Io.Writer, rows: []const client.ToolsAsked.Ask, end: ToolListWait) !void {
+    if (rows.len == 0) return writer.writeAll("No MCP servers to reload\n");
+    switch (end) {
+        .landed => try writer.writeAll("Tools reloaded: "),
+        .timed_out => try writer.writeAll("MCP reload incomplete after 60 seconds [wait_timed_out].\n"),
+        .failed => |err| try writer.print("MCP reload incomplete. Could not read server status [{s}].\n", .{@tagName(caller_error.of(err))}),
+    }
+    for (rows, 0..) |*ask, index| {
+        if (index != 0) try writer.writeAll(if (end == .landed) ", " else "\n");
+        try writeSafeTextTo(writer, ask.server.slice());
+        switch (ask.listing) {
+            .pending => try writer.writeAll(" unresolved"),
+            .landed => |row| switch (row.outcome) {
+                .listed => {
+                    try writer.print(" {d}", .{row.tools});
+                    if (row.left_out != 0) try writer.print(" ({d} left out)", .{row.left_out});
+                },
+                .failed => {
+                    try writer.writeAll(" failed");
+                    if (end != .landed) try writer.print(" ({d} retained, {d} left out)", .{ row.tools, row.left_out });
+                },
             },
-            .failed => try writer.writeAll(" failed"),
         }
     }
     try writer.writeAll("\n");
@@ -3627,27 +3653,191 @@ fn liveUsage(name: slash_commands.Name) []const u8 {
     };
 }
 
+const ReloadFixture = struct {
+    const wire = @import("testing/fake_host.zig");
+    const End = enum { complete, invalid, canonical, timeout, late, expired_read };
+    const head = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"instance\":\"11111111111111111111111111111111\",\"type\":\"";
+    const asked = head ++ "tools_reload_reply\",\"asked\":[{\"server\":\"beta\",\"generation\":\"3\"},{\"server\":\"alpha\",\"generation\":\"3\"},{\"server\":\"gamma\",\"generation\":\"3\"}]}";
+    const first = head ++ "tools_status\",\"servers\":[" ++
+        \\{"server":"alpha","state":"idle","last":"listed","finished":"3","tools":"7","left_out":"3","listen":"off"},
+        \\{"server":"beta","state":"listing","last":"listed","finished":"2","tools":"8","left_out":"1","listen":"off"},
+        \\{"server":"gamma","state":"waiting","last":"failed","finished":"3","tools":"11","left_out":"2","listen":"off"}]}
+    ;
+    const later = head ++ "tools_status\",\"servers\":[" ++
+        \\{"server":"alpha","state":"idle","last":"listed","finished":"4","tools":"42","left_out":"0","listen":"off"},
+        \\{"server":"beta","state":"idle","last":"listed","finished":"3","tools":"2","left_out":"0","listen":"off"},
+        \\{"server":"gamma","state":"idle","last":"listed","finished":"4","tools":"5","left_out":"0","listen":"off"}]}
+    ;
+    end: End,
+    polls: usize = 0,
+    elapsed: *Clock,
+    const Clock = std.atomic.Value(u64);
+    threadlocal var elapsed_ns: Clock = .init(0);
+
+    fn now(_: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
+        if (clock != .awake) return std.Io.Timestamp.now(std.testing.io, clock);
+        return .fromNanoseconds(elapsed_ns.load(.acquire));
+    }
+
+    fn advance(_: ?*anyopaque, timeout: std.Io.Timeout) std.Io.Cancelable!void {
+        _ = elapsed_ns.fetchAdd(@intCast(timeout.duration.raw.nanoseconds), .acq_rel);
+    }
+
+    pub fn answer(self: *ReloadFixture, fd: std.posix.fd_t) !void {
+        var buffer: [8192]u8 = undefined;
+        const request = try wire.readRequest(fd, &buffer) orelse return;
+        if (request.is("/v1/control/tools-reload")) return wire.respond(fd, "200 OK", "application/json", "", asked);
+        if (!request.is("/v1/tools-status")) return error.InvalidResponse;
+        self.polls += 1;
+        if (self.polls == 1) return wire.respond(fd, "200 OK", "application/json", "", first);
+        switch (self.end) {
+            .complete => {},
+            .invalid => return wire.respond(fd, "200 OK", "application/json", "", "{}"),
+            .canonical => return wire.respond(fd, "500 Internal Server Error", "application/json", "", "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"invocation_error\",\"code\":\"canonical_store_failure\"}"),
+            .timeout => if (self.polls == 2) {
+                self.elapsed.store(59_900 * std.time.ns_per_ms, .release);
+                return wire.respond(fd, "503 Service Unavailable", "application/json", "", "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"busy\",\"code\":\"ordinary_capacity_exhausted\"}");
+            },
+            .late => self.elapsed.store(61 * std.time.ns_per_s, .release),
+            .expired_read => {
+                self.elapsed.store(60 * std.time.ns_per_s, .release);
+                return;
+            },
+        }
+        wire.respond(fd, "200 OK", "application/json", "", later);
+    }
+
+    fn cli(init: std.process.Init, _: client.ReadContext, store: []const u8, _: []const u8, _: []u8) !void {
+        return reloadTools(init.io, init.gpa, store, null);
+    }
+
+    const Observer = enum {
+        json,
+        notice,
+
+        pub fn run(observer: Observer, fixture: *ReloadFixture, dir: std.Io.Dir, store: []const u8) !void {
+            const old_status = exit_status;
+            defer exit_status = old_status;
+            exit_status = .done;
+            var table = std.testing.io.vtable.*;
+            table.now = now;
+            table.sleep = advance;
+            var io = std.testing.io;
+            io.vtable = &table;
+            var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena.deinit();
+            var env = std.process.Environ.Map.init(std.testing.allocator);
+            defer env.deinit();
+            const argv = [_][*:0]const u8{"rui"};
+            const init: std.process.Init = .{ .minimal = .{ .args = .{ .vector = &argv }, .environ = .empty }, .arena = &arena, .gpa = std.testing.allocator, .io = io, .environ_map = &env, .preopens = .empty };
+            const page = try dir.createFile(io, "page", .{ .read = true });
+            defer page.close(io);
+            var origin: client.FailureOrigin = .local;
+            var line = "/reload-tools".*;
+            const command: session_reads.CommandRun = .{ .command = if (observer == .json) cli else sessionCommand, .init = init, .requests = .{ .io = io, .origin = &origin }, .store = store, .session = "k7m2qx", .line = &line };
+            const result = command.into(page);
+            var bytes: [4096]u8 = undefined;
+            const printed = bytes[0..try page.readPositionalAll(io, &bytes, 0)];
+            errdefer std.debug.print("\n{s} {s}: {s}\n", .{ @tagName(observer), @tagName(fixture.end), printed });
+            if (observer == .notice) {
+                if (fixture.end == .canonical) {
+                    try std.testing.expectError(error.CanonicalStoreFailure, result.outcome);
+                    try std.testing.expectEqual(0, printed.len);
+                    return;
+                }
+                try result.outcome;
+                for ([_][]const u8{ "beta unresolved", "alpha 7 (3 left out)", "gamma failed", "11 retained", "2 left out" }) |words|
+                    try std.testing.expect(std.mem.indexOf(u8, printed, words) != null);
+                try std.testing.expect(std.mem.indexOf(u8, printed, if (fixture.end == .invalid) "status" else "60 seconds [wait_timed_out]") != null);
+                return;
+            }
+            switch (fixture.end) {
+                .complete => try result.outcome,
+                .invalid => try std.testing.expectError(error.InvalidResponse, result.outcome),
+                .canonical => try std.testing.expectError(error.CanonicalStoreFailure, result.outcome),
+                .timeout, .late, .expired_read => {
+                    try std.testing.expectError(error.CallerFailure, result.outcome);
+                    try std.testing.expectEqual(caller_exit.Status.later, exit_status);
+                    try std.testing.expect(std.mem.indexOf(u8, printed, "[wait_timed_out]") != null);
+                },
+            }
+            const Row = struct { server: []const u8, outcome: []const u8, tools: ?u64 = null, left_out: ?u64 = null };
+            const Reply = struct { version: []const u8, type: []const u8, servers: []const Row };
+            const json = try std.json.parseFromSliceLeaky(Reply, arena.allocator(), std.mem.sliceTo(printed, '\n'), .{});
+            try std.testing.expectEqualStrings("mcp_reload", json.type);
+            try std.testing.expectEqualDeep(@as([]const Row, &.{
+                if (fixture.end == .complete) .{ .server = "beta", .outcome = "listed", .tools = 2, .left_out = 0 } else .{ .server = "beta", .outcome = "unresolved" },
+                .{ .server = "alpha", .outcome = "listed", .tools = 7, .left_out = 3 },
+                .{ .server = "gamma", .outcome = "failed", .tools = 11, .left_out = 2 },
+            }), json.servers);
+        }
+    };
+
+    fn check(end: End, observer: Observer) !void {
+        elapsed_ns.store(0, .release);
+        var fixture: ReloadFixture = .{ .end = end, .elapsed = &elapsed_ns };
+        try wire.withHost(&fixture, observer);
+        if (end == .timeout) {
+            try std.testing.expectEqual(2, fixture.polls);
+            try std.testing.expectEqual(60 * std.time.ns_per_s, elapsed_ns.load(.acquire));
+        }
+    }
+};
+
+test "MCP reload JSON preserves the first finished listing and both counts in ask order" {
+    try ReloadFixture.check(.complete, .json);
+}
+
+test "MCP reload JSON reports completed and unresolved servers on a bad poll" {
+    try ReloadFixture.check(.invalid, .json);
+}
+
+test "MCP reload JSON reports completed and unresolved servers on timeout after a busy poll" {
+    try ReloadFixture.check(.timeout, .json);
+}
+
+test "MCP reload ignores a completion past the deadline and keeps earlier outcomes" {
+    try ReloadFixture.check(.late, .json);
+}
+
+test "MCP reload treats a status read ending without a byte at the deadline as a timeout" {
+    try ReloadFixture.check(.expired_read, .json);
+}
+
+test "MCP reload preserves the canonical Store failure after writing partial results" {
+    try ReloadFixture.check(.canonical, .json);
+}
+
+test "/reload-tools propagates a canonical Store failure instead of opening a page" {
+    try ReloadFixture.check(.canonical, .notice);
+}
+
+test "/reload-tools displays completed and unresolved servers when the status read fails" {
+    try ReloadFixture.check(.invalid, .notice);
+}
+
+test "/reload-tools displays completed and unresolved servers on timeout" {
+    try ReloadFixture.check(.timeout, .notice);
+}
+
 test "/reload-tools writes one notice line naming each server's count or failure, or that none is configured" {
     var buffer: [256]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
-    try writeToolsNotice(&writer, &.{});
+    try writeToolsNotice(&writer, &.{}, .landed);
     try std.testing.expectEqualStrings("No MCP servers to reload\n", writer.buffered());
 
     writer = std.Io.Writer.fixed(&buffer);
-    var outcomes: [2]client.ToolResult = @splat(.{});
-    try outcomes[0].server.set("docs");
-    outcomes[0].outcome = .listed;
-    outcomes[0].tools = 12;
-    try outcomes[1].server.set("notes");
-    outcomes[1].outcome = .failed;
-    try writeToolsNotice(&writer, &outcomes);
+    try writeToolsNotice(&writer, &.{
+        .{ .server = try .from("docs"), .listing = .{ .landed = .{ .outcome = .listed, .tools = 12, .left_out = 0 } } },
+        .{ .server = try .from("notes"), .listing = .{ .landed = .{ .outcome = .failed, .tools = 0, .left_out = 0 } } },
+    }, .landed);
     try std.testing.expectEqualStrings("Tools reloaded: docs 12, notes failed\n", writer.buffered());
 }
 
 test "/reload-tools with no asked server lands at once, with no status poll" {
-    const outcomes = try awaitToolLists(.{ .io = std.testing.io }, std.testing.allocator, "/nonexistent/store", &.{});
-    defer std.testing.allocator.free(outcomes);
-    try std.testing.expectEqual(@as(usize, 0), outcomes.len);
+    var asked: client.ToolsAsked = .{};
+    try std.testing.expect(awaitToolLists(.{ .io = std.testing.io }, std.testing.allocator, "/nonexistent/store", &asked) == .landed);
+    try std.testing.expectEqual(@as(usize, 0), asked.items.len);
 }
 
 test "/effort and /rename decode to typed configuration arguments" {
