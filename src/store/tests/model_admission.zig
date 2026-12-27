@@ -1425,18 +1425,21 @@ test "the dispatch work read leaves out a Session whose blocked Operation's call
             try submitTestMessage(&storage, &tmp, "outcome", "outcome", session.slice(), "start");
             storage.changePauses(.{ .pause = .{ .name = peer_provider.slice(), .until_ms = std.math.maxInt(i64) } });
             const first = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
+            const peers_paused = storage.connectionPauses().*;
+            storage.changePauses(.{ .lift = peer_provider.slice() });
             try std.testing.expectEqualStrings(session.slice(), &first.session);
             try settleTwoActionsForTesting(&storage, &tmp, first, "outcome-admission");
             try store_testing.withoutForeignKeys(&storage, "UPDATE model_output_item SET " ++ store_testing.unwritten_call_set ++ " WHERE session_ref=?1 AND item_kind=3", .{session.slice()});
             try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_item WHERE item_kind=3 AND call_ordinal IS NULL", .{}));
             try std.testing.expect(!storage.isFenced());
-            try expectNoModelWork(&storage);
-
-            storage.changePauses(.{ .lift = peer_provider.slice() });
             const work = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
             try std.testing.expectEqual(queued != 0, work.message);
             try std.testing.expect(!work.tool_continuation);
             try std.testing.expect(!storage.isFenced());
+            const lane = storage.bindTo(&first.session);
+            try std.testing.expect(lane.current());
+            const target = lane.ready.answers(.of(storage.servedSet(), &peers_paused), false, null);
+            try std.testing.expect(target.message == null and target.continuation == null);
         }
     }.run);
 }
