@@ -17,13 +17,17 @@ class StoreLinuxTest(unittest.TestCase):
             linux.git(*commit, 'head')
             head = linux.git('rev-parse', 'HEAD')
             with self.assertRaisesRegex(ValueError, 'repository branch'):
-                linux.revisions(head, base, '')
+                linux.revisions(head, base, '', 'bench')
             linux.git('update-ref', 'refs/remotes/origin/topic', head)
-            self.assertEqual(linux.revisions(head, base, ''), {'base': base, 'head': head})
-            self.assertEqual(linux.revisions(head, '', 'admission'), {'head': head})
+            for workload in ('bench', *linux.mixed_workload.TIMED):
+                with self.subTest(workload=workload):
+                    self.assertEqual(linux.revisions(head, base, '', workload), {'base': base, 'head': head})
+            with self.assertRaises(ValueError):
+                linux.revisions(head, base, '', 'real')
+            self.assertEqual(linux.revisions(head, '', 'admission', 'bench'), {'head': head})
             for args in ((head, base, 'test'), (head, '', ' '), ('main', base, ''), (head, '--help', ''), (base, head, '')):
                 with self.subTest(args=args), self.assertRaises(ValueError):
-                    linux.revisions(*args)
+                    linux.revisions(*args, 'bench')
 
     def test_a_successful_build_is_not_evidence_of_live_conformance(self):
         with tempfile.TemporaryDirectory() as root:
@@ -48,16 +52,16 @@ class StoreLinuxTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'lost statement digests'):
             linux.validate(mysql, 'mysql', lost=1)
 
-    def test_mixed_traces_need_mysql_metrics_and_untimed_mixed_runs_both_engines(self):
+    def test_traces_require_mysql_metrics_but_untraced_mixed_workloads_do_not(self):
         for profile in ('mixed-trace', 'mixed-2x-trace'):
             self.assertEqual(linux.mixed_workload.PACE[profile], linux.mixed_workload.PACE[profile.removesuffix('-trace')])
-            with self.assertRaises(ValueError):
+        for profile in ('mixed-trace', 'mixed-2x-trace', 'isolated-trace'):
+            with self.subTest(profile=profile), self.assertRaises(ValueError):
                 linux.metrics_settings('off', 'base', profile)
         for profile in ('mixed', 'mixed-2x'):
             self.assertEqual(linux.metrics_settings('off', 'base', profile), {})
-        for args in [('0', '', 'mixed'), ('0', 'base', 'real')]:
-            with self.subTest(args=args), self.assertRaises(ValueError):
-                linux.metrics_settings(*args)
+        with self.assertRaises(ValueError):
+            linux.metrics_settings('0', '', 'mixed')
 
     def mixed_run(self, calls):
         return {'engine': 'mysql', 'profile': 'mixed', 'agents': 1000, 'turns': None, 'calls': calls,
