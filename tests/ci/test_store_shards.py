@@ -659,20 +659,62 @@ class LauncherTest(unittest.TestCase):
         self.assertEqual(shards.live_engines.parse_record(proof.read_text()),
                          {"prepares": 2, "migrations": 2, "conformance": 2})
 
+    def cli(self, record, *arguments, **overrides):
+        return subprocess.run(
+            [sys.executable, "-B", str(ROOT / "tests/ci/store_shards.py"), *arguments],
+            env=dict(os.environ, RUI_TEST_MYSQL_RECORD=str(record), RUI_TEST_REQUIRE_ENGINES="mysql", **overrides),
+            capture_output=True, text=True, timeout=30)
+
     def test_store_cli_rejects_invalid_limits_without_leaving_accepted_proof(self):
         record = self.directory / "record"
         self.script("raise SystemExit(7)\n")
-        for arguments, overrides, code in ((["--timeout", "0"], {}, 2), (["--timeout", "invalid"], {}, 2),
-                                           ([], {"RUI_UNIT_SHARD_COUNT": "0"}, 1),
-                                           ([], {"RUI_UNIT_TEST_TIMEOUT": "invalid"}, 1)):
+        for arguments, overrides, code in (
+            (["--timeout"], {}, 2),
+            (["--timeout", "-inf"], {}, 2),
+            (["--timeout", "0"], {}, 2),
+            (["--timeout", "invalid"], {}, 2),
+            (["--timeout", "invalid", "--timeout", "5"], {}, 2),
+            (["--timeout=NaN", "--timeout=5"], {}, 2),
+            (["--timeout", "0", "--timeout", "5"], {}, 2),
+            (["--output"], {}, 2),
+            ([], {"RUI_UNIT_SHARD_COUNT": "0"}, 1),
+            ([], {"RUI_UNIT_TEST_TIMEOUT": "invalid"}, 1),
+        ):
             with self.subTest(arguments=arguments, overrides=overrides):
                 proof = self.previous_acceptance(record)
-                result = subprocess.run(
-                    [sys.executable, "-B", str(ROOT / "tests/ci/store_shards.py"), "run", str(self.binary), *arguments],
-                    env=dict(os.environ, RUI_TEST_MYSQL_RECORD=str(record), **overrides),
-                    capture_output=True, text=True, timeout=30)
+                result = self.cli(record, "run", self.binary, *arguments, **overrides)
                 self.assertEqual(result.returncode, code, result.stdout + result.stderr)
                 self.assertFalse(proof.exists())
+
+    def test_cli_preserves_store_acceptance_without_a_store_launch(self):
+        record = self.directory / "record"
+        for arguments, code in (
+            (["--help"], 0),
+            (["run", self.binary, "--help"], 0),
+            (["run"], 2),
+            (["native", self.binary, "--timeout"], 2),
+            (["aggregate", self.binary, "--timeout", "-inf"], 2),
+            (["measure", self.binary, "--output", self.directory / "times", "--timeout", "bad", "--timeout", "5"], 2),
+        ):
+            with self.subTest(arguments=arguments):
+                proof = self.previous_acceptance(record)
+                accepted = proof.read_bytes()
+                result = self.cli(record, *arguments)
+                self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+                self.assertEqual(proof.read_bytes(), accepted)
+
+    def test_store_cli_forwards_worker_arguments_after_valid_repeated_timeouts(self):
+        record = self.directory / "record"
+        proof = self.previous_acceptance(record)
+        self.script("from pathlib import Path\n"
+                    "assert sys.argv[1:] == ['--seed=0']\n"
+                    "Path(os.environ['RUI_TEST_MYSQL_RECORD']).write_text('prepares=2 migrations=2 conformance=2\\n')\n"
+                    "print('1/1 store.test.ok...OK')\n")
+        result = self.cli(record, "--timeout", "5", "run", self.binary, "--seed=0", "--timeout=30",
+                          RUI_UNIT_SHARD_COUNT="1")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(shards.live_engines.parse_record(proof.read_text()),
+                         {"prepares": 2, "migrations": 2, "conformance": 2})
 
     def test_store_replay_starts_without_previous_acceptance(self):
         record = self.directory / "record"
