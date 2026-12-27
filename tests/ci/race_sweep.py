@@ -20,7 +20,9 @@ import argparse
 import json
 import os
 import random
+import select
 import shlex
+import signal
 import subprocess
 import sys
 from typing import NamedTuple
@@ -31,6 +33,7 @@ WHERE = ("enter", "exit")
 MAX_CALL = 160
 DELAY_MS = 250
 HOGS = 8
+REAP_SECONDS = 5
 CORES = "0,1"
 LABEL = "race-sweep"
 
@@ -70,20 +73,76 @@ def execute(command: list[str]) -> int:
     return subprocess.run(command).returncode
 
 
+def force_reap(hog: subprocess.Popen):
+    if hog.poll() is not None:
+        return
+    descriptor = os.pidfd_open(hog.pid)
+    try:
+        signal.pidfd_send_signal(descriptor, signal.SIGKILL)
+        ready = select.poll()
+        ready.register(descriptor, select.POLLIN)
+        ready.poll(REAP_SECONDS * 1000)
+        if hog.poll() is None:
+            raise TimeoutError(f"could not reap pid {hog.pid}")
+    finally:
+        os.close(descriptor)
+
+
+def retire_loops(hogs: list[subprocess.Popen], phase: str) -> list[str]:
+    problems = []
+    for index, hog in enumerate(hogs, 1):
+        try:
+            if (code := hog.poll()) is not None:
+                problems.append(f"busy loop {index} exited {phase} (exit {code})")
+        except BaseException as error:
+            problems.append(f"busy loop {index} poll failed {phase}: {error!r}")
+
+    for index, hog in enumerate(hogs, 1):
+        if hog.returncode is not None:
+            continue
+        try:
+            hog.kill()
+            hog.wait(timeout=REAP_SECONDS)
+        except BaseException as error:
+            problems.append(f"busy loop {index} cleanup failed: {error!r}")
+            try:
+                force_reap(hog)
+            except BaseException as recovery:
+                problems.append(f"busy loop {index} (pid {hog.pid}) recovery failed: {recovery!r}")
+    return problems
+
+
 def starve(targets: str, *, launch=None, run=None, say=report) -> int:
     launch = launch or subprocess.Popen
     run = run or execute
-    hogs = [launch(["taskset", "-c", CORES, "sh", "-c", "while :; do :; done"]) for _ in range(HOGS)]
+    command = starved(selected(targets))
+    hogs = []
+    phase = "before the target"
+    status = None
+    primary = None
     try:
-        command = starved(selected(targets))
-        status = run(command)
+        for _ in range(HOGS):
+            hogs.append(launch(starved(["sh", "-c", "while :; do :; done"])))
+        if all(hog.poll() is None for hog in hogs):
+            phase = "during the target"
+            status = run(command)
+    except BaseException as error:
+        primary = error
+        raise
     finally:
-        for hog in hogs:
-            hog.kill()
-            hog.wait()
-    verdict = "passed" if status == 0 else f"failed (exit {status})"
-    say(f"- starve {targets}: {verdict} on {CORES} beside {HOGS} busy loops; reproduce: "
-        f"`{shlex.join(command)}` with the busy loops running")
+        problems = retire_loops(hogs, phase)
+        if primary is not None:
+            for problem in problems:
+                primary.add_note(problem)
+
+    if problems:
+        target = "target skipped" if status is None else f"target exit {status}"
+        verdict = f"failed ({target}): " + "; ".join(problems)
+        status = status or 1
+    else:
+        verdict = "passed" if status == 0 else f"failed (exit {status})"
+        verdict += f" on {CORES} beside {HOGS} busy loops"
+    say(f"- starve {targets}: {verdict}; reproduce: `{shlex.join(command)}` with the busy loops running")
     return status
 
 
