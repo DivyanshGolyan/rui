@@ -161,7 +161,7 @@ class LauncherTest(unittest.TestCase):
                     f"sys.path.insert(0, {str(Path(shards.__file__).parent)!r})\n"
                     "import store_shards as shards\n"
                     "environ = dict(os.environ, RUI_UNIT_ONLY='store.test.cwd')\n"
-                    f"raise SystemExit(shards.run_in_workspace({str(self.binary)!r}, [], 15, 'run', environ, None, Path({str(scratch)!r})))\n"
+                    f"raise SystemExit(shards.run({str(self.binary)!r}, [], 15, 'run', environ, scratch=Path({str(scratch)!r})))\n"
                 )
                 with subprocess.Popen([sys.executable, "-B", str(wrapper), "exec", sys.executable, "-B", "-c", code],
                                       env=environment,
@@ -180,6 +180,7 @@ class LauncherTest(unittest.TestCase):
                 self.assertFalse(cwd.exists())
 
     def test_run_launches_every_shard_concurrently_and_merges_all_records(self):
+        workers = shards.configured_shards(os.environ)
         events = self.directory / "events"
         record = self.directory / "record"
         self.script(
@@ -191,19 +192,19 @@ class LauncherTest(unittest.TestCase):
             f"with open({str(events)!r}, 'a') as event: event.write(str(i) + ':' + os.environ['RUI_UNIT_MYSQL_NAMESPACE'] + '\\n')\n"
             "Path(os.environ['RUI_TEST_MYSQL_RECORD']).write_text('prepares=1 migrations=' + str(int(i == 0)) + ' conformance=1\\n')\n"
             "print('1/1 store.test.' + str(i) + '...OK', flush=True)\n", names="shard")
-        for index in range(shards.SHARD_COUNT):
+        for index in range(workers):
             os.mkfifo(self.directory / f"gate-{index}")
         with self.release_gates(
-            lambda: all((self.directory / f"ready-{i}").exists() for i in range(shards.SHARD_COUNT)),
-            [self.directory / f"gate-{i}" for i in range(shards.SHARD_COUNT)],
+            lambda: all((self.directory / f"ready-{i}").exists() for i in range(workers)),
+            [self.directory / f"gate-{i}" for i in range(workers)],
         ):
             with redirect_stdout(io.StringIO()):
                 self.assertEqual(shards.run(self.binary, [], 60, "run", dict(os.environ, RUI_TEST_MYSQL_RECORD=str(record))), 0)
         entries = events.read_text().splitlines()
-        self.assertEqual({line.split(':')[0] for line in entries}, {str(i) for i in range(shards.SHARD_COUNT)})
-        self.assertEqual(len({line.split(':')[1] for line in entries}), shards.SHARD_COUNT)
+        self.assertEqual({line.split(':')[0] for line in entries}, {str(i) for i in range(workers)})
+        self.assertEqual(len({line.split(':')[1] for line in entries}), workers)
         self.assertEqual(shards.live_engines.parse_record(Path(shards.live_engines.accepted(str(record))).read_text()),
-                         {"prepares": shards.SHARD_COUNT, "migrations": 1, "conformance": shards.SHARD_COUNT})
+                         {"prepares": workers, "migrations": 1, "conformance": workers})
 
     def test_cli_runs_all_sqlite_shards_and_only_selected_live_mysql_tests(self):
         events = self.directory / "events"
@@ -708,6 +709,7 @@ class LauncherTest(unittest.TestCase):
         self.assertFalse(proof.exists())
 
     def test_native_record_cannot_overwrite_store_and_aggregate_retains_original(self):
+        workers = shards.configured_shards(os.environ)
         record = self.directory / "record"
         proof = self.previous_acceptance(record)
         accepted = proof.read_bytes()
@@ -717,7 +719,7 @@ class LauncherTest(unittest.TestCase):
             self.assertEqual(shards.run(self.binary, [], 30, "native", dict(os.environ, RUI_TEST_MYSQL_RECORD=str(record))), 0)
         self.assertEqual(proof.read_bytes(), accepted)
         self.assertEqual(record.read_text(), "prepares=999\n")
-        for index in range(shards.SHARD_COUNT):
+        for index in range(workers):
             self.assertEqual(Path(f"{record}.native-{index}").read_text(), "prepares=1\n")
         with patch("builtins.print"):
             self.assertEqual(shards.run(self.binary, [], 30, "aggregate", dict(os.environ, RUI_TEST_MYSQL_RECORD=str(record))), 0)
@@ -725,6 +727,7 @@ class LauncherTest(unittest.TestCase):
         self.assertEqual(record.read_text(), "prepares=1\n")
 
     def test_native_launch_shards_every_index_with_its_own_namespace_and_no_exclusive_gate(self):
+        workers = shards.configured_shards(os.environ)
         gate_dir = self.directory
         events = self.directory / "native events"
         self.script(
@@ -736,24 +739,24 @@ class LauncherTest(unittest.TestCase):
             "with open(directory / ('native-gate-' + str(i))) as gate: gate.read()\n"
             f"with open({str(events)!r}, 'a') as event: event.write(str(i) + ':' + os.environ['RUI_UNIT_MYSQL_NAMESPACE'] + ':' + str(k) + '\\n')\n"
             "print('1/1 store.test.' + str(i) + '...OK', flush=True)\n", names="shard")
-        for index in range(shards.SHARD_COUNT):
+        for index in range(workers):
             os.mkfifo(self.directory / f"native-gate-{index}")
         output = io.StringIO()
         with self.release_gates(
-            lambda: all((self.directory / f"native-ready-{i}").exists() for i in range(shards.SHARD_COUNT)),
-            [self.directory / f"native-gate-{i}" for i in range(shards.SHARD_COUNT)],
+            lambda: all((self.directory / f"native-ready-{i}").exists() for i in range(workers)),
+            [self.directory / f"native-gate-{i}" for i in range(workers)],
         ):
             with redirect_stdout(output):
                 self.assertEqual(shards.run(self.binary, [], 60, "native", os.environ), 0)
         entries = [line.split(":") for line in events.read_text().splitlines()]
-        self.assertEqual(sorted(int(i) for i, _, _ in entries), list(range(shards.SHARD_COUNT)))
-        self.assertTrue(all(count == str(shards.SHARD_COUNT) for _, _, count in entries))
+        self.assertEqual(sorted(int(i) for i, _, _ in entries), list(range(workers)))
+        self.assertTrue(all(count == str(workers) for _, _, count in entries))
         namespaces = {namespace for _, namespace, _ in entries}
-        self.assertEqual(len(namespaces), shards.SHARD_COUNT)
+        self.assertEqual(len(namespaces), workers)
         self.assertTrue(all(name.startswith(f"n{os.getpid()}_") for name in namespaces))
-        for index in range(shards.SHARD_COUNT):
-            self.assertIn(f"Native shard {index + 1}/{shards.SHARD_COUNT}: 1 passed, 0 skipped", output.getvalue())
-        self.assertRegex(output.getvalue(), rf"native wall: [0-9.]+s; \d+ tests across {shards.SHARD_COUNT} processes")
+        for index in range(workers):
+            self.assertIn(f"Native shard {index + 1}/{workers}: 1 passed, 0 skipped", output.getvalue())
+        self.assertRegex(output.getvalue(), rf"native wall: [0-9.]+s; \d+ tests across {workers} processes")
 
     def test_measurement_writes_only_complete_passing_inventory(self):
         output = self.directory / "times.json"
@@ -813,6 +816,7 @@ class CompilerShardTest(unittest.TestCase):
                 self.check_recorded_inventory(index, prefix, measured)
 
     def check_recorded_inventory(self, root_index, prefix, measured):
+        workers = shards.configured_shards(os.environ)
         stem = prefix.split(".")[0]
         old_names = sorted(measured)
         current = old_names[1:] + [prefix + "new test missing from measurements"]
@@ -851,8 +855,8 @@ class CompilerShardTest(unittest.TestCase):
                 "if (owner != shard.index or std.mem.eql(u8, test_fn.name, " + json.dumps(target) + ")) continue;"))
             subprocess.run(command, check=True, capture_output=True, timeout=60)
             selected = []
-            for index in range(shards.SHARD_COUNT):
-                with patch.dict(os.environ, RUI_UNIT_SHARD=f"{index}/{shards.SHARD_COUNT}"):
+            for index in range(workers):
+                with patch.dict(os.environ, RUI_UNIT_SHARD=f"{index}/{workers}"):
                     selected.extend(inventories.query(binary))
             with self.assertRaisesRegex(ValueError, "inventory mismatch.*dropped"):
                 inventories.compare(complete, selected)
