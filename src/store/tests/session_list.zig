@@ -312,6 +312,16 @@ test "a lane publishing a retry crossing proves it for line subscribers with no 
                     try Due.publish(&unit, &clock, now);
                     try std.testing.expectEqual(before + published, storage.commitGeneration());
                 }
+                if (case.engine == .sqlite) {
+                    storage.syncerForTesting().stop();
+                    var fault: store_testing.TestingWalSyncFault = undefined;
+                    try fault.arm(&storage);
+                    defer fault.disarm();
+                    try std.testing.expectError(error.StoreFenced, Due.publish(&unit, &clock, due - 1));
+                    try std.testing.expectEqual(before + 4, storage.commitGeneration());
+                    try std.testing.expectEqual(due - 1, clock.through);
+                    try std.testing.expect(!clock.reading and unit.lost() and storage.isFenced());
+                }
             }
         }
     }.run);
