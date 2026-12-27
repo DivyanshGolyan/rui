@@ -568,6 +568,7 @@ const test_sha = "0123456789abcdef0123456789abcdef01234567";
 const ScopedFixture = struct {
     body: Text,
     exact: ?Text = null,
+    jobs: ?Text = null,
     corroborate: bool = false,
     requests: ?*usize = null,
     fault: ?Fault = null,
@@ -583,6 +584,8 @@ const ScopedFixture = struct {
         };
     }
 
+    pub const getFresh = get;
+
     pub fn get(self: ScopedFixture, a: Allocator, endpoint: transport.Endpoint) !transport.Response {
         const pull =
             \\{"number":3,"base":{"repo":{"id":10}},"head":{"sha":"0123456789abcdef0123456789abcdef01234567","ref":"topic","repo":{"id":20,"owner":{"login":"fork"}}}}
@@ -593,6 +596,8 @@ const ScopedFixture = struct {
             pull
         else if (std.mem.startsWith(u8, path, "/repos/a/b/pulls?"))
             "[{\"created_at\":\"2026-11-10T12:00:00Z\"," ++ pull[1..] ++ "]"
+        else if (self.jobs != null and std.mem.endsWith(u8, path, "/jobs?per_page=100&page=1"))
+            self.jobs.?
         else if (std.mem.endsWith(u8, path, "/attempts/1/jobs?per_page=100&page=1"))
             if (std.mem.indexOf(u8, path, "/runs/1/") != null)
                 \\{"total_count":1,"jobs":[{"id":9,"run_id":1,"name":"test","status":"completed","conclusion":"success","html_url":"job-url"}]}
@@ -601,7 +606,10 @@ const ScopedFixture = struct {
         else if (std.mem.endsWith(u8, path, "/attempts/1")) blk: {
             if (self.requests) |count| count.* += 1;
             break :blk self.exact orelse return error.UnexpectedExact;
-        } else self.body;
+        } else if (std.mem.indexOf(u8, path, "/attempts/") != null)
+            return error.UnexpectedExact
+        else
+            self.body;
         return .{ .status = 200, .body = try a.dupe(u8, bytes) };
     }
 
@@ -739,6 +747,61 @@ test "GitHub CI recovers a superseded PR attempt before the rerun and only once"
         try std.testing.expectEqual(0, (try observeScoped(a, &client, pr, "workflow_run", conflicting, &progress)).len);
         progress.workflow_state.?.head = @as(watch.Digest, @splat(0));
         try std.testing.expectEqual(1, (try observeScoped(a, &client, pr, "workflow_run", conflicting, &progress)).len);
+    }
+}
+
+test "GitHub CI run and job checkpoints retain superseded attempts until one exact completion" {
+    const sources = @import("github_sources.zig");
+    const backing = @import("github_checkpoint.zig");
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
+    const done = comptime linkedRun("2", "3");
+    const page = "{\"total_count\":1,\"workflow_runs\":[" ++ done ++ "]}";
+    const active = try std.mem.replaceOwned(u8, a, page, "\"completed\",\"conclusion\":\"success\"", "\"in_progress\",\"conclusion\":null");
+    const rerun = try std.mem.replaceOwned(u8, a, active, "\"run_attempt\":1", "\"run_attempt\":2");
+    const empty = "{\"total_count\":0,\"workflow_runs\":[]}";
+    const no_jobs = "{\"total_count\":0,\"jobs\":[]}";
+    const Step = struct { list: Text, exact: ?Text = null, jobs: ?Text = no_jobs, reads: usize, delivery: ?u64 = null };
+    for ([_]Text{ "https://github.com/a/b/pull/3", "https://github.com/a/b/commit/" ++ test_sha }) |url| {
+        const target = try @import("github_target.zig").parse(url);
+        for ([_]Text{ "workflow_run", "workflow_job" }) |event| {
+            const jobs = std.mem.eql(u8, event, "workflow_job");
+            const args = try std.json.parseFromSliceLeaky(Value, a, try std.json.Stringify.valueAlloc(a, .{ .only = .{event} }, .{}), .{});
+            const sub = (try @import("github_selector.zig").parse(a, args, target.kind())).ok;
+            var source: sources.Source = .{ .name = event };
+            var pool: backing.TestPool = undefined;
+            var history = backing.Storage.init(try pool.open());
+            defer pool.deinit();
+            for ([_]Step{
+                .{ .list = active, .reads = 0 },
+                .{ .list = rerun, .exact = "{}", .reads = 1, .delivery = if (jobs) null else 2 },
+                .{ .list = empty, .exact = linkedRun("1", "3"), .reads = 1 },
+                .{ .list = empty, .exact = "{}", .reads = 1 },
+                .{ .list = empty, .exact = done, .jobs = null, .reads = 1, .delivery = 1 },
+                .{ .list = empty, .reads = 0 },
+            }) |step| {
+                var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+                defer arena.deinit();
+                const scratch = arena.allocator();
+                const previous = try source.previous(scratch, &history);
+                var reads: usize = 0;
+                var client: ScopedFixture = .{ .body = step.list, .exact = step.exact, .requests = &reads, .jobs = step.jobs };
+                const current = try sources.observe(scratch, &client, target, event, previous);
+                try std.testing.expectEqual(step.reads, reads);
+                const changes = try @import("github_sample.zig").compare(scratch, sub, if (previous) |old| old.rows else null, current.rows);
+                try std.testing.expectEqual(@as(usize, @intFromBool(step.delivery != null)), changes.deliveries.items.len);
+                if (step.delivery) |attempt| {
+                    const delivered = changes.deliveries.items[0];
+                    try std.testing.expect(delivered.end == null);
+                    const item = try wire.field(delivered.payload, event);
+                    try std.testing.expectEqual(@as(u64, 2), try wire.id(item, if (jobs) "run_id" else "id"));
+                    if (!jobs) try std.testing.expectEqual(attempt, try wire.id(item, "run_attempt"));
+                    try std.testing.expectEqualStrings(if (attempt == 1) "completed" else "in_progress", (try wire.text(delivered.payload, "action", false)).string);
+                }
+                try source.save(&history, 0, current);
+            }
+        }
     }
 }
 
