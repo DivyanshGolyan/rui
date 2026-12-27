@@ -700,6 +700,43 @@ test "MCP panel saves HTTP and stdio drafts and preserves fields after a refused
     }
 }
 
+test "MCP panel opens tools and preserves byte directories while editing stdio servers" {
+    const bytes = "{\"hex\":\"2f746d702fff\"}";
+    const longest = "{\"hex\":\"2f" ++ @as([2 * (settings.Path.max_bytes - 1)]u8, @splat('f')) ++ "\"}";
+    const Case = struct { cwd: []const u8, shown: []const u8, edit: []const u8 = "", want: []const u8 };
+    for ([_]Case{
+        .{ .cwd = "\"/tmp/x\"", .shown = "/tmp/x", .edit = "-new", .want = "\"/tmp/x-new\"" },
+        .{ .cwd = bytes, .shown = "2f746d702fff", .want = bytes },
+        .{ .cwd = longest, .shown = "2fffffff", .want = longest },
+    }) |case| {
+        var drive: Driver = .{ .width = 75 };
+        defer drive.deinit();
+        const a = drive.arena.allocator();
+        drive.start();
+        drive.page.receive("{\"servers\":[" ++ local ++ "]}");
+        try drive.keys("\r");
+        drive.page.receive(try std.mem.concat(a, u8, &.{
+            "{\"servers\":[" ++ local[0 .. local.len - 1] ++ ",\"tool_names\":[\"readDocs\"],\"config\":{\"stdio\":{\"command\":\"helper\",\"cwd\":",
+            case.cwd,
+            "}}}]}",
+        }));
+        try drive.expectText("Edit");
+        try drive.keys("\r");
+        try drive.expectText("readDocs");
+        try std.testing.expect(drive.page.back());
+        try drive.keys("\t\t\t\r");
+        try drive.expectText(case.shown);
+        try drive.keys("-new\t\t");
+        try drive.keys(case.edit);
+        try drive.keys("\t\t\r");
+        const update = try std.json.parseFromSliceLeaky(std.json.Value, a, drive.sent.?, .{});
+        try std.testing.expectEqualStrings("update", update.object.get("operation").?.string);
+        const proc = update.object.get("config").?.object.get("stdio").?.object;
+        try std.testing.expectEqualStrings("helper-new", proc.get("command").?.string);
+        try std.testing.expectEqualStrings(case.want, try std.json.Stringify.valueAlloc(a, proc.get("cwd").?, .{}));
+    }
+}
+
 test "MCP panel edits the selected server, retains timeout and requires a replacement for redacted credentials" {
     var drive: Driver = .{};
     defer drive.deinit();
