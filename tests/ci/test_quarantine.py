@@ -195,8 +195,9 @@ class ListedTest(unittest.TestCase):
                     self.assertEqual(listed(record + output + WRAPPER + summary(1), flakes=[assertion_entry(IMAGE)]), [])
 
     def test_a_failed_command_must_name_the_listed_script_or_the_check_driver(self):
+        fixture = Path(CODEX)
         for command in (f"tests/integration/host_process.py exec python3 {CODEX}",
-                        "tests/integration/subdir/../codex_h2_integration.py"):
+                        fixture.parent / "subdir" / ".." / fixture.name):
             with self.subTest(command):
                 log = FLAKY_RUN.replace(f"failed command: python3 /home/runner/work/rui/rui/{CODEX}",
                                         f"failed command: python3 {command}")
