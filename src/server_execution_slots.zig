@@ -116,7 +116,14 @@ pub fn nextMessageWatch(self: *Slots, cursor: *execution.CustodyPool.WatchCursor
 }
 
 pub fn nextBackgroundDue(self: *Slots, observed: std.Io.Clock.Timestamp, home: @import("store_slice.zig").Home) ?store_module.ActionAttemptBinding {
-    return self.pool.nextBackgroundFor(observed, home);
+    return self.pool.nextBackgroundFor(observed, home, self);
+}
+
+pub fn finishingBash(self: *const Slots, index: usize, observed: std.Io.Clock.Timestamp) bool {
+    const entries = self.table.entries();
+    if (index >= entries.len) return false;
+    const slot = &entries[index].slot;
+    return slot.* == .bash and slot.bash.execution.defersBackground(observed);
 }
 
 pub fn take(self: *Slots) ?execution.CustodyToken {
@@ -683,6 +690,71 @@ pub fn startBash(self: *Slots, lifecycle: *server_host.Lifecycle, slot: *Executi
         .execution = command,
     });
     if (ready) |set| self.changeBash(slot, watchBash, .{ set, @as(u32, @intCast(self.indexOf(slot))) });
+}
+
+test "automatic background selects running Bash while a command exits and another awaits the Store" {
+    const started = std.Io.Timestamp.fromNanoseconds(0).withClock(.awake);
+    const before_pause = std.Io.Timestamp.fromNanoseconds(24 * std.time.ns_per_s).withClock(.awake);
+    const after_pause = std.Io.Timestamp.fromNanoseconds(31 * std.time.ns_per_s).withClock(.awake);
+    const home: store_slice.Home = .{ .index = 0, .count = 1 };
+    var records: [3]execution.CustodyRecord = @splat(.{});
+    var pool = execution.CustodyPool.initialize(&records);
+    var entries: [3]Entry = undefined;
+    var slots: Slots = .{ .pool = &pool, .table = testSlots(&entries, &.{}) };
+    var commands = [_]bash.Execution{ testExecution(1, started, 60_000, null), testExecution(2, started, 60_000, null), testExecution(3, started, 60_000, null) };
+    var tokens: [3]execution.CustodyToken = undefined;
+    var bindings: [3]store_module.ActionAttemptBinding = undefined;
+    for (&tokens, &bindings, &commands, 0..) |*token, *binding, *command, index| {
+        token.* = slots.take().?;
+        var permit: store_module.ActionDispatchPermit = .{ .binding = .{ .session = switch (index) {
+            0 => "abcdef".*,
+            1 => "bcdefg".*,
+            else => "cdefgh".*,
+        }, .turn_id = 1, .parent_operation_id = 2, .action_id = index + 1 } };
+        binding.* = try pool.attach(token.*, &permit);
+        try pool.consumeLaunchAuthority(token.*, .{ .action = binding.* }, started, 30_000);
+        slots.table.set(slots.at(token.index), .{ .bash = .{
+            .attempt = .{ .parts = undefined, .token = token.*, .labels = undefined, .binding = binding.*, .background_after_ms = 30_000 },
+            .execution = command,
+        } });
+    }
+    try std.testing.expectEqual(null, slots.nextBackgroundDue(before_pause, home));
+
+    const draining = &commands[0].lifecycle;
+    draining.* = .start(started, 60_000);
+    _ = draining.apply(.{ .leader = .{ .term = .{ .exited = 0 }, .at = after_pause, .check_group = true } });
+    _ = draining.apply(.{ .group_checked = .{ .alone = true, .at = after_pause } });
+    _ = draining.apply(.{ .reap = .{ .term = .{ .exited = 0 }, .at = after_pause } });
+    _ = draining.apply(.group_absent);
+    _ = draining.apply(.{ .begin_tail = .{ .stream = .stdout, .queued = 2 * bash.copy_window_bytes } });
+    _ = draining.apply(.{ .pipe = .{ .stream = .stderr, .read = .end, .at = after_pause } });
+
+    const exiting = &commands[1].lifecycle;
+    _ = exiting.apply(.{ .leader = .{ .term = .{ .exited = 0 }, .at = after_pause, .check_group = true } });
+    _ = exiting.apply(.group_check_asked);
+    try std.testing.expectEqual(bindings[2], slots.nextBackgroundDue(after_pause, home).?);
+    try std.testing.expectEqual(null, slots.nextBackgroundDue(after_pause, home));
+    for (0..2) |_| {
+        _ = draining.apply(.{ .pipe = .{ .stream = .stdout, .read = .{ .bytes = bash.copy_window_bytes }, .at = after_pause } });
+        try std.testing.expectEqual(null, slots.nextBackgroundDue(after_pause, home));
+    }
+    _ = draining.apply(.{ .pipe = .{ .stream = .stdout, .read = .end, .at = after_pause } });
+    try std.testing.expect(commands[0].retired());
+
+    const finished = slots.at(tokens[0].index);
+    finished.bash.completed = .{ .slot = tokens[0].index };
+    var ready: std.DoublyLinkedList = .{};
+    ready.append(&finished.bash.completed.?.node);
+
+    const cutoff = exiting.process.grace.kill_at;
+    try std.testing.expectEqual(bindings[1], slots.nextBackgroundDue(cutoff, home).?);
+    try std.testing.expectEqual(null, slots.nextBackgroundDue(cutoff, home));
+    try std.testing.expectEqual(&finished.bash.completed.?.node, ready.popFirst().?);
+    try pool.checkAttached(tokens[0], .{ .action = bindings[0] });
+    try std.testing.expect(slots.claimTerminalDelivery(tokens[0]));
+    try pool.detach(tokens[0]);
+    try pool.cleanupComplete(tokens[0]);
+    try std.testing.expectEqual(@as(usize, 1), slots.freeSlots());
 }
 
 test "quiet Bash deadlines retain their order and expire exactly once across the full timeout range" {
