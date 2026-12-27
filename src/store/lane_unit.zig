@@ -199,7 +199,7 @@ const Arguments = struct {
     source: *ContentReader,
     start: u64,
     into: []u8,
-    result: anyerror!void = {},
+    result: anyerror!void,
 
     fn receive(a: *Arguments) !void {
         const window = &a.source.window;
@@ -827,15 +827,13 @@ pub const Unit = struct {
             .cut_off => |open| u.cutOff(open, 0),
             .survey, .crossings, .app_wait => {
                 const lane = u.lane;
-                u.select(.survey);
-                const s = &u.work.survey;
-                s.entry = try core.enter(lane, switch (request) {
+                const entry = try core.enter(lane, switch (request) {
                     .survey => .dispatchWork,
                     .crossings => .publishRetryCrossings,
                     .app_wait => .nextAppCallDue,
                     else => unreachable,
                 }, .none);
-                s.reader.initResumable(&s.entry);
+                const s = u.selectRead(.survey, entry);
                 switch (request) {
                     .app_wait => {
                         s.reading = .{ .wait = .{ .home = lane.sliceHome() } };
@@ -1241,6 +1239,14 @@ pub const Unit = struct {
         u.work = @unionInit(Work, @tagName(tag), undefined);
     }
 
+    fn selectRead(u: *Unit, comptime tag: std.meta.Tag(Work), entry: core.Entry) *@FieldType(Work, @tagName(tag)) {
+        u.select(tag);
+        const pending = &@field(u.work, @tagName(tag));
+        pending.entry = entry;
+        pending.reader.initResumable(&pending.entry);
+        return pending;
+    }
+
     pub fn discovering(u: *const Unit) bool {
         return u.restart.scanning != null;
     }
@@ -1404,11 +1410,10 @@ pub const Unit = struct {
         assert(u.idle() and source.active and source.lane == u.lane);
         const count = try source.window.fills(start, into);
         assert(count != 0);
-        u.select(.arguments);
-        const lane = u.lane;
-        const a = &u.work.arguments;
-        a.* = .{ .entry = try core.enter(lane, .readOwnedContent, .none), .reader = undefined, .source = source, .start = start, .into = into[0..count] };
-        a.reader.initResumable(&a.entry);
+        const a = u.selectRead(.arguments, try core.enter(u.lane, .readOwnedContent, .none));
+        a.source = source;
+        a.start = start;
+        a.into = into[0..count];
         a.reader.sendRaw(@intCast(source.window.content_id), start, count);
         u.enterPhase(.arguments);
     }
@@ -1723,10 +1728,8 @@ pub const Unit = struct {
                 s.reader.deinit();
                 s.entry.release();
                 if (lane.needsRecovery()) return u.reclaim();
-                s.release();
                 if (published and lane.requestWalSync() == null) return u.failRecovery();
-                u.enterPhase(.idle);
-                return true;
+                return u.complete();
             },
             .arguments => {
                 const a = &u.work.arguments;
@@ -1735,8 +1738,7 @@ pub const Unit = struct {
                 a.reader.deinit();
                 a.entry.release();
                 if (lane.needsRecovery()) return u.reclaim();
-                u.enterPhase(.idle);
-                return true;
+                return u.complete();
             },
             .preflight => {
                 const pre = &u.work.preflight;
@@ -1845,7 +1847,7 @@ pub const Unit = struct {
         lane.resolveLoss();
         u.settlement = .failed;
         switch (u.work) {
-            .survey => |*s| s.release(),
+            inline .survey, .arguments => |*pending| pending.result = Queue.lostAnswer(@TypeOf(pending.result), pending.result),
             .preflight => |*pre| lane.finishLoan(pre.caller, error.StoreFenced),
             .activity_page => |*q| lane.finishLoan(&q.job.loan, error.StoreFenced),
             .read => |*q| lane.finishLoan(&q.t.job.loan, error.StoreFenced),
@@ -1997,6 +1999,7 @@ pub const Unit = struct {
         if (!u.idle()) u.enterPhase(.idle);
         if (u.lost()) u.retained.resolve(lane, .rejected);
         switch (u.work) {
+            .survey => |*s| s.release(),
             .catalog_save => lane.releaseBulkMemory(.saved),
             .cut_off => |*job| {
                 const changed = local(job.run.provenAnswer(u.lost())) catch return true;
