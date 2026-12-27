@@ -13,9 +13,17 @@ pub const Held = struct { kind: submission.Kind, state: submission.State, failur
 
 pub const Failure = struct { say: Say, key: Key };
 
-pub const Key = enum { retry, discard, status };
+pub const Key = enum {
+    retry,
+    discard,
+    status,
 
-fn keyWords(action: Key) []const u8 {
+    pub fn compact(self: Key) []const u8 {
+        return if (self == .retry) keymap.retry_hint else keyWords(self);
+    }
+};
+
+pub fn keyWords(action: Key) []const u8 {
     return switch (action) {
         .retry => retry_words,
         .discard => "/discard",
@@ -27,11 +35,8 @@ pub const Presentation = struct {
     note: ?Say = null,
     status: ?Say = null,
     action: ?Key = null,
-    action_words: []const u8 = "",
-    recovery_notice: []const u8 = "",
     details: bool = false,
     details_available: bool = false,
-    repair_details: bool = false,
     in_flight: bool = false,
 };
 
@@ -100,16 +105,9 @@ pub fn presentation(opening: bool, waiting: bool, held: ?Held) Presentation {
         };
         if (original.kind == .message) result.note = shown.line else result.status = shown.line;
         result.action = shown.action;
-        result.action_words = if (shown.action) |action| keyWords(action) else "";
-        result.recovery_notice = if (shown.action) |action| switch (action) {
-            .retry => keymap.retry_hint,
-            .discard => keyWords(.discard),
-            .status => "details",
-        } else "";
         if (original.failure) |failure| std.debug.assert(std.mem.endsWith(u8, failure.say.words, keyWords(failure.key)));
         result.details = original.state != .submitting;
         result.details_available = true;
-        result.repair_details = result.details and original.failure != null and shown.action == .status;
         result.in_flight = original.kind != .message and original.state == .submitting;
     }
     if (opening) {
@@ -198,7 +196,6 @@ test "SUI-14 a held original fixes its slot, action, details and in-flight over 
             const shown = presentation(false, false, held);
             try std.testing.expect(shown.details_available);
             try std.testing.expectEqual(state != .submitting, shown.details);
-            try std.testing.expect(!shown.repair_details);
             try std.testing.expectEqual(kind != .message and state == .submitting, shown.in_flight);
             const words: ?[]const u8 = switch (state) {
                 .not_started => "Not sent · ctrl+r retries original",
@@ -229,7 +226,8 @@ test "SUI-14 a held original fixes its slot, action, details and in-flight over 
         const refused: Held = .{ .kind = kind, .state = .not_started, .failure = .{ .say = too_large, .key = .status } };
         const shown = presentation(false, false, refused);
         try say_text.expect(too_large, (if (kind == .message) shown.note else shown.status).?);
-        try std.testing.expect(shown.details and shown.details_available and shown.repair_details);
+        try std.testing.expect(shown.details and shown.details_available);
+        try std.testing.expectEqualStrings("details", shown.action.?.compact());
         try std.testing.expectEqual(@as(?Key, .status), shown.action);
         try std.testing.expectEqual(@as(?Key, .status), key(refused));
         const opening = presentation(true, true, refused);
@@ -350,14 +348,13 @@ test "SUI-14 message and decision notices retain their placement during opening 
                 try checkText(if (opening) "Opening…" else if (waiting) "" else case.status, shown.status);
                 try std.testing.expectEqual(case.action, shown.action);
                 if (!opening and !waiting) if (case.action) |action| {
-                    try std.testing.expectEqualStrings(keyWords(action), shown.action_words);
+                    try std.testing.expectEqualStrings(if (action == .retry) "ctrl+r retries" else "/discard", action.compact());
                     const line = (if (shown.note) |note| note else shown.status.?).words;
                     try std.testing.expect(std.mem.endsWith(u8, line, keyWords(action)));
                     try std.testing.expect(std.mem.endsWith(u8, line[0 .. line.len - keyWords(action).len], " · "));
-                } else try std.testing.expectEqualStrings("", shown.action_words);
+                };
                 try std.testing.expectEqual(case.details, shown.details);
                 try std.testing.expect(shown.details_available);
-                try std.testing.expect(!shown.repair_details);
                 try std.testing.expectEqual(if (opening) true else if (waiting) false else case.in_flight, shown.in_flight);
             }
         }
