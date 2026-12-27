@@ -362,7 +362,8 @@ pub fn write(self: *Self, comptime kind: Operation, command: anytype, input: any
     job.* = .{ .faults = faults, .input = switch (kind) {
         .session_stop => .ofStop(command, try alloc.create(commands.CancellationBatch)),
         .session_archive => .{ .command = command, .scratch = try alloc.create(commands.CancellationBatch) },
-        .action_background, .action_stop => .{ .source = .{ .command = command }, .scratch = try alloc.create(@typeInfo(@FieldType(@FieldType(T, "input"), "scratch")).pointer.child) },
+        .action_background => .{ .source = .{ .command = command }, .scratch = try alloc.create(@typeInfo(@FieldType(@FieldType(T, "input"), "scratch")).pointer.child) },
+        .action_stop => .{ .source = .{ .command = command } },
         .session_pin, .session_retry, .model_interruption => .{ .command = command },
         .permission_decision => .{ .command = command, .target = null, .denial_reason = null },
         .configure => .{

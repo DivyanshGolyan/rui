@@ -183,7 +183,7 @@ test "Activity reads the same items when a Session's next position is far past i
                 try std.testing.expect(page.count > 0);
             }
             try store_testing.handDelete(&storage, "UPDATE session_state SET next_position=4294967296 WHERE session_ref=?1", .{session.slice()});
-            for ([_]u64{ 1 << 20, 1 << 31 }) |position| try store_testing.handDelete(&storage, "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,source_id,position) VALUES(?2,?1,'d8mv7p','approval',?2,?2)", .{ session.slice(), position });
+            for ([_]u64{ 1 << 20, 1 << 31 }) |position| try store_testing.handDelete(&storage, "INSERT INTO session_inbox(target_ref,source_ref,kind,source_id,position) VALUES(?1,'d8mv7p','approval',?2,?2)", .{ session.slice(), position });
             for (requests, before) |request, page| {
                 const after = try store_core.activityPageForTesting(&storage, request);
                 try std.testing.expectEqualDeep(page.items[0..page.count], after.items[0..after.count]);
@@ -1464,6 +1464,50 @@ test "an answer and a tool call upgraded from format 196 read from their output 
             var called: protocol.ActivityPage = .{};
             try called.session.set("brhkcj");
             try expectCallWords(&storage, called, "Run second command");
+        }
+    }.run);
+}
+
+test "stop selections, forwarded rows and import numbers upgraded from format 197 keep answering" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try old_store.openAt(case, &storage, &tmp, std.testing.io, &.{ .format = 197, .sql = .neutral("INSERT INTO action_stop(stop_key,source_action_id,target_action_id) VALUES('a/2',2,1);" ++
+                "UPDATE action_operation SET attempt_ordinal=1,attempt_at=1793781720 WHERE action_id=1;" ++
+                "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,source_id,position) VALUES(9,'rhvzwc','brhkcj','approval',1,2),(3,'rhvzwc','brhkcj','approval',2,3),(4,'rhvzwc','d8mv7p','ending',1,4);" ++
+                "UPDATE session SET import_id=5,import_source_system='pi-durable',import_source_version='1',import_source_id='done',import_transcript_version=1,import_next_ordinal=0,import_sealed_at=1 WHERE session_ref='d8mv7p';" ++
+                "UPDATE session_state SET next_position=5 WHERE session_ref='rhvzwc';") });
+            defer storage.close() catch unreachable;
+            try std.testing.expectEqual(@as(u64, 5), try store_testing.queryU64(&storage, "SELECT import_id_mark FROM store_lane WHERE lane=0", .{}));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_stop WHERE source_action_id=2 AND target_action_id=1", .{}));
+            const stopped = try storage.actionSupersededByStop(.{ .session = "brhkcj".*, .turn_id = 2, .parent_operation_id = 2, .action_id = 1 });
+            try std.testing.expectEqualStrings("rui.core/action-stop", stopped.?.command_key.slice());
+            try std.testing.expectEqual(@as(u64, 3), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_inbox WHERE target_ref='rhvzwc' AND (position=2 AND source_id=1 AND kind='approval' OR position=3 AND source_id=2 AND kind='approval' OR position=4 AND source_id=1 AND kind='ending')", .{}));
+            var request: protocol.ActivityPage = .{ .kinds = .initOne(.approval_requested) };
+            try request.session.set("rhvzwc");
+            const forwarded = try store_core.activityPageForTesting(&storage, request);
+            try std.testing.expectEqual(@as(usize, 2), forwarded.count);
+            for (forwarded.items[0..2], [_]u64{ 1, 2 }, [_]u64{ 2, 3 }) |item, action, position| {
+                try std.testing.expectEqual(action, item.value.approval_requested.action);
+                try std.testing.expectEqual(position, item.position);
+            }
+        }
+    }.run);
+}
+
+test "a Store from format 197 opens and imports although its only import number is damaged" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try old_store.openAt(case, &storage, &tmp, std.testing.io, &.{ .format = 197, .sql = .neutral("UPDATE session SET import_id=-5 WHERE session_ref='d8mv7p';") });
+            defer storage.close() catch unreachable;
+            const session = try store_testing.configureTestSession(&storage, "import-after-damage");
+            const begun = (try storage.beginHistoryImport(session.slice(), .{ .system = "pi-durable", .version = "1.6.0", .id = "next" }, 1, .{})).begun;
+            try std.testing.expectEqual(@as(u64, 1), begun.import_id);
         }
     }.run);
 }

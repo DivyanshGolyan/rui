@@ -323,7 +323,7 @@ const zero_marks = blk: {
 
 pub const marks_at_rows = blk: {
     var values: []const u8 = "";
-    for (issued_identities, 0..) |issued, index| values = values ++ (if (index == 0) "" else ",") ++ "(SELECT coalesce(max(" ++ issued.column ++ "),0) FROM " ++ issued.table ++ ") AS " ++ issued.mark();
+    for (issued_identities, 0..) |issued, index| values = values ++ (if (index == 0) "" else ",") ++ "(SELECT coalesce(max(" ++ issued.column ++ "),0) FROM " ++ issued.table ++ " WHERE " ++ issued.column ++ ">0) AS " ++ issued.mark();
     break :blk values;
 };
 
@@ -1657,6 +1657,7 @@ const references_without_lookup = [_]struct { table: []const u8, keys: []const [
     .{ .table = "action_value", .keys = &.{"content_id"} },
     .{ .table = "admission", .keys = &.{ "content_id", "sender_session_ref" } },
     .{ .table = "command", .keys = &.{ "primary_content_id", "secondary_content_id" } },
+    .{ .table = "content_part", .keys = &.{"part_content_id"} },
     .{ .table = "context_capture", .keys = &.{"content_id"} },
     .{ .table = "conversation_entry", .keys = &.{ "catalog_content_id", "content_id", "source_admission_id,source_kind", "turn_id" } },
     .{ .table = "model_call", .keys = &.{ "resolution_content_id", "session_ref,settings_revision", "tool_set_id" } },
@@ -1665,7 +1666,7 @@ const references_without_lookup = [_]struct { table: []const u8, keys: []const [
     .{ .table = "session", .keys = &.{ "app_tool_set_id", "instructions_content_id", "loaded_tool_set_id", "output_schema_content_id", "pin_command_key", "tool_set_id" } },
     .{ .table = "session_inbox", .keys = &.{"frame_content_id"} },
     .{ .table = "session_mail", .keys = &.{"content_id"} },
-    .{ .table = "session_revision", .keys = &.{ "app_tool_set_id", "compaction_instructions_content_id", "instructions_content_id", "loaded_tool_set_id", "metadata_content_id", "output_schema_content_id", "session_ref,effort_source_revision", "tool_set_id" } },
+    .{ .table = "session_revision", .keys = &.{ "app_tool_set_id", "compaction_instructions_content_id", "instructions_content_id", "loaded_tool_set_id", "metadata_content_id", "output_schema_content_id", "refused_operation_id,session_ref", "session_ref,effort_source_revision", "tool_set_id" } },
     .{ .table = "store", .keys = &.{"host_tool_set_id"} },
     .{ .table = "tool_record", .keys = &.{ "description_content_id", "input_schema_content_id" } },
     .{ .table = "turn", .keys = &.{ "first_admission_id", "outcome_content_id" } },
@@ -1714,7 +1715,8 @@ const rebuilt_tables = [_]struct { name: []const u8, step: u32 }{
     .{ .name = "model_output_item", .step = 182 },
     .{ .name = "action_operation", .step = 193 },
     .{ .name = "command", .step = 190 },
-    .{ .name = "session_inbox", .step = 176 },
+    .{ .name = "session_inbox", .step = 197 },
+    .{ .name = "action_stop", .step = 197 },
     .{ .name = "session_child", .step = 176 },
     .{ .name = "store", .step = 168 },
     .{ .name = "session_state", .step = 192 },
@@ -2587,6 +2589,9 @@ fn withoutDroppedColumns(allocator: std.mem.Allocator, statement: []const u8, en
             } else if (charsetAfter(later, engine, table, line)) |options| {
                 try kept.appendSlice(allocator, mysql_table_suffix);
                 try kept.appendSlice(allocator, options);
+            } else if (primaryKeyAfter(later, engine, table, line)) |key| {
+                try kept.appendSlice(allocator, key);
+                if (std.mem.endsWith(u8, line, ",")) try kept.append(allocator, ',');
             } else try kept.appendSlice(allocator, line);
             first = false;
         } else if (std.mem.indexOf(u8, line, ", created_at ")) |tail| {
@@ -2622,6 +2627,23 @@ fn modifiedAfter(allocator: std.mem.Allocator, later: []const Migration, engine:
         }
     };
     return if (definition) |modified| try allocator.dupe(u8, modified) else null;
+}
+
+fn primaryKeyAfter(later: []const Migration, engine: Engine, table: []const u8, line: []const u8) ?[]const u8 {
+    if (!std.mem.startsWith(u8, line, " PRIMARY KEY(")) return null;
+    var key: ?[]const u8 = null;
+    for (later) |step| for (switch (engine) {
+        .sqlite => step.sqlite,
+        .mysql => step.mysql,
+    }) |statement| {
+        const prefix = "ALTER TABLE ";
+        const altered = statement[std.mem.indexOf(u8, statement, prefix) orelse continue ..];
+        if (!std.mem.startsWith(u8, altered[prefix.len..], table) or
+            altered.len <= prefix.len + table.len or altered[prefix.len + table.len] != ' ') continue;
+        const added = altered[std.mem.indexOf(u8, altered, "ADD PRIMARY KEY(") orelse continue ..];
+        key = added["ADD".len .. 1 + (std.mem.indexOfScalar(u8, added, ')') orelse continue)];
+    };
+    return key;
 }
 
 const mysql_table_suffix = ") ENGINE=InnoDB ";

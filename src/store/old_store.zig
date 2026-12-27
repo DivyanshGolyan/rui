@@ -368,7 +368,7 @@ test "schema 165 migrates only missing ending effects in sender position order" 
             try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_mail WHERE sender_ref='d8mv7p' AND sender_birth=1 AND target_ref='brhkcj' AND target_birth=2 AND kind='input' AND delivered IS NULL", .{}));
             try std.testing.expectEqual(3, try count(&storage, "SELECT count(*) FROM session_mail WHERE sender_ref='brhkcj' AND sender_birth=2 AND target_ref='rhvzwc' AND target_birth=3 AND delivered IS NULL AND kind IN ('ending','event')", .{}));
             try std.testing.expectEqual(@as(u64, 2), try count(&storage, "SELECT count(*) FROM session_inbox", .{}));
-            try std.testing.expectEqual(@as(u64, 2), try count(&storage, "SELECT count(*) FROM session_inbox WHERE (inbox_id=101 AND position=6) OR (inbox_id=106 AND position=4 AND created_at=121 AND updated_at=123)", .{}));
+            try std.testing.expectEqual(@as(u64, 2), try count(&storage, "SELECT count(*) FROM session_inbox WHERE (target_ref='brhkcj' AND source_id=1 AND position=6) OR (source_id=4 AND position=4 AND created_at=121 AND updated_at=123)", .{}));
         }
     }.run);
 }

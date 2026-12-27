@@ -1083,7 +1083,7 @@ pub fn targetOf(comptime sql: []const u8) []const u8 {
 }
 
 test "a write names the table it writes" {
-    try std.testing.expectEqualStrings("session_inbox", comptime targetOf("INSERT INTO session_inbox(inbox_id) VALUES(?1)"));
+    try std.testing.expectEqualStrings("session_inbox", comptime targetOf("INSERT INTO session_inbox(position) VALUES(?1)"));
     try std.testing.expectEqualStrings("session_inbox", comptime targetOf("UPDATE session_inbox SET position=1 WHERE target_ref=?1"));
     try std.testing.expectEqualStrings("session", comptime targetOf("UPDATE session SET head=?1"));
     try std.testing.expectEqualStrings("admission", comptime targetOf("DELETE FROM admission WHERE admission_id=?1"));
@@ -2350,7 +2350,7 @@ fn isMysqlKeyHint(name: []const u8) bool {
 }
 
 fn isPrimaryKey(table: []const u8, column: []const u8) bool {
-    for (schema.tables) |each| if (std.mem.eql(u8, each.name, table)) return each.primary_key.len == 1 and std.mem.eql(u8, each.primary_key[0], column);
+    for (schema.tables) |each| if (std.mem.eql(u8, each.name, table)) return std.mem.eql(u8, each.primary_key[0], column);
     return false;
 }
 
@@ -2674,7 +2674,7 @@ const Parser = struct {
             return named;
         }
         if (std.mem.eql(u8, hint, "@mysql_primary")) {
-            if (defined or !isPrimaryKey(written, named)) return p.refuseWith("rsql: @mysql_primary names the one column of its table's primary key, and " ++ written ++ "." ++ named ++ " is not it");
+            if (defined or !isPrimaryKey(written, named)) return p.refuseWith("rsql: @mysql_primary names the first column of its table's primary key, and " ++ written ++ "." ++ named ++ " is not it");
             return named;
         }
         if (defined or !isIndexOf(written, named)) return p.refuseWith("rsql: " ++ hint ++ " names an index of its own table, and " ++ written ++ " has no index " ++ named);
@@ -5774,7 +5774,7 @@ test "MySQL unique hints use the owning table's inline key and leave SQLite to c
     });
     try std.testing.expectEqualStrings("SELECT created_seq FROM session s FORCE INDEX (PRIMARY) WHERE s.session_ref=?", comptime Keyed.mysql.prepared());
     try std.testing.expectEqualStrings("SELECT created_seq FROM session s  WHERE s.session_ref=?1", Keyed.sql);
-    try std.testing.expectEqualStrings("rsql: @mysql_primary names the one column of its table's primary key, and session.workspace is not it", comptime statementError(.read, "SELECT created_seq FROM session @mysql_primary(workspace) WHERE created_seq>?1", Range.Args, Range.Row).?);
+    try std.testing.expectEqualStrings("rsql: @mysql_primary names the first column of its table's primary key, and session.workspace is not it", comptime statementError(.read, "SELECT created_seq FROM session @mysql_primary(workspace) WHERE created_seq>?1", Range.Args, Range.Row).?);
     try std.testing.expectEqualStrings("rsql: @mysql_unique names a key in schema.mysql_forced_uniques, and session.workspace is not one", comptime statementError(.read, "SELECT created_seq FROM session @mysql_unique(workspace) WHERE created_seq>?1", Range.Args, Range.Row).?);
 }
 
@@ -5903,7 +5903,7 @@ test "a loop statement reads or writes one table by key or one index range, and 
         .{ .sql = "SELECT t.turn_id FROM turn t WHERE t.session_ref=?1 AND @after(t.turn_id,?2) ORDER BY t.turn_id LIMIT 8", .holds = null },
         .{ .sql = "SELECT max(turn_id) AS turn_id FROM turn WHERE session_ref=?1", .holds = null },
         .{ .sql = "UPDATE turn SET outcome_at=@now WHERE turn_id=?1 AND session_ref=@session(?2)", .holds = null },
-        .{ .sql = "INSERT INTO action_stop(stop_key,source_action_id,target_action_id) VALUES(?1,?2,?3)", .holds = null },
+        .{ .sql = "INSERT INTO action_stop(source_action_id,target_action_id) VALUES(?1,?2)", .holds = null },
         .{ .sql = "SELECT t.turn_id FROM turn t JOIN model_call o ON o.operation_id=t.operation_id WHERE t.turn_id=?1", .holds = "a join" },
         .{ .sql = "SELECT t.turn_id FROM turn t LEFT JOIN model_call o ON o.operation_id=t.operation_id WHERE t.turn_id=?1", .holds = "a join" },
         .{ .sql = "SELECT (SELECT max(turn_id) FROM turn WHERE session_ref=?1) AS turn_id", .holds = "a subquery" },
@@ -5916,8 +5916,8 @@ test "a loop statement reads or writes one table by key or one index range, and 
         .{ .sql = "SELECT row_number() OVER (ORDER BY turn_id) AS rank FROM turn WHERE session_ref=?1", .holds = "a window" },
         .{ .sql = "SELECT DISTINCT session_ref FROM turn WHERE outcome_code IS NULL", .holds = "DISTINCT" },
         .{ .sql = "SELECT @payload(content) AS bytes FROM content WHERE content_id=?1", .holds = null },
-        .{ .sql = "INSERT INTO action_stop(stop_key,source_action_id,target_action_id) SELECT ?1,action_id,?2 FROM action_operation WHERE action_id=?3", .holds = "an INSERT ... SELECT" },
-        .{ .sql = "DELETE FROM action_stop WHERE stop_key=?1", .holds = "a DELETE" },
+        .{ .sql = "INSERT INTO action_stop(source_action_id,target_action_id) SELECT action_id,?1 FROM action_operation WHERE action_id=?2", .holds = "an INSERT ... SELECT" },
+        .{ .sql = "DELETE FROM action_stop WHERE source_action_id=?1", .holds = "a DELETE" },
         .{ .sql = "SELECT turn_id FROM turn", .holds = "no WHERE, so it reads every row" },
         .{ .sql = "SELECT turn_id FROM turn ORDER BY turn_id DESC LIMIT 1", .holds = "no WHERE, so it reads every row" },
     };
@@ -6218,9 +6218,9 @@ test "a footprint pins a row by its owning Session column, through a parent row'
     const cases = [_]Case{
         .{ .sql = "SELECT turn_id FROM turn WHERE session_ref=?1", .table = "turn", .owner = .sessions, .pinned = true },
         .{ .sql = "SELECT turn_id FROM turn WHERE turn_id=?1", .table = "turn", .owner = .sessions, .pinned = false },
-        .{ .sql = "SELECT s.stop_key FROM action_operation a JOIN action_stop s ON s.target_action_id=a.action_id WHERE a.session_ref=?1", .table = "action_stop", .owner = .parent, .pinned = true },
-        .{ .sql = "SELECT stop_key FROM action_stop WHERE target_action_id=?1", .table = "action_stop", .owner = .parent, .pinned = false },
-        .{ .sql = "SELECT inbox_id FROM session_inbox WHERE target_ref=?1", .table = "session_inbox", .owner = .sessions, .pinned = false },
+        .{ .sql = "SELECT s.source_action_id FROM action_operation a JOIN action_stop s ON s.target_action_id=a.action_id WHERE a.session_ref=?1", .table = "action_stop", .owner = .parent, .pinned = true },
+        .{ .sql = "SELECT source_action_id FROM action_stop WHERE target_action_id=?1", .table = "action_stop", .owner = .parent, .pinned = false },
+        .{ .sql = "SELECT position FROM session_inbox WHERE target_ref=?1", .table = "session_inbox", .owner = .sessions, .pinned = false },
         .{ .sql = "SELECT c.session_ref FROM session p JOIN session c ON c.parent_ref=p.session_ref WHERE p.session_ref=?1", .table = "session", .owner = .sessions, .pinned = false },
         .{ .sql = "SELECT k.id,t.turn_id FROM @keys(?1) k JOIN turn t ON t.session_ref=k.session", .table = "turn", .owner = .sessions, .pinned = true },
         .{ .sql = "SELECT @payload(content) AS bytes FROM content WHERE content_id=?1", .table = "content", .owner = .interned, .pinned = false },
@@ -6247,9 +6247,9 @@ test "a footprint pins a row by its owning Session column, through a parent row'
 test "a cohort member neither writes nor reads a table whose rows name Sessions only as links" {
     const written: []const []const u8 = &.{"session_inbox"};
     const cases = .{
-        .{ .kind = StatementKind.read, .sql = "SELECT inbox_id FROM session_inbox WHERE target_ref=?1", .touches = "reads session_inbox without tying it to one Session parameter" },
-        .{ .kind = StatementKind.write, .sql = "UPDATE session_inbox SET position=@now WHERE inbox_id=?1", .touches = "writes session_inbox, whose rows name Sessions but no one Session owns" },
-        .{ .kind = StatementKind.write, .sql = "UPDATE action_stop SET stop_key=?2 WHERE stop_key=?1", .touches = "writes action_stop, whose rows a parent row owns" },
+        .{ .kind = StatementKind.read, .sql = "SELECT position FROM session_inbox WHERE target_ref=?1", .touches = "reads session_inbox without tying it to one Session parameter" },
+        .{ .kind = StatementKind.write, .sql = "UPDATE session_inbox SET position=@now WHERE source_id=?1", .touches = "writes session_inbox, whose rows name Sessions but no one Session owns" },
+        .{ .kind = StatementKind.write, .sql = "UPDATE action_stop SET target_action_id=?2 WHERE source_action_id=?1", .touches = "writes action_stop, whose rows a parent row owns" },
     };
     inline for (cases) |case| {
         const S = struct {

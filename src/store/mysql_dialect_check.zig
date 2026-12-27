@@ -1357,12 +1357,29 @@ test "a MySQL Store's written store row keeps the canonical selector and id" {
     try std.testing.expect(std.mem.startsWith(u8, actual.written(), "INSERT INTO store(slot,format,store_id,store_selector,epoch) SELECT 1,"));
     try std.testing.expect(std.mem.indexOf(u8, actual.written(), " SELECT 1," ++ std.fmt.comptimePrint("{d}", .{schema.schema_version}) ++
         ",'0123456789abcdef0123456789abcdef',_utf8mb4 X'2f63616e6f6e6963616c2f275cc3a9' COLLATE utf8mb4_0900_bin,0;INSERT INTO store_lane(lane,commit_seq,turn_id_mark,") != null);
-    try std.testing.expect(std.mem.indexOf(u8, actual.written(), "(SELECT 0 AS lane,0 AS commit_seq,(SELECT coalesce(max(turn_id),0) FROM turn) AS turn_id_mark,") != null);
+    try std.testing.expect(std.mem.indexOf(u8, actual.written(), "(SELECT 0 AS lane,0 AS commit_seq,(SELECT coalesce(max(turn_id),0) FROM turn WHERE turn_id>0) AS turn_id_mark,") != null);
     const first = schema.drawStoreId(std.testing.io);
     const second = schema.drawStoreId(std.testing.io);
     try std.testing.expect(validStoreId(&first));
     try std.testing.expect(validStoreId(&second));
     try std.testing.expect(!std.mem.eql(u8, &first, &second));
+}
+
+test "a MySQL store row rebuilt over a damaged id starts that counter at zero" {
+    const io = std.testing.io;
+    mutex.lockUncancelable(io);
+    defer mutex.unlock(io);
+    _ = connection() orelse return if (state == .absent) error.SkipZigTest else error.MysqlUnavailable;
+    defer restoreNamed("USE " ++ database_sql);
+    try setupNamed("DROP DATABASE IF EXISTS " ++ fresh_database_sql ++ ";CREATE DATABASE " ++ fresh_database_sql);
+    try load(fresh_database_sql, schema.ddlIn(.mysql, .plain), false);
+    try load(fresh_database_sql, "INSERT INTO session(session_ref,workspace,provider,revision,created_at,created_seq,birth_id,workspace_digest,workspace_key,import_id) " ++
+        "VALUES('rhvzwc','/w','openai',1,1,7,7,REPEAT('a',32),1,-5)", false);
+    var row: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer row.deinit();
+    try schema.writeStoreRow(&row.writer, &fresh_store_id, "/damaged");
+    try load(fresh_database_sql, row.written(), false);
+    try expectSameResults(&.{"SELECT import_id_mark,birth_id_mark FROM store_lane"}, &.{"SELECT 0,7"});
 }
 
 test "frozen context window schema 69 MySQL migration pins legacy policy and preserves live and settled rows" {

@@ -74,6 +74,11 @@ fn importBindsOneFreshSessionPerSource(case: *store_testing.Case) !void {
     try std.testing.expectEqual(history_import.SealAnswer.sealed, try storage.sealHistoryImport(first.import_id, 0, .{}));
     try std.testing.expectEqual(history_import.SealAnswer.import_not_found, try storage.sealHistoryImport(second.import_id + 1, 0, .{}));
     try std.testing.expectEqual(history_import.Begun{ .import_id = first.import_id, .next_ordinal = 0, .sealed = true }, try begun(try storage.beginHistoryImport(session.slice(), source, 1, .{})));
+
+    try store_testing.withoutForeignKeys(&storage, "DELETE FROM session WHERE session_ref=?1", .{other.slice()});
+    const later = try configure(&storage, "import-later");
+    try std.testing.expect((try begun(try storage.beginHistoryImport(later.slice(), second_source, 1, .{}))).import_id > second.import_id);
+    try std.testing.expectEqual(history_import.SealAnswer.import_not_found, try storage.sealHistoryImport(second.import_id, 0, .{}));
 }
 
 test "an import binds one fresh Session per source, resumes there and seals once every item landed" {

@@ -98,13 +98,12 @@ pub const BeginAnswer = union(enum) {
     refused: Refusal,
 };
 
-const ImportSession = struct { session: rsql.SessionHead, has_input: bool, next_import_id: rsql.Positive };
+const ImportSession = struct { session: rsql.SessionHead, has_input: bool };
 const session_facts = SessionFacts();
 fn SessionFacts() type {
     return rsql.Read(.{
         .sql = "SELECT " ++ rsql.session_head_columns ++ "," ++
-            "(EXISTS(SELECT 1 FROM admission a WHERE a.session_ref=s.session_ref) OR " ++ @import("session_obligation.zig").hasChildrenSql() ++ ") AS has_input," ++
-            "(SELECT COALESCE(MAX(import_id),0)+1 FROM session) AS next_import_id " ++
+            "(EXISTS(SELECT 1 FROM admission a WHERE a.session_ref=s.session_ref) OR " ++ @import("session_obligation.zig").hasChildrenSql() ++ ") AS has_input " ++
             "FROM session s LEFT JOIN session_state s_state ON s_state.session_ref=s.session_ref WHERE s.session_ref=?1",
         .Args = struct { session: []const u8 },
         .Row = ImportSession,
@@ -187,7 +186,7 @@ pub const Begin = struct {
         }
         if (t.session_bound != null) return .{ .done = .{ .refused = .session_holds_other_source } };
         if (found.has_input) return .{ .done = .{ .refused = .session_not_fresh } };
-        t.import_id = found.next_import_id.get();
+        t.import_id = try r.identity(.import_id);
         r.write(insert, .{ .import_id = t.import_id, .session = found.session, .system = input.source.system, .version = input.source.version, .id = input.source.id, .transcript_version = input.transcript_version });
         return .commit;
     }

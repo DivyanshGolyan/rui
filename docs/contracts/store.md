@@ -118,6 +118,7 @@ Four rules govern each Store format step, so a database team applies few stateme
    Exception: the #2369 table folds before v1 drop their old tables in the step that fills the replacement (Divyansh, 2026-12-08).
 4. On MySQL a column added to a large table is nullable with no CHECK and no foreign key.
    Measured on MySQL 8.4.13 against a 2,000,000-row table, a nullable `ADD COLUMN` runs `ALGORITHM=INSTANT`, while an inline CHECK, a separate `ADD CHECK` or a foreign key refuses INSTANT (errors 1845 and 1846) and `ADD INDEX` is never instant.
+5. A SQLite step that drops several columns of one table rebuilds the table once, because each `DROP COLUMN` rewrites every row.
 
 The target after v1 is zero rebuilds.
 
