@@ -1605,18 +1605,23 @@ const ToolListWait = union(enum) { landed, timed_out, failed: anyerror };
 fn awaitToolLists(sender: client.Requests, gpa: std.mem.Allocator, selected: []const u8, asked: *client.ToolsAsked) ToolListWait {
     if (asked.items.len == 0) return .landed;
     const io = sender.io;
-    const deadline = std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds + 60 * std.time.ns_per_s;
-    while (true) {
-        if (sender.toolsStatus(gpa, selected)) |status| {
+    const deadline = std.Io.Clock.Timestamp.fromNow(io, .{ .raw = .fromSeconds(60), .clock = .awake });
+    while (deadline.durationFromNow(io).raw.nanoseconds > 0) {
+        if (sender.toolsStatus(gpa, selected, deadline.raw.nanoseconds)) |status| {
             defer status.deinit(gpa);
+            if (deadline.durationFromNow(io).raw.nanoseconds <= 0) break;
             const progress = asked.observe(&status) catch |err| return .{ .failed = err };
             if (progress == .landed) return .landed;
-        } else |err| {
-            if (err != error.HostBusy) return .{ .failed = err };
+        } else |err| switch (err) {
+            error.HostBusy => {},
+            error.TransferInactive, error.ResponseInactive => break,
+            else => return .{ .failed = err },
         }
-        if (std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds >= deadline) return .timed_out;
-        std.Io.sleep(io, .fromMilliseconds(250), .awake) catch |err| return .{ .failed = err };
+        const remaining = deadline.durationFromNow(io).raw.nanoseconds;
+        if (remaining <= 0) break;
+        io.sleep(.fromNanoseconds(@min(remaining, 250 * std.time.ns_per_ms)), deadline.clock) catch |err| return .{ .failed = err };
     }
+    return .timed_out;
 }
 
 fn reloadToolsNotice(init: std.process.Init, sender: client.Requests, store: []const u8) !void {

@@ -509,14 +509,14 @@ pub const Requests = struct {
         return parseToolsAsked(gpa, reply);
     }
 
-    pub fn toolsStatus(self: Requests, gpa: std.mem.Allocator, store_path: []const u8) !ToolsStatus {
+    pub fn toolsStatus(self: Requests, gpa: std.mem.Allocator, store_path: []const u8, deadline: i128) !ToolsStatus {
         try self.check();
         const paths = try resolveClientPaths(self.io, store_path);
         var body: protocol.RequestBuffer = .{};
         try body.appendShape(protocol.tools_status_request, .{paths.store_identity.slice()});
-        var read = try openRead(self, &paths, "/v1/tools-status", body.slice(), null);
+        var read = try openRead(self, &paths, "/v1/tools-status", body.slice(), deadline);
         defer read.close(self.io);
-        const reply = try readReportBody(self.measured(&read.attempt), read.fd, gpa, toolsRefusal, null);
+        const reply = try readReportBody(self.measured(&read.attempt), read.fd, gpa, toolsRefusal, deadline);
         defer gpa.free(reply);
         return parseToolsStatus(gpa, reply);
     }
@@ -4098,7 +4098,8 @@ fn readReportBody(requests: Requests, fd: std.posix.fd_t, gpa: std.mem.Allocator
     };
 }
 
-fn toolsRefusal(reply: protocol_reply.CommandReply) error{ UnknownMcpServer, HostStopped, HostBusy, InvalidResponse } {
+fn toolsRefusal(reply: protocol_reply.CommandReply) error{ UnknownMcpServer, HostStopped, HostBusy, CanonicalStoreFailure, InvalidResponse } {
+    protocol_reply.checkCanonicalFailure(reply) catch |err| return err;
     const Refusal = struct { type: []const u8 = "", code: []const u8 = "" };
     var storage: [protocol.max_control_error_response_bytes * 2]u8 = undefined;
     var arena = std.heap.FixedBufferAllocator.init(&storage);
