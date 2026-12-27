@@ -12,7 +12,6 @@ from functools import cache
 import fnmatch
 import io
 import json
-import os
 from pathlib import Path
 import re
 import subprocess
@@ -22,7 +21,7 @@ from typing import NamedTuple
 import build_files
 import fixture_reach
 import trusted_main
-from import_architecture import production_imports, scoped_imports, zig_tokens
+from import_architecture import production_imports, relative_file, scoped_imports, zig_tokens
 from platform_boundary import mac_path
 from strict_paths import strict
 from release_numbers import STEPS_OWNER, SCHEMA_SOURCES, code_changed, touches_mysql_migration
@@ -193,6 +192,7 @@ class Graph:
         names = set(names)
         self.modules, self.packages = module_table(read(SELECTOR)) if SELECTOR in names else (MODULES, PACKAGES)
         self.production, self.every, self.python, self.missing = {}, {}, {}, {}
+        self.store_test_importers = {}
         entries = {script for scripts, _, _ in FIXTURES.values() for script in scripts}
         mysql_cases = set()
         for name in sorted(names):
@@ -248,7 +248,6 @@ class Graph:
 
     def zig(self, name, source):
         production, tested, _ = scoped_imports(source)
-        directory = Path(name).parent
 
         def resolve(imported):
             if imported in self.modules:
@@ -258,11 +257,16 @@ class Graph:
             if not imported.endswith(".zig"):
                 raise ValueError(f"{name} imports module {imported!r}: name its file in select_tests.MODULES "
                                  "or list it in PACKAGES")
-            return {os.path.normpath(directory / imported)}
+            return {relative_file(name, imported)}
 
-        embedded = {self.modules.get(path) or os.path.normpath(directory / path) for path in EMBED.findall(source)}
-        self.production[name] = embedded.union(*map(resolve, production))
-        self.every[name] = self.production[name].union(*map(resolve, tested))
+        production_files = set().union(*map(resolve, production))
+        direct = production_files.union(*map(resolve, tested - production))
+        if name.startswith(STORE_TESTS):
+            for target in direct:
+                self.store_test_importers.setdefault(target, set()).add(name)
+        embedded = {self.modules.get(path) or relative_file(name, path) for path in EMBED.findall(source)}
+        self.production[name] = production_files | embedded
+        self.every[name] = direct | embedded
 
     def scripts(self, scripts):
         return self.closure(self.python, scripts)
@@ -1173,7 +1177,7 @@ def select(paths, phase, available, graph=None, contents=None, fixture_literals=
                     "with the changed statements, schema and session settings")
     if mysql_legs:
         reasons.add("Test code with a MySQL leg (" + ", ".join(mysql_legs) + "): the PR runs it against live MySQL 8.4")
-    mysql_tests = mysql_test_modules(changed) if mysql_migration else []
+    mysql_tests = mysql_test_modules(changed, graph.store_test_importers) if mysql_migration else []
     targets = normalize(targets)
     native_targets = normalize(native_targets)
     mysql_suites = live_mysql_suites(targets, graph.live_mysql)
@@ -1253,18 +1257,11 @@ def store_module(path):
     return path[len("src/"):-len(".zig")].replace("/", ".") + "."
 
 
-def importing_tests(path, tests):
-    name = Path(path).name
-    return [test for test, source in tests.items() if f'/{name}"' in source or f'"{name}"' in source]
-
-
-def mysql_test_modules(paths, root=ROOT):
-    changed = [path for path in paths if path.startswith("src/store/") and path.endswith(".zig")]
-    tests = {str(test.relative_to(root)): test.read_text(encoding="utf-8")
-             for test in sorted((root / STORE_TESTS).glob("*.zig"))} if changed else {}
+def mysql_test_modules(paths, store_test_importers):
+    changed = {path for path in paths if path.startswith("src/store/") and path.endswith(".zig")}
     full, quick = set(changed), set()
     for path in changed:
-        importers = importing_tests(path, tests)
+        importers = store_test_importers.get(path, ())
         (quick if len(importers) >= MYSQL_HUB_IMPORTERS else full).update(importers)
     full = {store_module(path) for path in full} | set(MYSQL_ALWAYS)
     if "store.tests." in full:
