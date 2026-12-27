@@ -130,36 +130,48 @@ class ImportBindings:
             if declaration in self.declarations:
                 self.namespaces.setdefault(self.declarations[declaration], []).append(brace)
 
-    def parameters(self, opening):
+    def clause(self, opening):
         tokens = self.tokens
-        return tokens[opening] == "(" and (tokens[opening - 1] == "fn" or tokens[opening - 2] == "fn")
+        if tokens[opening] != "(":
+            return None
+        keyword = tokens[opening - 1]
+        if keyword in ("fn", "if", "for", "while", "align", "addrspace", "callconv", "linksection"):
+            return keyword
+        if tokens[opening - 2] == "fn":
+            return "fn"
+        if keyword == ":":
+            before = tokens[opening - 2]
+            if before == "|" or (before == ")" and tokens[self.enclosing[opening - 2] - 1] == "while"):
+                return "while"
+        return None
+
+    def label_use(self, i):
+        return self.tokens[i - 1] == ":" and self.tokens[i - 2] in ("break", "continue")
 
     def starts_reference(self, i):
         tokens = self.tokens
         before = tokens[i - 1]
         scope = self.enclosing[i]
-        if before in (".", "fn") or i in self.declared_names:
+        if before in (".", "fn") or i in self.declared_names or self.label_use(i):
             return False
-        if tokens[i + 1] == ":" and (scope in self.containers or self.parameters(scope)
+        if tokens[i + 1] == ":" and (scope in self.containers or self.clause(scope) == "fn"
                                      or tokens[i + 2] in ("{", "for", "while", "switch", "inline")):
-            return False
-        if before == ":" and tokens[i - 2] in ("break", "continue"):
             return False
         if before in ("{", ",") and tokens[i + 1] in (",", "}", "="):
             return self.containers.get(scope) not in ("enum", "union", "error")
         return True
 
-    def call_arguments(self, opening):
+    def follows_callee(self, opening):
         tokens = self.tokens
         while opening > 0 and tokens[opening - 1] == "]":
             opening = self.enclosing[opening - 1]
         before = tokens[opening - 1]
         if before == ")":
-            paren = self.enclosing[opening - 1]
-            return not self.parameters(paren) and tokens[paren - 1] not in (
-                "if", "for", "while", "align", "addrspace", "callconv", "linksection")
+            return self.clause(self.enclosing[opening - 1]) is None
         if before in ("?", "*"):
             return tokens[opening - 2] == "."
+        if self.label_use(opening - 1):
+            return False
         return before.startswith("@") or (before not in ZIG_KEYWORDS and NAME.fullmatch(before) is not None)
 
     def member_path(self, start):
@@ -180,7 +192,7 @@ class ImportBindings:
             if tokens[end] == "." and end + 1 < len(tokens):
                 members.append(identifier(tokens[end + 1]))
                 end += 2
-            elif tokens[end] == ")" and self.enclosing[end] == start - 1 and not self.call_arguments(start - 1):
+            elif tokens[end] == ")" and self.enclosing[end] == start - 1 and not self.follows_callee(start - 1):
                 start -= 1
                 end += 1
             else:
