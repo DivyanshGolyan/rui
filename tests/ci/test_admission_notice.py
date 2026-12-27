@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -38,6 +39,12 @@ print(json.dumps(response))
 '''
 
 
+def workflow_inputs(workflow, event):
+    text = (CI.parents[1] / ".github/workflows" / workflow).read_text()
+    bindings = re.findall(r"(\w+): \$\{\{ github\.event\.([\w.]+) \}\}", text)
+    return {key: str(event[field]) for key, field in bindings if field in event}
+
+
 def run(number, *pulls, **changes):
     row = dict(id=number, name="Selected checks", event="pull_request", path=".github/workflows/check.yml",
                head_sha=HEAD, head_branch="topic", head_repository={"full_name": REPO}, repository={"full_name": REPO},
@@ -72,7 +79,7 @@ def inventory(key, rows):
 class AttemptTest(unittest.TestCase):
     def setUp(self):
         self.run51 = run(51, 5)
-        self.routes = {f"{RUNS}/51": [self.run51], "pulls/5": [pull(5)], "pulls/6": [pull(6)],
+        self.routes = {"pulls/5": [pull(5)], "pulls/6": [pull(6)],
                        "check-runs/7/annotations": [[]], "check-runs/8/annotations": [[]],
                        "check-runs/9/annotations": [[]], NOTICE: [[]], "issues/6/comments": [[]]}
         self.runs(self.run51)
@@ -80,16 +87,16 @@ class AttemptTest(unittest.TestCase):
 
     def runs(self, *rows):
         self.routes[RUNS] = self.routes[CHECKS] = inventory("workflow_runs", rows)
+        for row in rows:
+            self.routes[f"{RUNS}/{row['id']}"] = [row]
 
     def jobs(self, number, rows, attempt=1):
         path = f"{RUNS}/{number}"
         self.routes[f"{path}/jobs"] = self.routes[f"{path}/attempts/{attempt}/jobs"] = inventory("jobs", rows)
 
-    def invoke(self, command, *, pr=5, attempt=1, fails=False):
+    def invoke(self, command, *, pr=5, attempt=1, error=None):
         script = "failure_cause.py" if command in ("retry", "explain") else "admission_notice.py"
         args = [sys.executable, "-B", CI / script, command]
-        if command == "retry":
-            args.extend(["--run-id", "51"])
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
             gh = directory / "gh"
@@ -98,12 +105,21 @@ class AttemptTest(unittest.TestCase):
             (directory / "responses").write_text(json.dumps(self.routes))
             writes = directory / "writes"
             writes.touch()
-            env = dict(PATH=tmp, GITHUB_REPOSITORY=REPO, RUN_ID="51", RUN_ATTEMPT=str(attempt),
-                       GITHUB_RUN_ID="51", GITHUB_RUN_ATTEMPT=str(attempt), PR=str(pr), HEAD_SHA=HEAD)
+            env = dict(PATH=tmp, GITHUB_REPOSITORY=REPO)
+            if command == "explain":
+                env.update(GITHUB_RUN_ID="51", GITHUB_RUN_ATTEMPT=str(attempt))
+            elif command == "rerun":
+                env.update(workflow_inputs("admission-notice.yml", {"pull_request.number": pr,
+                                                                   "pull_request.head.sha": HEAD}))
+            else:
+                env.update(workflow_inputs("infra-retry.yml", {"workflow_run.id": 51,
+                                                              "workflow_run.run_attempt": attempt}))
+            if command == "retry":
+                args.extend(["--run-id", env["RUN_ID"]])
             result = subprocess.run(args, env=env, cwd=tmp, text=True, capture_output=True)
-            self.assertEqual(result.returncode != 0, fails, result.stderr)
-            if fails:
-                self.assertIn("incomplete", result.stderr)
+            self.assertEqual(result.returncode != 0, error is not None, result.stderr)
+            if error:
+                self.assertIn(error, result.stderr)
             self.posts = [json.loads(line) for line in writes.read_text().splitlines()]
             self.output = result.stdout
             return [path for path, _ in self.posts]
@@ -120,13 +136,26 @@ class AttemptTest(unittest.TestCase):
         self.jobs(62, [plan(5), job(17, "admission", "success")])
         self.runs(self.run51, run(62, 5, conclusion="success"))
         self.assertEqual(self.invoke("rerun"), [])
-        self.runs(self.run51, run(62, 5, status="in_progress", conclusion=None))
+        self.runs(self.run51, run(62, 5, 6, status="in_progress", conclusion=None))
+        self.jobs(62, [plan(5)])
         self.assertEqual(self.invoke("rerun"), [])
+        self.jobs(62, [plan(6)])
+        self.assertEqual(self.invoke("rerun"), [RETRY])
 
     def test_an_edit_sees_the_matching_run_on_a_later_page(self):
         self.runs(*(run(n, 6) for n in range(100, 200)), self.run51)
         self.jobs(199, [plan(6), ADMISSION])
         self.assertEqual(self.invoke("rerun"), [RETRY])
+
+    def test_an_unassociated_run_on_another_branch_cannot_hide_the_edited_run(self):
+        self.runs(self.run51, run(62, head_branch="old"))
+        self.jobs(62, [plan(6), ADMISSION])
+        self.routes[COMMITS] = [[pull(5)]]
+        self.assertEqual(self.invoke("rerun"), [RETRY])
+
+    def test_another_attempt_supersedes_the_body_failure(self):
+        self.routes[f"{RUNS}/51"] = [run(51, 5, run_attempt=2)]
+        self.assertEqual(self.invoke("rerun"), [])
 
     def test_body_only_failure_excludes_other_failed_jobs_and_passing_admission(self):
         for rows, expected in (([job(1, "plan", "failure"), ADMISSION, job(2, "linux pr", "skipped")], [RETRY]),
@@ -175,6 +204,14 @@ class AttemptTest(unittest.TestCase):
             self.jobs(51, [trigger, ADMISSION, INFRA])
             self.assertEqual(self.invoke("retry"), [])
 
+    def test_a_direct_link_must_agree_with_the_run_even_if_the_commit_matches(self):
+        self.run51["pull_requests"] = [{"number": 5, "head": {"sha": HEAD, "ref": "other"}}]
+        self.routes[COMMITS] = [[pull(5)]]
+        self.assertEqual(self.invoke("comment"), [])
+        self.assertEqual(self.invoke("rerun"), [])
+        self.jobs(51, [plan(5), ADMISSION, INFRA])
+        self.assertEqual(self.invoke("retry"), [])
+
     def test_missing_associations_use_all_commit_pages_before_acting(self):
         self.run51["pull_requests"] = []
         closed = [pull(n, state="closed") for n in range(100, 200)]
@@ -195,21 +232,25 @@ class AttemptTest(unittest.TestCase):
         self.assertEqual(self.invoke("retry"), [])
 
     def test_only_current_open_heads_match_and_draft_policy_belongs_to_admission(self):
-        self.jobs(51, [ADMISSION, INFRA])
         for links in ([{"number": 5}], []):
             self.run51["pull_requests"] = links
             self.routes[COMMITS] = [[pull(5)]]
             for pr in (pull(5, "b" * 40), pull(5, state="closed"), pull(5, source="fork/r"), pull(5, draft=True)):
                 with self.subTest(links=links, pr=pr):
                     self.routes["pulls/5"] = [pr]
+                    self.jobs(51, [ADMISSION])
                     self.assertEqual(self.invoke("comment"), [])
                     self.assertEqual(self.invoke("rerun"), [])
+                    self.jobs(51, [ADMISSION, INFRA])
                     self.assertEqual(self.invoke("retry"), [RETRY] if pr["draft"] else [])
 
     def test_only_the_requested_attempt_contributes_jobs_including_late_pages(self):
         filler = [job(n, "part", "success") for n in range(100, 200)]
         self.jobs(51, [CHECK])
         self.jobs(51, [*filler, INFRA], attempt=2)
+        self.invoke("explain", attempt=1)
+        self.assertIn("linux pr: check", self.output)
+        self.assertNotIn("worker", self.output)
         self.invoke("explain", attempt=2)
         self.assertIn("worker: unassigned", self.output)
         self.assertNotIn("linux pr", self.output)
@@ -223,12 +264,19 @@ class AttemptTest(unittest.TestCase):
 
     def test_partial_run_or_attempt_evidence_never_authorizes_a_write(self):
         self.routes[CHECKS][0]["total_count"] += 1
-        self.assertEqual(self.invoke("rerun", fails=True), [])
+        self.assertEqual(self.invoke("rerun", error="incomplete"), [])
         self.runs(self.run51)
         self.jobs(51, [ADMISSION, INFRA])
         self.routes[f"{RUNS}/51/attempts/1/jobs"][0]["total_count"] += 1
-        self.assertEqual(self.invoke("comment", fails=True), [])
-        self.assertEqual(self.invoke("retry", fails=True), [])
+        self.assertEqual(self.invoke("comment", error="incomplete"), [])
+        self.assertEqual(self.invoke("retry", error="incomplete"), [])
+
+    def test_duplicate_or_unrelated_rows_cannot_complete_an_attempt(self):
+        for row, error in ((ADMISSION, "incomplete"), (dict(INFRA, head_sha="b" * 40), "another head"),
+                           (dict(INFRA, run_id=52), "another run"), (dict(INFRA, run_attempt=2), "another run")):
+            with self.subTest(row=row):
+                self.jobs(51, [ADMISSION, row])
+                self.assertEqual(self.invoke("comment", error=error), [])
 
 
 if __name__ == "__main__":
