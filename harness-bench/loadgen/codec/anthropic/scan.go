@@ -104,8 +104,12 @@ func (s *requestScan) user(content json.RawMessage) error {
 }
 
 func callID(toolUseID string) string {
+	const suffix = "-call"
 	if id, ok := strings.CutPrefix(toolUseID, toolID); ok {
-		return id + "-call"
+		return id + suffix
+	}
+	if strings.HasSuffix(toolUseID, suffix) {
+		return ""
 	}
 	return toolUseID
 }
