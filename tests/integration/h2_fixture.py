@@ -195,8 +195,7 @@ class StreamHandler(socketserver.BaseRequestHandler):
             if read.kind == fixture_socket.CLOSED or (read.kind == fixture_socket.TIMEOUT and not polling):
                 return
             events = conn.receive_data(read.data) if read.data else ()
-            if any(isinstance(event, h2.events.ConnectionTerminated) for event in events):
-                return
+            terminated = any(isinstance(event, h2.events.ConnectionTerminated) for event in events)
             resets = {event.stream_id for event in events if isinstance(event, h2.events.StreamReset)}
             for event in events:
                 if isinstance(event, h2.events.RequestReceived):
@@ -209,16 +208,17 @@ class StreamHandler(socketserver.BaseRequestHandler):
                             self.server.streams.append((self.client_address, event.stream_id, None, b""))
                         elif headers[b":method"] != b"GET":
                             streams[event.stream_id] = bytearray()
-                        elif event.stream_id not in resets:
+                        elif not terminated and event.stream_id not in resets:
                             streams[event.stream_id] = Listing(headers)
-                    if refuse:
+                    if refuse and not terminated:
                         if event.stream_id not in resets:
                             conn.reset_stream(event.stream_id, error_code=h2.errors.ErrorCodes.REFUSED_STREAM)
                         conn.update_settings({h2.settings.SettingCodes.INITIAL_WINDOW_SIZE: 65535})
                 elif isinstance(event, h2.events.DataReceived):
                     if isinstance(streams.get(event.stream_id), bytearray):
                         streams[event.stream_id].extend(event.data)
-                    conn.acknowledge_received_data(event.flow_controlled_length, event.stream_id)
+                    if not terminated:
+                        conn.acknowledge_received_data(event.flow_controlled_length, event.stream_id)
                 elif isinstance(event, h2.events.StreamEnded):
                     if not isinstance(streams.get(event.stream_id), bytearray):
                         continue
@@ -230,7 +230,7 @@ class StreamHandler(socketserver.BaseRequestHandler):
                         if item.get("role") == "user"
                     )
                     with self.server.lock:
-                        if event.stream_id not in resets:
+                        if not terminated and event.stream_id not in resets:
                             streams[event.stream_id] = WaitingPost(text)
                         self.server.streams.append((self.client_address, event.stream_id, text, body))
                         self.server.stream_ids[text] = event.stream_id
@@ -250,6 +250,8 @@ class StreamHandler(socketserver.BaseRequestHandler):
                         if refuse:
                             self.server.refused = True
                         dead = self.server.dead_reuse and len(self.server.streams) == 2
+                    if terminated:
+                        continue
                     if dead:
                         return
                     if event.stream_id in resets and (
@@ -339,6 +341,8 @@ class StreamHandler(socketserver.BaseRequestHandler):
                         streams.pop(event.stream_id, None)
                         self.server.resets.append(event.stream_id)
 
+            if terminated:
+                return
             polling = self.flush(conn, streams, isolation_target)
             sock.settimeout(0.05 if polling else 45)
 
