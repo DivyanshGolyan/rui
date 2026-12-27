@@ -575,11 +575,10 @@ const OversizedItem = struct {
             "session_position-item_ordinal=(SELECT min(session_position) FROM model_output_item WHERE operation_id=?1)", .{operation}));
         try std.testing.expectEqual(output.items.len, try store_testing.queryU64(storage, "SELECT count(*) FROM model_output_item WHERE operation_id=?1", .{operation}));
         try std.testing.expectEqual(messages, try store_testing.queryU64(storage, "SELECT count(*) FROM conversation_entry e JOIN model_output_item i ON i.operation_id=e.source_operation_id AND i.item_ordinal=e.source_item_ordinal " ++
-            "WHERE e.source_operation_id=?1 AND e.content_id=i.message_content_id AND e.session_position=i.session_position", .{operation}));
+            "WHERE e.source_operation_id=?1 AND e.content_id IS NULL AND i.message_content_id IS NOT NULL AND e.session_position=i.session_position", .{operation}));
         try std.testing.expectEqual(messages, try store_testing.queryU64(storage, "SELECT count(*) FROM conversation_entry WHERE source_operation_id=?1 AND entry_kind=3", .{operation}));
         try std.testing.expectEqual(output.items.len, try store_testing.queryU64(storage, "SELECT count(*) FROM conversation_entry e JOIN model_output_item i ON i.operation_id=e.source_operation_id " ++
-            "AND i.item_ordinal=e.source_item_ordinal AND i.session_position=e.session_position WHERE e.source_operation_id=?1 AND e.item_kind=i.item_kind " ++
-            "AND e.item_extras_content_id=i.extras_content_id", .{operation}));
+            "AND i.item_ordinal=e.source_item_ordinal AND i.session_position=e.session_position WHERE e.source_operation_id=?1", .{operation}));
         var answer: std.Io.Writer.Allocating = .init(std.testing.allocator);
         defer answer.deinit();
         if (!output.empty_answer) try wholeText(output.items[output.answer], &answer.writer);
@@ -911,9 +910,8 @@ test "model rejection diagnostic cannot masquerade as assistant content" {
                 try std.testing.expectEqual(@as(usize, 1), healthy.count);
                 try std.testing.expect(healthy.items[0].value == .user);
                 const position = try store_testing.queryU64(&storage, "SELECT next_position FROM session_state", .{});
-                try store_testing.withoutForeignKeys(&storage, "INSERT INTO conversation_entry(session_ref,entry_ordinal,session_position,entry_kind,turn_id,source_operation_id,source_item_ordinal,content_id,recorded_at," ++
-                    "item_kind,item_phase,item_omits_reasoning_text,item_attempt_ordinal,item_extras_content_id,item_part_count) " ++
-                    "SELECT o.session_ref,2,s.next_position,3,o.turn_id,o.operation_id,0,o.resolution_content_id,1,2,0,0,1,o.resolution_content_id,0 " ++
+                try store_testing.withoutForeignKeys(&storage, "INSERT INTO conversation_entry(session_ref,entry_ordinal,session_position,entry_kind,turn_id,source_operation_id,source_item_ordinal,recorded_at,item_omits_reasoning_text,item_part_count) " ++
+                    "SELECT o.session_ref,2,s.next_position,3,o.turn_id,o.operation_id,0,1,0,0 " ++
                     "FROM model_call o JOIN session_state s ON s.session_ref=o.session_ref", .{});
                 try store_testing.exec(&storage, "UPDATE session_state SET next_position=next_position+1", .{});
                 const result: anyerror!void = switch (route) {

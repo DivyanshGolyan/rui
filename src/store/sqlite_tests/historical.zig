@@ -441,11 +441,11 @@ test "historical replay rejects missing, misplaced and malformed overflow pages"
 
 test "replay answers part and content damage as a damaged Session" {
     for ([_][:0]const u8{
-        "UPDATE conversation_entry SET item_parts=json_remove(item_parts,'$[1]') WHERE item_kind=2",
-        "UPDATE conversation_entry SET item_part_count=item_part_count+1 WHERE item_kind=2",
-        "UPDATE conversation_entry SET item_parts=json_set(item_parts,'$[0][1]',2,'$[0][2]',3,'$[0][3]',NULL,'$[0][4]',json_extract(item_parts,'$[0][5]')) WHERE item_kind=2",
-        "UPDATE conversation_entry SET item_parts=json_set(item_parts,'$[0][3]',4) WHERE item_kind=2",
-        "UPDATE conversation_entry SET item_parts=json_set(item_parts,'$[1][3]',2) WHERE item_kind=2",
+        "UPDATE conversation_entry SET item_parts=json_remove(item_parts,'$[1]') WHERE entry_kind=3",
+        "UPDATE conversation_entry SET item_part_count=item_part_count+1 WHERE entry_kind=3",
+        "UPDATE conversation_entry SET item_parts=json_set(item_parts,'$[0][1]',2,'$[0][2]',3,'$[0][3]',NULL,'$[0][4]',json_extract(item_parts,'$[0][5]')) WHERE entry_kind=3",
+        "UPDATE conversation_entry SET item_parts=json_set(item_parts,'$[0][3]',4) WHERE entry_kind=3",
+        "UPDATE conversation_entry SET item_parts=json_set(item_parts,'$[1][3]',2) WHERE entry_kind=3",
         "UPDATE content SET payload=CAST('onetwx' AS BLOB) WHERE payload=CAST('onetwo' AS BLOB)",
     }) |fault| {
         var tmp = std.testing.tmpDir(.{});

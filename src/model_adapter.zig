@@ -4311,7 +4311,7 @@ test "cold replay requires the compaction entry for its returned effort" {
     try setup.init();
     defer setup.close();
     _ = try compactWithEffort(&setup, .@"openai-responses/2", .low, automaticCompactionForTesting("high"));
-    try store.testing.handDelete(&setup.storage, "DELETE FROM conversation_entry WHERE item_kind=4", .{});
+    try store.testing.handDelete(&setup.storage, "DELETE FROM conversation_entry WHERE EXISTS(SELECT 1 FROM model_output_item i WHERE i.operation_id=conversation_entry.source_operation_id AND i.item_ordinal=conversation_entry.source_item_ordinal AND i.item_kind=4)", .{});
     const binding = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
     try std.testing.expectError(error.SessionDamaged, prepareMemoForTesting(&setup, binding, null, .{}));
 }
@@ -4345,7 +4345,7 @@ test "cold replay omits a deleted update and its effort together" {
         if (payload)
             try store.testing.handDelete(&setup.storage, "DELETE FROM content WHERE content_id=(SELECT extras_content_id FROM model_output_item WHERE item_kind=10)", .{})
         else
-            try store.testing.handDelete(&setup.storage, "DELETE FROM conversation_entry WHERE item_kind=10", .{});
+            try store.testing.handDelete(&setup.storage, "DELETE FROM conversation_entry WHERE EXISTS(SELECT 1 FROM model_output_item i WHERE i.operation_id=conversation_entry.source_operation_id AND i.item_ordinal=conversation_entry.source_item_ordinal AND i.item_kind=10)", .{});
         const binding = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
         const request = try prepareMemoForTesting(&setup, binding, null, .{});
         defer std.testing.allocator.free(request.bytes);
@@ -6647,7 +6647,6 @@ test "historical accepted assistant output a database team deleted or moved read
         .{ .fault = "DELETE FROM model_output_item", .entries_stay = true, .served = .{ 0, 0 }, .failure = null },
         .{ .fault = "DELETE FROM model_output_item WHERE item_ordinal=0", .entries_stay = true, .served = .{ 0, 1 }, .failure = null },
         .{ .fault = "DELETE FROM model_output_item WHERE item_ordinal=1", .entries_stay = true, .served = .{ 1, 0 }, .failure = null },
-        .{ .fault = "UPDATE conversation_entry SET item_kind=1,item_attempt_ordinal=item_attempt_ordinal+1,item_extras_content_id=NULL WHERE entry_kind IN (3,6)", .served = .{ 1, 1 }, .failure = null },
         .{ .fault = "DELETE FROM model_output_item WHERE item_ordinal=1", .failure = null },
         .{ .fault = "UPDATE model_output_item SET item_ordinal=9 WHERE item_ordinal=1" },
         .{ .fault = "UPDATE model_output_item SET session_position=session_position+100 WHERE item_ordinal=1; " ++

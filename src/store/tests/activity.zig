@@ -1442,6 +1442,32 @@ test "the step to format 96 reads a search saved as a sentence as a search with 
     }.run);
 }
 
+test "an answer and a tool call upgraded from format 196 read from their output items" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try old_store.openAt(case, &storage, &tmp, std.testing.io, &.{ .format = 196, .sql = .neutral("UPDATE conversation_entry SET content_id=2,item_phase=1 WHERE entry_kind=3;") });
+            defer storage.close() catch unreachable;
+            try std.testing.expectEqual(@as(u64, 3), try store_testing.queryU64(&storage, "SELECT count(*) FROM conversation_entry WHERE entry_kind IN (3,6) AND content_id IS NULL", .{}));
+            var answered: protocol.ActivityPage = .{ .kinds = .initOne(.assistant) };
+            try answered.session.set("d8mv7p");
+            const page = try store_core.activityPageForTesting(&storage, answered);
+            try std.testing.expectEqual(@as(usize, 1), page.count);
+            const item = page.items[0];
+            var reader: content_domain.ContentReader = undefined;
+            reader.open(try storage.openActivityContent(&.{ .session = answered.session, .position = item.position, .ordinal = item.ordinal }));
+            defer reader.close();
+            var bytes: [32]u8 = undefined;
+            try std.testing.expectEqualStrings("hello\nworld", bytes[0..try reader.read(0, &bytes)]);
+            var called: protocol.ActivityPage = .{};
+            try called.session.set("brhkcj");
+            try expectCallWords(&storage, called, "Run second command");
+        }
+    }.run);
+}
+
 fn callLines97() old_store.Start {
     return .{ .format = 97, .sql = .{ .per_engine = .{
         .sqlite = "INSERT INTO content(content_id,digest,byte_length,private,payload) VALUES(100,X'2d872b97bcf4ee4694ca276ffe13d096a379706db977b411cd9a8c0f1fa011c8',13,0,X'6d6573736167655f6167656e74'),(101,X'0d38ecfd3259949a32faa2b7729ae39148750e83cca4a0477d1499c5f439c5b5',15,0,X'726561645f7472616e736372697074'),(102,X'59bdea1dc6d57f7e3449c2e9e2d80fcc83236681969ac401ccec2e5adbb99c9e',10,0,X'66657463685f70616765'),(103,X'19def275b4f6517f179272b70ba3c7bc3fd56069c4f50b04c0b8811d1d9693dd',10,0,X'66696e645f746f6f6c73'),(104,X'504f3efb93f8334c0c667ca164d6be548cc14d583d8f04cd037eb5e8861310ab',6,0,X'63616c6c2d30'),(105,X'6eb3318760b251c70e4da6f829f65508c756e4932ac1fb77c884210f43d3274c',6,0,X'63616c6c2d31'),(106,X'9f183c02ba21bb6312bfb58c5372fc8784e96e4e3904abf11d80e7e05d0ab92b',6,0,X'63616c6c2d32'),(107,X'a65a971eb71791a3de3c80887dbbe37a100a8870d66ab594eab25acc90b2858a',6,0,X'63616c6c2d33'),(108,X'960fb5898e77f51790604f705eacbde5f1a1b90a7539515906d737b62085a751',6,0,X'63616c6c2d34'),(109,X'ae305eb6f9697fbb744602086e4ca27648b6e090cff0db9602922d9dfa20381e',6,0,X'63616c6c2d35');" ++
@@ -1605,10 +1631,10 @@ test "a compaction-only Activity page skips ordinary assistant messages" {
             try store_testing.withoutForeignKeys(&storage, "INSERT INTO turn(turn_id,session_ref,first_admission_id,input_cutoff,operation_id,outcome_code,outcome_content_id,outcome_position,outcome_at) " ++
                 sequence_to_first_argument ++
                 "SELECT value,?2,value,value,value,'completed',?4,?3+3*(value-1)+2,1 FROM sequence", .{ history, session.slice(), start, content });
-            try store_testing.exec(&storage, "UPDATE conversation_entry SET entry_kind=3,entry_ordinal=session_position WHERE entry_kind=6 AND item_kind=2", .{});
+            try store_testing.exec(&storage, "UPDATE conversation_entry SET entry_kind=3,entry_ordinal=session_position WHERE entry_kind=6 AND EXISTS(SELECT 1 FROM model_output_item i WHERE i.operation_id=conversation_entry.source_operation_id AND i.item_ordinal=conversation_entry.source_item_ordinal AND i.item_kind=2)", .{});
             try store_testing.exec(&storage, "UPDATE session_state SET next_position=next_position+3*?1", .{history});
             try store_testing.reloadIdentities(&storage);
-            try std.testing.expectEqual(history, try store_testing.queryU64(&storage, "SELECT count(*) FROM conversation_entry WHERE entry_kind=3 AND item_kind=2", .{}));
+            try std.testing.expectEqual(history, try store_testing.queryU64(&storage, "SELECT count(*) FROM conversation_entry e JOIN model_output_item i ON i.operation_id=e.source_operation_id AND i.item_ordinal=e.source_item_ordinal WHERE e.entry_kind=3 AND i.item_kind=2", .{}));
             const request: @import("../../activity_read.zig").ActivityPage = .{ .session = session, .kinds = .initOne(.compacted) };
             var cost: [2]u64 = undefined;
             for (std.enums.values(Stats), &cost) |stats, *sample| {
