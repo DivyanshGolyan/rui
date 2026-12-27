@@ -140,6 +140,8 @@ pub fn references(comptime column: []const u8, comptime table: []const u8, compt
     return .{ .columns = &.{column}, .references = table, .referenced = referenced };
 }
 
+const workspace_column: Column = .{ .name = "workspace", .text_role = .exact, .type = .{ .text = .{ .min = 1, .max = 4096 } } };
+const model_column: Column = .{ .name = "model", .text_role = .exact, .type = .{ .text = .{ .min = 1, .max = 256 } } };
 const provider_column: Column = .{ .name = "provider", .text_role = .exact, .type = .{ .text = .{ .min = 1, .max = 16 } }, .check = r.of("@initial(provider,'a-z') AND @charset(provider,'a-z0-9_-')", .{}) };
 const codec_column: Column = .{ .name = "codec", .text_role = .exact, .type = .{ .text = .{ .min = 3, .max = 40 } } };
 const tool_set_column: Column = .{ .name = "tool_set_id", .type = .int, .range = .{ .min = 1 } };
@@ -405,7 +407,7 @@ const written_tables = blk: {
             .name = "session",
             .columns = &.{
                 .{ .name = "session_ref", .text_role = .exact, .type = .{ .text = .{ .min = 6, .max = 6 } }, .charset = "0123456789abcdefghjkmnpqrstvwxyz" },
-                .{ .name = "workspace", .text_role = .exact, .type = .{ .text = .{ .min = 1, .max = 4096 } } },
+                workspace_column,
                 provider_column,
                 .{ .name = "revision", .type = .int, .range = .{ .min = 1 } },
                 label_column,
@@ -452,7 +454,7 @@ const written_tables = blk: {
             .name = "session_model_choice",
             .columns = &.{
                 .{ .name = "session_ref", .text_role = .exact, .type = .{ .text = null } },
-                .{ .name = "model", .text_role = .exact, .type = .{ .text = .{ .min = 1, .max = 256 } } },
+                model_column,
                 provider_column,
             },
             .primary_key = &.{ "session_ref", "model" },
@@ -538,10 +540,10 @@ const written_tables = blk: {
                 .{ .name = "session_ref", .text_role = .exact, .type = .{ .text = null } },
                 .{ .name = "revision", .type = .int, .range = .{ .min = 1 } },
                 .{ .name = "command_key", .text_role = .exact, .type = .{ .text = null } },
-                .{ .name = "workspace", .text_role = .exact, .type = .{ .text = null } },
+                workspace_column,
                 provider_column,
                 codec_column,
-                .{ .name = "model", .text_role = .exact, .type = .{ .text = null } },
+                model_column,
                 .{ .name = "instructions_content_id", .type = .int },
                 .{ .name = "instructions_updated", .type = .flag },
                 tool_set_column,
