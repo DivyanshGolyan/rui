@@ -155,10 +155,21 @@ function work(name) {
 		send({ type: "opened", agent: index });
 	}
 
+	function diagnostic(error) {
+		const detail = error?.message ?? error;
+		return typeof detail === "string" && detail.trim() ? detail : "fx failed without a message";
+	}
+
 	async function run(queued) {
-		const turn = await queued;
-		for await (const _ of turn);
-		return turn.result;
+		try {
+			const turn = await queued;
+			for await (const _ of turn);
+			const { stopReason } = await turn.result;
+			if (stopReason === "end_turn") return { status: "done" };
+			return { status: "failed", reason: diagnostic(stopReason) };
+		} catch (error) {
+			return { status: "failed", reason: diagnostic(error) };
+		}
 	}
 
 	async function submit({ agent: index, turn, text }) {
@@ -166,22 +177,15 @@ function work(name) {
 		try {
 			const queued = conversations.get(index).engine.followUp(text);
 			result = run(queued);
-			result.catch(() => {});
 			await queued.accepted;
 		} catch (error) {
-			send({ type: "error", agent: index, turn, reason: String(error?.message ?? error) });
+			send({ type: "error", agent: index, turn, reason: diagnostic(error) });
 			return;
 		}
 		send({ type: "accepted", agent: index, turn });
-		let reason;
-		try {
-			const { stopReason } = await result;
-			if (stopReason !== "end_turn") reason = stopReason;
-		} catch (error) {
-			reason = String(error?.message ?? error);
-		}
+		const outcome = await result;
 		turns++;
-		send({ type: "settled", agent: index, turn, ...(reason ? { status: "failed", reason } : { status: "done" }) });
+		send({ type: "settled", agent: index, turn, ...outcome });
 	}
 
 	async function finish() {
