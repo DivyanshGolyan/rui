@@ -58,6 +58,13 @@ test "MCP Actions follow ask and bypass permission and continue after resolution
         try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_item WHERE call_ordinal=0 AND rejection_code IS NULL AND action_kind=1", .{}));
         try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_item WHERE call_ordinal=1 AND rejection_code='invalid_arguments' AND action_kind IS NULL", .{}));
         try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE tool_kind=1 AND bash_timeout_override_ms IS NULL AND attempt_ordinal=0 AND resolution_code IS NULL", .{}));
+        const approvals = try store_core.activityPageForTesting(&storage, .{ .session = session, .kinds = .initOne(.approval_requested) });
+        if (std.mem.eql(u8, mode, "ask")) {
+            try std.testing.expectEqual(@as(usize, 1), approvals.count);
+            const approval = approvals.items[0].value.approval_requested;
+            try std.testing.expectEqualStrings("fetch_page", approval.tool.?.slice());
+            try std.testing.expectEqualStrings("docs", approval.server.?.slice());
+        } else try std.testing.expectEqual(@as(usize, 0), approvals.count);
         const pending_report = try testingSessionReport(&storage, &tmp, session.slice(), 1024 * 1024);
         defer std.testing.allocator.free(pending_report);
         try std.testing.expect(std.mem.indexOf(u8, pending_report, "\"tool\":\"fetch_page\"") != null);
