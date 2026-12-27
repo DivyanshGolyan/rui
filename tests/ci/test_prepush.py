@@ -636,48 +636,40 @@ class PrepushTest(unittest.TestCase):
         self.assertFalse(prepush.receipt_covers(prepush.read_receipt(), [(tree, "BASE")]))
 
     def test_failed_rerun_with_incomplete_final_status_forces_the_next_push_to_run(self):
-        tree = self.receipt_repository()
-        head = self.git("rev-parse", "HEAD")
-        self.run_checks(["true"], base=head)
-        self.assertTrue(prepush.receipt_covers(prepush.read_receipt(), [(tree, head)]))
-        run = subprocess.run
+        self.git("init", "-q", "-b", "main")
+        script = self.root / "tests" / "ci" / "prepush.py"
+        script.parent.mkdir(parents=True)
+        shutil.copyfile(prepush.__file__, script)
+        base = self.commit("note.md", "base\n", "base")
+        self.git("switch", "-qc", "feature")
+        head = self.commit("note.md", "change  \n", "change")
+        key = (self.git("rev-parse", "HEAD^{tree}"), base)
+        self.run_checks(["true"], base=base)
+        self.assertTrue(prepush.receipt_covers(prepush.read_receipt(), [key]))
 
-        def trace_after_failure(command, **kwargs):
-            result = run(command, **kwargs)
-            if command == ["false"]:
-                os.environ["GIT_TRACE"] = "1"
-            return result
-
-        with patch.dict(os.environ), patch.object(subprocess, "run", trace_after_failure), \
-                self.assertRaisesRegex(subprocess.SubprocessError, "trace:"):
-            self.run_checks(["false"], base=head)
+        excludes = self.root / ".git" / "excludes"
+        self.git("config", "core.excludesFile", str(excludes))
+        with self.assertRaisesRegex(subprocess.SubprocessError, "excludes"):
+            self.run_checks(["sh", "-c", "ln -s excludes .git/excludes; exit 1"], base=base)
+        excludes.unlink()
         receipt = prepush.read_receipt()
         self.assertIsNone(receipt["tree"])
         self.assertEqual(receipt["results"][0]["exit"], 1)
-        marker = self.root / ".git" / "ran"
-        with patch("sys.argv", ["prepush.py", "--quick", "--base", "HEAD"]), \
-                patch.dict(os.environ, {prepush.PUSHED: head}), contextlib.chdir(self.root), \
-                patch.object(prepush, "checks", return_value=[("probe", ["touch", str(marker)])]), \
-                redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as result:
-            prepush.main()
-        self.assertEqual(result.exception.code, 0)
-        self.assertTrue(marker.exists(), "the previous success must not cover this push")
+
+        pythonpath = os.pathsep.join(str(ROOT / "tests" / path) for path in ("ci", "integration"))
+        env = dict(HOME=str(self.root), PATH=os.defpath, PYTHONPATH=pythonpath, RUI_PREPUSH_PUSHED=head)
+        push = subprocess.run([sys.executable, "-B", script, "--quick", "--base", "main"], cwd=self.root, env=env,
+                              capture_output=True, text=True, timeout=30)
+        self.assertEqual(push.returncode, 1, push.stdout + push.stderr)
+        self.assertEqual((self.root / "note.md").read_text(), "change\n", "the push must execute the whitespace check")
 
     def test_a_plan_cannot_certify_a_different_commit(self):
-        self.git("init", "-q", "-b", "main")
-        base = self.commit("a", "base", "base")
-        self.git("switch", "-qc", "feature")
-        self.commit("b", "first", "first")
-
-        def checks(paths, *_):
-            self.assertEqual(paths, ["b"])
-            self.commit("c", "second", "second")
-            return [("first only", ["true"])]
-
-        with patch("sys.argv", ["prepush.py", "--base", "main"]), contextlib.chdir(self.root), \
-                patch.object(prepush, "checks", checks), redirect_stdout(io.StringIO()), \
-                self.assertRaises(SystemExit) as result:
-            prepush.main()
+        self.receipt_repository()
+        base = self.git("rev-parse", "HEAD")
+        head = self.commit("b", "first", "first")
+        self.commit("c", "second", "second")
+        with self.assertRaises(SystemExit) as result:
+            prepush.run([("first only", ["true"])], "default", base, planned_head=head)
         tree = self.git("rev-parse", "HEAD^{tree}")
         self.assertFalse(prepush.receipt_covers(prepush.read_receipt(), [(tree, base)]))
         self.assertNotEqual(result.exception.code, 0)
