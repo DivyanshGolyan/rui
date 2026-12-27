@@ -64,9 +64,10 @@ print(value if isinstance(value, str) else json.dumps(value))
     def configure(self, run=None, jobs=None, log=""):
         run = RUN if run is None else run
         jobs = [job()] if jobs is None else jobs
+        page = dict(total_count=len(jobs), jobs=jobs)
         self.data = {
             f"repos/owner/repo/actions/runs?head_sha={HEAD}&status=completed&per_page=100": [dict(workflow_runs=[run])],
-            f"repos/owner/repo/actions/runs/42/attempts/{run['run_attempt']}/jobs?per_page=100": [dict(jobs=jobs)],
+            f"repos/owner/repo/actions/runs/42/attempts/{run['run_attempt']}/jobs?per_page=100": [page],
         }
         for item in jobs:
             self.data[f"repos/owner/repo/check-runs/{item['id']}/annotations"] = []

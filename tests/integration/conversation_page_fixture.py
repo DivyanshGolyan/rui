@@ -75,7 +75,7 @@ def whole_stream_shape(length):
             with sqlite3.connect(store / "rui.sqlite3") as database:
                 if length:
                     answer, payload = database.execute(
-                        "SELECT c.content_id,c.payload FROM conversation_entry e JOIN content c ON c.content_id=e.content_id WHERE e.entry_kind=3"
+                        "SELECT c.content_id,c.payload FROM model_output_item i JOIN content c ON c.content_id=i.message_content_id WHERE i.item_kind=2"
                     ).fetchone()
                     assert payload[:1] == b"x"
                     database.execute("UPDATE content SET payload=? WHERE content_id=?", (b"y" + payload[1:], answer))

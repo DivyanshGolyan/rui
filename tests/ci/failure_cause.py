@@ -18,7 +18,8 @@ import json
 import os
 
 from infra_cause import cause, needs_log
-from report_issue import annotations, gh, job_log
+from pr_run import current_attempt, open_head, run_owner
+from report_issue import annotations, gh, job_log, run_jobs
 
 AGGREGATES = frozenset({"linux", "macos", "admission"})
 PROMOTE = "Promote"
@@ -71,22 +72,19 @@ def retry_refusal(run, found, current):
             return f"promotion run {current} started later; a rerun would queue behind or displace it"
         return None
     if current is None:
-        return "the run names no open pull request in this repository"
+        return "cannot confirm one open pull request for this run"
     if current != run["head_sha"]:
         return f"the PR's head moved to {current}; a rerun would cancel its newer run"
     return None
 
 
-def fetch(repository, run_id, attempt, finished):
-    pages = json.loads(gh("api", "--paginate", "--slurp",
-                          f"repos/{repository}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100"))
-    jobs = [job for page in pages for job in page["jobs"]]
+def failures(repository, jobs, finished):
     return causes(jobs, lambda job: annotations(repository, job), lambda job: job_log(repository, job["id"]),
                   finished)
 
 
 def explain(repository, run_id, attempt, event, workflow):
-    found = fetch(repository, run_id, attempt, finished=False)
+    found = failures(repository, run_jobs(repository, run_id, attempt), finished=False)
     lines = [f"{name}: {kind}: {why}" for name, kind, why in found]
     if not found:
         lines.append("No job of this run failed: the requirement above failed by itself, "
@@ -105,21 +103,24 @@ def explain(repository, run_id, attempt, event, workflow):
             print("\n".join(f"- {line}" for line in lines), file=output)
 
 
-def current(repository, run):
+def current(repository, attempt):
+    run = attempt.run
     if promotion(run):
         runs = json.loads(gh("api", f"repos/{repository}/actions/workflows/{run['workflow_id']}/runs?per_page=1"))
         return runs["workflow_runs"][0]["id"] if runs["workflow_runs"] else None
-    pulls = run.get("pull_requests") or ()
-    pull = json.loads(gh("api", f"repos/{repository}/pulls/{pulls[0]['number']}")) if pulls else None
-    return pull["head"]["sha"] if pull and pull["state"] == "open" else None
+    return open_head(run_owner(repository, attempt))
 
 
-def retry(repository, run_id, dry_run):
-    run = json.loads(gh("api", f"repos/{repository}/actions/runs/{run_id}"))
-    found = fetch(repository, run_id, run["run_attempt"], finished=True)
+def retry(repository, run_id, dry_run, run_attempt=None):
+    attempt = current_attempt(repository, run_id, run_attempt)
+    if attempt is None or attempt.run["status"] != "completed":
+        print("No retry: the completed attempt is no longer current.")
+        return
+    run = attempt.run
+    found = failures(repository, attempt.jobs, finished=True)
     for name, kind, why in found:
         print(f"{name}: {kind}: {why}")
-    if refusal := retry_refusal(run, found, current(repository, run)):
+    if refusal := retry_refusal(run, found, current(repository, attempt)):
         print(f"No retry: {refusal}.")
         return
     action = "would rerun" if dry_run else "rerunning"
@@ -142,7 +143,7 @@ def main():
         explain(repository, os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_RUN_ATTEMPT"],
                 os.environ.get("GITHUB_EVENT_NAME"), os.environ.get("GITHUB_WORKFLOW"))
     else:
-        retry(repository, args.run_id, args.dry_run)
+        retry(repository, args.run_id, args.dry_run, os.environ.get("RUN_ATTEMPT"))
 
 
 if __name__ == "__main__":

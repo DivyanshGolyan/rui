@@ -143,6 +143,7 @@ const Drawn = struct {
     errors: []const ErrorRegion = &.{},
     code: []const CodeRegion = &.{},
     retry_regions: []const RetryRegion = &.{},
+    message_note: ?struct { text: []const u8, cells: []const vaxis.Cell } = null,
     reveal: ?Revealed = null,
     actions: []const ActionRegion = &.{},
     anchor: Feed.Anchor = .end,
@@ -819,6 +820,20 @@ fn drawnRetry(self: *Self, arena: std.mem.Allocator, surface: vxfw.Surface) !voi
     self.drawn.retry_regions = regions.items;
 }
 
+pub fn showsMessageAction(self: *const Self, action: @import("session_notice.zig").Key) bool {
+    const note = self.drawn.message_note orelse return false;
+    const full = action.words(.full);
+    if (!std.mem.endsWith(u8, note.text, full)) return false;
+    const hint = note.text[note.text.len - full.len ..][0..action.words(.compact).len];
+    var first = false;
+    for (note.cells) |cell| {
+        const offset = cell.char.sourceOffset(hint) orelse continue;
+        if (offset == 0) first = true;
+        if (offset + 1 == hint.len) return first;
+    }
+    return false;
+}
+
 pub fn drawnRetryOffer(self: *const Self) ?u64 {
     for (self.drawn.retry_regions) |region| if (!region.padding) return self.drawn.quote.presentation.retry.?.offer;
     return null;
@@ -1119,7 +1134,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     var screen: vaxis.Screen = undefined;
     const win = surface.window(ctx.withWidthMethod(self.look.method), &screen);
     defer self.window.fitDisplayCells(screen);
-    var projection: viewport.Grid.Projection = .{ .arena = ctx.arena };
+    var projection: Window.Projection = .{ .grid = .{ .arena = ctx.arena } };
     const pin_caret = try self.window.drawWithPin(visible, win, self.props.colour, self.look.style, self.look.colours, self.presentation(), ctx.arena, &projection);
     if (self.props.welcome and self.window.count == 0 and self.size.height >= 2) {
         const title = "rui";
@@ -1133,7 +1148,11 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     }
 
     const first = self.window.topOf(visible);
-    self.drawn = .{ .grid = try projection.finish(), .quote = self.quoteFrame(), .first = first, .row = visible.row, .pad = visible.pad, .width = self.size.width, .height = self.size.height, .visible = visible, .anchor = self.anchor.anchor };
+    self.drawn = .{ .grid = try projection.grid.finish(), .quote = self.quoteFrame(), .first = first, .row = visible.row, .pad = visible.pad, .width = self.size.width, .height = self.size.height, .visible = visible, .anchor = self.anchor.anchor };
+    if (projection.message_note) |note| {
+        const width: usize = surface.size.width;
+        self.drawn.message_note = .{ .text = note.text, .cells = surface.buffer[note.first * width .. note.end * width] };
+    }
     self.drawn.reveal = try self.drawReveal(ctx.arena, win, gap != 0);
 
     if (@as(u32, gap) + tail_height != 0) {

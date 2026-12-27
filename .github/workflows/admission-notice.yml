@@ -5,6 +5,7 @@ on:
 permissions:
   contents: read
   actions: write
+  pull-requests: read
 jobs:
   rerun:
     if: ${{ github.event_name == 'pull_request' && !github.event.pull_request.draft && github.event.changes.body != null }}
@@ -22,5 +23,6 @@ jobs:
       - name: Rerun a run that failed only on the PR body
         env:
           GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: python3 -B tests/ci/admission_notice.py rerun

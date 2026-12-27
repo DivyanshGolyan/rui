@@ -532,7 +532,7 @@ class FakeGitHub:
         if args[0] == 'api' and '/compare/' in args[1]:
             return json.dumps({'status': self.compare})
         if args[0] == 'api':
-            return json.dumps([{'jobs': self.jobs}])
+            return json.dumps([{'total_count': len(self.jobs), 'jobs': self.jobs}])
         if args[:2] == ('issue', 'create'):
             return 'https://github.com/o/r/issues/77\n'
         return ''

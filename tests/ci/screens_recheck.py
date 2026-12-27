@@ -4,6 +4,7 @@ import time
 from urllib.parse import urlencode
 
 from conflict_alert import github, pages
+from pr_run import plan_triggers, same_source, triggered
 
 
 POLL_SECONDS = 5
@@ -12,15 +13,13 @@ PLAN_SCREEN_CHECK = "Require named screens before starting Linux"
 
 
 def current_run(api, repo, pr):
-    head_repo = (pr["head"].get("repo") or {}).get("full_name")
-    if head_repo is None:
+    if not (pr["head"].get("repo") or {}).get("full_name"):
         return None
     query = urlencode({"event": "pull_request", "head_sha": pr["head"]["sha"]})
     runs = pages(api, f"repos/{repo}/actions/workflows/check.yml/runs?{query}", "workflow_runs")
     matches = [run for run in runs
-               if run["head_branch"] == pr["head"]["ref"] and run["event"] == "pull_request"
-               and run["path"] == ".github/workflows/check.yml" and run["head_sha"] == pr["head"]["sha"]
-               and (run.get("head_repository") or {}).get("full_name") == head_repo]
+               if same_source(run, pr) and run["event"] == "pull_request"
+               and run["path"] == ".github/workflows/check.yml" and run["head_sha"] == pr["head"]["sha"]]
     return max(matches, key=lambda run: run["run_number"], default=None)
 
 
@@ -38,10 +37,9 @@ def decide(pr, repo, number, head, run, jobs, events, expired):
     plan = next((job for job in jobs if job["name"] == "plan"), {})
     if plan.get("conclusion") == "skipped":
         return "stop", "The draft run skipped planning. The next ready run will read the screens."
-    triggers = {step["name"] for step in plan.get("steps", [])
-                if step["name"].startswith("PR admission trigger ")}
+    triggers = plan_triggers(jobs)
     associated = {str(item["number"]) for item in run.get("pull_requests", [])}
-    provenance = (triggers == {f"PR admission trigger {number} ready"} and run["created_at"] >= ready
+    provenance = (triggered(triggers, number) and run["created_at"] >= ready
                   if triggers else associated == {str(number)} and run["created_at"] > ready)
     if not provenance:
         return "stop", "::warning::Cannot confirm the PR or ready transition for this run; check the current plan and admission, then rerun the failed screen gate if needed"

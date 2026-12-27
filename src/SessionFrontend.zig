@@ -983,11 +983,21 @@ const Click = union(enum) {
     tools,
 };
 
+fn submissionPresentation(self: *const Self, view: ?Submission.View) session_notice.Presentation {
+    return session_notice.presentation(self.reading.opening.owing(), self.app_consent.asking(), self.failures.original(view));
+}
+
 fn chromeClick(comptime click: Click) *const fn (*anyopaque, *vxfw.EventContext) anyerror!void {
     return struct {
         fn run(raw: *anyopaque, ctx: *vxfw.EventContext) !void {
             const self: *Self = @ptrCast(@alignCast(raw));
             if (self.presence != .here) return;
+            const original: ?[]const u8 = if (click == .recovery or click == .details) original: {
+                const view = self.submission.facts().view orelse return;
+                const action = self.submissionPresentation(view).action orelse return;
+                if (click == .recovery and click.recovery != action) return;
+                break :original self.chrome.recoveryFor(view, action) orelse return;
+            } else null;
             self.notice.update(.dismiss);
             switch (click) {
                 .action => |action| try self.perform(action),
@@ -1003,12 +1013,8 @@ fn chromeClick(comptime click: Click) *const fn (*anyopaque, *vxfw.EventContext)
                     try self.app_info.standaloneWidget().handleEvent(ctx, .{ .key_press = .{ .codepoint = vaxis.Key.enter } });
                 },
                 .tools => try self.edgePress(ctx, .tools),
-                .details => {
-                    try self.showSubmissionFailure();
-                    try self.app_hooks.root.focusInput(ctx);
-                },
-                .recovery => |drawn| if (self.heldOriginal()) |held| if (session_notice.key(held) == drawn) switch (drawn) {
-                    .retry => try self.perform(.recover),
+                .details, .recovery => switch (if (click == .details) session_notice.Key.status else click.recovery) {
+                    .retry => try self.performFor(.recover, original),
                     .discard => try self.clickCommand(ctx, "/discard"),
                     .status => {
                         try self.showSubmissionFailure();
@@ -1068,7 +1074,7 @@ fn admits(self: *const Self, message: bool) Input.Admits {
 }
 
 fn sendFacts(self: *const Self) session_keys.Facts.Send {
-    const held = self.heldOriginal();
+    const held = self.failures.original(self.submission.facts().view);
     return .{
         .command_active = !self.pending.admitsCommand() or self.inspection.running(),
         .upgrade = self.upgradeHeld(),
@@ -1095,7 +1101,7 @@ fn sayBusy(self: *Self, action: ?session_notice.Action, letter: bool) void {
         return;
     }
     if (refusal == .host) _ = self.hostFailure();
-    self.notice.update(.{ .post = if (refusal == .upgrade) session_upgrade.refusal(self.upgradePhase()) else session_notice.busy(.{ .refusal = refusal, .held = self.heldOriginal(), .action = action, .letter = letter }) });
+    self.notice.update(.{ .post = if (refusal == .upgrade) session_upgrade.refusal(self.upgradePhase()) else session_notice.busy(.{ .refusal = refusal, .held = self.failures.original(self.submission.facts().view), .action = action, .letter = letter }) });
 }
 
 pub fn titleName(self: *const Self) []const u8 {
@@ -1951,17 +1957,12 @@ fn drawAt(self: *Self, ctx: vxfw.DrawContext, now_ms: u64, awake_ns: @FieldType(
     const failure = style.of(caps, .{ .colour = .failure });
     self.app_screen.style = normal;
     self.app_preview.present(.{ .caps = caps, .document = screen.shownPage(), .colour = self.screen.colour });
-    const original_presentation = session_notice.presentation(self.reading.opening.owing(), self.app_consent.asking(), self.heldOriginal());
+    const submitted = self.submission.facts();
+    const original_presentation = self.submissionPresentation(submitted.view);
     const message_note = original_presentation.note;
     const at_latest = screen.view == .feed and screen.anchor.following();
-    const presentation = self.submission.facts().queueView(self.queue.facts(), at_latest);
-    const held_preview = presentation.held;
-    const local_preview = held_preview and at_latest;
-    const queued_note: ?Say = if (message_note) |note| note: {
-        if (local_preview) break :note null;
-        if (screen.view == .feed and screen.feed.drawsNote(self.submission.facts().message_key.?)) break :note null;
-        break :note if (self.submission.facts().pendingNote()) note else null;
-    } else null;
+    const presentation = submitted.queueView(self.queue.facts(), at_latest);
+    const local_preview = presentation.held and at_latest;
     self.app_document.present(.{ .caps = caps, .document = screen.shownPage(), .colour = self.screen.colour });
     self.app_body.shown = if (screen.view != .feed) self.app_document.widget() else self.app_content.widget();
     const menu_source: slash_menu.Source = if (!self.app_consent.asking()) self.menuSource() else .none;
@@ -2003,7 +2004,7 @@ fn drawAt(self: *Self, ctx: vxfw.DrawContext, now_ms: u64, awake_ns: @FieldType(
         if (self.submission.message()) |message| {
             line.* = queued_line.local(message.text, message.has_image);
         } else {
-            line.* = self.submission.facts().retainedPreview().?;
+            line.* = submitted.retainedPreview().?;
         }
         break :preview .{ .line = line.slice(), .count = 1 };
     } else null;
@@ -2013,7 +2014,7 @@ fn drawAt(self: *Self, ctx: vxfw.DrawContext, now_ms: u64, awake_ns: @FieldType(
         .thumbnails = .{ .userdata = self, .at = thumbnailAt },
         .diagrams = self.app_hooks.diagrams,
         .welcome = !unavailable and (self.prospective != null or (self.line.empty() and self.line.firstMessage() == null)) and self.submission.message() == null,
-        .message_note = if (message_note) |note| .{ .key = self.submission.facts().message_key.?, .say = note } else null,
+        .message_note = if (message_note) |note| .{ .key = submitted.message_key.?, .say = note } else null,
         .tail = chrome.activityWidget(),
         .retry = if (self.canSubmitRetry()) self.live.work.retry() else null,
         .colour = self.screen.colour,
@@ -2021,6 +2022,7 @@ fn drawAt(self: *Self, ctx: vxfw.DrawContext, now_ms: u64, awake_ns: @FieldType(
         .draft_revision = self.input.revision,
     });
     const send = session_chrome.send(original_presentation.status, original_presentation.in_flight);
+    const local_notice = self.notice.current(now_ms);
     var chrome_view: SessionChrome.View = .{
         .caps = caps,
         .footer_focus = self.app_hooks.root.input().mainField(),
@@ -2043,14 +2045,15 @@ fn drawAt(self: *Self, ctx: vxfw.DrawContext, now_ms: u64, awake_ns: @FieldType(
         .browsing = browsing,
         .new_entries = self.unseen.rows(),
         .needs = send.needs,
-        .needs_key = original_presentation.action_words,
-        .recovery = original_presentation.action,
+        .recovery = if (original_presentation.action) |action| .{
+            .original = submitted.view.?,
+            .action = action,
+        } else null,
         .progress = if (self.upgradePhase() == .reobserving) Say.quiet(session_upgrade.rereading) else send.progress,
         .stoppable = said.stoppable,
         .details = original_presentation.details,
-        .repair_details = original_presentation.repair_details,
         .facts = .{ .current = self.footerFacts(), .archive = self.line.archive() },
-        .notice = self.notice.current(now_ms) orelse queued_note orelse said.notice orelse if (screen.view == .feed and self.app_content.labelsError()) Say.quiet("Copy error details") else if (unavailable) reader_policy.unavailable(.fill, .other).say else null,
+        .notice = if (original_presentation.decision_pending) null else local_notice orelse said.notice orelse if (screen.view == .feed and self.app_content.labelsError()) Say.quiet("Copy error details") else if (unavailable) reader_policy.unavailable(.fill, .other).say else null,
         .info_footer = if (self.panel.shown()) self.app_info.footerWidget() else null,
 
         .open = self.edgeShown(),
@@ -2069,13 +2072,18 @@ fn drawAt(self: *Self, ctx: vxfw.DrawContext, now_ms: u64, awake_ns: @FieldType(
     chrome.place(&self.app_screen, &self.app_input, chrome_view);
     self.app_screen.host = if (self.app_hooks.host) |host| host.notice(host.context) else null;
     var surface = try self.drawScreen(ctx);
-    if (held_preview and message_note != null and screen.view == .feed and (!local_preview or !chrome.noteVisible() or browsing)) {
-        if (self.heldOriginal()) |original| if (session_notice.key(original) != null) {
-            chrome_view.notice_priority = .recovery;
-            chrome_view.notice = Say.quiet(session_notice.presentation(false, false, original).recovery_notice);
-            chrome.place(&self.app_screen, &self.app_input, chrome_view);
-            surface = try self.drawScreen(ctx);
-        };
+    if (message_note) |note| recovery: {
+        const offer = &chrome_view.recovery.?;
+        if (chrome.noteVisible() or self.app_content.showsMessageAction(offer.action)) break :recovery;
+        const queued = submitted.queuedNotePhase();
+        if (queued != null and local_notice == null and (screen.view != .feed or queued != .local)) {
+            offer.placement = .queued;
+            chrome_view.notice = note;
+        } else if (screen.view == .feed and queued != .represented) {
+            offer.placement = .promoted;
+        } else break :recovery;
+        chrome.place(&self.app_screen, &self.app_input, chrome_view);
+        surface = try self.drawScreen(ctx);
     }
     try self.menu.remember(self.init.gpa, menu_source);
     if (screen.view == .feed) self.app_content.findOnScreen(surface);
@@ -4183,6 +4191,10 @@ fn editorOutcome(self: *Self, outcome: keymap.Outcome(ConversationAction), facts
 }
 
 fn perform(self: *Self, action: ConversationAction) !void {
+    return self.performFor(action, null);
+}
+
+fn performFor(self: *Self, action: ConversationAction, original: ?[]const u8) !void {
     switch (session_action.plan(action, self.actionFacts())) {
         .run => {},
         .refused => |said| return self.notice.update(.{ .post = said }),
@@ -4206,7 +4218,7 @@ fn perform(self: *Self, action: ConversationAction) !void {
         .new_chat => try self.newChat(),
         .latest, .close => unreachable,
         .detach => _ = try self.requestLeave(null, .detach, null),
-        .recover => try self.recover(null),
+        .recover => try self.recover(original),
         .stop => if (self.reading.opening.owing()) {
             self.notice.update(.{ .post = Say.quiet("Session is opening.") });
         } else try self.converse(.{ .stop = self.live.work.stoppable() }),
@@ -4501,11 +4513,6 @@ fn observeFeed(self: *Self) void {
 
 fn observeFeedAt(self: *Self, now_ns: @FieldType(FeedPolicy.State, "now_ns")) void {
     self.reading.fills = self.reading.fills.observe(self.feedStateAt(now_ns));
-}
-
-fn heldOriginal(self: *const Self) ?session_notice.Held {
-    const submission = self.submission.facts().view orelse return null;
-    return .{ .kind = submission.kind, .state = submission.state, .failure = if (self.heldFailure()) |failure| failure.bar else null };
 }
 
 fn runLine(self: *Self, ctx: *vxfw.EventContext) !void {
@@ -6379,6 +6386,7 @@ const HeldFrontend = struct {
     }
 
     fn clickDetails(held: *HeldFrontend) !void {
+        _ = try held.draw();
         var ctx = held.context();
         try chromeClick(.details)(&held.self, &ctx);
     }
@@ -9707,6 +9715,129 @@ test "SessionFrontend attached rejection keeps its code until discard past a key
     for (changed_state) |line| try std.testing.expect(std.mem.indexOf(u8, line, "message_too_long") == null);
 }
 
+fn clickFooterWord(ctx: *vxfw.EventContext, frame: vxfw.Surface, word: []const u8, row: u16) !void {
+    const at = screenTextPoint(frame, word, 0, 0) orelse return error.MissingRecoveryAction;
+    try std.testing.expectEqual(@as(i16, @intCast(row)), at.row);
+    for ([_]vaxis.Mouse.Type{ .press, .release }) |kind| {
+        try @import("testing/app_events.zig").mouse(ctx, frame, .{ .row = at.row, .col = at.col, .button = .left, .type = kind, .mods = .{} });
+    }
+}
+
+test "SessionFrontend footer recovery acts on the Message whose note is outside the viewport" {
+    for ([_]enum { browsing, short, queued }{ .browsing, .short, .queued }) |mode| for ([_]Submission.State{ .unconfirmed, .rejected, .not_started }) |state| {
+        errdefer std.debug.print("{s} {s}\n", .{ @tagName(mode), @tagName(state) });
+        const held = try HeldFrontend.createWithDrafts("k7m2qx", null);
+        defer held.destroy();
+        const self = &held.self;
+        self.files.details = try held.tmp.dir.createFile(std.testing.io, "details", .{ .read = true });
+        defer self.files.details.close(std.testing.io);
+        self.submission.core.intent = .{ .message = self.input.submitText("original input") };
+        self.submission.core.key = @splat('K');
+        self.submission.core.progress.state = state;
+        if (state == .not_started) try self.presentAdmission(.{ .failed = .{ .err = error.EnvironmentTooLarge } });
+        switch (mode) {
+            .browsing => {
+                try seedFeed(held.screen, "earlier\n" ++ @as([48]u8, @splat(10)) ++ "earlier\n");
+                held.screen.anchor.apply(.{ .pin = .{ .key = .{ .position = 1 } } });
+            },
+            .queued => {
+                const key = self.submission.core.key;
+                self.submission.core.queue.message = .{ .key = key, .before_newest = null, .phase = .represented, .watched = .{ .key = key, .admission = 7, .position = 10, .state = .queued, .end = 10 }, .preview = queued_line.local("original input", false) };
+            },
+            .short => {
+                held.size = .{ .width = 20, .height = 5 };
+                _ = self.input.typed("\x1b[200~a\nb\nc\nd\ne\nf\x1b[201~");
+            },
+        }
+        const word = switch (state) {
+            .unconfirmed => keymap.retry_hint,
+            .rejected => "/discard",
+            .not_started => "details",
+            .submitting => unreachable,
+        };
+        var ctx = held.context();
+        try clickFooterWord(&ctx, try held.draw(), word, held.size.height.? - 1);
+        try std.testing.expect(!self.panel.shown());
+        _ = try self.submission.advance();
+        try std.testing.expectEqual(state == .unconfirmed, self.submission.facts().running);
+        try std.testing.expectEqual(state == .rejected, !self.input.lent());
+        try std.testing.expectEqual(state == .not_started, self.screen.view == .details);
+    };
+}
+
+test "SessionFrontend footer recovery keeps an unconfirmed Decision ahead of local and overview notices" {
+    for ([_]u16{ 46, 140 }) |width| for ([_]bool{ true, false }) |local| for ([_]bool{ true, false }) |overview| {
+        var fixture: ChromeFixture = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        const self = fixture.self;
+        self.submission.core.intent = .{ .decision = .{ .action = 19, .choice = .allow_once } };
+        self.submission.core.key = @splat('K');
+        self.submission.core.progress.state = .unconfirmed;
+        ChromeFixture.overview_says = if (overview) Say.quiet("Overview notice") else null;
+        defer ChromeFixture.overview_says = null;
+        self.notice.update(.{ .show = .{ .say = Say.quiet("Copied 3 lines"), .now_ms = ChromeFixture.now() - @as(u64, if (local) 0 else session_chrome.notice_ms) } });
+        const rows = try fixture.rowsAtWidth(width);
+        try std.testing.expectEqualStrings("! Decision not confirmed", rows[23]);
+        try std.testing.expect(std.mem.endsWith(u8, rows[22], keymap.retry_hint ++ " original ─╯"));
+        const arena = fixture.arena.allocator();
+        const frame = try fixture.widget.draw(.{ .arena = arena, .cell_arena = arena, .min = .{}, .max = .{ .width = width, .height = 24 }, .cell_size = .{} });
+        try clickFooterWord(&fixture.ctx, frame, keymap.retry_hint, 22);
+        _ = try self.submission.advance();
+        defer _ = self.submission.join();
+        try std.testing.expect(self.submission.facts().running);
+    };
+}
+
+test "SessionFrontend footer recovery never discards a replacement with an identical label" {
+    for ([_]bool{ false, true }) |redraw| {
+        const held = try HeldFrontend.create();
+        defer held.destroy();
+        const self = &held.self;
+        self.submission.core.intent = .{ .decision = .{ .action = 19, .choice = .deny } };
+        self.submission.core.key = @splat('K');
+        self.submission.core.progress.state = .rejected;
+        const frame = try held.draw();
+        const at = screenTextPoint(frame, "/discard", 0, 0) orelse return error.MissingRecoveryAction;
+        var ctx = held.context();
+        const mouse = @import("testing/app_events.zig").mouse;
+        try mouse(&ctx, frame, .{ .row = at.row, .col = at.col, .button = .left, .type = .press, .mods = .{} });
+        _ = try self.submission.send(.discard);
+        self.submission.core.intent = .{ .decision = .{ .action = 20, .choice = .deny } };
+        self.submission.core.key = @splat('L');
+        self.submission.core.progress.state = .rejected;
+        try mouse(&ctx, if (redraw) try held.draw() else frame, .{ .row = at.row, .col = at.col, .button = .left, .type = .release, .mods = .{} });
+        try std.testing.expect(self.submission.facts().view != null);
+        try clickFooterWord(&ctx, try held.draw(), "/discard", held.size.height.? - 2);
+        try std.testing.expect(self.submission.facts().view == null);
+    }
+}
+
+test "SessionFrontend footer recovery ignores details pressed before the repair action changed" {
+    for ([_]bool{ false, true }) |redraw| {
+        const held = try HeldFrontend.create();
+        defer held.destroy();
+        const self = &held.self;
+        self.files.details = try held.tmp.dir.createFile(std.testing.io, "details", .{ .read = true });
+        defer self.files.details.close(std.testing.io);
+        self.submission.core.intent = .{ .message = self.input.submitText("original input") };
+        self.submission.core.key = @splat('K');
+        self.submission.core.progress.state = .not_started;
+        try self.presentAdmission(.{ .failed = .{ .err = error.EnvironmentTooLarge } });
+        const frame = try held.draw();
+        const at = FeedView.originIn(frame, self.chrome.details.widget(), 0, 0) orelse return error.MissingRecoveryAction;
+        var ctx = held.context();
+        const mouse = @import("testing/app_events.zig").mouse;
+        try mouse(&ctx, frame, .{ .row = @intCast(at.row), .col = @intCast(at.col), .button = .left, .type = .press, .mods = .{} });
+        self.failures.release();
+        try mouse(&ctx, if (redraw) try held.draw() else frame, .{ .row = @intCast(at.row), .col = @intCast(at.col), .button = .left, .type = .release, .mods = .{} });
+        try std.testing.expectEqual(Screen.ViewKind.feed, self.screen.view);
+        try std.testing.expect(!self.panel.shown());
+        try held.clickDetails();
+        try std.testing.expectEqual(Screen.ViewKind.details, self.screen.view);
+    }
+}
+
 test "SessionFrontend recovery chip does only what it drew when the held Decision changes before the click" {
     var fixture: ChromeFixture = undefined;
     try fixture.init();
@@ -10592,7 +10723,7 @@ test "SessionFrontend an unconfirmed send's note shows once, under its row while
         self.submission.core.queue.message = .{ .key = key, .before_newest = null, .watched = .{ .key = key, .admission = 7, .position = 10, .state = .queued, .end = 10 } };
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, try fixture.held.shown(), "Not confirmed"));
         try fixture.page(.scan, &.{.{ .key = 10, .text = "waiting original\n", .message_key = key }}, false, true);
-        try std.testing.expect(self.submission.facts().pendingNote());
+        try std.testing.expect(self.submission.facts().queuedNotePhase() != null);
         if (evicted) self.screen.feed.trim(0, self.screen.feed.count);
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, try fixture.held.shown(), "Not confirmed"));
     }
@@ -10880,7 +11011,7 @@ fn constrainedQueueRecovery() !void {
         const arena = fixture.arena.allocator();
         const surface = try fixture.widget.draw(.{ .arena = arena, .cell_arena = arena, .min = .{}, .max = .{ .width = 20, .height = 8 }, .cell_size = .{} });
         const action = if (state == .rejected) "/discard" else "ctrl+r retries";
-        if (!self.chrome.noteVisible()) try say_text.expect(action, self.chrome.status.bar.notice.?);
+        if (!self.chrome.noteVisible()) try std.testing.expectEqualStrings(action, self.chrome.status.key.label);
         var screen: vaxis.Screen = try .init(arena, .{ .rows = 8, .cols = 20, .x_pixel = 0, .y_pixel = 0 });
         const window: vaxis.Window = .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = 20, .height = 8, .screen = &screen };
         try surface.render(window, self.app_input.composer.widget());
@@ -11042,29 +11173,76 @@ fn keyedAcceptedHandoff() !void {
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, shown, "accepted keyed original"));
 }
 
+test "SessionFrontend a wrapped Message action appears once even when its last admission still says queued" {
+    const fixture = try FeedFixture.create();
+    defer fixture.destroy();
+    const held = fixture.held;
+    const self = &held.self;
+    const key: [36]u8 = @splat('K');
+    self.submission.core.intent = .{ .message = self.input.submitText("keyed original") };
+    self.submission.core.key = key;
+    self.submission.core.progress.state = .unconfirmed;
+    self.submission.core.queue.message = .{ .key = key, .before_newest = null, .watched = .{ .key = key, .admission = 7, .position = 10, .state = .queued, .end = 10 } };
+    try fixture.page(.opening, &.{
+        .{ .key = 10, .text = "keyed original\n", .message_key = key },
+        .{ .key = 11, .text = "later reply\n" ++ @as([10]u8, @splat(10)) },
+    }, true, true);
+    held.screen.anchor.apply(.{ .pin = .{ .key = .{ .position = 10 } } });
+    self.notice.update(.{ .show = .{ .say = Say.quiet("Copied"), .now_ms = self.nowMs() } });
+    for ([_]u16{ 7, 6, 5, 6, 7 }) |height| {
+        held.size = .{ .width = 23, .height = height };
+        const shown = try held.shown();
+        errdefer std.debug.print("{s}\n", .{shown});
+        try std.testing.expect(std.mem.indexOf(u8, shown, "keyed original") != null);
+        try std.testing.expect(std.mem.indexOf(u8, shown, "Not confirmed") != null);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, shown, keymap.retry_hint));
+        try std.testing.expectEqual(height == 5, std.mem.indexOf(u8, firstRows(shown, height - 1), keymap.retry_hint) == null);
+    }
+}
+
 fn uncertainAppliedHandoff() !void {
     const fixture = try FeedFixture.create();
     defer fixture.destroy();
-    const self = &fixture.held.self;
+    const held = fixture.held;
+    const self = &held.self;
+    const key: [36]u8 = @splat('K');
     const original = self.input.submitText("keyed original");
     self.submission.core.intent = .{ .message = original };
-    self.submission.core.key = @splat('K');
+    self.submission.core.key = key;
     self.submission.core.progress.state = .unconfirmed;
     self.submission.core.progress.update(.published);
     defer {
         self.submission.core.intent = null;
         self.input.release(original) catch unreachable;
     }
-    try fixture.page(.opening, &.{.{ .key = 10, .text = "keyed original\n", .message_key = @splat('K') }}, true, true);
+    try fixture.page(.opening, &.{
+        .{ .key = 9, .text = "earlier history\n" ++ @as([32]u8, @splat(10)) ++ "earlier reply\n" },
+        .{ .key = 10, .text = "keyed original\n", .message_key = key },
+    }, true, true);
     try std.testing.expect(!self.submission.facts().queueView(null, true).held);
     try std.testing.expect(self.submission.facts().view != null);
-    const shown = try fixture.held.shown();
+    const shown = try held.shown();
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, shown, "keyed original"));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, shown, "Not confirmed · ctrl+r retries original"));
+    try held.keys("\x1b[5~");
+    const away = try held.draw();
+    try std.testing.expect(std.mem.indexOf(u8, try held.rendered(away), "keyed original") == null);
+    var ctx = held.context();
+    try clickFooterWord(&ctx, away, keymap.retry_hint, held.size.height.? - 1);
+    try std.testing.expect(!self.panel.shown());
+    self.submission.directory = try std.fmt.allocPrint(held.arena.allocator(), "{s}/feed-page", .{self.directory});
+    _ = try self.submission.advance();
+    try std.testing.expect(self.submission.join() == .failed);
+    try std.testing.expectEqual(key, self.submission.facts().view.?.key);
+    try held.keys("\x1b[6~");
+    const returned = try held.shown();
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, returned, "Not confirmed · ctrl+r retries original"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, returned, keymap.retry_hint));
     self.screen.feed.trim(self.screen.feed.count, 0);
     self.screen.feed.at_end = true;
-    const evicted = try fixture.held.shown();
+    const evicted = try held.shown();
     try std.testing.expect(std.mem.indexOf(u8, evicted, "keyed original") == null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, evicted, keymap.retry_hint));
     try std.testing.expectEqualStrings("keyed original", try self.input.message(original));
 }
 
@@ -12932,10 +13110,7 @@ test "repair details rewrite from byte zero on first repeated and changed held f
                 errdefer std.debug.print("repair entry={s}, key={c}, page_bytes={d}, opening={d}\n", .{ @tagName(entry), case.key, case.body.len, opening });
                 switch (entry) {
                     .owner => try self.showSubmissionFailure(),
-                    .details_control => {
-                        var ctx = held.context();
-                        try chromeClick(.details)(self, &ctx);
-                    },
+                    .details_control => try held.clickDetails(),
                 }
                 try std.testing.expectEqual(@as(u64, expected.len), (try self.files.details.stat(std.testing.io)).size);
                 try std.testing.expectEqual(expected.len, try self.files.details.readPositionalAll(std.testing.io, bytes, 0));
@@ -12983,10 +13158,7 @@ test "repair details own their page identity and one Escape returns without inhe
             }
             switch (entry) {
                 .owner => try self.showSubmissionFailure(),
-                .details_control => {
-                    var ctx = held.context();
-                    try chromeClick(.details)(self, &ctx);
-                },
+                .details_control => try held.clickDetails(),
             }
             try std.testing.expectEqualDeep(read_kind, self.inspection.kind());
             try std.testing.expect(self.requestList() == null);

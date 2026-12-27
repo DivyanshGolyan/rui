@@ -183,8 +183,9 @@ def missing_assistant_entries():
                 f.stop_host_cleanly(process)
                 process = None
                 with sqlite3.connect(store / "rui.sqlite3") as database:
-                    rows = database.execute("SELECT session_position,source_operation_id,source_item_ordinal,turn_id,content_id "
-                        "FROM conversation_entry WHERE entry_kind=3 ORDER BY session_position").fetchall()
+                    rows = database.execute("SELECT e.session_position,e.source_operation_id,e.source_item_ordinal,e.turn_id,i.message_content_id "
+                        "FROM conversation_entry e JOIN model_output_item i ON i.operation_id=e.source_operation_id "
+                        "AND i.item_ordinal=e.source_item_ordinal WHERE e.entry_kind=3 ORDER BY e.session_position").fetchall()
                     assert len(rows) == 6 and rows[0][4] == rows[3][4], rows
                     target = rows[2] if fault == "final" else rows[0]
                     if fault == "cross-operation":
