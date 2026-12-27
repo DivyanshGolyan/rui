@@ -128,13 +128,13 @@ class ImportArchitectureTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = self.store_tree(directory, {
                 "build.zig": 'b.path("src/module.zig");',
-                "src/leaf.zig": 'test "leaf" {}',
+                "src/leaf.zig": 'pub const size = 1; test "leaf" {}',
             })
             module = root / "src/module.zig"
             declarations = ('const lazy = @import("leaf.zig");\n'
                             'const S = struct { lazy: usize = 1, other: usize = 2 };\n')
             for body in ("const s = S{}; _ = s.other;", "const s = S{}; _ = s.lazy;",
-                         "_ = S{ .lazy = 7 };", "_ = .lazy;",
+                         "_ = S{ .lazy = 7 };", "_ = .lazy;", "const E = enum { lazy }; _ = E.lazy;",
                          "const T = struct { lazy: u8 = 0 }; _ = T{};", "lazy: { break :lazy; }"):
                 with self.subTest(body=body):
                     source = declarations + 'test "root" { ' + body + ' }'
@@ -142,9 +142,10 @@ class ImportArchitectureTest(unittest.TestCase):
                     self.assertEqual(production_imports(source), {"leaf.zig"})
                     with self.assertRaisesRegex(ValueError, r"\n  src/leaf\.zig$"):
                         tests_reached(root, (), ("src/module.zig",))
-            for expression in ("lazy", '@"lazy"', "@This().lazy"):
-                with self.subTest(expression=expression):
-                    module.write_text('test { _ = ' + expression + '; }\n' + declarations)
+            for body in ("_ = lazy;", '_ = @"lazy";', "_ = @This().lazy;",
+                         "const ptr: *const lazy = undefined; _ = ptr;", "const a = [_]u8{0}; _ = a[0..lazy.size];"):
+                with self.subTest(body=body):
+                    module.write_text('test { ' + body + ' }\n' + declarations)
                     tests_reached(root, (), ("src/module.zig",))
 
     def test_same_named_imports_belong_to_their_containers(self):
@@ -156,11 +157,13 @@ class ImportArchitectureTest(unittest.TestCase):
             })
             module = root / "src/module.zig"
             declarations = ('const A = struct { pub const deep = @import("a.zig"); };\n'
-                            'const B = struct { pub const deep = @import("b.zig"); };\n')
+                            'const B = union(enum) { value: u8, pub const deep = @import("b.zig"); };\n')
             for body, missing in (
                     ("_ = A.deep;", ["src/b.zig"]),
                     ("_ = B.deep;", ["src/a.zig"]),
                     ("const Alias = A; _ = Alias.deep;", ["src/b.zig"]),
+                    ("const C = struct { pub const A = B; }; _ = C.A.deep;", ["src/a.zig"]),
+                    ("{ const T = A; _ = T.deep; } { const T = B; _ = T; }", ["src/b.zig"]),
                     ("const deep = 1; _ = deep;", ["src/a.zig", "src/b.zig"]),
                     ("const n: ?u8 = 1; if (n) |deep| { _ = deep; }", ["src/a.zig", "src/b.zig"])):
                 with self.subTest(body=body):
