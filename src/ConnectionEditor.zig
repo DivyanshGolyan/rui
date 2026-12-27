@@ -412,7 +412,8 @@ fn replaceForm(self: *Self, form: form_core.State) void {
 }
 
 fn perform(self: *Self, action: Submission) !void {
-    if ((action == .check or action == .find) and self.form.check.running()) return;
+    if (action == .check and self.form.check.running()) return;
+    if (action == .find and !form_core.Check.canFind(&self.form)) return;
     if (self.form.blank()) |at| {
         self.panel.place(at);
         self.issue = "Enter a model name, such as claude-*";
