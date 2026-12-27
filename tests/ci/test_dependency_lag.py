@@ -160,6 +160,11 @@ class VersionTest(unittest.TestCase):
         self.assertIsNone(numbers("v2.0.0-Beta"))
         self.assertIsNone(numbers("nightly"))
 
+    def test_an_unsupported_pin_is_an_error_even_without_candidates(self):
+        for current in ("openssl-3.6.5-alpha1", "v²", "nightly"):
+            with self.subTest(current=current), self.assertRaises(ValueError):
+                newest("openssl", current, [])
+
     def test_newest_domain(self):
         cases = [
             ("nghttp2", "v1.70.0", ["v1.71.0", "v1.71.0-rc1", "v1.69.0"], "v1.71.0"),
@@ -255,6 +260,39 @@ class RunTest(unittest.TestCase):
         github = self.behind_fake(issues=[{"number": 5, "body": "x", "pull_request": {}}])
         run_quietly(github, "o/r", SMALL, SQLITE_OK, TODAY)
         self.assertEqual([write[0] for write in github.writes], ["POST"])
+
+    def test_unsupported_pins_preserve_other_updates_and_source_errors_in_either_field_order(self):
+        unavailable = fetch_from({"https://sqlite.org/download.html": OSError("offline")})
+        for current in ("v1.72.0-rc1", "v²", "nightly"):
+            url = f'.url = "https://github.com/nghttp2/nghttp2/releases/download/{current}/src"'
+            for fields in (url + ', .hash = "x"', '.hash = "x", ' + url):
+                with self.subTest(fields=fields):
+                    manifest = ('.{ .dependencies = .{ .nghttp2 = .{ ' + fields + ' },'
+                                ' .openssl = .{ .url = "https://github.com/openssl/openssl/releases/download/openssl-3.6.5/src" },'
+                                ' .sqlite = .{ .url = "https://www.sqlite.org/2026/sqlite-amalgamation-3530400.zip" } } }')
+                    github = self.behind_fake()
+                    code, out = run_quietly(github, "o/r", manifest, unavailable, TODAY)
+                    self.assertEqual(code, 0)
+                    self.assertIn("::warning::nghttp2:", out)
+                    self.assertIn("::warning::sqlite: offline", out)
+                    self.assertNotIn("every upstream check failed", out)
+                    report = github.issues[0]["body"]
+                    self.assertIn("Could not check: nghttp2", report)
+                    self.assertIn("Could not check: sqlite (offline)", report)
+                    self.assertIn("| openssl | openssl-3.6.5 | [openssl-3.6.6]", report)
+                    self.assertNotIn("| nghttp2 |", report)
+
+    def test_unsupported_candidates_leave_the_stable_update_and_other_source_errors_visible(self):
+        for candidate in ("v²", "v2.0.0-rc1", "nightly"):
+            with self.subTest(candidate=candidate):
+                github = FakeGitHub(releases={"nghttp2/nghttp2": [candidate, "v1.72.0"]},
+                                    failing={"repos/openssl/openssl/releases"})
+                code, out = run_quietly(github, "o/r", SMALL, SQLITE_OK, TODAY)
+                self.assertEqual(code, 0)
+                self.assertNotIn("::warning::nghttp2", out)
+                report = github.issues[0]["body"]
+                self.assertIn("| nghttp2 | v1.71.0 | [v1.72.0]", report)
+                self.assertIn("Could not check: openssl (HTTP 502: bad gateway)", report)
 
     def test_one_failing_source_is_listed_and_run_still_succeeds(self):
         github = self.behind_fake(failing={"repos/nghttp2/nghttp2/releases"})
