@@ -259,3 +259,15 @@ pub fn issue(err: anyerror) []const u8 {
         else => "Could not prepare this server. Try again.",
     };
 }
+
+test "MCP panel rejects invalid byte objects even when a reply allows extra fields" {
+    for ([_][]const u8{ "{\"hex\":{}}", "{\"hex\":[50,102]}", "{\"hex\":\"2f\",\"other\":0}", "[47]" }) |cwd| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const input = try std.fmt.allocPrint(a, "{{\"command\":\"helper\",\"cwd\":{s}}}", .{cwd});
+        if (std.json.parseFromSliceLeaky(Stdio, a, input, .{ .ignore_unknown_fields = true })) |_| {
+            return error.TestUnexpectedResult;
+        } else |err| if (err == error.OutOfMemory) return err;
+    }
+}

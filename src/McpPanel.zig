@@ -723,6 +723,8 @@ test "MCP panel opens tools and preserves byte directories while editing stdio s
     const Case = struct { path: ?[]const u8, shown: []const u8, edit: []const u8 = "", want: ?[]const u8 };
     for ([_]Case{
         .{ .path = "/tmp/x", .shown = "/tmp/x", .edit = "-new", .want = "\"/tmp/x-new\"" },
+        .{ .path = "/tmp/{x}  ", .shown = "/tmp/{x}", .want = "\"/tmp/{x}  \"" },
+        .{ .path = null, .shown = "Host directory", .edit = "  {\"hex\":\"2fff\"}  ", .want = "{\"hex\":\"2fff\"}" },
         .{ .path = null, .shown = "Host directory", .edit = "/tmp/{x}", .want = "\"/tmp/{x}\"" },
         .{ .path = "/tmp/\xff", .shown = "2f746d702fff", .want = "{\"hex\":\"2f746d702fff\"}" },
         .{ .path = "/tmp/\xff", .shown = "2f746d702fff", .edit = "\x15/tmp/y", .want = "\"/tmp/y\"" },
@@ -746,21 +748,36 @@ test "MCP panel opens tools and preserves byte directories while editing stdio s
     }
 }
 
-test "MCP panel retains an incomplete directory and sends only the corrected stdio edit" {
-    var drive: Driver = .{ .width = 75 };
-    defer drive.deinit();
-    try drive.openStdio("/tmp/\xff");
-    try drive.keys("\t\t\t\r");
-    const before = drive.requests;
+test "MCP panel retains invalid directories and sends only the corrected stdio edit" {
     const partial = "{\"hex\":\"2f746d702ffe\"";
-    try drive.keys("-new\t\t\x15" ++ partial ++ "\t\t\r");
-    try std.testing.expectEqual(before, drive.requests);
-    try drive.expectText("hex bytes");
-    try drive.expectText("helper-new");
-    try drive.expectText(partial);
-    try drive.keys("\x1b[A\x1b[A}\t\t\r");
-    try std.testing.expectEqual(before + 1, drive.requests);
-    try drive.expectStdioUpdate("helper-new", partial ++ "}");
+    const corrected = partial ++ "}";
+    const Case = struct { draft: []const u8, fix: []const u8 = "\x15" ++ corrected };
+    for ([_]Case{
+        .{ .draft = partial, .fix = "}" },
+        .{ .draft = "  " ++ partial, .fix = "}" },
+        .{ .draft = "{\"hex\":{\"hex\":\"2f\"}}" },
+        .{ .draft = "{\"hex\":[50,102]}" },
+        .{ .draft = "{\"hex\":\"2f\",\"other\":0}" },
+        .{ .draft = "{\"hex\":\"2f\",\"hex\":\"2fff\"}" },
+    }) |case| {
+        var drive: Driver = .{ .width = 75 };
+        defer drive.deinit();
+        try drive.openStdio("/tmp/\xff");
+        try drive.keys("\t\t\t\r");
+        const before = drive.requests;
+        try drive.keys("-new\t\t\x15\x1b[200~");
+        try drive.keys(case.draft);
+        try drive.keys("\x1b[201~\t\t\r");
+        try std.testing.expectEqual(before, drive.requests);
+        try drive.expectText("hex bytes");
+        try drive.expectText("helper-new");
+        try drive.expectText(case.draft);
+        try drive.keys("\x1b[A\x1b[A");
+        try drive.keys(case.fix);
+        try drive.keys("\t\t\r");
+        try std.testing.expectEqual(before + 1, drive.requests);
+        try drive.expectStdioUpdate("helper-new", corrected);
+    }
 }
 
 test "MCP panel edits the selected server, retains timeout and requires a replacement for redacted credentials" {
