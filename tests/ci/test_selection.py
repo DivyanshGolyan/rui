@@ -476,12 +476,13 @@ class RuleMatchTest(unittest.TestCase):
 class BuildModuleTest(unittest.TestCase):
 
     def test_ci_producer_changes_compile_and_execute_its_integration_products(self):
-        for path in ("tests/ci/build_artifact.py", "tests/ci/cache_snapshot.py"):
+        for path in ("tests/ci/build_artifact.py", "tests/ci/cache_snapshot.py", "tests/ci/tree_inventory.py"):
             result = select([path], "review", AVAILABLE)
             for platform in ("targets", "native_targets"):
                 with self.subTest(path=path, platform=platform):
                     self.assertTrue({"check-full", "admission-debug-integration", "test-full"}
                                     <= set(result[platform]))
+            self.assertEqual(result["fast_targets"], ["test-logic"], path)
             self.assertFalse(result["typecheck_macos"])
 
     def test_every_build_module_is_mapped(self):
