@@ -4248,7 +4248,7 @@ test "model admission sets aside the Session whose history floor cannot be chose
             }
             switch (missing) {
                 .conversation_entry => try store_testing.handDelete(&storage, "DELETE FROM conversation_entry WHERE session_ref=?1", .{session.slice()}),
-                .content => try store_testing.handDelete(&storage, "DELETE FROM content WHERE content_id IN (SELECT content_id FROM " ++ store_testing.served_entries ++ " WHERE session_ref=?1)", .{session.slice()}),
+                .content => try store_testing.handDelete(&storage, "DELETE FROM content WHERE content_id IN (" ++ store_testing.served_content.ids ++ " WHERE e.session_ref=?1)", .{session.slice()}),
                 .model_call => try store_testing.handDelete(&storage, "DELETE FROM model_call WHERE session_ref=?1", .{session.slice()}),
             }
             storage.testingLane().hand_edits.left(store_testing.engineOf(storage.testingLane()).totalChanges());

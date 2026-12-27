@@ -31,8 +31,11 @@ const AttemptBinding = store_core.AttemptBinding;
 const OutputItemKind = historical_domain.OutputItemKind;
 const ValidatedOutput = model_settlement_domain.ValidatedOutput;
 
-pub const served_entries = "(SELECT entry.session_ref,entry.entry_kind," ++ @import("domain/content.zig").entryContentSql("entry", "item") ++ " AS content_id FROM conversation_entry entry " ++
-    "LEFT JOIN model_output_item item ON item.operation_id=entry.source_operation_id AND item.item_ordinal=entry.source_item_ordinal) e";
+pub const served_content = struct {
+    pub const id = @import("domain/content.zig").entryContentSql("e", "item");
+    pub const entries = "conversation_entry e LEFT JOIN model_output_item item ON item.operation_id=e.source_operation_id AND item.item_ordinal=e.source_item_ordinal";
+    pub const ids = "SELECT " ++ id ++ " FROM " ++ entries;
+};
 
 pub const session_changes: []const u8 = blk: {
     const settings = @import("../session_settings.zig");

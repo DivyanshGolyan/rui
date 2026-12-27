@@ -373,9 +373,9 @@ test "the full report reads Conversation entries other than Messages whose conte
             const before = try testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1024 * 1024, .full);
             defer std.testing.allocator.free(before);
             const deleted = [_][]const u8{ "the output", "demo body", capture.bound.agents_md[0].text };
-            try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id IN (SELECT content_id FROM " ++ store_testing.served_entries ++ " WHERE session_ref=?1 AND entry_kind IN (3,4,5)) " ++
+            try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id IN (" ++ store_testing.served_content.ids ++ " WHERE e.session_ref=?1 AND e.entry_kind IN (3,4,5)) " ++
                 "AND content_id NOT IN (SELECT outcome_content_id FROM turn WHERE outcome_content_id IS NOT NULL)", .{session.slice()});
-            try std.testing.expectEqual(@as(u64, deleted.len), try store_testing.queryU64(&storage, "SELECT count(*) FROM " ++ store_testing.served_entries ++ " LEFT JOIN content c ON c.content_id=e.content_id WHERE e.session_ref=?1 AND c.content_id IS NULL", .{session.slice()}));
+            try std.testing.expectEqual(@as(u64, deleted.len), try store_testing.queryU64(&storage, "SELECT count(*) FROM " ++ store_testing.served_content.entries ++ " LEFT JOIN content c ON c.content_id=" ++ store_testing.served_content.id ++ " WHERE e.session_ref=?1 AND c.content_id IS NULL", .{session.slice()}));
             const after = try testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1024 * 1024, .full);
             defer std.testing.allocator.free(after);
             try std.testing.expect(!storage.isFenced());
@@ -461,17 +461,17 @@ test "every Conversation entry kind reads deleted content as unavailable in the 
             try store_testing.settleItemsForTesting(&storage, &tmp, binding, &items, "answer");
             const before = try testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1024 * 1024, .full);
             defer std.testing.allocator.free(before);
-            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM " ++ store_testing.served_entries ++ " WHERE session_ref=?1 AND entry_kind=?2 " ++
-                "AND content_id NOT IN (SELECT outcome_content_id FROM turn WHERE outcome_content_id IS NOT NULL)", .{ session.slice(), kind }));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM " ++ store_testing.served_content.entries ++ " WHERE e.session_ref=?1 AND e.entry_kind=?2 " ++
+                "AND " ++ store_testing.served_content.id ++ " NOT IN (SELECT outcome_content_id FROM turn WHERE outcome_content_id IS NOT NULL)", .{ session.slice(), kind }));
             switch (damage) {
                 .private => {
-                    try store_testing.exec(&storage, "UPDATE content SET private=1 WHERE content_id IN (SELECT content_id FROM " ++ store_testing.served_entries ++ " WHERE session_ref=?1 AND entry_kind=?2) " ++
+                    try store_testing.exec(&storage, "UPDATE content SET private=1 WHERE content_id IN (" ++ store_testing.served_content.ids ++ " WHERE e.session_ref=?1 AND e.entry_kind=?2) " ++
                         "AND content_id NOT IN (SELECT outcome_content_id FROM turn WHERE outcome_content_id IS NOT NULL)", .{ session.slice(), kind });
                     try std.testing.expectError(error.SessionDamaged, testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1024 * 1024, .full));
                     try std.testing.expect(!storage.isFenced());
                 },
                 .deleted => {
-                    try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id IN (SELECT content_id FROM " ++ store_testing.served_entries ++ " WHERE session_ref=?1 AND entry_kind=?2) " ++
+                    try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id IN (" ++ store_testing.served_content.ids ++ " WHERE e.session_ref=?1 AND e.entry_kind=?2) " ++
                         "AND content_id NOT IN (SELECT outcome_content_id FROM turn WHERE outcome_content_id IS NOT NULL)", .{ session.slice(), kind });
                     const after = try testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1024 * 1024, .full);
                     defer std.testing.allocator.free(after);
