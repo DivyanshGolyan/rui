@@ -685,6 +685,7 @@ class LauncherTest(unittest.TestCase):
             ([*launch, "--output"], {}, 2),
             ([*launch, "--timeout", "--help"], {}, 2),
             ([*launch, "--help=x"], {}, 2),
+            (["--help=bad value", *launch], {}, 2),
             ([*launch, "--=bad"], {}, 2),
             (launch, {"RUI_UNIT_SHARD_COUNT": "0"}, 1),
             (launch, {"RUI_UNIT_TEST_TIMEOUT": "invalid"}, 1),
