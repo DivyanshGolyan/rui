@@ -1001,20 +1001,6 @@ pub fn withoutForeignKeys(storage: *Store, comptime sql: [:0]const u8, args: any
     try exec(storage, sql, args);
 }
 
-pub fn deleteCallKeepingEntry(storage: *Store, operation: u64, call_ordinal: u64) !void {
-    const sql = "DELETE FROM model_output_item WHERE operation_id=?1 AND call_ordinal=?2";
-    const args = .{ operation, call_ordinal };
-    if (storage.kind() == .mysql) {
-        try mysql_testing.execWithoutForeignKeys(storage, sql, args);
-    } else {
-        try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=OFF");
-        defer sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=ON") catch @panic("foreign keys stayed off");
-        try sqliteExec(storage.sqliteDatabase(), sql, args);
-    }
-    storage.peerCommitted();
-    return rederiveHeads(storage);
-}
-
 pub fn handDelete(storage: *Store, comptime sql: [:0]const u8, args: anytype) !void {
     if (storage.kind() == .mysql) return mysql_testing.execWithoutForeignKeys(storage, sql, args);
     const database = storage.sqliteDatabase();

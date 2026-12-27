@@ -664,7 +664,7 @@ test "the tool-group scan refuses a source with a call past its call items or on
                     switch (damage) {
                         .moved_past => try store_testing.withoutForeignKeys(&storage, "UPDATE model_output_item SET call_ordinal=?2 WHERE operation_id=?1 AND call_ordinal=0", .{ tampered, size }),
                         .deleted => try store_testing.withoutForeignKeys(&storage, "DELETE FROM model_output_item WHERE operation_id=?1 AND call_ordinal=?2", .{ tampered, size - 1 }),
-                        .deleted_alone => try store_testing.deleteCallKeepingEntry(&storage, tampered, size - 1),
+                        .deleted_alone => try store_testing.handDelete(&storage, "DELETE FROM model_output_item WHERE operation_id=?1 AND call_ordinal=?2", .{ tampered, size - 1 }),
                     }
                     try std.testing.expectError(error.SessionDamaged, walk(&storage, binding));
                     try std.testing.expect(!storage.isFenced());
