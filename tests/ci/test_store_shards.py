@@ -683,10 +683,17 @@ class LauncherTest(unittest.TestCase):
                     "raise SystemExit(17)\n")
         env = dict(RUI_TEST_MYSQL_RECORD=str(record), RUI_QUERY_GROWTH="mysql",
                    RUI_TEST_MYSQL_SOCKET=str(self.directory / "mysql.sock"), RUI_TEST_MYSQL_ROOT_PASSWORD="fixture")
-        with patch.dict(os.environ, env, clear=True), redirect_stderr(io.StringIO()):
+        with self.subTest("main"), patch.dict(os.environ, env, clear=True), redirect_stderr(io.StringIO()):
             self.assertEqual(shards.main(["run", str(self.binary)]), 1)
-        self.assertEqual(seen.read_text(), "False")
-        self.assertFalse(proof.exists())
+            self.assertEqual(seen.read_text(), "False")
+            self.assertFalse(proof.exists())
+        with self.subTest("shared launcher"), patch.dict(os.environ, {}, clear=True):
+            proof = self.previous_acceptance(record)
+            seen.unlink(missing_ok=True)
+            with self.assertRaises(ValueError):
+                shards.run(self.binary, [], 30, "run", env)
+            self.assertEqual(seen.read_text(), "False")
+            self.assertFalse(proof.exists())
 
     def test_nonzero_child_and_missing_record_cannot_publish_acceptance(self):
         record = self.directory / "record"
@@ -770,15 +777,21 @@ class LauncherTest(unittest.TestCase):
             shards.write_times(output, {})
         self.assertEqual(json.loads(output.read_text()), {"codex.added": 4, "codex.kept": 3, "store.test.old": 1})
 
-    def test_record_join_rejects_missing_or_negative_inputs(self):
-        output = self.directory / "out"
-        first = self.directory / "first"
-        first.write_text("prepares=-1\n")
-        with self.assertRaises(ValueError):
-            shards.merge_records([first], output)
-        with self.assertRaises(FileNotFoundError):
-            shards.merge_records([self.directory / "missing"], output)
-        self.assertFalse(output.exists())
+    def test_missing_or_negative_mysql_record_stops_the_sqlite_group(self):
+        record = self.directory / "record"
+        env = dict(RUI_TEST_MYSQL_RECORD=str(record), RUI_STORE_MYSQL_ONLY="store.test.ok",
+                   RUI_TEST_MYSQL_SOCKET=str(self.directory / "mysql.sock"))
+        for counts, error in ((None, FileNotFoundError), ("prepares=-1", ValueError)):
+            with self.subTest(counts=counts):
+                proof = self.previous_acceptance(record)
+                self.script("import signal\nfrom pathlib import Path\n"
+                            "if 'RUI_TEST_MYSQL_SOCKET' not in os.environ: signal.pause()\n"
+                            f"counts = {counts!r}\n"
+                            "if counts: Path(os.environ['RUI_TEST_MYSQL_RECORD']).write_text(counts)\n"
+                            "print('1/1 store.test.ok...OK')\n")
+                with patch("builtins.print"), self.assertRaises(error):
+                    shards.run(self.binary, [], 15, "run", env)
+                self.assertFalse(proof.exists())
 
     def test_timeout_units_match_selected_gate_budget(self):
         self.assertEqual(shards.duration("5m"), 300)
