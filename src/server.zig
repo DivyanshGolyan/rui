@@ -560,9 +560,11 @@ const Intake = struct {
                     return event;
                 },
                 .prepare => blk: {
+                    const measure = self.profile_id != 0 and self.header.profile_request.memory;
+                    if (measure and self.client == null) self.owner.lifecycle.requestMemoryWork();
                     try self.prepare();
                     if (self.client != null) break :blk .park;
-                    if (self.profile_id != 0 and self.header.profile_request.memory) {
+                    if (measure) {
                         if (self.owner.lifecycle.sampleMemory()) |sample| self.reply.?.addMemory(self.profile_id, sample);
                     }
                     break :blk .worked;

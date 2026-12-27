@@ -2,6 +2,13 @@ const std = @import("std");
 
 pub const Memory = struct { rui: u64, tools: ?u64 };
 
+pub const Roster = extern struct {
+    count: u32 = 0,
+    capacity: u32 = 0,
+    rows: u32 = 0,
+    row_capacity: u32 = 0,
+};
+
 pub const max_tools = 256;
 
 pub fn testOverride(value: ?[]const u8) ?Memory {

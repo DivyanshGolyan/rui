@@ -4533,6 +4533,12 @@ pub const Lane = struct {
         return owner == std.Thread.getCurrentId() and lane.available();
     }
 
+    pub fn sqliteCacheBytes(lane: *Lane) ?u64 {
+        if (lane.engine != .sqlite) return null;
+        std.debug.assert(lane.available());
+        return lane.engine.sqlite.cacheBytes();
+    }
+
     pub fn available(lane: *const Lane) bool {
         return if (lane.unit) |phase| phase.* == .idle and !lane.snapshotHeld() else true;
     }

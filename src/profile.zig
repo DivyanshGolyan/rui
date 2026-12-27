@@ -14,12 +14,14 @@ const Batch = struct {
     sampled_attempt: u64 = 0,
     sampled_start: u64 = 0,
     sample: memory.HostSample = .{},
+    roster: memory.Roster = .{},
 };
 
 var active: Atomic(bool) = .init(false);
 var busy: Atomic(bool) = .init(false);
 var lost: Atomic(u64) = .init(0);
 var pending: Batch = .{};
+var roster_available: Atomic(bool) = .init(false);
 var participant: u64 = 0;
 var since: Atomic(u64) = .init(0);
 var writing_generation: Atomic(u64) = .init(0);
@@ -28,6 +30,17 @@ const now = memory.now;
 var sampling: Atomic(bool) = .init(false);
 var last_request: Atomic(u64) = .init(0);
 var memory_losses: Atomic(u64) = .init(0);
+
+pub fn publishRoster(current: memory.Roster) void {
+    if (!sampling.load(.acquire)) return;
+    if (busy.swap(true, .acquire)) {
+        roster_available.store(false, .release);
+        return;
+    }
+    defer busy.store(false, .release);
+    pending.roster = current;
+    roster_available.store(true, .release);
+}
 
 pub fn requestMemory(started: u64) bool {
     if (started == 0 or !sampling.load(.acquire)) return false;
@@ -120,6 +133,7 @@ fn take(batch: *Batch) u64 {
     pending.sampled_start = 0;
     batch.sampled_attempt = pending.sampled_attempt;
     batch.sample = pending.sample;
+    batch.roster = if (roster_available.load(.acquire)) pending.roster else .{};
     pending.sampled_attempt = 0;
     pending.sample = .{};
     batch.len = pending.len;
@@ -369,6 +383,9 @@ fn refreshSampling(io: Io, path: []const u8, generation: u64) !void {
     const requested = current.enabled and current.generation == generation;
     if (requested == sampling.load(.acquire)) return;
     last_request.store(0, .monotonic);
+    while (busy.swap(true, .acquire)) std.atomic.spinLoopHint();
+    defer busy.store(false, .release);
+    roster_available.store(false, .release);
     sampling.store(requested, .release);
 }
 
@@ -480,7 +497,20 @@ fn flushMemory(io: Io, path: []const u8, generation: u64, batch: *const Batch) !
             started = r.start_ns;
         }
     }
-    const record: memory.Record = .{ .unix_ms = Io.Clock.real.now(io).toMilliseconds(), .participant = participant, .phase = phase, .trigger_ns = started, .events = batch.len, .terminal = memory.Reading.capture(), .attempt = batch.sampled_attempt, .host = batch.sample };
+    var heap: memory.Heap = .{};
+    const terminal = memory.Reading.capture(&heap);
+    const record: memory.Record = .{
+        .unix_ms = Io.Clock.real.now(io).toMilliseconds(),
+        .participant = participant,
+        .phase = phase,
+        .trigger_ns = started,
+        .events = batch.len,
+        .terminal = terminal,
+        .attempt = batch.sampled_attempt,
+        .host = batch.sample,
+        .terminal_heap = heap,
+        .roster = batch.roster,
+    };
     storage.appendMemory(io, path, generation, &.{record}, losses) catch |err| {
         saved = err == error.ProfileBatchDropped;
         return err;
@@ -749,6 +779,54 @@ test "profile modes follow external memory changes while timings stay enabled" {
     try t.expect(!requestMemory(begin() + memory.interval_ns));
 }
 
+test "memory profile never repeats a stale roster after an update overlaps a timing batch" {
+    if (!@import("os").supported) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const home = buf[0..try tmp.dir.realPath(t.io, &buf)];
+    var changes: Changes = .{};
+    try configure(t.io, home, .memory, &changes);
+    var name: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try filePath(home, &name);
+    const generation = (try storage.status(t.io, path)).generation;
+    testStart();
+    defer testStop();
+    try refreshSampling(t.io, path, generation);
+    defer sampling.store(false, .release);
+    const large: memory.Roster = .{ .count = 770, .capacity = 1024, .rows = 770, .row_capacity = 4692 };
+    const small: memory.Roster = .{ .count = 2, .capacity = 1024, .rows = 2, .row_capacity = 80 };
+    var batch: Batch = .{};
+    const frames = [_]struct { update: ?memory.Roster, contended: bool = false, expected: ?memory.Roster }{
+        .{ .update = large, .expected = large },
+        .{ .update = null, .expected = large },
+        .{ .update = small, .contended = true, .expected = null },
+        .{ .update = null, .expected = null },
+        .{ .update = small, .expected = small },
+    };
+    for (frames) |frame| {
+        if (frame.update) |update| {
+            busy.store(frame.contended, .release);
+            defer busy.store(false, .release);
+            publishRoster(update);
+        }
+        end(begin(), .paint, 0);
+        try t.expect(!flush(t.io, path, generation, &batch));
+    }
+    var bytes: Io.Writer.Allocating = .init(t.allocator);
+    defer bytes.deinit();
+    try writeMemory(t.io, home, t.allocator, frames.len, &bytes.writer);
+    var lines = std.mem.tokenizeScalar(u8, bytes.written(), '\n');
+    _ = lines.next().?;
+    for (frames) |frame| {
+        const sample = try std.json.parseFromSlice(struct { roster: ?memory.Roster }, t.allocator, lines.next().?, .{ .ignore_unknown_fields = true });
+        defer sample.deinit();
+        try t.expectEqual(frame.expected, sample.value.roster);
+    }
+    try t.expect(lines.next() == null);
+}
+
 test "memory profile coalesces Host requests and separates terminal bytes from timing history" {
     const t = std.testing;
     var changes: Changes = .{};
@@ -760,6 +838,10 @@ test "memory profile coalesces Host requests and separates terminal bytes from t
     try configure(t.io, home, .memory, &changes);
     var host: memory.Host = .{};
     host.publish(.{ .occupied = 3, .releases = 4 });
+    try t.expect(!host.wantsWork());
+    host.requestWork();
+    try t.expect(host.wantsWork());
+    host.publishWork(65536, 7);
     const sample = host.sample(t.io).?;
     try t.expect(sample.lifetime != 0);
     try t.expect(sample.reading.footprint > 0 and sample.reading.footprint != std.math.maxInt(u64));
@@ -773,6 +855,7 @@ test "memory profile coalesces Host requests and separates terminal bytes from t
         const ts = begin();
         try t.expect(requestMemory(ts));
         try t.expect(!requestMemory(ts + 1));
+        publishRoster(.{ .count = 17, .capacity = 32, .rows = 12, .row_capacity = 128 });
         recordMemory(ts, 42, sample);
         recordAttempt(ts, 200, 42, .{ .handler_ns = 12, .store_ns = 5, .queue_ns = 1 });
         end(ts, .switch_published, 0);
@@ -780,7 +863,7 @@ test "memory profile coalesces Host requests and separates terminal bytes from t
     var bytes: Io.Writer.Allocating = .init(t.allocator);
     defer bytes.deinit();
     try writeMemory(t.io, home, t.allocator, 10, &bytes.writer);
-    for ([_][]const u8{ "\"occupied\":3", "\"heap_release_attempts\":4", "switch_published", "\"attempt\":\"2a\"" }) |text| try t.expect(std.mem.indexOf(u8, bytes.written(), text) != null);
+    for ([_][]const u8{ "\"occupied\":3", "\"heap_release_attempts\":4", "\"sqlite_cache_bytes\":65536", "\"held_mcp_tasks\":7", "\"roster\":{", "\"count\":17", "\"capacity\":32", "\"rows\":12", "\"row_capacity\":128", "switch_published", "\"attempt\":\"2a\"" }) |text| try t.expect(std.mem.indexOf(u8, bytes.written(), text) != null);
     for ([_][]const u8{ home, "duration_ns", "pid" }) |text| try t.expect(std.mem.indexOf(u8, bytes.written(), text) == null);
     var timings: Io.Writer.Allocating = .init(t.allocator);
     defer timings.deinit();

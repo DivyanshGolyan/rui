@@ -32,7 +32,9 @@ pub const Changes = struct {
 
 const private_file = @import("private_file.zig");
 const c = @import("posix");
-fn open(io: Io, path: []const u8, mode: enum { inspect, write, create }) !Io.File {
+const OpenMode = enum { inspect, write, create };
+
+fn open(io: Io, path: []const u8, mode: OpenMode) !Io.File {
     if (!std.fs.path.isAbsolute(path) or std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidProfilePath;
     if (mode == .create) {
         const parent = std.fs.path.dirname(path) orelse return error.InvalidProfilePath;
@@ -43,7 +45,11 @@ fn open(io: Io, path: []const u8, mode: enum { inspect, write, create }) !Io.Fil
     }
     var dir = try private_file.openParent(io, path);
     defer dir.close(io);
-    const file: Io.File = .{ .handle = try std.posix.openat(dir.handle, std.fs.path.basename(path), .{
+    return openAt(io, dir, std.fs.path.basename(path), mode);
+}
+
+fn openAt(io: Io, dir: Io.Dir, name: []const u8, mode: OpenMode) !Io.File {
+    const file: Io.File = .{ .handle = try std.posix.openat(dir.handle, name, .{
         .ACCMODE = if (mode == .inspect) .RDONLY else .RDWR,
         .CREAT = mode == .create,
         .NONBLOCK = true,
@@ -64,13 +70,14 @@ fn open(io: Io, path: []const u8, mode: enum { inspect, write, create }) !Io.Fil
 pub threadlocal var test_fault: enum { none, reserve, payload, finalize } = .none;
 const Timing = Ring(Record, "RUIprof1".*);
 const MemoryRecord = @import("profile_memory.zig").Record;
-const Memory = Ring(MemoryRecord, "RUImem01".*);
+const legacy_magic = "RUImem01".*;
+const memory_magic = "RUImem02".*;
+const Memory = Ring(MemoryRecord, memory_magic);
 
 fn Ring(comptime Item: type, comptime magic: [8]u8) type {
     return struct {
         const Contents = struct { status: Status, records: []Item };
 
-        const stride = @sizeOf(Item);
         const Header = extern struct {
             signature: [8]u8 = magic,
             generation: u64 = 0,
@@ -87,12 +94,20 @@ fn Ring(comptime Item: type, comptime magic: [8]u8) type {
                 return std.hash.Wyhash.hash(0, std.mem.asBytes(h)[0..@offsetOf(Header, "checksum")]);
             }
 
-            fn capacity(h: Header) u64 {
-                return (h.limit - @sizeOf(Header)) / stride;
+            fn legacy(h: Header) bool {
+                return Item == MemoryRecord and std.mem.eql(u8, &h.signature, &legacy_magic);
             }
 
-            fn offset(index: u64) u64 {
-                return @sizeOf(Header) + index * stride;
+            fn stride(h: Header) usize {
+                return if (h.legacy()) MemoryRecord.legacy_size else @sizeOf(Item);
+            }
+
+            fn capacity(h: Header) u64 {
+                return (h.limit - @sizeOf(Header)) / h.stride();
+            }
+
+            fn offset(h: Header, index: u64) u64 {
+                return @sizeOf(Header) + index * h.stride();
             }
 
             fn indexAt(h: Header, position: u64) u64 {
@@ -103,9 +118,15 @@ fn Ring(comptime Item: type, comptime magic: [8]u8) type {
                 var h: Header = undefined;
                 const n = try file.readPositionalAll(io, std.mem.asBytes(&h), 0);
                 if (n == 0) return .{};
-                if (n != @sizeOf(Header) or !std.mem.eql(u8, &h.signature, &magic) or h.digest() != h.checksum or
+                if (n != @sizeOf(Header) or (!std.mem.eql(u8, &h.signature, &magic) and !h.legacy()) or h.digest() != h.checksum or
                     !validLimit(h.limit) or (Item == MemoryRecord and h.limit != min_bytes) or h.first >= h.capacity() or h.count > h.capacity() or h.enabled > 1 or
                     std.enums.fromInt(Host, h.host) == null) return error.InvalidProfile;
+                return h;
+            }
+
+            fn writable(io: Io, file: Io.File, generation: u64) !Header {
+                const h = try load(io, file);
+                if (h.enabled == 0 or generation != h.generation) return error.ProfileChanged;
                 return h;
             }
 
@@ -166,12 +187,37 @@ fn Ring(comptime Item: type, comptime magic: [8]u8) type {
                 };
                 if (h.count > 0) {
                     var one: [1]Item = undefined;
-                    try readAt(io, file, h.first, &one);
+                    try h.readAt(io, file, h.first, &one);
                     result.oldest_ms = one[0].unix_ms;
-                    try readAt(io, file, h.indexAt(h.count - 1), &one);
+                    try h.readAt(io, file, h.indexAt(h.count - 1), &one);
                     result.newest_ms = one[0].unix_ms;
                 }
                 return result;
+            }
+
+            fn readAt(h: Header, io: Io, file: Io.File, index: u64, out: []Item) !void {
+                const expand = h.legacy();
+                const size = h.stride();
+                const bytes = std.mem.sliceAsBytes(out)[0 .. out.len * size];
+                if (try file.readPositionalAll(io, bytes, h.offset(index)) != bytes.len) return error.InvalidProfile;
+                var i = out.len;
+                while (i > 0) {
+                    i -= 1;
+                    const raw = bytes[i * size ..];
+                    const tag = raw[@offsetOf(Item, "phase")..][0..8];
+                    if (std.enums.fromInt(@FieldType(Item, "phase"), std.mem.bytesToValue(u64, tag)) == null) return error.InvalidProfile;
+                    if (Item == MemoryRecord and expand) {
+                        const decoded = MemoryRecord.fromLegacy(raw[0..MemoryRecord.legacy_size]);
+                        out[i] = decoded;
+                    }
+                }
+            }
+
+            fn readRange(h: Header, io: Io, file: Io.File, position: u64, out: []Item) !void {
+                const start = h.indexAt(position);
+                const split = @min(h.capacity() - start, out.len);
+                if (split > 0) try h.readAt(io, file, start, out[0..split]);
+                if (split < out.len) try h.readAt(io, file, 0, out[split..]);
             }
         };
 
@@ -179,11 +225,8 @@ fn Ring(comptime Item: type, comptime magic: [8]u8) type {
             return limit >= min_bytes and limit <= max_bytes and limit % min_bytes == 0;
         }
 
-        pub fn save(io: Io, path: []const u8, generation: u64, records: []const Item, dropped: u64) !void {
-            const file = try open(io, path, .write);
-            defer file.close(io);
-            var h = try Header.load(io, file);
-            if (h.enabled == 0 or generation != h.generation) return error.ProfileChanged;
+        fn save(io: Io, file: Io.File, current: Header, records: []const Item, dropped: u64, comptime target: enum { live, staged }) !void {
+            var h = current;
             if (records.len == 0 and dropped == 0) return;
             const overflow = (h.count + records.len) -| h.capacity();
             const removed = @min(h.count, overflow);
@@ -194,6 +237,7 @@ fn Ring(comptime Item: type, comptime magic: [8]u8) type {
             const previous_losses = h.dropped +| dropped;
             h.dropped = previous_losses +| batch.len;
             if (@import("builtin").is_test and test_fault == .reserve) return error.InputOutput;
+            if (target == .staged) return publishBatch(io, file, &h, batch, previous_losses);
             try h.commit(io, file);
             if (batch.len == 0) return;
             publishBatch(io, file, &h, batch, previous_losses) catch return error.ProfileBatchDropped;
@@ -203,8 +247,8 @@ fn Ring(comptime Item: type, comptime magic: [8]u8) type {
             if (@import("builtin").is_test and test_fault == .payload) return error.InputOutput;
             const start = h.indexAt(h.count);
             const split = @min(h.capacity() - start, batch.len);
-            try file.writePositionalAll(io, std.mem.sliceAsBytes(batch[0..split]), Header.offset(start));
-            if (split < batch.len) try file.writePositionalAll(io, std.mem.sliceAsBytes(batch[split..]), Header.offset(0));
+            try file.writePositionalAll(io, std.mem.sliceAsBytes(batch[0..split]), h.offset(start));
+            if (split < batch.len) try file.writePositionalAll(io, std.mem.sliceAsBytes(batch[split..]), h.offset(0));
             if (Item == Record) for (batch) |r| switch (r.phase) {
                 .host_handler => h.host |= @backingInt(Host.observed),
                 .host_unavailable => h.host |= @backingInt(Host.partial),
@@ -219,15 +263,6 @@ fn Ring(comptime Item: type, comptime magic: [8]u8) type {
             try h.commit(io, file);
         }
 
-        fn readAt(io: Io, file: Io.File, index: u64, out: []Item) !void {
-            const bytes = std.mem.sliceAsBytes(out);
-            if (try file.readPositionalAll(io, bytes, Header.offset(index)) != bytes.len) return error.InvalidProfile;
-            for (out) |*record| {
-                const tag = std.mem.asBytes(record)[@offsetOf(Item, "phase")..][0..8];
-                if (std.enums.fromInt(@FieldType(Item, "phase"), std.mem.bytesToValue(u64, tag)) == null) return error.InvalidProfile;
-            }
-        }
-
         pub fn snapshot(io: Io, path: []const u8, gpa: std.mem.Allocator, max_records: usize) !Contents {
             const file = open(io, path, .inspect) catch |err| switch (err) {
                 error.FileNotFound => return .{ .status = .{}, .records = &.{} },
@@ -238,19 +273,23 @@ fn Ring(comptime Item: type, comptime magic: [8]u8) type {
             const info = try h.describe(io, file);
             const records = try gpa.alloc(Item, @min(h.count, max_records));
             errdefer gpa.free(records);
-            const start = h.indexAt(h.count - records.len);
-            const split = @min(h.capacity() - start, records.len);
-            if (split > 0) try readAt(io, file, start, records[0..split]);
-            if (split < records.len) try readAt(io, file, 0, records[split..]);
+            try h.readRange(io, file, h.count - records.len, records);
             return .{ .status = info, .records = records };
         }
     };
 }
 
-pub const append = Timing.save;
+pub fn append(io: Io, path: []const u8, generation: u64, records: []const Record, dropped: u64) !void {
+    const file = try open(io, path, .write);
+    defer file.close(io);
+    try Timing.save(io, file, try Timing.Header.writable(io, file, generation), records, dropped, .live);
+}
+
 pub const read = Timing.snapshot;
+const memory_name = "memory.bin";
+
 fn sidePath(path: []const u8, buf: []u8) ![]const u8 {
-    return std.fmt.bufPrint(buf, "{s}/memory.bin", .{std.fs.path.dirname(path) orelse return error.InvalidProfilePath});
+    return std.fmt.bufPrint(buf, "{s}/" ++ memory_name, .{std.fs.path.dirname(path) orelse return error.InvalidProfilePath});
 }
 
 const MemoryChange = struct {
@@ -309,12 +348,42 @@ pub fn memory(io: Io, path: []const u8, gpa: std.mem.Allocator, count: usize) !M
 }
 
 pub fn appendMemory(io: Io, path: []const u8, generation: u64, records: []const MemoryRecord, dropped: u64) !void {
-    const file = try open(io, path, .inspect);
-    defer file.close(io);
-    const h = try Timing.Header.load(io, file);
-    if (h.enabled == 0 or generation != h.generation) return error.ProfileChanged;
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
-    try Memory.save(io, try sidePath(path, &buf), generation, records, dropped);
+    for ([_]OpenMode{ .inspect, .write }) |mode| {
+        const file = try open(io, path, mode);
+        defer file.close(io);
+        _ = try Timing.Header.writable(io, file, generation);
+        var dir = try private_file.openParent(io, path);
+        defer dir.close(io);
+        const samples = try openAt(io, dir, memory_name, .write);
+        defer samples.close(io);
+        const h = try Memory.Header.writable(io, samples, generation);
+        if (records.len == 0 or !h.legacy()) return Memory.save(io, samples, h, records, dropped, .live);
+        if (mode == .write) return migrateMemory(io, dir, samples, h, records, dropped);
+    }
+    unreachable;
+}
+
+fn migrateMemory(io: Io, dir: Io.Dir, file: Io.File, old: Memory.Header, records: []const MemoryRecord, dropped: u64) !void {
+    var replacement = try dir.createFileAtomic(io, memory_name, .{ .permissions = .fromMode(0o600), .replace = true });
+    defer replacement.deinit(io);
+    try replacement.file.setPermissions(io, .fromMode(0o600));
+    var h = old;
+    h.signature = memory_magic;
+    h.first = 0;
+    h.count = @min(old.count, h.capacity() -| records.len);
+    const removed = old.count - h.count;
+    h.evicted +|= removed;
+    var chunk: [32]MemoryRecord = undefined;
+    var copied: u64 = 0;
+    while (copied < h.count) {
+        const batch = chunk[0..@min(chunk.len, h.count - copied)];
+        try old.readRange(io, file, removed + copied, batch);
+        try replacement.file.writePositionalAll(io, std.mem.sliceAsBytes(batch), h.offset(copied));
+        copied += batch.len;
+    }
+    try Memory.save(io, replacement.file, h, records, dropped, .staged);
+    try replacement.file.sync(io);
+    try replacement.replace(io);
 }
 
 pub fn status(io: Io, path: []const u8) !Status {
@@ -504,7 +573,7 @@ test "profile storage live readers see whole batches and invalid phase tags fail
     try testing.expectEqual(40, (try status(io, path)).records);
     const file = try tmp.dir.openFile(io, ".rui-profile/profile.bin", .{ .mode = .write_only });
     defer file.close(io);
-    try file.writePositionalAll(io, &@as([8]u8, @splat(0xff)), Timing.Header.offset(2) + @offsetOf(Record, "phase"));
+    try file.writePositionalAll(io, &@as([8]u8, @splat(0xff)), (Timing.Header{}).offset(2) + @offsetOf(Record, "phase"));
     try testing.expectError(error.InvalidProfile, read(io, path, testing.allocator, 40));
     try file.setLength(io, 3);
     try testing.expectError(error.InvalidProfile, status(io, path));
@@ -529,6 +598,182 @@ test "profile storage refuses hard links and permissive directories" {
     try tmp.dir.hardLink("other", dir, "profile.bin", io, .{});
     try testing.expectError(error.InsecureProfile, testConfigure(io, path, .{ .enable = null }));
     try testing.expectEqual(0, (try other.stat(io)).size);
+}
+
+const memory_file = ".rui-profile/" ++ memory_name;
+const legacy_capacity: comptime_int = (min_bytes - @sizeOf(Memory.Header)) / MemoryRecord.legacy_size;
+
+fn memoryBytes(dir: Io.Dir) ![]u8 {
+    return dir.readFileAlloc(testing.io, memory_file, testing.allocator, .limited(min_bytes + 1));
+}
+
+fn memorySample(ms: i64) MemoryRecord {
+    return .{ .unix_ms = ms, .participant = 2, .phase = .paint, .trigger_ns = 3, .events = 4, .terminal = .{ .footprint = 1024 }, .attempt = 5, .host = .{ .lifetime = 6, .dispatch = 7 } };
+}
+
+fn seedLegacy(path: []const u8, count: usize) !u64 {
+    const io = testing.io;
+    const on = try testConfigure(io, path, .memory);
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const file = try open(io, try sidePath(path, &buf), .write);
+    defer file.close(io);
+    var h: Memory.Header = .{
+        .signature = "RUImem01".*,
+        .generation = on.generation,
+        .enabled = 1,
+        .first = if (count == legacy_capacity) 3 else 0,
+        .count = count,
+        .evicted = 3,
+        .dropped = 7,
+        .host = @backingInt(Host.observed),
+    };
+    try h.commit(io, file);
+    const samples = try testing.allocator.alloc([MemoryRecord.legacy_size]u8, count);
+    defer testing.allocator.free(samples);
+    for (0..count) |i| {
+        const record = memorySample(@intCast(i));
+        samples[(h.first + i) % legacy_capacity] = std.mem.asBytes(&record)[0..MemoryRecord.legacy_size].*;
+    }
+    try file.writePositionalAll(io, std.mem.sliceAsBytes(samples), @sizeOf(Memory.Header));
+    return on.generation;
+}
+
+test "memory profile inspects wrapped v1 history and keeps the newest samples on the first v2 append" {
+    if (!@import("os").supported) return error.SkipZigTest;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const path = try testPath(tmp.dir, &buf);
+    const generation = try seedLegacy(path, legacy_capacity);
+    const before = try memoryBytes(tmp.dir);
+    defer testing.allocator.free(before);
+    const old = try memory(io, path, testing.allocator, 5);
+    defer testing.allocator.free(old.records);
+    try testing.expectEqual(legacy_capacity, old.status.records);
+    try testing.expectEqual(0, old.status.oldest_ms.?);
+    try testing.expectEqual(legacy_capacity - 1, old.status.newest_ms.?);
+    try testing.expectEqual(5, old.records.len);
+    for (old.records, legacy_capacity - 5..) |r, i| try testing.expectEqual(memorySample(@intCast(i)), r);
+    const inspected = try memoryBytes(tmp.dir);
+    defer testing.allocator.free(inspected);
+    try testing.expectEqualSlices(u8, before, inspected);
+    try appendMemory(io, path, generation, &.{}, 2);
+    try testing.expectEqual(legacy_capacity, (try memory(io, path, testing.allocator, 0)).status.records);
+    var missing = memorySample(legacy_capacity);
+    missing.host = .{};
+    try appendMemory(io, path, generation, &.{ missing, memorySample(legacy_capacity + 1) }, 4);
+    const capacity: comptime_int = (min_bytes - @sizeOf(Memory.Header)) / @sizeOf(MemoryRecord);
+    const removed = legacy_capacity + 2 - capacity;
+    const all = try memory(io, path, testing.allocator, legacy_capacity);
+    defer testing.allocator.free(all.records);
+    try testing.expectEqual(capacity, all.records.len);
+    try testing.expectEqual(removed, all.status.oldest_ms.?);
+    try testing.expectEqual(legacy_capacity + 1, all.status.newest_ms.?);
+    try testing.expectEqual(removed + 3, all.status.evicted);
+    try testing.expectEqual(13, all.status.dropped);
+    try testing.expectEqual(Host.mixed, all.status.host);
+    for (all.records, removed..) |r, i| try testing.expectEqual(if (i == legacy_capacity) missing else memorySample(@intCast(i)), r);
+    const upgraded = try memoryBytes(tmp.dir);
+    defer testing.allocator.free(upgraded);
+    try testing.expectEqualStrings("RUImem02", upgraded[0..8]);
+    try testing.expect(upgraded.len <= min_bytes);
+    try appendMemory(io, path, generation, &.{memorySample(legacy_capacity + 2)}, 0);
+    _ = try testConfigure(io, path, .disable);
+    const retained = try memory(io, path, testing.allocator, 0);
+    try testing.expect(!retained.status.enabled);
+    try testing.expectEqual(removed + 4, retained.status.evicted);
+    try testing.expectEqual(legacy_capacity + 2, retained.status.newest_ms.?);
+}
+
+test "memory profile failed migration leaves v1 intact for retry and rejects invalid phase tags" {
+    if (!@import("os").supported) return error.SkipZigTest;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const path = try testPath(tmp.dir, &buf);
+    const generation = try seedLegacy(path, 3);
+    const before = try memoryBytes(tmp.dir);
+    defer testing.allocator.free(before);
+    const batch = [_]MemoryRecord{memorySample(3)};
+    for ([_]@TypeOf(test_fault){ .reserve, .payload, .finalize }) |cut| {
+        test_fault = cut;
+        defer test_fault = .none;
+        try testing.expectError(error.InputOutput, appendMemory(io, path, generation, &batch, 1));
+    }
+    var vtable = io.vtable.*;
+    vtable.dirRename = struct {
+        fn refuse(_: ?*anyopaque, _: Io.Dir, _: []const u8, _: Io.Dir, _: []const u8) Io.Dir.RenameError!void {
+            return error.NoSpaceLeft;
+        }
+    }.refuse;
+    var broken = io;
+    broken.vtable = &vtable;
+    try testing.expectError(error.NoSpaceLeft, appendMemory(broken, path, generation, &batch, 1));
+    const after = try memoryBytes(tmp.dir);
+    defer testing.allocator.free(after);
+    try testing.expectEqualSlices(u8, before, after);
+    const file = try tmp.dir.openFile(io, memory_file, .{ .mode = .write_only });
+    defer file.close(io);
+    const offset = @sizeOf(Memory.Header) + MemoryRecord.legacy_size + @offsetOf(MemoryRecord, "phase");
+    try file.writePositionalAll(io, &@as([8]u8, @splat(0xff)), offset);
+    try testing.expectError(error.InvalidProfile, memory(io, path, testing.allocator, 3));
+    try testing.expectError(error.InvalidProfile, appendMemory(io, path, generation, &batch, 1));
+    try file.writePositionalAll(io, before[offset..][0..8], offset);
+    try appendMemory(io, path, generation, &batch, 1);
+    const retry = try memory(io, path, testing.allocator, 4);
+    defer testing.allocator.free(retry.records);
+    try testing.expectEqualSlices(MemoryRecord, &.{ memorySample(0), memorySample(1), memorySample(2), memorySample(3) }, retry.records);
+    try testing.expectEqual(3, retry.status.evicted);
+    try testing.expectEqual(8, retry.status.dropped);
+}
+
+test "memory profile rechecks consent and concurrent appends before replacing v1" {
+    if (!@import("os").supported) return error.SkipZigTest;
+    const io = testing.io;
+    const Race = struct {
+        threadlocal var target: Io.File.INode = undefined;
+        threadlocal var pending: ?[]const u8 = null;
+        threadlocal var disable: bool = undefined;
+
+        fn beforeLock(userdata: ?*anyopaque, file: Io.File, lock: Io.File.Lock) Io.File.LockError!bool {
+            if (pending) |path| {
+                if (lock == .exclusive and (file.stat(testing.io) catch unreachable).inode == target) {
+                    pending = null;
+                    if (disable) {
+                        _ = testConfigure(testing.io, path, .disable) catch unreachable;
+                        _ = testConfigure(testing.io, path, .memory) catch unreachable;
+                    } else {
+                        const timing = status(testing.io, path) catch unreachable;
+                        appendMemory(testing.io, path, timing.generation, &.{memorySample(1)}, 0) catch unreachable;
+                    }
+                }
+            }
+            return testing.io.vtable.fileTryLock(userdata, file, lock);
+        }
+    };
+    var vtable = io.vtable.*;
+    vtable.fileTryLock = Race.beforeLock;
+    var racing = io;
+    racing.vtable = &vtable;
+    for ([_]bool{ true, false }) |disable| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+        const path = try testPath(tmp.dir, &buf);
+        const generation = try seedLegacy(path, 1);
+        Race.target = (try tmp.dir.statFile(io, ".rui-profile/profile.bin", .{})).inode;
+        Race.pending = path;
+        defer Race.pending = null;
+        Race.disable = disable;
+        const result = appendMemory(racing, path, generation, &.{memorySample(2)}, 0);
+        if (disable) try testing.expectError(error.ProfileChanged, result) else try result;
+        const view = try memory(io, path, testing.allocator, 3);
+        defer testing.allocator.free(view.records);
+        const expected = [_]MemoryRecord{ memorySample(0), memorySample(1), memorySample(2) };
+        try testing.expectEqualSlices(MemoryRecord, if (disable) expected[0..1] else &expected, view.records);
+    }
 }
 
 test "memory profile stays bounded independently and old timing writers invalidate prior consent" {

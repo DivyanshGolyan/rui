@@ -629,7 +629,7 @@ fn runTask(case: TaskCase) !void {
         requests: usize,
         fn held(self: @This()) bool {
             _ = self.active.service(self.parts, self.results, self.servers);
-            return !self.active.any() and self.active.tasks.any();
+            return !self.active.any() and self.active.tasks.heldCount() != 0;
         }
         fn polling(self: @This()) bool {
             _ = self.active.service(self.parts, self.results, self.servers);
@@ -637,7 +637,7 @@ fn runTask(case: TaskCase) !void {
         }
         fn done(self: @This()) bool {
             _ = self.active.service(self.parts, self.results, self.servers);
-            return !self.active.any() and !self.active.tasks.any() and self.script.requests.load(.acquire) == self.requests;
+            return !self.active.any() and self.active.tasks.heldCount() == 0 and self.script.requests.load(.acquire) == self.requests;
         }
     };
     const requests: usize = switch (case) {

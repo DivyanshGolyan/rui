@@ -187,6 +187,13 @@ pub fn releaseUnusedMemory(self: *Sqlite, comptime statements: anytype) void {
     _ = c.sqlite3_db_release_memory(self.database);
 }
 
+pub fn cacheBytes(self: *Sqlite) ?u64 {
+    var used: c_int = 0;
+    var ignored: c_int = 0;
+    if (c.sqlite3_db_status(self.database, c.SQLITE_DBSTATUS_CACHE_USED, &used, &ignored, 0) != c.SQLITE_OK or used < 0) return null;
+    return @intCast(used);
+}
+
 pub fn diagnostic(self: *Sqlite) store_core.SqliteDiagnostic {
     var result: store_core.SqliteDiagnostic = .{};
     var current: c.sqlite3_int64 = 0;
@@ -198,17 +205,8 @@ pub fn diagnostic(self: *Sqlite) store_core.SqliteDiagnostic {
         result.process_memory_highwater_bytes = @intCast(highwater);
     }
 
-    var cache_used: c_int = 0;
+    result.cache_used_bytes = self.cacheBytes();
     var unused_highwater: c_int = 0;
-    if (c.sqlite3_db_status(
-        self.database,
-        c.SQLITE_DBSTATUS_CACHE_USED,
-        &cache_used,
-        &unused_highwater,
-        0,
-    ) == c.SQLITE_OK and cache_used >= 0) {
-        result.cache_used_bytes = @intCast(cache_used);
-    }
     var spills: c_int = 0;
     if (c.sqlite3_db_status(
         self.database,

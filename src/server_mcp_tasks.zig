@@ -94,8 +94,8 @@ pub const Tasks = struct {
         try self.push(results, handed, .poll);
     }
 
-    pub fn any(self: *const Tasks) bool {
-        return self.held.count() != 0;
+    pub fn heldCount(self: *const Tasks) usize {
+        return self.held.count();
     }
 
     pub fn inFlight(self: *const Tasks) bool {
@@ -436,7 +436,7 @@ test "a held task keeps its address while other tasks join and leave" {
     try std.testing.expectEqual(first, tasks.held.values()[0]);
     try std.testing.expectEqual(borrowed.ptr, first.task_id.slice().ptr);
     try std.testing.expectEqualStrings("t-0", borrowed);
-    try std.testing.expectEqual(@as(usize, 59), tasks.held.count());
+    try std.testing.expectEqual(@as(usize, 59), tasks.heldCount());
 }
 
 test "MCP task cancellation shares custody with other work and releases all requests on shutdown" {

@@ -452,8 +452,12 @@ pub const Home = struct {
         return h.calls.contains(action_id);
     }
 
+    pub fn heldTasks(h: *const Home) usize {
+        return h.calls.tasks.heldCount();
+    }
+
     pub fn busy(h: *const Home) bool {
-        return h.picked() or h.current != null or h.calls.any() or h.calls.tasks.any();
+        return h.picked() or h.current != null or h.calls.any() or h.heldTasks() != 0;
     }
     pub fn shutdown(h: *Home, results: tool_result.Results) void {
         if (h.worker) |worker| worker.release();

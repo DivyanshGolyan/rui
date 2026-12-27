@@ -324,6 +324,18 @@ pub const Lifecycle = struct {
         return lifecycle;
     }
 
+    pub fn requestMemoryWork(self: *Lifecycle) void {
+        self.memory_profile.requestWork();
+    }
+
+    pub fn memoryWorkDue(self: *Lifecycle) bool {
+        return self.memory_profile.wantsWork();
+    }
+
+    pub fn publishMemoryWork(self: *Lifecycle, primary: *store_module.Store.WaitingLane, held: usize) void {
+        self.memory_profile.publishWork(primary.sqliteCacheBytes(), held);
+    }
+
     pub fn sampleMemory(self: *Lifecycle) ?@import("profile_memory.zig").HostSample {
         return self.memory_profile.sample(self.io);
     }

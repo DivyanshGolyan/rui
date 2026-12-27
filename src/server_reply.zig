@@ -64,7 +64,7 @@ pub const Next = @import("intake_wait.zig").Wait.Reply;
 pub const Reply = struct {
     io: std.Io,
     allocator: std.mem.Allocator,
-    header: [432]u8 = undefined,
+    header: [672]u8 = undefined,
     header_length: usize = 0,
     header_sent: usize = 0,
     window: [protocol.content_window_bytes]u8 = undefined,
@@ -207,6 +207,8 @@ pub const Reply = struct {
         const r = sample.reading;
         const field = std.fmt.bufPrint(&buffer, @import("profile_memory.zig").header ++ ": {d},{d},{d},{d},{d},{d},{d},{d}\r\n\r\n", .{ id, sample.lifetime, r.at_ns, r.cost_ns, r.footprint, r.swap, r.dirty, sample.dispatch }) catch unreachable;
         self.addProfileField(field);
+        const usage = std.fmt.bufPrint(&buffer, @import("profile_memory.zig").usage_header ++ ": {d},{d},{d},{d},{d},{d}\r\n\r\n", .{ id, sample.heap.in_use, sample.heap.reserved, sample.work.at_ns, sample.work.sqlite_cache, sample.work.held_tasks }) catch unreachable;
+        self.addProfileField(usage);
     }
 
     fn addProfileField(self: *Reply, field: []const u8) void {
@@ -229,11 +231,14 @@ pub const Reply = struct {
         const length = if (stream) location.reference.length - from else @min(location.reference.length - from, protocol.content_window_bytes);
         self.end = from + length;
         try self.fill();
-        if (public) {
-            const header = try std.fmt.bufPrint(&self.header, "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {d}\r\nX-Rui-Content-Bytes: {d}\r\nX-Rui-Next-Offset: {d}\r\nConnection: close\r\nX-Rui-Wire-Version: " ++ protocol.wire_version ++ "\r\n\r\n", .{ length, location.reference.length, self.end });
-            self.header_length = header.len;
-            self.renew();
-        } else try self.prepareHeader(200, "text/plain; charset=utf-8", length);
+        if (public) return self.publicContentHeader(length, location.reference.length, self.end);
+        try self.prepareHeader(200, "text/plain; charset=utf-8", length);
+    }
+
+    fn publicContentHeader(self: *Reply, length: u64, total: u64, next_offset: u64) !void {
+        const header = try std.fmt.bufPrint(&self.header, "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {d}\r\nX-Rui-Content-Bytes: {d}\r\nX-Rui-Next-Offset: {d}\r\nConnection: close\r\nX-Rui-Wire-Version: " ++ protocol.wire_version ++ "\r\n\r\n", .{ length, total, next_offset });
+        self.header_length = header.len;
+        self.renew();
     }
 
     fn renew(self: *Reply) void {
@@ -791,4 +796,24 @@ test "SH-122 answer shaping sends nothing when reserved bytes cannot be allocate
 
     var growing_failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
     try std.testing.expectError(error.OutOfMemory, Answer.json(growing_failing.allocator(), 500, 4096, .growing, host_reply.renderStatic, .{ .observation_error, "OutOfMemory" }));
+}
+
+test "memory profile carries full-width timings and usage in a single reply" {
+    const maximum = std.math.maxInt(u64);
+    const memory = @import("profile_memory.zig");
+    const sample: memory.HostSample = .{
+        .lifetime = maximum,
+        .reading = .{ .at_ns = maximum, .cost_ns = maximum },
+        .dispatch = maximum,
+        .work = .{ .at_ns = maximum },
+    };
+    var reply: Reply = undefined;
+    reply.init(std.testing.io, std.testing.allocator, null);
+    defer reply.deinit();
+    try reply.publicContentHeader(maximum, maximum, maximum);
+    reply.addTiming(maximum, .{ .handler_ns = maximum, .queue_ns = maximum, .store_ns = maximum });
+    reply.addMemory(maximum, sample);
+    const wire = reply.header[0..reply.header_length];
+    try std.testing.expectEqual(maximum, @import("profile_header.zig").Timing.parse(wire, maximum).?.store_ns);
+    try std.testing.expectEqual(sample, memory.HostSample.parse(wire, maximum).?);
 }
