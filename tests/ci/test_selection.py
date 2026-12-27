@@ -5,6 +5,7 @@ import re
 import os
 from contextlib import ExitStack, chdir
 from pathlib import Path
+import shlex
 import signal
 import shutil
 import subprocess
@@ -27,7 +28,7 @@ from select_tests import BROAD, DIRECT, GRAPH, attribute, tree_fixture_literals
 from qualification import LONG_GATES, NATIVE, SHARDS_BESIDE_LONG_GATE, qualification, shards
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "integration"))
-from host_process import dispose_all, wait_for
+from host_process import ReleaseGate, dispose_all, wait_for
 
 
 AVAILABLE = set(build_files.steps())
@@ -1970,7 +1971,147 @@ class FakeClock:
         self.now += seconds
 
 
+class PartitionWorkers:
+    def __init__(self, root, process, gates, deadline):
+        self.root = root
+        self.process = process
+        self.gates = gates
+        self.deadline = deadline
+
+    def events(self):
+        return [line.split(" ", 2) for line in (self.root / "events").read_text().splitlines()]
+
+    def peers(self):
+        return {line.replace(" ", "."): int(pid) for event, pid, line in self.events() if event != "done"}
+
+    def completed(self):
+        return [line for event, pid, line in self.events() if event == "done"]
+
+    def wait(self, observe, description):
+        def running():
+            status = self.process.poll()
+            value = observe()
+            if not value and status is not None:
+                raise AssertionError(f"driver exited {status} before {description}")
+            return value
+        return wait_for(running, description, interval=.005, deadline=self.deadline)
+
+    def readers(self):
+        return {line.split()[0]: int(pid) for event, pid, line in self.events() if event == "held"}
+
+    def held(self, count):
+        def ready():
+            held = {name: pid for name, pid in self.readers().items() if name in self.gates}
+            if len(held) >= count:
+                return held
+        return self.wait(ready, f"{count} held fixtures among {tuple(self.gates)}")
+
+    def release(self, name):
+        pid = self.readers()[name]
+        self.gates.pop(name).release()
+
+        def completed():
+            return any(event == "done" and int(worker) == pid for event, worker, _ in self.events())
+
+        def finished():
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                if not completed():
+                    raise
+                return True
+            return completed()
+
+        self.wait(finished, f"{name} to finish")
+
+
 class FullCheckPartitionTest(unittest.TestCase):
+    execution_batch = {
+        "read_image_integration.py release", "bash_owner_integration.py release", "bash_integration.py release",
+        "bash_environment_integration.py release", "bash_lifecycle_integration.py release",
+        "bash_recovery_integration.py release", "codex_integration.py release", "control_integration.py release",
+        "descriptor_capacity_integration.py release",
+    }
+    exclusive = ("dispatch_integration.py:independent release", "dispatch_integration.py:core release",
+                 "admission_integration.sh release", "peer_integration.py release")
+    execution = execution_batch | {"dispatch_integration.py release", "admission_integration.sh release",
+                                   "peer_integration.py release"}
+    split_cli = {
+        "human_cli_integration.py:callers release", "human_cli_integration.py:renderer release",
+        "terminal_restoration_integration.py release", "canonical_failure_integration.py release",
+    }
+    callers_batch = split_cli | {
+        "preference_policy_integration.py preferences", "request_wait_integration.py release",
+        "pause_socket_test.py pause-socket", "session_list_integration.py release",
+        "conversation_page_integration.py release", "activity_integration.py release",
+        "history_import_integration.py release", "host_status_integration.py release",
+        "host_stop_integration.py release", "settings_integration.py release",
+    }
+    parallel_batch = callers_batch | execution | {"native "}
+    isolated = {"host_launch_integration.py release", "admission_integration.sh debug", "host_process_test.py ",
+                "host_allocator_test.py release"}
+
+    def run_overlap(self, part, fail="", *, hold=(), **options):
+        if part in ("callers", "parallel"):
+            batch = self.callers_batch if part == "callers" else self.parallel_batch
+            requires = {fixture: batch for fixture in self.isolated}
+            cli = ("human_cli_integration.py:callers", "human_cli_integration.py:renderer")
+        else:
+            batch = self.execution_batch if part == "parallel-execution" else set()
+            requires = {fixture: batch | set(self.exclusive[:index])
+                        for index, fixture in enumerate(self.exclusive)}
+            cli = ()
+
+        def drain(workers):
+            if workers.gates:
+                workers.held(len(workers.gates))
+            if cli:
+                workers.wait(lambda: "activity_integration.py.release" in workers.peers(),
+                             "activity to start while both CLI fixtures are held")
+                for name in cli:
+                    if name not in hold:
+                        workers.release(name)
+            unheld = {line for line in batch if line.split()[0] not in hold}
+            workers.wait(lambda: unheld <= set(workers.completed()), "unheld peers to finish")
+            for name in hold:
+                workers.release(name)
+            workers.wait(lambda: requires.keys() <= set(workers.completed()), "isolated fixtures to finish")
+            done = set()
+            for event, pid, line in workers.events():
+                if event == "done":
+                    done.add(line)
+                elif line in requires:
+                    self.assertFalse(requires[line] - done, f"{line} started before its peers finished")
+
+        return self.run_part(part, fail, hold=(*hold, *cli), coordinate=drain, **options)
+
+    @staticmethod
+    def fail_held(workers):
+        workers.held(1)
+        raise AssertionError("injected failure at held_ready")
+
+    def run_timed(self, part, fail="", *, fail_at=""):
+        cli, preference = "human_cli_integration.py:callers", "preference_policy_integration.py"
+
+        def advance(workers):
+            clock_file = workers.root / "clock"
+            workers.held(2)
+            if fail_at == "timed_ready":
+                self.fail("injected failure at timed_ready")
+            clock_file.with_suffix(".next").write_text("13000000000")
+            clock_file.with_suffix(".next").replace(clock_file)
+            workers.release(preference)
+            workers.wait(lambda: any(path.read_text().endswith("\n")
+                                     for path in workers.root.glob("rui-check.*/preference-policy.status")),
+                         "the completed peer to record timing before the inventory wait")
+            if fail_at == "timed_recorded":
+                self.fail("injected failure at timed_recorded")
+            clock_file.with_suffix(".next").write_text("30000000000")
+            clock_file.with_suffix(".next").replace(clock_file)
+            workers.release(cli)
+
+        return self.run_part(part, fail, hold=(cli, preference), coordinate=advance, timing=True)
+
     @staticmethod
     def wait_for_group_retirement(group, deadline, clock=time):
         def live_members():
@@ -1981,9 +2122,8 @@ class FullCheckPartitionTest(unittest.TestCase):
         wait_for(live_members, f"live driver group {group} to retire", interval=.25, deadline=deadline,
                  ready=lambda live: not live, clock=clock)
 
-    def run_part(self, part, fail="", overlap=False, hold="", timing=False, clock_error="",
-                 timeout=300, python_delay=0, fail_at="", native=True, timeout_after_held=False, clock=time,
-                 stop_driver=None):
+    def run_part(self, part, fail="", *, hold=(), coordinate=None, cpus=None, native=True,
+                 timing=False, clock_error="", python_delay=0, timeout=300, clock=time, stop_driver=None):
         with ExitStack() as owner:
             root = Path(tempfile.mkdtemp())
             process = None
@@ -2021,82 +2161,27 @@ esac
 case "$fixture" in
     human_cli_integration.py|dispatch_integration.py) fixture="$fixture${3:+:$3}" ;;
 esac
-identity="$fixture.$2"
-printf "%s %s\\n" "$identity" "$$" >> "$GATE_DIR/peer-pids"
-if [ "$CHECK_TIMING" = 1 ]; then
-    case "$fixture" in
-        human_cli_integration.py:callers|preference_policy_integration.py)
-            touch "$GATE_DIR/$fixture.started"
-            read -r release < "$GATE_DIR/$fixture.release"
-            test "$release" = r || exit 45 ;;
-    esac
+event=start
+if [ "$2" != debug ] && [ -p "$GATE_DIR/hold.$fixture" ]; then
+    exec 4< "$GATE_DIR/hold.$fixture"
+    event=held
 fi
-if [ "$CHECK_OVERLAP" = 1 ]; then
-    touch "$GATE_DIR/$identity.started"
-    case "$TEST_PART:$identity" in
-        parallel-execution:dispatch_integration.py:*)
-            touch "$GATE_DIR/isolated.started"
-            for peer in read_image_integration.py bash_owner_integration.py bash_integration.py \
-                    bash_environment_integration.py bash_lifecycle_integration.py bash_recovery_integration.py \
-                    codex_integration.py control_integration.py descriptor_capacity_integration.py; do
-                test -e "$GATE_DIR/$peer.release.done" || exit 44
-            done
-            if [ "$fixture" = dispatch_integration.py:core ]; then
-                test -e "$GATE_DIR/dispatch_integration.py:independent.release.done" || exit 44
-            fi ;;
-        parallel-execution:admission_integration.sh.release|parallel-execution:peer_integration.py.release)
-            touch "$GATE_DIR/isolated.started"
-            test -e "$GATE_DIR/dispatch_integration.py:independent.release.done" &&
-                test -e "$GATE_DIR/dispatch_integration.py:core.release.done" || exit 44
-            if [ "$base_fixture" = peer_integration.py ]; then
-                test -e "$GATE_DIR/admission_integration.sh.release.done" || exit 44
-            fi ;;
-    esac
-    if [ "$base_fixture" = human_cli_integration.py ]; then
-        while [ ! -e "$GATE_DIR/activity_integration.py.release.started" ]; do
-            sleep 0.01
-        done
-    fi
-    case "$fixture:$2" in
-        host_launch_integration.py:*|host_process_test.py:*|host_allocator_test.py:*|admission_integration.sh:debug)
-            touch "$GATE_DIR/isolated.started"
-            peers="human_cli_integration.py:callers.release human_cli_integration.py:renderer.release
-                terminal_restoration_integration.py.release canonical_failure_integration.py.release
-                preference_policy_integration.py.preferences
-                session_list_integration.py.release conversation_page_integration.py.release
-                activity_integration.py.release
-                host_status_integration.py.release host_stop_integration.py.release"
-            if [ "$TEST_PART" = parallel ]; then
-                peers="$peers native. admission_integration.sh.release dispatch_integration.py.release
-                    bash_owner_integration.py.release bash_integration.py.release
-                    peer_integration.py.release
-                    bash_lifecycle_integration.py.release bash_recovery_integration.py.release
-                    codex_integration.py.release control_integration.py.release
-                    descriptor_capacity_integration.py.release"
-            fi
-            for peer in $peers; do
-                if [ ! -e "$GATE_DIR/$peer.done" ]; then exit 44; fi
-            done ;;
-    esac
-    case " $HOLD_FIXTURE " in
-        *" $fixture "*) if [ "$2" != debug ]; then
-            read -r release < "$GATE_DIR/hold.$fixture"
-            test "$release" = r || exit 45
-        fi ;;
-    esac
-    touch "$GATE_DIR/$identity.done"
+printf "%s %s %s %s\\n" "$event" "$$" "$fixture" "$2" >> "$GATE_DIR/events"
+if [ "$event" = held ]; then
+    if read -r _ <&4; then exit 45; fi
 fi
-printf "%s %s\\n" "$fixture" "$2" >> "$GATE_DIR/invocations"
+printf "done %s %s %s\\n" "$$" "$fixture" "$2" >> "$GATE_DIR/events"
 case " $FAIL_FIXTURE " in *" $fixture "*|*" $base_fixture "*) exit 42 ;; esac
 '''
             for name in ("python3", "sh", "native"):
                 (root / name).write_text(command)
                 (root / name).chmod(0o755)
-            invocations = root / "invocations"
-            invocations.touch()
+            (root / "events").touch()
+            if cpus is not None:
+                (root / "getconf").write_text(f"#!/bin/sh\necho {cpus}\n")
+                (root / "getconf").chmod(0o755)
             env = dict(os.environ, PATH=f"{root}:{os.environ['PATH']}", FAIL_FIXTURE=fail,
-                       CHECK_OVERLAP=str(int(overlap)), GATE_DIR=str(root), TEST_PYTHON=sys.executable,
-                       HOLD_FIXTURE=hold, TEST_PART=part, CHECK_TIMING=str(int(timing)),
+                       GATE_DIR=str(root), TEST_PYTHON=sys.executable, TMPDIR=str(root),
                        RUI_TEST_PAUSE_SOCKET_BINARY="pause-socket")
             if python_delay:
                 (root / "sitecustomize.py").write_text(
@@ -2128,151 +2213,67 @@ case " $FAIL_FIXTURE " in *" $fixture "*|*" $base_fixture "*) exit 42 ;; esac
             arguments = (["parallel", str(root / "native") if native else "", "status", "sessions", "activity", "preferences", "notice", "mysql-admin"]
                          if part == "parallel" else
                          ["status", "sessions", "activity", "preferences", part, "notice", "mysql-admin"])
-            driver = "tests/integration/check.sh"
-            if hold:
-                source = Path(driver).read_text()
-                wait = '        if wait "$pid"; then'
-                self.assertEqual(source.count(wait), 1)
-                source = source.replace(wait, '        touch "$GATE_DIR/wait.$name"\n' + wait)
-                command = ["/bin/sh", "-c", source, driver, "release", "debug", *arguments]
-            else:
-                command = ["/bin/sh", driver, "release", "debug", *arguments]
-            releases = []
-            held_fds = {}
+            command = ["/bin/sh", "tests/integration/check.sh", "release", "debug", *arguments]
             if timing:
                 clock_file = root / "clock"
                 clock_file.write_text("10000000000")
                 (root / "sitecustomize.py").write_text(
                     "import os, time\nfrom pathlib import Path\n"
                     "time.monotonic_ns = lambda: int(Path(os.environ['GATE_DIR'], 'clock').read_text())\n")
-                env.update(PYTHONPATH=str(root), TMPDIR=str(root))
-                fixtures = ("human_cli_integration.py:callers", "preference_policy_integration.py")
+                env["PYTHONPATH"] = str(root)
+            gates = {}
+            owner.push(lambda *exc: dispose_all(*(gate.release for gate in gates.values())))
+            for name in dict.fromkeys(hold):
+                gates[name] = ReleaseGate(root / f"hold.{name}")
+            stdout, stderr = root / "stdout", root / "stderr"
             deadline = time.monotonic() + timeout
-            try:
-                if timing:
-                    for fixture in fixtures:
-                        fifo = root / f"{fixture}.release"
-                        os.mkfifo(fifo)
-                        releases.append(os.open(fifo, os.O_RDWR | os.O_NONBLOCK))
-                elif hold:
-                    for name in hold.split():
-                        os.mkfifo(root / f"hold.{name}")
-                        held_fds[name] = os.open(root / f"hold.{name}", os.O_RDWR | os.O_NONBLOCK)
-                        releases.append(held_fds[name])
-                with ExitStack() as streams:
-                    process = subprocess.Popen(command, env=env, text=True, stdout=subprocess.PIPE,
-                                               stderr=subprocess.PIPE, start_new_session=True)
-                    streams.push(lambda *exc: dispose_all(process.stdout.close, process.stderr.close))
+            with stdout.open("w") as out, stderr.open("w") as err:
+                process = subprocess.Popen(command, env=env, stdout=out, stderr=err, start_new_session=True)
+                workers = PartitionWorkers(root, process, gates, deadline)
+                try:
+                    if coordinate is not None:
+                        coordinate(workers)
+                    process.wait(timeout=max(0, deadline - time.monotonic()))
+                except BaseException as failure:
+                    failure.add_note(f"driver_pid={process.pid}")
+                    disposal_deadline = clock.monotonic() + 30
                     try:
+                        if stop_driver is None:
+                            os.killpg(process.pid, signal.SIGKILL)
+                        else:
+                            stop_driver(workers)
+                    except ProcessLookupError:
+                        pass
+                    except BaseException as cleanup:
+                        failure.add_note(f"driver group retirement unconfirmed: {cleanup!r}")
                         try:
-                            if timing:
-                                def timed_started():
-                                    self.assertIsNone(process.poll())
-                                    return all((root / f"{fixture}.started").exists() for fixture in fixtures)
-                                wait_for(timed_started, "both timed fixtures to start", interval=.005, deadline=deadline)
-                                if fail_at == "timed_ready":
-                                    self.fail("injected failure at timed_ready")
-                                clock_file.with_suffix(".next").write_text("13000000000")
-                                clock_file.with_suffix(".next").replace(clock_file)
-                                os.write(releases[1], b"r\n")
-                                def timing_recorded():
-                                    self.assertIsNone(process.poll())
-                                    return any(path.read_text().endswith("\n")
-                                               for path in root.glob("rui-check.*/preference-policy.status"))
-                                wait_for(timing_recorded, "the completed peer to record timing before the inventory wait",
-                                         interval=.005, deadline=deadline)
-                                if fail_at == "timed_recorded":
-                                    self.fail("injected failure at timed_recorded")
-                                clock_file.with_suffix(".next").write_text("30000000000")
-                                clock_file.with_suffix(".next").replace(clock_file)
-                            elif hold:
-                                holds = hold.split()
-                                def held_started():
-                                    self.assertIsNone(process.poll())
-                                    return all(any(root.glob(f"{name}.*.started")) for name in holds)
-                                wait_for(held_started, f"held {hold} to start", interval=.005, deadline=deadline)
-                                if fail_at == "held_ready":
-                                    self.fail("injected failure at held_ready")
-                                held_names = {
-                                    "native": "native",
-                                    "admission_integration.sh": "admission",
-                                    "dispatch_integration.py": "dispatch",
-                                    "dispatch_integration.py:core": "dispatch",
-                                    "dispatch_integration.py:independent": "dispatch-independent",
-                                    "bash_owner_integration.py": "bash-owner",
-                                    "bash_integration.py": "bash",
-                                    "peer_integration.py": "peer",
-                                    "bash_lifecycle_integration.py": "bash-lifecycle",
-                                    "bash_recovery_integration.py": "bash-recovery",
-                                    "codex_integration.py": "codex",
-                                    "control_integration.py": "control",
-                                    "descriptor_capacity_integration.py": "descriptor-capacity",
-                                    "host_stop_integration.py": "host-stop",
-                                    "human_cli_integration.py:renderer": "human-cli-renderer",
-                                }
-                                for name in holds:
-                                    def held_wait_started(held_name=held_names[name]):
-                                        self.assertIsNone(process.poll())
-                                        return (root / f"wait.{held_name}").exists()
-                                    wait_for(held_wait_started, f"driver to wait for {held_names[name]}",
-                                             interval=.005, deadline=deadline)
-                                    self.assertFalse((root / "isolated.started").exists())
-                                    if not timeout_after_held:
-                                        os.write(held_fds[name], b"r\n")
-                        finally:
-                            if sys.exception() is None and not timeout_after_held:
-                                for release in releases:
-                                    os.write(release, b"r\n")
-                        stdout, stderr = process.communicate(
-                            timeout=.001 if timeout_after_held else max(0, deadline - time.monotonic()))
-                    except BaseException as failure:
-                        failure.add_note(f"driver_pid={process.pid}")
-                        disposal_deadline = clock.monotonic() + 30
-                        try:
-                            if stop_driver is None:
-                                os.killpg(process.pid, signal.SIGKILL)
-                            else:
-                                stop_driver(process, root)
-                        except ProcessLookupError:
-                            pass
+                            process.kill()
                         except BaseException as cleanup:
-                            failure.add_note(f"driver group retirement unconfirmed: {cleanup!r}")
-                            try:
-                                process.kill()
-                            except BaseException as cleanup:
-                                failure.add_note(f"driver kill failed: {cleanup!r}")
-                        try:
-                            process.wait(timeout=30)
-                            failure.add_note(f"driver_pid={process.pid}, returncode={process.returncode}")
-                        except BaseException as cleanup:
-                            failure.add_note(f"driver reap failed: {cleanup!r}")
-                        try:
-                            self.wait_for_group_retirement(process.pid, disposal_deadline, clock)
-                            retired = True
-                        except BaseException as cleanup:
-                            failure.add_note(f"driver group retirement unconfirmed: {cleanup!r}")
-                        try:
-                            if retired:
-                                stdout, stderr = process.communicate(timeout=10)
-                                failure.add_note(f"stdout: {stdout!r}\nstderr: {stderr!r}")
-                            else:
-                                process.stdout.close()
-                                process.stderr.close()
-                                failure.add_note("stdout: not drained, driver group unretired")
-                        except BaseException as cleanup:
-                            failure.add_note(f"driver disposal failed: {cleanup!r}")
-                        failure.add_note(f"part={part!r}, failing fixture={fail!r}, overlap={overlap!r}")
-                        try:
-                            peers = root / "peer-pids"
-                            failure.add_note("peer_pids=" + json.dumps(peers.read_text() if peers.exists() else ""))
-                            failure.add_note(f"completed invocations: {invocations.read_text()!r}")
-                        except BaseException as diagnostic:
-                            failure.add_note(f"driver diagnostics unavailable: {diagnostic!r}")
-                        raise
-                    result = subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
-            finally:
-                dispose_all(*(lambda fd=fd: os.close(fd) for fd in releases))
-            return result, invocations.read_text().splitlines()
+                            failure.add_note(f"driver kill failed: {cleanup!r}")
+                    try:
+                        process.wait(timeout=30)
+                        failure.add_note(f"driver_pid={process.pid}, returncode={process.returncode}")
+                    except BaseException as cleanup:
+                        failure.add_note(f"driver reap failed: {cleanup!r}")
+                    try:
+                        self.wait_for_group_retirement(process.pid, disposal_deadline, clock)
+                        retired = True
+                    except BaseException as cleanup:
+                        failure.add_note(f"driver group retirement unconfirmed: {cleanup!r}")
+                    try:
+                        failure.add_note(f"stdout: {stdout.read_text()!r}\nstderr: {stderr.read_text()!r}")
+                    except BaseException as cleanup:
+                        failure.add_note(f"driver disposal failed: {cleanup!r}")
+                    failure.add_note(f"part={part!r}, failing fixture={fail!r}, held={hold!r}")
+                    try:
+                        peers = "".join(f"{name} {pid}\n" for name, pid in workers.peers().items())
+                        failure.add_note("peer_pids=" + json.dumps(peers))
+                        failure.add_note(f"completed invocations: {workers.completed()!r}")
+                    except BaseException as diagnostic:
+                        failure.add_note(f"driver diagnostics unavailable: {diagnostic!r}")
+                    raise
+            result = subprocess.CompletedProcess(command, process.returncode, stdout.read_text(), stderr.read_text())
+            return result, workers.completed()
 
     def records(self, result, elapsed=r"\d+\.\d{3}s"):
         found = re.findall(rf"^([a-z-]+) (?:passed|failed): exit=(\d+) elapsed=({elapsed})$",
@@ -2288,21 +2289,24 @@ case " $FAIL_FIXTURE " in *" $fixture "*|*" $base_fixture "*) exit 42 ;; esac
         self.assertEqual(len(records), len(lines), result.stdout + result.stderr)
 
     def test_driver_deadline_reaps_and_preserves_the_original_failure(self):
-        for part, options, error, message, held in (
-            ("parallel", {"hold": "dispatch_integration.py", "overlap": True,
-                          "timeout_after_held": True}, subprocess.TimeoutExpired, "",
-             ("dispatch_integration.py.release",)),
-            ("parallel", {"hold": "dispatch_integration.py", "overlap": True,
-                          "fail_at": "held_ready"}, AssertionError, "held_ready",
-             ("dispatch_integration.py.release",)),
-            ("callers", {"timing": True, "fail_at": "timed_ready"}, AssertionError, "timed_ready",
+        def deadline(workers):
+            workers.held(1)
+            workers.process.wait(timeout=0)
+
+        dispatch = ("dispatch_integration.py",)
+        for run, error, message, held in (
+            (lambda: self.run_part("parallel", hold=dispatch, coordinate=deadline),
+             subprocess.TimeoutExpired, "", ("dispatch_integration.py.release",)),
+            (lambda: self.run_part("parallel", hold=dispatch, coordinate=self.fail_held),
+             AssertionError, "held_ready", ("dispatch_integration.py.release",)),
+            (lambda: self.run_timed("callers", fail_at="timed_ready"), AssertionError, "timed_ready",
              ("human_cli_integration.py:callers.release", "preference_policy_integration.py.preferences")),
-            ("callers", {"timing": True, "fail_at": "timed_recorded"}, AssertionError, "timed_recorded",
+            (lambda: self.run_timed("callers", fail_at="timed_recorded"), AssertionError, "timed_recorded",
              ("human_cli_integration.py:callers.release",)),
         ):
-            with self.subTest(part=part, message=message):
+            with self.subTest(message=message):
                 with self.assertRaises(error) as rejected:
-                    self.run_part(part, **options)
+                    run()
                 if message:
                     self.assertEqual(str(rejected.exception), f"injected failure at {message}")
                 notes = "\n".join(rejected.exception.__notes__)
@@ -2332,7 +2336,7 @@ case " $FAIL_FIXTURE " in *" $fixture "*|*" $base_fixture "*) exit 42 ;; esac
         read_text = Path.read_text
 
         def diagnostic_failure(path, *args, **kwargs):
-            if path.name == "peer-pids":
+            if path.name == "events" and isinstance(sys.exception(), AssertionError):
                 raise OSError("injected diagnostic read failure")
             return read_text(path, *args, **kwargs)
 
@@ -2343,8 +2347,8 @@ case " $FAIL_FIXTURE " in *" $fixture "*|*" $base_fixture "*) exit 42 ;; esac
                     with patch.object(Path, "read_text", diagnostic_failure) if fault == "diagnostic" else patch(
                             "os.killpg", side_effect=PermissionError("injected group retirement failure")):
                         with self.assertRaisesRegex(AssertionError, "injected failure at held_ready") as rejected:
-                            self.run_part("parallel", overlap=True, hold="dispatch_integration.py",
-                                          fail_at="held_ready", clock=FakeClock())
+                            self.run_part("parallel", hold=("dispatch_integration.py",),
+                                          coordinate=self.fail_held, clock=FakeClock())
                     notes = "\n".join(rejected.exception.__notes__)
                     driver = re.search(r"driver_pid=(\d+), returncode=(-?\d+)", notes)
                     self.assertIsNotNone(driver, notes)
@@ -2362,75 +2366,62 @@ case " $FAIL_FIXTURE " in *" $fixture "*|*" $base_fixture "*) exit 42 ;; esac
                             if note.startswith("retained driver root: "):
                                 shutil.rmtree(note.removeprefix("retained driver root: "))
 
+    @staticmethod
+    def live_driver_members(group, run):
+        census = run(["ps", "-axo", "pid=,pgid=,stat="], capture_output=True,
+                     text=True, check=True, timeout=30)
+        return [int(pid) for pid, pgid, state in (row.split() for row in census.stdout.splitlines())
+                if int(pgid) == group and not state.startswith("Z")]
+
     def test_root_disposal_requires_the_whole_group_to_retire(self):
         run, rmtree = subprocess.run, shutil.rmtree
-        mkdtemp = tempfile.mkdtemp
         for delivery in ("delayed", "lost"):
             with self.subTest(delivery=delivery):
                 group = None
                 root = None
                 observed_live = False
-                held_writer = None
+                held_gate = None
                 held_pid = None
                 stop_ready = False
 
-                def make_root(*args, **kwargs):
-                    nonlocal root
-                    directory = mkdtemp(*args, **kwargs)
-                    root = Path(directory)
-                    return directory
-
-                def live_members():
-                    census = run(["ps", "-axo", "pid=,pgid=,stat="], capture_output=True,
-                                 text=True, check=True, timeout=30)
-                    return [int(pid) for pid, pgid, state in (row.split() for row in census.stdout.splitlines())
-                            if int(pgid) == group and not state.startswith("Z")]
-
                 def release_held():
-                    nonlocal held_writer
-                    if held_writer is not None:
-                        os.write(held_writer, b"r\n")
-                        os.close(held_writer)
-                        held_writer = None
+                    nonlocal held_gate
+                    if held_gate is not None:
+                        held_gate.release()
+                        held_gate = None
 
-                def leader_only(process, fixture_root):
-                    nonlocal group, held_writer, held_pid, stop_ready
-                    group = process.pid
-                    try:
-                        peers = dict(line.split() for line in (fixture_root / "peer-pids").read_text().splitlines())
-                        held_pid = int(peers["dispatch_integration.py.release"])
-                        self.assertIn(held_pid, live_members())
-                        held_writer = os.open(fixture_root / "hold.dispatch_integration.py", os.O_WRONLY | os.O_NONBLOCK)
-                        wait_for(lambda: (fixture_root / "wait.native").exists(),
-                                 "driver to finish launching its batch", interval=.005, timeout=20)
-                    except BaseException:
-                        (fixture_root / "activity_integration.py.release.started").touch()
-                        raise
-                    process.kill()
+                def leader_only(workers):
+                    nonlocal group, root, held_gate, held_pid, stop_ready
+                    root = workers.root
+                    group = workers.process.pid
+                    held_pid = workers.peers()["dispatch_integration.py.release"]
+                    self.assertIn(held_pid, self.live_driver_members(group, run))
+                    workers.wait(lambda: self.parallel_batch <= {line for event, pid, line in workers.events()},
+                                 "the full batch to start")
+                    held_gate = workers.gates.pop("dispatch_integration.py")
+                    workers.process.kill()
                     stop_ready = True
 
                 def census_then_deliver(*args, **kwargs):
                     nonlocal observed_live
                     result = run(*args, **kwargs)
-                    if held_pid is not None and held_pid in live_members():
+                    if held_pid is not None and held_pid in self.live_driver_members(group, run):
                         observed_live = True
                         if delivery == "delayed":
                             release_held()
                     return result
 
                 def delete_after_retirement(path, *args, **kwargs):
-                    nonlocal root
-                    root = Path(path)
-                    self.assertFalse(live_members(), "root deleted while a descendant can still write")
+                    self.assertEqual(Path(path), root)
+                    self.assertFalse(self.live_driver_members(group, run), "root deleted while a descendant can still write")
                     return rmtree(path, *args, **kwargs)
 
                 try:
-                    with patch("tempfile.mkdtemp", side_effect=make_root), patch(
-                            "subprocess.run", side_effect=census_then_deliver), patch(
+                    with patch("subprocess.run", side_effect=census_then_deliver), patch(
                             "shutil.rmtree", side_effect=delete_after_retirement):
                         with self.assertRaisesRegex(AssertionError, "^injected failure at held_ready$") as rejected:
-                            self.run_part("parallel", overlap=True, hold="dispatch_integration.py",
-                                          fail_at="held_ready", clock=FakeClock(), stop_driver=leader_only)
+                            self.run_part("parallel", hold=("dispatch_integration.py",),
+                                          coordinate=self.fail_held, clock=FakeClock(), stop_driver=leader_only)
                     self.assertTrue(stop_ready, "the batch must be launched before stopping the owned driver")
                     self.assertTrue(observed_live, "the counterexample must contain a live descendant")
                     notes = rejected.exception.__notes__
@@ -2469,8 +2460,10 @@ case " $FAIL_FIXTURE " in *" $fixture "*|*" $base_fixture "*) exit 42 ;; esac
                         with self.assertRaisesRegex(
                                 AssertionError if failed else OSError,
                                 "injected failure at held_ready" if failed else "injected root cleanup failure") as rejected:
-                            self.run_part("parallel", overlap=True, hold="dispatch_integration.py",
-                                          fail_at="held_ready" if failed else "")
+                            if failed:
+                                self.run_part("parallel", hold=("dispatch_integration.py",), coordinate=self.fail_held)
+                            else:
+                                self.run_overlap("parallel", hold=("dispatch_integration.py",))
                     self.assertTrue(root.is_dir())
                     self.assertIn(f"retained driver root: {root}", rejected.exception.__notes__)
                 finally:
@@ -2481,29 +2474,13 @@ case " $FAIL_FIXTURE " in *" $fixture "*|*" $base_fixture "*) exit 42 ;; esac
         for part in ("callers", "parallel"):
             for fail in ("", "preference_policy_integration.py"):
                 with self.subTest(part=part, fail=fail):
-                    result, _ = self.run_part(part, fail=fail, timing=True)
+                    result, _ = self.run_timed(part, fail=fail)
                     self.assertEqual(result.returncode, int(bool(fail)), result.stdout + result.stderr)
                     records = {name: (status, elapsed) for name, status, elapsed in self.records(result)}
                     self.assertEqual(records["preference-policy"], ("42" if fail else "0", "3.000"))
                     self.assertEqual(records["human-cli"], ("0", "20.000"))
 
     def test_parts_are_disjoint_and_cover_the_unchanged_full_gate(self):
-        expected = {
-            "admission_integration.sh release", "dispatch_integration.py release",
-            "read_image_integration.py release",
-            "bash_owner_integration.py release", "bash_integration.py release",
-            "peer_integration.py release", "bash_environment_integration.py release",
-            "human_cli_integration.py release", "preference_policy_integration.py preferences",
-            "request_wait_integration.py release", "pause_socket_test.py pause-socket",
-            "bash_lifecycle_integration.py release", "bash_recovery_integration.py release",
-            "codex_integration.py release", "control_integration.py release",
-            "session_list_integration.py release", "conversation_page_integration.py release",
-            "activity_integration.py release", "history_import_integration.py release",
-            "descriptor_capacity_integration.py release", "host_status_integration.py release",
-            "host_launch_integration.py release", "host_stop_integration.py release",
-            "admission_integration.sh debug", "host_process_test.py ",
-            "host_allocator_test.py release", "settings_integration.py release",
-        }
         outputs = {}
         for part in ("all", "execution", "parallel-execution", "parallel-execution-batch",
                      "parallel-execution-exclusive", "callers", "parallel"):
@@ -2515,74 +2492,95 @@ case " $FAIL_FIXTURE " in *" $fixture "*|*" $base_fixture "*) exit 42 ;; esac
             self.assertEqual(len({name for name, _, _ in records}), len(lines))
             self.assertTrue(all(status == "0" for _, status, _ in records))
             outputs[part] = set(lines)
-        self.assertEqual(outputs["all"], expected)
-        parallel_expected = expected - {"human_cli_integration.py release"} | {
-            "human_cli_integration.py:callers release", "human_cli_integration.py:renderer release",
-            "terminal_restoration_integration.py release", "canonical_failure_integration.py release",
-        }
+        parallel_expected = self.execution | self.callers_batch | self.isolated
+        self.assertEqual(outputs["all"], parallel_expected - self.split_cli | {"human_cli_integration.py release"})
         self.assertEqual(outputs["parallel"], parallel_expected | {"native "})
-        phases = {"dispatch_integration.py:independent release", "dispatch_integration.py:core release"}
+        phases = set(self.exclusive[:2])
         self.assertEqual(outputs["parallel-execution"], outputs["execution"] - {"dispatch_integration.py release"} | phases)
-        exclusive = {"admission_integration.sh release", "peer_integration.py release"} | phases
-        self.assertEqual(outputs["parallel-execution-exclusive"], exclusive)
-        self.assertEqual(outputs["parallel-execution-batch"], outputs["parallel-execution"] - exclusive)
+        self.assertEqual(outputs["parallel-execution-exclusive"], set(self.exclusive))
+        self.assertEqual(outputs["parallel-execution-batch"], outputs["parallel-execution"] - set(self.exclusive))
+        self.assertEqual(outputs["parallel-execution-batch"], self.execution_batch)
+        self.assertEqual(outputs["execution"], self.execution)
         self.assertEqual(outputs["execution"] & outputs["callers"], set())
         self.assertEqual(outputs["execution"] | outputs["callers"], parallel_expected)
         self.assertIn("dispatch_integration.py release", outputs["execution"])
         self.assertIn("human_cli_integration.py:callers release", outputs["callers"])
         self.assertIn("human_cli_integration.py:renderer release", outputs["callers"])
 
+    def run_slot_batch(self, coordinate):
+        batch = tuple(line.split()[0] for line in self.execution_batch)
+        return self.run_part("parallel-execution-batch", fail="control_integration.py", hold=batch,
+                             cpus=2, coordinate=coordinate, timeout=60)
+
+    def test_slot_failure_retires_the_group_before_removing_the_root(self):
+        rmtree = shutil.rmtree
+        for departure in (False, True):
+            with self.subTest(departure=departure):
+                def interrupt(workers):
+                    nonlocal root, group
+                    root = workers.root
+                    group = workers.process.pid
+                    held = workers.held(2)
+                    self.assertEqual(len(held), 2)
+                    for pid in held.values():
+                        self.assertEqual(os.getpgid(pid), group)
+                    if not departure:
+                        raise AssertionError("injected with both slots held")
+                    name, pid = next(iter(held.items()))
+                    os.kill(pid, signal.SIGKILL)
+                    def departed():
+                        try:
+                            os.kill(pid, 0)
+                        except ProcessLookupError:
+                            return True
+                        return False
+                    wait_for(departed, "slot reader to depart", timeout=30)
+                    workers.release(name)
+
+                def remove(path):
+                    self.assertEqual(Path(path), root)
+                    self.assertFalse(self.live_driver_members(group, subprocess.run), "root deleted while a slot is still held")
+                    return rmtree(path)
+
+                root = group = None
+                with patch("shutil.rmtree", side_effect=remove):
+                    with self.assertRaises(ProcessLookupError if departure else AssertionError) as rejected:
+                        self.run_slot_batch(interrupt)
+                if not departure:
+                    self.assertEqual(str(rejected.exception), "injected with both slots held")
+                self.assertFalse(root.exists())
+                self.assertFalse(any("retained driver root" in note for note in rejected.exception.__notes__))
+                with self.assertRaises(ChildProcessError):
+                    os.waitpid(group, os.WNOHANG)
+                self.wait_for_group_retirement(group, time.monotonic() + 30)
+
     def test_parallel_execution_runs_at_most_one_fixture_per_cpu(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            (root / "running").mkdir()
-            stub = """#!/bin/sh
-if [ "$1" = - ]; then exec "$TEST_PYTHON" "$@"; fi
-if [ "$(basename "${1:-}")" = host_process.py ] && [ "$2" = exec ]; then shift 2; exec "$@"; fi
-if [ "$(basename "${1:-}")" = case_deadline.py ]; then shift 2; exec "$@"; fi
-mkdir "$GATE_DIR/running/$$"
-ls "$GATE_DIR/running" | wc -l >> "$GATE_DIR/concurrency"
-mkfifo "$GATE_DIR/release.$$"
-touch "$GATE_DIR/held.$$"
-read -r _ < "$GATE_DIR/release.$$"
-rmdir "$GATE_DIR/running/$$"
-echo "$(basename "$1") $3" >> "$GATE_DIR/invocations"
-rm "$GATE_DIR/held.$$"
-case "$(basename "$1")" in control_integration.py) exit 42 ;; esac
-"""
-            for name in ("python3", "sh"):
-                (root / name).write_text(stub)
-                (root / name).chmod(0o755)
-            (root / "getconf").write_text("#!/bin/sh\necho 2\n")
-            (root / "getconf").chmod(0o755)
-            env = dict(os.environ, PATH=f"{root}:{os.environ['PATH']}", GATE_DIR=str(root),
-                       TEST_PYTHON=sys.executable, RUI_TEST_PAUSE_SOCKET_BINARY="pause-socket")
-            fixtures = len(self.run_part("parallel-execution-batch")[1])
-            self.assertEqual(fixtures, 9)
-            with subprocess.Popen(["/bin/sh", "tests/integration/check.sh", "release", "debug", "status", "sessions",
-                                   "activity", "preferences", "parallel-execution-batch", "notice", "mysql-admin"],
-                                  env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as driver:
-                try:
-                    for released in range(fixtures):
-                        held = lambda: sorted(root.glob("held.*"))
-                        wait_for(lambda: len(held()) >= min(2, fixtures - released), "fixtures to fill the slots",
-                                 timeout=60)
-                        marker = held()[0]
-                        with open(root / marker.name.replace("held.", "release."), "w") as release:
-                            release.write("r\n")
-                        wait_for(lambda: not marker.exists(), f"{marker.name} to finish", timeout=60)
-                    output = driver.communicate(timeout=60)[0]
-                finally:
-                    if driver.poll() is None:
-                        driver.kill()
-            self.assertEqual(driver.returncode, 1, output)
-            self.assertEqual(len((root / "invocations").read_text().splitlines()), fixtures, output)
-            self.assertIn("control failed: exit=42", output)
-            self.assertLessEqual(max(map(int, (root / "concurrency").read_text().split())), 2)
+        def fill_slots(workers):
+            while workers.gates:
+                count = min(2, len(workers.gates))
+                held = workers.held(count)
+                self.assertEqual(len(held), count)
+                workers.release(next(iter(held)))
+            active = set()
+            for event, pid, line in workers.events():
+                if event == "done":
+                    active.remove(pid)
+                else:
+                    self.assertEqual(event, "held", line)
+                    active.add(pid)
+                    self.assertLessEqual(len(active), 2, line)
+            self.assertFalse(active)
+
+        result, lines = self.run_slot_batch(fill_slots)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(len(lines), 9, lines)
+        self.assertCountEqual(lines, self.execution_batch)
+        self.assertIn("control failed: exit=42", result.stdout + result.stderr)
+        self.assertEqual(self.failed_records(result, lines), {"control"})
 
     def test_callers_overlap_private_fixtures_then_drain_before_deadline_cases(self):
         for part in ("callers", "parallel"):
-            result, _ = self.run_part(part, overlap=True)
+            result, _ = self.run_overlap(part)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_parallel_gate_without_native_composition_omits_unit_execution(self):
@@ -2604,20 +2602,44 @@ case "$(basename "$1")" in control_integration.py) exit 42 ;; esac
                  "bash_lifecycle_integration.py",
                  "bash_recovery_integration.py", "codex_integration.py", "control_integration.py",
                  "descriptor_capacity_integration.py")
-        result, _ = self.run_part("parallel", overlap=True, hold=" ".join(peers))
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        for order, failing in ((peers, ""), (tuple(reversed(peers)), "control_integration.py")):
+            with self.subTest(first=order[0], failing=failing):
+                result, lines = self.run_overlap("parallel", fail=failing, hold=order)
+                self.assertEqual(result.returncode, int(bool(failing)), result.stdout + result.stderr)
+                self.assertEqual(self.failed_records(result, lines), {"control"} if failing else set())
+                self.assertEqual([line.split()[0] for line in lines
+                                  if line.split()[0] in peers and not line.endswith(" debug")], list(order))
+
+    def test_driver_can_fill_both_output_streams_before_peers_start(self):
+        wrapper = Path("tests/integration/check.sh")
+        original = wrapper.resolve()
+        size = 2 * 1024 * 1024
+        with tempfile.TemporaryDirectory() as directory, chdir(directory):
+            wrapper.parent.mkdir(parents=True)
+            wrapper.write_text(f"""#!/bin/sh
+python3 - <<'PY'
+import sys
+print('a' * {size})
+print('b' * {size}, file=sys.stderr)
+PY
+exec /bin/sh {shlex.quote(str(original))} "$@"
+""")
+            result, lines = self.run_overlap("parallel", fail="preference_policy_integration.py",
+                                             hold=("host_stop_integration.py",), timeout=30)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(self.failed_records(result, lines), {"preference-policy"})
+        self.assertEqual(result.stdout.count("a" * size), 1)
+        self.assertEqual(result.stderr.count("b" * size), 1)
 
     def test_parallel_execution_drains_failed_peers_before_stale_socket_fixtures(self):
         for part in ("parallel-execution", "parallel-execution-exclusive"):
             with self.subTest(part=part):
-                result, lines = self.run_part(part, fail="dispatch_integration.py peer_integration.py",
-                                              overlap=True, hold="" if part.endswith("exclusive") else
-                                              "bash_integration.py control_integration.py")
+                held = () if part.endswith("exclusive") else ("bash_integration.py", "control_integration.py")
+                result, lines = self.run_overlap(part, fail="dispatch_integration.py peer_integration.py",
+                                                 hold=held, cpus=len(held) + 1)
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                 self.assertEqual(self.failed_records(result, lines), {"dispatch", "dispatch-independent", "peer"})
-                self.assertEqual(lines[-4:], ["dispatch_integration.py:independent release",
-                                              "dispatch_integration.py:core release",
-                                              "admission_integration.sh release", "peer_integration.py release"])
+                self.assertEqual(lines[-4:], list(self.exclusive))
 
     def test_failure_or_invalid_part_cannot_report_success(self):
         complete = {}
@@ -2660,8 +2682,7 @@ case "$(basename "$1")" in control_integration.py) exit 42 ;; esac
     def test_failure_still_drains_a_held_peer_before_isolated_cases(self):
         for part in ("callers", "parallel"):
             for held in ("host_stop_integration.py", "human_cli_integration.py:renderer"):
-                result, _ = self.run_part(part, fail="preference_policy_integration.py",
-                                          overlap=True, hold=held)
+                result, _ = self.run_overlap(part, fail="preference_policy_integration.py", hold=(held,))
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                 records = {name: status for name, status, _ in self.records(result)}
                 self.assertEqual(records["preference-policy"], "42")
