@@ -24,6 +24,7 @@ from conflict_alert import COMMIT, github, local_merge_trees
 ATTEMPTS = 12
 PAUSE_SECONDS = 5
 CANDIDATE_REF = "refs/rui/selected-candidate"
+CANDIDATE_ERRORS = (OSError, subprocess.SubprocessError, json.JSONDecodeError, KeyError)
 
 
 class Stale(Exception):
@@ -37,12 +38,19 @@ def snapshot(api, repo, number, head):
         raise Stale(f"PR #{number} moved to {pr['head']['sha'][:12]}; this run checks {head[:12]}")
     if pr["mergeable"] is False:
         raise Stale(f"PR #{number} conflicts with main {main[:12]}; merge main into it")
+    stacked = pr["base"]["ref"] != "main"
+    try:
+        require_main(api, repo, pr)
+    except CANDIDATE_ERRORS as failure:
+        if stacked:
+            raise stack_failure(failure) from failure
+        raise
     merge = pr.get("merge_commit_sha")
     if merge and pr["mergeable"] is not None:
         parents = [p["sha"] for p in api("GET", f"repos/{repo}/commits/{merge}")["parents"]]
         if parents == [main, head]:
-            return merge, main, pr
-    return None, main, pr
+            return merge, main, stacked
+    return None, main, stacked
 
 
 def fresh_merge(api, repo, number, head, sleep=time.sleep):
@@ -92,8 +100,11 @@ def require_main(api, repo, pr):
     raise Stale(f"The PR stack is deeper than {STACK_DEPTH} layers")
 
 
-def local_merge(api, repo, number, main, head, pr, bundle):
-    require_main(api, repo, pr)
+def stack_failure(failure):
+    return Stale(f"Could not merge the stacked PR onto main locally ({type(failure).__name__}: {failure})")
+
+
+def local_merge(number, main, head, bundle):
     if not all(isinstance(sha, str) and COMMIT.fullmatch(sha) for sha in (main, head)) or not number.isdecimal():
         raise Stale("Invalid source identity for the local candidate")
     candidate = local_merge_trees(main, {int(number): head}).get(int(number))
@@ -112,30 +123,27 @@ def local_merge(api, repo, number, main, head, pr, bundle):
                  input=f"Qualify PR #{number} on main\n", env=dict(os.environ, **identity))
     git("update-ref", CANDIDATE_REF + "/merge", commit)
     git("bundle", "create", str(bundle), CANDIDATE_REF + "/merge", "^" + main, "^" + head)
-    bundle_sha = digest(bundle)
-    preview, final_main, final_pr = snapshot(api, repo, number, head)
-    require_main(api, repo, final_pr)
-    if final_main != main:
-        raise Stale("Main moved while preparing a local candidate; rerun the plan job")
-    if preview:
-        return {"ref": preview, "base": main}
-    print(f"Locally merged {head} into main {main} as {commit} with tree {tree}", file=sys.stderr)
-    return {"ref": commit, "base": main, "head": head, "tree": tree, "bundle": bundle_sha}
+    return {"ref": commit, "base": main, "head": head, "tree": tree, "bundle": digest(bundle)}
 
 
 def prepare(api, repo, number, head, bundle):
-    pr = None
+    stacked = False
     try:
-        merge, base, pr = snapshot(api, repo, number, head)
-        if merge:
-            return {"ref": merge, "base": base}
-        return local_merge(api, repo, number, base, head, pr, bundle)
-    except (OSError, subprocess.SubprocessError, json.JSONDecodeError, KeyError) as failure:
-        if pr and pr["base"]["ref"] != "main":
-            raise Stale(f"Could not merge the stacked PR onto main locally ({type(failure).__name__}: {failure})")
+        merge, base, stacked = snapshot(api, repo, number, head)
+        if not merge:
+            local = local_merge(number, base, head, bundle)
+            merge, final_main, _ = snapshot(api, repo, number, head)
+            if final_main != base:
+                raise Stale("Main moved while preparing a local candidate; rerun the plan job")
+            if not merge:
+                print(f"Locally merged {head} into main {base} as {local['ref']} with tree {local['tree']}", file=sys.stderr)
+                return local
+    except CANDIDATE_ERRORS as failure:
+        if stacked:
+            raise stack_failure(failure) from failure
         print(f"Local candidate unavailable ({type(failure).__name__}); waiting for GitHub's preview", file=sys.stderr)
         merge, base = fresh_merge(api, repo, number, head)
-        return {"ref": merge, "base": base}
+    return {"ref": merge, "base": base}
 
 
 def restore(bundle, *, ref, base, head, tree, checksum):
