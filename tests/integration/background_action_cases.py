@@ -1,3 +1,4 @@
+import errno
 import hashlib
 import json
 import shlex
@@ -8,6 +9,61 @@ import time
 import model_fixture as fixture
 from host_process import HostDiagnostics, ReleaseGate, dispose_all, retain_failure_state
 from bash_fixture import action_for, add_exchange, allow, configure, execution_custody_idle, process_exists
+
+
+def gated_producer(gate, *, prepare="", finish=""):
+    producer = f"""\
+import os
+from pathlib import Path
+
+pid = str(os.getpid())
+{prepare}
+with open({gate.path.name!r}, "rb") as reader:
+    Path("ready.tmp").write_text(pid)
+    os.replace("ready.tmp", "ready")
+    reader.read()
+{finish}
+"""
+    return "exec " + shlex.join([sys.executable, "-c", producer])
+
+
+def recorded_producer(gate, prefix, *, separator, pairs):
+    return gated_producer(gate, prepare="""\
+with open("launches", "a") as launches:
+    print(pid, file=launches, flush=True)
+    os.fsync(launches.fileno())
+""", finish=f"""\
+import secrets
+value = {prefix!r} + secrets.token_hex(16) + {separator!r} + "é😀" * {pairs} + "\\n"
+with open("expected-final", "w") as expected:
+    print(value, end="", file=expected, flush=True)
+    os.fsync(expected.fileno())
+print(value, end="")
+""")
+
+
+def wait_for_producer_pid(workspace, wait_for, description):
+    ready = workspace / "ready"
+    wait_for(ready.exists, description)
+    return int(ready.read_text())
+
+
+def prove_producer_readiness(state):
+    workspace = state / "producer-readiness"
+    workspace.mkdir()
+
+    def assert_unpublished(command, error):
+        result = subprocess.run(["bash", "-c", command], cwd=workspace, capture_output=True, timeout=8)
+        assert result.returncode != 0 and f"[Errno {error}]".encode() in result.stderr, result
+        assert not (workspace / "ready").exists(), result
+
+    gate = ReleaseGate(workspace / "producer-gate")
+    try:
+        command = gated_producer(gate)
+        assert_unpublished("ulimit -f 0 && " + command, errno.EFBIG)
+    finally:
+        gate.release()
+    assert_unpublished(command, errno.ENOENT)
 
 
 def prove_native_background(state, *, deadline=None):
@@ -33,17 +89,9 @@ def prove_native_background(state, *, deadline=None):
         workspace = case / "workspace"
         workspace.mkdir()
         gate = ReleaseGate(workspace / "producer-gate")
-        producer = (
-            "import os,pathlib,secrets; "
-            "f=open('launches','a'); f.write(str(os.getpid())+'\\n'); f.flush(); os.fsync(f.fileno()); f.close(); "
-            "pathlib.Path('ready.tmp').write_text(str(os.getpid())); os.replace('ready.tmp','ready'); "
-            "g=open('producer-gate','rb'); g.read(); g.close(); "
-            "value='native-final-'+secrets.token_hex(16)+'\\n'+'é😀'*2200+'\\n'; "
-            "f=open('expected-final','w'); f.write(value); f.flush(); os.fsync(f.fileno()); f.close(); "
-            "print(value,end='')"
-        )
+        producer = recorded_producer(gate, "native-final-", separator="\n", pairs=2200)
         arguments = json.dumps({
-            "cmd": "exec " + shlex.join([sys.executable, "-c", producer]),
+            "cmd": producer,
             "description": "Wait for native release", "timeout_ms": 30000,
         }, ensure_ascii=False, separators=(",", ":"))
         responses = [
@@ -69,8 +117,7 @@ def prove_native_background(state, *, deadline=None):
             assert pending["state"] == "waiting_approval" and pending["final"] is None, pending
             if name != "approval":
                 allow(case, store, "allow", session, identity)
-                wait_for(lambda: (workspace / "ready").exists(), "fsynced producer launch")
-                pid = int((workspace / "launches").read_text())
+                pid = wait_for_producer_pid(workspace, wait_for, "fsynced producer launch")
                 assert process_exists(pid)
             gate.assert_held()
             assert len(endpoint.requests) == 1, endpoint.requests
@@ -106,8 +153,7 @@ def prove_native_background(state, *, deadline=None):
                     assert [item["action"] for item in current["actionable_permissions"]] == [identity], current
                     assert current["work"]["actions"]["decide"] == identity, current
                     allow(case, store, "allow", session, identity)
-                    wait_for(lambda: (workspace / "ready").exists(), "approval after original Turn closed")
-                    pid = int((workspace / "launches").read_text())
+                    pid = wait_for_producer_pid(workspace, wait_for, "approval after original Turn closed")
                 assert process_exists(pid)
                 assert (workspace / "launches").read_text() == f"{pid}\n"
                 replay = command("request", "recover", "--store", store, "--record", case / "promote.json", "--kind", "action-background")
@@ -201,17 +247,9 @@ def prove_model_transcript_read(state, *, deadline=None):
     workspace.mkdir()
     store = case / "store"
     gate = ReleaseGate(workspace / "producer-gate")
-    producer = (
-        "import os,pathlib,secrets; "
-        "f=open('launches','a'); f.write(str(os.getpid())+'\\n'); f.flush(); os.fsync(f.fileno()); f.close(); "
-        "pathlib.Path('ready.tmp').write_text(str(os.getpid())); os.replace('ready.tmp','ready'); "
-        "g=open('producer-gate','rb'); g.read(); g.close(); "
-        "value='model-read-'+secrets.token_hex(16)+' é😀\\n'; "
-        "f=open('expected-final','w'); f.write(value); f.flush(); os.fsync(f.fileno()); f.close(); "
-        "print(value,end='')"
-    )
+    producer = recorded_producer(gate, "model-read-", separator=" ", pairs=1)
     responses = []
-    add_exchange(responses, "read-target", "exec " + shlex.join([sys.executable, "-c", producer]), answer="producer accepted", timeout_ms=30000)
+    add_exchange(responses, "read-target", producer, answer="producer accepted", timeout_ms=30000)
     endpoint = fixture.SuccessEndpoint(responses)
     host = session = pid = None
     evidence = {}
@@ -264,8 +302,7 @@ def prove_model_transcript_read(state, *, deadline=None):
         offered = [tool["name"] for item in first["input"] if item.get("type") == "additional_tools" for tool in item["tools"]]
         assert "read_transcript" in offered and "read_action" not in offered, first
         allow(case, store, "allow", session, identity)
-        wait_for(lambda: (workspace / "ready").exists(), "fsynced single producer launch")
-        pid = int((workspace / "launches").read_text())
+        pid = wait_for_producer_pid(workspace, wait_for, "fsynced single producer launch")
         assert process_exists(pid)
         running = command("action", "read", "--store", store, "--session", session, "--action", identity)
         assert running["state"] == "attempted" and running["final"] is None, running
@@ -310,17 +347,10 @@ def prove_automatic_background(state, *, deadline=None):
         workspace = case / "workspace"
         workspace.mkdir()
         gate = ReleaseGate(workspace / "producer-gate")
-        producer = (
-            "import os,pathlib,time; "
-            "pathlib.Path('launched').write_text(str(os.getpid())); "
-            "time.sleep(0.25); "
-            "pathlib.Path('slept').write_text('past threshold'); "
-            "g=open('producer-gate','rb'); g.read(); g.close(); "
-            "print('automatic final')"
-        )
+        producer = gated_producer(gate, prepare="import time; time.sleep(0.25)", finish="print('automatic final')")
         timeout = 1200 if name == "deadline" else 600_000
         responses = []
-        add_exchange(responses, name, "exec " + shlex.join([sys.executable, "-c", producer]), answer="model continued", timeout_ms=timeout)
+        add_exchange(responses, name, producer, answer="model continued", timeout_ms=timeout)
         responses.append(fixture.sse_answer(name + "-delivered", name + "-reason", name + "-message", "final woke model")[0])
         endpoint = fixture.SuccessEndpoint(responses)
         host = session = pid = None
@@ -341,8 +371,7 @@ def prove_automatic_background(state, *, deadline=None):
             action = wait_for(lambda: action_for(store, session), "foreground Bash Action")
             identity = action["action"]
             allow(case, store, "allow", session, identity)
-            wait_for(lambda: (workspace / "slept").exists(), "Bash slept past the threshold")
-            pid = int((workspace / "launched").read_text())
+            pid = wait_for_producer_pid(workspace, wait_for, "Bash slept past the threshold")
             gate.assert_held()
             threshold_key = f"rui.core/action-threshold/{identity}"
             wait_for(lambda: fixture.observe(store, threshold_key, deadline=deadline), "Host promotion decision")
@@ -383,12 +412,7 @@ def prove_message_background_and_stop(state, *, deadline=None):
     workspace.mkdir()
     store = case / "store"
     gate = ReleaseGate(workspace / "producer-gate")
-    producer = (
-        "import os,pathlib; "
-        "pathlib.Path('ready').write_text(str(os.getpid())); "
-        "open('producer-gate','rb').read()"
-    )
-    args = json.dumps({"cmd": "exec " + shlex.join([sys.executable, "-c", producer]),
+    args = json.dumps({"cmd": gated_producer(gate),
                        "description": "Wait for a new message", "timeout_ms": 60000})
     endpoint = fixture.SuccessEndpoint([
         fixture.sse_tool_calls("message-target-calls", [("bash", "message-target-call", args)]),
@@ -412,8 +436,7 @@ def prove_message_background_and_stop(state, *, deadline=None):
         fixture.message(case, store, "target", session, "Start a long running command")
         identity = wait_for(lambda: action_for(store, session), "target awaiting approval")["action"]
         allow(case, store, "allow", session, identity)
-        wait_for(lambda: (workspace / "ready").exists(), "target process running")
-        pid = int((workspace / "ready").read_text())
+        pid = wait_for_producer_pid(workspace, wait_for, "target process running")
         assert process_exists(pid)
         gate.assert_held()
         fixture.message(case, store, "interrupt", session, "Please answer this message")
