@@ -1,21 +1,52 @@
+from contextlib import contextmanager
 import os
 import pathlib
+import select
+import signal
 import subprocess
 import sys
 import tempfile
 import unittest
 
+import case_deadline
+
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/integration"))
 from host_process import wait_for
+from os_semantics import process_state
 
 SCRIPT = pathlib.Path(__file__).with_name("case_deadline.py")
+HANG = "import signal; signal.alarm(30); signal.pause()"
+CASE = """
+import os, signal, sys
+
+if os.fork() == 0:
+    signal.signal(signal.SIGTERM, getattr(signal, sys.argv[1]))
+    print(os.getpid(), flush=True)
+os.read(0, 1)
+"""
+THREADED_CASE = """
+import ctypes, os, signal, threading
+
+if os.fork():
+    os.wait()
+else:
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+
+    def echo():
+        print(os.getpid(), flush=True)
+        while request := os.read(0, 1):
+            os.write(1, request)
+
+    threading.Thread(target=echo).start()
+    ctypes.CDLL(None).pthread_exit(None)
+"""
 
 
 class CaseDeadlineTest(unittest.TestCase):
-    def run_case(self, seconds, *command):
-        return subprocess.run([sys.executable, str(SCRIPT), str(seconds), *command],
-                              capture_output=True, text=True, timeout=60)
+    def run_case(self, seconds, *command, env=None):
+        return subprocess.run([sys.executable, str(SCRIPT), str(seconds), *command], env=env,
+                              capture_output=True, text=True, timeout=60, process_group=0)
 
     def test_a_finished_case_keeps_its_exit_status(self):
         for status in (0, 3):
@@ -24,22 +55,91 @@ class CaseDeadlineTest(unittest.TestCase):
                 self.assertEqual(result.returncode, status, result)
                 self.assertEqual(result.stderr, "")
 
-    def test_a_hung_case_fails_with_124_and_its_whole_group_stops(self):
+    def test_the_wrapper_owns_the_wait_even_if_its_caller_ignores_sigchld(self):
+        launch = """
+import os, signal, sys
+signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
+"""
+        result = subprocess.run([sys.executable, "-c", launch, str(SCRIPT), "30", "sh", "-c", "exit 3"],
+                                timeout=60, process_group=0)
+        self.assertEqual(result.returncode, 3)
+
+    def test_an_expired_case_reports_the_deadline_and_exits_124(self):
+        result = self.run_case(0, sys.executable, "-c", HANG)
+        self.assertEqual(result.returncode, 124, result)
+        self.assertIn("still running after 0s", result.stderr)
+
+    def test_an_unconfirmed_group_stop_is_reported_alongside_the_timeout(self):
         with tempfile.TemporaryDirectory() as directory:
-            marker = pathlib.Path(directory) / "grandchild.pid"
-            result = self.run_case(1, "sh", "-c", f"sleep 60 & echo $! > {marker}; wait")
-            self.assertEqual(result.returncode, 124, result)
-            self.assertIn("still running after 1s", result.stderr)
-            pid = int(marker.read_text())
+            for mode in ("missing", "empty"):
+                with self.subTest(mode=mode):
+                    if mode == "empty":
+                        ps = pathlib.Path(directory) / "ps"
+                        ps.write_text("#!/bin/sh\nexit 0\n")
+                        ps.chmod(0o700)
+                    result = self.run_case(0, sys.executable, "-c", HANG, env=dict(os.environ, PATH=directory))
+                    self.assertEqual(result.returncode, 124, result)
+                    self.assertIn("group retirement unconfirmed", result.stderr)
 
-            def gone():
-                try:
-                    os.kill(pid, 0)
-                except ProcessLookupError:
-                    return True
-                return False
+    @contextmanager
+    def ready_group(self, *case):
+        with subprocess.Popen([sys.executable, "-c", *case], process_group=0,
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE) as leader:
+            self.assertTrue(select.select([leader.stdout], [], [], 30)[0], "descendant readiness")
+            pid = int(leader.stdout.readline())
+            self.assertEqual(os.getpgid(pid), leader.pid)
+            yield leader, pid
 
-            wait_for(gone, "the case's background child stopped with its group", timeout=10)
+    def assert_retired(self, leader, pid):
+        self.assertTrue(select.select([leader.stdout], [], [], 0)[0], "worker still holds the pipe")
+        self.assertEqual(leader.stdout.read(1), b"")
+        self.assertEqual(leader.returncode, -signal.SIGTERM)
+        with self.assertRaises(ChildProcessError):
+            os.waitpid(leader.pid, os.WNOHANG)
+        state = process_state(pid)
+        self.assertTrue(state is None or state.startswith("Z"), (pid, state))
+
+    def test_cleanup_reaps_the_leader_and_leaves_no_live_descendant(self):
+        for disposition in ("SIG_DFL", "SIG_IGN"):
+            with self.subTest(disposition=disposition), self.ready_group(CASE, disposition) as (leader, pid):
+                if disposition == "SIG_IGN":
+                    leader.terminate()
+                    wait_for(lambda: process_state(leader.pid), "leader exit before escalation",
+                             ready=lambda state: state and state.startswith("Z"))
+                self.assertEqual(case_deadline.stop_group(leader, term_grace=1), [])
+                self.assert_retired(leader, pid)
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux reports an exited main thread as a zombie")
+    def test_cleanup_stops_a_worker_whose_main_thread_has_exited(self):
+        with self.ready_group(THREADED_CASE) as (leader, pid):
+            wait_for(lambda: process_state(pid), "main thread exit",
+                     ready=lambda state: state and state.startswith("Z"))
+            leader.stdin.write(b"x")
+            leader.stdin.flush()
+            self.assertTrue(select.select([leader.stdout], [], [], 30)[0], "worker reply")
+            self.assertEqual(leader.stdout.read(1), b"x")
+            self.assertEqual(case_deadline.stop_group(leader, term_grace=1), [])
+            self.assert_retired(leader, pid)
+
+    def test_successful_escalation_preserves_a_failed_term_observation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ps = pathlib.Path(directory) / "ps"
+            os.mkfifo(ps.with_suffix(".fifo"))
+            search = os.environ["PATH"]
+            for command, error in (('read line < "$0.fifo"', "timed out"), ("exit 7", "exit status 7")):
+                with self.subTest(error=error), self.ready_group(CASE, "SIG_IGN") as (leader, pid):
+                    ps.write_text(f'#!/bin/sh\nrm "$0"\n{command}\n')
+                    ps.chmod(0o700)
+                    os.environ["PATH"] = f"{directory}{os.pathsep}{search}"
+                    try:
+                        failures = case_deadline.stop_group(leader, term_grace=1)
+                    finally:
+                        os.environ["PATH"] = search
+                    self.assert_retired(leader, pid)
+                    self.assertEqual(len(failures), 1, failures)
+                    self.assertIn("SIGTERM", failures[0])
+                    self.assertIn(error, failures[0])
 
 
 if __name__ == "__main__":
