@@ -26,6 +26,8 @@ def revisions(head, base, test, workload):
         raise ValueError('supply either an ancestor SHA or one Store test substring')
     if workload not in ('bench', *mixed_workload.TIMED):
         raise ValueError('expected bench or mixed workload')
+    if not base and workload != 'bench':
+        raise ValueError('timed workloads require a base SHA')
     refs = {'base': base, 'head': head} if base else {'head': head}
     if not all(re.fullmatch('[0-9a-f]{40}', sha) for sha in refs.values()):
         raise ValueError('use full commit SHAs')
@@ -237,7 +239,7 @@ def main(head, base, test, output, mysql_added_rtt_ms='off', workload='bench', a
     print(f'::add-mask::{password}', flush=True)
     name = f'rui-store-{os.getpid()}'
     with mysql_server.fixture_socket(name) as socket:
-        if base:
+        if 'base' in refs:
             benchmark(trees, results, name, socket, password, settings, workload, agents or None)
         else:
             store_test(trees['head'], test, results, name, socket, password)
