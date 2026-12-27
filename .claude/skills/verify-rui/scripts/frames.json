@@ -5904,9 +5904,19 @@
         "Allow once",
         "Deny"
       ],
+      "expect_viewport": {
+        "140x40": {
+          "expect_regex": [
+            "● Review the server reload"
+          ]
+        }
+      },
       "absent": [
         "Server:",
         "enter sends"
+      ],
+      "absent_regex": [
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[smhd]) *(?:{divider}.*)?$"
       ]
     },
     {
