@@ -180,7 +180,7 @@ class SeedFixtureTest(unittest.TestCase):
                         observed.append(('start', state['name'], clock_path.read_text().strip()))
                     def settle_shot(self, **_kwargs):
                         observed.append(('settle', self.name, clock_path.read_text().strip()))
-                        return self.frame
+                        return types.SimpleNamespace(frame=self.frame, generation=1)
                     def close(self):
                         pass
                 def capture(_run, _terminal, _out, state, _size, reason):
@@ -242,7 +242,7 @@ class SeedFixtureTest(unittest.TestCase):
                     self.status = None
                     self.frame = types.SimpleNamespace(columns=80, lines=24)
                 def settle_shot(self, **_kwargs):
-                    return self.frame
+                    return types.SimpleNamespace(frame=self.frame, generation=1)
                 def close(self):
                     pass
                 def resize(self, size):

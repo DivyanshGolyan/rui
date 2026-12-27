@@ -376,7 +376,7 @@ class ShotsTest(unittest.TestCase):
                     def resize(self, size):
                         self.frame = types.SimpleNamespace(columns=size[0], lines=size[1])
                     def settle_shot(self, **_kwargs):
-                        return self.frame
+                        return types.SimpleNamespace(frame=self.frame, generation=1)
                     def close(self):
                         pass
                 def ready(_terminal, state, **_kwargs):
@@ -409,7 +409,7 @@ class ShotsTest(unittest.TestCase):
                     'require_screen': lambda _: None, 'FrameTerminal': Terminal, 'frame_upgrade_run': upgrade,
                     'seed_cast': lambda *_a, **_k: None, 'shots_fixture_env': lambda _path: {},
                     'frame_initial_ready': lambda *_a, **_k: None,
-                    'frame_drive_upgrade': lambda *_: None, 'frame_steps': lambda *_a, **_k: False,
+                    'frame_drive_upgrade': lambda *_: None, 'frame_steps': lambda *_a, **_k: (False, None),
                     'require_upgrade_fixture_user': lambda: None, 'upgrade_actor': lambda _: None,
                     'frame_pause_owned_host': lambda _: None, 'frame_upgrade_viewport': lambda *_: None,
                     'frame_ready': ready, 'frame_capture': capture, 'frame_upgrade_journey': lambda *_: None,
@@ -510,7 +510,7 @@ class ShotsTest(unittest.TestCase):
                     if self.settles > 1:
                         self.frame = types.SimpleNamespace(columns=selected.columns, lines=selected.lines,
                                                            marker='later commit')
-                    return selected
+                    return types.SimpleNamespace(frame=selected, generation=self.settles)
                 def resize(self, size):
                     self.frame = types.SimpleNamespace(columns=size[0], lines=size[1], marker='settled narrow')
                 def close(self):
@@ -518,9 +518,9 @@ class ShotsTest(unittest.TestCase):
             def steps(_run, target, _steps, **_kwargs):
                 calls.append(('steps',))
                 target.frame = types.SimpleNamespace(columns=140, lines=40, marker='settled wide')
-                return False
-            def capture(_run, target, _out, state, size, reason):
-                captured.append(target.frame.marker)
+                return False, None
+            def capture(_run, frame, _out, state, size, reason):
+                captured.append(frame.marker)
                 return {'name': state['name'], 'size': f'{size[0]}x{size[1]}', 'files': {},
                         'status': 'ok', 'ok': True, 'reason': reason, 'note': '', 'sha': 'abc'}
             @contextlib.contextmanager
@@ -561,17 +561,17 @@ class ShotsTest(unittest.TestCase):
                 captures = []
                 class Terminal:
                     def __init__(self, *_args):
-                        self.frame = types.SimpleNamespace(columns=140, lines=40)
+                        self.condition = contextlib.nullcontext()
+                        self.capture = types.SimpleNamespace(frame=types.SimpleNamespace(columns=140, lines=40), generation=1)
                     def resize(self, _size):
                         if actual is None:
-                            self.frame = None
+                            self.capture.frame = None
                         else:
-                            self.frame = types.SimpleNamespace(columns=actual[0], lines=actual[1])
+                            self.capture.frame = types.SimpleNamespace(columns=actual[0], lines=actual[1])
                         raise RuntimeError('resize timed out')
                     def close(self):
                         captures.append('closed')
-                def capture(_run, terminal, out, state, size, reason):
-                    frame = terminal.frame
+                def capture(_run, frame, out, state, size, reason):
                     captures.append((size, (frame.columns, frame.lines), reason))
                     name = f"{state['name']}@{size[0]}x{size[1]}.html"
                     (out / name).write_text(f'{frame.columns}x{frame.lines}')
@@ -586,8 +586,8 @@ class ShotsTest(unittest.TestCase):
                     'require_screen': lambda _: None, 'FrameTerminal': Terminal,
                     'frame_upgrade_run': upgrade, 'seed_cast': lambda *_a, **_k: None,
                     'frame_initial_ready': lambda *_a, **_k: None,
-                    'frame_drive_upgrade': lambda *_: None, 'frame_steps': lambda *_a, **_k: False,
-                    'frame_upgrade_viewport': lambda *_: None, 'frame_ready': lambda *_a, **_k: None,
+                    'frame_drive_upgrade': lambda *_: None, 'frame_steps': lambda *_a, **_k: (False, None),
+                    'frame_upgrade_viewport': lambda *_: None, 'frame_ready': lambda target, *_a, **_k: target.capture,
                     'frame_capture': capture, 'frame_upgrade_journey': lambda *_: None,
                     'frame_host_suspension': lambda *_: None, 'frame_finish_held_upgrade': lambda *_: None}
                 with patch.dict(run_frames.__globals__, replacements), patch.dict('os.environ'), \
