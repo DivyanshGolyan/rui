@@ -104,8 +104,13 @@ pub const Attempt = struct {
 
     pub fn finish(self: Attempt) void {
         if (self.id == 0) return;
-        if (self.memory) recorder.recordMemory(self.start, self.id, self.sample);
-        recorder.recordAttempt(self.start, recorder.begin() -| self.start, self.id, self.timing);
+        recorder.recordAttempt(.{
+            .start = self.start,
+            .elapsed = recorder.begin() -| self.start,
+            .id = self.id,
+            .timing = self.timing,
+            .requested_sample = if (self.memory) self.sample orelse .{} else null,
+        });
     }
 };
 
