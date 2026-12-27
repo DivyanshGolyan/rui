@@ -252,6 +252,17 @@ test "a JSON reply is read whole as the answer" {
     try std.testing.expect(std.mem.indexOf(u8, script.seen[0..script.seen_len], "\r\nmcp-method: tools/list\r\n") != null);
 }
 
+test "an unsupported media type with a long JSON prefix still fails with the original body" {
+    const response = "HTTP/1.1 200 OK\r\nContent-Type: application/json" ++ @as([150]u8, @splat(' ')) ++ "XYZ\r\n" ++
+        std.fmt.comptimePrint("Content-Length: {d}\r\n\r\n{s}", .{ tools_result.len, tools_result });
+    var script: Script = .{ .reply = response };
+    var buffer: [256]u8 = undefined;
+    const outcome = try run(&script, &buffer);
+    try std.testing.expect(outcome == .failed);
+    try std.testing.expectEqual(@as(u16, 200), outcome.failed.status);
+    try std.testing.expectEqualStrings(tools_result, outcome.failed.body);
+}
+
 test "a JSON body of only a notification is not an answer" {
     const note = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}";
     var script: Script = .{ .reply = std.fmt.comptimePrint("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n", .{note.len}) ++ note };
