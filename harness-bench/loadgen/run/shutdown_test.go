@@ -407,3 +407,16 @@ func TestSealKeepsAdmittedRequestFailures(t *testing.T) {
 		}
 	}
 }
+
+func TestSealRefusesNewRequests(t *testing.T) {
+	d := shutdownDriver(t, false)
+	d.phase = "drained"
+	d.sampler = startSampler(2)
+	d.sampler.finish()
+	d.control(ctlMsg{Type: "seal"})
+	w := httptest.NewRecorder()
+	d.serveCall(w, httptest.NewRequest(http.MethodPost, d.url, strings.NewReader(`{!`)))
+	if code := d.loop(); code != 0 || w.Code != http.StatusServiceUnavailable {
+		t.Errorf("exit %d, response %d, control %s", code, w.Code, d.stdout)
+	}
+}
