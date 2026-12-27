@@ -3627,6 +3627,138 @@ fn liveUsage(name: slash_commands.Name) []const u8 {
     };
 }
 
+const ReloadFixture = struct {
+    const wire = @import("testing/fake_host.zig");
+    const End = enum { complete, invalid, timeout };
+    const head = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"instance\":\"11111111111111111111111111111111\",\"type\":\"";
+    const asked = head ++ "tools_reload_reply\",\"asked\":[{\"server\":\"beta\",\"generation\":\"3\"},{\"server\":\"alpha\",\"generation\":\"3\"},{\"server\":\"gamma\",\"generation\":\"3\"}]}";
+    const first = head ++ "tools_status\",\"servers\":[" ++
+        \\{"server":"alpha","state":"idle","last":"listed","finished":"3","tools":"7","left_out":"3","listen":"off"},
+        \\{"server":"beta","state":"listing","last":"listed","finished":"2","tools":"8","left_out":"1","listen":"off"},
+        \\{"server":"gamma","state":"waiting","last":"failed","finished":"3","tools":"11","left_out":"2","listen":"off"}]}
+    ;
+    const later = head ++ "tools_status\",\"servers\":[" ++
+        \\{"server":"alpha","state":"idle","last":"listed","finished":"4","tools":"42","left_out":"0","listen":"off"},
+        \\{"server":"beta","state":"idle","last":"listed","finished":"3","tools":"2","left_out":"0","listen":"off"},
+        \\{"server":"gamma","state":"idle","last":"listed","finished":"4","tools":"5","left_out":"0","listen":"off"}]}
+    ;
+    end: End,
+    polled: bool = false,
+    threadlocal var jump: i96 = 0;
+
+    fn now(_: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
+        return .fromNanoseconds(std.Io.Timestamp.now(std.testing.io, clock).nanoseconds + jump);
+    }
+
+    fn advance(_: ?*anyopaque, _: std.Io.Timeout) std.Io.Cancelable!void {
+        jump += 61 * std.time.ns_per_s;
+    }
+
+    fn skip(_: ?*anyopaque, _: std.Io.Timeout) std.Io.Cancelable!void {}
+
+    pub fn answer(self: *ReloadFixture, fd: std.posix.fd_t) !void {
+        var buffer: [8192]u8 = undefined;
+        const request = try wire.readRequest(fd, &buffer) orelse return;
+        if (request.is("/v1/control/tools-reload")) return wire.respond(fd, "200 OK", "application/json", "", asked);
+        if (!request.is("/v1/tools-status")) return error.InvalidResponse;
+        if (!self.polled) {
+            self.polled = true;
+            return wire.respond(fd, "200 OK", "application/json", "", first);
+        }
+        switch (self.end) {
+            .complete => wire.respond(fd, "200 OK", "application/json", "", later),
+            .invalid => wire.respond(fd, "200 OK", "application/json", "", "{}"),
+            .timeout => wire.respond(fd, "503 Service Unavailable", "application/json", "", "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"busy\",\"code\":\"ordinary_capacity_exhausted\"}"),
+        }
+    }
+
+    fn cli(init: std.process.Init, _: client.ReadContext, store: []const u8, _: []const u8, _: []u8) !void {
+        return reloadTools(init.io, init.gpa, store, null);
+    }
+
+    const Observer = enum {
+        json,
+        notice,
+
+        pub fn run(observer: Observer, fixture: *ReloadFixture, dir: std.Io.Dir, store: []const u8) !void {
+            const old_status = exit_status;
+            defer exit_status = old_status;
+            exit_status = .done;
+            jump = 0;
+            var table = std.testing.io.vtable.*;
+            table.now = now;
+            table.sleep = if (fixture.end == .timeout) advance else skip;
+            var io = std.testing.io;
+            io.vtable = &table;
+            var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena.deinit();
+            var env = std.process.Environ.Map.init(std.testing.allocator);
+            defer env.deinit();
+            const argv = [_][*:0]const u8{"rui"};
+            const init: std.process.Init = .{ .minimal = .{ .args = .{ .vector = &argv }, .environ = .empty }, .arena = &arena, .gpa = std.testing.allocator, .io = io, .environ_map = &env, .preopens = .empty };
+            const page = try dir.createFile(io, "page", .{ .read = true });
+            defer page.close(io);
+            var origin: client.FailureOrigin = .local;
+            var line = "/reload-tools".*;
+            const command: session_reads.CommandRun = .{ .command = if (observer == .json) cli else sessionCommand, .init = init, .requests = .{ .io = io, .origin = &origin }, .store = store, .session = "k7m2qx", .line = &line };
+            const result = command.into(page);
+            var bytes: [4096]u8 = undefined;
+            const printed = bytes[0..try page.readPositionalAll(io, &bytes, 0)];
+            errdefer std.debug.print("\n{s} {s}: {s}\n", .{ @tagName(observer), @tagName(fixture.end), printed });
+            if (observer == .notice) {
+                try result.outcome;
+                for ([_][]const u8{ "beta unresolved", "alpha 7 (3 left out)", "gamma failed", "11 retained", "2 left out" }) |words|
+                    try std.testing.expect(std.mem.indexOf(u8, printed, words) != null);
+                try std.testing.expect(std.mem.indexOf(u8, printed, if (fixture.end == .timeout) "60 seconds" else "status") != null);
+                return;
+            }
+            switch (fixture.end) {
+                .complete => try result.outcome,
+                .invalid => try std.testing.expectError(error.InvalidResponse, result.outcome),
+                .timeout => {
+                    try std.testing.expectError(error.CallerFailure, result.outcome);
+                    try std.testing.expectEqual(caller_exit.Status.later, exit_status);
+                    try std.testing.expect(std.mem.indexOf(u8, printed, "[wait_timed_out]") != null);
+                },
+            }
+            const Row = struct { server: []const u8, outcome: []const u8, tools: ?u64 = null, left_out: ?u64 = null };
+            const Reply = struct { version: []const u8, type: []const u8, servers: []const Row };
+            const json = try std.json.parseFromSliceLeaky(Reply, arena.allocator(), std.mem.sliceTo(printed, '\n'), .{});
+            try std.testing.expectEqualStrings("mcp_reload", json.type);
+            try std.testing.expectEqualDeep(@as([]const Row, &.{
+                if (fixture.end == .complete) .{ .server = "beta", .outcome = "listed", .tools = 2, .left_out = 0 } else .{ .server = "beta", .outcome = "unresolved" },
+                .{ .server = "alpha", .outcome = "listed", .tools = 7, .left_out = 3 },
+                .{ .server = "gamma", .outcome = "failed", .tools = 11, .left_out = 2 },
+            }), json.servers);
+        }
+    };
+
+    fn check(end: End, observer: Observer) !void {
+        var fixture: ReloadFixture = .{ .end = end };
+        try wire.withHost(&fixture, observer);
+    }
+};
+
+test "MCP reload JSON preserves the first finished listing and both counts in ask order" {
+    try ReloadFixture.check(.complete, .json);
+}
+
+test "MCP reload JSON reports completed and unresolved servers on a bad poll" {
+    try ReloadFixture.check(.invalid, .json);
+}
+
+test "MCP reload JSON reports completed and unresolved servers on timeout after a busy poll" {
+    try ReloadFixture.check(.timeout, .json);
+}
+
+test "/reload-tools displays completed and unresolved servers when the status read fails" {
+    try ReloadFixture.check(.invalid, .notice);
+}
+
+test "/reload-tools displays completed and unresolved servers on timeout" {
+    try ReloadFixture.check(.timeout, .notice);
+}
+
 test "/reload-tools writes one notice line naming each server's count or failure, or that none is configured" {
     var buffer: [256]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
