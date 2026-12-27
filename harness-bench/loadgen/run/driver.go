@@ -88,7 +88,6 @@ type driver struct {
 	aux      []auxRow
 	auxCount map[string]int
 	auxIDs   atomic.Int64
-	detail   func() string
 	trailers trailerDeadlines
 
 	drainedNs, startNs, beginNs, endNs int64
@@ -173,18 +172,11 @@ func (d *driver) handle(e any) {
 	case failure:
 		d.fail(e)
 	case requestEvent:
-		detail := func() string { return e.detail() + d.neighbours(e.parts) }
 		if d.phase == "stopping" {
-			d.fail(failure{Phase: "request", Reason: "model request during shutdown: " + detail()})
+			d.fail(failure{Phase: "request", Reason: "model request during shutdown: " + d.requestDetail(&e)})
 			return
 		}
-		n := len(d.calls)
-		d.detail = detail
-		d.apply(d.mach.Step(core.Request{Ev: d.mach.Match(e.parts, e.bytes), Now: e.now}), e.answer)
-		if d.lv != nil && len(d.calls) > n {
-			d.lv.received(d.calls[n], e.now)
-		}
-		d.detail = nil
+		d.apply(d.mach.Step(core.Request{Ev: d.mach.Match(e.parts, e.bytes), Now: e.now}), &e)
 	case auxEvent:
 		d.auxCall(e)
 	case replyDone:
@@ -447,7 +439,7 @@ func (d *driver) tick() {
 	}
 }
 
-func (d *driver) apply(effs []core.Effect, answer chan core.Reply) {
+func (d *driver) apply(effs []core.Effect, request *requestEvent) {
 	for _, eff := range effs {
 		if d.phase == "stopping" {
 			return
@@ -474,6 +466,10 @@ func (d *driver) apply(effs []core.Effect, answer chan core.Reply) {
 				d.events <- userDone{row: row, o: o}
 			})
 		case core.Reply:
+			if request == nil || request.answer == nil {
+				d.fail(failure{Phase: "internal", Reason: "reply with no request"})
+				return
+			}
 			row := &callRow{Agent: e.Agent, Turn: e.Turn, Call: e.Call, ResponseID: e.ResponseID, Cutoff: e.Cutoff, Proof: "none", History: e.Step.History}
 			if e.Step.Action != nil {
 				kind := e.Step.Action.Kind
@@ -482,16 +478,15 @@ func (d *driver) apply(effs []core.Effect, answer chan core.Reply) {
 			}
 			d.calls = append(d.calls, row)
 			d.byID[e.ResponseID] = row
-			if answer == nil {
-				d.fail(failure{Phase: "internal", Reason: "reply with no request"})
-				return
+			if d.lv != nil {
+				d.lv.received(row, request.now)
 			}
 			if d.pendingCalls == nil {
 				d.pendingCalls = make(map[*callRow]struct{})
 			}
 			d.pendingCalls[row] = struct{}{}
-			answer <- e
-			answer = nil
+			request.answer <- e
+			request = nil
 		case core.Proof:
 			if row := d.byID[e.ResponseID]; row != nil {
 				row.Proof = e.State
@@ -509,14 +504,18 @@ func (d *driver) apply(effs []core.Effect, answer chan core.Reply) {
 			d.drainedNs = e.At
 		case core.Fail:
 			f := failureFrom(e.Failure)
-			if f.Phase == "request" && !e.Explained && d.detail != nil {
-				f.Reason += ": " + d.detail()
+			if f.Phase == "request" && !e.Explained && request != nil {
+				f.Reason += ": " + d.requestDetail(request)
 			}
 			d.fail(f)
 		default:
 			d.fail(failure{Phase: "internal", Reason: fmt.Sprintf("unexpected effect %T", eff)})
 		}
 	}
+}
+
+func (d *driver) requestDetail(request *requestEvent) string {
+	return request.detail() + d.neighbours(request.parts)
 }
 
 func (d *driver) neighbours(parts []core.Part) string {
