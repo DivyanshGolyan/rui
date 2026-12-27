@@ -142,7 +142,7 @@ test "creation publishes a delayed birth after the faster root and above the lis
             try std.testing.expectEqualSlices(u8, &posted.pair.to.ref, &fresh.references[0]);
             try std.testing.expectEqualSlices(u8, fast.slice(), &fresh.references[1]);
             try rest.expectReferences(&.{ first[1], first[0] });
-            try std.testing.expectEqual(1, try testing.queryU64(&storage, "SELECT count(*) FROM session WHERE session_ref=?4 AND birth_id=?1 AND created_seq=?2 AND workspace_key=1 AND parent_seq=?3", .{ birth, end, posted.pair.from.id, @as([]const u8, &posted.pair.to.ref) }));
+            try std.testing.expectEqual(1, try testing.queryU64(&storage, "SELECT count(*) FROM session WHERE session_ref=?4 AND birth_id=?1 AND created_seq=?2 AND workspace_key=1 AND parent_birth=?3", .{ birth, end, posted.pair.from.id, @as([]const u8, &posted.pair.to.ref) }));
             try std.testing.expectEqual(end, try testing.queryU64(&storage, "SELECT count(DISTINCT birth_id) FROM session", .{}));
             try std.testing.expectEqual(end, try testing.queryU64(&storage, "SELECT birth_id_mark FROM store_lane WHERE lane=0", .{}));
         }
@@ -316,7 +316,7 @@ fn mailCreation(case: *testing.Case, source: creation.Source, scenario: enum { c
         try std.testing.expect(storage.stopSession(&competing, .{}) == .conflict);
     }
     try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM session WHERE session_ref=?1", .{child}));
-    try std.testing.expectEqual(@as(u64, @intFromBool(source != .standalone_agent)), try count(&storage, "SELECT count(*) FROM session_child WHERE sender_ref=?1 AND sender_seq=?2 AND child_ref=?3 AND child_seq=?4 AND since IS NULL AND retired=0", .{ parent.slice(), posted.pair.from.id, child, posted.pair.to.id }));
+    try std.testing.expectEqual(@as(u64, @intFromBool(source != .standalone_agent)), try count(&storage, "SELECT count(*) FROM session_child WHERE sender_ref=?1 AND sender_birth=?2 AND child_ref=?3 AND child_birth=?4 AND since IS NULL AND retired=0", .{ parent.slice(), posted.pair.from.id, child, posted.pair.to.id }));
     var driver: Driver = .{ .storage = &storage };
     defer driver.deinit();
     var hook: creation_mail.Hook = .{ .projection = &receipt, .abort = abort };
@@ -349,7 +349,7 @@ fn mailCreation(case: *testing.Case, source: creation.Source, scenario: enum { c
         }
         try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM session_child WHERE since IS NOT NULL", .{}));
         try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL", .{}));
-        try std.testing.expectEqual(@as(u64, @intFromBool(abort)), try count(&storage, "SELECT count(*) FROM session_child WHERE retired=1 AND child_seq=?1", .{posted.pair.to.id}));
+        try std.testing.expectEqual(@as(u64, @intFromBool(abort)), try count(&storage, "SELECT count(*) FROM session_child WHERE retired=1 AND child_birth=?1", .{posted.pair.to.id}));
         return;
     }
     try std.testing.expectEqual(1, try driver.discover());
@@ -466,7 +466,7 @@ test "creation mail C rollback preserves the request and spends no publication" 
             const since = storage.recordedGeneration();
             try std.testing.expectEqual(1, try driver.deliver(&hook, false, .{}));
             try expectOnlyChange(&storage, since, &posted.pair.to.ref);
-            try std.testing.expectEqual(1, try testing.queryU64(&storage, "SELECT count(*) FROM session_child WHERE sender_ref=?1 AND sender_seq=?2 AND child_ref=?3 AND child_seq=?4 AND retired=0 AND since IS NULL", .{ parent.slice(), posted.pair.from.id, @as([]const u8, &posted.pair.to.ref), posted.pair.to.id }));
+            try std.testing.expectEqual(1, try testing.queryU64(&storage, "SELECT count(*) FROM session_child WHERE sender_ref=?1 AND sender_birth=?2 AND child_ref=?3 AND child_birth=?4 AND retired=0 AND since IS NULL", .{ parent.slice(), posted.pair.from.id, @as([]const u8, &posted.pair.to.ref), posted.pair.to.id }));
             try std.testing.expectEqual(2, try published(&storage));
             try std.testing.expectEqual(1, try testing.queryU64(&storage, "SELECT count(*) FROM session WHERE birth_id=?1 AND created_seq=2", .{posted.pair.to.id}));
         }

@@ -69,7 +69,7 @@ pub const Approval = struct {
 
 const upward = rsql.Write(.{
     .sql = "INSERT INTO session_mail(sender_ref,sender_birth,target_ref,target_birth,outbox_id,kind,content_id) " ++
-        "SELECT r.session,s.birth_id,s.parent_ref,s.parent_seq,r.id,r.kind,r.content_id FROM @rows(?1) r JOIN session s ON s.session_ref=r.session WHERE s.parent_ref IS NOT NULL LIMIT 1",
+        "SELECT r.session,s.birth_id,s.parent_ref,s.parent_birth,r.id,r.kind,r.content_id FROM @rows(?1) r JOIN session s ON s.session_ref=r.session WHERE s.parent_ref IS NOT NULL LIMIT 1",
     .Args = rsql.RowListOf(struct { session: [session_id.bytes]u8, id: u64, kind: protocol.Kind, content_id: u64 }, 1),
     .expect = .{ .at_most = 1 },
 });

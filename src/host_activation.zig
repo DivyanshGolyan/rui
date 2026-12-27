@@ -471,6 +471,16 @@ pub const Counts = struct {
     current: usize = 0,
     skipped: usize = 0,
     failed: usize = 0,
+    unresolved: usize = 0,
+    batch_failure: ?BatchFailure = null,
+
+    pub fn hosts(self: Counts) usize {
+        return self.restarted + self.current + self.skipped + self.failed;
+    }
+
+    pub fn hasFailures(self: Counts) bool {
+        return self.failed != 0 or self.unresolved != 0 or self.batch_failure != null;
+    }
 
     pub fn add(self: *Counts, kind: Category) void {
         switch (kind) {
@@ -628,7 +638,9 @@ pub const Tally = struct {
             .outcome => |value| .{ .outcome = value },
             .failed => |failure| .{ .failed = failure },
         };
-        self.counts.add(selectedCategory(selected));
+        if (selected == .failed and selected.failed.stage == .discovery) {
+            self.counts.unresolved += 1;
+        } else self.counts.add(selectedCategory(selected));
         const needs_guidance = switch (selected) {
             .outcome => |value| guides(value),
             .failed => true,
@@ -650,7 +662,7 @@ pub const Tally = struct {
 
     pub fn finish(self: Tally, failure: ?BatchFailure) Summary {
         var counts = self.counts;
-        if (failure != null) counts.add(.failed);
+        counts.batch_failure = failure;
         return .{
             .counts = counts,
             .guidance = if (failure == null) self.guidance else .local_or_unknown,
@@ -713,11 +725,12 @@ const sh60 = struct {
 
     const entry_failure: EntryFailure = .of(.observation, error.OutOfMemory);
 
-    fn expectSummary(expected: struct { restarted: usize = 0, current: usize = 0, skipped: usize = 0, failed: usize = 0, guidance: GuidanceScope, own: Selected, safe: bool }, actual: Summary) !void {
+    fn expectSummary(expected: struct { failure: ?BatchFailure = null, restarted: usize = 0, current: usize = 0, skipped: usize = 0, failed: usize = 0, guidance: GuidanceScope, own: Selected, safe: bool }, actual: Summary) !void {
         try std.testing.expectEqual(expected.restarted, actual.counts.restarted);
         try std.testing.expectEqual(expected.current, actual.counts.current);
         try std.testing.expectEqual(expected.skipped, actual.counts.skipped);
         try std.testing.expectEqual(expected.failed, actual.counts.failed);
+        try std.testing.expectEqual(expected.failure, actual.counts.batch_failure);
         try std.testing.expectEqual(expected.guidance, actual.guidance);
         try std.testing.expectEqual(std.meta.activeTag(expected.own), std.meta.activeTag(actual.own));
         switch (expected.own) {
@@ -757,12 +770,12 @@ test "SH-69 every outcome counts once and only the client's own Store decides it
                 .{ .outcome = .not_needed };
             const own_safe = selectedClientSafe(own);
             const kind: Category = if (row) |value| value.category else .failed;
-            const batch_failed: usize = @intFromBool(failure != null);
             try sh60.expectSummary(.{
                 .restarted = @intFromBool(kind == .restarted),
                 .current = @intFromBool(kind == .current),
                 .skipped = @intFromBool(kind == .skipped),
-                .failed = @intFromBool(kind == .failed) + batch_failed,
+                .failed = @intFromBool(kind == .failed),
+                .failure = failure,
                 .guidance = if (failure != null) .local_or_unknown else if (row == null or row.?.guides) switch (place) {
                     .own, .unverified_store, .unlocated => .local_or_unknown,
                     .other => .other_stores,
@@ -795,8 +808,8 @@ test "SH-69 every outcome counts once and only the client's own Store decides it
     const failed_own: Selected = .{ .failed = sh60.entry_failure };
     for ([_]Batch{
         .{ .lines = &.{}, .guidance = .none, .own = .{ .outcome = .not_needed }, .safe = true },
-        .{ .lines = &.{}, .failure = .other, .failed = 1, .guidance = .local_or_unknown, .own = .{ .outcome = .{ .unconfirmed = .verifying } }, .safe = false },
-        .{ .lines = &.{}, .failure = .cancelled, .failed = 1, .guidance = .local_or_unknown, .own = .{ .outcome = .cancelled }, .safe = true },
+        .{ .lines = &.{}, .failure = .other, .guidance = .local_or_unknown, .own = .{ .outcome = .{ .unconfirmed = .verifying } }, .safe = false },
+        .{ .lines = &.{}, .failure = .cancelled, .guidance = .local_or_unknown, .own = .{ .outcome = .cancelled }, .safe = true },
         .{ .lines = &.{
             .{ .place = .other, .state = .{ .outcome = .{ .client_incompatible = 123 } } },
             .{ .place = .own, .state = .{ .outcome = ready } },
@@ -825,7 +838,7 @@ test "SH-69 every outcome counts once and only the client's own Store decides it
         .{ .lines = &.{
             .{ .place = .own, .state = .{ .failed = sh60.entry_failure } },
             .{ .place = .own, .state = .{ .outcome = ready } },
-        }, .failure = .cancelled, .restarted = 1, .failed = 2, .guidance = .local_or_unknown, .own = failed_own, .safe = false },
+        }, .failure = .cancelled, .restarted = 1, .failed = 1, .guidance = .local_or_unknown, .own = failed_own, .safe = false },
     }) |batch| {
         var tally: Tally = .{};
         for (batch.lines) |line| tally.add(line);
@@ -834,6 +847,7 @@ test "SH-69 every outcome counts once and only the client's own Store decides it
             .current = batch.current,
             .skipped = batch.skipped,
             .failed = batch.failed,
+            .failure = batch.failure,
             .guidance = batch.guidance,
             .own = batch.own,
             .safe = batch.safe,

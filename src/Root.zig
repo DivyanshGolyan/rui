@@ -1299,8 +1299,8 @@ test "App root opens settings in both layouts and Escape, or a click on the edge
             return .idle;
         }
         fn upgrade(_: *anyopaque) !void {}
-        fn run(_: *anyopaque) ?@import("upgrade_status.zig").Run {
-            return null;
+        fn upgradeFacts(_: *anyopaque) @import("session_upgrade.zig").Upgrade {
+            return .{};
         }
         fn caps(_: *anyopaque) Caps {
             return .{};
@@ -1329,7 +1329,7 @@ test "App root opens settings in both layouts and Escape, or a click on the edge
             .save = Backend.save,
             .save_state = Backend.saveState,
             .upgrade = Backend.upgrade,
-            .run = Backend.run,
+            .upgrade_facts = Backend.upgradeFacts,
             .caps = Backend.caps,
         } } };
         const draw_context: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 20 }, .cell_size = .{} };
@@ -1418,9 +1418,9 @@ test "App root closes settings with Escape even while an Upgrade could be cancel
             return .idle;
         }
         fn upgrade(_: *anyopaque) !void {}
-        fn running(raw: *anyopaque) ?upgrade_status.Run {
+        fn upgradeFacts(raw: *anyopaque) @import("session_upgrade.zig").Upgrade {
             const self: *@This() = @ptrCast(@alignCast(raw));
-            return self.run;
+            return .{ .run = self.run };
         }
         fn caps(_: *anyopaque) Caps {
             return .{};
@@ -1450,7 +1450,7 @@ test "App root closes settings with Escape even while an Upgrade could be cancel
             .save = Fixture.save,
             .save_state = Fixture.saveState,
             .upgrade = Fixture.upgrade,
-            .run = Fixture.running,
+            .upgrade_facts = Fixture.upgradeFacts,
             .caps = Fixture.caps,
         } } };
         var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty, .phase = .capturing };
@@ -1625,7 +1625,7 @@ test "App root routes typed and pasted settings text only to the Model filter wi
         overview_keys: usize = 0,
         edit: ?preferences.Edit = null,
         fn backend(self: *@This()) AppSettings.Backend {
-            return .{ .context = self, .read = read, .save = save, .save_state = saveState, .upgrade = upgrade, .run = run, .caps = caps };
+            return .{ .context = self, .read = read, .save = save, .save_state = saveState, .upgrade = upgrade, .upgrade_facts = upgradeFacts, .caps = caps };
         }
         fn read(_: *anyopaque) !preferences.Values {
             return .{};
@@ -1639,8 +1639,8 @@ test "App root routes typed and pasted settings text only to the Model filter wi
             return .pending;
         }
         fn upgrade(_: *anyopaque) !void {}
-        fn run(_: *anyopaque) ?@import("upgrade_status.zig").Run {
-            return null;
+        fn upgradeFacts(_: *anyopaque) @import("session_upgrade.zig").Upgrade {
+            return .{};
         }
         fn caps(_: *anyopaque) Caps {
             return .{};
@@ -1847,8 +1847,8 @@ test "SUI-240 Root closes presentations and ticks settings, open or hidden, thro
             return .saved;
         }
         fn upgrade(_: *anyopaque) !void {}
-        fn run(_: *anyopaque) ?@import("upgrade_status.zig").Run {
-            return null;
+        fn upgradeFacts(_: *anyopaque) @import("session_upgrade.zig").Upgrade {
+            return .{};
         }
         fn caps(_: *anyopaque) Caps {
             return .{};
@@ -1870,7 +1870,7 @@ test "SUI-240 Root closes presentations and ticks settings, open or hidden, thro
         .save = Backend.save,
         .save_state = Backend.saveState,
         .upgrade = Backend.upgrade,
-        .run = Backend.run,
+        .upgrade_facts = Backend.upgradeFacts,
         .caps = Backend.caps,
     } } };
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -2163,8 +2163,8 @@ test "Root leaves a ground gap, not a rule, between the sidebar card and the cha
             return .pending;
         }
         fn upgrade(_: *anyopaque) !void {}
-        fn run(_: *anyopaque) ?@import("upgrade_status.zig").Run {
-            return null;
+        fn upgradeFacts(_: *anyopaque) @import("session_upgrade.zig").Upgrade {
+            return .{};
         }
         fn caps(_: *anyopaque) Caps {
             return .{ .unicode = false };
@@ -2176,7 +2176,7 @@ test "Root leaves a ground gap, not a rule, between the sidebar card and the cha
         .overview = pane.widget(),
         .list = pane.widget(),
         .session = pane.widget(),
-        .settings_page = .{ .backend = .{ .context = &context, .read = Backend.read, .save = Backend.save, .save_state = Backend.saveState, .upgrade = Backend.upgrade, .run = Backend.run, .caps = Backend.caps } },
+        .settings_page = .{ .backend = .{ .context = &context, .read = Backend.read, .save = Backend.save, .save_state = Backend.saveState, .upgrade = Backend.upgrade, .upgrade_facts = Backend.upgradeFacts, .caps = Backend.caps } },
     };
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();

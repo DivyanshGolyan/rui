@@ -62,7 +62,6 @@ shallow-module codecs/json_document
 shallow-module codex_credential_policy
 shallow-module execution
 shallow-module host_reply
-shallow-module host_restart_report
 shallow-module platform
 shallow-module profile
 shallow-module providers

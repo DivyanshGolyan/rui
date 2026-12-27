@@ -653,7 +653,7 @@ pub const workspace_key = rsql.Read(.{
 
 const insert_session = rsql.Write(.{
     .sql = "INSERT INTO session(session_ref,workspace,revision," ++
-        "provider,label,workspace_digest,birth_id,workspace_key,parent_ref,creator_ref,app_lane,discover_mcp,parent_seq,follow_defaults,created_seq) " ++
+        "provider,label,workspace_digest,birth_id,workspace_key,parent_ref,creator_ref,app_lane,discover_mcp,parent_birth,follow_defaults,created_seq) " ++
         "VALUES(@session(?1),?2,1,?3,?4,?5,?6,?7,?8,?9,COALESCE(?10,@session(?1)),?11,?12,?13,?14)",
     .Args = struct {
         session: rsql.SessionHead,
@@ -667,7 +667,7 @@ const insert_session = rsql.Write(.{
         creator: ?Bounded(session_id.bytes),
         lane: ?Bounded(session_id.bytes),
         discover_mcp: ?bool,
-        parent_seq: ?u64,
+        parent_birth: ?u64,
         follow_defaults: ?bool,
         created_seq: u64,
     },
@@ -688,7 +688,7 @@ fn insertSession(a: anytype, head: rsql.SessionHead, creation: *const Creation, 
         .created_seq = created_seq.value,
         .workspace_key = head.workspace_key.get(),
         .parent = if (parent) |*value| Bounded(session_id.bytes).from(&value.ref) catch unreachable else null,
-        .parent_seq = if (parent) |value| value.seq else null,
+        .parent_birth = if (parent) |value| value.seq else null,
         .creator = if (creation.creator) |*reference| Bounded(session_id.bytes).from(reference) catch unreachable else null,
         .lane = creation.lane,
         .discover_mcp = next.discover_mcp,
@@ -698,7 +698,7 @@ fn insertSession(a: anytype, head: rsql.SessionHead, creation: *const Creation, 
 }
 
 const insert_state = rsql.Write(.{
-    .sql = "INSERT INTO session_state(session_ref,next_position,open_turn_id,open_call_id,detail,effort_binding,offer_key,offer_set) VALUES(@session(?1),1,0,0,?2,0,?3,?4)",
+    .sql = "INSERT INTO session_state(session_ref,next_position,open_turn_id,open_operation_id,detail,effort_binding,offer_key,offer_set) VALUES(@session(?1),1,0,0,?2,0,?3,?4)",
     .Args = struct { session: rsql.SessionHead, detail: []const u8, offer_key: u64, offer_set: u64 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });

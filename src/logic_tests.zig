@@ -850,18 +850,18 @@ fn benchmarkRows(rows: []overview_view.Listed, now_s: u64, shift: u64) void {
     }
 }
 
-fn listAll(state: *overview_view.State, rows: []const overview_view.Listed, generation: u64) !u64 {
+fn listAll(gpa: std.mem.Allocator, state: *overview_view.State, rows: []const overview_view.Listed, delta: overview_view.Delta, generation: u64) !u64 {
     var at: usize = 0;
     while (true) {
         const end = @min(at + overview_view.max_page_rows, rows.len);
         const start = nanosecondsNow();
-        const answer: ?overview_view.Answer = if (end == rows.len) .{ .delta = .full, .since = .{ .instance = @splat(1), .generation = generation } } else null;
+        const answer: ?overview_view.Answer = if (end == rows.len) .{ .delta = delta, .since = .{ .instance = @splat(1), .generation = generation } } else null;
         var stamped: [overview_view.max_page_rows]overview_view.Listed = undefined;
         for (rows[at..end], stamped[0 .. end - at]) |row, *copy| {
             copy.* = row;
             copy.read_version = .{ .instance = @splat(1), .generation = generation };
         }
-        _ = try overview_view.stepWithAllocator(std.heap.smp_allocator, state, .{ .list = .{ .page = .{ .rows = stamped[0 .. end - at], .answer = answer } } });
+        _ = try overview_view.stepWithAllocator(gpa, state, .{ .list = .{ .page = .{ .rows = stamped[0 .. end - at], .answer = answer } } });
         if (end == rows.len) return nanosecondsNow() - start;
         at = end;
     }
@@ -869,6 +869,45 @@ fn listAll(state: *overview_view.State, rows: []const overview_view.Listed, gene
 
 fn nanosecondsNow() u64 {
     return @intCast(std.Io.Clock.awake.now(std.testing.io).nanoseconds);
+}
+
+test "overview_view releases most of a large roster's bytes as soon as a completed poll has few held chats" {
+    const now_s = 1_792_937_000;
+    const remaining: usize = overview_view.archived_page_rows;
+    for ([_]bool{ false, true }) |hold_archived| {
+        var account: std.testing.FailingAllocator = .init(std.testing.allocator, .{});
+        const gpa = account.allocator();
+        const storage: *overview_view.Storage = try .create(gpa);
+        defer storage.destroy(gpa);
+        var state: overview_view.State = undefined;
+        state.init(storage, .{ .home = "/home/d" });
+        try overview_view.testPolling(&state, now_s * 1000, .{ .instance = @splat(1), .started_at = now_s, .slots = 2, .slots_in_use = 0 });
+        const empty = account.allocated_bytes - account.freed_bytes;
+        var rows: [4 * remaining]overview_view.Listed = undefined;
+        benchmarkRows(&rows, now_s, 0);
+        _ = try listAll(gpa, &state, &rows, .full, 1);
+        const large = account.allocated_bytes - account.freed_bytes;
+        const archived = rows[remaining].reference;
+        if (hold_archived) _ = try overview_view.stepWithAllocator(gpa, &state, .{ .conversation = archived });
+        for (rows[remaining..], 1..) |*row, i| {
+            row.archive_state = .archived;
+            row.archive_seq = i;
+        }
+        _ = try overview_view.testWalk(&state);
+        _ = try listAll(gpa, &state, rows[remaining..], .changed, 2);
+        try std.testing.expectEqual(remaining, state.order.items.len);
+        try std.testing.expectEqual(hold_archived, state.find(archived) != null);
+        if (hold_archived) {
+            _ = try overview_view.stepWithAllocator(gpa, &state, .{ .conversation = rows[0].reference });
+            try std.testing.expect(state.find(archived) == null);
+            _ = try overview_view.testWalk(&state);
+            _ = try listAll(gpa, &state, &.{}, .not_modified, 2);
+        }
+        try std.testing.expect(state.find(rows[0].reference) != null);
+        try std.testing.expectEqual(remaining, state.order.items.len);
+        const small = account.allocated_bytes - account.freed_bytes;
+        try std.testing.expect(small - empty < (large - empty) / 2);
+    }
 }
 
 test "overview benchmark: batched initial and refreshed listings at 1,000 and 10,000 rows" {
@@ -891,11 +930,11 @@ test "overview benchmark: batched initial and refreshed listings at 1,000 and 10
             state.init(storage, .{ .home = "/home/d" });
             try overview_view.testPolling(&state, now_s * 1000, .{ .instance = @splat(1), .started_at = now_s, .slots = 2, .slots_in_use = 0 });
             benchmarkRows(rows, now_s, 0);
-            initial_ns[run] = try listAll(&state, rows, 1);
+            initial_ns[run] = try listAll(std.heap.smp_allocator, &state, rows, .full, 1);
             _ = try overview_view.stepWithAllocator(std.heap.smp_allocator, &state, .{ .tick = (now_s + 1) * 1000 });
             benchmarkRows(rows, now_s, run + 1);
             const listing_start = nanosecondsNow();
-            merge_ns[run] = try listAll(&state, rows, 2);
+            merge_ns[run] = try listAll(std.heap.smp_allocator, &state, rows, .full, 2);
             listing_ns[run] = nanosecondsNow() - listing_start;
             try std.testing.expectEqual(@min(@as(usize, total), overview_view.max_rows), state.rows.items.len);
 

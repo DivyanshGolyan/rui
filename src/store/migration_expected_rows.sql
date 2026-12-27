@@ -28,7 +28,7 @@ INSERT INTO session(session_ref,workspace,provider,revision,label,created_at,cre
 ('d8mv7p','/home/user/rui-pr6d','codex',1,NULL,1793781720,1,1,X'4f734373106b18b4300a06683393f27fe72fcb98f82b72cb0a3b98950e714433',1,'d8mv7p'),
 ('brhkcj','/home/user/rui-pr6d','codex',1,NULL,1793781720,2,2,X'4f734373106b18b4300a06683393f27fe72fcb98f82b72cb0a3b98950e714433',1,'brhkcj'),
 ('rhvzwc','/home/user/rui-pr6d','codex',1,NULL,1793781720,3,3,X'4f734373106b18b4300a06683393f27fe72fcb98f82b72cb0a3b98950e714433',1,'rhvzwc');
-INSERT INTO session_state(session_ref,next_position,open_turn_id,open_call_id,context,history_entry_bytes,history_item_bytes) VALUES
+INSERT INTO session_state(session_ref,next_position,open_turn_id,open_operation_id,context,history_entry_bytes,history_item_bytes) VALUES
 ('d8mv7p',6,0,0,json_object('usage',json_object('position',4,'result',3,'floor',0,'provider','codex','codec','openai-responses/1','model','model-a')),5,19),
 ('brhkcj',6,2,0,json_object('usage',json_object('position',5,'result',3,'floor',0,'provider','codex','codec','openai-responses/1','model','model-a')),7,177),
 ('rhvzwc',2,0,0,NULL,0,0);
