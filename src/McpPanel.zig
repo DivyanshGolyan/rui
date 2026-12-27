@@ -578,6 +578,34 @@ const Driver = struct {
     fn start(self: *Driver) void {
         self.page.open(.{ .context = self, .allocator = std.testing.allocator, .submit = submit, .open_link = openLink });
     }
+    fn openStdio(self: *Driver, cwd: ?[]const u8) !void {
+        const a = self.arena.allocator();
+        const server = try a.create(settings.McpStdio);
+        server.* = .{};
+        try server.command.set("helper");
+        if (cwd) |path| {
+            server.cwd = .{};
+            try server.cwd.?.text.set(path);
+        }
+        var reply: std.Io.Writer.Allocating = .init(a);
+        try reply.writer.writeAll("{\"servers\":[" ++ local[0 .. local.len - 1] ++ ",\"tool_names\":[\"readDocs\"],\"config\":");
+        try settings.writeMcp(&.{ .stdio = server }, &reply.writer);
+        try reply.writer.writeAll("}]}");
+        self.start();
+        self.page.receive("{\"servers\":[" ++ local ++ "]}");
+        try self.keys("\r");
+        self.page.receive(reply.written());
+    }
+    fn expectStdioUpdate(self: *Driver, command: []const u8, cwd: ?[]const u8) !void {
+        const a = self.arena.allocator();
+        const update = try std.json.parseFromSliceLeaky(std.json.Value, a, self.sent.?, .{});
+        try std.testing.expectEqualStrings("update", update.object.get("operation").?.string);
+        try std.testing.expectEqualStrings("local", update.object.get("name").?.string);
+        const proc = update.object.get("config").?.object.get("stdio").?.object;
+        try std.testing.expectEqualStrings(command, proc.get("command").?.string);
+        const sent = if (proc.get("cwd")) |value| try std.json.Stringify.valueAlloc(a, value, .{}) else null;
+        try std.testing.expectEqualDeep(cwd, sent);
+    }
     fn deinit(self: *Driver) void {
         self.page.close();
         self.arena.deinit();
@@ -702,33 +730,19 @@ test "MCP panel saves HTTP and stdio drafts and preserves fields after a refused
 
 test "MCP panel opens tools and preserves byte directories while editing stdio servers" {
     const longest = "/" ++ @as([settings.Path.max_bytes - 1]u8, @splat(0xff));
-    const Case = struct { path: ?[]const u8, shown: []const u8, edit: []const u8 = "", want: []const u8 };
+    const Case = struct { path: ?[]const u8, shown: []const u8, edit: []const u8 = "", want: ?[]const u8 };
     for ([_]Case{
         .{ .path = "/tmp/x", .shown = "/tmp/x", .edit = "-new", .want = "\"/tmp/x-new\"" },
         .{ .path = null, .shown = "Host directory", .edit = "/tmp/{x}", .want = "\"/tmp/{x}\"" },
         .{ .path = "/tmp/\xff", .shown = "2f746d702fff", .want = "{\"hex\":\"2f746d702fff\"}" },
         .{ .path = "/tmp/\xff", .shown = "2f746d702fff", .edit = "\x15/tmp/y", .want = "\"/tmp/y\"" },
+        .{ .path = "/tmp/\xff", .shown = "2f746d702fff", .edit = "\x15", .want = null },
         .{ .path = "/tmp/\x1f", .shown = "2f746d702f1f", .want = "{\"hex\":\"2f746d702f1f\"}" },
         .{ .path = longest, .shown = "2fffffff", .want = "{\"hex\":\"2f" ++ @as([2 * (settings.Path.max_bytes - 1)]u8, @splat('f')) ++ "\"}" },
     }) |case| {
         var drive: Driver = .{ .width = 75 };
         defer drive.deinit();
-        const a = drive.arena.allocator();
-        const server = try a.create(settings.McpStdio);
-        server.* = .{};
-        try server.command.set("helper");
-        if (case.path) |path| {
-            server.cwd = .{};
-            try server.cwd.?.text.set(path);
-        }
-        var reply: std.Io.Writer.Allocating = .init(a);
-        try reply.writer.writeAll("{\"servers\":[" ++ local[0 .. local.len - 1] ++ ",\"tool_names\":[\"readDocs\"],\"config\":");
-        try settings.writeMcp(&.{ .stdio = server }, &reply.writer);
-        try reply.writer.writeAll("}]}");
-        drive.start();
-        drive.page.receive("{\"servers\":[" ++ local ++ "]}");
-        try drive.keys("\r");
-        drive.page.receive(reply.written());
+        try drive.openStdio(case.path);
         try drive.expectText("Edit");
         try drive.keys("\r");
         try drive.expectText("readDocs");
@@ -738,12 +752,25 @@ test "MCP panel opens tools and preserves byte directories while editing stdio s
         try drive.keys("-new\t\t");
         try drive.keys(case.edit);
         try drive.keys("\t\t\r");
-        const update = try std.json.parseFromSliceLeaky(std.json.Value, a, drive.sent.?, .{});
-        try std.testing.expectEqualStrings("update", update.object.get("operation").?.string);
-        const proc = update.object.get("config").?.object.get("stdio").?.object;
-        try std.testing.expectEqualStrings("helper-new", proc.get("command").?.string);
-        try std.testing.expectEqualStrings(case.want, try std.json.Stringify.valueAlloc(a, proc.get("cwd").?, .{}));
+        try drive.expectStdioUpdate("helper-new", case.want);
     }
+}
+
+test "MCP panel retains an incomplete directory and sends only the corrected stdio edit" {
+    var drive: Driver = .{ .width = 75 };
+    defer drive.deinit();
+    try drive.openStdio("/tmp/\xff");
+    try drive.keys("\t\t\t\r");
+    const before = drive.requests;
+    const partial = "{\"hex\":\"2f746d702ffe\"";
+    try drive.keys("-new\t\t\x15" ++ partial ++ "\t\t\r");
+    try std.testing.expectEqual(before, drive.requests);
+    try drive.expectText("hex bytes");
+    try drive.expectText("helper-new");
+    try drive.expectText(partial);
+    try drive.keys("\x1b[A\x1b[A}\t\t\r");
+    try std.testing.expectEqual(before + 1, drive.requests);
+    try drive.expectStdioUpdate("helper-new", partial ++ "}");
 }
 
 test "MCP panel edits the selected server, retains timeout and requires a replacement for redacted credentials" {
