@@ -675,7 +675,7 @@ fn modalFocus(raw: *anyopaque) bool {
 fn acceptsTab(raw: *anyopaque) bool {
     const self: *Self = @ptrCast(@alignCast(raw));
     const source = self.menuSource();
-    const row = self.menu.refreshing(source) or if (self.menu.drawnPick()) |pick| self.acceptingRow(source, .{ .pick = pick }) != null else false;
+    const row = self.menu.refreshing(source) or if (self.drawnRow(source)) |offer| offer == .accepted else false;
     return (slash_menu.Tab{ .row = row, .typed = self.input.textTyped(), .asking = self.app_consent.asking() }).takes();
 }
 
@@ -1366,13 +1366,12 @@ fn hostFailure(self: *Self) bool {
     return true;
 }
 
-fn appSelectCommand(raw: *anyopaque, ctx: *vxfw.EventContext, pressed: slash_commands_shared.Shown.Pick) !void {
+fn appSelectCommand(raw: *anyopaque, ctx: *vxfw.EventContext, pressed: slash_menu.Pick) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
-    if (self.app_consent.asking()) return;
+    if (self.presence != .here or self.app_consent.asking() or self.keptViewing() != null) return;
     const source = self.menuSource();
-    const taken = self.menu.accepting(source, .{ .pick = pressed }) orelse return;
-    _ = self.menu.accept(source, taken);
-    try appKey(raw, ctx, .{ .key_press = .{ .codepoint = vaxis.Key.enter } }, .{ .under = .main, .pasted = false });
+    const row = self.acceptingRow(source, .{ .pick = pressed }) orelse return;
+    try self.dispatchInput(ctx, .{ .pick = .{ .source = &source, .row = row } });
 }
 
 pub fn keyOwner(self: *Self) Root.Keys {
@@ -1381,21 +1380,42 @@ pub fn keyOwner(self: *Self) Root.Keys {
 
 fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery: @import("app_input.zig").Effects.Delivery) anyerror!void {
     const self: *Self = @ptrCast(@alignCast(raw));
+    try self.dispatchInput(ctx, .{ .keyboard = .{ .event = event, .delivery = delivery } });
+}
+
+const SessionEvent = union(enum) {
+    keyboard: struct { event: vxfw.Event, delivery: @import("app_input.zig").Effects.Delivery },
+    pick: struct { source: *const slash_menu.Source, row: slash_menu.Row },
+};
+
+fn dispatchInput(self: *Self, ctx: *vxfw.EventContext, action: SessionEvent) anyerror!void {
     self.cancelReadingPosition();
     const clear_armed = self.clear_arm.take();
     if (self.presence != .here) return;
-    if (self.keptViewing()) |viewing| return self.viewerEvent(ctx, event, viewing);
+    if (self.keptViewing()) |viewing| return self.viewerEvent(ctx, action.keyboard.event, viewing);
     const quote_held = self.app_content.cancelQuote();
     if (quote_held) ctx.redraw = true;
-    var input = keypress.sessionInput(event, clipboard_image.command_key);
-    input.copy_space = input.copy_space and self.app_content.focusedError() != null;
-    input.pasted = delivery.pasted;
-    input.finishes_paste = event == .paste_end and self.input.isPasting();
-    const row = self.menuRow(input);
+    const input: session_keys.Input = switch (action) {
+        .pick => .{ .key = .pick },
+        .keyboard => |key| blk: {
+            var pressed = keypress.sessionInput(key.event, clipboard_image.command_key);
+            pressed.copy_space = pressed.copy_space and self.app_content.focusedError() != null;
+            pressed.pasted = key.delivery.pasted;
+            pressed.finishes_paste = key.event == .paste_end and self.input.isPasting();
+            break :blk pressed;
+        },
+    };
     const previous = self.app_consent.focus();
     const consent: ?*ActionConsent = if (self.app_consent.asking()) &self.app_consent else null;
     const tiles_shown = self.app_input.composer.tilesDrawn();
-    const facts = self.keyFacts(quote_held, clear_armed, &row, tiles_shown);
+    const source = if (action == .pick) action.pick.source.* else self.menuSource();
+    const row: ?slash_menu.Row = if (input.pasted) null else switch (input.key) {
+        .pick => action.pick.row,
+        .enter => self.acceptingRow(source, .enter),
+        .intent => |intent| if (intent == .next) self.drawnRow(source) else null,
+        else => null,
+    };
+    const facts = self.keyFacts(quote_held, clear_armed, self.menu.refreshing(source), row, tiles_shown);
     const take = session_keys.step(.{ .footer = &self.footer, .focus = self.app_hooks.root.input(), .consent = consent }, facts, input);
     switch (take) {
         .tile_enter => {
@@ -1412,10 +1432,10 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery:
             if (take != .quote_ended) self.notice.update(.dismiss);
         },
     }
-    try self.applyKey(ctx, event, delivery, take, row, facts, previous);
+    try self.applyInput(ctx, action, take, source, facts, previous);
 }
 
-fn applyKey(self: *Self, ctx: *vxfw.EventContext, event: vxfw.Event, delivery: @import("app_input.zig").Effects.Delivery, take: session_keys.Take, row: MenuRow, facts: session_keys.Facts, previous: @import("session_consent.zig").Row) anyerror!void {
+fn applyInput(self: *Self, ctx: *vxfw.EventContext, origin: SessionEvent, take: session_keys.Take, source: slash_menu.Source, facts: session_keys.Facts, previous: @import("session_consent.zig").Row) anyerror!void {
     switch (take) {
         .tile_enter, .tile => unreachable,
         .feed => |key| switch (self.feedKey(key)) {
@@ -1452,7 +1472,7 @@ fn applyKey(self: *Self, ctx: *vxfw.EventContext, event: vxfw.Event, delivery: @
         .close_choice => try self.closeStandaloneChoice(ctx),
         .panel => {
             self.app_info.present(self.infoProps(self.nowMs()));
-            try self.app_info.widget().handleEvent(ctx, event);
+            try self.app_info.widget().handleEvent(ctx, origin.keyboard.event);
         },
         .cancel_panel_choice => self.app_info.cancelChoice(),
         .close_info => {
@@ -1469,20 +1489,26 @@ fn applyKey(self: *Self, ctx: *vxfw.EventContext, event: vxfw.Event, delivery: @
             ctx.redraw = true;
             return;
         },
-        .card => |choice| try self.app_card.take(ctx, choice, delivery.pasted),
+        .card => |choice| try self.app_card.take(ctx, choice, origin.keyboard.delivery.pasted),
         .needs_decision => self.notice.update(.{ .post = Say.quiet("Not sent: this Action needs a decision") }),
-        .consent_draft => switch (self.input.appEvent(conversation_keys, event, delivery.pasted, self.admits(false))) {
+        .consent_draft => switch (self.input.appEvent(conversation_keys, origin.keyboard.event, origin.keyboard.delivery.pasted, self.admits(false))) {
             .busy => self.notice.update(.{ .post = Say.quiet("Not sent: this Action needs a decision") }),
             .editor => |outcome| try self.editorOutcome(outcome, facts),
             .message, .command => unreachable,
         },
         .paste_image => {
             self.notice.update(.withdraw);
-            if (self.input.insertionTarget() != null and delivery.under == .main and self.app_hooks.root.input().mainFocused()) try self.pasteLocalImage();
+            if (self.input.insertionTarget() != null and origin.keyboard.delivery.under == .main and self.app_hooks.root.input().mainFocused()) try self.pasteLocalImage();
         },
-        .take_row => {
+        .take_row => |row| {
             self.notice.update(.withdraw);
-            try self.takeRow(ctx, self.menu.accept(row.source, row.accepted.?));
+            switch (row) {
+                .accepted => |value| try self.takeRow(ctx, self.menu.accept(source, value)),
+                .refused => |why| {
+                    self.input.refuse(why);
+                    try self.editorOutcome(.{ .refused = why }, facts);
+                },
+            }
         },
         .drop_image => {
             self.notice.update(.withdraw);
@@ -1490,7 +1516,7 @@ fn applyKey(self: *Self, ctx: *vxfw.EventContext, event: vxfw.Event, delivery: @
         },
         .edit => |edit| {
             self.notice.update(.withdraw);
-            switch (self.input.appEvent(conversation_keys, event, delivery.pasted, self.admits(edit.send))) {
+            switch (self.input.appEvent(conversation_keys, origin.keyboard.event, origin.keyboard.delivery.pasted, self.admits(edit.send))) {
                 .message => |ticket| try self.beginMessage(.{ .message = ticket }),
                 .command => try self.runLine(ctx),
                 .busy => self.sayBusy(null, false),
@@ -1498,7 +1524,7 @@ fn applyKey(self: *Self, ctx: *vxfw.EventContext, event: vxfw.Event, delivery: @
             }
         },
     }
-    if (event == .paste_start and (take == .edit or take == .consent_draft)) ctx.batch_paste = try self.input.batchPaste(self.init.gpa);
+    if ((take == .edit or take == .consent_draft) and origin.keyboard.event == .paste_start) ctx.batch_paste = try self.input.batchPaste(self.init.gpa);
     try self.followConsentFocus(ctx, previous);
     ctx.consumeEvent();
     ctx.redraw = true;
@@ -1511,26 +1537,9 @@ fn followConsentFocus(self: *Self, ctx: *vxfw.EventContext, previous: @import("s
     try ctx.requestFocus(if (self.app_consent.focus() == .selector) self.app_card.widget() else self.app_input.composer.widget());
 }
 
-const MenuRow = struct { source: slash_menu.Source, accepted: ?slash_menu.Accepted };
-
-fn menuRow(self: *Self, input: session_keys.Input) MenuRow {
-    const tab = input.key == .intent and input.key.intent == .next;
-    const how: ?slash_menu.How = if (input.pasted)
-        null
-    else if (tab)
-        (if (self.menu.drawnPick()) |pick| .{ .pick = pick } else null)
-    else if (input.key == .enter)
-        .enter
-    else
-        null;
-    const source = self.menuSource();
-    const accepted = if (how) |intent| self.acceptingRow(source, intent) else null;
-    return .{ .source = source, .accepted = accepted };
-}
-
-fn keyFacts(self: *Self, quote_held: bool, clear_armed: bool, row: *const MenuRow, tiles_shown: usize) session_keys.Facts {
-    const refreshing = self.menu.refreshing(row.source);
+fn keyFacts(self: *Self, quote_held: bool, clear_armed: bool, refreshing: bool, row: ?slash_menu.Row, tiles_shown: usize) session_keys.Facts {
     return .{
+        .row = row,
         .refreshing = refreshing,
         .quote_held = quote_held,
         .tools_open = self.tools.shown(),
@@ -1548,7 +1557,6 @@ fn keyFacts(self: *Self, quote_held: bool, clear_armed: bool, row: *const MenuRo
         .menu_open = self.menu.drawnPick() != null or refreshing,
         .pasting = self.input.isPasting(),
         .host_startable = if (self.app_hooks.host) |host| host.startable(host.context) else false,
-        .shown_row = row.accepted != null,
         .first_pending = self.firstPending(),
         .image_attached = self.input.images().len != 0,
         .caret_at_start = self.input.composition().cursor == 0,
@@ -3937,8 +3945,13 @@ fn menuSource(self: *Self) slash_menu.Source {
     return .{ .requests = .{ .revision = self.input.revision, .source = rows.identity(), .list = rows } };
 }
 
-fn acceptingRow(self: *Self, source: slash_menu.Source, how: slash_menu.How) ?slash_menu.Accepted {
-    return slash_menu.rowTaken(self.menu.accepting(source, how), self.input.editor().rejected != null);
+fn drawnRow(self: *Self, source: slash_menu.Source) ?slash_menu.Row {
+    const drawn = self.menu.drawnPick() orelse return null;
+    return self.acceptingRow(source, .{ .pick = drawn });
+}
+
+fn acceptingRow(self: *Self, source: slash_menu.Source, how: slash_menu.How) ?slash_menu.Row {
+    return slash_menu.Row.resolve(self.menu.accepting(source, how), self.input.editor().rejected);
 }
 
 fn requestList(self: *Self) ?slash_commands_shared.List {
@@ -13608,7 +13621,20 @@ test "App Session rejected editor clicks retain Enter refusal effects" {
     };
 }
 
-test "App Session palette clicks requests rows with an empty draft as Enter does" {
+fn clickOtherRow(held: *HeldFrontend, label: []const u8, draft: []const u8) !void {
+    const frame = try held.draw();
+    const point = screenTextPoint(frame, label, 0, 0) orelse return error.MissingSlashRow;
+    var ctx = held.context();
+    try @import("testing/app_events.zig").mouse(&ctx, frame, .{ .col = point.col, .row = point.row, .button = .none, .type = .motion, .mods = .{} });
+    const hovered = try held.draw();
+    const screen = try held.renderScreen(hovered);
+    try std.testing.expect(!screen.readCell(@intCast(point.col), @intCast(point.row)).?.style.reverse);
+    try std.testing.expectEqualStrings(draft, held.self.input.composition().bytes);
+    for (ctx.cmds.items) |command| try std.testing.expect(command != .request_focus);
+    try held.clickAt(hovered, point);
+}
+
+test "App Session palette ignores replaced Requests and takes a newly drawn row with an empty draft" {
     const held = try HeldFrontend.create();
     defer held.destroy();
     const older = "01234567-89ab-4cde-8012-0123456789ab";
@@ -13616,19 +13642,12 @@ test "App Session palette clicks requests rows with an empty draft as Enter does
     held.screen.view = .inspection;
     held.self.inspection.update(.{ .chose = .requests });
     held.self.saved_requests.offer(.{ .nanoseconds = 1 }, "09:00", older);
+    const before = try held.draw();
+    const original = screenTextPoint(before, older, 0, 0) orelse return error.MissingRequest;
     held.self.saved_requests.offer(.{ .nanoseconds = 2 }, "09:05", newer);
-    _ = try held.draw();
-    var events = held.context();
-    const widget_ = held.self.app_palette.widget();
-    const index = for (held.self.menu.shown.?.list.shown(), 0..) |entry, index| {
-        if (std.mem.indexOf(u8, entry.word, older) != null) break index;
-    } else return error.TestExpectedRow;
-    const target = held.self.app_palette.hover.targets[index - held.self.app_palette.first];
-    try widget_.handleEvent(&events, .mouse_enter);
-    try widget_.handleEvent(&events, .{ .mouse = .{ .col = @intCast(target.col), .row = @intCast(target.row), .button = .none, .type = .motion, .mods = .{} } });
-    try std.testing.expectEqual(@as(usize, 0), held.self.menu.shown.?.highlight);
-    try widget_.handleEvent(&events, .mouse_leave);
-    try widget_.handleEvent(&events, .{ .mouse = .{ .col = @intCast(target.col), .row = @intCast(target.row), .button = .left, .type = .press, .mods = .{} } });
+    try held.clickAt(before, original);
+    try std.testing.expectEqual(null, held.self.pending.command());
+    try clickOtherRow(held, older, "");
     try std.testing.expectEqualStrings("/result " ++ older, held.self.pending.command().?);
     try std.testing.expectEqualStrings("", held.self.input.composition().bytes);
 }
@@ -13653,18 +13672,7 @@ test "Tab, Enter and a click on a drawn skill replace only the caret word withou
                 try highlightSlash(held, "/review");
                 try held.keys(if (select == .tab) "\t" else "\r");
             },
-            .click => {
-                const frame = try held.draw();
-                const point = screenTextPoint(frame, "/review", 0, 0) orelse return error.MissingSkill;
-                var ctx = held.context();
-                try @import("testing/app_events.zig").mouse(&ctx, frame, .{ .col = point.col, .row = point.row, .button = .none, .type = .motion, .mods = .{} });
-                const hovered = try held.draw();
-                const screen = try held.renderScreen(hovered);
-                try std.testing.expect(!screen.readCell(@intCast(point.col), @intCast(point.row)).?.style.reverse);
-                try std.testing.expectEqualStrings("please /re now", self.input.composition().bytes);
-                for (ctx.cmds.items) |command| try std.testing.expect(command != .request_focus);
-                try held.clickAt(hovered, point);
-            },
+            .click => try clickOtherRow(held, "/review", "please /re now"),
         }
         try std.testing.expectEqualStrings("please /review now", self.input.composition().bytes);
         try std.testing.expectEqual("please /review".len, self.input.composition().cursor);
