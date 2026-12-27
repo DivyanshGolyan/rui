@@ -199,6 +199,17 @@ test "a function only test code runs is not flagged" {
         "pub fn fixture(io: std.Io, n: u8) !u8 {\n    _ = io;\n    try std.testing.expect(true);\n" ++ eleven ++ "\n    return 0;\n}\n");
 }
 
+test "only a real testing binding makes a caller and its private helper test-only" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const body = "    _ = io;\n" ++ eleven ++ "\n    return 0;\n}\n";
+    try expectKeys(arena.allocator(), &.{"shell.data"}, "const std = @import(\"std\");\nconst testing = std.testing;\n" ++
+        "pub fn go() void {}\nfn data(o: anytype) void {\n    if (o.std.testing) _ = work(undefined, 1);\n}\n" ++
+        "fn work(io: std.Io, n: u8) u8 {\n" ++ body ++
+        "fn check() !void {\n    try testing.expect(true);\n    _ = fixture(undefined, 1);\n}\n" ++
+        "fn fixture(io: std.Io, n: u8) u8 {\n" ++ body);
+}
+
 test "the finding names the count, the limit and why the function does I/O" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();

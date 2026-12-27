@@ -144,7 +144,8 @@ fn leaks(arena: Allocator, user: []const u8) !usize {
     return (try FieldLeak.check(arena, &loaded.sources, &loaded.items, kept, &graph, null)).len;
 }
 
-const header = "const std = @import(\"std\");\nconst q = @import(\"q.zig\");\n";
+const q_import = "const q = @import(\"q.zig\");\n";
+const header = "const std = @import(\"std\");\n" ++ q_import;
 
 test "a helper that names std.testing is test code, and what it calls is not" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -160,7 +161,34 @@ test "a parameter, field or function named testing is not std.testing, an aliase
     const a = arena.allocator();
     try testing.expectEqual(@as(usize, 1), try leaks(a, header ++ "pub fn run(testing: bool, x: *q.Q) void {\n    if (testing) x.items = 1;\n}\n"));
     try testing.expectEqual(@as(usize, 1), try leaks(a, header ++ "pub fn run(x: *q.Q, o: anytype) void {\n    if (o.testing) x.items = 1;\n}\n"));
+    try testing.expectEqual(@as(usize, 1), try leaks(a, header ++ "pub fn run(x: *q.Q, o: anytype) void {\n    if (o.std.testing) x.items = 1;\n}\n"));
     try testing.expectEqual(@as(usize, 0), try leaks(a, header ++ "const testing = std.testing;\npub fn stage(x: *q.Q) !void {\n    try testing.expect(true);\n    x.items = 1;\n}\n"));
+}
+
+test "a parameter named std holds data, including inside a nested function" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try testing.expectEqual(@as(usize, 1), try leaks(a, q_import ++ "pub fn run(x: *q.Q, std: anytype) void {\n    if (std.testing) x.items = 1;\n}\n"));
+    try testing.expectEqual(@as(usize, 1), try leaks(a, q_import ++
+        \\pub fn run() void {
+        \\    const Local = struct {
+        \\        fn write(x: *q.Q, std: anytype) void {
+        \\            if (std.testing) x.items = 1;
+        \\        }
+        \\    };
+        \\    _ = Local;
+        \\}
+    ));
+}
+
+test "the testing alias follows the import through grouping" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const writer = "pub fn run(x: *q.Q) void {\n    _ = testing;\n    x.items = 1;\n}\n";
+    try testing.expectEqual(@as(usize, 1), try leaks(a, q_import ++ "const std = struct { const testing = true; };\nconst testing = std.testing;\n" ++ writer));
+    try testing.expectEqual(@as(usize, 0), try leaks(a, header ++ "const testing = (std).testing;\n" ++ writer));
 }
 
 test "a test declaration nested in a production function does not make it test code" {
