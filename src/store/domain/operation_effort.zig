@@ -5,8 +5,16 @@ const replay_wire = @import("replay_wire.zig");
 const compaction_writer = @import("compaction_writer.zig");
 const replay_recipe = @import("../../replay_recipe.zig");
 
+pub fn callSourceSql(comptime operation: []const u8) []const u8 {
+    return "(SELECT sourced.effort_source_revision FROM session_revision sourced WHERE sourced.session_ref=" ++ operation ++ ".session_ref AND sourced.revision=" ++ operation ++ ".settings_revision)";
+}
+
 fn refusedSql(comptime operation: []const u8) []const u8 {
-    return "EXISTS(SELECT 1 FROM session_revision refusal WHERE refusal.session_ref=" ++ operation ++ ".session_ref AND refusal.revision=" ++ operation ++ ".effort_source_revision AND refusal.refused_operation_id=" ++ operation ++ ".operation_id)";
+    return "EXISTS(SELECT 1 FROM session_revision refusal WHERE refusal.session_ref=" ++ operation ++ ".session_ref AND refusal.revision=" ++ callSourceSql(operation) ++ " AND refusal.refused_operation_id=" ++ operation ++ ".operation_id)";
+}
+
+pub fn rederivesSql(comptime operation: []const u8) []const u8 {
+    return operation ++ ".import_ordinal IS NOT NULL OR (" ++ operation ++ ".purpose=1 AND " ++ operation ++ ".returned_effort IS NOT NULL) OR " ++ refusedSql(operation);
 }
 
 pub fn effectiveSql(comptime operation: []const u8) []const u8 {
@@ -18,7 +26,7 @@ pub fn emittedSql(comptime operation: []const u8) []const u8 {
 }
 
 pub fn refusalEligibleSql(comptime operation: []const u8) []const u8 {
-    return "(" ++ emittedSql(operation) ++ ") AND " ++ operation ++ ".effort_source_revision>1 AND NOT @same(" ++ operation ++ ".reasoning_effort," ++ operation ++ ".previous_reasoning_effort) AND NOT EXISTS(SELECT 1 FROM session_revision source_refusal WHERE source_refusal.session_ref=" ++ operation ++ ".session_ref AND source_refusal.revision=" ++ operation ++ ".effort_source_revision AND source_refusal.refused_operation_id IS NOT NULL)";
+    return "(" ++ emittedSql(operation) ++ ") AND " ++ callSourceSql(operation) ++ ">1 AND NOT @same(" ++ operation ++ ".reasoning_effort," ++ operation ++ ".previous_reasoning_effort) AND NOT EXISTS(SELECT 1 FROM session_revision source_refusal WHERE source_refusal.session_ref=" ++ operation ++ ".session_ref AND source_refusal.revision=" ++ callSourceSql(operation) ++ " AND source_refusal.refused_operation_id IS NOT NULL)";
 }
 
 fn onBindingSql(comptime call: []const u8, comptime session: []const u8, comptime request: replay_wire.Side) []const u8 {
@@ -43,7 +51,7 @@ pub fn sourceOverrideSql(comptime session: []const u8, comptime source: []const 
 }
 
 fn previousOverrideSql(comptime session: []const u8, comptime boundary: []const u8, comptime request: replay_wire.Side) []const u8 {
-    return priorSql(sourceOverrideSql("prior_effort.session_ref", "prior_effort.effort_source_revision"), session, boundary, request);
+    return priorSql(sourceOverrideSql("prior_effort.session_ref", callSourceSql("prior_effort")), session, boundary, request);
 }
 
 pub fn choiceRevisionSql(comptime revision: []const u8) []const u8 {

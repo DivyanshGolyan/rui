@@ -14,6 +14,8 @@ const operation_effort = @import("../domain/operation_effort.zig");
 const historical_domain = @import("../domain/historical.zig");
 const store_testing = @import("../testing.zig");
 const old_store = @import("../old_store.zig");
+const opening = @import("../opening.zig");
+const tool_record = @import("../../tool_record.zig");
 const AttemptBinding = store_core.AttemptBinding;
 const CurrentConfiguration = configuration_domain.CurrentConfiguration;
 const HistoricalSettings = historical_domain.HistoricalSettings;
@@ -717,6 +719,197 @@ test "the step to format 101 carries a saved effort refusal line into its report
                 try std.testing.expect(change.report.message.cut and !change.report.code.cut);
             }
             try std.testing.expectEqual(@as(usize, 1), refusals);
+        }
+    }.run);
+}
+
+const CallEffort = struct {
+    storage: *Store,
+    tmp: *std.testing.TmpDir,
+    session: protocol.Bounded(protocol.max_session_bytes),
+    messages: u32 = 0,
+    changes: u32 = 0,
+
+    fn create(storage: *Store, tmp: *std.testing.TmpDir, comptime name: []const u8, effort: ?protocol.ReasoningEffort) !CallEffort {
+        var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
+        var command = try completeConfiguration(name, "", try canonicalCwd(std.testing.io, &workspace_buffer), "unlisted-A");
+        command.configuration.reasoning_effort.state = if (effort == null) .explicit_null else .value;
+        if (effort) |value| try command.configuration.reasoning_effort.value.set(@tagName(value));
+        return .{ .storage = storage, .tmp = tmp, .session = (try storage.configure(&command, .{})).accepted.session };
+    }
+
+    fn change(self: *CallEffort, model: ?[]const u8, state: @FieldType(@FieldType(wire_request.Configuration, "reasoning_effort"), "state"), effort: []const u8) !void {
+        self.changes += 1;
+        var command: wire_request.ConfigureCommand = .{};
+        command.session = self.session;
+        var key: [64]u8 = undefined;
+        try command.key.set(try std.fmt.bufPrint(&key, "{s}-change-{d}", .{ self.session.slice(), self.changes }));
+        if (model) |name| {
+            command.configuration.model.state = .value;
+            try command.configuration.model.value.set(name);
+        }
+        command.configuration.reasoning_effort.state = state;
+        try command.configuration.reasoning_effort.value.set(effort);
+        try std.testing.expect(try self.storage.configure(&command, .{}) == .accepted);
+    }
+
+    fn next(self: *CallEffort) !AttemptBinding {
+        self.messages += 1;
+        var key: [64]u8 = undefined;
+        const id = try std.fmt.bufPrint(&key, "{s}-message-{d}", .{ self.session.slice(), self.messages });
+        try submitTestMessage(self.storage, self.tmp, id, id, self.session.slice(), id);
+        return self.admit();
+    }
+
+    fn admit(self: *CallEffort) !AttemptBinding {
+        return (try self.storage.admitNextModelAttempt(.{})).?.permit.binding;
+    }
+
+    fn answer(self: *CallEffort, binding: AttemptBinding) !void {
+        try store_testing.settleAnswerTestTurn(self.storage, self.tmp, binding, "call-effort-answer", &.{.{ .encoded = "ok", .decoded = "ok" }});
+    }
+
+    fn overflow(self: *CallEffort, binding: AttemptBinding) !AttemptBinding {
+        try self.storage.settleModelAttemptFailure(binding, .{ .uncorrelated = "overflow" }, .context_overflow, .{});
+        return self.admit();
+    }
+
+    fn expect(self: *CallEffort, binding: AttemptBinding, previous: []const u8, override: []const u8, update: u64, starting: []const u8) !void {
+        errdefer std.debug.print("operation {d}: expected previous {s} override {s} update {d} starting {s}\n", .{ binding.operation_id, previous, override, update, starting });
+        try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(self.storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND coalesce(previous_reasoning_effort,'-')=?2 " ++
+            "AND coalesce(previous_effort_override,'-')=?3 AND effort_update=?4 AND coalesce(starting_effort,'-')=?5", .{ binding.operation_id, previous, override, update, starting }));
+    }
+};
+
+test "a call's effort columns follow the Session's newest call" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            var chat = try CallEffort.create(&storage, &tmp, "newest-create", .low);
+
+            var call = try chat.next();
+            try chat.expect(call, "-", "-", 0, "low");
+            try chat.answer(call);
+            call = try chat.next();
+            try chat.expect(call, "low", "low", 0, "low");
+            try chat.answer(call);
+
+            try chat.change(null, .value, "high");
+            call = try chat.next();
+            try chat.expect(call, "low", "low", 1, "low");
+            try chat.answer(call);
+            call = try chat.next();
+            try chat.expect(call, "high", "high", 0, "low");
+            try chat.answer(call);
+
+            try chat.change(null, .value, "xhigh");
+            call = try chat.next();
+            try chat.expect(call, "high", "high", 1, "low");
+            try storage.settleModelAttemptFailure(call, .{ .correlated = .{ .code = "provider_http_400", .request_id = .{}, .report = .ofMessage("unsupported_value: reasoning.effort") } }, .effort_change_refused, .{});
+            var retry = (try storage.tryAdmitNextModelRetry(.empty(), .{}, null)).?;
+            try chat.answer(try retry.permit.consume());
+            call = try chat.next();
+            try chat.expect(call, "high", "high", 0, "low");
+            try chat.answer(call);
+            call = try chat.next();
+            try chat.expect(call, "high", "high", 0, "low");
+            try chat.answer(call);
+
+            try chat.change(null, .explicit_null, "");
+            call = try chat.next();
+            try chat.expect(call, "high", "high", 1, "low");
+            try chat.answer(call);
+            call = try chat.next();
+            try chat.expect(call, "low", "low", 0, "low");
+            try chat.answer(call);
+
+            try chat.change("unlisted-B", .value, "medium");
+            call = try chat.next();
+            try chat.expect(call, "-", "-", 0, "medium");
+            try chat.answer(call);
+            try chat.change("unlisted-A", .value, "low");
+            call = try chat.next();
+            try chat.expect(call, "low", "low", 0, "low");
+            try chat.answer(call);
+
+            var compaction = try chat.overflow(try chat.next());
+            try store_testing.settleCompactionForTesting(&storage, &tmp, compaction, &.{.compaction});
+            call = try chat.admit();
+            try chat.expect(call, "low", "low", 0, "low");
+            try chat.answer(call);
+
+            compaction = try chat.overflow(try chat.next());
+            try store_testing.settleCompactionForTesting(&storage, &tmp, compaction, &.{ .compaction, .configuration_update });
+            call = try chat.admit();
+            try chat.expect(call, "low", "low", 1, "low");
+            try chat.answer(call);
+
+            var floored = try CallEffort.create(&storage, &tmp, "newest-floored", .low);
+            try floored.answer(try floored.next());
+            try floored.change(null, .value, "high");
+            try floored.answer(try floored.next());
+            const big = try std.testing.allocator.alloc(u8, 600_000);
+            defer std.testing.allocator.free(big);
+            @memset(big, 'b');
+            try submitTestMessage(&storage, &tmp, "floored-first", "floored-first", floored.session.slice(), "first");
+            try submitTestMessage(&storage, &tmp, "floored-big", "floored-big", floored.session.slice(), big);
+            const deeper = try floored.overflow(try floored.overflow(try floored.overflow(try floored.next())));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND history_dropped>0", .{deeper.operation_id}));
+            try store_testing.settleCompactionForTesting(&storage, &tmp, deeper, &.{.compaction});
+            call = try floored.admit();
+            try floored.expect(call, "high", "high", 1, "low");
+            try floored.answer(call);
+
+            var legacy = try CallEffort.create(&storage, &tmp, "newest-legacy", null);
+            try store_testing.setLegacyNullEffortForTesting(&storage, legacy.session.slice());
+            call = try legacy.next();
+            try legacy.expect(call, "-", "-", 0, "-");
+            try legacy.answer(call);
+            call = try legacy.next();
+            try legacy.expect(call, "-", "-", 0, "-");
+            try legacy.answer(call);
+            try legacy.change(null, .value, "high");
+            call = try legacy.next();
+            try legacy.expect(call, "-", "-", 1, "-");
+            try legacy.answer(call);
+        }
+    }.run);
+}
+
+test "a live call after an imported one takes its effort from history" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const set: tool_record.HostToolSet = .{ .records = &.{}, .digests = &.{} };
+            const tools = try opening.saveImportedToolSet(&storage, &set);
+            var chat = try CallEffort.create(&storage, &tmp, "imported-effort", .low);
+            const session = chat.session.slice();
+            const id = (try storage.beginHistoryImport(session, .{ .system = "pi-durable", .version = "1", .id = "imported-effort" }, 1, .{})).begun.import_id;
+            const file = try tmp.dir.createFile(std.testing.io, "imported-effort-input", .{ .read = true });
+            try file.writeStreamingAll(std.testing.io, "before");
+            try file.sync(std.testing.io);
+            var key: [57]u8 = undefined;
+            const step: @import("../domain/history_import.zig").Step = .{ .import_id = id, .ordinal = 0 };
+            var message = try completeMessage(step.key(&key), session, file, "before");
+            defer message.removeTemporaryContent(std.testing.io) catch unreachable;
+            try std.testing.expect((try storage.appendImportedMessage(&message, null, step, .{})) == .accepted);
+            const imported = (try storage.openImportedOperation(session, .{ .import_id = id, .ordinal = 1 }, tools, .{})).opened;
+            try store_testing.settleImportedAnswerForTesting(&storage, &tmp, imported, "imported-effort-answer", &.{.{ .encoded = "hi", .decoded = "hi" }}, .{ .session = session, .step = .{ .import_id = id, .ordinal = 1 } });
+            _ = try storage.sealHistoryImport(id, 2, .{});
+            var call = try chat.next();
+            try chat.expect(call, "-", "low", 1, "-");
+            try chat.answer(call);
+            call = try chat.next();
+            try chat.expect(call, "low", "low", 0, "-");
+            try chat.answer(call);
         }
     }.run);
 }

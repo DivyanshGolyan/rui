@@ -3480,12 +3480,9 @@ test "model admission oracle keeps open Turn messages and tool continuations on 
                 try ModelOracle.submit(&storage, &tmp, session, "join", i);
                 try shared_fixtures.settleMessagesForTesting(&storage, &tmp, binding, 1, false, null);
             }
-            try store_testing.exec(&storage, "UPDATE session_state SET effort_binding=NULL WHERE session_ref=?1", .{sessions[0].slice()});
-            try std.testing.expectEqual(2, try store_testing.queryU64(&storage, "SELECT count(*) FROM session_state WHERE effort_binding IS NOT NULL", .{}));
             var joined: [3]ModelOracle.Admission = undefined;
             const progress = try ModelOracle.drain(&storage, .open_turn_message, &joined, 2);
             try std.testing.expectEqual(2, progress.first);
-            try std.testing.expectEqual(3, try store_testing.queryU64(&storage, "SELECT count(*) FROM session_state WHERE effort_binding IS NOT NULL", .{}));
             for (first, joined) |binding, admission| {
                 try std.testing.expectEqual(binding.turn_id, admission.permit.binding.turn_id);
                 try settleCallsForTesting(&storage, &tmp, admission.permit.binding, "unknown-call", &.{.{
@@ -4751,7 +4748,6 @@ test "Attempt admission leaves out a Session whose stored value the database ref
                 .{ "UPDATE admission SET admission_id=admission_id+100 WHERE session_ref=?1", false },
                 .{ "UPDATE session_revision SET tool_set_id=999999 WHERE session_ref=?1", false },
                 .{ "UPDATE session_revision SET reasoning_effort='?' WHERE session_ref=?1", true },
-                .{ "UPDATE session_state SET effort_override='?' WHERE session_ref=?1", true },
                 .{ "UPDATE session_revision SET instructions_updated=0 WHERE session_ref=?1", true },
             }) |row| {
                 const damage, const excluded = row;
@@ -4810,9 +4806,6 @@ test "a model output save for damaged rows answers SessionDamaged without fencin
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             inline for (.{
-                "UPDATE session_state SET effort_first='?' WHERE session_ref=?1",
-                "UPDATE session_state SET effort_last='?' WHERE session_ref=?1",
-                "UPDATE session_state SET effort_override='' WHERE session_ref=?1",
                 "UPDATE turn SET turn_id=turn_id+100 WHERE session_ref=?1",
             }) |damage| {
                 errdefer std.debug.print("damage: {s}\n", .{damage});
