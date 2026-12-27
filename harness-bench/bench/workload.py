@@ -96,9 +96,12 @@ def agent_files(seed, agent):
         yield f'files/f{number}.txt', (first + body).encode('ascii')
 
 
-def files(agents, seed):
+def files(agents, seed, latest=None):
     for agent in range(agents):
         for path, data in agent_files(seed, agent):
+            if latest and (agent, path) in latest:
+                _, new = latest[agent, path]
+                data = new.encode('ascii') + data[data.index(b'\n'):]
             yield agent, path, data
 
 
@@ -206,14 +209,16 @@ def noting_edits(rows, edits):
         yield row
 
 
-def final_files(seed, agents, edits, calls):
-    replacements = {}
-    ran = sorted((row['agent'], row['turn'], row['call']) for row in calls
-                 if row['kind'] == 'edit' and row['proof'] != 'none')
-    for place in ran:
+def latest_edits(edits, calls):
+    latest = {}
+    for row in calls:
+        if row['kind'] != 'edit' or row['proof'] == 'none':
+            continue
+        place = row['agent'], row['turn'], row['call']
+        if place not in edits:
+            raise ValueError(f'no planned edit at {place}')
         path, new = edits[place]
-        replacements[place[0], path] = new
-    for agent, path, data in files(agents, seed):
-        if (agent, path) in replacements:
-            data = replacements[agent, path].encode('ascii') + data[data.index(b'\n'):]
-        yield agent, path, data
+        key = row['agent'], path
+        if key not in latest or place > latest[key][0]:
+            latest[key] = place, new
+    return latest

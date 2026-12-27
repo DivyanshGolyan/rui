@@ -6,6 +6,7 @@ import shutil
 import signal
 import subprocess
 import tempfile
+import tracemalloc
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -112,6 +113,34 @@ class PiecesTest(unittest.TestCase):
                 self.assertEqual((wrong, errors), (['agent-0/files/f0.txt'], []))
                 self.assertIsNone(climb.next_run([result]))
 
+    def test_checking_one_changed_file_needs_less_memory_than_its_call_history(self):
+        count = 10_000
+        edits = {(0, turn, 0): ('files/f0.txt', str(turn)) for turn in range(0, count, 10)}
+        with tempfile.TemporaryDirectory() as directory:
+            ledger = Path(directory)
+            (ledger / 'run.json').write_text(json.dumps({'status': 'ok', 'calls': count}))
+            path = ledger / 'calls.ndjson'
+            with path.open('w') as rows:
+                for turn in reversed(range(count)):
+                    kind = 'edit' if (0, turn, 0) in edits else 'read'
+                    row = {'agent': 0, 'turn': turn, 'call': 0, 'kind': kind, 'proof': 'verified'}
+                    print(json.dumps(row), file=rows)
+            tracing = tracemalloc.is_tracing()
+            if not tracing:
+                tracemalloc.start()
+            try:
+                tracemalloc.reset_peak()
+                before, _ = tracemalloc.get_traced_memory()
+                _, latest, errors = run.ledger_edits(ledger, count, 1, edits)
+                _, peak = tracemalloc.get_traced_memory()
+            finally:
+                if not tracing:
+                    tracemalloc.stop()
+            self.assertEqual(errors, [])
+            self.assertLess(peak - before, path.stat().st_size)
+            contents = {name: data for _, name, data in workload.files(1, 'edits', latest)}
+            self.assertEqual(workload.first_line(contents['files/f0.txt']), str(count - 10))
+
     def test_only_the_planned_replacement_may_change_the_file(self):
         seed = 'edits'
         originals = dict(workload.agent_files(seed, 0))
@@ -135,7 +164,7 @@ class PiecesTest(unittest.TestCase):
                         target.unlink()
                     else:
                         target.write_bytes(contents)
-                    expected = workload.final_files(seed, 1, edits, calls)
+                    expected = workload.files(1, seed, workload.latest_edits(edits, calls))
                     wrong = [] if contents == data else [f'agent-0/{path}']
                     self.assertEqual(run.check_files(work, expected), (wrong, []))
 
@@ -259,7 +288,8 @@ class DrainTest(unittest.TestCase):
                         session.events.put(event)
                     levels = [{'agents': agents, 'outcome': 'pass', 'failed': [], 'reasons': []}
                               for agents in (2, 3)]
-                    run.after_close(levels, run.fault_of(session.finish), run.Measurement(kills))
+                    _, fault = run.attempt(session.finish)
+                    run.after_close(levels, fault, run.Measurement(kills))
                     result = run.concluded(levels, [], [2, 3])
                     self.assertEqual((result['outcome'], result['broke_at'], result['broke_rule']), expected)
 
@@ -374,7 +404,7 @@ class AdmissionTest(unittest.TestCase):
                 session.allowed = set(range(6))
                 session.loadgen = mock.Mock()
                 session.loadgen.proc.pid = generator
-                fault = run.fault_of(session.enter_box)
+                _, fault = run.attempt(session.enter_box)
                 self.assertEqual(fault and fault[0], None if accepted else 'invalid')
                 self.assertEqual(session.sampler is not None, accepted)
                 if denied:
@@ -792,6 +822,9 @@ class LevelsTest(unittest.TestCase):
             ('unclean exit', {'exit': 1}, 'invalid'),
             ('missing run', {'record': None}, 'invalid'),
             ('missing count', {'record': {'status': 'ok'}}, 'invalid'),
+            ('failed record', {'record': {'status': 'failed', 'calls': 1}}, 'invalid'),
+            ('no receipt count', {'receipt': {'type': 'finished', 'status': 'ok'}}, 'invalid'),
+            ('bad receipt', {'receipt': {'type': 'finished', 'status': 'failed', 'calls': 1}}, 'invalid'),
             ('disagrees', {'receipt': {'type': 'finished', 'status': 'ok', 'calls': 0}}, 'invalid'),
             ('missing calls', {'calls_file': None}, 'invalid'),
             ('short', {'calls_file': ''}, 'invalid'),

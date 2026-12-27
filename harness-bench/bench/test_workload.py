@@ -151,7 +151,8 @@ class WorkloadTest(unittest.TestCase):
         )
         for name, calls, expected in cases:
             with self.subTest(name):
-                found = {(agent, path): data for agent, path, data in workload.final_files(SEED, 6, noted, calls)}
+                latest = workload.latest_edits(noted, calls)
+                found = {(agent, path): data for agent, path, data in workload.files(6, SEED, latest)}
                 edited = original[place].replace(first['action']['old'].encode(), expected.encode(), 1)
                 self.assertEqual(found, {**original, place: edited})
 
