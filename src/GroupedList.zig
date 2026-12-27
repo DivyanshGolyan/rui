@@ -84,7 +84,7 @@ pub fn present(self: *Self, props: Props) void {
 
 pub fn forgetPosition(self: *Self) void {
     self.pointer_row = null;
-    if (self.inner.wheel_row == null) self.anchor = null;
+    if (self.inner.wheel == null) self.anchor = null;
 }
 
 pub fn endFrame(self: *Self) void {
@@ -148,7 +148,7 @@ fn capture(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
 }
 
 fn reconcileWheel(self: *Self, state: *overview_view.State) void {
-    if (self.inner.wheel_row == null or state.keepWheel(self.wheel_source)) return;
+    if (self.inner.wheel == null or state.keepWheel(self.wheel_source)) return;
     self.inner.cancelWheel();
     self.anchor = null;
 }
@@ -161,10 +161,10 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
             if (pointer.wheelDown(mouse.button) != null) {
                 if (self.props.view_state) |state| {
                     self.reconcileWheel(state);
-                    if (self.inner.wheel_row == null and !state.queueWheel(self.wheel_source)) return;
+                    if (self.inner.wheel == null and !state.queueWheel(self.wheel_source)) return;
                 }
                 self.recaptureAt(mouse.row, .nearest);
-            } else if (self.inner.wheel_row == null) {
+            } else if (self.inner.wheel == null) {
                 self.recaptureAt(mouse.row, .exact);
             }
             self.pointer_row = mouse.row;
@@ -249,7 +249,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const room = size.height - tail_rows;
     self.inner.group_spacing = if (room > 6) 1 else 0;
     if (room != 0 and size.width != 0) if (self.props.view_state) |state| {
-        const placed = self.inner.anchor != null or self.inner.wheel_row != null;
+        const placed = self.inner.anchor != null or self.inner.wheel != null;
         const top = overview_view.takeRestoredTop(state) orelse if (!placed) overview_view.wheelTop(state) else null;
         if (top) |line| {
             self.inner.list.scroll = .{ .top = line };
@@ -272,7 +272,10 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     if (frame.scroll) |report| {
         self.anchor = null;
         if (self.pointer_row == report.pointer_row) self.recaptureAt(report.pointer_row, .nearest);
-        if (self.props.view_state) |state| overview_view.rememberWheel(state, .{ .first = report.top, .end = report.top + report.height });
+        if (self.props.view_state) |state| overview_view.rememberWheel(state, .{
+            .first = report.top,
+            .end = report.top + report.height,
+        }, if (report.edge == .below) .below else .above);
     }
     if (self.anchor == null) if (self.pointer_row) |row| self.recaptureAt(row, .exact);
 

@@ -674,7 +674,7 @@ fn appEvent(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
             }
             if (self.state.takeWheel()) |wheel| {
                 switch (wheel) {
-                    .chats => |rows| try self.appNext(ctx, try self.event(.{ .viewport = rows })),
+                    .chats => |scroll| try self.appNext(ctx, try self.event(.{ .viewport = scroll })),
                     .search => |results| _ = self.searchStep(.{ .viewport = results }),
                 }
                 ctx.redraw = true;
@@ -5364,11 +5364,31 @@ fn sui4NestedKeys() !void {
 }
 
 const Wheel = struct {
-    fn start(total: usize) !*Rig {
+    const Layout = struct { total: usize, families: usize = 0, size: usize = 1, pins: usize = 0 };
+
+    fn start(comptime layout: Layout) !*Rig {
+        const Roster = struct {
+            fn list(_: *Self, _: client.Requests, cursor: protocol_reply.SessionListCursor, _: protocol.SessionArchiveFilter, page: *protocol_reply.SessionListPage) !?protocol_reply.ReadFailure {
+                if (cursor.before == 0) Seen.now.lists += 1;
+                const end = @min(cursor.before + view.max_page_rows, layout.total);
+                page.* = .{ .since = .{ .instance = @splat(1), .generation = Seen.now.lists }, .count = end - cursor.before, .delta = .full, .next = if (end == layout.total) null else .{ .before = end } };
+                for (page.rows[0..page.count], cursor.before..) |*row, at| {
+                    row.* = try chat(at, page.since);
+                    if (at < layout.pins) row.pin_order = layout.pins - at;
+                    if (at >= layout.families * layout.size) continue;
+                    if (at % layout.size == 0) {
+                        row.descendant_count = layout.size - 1;
+                    } else {
+                        var parent: view.Reference = undefined;
+                        row.creator = try .from(try std.fmt.bufPrint(&parent, "m{d:0>5}", .{at - at % layout.size}));
+                    }
+                }
+                return null;
+            }
+        };
         const rig = try openOverview();
         errdefer rig.close();
-        rig.overview.ops.list = Wheel.list;
-        Seen.now.listed = total;
+        rig.overview.ops.list = Roster.list;
         _ = try rig.overview.event(.{ .tick = test_now_s * 1000 });
         return rig;
     }
@@ -5384,9 +5404,13 @@ const Wheel = struct {
     }
 
     fn turn(rig: *Rig, button: vaxis.Mouse.Button, presses: usize, row: i16, move_to: ?i16) !void {
+        try turnAt(rig, 12, button, presses, row, move_to);
+    }
+
+    fn turnAt(rig: *Rig, height: u16, button: vaxis.Mouse.Button, presses: usize, row: i16, move_to: ?i16) !void {
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
-        const draw: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width(rig), .height = 12 }, .cell_size = .{} };
+        const draw: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width(rig), .height = height }, .cell_size = .{} };
         const root = rig.overview.root.widget();
         const frame = try root.draw(draw);
         var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
@@ -5407,15 +5431,6 @@ const Wheel = struct {
         defer shown.deinit();
         const text = try shown.text();
         try std.testing.expect(std.mem.indexOf(u8, text, name) != null);
-    }
-
-    fn list(_: *Self, _: client.Requests, cursor: protocol_reply.SessionListCursor, _: protocol.SessionArchiveFilter, page: *protocol_reply.SessionListPage) !?protocol_reply.ReadFailure {
-        if (cursor.before == 0) Seen.now.lists += 1;
-        const total = Seen.now.listed;
-        const end = @min(cursor.before + view.max_page_rows, total);
-        page.* = .{ .since = .{ .instance = @splat(1), .generation = Seen.now.lists }, .count = end - cursor.before, .delta = .full, .next = if (end == total) null else .{ .before = end } };
-        for (page.rows[0..page.count], cursor.before..) |*row, at| row.* = try chat(at, page.since);
-        return null;
     }
 
     fn chat(at: usize, version: view.Token) !protocol.SessionRow {
@@ -5444,7 +5459,7 @@ const Wheel = struct {
 test "Overview wheel pages both ways with the highlight still at the first chat" {
     for ([_]bool{ false, true }) |early| {
         errdefer std.debug.print("selected during the opening walk: {}\n", .{early});
-        const rig = try Wheel.start(view.max_rows + 8);
+        const rig = try Wheel.start(.{ .total = view.max_rows + 8 });
         defer rig.close();
         if (early) {
             try rig.untilListQueued();
@@ -5488,38 +5503,134 @@ test "Overview wheel pages past a pinned prefix while the first chat stays open"
     try sidebarRoundTrip(.pinned);
 }
 
+fn wheelSidebar(comptime layout: Wheel.Layout) !*Rig {
+    const rig = try Wheel.start(layout);
+    errdefer rig.close();
+    rig.overview.ops.open = SidebarChat.open;
+    try rig.lend();
+    var before = try rig.shown(140, 12);
+    before.deinit();
+    try std.testing.expect(try rig.press("\r") == null);
+    try std.testing.expectEqualStrings("m00000", &rig.overview.state.conversing.?);
+    return rig;
+}
+
+fn expectSidebarReads(rig: *Rig, reads: usize) !void {
+    const state = &rig.overview.state;
+    for (0..2) |_| {
+        try Wheel.deliverTick(rig);
+        try rig.lend();
+        try std.testing.expectEqual(reads, Seen.now.lists);
+        try std.testing.expect(state.rows.items.len <= view.max_rows);
+        try std.testing.expect(state.find("m00000".*) != null);
+        try std.testing.expectEqualStrings("m00000", &state.conversing.?);
+        try std.testing.expectEqualStrings("m00000", &state.selection().session);
+    }
+}
+
+test "Overview grouped keyboard paging settles after loading the next band" {
+    const rig = try Wheel.start(.{ .total = 2048, .families = 128, .size = 16, .pins = 1 });
+    defer rig.close();
+    try rig.lend();
+    var first = try rig.shown(80, 60);
+    first.deinit();
+    try std.testing.expect(try rig.press("\x1b[F\x1b[A") == null);
+    for (0..2) |_| {
+        try Wheel.deliverTick(rig);
+        try rig.lend();
+        try std.testing.expectEqual(2, Seen.now.lists);
+        try std.testing.expectEqualStrings("m01023", &rig.overview.state.selection().session);
+        try std.testing.expect(rig.overview.state.find("m01024".*) != null);
+    }
+}
+
+test "Overview wheel follows the requested edge when both paging margins cover the sidebar" {
+    try wheelOverlapping(60);
+}
+
+test "Overview wheel pages only on input when the whole folded sidebar fits" {
+    try wheelOverlapping(90);
+}
+
+fn wheelOverlapping(height: u16) !void {
+    const rig = try wheelSidebar(.{ .total = 2048, .families = 128, .size = 16 });
+    defer rig.close();
+    const state = &rig.overview.state;
+    var first = try rig.shown(140, height);
+    defer first.deinit();
+    try std.testing.expect(std.mem.indexOf(u8, try first.text(), "m00016") != null);
+    try std.testing.expectEqual(64, view.sessionsFrom(state, 0));
+    try expectSidebarReads(rig, 1);
+    for ([_]struct { button: vaxis.Mouse.Button, reads: usize, has_older_chat: bool }{
+        .{ .button = .wheel_down, .reads = 2, .has_older_chat = true },
+        .{ .button = .wheel_up, .reads = 3, .has_older_chat = false },
+        .{ .button = .wheel_up, .reads = 3, .has_older_chat = false },
+    }) |movement| {
+        try Wheel.turnAt(rig, height, movement.button, view.max_rows, 4, null);
+        var frame = try rig.shown(140, height);
+        frame.deinit();
+        try expectSidebarReads(rig, movement.reads);
+        try std.testing.expectEqual(movement.has_older_chat, state.find("m01024".*) != null);
+        try std.testing.expectEqual(!movement.has_older_chat, state.find("m00016".*) != null);
+    }
+    var head = try rig.shown(140, height);
+    defer head.deinit();
+    try std.testing.expect(std.mem.indexOf(u8, try head.text(), "m00016") != null);
+}
+
+test "Overview wheel can reverse inside a folded family larger than the roster" {
+    const rig = try wheelSidebar(.{ .total = 2048, .families = 1, .size = 2048, .pins = 1 });
+    defer rig.close();
+    try Wheel.expectChat(rig, "m00000");
+    try expectSidebarReads(rig, 1);
+    const state = &rig.overview.state;
+    try Wheel.scroll(rig, .wheel_down, 1);
+    try expectSidebarReads(rig, 2);
+    try std.testing.expect(state.find("m01024".*) != null);
+    try std.testing.expect(state.find("m00001".*) == null);
+    try Wheel.scroll(rig, .wheel_up, 1);
+    try expectSidebarReads(rig, 3);
+    try std.testing.expect(state.find("m00001".*) != null);
+    try std.testing.expect(state.find("m01024".*) == null);
+    try Wheel.expectChat(rig, "m00000");
+}
+
+test "Overview wheel reaches older chats when one folded family fills the roster" {
+    try wheelPastFamily(false);
+}
+
+test "Overview wheel reaches older chats when one expanded family fills the roster" {
+    try wheelPastFamily(true);
+}
+
+fn wheelPastFamily(comptime expanded: bool) !void {
+    const rig = try wheelSidebar(.{ .total = view.max_rows + 8, .families = 1, .size = view.max_rows });
+    defer rig.close();
+    try Wheel.expectChat(rig, "m00000");
+    if (expanded) {
+        _ = try rig.overview.event(.{ .input = .{ .key = .{ .action = .expand_tree } } });
+        try Wheel.expectChat(rig, "m00001");
+    }
+    try std.testing.expectEqual(if (expanded) view.max_rows else 1, view.sessionsFrom(&rig.overview.state, 0));
+    try expectSidebarReads(rig, 1);
+    try Wheel.scroll(rig, .wheel_down, view.max_rows);
+    try Wheel.expectChat(rig, if (expanded) "m01023" else "m00000");
+    try expectSidebarReads(rig, 2);
+    try Wheel.scroll(rig, .wheel_down, view.max_rows);
+    try Wheel.expectChat(rig, "m01031");
+    try expectSidebarReads(rig, 2);
+    try Wheel.scroll(rig, .wheel_up, view.max_rows);
+    try expectSidebarReads(rig, 3);
+    try Wheel.expectChat(rig, "m00000");
+}
+
 fn sidebarRoundTrip(comptime shape: enum { folded, pinned }) !void {
-    const Sidebar = struct {
-        fn list(owner: *Self, requests: client.Requests, cursor: protocol_reply.SessionListCursor, filter: protocol.SessionArchiveFilter, page: *protocol_reply.SessionListPage) !?protocol_reply.ReadFailure {
-            if (try Wheel.list(owner, requests, cursor, filter, page)) |failure| return failure;
-            for (page.rows[0..page.count], cursor.before..) |*row, at| {
-                if (shape == .pinned) {
-                    if (at >= 700) break;
-                    row.pin_order = 700 - at;
-                    continue;
-                }
-                if (at >= 900) break;
-                if (at % 3 == 0) {
-                    row.descendant_count = 2;
-                } else {
-                    var parent: view.Reference = undefined;
-                    row.creator = try .from(try std.fmt.bufPrint(&parent, "m{d:0>5}", .{at - at % 3}));
-                }
-            }
-            return null;
-        }
-    };
-    const chat: vxfw.Text = .{ .text = "Open conversation", .width_basis = .parent };
-    const rig = try openOverview();
+    const rig = try wheelSidebar(switch (shape) {
+        .folded => .{ .total = 1032, .families = 300, .size = 3 },
+        .pinned => .{ .total = 1032, .pins = 700 },
+    });
     defer rig.close();
     const overview = rig.overview;
-    overview.ops.list = Sidebar.list;
-    Seen.now.listed = 1032;
-    _ = try overview.event(.{ .tick = test_now_s * 1000 });
-    try rig.lend();
-    overview.root.session = chat.widget();
-    overview.root.input.area = .main;
-    _ = try overview.event(.{ .conversation = "m00000".* });
     try Wheel.expectChat(rig, "m00003");
     try std.testing.expectEqual(if (shape == .folded) 424 else 1024, view.sessionsFrom(&overview.state, 0));
     const movements = [_]struct { button: vaxis.Mouse.Button, reads: usize, shown: ?[]const u8 = null }{
@@ -5531,14 +5642,7 @@ fn sidebarRoundTrip(comptime shape: enum { folded, pinned }) !void {
     for (movements) |movement| {
         try Wheel.scroll(rig, movement.button, view.max_rows);
         if (movement.shown) |name| try Wheel.expectChat(rig, name);
-        for (0..2) |_| {
-            try Wheel.deliverTick(rig);
-            try rig.lend();
-            try std.testing.expectEqual(movement.reads, Seen.now.lists);
-            try std.testing.expect(overview.state.rows.items.len <= view.max_rows);
-            try std.testing.expect(overview.state.find("m00000".*) != null);
-            try std.testing.expectEqualStrings("m00000", &overview.state.conversing.?);
-        }
+        try expectSidebarReads(rig, movement.reads);
     }
     try std.testing.expect(overview.state.find("m00700".*) != null);
 }
@@ -5552,7 +5656,7 @@ test "Overview wheel leaves New chat selected for Enter after Home" {
 }
 
 fn wheelRoundTrip(home: bool) !void {
-    const rig = try Wheel.start(2000);
+    const rig = try Wheel.start(.{ .total = 2000 });
     defer rig.close();
     const overview = rig.overview;
     try rig.lend();
@@ -5589,7 +5693,7 @@ fn wheelRoundTrip(home: bool) !void {
 
 test "Overview wheel at an edge during a refresh pages once unless the user moves away" {
     for ([_]bool{ false, true }) |move_away| {
-        const rig = try Wheel.start(view.max_rows + 8);
+        const rig = try Wheel.start(.{ .total = view.max_rows + 8 });
         defer rig.close();
         const overview = rig.overview;
         _ = try rig.settle();
@@ -5612,7 +5716,7 @@ test "Overview wheel at an edge during a refresh pages once unless the user move
 }
 
 test "Overview wheel retires on a tab round trip while the staged roster still commits" {
-    const rig = try Wheel.start(view.max_rows + 8);
+    const rig = try Wheel.start(.{ .total = view.max_rows + 8 });
     defer rig.close();
     const overview = rig.overview;
     _ = try rig.settle();
@@ -5786,7 +5890,7 @@ test "Overview wheel takes over an Archived restoration before the saved selecti
 test "Overview wheel before a tab switch cannot scroll retained Archived chats" {
     for ([_]enum { queued, applied, settled, queued_again }{ .queued, .applied, .settled, .queued_again }) |switched| {
         errdefer std.debug.print("switch after {s}\n", .{@tagName(switched)});
-        const rig = try Wheel.start(view.max_rows + 8);
+        const rig = try Wheel.start(.{ .total = view.max_rows + 8 });
         defer rig.close();
         const overview = rig.overview;
         overview.ops.window = WheelArchive.window;
