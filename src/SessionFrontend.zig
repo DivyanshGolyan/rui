@@ -4924,8 +4924,7 @@ fn showStaged(self: *Self) !void {
                 break;
             },
         }
-        self.showImageFailure(row);
-        if (self.app_hooks.diagrams) |diagrams| diagrams.install(window, entry.key);
+        self.rowInstalled(row);
         if (keep_open) |key| {
             window.openGroupContaining(key) catch {
                 self.notice.update(.{ .post = Say.attention("Activity row could not be opened.") });
@@ -4972,6 +4971,11 @@ fn retainFeedViewport(self: *Self) void {
     }
 }
 
+fn rowInstalled(self: *Self, row: *const reads.RenderedRow) void {
+    self.showImageFailure(row);
+    if (self.app_hooks.diagrams) |diagrams| diagrams.install(&self.screen.feed, row.key);
+}
+
 fn showImageFailure(self: *Self, row: *const reads.RenderedRow) void {
     const failure = row.images.failure orelse return;
     const say = Say.attention(switch (failure) {
@@ -5005,25 +5009,26 @@ fn stagedRow(self: *Self, row: *const reads.RenderedRow, document: *viewport.Doc
     return .fromDocument(document);
 }
 
-fn holdPlace(self: *Self, pieces: u32) void {
-    if (pieces < 2 or !self.screen.anchor.following()) return;
-    const shown = self.screen.feed.anchored(&self.screen.anchor, self.screen.textLayout(), self.app_content.presentation());
-    const at = self.screen.anchor.visible(shown, self.screen.height, self.screen.feed.edges());
-    if (at.first < shown.len) self.screen.anchor.apply(.{ .pin = .{ .key = shown[at.first].key, .line = at.line, .row = at.row } });
+fn expansionAnchor(self: *Self) feed_window.Feed {
+    var anchor = self.screen.anchor;
+    if (!anchor.following()) return anchor;
+    const window = &self.screen.feed;
+    const shown = window.anchored(&anchor, self.screen.textLayout(), self.app_content.presentation());
+    const at = anchor.visible(shown, self.screen.height, window.edges());
+    if (at.first < shown.len) anchor.apply(.{ .pin = .{ .key = shown[at.first].key, .line = at.line, .row = at.row } });
+    return anchor;
 }
 
-fn pinIfGone(self: *Self, key: feed_window.Key) void {
-    if (self.screen.anchor.anchor == .at and self.screen.feed.indexOf(self.screen.anchor.anchor.at.key) == null) self.screen.anchor.apply(.{ .pin = .{ .key = key } });
+fn adoptExpansionAnchor(self: *Self, proposed: feed_window.Feed, fallback: feed_window.Key) void {
+    self.screen.anchor = proposed;
+    if (proposed.anchor == .at and self.screen.feed.indexOf(proposed.anchor.at.key) == null) self.screen.anchor.apply(.{ .pin = .{ .key = fallback } });
 }
 
 fn stagedEntry(self: *Self, row: *const reads.RenderedRow, document: *viewport.Document, targets: *[16]feed_window.MessageTarget) !feed_window.Entry {
     if (row.steps == .collapsed) return .summary(row.steps.collapsed);
     const text = try self.stagedRow(row, document);
-    return .{ .key = row.key, .text = text, .tight = row.tight, .messages = rowTargets(row, document, targets), .message_key = row.message_key, .has_source = row.has_source, .ended_turn = row.ended_turn, .error_copy = row.error_copy, .at = row.at, .joins_group = row.joins_group, .steps = row.steps, .images = row.residentImages(), .pieces = row.pieces };
-}
-
-fn rowTargets(row: *const reads.RenderedRow, document: *const viewport.Document, targets: *[16]feed_window.MessageTarget) []const feed_window.MessageTarget {
-    return feed_window.markTargets(document, row.collapsed_targets[0..row.collapsed_count], targets);
+    const messages = feed_window.markTargets(document, row.collapsed_targets[0..row.collapsed_count], targets);
+    return .{ .key = row.key, .text = text, .tight = row.tight, .messages = messages, .message_key = row.message_key, .has_source = row.has_source, .ended_turn = row.ended_turn, .error_copy = row.error_copy, .at = row.at, .joins_group = row.joins_group, .steps = row.steps, .images = row.residentImages(), .pieces = row.pieces };
 }
 
 fn stagedEntries(self: *Self, temporary: std.mem.Allocator, rows: []const reads.RenderedRow) ![]feed_window.Entry {
@@ -5045,19 +5050,10 @@ fn showMembers(self: *Self, range: feed_window.StepRange) !void {
     defer arena.deinit();
     const rows = self.job.result.shownRows();
     const entries = try self.stagedEntries(arena.allocator(), rows);
-    const window = &self.screen.feed;
-    const anchor = &self.screen.anchor;
-    const before = anchor.*;
-    self.holdPlace(2);
-    const taken = window.showMembers(range, entries) orelse {
-        anchor.* = before;
-        return;
-    };
-    self.pinIfGone(entries[0].key);
-    for (rows[0..taken]) |*row| {
-        self.showImageFailure(row);
-        if (self.app_hooks.diagrams) |diagrams| diagrams.install(window, row.key);
-    }
+    const anchor = self.expansionAnchor();
+    const taken = self.screen.feed.showMembers(range, entries) orelse return;
+    self.adoptExpansionAnchor(anchor, entries[0].key);
+    for (rows[0..taken]) |*row| self.rowInstalled(row);
     self.reading.fills = .{};
     self.retainFeedViewport();
     self.observeFeed();
@@ -5079,14 +5075,13 @@ fn showRefreshedRows(self: *Self, refresh: feed_window.Window.RowRefresh) !void 
     const entries = try self.stagedEntries(temporary, rows);
     while (true) {
         window.refreshRows(index, refresh, entries, &self.screen.anchor, self.screen.textLayout(), self.app_content.presentation()) catch {
-            if (!self.makeFeedRoom(.{ .replace = refresh.key.item() })) return window.stopRowRefresh(index, refresh, .full);
+            if (!self.makeFeedRoom(&self.screen.anchor, .{ .replace = refresh.key.item() })) return window.stopRowRefresh(index, refresh, .full);
             index = window.indexOf(refresh.key).?;
             continue;
         };
         break;
     }
-    if (self.app_hooks.diagrams) |diagrams| diagrams.install(window, refresh.key.item());
-    self.showImageFailure(&rows[0]);
+    self.rowInstalled(&rows[0]);
 }
 
 fn showTool(self: *Self, key: feed_window.Key, open: bool, parts: tool_fold.Parts) !void {
@@ -5094,26 +5089,26 @@ fn showTool(self: *Self, key: feed_window.Key, open: bool, parts: tool_fold.Part
     const document = try self.init.gpa.create(viewport.Document);
     defer self.init.gpa.destroy(document);
     const row = &self.job.result.shownRows()[0];
-    const text = try self.stagedRow(row, document);
-    self.holdPlace(row.pieces);
-    defer self.pinIfGone(key);
-    while (true) {
-        var targets: [16]feed_window.MessageTarget = undefined;
-        if (window.showTool(key, open, parts, text, row.residentImages(), rowTargets(row, document, &targets), row.pieces)) |shown| {
-            const index = shown orelse return;
-            self.showImageFailure(row);
-            self.screen.anchor.replace(window.anchored(&self.screen.anchor, self.screen.textLayout(), self.app_content.presentation())[index]);
-            break;
-        } else |err| switch (err) {
+    var targets: [16]feed_window.MessageTarget = undefined;
+    const entry = try self.stagedEntry(row, document, &targets);
+    var anchor = if (entry.pieces > 1) self.expansionAnchor() else self.screen.anchor;
+    const index = while (true) {
+        const installed = window.showTool(key, open, parts, entry.text, entry.images, entry.messages, entry.pieces) catch |err| switch (err) {
             error.OutOfMemory => return self.notice.update(.{ .post = Say.attention("Not enough memory to open this row.") }),
-            error.WindowFull => {},
-        }
-        if (!self.makeFeedRoom(.{ .replace = key })) break;
-    }
+            error.WindowFull => {
+                if (!self.makeFeedRoom(&anchor, .{ .replace = key })) return;
+                continue;
+            },
+        };
+        break installed orelse return;
+    };
+    anchor.replace(window.anchored(&anchor, self.screen.textLayout(), self.app_content.presentation())[index]);
+    self.adoptExpansionAnchor(anchor, key);
+    self.rowInstalled(row);
 }
 
-fn makeFeedRoom(self: *Self, need: feed_window.Window.Room) bool {
-    if (self.screen.feed.makeRoom(need, &self.screen.anchor, self.screen.height, self.screen.textLayout(), self.app_content.presentation())) return true;
+fn makeFeedRoom(self: *Self, anchor: *feed_window.Feed, need: feed_window.Window.Room) bool {
+    if (self.screen.feed.makeRoom(need, anchor, self.screen.height, self.screen.textLayout(), self.app_content.presentation())) return true;
     if (need == .replace) self.notice.update(.{ .show = .{ .say = Say.attention("This row does not fit this view; scroll and try again."), .now_ms = self.nowMs() } });
     return false;
 }
@@ -5123,7 +5118,7 @@ fn insertFeed(self: *Self, entry: feed_window.Entry, backward: bool) bool {
     while (true) {
         const inserted = if (backward) window.prepend(&.{entry}) else window.append(&.{entry});
         if (inserted) |_| return true else |_| {}
-        if (!self.makeFeedRoom(if (backward) .prepend else .append)) return false;
+        if (!self.makeFeedRoom(&self.screen.anchor, if (backward) .prepend else .append)) return false;
     }
 }
 
