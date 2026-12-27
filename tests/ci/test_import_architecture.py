@@ -199,6 +199,10 @@ class ImportArchitectureTest(unittest.TestCase):
                 ('try (A).deep.run();', {"leaf.zig"}),
                 ('_ = 1 + (A).deep.size;', {"leaf.zig"}),
                 ('_ = if (true) (A).deep.size else 0;', {"leaf.zig"}),
+                ('_ = out: { break :out (A).deep.size; };', {"leaf.zig"}),
+                ('var i: u8 = 0; while (i < 1) : (i += 1) (A).deep.run() catch {};', {"leaf.zig"}),
+                ('var next: ?usize = 0; while (next) |_| : (next = null) (A).deep.run() catch {};', {"leaf.zig"}),
+                ('_ = [@sizeOf(u8):(other)(A).deep]u8;', set()),
                 ('_ = [1](A).deep.T;', {"leaf.zig"}),
                 ('_ = other((A).deep).deep;', {"leaf.zig"}),
                 ('_ = other(A).deep;', set()),
@@ -223,7 +227,7 @@ class ImportArchitectureTest(unittest.TestCase):
         self.assertEqual(scoped_imports(namespace + cycle + 'test { _ = C.deep; }')[1], set())
 
     def test_each_member_visits_both_conditional_namespaces(self):
-        source = ('const A = if (builtin.os.tag == .linux) '
+        source = ('const A = if (true) '
                   'struct { pub const Self = A; pub const deep = @import("a.zig"); } else '
                   'struct { pub const Self = A; pub const deep = @import("b.zig"); };')
         path = 'A' + '.Self' * 32
