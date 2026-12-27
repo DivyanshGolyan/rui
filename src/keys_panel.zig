@@ -84,7 +84,7 @@ test "Keys panel renders shared rows in two columns at 140 and one column at 46"
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     for ([_]u16{ 140, 46 }) |width| {
-        const rendered = try text(arena.allocator(), width);
+        const rendered = try text(arena.allocator(), Dialog.bound(.{ .width = width, .height = 30 }).width);
         const columns: usize = if (width == 140) 2 else 1;
         var lines = std.mem.splitScalar(u8, rendered, '\n');
         var index: usize = 0;
