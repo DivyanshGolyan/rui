@@ -12,6 +12,7 @@ import subprocess
 import struct
 import sys
 import tempfile
+import threading
 import urllib.request
 import types
 import unittest
@@ -2673,7 +2674,30 @@ while True:
             self.assertEqual(other.read_bytes(), b"unrelated")
             self.assertEqual(self.helper["load_scenario"](out / "scenario.json"), scenario)
 
-    def capture_retry_and_peers(self, root, out, worker=None):
+    def committed_terminal(self, initial, size):
+        class Terminal(self.helper["FrameTerminal"]):
+            def __init__(self):
+                self.condition = threading.Condition()
+                self.process = types.SimpleNamespace(output=types.SimpleNamespace(complete=False, check=lambda: None))
+                self.capture = types.SimpleNamespace(generation=0)
+                self.size = size
+                self.paint(initial)
+
+            def paint(self, text):
+                with self.condition:
+                    self.capture.frame = committed(text, *self.size)
+                    self.capture.completed = text
+                    self.capture.generation += 1
+
+            def wait(self, predicate, description, timeout=20, allow_exit=False):
+                return super().wait(predicate, description, 0, allow_exit)
+
+            def close(self):
+                pass
+
+        return Terminal()
+
+    def capture_retry_and_peers(self, root, out, worker=None, *, repaint_during=None):
         scenario = {"sizes": ["140x40", "46x30"], "states": [
             {"name": "retry", "upgrade": "failure", "open": "overview", "steps": []},
             {"name": "other", "open": "overview", "steps": []},
@@ -2682,29 +2706,22 @@ while True:
         run = types.SimpleNamespace(meta={"sha": "a" * 40, "upgrade_previous_instance": "old"}, evidence=root,
                                     home=root, store=root, cleanup_failed=False, rui_cmd=host_cli({"serving": True}))
 
-        class Terminal:
-            def __init__(self, _run, _state, size):
-                self.capture = types.SimpleNamespace(generation=0)
-                self.resize(size)
+        def terminal(_run, _state, size):
+            initial = "Chats  Archived\nSettings\nUpdate failed"
+            target = self.committed_terminal(initial, size)
+            def resize(size):
+                target.size = size
+                target.paint(initial)
+            target.resize = resize
+            target.mouse = lambda _: target.paint("Updating…")
+            return target
 
-            def resize(self, size):
-                self.size = size
-                self.paint("Chats  Archived\nSettings\nUpdate failed")
-
-            def paint(self, text):
-                self.frame = committed(text, *self.size)
-                self.capture.completed = text
-                self.capture.generation += 1
-
-            def wait(self, predicate, description, **_kwargs):
-                if not predicate(self.capture):
-                    raise AssertionError(description)
-
-            def mouse(self, _event):
-                self.paint("Updating…")
-
-            def close(self):
-                pass
+        write = Path.write_text
+        def write_and_repaint(path, text, *args, **kwargs):
+            result = write(path, text, *args, **kwargs)
+            if path.name == repaint_during:
+                run.terminal.paint("Update failed after capture")
+            return result
 
         def upgrade(run, state, _build):
             gate = types.SimpleNamespace(entered=types.SimpleNamespace(is_set=lambda: True), release=types.SimpleNamespace(
@@ -2725,13 +2742,36 @@ while True:
             return types.SimpleNamespace(wait=lambda: code)
 
         parallel = self.helper["frames_in_parallel"]
-        hooks = {"frame_run": lambda *_: contextlib.nullcontext((run, None)), "FrameTerminal": Terminal,
+        hooks = {"frame_run": lambda *_: contextlib.nullcontext((run, None)), "FrameTerminal": terminal,
                  "seed_cast": lambda *_a, **_kw: None, "frame_steps": steps, "frame_upgrade_run": upgrade,
                  "require_upgrade_fixture_user": lambda: None, "upgrade_actor": lambda _: None,
                  "frame_pause_owned_host": lambda _: None, "frame_drive_upgrade": lambda *_: None,
                  "frames_in_parallel": lambda *args: parallel(*args, spawn=spawn)}
-        with contextlib.redirect_stdout(io.StringIO()):
+        with contextlib.redirect_stdout(io.StringIO()), patch.object(Path, "write_text", write_and_repaint):
             self.run_frames_command(root, scenario, hooks, out=str(out), jobs=2 if worker else 1)
+
+    def test_retry_generations_identify_the_saved_cells_even_if_output_triggers_a_repaint(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            def capture(name, repaint=None):
+                out = root / name
+                self.capture_retry_and_peers(root, out, repaint_during=repaint)
+                primary = next(row for row in json.loads((out / "frames.json").read_text()) if "journey" in row["files"])
+                path = out / primary["files"]["journey"]
+                journey = json.loads(path.read_text())
+                def evidence(folder, row):
+                    return row["cells_sha256"], [(folder / row["files"][ext]).read_bytes() for ext in ("txt", "ansi", "html")]
+                saved = [evidence(out, primary)] + [evidence(path.parent, row) for row in journey["records"]]
+                return [step["generation"] for step in journey["steps"]], saved
+
+            generations, control = capture("control")
+            self.assertEqual(generations, [2, 3, 4, 5])
+            for name, expected in (("retry", [2, 4, 5, 6]), ("retry-updating", [2, 3, 5, 6]),
+                                   ("retry-completed", [2, 3, 4, 6]), ("settings-version-up-to-date", [2, 3, 4, 5])):
+                with self.subTest(during=name):
+                    generations, saved = capture(name, name + "@46x30.txt")
+                    self.assertEqual(saved, control)
+                    self.assertEqual(generations, expected)
 
     def test_retry_evidence_survives_parallel_capture_shot_merge_and_baseline_copy(self):
         def journey(out):
@@ -3303,6 +3343,40 @@ while True:
         self.assertTrue(steps(None, terminal, [{"keys": [steps.__globals__["EXIT_KEY"]]}]))
         with self.assertRaises(self.helper["FrameFailure"]):
             steps(None, terminal, [{"text": "/exit"}])
+
+    def test_first_frame_asserts_and_writes_the_commit_that_finished_the_steps(self):
+        drive = self.helper["frame_state"]
+        stale, fresh = "▪ Stopped\n   Stopping", "▪ Stopped\n   Stopped"
+        for last in ({"wait": "▪ Stopped"}, {"gone": "Working"}):
+            for first in (True, False):
+                with self.subTest(last=last, first=first), tempfile.TemporaryDirectory() as temp:
+                    out = Path(temp)
+                    size = (140, 40)
+                    terminal = self.committed_terminal("Chats  Archived\nSettings\nWorking", size)
+                    inputs = []
+                    def write(data):
+                        inputs.append(data)
+                        terminal.paint(stale)
+                    terminal.write = write
+                    wait = terminal.wait
+                    def wait_and_repaint(*args, **kwargs):
+                        result = wait(*args, **kwargs)
+                        if terminal.frame.text == stale:
+                            terminal.paint(fresh)
+                        return result
+                    terminal.wait = wait_and_repaint
+                    state = {"name": "stop", "open": "overview", "sizes": [size], "first_frame": first,
+                             "steps": [{"keys": ["C-x"]}, last], "expect": ["▪ Stopped"], "absent": ["Stopping"]}
+                    run = types.SimpleNamespace(meta={"sha": "a" * 40})
+                    records = []
+                    with patch.dict(drive.__globals__, FrameTerminal=lambda *_: terminal), contextlib.redirect_stderr(io.StringIO()):
+                        failed = drive(types.SimpleNamespace(sha=run.meta["sha"]), run, {}, out, state, records, capture=True)
+                    self.assertEqual(inputs, [b"\x18"])
+                    self.assertEqual(terminal.frame.text, fresh)
+                    self.assertEqual(failed, first)
+                    record, = records
+                    self.assertEqual(record["reason"], "unexpected on screen: Stopping" if first else None)
+                    self.assertEqual((out / record["files"]["txt"]).read_text(), (stale if first else fresh) + "\n")
 
     def test_delayed_stop_ending_with_stale_stopping_fails_saved_captures(self):
         state = next(state for state in self.helper["load_scenario"](SCRIPT.with_name("frames.json"))["states"]
