@@ -9,6 +9,7 @@ const EXIT_WAIT_MS = 10_000;
 
 const { values } = parseArgs({ options: { config: { type: 'string' }, mode: { type: 'string', default: 'persistent' } } });
 if (!['persistent', 'resume'].includes(values.mode)) throw new Error(`unknown --mode ${values.mode}`);
+const persistent = values.mode === 'persistent';
 const config = JSON.parse(fs.readFileSync(values.config, 'utf8'));
 
 const home = path.resolve(config.state_dir, 'home');
@@ -65,12 +66,16 @@ function accept(a) {
   send({ type: 'accepted', agent: a.id, turn: a.turn.number });
 }
 
-function settle(a, reason) {
+function settle(a, outcome) {
   if (!a.turn) return;
   accept(a);
   const { number } = a.turn;
   a.turn = null;
-  send({ type: 'settled', agent: a.id, turn: number, ...(reason ? { status: 'failed', reason } : { status: 'done' }) });
+  send({ type: 'settled', agent: a.id, turn: number, ...outcome });
+}
+
+function diagnostic(detail, fallback) {
+  return typeof detail === 'string' && detail.trim() ? detail : fallback;
 }
 
 function receive(a, message) {
@@ -78,20 +83,31 @@ function receive(a, message) {
     a.session = message.session_id;
     accept(a);
   } else if (message.type === 'result') {
-    if (message.subtype !== 'success') settle(a, `${message.subtype}: ${(message.errors ?? []).join('; ')}`);
-    else settle(a, message.is_error ? String(message.result) || 'is_error' : undefined);
+    if (message.subtype !== 'success') {
+      const reason = `${message.subtype}: ${(message.errors ?? []).join('; ')}`;
+      settle(a, { status: 'failed', reason });
+    } else if (message.is_error) {
+      const reason = diagnostic(String(message.result ?? ''), 'is_error');
+      settle(a, { status: 'failed', reason });
+    } else {
+      settle(a, { status: 'done' });
+    }
   }
 }
 
 async function consume(a, stream) {
-  let reason = 'the SDK stream ended without a result';
+  const resumedTurn = a.turn;
+  let reason;
   try {
     for await (const message of stream) receive(a, message);
   } catch (error) {
-    reason = error.message;
+    reason = diagnostic(error?.message ?? error, 'the SDK stream failed');
     log(a.id, reason);
   }
-  return reason;
+  if (!persistent && a.turn !== resumedTurn) return;
+  reason ??= a.turn ? 'the SDK stream ended without a result' : 'the SDK stream ended';
+  if (persistent) a.ended = { reason };
+  if (a.turn) settle(a, { status: 'failed', reason });
 }
 
 async function* inbox(a) {
@@ -111,12 +127,9 @@ function deliver(a, text) {
 async function open(id) {
   const a = { id, turn: null, session: null, queued: null, wake: null, closed: false };
   agents.set(id, a);
-  if (values.mode === 'persistent') {
+  if (persistent) {
     a.query = query({ prompt: inbox(a), options: options(id) });
-    a.done = consume(a, a.query).then((reason) => {
-      a.dead = reason;
-      settle(a, reason);
-    });
+    a.done = consume(a, a.query);
     await a.query.initializationResult();
   }
   send({ type: 'opened', agent: id });
@@ -125,15 +138,11 @@ async function open(id) {
 async function submit({ agent, turn, text }) {
   const a = agents.get(agent);
   if (!a || a.turn) throw new Error(`submit for agent ${agent}, which is not open and idle`);
-  if (a.dead) return send({ type: 'error', agent, turn, reason: a.dead });
+  if (a.ended) return send({ type: 'error', agent, turn, reason: a.ended.reason });
   a.turn = { number: turn, accepted: false };
-  if (values.mode === 'persistent') return deliver(a, text);
+  if (persistent) return deliver(a, text);
   const resume = a.session ? { resume: a.session } : {};
-  const run = consume(a, query({ prompt: text, options: { ...options(agent), ...resume } }));
-  const mine = a.turn;
-  a.done = run.then((reason) => {
-    if (a.turn === mine) settle(a, reason);
-  });
+  a.done = consume(a, query({ prompt: text, options: { ...options(agent), ...resume } }));
 }
 
 async function close(id) {
