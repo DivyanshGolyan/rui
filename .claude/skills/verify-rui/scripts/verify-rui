@@ -3141,8 +3141,10 @@ class FrameTerminal:
                 if raw:
                     emitted = True
                     self.write(raw, "mouse")
-            if not emitted or not repaint:
+            if not emitted:
                 return FrameObservation.from_capture(self.capture)
+        if not repaint:
+            return None
         return self.wait(lambda c: c.generation > generation and c.frame.cells != frame.cells,
                          f"mouse {step['do']} at {step['at']} did not repaint")
 
@@ -3965,14 +3967,15 @@ def frame_state(args, run, build, out, state, records, *, capture, shot_clock=No
         observed = frame_upgrade_viewport(run, target, state) or observed
         return frame_ready(target, state, allow_exit=exiting, sessions=run.meta.get("sessions", {}), observed=observed)
 
-    def capture_failure(size, reason, observed):
-        if observed is None:
-            with target.condition:
-                observed = FrameObservation.from_capture(target.capture)
-        actual = (observed.frame.columns, observed.frame.lines)
-        if actual != size:
+    def diagnostic_observation():
+        with target.condition:
+            return FrameObservation.from_capture(target.capture)
+
+    def capture_viewport(size, frame, reason):
+        actual = (frame.columns, frame.lines)
+        if reason is not None and actual != size:
             reason = f"{reason} (last committed frame is {size_name(actual)}; requested {size_name(size)})"
-        return frame_capture(run, observed.frame, out, state, size, reason), observed
+        return frame_capture(run, frame, out, state, size, reason)
 
     upgrade_scope = contextlib.ExitStack()
     parent_run = run
@@ -4023,16 +4026,18 @@ def frame_state(args, run, build, out, state, records, *, capture, shot_clock=No
                     continue
                 try:
                     if index == 0 and reason is not None:
-                        record, selected = capture_failure(size, reason, None)
+                        selected = diagnostic_observation()
                     else:
                         ready = ready_viewport(None, size) if index else initial
                         selected = target.settle_shot(allow_exit=exiting) if shots else ready
-                        record = frame_capture(run, selected.frame, out, state, size, reason)
+                    record = capture_viewport(size, selected.frame, reason)
                 except (Exception, SystemExit) as error:
                     failed = True
                     failure_reason = reason or str(error)
                     try:
-                        record, selected = capture_failure(size, failure_reason, selected)
+                        if selected is None:
+                            selected = diagnostic_observation()
+                        record = capture_viewport(size, selected.frame, failure_reason)
                     except (Exception, SystemExit):
                         record = failed_frame(state, size_name(size), args.sha, failure_reason)
                 failed = failed or not record["ok"]
