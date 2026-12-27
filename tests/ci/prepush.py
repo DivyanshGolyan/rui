@@ -155,6 +155,22 @@ REMOTE_REFS = "RUI_PREPUSH_REMOTE_REFS"
 REMOTE_URL = "RUI_PREPUSH_REMOTE_URL"
 HOOK = f"""#!/bin/sh
 # Installed by tests/ci/prepush.py --install-hook; skip once with git push --no-verify.
+pushed=
+remote_refs=
+while read -r _ local_sha remote_ref remote_sha; do
+    case $local_sha in *[!0]*) pushed="$pushed $local_sha"; remote_refs="$remote_refs $remote_ref $remote_sha" ;; esac
+done
+[ -n "$pushed" ] || exit 0
+top=$(git rev-parse --show-toplevel) || exit "$?"
+[ -f "$top/tests/ci/prepush.py" ] || exit 0
+{PUSHED}=$pushed
+{REMOTE_REFS}=$remote_refs
+{REMOTE_URL}=$2
+export {PUSHED} {REMOTE_REFS} {REMOTE_URL}
+exec python3 "$top/tests/ci/prepush.py" --quick
+"""
+PREVIOUS_HOOKS = ("""#!/bin/sh
+# Installed by tests/ci/prepush.py --install-hook; skip once with git push --no-verify.
 top=$(git rev-parse --show-toplevel) || exit 0
 [ -f "$top/tests/ci/prepush.py" ] || exit 0
 pushed=
@@ -163,13 +179,12 @@ while read -r _ local_sha remote_ref remote_sha; do
     case $local_sha in *[!0]*) pushed="$pushed $local_sha"; remote_refs="$remote_refs $remote_ref $remote_sha" ;; esac
 done
 [ -n "$pushed" ] || exit 0
-{PUSHED}=$pushed
-{REMOTE_REFS}=$remote_refs
-{REMOTE_URL}=$2
-export {PUSHED} {REMOTE_REFS} {REMOTE_URL}
+RUI_PREPUSH_PUSHED=$pushed
+RUI_PREPUSH_REMOTE_REFS=$remote_refs
+RUI_PREPUSH_REMOTE_URL=$2
+export RUI_PREPUSH_PUSHED RUI_PREPUSH_REMOTE_REFS RUI_PREPUSH_REMOTE_URL
 exec python3 "$top/tests/ci/prepush.py" --quick
-"""
-PREVIOUS_HOOKS = ("""#!/bin/sh
+""", """#!/bin/sh
 # Installed by tests/ci/prepush.py --install-hook; skip once with git push --no-verify.
 top=$(git rev-parse --show-toplevel) || exit 0
 [ -f "$top/tests/ci/prepush.py" ] || exit 0
