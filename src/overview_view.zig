@@ -4204,6 +4204,11 @@ const Window = struct {
         return row.pin_order == null and self.droppable(row) and self.side(row) == .inside;
     }
 
+    fn scrollingRootRank(self: Window, row: *const Row, node: *const Node) ?Rank {
+        if (node.parent != null or !self.scrolling(row)) return null;
+        return Rank.of(row);
+    }
+
     fn leavesFirst(self: Window, a: *const Row, b: *const Row) bool {
         const hold_a = self.kept.hold(a);
         const hold_b = self.kept.hold(b);
@@ -4317,24 +4322,31 @@ fn requestBand(state: *State, effects: *Effects, next: Slice) void {
 fn edgeRank(state: *const State, focus: Focus, comptime edge: Edge) ?Rank {
     const window = windowOf(state);
     const order = state.order.items;
-    var roots: std.StaticBitSet(max_rows) = .empty;
+    const rows = state.rows.items;
+    const nodes = state.nodes.items;
+    var roots: usize = 0;
     var outside: usize = 0;
     for (order, 0..) |index, at| {
-        if (state.nodes.items[index].parent != null or !window.scrolling(&state.rows.items[index])) continue;
-        roots.set(at);
+        if (window.scrollingRootRank(&rows[index], &nodes[index]) == null) continue;
+        roots += 1;
         outside += @intFromBool(switch (edge) {
             .below => at < focus.first,
             .above => at >= focus.end,
         });
     }
     const overlap = if (state.viewport != null)
-        (roots.count() + 1) / 2
+        (roots + 1) / 2
     else
         max_rows / 2 + @as(usize, @intFromBool(edge == .above));
-    var candidates = roots.iterator(.{ .direction = if (edge == .below) .forward else .reverse });
-    for (0..outside -| overlap) |_| _ = candidates.next();
-    const at = candidates.next() orelse return null;
-    return Rank.of(&state.rows.items[order[at]]);
+    var skip = outside -| overlap;
+    for (0..order.len) |offset| {
+        const at = if (edge == .below) offset else order.len - 1 - offset;
+        const index = order[at];
+        const rank = window.scrollingRootRank(&rows[index], &nodes[index]) orelse continue;
+        if (skip == 0) return rank;
+        skip -= 1;
+    }
+    return null;
 }
 
 fn retainRows(state: *State) error{OutOfMemory}!void {
