@@ -32,13 +32,6 @@ AVAILABLE = set(build_files.steps())
 
 
 class PrepushTest(unittest.TestCase):
-    def test_policy_tests_run_as_the_fixture_user_under_root(self):
-        plain = prepush.policy_unittest(euid=1000)
-        self.assertEqual(plain[2:], [sys.executable, "-B", "-m", "unittest", "discover", "-s", "tests/ci"])
-        wrapped = prepush.policy_unittest(euid=0)
-        self.assertEqual(wrapped[1:5], [prepush.FIXTURE_LANE, "--ref", "HEAD", "--"])
-        self.assertEqual(wrapped[-6:], ["-B", "-m", "unittest", "discover", "-s", "tests/ci"])
-
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
@@ -57,6 +50,60 @@ class PrepushTest(unittest.TestCase):
             if path not in deleted:
                 self.file(path)
         return dict(prepush.checks(paths, AVAILABLE, "BASE"))
+
+    def test_focused_and_full_policy_use_the_current_users_python_and_checkout(self):
+        paths = ["tests/integration/previous_release_upgrade.py"]
+        caller = ["env", f"PYTHONPATH={self.root / 'tests/integration'}{os.pathsep}extra", sys.executable, "-B"]
+        lane = [str(self.root / prepush.fixture_user.COMMAND), "prepush", "--ref", "HEAD", "--",
+                "env", "PYTHONPATH=tests/integration", "python3", "-B"]
+        environment = {"PYTHONPATH": "extra"}
+        for uid, python in ((1000, caller), (0, lane)):
+            with self.subTest(uid=uid):
+                quick = dict(prepush.checks(paths, AVAILABLE, "BASE", "quick", euid=uid, environ=environment))
+                self.assertEqual(quick["tests/ci: test_previous_release_upgrade.py"],
+                                 [*python, "-m", "unittest", "discover", "-s", "tests/ci", "-p", "test_previous_release_upgrade.py"])
+                suite = self.full_plan(paths, uid, environ=environment)["tests/ci (CI policy suite)"]
+                self.assertEqual(suite[:-1], [*python, "tests/ci/policy_suite.py", "--skips"])
+                self.assertEqual(json.loads(suite[-1]), select_tests.select(paths, "development", AVAILABLE)["policy_skips"])
+
+    def full_plan(self, paths, uid, *, mysql=False, environ=None):
+        return dict(prepush.checks(paths, AVAILABLE, "BASE", "full", mysql=mysql, euid=uid, environ=environ))
+
+    def test_full_development_uses_the_lane_for_process_fixtures_and_unfiltered_shards(self):
+        for path, target in (("tests/integration/installer_integration.py", "installer-integration"),
+                             ("src/client.zig", "test-native"), ("src/server.zig", "test"),
+                             ("src/store/rsql.zig", None)):
+            with self.subTest(path=path):
+                direct = self.full_plan([path], 1000)
+                root = self.full_plan([path], 0)
+                build = direct["development selection"]
+                self.assertEqual(build[:2], ["zig", "build"])
+                self.assertIn(target or "test-logic", build)
+                prefix = [str(self.root / prepush.fixture_user.COMMAND), "prepush", "--ref", "HEAD", "--"] if target else []
+                self.assertEqual(root["development selection"], [*prefix, *build])
+                self.assertEqual(root["unfiltered unit compile"], direct["unfiltered unit compile"])
+                self.assertEqual(root["unfiltered unit compile"][:3], ["zig", "build", "ci-build"])
+                if path.startswith("src/"):
+                    self.assertEqual(root["macOS type check"][:3], ["zig", "build", "typecheck-macos"])
+
+    def test_full_live_build_passes_mysql_settings_to_the_lane_by_name(self):
+        settings = "tests/integration/settings_integration.py"
+        store = "src/store/rsql.zig"
+        variables = prepush.live_engines.ENGINES["mysql"]
+        environment = {name: "private value" for name in variables}
+        for paths, targets in (([settings], ["settings-integration"]), ([store], ["test-store"]),
+                               ([settings, store], ["settings-integration", "test-store"])):
+            with self.subTest(paths=paths):
+                direct = self.full_plan(paths, 1000, mysql=True, environ=environment)["live MySQL"]
+                self.assertEqual(direct, ["env", prepush.live_engines.REQUIRE + "=mysql", "zig", "build", *targets, "--summary", "line"])
+                self.assertIsInstance(self.full_plan(paths, 0)["live MySQL"], prepush.Skipped)
+                command = self.full_plan(paths, 0, mysql=True, environ=environment)["live MySQL"]
+                self.assertNotIn("private value", " ".join(command))
+                self.assertEqual(command[0], str(self.root / prepush.fixture_user.COMMAND))
+                action, lane, ref, keep, payload = prepush.fixture_user.parse(command[1:])
+                self.assertEqual((action, lane, ref), ("run", "prepush", "HEAD"))
+                self.assertCountEqual(keep, variables)
+                self.assertEqual(payload, direct)
 
     def test_generated_settings_metadata_is_checked_against_head(self):
         (self.root / "clients/ts/node_modules").mkdir(parents=True)
@@ -502,8 +549,8 @@ class PrepushTest(unittest.TestCase):
     def test_full_adds_the_unit_compile_and_live_mysql_only_with_a_server(self):
         paths = ["src/store/rsql.zig"]
         default = self.commands(paths)
-        without = dict(prepush.checks(paths, AVAILABLE, "BASE", "full"))
-        with_server = dict(prepush.checks(paths, AVAILABLE, "BASE", "full", mysql=True))
+        without = self.full_plan(paths, 1000)
+        with_server = self.full_plan(paths, 1000, mysql=True)
         for full in (without, with_server):
             focused = {name for name in default if name.startswith("tests/ci:")}
             self.assertEqual(set(full) - set(default), {"tests/ci (CI policy suite)", "generated files", "development selection", "macOS type check", "unfiltered unit compile", "live MySQL"})
@@ -532,7 +579,7 @@ class PrepushTest(unittest.TestCase):
         for path, (live, left) in cases.items():
             with self.subTest(path=path):
                 self.file(path)
-                full = dict(prepush.checks([path], AVAILABLE, "BASE", "full", mysql=True))
+                full = self.full_plan([path], 1000, mysql=True)
                 command = full.get("live MySQL")
                 self.assertEqual(command and command[4:-2], live)
                 skipped = full.get("live, CI only")

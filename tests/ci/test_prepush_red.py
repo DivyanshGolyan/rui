@@ -123,21 +123,18 @@ AssertionError
         self.assertEqual(checks[0][1], [str(ROOT / ".agents/as-fixture-user"), "prepush", "--ref", "HEAD", "--", *command],
                          "a root push replays the red fixture as the lane user")
 
-    def test_replayed_fixtures_run_as_the_lane_user_only_under_root(self):
-        fixture = ["zig", "build", "-j1", "request-wait-integration", "--summary", "line"]
+    def test_filtered_unit_replays_run_directly_for_both_users(self):
         unit = ["zig", "build", "-j1", "test-store", "-Dtest-filter=x", "--summary", "line"]
-        policy = ["env", "PYTHONPATH=x", sys.executable, "-B", "-m", "unittest"]
-        wrapped = [str(ROOT / ".agents/as-fixture-user"), "prepush", "--ref", "HEAD", "--", *fixture]
-        for euid, command, expected in ((0, fixture, wrapped), (1000, fixture, fixture), (0, unit, unit),
-                                        (1000, unit, unit), (0, policy, policy)):
-            with self.subTest(euid=euid, command=command[3]):
-                self.assertEqual(prepush.as_fixture_user(command, euid), expected)
         skipped = prepush.Skipped("macOS")
-        mysql = prepush.NeedsMySQL(unit, True)
-        checks = list(prepush.local_red_checks([("fixture", fixture), ("skip", skipped), ("store", mysql)], False, euid=0))
-        self.assertEqual(checks[0], ("fixture", wrapped))
-        self.assertIs(checks[1][1], skipped)
-        self.assertEqual(checks[2][1][-len(unit):], unit)
+        planned = [("unit", unit), ("skip", skipped), ("store", prepush.NeedsMySQL(unit, True))]
+        for uid in (1000, 0):
+            with self.subTest(uid=uid):
+                checks = list(prepush.local_red_checks(planned, False, euid=uid))
+                self.assertEqual(checks[:2], [("unit", unit), ("skip", skipped)])
+                self.assertEqual(checks[2][1][0], "env")
+                self.assertEqual(checks[2][1][-len(unit):], unit)
+                live = list(prepush.local_red_checks(planned, True, euid=uid))
+                self.assertEqual(live[2][1], ["env", prepush.live_engines.REQUIRE + "=mysql", *unit])
 
     def test_compile_jobs_use_known_commands(self):
         for name, command in (("linux_build_unit", prepush.unit_compile()),
@@ -146,6 +143,7 @@ AssertionError
             with self.subTest(job=name):
                 self.configure(run=dict(RUN, run_attempt=len(name)), jobs=[job(name)], log="src/foo.zig:1: error: no field\nzig build ci-build -Dci-targets=request-wait-integration -Dci-part=rest failed with exit 1; no gates executed.\n")
                 self.assertEqual(self.plan()[1][0][1], command)
+                self.assertEqual(self.plan(euid=0)[1][0][1], command)
 
     def test_single_pr_job_reruns_the_failed_phase_with_its_logged_targets(self):
         def pr_job(step, run_step=prepush.PR_RUN_STEP):
@@ -197,13 +195,21 @@ AssertionError
             command = command.command
         self.assertEqual(command[command.index("zig"):], expected)
 
-    def test_policy_unittest_uses_module_and_test_filter(self):
-        self.configure(jobs=[job("policy")], log="FAIL: test_empty_diff_runs_nothing (test_prepush.PrepushTest.test_empty_diff_runs_nothing)\n"
+    def test_cached_policy_replay_keeps_the_test_but_uses_the_current_users_python(self):
+        method = "test_seed_failure_reports_only_safe_evidence_and_keeps_the_primary_error"
+        test = f"UpgradeDiagnosticsTest.{method}"
+        self.configure(jobs=[job("policy")], log=f"FAIL: {method} (test_previous_release_upgrade.{test})\n"
                        + "-" * 70 + "\nTraceback (most recent call last):\n"
-                       '  File "/repo/tests/ci/test_prepush.py", line 2, in test_empty_diff_runs_nothing\n'
+                       f'  File "/repo/tests/ci/test_previous_release_upgrade.py", line 113, in {method}\n'
                        "    assert False\nAssertionError\n" + "=" * 70 + "\n")
-        command = self.plan()[1][0][1]
-        self.assertEqual(command[-4:], ["-p", "test_prepush.py", "-k", "PrepushTest.test_empty_diff_runs_nothing"])
+        discovery = ["-B", "-m", "unittest", "discover", "-s", "tests/ci", "-p", "test_previous_release_upgrade.py", "-k", test]
+        direct = ["env", f"PYTHONPATH={ROOT / 'tests/integration'}", sys.executable, *discovery]
+        self.assertEqual(self.plan()[1][0][1], direct)
+        self.configure(jobs=[])
+        self.assertEqual(self.plan(euid=0)[1][0][1],
+                         [str(ROOT / prepush.fixture_user.COMMAND), "prepush", "--ref", "HEAD", "--",
+                          "env", "PYTHONPATH=tests/integration", "python3", *discovery])
+        self.assertEqual(self.plan()[1][0][1], direct)
 
     def test_infrastructure_and_aggregates_have_no_checks(self):
         queued = job("linux suites (check)")
