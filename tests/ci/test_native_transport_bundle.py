@@ -7,6 +7,19 @@ import maintenance_artifact
 import native_transport_bundle as transport
 
 
+class TransportPinTest(unittest.TestCase):
+    def test_transport_identity_requires_one_url_and_hash_per_package_in_either_order(self):
+        def hashes(fields):
+            manifest = ('.{ .dependencies = .{ .openssl = .{ .url = "u", .hash = "ssl" }, '
+                        '.nghttp2 = .{ ' + fields + ' } } }')
+            return transport.package_hashes(manifest)
+
+        self.assertEqual(hashes('.hash="h2", .url="v"'), {'nghttp2': 'h2', 'openssl': 'ssl'})
+        for fields in ('.hash="h2"', '.url="v"', '.url="v", .hash="h2", .hash="other"'):
+            with self.subTest(fields=fields), self.assertRaises(ValueError):
+                hashes(fields)
+
+
 class TransportBundleTest(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))

@@ -45,11 +45,12 @@ import build_artifact
 import build_files
 import comment_rule
 from caller_errors import inventory_path
+from dependency_manifest import dependency_entries, string_field
 import fixture_user
 import git_command
 from platform_boundary import SCANNED as PLATFORM_SCANNED
 import fixture_reach
-from select_tests import ACCEPTANCE_INPUTS, CLIENT_LOCALITY_INPUTS, COMMENT_LINT_INPUTS, DEEP_MODULES_ALLOWANCE_INPUTS, LIVE_MYSQL_DIALECT_TARGETS, LOOP_DEBT_INPUTS, MIXED_WORKLOAD_IMPORTS, TRUSTED_MAIN, changed_paths, deep_modules_input, dependency_entries, matches, select, tree_graph
+from select_tests import ACCEPTANCE_INPUTS, CLIENT_LOCALITY_INPUTS, COMMENT_LINT_INPUTS, DEEP_MODULES_ALLOWANCE_INPUTS, LIVE_MYSQL_DIALECT_TARGETS, LOOP_DEBT_INPUTS, MIXED_WORKLOAD_IMPORTS, TRUSTED_MAIN, changed_paths, deep_modules_input, matches, select, tree_graph
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "integration"))
 import live_engines
@@ -547,7 +548,7 @@ def missing_packages(environ):
     local = ROOT / (environ.get("ZIG_LOCAL_PKG_DIR") or "zig-pkg")
     cache_home = Path(environ.get("XDG_CACHE_HOME") or Path(environ.get("HOME", "~")) / ".cache")
     cache = ROOT / (environ.get("ZIG_GLOBAL_CACHE_DIR") or cache_home / "zig")
-    hashes = {name: fields["hash"].strip('"') for name, fields in entries.items()
+    hashes = {name: string_field(fields, "hash") for name, fields in entries.items()
               if "hash" in fields and fields.get("lazy") != "true"}
     return [name for name, digest in hashes.items()
             if not (local / digest).is_dir() and not (cache / "p" / f"{digest}.tar.gz").is_file()]

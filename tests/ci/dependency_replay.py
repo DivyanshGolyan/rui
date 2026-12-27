@@ -1,23 +1,42 @@
 from pathlib import Path
-import re
+
+from dependency_manifest import dependency_entries, field_spans, quoted_string
 
 ROOT = Path(__file__).resolve().parents[2]
 MANIFEST = (ROOT / "build.zig.zon").read_text()
 
-SQLITE_BEFORE = ('        .sqlite = .{\n'
+SQLITE_BEFORE = ('.{\n'
                  '            .url = "https://www.sqlite.org/2026/sqlite-amalgamation-3530400.zip",\n'
-                 '            .hash = "N-V-__8AAGVtrgCcOcmjrOJnagmnRyMrcKaOo09KbU-vu8w8",\n        },\n')
-SQLITE_AFTER = ('        .sqlite = .{\n'
+                 '            .hash = "N-V-__8AAGVtrgCcOcmjrOJnagmnRyMrcKaOo09KbU-vu8w8",\n        }')
+SQLITE_AFTER = ('.{\n'
                 '            .url = "https://www.sqlite.org/2026/sqlite-amalgamation-3540100.zip",\n'
-                '            .hash = "N-V-__8AAETTsABEodUZZFAyfdAm9hEyqBXuLw9pRSO0vFh9",\n        },\n')
+                '            .hash = "N-V-__8AAETTsABEodUZZFAyfdAm9hEyqBXuLw9pRSO0vFh9",\n        }')
 
 
-def with_entry(manifest, name, block):
-    replaced, count = re.subn(rf"        \.{name} = \.\{{\n.*?\n        \}},\n", lambda _: block, manifest, count=1, flags=re.S)
-    if count != 1:
-        raise AssertionError(f"build.zig.zon has no dependency entry {name}")
-    return replaced
+def with_entry(text, path, value):
+    name, *rest = path
+    span = field_spans(text)[name]
+    if rest:
+        value = with_entry(text[span], rest, value)
+    return text[:span.start] + value + text[span.stop:]
 
 
-def sqlite_bump():
-    return with_entry(MANIFEST, "sqlite", SQLITE_BEFORE), with_entry(MANIFEST, "sqlite", SQLITE_AFTER)
+def repin(manifest, package, *keys):
+    entry = dependency_entries(manifest)[package]
+    for key in keys:
+        value = entry[key][:-1] + '-edited"'
+        edited = with_entry(manifest, ("dependencies", package, key), value)
+        if edited == manifest:
+            raise AssertionError(f"unchanged {package}.{key}")
+        manifest = edited
+    return manifest
+
+
+def change_version(manifest):
+    version = quoted_string(manifest[field_spans(manifest)["version"]])
+    return with_entry(manifest, ("version",), '"0.0.1"' if version == "0.0.0" else '"0.0.0"')
+
+
+def sqlite_bump(manifest=MANIFEST):
+    path = ("dependencies", "sqlite")
+    return with_entry(manifest, path, SQLITE_BEFORE), with_entry(manifest, path, SQLITE_AFTER)

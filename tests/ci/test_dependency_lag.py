@@ -9,10 +9,10 @@ from dependency_lag import (
     Pin,
     body,
     newest,
-    numbers,
     pins,
     run,
     tracked,
+    version,
 )
 
 MANIFEST = Path(__file__).resolve().parents[2] / "build.zig.zon"
@@ -104,15 +104,15 @@ class PinParsingTest(unittest.TestCase):
         self.assertEqual(set(real), {"yaml", "translate_c", "sqlite", "nghttp2", "openssl", "vaxis", "pele"})
         sources = {name: tracked(pin) for name, pin in real.items()}
         self.assertEqual((sources["yaml"].kind, sources["yaml"].repo), ("tags", "yaml/libyaml"))
-        self.assertIsNotNone(numbers(sources["yaml"].current))
+        self.assertIsNotNone(version(sources["yaml"].current))
         self.assertEqual((sources["sqlite"].kind, sources["sqlite"].repo), ("sqlite", None))
         self.assertRegex(sources["sqlite"].current, r"^\d{7}$")
         self.assertEqual((sources["nghttp2"].kind, sources["nghttp2"].repo), ("releases", "nghttp2/nghttp2"))
         self.assertTrue(sources["nghttp2"].current.startswith("v"))
-        self.assertIsNotNone(numbers(sources["nghttp2"].current))
+        self.assertIsNotNone(version(sources["nghttp2"].current))
         self.assertEqual((sources["openssl"].kind, sources["openssl"].repo), ("releases", "openssl/openssl"))
         self.assertTrue(sources["openssl"].current.startswith("openssl-3."))
-        self.assertIsNotNone(numbers(sources["openssl"].current))
+        self.assertIsNotNone(version(sources["openssl"].current))
         for name in ("yaml", "sqlite", "nghttp2", "openssl"):
             self.assertIn(sources[name].current, real[name].url)
         self.assertIsNone(sources["translate_c"])
@@ -122,20 +122,48 @@ class PinParsingTest(unittest.TestCase):
     def test_only_dependency_entries_are_pins(self):
         self.assertEqual([pin.name for pin in pins(SMALL)], ["nghttp2", "openssl", "vaxis"])
 
+    def test_urls_come_from_named_fields_inside_dependencies(self):
+        manifest = r""".{
+            .dependencies=.{
+                .one = .{ .hash = "old", .url = "https://example.invalid/a\"b" },
+                .two=.{.lazy=true,.url="https://example.invalid/second",.hash="other"},
+            },
+            .other = .{ .url = "outside" },
+        }"""
+        for text in (manifest, manifest.replace('"old"', '"new"')):
+            self.assertEqual(pins(text), [Pin("one", 'https://example.invalid/a"b'),
+                                          Pin("two", "https://example.invalid/second")])
+
+    def test_pin_urls_decode_zig_bytes_and_unicode_scalars(self):
+        manifest = r'''.{
+            .fingerprint = 0x1234_abcd,
+            .dependencies = .{
+                .one = .{ .url = "https\x3a//example.invalid/\xc3\xa9\u{1f41d}\'" },
+                .two = .{ .url = "https://example.invalid/\\x30" },
+            },
+        }'''
+        self.assertEqual(pins(manifest), [Pin("one", "https://example.invalid/é🐝'"),
+                                          Pin("two", r"https://example.invalid/\x30")])
+
     def test_unknown_url_shapes_are_not_tracked(self):
         self.assertIsNone(tracked(Pin("x", "https://example.com/x-1.0.tar.gz")))
 
 
 class VersionTest(unittest.TestCase):
-    def test_numbers_and_prereleases(self):
-        self.assertEqual(numbers("v1.71.0"), (1, 71, 0))
-        self.assertEqual(numbers("openssl-3.6.5"), (3, 6, 5))
-        self.assertEqual(numbers("0.2.5"), (0, 2, 5))
-        self.assertEqual(numbers("3530400"), (3530400,))
-        self.assertIsNone(numbers("v1.71.0-rc1"))
-        self.assertIsNone(numbers("openssl-3.6.6-alpha1"))
-        self.assertIsNone(numbers("v2.0.0-Beta"))
-        self.assertIsNone(numbers("nightly"))
+    def test_prefix_numbers_and_prereleases(self):
+        self.assertEqual(version("v1.71.0"), ("v", (1, 71, 0)))
+        self.assertEqual(version("openssl-3.6.5"), ("openssl-", (3, 6, 5)))
+        self.assertEqual(version("0.2.5"), ("", (0, 2, 5)))
+        self.assertEqual(version("3530400"), ("", (3530400,)))
+        self.assertIsNone(version("v1.71.0-rc1"))
+        self.assertIsNone(version("openssl-3.6.6-alpha1"))
+        self.assertIsNone(version("v2.0.0-Beta"))
+        self.assertIsNone(version("nightly"))
+
+    def test_an_unsupported_pin_is_an_error_even_without_candidates(self):
+        for current in ("openssl-3.6.5-alpha1", "v²", "nightly"):
+            with self.subTest(current=current), self.assertRaises(ValueError):
+                newest("openssl", current, [])
 
     def test_newest_domain(self):
         cases = [
@@ -156,6 +184,33 @@ class RunTest(unittest.TestCase):
     def behind_fake(self, **extra):
         return FakeGitHub(releases={"nghttp2/nghttp2": ["v1.72.0", "v1.71.0"],
                                     "openssl/openssl": ["openssl-3.6.6", "openssl-3.6.5", "openssl-4.0.0"]}, **extra)
+
+    def test_missing_and_unsupported_urls_are_distinct_from_commit_pins(self):
+        manifest = SMALL.replace('.nghttp2 =', '.local = .{ .path = "../local" },\n'
+                                              '        .mirror = .{ .url = "https://example.invalid/archive" },\n'
+                                              '        .nghttp2 =')
+        github = self.behind_fake()
+        code, out = run_quietly(github, "o/r", manifest, SQLITE_OK, TODAY)
+        self.assertEqual(code, 0)
+        text = github.writes[0][2]["body"]
+        self.assertIn("Could not check: local (missing URL)", text)
+        self.assertIn("Could not check: mirror (unsupported URL)", text)
+        self.assertIn("Not checked (pinned to a commit): vaxis\n", text)
+        self.assertIn("| nghttp2 | v1.71.0 | [v1.72.0]", text)
+        self.assertNotIn("every upstream check failed", out)
+
+    def test_an_unreadable_manifest_never_reports_partial_or_current_results(self):
+        for text in (SMALL[:SMALL.index(".openssl")], SMALL.replace(".openssl =", ".nghttp2 ="),
+                     SMALL.replace('.hash = "x"', '.hash = ')):
+            with self.subTest(manifest=text):
+                github = self.behind_fake(issues=[{"number": 5, "body": "previous"}])
+                code, out = run_quietly(github, "o/r", text, SQLITE_OK, TODAY)
+                self.assertEqual(code, 0)
+                self.assertIn("::warning::build.zig.zon", out)
+                report = github.issues[0]["body"]
+                self.assertIn("Could not check: build.zig.zon", report)
+                self.assertNotIn("| Dependency |", report)
+                self.assertNotIn("All checked pins are current", report)
 
     def test_behind_without_issue_opens_one_labelled_issue(self):
         github = self.behind_fake()
@@ -205,6 +260,39 @@ class RunTest(unittest.TestCase):
         github = self.behind_fake(issues=[{"number": 5, "body": "x", "pull_request": {}}])
         run_quietly(github, "o/r", SMALL, SQLITE_OK, TODAY)
         self.assertEqual([write[0] for write in github.writes], ["POST"])
+
+    def test_unsupported_pins_preserve_other_updates_and_source_errors_in_either_field_order(self):
+        unavailable = fetch_from({"https://sqlite.org/download.html": OSError("offline")})
+        for current in ("v1.72.0-rc1", "v²", "nightly"):
+            url = f'.url = "https://github.com/nghttp2/nghttp2/releases/download/{current}/src"'
+            for fields in (url + ', .hash = "x"', '.hash = "x", ' + url):
+                with self.subTest(fields=fields):
+                    manifest = ('.{ .dependencies = .{ .nghttp2 = .{ ' + fields + ' },'
+                                ' .openssl = .{ .url = "https://github.com/openssl/openssl/releases/download/openssl-3.6.5/src" },'
+                                ' .sqlite = .{ .url = "https://www.sqlite.org/2026/sqlite-amalgamation-3530400.zip" } } }')
+                    github = self.behind_fake()
+                    code, out = run_quietly(github, "o/r", manifest, unavailable, TODAY)
+                    self.assertEqual(code, 0)
+                    self.assertIn("::warning::nghttp2:", out)
+                    self.assertIn("::warning::sqlite: offline", out)
+                    self.assertNotIn("every upstream check failed", out)
+                    report = github.issues[0]["body"]
+                    self.assertIn("Could not check: nghttp2", report)
+                    self.assertIn("Could not check: sqlite (offline)", report)
+                    self.assertIn("| openssl | openssl-3.6.5 | [openssl-3.6.6]", report)
+                    self.assertNotIn("| nghttp2 |", report)
+
+    def test_unsupported_candidates_leave_the_stable_update_and_other_source_errors_visible(self):
+        for candidate in ("v²", "v2.0.0-rc1", "nightly"):
+            with self.subTest(candidate=candidate):
+                github = FakeGitHub(releases={"nghttp2/nghttp2": [candidate, "v1.72.0"]},
+                                    failing={"repos/openssl/openssl/releases"})
+                code, out = run_quietly(github, "o/r", SMALL, SQLITE_OK, TODAY)
+                self.assertEqual(code, 0)
+                self.assertNotIn("::warning::nghttp2", out)
+                report = github.issues[0]["body"]
+                self.assertIn("| nghttp2 | v1.71.0 | [v1.72.0]", report)
+                self.assertIn("Could not check: openssl (HTTP 502: bad gateway)", report)
 
     def test_one_failing_source_is_listed_and_run_still_succeeds(self):
         github = self.behind_fake(failing={"repos/nghttp2/nghttp2/releases"})

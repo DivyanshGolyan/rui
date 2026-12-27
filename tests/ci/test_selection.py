@@ -19,8 +19,9 @@ from unittest.mock import patch
 
 import build_files
 import fixture_reach
-from dependency_replay import sqlite_bump, with_entry
-from select_tests import (ACCEPTANCE_INPUTS, BOOTSTRAP_INPUTS, BUILD_HUB, BUILD_MODULES, CACHE_POLICY, CHECK_COVERS, CI_RUNNABLE, CONTENT_RULES, DEPENDENCY_MANIFEST, DIAGNOSTIC_INTEGRATIONS, FIXTURES, ci_policy, documentation, PR_UNIT_ROOTS, changed_dependencies, dependency_entries, LINUX_ONLY, LIVE_RULES,
+from dependency_manifest import dependency_entries
+from dependency_replay import MANIFEST, change_version, repin, sqlite_bump
+from select_tests import (ACCEPTANCE_INPUTS, BOOTSTRAP_INPUTS, BUILD_HUB, BUILD_MODULES, CACHE_POLICY, CHECK_COVERS, CI_RUNNABLE, CONTENT_RULES, DEPENDENCY_MANIFEST, DIAGNOSTIC_INTEGRATIONS, FIXTURES, ci_policy, documentation, PR_UNIT_ROOTS, changed_dependencies, LINUX_ONLY, LIVE_RULES,
                           POLICY_SELF_CHECKS, RENDERER_HARNESSES, ROOT, RULES, SCREEN_TARGETS, SETUP_PARTS, TEST_CODE, UNIT_ROOTS, Graph, covers, execution_batches, matches, select,
                           unchanged_self_checks, unit_source,
                           setup_requirements, tree_graph, uses_live_mysql, live_mysql_suites, mysql_provisioning, tooling)
@@ -2897,7 +2898,6 @@ class LoadgenSelectionTest(unittest.TestCase):
         self.assertNotIn("loadgen", names)
 
 
-MANIFEST = (ROOT / "build.zig.zon").read_text()
 PR_ROOTS = sorted(PR_UNIT_ROOTS)
 MANIFEST_PR_SET = sorted(PR_UNIT_ROOTS | {"deep-modules"})
 BUILD_MODULE_PATHS = tuple(BUILD_MODULES)
@@ -2906,6 +2906,7 @@ CONTENT_RULE_PATHS = tuple(pattern for patterns, _ in CONTENT_RULES.values() for
 
 class LinkedDependencySelectionTest(unittest.TestCase):
     def manifest_change(self, before, after, paths=(DEPENDENCY_MANIFEST,)):
+        self.assertNotEqual(before, after)
         return select(list(paths), "review", AVAILABLE, contents={DEPENDENCY_MANIFEST: (before, after)})
 
     def test_sqlite_bump_replayed_from_history_selects_test_store(self):
@@ -2924,44 +2925,59 @@ class LinkedDependencySelectionTest(unittest.TestCase):
             self.assertTrue(covers(consumer, set(result["targets"])), consumer)
 
     def test_libyaml_bump_selects_its_consumers(self):
-        yaml = dependency_entries(MANIFEST)["yaml"]
-        bumped = with_entry(MANIFEST, "yaml", "        .yaml = .{\n"
-                                              '            .url = "https://github.com/yaml/libyaml/archive/refs/tags/0.2.6.tar.gz",\n'
-                                              '            .hash = "N-V-bumped-libyaml",\n        },\n')
+        bumped = repin(MANIFEST, "yaml", "url", "hash")
         self.assertEqual(changed_dependencies(MANIFEST, bumped), ["yaml"])
         result = self.manifest_change(MANIFEST, bumped)
         self.assertIn("test-store", result["fast_targets"])
         self.assertIn("test-native", result["fast_targets"])
         self.assertNotIn("test-http", result["fast_targets"])
-        self.assertIn("0.2.5", yaml["url"])
 
     def test_each_package_selects_exactly_the_targets_its_link_set_names(self):
         links = tree_graph().links
         self.assertTrue(links, "build/link_table.json records no link sets")
+        outside = change_version(MANIFEST)
+        self.assertEqual(changed_dependencies(MANIFEST, outside), [])
+        baseline = set(self.manifest_change(MANIFEST, outside)["targets"])
         for package in sorted({name for packages in links.values() for name in packages}):
             with self.subTest(package=package):
-                entry = dependency_entries(MANIFEST)[package]
-                bumped = with_entry(MANIFEST, package, f"        .{package} = .{{\n"
-                                                       f"            .url = {entry['url']},\n"
-                                                       f'            .hash = "N-V-edited-{package}",\n        }},\n')
+                bumped = repin(MANIFEST, package, "hash")
+                self.assertEqual(changed_dependencies(MANIFEST, bumped), [package])
                 result = self.manifest_change(MANIFEST, bumped)
                 linkers = {target for target, packages in links.items() if package in packages} & set(AVAILABLE)
                 expected = linkers & CI_RUNNABLE
-                baseline = set(self.manifest_change(MANIFEST, MANIFEST.replace('.version = "0.1.0"', '.version = "0.1.1"', 1))["targets"])
                 added = set(result["targets"]) - baseline
                 self.assertEqual({target for target in expected - baseline if not covers(target, set(result["targets"]))}, set())
                 self.assertEqual({target for target in added if not covers(target, expected | {"test"})}, set())
                 self.assertEqual({root for root in PR_UNIT_ROOTS if root in linkers} - set(result["fast_targets"]), set())
 
     def test_a_new_dependency_no_target_links_selects_the_full_pr_set(self):
-        added = MANIFEST.replace(".dependencies = .{",
-                                 ".dependencies = .{\n        .unlinked = .{\n"
-                                 '            .url = "https://example.invalid/unlinked.tar.gz",\n'
-                                 '            .hash = "N-V-unlinked",\n        },', 1)
-        result = self.manifest_change(MANIFEST, added)
+        before = '.{ .dependencies = .{} }'
+        added = '.{ .dependencies = .{ .unlinked = .{ .url = "https://example.invalid/archive", .hash = "new" } } }'
+        self.assertEqual(changed_dependencies(before, added), ["unlinked"])
+        result = self.manifest_change(before, added)
         self.assertEqual(result["fast_targets"], MANIFEST_PR_SET)
         self.assertIn("build.zig.zon: a changed package the link table does not know, or an unreadable manifest: full PR set",
                       result["reasons"])
+
+    def test_dependency_fields_ignore_layout_but_include_hash_and_lazy(self):
+        original = '.{ .dependencies = .{ .yaml = .{ .url = "u", .hash = "old", .lazy = true } } }'
+        reordered = '.{.dependencies=.{.yaml=.{.hash="old",.lazy=true,.url="u",},},}'
+        self.assertEqual(changed_dependencies(original, reordered), [])
+        for edited in (reordered.replace('"old"', '"new"'), reordered.replace('true', 'false'),
+                       reordered.replace('.url="u"', '.path="../yaml"')):
+            with self.subTest(edited=edited):
+                self.assertEqual(changed_dependencies(original, edited), ["yaml"])
+                self.assertEqual(self.manifest_change(original, edited)["fast_targets"],
+                                 ["deep-modules", "test-logic", "test-native", "test-store"])
+
+    def test_partial_or_ambiguous_entries_select_the_full_pr_set(self):
+        original = '.{ .dependencies = .{ .yaml = .{ .url = "u", .hash = "old" } } }'
+        for broken in ('.hash = ', '.url = "other"', '.hash = "old" }, .bad = .{ .hash = ',
+                       '.hash = "old" }, .yaml = .{ .hash = "new"'):
+            with self.subTest(broken=broken):
+                after = original.replace('.hash = "old"', broken)
+                self.assertIsNone(changed_dependencies(original, after))
+                self.assertEqual(self.manifest_change(original, after)["fast_targets"], MANIFEST_PR_SET)
 
     def test_an_unreadable_manifest_selects_the_full_pr_set(self):
         truncated = MANIFEST[: MANIFEST.index(".vaxis")]
@@ -2972,9 +2988,25 @@ class LinkedDependencySelectionTest(unittest.TestCase):
         self.assertEqual(select([DEPENDENCY_MANIFEST], "review", AVAILABLE)["fast_targets"], MANIFEST_PR_SET)
 
     def test_manifest_edit_outside_dependencies_keeps_bootstrap_selection(self):
-        after = MANIFEST.replace('.version = "0.1.0"', '.version = "0.1.1"', 1)
+        after = change_version(MANIFEST)
         self.assertEqual(changed_dependencies(MANIFEST, after), [])
         self.assertEqual(self.manifest_change(MANIFEST, after)["fast_targets"], ["deep-modules", "test-logic"])
+
+    def test_root_scalar_spellings_leave_selection_and_the_sqlite_replay_intact(self):
+        packages = '.dependencies = .{ .sqlite = .{ .hash = "original" } }'
+        original = '.{ ' + packages + ' }'
+        for field in ('.fingerprint = 0xce12_3163_28c0_bfb1', r'.version = "0.1.\x30"',
+                      '.name = .@"rui"', '.@"other name" = -1_200', r'.version = "0.1.\u{30}"', r'.other = "\x7b,}\""'):
+            with self.subTest(field=field):
+                manifest = '.{ ' + field + ', ' + packages + ' }'
+                self.assertEqual(changed_dependencies(original, manifest), [])
+                self.assertEqual(self.manifest_change(original, manifest)["fast_targets"], ["deep-modules", "test-logic"])
+                before, after = sqlite_bump(manifest)
+                self.assertIn(field, before)
+                self.assertIn(field, after)
+                self.assertEqual(changed_dependencies(before, after), ["sqlite"])
+                self.assertEqual(self.manifest_change(before, after)["fast_targets"],
+                                 ["deep-modules", "test-logic", "test-native", "test-store"])
 
     def test_every_manifest_dependency_is_linked_by_some_target(self):
         linked = {name for packages in tree_graph().links.values() for name in packages}
@@ -3060,10 +3092,9 @@ class SuspectAttributionTest(unittest.TestCase):
                 self.assertNotIn("host-memory", select(paths, "review", AVAILABLE)["targets"])
 
     def test_a_changed_package_reaches_the_targets_that_link_it_even_outside_the_pr_tier(self):
-        before = (ROOT / "build.zig.zon").read_text()
-        after = before.replace('"N-V-__8AAIgi2gCNAFzaSP_Qwb8MVv4GhCI5tn9HjmJdBW5y"', '"N-V-__8AAIgi2gCNAFzaSP_Qwb8MVv4GhCI5tn9HjmJdBX5y"')
-        self.assertNotEqual(before, after)
-        reach = self.reach("build.zig.zon", contents={"build.zig.zon": (before, after)})
+        after = repin(MANIFEST, "nghttp2", "hash")
+        self.assertEqual(changed_dependencies(MANIFEST, after), ["nghttp2"])
+        reach = self.reach(DEPENDENCY_MANIFEST, contents={DEPENDENCY_MANIFEST: (MANIFEST, after)})
         self.assertEqual(reach["admission-debug-integration"], GRAPH)
 
     def test_an_unclassified_path_reaches_only_by_fallback(self):
