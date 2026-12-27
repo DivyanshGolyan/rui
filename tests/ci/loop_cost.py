@@ -59,6 +59,7 @@ import threading
 import time
 from concurrent.futures import Future
 from fractions import Fraction
+from functools import partial
 from pathlib import Path
 from typing import NamedTuple
 from urllib.parse import urlsplit, urlunsplit
@@ -369,13 +370,23 @@ def drain(stream, path, stopped):
 
 
 @contextlib.contextmanager
-def cleanup_scope():
+def on_exit(dispose, *, label=None):
     import host_process
-    cleanup = []
     try:
-        yield cleanup.append
-    finally:
-        host_process.dispose_all(*reversed(cleanup))
+        yield
+    except BaseException as error:
+        host_process.dispose_all(partial(dispose, error), label=label)
+        raise
+    dispose(None)
+
+
+@contextlib.contextmanager
+def cleanup_scope():
+    with contextlib.ExitStack() as stack:
+        def defer(dispose):
+            stack.enter_context(on_exit(lambda _: dispose()))
+
+        yield defer
 
 
 def pin(cpus, scheduler, defer):
@@ -389,16 +400,16 @@ def pin(cpus, scheduler, defer):
 def serving_host(launch, root, *, cpus=None, scheduler=os):
     import host_process
     stopped = threading.Event()
-    with contextlib.ExitStack() as readers, cleanup_scope() as retire:
-        retire(stopped.set)
+    with contextlib.ExitStack() as readers, contextlib.ExitStack() as retire:
+        retire.enter_context(on_exit(lambda _: stopped.set()))
         with cleanup_scope() as restore:
             pin(cpus, scheduler, restore)
             host, ready = launch()
-            retire(lambda: host_process.stop_process(host, timeout=120))
+            retire.enter_context(on_exit(lambda error: host_process.stop_process(host, timeout=120, incoming_error=error)))
         for name in ("stdout", "stderr"):
             path = root / f"host.{name}"
             stream = getattr(host, name)
-            readers.callback(host_process.dispose_all, stream.close, label=f"close {path.name}")
+            readers.enter_context(on_exit(lambda _, stream=stream: stream.close(), label=f"close {path.name}"))
             setattr(host, name, None)
             readers.enter_context(worker(path.name, stopped.set, drain, stream, path, stopped))
         yield host, ready
