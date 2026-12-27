@@ -1401,8 +1401,10 @@ class SelectionTest(unittest.TestCase):
         store = "store_engine_boundary"
         for paths, run in (
                 (["src/unnamed_probe.zig", "tests/integration/unnamed_probe.py", "docs/unnamed_probe.md"],
-                 {"client_locality"}),
+                 {"client_locality", store}),
                 (["src/store/unnamed_probe.zig"], {"client_locality", store}),
+                (["src/ui/unnamed_probe.sql"], {store}),
+                (["docs/unnamed_probe.md"], set()),
                 (["tests/ci/unnamed_probe.py"], CI_CODE_UNITS),
                 ([".github/workflows/unnamed_probe.yml"], CI_CODE_UNITS),
                 (["tests/formal/unnamed_probe.tla"], {"formal_models"}),
@@ -2724,7 +2726,7 @@ class PolicySelfCheckTableTest(unittest.TestCase):
                 self.assertTrue({"tests/ci/*", ".github/*"} <= set(table[POLICY_UNITS[short]]))
 
     def test_source_only_change_skips_the_modules_that_do_not_read_src(self):
-        run = {"client_locality"}
+        run = {"client_locality", "store_engine_boundary"}
         for phase in ("development", "review"):
             with self.subTest(phase=phase):
                 self.assertEqual(self.skipped(["src/unnamed_probe.zig"], phase), set(POLICY_UNITS) - run)
