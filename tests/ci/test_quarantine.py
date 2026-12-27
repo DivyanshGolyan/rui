@@ -165,6 +165,31 @@ class ListedTest(unittest.TestCase):
         self.assertEqual(listed(repeated + summary(1), flakes=flakes), [])
         self.assertEqual(listed(repeated + summary(3), flakes=flakes), [])
 
+    def test_every_independent_failure_in_one_command_must_be_listed(self):
+        path = "tests/integration/mysql_loss_integration.py"
+        before, commit = [dict(FLAKE, path=path, signature=f"{path}: assert {name} raised AssertionError")
+                          for name in ("before", "commit")]
+        command = f"error: process exited with code 1\nfailed command: python3 {path} --rui 2 ./rui\n"
+
+        def failure(name):
+            return (f'Traceback (most recent call last):\n  File "/w/{path}", line 5, in run_case\n'
+                    f"    assert {name}\nAssertionError\nFAIL 2 {name}\n")
+
+        for first, second in (("before", "commit"), ("commit", "before")):
+            with self.subTest(first):
+                log = failure(first) + failure(second) + command + summary(1)
+                self.assertEqual(listed(log, flakes=[commit]), [])
+                self.assertCountEqual(listed(log, flakes=[before, commit]), [before, commit])
+        self.assertEqual(listed(failure("commit") * 2 + command + summary(1), flakes=[commit]), [commit])
+
+    def test_an_unparsed_failure_beside_a_listed_assertion_still_blocks(self):
+        record = "read-image failed: exit=1\n"
+        parsed = failed_case("read-image", IMAGE).removeprefix(record)
+        for incomplete in (parsed.replace("    assert ready\n", ""), "Traceback (most recent call last):\n"):
+            for output in (parsed + incomplete, incomplete + parsed):
+                with self.subTest(output):
+                    self.assertEqual(listed(record + output + WRAPPER + summary(1), flakes=[assertion_entry(IMAGE)]), [])
+
     def test_a_failed_command_must_name_the_listed_script_or_the_check_driver(self):
         for command in (f"tests/integration/host_process.py exec python3 {CODEX}",
                         "tests/integration/subdir/../codex_h2_integration.py"):

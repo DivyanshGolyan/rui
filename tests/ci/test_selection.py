@@ -2695,6 +2695,28 @@ exec /bin/sh {shlex.quote(str(original))} "$@"
                 self.assertEqual(records["human-cli-renderer"], "0")
                 self.assertEqual(records["host-launch"], "0")
 
+    def test_a_lost_status_cannot_hide_a_failed_case_or_stop_the_remaining_cases(self):
+        first = "human_cli_integration.py:callers"
+
+        def lose_status(workers):
+            workers.held(1)
+            [folder] = workers.root.glob("rui-check.*")
+            status = folder / "canonical-failure.status"
+            workers.wait(lambda: status.exists() and status.read_text().endswith("\n"), "canonical failure to finish")
+            status.unlink()
+            (folder / "host-launch.status").mkdir()
+            workers.release(first)
+
+        failures = "terminal_restoration_integration.py canonical_failure_integration.py host_launch_integration.py"
+        result, lines = self.run_part("callers", failures, hold=(first,), coordinate=lose_status)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(set(lines), self.callers_batch | self.isolated)
+        self.assertIn("terminal-restoration failed: exit=42", result.stderr)
+        for case in ("canonical-failure", "host-launch"):
+            with self.subTest(case):
+                self.assertIn(f"{case} failed: exit=42 elapsed=unavailable", result.stderr)
+                self.assertIn(f"fixture status gate failed: {case}", result.stderr)
+
     def test_clock_failure_preserves_fixture_results(self):
         batch_fail = "preference_policy_integration.py host_launch_integration.py"
         batch_failed = {"preference-policy", "host-launch"}
