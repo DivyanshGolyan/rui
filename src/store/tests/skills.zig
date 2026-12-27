@@ -1120,6 +1120,38 @@ fn sizedCatalog(allocator: std.mem.Allocator, length: usize, marker: u8) !@impor
     return catalog;
 }
 
+test "a saved skill catalog must match its digest through the last byte across windows" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena.deinit();
+            const allocator = arena.allocator();
+            const window = content_domain.Windows.max_bytes;
+            const catalog = try sizedCatalog(allocator, window + 1, 'a');
+            const saved = try @import("../../skills.zig").initialCatalog(allocator, catalog);
+            const initial: skills_fixture_domain.Initial = .{ .ready = .{ .encoded = saved.encoded, .instruction = saved.instruction } };
+            var path: [protocol.max_workspace_bytes]u8 = undefined;
+            var create = try completeConfiguration("catalog-digest", "", try canonicalCwd(std.testing.io, &path), "model-a");
+            const session = (try storage.configureWithInitialSkills(&create, null, &initial, .{})).accepted.session;
+            const rounds = shared_fixtures.ViewRounds.start(&storage);
+            const actual = try storage.readSkills(allocator, session.slice());
+            try std.testing.expectEqual(@as(u16, 2), rounds.taken().content_rounds);
+            try std.testing.expectEqualDeep(catalog, actual.catalog);
+
+            try store_testing.exec(&storage, "UPDATE content SET digest=?1 WHERE content_id=(SELECT catalog_content_id FROM conversation_entry WHERE session_ref=?2 AND catalog_content_id IS NOT NULL)", .{
+                store_testing.Blob{ .bytes = &protocol.contentDigest(saved.encoded[0..window]) }, session.slice(),
+            });
+            try std.testing.expectError(error.SessionDamaged, storage.readSkills(allocator, session.slice()));
+            try std.testing.expect(!storage.isFenced());
+        }
+    }.run);
+}
+
 test "skills creation and both reloads page fresh catalogs across MySQL queue and packet boundaries" {
     const skills = @import("../../skills.zig");
     const chunk: usize = @import("../schema.zig").content_chunk_bytes;
