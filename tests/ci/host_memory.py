@@ -347,8 +347,17 @@ def history_runs(binary, mode="early"):
 
 
 def reason(error):
-    text = " ".join(str(error).split()) or type(error).__name__
-    return text if len(text) <= 300 else text[:297] + "..."
+    details = [str(error).strip() or type(error).__name__, *getattr(error, "__notes__", ())]
+    parts = [" ".join(detail.split()) for detail in details]
+    limit, separator = 300, ". "
+    remaining = limit - len(separator) * (len(parts) - 1)
+    shortest_first = sorted(range(len(parts)), key=lambda i: len(parts[i]))
+    for count, index in enumerate(shortest_first):
+        share = remaining // (len(parts) - count)
+        if len(parts[index]) > share:
+            parts[index] = parts[index][:max(0, share - 3)] + "..."
+        remaining -= len(parts[index])
+    return separator.join(parts)[:limit]
 
 
 def runner():

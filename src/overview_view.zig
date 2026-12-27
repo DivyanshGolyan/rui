@@ -380,7 +380,11 @@ pub fn unanswered(mutation: Mutation) []const u8 {
 }
 
 const ViewRows = struct { first: Reference, last: Reference };
-const Wheel = union(enum) { chats: ViewRows, search: @import("overview_search.zig").Viewport };
+const ActiveRows = struct { anchor: Reference, before: u16, after: u16 };
+const Viewport = union(enum) { active: ActiveRows, archived: ViewRows };
+pub const WheelSource = union(enum) { active, archived, search: u64 };
+const PendingWheel = union(enum) { queued, applied: Wheel };
+const Wheel = union(enum) { chats: Viewport, search: @import("overview_search.zig").Viewport };
 const Focus = struct { first: usize, end: usize };
 
 pub const DefaultsWrite = struct {
@@ -434,7 +438,7 @@ pub const Event = union(enum) {
     current_chat,
     list_presence: struct { at_ms: u64, pointer_over: bool },
     pointer: Pointer,
-    viewport: ViewRows,
+    viewport: Viewport,
 
     layout: Laid,
     launch_start: LaunchIntent,
@@ -1033,26 +1037,6 @@ const Walk = struct {
         const arrived = self.pending.items.len;
         const window_holds_all = self.seen_above == 0 and self.seen_below == 0;
         return !self.listed and !self.asksChangesOnly() and window_holds_all and arrived != 0 and arrived >= 2 * self.shown;
-    }
-
-    fn stage(self: *Walk, row: Row, window: Window) void {
-        const full = !self.phase.walking.since;
-        if (full and row.active() and !window.kept.holds(&row)) switch (window.side(&row)) {
-            .above => {
-                self.seen_above += 1;
-                return;
-            },
-            .below => {
-                self.seen_below += 1;
-                return;
-            },
-            .inside => {},
-        };
-        self.pending.appendAssumeCapacity(row);
-        if (!row.active()) return;
-        const dropped = trimActive(&self.pending.items, window);
-        self.seen_above += @intFromBool(dropped.above);
-        self.seen_below += @intFromBool(dropped.below);
     }
 
     fn apply(self: *Walk, event: WalkEvent) WalkEffect {
@@ -2169,26 +2153,20 @@ pub fn restore(state: *State, saved: Snapshot) error{OutOfMemory}!void {
     state.folded.items.len = saved.folds.len;
     @memcpy(state.folded.items, saved.folds);
     state.pending_wheel = null;
+    state.viewport = null;
     state.archive = saved.archive;
     state.band = saved.band;
     state.restoring_selection = saved.selected;
     state.restoring_top = saved.top;
 }
 
-pub fn cancelPendingPosition(state: *State) void {
-    state.pending_wheel = null;
-    cancelRestore(state);
-}
-
-pub fn cancelRestore(state: *State) void {
-    state.restoring_selection = null;
-    state.restoring_top = null;
-}
-
 fn reconcileView(state: *State, complete: bool) void {
     if (state.restoring_top) |top| {
         if (position(state, top.reference) != null) {
-            state.viewport = .{ .first = top.reference, .last = top.reference };
+            state.viewport = if (state.showsArchived())
+                .{ .archived = .{ .first = top.reference, .last = top.reference } }
+            else
+                .{ .active = .{ .anchor = top.reference, .before = 0, .after = 0 } };
         } else if (complete) state.restoring_top = null;
     }
     const selected = state.restoring_selection orelse return;
@@ -2201,14 +2179,25 @@ fn reconcileView(state: *State, complete: bool) void {
     state.presentation_revision +%= 1;
 }
 
+fn topLine(state: *const State, top: ListTop) ?u32 {
+    const at = position(state, top.reference) orelse return null;
+    const line = Lines.lineOf(state, at);
+    const heading = top.heading and (if (at == 0) line != 0 else Lines.lineOf(state, at - 1) + 1 < line);
+    return @intCast(line - @intFromBool(heading));
+}
+
 pub fn takeRestoredTop(state: *State) ?u32 {
     const top = state.restoring_top orelse return null;
     if (state.searchPresentation() != null or !state.walk.listed) return null;
-    const at = position(state, top.reference) orelse return null;
-    const line = Lines.lineOf(state, at);
+    const line = topLine(state, top) orelse return null;
     if (state.archived.inflight == null and state.walk.phase == .idle) state.restoring_top = null;
-    const heading = top.heading and (if (at == 0) line != 0 else Lines.lineOf(state, at - 1) + 1 < line);
-    return @intCast(line - @intFromBool(heading));
+    return line;
+}
+
+pub fn wheelTop(state: *const State) ?u32 {
+    if (state.viewport == null and state.pending_wheel == null) return null;
+    if (state.searchPresentation() != null) return null;
+    return topLine(state, state.drawn_top orelse return null);
 }
 
 pub const State = struct {
@@ -2225,8 +2214,8 @@ pub const State = struct {
 
     rows: Vec(Row) = .{},
     archived: ArchivedWindow = .{},
-    viewport: ?ViewRows = null,
-    pending_wheel: ?Wheel = null,
+    viewport: ?Viewport = null,
+    pending_wheel: ?PendingWheel = null,
 
     by_reference: Vec(Keyed) = .{},
 
@@ -2322,9 +2311,39 @@ pub const State = struct {
         return self.multi.roster.get(ref);
     }
 
+    pub fn wheelSource(self: *const State) WheelSource {
+        if (self.searchPresentation()) |search| return .{ .search = search.generation };
+        return if (self.showsArchived()) .archived else .active;
+    }
+
+    pub fn cancelPendingPosition(self: *State) void {
+        self.pending_wheel = null;
+        self.restoring_selection = null;
+        self.restoring_top = null;
+    }
+
+    pub fn queueWheel(self: *State, source: WheelSource) bool {
+        if (!std.meta.eql(source, self.wheelSource())) return false;
+        self.cancelPendingPosition();
+        self.pending_wheel = .queued;
+        return true;
+    }
+
+    pub fn keepWheel(self: *State, source: WheelSource) bool {
+        const pending = self.pending_wheel orelse return false;
+        if (pending != .queued) return false;
+        if (std.meta.eql(source, self.wheelSource())) return true;
+        self.pending_wheel = null;
+        return false;
+    }
+
     pub fn takeWheel(self: *State) ?Wheel {
-        defer self.pending_wheel = null;
-        return self.pending_wheel;
+        const pending = self.pending_wheel orelse return null;
+        if (pending == .queued) return null;
+        const wheel = pending.applied;
+        if (wheel == .chats and wheel.chats == .active and self.walk.phase != .idle) return null;
+        self.pending_wheel = null;
+        return wheel;
     }
 
     fn searchPresentation(self: *const State) ?@import("overview_search.zig").Presentation {
@@ -2365,10 +2384,60 @@ pub const State = struct {
     pub fn init(self: *State, storage: *Storage, options: Options) void {
         self.* = .{ .multi = &storage.multi, .home = options.home, .login_at = options.login_at, .default = options.default };
         inline for (@typeInfo(Storage).@"struct".field_names) |name| {
-            if (comptime std.mem.eql(u8, name, "multi")) continue;
+            if (comptime std.mem.eql(u8, name, "multi") or std.mem.eql(u8, name, "expanded")) continue;
             const list = if (comptime std.mem.eql(u8, name, "pending")) &self.walk.pending else &@field(self, name);
             list.* = .over(&@field(storage, name));
         }
+    }
+
+    fn rowStorage(self: *const State) *Storage {
+        return @alignCast(@fieldParentPtr("multi", self.multi));
+    }
+
+    fn appendRow(self: *State, gpa: Allocator, target: enum { current, pending }, row: Row) error{OutOfMemory}!void {
+        const rows = switch (target) {
+            .current => &self.rows,
+            .pending => &self.walk.pending,
+        };
+        if (rows.items.len == rows.capacity and rows.capacity < row_capacity) {
+            const bytes = gpa.rawAlloc(@sizeOf(ExpandedRows), .of(ExpandedRows), @returnAddress()) orelse return error.OutOfMemory;
+            const expanded: *ExpandedRows = @ptrCast(@alignCast(bytes));
+            self.rowStorage().expanded = expanded;
+            self.rows.moveTo(&expanded.rows);
+            self.walk.pending.moveTo(&expanded.pending);
+        }
+        try rows.append(row);
+    }
+
+    fn stageRow(self: *State, gpa: Allocator, row: Row, window: Window) error{OutOfMemory}!void {
+        const full = !self.walk.phase.walking.since;
+        if (full and row.active() and !window.kept.holds(&row)) switch (window.side(&row)) {
+            .above => {
+                self.walk.seen_above += 1;
+                return;
+            },
+            .below => {
+                self.walk.seen_below += 1;
+                return;
+            },
+            .inside => {},
+        };
+        try self.appendRow(gpa, .pending, row);
+        if (!row.active()) return;
+        const dropped = trimActive(&self.walk.pending.items, window);
+        self.walk.seen_above += @intFromBool(dropped.above);
+        self.walk.seen_below += @intFromBool(dropped.below);
+    }
+
+    fn releaseRows(self: *State, gpa: Allocator) void {
+        const owner = self.rowStorage();
+        const expanded = owner.expanded orelse return;
+        if (self.rows.items.len > small_rows / 2 or self.multi.roster.count() > small_rows / 2) return;
+        std.debug.assert(self.walk.pending.items.len == 0);
+        self.rows.moveTo(&owner.rows);
+        self.walk.pending = .over(&owner.pending);
+        owner.expanded = null;
+        gpa.destroy(expanded);
     }
 
     pub fn nextBinding(self: *const State) Binding {
@@ -2552,6 +2621,12 @@ pub const State = struct {
         return self.carry.pressed != null;
     }
 
+    pub fn relaunchHeld(self: *State) state_marks.Say {
+        self.upgrade.relaunch_held = true;
+        self.say(.attention, upgrade_status.recovery_notice, .{});
+        return self.notice.?.said();
+    }
+
     pub fn relaunchFailed(self: *State, err: anyerror) state_marks.Say {
         self.say(.attention, "Restart failed. Copy drafts before exit. ({s})", .{@errorName(err)});
         return self.notice.?.said();
@@ -2657,13 +2732,13 @@ pub const State = struct {
         held.text.set(text[0..end]) catch unreachable;
     }
 
-    fn observe(self: *State, read: Observed) error{OutOfMemory}!void {
+    fn observe(self: *State, gpa: Allocator, read: Observed) error{OutOfMemory}!void {
         if (!self.accepts(read.read_version)) return;
         if (self.conversing) |open| if (std.mem.eql(u8, &open, &read.reference)) {
             var at = lookup(self.by_reference.items, read.reference);
             if (at == null) {
                 at = @intCast(self.rows.items.len);
-                try self.rows.append(.{
+                try self.appendRow(gpa, .current, .{
                     .reference = read.reference,
                     .listed = false,
                     .label = null,
@@ -2959,10 +3034,17 @@ const SortKey = struct { pin_order: ?u64, key: u128, index: u32 };
 const archived_capacity = max_view_rows + 6 * max_screen_rows + 2 * @as(usize, archived_page_rows);
 const row_capacity = 2 * max_rows + archived_capacity + 4;
 
-pub const Storage = struct {
-    multi: Multi,
+const small_rows = 2 * @as(usize, archived_page_rows);
+const ExpandedRows = struct {
     rows: [row_capacity]Row,
     pending: [row_capacity]Row,
+};
+
+pub const Storage = struct {
+    multi: Multi,
+    rows: [small_rows]Row,
+    pending: [small_rows]Row,
+    expanded: ?*ExpandedRows,
     by_reference: [row_capacity]Keyed,
     order: [row_capacity]u32,
     sort_keys: [row_capacity]SortKey,
@@ -2978,10 +3060,12 @@ pub const Storage = struct {
         const bytes = gpa.rawAlloc(@sizeOf(Storage), .of(Storage), @returnAddress()) orelse return error.OutOfMemory;
         const storage: *Storage = @ptrCast(@alignCast(bytes));
         storage.multi = .{};
+        storage.expanded = null;
         return storage;
     }
 
     pub fn destroy(self: *Storage, gpa: Allocator) void {
+        if (self.expanded) |expanded| gpa.destroy(expanded);
         self.multi.deinit(gpa);
         gpa.rawFree(@as([*]u8, @ptrCast(self))[0..@sizeOf(Storage)], .of(Storage), @returnAddress());
     }
@@ -2995,6 +3079,11 @@ fn Vec(comptime T: type) type {
 
         fn over(buffer: []T) Self {
             return .{ .items = buffer[0..0], .capacity = buffer.len };
+        }
+
+        fn moveTo(self: *Self, buffer: []T) void {
+            @memcpy(buffer[0..self.items.len], self.items);
+            self.* = .{ .items = buffer[0..self.items.len], .capacity = buffer.len };
         }
 
         fn ensure(self: *Self, total: usize) error{OutOfMemory}!void {
@@ -3104,7 +3193,7 @@ fn stepEvent(gpa: Allocator, state: *State, event: Event) error{OutOfMemory}!Eff
                 if (interruptCarry(gpa, state, escape)) return effects;
             }
             if (input.list_origin and !input.pasted and !input.under and input.key != .ignored) {
-                cancelPendingPosition(state);
+                state.cancelPendingPosition();
                 const was_held = holding(state);
                 state.now_ms = @max(state.now_ms, input.at_ms orelse state.now_ms);
                 if (was_held and !holding(state)) try releaseOrder(state);
@@ -3121,7 +3210,7 @@ fn stepEvent(gpa: Allocator, state: *State, event: Event) error{OutOfMemory}!Eff
             if (was_held and !holding(state)) try releaseOrder(state);
         },
         .list_entered, .current_chat => {
-            if (event == .current_chat) cancelPendingPosition(state);
+            if (event == .current_chat) state.cancelPendingPosition();
             const before = state.cursor.selected;
             selectCursor(state, .{ .entered = if (event == .current_chat) state.conversing else null });
             if (!std.meta.eql(before, state.cursor.selected)) state.presentation_revision +%= 1;
@@ -3135,10 +3224,10 @@ fn stepEvent(gpa: Allocator, state: *State, event: Event) error{OutOfMemory}!Eff
             state.started(.{ .listed = .{ .listed = state.walk.listed, .stale = state.walk.stale } });
         },
         .first_line => |result| try firstLine(state, result),
-        .archived => |answer| try archivedAnswer(state, answer, &effects),
+        .archived => |answer| try archivedAnswer(gpa, state, answer, &effects),
         .pointer => |pointer| try carryPointer(gpa, state, pointer, &effects),
         .clicked => |input| {
-            cancelPendingPosition(state);
+            state.cancelPendingPosition();
             state.started(.engaged);
             endCarry(gpa, state);
             switch (input.target) {
@@ -3360,7 +3449,7 @@ fn stepEvent(gpa: Allocator, state: *State, event: Event) error{OutOfMemory}!Eff
         },
         .observed => |read| {
             const trouble = band(state);
-            try state.observe(read);
+            try state.observe(gpa, read);
             if (!std.meta.eql(trouble, band(state))) state.presentation_revision +%= 1;
         },
         .conversation, .composer_admitted => {
@@ -3438,7 +3527,7 @@ fn stepEvent(gpa: Allocator, state: *State, event: Event) error{OutOfMemory}!Eff
     }
     if (state.multi.busy() and !state.multi.current().pending) drainBulk(state, &effects);
     try archivedReads(state, &effects);
-    rosterPages(state, &effects);
+    if (event == .viewport or state.viewport == null) rosterPages(state, &effects);
     for (effects.slice()) |effect| switch (effect) {
         .focus_chat, .compose, .compose_kept, .new_session, .open_search => state.multi.clear(),
         .open => |reference| {
@@ -3564,7 +3653,7 @@ fn listPage(gpa: Allocator, state: *State, page: Page, effects: *Effects) error{
         state.walk.clear();
         state.multi.staged.clearRetainingCapacity();
     }
-    try state.walk.pending.ensure(state.walk.pending.items.len + page.rows.len);
+    const window = windowOf(state);
     for (page.rows) |listed| {
         if (!state.accepts(listed.read_version)) {
             rejectPage(state, page, effects);
@@ -3576,11 +3665,11 @@ fn listPage(gpa: Allocator, state: *State, page: Page, effects: *Effects) error{
             if (row.hasMembership()) if (row.archive_seq) |key| state.walk.archived.add(key);
             continue;
         }
-        state.walk.stage(row, windowOf(state));
+        try state.stageRow(gpa, row, window);
     }
     const answer = page.answer orelse {
         if (!state.walk.showingDue()) return;
-        try showArrived(state);
+        try showArrived(gpa, state);
         try readFirstLines(state, effects);
         return;
     };
@@ -3591,10 +3680,11 @@ fn listPage(gpa: Allocator, state: *State, page: Page, effects: *Effects) error{
         effects.add(.{ .list = restart.start.? });
         return;
     }
-    try commit(state, answer);
+    try commit(gpa, state, answer);
     try commitRoster(gpa, state, answer.delta);
     try readListing(state);
     _ = state.walked(.{ .answered = answer.since }, effects);
+    state.releaseRows(gpa);
     const held = state.holdsHost();
     state.upgrade.reobserved();
     if (held != state.holdsHost()) state.presentation_revision +%= 1;
@@ -3613,12 +3703,12 @@ fn rejectPage(state: *State, page: Page, effects: *Effects) void {
 }
 
 fn readListing(state: *State) error{OutOfMemory}!void {
-    const opening = state.walk.token() == null;
+    const baseline = state.walk.from != .since;
     state.arrivals.items.len = 0;
     for (state.walk.pending.items) |*incoming| {
         if (!incoming.hasMembership() or incoming.archive_state == .archived) continue;
         const settled = if (state.find(incoming.reference)) |row| row.work() else incoming.work();
-        try state.readListed(incoming.reference, settled, opening);
+        try state.readListed(incoming.reference, settled, baseline);
     }
     try state.settleArrivals();
 }
@@ -3627,18 +3717,18 @@ fn labelOf(text: []const u8) Bounded(max_label_bytes) {
     return Bounded(max_label_bytes).from(text) catch unreachable;
 }
 
-fn commit(state: *State, answer: Answer) error{OutOfMemory}!void {
+fn commit(gpa: Allocator, state: *State, answer: Answer) error{OutOfMemory}!void {
     const selected = state.cursor.selected;
     const trouble = band(state);
     const summary = state.summary;
     const count = state.order.items.len;
     const stale = state.walk.stale;
-    const opening = state.walk.token() == null;
+    const opening = state.walk.from == .initial;
     if (answer.delta == .full) for (state.rows.items) |*row| {
         if (row.archive_state != .archived) row.listed = false;
     };
     if (answer.delta != .not_modified) {
-        try appendPending(state);
+        try appendPending(gpa, state);
         for (state.walk.pending.items) |*incoming| {
             if (incoming.hasMembership() and incoming.archive_state == .archived) try routeArchived(state, incoming);
         }
@@ -3666,13 +3756,13 @@ fn commit(state: *State, answer: Answer) error{OutOfMemory}!void {
     if (stale or count != state.order.items.len or !std.meta.eql(selected, state.cursor.selected) or !std.meta.eql(summary, state.summary) or !std.meta.eql(trouble, band(state))) state.presentation_revision +%= 1;
 }
 
-fn appendPending(state: *State) error{OutOfMemory}!void {
+fn appendPending(gpa: Allocator, state: *State) error{OutOfMemory}!void {
     const before = state.rows.items.len;
-    for (state.walk.pending.items) |incoming| if (incoming.hasMembership() and incoming.archive_state != .archived and lookup(state.by_reference.items, incoming.reference) == null) {
+    for (state.walk.pending.items) |incoming| if (incoming.active() and state.find(incoming.reference) == null) {
         var row = incoming;
         row.read_version = null;
         row.born_held = holding(state) and state.walk.listed and state.walk.from != .page;
-        try state.rows.append(row);
+        try state.appendRow(gpa, .current, row);
         if (classOf(state, &row).visible) state.presentation_revision +%= 1;
     };
     if (before != state.rows.items.len) try reindex(state);
@@ -3724,8 +3814,8 @@ fn updateFromPending(state: *State) void {
     }
 }
 
-fn showArrived(state: *State) error{OutOfMemory}!void {
-    try appendPending(state);
+fn showArrived(gpa: Allocator, state: *State) error{OutOfMemory}!void {
+    try appendPending(gpa, state);
     updateFromPending(state);
     _ = capListed(state);
     for (state.rows.items) |*row| row.listed = row.listed and (row.archive_state == .archived or creatorsArrived(state, row));
@@ -3826,7 +3916,7 @@ fn namesArchived(rows: []const Listed, reference: Reference) bool {
     return false;
 }
 
-fn placeArchived(state: *State, read: ArchivedRead, page: ArchivedPage) error{OutOfMemory}!void {
+fn placeArchived(gpa: Allocator, state: *State, read: ArchivedRead, page: ArchivedPage) error{OutOfMemory}!void {
     const selected_ref = if (state.cursor.selected == .session) state.cursor.selected.session else null;
     const selected_key = if (selected_ref) |reference| if (state.find(reference)) |row| row.archive_seq else null else null;
     const range: [2]u64 = switch (read.from) {
@@ -3857,7 +3947,7 @@ fn placeArchived(state: *State, read: ArchivedRead, page: ArchivedPage) error{Ou
             try applyArchived(state, &state.rows.items[index], &incoming);
         } else {
             incoming.line = readableLine(incoming.first);
-            try state.rows.append(incoming);
+            try state.appendRow(gpa, .current, incoming);
             try reindex(state);
         }
         if (state.entryOf(listed.reference)) |entry| {
@@ -3880,7 +3970,7 @@ fn placeArchived(state: *State, read: ArchivedRead, page: ArchivedPage) error{Ou
     if (selected_omitted) selectCursor(state, .{ .window_trimmed = selected_ref.? });
 }
 
-fn archivedAnswer(state: *State, answer: ArchivedAnswer, effects: *Effects) error{OutOfMemory}!void {
+fn archivedAnswer(gpa: Allocator, state: *State, answer: ArchivedAnswer, effects: *Effects) error{OutOfMemory}!void {
     if (!state.archived.settle(answer.read)) return;
     const retry_at = state.now_ms + list_interval_ms;
     const page = answer.page orelse {
@@ -3896,7 +3986,7 @@ fn archivedAnswer(state: *State, answer: ArchivedAnswer, effects: *Effects) erro
         state.restoring_top = null;
         return;
     }
-    try placeArchived(state, answer.read, page);
+    try placeArchived(gpa, state, answer.read, page);
     if (state.restoring_selection != null or state.restoring_top != null) {
         reconcileView(state, false);
         try archivedReads(state, effects);
@@ -3957,10 +4047,19 @@ fn archivedReads(state: *State, effects: *Effects) error{OutOfMemory}!void {
     if (!state.archived.at_head and focus.first < screen) return readArchived(state, effects, .{ .above = bounds.first.? });
 }
 
+fn activeFocus(state: *const State, rows: ActiveRows) ?Focus {
+    const at = position(state, rows.anchor) orelse return null;
+    return .{ .first = at -| rows.before, .end = @min(at + 1 + rows.after, state.order.items.len) };
+}
+
 fn archivedFocus(state: *const State) Focus {
-    if (state.viewport) |span| if (position(state, span.first)) |top| if (position(state, span.last)) |bottom| {
+    if (state.viewport) |span| if (position(state, span.archived.first)) |top| if (position(state, span.archived.last)) |bottom| {
         return .{ .first = @min(top, bottom), .end = @max(top, bottom) + 1 };
     };
+    return selectedFocus(state);
+}
+
+fn selectedFocus(state: *const State) Focus {
     if (state.cursor.selected == .session) if (position(state, state.cursor.selected.session)) |at| return .{ .first = at, .end = at + 1 };
     return .{ .first = 0, .end = 0 };
 }
@@ -3972,18 +4071,27 @@ fn readArchived(state: *State, effects: *Effects, from: session_list.ArchivedCur
 }
 
 pub fn rememberWheel(state: *State, drawn: Drawn) void {
-    state.pending_wheel = if (state.searchPresentation()) |search| .{
-        .search = .{ .generation = search.generation, .end = searchRowsBefore(search, drawn.end) },
-    } else if (viewportRows(state, drawn)) |rows| .{ .chats = rows } else null;
+    state.pending_wheel = if (state.searchPresentation()) |search|
+        .{ .applied = .{ .search = .{ .generation = search.generation, .end = searchRowsBefore(search, drawn.end) } } }
+    else if (viewportRows(state, drawn)) |rows|
+        .{ .applied = .{ .chats = rows } }
+    else
+        null;
 }
 
-fn viewportRows(state: *const State, drawn: Drawn) ?ViewRows {
+fn viewportRows(state: *const State, drawn: Drawn) ?Viewport {
     if (state.archive != .archived and !state.older and !state.newer) return null;
     const first = Lines.rowsBefore(state, drawn.first);
     const end = Lines.rowsBefore(state, @min(drawn.end, drawn.first +| max_view_rows));
     if (first >= end) return null;
     const refs = state.ordered_refs.items;
-    return .{ .first = refs[first], .last = refs[end - 1] };
+    if (state.showsArchived()) return .{ .archived = .{ .first = refs[first], .last = refs[end - 1] } };
+    const window = windowOf(state);
+    const anchor = for (state.order.items[first..end], first..) |index, at| {
+        const row = &state.rows.items[index];
+        if (window.scrolling(row)) break at;
+    } else first;
+    return .{ .active = .{ .anchor = refs[anchor], .before = @intCast(anchor - first), .after = @intCast(end - anchor - 1) } };
 }
 
 fn workChanged(old: session_work.Work, work: session_work.Work) bool {
@@ -4101,6 +4209,10 @@ const Window = struct {
         };
     }
 
+    fn scrolling(self: Window, row: *const Row) bool {
+        return row.pin_order == null and self.droppable(row) and self.side(row) == .inside;
+    }
+
     fn leavesFirst(self: Window, a: *const Row, b: *const Row) bool {
         const hold_a = self.kept.hold(a);
         const hold_b = self.kept.hold(b);
@@ -4194,12 +4306,11 @@ fn rosterPages(state: *State, effects: *Effects) void {
     const order = state.order.items;
     if (order.len == 0) return;
     const screen = screenRows(state);
-    const focus = archivedFocus(state);
-    const half = max_rows / 2;
+    const focus = if (state.viewport) |span| activeFocus(state, span.active) orelse return else selectedFocus(state);
     const next: Slice = if (state.older and order.len -| focus.end <= screen)
-        .{ .below = edgeRank(state, focus.first -| half, .down) orelse return }
+        .{ .below = edgeRank(state, focus, .below) orelse return }
     else if (state.newer and focus.first < screen)
-        .{ .above = edgeRank(state, @min(focus.end + half, order.len - 1), .up) orelse return }
+        .{ .above = edgeRank(state, focus, .above) orelse return }
     else
         return;
     requestBand(state, effects, next);
@@ -4212,15 +4323,27 @@ fn requestBand(state: *State, effects: *Effects, next: Slice) void {
     state.listSoon(effects);
 }
 
-fn edgeRank(state: *const State, at: usize, direction: enum { up, down }) ?Rank {
+fn edgeRank(state: *const State, focus: Focus, comptime edge: Edge) ?Rank {
+    const window = windowOf(state);
     const order = state.order.items;
-    var index = at;
-    while (index < order.len) {
-        const row = &state.rows.items[order[index]];
-        if (row.pin_order == null and row.active() and state.nodes.items[order[index]].parent == null) return Rank.of(row);
-        if (direction == .down) index += 1 else index = std.math.sub(usize, index, 1) catch return null;
+    var roots: std.StaticBitSet(max_rows) = .empty;
+    var outside: usize = 0;
+    for (order, 0..) |index, at| {
+        if (state.nodes.items[index].parent != null or !window.scrolling(&state.rows.items[index])) continue;
+        roots.set(at);
+        outside += @intFromBool(switch (edge) {
+            .below => at < focus.first,
+            .above => at >= focus.end,
+        });
     }
-    return null;
+    const overlap = if (state.viewport != null)
+        (roots.count() + 1) / 2
+    else
+        max_rows / 2 + @as(usize, @intFromBool(edge == .above));
+    var candidates = roots.iterator(.{ .direction = if (edge == .below) .forward else .reverse });
+    for (0..outside -| overlap) |_| _ = candidates.next();
+    const at = candidates.next() orelse return null;
+    return Rank.of(&state.rows.items[order[at]]);
 }
 
 fn retainRows(state: *State) error{OutOfMemory}!void {
@@ -4593,7 +4716,10 @@ fn cursorFacts(state: *const State) Shown {
         .selected_at = if (selected) |reference| position(state, reference) else null,
         .selected_included = state.selectedRow() != null,
         .selected_held = if (selected) |reference| state.archive == .archived and if (state.find(reference)) |row| row.archive_state == .archived else false else false,
-        .viewport_top = if (state.viewport) |span| position(state, span.first) else null,
+        .viewport_top = if (state.viewport) |span| switch (span) {
+            .archived => |rows| position(state, rows.first),
+            .active => |rows| if (activeFocus(state, rows)) |focus| focus.first else null,
+        } else null,
     };
 }
 
@@ -5460,7 +5586,7 @@ pub const Lines = struct {
 
     fn loadingOlder(state: *const State) bool {
         const under_arrivals = state.walk.shown != 0 and state.archive == .active and state.order.items.len != 0;
-        return state.walk.phase == .walking and state.walk.token() == null and (state.band == .below or under_arrivals);
+        return state.walk.phase == .walking and state.walk.from != .since and (state.band == .below or under_arrivals);
     }
 
     fn gapAt(state: *const State) ?usize {
@@ -6141,8 +6267,7 @@ fn testInit(state: *State, options: State.Options) error{OutOfMemory}!void {
 }
 
 fn testRelease(state: *State) void {
-    const rows: *[row_capacity]Row = @ptrCast(state.rows.items.ptr);
-    @as(*Storage, @alignCast(@fieldParentPtr("rows", rows))).destroy(std.testing.allocator);
+    state.rowStorage().destroy(std.testing.allocator);
 }
 
 fn testState() error{OutOfMemory}!State {
@@ -8796,6 +8921,74 @@ test "SUI-130 Active roster walks commit one complete listing at a time" {
     try activeRosterFullFallback();
 }
 
+fn fillRoster(rows: []Listed) !void {
+    for (rows, 0..) |*row, i| {
+        var ref: Reference = undefined;
+        _ = try std.fmt.bufPrint(&ref, "r{d:0>5}", .{i});
+        row.* = session(&ref, .{ .idle = ago(i + 1) }, .{});
+    }
+}
+
+fn workingUpdate(gpa: Allocator, state: *State, ref: Reference, token: Token) !void {
+    _ = try testWalk(state);
+    const update = session(&ref, .{ .working = ago(0) }, .{ .read_version = token });
+    _ = try stepWithAllocator(gpa, state, .{ .list = .{ .page = .{
+        .rows = &.{update},
+        .answer = .{ .delta = .changed, .since = token },
+    } } });
+    try std.testing.expect(state.find(ref).?.state == .working);
+}
+
+test "a shrinking and regrowing roster keeps the selected chat and updates it without allocating" {
+    var rows: [20 * max_page_rows]Listed = undefined;
+    try fillRoster(&rows);
+    var state = try opened(&rows);
+    defer testRelease(&state);
+    const picked = rows[1].reference;
+    _ = try step(&state, .{ .open = picked });
+    var empty: [0]u8 = .{};
+    var fixed: std.heap.FixedBufferAllocator = .init(&empty);
+    for ([_]usize{ 2, rows.len, 2 }, 0..) |count, i| {
+        _ = try refresh(&state, .full, testToken(2 * i + 2), rows[0..count]);
+        try std.testing.expectEqual(count, state.order.items.len);
+        try expectSelected(&state, &picked);
+        try std.testing.expectEqual(count == rows.len, state.find(rows[rows.len - 1].reference) != null);
+
+        try workingUpdate(fixed.allocator(), &state, picked, testToken(2 * i + 3));
+        try expectSelected(&state, &picked);
+    }
+}
+
+test "active and archived chats can both refresh without allocating when their rows fill the small list" {
+    const count = archived_page_rows;
+    var rows: [2 * count]Listed = undefined;
+    try fillRoster(&rows);
+    var state = try opened(rows[0..count]);
+    defer testRelease(&state);
+    const archived = rows[count..];
+    for (archived, 0..) |*row, i| {
+        row.archive_state = .archived;
+        row.archive_seq = count - i;
+    }
+    var buffer: [count]Listed = undefined;
+    const page = hostPage(archived, .head, &buffer);
+    const read = try expectArchivedHead(try step(&state, .{ .clicked = .{ .target = .archived } }));
+    _ = try step(&state, .{ .archived = .{ .read = read, .page = page } });
+    var empty: [0]u8 = .{};
+    var fixed: std.heap.FixedBufferAllocator = .init(&empty);
+    try workingUpdate(fixed.allocator(), &state, rows[0].reference, testToken(2));
+    var effects: Effects = .{};
+    readArchived(&state, &effects, .head);
+    const reread = try expectArchivedHead(effects);
+    _ = try stepWithAllocator(fixed.allocator(), &state, .{ .archived = .{ .read = reread, .page = page } });
+    try expectWindowMatchesHost(&state, archived);
+    const added = session("z99999", .{ .idle = ago(0) }, .{});
+    _ = try refresh(&state, .changed, testToken(3), &.{added});
+    try std.testing.expect(state.find(added.reference) != null);
+    try std.testing.expect(state.find(rows[0].reference).?.state == .working);
+    for (rows) |row| try std.testing.expect(state.find(row.reference) != null);
+}
+
 test "the roster walk owner decides every phase and freshness against every event" {
     const Phase = enum { idle, since_idle, walking, since_walking, discarding };
     const Freshness = enum { never, fresh, stale_never, stale_listed };
@@ -10918,7 +11111,7 @@ test "archived window: a selection move after a wheel scroll releases the wheel'
     for (0..20) |_| _ = try wheelRows(&state, &host, &top_ref, true);
     try std.testing.expect(state.viewport != null);
     try serveWindowWith(archived_page_rows, &state, &host, try press(&state, .next));
-    try std.testing.expectEqual(@as(?ViewRows, null), state.viewport);
+    try std.testing.expectEqual(@as(?Viewport, null), state.viewport);
     const at = selectedAt(&state);
     try std.testing.expectEqual(Focus{ .first = at, .end = at + 1 }, archivedFocus(&state));
 }
@@ -10931,7 +11124,7 @@ test "archived window: a trim that drops the selected row, then Down, selects fr
     for (0..4) |_| try serveWindowWith(archived_page_rows, &state, &host, try press(&state, .next));
     var top_ref = state.rows.items[state.order.items[0]].reference;
     for (0..100) |_| _ = try wheelRows(&state, &host, &top_ref, true);
-    const span = state.viewport orelse return error.TestExpectedEqual;
+    const span = (state.viewport orelse return error.TestExpectedEqual).archived;
     try std.testing.expectEqual(@as(?usize, null), position(&state, state.cursor.selected.session));
     const shown_top = position(&state, span.first) orelse return error.TestExpectedEqual;
     try serveWindowWith(archived_page_rows, &state, &host, try press(&state, .next));
@@ -10949,14 +11142,14 @@ fn sUI132ArchivedTrimCase() !void {
     const selected_key = selected_row.archive_seq orelse return error.TestExpectedEqual;
     var top_ref = state.rows.items[state.order.items[0]].reference;
     for (0..100) |_| _ = try wheelRows(&state, &host, &top_ref, true);
-    const span = state.viewport orelse return error.TestExpectedEqual;
+    const span = (state.viewport orelse return error.TestExpectedEqual).archived;
     try std.testing.expectEqual(@as(?usize, null), position(&state, selected));
     try std.testing.expect(state.find(selected) != null);
 
     _ = try step(&state, .{ .conversation = span.first });
     try std.testing.expectEqualSlices(u8, &selected, &state.cursor.selected.session);
     try std.testing.expectEqualSlices(u8, &span.first, &state.conversing.?);
-    try commit(&state, .{ .delta = .changed, .since = testToken(2) });
+    try commit(std.testing.allocator, &state, .{ .delta = .changed, .since = testToken(2) });
     try std.testing.expectEqualSlices(u8, &selected, &state.cursor.selected.session);
     try std.testing.expectEqual(state.find(selected).?.archive_seq, selected_key);
 

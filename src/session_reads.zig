@@ -2589,7 +2589,7 @@ test "late image support rereads only the labelled message and leaves bytes alon
     for ([_]RenderedRow{ original, refreshed }, [_]bool{ false, true }) |source, tiled| {
         cache.* = .{ .row = source, .count = 2 };
         cache.starts[0..3].* = .{ 0, 2, 4 };
-        cache.heads[0..2].* = .{ 0, 0 };
+        cache.head_bytes[0..2].* = .{ 0, 0 };
         var window: feed_window.Window = .{};
         for (0..2) |piece| {
             const part = cache.rowOf(@intCast(piece), 0);
@@ -2716,11 +2716,12 @@ test "late image support refreshes all tool pieces in one read" {
     var line: usize = 0;
     for (rows) |row| {
         document.* = .{ .quotes = true };
-        try document.append(host.shown[@intCast(row.offset)..][0..@intCast(row.length)]);
+        const raw = host.shown[@intCast(row.offset)..][0..@intCast(row.length)];
+        try document.append(raw);
         try document.prepare();
         const shown = document.text();
         if (row.key.piece != 0) {
-            try std.testing.expectEqual(2, row.head_lines);
+            try std.testing.expectEqual(2, std.mem.count(u8, raw[raw.len - row.head_bytes ..], "\n"));
             try std.testing.expect(std.mem.endsWith(u8, shown, "Output\n"));
         }
         var cursor: usize = 0;
