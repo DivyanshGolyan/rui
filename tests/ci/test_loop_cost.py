@@ -319,6 +319,14 @@ def interrupt_at(function, event):
         sys.setprofile(previous)
 
 
+def while_handling_failure(check):
+    try:
+        raise LookupError("earlier operation")
+    except LookupError as earlier:
+        check()
+        assert not getattr(earlier, "__notes__", ())
+
+
 class MeasurementWorkersTest(unittest.TestCase):
     def test_steady_window_requires_both_snapshots_and_keeps_the_failed_read(self):
         begun = {"begin_ns": 0, "end_ns": 0}
@@ -407,6 +415,38 @@ class MeasurementWorkersTest(unittest.TestCase):
         self.enterContext(child)
         self.addCleanup(child.kill)
         return root, child
+
+    def test_a_retry_reports_host_disposal_and_preserves_both_reader_failures(self):
+        class Diagnostics:
+            def close(self):
+                raise OSError("diagnostics failed")
+
+        def failing_close(stream, name):
+            close = stream.close
+
+            def fail():
+                close()
+                raise OSError(f"{name} failed")
+
+            stream.close = fail
+
+        def check():
+            root, child = self.output(0)
+            child.rui_diagnostics = diagnostics
+            failing_close(child.stdout, "stdout")
+            failing_close(child.stderr, "stderr")
+            first = "diagnostics" if diagnostics else "stderr"
+            with self.assertRaisesRegex(OSError, f"{first} failed") as failure:
+                with loop_cost.serving_host(lambda: (child, {}), root):
+                    self.assertEqual(child.wait(timeout=5), 0)
+            notes = str(getattr(failure.exception, "__notes__", ()))
+            self.assertIn("stdout failed", notes)
+            if diagnostics:
+                self.assertIn("stderr failed", notes)
+
+        for diagnostics in (None, Diagnostics()):
+            with self.subTest(diagnostics=diagnostics):
+                while_handling_failure(check)
 
     def test_host_output_reaches_both_files_before_return(self):
         root, child = self.output(1024 * 1024)
@@ -564,6 +604,18 @@ signal.pause()
         self.assertIn("host.stdout", detail)
         self.assertIn("host.stderr", detail)
 
+    def test_a_retry_reports_refused_caller_affinity_after_successful_work(self):
+        affinity = Affinity({0, 1, 2}, refuse=({1}, {0, 1, 2}))
+
+        def check():
+            with self.assertRaisesRegex(OSError, "affinity refused"):
+                with loop_cost.cleanup_scope() as defer:
+                    loop_cost.pin({1}, affinity, defer)
+                    self.assertEqual(affinity.cpus, {1})
+            self.assertEqual(affinity.cpus, {1})
+
+        while_handling_failure(check)
+
     def test_database_refusal_stays_primary_when_caller_affinity_cannot_be_restored(self):
         affinity = Affinity({0, 1, 2}, refuse=({1}, {0, 1, 2}))
         with self.assertRaisesRegex(RuntimeError, "database refused") as failed:
@@ -602,6 +654,9 @@ if sys.argv[2] == 'serve':
             def create(self, rui):
                 pass
 
+            def commit_seq(self):
+                raise AssertionError("sampling began after workload affinity was refused")
+
             def drop(self):
                 pid = int(host.with_suffix(".pid").read_text())
                 try:
@@ -612,12 +667,16 @@ if sys.argv[2] == 'serve':
                     self.reaped = True
                 raise OSError("drop failed")
 
-        mysql = Database()
-        with self.assertRaisesRegex(OSError, "affinity refused") as failed:
-            loop_cost.measure(host, "mysql", 1, 1, ({0}, {1}), mysql, binary=self.stub, scheduler=affinity)
-        self.assertTrue(mysql.reaped)
-        self.assertIn("drop failed", str(getattr(failed.exception, "__notes__", ())))
-        self.assertEqual(affinity.cpus, {0, 1, 2})
+        def check():
+            mysql = Database()
+            with self.assertRaisesRegex(OSError, "affinity refused") as failed:
+                loop_cost.measure(host, "mysql", 1, 1, ({0}, {1}), mysql, binary=self.stub, scheduler=affinity)
+            self.assertTrue(mysql.reaped)
+            self.assertIn("drop failed", str(getattr(failed.exception, "__notes__", ())))
+            self.assertEqual(affinity.cpus, {0, 1, 2})
+
+        check()
+        while_handling_failure(check)
 
     def test_database_disposal_preserves_the_measurement_error(self):
         class FailedDrop(FailingMysql):
