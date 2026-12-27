@@ -380,16 +380,7 @@ pub fn unanswered(mutation: Mutation) []const u8 {
 }
 
 const ViewRows = struct { first: Reference, last: Reference };
-const ActiveRows = struct {
-    anchor: Reference,
-    before: u16,
-    after: u16,
-
-    fn focus(self: ActiveRows, state: *const State) ?Focus {
-        const at = position(state, self.anchor) orelse return null;
-        return .{ .first = at -| self.before, .end = @min(at + 1 + self.after, state.order.items.len) };
-    }
-};
+const ActiveRows = struct { anchor: Reference, before: u16, after: u16 };
 const Viewport = union(enum) { active: ActiveRows, archived: ViewRows };
 pub const WheelSource = union(enum) { active, archived, search: u64 };
 const PendingWheel = union(enum) { queued, applied: Wheel };
@@ -4040,6 +4031,11 @@ fn archivedReads(state: *State, effects: *Effects) error{OutOfMemory}!void {
     if (!state.archived.at_head and focus.first < screen) return readArchived(state, effects, .{ .above = bounds.first.? });
 }
 
+fn activeFocus(state: *const State, rows: ActiveRows) ?Focus {
+    const at = position(state, rows.anchor) orelse return null;
+    return .{ .first = at -| rows.before, .end = @min(at + 1 + rows.after, state.order.items.len) };
+}
+
 fn archivedFocus(state: *const State) Focus {
     if (state.viewport) |span| if (position(state, span.archived.first)) |top| if (position(state, span.archived.last)) |bottom| {
         return .{ .first = @min(top, bottom), .end = @max(top, bottom) + 1 };
@@ -4290,7 +4286,7 @@ fn rosterPages(state: *State, effects: *Effects) void {
     const order = state.order.items;
     if (order.len == 0) return;
     const screen = screenRows(state);
-    const focus = if (state.viewport) |span| span.active.focus(state) orelse return else selectedFocus(state);
+    const focus = if (state.viewport) |span| activeFocus(state, span.active) orelse return else selectedFocus(state);
     const half = max_rows / 2;
     const upper_anchor = if (state.viewport != null) focus.end - 1 else focus.end;
     const next: Slice = if (state.older and order.len -| focus.end <= screen)
@@ -4692,7 +4688,7 @@ fn cursorFacts(state: *const State) Shown {
         .selected_held = if (selected) |reference| state.archive == .archived and if (state.find(reference)) |row| row.archive_state == .archived else false else false,
         .viewport_top = if (state.viewport) |span| switch (span) {
             .archived => |rows| position(state, rows.first),
-            .active => |rows| if (rows.focus(state)) |focus| focus.first else null,
+            .active => |rows| if (activeFocus(state, rows)) |focus| focus.first else null,
         } else null,
     };
 }
