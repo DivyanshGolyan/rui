@@ -312,11 +312,9 @@ const Pass = struct {
     sets: std.AutoHashMapUnmanaged(Ast.Node.Index, Sets) = .empty,
     branches: std.AutoHashMapUnmanaged(Ast.Node.Index, void) = .empty,
     expected: std.AutoHashMapUnmanaged(Ast.Node.Index, TypeRef) = .empty,
-    member_names: std.AutoHashMapUnmanaged(Ast.Node.Index, void) = .empty,
     in_tests: ?InTests = null,
 
     fn run(self: *Pass, refs: *std.ArrayList(Reference)) Allocator.Error!void {
-        try self.markMemberNames();
         try self.markAccess();
         for (0..max_rounds) |_| {
             var changed = false;
@@ -460,30 +458,12 @@ const Pass = struct {
         return if (self.items.get(field).kind == .field) field else null;
     }
 
-    fn markMemberNames(self: *Pass) Allocator.Error!void {
-        for (0..self.ast.nodes.len) |i| {
-            var buffer: [2]Ast.Node.Index = undefined;
-            const decl = self.ast.fullContainerDecl(&buffer, nodeAt(i)) orelse continue;
-            switch (self.ast.tokenTag(decl.ast.main_token)) {
-                .keyword_enum, .keyword_union => {},
-                else => continue,
-            }
-            for (decl.ast.members) |member| {
-                const field = self.ast.fullContainerField(member) orelse continue;
-                if (!field.ast.tuple_like) continue;
-                const name = field.ast.type_expr.unwrap() orelse continue;
-                try self.member_names.put(self.arena, name, {});
-            }
-        }
-    }
-
     fn emit(self: *Pass, refs: *std.ArrayList(Reference)) Allocator.Error!void {
         for (0..self.ast.nodes.len) |i| {
             const node = nodeAt(i);
             const at = self.here(node) orelse continue;
             switch (self.ast.nodeTag(node)) {
                 .identifier => {
-                    if (self.member_names.contains(node)) continue;
                     if (Names.resolvePath(self.items, self.sources, at.scope, self.file, node)) |item| {
                         try self.add(refs, at, item, self.ast.nodeMainToken(node), .copy);
                     }

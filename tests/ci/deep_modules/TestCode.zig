@@ -2,7 +2,6 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Ast = std.zig.Ast;
 const Bodies = @import("Bodies.zig");
-const Imports = @import("Imports.zig");
 const Names = @import("Names.zig");
 const syntax = @import("ItemSyntax.zig");
 const Items = @import("Items.zig");
@@ -98,25 +97,11 @@ pub fn direct(arena: Allocator, sources: *const Sources, items: *const Items.Ite
             if (!std.mem.eql(u8, ast.tokenSlice(token), "testing")) continue;
             const holder = bodies.holder(id, token) orelse continue;
             if (marked[@backingInt(holder)] or items.get(holder).kind != .function) continue;
-            const access = unalias(ast, items, bodies, id, node);
-            if (ast.nodeTag(access) != .field_access) continue;
-            const base, const field = ast.nodeData(access).node_and_token;
-            if (!std.mem.eql(u8, ast.tokenSlice(field), "testing")) continue;
-            const root = unalias(ast, items, bodies, id, base);
-            if (!syntax.isBuiltinNamed(ast, root, "@import")) continue;
-            const name = Imports.literalArgument(ast, root) orelse continue;
-            marked[@backingInt(holder)] = std.mem.eql(u8, name, "std");
+            const member = Names.importedMember(items, sources, holder, node) orelse continue;
+            marked[@backingInt(holder)] = std.mem.eql(u8, member.module, "std") and std.mem.eql(u8, member.name, "testing");
         }
     }
     return marked;
-}
-
-fn unalias(ast: *const Ast, items: *const Items.Items, bodies: *const Bodies, file: Sources.FileId, expression: Ast.Node.Index) Ast.Node.Index {
-    const node = syntax.ungroup(ast, expression);
-    if (ast.nodeTag(node) != .identifier) return node;
-    const token = ast.nodeMainToken(node);
-    const holder = bodies.holder(file, token) orelse return node;
-    return Names.aliasValue(items, ast, holder, token) orelse node;
 }
 
 const testing = std.testing;

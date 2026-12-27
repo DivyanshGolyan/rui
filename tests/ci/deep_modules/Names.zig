@@ -27,30 +27,112 @@ fn holdsValue(items: *const Items.Items, sources: *const Sources, found: ItemId)
     };
 }
 
-pub const LocalAlias = struct { name: []const u8, token: Ast.TokenIndex, last: Ast.TokenIndex, init: Ast.Node.Index };
+pub const File = struct {
+    locals: []const LocalBinding,
+    member_names: std.AutoHashMapUnmanaged(Ast.Node.Index, void),
+};
 
-pub fn localAliases(arena: Allocator, ast: *const Ast) Allocator.Error![]const LocalAlias {
-    var found: std.ArrayList(LocalAlias) = .empty;
+const LocalBinding = struct {
+    token: Ast.TokenIndex,
+    first: Ast.TokenIndex,
+    last: Ast.TokenIndex,
+    init: Ast.Node.OptionalIndex = .none,
+
+    fn byName(ast: *const Ast, a: LocalBinding, b: LocalBinding) bool {
+        const name = Name{ .ast = ast, .text = ast.tokenSlice(a.token), .first = a.first };
+        return name.order(b) == .lt;
+    }
+};
+
+fn addVariable(arena: Allocator, locals: *std.ArrayList(LocalBinding), ast: *const Ast, decl: Ast.full.VarDecl, first: Ast.TokenIndex, last: Ast.TokenIndex) Allocator.Error!void {
+    try locals.append(arena, .{
+        .token = decl.ast.mut_token + 1,
+        .first = first,
+        .last = last,
+        .init = if (syntax.isConst(ast, decl)) .fromOptional(syntax.pathInit(ast, decl)) else .none,
+    });
+    const init = syntax.ungroup(ast, decl.ast.init_node.unwrap() orelse return);
+    var buffer: [2]Ast.Node.Index = undefined;
+    const container = ast.fullContainerDecl(&buffer, init) orelse return;
+    for (container.ast.members) |member| {
+        const nested = ast.fullVarDecl(member) orelse continue;
+        try addVariable(arena, locals, ast, nested, ast.firstToken(init), ast.lastToken(init));
+    }
+}
+
+pub fn collect(arena: Allocator, sources: *const Sources) Allocator.Error![]const File {
+    const files = try arena.alloc(File, sources.files.len);
+    for (sources.files, files) |*source, *file| file.* = try collectFile(arena, &source.ast);
+    return files;
+}
+
+fn collectFile(arena: Allocator, ast: *const Ast) Allocator.Error!File {
+    var found: std.ArrayList(LocalBinding) = .empty;
+    var member_names: std.AutoHashMapUnmanaged(Ast.Node.Index, void) = .empty;
     for (0..ast.nodes.len) |i| {
-        const block: Ast.Node.Index = @fromBackingInt(@intCast(i));
+        const node: Ast.Node.Index = @fromBackingInt(@intCast(i));
+        if (syntax.isEnumOrUnion(ast, node)) {
+            var buffer: [2]Ast.Node.Index = undefined;
+            const decl = ast.fullContainerDecl(&buffer, node).?;
+            for (decl.ast.members) |member| {
+                const field = ast.fullContainerField(member) orelse continue;
+                if (!field.ast.tuple_like) continue;
+                const name = field.ast.type_expr.unwrap() orelse continue;
+                try member_names.put(arena, name, {});
+            }
+            continue;
+        }
+        if (ast.nodeTag(node) == .fn_decl) {
+            var buffer: [1]Ast.Node.Index = undefined;
+            const proto = ast.fullFnProto(&buffer, node).?;
+            var params = proto.iterate(ast);
+            while (params.next()) |param| {
+                const token = param.name_token orelse continue;
+                try found.append(arena, .{ .token = token, .first = token, .last = ast.lastToken(node) });
+            }
+            continue;
+        }
         var buffer: [2]Ast.Node.Index = undefined;
-        const statements = ast.blockStatements(&buffer, block) orelse continue;
+        const statements = ast.blockStatements(&buffer, node) orelse continue;
         for (statements) |statement| {
             const decl = ast.fullVarDecl(statement) orelse continue;
-            if (ast.tokenTag(decl.ast.mut_token) != .keyword_const or decl.ast.type_node.unwrap() != null) continue;
-            const init = syntax.ungroup(ast, decl.ast.init_node.unwrap() orelse continue);
-            if (!syntax.isAlias(ast, init)) continue;
-            try found.append(arena, .{ .name = ast.tokenSlice(decl.ast.mut_token + 1), .token = decl.ast.mut_token, .last = ast.lastToken(block), .init = init });
+            try addVariable(arena, &found, ast, decl, decl.ast.mut_token + 1, ast.lastToken(node));
         }
     }
-    return found.items;
+    std.mem.sortUnstable(LocalBinding, found.items, ast, LocalBinding.byName);
+    return .{ .locals = found.items, .member_names = member_names };
+}
+
+const Name = struct {
+    ast: *const Ast,
+    text: []const u8,
+    first: Ast.TokenIndex,
+
+    fn order(self: Name, binding: LocalBinding) std.math.Order {
+        const by_name = std.mem.order(u8, self.text, self.ast.tokenSlice(binding.token));
+        return if (by_name == .eq) std.math.order(self.first, binding.first) else by_name;
+    }
+};
+
+fn localAt(items: *const Items.Items, ast: *const Ast, file: FileId, token: Ast.TokenIndex) ?LocalBinding {
+    const locals = items.names[@backingInt(file)].locals;
+    const name = Name{ .ast = ast, .text = ast.tokenSlice(token), .first = token };
+    var end = std.sort.upperBound(LocalBinding, locals, name, Name.order);
+    while (end > 0) {
+        end -= 1;
+        const binding = locals[end];
+        if (!std.mem.eql(u8, name.text, ast.tokenSlice(binding.token))) break;
+        if (token <= binding.last) return binding;
+    }
+    return null;
 }
 
 pub fn localAliasTarget(items: *const Items.Items, sources: *const Sources, file: FileId, decl: Ast.TokenIndex) ?ItemId {
-    for (items.local_aliases[@backingInt(file)]) |alias| {
-        if (alias.token == decl) return resolveNode(items, sources, containerAt(items, sources, file, alias.token), file, alias.init, 0);
-    }
-    return null;
+    const ast = &sources.files[@backingInt(file)].ast;
+    const local = localAt(items, ast, file, decl + 1) orelse return null;
+    if (local.token != decl + 1) return null;
+    const init = local.init.unwrap() orelse return null;
+    return resolveNode(items, sources, containerAt(items, sources, file, decl), file, init, 0);
 }
 
 fn containerAt(items: *const Items.Items, sources: *const Sources, file: FileId, token: Ast.TokenIndex) ItemId {
@@ -70,30 +152,62 @@ fn innerContainer(items: *const Items.Items, ast: *const Ast, container: ItemId,
     return null;
 }
 
-fn localAliasAt(items: *const Items.Items, file: FileId, use: Ast.TokenIndex, name: []const u8) ?LocalAlias {
-    var best: ?LocalAlias = null;
-    for (items.local_aliases[@backingInt(file)]) |alias| {
-        if (alias.token >= use or use > alias.last or !std.mem.eql(u8, alias.name, name)) continue;
-        if (best == null or alias.token > best.?.token) best = alias;
+const Binding = union(enum) {
+    item: ItemId,
+    local: struct { scope: ItemId, init: Ast.Node.Index },
+};
+
+fn bindingAt(items: *const Items.Items, sources: *const Sources, scope: ItemId, file: FileId, node: Ast.Node.Index) ?Binding {
+    if (items.names[@backingInt(file)].member_names.contains(node)) return null;
+    const ast = &sources.files[@backingInt(file)].ast;
+    const token = ast.nodeMainToken(node);
+    if (localAt(items, ast, file, token)) |local| {
+        const init = local.init.unwrap() orelse return null;
+        return .{ .local = .{ .scope = containerAt(items, sources, file, local.token), .init = init } };
     }
-    return best;
+    return .{ .item = lookupName(items, scope, ast.tokenSlice(token)) orelse return null };
 }
 
-pub fn aliasValue(items: *const Items.Items, ast: *const Ast, holder: ItemId, token: Ast.TokenIndex) ?Ast.Node.Index {
-    const owner = items.get(holder);
-    const name = ast.tokenSlice(token);
-    if (localAliasAt(items, owner.file, token, name)) |alias| return alias.init;
-    const decl = lookupName(items, holder, name) orelse return null;
-    const value = items.get(decl).alias_of orelse return null;
-    if (owner.kind != .function) return value;
-    var buffer: [1]Ast.Node.Index = undefined;
-    const proto = ast.fullFnProto(&buffer, syntax.protoNode(ast, owner.decl)) orelse return null;
-    var params = proto.iterate(ast);
-    while (params.next()) |param| {
-        const declared = param.name_token orelse continue;
-        if (std.mem.eql(u8, ast.tokenSlice(declared), name)) return null;
-    }
-    return value;
+pub const ImportedMember = struct { module: []const u8, name: []const u8 };
+
+pub fn importedMember(items: *const Items.Items, sources: *const Sources, holder: ItemId, expression: Ast.Node.Index) ?ImportedMember {
+    const file = items.get(holder).file;
+    const ast = &sources.files[@backingInt(file)].ast;
+    var scope = holder;
+    var node = syntax.ungroup(ast, expression);
+    var member: ?Ast.TokenIndex = null;
+    var hops: u32 = 0;
+    while (true) switch (ast.nodeTag(node)) {
+        .identifier => {
+            if (hops >= max_hops) return null;
+            hops += 1;
+            switch (bindingAt(items, sources, scope, file, node) orelse return null) {
+                .local => |local| {
+                    scope = local.scope;
+                    node = local.init;
+                },
+                .item => |id| {
+                    const decl = items.get(id);
+                    scope = decl.parent orelse return null;
+                    node = decl.alias_of orelse return null;
+                    if (!syntax.isConst(ast, ast.fullVarDecl(decl.decl).?)) return null;
+                },
+            }
+        },
+        .field_access => {
+            if (member != null) return null;
+            const base, const field = ast.nodeData(node).node_and_token;
+            member = field;
+            node = syntax.ungroup(ast, base);
+        },
+        else => {
+            if (!syntax.isBuiltinNamed(ast, node, "@import")) return null;
+            return .{
+                .module = Imports.literalArgument(ast, node) orelse return null,
+                .name = ast.tokenSlice(member orelse return null),
+            };
+        },
+    };
 }
 
 pub fn resolveToLastAlias(items: *const Items.Items, sources: *const Sources, scope: ItemId, file: FileId, node: Ast.Node.Index) ?ItemId {
@@ -111,13 +225,12 @@ fn resolveOneHop(items: *const Items.Items, sources: *const Sources, scope: Item
     const ast = &sources.files[@backingInt(file)].ast;
     const node = syntax.ungroup(ast, expression);
     return switch (ast.nodeTag(node)) {
-        .identifier => {
-            const token = ast.nodeMainToken(node);
-            if (localAliasAt(items, file, token, ast.tokenSlice(token))) |alias| {
+        .identifier => switch (bindingAt(items, sources, scope, file, node) orelse return null) {
+            .item => |id| return id,
+            .local => |local| {
                 if (hops >= max_hops) return null;
-                return resolveOneHop(items, sources, containerAt(items, sources, file, alias.token), file, alias.init, hops + 1);
-            }
-            return lookupName(items, scope, ast.tokenSlice(token));
+                return resolveOneHop(items, sources, local.scope, file, local.init, hops + 1);
+            },
         },
         .field_access => {
             const base_node, const name_token = ast.nodeData(node).node_and_token;
@@ -150,14 +263,12 @@ fn resolveNode(items: *const Items.Items, sources: *const Sources, scope: ItemId
     const ast = &sources.files[@backingInt(file)].ast;
     const node = syntax.ungroup(ast, expression);
     switch (ast.nodeTag(node)) {
-        .identifier => {
-            const token = ast.nodeMainToken(node);
-            if (localAliasAt(items, file, token, ast.tokenSlice(token))) |alias| {
+        .identifier => switch (bindingAt(items, sources, scope, file, node) orelse return null) {
+            .item => |id| return settle(items, sources, id, hops),
+            .local => |local| {
                 if (hops >= max_hops) return null;
-                return resolveNode(items, sources, containerAt(items, sources, file, alias.token), file, alias.init, hops + 1);
-            }
-            const found = lookupName(items, scope, ast.tokenSlice(token)) orelse return null;
-            return settle(items, sources, found, hops);
+                return resolveNode(items, sources, local.scope, file, local.init, hops + 1);
+            },
         },
         .field_access => {
             const base_node, const name_token = ast.nodeData(node).node_and_token;

@@ -39,7 +39,7 @@ pub const Items = struct {
     files: []const ItemId,
     children: []const []ItemId,
     field_types: std.AutoHashMapUnmanaged(Declared, ItemId),
-    local_aliases: []const []const Names.LocalAlias,
+    names: []const Names.File,
 
     pub const Declared = struct { file: FileId, node: Ast.Node.Index };
 
@@ -69,19 +69,13 @@ pub fn collect(arena: Allocator, sources: *const Sources) Allocator.Error!Items 
     const list = try walker.items.toOwnedSlice(arena);
     var field_types: std.AutoHashMapUnmanaged(Items.Declared, ItemId) = .empty;
     for (list, 0..) |item, index| if (item.unnamed) try field_types.put(arena, .{ .file = item.file, .node = item.type_expr.? }, @fromBackingInt(@intCast(index)));
-    const items: Items = .{ .list = list, .files = files, .children = try buildChildren(arena, list), .field_types = field_types, .local_aliases = try localAliasesOf(arena, sources) };
+    const items: Items = .{ .list = list, .files = files, .children = try buildChildren(arena, list), .field_types = field_types, .names = try Names.collect(arena, sources) };
     for (list) |*item| {
         if (item.kind != .function) continue;
         const owner = item.parent orelse continue;
         item.receiver = receiverOf(&sources.files[@backingInt(item.file)].ast, &items, owner, item.decl);
     }
     return items;
-}
-
-fn localAliasesOf(arena: Allocator, sources: *const Sources) Allocator.Error![]const []const Names.LocalAlias {
-    const per_file = try arena.alloc([]const Names.LocalAlias, sources.files.len);
-    for (sources.files, 0..) |*file, i| per_file[i] = try Names.localAliases(arena, &file.ast);
-    return per_file;
 }
 
 fn buildChildren(arena: Allocator, list: []const Item) Allocator.Error![]const []ItemId {
@@ -162,12 +156,12 @@ const Walker = struct {
                 _ = try self.container(ctx, name, owner, node, value, found.members, found.is_struct);
                 return;
             }
-            if (decl.ast.type_node.unwrap() == null and syntax.isAlias(ctx.ast, value)) {
-                var item = base(ctx, .alias, name, node, owner);
-                item.alias_of = value;
-                _ = try self.add(item);
-                return;
-            }
+        }
+        if (syntax.pathInit(ctx.ast, decl)) |value| {
+            var item = base(ctx, .alias, name, node, owner);
+            item.alias_of = value;
+            _ = try self.add(item);
+            return;
         }
         var item = base(ctx, .constant, name, node, owner);
         item.type_expr = decl.ast.type_node.unwrap();

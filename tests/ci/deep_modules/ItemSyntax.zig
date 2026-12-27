@@ -74,8 +74,21 @@ fn purePath(ast: *const Ast, node: Ast.Node.Index) bool {
     };
 }
 
-pub fn isAlias(ast: *const Ast, node: Ast.Node.Index) bool {
-    return purePath(ast, node) or isBuiltinNamed(ast, node, "@This");
+fn isType(ast: *const Ast, expression: Ast.Node.Index) bool {
+    const node = ungroup(ast, expression);
+    return ast.nodeTag(node) == .identifier and std.mem.eql(u8, ast.tokenSlice(ast.nodeMainToken(node)), "type");
+}
+
+pub fn isConst(ast: *const Ast, decl: Ast.full.VarDecl) bool {
+    return ast.tokenTag(decl.ast.mut_token) == .keyword_const;
+}
+
+pub fn pathInit(ast: *const Ast, decl: Ast.full.VarDecl) ?Ast.Node.Index {
+    if (decl.ast.type_node.unwrap()) |annotation| {
+        if (!isConst(ast, decl) or !isType(ast, annotation)) return null;
+    }
+    const value = ungroup(ast, decl.ast.init_node.unwrap() orelse return null);
+    return if (purePath(ast, value) or isBuiltinNamed(ast, value, "@This")) value else null;
 }
 
 pub fn protoNode(ast: *const Ast, decl: Ast.Node.Index) Ast.Node.Index {
@@ -89,8 +102,7 @@ pub fn returnValue(ast: *const Ast, statement: Ast.Node.Index) ?Ast.Node.Index {
 }
 
 pub fn typeReturningContainer(ast: *const Ast, proto: Ast.full.FnProto, body: ?Ast.Node.Index) ?Ast.Node.Index {
-    const return_type = ungroup(ast, proto.ast.return_type.unwrap() orelse return null);
-    if (ast.nodeTag(return_type) != .identifier or !std.mem.eql(u8, ast.tokenSlice(ast.nodeMainToken(return_type)), "type")) return null;
+    if (!isType(ast, proto.ast.return_type.unwrap() orelse return null)) return null;
     var buffer: [2]Ast.Node.Index = undefined;
     const statements = ast.blockStatements(&buffer, body orelse return null) orelse return null;
     for (statements) |statement| {
