@@ -1190,24 +1190,60 @@ test "a live open waits for each lane lock its dead Host's connection still hold
     defer mutex.unlock(std.testing.io);
     try connectLane(&second_follower_connection, name);
     defer mysql_open.closeOwned(&second_follower_connection);
-    try holdLaneBriefly(&second_follower_connection, name, 0);
-    const primary = try openPrimary(name, selector);
+    var dying: DyingHolder = .{ .connection = &second_follower_connection, .name = name, .lane = 0 };
+    try dying.hold();
+    const primary = primary: {
+        const releasing = try std.Thread.spawn(.{}, DyingHolder.releaseToWaiter, .{&dying});
+        defer releasing.join();
+        break :primary try openPrimary(name, selector);
+    };
     defer mysql_open.closeOwned(&primary_connection);
-    try drain(&second_follower_connection, null);
-    try holdLaneBriefly(&second_follower_connection, name, 1);
+    try dying.outcome;
+    dying.lane = 1;
+    try dying.hold();
     try connectLane(&follower_connection, name);
-    _ = try mysql_open.join(&follower_connection, name, 1, &primary.store_id, primary.epoch);
-    mysql_open.closeOwned(&follower_connection);
+    defer mysql_open.closeOwned(&follower_connection);
+    {
+        const releasing = try std.Thread.spawn(.{}, DyingHolder.releaseToWaiter, .{&dying});
+        defer releasing.join();
+        _ = try mysql_open.join(&follower_connection, name, 1, &primary.store_id, primary.epoch);
+    }
+    try dying.outcome;
 }
 
-fn holdLaneBriefly(holder: *wire.Connection, name: []const u8, lane: u8) !void {
-    const w = holder.batch();
-    try w.writeAll("SELECT GET_LOCK(");
-    try mysql_open.lockName(w, name, lane);
-    try w.writeAll(",60);DO SLEEP(0.3);DO RELEASE_ALL_LOCKS()");
-    try holder.sendBatch();
-    while (try holder.next() != .rows_end) {}
-}
+const DyingHolder = struct {
+    connection: *wire.Connection,
+    name: []const u8,
+    lane: u8,
+    outcome: anyerror!void = {},
+
+    fn hold(self: *DyingHolder) !void {
+        try std.testing.expectEqual(@as(u64, 1), try self.lockValue("SELECT GET_LOCK(", ",0)"));
+    }
+
+    fn releaseToWaiter(self: *DyingHolder) void {
+        self.outcome = self.release();
+    }
+
+    fn release(self: *DyingHolder) !void {
+        const started = std.Io.Clock.awake.now(std.testing.io).nanoseconds;
+        while (try self.lockValue("SELECT COUNT(*) FROM performance_schema.metadata_locks WHERE OBJECT_TYPE='USER LEVEL LOCK' AND LOCK_STATUS='PENDING' AND OBJECT_NAME=", "") == 0) {
+            if (std.Io.Clock.awake.now(std.testing.io).nanoseconds - started > 5 * std.time.ns_per_s) return error.LaneLockWaitMissing;
+            try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+        }
+        try std.testing.expectEqual(@as(u64, 1), try self.lockValue("SELECT RELEASE_LOCK(", ")"));
+    }
+
+    fn lockValue(self: *DyingHolder, before: []const u8, after: []const u8) !u64 {
+        var buffer: [512]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buffer);
+        try w.writeAll(before);
+        try mysql_open.lockName(&w, self.name, self.lane);
+        try w.writeAll(after);
+        try self.connection.query(w.buffered());
+        return readU64(self.connection);
+    }
+};
 
 test "L1 L10 live join refuses a busy lane, a wrong store id, a changed epoch and a missing lane row" {
     var tmp = std.testing.tmpDir(.{});

@@ -1462,6 +1462,28 @@ def contended_starters(root, env):
     print("contended starters: delayed ready owner adopted; absent and retired winners preserve typed refusal", flush=True)
 
 
+def abandoned_starter_keeps_the_stop_record(root, env):
+    store = root / "abandoned"
+    store.mkdir(mode=0o700)
+    record = store / "host.stopped"
+    record.write_text("paused by its user")
+    record.chmod(0o600)
+    with open(os.open(store / "host.lock", os.O_RDWR | os.O_CREAT, 0o600), "r+b") as lock:
+        assert os_semantics.try_lock(lock), "a fresh Store's lease was already held"
+        starter = subprocess.Popen(
+            [RUI, "host", "serve", "--store", store, "--set", "providers={}"],
+            env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            start_new_session=True)
+        starter.stdout.close()
+    try:
+        assert starter.wait(timeout=COMMAND_TIMEOUT) != 0
+        assert record.read_text() == "paused by its user"
+        assert status(store, env)["status"] == "unavailable"
+    finally:
+        dispose_all(lambda: stop_process(starter), lambda: forced_crash_cleanup(store))
+    print("abandoned starter: exits without clearing the stop record", flush=True)
+
+
 def multiline_readiness(root, env):
     store = root / "store%0A\r\nname"
     store.mkdir(mode=0o700)
@@ -1566,6 +1588,7 @@ def main():
             return
         if len(sys.argv) == 3 and sys.argv[2] == "contention":
             contended_starters(root, env)
+            abandoned_starter_keeps_the_stop_record(root, env)
             return
         if len(sys.argv) == 3 and sys.argv[2] == "detached-checks":
             detached_settings_checks(root, env)
@@ -1593,6 +1616,7 @@ def main():
         if os_semantics.PROC_FS:
             assert_snapshot_cleanup(root)
         contended_starters(root, env)
+        abandoned_starter_keeps_the_stop_record(root, env)
 
         held_store = root / "held-store"
         held, _ = start_ready_process(

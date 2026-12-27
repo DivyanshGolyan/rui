@@ -1213,6 +1213,7 @@ fn serveOpened(
     const scratch_used = mcp_relist.catalog_storage.budget.used;
     try offerMcpTools(io, allocator, storage, mcp_relist, startup_lifetime.cancellation());
     try storage.validateRetryWaits(limits.retry_waits_ms);
+    try requireReadinessReader(1);
     try lease.clearStopRecord();
     host_endpoint.sweepNeighbors(allocator, endpoint);
 
@@ -1717,6 +1718,21 @@ const ReadinessPath = struct {
         try path.formatPath(writer);
     }
 };
+
+fn requireReadinessReader(fd: std.c.fd_t) !void {
+    var poll = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.OUT, .revents = 0 }};
+    if (try std.posix.poll(&poll, 0) != 0 and poll[0].revents & (std.posix.POLL.ERR | std.posix.POLL.HUP) != 0)
+        return error.HostReadinessOutputUnavailable;
+}
+
+test "a starting Host stops once nobody is left to read its readiness" {
+    var pipe: [2]c_int = undefined;
+    if (std.c.pipe(&pipe) != 0) return error.SystemResources;
+    defer _ = std.c.close(pipe[1]);
+    try requireReadinessReader(pipe[1]);
+    _ = std.c.close(pipe[0]);
+    try std.testing.expectError(error.HostReadinessOutputUnavailable, requireReadinessReader(pipe[1]));
+}
 
 noinline fn writeReadiness(
     paths: *const platform.Paths,
