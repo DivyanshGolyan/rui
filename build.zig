@@ -557,7 +557,7 @@ pub fn build(b: *std.Build) void {
     }
     const host_memory_step = b.step(
         "host-memory",
-        "Fail when an agent waiting on the model costs the Host more than its per-agent memory budget (Linux only; -Drui-under-test=<rui> measures that executable)",
+        "Enforce Host memory limits for waiting agents and the mixed workload on Linux (-Drui-under-test=<rui> selects the executable)",
     );
     if (target.result.os.tag == .linux) {
         const host_memory = b.addSystemCommand(&.{ "python3", "-B" });
