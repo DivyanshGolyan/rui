@@ -305,6 +305,7 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
     if (input == .key_press) {
         const key = input.key_press;
         if (key.matchExact(vaxis.Key.tab, .{}) or key.matchExact(vaxis.Key.tab, .{ .shift = true })) {
+            if (self.panel.choosing()) return self.panel.traverse(ctx, key.mods.shift, @import("app_input.zig").tabNextValue);
             return self.move(ctx, key.mods.shift);
         }
         if (self.activeEditor()) |field| {
@@ -317,13 +318,7 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
                 return ctx.consumeAndRedraw();
             }
         }
-        if (key.matches(vaxis.Key.enter, .{})) {
-            const choosing = self.panel.choosing();
-            const index = self.panel.cursorRow();
-            for (self.panel.targets) |target| {
-                if (target.index == index and target.choice == choosing) break;
-            } else return ctx.consumeEvent();
-        }
+        if (key.matches(vaxis.Key.enter, .{}) and !self.panel.cursorShown()) return ctx.consumeEvent();
     }
     if (input == .mouse and !self.panel.choosing() and input.mouse.button == .left and input.mouse.type == .press and input.mouse.col < Panel.value_column) {
         for (self.panel.targets) |target| {
@@ -1507,10 +1502,12 @@ test "Connection editor Anthropic takes text and paste on opening without enabli
     var fixture: TestBackend = .{ .want = .{ .anthropic = "" } };
     var drive = try TestDriver.init(.anthropic, &fixture);
     defer drive.deinit();
+    try drive.send(.mouse_enter);
+    try drive.send(.mouse_leave);
     try drive.send(.{ .key_press = .{ .codepoint = 'a', .text = "a" } });
     try drive.send(.{ .key_press = .{ .codepoint = vaxis.Key.enter } });
     try drive.paste("bc");
-    try std.testing.expectEqual(@as(usize, 3), drive.editor.source.text().len);
+    try std.testing.expectEqualStrings("abc", drive.editor.source.text());
     try std.testing.expect(!drive.editor.form.submitted);
 }
 
@@ -1590,6 +1587,34 @@ test "Connection draft Test shows each model's format, listing failure and provi
         try std.testing.expectEqual(@as(i16, Panel.value_column + "Anthropic Messages".len + 2), answer.col);
         for (case.format, 0..) |c, col| try std.testing.expectEqualStrings(&.{c}, wide.readCell(@intCast(Panel.value_column + col), @intCast(row)).char.grapheme);
     }
+}
+
+test "Connection editor keeps Enter and Tab on the drawn choice rows" {
+    var backend: TestBackend = .{ .want = undefined };
+    var drive = try TestDriver.init(.add, &backend);
+    defer drive.deinit();
+    const tab: vxfw.Event = .{ .key_press = .{ .codepoint = vaxis.Key.tab } };
+    const previous: vxfw.Event = .{ .key_press = .{ .codepoint = vaxis.Key.tab, .mods = .{ .shift = true } } };
+    const fields = try drive.frame(46, 30);
+    try drive.send(try TestDriver.clickOn(fields, "Authentication"));
+    try drive.send(.{ .key_press = .{ .codepoint = vaxis.Key.enter } });
+    try std.testing.expect(drive.editor.panel.choosing());
+    try drive.send(tab);
+    try std.testing.expectEqual(0, drive.editor.panel.listCursor(@backingInt(Field.authentication)));
+    try drive.send(.{ .key_press = .{ .codepoint = vaxis.Key.down } });
+    try drive.send(previous);
+    try std.testing.expectEqual(1, drive.editor.panel.listCursor(@backingInt(Field.authentication)));
+
+    _ = try drive.frame(46, 30);
+    try drive.send(previous);
+    try drive.send(previous);
+    try drive.key(vaxis.Key.enter);
+    try std.testing.expect(!drive.editor.panel.choosing());
+    try std.testing.expectEqual(Authentication.command, drive.editor.form.authentication);
+    try drive.row("Authentication");
+    try drive.send(tab);
+    try drive.key(vaxis.Key.enter);
+    try std.testing.expectEqual(Authentication.keyless, drive.editor.form.authentication);
 }
 
 test "Connection rule rows validate, scroll and remove through the drawn picker" {
