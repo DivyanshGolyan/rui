@@ -119,8 +119,8 @@ func (d *driver) stream(ctx context.Context, w http.ResponseWriter, id string, s
 	if _, ok := term.(core.Sent); !ok {
 		return
 	}
-	s.writeDone()
-	d.events <- trailerDone{id: id, t: *t}
+	resetErr := s.writeDone()
+	d.events <- trailerDone{id: id, t: *t, resetErr: resetErr}
 }
 
 func (s *replyWriter) dueAt(k int) int64 {
@@ -134,7 +134,7 @@ func (s *replyWriter) dueAt(k int) int64 {
 func (s *replyWriter) writeReply() core.Event {
 	bodyEnd := s.sse.End() + 1
 	for k := 0; k < bodyEnd; {
-		if reason := s.d.waitUntil(s.ctx, s.timer, s.dueAt(k)); reason != "" {
+		if reason := s.waitUntil(s.dueAt(k)); reason != "" {
 			return core.Lost{ResponseID: s.id, Reason: reason}
 		}
 		now := clock.Now()
@@ -151,48 +151,68 @@ func (s *replyWriter) writeReply() core.Event {
 	return core.Sent{ResponseID: s.id, Now: s.prevEnd}
 }
 
-func (s *replyWriter) trailerDeadline() int64 {
+func (s *replyWriter) beginTrailer() bool {
+	t := &s.d.trailers
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	h := s.d.plan.Header
-	deadline := s.recv + h.TurnTimeoutNs
-	if by := s.d.drainBy.Load(); by != 0 && !s.step.History {
-		deadline = min(deadline, by)
-	}
-	return deadline
-}
-
-func (s *replyWriter) writeDone() {
-	if s.sse.End() == s.n-1 {
-		return
-	}
-	deadline := s.trailerDeadline()
-	if s.t.DoneDueNs >= deadline {
-		return
-	}
-	if s.d.waitUntil(s.ctx, s.timer, s.t.DoneDueNs) != "" {
-		if clientCancelled(s.ctx) {
-			s.t.DoneOutcome = "cancelled"
+	by := s.recv + h.TurnTimeoutNs
+	for {
+		if t.by != 0 {
+			by = min(by, t.by)
 		}
-		return
+		if s.t.DoneDueNs >= by {
+			return false
+		}
+		if s.d.stopReason(s.ctx) != "" {
+			if clientCancelled(s.ctx) {
+				s.t.DoneOutcome = "cancelled"
+			}
+			return false
+		}
+		now := clock.Now()
+		if now >= by {
+			return false
+		}
+		if now >= s.t.DoneDueNs {
+			break
+		}
+		if t.by == 0 && h.Mode == "levels" && t.changed == nil {
+			t.changed = make(chan struct{})
+		}
+		changed := t.changed
+		t.mu.Unlock()
+		s.wait(s.t.DoneDueNs-now, changed)
+		t.mu.Lock()
 	}
-	remaining := time.Duration(deadline - clock.Now())
-	if remaining <= 0 {
-		return
+	if err := s.rc.SetWriteDeadline(clock.At(by)); err != nil {
+		s.t.DoneOutcome = "failed"
+		return false
 	}
-	s.flushDone(time.Now().Add(remaining))
+	if t.by == 0 && h.Mode == "levels" {
+		if t.active == nil {
+			t.active = make(map[*http.ResponseController]int64)
+		}
+		t.active[s.rc] = by
+	}
+	return true
 }
 
-func (s *replyWriter) flushDone(deadline time.Time) {
-	if err := s.rc.SetWriteDeadline(deadline); err != nil {
-		s.t.DoneOutcome = "failed"
-		return
+func (s *replyWriter) writeDone() error {
+	if s.sse.End() == s.n-1 || !s.beginTrailer() {
+		return nil
 	}
-	defer s.rc.SetWriteDeadline(time.Time{})
 	if s.write(s.n-1, s.n) != "" {
 		s.t.DoneOutcome = "failed"
-		return
+	} else {
+		s.t.DoneOutcome = "flushed"
+		s.t.DoneFlushedNs = s.prevEnd
 	}
-	s.t.DoneOutcome = "flushed"
-	s.t.DoneFlushedNs = s.prevEnd
+	t := &s.d.trailers
+	t.mu.Lock()
+	delete(t.active, s.rc)
+	t.mu.Unlock()
+	return s.rc.SetWriteDeadline(time.Time{})
 }
 
 func (s *replyWriter) write(lo, hi int) string {
@@ -237,21 +257,26 @@ func (s *replyWriter) write(lo, hi int) string {
 	return ""
 }
 
-func (d *driver) waitUntil(ctx context.Context, timer *time.Timer, at int64) string {
-	if reason := d.stopReason(ctx); reason != "" {
+func (s *replyWriter) waitUntil(at int64) string {
+	if reason := s.d.stopReason(s.ctx); reason != "" {
 		return reason
 	}
 	if wait := at - clock.Now(); wait > 0 {
-		timer.Reset(time.Duration(wait))
-		select {
-		case <-timer.C:
-		case <-ctx.Done():
-			timer.Stop()
-		case <-d.stop:
-			timer.Stop()
-		}
+		s.wait(wait, nil)
 	}
-	return d.stopReason(ctx)
+	return s.d.stopReason(s.ctx)
+}
+
+func (s *replyWriter) wait(ns int64, changed <-chan struct{}) {
+	s.timer.Reset(time.Duration(ns))
+	select {
+	case <-s.timer.C:
+		return
+	case <-s.ctx.Done():
+	case <-s.d.stop:
+	case <-changed:
+	}
+	s.timer.Stop()
 }
 
 func clientCancelled(ctx context.Context) bool {

@@ -40,8 +40,9 @@ type (
 		ev         core.Event
 	}
 	trailerDone struct {
-		id string
-		t  timing
+		id       string
+		t        timing
+		resetErr error
 	}
 	settledEvent struct {
 		s users.Settlement
@@ -87,7 +88,7 @@ type driver struct {
 	auxCount map[string]int
 	auxIDs   atomic.Int64
 	detail   func() string
-	drainBy  atomic.Int64
+	trailers trailerDeadlines
 
 	drainedNs, startNs, beginNs, endNs int64
 }
@@ -196,6 +197,9 @@ func (d *driver) handle(e any) {
 	case trailerDone:
 		d.byID[e.id].timing = e.t
 		d.pending--
+		if e.resetErr != nil {
+			d.fail(failure{Phase: "serve", ResponseID: e.id, Reason: "reset trailer write deadline: " + e.resetErr.Error()})
+		}
 	case userDone:
 		d.pending--
 		e.row.ReadyNs = e.o.ReadyNs
@@ -371,8 +375,34 @@ func (d *driver) start() {
 	d.apply(effs, nil)
 }
 
+type trailerDeadlines struct {
+	mu      sync.Mutex
+	by      int64
+	changed chan struct{}
+	active  map[*http.ResponseController]int64
+}
+
 func (d *driver) drainAfter(end int64) {
-	d.drainBy.Store(end + d.plan.Header.DrainNs)
+	t := &d.trailers
+	t.mu.Lock()
+	t.by = end + d.plan.Header.DrainNs
+	if t.changed != nil {
+		close(t.changed)
+		t.changed = nil
+	}
+	var errs []error
+	for rc, requestBy := range t.active {
+		if t.by < requestBy {
+			if err := rc.SetWriteDeadline(clock.At(t.by)); err != nil {
+				errs = append(errs, err)
+			}
+		}
+	}
+	t.active = nil
+	t.mu.Unlock()
+	if err := errors.Join(errs...); err != nil {
+		d.fail(failure{Phase: "serve", Reason: "shorten trailer write deadline: " + err.Error()})
+	}
 }
 
 func (d *driver) tick() {
