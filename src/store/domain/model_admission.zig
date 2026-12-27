@@ -1603,10 +1603,10 @@ const inserted_effort = operation_effort.Derived("selected_revision", "batch.pos
 const insert_operation = rsql.Write(.{
     .loop_debt = true,
     .sql = "INSERT INTO model_call(operation_id,turn_id,session_ref,settings_revision,input_cutoff," ++
-        "admission_position,purpose,compaction_trigger,output_reservation,reasoning_effort,history_floor,history_level,history_dropped,attempt_ordinal,retry_due_at_ms,attempt_at,tool_set_id,context_window,output_limit,effort_source_revision,previous_reasoning_effort,effort_update,previous_effort_override,import_ordinal,starting_effort) " ++
+        "admission_position,purpose,compaction_trigger,output_reservation,reasoning_effort,history_floor,history_level,history_dropped,attempt_ordinal,retry_due_at_ms,attempt_at,tool_set_id,context_window,output_limit,previous_reasoning_effort,effort_update,previous_effort_override,import_ordinal,starting_effort) " ++
         "SELECT batch.operation_id,batch.turn_id,batch.session,batch.revision,batch.cutoff,batch.position,batch.compaction,batch.compaction_trigger,batch.output_reservation,batch.reasoning_effort,batch.history_floor,batch.history_level,batch.history_dropped,1,NULL,@now,batch.tool_set_id," ++
         "batch.context_window,batch.output_limit," ++
-        inserted_effort.source_revision ++ "," ++ inserted_effort.previous ++ "," ++ inserted_effort.openingUpdate("batch.import_ordinal", "selected_state.context_base_operation") ++ "," ++ inserted_effort.override ++ ",batch.import_ordinal," ++
+        inserted_effort.previous ++ "," ++ inserted_effort.openingUpdate("batch.import_ordinal", "selected_state.context_base_operation") ++ "," ++ inserted_effort.override ++ ",batch.import_ordinal," ++
         inserted_effort.starting ++ " " ++
         "FROM @rows(?1) batch JOIN session_revision selected_revision ON selected_revision.session_ref=batch.session AND selected_revision.revision=batch.revision " ++
         "JOIN session_state selected_state ON selected_state.session_ref=selected_revision.session_ref",
@@ -1634,8 +1634,8 @@ const insert_operation = rsql.Write(.{
 
 const insert_known_operation = rsql.Write(.{
     .sql = "INSERT INTO model_call(operation_id,turn_id,session_ref,settings_revision,input_cutoff," ++
-        "admission_position,purpose,compaction_trigger,output_reservation,reasoning_effort,history_floor,history_level,history_dropped,attempt_ordinal,retry_due_at_ms,attempt_at,tool_set_id,context_window,output_limit,effort_source_revision,previous_reasoning_effort,effort_update,previous_effort_override,import_ordinal,starting_effort) " ++
-        "SELECT batch.operation_id,batch.turn_id,batch.session,batch.revision,batch.cutoff,batch.position,batch.compaction,batch.compaction_trigger,batch.output_reservation,batch.reasoning_effort,batch.history_floor,batch.history_level,batch.history_dropped,1,NULL,@now,batch.tool_set_id,batch.context_window,batch.output_limit,batch.effort_source_revision,batch.previous_reasoning_effort,batch.effort_update,batch.previous_effort_override,batch.import_ordinal,batch.starting_effort FROM @rows(?1) batch",
+        "admission_position,purpose,compaction_trigger,output_reservation,reasoning_effort,history_floor,history_level,history_dropped,attempt_ordinal,retry_due_at_ms,attempt_at,tool_set_id,context_window,output_limit,previous_reasoning_effort,effort_update,previous_effort_override,import_ordinal,starting_effort) " ++
+        "SELECT batch.operation_id,batch.turn_id,batch.session,batch.revision,batch.cutoff,batch.position,batch.compaction,batch.compaction_trigger,batch.output_reservation,batch.reasoning_effort,batch.history_floor,batch.history_level,batch.history_dropped,1,NULL,@now,batch.tool_set_id,batch.context_window,batch.output_limit,batch.previous_reasoning_effort,batch.effort_update,batch.previous_effort_override,batch.import_ordinal,batch.starting_effort FROM @rows(?1) batch",
     .Args = rsql.RowList(struct {
         operation_id: u64,
         turn_id: u64,
@@ -1653,7 +1653,6 @@ const insert_known_operation = rsql.Write(.{
         tool_set_id: u64,
         context_window: u64,
         output_limit: u32,
-        effort_source_revision: u64,
         previous_reasoning_effort: ?model_capability.ReasoningEffort,
         effort_update: bool,
         previous_effort_override: ?model_capability.ReasoningEffort,
@@ -2024,7 +2023,6 @@ fn queueOpen(r: *OpeningWrites, opening: *const Opening, positions: *store_acces
                 .tool_set_id = values.tool_set_id,
                 .context_window = values.limits.context_window,
                 .output_limit = values.limits.output_limit,
-                .effort_source_revision = known.revision,
                 .previous_reasoning_effort = known.columns.previous,
                 .effort_update = known.columns.update,
                 .previous_effort_override = known.columns.override,

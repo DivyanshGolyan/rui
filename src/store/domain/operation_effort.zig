@@ -90,7 +90,6 @@ pub fn Derived(comptime revision: []const u8, comptime boundary: []const u8, com
     return struct {
         const first = onBindingSql("first", session, request);
         pub const starting = "CASE WHEN EXISTS(SELECT 1" ++ first ++ ") THEN (SELECT first.reasoning_effort" ++ first ++ first_order ++ ") ELSE " ++ effort ++ " END";
-        pub const source_revision = choiceRevisionSql(revision);
         pub const previous = previousSql(session, boundary, request);
         pub const override = previousOverrideSql(session, boundary, request);
         pub const update = updateSql(compaction_writer.newestBaseSql(session, boundary));
