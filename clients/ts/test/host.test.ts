@@ -592,6 +592,49 @@ test("a replacement's first Store fence on inherited stdout settles pending call
 	assert.equal(await failureOf(info(rui)), failure);
 });
 
+for (const [code, restarting] of [["store_locked", true], ["settings_invalid", false]] as const) {
+	test(`an exit listener can close without replacing a ${code} startup failure`, { timeout: 10_000 }, async (t) => {
+		const { rui, writer, observed } = await exitWithInheritedOutput(t, "before readiness");
+		const launches = observeChildren(t);
+		const pending = failureOf(info(rui));
+		const closed = new Promise<void>((resolve) => rui.once("exit", () => resolve(rui.close())));
+		writer.end(JSON.stringify({ rui_start_error: { code, message: "startup refused" } }));
+		await closed;
+		t.mock.timers.tick(30_000);
+		assert.equal(launches.length, 0);
+		assert.deepEqual(observed, ["stdout closed", { code: 7, signal: null, restarting }]);
+		const failure = await pending;
+		assert.ok(failure instanceof RuiUnavailableError);
+		assert.ok(failure.cause instanceof RuiStartError);
+		assert.equal(failure.cause.code, code);
+	});
+}
+
+test("a replacement process error preserves the cause and still reports the child's exit", { timeout: 10_000 }, async (t) => {
+	const children = observeChildren(t);
+	const { rui, receipt, close } = await openScripted([], [{ kind: "hold_ready" }]);
+	t.after(close);
+	assert.ok(rui.pid);
+	const first = once(rui, "exit");
+	process.kill(rui.pid, "SIGKILL");
+	await first;
+	const pending = failureOf(info(rui));
+	await receipt("ready", "held", t.signal);
+	const replacement = children[1];
+	assert.ok(replacement?.pid);
+	t.after(() => { if (replacement.exitCode === null && replacement.signalCode === null) replacement.kill("SIGKILL"); });
+	const exits: ExitEvent[] = [];
+	rui.on("exit", (event) => exits.push(event));
+	const cause = new Error("child process operation failed");
+	replacement.emit("error", cause);
+	const failure = await pending;
+	assert.ok(failure instanceof RuiUnavailableError);
+	assert.ok(failure.cause instanceof RuiUnavailableError);
+	assert.equal(failure.cause.cause, cause);
+	assert.equal(replacement.signalCode, "SIGKILL");
+	assert.deepEqual(exits, [{ code: null, signal: "SIGKILL", restarting: true }]);
+});
+
 test("close from a launch observer joins the replacement even before spawn returns", { timeout: 10_000 }, async (t) => {
 	const { rui, close } = await openScripted([], []);
 	t.after(close);
