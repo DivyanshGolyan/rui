@@ -313,13 +313,17 @@ def configured_shards(environ, override=None):
     return count
 
 
-def launch_limits(timeout, shard_count, environ):
+def process_timeout(timeout):
     try:
         timeout = float(timeout)
     except ValueError:
-        raise argparse.ArgumentTypeError(f"argument --timeout: invalid float value: {timeout!r}") from None
+        raise argparse.ArgumentTypeError(f"invalid float value: {timeout!r}") from None
     if not math.isfinite(timeout) or timeout <= 0:
         raise argparse.ArgumentTypeError("timeout must be finite and positive")
+    return timeout
+
+
+def launch_limits(timeout, shard_count, environ):
     test_timeout = environ.get("RUI_UNIT_TEST_TIMEOUT")
     return Limits(timeout, duration(test_timeout) if test_timeout else None, configured_shards(environ, shard_count))
 
@@ -468,11 +472,21 @@ def select_workspace(mode, environ, hosted, scratch=RAM_SCRATCH):
     return None
 
 
-def run(binary, arguments, timeout, mode, environ, output=None, *, scratch=None, shard_count=None):
-    proof = None
+def begin_launch(mode, environ):
     if mode == "run" and (record := environ.get(live_engines.MYSQL_RECORD)):
         proof = Path(live_engines.accepted(record))
         proof.unlink(missing_ok=True)
+        return proof
+    return None
+
+
+def run(binary, arguments, timeout, mode, environ, output=None, *, scratch=None, shard_count=None):
+    proof = begin_launch(mode, environ)
+    return launch(binary, arguments, process_timeout(timeout), mode, environ, output,
+                  proof=proof, scratch=scratch, shard_count=shard_count)
+
+
+def launch(binary, arguments, timeout, mode, environ, output, *, proof, scratch=None, shard_count=None):
     limits = launch_limits(timeout, shard_count, environ)
     if scratch is None:
         scratch = select_workspace(mode, environ, environ.get("RUNNER_ENVIRONMENT") == "github-hosted")
@@ -499,24 +513,49 @@ def run(binary, arguments, timeout, mode, environ, output=None, *, scratch=None,
     return status
 
 
-def main(argv=None, *, mysql_only=None, shard_count=None):
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+def command_parser(*, validate):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+                                     exit_on_error=validate)
     parser.add_argument("mode", choices=("run", "native", "aggregate", "measure"))
     parser.add_argument("binary")
-    parser.add_argument("--timeout", default=1800)
+    parser.add_argument("--timeout", type=process_timeout if validate else None, default=1800)
     parser.add_argument("--output", default="tests/ci/unit_test_times.json")
-    args, arguments = parser.parse_known_args(argv)
-    if args.mode == "measure" and "mysql" not in os.environ.get(live_engines.REQUIRE, "").split(","):
-        parser.error("measurement requires live MySQL in RUI_TEST_REQUIRE_ENGINES")
+    return parser
+
+
+def identify_command(argv):
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("mode", nargs="?")
+    parser.add_argument("binary", nargs="?")
+    parser.add_argument("--timeout", "--output", nargs="?")
+    parser.add_argument("-h", "--help", nargs="?", const=True)
+    command, _ = parser.parse_known_args(argv)
+    if command.help is not None:
+        try:
+            command_parser(validate=False).parse_known_args(argv)
+        except argparse.ArgumentError as error:
+            return command, error
+    return command, None
+
+
+def main(argv=None, *, mysql_only=None, shard_count=None):
+    argv = sys.argv[1:] if argv is None else list(argv)
+    command, syntax_error = identify_command(argv)
+    parser = command_parser(validate=True)
     environ = os.environ
-    if args.mode == "run" and mysql_only and environ.get(live_engines.MYSQL_SOCKET):
-        environ = dict(environ, **{MYSQL_ONLY: mysql_only})
     try:
-        return run(args.binary, arguments, args.timeout, args.mode, environ, args.output, shard_count=shard_count)
-    except argparse.ArgumentTypeError as error:
-        parser.error(str(error))
+        proof = begin_launch(command.mode, environ) if command.binary is not None else None
+        if syntax_error:
+            parser.error(str(syntax_error))
+        args, arguments = parser.parse_known_args(argv)
+        if args.mode == "measure" and "mysql" not in environ.get(live_engines.REQUIRE, "").split(","):
+            parser.error("measurement requires live MySQL in RUI_TEST_REQUIRE_ENGINES")
+        if args.mode == "run" and mysql_only and environ.get(live_engines.MYSQL_SOCKET):
+            environ = dict(environ, **{MYSQL_ONLY: mysql_only})
+        return launch(args.binary, arguments, args.timeout, args.mode, environ, args.output,
+                      proof=proof, shard_count=shard_count)
     except (OSError, ValueError) as error:
-        print(f"unit root gate failed: {Path(args.binary).name}: {error}", file=sys.stderr)
+        print(f"unit root gate failed: {Path(command.binary).name}: {error}", file=sys.stderr)
         return 1
 
 
