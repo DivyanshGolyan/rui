@@ -5,6 +5,7 @@ from contextlib import contextmanager
 import json
 import os
 import secrets
+import socket
 import ssl
 import subprocess
 import tempfile
@@ -58,12 +59,20 @@ class Relay:
         except Exception as error:
             raise RuntimeError(f"the MySQL relay could not listen on {self.listen}") from error
 
+    def _record_failure(self, error):
+        if self.failure is None:
+            self.failure = error
+        elif self.failure is not error:
+            self.failure.add_note(host_process.cleanup_failure(error))
+            for note in getattr(error, "__notes__", ()):
+                self.failure.add_note(note)
+
     def _run(self):
         try:
             asyncio.run(self._listen())
         except BaseException as error:
             if self.ready.done():
-                self.failure = error
+                self._record_failure(error)
             else:
                 self.ready.set_exception(error)
 
@@ -92,42 +101,63 @@ class Relay:
         with self.lock:
             return list(self.queries[start:])
 
+    def _abort(self, writer):
+        transport = writer.transport
+        if writer.is_closing() and not transport.get_write_buffer_size():
+            return
+
+        def unblock():
+            if transport.get_write_buffer_size():
+                writer.get_extra_info("socket").shutdown(socket.SHUT_RDWR)
+
+        try:
+            transport.abort()
+        except BaseException as error:
+            host_process.dispose_all(unblock, writer.close)
+            self._record_failure(error)
+
     async def _serve(self, client_reader, client_writer):
+        buffer = b""
+
+        def observe(data):
+            nonlocal buffer
+            buffer += data
+            while len(buffer) >= 4:
+                length = int.from_bytes(buffer[:3], "little")
+                if len(buffer) < 4 + length:
+                    break
+                sequence, payload = buffer[3], buffer[4:4 + length]
+                buffer = buffer[4 + length:]
+                if sequence == 0 and payload[:1] == b"\x03":
+                    with self.lock:
+                        self.queries.append(payload[1:].decode("utf-8", "replace"))
+
+        async def forward(reader, writer, inspect=None):
+            while data := await reader.read(65536):
+                if inspect is not None:
+                    inspect(data)
+                writer.write(data)
+                await writer.drain()
+            writer.close()
+
+        writers = [client_writer]
         try:
-            server_reader, server_writer = await os_semantics.open_unix_connection(self.upstream)
-        except BaseException:
-            host_process.dispose_all(client_writer.close)
-            raise
-
-        async def upstream():
-            buffer = b""
-            while data := await client_reader.read(65536):
-                buffer += data
-                while len(buffer) >= 4:
-                    length = int.from_bytes(buffer[:3], "little")
-                    if len(buffer) < 4 + length:
-                        break
-                    sequence, payload = buffer[3], buffer[4:4 + length]
-                    buffer = buffer[4 + length:]
-                    if sequence == 0 and payload[:1] == b"\x03":
-                        with self.lock:
-                            self.queries.append(payload[1:].decode("utf-8", "replace"))
-                server_writer.write(data)
-                await server_writer.drain()
-            server_writer.close()
-            await server_writer.wait_closed()
-
-        async def downstream():
-            while data := await server_reader.read(65536):
-                client_writer.write(data)
-                await client_writer.drain()
-            client_writer.close()
-            await client_writer.wait_closed()
-
-        try:
-            await asyncio.gather(upstream(), downstream(), return_exceptions=True)
+            async with asyncio.TaskGroup() as directions:
+                server_reader, server_writer = await os_semantics.open_unix_connection(self.upstream)
+                writers.append(server_writer)
+                directions.create_task(forward(client_reader, server_writer, observe))
+                directions.create_task(forward(server_reader, client_writer))
+            for writer in writers:
+                try:
+                    await writer.wait_closed()
+                except Exception as error:
+                    self._record_failure(error)
+        except BaseExceptionGroup as failures:
+            for error in failures.exceptions:
+                self._record_failure(error)
         finally:
-            host_process.dispose_all(server_writer.transport.abort, client_writer.transport.abort)
+            for writer in writers:
+                self._abort(writer)
 
 
 def statements(text):
@@ -257,6 +287,7 @@ def round_trip_fixture(rui, admin, socket, password, *, parent=None, exit_timeou
         tls.set_alpn_protocols(["h2"])
         endpoint = h2_fixture.Endpoint(tls, 1, sse=True)
         disposals.append(endpoint.retire)
+        endpoint.daemon_threads = False
         endpoint.start()
         relay = Relay(str(root / "relay.sock"), socket)
         disposals.append(relay.close)

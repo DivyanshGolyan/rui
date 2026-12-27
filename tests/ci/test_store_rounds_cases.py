@@ -61,6 +61,13 @@ class IdleRoundTripsTest(unittest.TestCase):
                 idle_round_trips(lambda: 0, Clock(*wakeups))
 
 
+def back_up_writer(writer):
+    sock = writer.get_extra_info("socket")
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+    writer.write(b"x" * (1024 * 1024))
+    return writer, writer.transport.get_write_buffer_size()
+
+
 class RelayLifetimeTest(unittest.TestCase):
     def setUp(self):
         self.root = self.enterContext(host_process.short_interface_directory())
@@ -83,10 +90,7 @@ class RelayLifetimeTest(unittest.TestCase):
 
         class BackedUpRelay(rounds.Relay):
             async def _serve(self, reader, writer):
-                sock = writer.get_extra_info("socket")
-                sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
-                writer.write(b"x" * (1024 * 1024))
-                pending.set_result((writer, writer.transport.get_write_buffer_size()))
+                pending.set_result(back_up_writer(writer))
                 await super()._serve(reader, writer)
 
         relay = BackedUpRelay(str(self.root / 'relay'), str(self.root / 'server'))
@@ -120,14 +124,13 @@ class RelayLifetimeTest(unittest.TestCase):
         self.assertIs(raised.exception, failure)
 
     def test_completed_and_cancelled_handlers_both_report_failed_shutdown(self):
-        flushed = Future()
+        flushed, pending = Future(), Future()
         flush_error = OSError('wait for close failed')
         abort_error = OSError('abort failed')
 
         class FailedShutdown(rounds.Relay):
             async def _serve(self, reader, writer):
                 wait_closed = writer.wait_closed
-                abort = writer.transport.abort
 
                 async def failed_wait():
                     await wait_closed()
@@ -135,13 +138,13 @@ class RelayLifetimeTest(unittest.TestCase):
                     raise flush_error
 
                 def failed_abort():
-                    abort()
                     raise abort_error
 
                 if not flushed.done():
                     writer.wait_closed = failed_wait
                 else:
                     writer.transport.abort = failed_abort
+                    pending.set_result(back_up_writer(writer))
                 await super()._serve(reader, writer)
 
         relay = FailedShutdown(str(self.root / 'relay'), str(self.root / 'server'))
@@ -154,6 +157,9 @@ class RelayLifetimeTest(unittest.TestCase):
             peer.connect(relay.listen)
             upstream = self.enterContext(self.listener.accept()[0])
             upstream.settimeout(5)
+            writer, queued = pending.result(timeout=5)
+            self.assertGreater(queued, 0)
+            sock = writer.get_extra_info("socket")
             peer.sendall(b'x')
             self.assertEqual(upstream.recv(1), b'x')
         finally:
@@ -161,6 +167,7 @@ class RelayLifetimeTest(unittest.TestCase):
                 relay.close()
         self.assertIs(raised.exception, flush_error)
         self.assertIn(str(abort_error), ' '.join(raised.exception.__notes__))
+        self.assertEqual(sock.fileno(), -1)
 
 
 ADMIN = """
