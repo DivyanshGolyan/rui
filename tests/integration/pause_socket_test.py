@@ -1,4 +1,6 @@
 import json
+import os
+import select
 import socket
 import subprocess
 import sys
@@ -27,10 +29,10 @@ class ObservedSocket:
         return getattr(self.sock, name)
 
 
-class SocketTest(unittest.TestCase):
-    def setUp(self):
+class Fixture(unittest.TestCase):
+    def launch(self, stdin=subprocess.PIPE):
         parent, child = socket.socketpair()
-        self.process = subprocess.Popen([BINARY, str(child.fileno())], pass_fds=(child.fileno(),), stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.process = subprocess.Popen([BINARY, str(child.fileno())], pass_fds=(child.fileno(),), stdin=stdin, stdout=subprocess.PIPE)
         child.close()
         self.socket = ObservedSocket(parent)
         self.client = PauseClient(self.socket, self.process)
@@ -44,6 +46,75 @@ class SocketTest(unittest.TestCase):
             self.process.kill()
             self.process.communicate()
 
+    def expect_byte(self, expected):
+        output = self.process.stdout
+        self.assertTrue(select.select([output], [], [], 5)[0], f"missing {expected!r}")
+        self.assertEqual(os.read(output.fileno(), 1), expected)
+
+    def arrive(self, action):
+        self.process.stdin.write(bytes([action]))
+        self.process.stdin.flush()
+        self.expect_byte(b"A")
+
+
+class InputTest(Fixture):
+    def test_unreadable_input_is_not_clean_eof(self):
+        with open(os.devnull, "wb") as write_only:
+            self.launch(stdin=write_only)
+        self.client.start()
+        self.assertEqual(self.client.wait_child_exit(timeout=5)["returncode"], 1)
+
+
+class SocketTest(Fixture):
+    def setUp(self):
+        self.launch()
+
+    def test_driver_observes_and_releases_each_blocking_arrival(self):
+        self.client.arm(POINT)
+        self.client.start()
+        for occurrence in (1, 2):
+            self.arrive(255)
+            arrival = self.client.wait(POINT, {"action": 255})
+            self.assertEqual(arrival["occurrence"], occurrence)
+            self.client.release(arrival["id"])
+            self.expect_byte(b"R")
+
+    def test_unarmed_blocking_action_leaves_the_next_command_runnable(self):
+        self.client.arm(POINT, {"action": 0})
+        self.client.start()
+        self.process.stdin.write(b"\xff")
+        self.arrive(0)
+        arrival = self.client.wait(POINT, {"action": 0})
+        self.client.release(arrival["id"])
+        self.expect_byte(b"R")
+
+    def test_closed_before_registration_fails_without_reporting_a_parked_closure(self):
+        self.client.arm(POINT)
+        self.client.start()
+        self.arrive(1)
+        self.client.close()
+        self.expect_byte(b"R")
+        self.process.stdin.write(b"\xff")
+        self.process.stdin.flush()
+        self.assertEqual(self.client.wait_child_exit(timeout=5)["returncode"], 1)
+        self.assertEqual(self.process.stdout.read(), b"")
+
+    def test_failed_arrival_aborts_without_waiting_for_release(self):
+        self.client.arm(POINT)
+        self.client.start()
+        self.process.stdout.close()
+        self.process.stdin.write(b"\xff")
+        self.process.stdin.flush()
+        self.assertEqual(self.client.wait_child_exit(timeout=5)["returncode"], 1)
+
+    def test_failed_wake_interrupts_the_input_wait(self):
+        self.client.arm(POINT)
+        self.client.start()
+        self.arrive(1)
+        self.process.stdout.close()
+        self.client.close()
+        self.assertEqual(self.client.wait_child_exit(timeout=5)["returncode"], 1)
+
     def test_pau_8_arm_ack_then_repeated_arrivals(self):
         self.client.arm(POINT)
         with self.assertRaisesRegex(PauseError, "AlreadyArmed"):
@@ -52,14 +123,12 @@ class SocketTest(unittest.TestCase):
         with self.assertRaisesRegex(PauseError, "AlreadyStarted"):
             self.client.arm(POINT)
         for number in (1, 2):
-            self.process.stdin.write(bytes([number]))
-            self.process.stdin.flush()
-            self.assertEqual(self.process.stdout.read(1), b"A")
+            self.arrive(number)
             arrival = self.client.wait(POINT, {"action": number})
             self.assertEqual(arrival["occurrence"], number)
             self.assertEqual(arrival["context"]["action"], number)
             self.client.release(arrival["id"])
-            self.assertEqual(self.process.stdout.read(1), b"R")
+            self.expect_byte(b"R")
 
     def test_pau_9_wait_does_not_block_other_requests(self):
         self.client.arm(POINT)
@@ -70,29 +139,23 @@ class SocketTest(unittest.TestCase):
         self.assertTrue(self.socket.wait_sent.wait(5))
         with self.assertRaisesRegex(PauseError, "UnknownArrival"):
             self.client.release(999)
-        self.process.stdin.write(b"\x05")
-        self.process.stdin.flush()
-        self.assertEqual(self.process.stdout.read(1), b"A")
+        self.arrive(5)
         thread.join(timeout=5)
         self.assertFalse(thread.is_alive())
         self.client.release(result[0]["id"])
-        self.assertEqual(self.process.stdout.read(1), b"R")
+        self.expect_byte(b"R")
 
     def test_pau_10_eof_closes_owner_and_releases_worker(self):
         self.client.arm(POINT)
         self.client.start()
-        self.process.stdin.write(b"\xff")
-        self.process.stdin.flush()
-        self.assertEqual(self.process.stdout.read(1), b"A")
+        self.arrive(255)
         self.client.close()
-        self.assertEqual(self.process.stdout.read(1), b"C")
+        self.expect_byte(b"C")
 
     def test_pau_11_child_death_while_parked_reports_status(self):
         self.client.arm(POINT)
         self.client.start()
-        self.process.stdin.write(b"\xff")
-        self.process.stdin.flush()
-        self.assertEqual(self.process.stdout.read(1), b"A")
+        self.arrive(255)
         self.process.kill()
         self.assertEqual(self.client.wait_child_exit(timeout=5), {"event": "child_exit", "pid": self.process.pid, "returncode": -9})
         with self.assertRaises(ChildExited) as raised:
