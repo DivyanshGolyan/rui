@@ -9377,6 +9377,30 @@ test "a home with only future retries reserves no admission credit until one is 
     _ = unit.completion();
 }
 
+test "a current dispatch pass keeps older continuations ahead of new lower operation ids" {
+    const mapped = try pages.Mapped(LaunchHost).map();
+    defer mapped.unmap();
+    const host = mapped.value;
+    try host.init(1, false);
+    defer host.deinit();
+    const home = &host.owners[0];
+    try LaunchHost.recoverAndSurvey(&home.link.unit);
+    const lane = home.link.unit.lane;
+    const ready = &lane.ready.set;
+    const gpa = std.testing.allocator;
+    try ready.apply(gpa, "before".*, .{ .provider = 0, .continuation = 90 });
+    var native: NativeTurn = .{ .run = &host.fixture.run, .workspace = host.fixture.work.value, .reactor = null, .hosted = undefined, .measurement = undefined, .attempts = undefined };
+    try std.testing.expect(lane.current());
+    try std.testing.expect(!try home.startClass(&native, .survey));
+    try ready.apply(gpa, "after1".*, .{ .provider = 0, .continuation = 20 });
+    try ready.apply(gpa, "after2".*, .{ .provider = 0, .continuation = 10 });
+    try ready.apply(gpa, "before".*, .{ .provider = 0, .continuation = 90 });
+    var picks: [3]@import("ready_set.zig").Pick = undefined;
+    const selected = ready.oldestModels(.continuation, .full, &picks);
+    try std.testing.expectEqual(3, selected.len);
+    for (selected, [_]u64{ 90, 10, 20 }) |pick, key| try std.testing.expectEqual(key, pick.key);
+}
+
 test "launch arbitration leaves two deferred models linked while a third home launches" {
     const mapped = try pages.Mapped(LaunchHost).map();
     defer mapped.unmap();
