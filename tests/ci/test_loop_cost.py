@@ -2,6 +2,7 @@ import contextlib
 import errno
 import json
 import os
+import re
 import ssl
 import subprocess
 import sys
@@ -135,6 +136,27 @@ class CostTest(unittest.TestCase):
         report = loop_cost.compare([run(off_list={"statements": 0, "cpu_ms": 0})], [head])
         self.assertEqual(report.regressed, ["loop_ms_per_call", "off_list_statements_per_call"])
         self.assertTrue(any(line.startswith("off_list_statements_per_call") and "0.51" in line for line in report.lines))
+
+    def test_compare_separates_wide_and_missing_values_under_their_headings(self):
+        def sample(count):
+            off_list = None if count is None else {"statements": count, "cpu_ms": 0}
+            return run(calls=24000, off_list=off_list)
+
+        def column_ends(line):
+            return [field.end() for field in re.finditer(r"\S+", line)][1:4]
+
+        for base, head, expected in ((1, 2, ["4.16667e-05", "8.33333e-05", "+100.0%"]),
+                                     (24, 264, ["0.001", "0.011", "+1000.0%"]),
+                                     (None, 2, ["n/a", "8.33333e-05", "n/a"]),
+                                     (1, None, ["4.16667e-05", "n/a", "n/a"]),
+                                     (24, 36, ["0.001", "0.0015", "+50.0%"])):
+            with self.subTest(base=base, head=head):
+                lines = loop_cost.compare([sample(base)], [sample(head)]).lines
+                row = next(line for line in lines if line.startswith("off_list_statements_per_call"))
+                self.assertEqual(row.split()[1:4], expected)
+                self.assertEqual(lines[1].split(), ["measure", "base", "head", "change"])
+                for line in lines[2:]:
+                    self.assertEqual(column_ends(line), column_ends(lines[1]), line)
 
     def test_compare_shows_the_target_beside_its_measures(self):
         lines = loop_cost.compare([run()], [run()]).lines
