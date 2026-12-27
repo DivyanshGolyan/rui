@@ -68,8 +68,8 @@ class SettlementTest(unittest.TestCase):
 
     def test_only_a_persistent_agent_rejects_the_next_submit_after_stream_failure(self):
         for mode in ('fx', 'persistent', 'resume'):
-            for text, reason in [('empty', None), ('string', 'out of tokens'), ('null', None),
-                                 ('normal', 'model unavailable')]:
+            for text, reason in [('empty', None), ('blank', None), ('null', None),
+                                 ('string', 'out of tokens'), ('normal', 'model unavailable')]:
                 with self.subTest(mode=mode, text=text):
                     self.check_turn(mode, text, 'failed', reason=reason,
                                     follow='error' if mode == 'persistent' else 'done')
@@ -79,10 +79,16 @@ class SettlementTest(unittest.TestCase):
             with self.subTest(text=text):
                 self.check_turn('fx', text, status)
 
+    def test_claude_error_result_preserves_nonblank_text_and_allows_the_next_turn(self):
+        useful = '  model unavailable\n'
+        for mode in ('persistent', 'resume'):
+            for detail, reason in [('', 'is_error'), (' \t\n', 'is_error'), (useful, useful)]:
+                with self.subTest(mode=mode, detail=detail):
+                    self.check_turn(mode, 'failed-result:' + detail, 'failed', reason=reason)
+
     def test_claude_turn_outcome_and_stream_end_are_independent(self):
         for mode in ('persistent', 'resume'):
-            for text, status in [('success', 'done'), ('failed-result', 'failed'),
-                                 ('missing', 'failed'), ('late', 'done')]:
+            for text, status in [('success', 'done'), ('missing', 'failed'), ('late', 'done')]:
                 with self.subTest(mode=mode, text=text):
                     ended = text in ('missing', 'late') and mode == 'persistent'
                     self.check_turn(mode, text, status, follow='error' if ended else 'done')

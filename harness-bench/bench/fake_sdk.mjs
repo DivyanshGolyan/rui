@@ -11,6 +11,7 @@ registerHooks({
 
 function reject(text) {
   if (text === 'empty') throw new Error('');
+  if (text === 'blank') throw new Error(' \t\n');
   if (text === 'string') throw 'out of tokens';
   if (text === 'null') throw null;
   if (text === 'normal') throw new Error('model unavailable');
@@ -40,7 +41,9 @@ export function query({ prompt }) {
       yield { type: 'system', subtype: 'init', session_id: 'local' };
       reject(text);
       if (text === 'missing') return;
-      yield { type: 'result', subtype: 'success', is_error: text === 'failed-result', result: '' };
+      const prefix = 'failed-result:';
+      const is_error = text.startsWith(prefix);
+      yield { type: 'result', subtype: 'success', is_error, result: is_error ? text.slice(prefix.length) : '' };
       if (text === 'late') throw new Error('');
     }
   })();
