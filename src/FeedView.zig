@@ -3245,16 +3245,68 @@ test "FeedView code copy needs six cells and a fresh plain click on a complete h
     try expectTextAt(try testFrame(&view, alloc, 6, 20), row, 1, "sent");
 }
 
+const ClickClock = struct {
+    threadlocal var ms: u64 = 0;
+    fn now(_: ?*anyopaque, _: std.Io.Clock) std.Io.Timestamp {
+        return .fromNanoseconds(@as(i96, ms) * std.time.ns_per_ms);
+    }
+};
+
+test "FeedView only uninterrupted message clicks request the source, even across a redraw" {
+    const t = std.testing;
+    const Contact = enum { uninterrupted, stale_release, moved_release, replaced_press, lost_release };
+    var vtable = t.io.vtable.*;
+    vtable.now = ClickClock.now;
+    for (std.enums.values(Contact)) |contact| {
+        errdefer std.debug.print("contact={s}\n", .{@tagName(contact)});
+        const window = try testWindow();
+        defer t.allocator.destroy(window);
+        defer window.deinit();
+        const alpha: resident.Key = .{ .position = 1 };
+        try window.append(&.{
+            .{ .key = alpha, .has_source = true, .text = .{ .bytes = "Alpha\n" } },
+            .{ .key = .{ .position = 2 }, .has_source = true, .text = .{ .bytes = "Bravo\n" } },
+        });
+        var anchor: Feed = .{};
+        var fixture: CopyFixture = .{};
+        var view: Self = .{ .window = window, .anchor = &anchor, .handler = fixture.handler() };
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        var ctx: vxfw.EventContext = .{ .io = t.io, .alloc = arena.allocator(), .cmds = .empty };
+        ctx.io.vtable = &vtable;
+        var report: [32]u8 = undefined;
+        ClickClock.ms = 1000;
+        try expectTextAt(try testFrame(&view, ctx.alloc, 16, 5), 2, 0, "Alpha");
+        try clickCell(&view, &ctx, &report, 0, 2);
+        try expectTextAt(try testFrame(&view, ctx.alloc, 16, 5), 4, 0, "Bravo");
+        ClickClock.ms = 1100;
+        if (contact != .uninterrupted) try quoteReport(&view, &ctx, "\x1b[<0;1;5M");
+        try window.append(&.{.{ .key = .{ .position = 3 }, .text = .{ .bytes = "Extra\n" } }});
+        switch (contact) {
+            .uninterrupted, .replaced_press => {},
+            .stale_release => try quoteReport(&view, &ctx, "\x1b[<0;1;5m"),
+            .moved_release => try quoteReport(&view, &ctx, "\x1b[<0;4;5m"),
+            .lost_release => try quoteReport(&view, &ctx, "\x1b[<35;1;5M"),
+        }
+        try t.expectEqual(0, fixture.count);
+        try expectTextAt(try testFrame(&view, ctx.alloc, 16, 5), 0, 0, "Alpha");
+        ClickClock.ms = 1200;
+        try clickCell(&view, &ctx, &report, 0, 0);
+        try t.expectEqual(@as(usize, @intFromBool(contact == .uninterrupted)), fixture.count);
+        _ = try testFrame(&view, ctx.alloc, 16, 5);
+        ClickClock.ms = 1300;
+        try clickCell(&view, &ctx, &report, 0, 0);
+        try t.expectEqual(1, fixture.count);
+        try t.expectEqualDeep(alpha, fixture.last.?.key);
+        try t.expect(fixture.last.?.code_line == null);
+        try t.expectEqual(0, clipboardCommands(&ctx));
+    }
+}
+
 test "FeedView reveals a clicked message's time and copy mark in the blank row below it without moving any row" {
     const T = @import("TerminalText.zig");
-    const Clock = struct {
-        threadlocal var ms: u64 = 0;
-        fn now(_: ?*anyopaque, _: std.Io.Clock) std.Io.Timestamp {
-            return .fromNanoseconds(@as(i96, ms) * std.time.ns_per_ms);
-        }
-    };
     var vtable = std.testing.io.vtable.*;
-    vtable.now = Clock.now;
+    vtable.now = ClickClock.now;
     var io = std.testing.io;
     io.vtable = &vtable;
     const stamp: u64 = 1_800_000_000;
@@ -3345,20 +3397,20 @@ test "FeedView reveals a clicked message's time and copy mark in the blank row b
         }) |message| {
             ctx.cmds.clearRetainingCapacity();
             fixture.count = 0;
-            Clock.ms += 2000;
+            ClickClock.ms += 2000;
             try clickCell(&view, &ctx, &report, message.col, message.row);
             try std.testing.expectEqual(@as(usize, 0), clipboardCommands(&ctx));
             _ = try testFrame(&view, alloc, width, 12);
             if (message.row == bubble_row.?) try window.replace(.{ .position = 3 }, .{ .bytes = "more\n" });
             view.present(view.props);
             const updated = try testFrame(&view, alloc, width, 12);
-            Clock.ms += 300;
+            ClickClock.ms += 300;
             const at: Cell = .{ .row = message.row, .col = message.col };
             try retryMouse(&view, &ctx, at, .press);
             try retryMouse(&view, &ctx, at, .drag);
             try retryMouse(&view, &ctx, at, .release);
             try Check.frame(updated, try testFrame(&view, alloc, width, 12), .{ .row = message.gap, .col = message.confirm_col, .text = message.confirmation }, view.look.quiet);
-            Clock.ms += 1;
+            ClickClock.ms += 1;
             try clickCell(&view, &ctx, &report, message.col, message.row);
             try std.testing.expectEqual(@as(usize, 1), fixture.count);
             try std.testing.expectEqual(message.position, fixture.last.?.key.position);
