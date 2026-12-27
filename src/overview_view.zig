@@ -15209,24 +15209,79 @@ test "SUI-138 folded Stop and Archive spare a visible grandchild after its creat
         try expectOrder(&state, if (linked) &.{"Parent"} else &.{ "Parent", "Leaf" });
         try std.testing.expect(state.marked(root.reference) and !state.marked(leaf.reference));
         const expected: []const Reference = if (linked) &.{ leaf.reference, child.reference, root.reference } else &.{root.reference};
-        var effects = try press(&state, action);
-        for (expected) |ref| {
-            var issued: Effects = .{};
-            for (effects.slice()) |effect| if (effect == .stop or effect == .archive) {
-                issued.add(effect);
-            };
-            if (action == .bulk_stop) {
-                try expectEffects(&.{.{ .stop = ref }}, issued);
-                effects = try step(&state, .{ .stop = .{ .reference = ref, .outcome = .stopped } });
-            } else {
-                const request: ArchiveRequest = .{ .reference = ref };
-                try expectEffects(&.{.{ .archive = request }}, issued);
-                effects = try step(&state, .{ .archive = .{ .request = request, .outcome = .{ .requested = .completed } } });
-            }
-        }
-        try std.testing.expect(!hasEffect(effects, .stop) and !hasEffect(effects, .archive));
-        try std.testing.expect(!state.hasMarks());
+        try expectFoldedRequests(&state, action, expected);
     };
+}
+
+test "SUI-138 folded Stop and Archive reach a restored chat's child only when the fold hides it" {
+    const parent = session("a1b2c3", .{ .working = ago(1) }, .{ .label = "Parent" });
+    const middle = session("b4n8wd", .{ .stopped = .{ .since = test_now_s - 3, .cause = .stop } }, .{ .label = "Middle", .creator = parent.reference, .descendant_count = 1 });
+    const leaf = session("k7m2qx", .{ .working = ago(2) }, .{ .label = "Leaf", .creator = middle.reference });
+    var archived = middle;
+    archived.archive_state = .archived;
+    archived.archive_seq = 10;
+    var parent_with_middle = parent;
+    parent_with_middle.descendant_count = 2;
+
+    const rows = try std.testing.allocator.alloc(Listed, max_rows);
+    defer std.testing.allocator.free(rows);
+    rows[0] = parent;
+    rows[1] = leaf;
+    for (rows[2..], 0..) |*row, i| {
+        var ref: Reference = undefined;
+        _ = try std.fmt.bufPrint(&ref, "r{d:0>5}", .{i});
+        row.* = session(&ref, .{ .approval = ago(10 + i) }, .{});
+    }
+    for ([_]usize{ 2, max_rows }) |count| for ([_]Action{ .bulk_stop, .bulk_archive }) |action| {
+        errdefer std.debug.print("{d} active chats, {s}\n", .{ count + 1, @tagName(action) });
+        var state = try opened(rows[0..count]);
+        defer testRelease(&state);
+        const read = try expectArchivedHead(try step(&state, .{ .clicked = .{ .target = .archived } }));
+        _ = try step(&state, .{ .archived = .{ .read = read, .page = .{
+            .since = testToken(2),
+            .rows = &.{archived},
+            .first = 10,
+            .last = 10,
+            .more_above = false,
+            .more_below = false,
+        } } });
+        try expectOrder(&state, &.{"Middle"});
+        _ = try step(&state, .{ .clicked = .{ .target = .sessions } });
+        _ = try refresh(&state, .changed, testToken(3), &.{ parent_with_middle, middle });
+        if (count == 2) try expectOrder(&state, &.{ "Parent", "Middle", "Leaf" });
+        _ = try press(&state, .next);
+        _ = try press(&state, .collapse_tree);
+        _ = try press(&state, .toggle_row);
+        try std.testing.expect(state.marked(parent.reference) and !state.marked(leaf.reference));
+        if (count == max_rows) {
+            try std.testing.expectEqual(0, lineOfReference(&state, parent.reference));
+            try std.testing.expectEqual(1, lineOfReference(&state, leaf.reference));
+            try expectFoldedRequests(&state, action, if (action == .bulk_stop) &.{parent.reference} else &.{ middle.reference, parent.reference });
+        } else {
+            try expectOrder(&state, &.{"Parent"});
+            try expectFoldedRequests(&state, action, if (action == .bulk_stop) &.{ leaf.reference, parent.reference } else &.{ leaf.reference, middle.reference, parent.reference });
+        }
+    };
+}
+
+fn expectFoldedRequests(state: *State, action: Action, expected: []const Reference) !void {
+    var effects = try press(state, action);
+    for (expected) |ref| {
+        var issued: Effects = .{};
+        for (effects.slice()) |effect| if (effect == .stop or effect == .archive) {
+            issued.add(effect);
+        };
+        if (action == .bulk_stop) {
+            try expectEffects(&.{.{ .stop = ref }}, issued);
+            effects = try step(state, .{ .stop = .{ .reference = ref, .outcome = .stopped } });
+        } else {
+            const request: ArchiveRequest = .{ .reference = ref };
+            try expectEffects(&.{.{ .archive = request }}, issued);
+            effects = try step(state, .{ .archive = .{ .request = request, .outcome = .{ .requested = .completed } } });
+        }
+    }
+    try std.testing.expect(!hasEffect(effects, .stop) and !hasEffect(effects, .archive));
+    try std.testing.expect(!state.hasMarks());
 }
 
 test "SUI-138 Archived membership follows whichever Host read is newer, the window's or the walk's" {
