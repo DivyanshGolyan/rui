@@ -5991,7 +5991,7 @@ pub fn activityPageForTesting(self: *Store, request: activity_read.ActivityPage)
     return page;
 }
 
-pub const Identity = enum { turn_id, operation_id, action_id, content_id, birth_id, command_seq, admission_id, tool_record_id, tool_set_id, outbox_id };
+pub const Identity = enum { turn_id, operation_id, action_id, content_id, birth_id, command_seq, admission_id, tool_record_id, tool_set_id, outbox_id, import_id };
 comptime {
     const values = std.enums.values(Identity);
     if (values.len != store_schema.issued_identities.len) @compileError("Identity and the store row's marks differ: a new identity is a Store format step");

@@ -1468,7 +1468,7 @@ test "an answer and a tool call upgraded from format 196 read from their output 
     }.run);
 }
 
-test "stop selections and forwarded rows upgraded from format 197 keep answering" {
+test "stop selections, forwarded rows and import numbers upgraded from format 197 keep answering" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
@@ -1477,8 +1477,10 @@ test "stop selections and forwarded rows upgraded from format 197 keep answering
             try old_store.openAt(case, &storage, &tmp, std.testing.io, &.{ .format = 197, .sql = .neutral("INSERT INTO action_stop(stop_key,source_action_id,target_action_id) VALUES('a/2',2,1);" ++
                 "UPDATE action_operation SET attempt_ordinal=1,attempt_at=1793781720 WHERE action_id=1;" ++
                 "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,source_id,position) VALUES(9,'rhvzwc','brhkcj','approval',1,2),(3,'rhvzwc','brhkcj','approval',2,3),(4,'rhvzwc','d8mv7p','ending',1,4);" ++
+                "UPDATE session SET import_id=5,import_source_system='pi-durable',import_source_version='1',import_source_id='done',import_transcript_version=1,import_next_ordinal=0,import_sealed_at=1 WHERE session_ref='d8mv7p';" ++
                 "UPDATE session_state SET next_position=5 WHERE session_ref='rhvzwc';") });
             defer storage.close() catch unreachable;
+            try std.testing.expectEqual(@as(u64, 5), try store_testing.queryU64(&storage, "SELECT import_id_mark FROM store_lane WHERE lane=0", .{}));
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_stop WHERE source_action_id=2 AND target_action_id=1", .{}));
             const stopped = try storage.actionSupersededByStop(.{ .session = "brhkcj".*, .turn_id = 2, .parent_operation_id = 2, .action_id = 1 });
             try std.testing.expectEqualStrings("rui.core/action-stop", stopped.?.command_key.slice());

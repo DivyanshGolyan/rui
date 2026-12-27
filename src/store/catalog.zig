@@ -171,6 +171,7 @@ pub const issued_identities = [_]IssuedIdentity{
     .{ .column = "tool_record_id", .table = "tool_record" },
     .{ .column = "tool_set_id", .table = "tool_set" },
     .{ .column = "outbox_id", .table = "session_mail" },
+    .{ .column = "import_id", .table = "session" },
 };
 const store_columns = blk: {
     const columns: []const Column = &.{
