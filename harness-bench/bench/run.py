@@ -617,6 +617,7 @@ def call_rows(lines, agents, expected):
         row = json.loads(line)
         if (not isinstance(row, dict) or row.get('kind', '') not in (None, 'shell', 'read', 'edit') or
                 row.get('proof') not in ('none', 'unproven', 'verified') or
+                type(row.get('cutoff', False)) is not bool or
                 any(type(row.get(key)) is not int or row[key] < 0 for key in ('agent', 'turn', 'call')) or
                 row['agent'] >= agents):
             raise ValueError(f'invalid call at row {count}')

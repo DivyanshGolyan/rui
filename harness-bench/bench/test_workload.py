@@ -138,23 +138,33 @@ class WorkloadTest(unittest.TestCase):
         per_file = collections.defaultdict(list)
         for row in edits:
             per_file[row['agent'], row['action']['path']].append(row)
-        noted = {}
-        self.assertEqual(list(workload.noting_edits(self.rows, noted)), self.rows)
         first, later = next(found for found in per_file.values() if len(found) > 1)[:2]
         place = first['agent'], first['action']['path']
         original = {(agent, path): data for agent, path, data in workload.files(6, SEED)}
+        history = by_agent(self.rows)[first['agent']]
+        start, end = history.index(first), history.index(later)
         cases = (
-            ('nothing ran', [], first['action']['old']),
-            ('proposed, no result', [ledger_row(first, 'none')], first['action']['old']),
-            ('one ran', [ledger_row(first, 'unproven'), ledger_row(later, 'none')], first['action']['new']),
-            ('both ran', [ledger_row(later, 'verified'), ledger_row(first, 'verified')], later['action']['new']),
+            ('nothing ran', [], {}, first['action']['old']),
+            ('proposed, no result', history[:start + 1], {start: 'none'}, first['action']['old']),
+            ('one ran', history[:end + 1], {start: 'unproven', end: 'none'}, first['action']['new']),
+            ('both ran', history[:end + 1], {}, later['action']['new']),
         )
-        for name, calls, expected in cases:
+        for name, steps, proofs, expected in cases:
             with self.subTest(name):
-                latest = workload.latest_edits(noted, calls)
+                noted = {}
+                self.assertEqual(list(workload.noting_edits(self.rows, noted)), self.rows)
+                calls = []
+                wanted = original.copy()
+                for number, step in enumerate(steps):
+                    action = step['action']
+                    calls.append(ledger_row(step, proofs.get(number, 'verified' if action else 'none')))
+                    if action and action['kind'] == 'edit' and action['path'] != place[1]:
+                        key = step['agent'], action['path']
+                        wanted[key] = wanted[key].replace(action['old'].encode(), action['new'].encode(), 1)
+                latest = workload.latest_edits(noted, reversed(calls))
                 found = {(agent, path): data for agent, path, data in workload.files(6, SEED, latest)}
-                edited = original[place].replace(first['action']['old'].encode(), expected.encode(), 1)
-                self.assertEqual(found, {**original, place: edited})
+                wanted[place] = original[place].replace(first['action']['old'].encode(), expected.encode(), 1)
+                self.assertEqual(found, wanted)
 
 
 if __name__ == '__main__':

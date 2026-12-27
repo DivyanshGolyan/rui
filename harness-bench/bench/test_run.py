@@ -115,7 +115,8 @@ class PiecesTest(unittest.TestCase):
 
     def test_checking_one_changed_file_needs_less_memory_than_its_call_history(self):
         count = 10_000
-        edits = {(0, turn, 0): ('files/f0.txt', str(turn)) for turn in range(0, count, 10)}
+        edits = {(0, turn, 0): workload.PlannedEdit(turn + 1, 'files/f0.txt', str(turn))
+                 for turn in range(0, count, 10)}
         with tempfile.TemporaryDirectory() as directory:
             ledger = Path(directory)
             (ledger / 'run.json').write_text(json.dumps({'status': 'ok', 'calls': count}))
@@ -145,8 +146,9 @@ class PiecesTest(unittest.TestCase):
         seed = 'edits'
         originals = dict(workload.agent_files(seed, 0))
         path = next(iter(originals))
-        edits = {(0, 1, 0): (path, 'replacement')}
+        edits = {(0, 1, 0): workload.PlannedEdit(2, path, 'replacement')}
         calls = [{'agent': 0, 'turn': 1, 'call': 0, 'kind': 'edit', 'proof': 'verified'}]
+        latest = workload.latest_edits(edits, calls)
         data = originals[path].replace(workload.first_line(originals[path]).encode(), b'replacement', 1)
         with tempfile.TemporaryDirectory() as directory:
             work = Path(directory)
@@ -164,7 +166,7 @@ class PiecesTest(unittest.TestCase):
                         target.unlink()
                     else:
                         target.write_bytes(contents)
-                    expected = workload.files(1, seed, workload.latest_edits(edits, calls))
+                    expected = workload.files(1, seed, latest)
                     wrong = [] if contents == data else [f'agent-0/{path}']
                     self.assertEqual(run.check_files(work, expected), (wrong, []))
 
@@ -816,6 +818,15 @@ class LevelsTest(unittest.TestCase):
                                  ('invalid', False, False))
                 self.assertEqual(result['reasons'], ['ledger: write failed'])
 
+    def assert_edit_outcome(self, name, outcome, **script):
+        directory = self.root / name
+        (self.root / 'bin/script.json').write_text(json.dumps({'levels': [OK], **script}))
+        score = report.find(self.harness, 'none', directory, start=2, top=2,
+                            bin_dir=self.root / 'bin', say=lambda line: None)
+        result, = report.results(directory)
+        self.assertEqual((result['outcome'], result['files_checked'], result['files_wrong'], score['score']),
+                         (outcome, outcome == 'pass', False, None))
+
     def test_an_edit_requires_the_whole_ledger_before_it_can_affect_the_score(self):
         cases = (
             ('complete', {}, 'pass'),
@@ -835,13 +846,7 @@ class LevelsTest(unittest.TestCase):
         )
         for name, seal, outcome in cases:
             with self.subTest(name):
-                directory = self.root / name
-                (self.root / 'bin/script.json').write_text(json.dumps({'levels': [OK], 'edit': 'applied', **seal}))
-                score = report.find(self.harness, 'none', directory, start=2, top=2,
-                                    bin_dir=self.root / 'bin', say=lambda line: None)
-                result, = report.results(directory)
-                self.assertEqual((result['outcome'], result['files_checked'], result['files_wrong'], score['score']),
-                                 (outcome, outcome == 'pass', False, None))
+                self.assert_edit_outcome(name, outcome, edit='applied', **seal)
 
     def test_only_a_final_cutoff_answer_can_replace_a_planned_edit(self):
         _, steps = workload.plan([2], climb.FIND_SEED)
@@ -864,6 +869,8 @@ class LevelsTest(unittest.TestCase):
             ('lost at end', [prefix[-1]], True, 'invalid'),
             ('another agent', [dict(prefix[0], agent=1), after], True, 'invalid'),
             ('duplicate edit', [edit, edit, after], True, 'invalid'),
+            ('conflicting duplicate', [dict(edit, kind='read'), edit, after], True, 'invalid'),
+            ('two cutoffs', [cutoff, after], False, 'invalid'),
             ('ordinary answer', [dict(cutoff, cutoff=False)], True, 'invalid'),
             ('not final', [cutoff, dict(after, cutoff=False)], True, 'invalid'),
             ('tool cutoff', [dict(edit, cutoff=True)], True, 'invalid'),
@@ -872,18 +879,11 @@ class LevelsTest(unittest.TestCase):
         )
         for name, tail, applied, outcome in cases:
             with self.subTest(name):
-                directory = self.root / name
                 rows = [*prefix, *tail]
                 seal = {'status': 'ok', 'calls': len(rows)}
-                script = {'levels': [OK], 'edit': 'applied' if applied else None,
-                          'calls_file': ''.join(json.dumps(call) + '\n' for call in reversed(rows)),
-                          'record': seal, 'receipt': {'type': 'finished', **seal}}
-                (self.root / 'bin/script.json').write_text(json.dumps(script))
-                score = report.find(self.harness, 'none', directory, start=2, top=2,
-                                    bin_dir=self.root / 'bin', say=lambda line: None)
-                result, = report.results(directory)
-                self.assertEqual((result['outcome'], result['files_checked'], result['files_wrong'], score['score']),
-                                 (outcome, outcome == 'pass', False, None))
+                contents = ''.join(json.dumps(call) + '\n' for call in reversed(rows))
+                self.assert_edit_outcome(name, outcome, edit='applied' if applied else None, calls_file=contents,
+                                         record=seal, receipt={'type': 'finished', **seal})
 
     def test_an_adapter_exit_after_sealing_fails_the_level_but_keeps_the_file_check(self):
         result = self.played([OK], edit='applied', close='die')
