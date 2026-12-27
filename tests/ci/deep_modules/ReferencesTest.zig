@@ -290,6 +290,7 @@ const AliasRow = struct { stmt: []const u8, item: []const u8, hit: bool };
 const alias_rows = [_]AliasRow{
     .{ .stmt = "const T = ns.Thing; _ = T;", .item = "Thing", .hit = true },
     .{ .stmt = "const T = ns.Thing; T.method();", .item = "Thing.method", .hit = true },
+    .{ .stmt = "const T = ((ns).Thing); (T).method();", .item = "Thing.method", .hit = true },
     .{ .stmt = "const T = ns.Thing; var v: T.Inner = undefined; _ = &v;", .item = "Thing.Inner", .hit = true },
     .{ .stmt = "const T = ns.Thing; const U = T; U.method();", .item = "Thing.method", .hit = true },
     .{ .stmt = "{ const T = ns.Thing; _ = T; } T.method();", .item = "Thing.method", .hit = false },
@@ -328,6 +329,7 @@ const receiver_source =
     \\    pub fn check(x: Input, y: anytype) bool { return x.flag and y.more; }
     \\};
     \\pub const worker: Worker = .{ .n = 1 };
+    \\pub const inferred = ((Worker){ .n = 1 });
     \\pub fn body(input: Other) void {
     \\    {STMT}
     \\}
@@ -338,6 +340,7 @@ const ReceiverRow = struct { stmt: []const u8, callee: []const u8 };
 
 const receiver_rows = [_]ReceiverRow{
     .{ .stmt = "_ = worker.consume(.{ .flag = true }, input);", .callee = "Worker.consume" },
+    .{ .stmt = "_ = (inferred).consume(.{ .flag = true }, input);", .callee = "Worker.consume" },
     .{ .stmt = "const w = worker; _ = w.consume(.{ .flag = true }, input);", .callee = "Worker.consume" },
     .{ .stmt = "const w = worker; _ = ((w)).consume((.{ .flag = true }), (input));", .callee = "Worker.consume" },
     .{ .stmt = "_ = Worker.consume(worker, .{ .flag = true }, input);", .callee = "Worker.consume" },

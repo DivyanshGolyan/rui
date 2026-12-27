@@ -13,6 +13,13 @@ const source =
     \\pub fn zero() u8 { return 0; }
     \\pub fn noArgs() u8 { return zero(); }
     \\pub const default: Outer = undefined;
+    \\pub fn Box(comptime T: type) type {
+    \\    return (struct {
+    \\        value: T,
+    \\        pub fn read(box: *@This()) T { return box.value; }
+    \\    });
+    \\}
+    \\pub fn viaType(item: *Inner, x: u8) void { return ((Inner).put)(item, x); }
     \\pub fn reordered(a: u8, b: u8) u8 { return target(b, a); }
     \\pub fn swapped(a: u8, b: u8) u8 { return target((b), (a)); }
     \\pub fn computed(a: u8, b: u8) u8 { return target(a + 1, b); }
@@ -70,6 +77,10 @@ test "a forwarder is a call that passes the parameters in order, with the fields
     }
     try testing.expectEqual(found.loaded.item("src/main.zig", "zero"), found.at("noArgs").?.forwarder.target);
 
+    const explicit = (found.at("viaType") orelse return error.MissingForwarder).forwarder;
+    try testing.expectEqual(found.loaded.item("src/main.zig", "Inner.put"), explicit.target);
+    try testing.expectEqual(@as(usize, 0), explicit.fields.len);
+
     for ([_][]const u8{ "Outer.put", "Outer.forward" }) |name| {
         const through = (found.at(name) orelse return error.MissingForwarder).forwarder;
         try testing.expectEqual(found.loaded.item("src/main.zig", "Inner.put"), through.target);
@@ -105,6 +116,11 @@ test "an accessor hands out or writes a field of self: a copy, a borrow, or a wr
         try testing.expectEqualSlices(ItemId, &.{n}, setter.lent);
         try testing.expectEqual(false, setter.to_read);
     }
+
+    const box = found.loaded.item("src/main.zig", "Box");
+    const read = Items.lookup(&found.loaded.items, box, "read") orelse return error.MissingMethod;
+    const getter = (found.wrappers.get(read) orelse return error.MissingGetter).accessor;
+    try testing.expectEqualSlices(ItemId, &.{found.loaded.item("src/main.zig", "Box.value")}, getter.copied);
 
     const inner_setter = found.at("Inner.put").?.accessor;
     try testing.expectEqualSlices(ItemId, &.{v}, inner_setter.lent);
