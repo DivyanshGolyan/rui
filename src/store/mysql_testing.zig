@@ -3931,24 +3931,115 @@ test "store.mysql independent lane proves or replaces a ticket on either side of
     }
 }
 
-test "store.mysql independent survey retries the interrupted read before reporting readiness" {
-    if (store_core.compiled_lanes < 2 or !try available()) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var storage: Store = undefined;
-    try testing.openMysql(&storage, &tmp, std.testing.io, .{ .lanes = store_core.compiled_lanes });
-    defer storage.close() catch {};
-    var wake = try Wake.init();
-    defer wake.deinit();
-    var unit: LaneUnit = .{ .lane = &storage.lanes()[1] };
-    unit.attach(wake.sender());
-    defer detachIndependent(&unit);
+fn pauseReadAtReload(unit: *LaneUnit) !void {
     const state = engineOf(unit.lane).mysql.state;
-    unit.lane.ready.distrust();
-    state.testing_drop = .next_pass;
-    try surveyIndependent(&unit);
-    try std.testing.expect(unit.lane.current());
-    try std.testing.expectEqual(1, state.testing_shape.reconnects);
+    state.testing_pause_reload = true;
+    defer state.testing_pause_reload = false;
+    while (true) {
+        try std.testing.expect(!unit.advance());
+        if (state.recovery != null and state.recovery.?.phase == .reload) return;
+        unit.awaitForTesting();
+    }
+}
+
+fn finishInterruptedRead(unit: *LaneUnit, fence: bool) !LaneUnit.Result {
+    if (fence) _ = @errorName(store_core.fence(unit.lane.host, error.StoreFenced));
+    while (!unit.advance()) unit.awaitForTesting();
+    try std.testing.expectEqual(fence, unit.lost());
+    try std.testing.expectEqual(fence, unit.lane.host.isFenced());
+    return unit.completion();
+}
+
+test "store.mysql interrupted surveys return the original error on failed re-entry and a fresh answer on replay" {
+    if (store_core.compiled_lanes < 2 or !try available()) return error.SkipZigTest;
+    const Read = enum { crossings, survey, app_wait };
+    for (std.enums.values(Read)) |read| for ([_]bool{ false, true }) |fence| {
+        errdefer std.debug.print("read={t} fence={}\n", .{ read, fence });
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var storage: Store = undefined;
+        try testing.openMysql(&storage, &tmp, std.testing.io, .{ .lanes = store_core.compiled_lanes });
+        defer storage.close() catch unreachable;
+        var wake = try Wake.init();
+        defer wake.deinit();
+        var unit: LaneUnit = .{ .lane = &storage.lanes()[1] };
+        unit.attach(wake.sender());
+        defer detachIndependent(&unit);
+        var clock: LaneUnit.Crossings = .{ .through = 10 };
+        unit.lane.ready.distrust();
+        engineOf(unit.lane).mysql.state.testing_drop = .next_pass;
+        try std.testing.expect(try unit.submit(switch (read) {
+            .crossings => .{ .crossings = .{ .clock = &clock, .now = 100 } },
+            .survey => .{ .survey = .{ .paused = false, .capacity = .fromFree(2, true) } },
+            .app_wait => .app_wait,
+        }));
+        try pauseReadAtReload(&unit);
+        try std.testing.expectEqual(read == .crossings, clock.reading);
+        const answer = try finishInterruptedRead(&unit, fence);
+        try std.testing.expect(!clock.reading);
+        if (read == .app_wait) {
+            if (fence) try std.testing.expectError(error.StoreConnectionLost, answer.app_wait) else try std.testing.expect(try answer.app_wait == null);
+        } else {
+            if (fence) try std.testing.expectError(error.StoreConnectionLost, answer.survey) else try answer.survey;
+            if (read == .crossings) try std.testing.expectEqual(@as(u64, if (fence) 10 else 100), clock.through);
+            if (read == .survey and !fence) {
+                try std.testing.expect(unit.lane.current());
+                try std.testing.expectEqual(1, engineOf(unit.lane).mysql.state.testing_shape.reconnects);
+            }
+        }
+    };
+}
+
+test "store.mysql interrupted argument windows keep the reader and bounded range for the owner and borrower" {
+    if (store_core.compiled_lanes < 2 or !try available()) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |borrowed| for ([_]bool{ false, true }) |fence| {
+        errdefer std.debug.print("borrowed={} fence={}\n", .{ borrowed, fence });
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var storage: Store = undefined;
+        try testing.openMysql(&storage, &tmp, std.testing.io, .{ .lanes = store_core.compiled_lanes });
+        defer storage.close() catch unreachable;
+        const session = try testing.configureTestSessionHomedOn(&storage, 1, store_core.compiled_lanes, "window");
+        try testing.submitTestMessage(&storage, &tmp, "window-input", "window-input", session.slice(), "abc");
+        const position = try testing.queryU64(&storage, "SELECT admission_position FROM admission WHERE command_key=?1", .{"window-input"});
+        const location = try storage.openActivityContent(&.{ .session = session, .position = position });
+        var reader: @import("domain/content.zig").ContentReader = undefined;
+        if (borrowed) reader.openReply(location, false) else reader.open(location);
+        defer reader.close();
+        var wake = try Wake.init();
+        defer wake.deinit();
+        var unit: LaneUnit = .{ .lane = location.lane };
+        unit.attach(wake.sender());
+        defer detachIndependent(&unit);
+        var out = "????".*;
+        const request: LaneUnit.Request = .{ .arguments = .{ .reader = &reader, .start = 1, .into = &out } };
+        var loan: LaneUnit.TranscriptLoan = undefined;
+        if (borrowed) {
+            _ = try loan.post(unit.lane, session.slice(), wake.sender(), request);
+            try std.testing.expect(unit.receive(false));
+        } else try std.testing.expect(try unit.submit(request));
+        engineOf(unit.lane).mysql.state.connection.disconnect();
+        try pauseReadAtReload(&unit);
+        if (borrowed) try std.testing.expect(!loan.returned());
+        const completed = try finishInterruptedRead(&unit, fence);
+        const answer = if (borrowed) answer: {
+            try std.testing.expect(completed == .client and loan.returned());
+            if (fence) {
+                try std.testing.expectError(error.StoreFenced, loan.result());
+                continue;
+            }
+            break :answer (try loan.result()).arguments;
+        } else completed.arguments;
+        try std.testing.expect(answer.reader == &reader);
+        try std.testing.expectEqual(1, answer.start);
+        try std.testing.expectEqual(2, answer.length);
+        if (fence) {
+            try std.testing.expectError(error.StoreConnectionLost, answer.result);
+        } else {
+            try answer.result;
+            try std.testing.expectEqualStrings("bc??", &out);
+        }
+    };
 }
 
 test "store.mysql independent replay preserves the saved prefix when rapid losses fence the Host" {
