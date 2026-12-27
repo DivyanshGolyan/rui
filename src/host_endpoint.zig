@@ -226,10 +226,10 @@ pub const Endpoint = struct {
     }
 };
 
-const silent_holder_patience_ns = 2 * std.time.ns_per_s;
+pub const dying_holder_patience_ns = 2 * std.time.ns_per_s;
 
 pub fn claim(io: std.Io, interface: Interface) error{ RuntimeDirectoryInUse, RuntimeDirectoryUnusable }!Endpoint {
-    return claimUntil(io, interface, std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds + silent_holder_patience_ns);
+    return claimUntil(io, interface, std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds + dying_holder_patience_ns);
 }
 
 fn claimUntil(io: std.Io, interface: Interface, until: i96) error{ RuntimeDirectoryInUse, RuntimeDirectoryUnusable }!Endpoint {

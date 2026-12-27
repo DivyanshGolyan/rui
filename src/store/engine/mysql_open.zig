@@ -113,7 +113,7 @@ fn admit(conn: *wire.Connection, database: []const u8, lane: Lane) !FactsRow {
     const w = conn.batch();
     try w.writeAll(facts_sql ++ ";SELECT GET_LOCK(");
     try lockName(w, database, lane);
-    try w.writeAll(",0)");
+    try w.print(",{d})", .{dying_holder_patience_s});
     try conn.sendBatch();
     const facts = try one(FactsRow, conn);
     const lock = try one(struct { acquired: ?u64 }, conn);
@@ -262,6 +262,9 @@ const first_release_check_ms = 4;
 const release_limit_ms = 1024;
 
 const reclaim_lock_wait_s = 10;
+
+// MySQL: a killed client keeps its locks until the server notices the closed connection.
+const dying_holder_patience_s = 2;
 
 // MySQL: lock names are at most 64 characters, as are database names.
 pub fn lockName(w: *std.Io.Writer, database: []const u8, lane: Lane) !void {

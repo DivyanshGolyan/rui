@@ -912,23 +912,6 @@ fn lanesFree(name: []const u8) !bool {
     return true;
 }
 
-pub fn awaitLockFree(name: []const u8) !void {
-    mutex.lockUncancelable(std.testing.io);
-    defer mutex.unlock(std.testing.io);
-    _ = try connection();
-    for (0..store_core.compiled_lanes) |lane| {
-        var buffer: [512]u8 = undefined;
-        var w: std.Io.Writer = .fixed(&buffer);
-        try w.writeAll("SELECT IF(GET_LOCK(");
-        try mysql_open.lockName(&w, name, @intCast(lane));
-        try w.writeAll(",60),RELEASE_LOCK(");
-        try mysql_open.lockName(&w, name, @intCast(lane));
-        try w.writeAll("),0)");
-        try root.query(w.buffered());
-        try std.testing.expectEqual(@as(u64, 1), try readU64(&root));
-    }
-}
-
 fn refusesMetadata(name: []const u8, selector: []const u8, expected: anyerror) !void {
     const admission = admitMetadata(name, selector);
     if (admission) |engine| {
@@ -1190,6 +1173,40 @@ test "L1 L10 live join returns lane 1's commit seq and leaves the primary holdin
     try std.testing.expectEqual(follower.connection_id, try readU64(&root));
     try primary_connection.query("SELECT CONNECTION_ID()");
     try std.testing.expectEqual(primary.connection_id, try readU64(&primary_connection));
+}
+
+test "a live open waits for each lane lock its dead Host's connection still holds" {
+    if (!try available()) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try openLive(&storage, &tmp);
+    const name_buffer = engineOf(storage.testingLane()).mysql.state.testing_database;
+    const name = std.mem.sliceTo(&name_buffer, 0);
+    var selector_buffer: [protocol.max_store_bytes]u8 = undefined;
+    const selector = selector_buffer[0..try tmp.dir.realPath(std.testing.io, &selector_buffer)];
+    try storage.close();
+    mutex.lockUncancelable(std.testing.io);
+    defer mutex.unlock(std.testing.io);
+    try connectLane(&second_follower_connection, name);
+    defer mysql_open.closeOwned(&second_follower_connection);
+    try holdLaneBriefly(&second_follower_connection, name, 0);
+    const primary = try openPrimary(name, selector);
+    defer mysql_open.closeOwned(&primary_connection);
+    try drain(&second_follower_connection, null);
+    try holdLaneBriefly(&second_follower_connection, name, 1);
+    try connectLane(&follower_connection, name);
+    _ = try mysql_open.join(&follower_connection, name, 1, &primary.store_id, primary.epoch);
+    mysql_open.closeOwned(&follower_connection);
+}
+
+fn holdLaneBriefly(holder: *wire.Connection, name: []const u8, lane: u8) !void {
+    const w = holder.batch();
+    try w.writeAll("SELECT GET_LOCK(");
+    try mysql_open.lockName(w, name, lane);
+    try w.writeAll(",60);DO SLEEP(0.3);DO RELEASE_ALL_LOCKS()");
+    try holder.sendBatch();
+    while (try holder.next() != .rows_end) {}
 }
 
 test "L1 L10 live join refuses a busy lane, a wrong store id, a changed epoch and a missing lane row" {
