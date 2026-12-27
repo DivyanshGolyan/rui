@@ -190,7 +190,7 @@ test "a Session refuses Messages while its import runs and takes them once it is
 }
 
 fn markImporting(storage: *Store, session: []const u8) !u64 {
-    try store_testing.exec(storage, "UPDATE session SET import_source_system='pi-durable',import_source_version='1.6.0',import_source_id=?1,import_transcript_version=1,import_next_ordinal=0 WHERE session_ref=?1", .{session});
+    try store_testing.exec(storage, "UPDATE session SET import_id=birth_id,import_source_system='pi-durable',import_source_version='1.6.0',import_source_id=?1,import_transcript_version=1,import_next_ordinal=0 WHERE session_ref=?1", .{session});
     return store_testing.queryU64(storage, "SELECT birth_id FROM session WHERE session_ref=?1", .{session});
 }
 

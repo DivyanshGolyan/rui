@@ -98,13 +98,13 @@ pub const BeginAnswer = union(enum) {
     refused: Refusal,
 };
 
-const ImportSession = struct { session: rsql.SessionHead, has_input: bool, import_id: rsql.Positive };
+const ImportSession = struct { session: rsql.SessionHead, has_input: bool, import_id: rsql.Positive, legacy_import_id: rsql.Positive };
 const session_facts = SessionFacts();
 fn SessionFacts() type {
     return rsql.Read(.{
         .sql = "SELECT " ++ rsql.session_head_columns ++ "," ++
             "(EXISTS(SELECT 1 FROM admission a WHERE a.session_ref=s.session_ref) OR " ++ @import("session_obligation.zig").hasChildrenSql() ++ ") AS has_input," ++
-            "s.birth_id AS import_id " ++
+            "s.birth_id AS import_id,(SELECT COALESCE(MAX(import_id),0)+1 FROM session) AS legacy_import_id " ++
             "FROM session s LEFT JOIN session_state s_state ON s_state.session_ref=s.session_ref WHERE s.session_ref=?1",
         .Args = struct { session: []const u8 },
         .Row = ImportSession,
@@ -140,9 +140,9 @@ const Bound = struct {
 };
 
 const insert = rsql.Write(.{
-    .sql = "UPDATE session SET import_source_system=?2,import_source_version=?3,import_source_id=?4,import_transcript_version=?5," ++
+    .sql = "UPDATE session SET import_id=?6,import_source_system=?2,import_source_version=?3,import_source_id=?4,import_transcript_version=?5," ++
         "import_next_ordinal=0 WHERE session_ref=@session(?1) AND import_source_system IS NULL",
-    .Args = struct { session: rsql.SessionHead, system: []const u8, version: []const u8, id: []const u8, transcript_version: u32 },
+    .Args = struct { session: rsql.SessionHead, system: []const u8, version: []const u8, id: []const u8, transcript_version: u32, legacy_import_id: u64 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
@@ -188,7 +188,7 @@ pub const Begin = struct {
         if (t.session_bound != null) return .{ .done = .{ .refused = .session_holds_other_source } };
         if (found.has_input) return .{ .done = .{ .refused = .session_not_fresh } };
         t.import_id = found.import_id.get();
-        r.write(insert, .{ .session = found.session, .system = input.source.system, .version = input.source.version, .id = input.source.id, .transcript_version = input.transcript_version });
+        r.write(insert, .{ .session = found.session, .system = input.source.system, .version = input.source.version, .id = input.source.id, .transcript_version = input.transcript_version, .legacy_import_id = found.legacy_import_id.get() });
         return .commit;
     }
 
