@@ -638,7 +638,8 @@ async function start(launch: Launch, closing?: AbortSignal, spawned?: (child: Ch
 
 	const failed = new AbortController();
 	void launchError.then((error) => failed.abort(error));
-	const stopped = AbortSignal.any([exitObserved, failed.signal, ...(closing ? [closing] : [])]);
+	const exitOrClose = closing ? AbortSignal.any([exitObserved, closing]) : exitObserved;
+	const stopped = AbortSignal.any([exitOrClose, failed.signal]);
 	const interrupted = new Promise<undefined>((resolve) => addAbortListener(stopped, () => resolve(undefined)));
 	let pipeFailure: RuiUnavailableError | undefined;
 	const written = writeSettings(child.stdin, launch.document, (cause) => {
@@ -670,12 +671,16 @@ async function start(launch: Launch, closing?: AbortSignal, spawned?: (child: Ch
 		receipt.fill(0);
 	}
 	const reason: unknown = failed.signal.reason;
-	if (pipeFailure && reason === pipeFailure) await waitForObservation(exitObserved, PIPE_FAILURE_GRACE_MS);
-	if (reason instanceof HostFenceReply && reason.kind === "dispatch") await waitForObservation(exitObserved, CLOSE_GRACE_MS);
-	if (!exitObserved.aborted && !closing?.aborted) child.kill("SIGKILL");
+	const disconnect = reason instanceof ConnectionError ? reason : undefined;
+	if (pipeFailure && reason === pipeFailure) await waitForObservation(exitOrClose, PIPE_FAILURE_GRACE_MS);
+	if (disconnect || (reason instanceof HostFenceReply && reason.kind === "dispatch")) await waitForObservation(exitOrClose, CLOSE_GRACE_MS);
+	const failure = disconnect && exitObserved.aborted
+		? new RuiUnavailableError("the Rui Host exited during its readiness probe", { cause: disconnect.cause })
+		: disconnect?.cause ?? reason;
+	if (!exitOrClose.aborted) child.kill("SIGKILL");
 	const result = await retired;
 	const { code, signal } = result.exit;
-	const cause = reason instanceof Error ? reason : pipeFailure;
+	const cause = failure instanceof Error ? failure : pipeFailure;
 	throw new AttemptFailed(result.refusal ?? cause ?? new RuiUnavailableError(`rui exited before it was ready (code ${code}, signal ${signal})`), result.exit);
 }
 
@@ -745,8 +750,14 @@ async function probe(launch: Launch, instance: string, signal: AbortSignal): Pro
 	} satisfies Schemas["HostInfoRequest"]);
 	const reply = await post({ socketPath: launch.socketPath, path: "/v1/host-info", body, instance, signal }).catch((error: unknown) => {
 		if (!(error instanceof ConnectionError && error.cause instanceof Error)) throw error;
-		if ("code" in error.cause && error.cause.code === "ENOENT") return undefined;
-		throw error.cause;
+		switch ("code" in error.cause ? error.cause.code : undefined) {
+			case "ENOENT": return undefined;
+			case "ECONNREFUSED":
+			case "ECONNRESET":
+			case "ECONNABORTED":
+			case "EPIPE": throw error;
+			default: throw error.cause;
+		}
 	});
 	if (reply === undefined) return undefined;
 	const info = JSON.parse(reply.toString("utf8")) as HostInfo;
