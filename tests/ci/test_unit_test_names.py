@@ -125,6 +125,7 @@ class CompilerProbe(unittest.TestCase):
                                 f"-Mroot={root / 'aggregate.zig'}", f"-Munit_test_partition={root / 'partition.zig'}",
                                 f"-Munit_test_options={options}", f"-femit-bin={binary}"], check=True, timeout=300)
                 inventory = names.query(binary)
+                self.assertTrue(any(re.search(r"\.test_\d+$", name) for name in inventory), inventory)
                 after.extend(inventory)
                 requests = message(4, b"") + b"".join(message(5, struct.pack("<I", i)) for i in range(len(inventory))) + message(0, b"")
                 executed = subprocess.run([str(binary), "--listen=-"], input=requests, capture_output=True, timeout=300, check=True)
@@ -138,6 +139,7 @@ class CompilerProbe(unittest.TestCase):
                         self.assertEqual(flags, 0)
                         results.append(result_index)
                 self.assertEqual(results, list(range(len(inventory))))
+            self.assertIn("alpha.Inner.test.nested", after)
             self.assertIn("hidden.test.discovered from named body", after)
             names.compare(names.query(baseline), after)
 
