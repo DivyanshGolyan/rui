@@ -1384,7 +1384,7 @@ test "frozen context window schema 69 MySQL migration pins legacy policy and pre
     try expectSameResults(&.{
         "SELECT operation_id,context_window FROM model_call ORDER BY operation_id",
         "SELECT operation_id,tool_set_id FROM model_call ORDER BY operation_id",
-        "SELECT reasoning_effort,effort_source_revision,previous_reasoning_effort,effort_update,previous_effort_override FROM model_call WHERE operation_id=4",
+        "SELECT reasoning_effort,(SELECT r.effort_source_revision FROM session_revision r WHERE r.session_ref=model_call.session_ref AND r.revision=model_call.settings_revision),previous_reasoning_effort,effort_update,previous_effort_override FROM model_call WHERE operation_id=4",
         "SELECT operation_id,latency_ms,first_event_ms FROM model_call ORDER BY operation_id",
         "SELECT operation_id FROM model_call WHERE operation_id=3 AND resolution_code IS NULL AND retry_due_at_ms IS NULL AND attempt_at=1",
         "SELECT operation_id FROM model_call WHERE operation_id=4 AND resolution_code='context_overflow' AND history_floor=3 AND history_level=2 AND history_dropped=4 AND output_reservation=8",
@@ -1603,7 +1603,7 @@ test "schema 66 MySQL migration freezes actual effort emission and prior admitte
         }
         var rows: std.Io.Writer.Allocating = .init(std.testing.allocator);
         defer rows.deinit();
-        try writeResultNamed("SELECT operation_id,effort_source_revision,previous_reasoning_effort,effort_update FROM " ++ name ++ ".model_call WHERE session_ref='d8mv7p' ORDER BY operation_id", &rows.writer);
+        try writeResultNamed("SELECT operation_id,r.effort_source_revision,previous_reasoning_effort,effort_update FROM " ++ name ++ ".model_call o JOIN " ++ name ++ ".session_revision r ON r.session_ref=o.session_ref AND r.revision=o.settings_revision WHERE o.session_ref='d8mv7p' ORDER BY operation_id", &rows.writer);
         const source: u64 = if (choice == .retained) 2 else 3;
         const emitted = !legacy_codec and choice != .back_to_top;
         const expected = std.fmt.comptimePrint("\n 1:1 1:1 null 1:0\n 2:99 1:2 3:low 1:{d}\n 3:100 1:2 4:high 1:0\n 3:101 1:{d} 4:high 1:{d}", .{ @intFromBool(!legacy_codec), source, @intFromBool(emitted) });

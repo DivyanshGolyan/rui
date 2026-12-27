@@ -6,7 +6,6 @@ from pathlib import Path
 
 STRICT = 'backs a foreign key of the strict schema, which only tests create'
 PAYLOAD = "MySQL's rendering of @payload reads it, src/store/rsql.zig"
-SUPERSEDED = 'superseded by the Session\'s newest model call, to be dropped a release later'
 ITEM_COPY = 'repeats model_output_item, which every reader reads, to be dropped a release later'
 ALLOWED = {
     'conversation_entry.item_kind': ITEM_COPY,
@@ -16,11 +15,6 @@ ALLOWED = {
     'conversation_entry.call_name_content_id': ITEM_COPY,
     'conversation_entry.call_id_content_id': ITEM_COPY,
     'conversation_entry.call_arguments_content_id': ITEM_COPY,
-    'session_state.effort_binding': SUPERSEDED,
-    'session_state.effort_revision': SUPERSEDED,
-    'session_state.effort_first': SUPERSEDED,
-    'session_state.effort_last': SUPERSEDED,
-    'session_state.effort_override': SUPERSEDED,
     'action_operation.tool_kind': STRICT,
     'index content_part_by_part': STRICT,
     'index session_obligation_parent': STRICT,

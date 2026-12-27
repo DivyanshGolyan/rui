@@ -59,7 +59,7 @@ const expected = [_]struct { []const u8, Outcome }{
     .{ "session_revision(output_schema_content_id)->content", .content_unavailable },
     .{ "session_revision(compaction_instructions_content_id)->content", .content_unavailable },
     .{ "session_revision(metadata_content_id)->content", .content_unavailable },
-    .{ "session_revision(refused_operation_id,session_ref,revision)->model_call", .undecided },
+    .{ "session_revision(refused_operation_id,session_ref)->model_call", .undecided },
     .{ "admission(session_ref)->session", .session_not_found },
     .{ "admission(command_key)->command", .undecided },
     .{ "admission(turn_id)->turn", .undecided },

@@ -124,7 +124,6 @@ test "closed value columns accept exactly their values" {
         .{ .update = "UPDATE model_call SET reasoning_effort={s}", .accepted = &efforts, .rejected = &not_efforts },
         .{ .update = "UPDATE model_call SET starting_effort={s}", .accepted = &efforts, .rejected = &not_efforts },
         .{ .update = "UPDATE model_call SET returned_effort={s}", .accepted = &(efforts ++ .{"'other'"}), .rejected = &not_efforts },
-        .{ .update = "UPDATE session_state SET effort_last={s}", .accepted = &efforts, .rejected = &not_efforts },
         .{
             .update = "UPDATE action_operation SET resolution_code={s},resolution_content_id=(SELECT min(content_id) FROM content)," ++
                 "acceptance_position=1,resolved_at=1 WHERE call_ordinal=0",

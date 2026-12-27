@@ -30,7 +30,7 @@ pub const Columns = struct {
 
 pub const Plan = union(enum) {
     derive,
-    known: struct { columns: Columns, revision: u64, first: ?Effort },
+    known: struct { columns: Columns, first: ?Effort },
 };
 
 pub fn plan(newest: Newest, request: Request) Plan {
@@ -38,7 +38,6 @@ pub fn plan(newest: Newest, request: Request) Plan {
         .rederive => return .derive,
         .none => return .{ .known = .{
             .columns = .{ .previous = null, .override = null, .update = false },
-            .revision = request.revision,
             .first = request.effort,
         } },
         .call => |call| call,
@@ -54,7 +53,6 @@ pub fn plan(newest: Newest, request: Request) Plan {
         return .derive;
     return .{ .known = .{
         .columns = .{ .previous = call.last, .override = call.override, .update = update },
-        .revision = call.revision,
         .first = call.first,
     } };
 }
@@ -71,14 +69,13 @@ test "the newest call answers a call's effort columns or sends it to the history
     };
     const answer = struct {
         fn of(previous: ?Effort, override: ?Effort, update: bool) Plan {
-            return .{ .known = .{ .columns = .{ .previous = previous, .override = override, .update = update }, .revision = 3, .first = .low } };
+            return .{ .known = .{ .columns = .{ .previous = previous, .override = override, .update = update }, .first = .low } };
         }
     };
     const cases = [_]Case{
         .{ .newest = .rederive, .request = ask.of(3, .low, true), .plan = .derive },
         .{ .newest = .none, .request = ask.of(1, .medium, true), .plan = .{ .known = .{
             .columns = .{ .previous = null, .override = null, .update = false },
-            .revision = 1,
             .first = .medium,
         } } },
         .{ .newest = elsewhere, .request = ask.of(3, .low, true), .plan = .derive },
