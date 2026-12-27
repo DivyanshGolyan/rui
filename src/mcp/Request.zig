@@ -100,7 +100,14 @@ pub fn interrupted(self: *Request, cause: anyerror) error{AnswerTooLarge}!?reply
 }
 
 pub fn advance(self: *Request) Error!Outcome {
-    return self.advanceInner() catch |err| {
+    if (self.pending == null) self.exchange.pump() catch |err| {
+        if (self.pending == null) return self.transportFailure(err);
+    };
+    return self.takeReceived();
+}
+
+pub fn takeReceived(self: *Request) Error!Outcome {
+    return self.receiveInner() catch |err| {
         self.seal() catch return error.AnswerTooLarge;
         if (err == error.AnswerTooLarge) return err;
         return switch (self.reading) {
@@ -134,24 +141,16 @@ fn consume(exchange: *Exchange, bytes: []const u8) void {
     if (outcome) |answer| self.pending = answer;
 }
 
-fn advanceInner(self: *Request) Error!Outcome {
-    while (self.pending == null) {
-        const next = self.exchange.advance();
-        if (self.pending != null) break;
-        const event = next catch |err| {
-            if (err == error.AnswerTooLarge) return err;
-            return .{ .interrupted = try self.interrupted(err) orelse return err };
-        };
-        switch (event) {
-            .waiting => return .waiting,
-            .head => |head| self.takeHead(head),
-            .body => unreachable,
-            .end => return self.ended(),
-        }
-    }
-    const outcome = try self.pending.?;
-    self.exchange.deinit();
-    return outcome;
+fn receiveInner(self: *Request) Error!Outcome {
+    if (self.pending) |pending| return pending;
+    if (self.exchange.takeHead()) |head| self.takeHead(head);
+    const done = self.exchange.ended() catch |err| return self.transportFailure(err);
+    return if (done) self.ended() else .waiting;
+}
+
+fn transportFailure(self: *Request, err: Exchange.Error) Error!Outcome {
+    if (err == error.AnswerTooLarge) return err;
+    return .{ .interrupted = try self.interrupted(err) orelse return err };
 }
 
 fn evidence(self: *const Request) []const u8 {
@@ -430,7 +429,7 @@ test "MCP sibling drives drain a combined HTTP head and large body before cancel
         try std.testing.expect((try owner.advance()) == .waiting);
         for (0..1000) |_| {
             try std.testing.expect((try sibling.advance()) == .waiting);
-            if (owner.exchange.collected and held.request_received.load(.acquire)) break;
+            if (owner.exchange.stream.end() != null and held.request_received.load(.acquire)) break;
             transport.wait(10);
         } else return error.ConnectionLost;
         try std.testing.expectEqualStrings(body, owner.answer.buffered());

@@ -242,18 +242,11 @@ pub fn step(self: *Running, now_ms: u64, trigger: Trigger) Step {
     const cause: Cause = if (trigger == .stop) .stop else if (now_ms >= self.deadline_ms) .timeout else .arrival;
     switch (self.channel) {
         .http => |*http| {
-            if (cause == .timeout) {
-                const prefix = http.current.interrupted(error.Timeout) catch http.answerPrefix();
-                if (prefix) |evidence| return self.interrupted(evidence, cause);
-            }
-            if (cause != .arrival) return self.deliveryLoss(cause, http.requestSent(), error.ConnectionLost);
             const may_send = trigger == .write or self.task != null;
-            if (!may_send and !http.launched()) return .waiting;
-            const answer = http.advance() catch |err| return if (err == error.AnswerTooLarge)
-                self.finishReply(http.answerPrefix(), .oversized)
-            else
-                self.deliveryLoss(.arrival, http.requestSent(), err);
-            const evidence = answer orelse return .waiting;
+            if (cause == .arrival and !may_send and !http.launched()) return .waiting;
+            const next = if (cause == .arrival) http.advance() else http.takeReceived();
+            const answer = next catch |err| return self.httpFailure(cause, err);
+            const evidence = answer orelse return if (cause == .arrival) .waiting else self.httpFailure(cause, error.ConnectionLost);
             if (evidence.interruption != null) return self.interrupted(evidence, cause);
             return self.finishReply(evidence, .complete);
         },
@@ -296,8 +289,18 @@ pub fn poll(self: *Running, now_ms: u64) ?result_text.Ended {
     return if (written == .ended) written.ended.answer else null;
 }
 
+fn httpFailure(self: *Running, cause: Cause, err: Call.Error) Step {
+    const http = &self.channel.http;
+    if (cause == .arrival and err == error.AnswerTooLarge) return self.finishReply(http.answerPrefix(), .oversized);
+    if (cause == .timeout) {
+        const prefix = http.current.interrupted(error.Timeout) catch http.answerPrefix();
+        if (prefix) |evidence| return self.interrupted(evidence, cause);
+    }
+    return self.deliveryLoss(cause, http.requestSent(), err);
+}
+
 fn interrupted(self: *Running, answer: reply.Answer, cause: Cause) Step {
-    if (self.task != null and !reply.accessDenied(answer.status))
+    if (cause == .stop or (self.task != null and !reply.accessDenied(answer.status)))
         return self.deliveryLoss(cause, self.channel.http.requestSent(), answer.interruption orelse error.AnswerTooLarge);
     return self.finishReply(answer, if (answer.interruption != null) .truncated else .oversized);
 }
@@ -570,14 +573,18 @@ test "Running preserves a sibling's received HTTP reply across stop and deadline
     const events = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 999\r\n\r\n";
     const progress = "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progressToken\":7,\"progress\":1}}\n\n";
     const final = progress ++ "data: " ++ success ++ "\n\n";
+    const progress_only = std.fmt.comptimePrint("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {d}\r\n\r\n{s}", .{ progress.len, progress });
     const partial = "{\"jsonrpc\":";
+    const short = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 999\r\n\r\n" ++ partial;
     const Case = struct { response: []const u8, open_bytes: ?usize = null, expected: enum { result, failure, incomplete } };
     for ([_]Case{
         .{ .response = Script.jsonReply(success), .expected = .result },
         .{ .response = Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":7,\"error\":{\"code\":-32000,\"message\":\"broken\"}}"), .expected = .failure },
         .{ .response = events ++ final, .open_bytes = final.len, .expected = .result },
         .{ .response = events ++ progress, .open_bytes = progress.len, .expected = .incomplete },
-        .{ .response = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 999\r\n\r\n" ++ partial, .open_bytes = partial.len, .expected = .incomplete },
+        .{ .response = progress_only, .expected = .incomplete },
+        .{ .response = short, .open_bytes = partial.len, .expected = .incomplete },
+        .{ .response = short, .expected = .incomplete },
     }) |case| for ([_]Trigger{ .stop, .observe }) |trigger| {
         var script: Script = .{ .reply = "", .gate_request = 1 };
         try script.start();
@@ -586,14 +593,17 @@ test "Running preserves a sibling's received HTTP reply across stop and deadline
         try target.start(gpa, testInput(transport, script.port), 0);
         defer target.deinit();
         try waitForSend(&target, &script);
-        try std.testing.expect(script.sendGated(case.response));
+        try std.testing.expect(if (case.open_bytes == null) script.releaseGated(case.response) else script.sendGated(case.response));
         try waitForSibling(&driver, &target, case.open_bytes);
         const now = if (trigger == .stop) 1 else target.deadlineMs();
         const ended = target.step(now, trigger).ended;
         if (case.expected == .incomplete) {
             if (trigger == .stop) {
                 try std.testing.expectEqualDeep(Ended{ .stopped = true }, ended);
-            } else try std.testing.expectEqual(result_text.Code.indeterminate, result_text.classify(ended.answer.ended));
+            } else {
+                try std.testing.expect(ended == .answer and ended.answer.ended == .truncated);
+                try std.testing.expectEqual(result_text.Code.indeterminate, result_text.classify(ended.answer.ended));
+            }
         } else {
             try std.testing.expect(ended == .answer and ended.answer.ended == .outcome);
             const outcome = ended.answer.ended.outcome;
