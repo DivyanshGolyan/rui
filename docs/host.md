@@ -14,6 +14,7 @@ rui host status
 rui host start
 ```
 
+Rui installs no OS service.
 `rui` starts a Host when it needs one.
 `host start` starts one explicitly, or connects to a running Host without changing its settings.
 If an older managed Host owns the Store, the selected installed client can replace it and resume saved work after checking its identity and settings.
@@ -21,7 +22,20 @@ It prints where the diagnostic log is.
 
 If startup times out, run `host status` and read the diagnostic log.
 A timeout does not prove that the Host stopped.
-Rui installs no OS service and never restarts a crashed Host.
+
+### If the Host crashes
+
+Each running terminal can make one automatic restart attempt.
+It tries only when its check detects a new stop and confirms that no stop record exists.
+A recorded stop request or an unreadable record prevents the attempt.
+The terminal must still be watching the Session list or an open chat when the check returns.
+A manual start or retry must be available.
+The terminal skips the attempt while another start is queued or running, or while Upgrade controls the Host.
+
+Requesting the start uses the one attempt even if no replacement becomes ready.
+If startup fails or the Host crashes again, the terminal leaves recovery to you.
+While [Upgrade](#upgrade-and-activation) controls the Host, follow its recovery instructions.
+Otherwise, choose **start** or **retry** on the Host line when offered, or run `rui host start` for the same Store.
 
 ## Upgrade and activation
 
