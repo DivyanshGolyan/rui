@@ -174,7 +174,8 @@ pub fn open(self: *Connection, origin_index: u8, serial: u64) ?Failure {
 
 pub fn advanceSetup(self: *Connection, time: u64) ?Failure {
     if (!self.settingUp()) return null;
-    const stepped = switch (self.state) {
+    if (time >= self.setup_deadline_ns) return .{ .setup = .connect_timeout };
+    return switch (self.state) {
         .resolving => self.finishLookup(),
         .connecting => self.advanceConnect(time),
         .tunneling => if (self.revents != 0) self.continueTunnel() else null,
@@ -182,9 +183,6 @@ pub fn advanceSetup(self: *Connection, time: u64) ?Failure {
         .verifying => self.finishVerification(),
         else => null,
     };
-    if (stepped != null) return stepped;
-    if (self.settingUp() and time >= self.setup_deadline_ns) return .{ .setup = .connect_timeout };
-    return null;
 }
 
 fn finishLookup(self: *Connection) ?Failure {
