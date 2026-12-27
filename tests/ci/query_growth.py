@@ -1,6 +1,5 @@
 import hashlib
 import mmap
-import os
 from pathlib import Path
 import re
 import subprocess
@@ -73,11 +72,11 @@ def limits(lines, base):
     return allowed
 
 
-def check(binary, engine, scratch=None):
+def check(binary, engine, environ, scratch=None):
     start = time.monotonic()
     base = trusted_main.text(ROOT, trusted_main.merge_base(ROOT), LIST) if engine == 'sqlite' else None
     allowed = limits((ROOT / LIST).read_text().splitlines(), base)
-    env = dict(leg_environment(engine, os.environ), RUI_UNIT_ONLY='store.neighbours.', RUI_NEIGHBOURS=engine)
+    env = dict(leg_environment(engine, environ), RUI_UNIT_ONLY='store.neighbours.', RUI_NEIGHBOURS=engine)
     env.pop('RUI_UNIT_NAMES', None)
     env.pop('RUI_TEST_MYSQL_RECORD', None)
     with tempfile.TemporaryDirectory(dir=scratch) as cwd:

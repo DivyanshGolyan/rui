@@ -36,9 +36,7 @@ import unit_test_metadata as metadata
 from select_tests import MYSQL_QUICK, mysql_test_names
 from unit_reach import names_file
 
-SHARD_COUNT = int(os.environ.get("RUI_UNIT_SHARD_COUNT", "4"))
-if SHARD_COUNT < 1:
-    raise ValueError("RUI_UNIT_SHARD_COUNT must be a positive integer")
+SHARD_COUNT = 4
 MAX_OUTPUT = 64 * 1024 * 1024
 END = re.compile(rb"(?:^|\n)(OK|SKIP|FAIL[^\n]*)\r?\n")
 RAM_SCRATCH = Path("/dev/shm")
@@ -175,7 +173,7 @@ def execute(binary, arguments, environ, timeout, label, stop=None, test_timeout=
     return Result(label, status, time.monotonic() - start, parser.results, diagnostic, command, failures, interrupted)
 
 
-def merge_records(paths, destination):
+def merge_records(paths):
     counts = {}
     for path in paths:
         current = live_engines.parse_record(Path(path).read_text())
@@ -183,7 +181,10 @@ def merge_records(paths, destination):
             raise ValueError(f"invalid MySQL dialect record: {path}")
         for name, value in current.items():
             counts[name] = counts.get(name, 0) + value
-    destination = Path(destination)
+    return counts
+
+
+def publish_record(destination, counts):
     temporary = destination.with_name(destination.name + f".{os.getpid()}.tmp")
     try:
         temporary.write_text(" ".join(f"{name}={value}" for name, value in sorted(counts.items())) + "\n")
@@ -298,56 +299,77 @@ def name_quick_tests(binary, timeout, mysql, directory):
         mysql["RUI_UNIT_NAMES"] = str(listed)
 
 
-def run_scoped_engines(binary, arguments, timeout, sqlite, mysql, output):
-    record = mysql.get(live_engines.MYSQL_RECORD)
-    if record:
-        Path(live_engines.accepted(record)).unlink(missing_ok=True)
+@dataclass(frozen=True)
+class Limits:
+    timeout: float
+    test_timeout: float | None
+    shards: int
+
+
+def configured_shards(environ, override=None):
+    count = int(override if override is not None else environ.get("RUI_UNIT_SHARD_COUNT", SHARD_COUNT))
+    if count < 1:
+        raise ValueError("RUI_UNIT_SHARD_COUNT must be a positive integer")
+    return count
+
+
+def process_timeout(timeout):
+    try:
+        timeout = float(timeout)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid float value: {timeout!r}") from None
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise argparse.ArgumentTypeError("timeout must be finite and positive")
+    return timeout
+
+
+def launch_limits(timeout, shard_count, environ):
+    test_timeout = environ.get("RUI_UNIT_TEST_TIMEOUT")
+    return Limits(timeout, duration(test_timeout) if test_timeout else None, configured_shards(environ, shard_count))
+
+
+def run_scoped_engines(binary, arguments, limits, sqlite, mysql):
     stop = threading.Event()
 
     def engine(env):
         try:
-            code = run(binary, arguments, timeout, "run", env, output, stop=stop)
+            code, counts = run_shards(binary, arguments, limits, "run", env, stop=stop)
         except BaseException:
             stop.set()
             raise
         if code:
             stop.set()
-        return code
+        return code, counts
 
     print(f"Store root: every test on SQLite alongside MySQL selection {mysql['RUI_UNIT_ONLY']}", flush=True)
-    with tempfile.TemporaryDirectory(prefix="rui-store-engines-", dir=Path(record).parent if record else None) as directory:
-        if record:
-            mysql[live_engines.MYSQL_RECORD] = str(Path(directory) / "mysql")
-        name_quick_tests(binary, timeout, mysql, directory)
+    with tempfile.TemporaryDirectory(prefix="rui-store-engines-") as directory:
+        name_quick_tests(binary, limits.timeout, mysql, directory)
         with cancellation(stop) as caught, ThreadPoolExecutor(max_workers=2) as pool:
-            running = [pool.submit(engine, env) for env in (sqlite, mysql)]
-            statuses = [worker.result() for worker in as_completed(running)]
-        if caught:
-            return 128 + caught[0]
-        if any(statuses):
-            return next((status for status in statuses if status not in (0, 130)), 130)
-        if record:
-            proof = Path(live_engines.accepted(mysql[live_engines.MYSQL_RECORD]))
-            proof.replace(live_engines.accepted(record))
-    return 0
+            sqlite_job = pool.submit(engine, sqlite)
+            mysql_job = pool.submit(engine, mysql)
+            results = {job: job.result() for job in as_completed((sqlite_job, mysql_job))}
+    if caught:
+        return 128 + caught[0], None
+    failures = [status for status, _ in results.values() if status]
+    if failures:
+        return next((status for status in failures if status != 130), 130), None
+    return results[mysql_job]
 
 
-def run(binary, arguments, timeout, mode, environ, output=None, *, stop=None, cwd=None):
-    if mode == "run" and (split := split_mysql(environ)):
-        return run_scoped_engines(binary, arguments, timeout, *split, output)
+def run_shards(binary, arguments, limits, mode, environ, output=None, *, stop=None, cwd=None):
+    timeout = limits.timeout
     started = time.monotonic()
     record = environ.get(live_engines.MYSQL_RECORD)
     scoped = bool(environ.get("RUI_UNIT_ONLY") or environ.get("RUI_UNIT_NAMES"))
     scoped_mysql = scoped and mode == "run" and bool(environ.get(live_engines.MYSQL_SOCKET))
-    count = 1 if scoped else SHARD_COUNT if mode in ("run", "native") else 1
+    count = limits.shards if mode in ("run", "native") else 1
     if scoped and mode in ("run", "native"):
         inventory_env = dict(environ, RUI_UNIT_SHARD="0/1")
         inventory_env.pop("RUI_UNIT_EXCLUSIVE", None)
         selected = metadata.query(binary, timeout=min(30, timeout), environ=inventory_env)
-        count = min(SHARD_COUNT, max(1, len(selected) // 32))
+        count = min(count, max(1, len(selected) // 32))
     if stop is None:
         stop = threading.Event()
-    test_timeout = duration(environ["RUI_UNIT_TEST_TIMEOUT"]) if environ.get("RUI_UNIT_TEST_TIMEOUT") else None
     with tempfile.TemporaryDirectory(prefix="rui-store-shards-") as directory:
         jobs = []
         records = []
@@ -363,17 +385,13 @@ def run(binary, arguments, timeout, mode, environ, output=None, *, stop=None, cw
             if record:
                 if mode == "run":
                     path = str(Path(directory) / f"record-{index}")
-                elif mode == "native":
-                    path = record + f".native-{index}"
+                    records.append(path)
                 else:
-                    path = record
-                Path(path).unlink(missing_ok=True)
+                    path = record + f".native-{index}" if mode == "native" else record
+                    Path(path).unlink(missing_ok=True)
                 child[live_engines.MYSQL_RECORD] = path
-                records.append(path)
             label = f"{'Store' if mode == 'run' else 'Native'} shard {index + 1}/{count}" if mode in ("run", "native") else mode
             jobs.append((child, label))
-        if record and mode != "native":
-            Path(live_engines.accepted(record) if mode == "run" else record).unlink(missing_ok=True)
         results = []
         with cancellation(stop) as caught, live_engines.mysql_lease(environ, exclusive=mode != "native", timeout=timeout, stop=stop) as lock, ThreadPoolExecutor(max_workers=count) as pool:
             released = threading.Event()
@@ -390,7 +408,7 @@ def run(binary, arguments, timeout, mode, environ, output=None, *, stop=None, cw
                 release()
             def first():
                 try:
-                    result = execute(binary, arguments, jobs[0][0], timeout, jobs[0][1], stop, test_timeout,
+                    result = execute(binary, arguments, jobs[0][0], timeout, jobs[0][1], stop, limits.test_timeout,
                                      exclusive_count, release if exclusive_count is not None else None, cwd=cwd)
                     if result.status:
                         stop.set()
@@ -404,7 +422,7 @@ def run(binary, arguments, timeout, mode, environ, output=None, *, stop=None, cw
                 released.wait()
                 if stop.is_set():
                     return Result(label, 130, 0, [], "cancelled before exclusive phase completed")
-                return execute(binary, arguments, child, timeout, label, stop, test_timeout, cwd=cwd)
+                return execute(binary, arguments, child, timeout, label, stop, limits.test_timeout, cwd=cwd)
             futures = [pool.submit(first), *[pool.submit(peer, child, label) for child, label in jobs[1:]]]
             try:
                 for future in as_completed(futures):
@@ -416,7 +434,7 @@ def run(binary, arguments, timeout, mode, environ, output=None, *, stop=None, cw
                 raise
         status = (128 + caught[0]) if caught else next((result.status for result in results if result.status), 0)
         if status:
-            return status
+            return status, None
         if mode == "measure":
             results_by_name = {name: seconds for name, seconds, state in results[0].tests if state in ("OK", "SKIP")}
             if len(results_by_name) != len(results[0].tests):
@@ -427,15 +445,14 @@ def run(binary, arguments, timeout, mode, environ, output=None, *, stop=None, cw
             print(f"Measured {len(results_by_name)} tests: total {total:.3f}s; top 20 {(sum(seconds for _, seconds in top) / total if total else 0):.1%}")
             for name, seconds in top:
                 print(f"{seconds:.3f}s {name}")
-        if record and mode == "run":
-            if scoped_mysql and count > 1:
-                records = [path for path in records if Path(path).is_file()]
-                if not records:
-                    raise ValueError("no scoped shard recorded a live MySQL check")
-            merge_records(records, live_engines.accepted(record))
+        if scoped_mysql and len(records) > 1:
+            records = [path for path in records if Path(path).is_file()]
+            if not records:
+                raise ValueError("no scoped shard recorded a live MySQL check")
+        counts = merge_records(records) if records else None
         print(f"{'Store root' if mode == 'run' else mode} wall: {time.monotonic() - started:.3f}s; "
               f"{sum(len(result.tests) for result in results)} tests across {count} processes", flush=True)
-    return 0
+    return 0, counts
 
 
 def workspace_eligible(mode, environ, *, hosted, platform, available_bytes):
@@ -455,7 +472,28 @@ def select_workspace(mode, environ, hosted, scratch=RAM_SCRATCH):
     return None
 
 
-def run_in_workspace(binary, arguments, timeout, mode, environ, output, scratch):
+def begin_launch(mode, environ):
+    if mode == "run" and (record := environ.get(live_engines.MYSQL_RECORD)):
+        proof = Path(live_engines.accepted(record))
+        proof.unlink(missing_ok=True)
+        return proof
+    return None
+
+
+def run(binary, arguments, timeout, mode, environ, output=None, *, scratch=None, shard_count=None):
+    proof = begin_launch(mode, environ)
+    return launch(binary, arguments, process_timeout(timeout), mode, environ, output,
+                  proof=proof, scratch=scratch, shard_count=shard_count)
+
+
+def launch(binary, arguments, timeout, mode, environ, output, *, proof, scratch=None, shard_count=None):
+    limits = launch_limits(timeout, shard_count, environ)
+    if scratch is None:
+        scratch = select_workspace(mode, environ, environ.get("RUNNER_ENVIRONMENT") == "github-hosted")
+    if mode == "run" and (engine := environ.get("RUI_QUERY_GROWTH")):
+        from query_growth import check
+        with live_engines.mysql_lease(environ, exclusive=True, timeout=limits.timeout) if engine == "mysql" else nullcontext():
+            check(binary, engine, environ, scratch)
     # std.testing: tmpDir uses the child working directory.
     workspace = nullcontext()
     try:
@@ -466,30 +504,76 @@ def run_in_workspace(binary, arguments, timeout, mode, environ, output, scratch)
     with workspace as cwd:
         if cwd is not None and scratch == RAM_SCRATCH:
             print("Store scratch: hosted Linux tmpfs for the SQLite-only root", flush=True)
-        return run(binary, arguments, timeout, mode, environ, output, cwd=cwd)
+        if mode == "run" and (split := split_mysql(environ)):
+            status, counts = run_scoped_engines(binary, arguments, limits, *split)
+        else:
+            status, counts = run_shards(binary, arguments, limits, mode, environ, output, cwd=cwd)
+    if not status and proof:
+        publish_record(proof, counts)
+    return status
 
 
-def main(argv=None, *, mysql_only=None, hosted=False):
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("mode", choices=("run", "native", "aggregate", "measure"))
-    parser.add_argument("binary")
-    parser.add_argument("--timeout", type=float, default=1800)
-    parser.add_argument("--output", default="tests/ci/unit_test_times.json")
-    args, arguments = parser.parse_known_args(argv)
-    if not math.isfinite(args.timeout) or args.timeout <= 0:
-        parser.error("timeout must be finite and positive")
-    if args.mode == "measure" and "mysql" not in os.environ.get(live_engines.REQUIRE, "").split(","):
-        parser.error("measurement requires live MySQL in RUI_TEST_REQUIRE_ENGINES")
+class CommandParser(argparse.ArgumentParser):
+    def __init__(self, *, recover=False):
+        super().__init__(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+                         add_help=not recover)
+        self.add_argument("mode", choices=("run", "native", "aggregate", "measure"))
+        self.add_argument("binary")
+        nargs = "?" if recover else None
+        self.add_argument("--timeout", nargs=nargs, action="append")
+        self.add_argument("--output", nargs=nargs, default="tests/ci/unit_test_times.json")
+
+    def error(self, message):
+        raise argparse.ArgumentError(None, message)
+
+    def reject(self, error):
+        super().error(str(error))
+
+    def parse_command(self, argv):
+        try:
+            command, arguments = self.parse_known_args(argv)
+        except argparse.ArgumentError as error:
+            try:
+                command, _ = CommandParser(recover=True).parse_known_args(recovery_tokens(argv))
+            except argparse.ArgumentError:
+                self.reject(error)
+            return command, [], error
+        return command, arguments, None
+
+
+def recovery_tokens(argv):
+    tokens = iter(argv)
+    for token in tokens:
+        if token == "--":
+            yield token
+            yield from tokens
+            return
+        name, assignment, _ = token.partition("=")
+        if assignment and name and any(flag.startswith(name) for flag in ("-h", "--help")):
+            yield "--help"
+        else:
+            yield token
+
+
+def main(argv=None, *, mysql_only=None, shard_count=None):
+    parser = CommandParser()
+    args, arguments, syntax_error = parser.parse_command(sys.argv[1:] if argv is None else list(argv))
     environ = os.environ
-    if args.mode == "run" and mysql_only and environ.get(live_engines.MYSQL_SOCKET):
-        environ = dict(environ, **{MYSQL_ONLY: mysql_only})
     try:
-        scratch = select_workspace(args.mode, environ, hosted)
-        if args.mode == "run" and (engine := environ.get("RUI_QUERY_GROWTH")):
-            from query_growth import check
-            with live_engines.mysql_lease(environ, exclusive=True, timeout=args.timeout) if engine == "mysql" else nullcontext():
-                check(args.binary, engine, scratch)
-        return run_in_workspace(args.binary, arguments, args.timeout, args.mode, environ, args.output, scratch)
+        proof = begin_launch(args.mode, environ)
+        if syntax_error:
+            parser.reject(syntax_error)
+        timeout = 1800
+        for value in args.timeout or ():
+            timeout = process_timeout(value)
+        if args.mode == "measure" and "mysql" not in environ.get(live_engines.REQUIRE, "").split(","):
+            parser.reject("measurement requires live MySQL in RUI_TEST_REQUIRE_ENGINES")
+        if args.mode == "run" and mysql_only and environ.get(live_engines.MYSQL_SOCKET):
+            environ = dict(environ, **{MYSQL_ONLY: mysql_only})
+        return launch(args.binary, arguments, timeout, args.mode, environ, args.output,
+                      proof=proof, shard_count=shard_count)
+    except argparse.ArgumentTypeError as error:
+        parser.reject(f"argument --timeout: {error}")
     except (OSError, ValueError) as error:
         print(f"unit root gate failed: {Path(args.binary).name}: {error}", file=sys.stderr)
         return 1
@@ -497,6 +581,6 @@ def main(argv=None, *, mysql_only=None, hosted=False):
 
 if __name__ == "__main__":
     mysql_only = os.environ.get(MYSQL_ONLY)
-    hosted = os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
+    shard_count = os.environ.get("RUI_UNIT_SHARD_COUNT")
     host_process.enter()
-    sys.exit(main(mysql_only=mysql_only, hosted=hosted))
+    sys.exit(main(mysql_only=mysql_only, shard_count=shard_count))
