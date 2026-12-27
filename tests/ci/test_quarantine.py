@@ -181,6 +181,10 @@ class ListedTest(unittest.TestCase):
                 self.assertEqual(listed(log, flakes=[commit]), [])
                 self.assertCountEqual(listed(log, flakes=[before, commit]), [before, commit])
         self.assertEqual(listed(failure("commit") * 2 + command + summary(1), flakes=[commit]), [commit])
+        for missing in ("FAIL 2 before\n", "AssertionError: no stack\nFAIL 2 before\n"):
+            for output in (missing + failure("commit"), failure("commit") + missing):
+                with self.subTest(output):
+                    self.assertEqual(listed(output + command + summary(1), flakes=[commit]), [])
 
     def test_an_unparsed_failure_beside_a_listed_assertion_still_blocks(self):
         record = "read-image failed: exit=1\n"
