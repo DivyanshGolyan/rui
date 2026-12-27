@@ -167,9 +167,9 @@ test "a list page takes its eight newest rows and marks that there is another" {
 const retry_crossings = rsql.Read(.{
     .loop_debt = true,
     .sql = "SELECT s.session_ref,s.workspace_key FROM model_call o @index(model_call_retry) " ++
-        "JOIN turn t ON t.operation_id=o.operation_id AND t.outcome_at=0 " ++
+        "JOIN turn t ON t.operation_id=o.operation_id AND t.outcome_at IS NULL " ++
         "JOIN session s ON s.session_ref=o.session_ref " ++
-        "WHERE o.resolved_at=0 AND " ++ rules.render(store_schema.retryAllowanceOpen("o")) ++
+        "WHERE o.resolved_at IS NULL AND " ++ rules.render(store_schema.retryAllowanceOpen("o")) ++
         " AND o.retry_due_at_ms>?1 AND o.retry_due_at_ms<=?2 LIMIT " ++ std.fmt.comptimePrint("{d}", .{change_ring.Touched.max + 1}),
     .Args = struct { after: u64, through: u64 },
     .Row = struct { session_ref: SessionText, workspace_key: rsql.Positive },
@@ -178,7 +178,7 @@ const retry_crossings = rsql.Read(.{
 
 const next_retry_crossing = rsql.Read(.{
     .sql = "SELECT o.retry_due_at_ms FROM model_call o @index(model_call_retry) " ++
-        "WHERE o.resolved_at=0 AND " ++ rules.render(store_schema.retryAllowanceOpen("o")) ++
+        "WHERE o.resolved_at IS NULL AND " ++ rules.render(store_schema.retryAllowanceOpen("o")) ++
         " AND o.retry_due_at_ms>?1 " ++
         "ORDER BY o.retry_due_at_ms LIMIT 1",
     .Args = struct { after: u64 },
@@ -709,7 +709,7 @@ fn clockColumnsSql(comptime session: []const u8) []const u8 {
         "(SELECT max(o.resolved_at) FROM model_call o @index(model_call_turn_history) JOIN turn t ON t.turn_id=o.turn_id " ++
         "WHERE t.turn_id=" ++ latest_turn ++ " " ++
         "AND (SELECT 1 FROM action_operation a @mysql_unique(parent_operation_id) WHERE a.parent_operation_id=o.operation_id AND a.approval_position IS NOT NULL LIMIT 1) IS NOT NULL) AS clock_approval_entered_at," ++
-        "(SELECT max((SELECT max(COALESCE(a.decided_at,nullif(a.resolved_at,0))) FROM action_operation a @mysql_unique(parent_operation_id) " ++
+        "(SELECT max((SELECT max(COALESCE(a.decided_at,a.resolved_at)) FROM action_operation a @mysql_unique(parent_operation_id) " ++
         "WHERE a.parent_operation_id=o.operation_id AND a.approval_position IS NOT NULL)) FROM model_call o @index(model_call_turn_history) " ++
         "WHERE o.turn_id=" ++ latest_turn ++ " " ++
         "AND (SELECT 1 FROM action_operation pending @mysql_unique(parent_operation_id) WHERE pending.parent_operation_id=o.operation_id " ++

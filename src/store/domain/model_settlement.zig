@@ -241,7 +241,7 @@ const open_operation_sql = "(s_state.open_turn_id IS NOT NULL AND s_state.open_t
 const attempt_facts = rsql.Read(.{
     .loop_debt = true,
     .sql = "SELECT " ++ standing_columns ++ ",o.session_ref=?5 AS same_session,o.purpose AS compaction,o.admission_position," ++
-        "coalesce(o.retry_due_at_ms,0)<>0 AS retry_waiting,o.auth_refresh_claimed AS refresh_claimed," ++
+        "o.retry_due_at_ms IS NOT NULL AS retry_waiting,o.auth_refresh_claimed AS refresh_claimed," ++
         rsql.session_head_columns ++ "," ++
         "CASE WHEN ?2 THEN " ++ open_operation_sql ++ " ELSE 0 END AS turn_open," ++
         "s.created_seq,s.birth_id,CASE WHEN ?3 THEN " ++ child_domain.Children.countSql("s.session_ref", "s.birth_id") ++ " ELSE 0 END AS child_count," ++
@@ -323,7 +323,7 @@ pub fn operationSupersededByControl(a: anytype, binding: AttemptBinding) !?Super
 
 const claim_auth_refresh = rsql.Write(.{
     .sql = "UPDATE model_call SET auth_refresh_claimed=1 WHERE operation_id=?1 AND session_ref=@session(?3) " ++
-        "AND resolution_code IS NULL AND retry_due_at_ms=0 AND attempt_ordinal=?2 AND auth_refresh_claimed=0 AND " ++ rules.render(store_schema.retryAllowanceOpen("")),
+        "AND resolution_code IS NULL AND retry_due_at_ms IS NULL AND attempt_ordinal=?2 AND auth_refresh_claimed=0 AND " ++ rules.render(store_schema.retryAllowanceOpen("")),
     .Args = struct { operation_id: u64, attempt_ordinal: u64, session: rsql.SessionHead },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.AuthRefreshUnclaimed } },
 });
@@ -782,7 +782,7 @@ fn SettleFacts(comptime offered: bool) type {
     return rsql.Read(.{
         .loop_debt = true,
         .sql = "SELECT " ++ standing_columns ++ ",o.purpose AS compaction,o.admission_position," ++
-            "coalesce(o.retry_due_at_ms,0)<>0 AS retry_waiting,o.auth_refresh_claimed AS refresh_claimed," ++
+            "o.retry_due_at_ms IS NOT NULL AS retry_waiting,o.auth_refresh_claimed AS refresh_claimed," ++
             rsql.session_head_columns ++ ",s.birth_id," ++
             open_operation_sql ++ " AS turn_open," ++
             "r.revision AS frozen_revision,coalesce(offered.detail,'{}') AS tool_detail," ++

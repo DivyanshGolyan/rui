@@ -1504,7 +1504,7 @@ test "Session list active page work stays bounded as other open turns and action
                     _ = try runningBash(&storage, &tmp, try std.fmt.bufPrint(&buffer, "active-peer-{d}", .{peers}));
                 }
                 try std.testing.expectEqual(count, try testing.queryU64(&storage, "SELECT count(*) FROM turn WHERE outcome_position IS NULL", .{}));
-                try std.testing.expectEqual(count, try testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE resolved_at=0", .{}));
+                try std.testing.expectEqual(count, try testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE resolved_at IS NULL", .{}));
                 try testing.HistoryStats.analyzed.apply(&storage);
                 _ = try fixtures.TestingListing.read(&storage, &tmp, request);
                 var counter: testing.ReadWork = .{};

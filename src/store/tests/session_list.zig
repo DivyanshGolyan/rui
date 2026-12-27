@@ -1528,7 +1528,7 @@ test "SL-3: Session list dates meaningful work transitions" {
             try submitTestMessage(&store, &tmp, "sl3-compact-next", "sl3-compact-next-key", session.slice(), "pending");
             try store_testing.exec(&store, "UPDATE session SET created_at=100 WHERE session_ref=?1", .{session.slice()});
             try store_testing.exec(&store, "UPDATE conversation_entry SET recorded_at=150 WHERE session_ref=?1 AND entry_kind=1", .{session.slice()});
-            try store_testing.exec(&store, "UPDATE turn SET outcome_at=200 WHERE session_ref=?1 AND outcome_at<>0", .{session.slice()});
+            try store_testing.exec(&store, "UPDATE turn SET outcome_at=200 WHERE session_ref=?1 AND outcome_at IS NOT NULL", .{session.slice()});
             try store_testing.exec(&store, "UPDATE admission SET admitted_at=300 WHERE command_key='sl3-compact-next-key'", .{});
             const compact = (try store.admitNextModelAttempt(.{})).?.permit.binding;
             try std.testing.expectEqual(@import("../domain/historical.zig").ModelOperationKind.compaction, try store.modelOperationKind(compact));
@@ -1552,7 +1552,7 @@ test "SL-3: Session list dates meaningful work transitions" {
                     var stop = try completeSessionStop("sl3-compact-stop", session.slice());
                     try std.testing.expect(store.stopSession(&stop, .{}) == .accepted);
                     try store_testing.exec(&store, "UPDATE command SET stopped_at=400 WHERE command_key='sl3-compact-stop'", .{});
-                    try store_testing.exec(&store, "UPDATE turn SET outcome_at=400 WHERE turn_id=?1 AND outcome_at<>0", .{compact.turn_id});
+                    try store_testing.exec(&store, "UPDATE turn SET outcome_at=400 WHERE turn_id=?1 AND outcome_at IS NOT NULL", .{compact.turn_id});
                 },
             }
             try expectClock(&store, &tmp, session.slice(), 400);
@@ -1745,7 +1745,7 @@ test "SL-1: Session list rolls up eligible descendants beyond the page" {
             try store_testing.exec(&storage, "UPDATE session SET created_at=100 WHERE created_at>0", .{});
             try store_testing.exec(&storage, "UPDATE admission SET admitted_at=110 WHERE admitted_at>0", .{});
             try store_testing.exec(&storage, "UPDATE conversation_entry SET recorded_at=CASE WHEN session_ref=?1 THEN 300 WHEN session_ref=?2 THEN 200 ELSE 150 END WHERE recorded_at>0", .{ nested.child.slice(), first.child.slice() });
-            try store_testing.exec(&storage, "UPDATE turn SET outcome_at=CASE WHEN session_ref=?1 THEN 150 WHEN session_ref=?2 THEN 200 ELSE 180 END WHERE outcome_at<>0", .{ root.slice(), first.child.slice() });
+            try store_testing.exec(&storage, "UPDATE turn SET outcome_at=CASE WHEN session_ref=?1 THEN 150 WHEN session_ref=?2 THEN 200 ELSE 180 END WHERE outcome_at IS NOT NULL", .{ root.slice(), first.child.slice() });
             try store_testing.exec(&storage, "UPDATE model_call SET resolved_at=CASE WHEN session_ref=?1 THEN 400 ELSE 150 END WHERE resolved_at IS NOT NULL", .{nested.child.slice()});
             var root_row = try testingListRow(&storage, &tmp, root.slice());
             defer root_row.deinit();
@@ -2290,7 +2290,7 @@ test "one list row bounds summary reads across completed calls and stops" {
             const name = "summary";
             const call = [_]TestingCall{.{ .item_id = name ++ "-item", .name = "bash", .encoded_call_id = name ++ "-call", .decoded_call_id = name ++ "-call", .encoded_arguments = "{\\\"description\\\":\\\"Run no-op command\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"description\":\"Run no-op command\",\"cmd\":\"true\",\"timeout_ms\":null}" }};
             try settleCallsForTesting(&storage, &tmp, binding, "summary-metadata", &call);
-            const action = try store_testing.queryU64(&storage, "SELECT action_id FROM action_operation WHERE resolved_at=0 AND authorized=0", .{});
+            const action = try store_testing.queryU64(&storage, "SELECT action_id FROM action_operation WHERE resolved_at IS NULL AND authorized=0", .{});
             try stats.apply(&storage);
             return .{ finished, try listSummaryReads(case, &storage, &tmp, session.slice(), action) };
         }
@@ -2326,7 +2326,7 @@ test "one pending approval stays bounded after background publications" {
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
             const session = try shared_fixtures.TestingWorkShape.awaiting.make(&storage, &tmp, "published");
-            const action = try store_testing.queryU64(&storage, "SELECT action_id FROM action_operation WHERE resolved_at=0 AND authorized=0", .{});
+            const action = try store_testing.queryU64(&storage, "SELECT action_id FROM action_operation WHERE resolved_at IS NULL AND authorized=0", .{});
             const start = try store_testing.queryU64(&storage, "SELECT next_position FROM session_state", .{});
             const content = try store_testing.queryU64(&storage, store_testing.head_settings ++ "SELECT instructions_content_id FROM head_settings session", .{});
             const bound: store_testing.WorkBound = switch (case.engine) {

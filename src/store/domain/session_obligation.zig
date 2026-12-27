@@ -41,7 +41,7 @@ pub fn remainingSql(comptime session: []const u8, comptime birth: []const u8) []
 }
 
 fn openTurnSql(comptime session: []const u8, comptime owner: []const u8) []const u8 {
-    return "(SELECT admitted_at FROM admission WHERE " ++ owner ++ "admission_id=(SELECT t.first_admission_id FROM turn t @index(turn_open) WHERE t.outcome_at=0 AND t.session_ref=" ++ session ++ "))";
+    return "(SELECT admitted_at FROM admission WHERE " ++ owner ++ "admission_id=(SELECT t.first_admission_id FROM turn t @index(turn_open) WHERE t.outcome_at IS NULL AND t.session_ref=" ++ session ++ "))";
 }
 
 fn queuedInputSql(comptime session: []const u8) []const u8 {
@@ -218,7 +218,7 @@ pub const Oracle = if (@import("builtin").is_test) struct {
         "SELECT session_ref,session_ref,birth_id FROM session WHERE session_ref" ++ in_level ++ " UNION " ++
         "SELECT w.root_ref,c.session_ref,c.birth_id FROM obligation_walk w JOIN session c ON c.parent_ref=w.session_ref AND c.parent_birth=w.birth)," ++
         "seeds(session_ref,since) AS (" ++
-        "SELECT t.session_ref,m.admitted_at FROM turn t JOIN admission m ON m.admission_id=t.first_admission_id WHERE t.outcome_at=0 UNION ALL " ++
+        "SELECT t.session_ref,m.admitted_at FROM turn t JOIN admission m ON m.admission_id=t.first_admission_id WHERE t.outcome_at IS NULL UNION ALL " ++
         "SELECT m.session_ref,m.admitted_at FROM admission m WHERE m.turn_id IS NULL AND NOT EXISTS(" ++
         "SELECT 1 FROM command stop WHERE stop.session_ref=m.session_ref AND stop.admission_cutoff>=m.admission_id) UNION ALL " ++
         "SELECT target_ref,since FROM pending_child_result WHERE delivered IS NULL) " ++

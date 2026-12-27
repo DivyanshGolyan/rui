@@ -1386,7 +1386,7 @@ test "frozen context window schema 69 MySQL migration pins legacy policy and pre
         "SELECT operation_id,tool_set_id FROM model_call ORDER BY operation_id",
         "SELECT reasoning_effort,effort_source_revision,previous_reasoning_effort,effort_update,previous_effort_override FROM model_call WHERE operation_id=4",
         "SELECT operation_id,latency_ms,first_event_ms FROM model_call ORDER BY operation_id",
-        "SELECT operation_id FROM model_call WHERE operation_id=3 AND resolution_code IS NULL AND retry_due_at_ms=0 AND attempt_at=1",
+        "SELECT operation_id FROM model_call WHERE operation_id=3 AND resolution_code IS NULL AND retry_due_at_ms IS NULL AND attempt_at=1",
         "SELECT operation_id FROM model_call WHERE operation_id=4 AND resolution_code='context_overflow' AND history_floor=3 AND history_level=2 AND history_dropped=4 AND output_reservation=8",
         "SELECT IS_NULLABLE,COLUMN_DEFAULT FROM information_schema.columns WHERE table_schema='" ++ migrated_database_sql ++ "' AND table_name='model_call' AND column_name='context_window'",
     }, &.{
