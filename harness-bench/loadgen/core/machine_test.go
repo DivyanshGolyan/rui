@@ -482,6 +482,50 @@ func TestMachineCallProof(t *testing.T) {
 	}
 }
 
+func TestMachineToolResultIDsFollowTurnOrder(t *testing.T) {
+	plan := fixedPlan(
+		[]Step{row(0, 0, 0, 0, "a", provenAct("skill", "P-1")), row(0, 0, 1, 0, "", provenAct("skill", "P-2")),
+			row(0, 0, 2, 0, "", provenAct("skill", "P-3")), row(0, 0, 3, 0, "", nil)},
+		[]Step{row(1, 0, 0, 0, "b", skillAct(0)), row(1, 0, 1, 0, "", nil)},
+	)
+	first, second, third := res("r1-call", ""), res("r3-call", ""), res("r4-call", "P-3")
+	verified := []Effect{Proof{ResponseID: "r4", State: "verified"},
+		Reply{Agent: 0, Turn: 0, Call: 3, ResponseID: "r5", Step: plan.Agents[0][3]}}
+	missing := failed(Failure{Phase: "request", Agent: 0, HasAgent: true, Call: 2,
+		ResponseID: "r4", State: "Streaming", Reason: "tool result missing"})
+	for _, tt := range []struct {
+		name    string
+		results []Result
+		want    []Effect
+	}{
+		{"issued order", []Result{first, second, third}, verified},
+		{"duplicate latest", []Result{first, third, third}, missing},
+		{"earlier results reversed", []Result{second, first, third}, missing},
+		{"invented first ID", []Result{res("r99-call", ""), second, third}, missing},
+		{"other agent", []Result{first, res("r2-call", ""), third}, missing},
+		{"missing first", []Result{second, third}, missing},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			m := NewMachine(plan, testProfile)
+			m.Step(Start{Now: 1})
+			m.Step(Due{Agent: 0, Now: 2})
+			m.Step(Due{Agent: 1, Now: 3})
+			m.Step(req("a", 4))
+			m.Step(ArgsWriting{ResponseID: "r1", Now: 5})
+			m.Step(req("b", 6))
+			m.Step(req("a", 7, res("r1-call", "P-1")))
+			m.Step(ArgsWriting{ResponseID: "r3", Now: 8})
+			m.Step(Sent{ResponseID: "r3", Now: 9})
+			m.Step(req("a", 10, first, res("r3-call", "P-2")))
+			m.Step(ArgsWriting{ResponseID: "r4", Now: 11})
+			got := m.Step(req("a", 12, tt.results...))
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Fatalf("effects = %+v, want %+v", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestMachineProofOnlyInOwedResult(t *testing.T) {
 	plan := fixedPlan([]Step{row(0, 0, 0, 0, "go", provenAct("skill", "P-1")),
 		row(0, 0, 1, 0, "", provenAct("skill", "P-2")), row(0, 0, 2, 0, "", nil)})
