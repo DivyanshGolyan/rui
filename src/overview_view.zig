@@ -504,7 +504,7 @@ pub const HostSeen = struct {
 };
 
 pub const Click = union(enum) {
-    mark: struct { reference: Reference, range: bool },
+    mark: struct { reference: Reference, range: ?*const MarkOrder = null },
     bulk: Multi.Operation,
     restore: Reference,
     open: Reference,
@@ -1849,6 +1849,10 @@ const Multi = struct {
         try self.staged.append(gpa, .{ .ref = row.reference, .member = .of(row) });
     }
 
+    fn rangeAnchor(self: *const Multi, from: Selection) ?Reference {
+        return self.anchor orelse if (from == .session) from.session else null;
+    }
+
     fn clear(self: *Multi) void {
         self.selection.retryable = false;
         self.marked.clearRetainingCapacity();
@@ -2066,17 +2070,34 @@ fn drainBulk(state: *State, effects: *Effects) void {
     }
 }
 
-fn markRow(gpa: Allocator, state: *State, ref: Reference, range: bool, from: Selection) !void {
+pub const MarkOrder = struct {
+    refs: []const Reference,
+    anchor: ?Reference,
+
+    fn matches(self: MarkOrder, anchor: Reference, end: Reference, rows: []const Reference) bool {
+        if (!std.meta.eql(self.anchor orelse end, anchor)) return false;
+        for (self.refs, 0..) |first, i| {
+            if (std.meta.eql(first, rows[0])) return std.mem.startsWith(u8, std.mem.sliceAsBytes(self.refs[i..]), std.mem.sliceAsBytes(rows));
+        }
+        return false;
+    }
+};
+
+fn markRow(gpa: Allocator, state: *State, ref: Reference, range: ?struct { from: Selection, drawn: ?*const MarkOrder = null }) !void {
     if (!state.markable()) return;
     const to = position(state, ref) orelse return;
-    if (!std.meta.eql(state.ordered_refs.items[to], ref)) return;
-    state.multi.selection.retryable = false;
-    if (range) {
-        const anchor = state.multi.anchor orelse if (from == .session) from.session else ref;
+    const order = state.ordered_refs.items;
+    if (!std.meta.eql(order[to], ref)) return;
+    if (range) |extend| {
+        const anchor = state.multi.rangeAnchor(extend.from) orelse ref;
         const start = position(state, anchor) orelse to;
+        const rows = order[@min(start, to) .. @max(start, to) + 1];
+        if (extend.drawn) |drawn| {
+            if (!std.meta.eql(order[start], anchor) or !drawn.matches(anchor, ref, rows)) return;
+        }
         try pruneMarks(gpa, state, .range);
-        state.multi.anchor = state.ordered_refs.items[start];
-        for (state.ordered_refs.items[@min(start, to) .. @max(start, to) + 1]) |row| {
+        state.multi.anchor = order[start];
+        for (rows) |row| {
             const entry = try state.multi.marked.getOrPut(gpa, row);
             if (!entry.found_existing) entry.value_ptr.* = .{ .range = true };
         }
@@ -2088,6 +2109,7 @@ fn markRow(gpa: Allocator, state: *State, ref: Reference, range: bool, from: Sel
             state.multi.anchor = ref;
         }
     }
+    state.multi.selection.retryable = false;
     selectCursor(state, .{ .row = ref });
 }
 
@@ -2353,6 +2375,13 @@ pub const State = struct {
 
     pub fn markable(self: *const State) bool {
         return self.archive == .active and self.searchPresentation() == null;
+    }
+
+    pub fn drawnMarkOrder(self: *const State, arena: Allocator) !?*const MarkOrder {
+        if (!self.markable()) return null;
+        const drawn = try arena.create(MarkOrder);
+        drawn.* = .{ .refs = try arena.dupe(Reference, self.ordered_refs.items), .anchor = self.multi.rangeAnchor(self.cursor.selected) };
+        return drawn;
     }
 
     pub fn hasMarks(self: *const State) bool {
@@ -3239,7 +3268,7 @@ fn stepEvent(gpa: Allocator, state: *State, event: Event) error{OutOfMemory}!Eff
                     };
                     if (current) try runBatch(gpa, state, operation, null, null, &effects);
                 },
-                .mark => |choice| try markRow(gpa, state, choice.reference, choice.range, state.cursor.selected),
+                .mark => |choice| try markRow(gpa, state, choice.reference, if (choice.range) |drawn| .{ .from = state.cursor.selected, .drawn = drawn } else null),
                 .restore => |reference| if (std.meta.eql(restoreTarget(state), @as(?Reference, reference))) restoreSession(state, reference, &effects),
                 .open => |reference| {
                     state.carry.pressed = .{ .open = reference };
@@ -4937,7 +4966,7 @@ fn listInput(gpa: Allocator, state: *State, delivery: InputDelivery, effects: *E
             },
             .stop => if (!state.opening.visible()) stopKey(state, null, effects),
             .next_question => try nextQuestion(state, effects),
-            .toggle_row => if (delivery.list_origin and state.cursor.selected == .session) try markRow(gpa, state, state.cursor.selected.session, false, state.cursor.selected),
+            .toggle_row => if (delivery.list_origin and state.cursor.selected == .session) try markRow(gpa, state, state.cursor.selected.session, null),
             .restore => if (delivery.list_origin) {
                 if (restoreTarget(state)) |ref| restoreSession(state, ref, effects);
             },
@@ -4953,7 +4982,7 @@ fn listInput(gpa: Allocator, state: *State, delivery: InputDelivery, effects: *E
             .select_previous, .select_next => {
                 const before = state.cursor.selected;
                 select(state, if (action == .select_previous) .previous else .next);
-                if (delivery.list_origin and state.cursor.selected == .session) try markRow(gpa, state, state.cursor.selected.session, true, before);
+                if (delivery.list_origin and state.cursor.selected == .session) try markRow(gpa, state, state.cursor.selected.session, .{ .from = before });
             },
             .previous_session => try adjacentSession(state, .previous, effects),
             .next_session => try adjacentSession(state, .next, effects),
@@ -15489,12 +15518,87 @@ test "multi-select toggles independent rows, adjusts a range and clears on Escap
     try std.testing.expect(!state.hasMarks());
 }
 
+fn drawnRange(arena: Allocator, state: *const State, end: Reference) !Event {
+    const order = (try state.drawnMarkOrder(arena)).?;
+    return .{ .clicked = .{ .target = .{ .mark = .{ .reference = end, .range = order } } } };
+}
+
+test "multi-select checks the whole drawn interval in either direction before replacing a range" {
+    const a = session("a1b2c3", .{ .finished = ago(1) }, .{ .pin_order = 4 });
+    const c = session("c3d4e5", .{ .finished = ago(3) }, .{ .pin_order = 2 });
+    for ([_]bool{ false, true }) |reverse| for ([_]bool{ false, true }) |replace| {
+        var b = session("b2c3d4", .{ .finished = ago(2) }, .{ .pin_order = 3 });
+        var d = session("d4e5f6", .{ .finished = ago(4) }, .{ .pin_order = 1 });
+        var state = try opened(&.{ a, b, c, d });
+        defer testRelease(&state);
+        const anchor = if (reverse) c.reference else a.reference;
+        const end = if (reverse) a.reference else c.reference;
+        state.cursor.selected = .{ .session = anchor };
+        _ = try press(&state, .toggle_row);
+        _ = try press(&state, if (reverse) .select_previous else .select_next);
+        try expectSelected(&state, &b.reference);
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        const click = try drawnRange(arena.allocator(), &state, end);
+        if (replace) {
+            std.mem.swap(?u64, &b.pin_order, &d.pin_order);
+            _ = try refresh(&state, .changed, testToken(2), &.{ b, d });
+        }
+        _ = try step(&state, click);
+        try std.testing.expect(state.marked(anchor) and state.marked(b.reference) and !state.marked(d.reference));
+        try std.testing.expectEqual(!replace, state.marked(end));
+        try expectSelected(&state, if (replace) &b.reference else &end);
+    };
+}
+
+test "multi-select refuses a missing or folded range member without redirecting to its ancestor" {
+    const root = session("a1b2c3", .{ .finished = ago(1) }, .{ .descendant_count = 1 });
+    const child = session("b2c3d4", .{ .finished = ago(2) }, .{ .creator = root.reference });
+    const other = session("c3d4e5", .{ .finished = ago(3) }, .{});
+    const Member = enum { anchor, interior, end };
+    for (std.enums.values(Member)) |member| for ([_]bool{ false, true }) |fold| {
+        var state = try opened(&.{ root, child, other });
+        defer testRelease(&state);
+        const anchor = if (member == .anchor) child.reference else root.reference;
+        const end = if (member == .end) child.reference else other.reference;
+        state.cursor.selected = .{ .session = anchor };
+        _ = try press(&state, .toggle_row);
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        const click = try drawnRange(arena.allocator(), &state, end);
+        if (fold) {
+            try foldRow(std.testing.allocator, &state, .{ .reference = root.reference, .folded = true });
+        } else _ = try refresh(&state, .full, testToken(2), &.{ root, other });
+        const before = state.selection();
+        _ = try step(&state, click);
+        try std.testing.expectEqual(before, state.selection());
+        try std.testing.expectEqual(member != .anchor, state.marked(root.reference));
+        try std.testing.expect(!state.marked(child.reference) and !state.marked(other.reference));
+    };
+}
+
+test "multi-select reaches an offscreen range anchor across a full chat window" {
+    const rows = try std.testing.allocator.alloc(Listed, max_rows);
+    defer std.testing.allocator.free(rows);
+    try fillRoster(rows);
+    var state = try opened(rows);
+    defer testRelease(&state);
+    state.cursor.selected = .{ .session = rows[0].reference };
+    _ = try press(&state, .toggle_row);
+    const last = rows[rows.len - 1].reference;
+    state.cursor.selected = .{ .session = last };
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    _ = try step(&state, try drawnRange(arena.allocator(), &state, last));
+    for (rows) |row| try std.testing.expect(state.marked(row.reference));
+}
+
 test "multi-select pin clicks keep the drawn direction while the key follows the refreshed selection" {
     for ([_]bool{ false, true }) |pinned| for ([_]bool{ false, true }) |changed| {
         var row = session("c00001", .{ .finished = ago(2) }, .{ .pin_order = if (pinned) 7 else null });
         var state = try opened(&.{row});
         defer testRelease(&state);
-        _ = try step(&state, .{ .clicked = .{ .target = .{ .mark = .{ .reference = row.reference, .range = false } } } });
+        _ = try step(&state, .{ .clicked = .{ .target = .{ .mark = .{ .reference = row.reference } } } });
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         const line = try selectionControls(arena.allocator(), &state, 60, .{});
@@ -15518,7 +15622,7 @@ test "multi-select mixed pin skips pinned rows and a rejected request keeps only
     rows[0].pin_order = 9;
     var state = try opened(&rows);
     defer testRelease(&state);
-    for (rows) |row| _ = try step(&state, .{ .clicked = .{ .target = .{ .mark = .{ .reference = row.reference, .range = false } } } });
+    for (rows) |row| _ = try step(&state, .{ .clicked = .{ .target = .{ .mark = .{ .reference = row.reference } } } });
     try std.testing.expectEqual(.pin, state.pinOperation());
     const first = (try press(&state, .bulk_pin)).slice()[0].pin;
     try std.testing.expect(first.pinned and !std.meta.eql(first.reference, rows[0].reference));
@@ -15748,16 +15852,20 @@ test "multi-select folded archive includes unloaded descendants and excludes sep
     try std.testing.expect(!state.hasMarks());
 }
 
-test "multi-select failed grandchild preserves its path and retry ignores later children" {
+test "multi-select retries only the failed path even after a stale range click and a new child" {
     const root = session("a1b2c3", .{ .working = ago(3) }, .{ .descendant_count = 2 });
     const child = session("b2c3d4", .{ .working = ago(2) }, .{ .creator = root.reference, .descendant_count = 1 });
     const leaf = session("c3d4e5", .{ .working = ago(1) }, .{ .creator = child.reference });
-    var state = try opened(&.{ root, child, leaf });
+    const other = session("e5f6g7", .{ .finished = ago(10) }, .{});
+    var state = try opened(&.{ root, child, leaf, other });
     defer testRelease(&state);
     state.cursor.selected = .{ .session = leaf.reference };
     _ = try press(&state, .toggle_row);
     state.cursor.selected = .{ .session = root.reference };
     _ = try press(&state, .toggle_row);
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const click = try drawnRange(arena.allocator(), &state, other.reference);
     _ = try press(&state, .collapse_tree);
     try std.testing.expect(!state.marked(leaf.reference) and state.marked(root.reference));
     const first = (try press(&state, .bulk_archive)).slice()[0].archive;
@@ -15767,6 +15875,8 @@ test "multi-select failed grandchild preserves its path and retry ignores later 
     try std.testing.expect(state.marked(root.reference) and state.noticeShown() != null);
     const late = session("d4e5f6", .{ .working = ago(0) }, .{ .creator = root.reference });
     _ = try refresh(&state, .changed, testToken(2), &.{late});
+    _ = try step(&state, click);
+    try std.testing.expect(state.marked(root.reference) and !state.marked(other.reference));
     var effects = try press(&state, .bulk_archive);
     for ([_]Reference{ leaf.reference, child.reference, root.reference }) |ref| {
         const request = for (effects.slice()) |effect| {
@@ -15970,7 +16080,7 @@ test "upgrade list round trips explicit opposite folds, selection and origin apa
     try foldRow(std.testing.allocator, &source, .{ .reference = rows[0].reference, .folded = false });
     try foldRow(std.testing.allocator, &source, .{ .reference = rows[1].reference, .folded = true });
     selectCursor(&source, .{ .row = rows[1].reference });
-    try markRow(std.testing.allocator, &source, rows[1].reference, false, source.selection());
+    try markRow(std.testing.allocator, &source, rows[1].reference, null);
     try std.testing.expect(source.hasMarks());
     const saved = saveView(&source, lineOfReference(&source, rows[0].reference).?);
     const bytes = try std.json.Stringify.valueAlloc(std.testing.allocator, saved, .{});

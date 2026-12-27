@@ -1888,7 +1888,7 @@ fn drawPart(self: *Self, ctx: vxfw.DrawContext, part: AppScreen.Overview.Part) s
     self.app_sessions.present(.{
         .sidebar = part == .list,
         .view_state = &self.state,
-        .markable = self.state.markable(),
+        .mark_order = try self.state.drawnMarkOrder(ctx.arena),
         .selected = if (view.Lines.highlighted(&self.state, !scene.chat_in_front)) |line| @intCast(line) else null,
         .kept = scene.chat_in_front,
         .rows = .{ .userdata = rows, .count = @intCast(view.listLength(&self.state)), .rowFn = SessionRows.row, .countFromFn = SessionRows.count, .findFn = SessionRows.find },
@@ -7421,7 +7421,7 @@ test "a chat row pressed in the list and released on the Archived tab archives i
         defer ctx.cmds.deinit(std.testing.allocator);
         const carried = shownRow(rig, 1);
         const other = shownRow(rig, 3);
-        if (released != .tab and released != .outside) try appClick(rig.overview, &ctx, .{ .mark = .{ .reference = carried, .range = false } });
+        if (released != .tab and released != .outside) try appClick(rig.overview, &ctx, .{ .mark = .{ .reference = carried } });
         if (released == .escape_idle) {
             _ = try rig.press("\x1b[27u");
             try std.testing.expect(!rig.overview.state.marked(carried));
@@ -10661,8 +10661,8 @@ test "list switch keeps the range and cursor until a chat is published" {
             overview.hooks.confirm = Missing.confirm;
         }
         if (marked) {
-            try appClick(overview, &ctx, .{ .mark = .{ .reference = source, .range = false } });
-            try appClick(overview, &ctx, .{ .mark = .{ .reference = last, .range = true } });
+            try appClick(overview, &ctx, .{ .mark = .{ .reference = source } });
+            try appClick(overview, &ctx, .{ .mark = .{ .reference = last, .range = (try overview.state.drawnMarkOrder(listing.arena.allocator())).? } });
             const click: view.Click = .{ .open = target };
             try appClick(overview, &ctx, click);
             try overview.carryPointer(&ctx, .{ .over = click, .phase = .released });
@@ -10699,7 +10699,7 @@ test "list switch keeps the range and cursor until a chat is published" {
         try std.testing.expectEqual(cancel and marked, std.mem.indexOf(u8, try ready.text(), "A Archive") != null);
         try std.testing.expectEqual(if (cancel) cursor else target, state.selection().session);
         if (cancel and marked) {
-            try appClick(overview, &ctx, .{ .mark = .{ .reference = target, .range = true } });
+            try appClick(overview, &ctx, .{ .mark = .{ .reference = target, .range = (try state.drawnMarkOrder(ready.arena.allocator())).? } });
             try std.testing.expect(state.marked(source) and state.marked(target) and !state.marked(last));
             try overview.appNext(&ctx, .{ .open = .{ .reference = source } });
             try std.testing.expect(!state.hasMarks() and overview.root.input.draftFocused());
@@ -12112,7 +12112,7 @@ test "multi-select uses the drawn range for marks and archive requests" {
         const state = &overview.state;
         var ctx = rig.context();
         defer ctx.cmds.deinit(std.testing.allocator);
-        try appClick(overview, &ctx, .{ .mark = .{ .reference = refs[0], .range = false } });
+        try appClick(overview, &ctx, .{ .mark = .{ .reference = refs[0] } });
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         const frame = try overview.root.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 80, .height = 18 }, .cell_size = .{} });
@@ -12156,7 +12156,7 @@ test "multi-select uses the drawn range for marks and archive requests" {
     }
 }
 
-test "multi-select Ctrl and Shift mouse presses never open or pin" {
+test "multi-select Ctrl and Shift never open or pin, and Shift needs the drawn anchor" {
     const rig = try openListed();
     defer rig.close();
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -12164,13 +12164,17 @@ test "multi-select Ctrl and Shift mouse presses never open or pin" {
     var ctx = rig.context();
     defer ctx.cmds.deinit(std.testing.allocator);
     const overview = rig.overview;
-    _ = try overview.root.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 46, .height = 30 }, .cell_size = .{} });
-    for ([_]usize{ 0, 2 }) |index| {
+    const draw: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 46, .height = 30 }, .cell_size = .{} };
+    _ = try overview.root.widget().draw(draw);
+    const Gesture = enum { ctrl, stale_shift, redrawn_shift };
+    for (std.enums.values(Gesture)) |gesture| {
+        if (gesture == .redrawn_shift) _ = try overview.root.widget().draw(draw);
+        const index: usize = if (gesture == .ctrl) 0 else 2;
         const span = overview.app_sessions.shown_at[index];
         try overview.app_sessions.widget().handleEvent(&ctx, .{ .mouse = .{ .col = 5, .row = @intCast(span.row), .button = .left, .type = .press, .mods = .{ .ctrl = index == 0, .shift = index == 2 } } });
         try overview.app_sessions.widget().handleEvent(&ctx, .{ .mouse = .{ .col = 5, .row = @intCast(span.row), .button = .left, .type = .release, .mods = .{} } });
+        for (0..3) |i| try std.testing.expectEqual(i == 0 or gesture == .redrawn_shift, overview.state.marked(shownRow(rig, i)));
     }
-    for (0..3) |i| try std.testing.expect(overview.state.marked(shownRow(rig, i)));
     _ = try rig.press("\x1b");
     try std.testing.expect(!overview.state.hasMarks());
     try std.testing.expectEqual(@as(usize, 0), Seen.now.pins);
