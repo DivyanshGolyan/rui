@@ -9664,6 +9664,104 @@ test "SessionFrontend attached rejection keeps its code until discard past a key
     for (changed_state) |line| try std.testing.expect(std.mem.indexOf(u8, line, "message_too_long") == null);
 }
 
+fn clickFooterWord(ctx: *vxfw.EventContext, frame: vxfw.Surface, word: []const u8, row: u16) !void {
+    const at = screenTextPoint(frame, word, 0, 0) orelse return error.MissingRecoveryAction;
+    try std.testing.expectEqual(@as(i16, @intCast(row)), at.row);
+    for ([_]vaxis.Mouse.Type{ .press, .release }) |kind| {
+        try @import("testing/app_events.zig").mouse(ctx, frame, .{ .row = at.row, .col = at.col, .button = .left, .type = kind, .mods = .{} });
+    }
+}
+
+test "SessionFrontend footer recovery acts on the Message whose note is outside the viewport" {
+    for ([_]enum { browsing, short, queued }{ .browsing, .short, .queued }) |mode| for ([_]Submission.State{ .unconfirmed, .rejected, .not_started }) |state| {
+        errdefer std.debug.print("{s} {s}\n", .{ @tagName(mode), @tagName(state) });
+        const held = try HeldFrontend.createWithDrafts("k7m2qx", null);
+        defer held.destroy();
+        const self = &held.self;
+        self.files.details = try held.tmp.dir.createFile(std.testing.io, "details", .{ .read = true });
+        defer self.files.details.close(std.testing.io);
+        self.submission.core.intent = .{ .message = self.input.submitText("original input") };
+        self.submission.core.key = @splat('K');
+        self.submission.core.progress.state = state;
+        if (state == .not_started) try self.presentAdmission(.{ .failed = .{ .err = error.EnvironmentTooLarge } });
+        switch (mode) {
+            .browsing => {
+                try seedFeed(held.screen, "earlier\n" ++ @as([48]u8, @splat(10)) ++ "earlier\n");
+                held.screen.anchor.apply(.{ .pin = .{ .key = .{ .position = 1 } } });
+            },
+            .queued => {
+                const key = self.submission.core.key;
+                self.submission.core.queue.message = .{ .key = key, .before_newest = null, .phase = .represented, .watched = .{ .key = key, .admission = 7, .position = 10, .state = .queued, .end = 10 }, .preview = queued_line.local("original input", false) };
+            },
+            .short => {
+                held.size = .{ .width = 20, .height = 5 };
+                _ = self.input.typed("\x1b[200~a\nb\nc\nd\ne\nf\x1b[201~");
+            },
+        }
+        const word = switch (state) {
+            .unconfirmed => keymap.retry_hint,
+            .rejected => "/discard",
+            .not_started => "details",
+            .submitting => unreachable,
+        };
+        var ctx = held.context();
+        try clickFooterWord(&ctx, try held.draw(), word, held.size.height.? - 1);
+        try std.testing.expect(!self.panel.shown());
+        _ = try self.submission.advance();
+        try std.testing.expectEqual(state == .unconfirmed, self.submission.facts().running);
+        try std.testing.expectEqual(state == .rejected, !self.input.lent());
+        try std.testing.expectEqual(state == .not_started, self.screen.view == .details);
+    };
+}
+
+test "SessionFrontend footer recovery keeps an unconfirmed Decision ahead of local and overview notices" {
+    for ([_]u16{ 46, 140 }) |width| for ([_]bool{ true, false }) |local| for ([_]bool{ true, false }) |overview| {
+        var fixture: ChromeFixture = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        const self = fixture.self;
+        self.submission.core.intent = .{ .decision = .{ .action = 19, .choice = .allow_once } };
+        self.submission.core.key = @splat('K');
+        self.submission.core.progress.state = .unconfirmed;
+        ChromeFixture.overview_says = if (overview) Say.quiet("Overview notice") else null;
+        defer ChromeFixture.overview_says = null;
+        self.notice.update(.{ .show = .{ .say = Say.quiet("Copied 3 lines"), .now_ms = ChromeFixture.now() - @as(u64, if (local) 0 else session_chrome.notice_ms) } });
+        const rows = try fixture.rowsAtWidth(width);
+        try std.testing.expectEqualStrings("! Decision not confirmed", rows[23]);
+        try std.testing.expect(std.mem.endsWith(u8, rows[22], keymap.retry_hint ++ " original ─╯"));
+        const arena = fixture.arena.allocator();
+        const frame = try fixture.widget.draw(.{ .arena = arena, .cell_arena = arena, .min = .{}, .max = .{ .width = width, .height = 24 }, .cell_size = .{} });
+        try clickFooterWord(&fixture.ctx, frame, keymap.retry_hint, 22);
+        _ = try self.submission.advance();
+        defer _ = self.submission.join();
+        try std.testing.expect(self.submission.facts().running);
+    };
+}
+
+test "SessionFrontend footer recovery never discards a replacement with an identical label" {
+    for ([_]bool{ false, true }) |redraw| {
+        const held = try HeldFrontend.create();
+        defer held.destroy();
+        const self = &held.self;
+        self.submission.core.intent = .{ .decision = .{ .action = 19, .choice = .deny } };
+        self.submission.core.key = @splat('K');
+        self.submission.core.progress.state = .rejected;
+        const frame = try held.draw();
+        const at = screenTextPoint(frame, "/discard", 0, 0) orelse return error.MissingRecoveryAction;
+        var ctx = held.context();
+        const mouse = @import("testing/app_events.zig").mouse;
+        try mouse(&ctx, frame, .{ .row = at.row, .col = at.col, .button = .left, .type = .press, .mods = .{} });
+        _ = try self.submission.send(.discard);
+        self.submission.core.intent = .{ .decision = .{ .action = 20, .choice = .deny } };
+        self.submission.core.key = @splat('L');
+        self.submission.core.progress.state = .rejected;
+        try mouse(&ctx, if (redraw) try held.draw() else frame, .{ .row = at.row, .col = at.col, .button = .left, .type = .release, .mods = .{} });
+        try std.testing.expect(self.submission.facts().view != null);
+        try clickFooterWord(&ctx, try held.draw(), "/discard", held.size.height.? - 2);
+        try std.testing.expect(self.submission.facts().view == null);
+    }
+}
+
 test "SessionFrontend recovery chip does only what it drew when the held Decision changes before the click" {
     var fixture: ChromeFixture = undefined;
     try fixture.init();
