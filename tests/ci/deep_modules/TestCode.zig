@@ -256,3 +256,34 @@ test "a helper a test declaration calls, and a function nobody calls, stay produ
     try testing.expectEqual(@as(usize, 1), try leaks(a, header ++ "fn set(x: *q.Q) void {\n    x.items = 1;\n}\ntest \"t\" {\n    var v: q.Q = undefined;\n    set(&v);\n}\n"));
     try testing.expectEqual(@as(usize, 1), try leaks(a, header ++ "pub fn orphan(x: *q.Q) void {\n    x.items = 1;\n}\n"));
 }
+
+test "a local container's testing aliases belong to its own declaration scope" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const start = q_import ++
+        \\pub fn run(x: *q.Q) void {
+        \\    const Local = struct {
+        \\        fn check() !void { try std.testing.expect(true); }
+        \\        const std = lib;
+        \\        const lib =
+    ;
+    const finish = "; }; _ = Local; x.items = 1; }\n";
+    try testing.expectEqual(@as(usize, 0), try leaks(a, start ++ " @import(\"std\")" ++ finish));
+    try testing.expectEqual(@as(usize, 1), try leaks(a, start ++ " @import(\"other\")" ++ finish));
+}
+
+test "a mutable path keeps its production writes and cannot prove a testing import" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try testing.expectEqual(@as(usize, 1), try leaks(a, q_import ++
+        \\const seed: q.Q = undefined;
+        \\var value = seed;
+        \\pub fn run() void { value.items = 1; }
+    ));
+    try testing.expectEqual(@as(usize, 1), try leaks(a, q_import ++
+        \\var std = @import("std");
+        \\pub fn run(x: *q.Q) void { _ = std.testing; x.items = 1; }
+    ));
+}
