@@ -907,6 +907,66 @@ const TestClock = struct {
     }
 };
 
+fn firstConnectionClosed(peer: *Peer) !bool {
+    try peer.pump();
+    return peer.connections.items[0].closed;
+}
+
+test "HTTP/1 and HTTP/2 must finish setup before the connection deadline" {
+    const Ready = struct {
+        fn pump(h: *Harness) !bool {
+            try h.peer.pump();
+            return h.peer.seen.connections == 1 and try wakesImmediately(h.client.armWait(std.math.maxInt(u32)));
+        }
+    };
+    const deadline = 100 * ns_per_ms;
+    const reply = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+    const timeout = http.End{ .cause = .connect_timeout, .request_sent = false };
+    for (std.enums.values(enum { connect, handshake, untrusted, settings })) |stage| {
+        const early: http.End = if (stage == .untrusted)
+            .{ .cause = .untrusted_peer, .request_sent = false }
+        else
+            .{ .cause = .complete, .request_sent = true };
+        for ([_]struct { elapsed: u64, expected: http.End }{
+            .{ .elapsed = deadline - 1, .expected = early },
+            .{ .elapsed = deadline, .expected = timeout },
+            .{ .elapsed = deadline + 1, .expected = timeout },
+        }) |case| {
+            const harness = try Harness.create(.{
+                .io = TestClock.start(),
+                .connect_timeout_ns = deadline,
+                .cleartext = if (stage == .connect) .http1 else .h2_prior_knowledge,
+                .peer = switch (stage) {
+                    .connect => .{ .http1_reply = reply },
+                    .handshake => .{ .tls = .http1, .http1_reply = reply },
+                    .untrusted => .{ .tls = .http1, .untrusted_issuer = true },
+                    .settings => .{},
+                },
+            });
+            defer harness.destroy();
+            var stream: http.Stream = .idle;
+            var sink: [8]u8 = undefined;
+            try harness.launch(&stream, bytesRequest(harness.endpoint, "x", &sink));
+            defer harness.client.cancel(&stream);
+            try harness.client.drive(&harness.receiver);
+            const watchdog = test_poll.after(std.testing.io, .fromSeconds(3));
+            if (stage != .connect) {
+                try test_poll.waitUntil(std.testing.io, watchdog, harness.client.armWait(std.math.maxInt(u32)), wakesImmediately);
+                try harness.client.drive(&harness.receiver);
+            }
+            try test_poll.waitUntil(std.testing.io, watchdog, harness, Ready.pump);
+            try Peer.awaitSocketDelivery(harness.peer.connections.items[0].socket);
+            TestClock.advance(case.elapsed);
+            try harness.runUntilFinished(1);
+            try std.testing.expectEqual(case.expected, try harness.collect(&stream));
+            if (!case.expected.request_sent) {
+                try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(3)), harness.peer, firstConnectionClosed);
+            }
+            try std.testing.expectEqual(@as(u32, @intFromBool(case.expected.request_sent)), harness.peer.seen.requests);
+        }
+    }
+}
+
 test "a setup timeout ends pending streams only without a sibling setting up or ready with room" {
     for (std.enums.values(enum { full, ready, setting_up })) |sibling| {
         const harness = try Harness.create(.{
@@ -1979,11 +2039,6 @@ const SettingsWait = struct {
         return peer.seen.connections != 0;
     }
 
-    fn drained(server: *Peer) !bool {
-        try server.pump();
-        return server.connections.items[0].closed;
-    }
-
     fn check(event: enum { cancel, deadline }) !void {
         peer = try Peer.start(std.testing.allocator, .{ .on_request = hold });
         defer peer.stop();
@@ -1996,7 +2051,7 @@ const SettingsWait = struct {
         if (event == .cancel) request.cancelled = cancelled;
         const outcome = http.exchange(TestClock.start(), request);
         try std.testing.expectEqual(@as(u32, 1), peer.seen.connections);
-        try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(3)), peer, drained);
+        try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(3)), peer, firstConnectionClosed);
         try std.testing.expectEqual(@as(u32, 0), peer.seen.requests);
         switch (event) {
             .cancel => try std.testing.expectError(error.Interrupted, outcome),
