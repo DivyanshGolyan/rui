@@ -854,6 +854,40 @@ class LevelsTest(unittest.TestCase):
                 else:
                     self.assertNotIn('delay_s@', lines[3])
 
+    def test_a_saved_level_correction_and_cleanup_can_fail_independently(self):
+        (self.root / 'bin/script.json').write_text(json.dumps({'levels': [OK]}))
+        for busy, broken in ((True, False), (False, True), (True, True)):
+            with self.subTest(busy=busy, broken=broken):
+                directory = self.root / f'out-{busy}-{broken}'
+                state = directory / 'state'
+                live = []
+
+                def say(line):
+                    live.append(line)
+                    if len(live) == 1 and busy:
+                        (state / 'other').touch()
+                    if len(live) == 2:
+                        self.assertEqual(report.results(directory)[0]['broke_rule'], 'memory')
+                        if broken:
+                            raise BrokenPipeError('output closed')
+
+                with mock.patch.object(sample, 'Sampler', return_value=FailingSampler(None, 1)), \
+                        self.assertRaises(BrokenPipeError if broken else OSError) as failure:
+                    report.run_levels(self.harness, climb.FIND_SEED, [2], 'none', directory, say,
+                                      bin_dir=self.root / 'bin')
+                self.assertIn('agents=2 PASS ', live[0])
+                self.assertIn('agents=2 FAIL ', live[-1])
+                self.assertEqual(len(live), 2)
+                self.assertEqual(live[-1], report.summary(directory)[0])
+                self.assertEqual((state / 'other').exists(), busy)
+                if not busy:
+                    self.assertFalse(state.exists())
+                    self.assertFalse((directory / 'plan').exists())
+                elif broken:
+                    self.assertIn(str(state), str(failure.exception.__notes__))
+                else:
+                    self.assertEqual(failure.exception.filename, str(state))
+
     def test_a_harness_that_cannot_drain_has_unchecked_files(self):
         result = self.played([OK, [{'delay_s': 3}]], stuck=True)
         self.assertEqual((result['passed'], result['broke_rule'], result['files_checked']), (2, 'delay', False))
