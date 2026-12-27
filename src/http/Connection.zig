@@ -89,7 +89,7 @@ pub fn inFlight(self: *const Connection) u32 {
     } else 0;
 }
 
-pub fn readyLimit(self: *const Connection) ?u32 {
+fn readyLimit(self: *const Connection) ?u32 {
     if (self.state != .ready) return null;
     return switch ((&self.session.?).*) {
         inline else => |*s| s.maxStreams(),
@@ -107,6 +107,10 @@ pub fn settingUp(self: *const Connection) bool {
 /// partial record does not count.
 pub fn tlsPending(self: *const Connection) bool {
     return self.session != null and self.wire.pending();
+}
+
+pub fn blocksDiscovery(self: *const Connection) bool {
+    return self.readyLimit() == 0;
 }
 
 pub fn hasRoom(self: *const Connection) bool {

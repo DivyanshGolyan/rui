@@ -494,7 +494,16 @@ fn lose(self: *Engine, connection: *Connection, lost: Connection.Lost) void {
         const stream_id: u32 = @intCast(record.route.open.stream_id);
         self.settle(record, policy.connectionLost(lost.cause, stream_id, lost.goaway_last_stream_id, record.facts()));
     }
-    connection.close(.abrupt);
+    self.removePeer(connection, .abort);
+}
+
+fn removePeer(self: *Engine, connection: *Connection, mode: enum { retire, abort }) void {
+    const blocked = connection.blocksDiscovery() and self.pending[connection.origin].len != 0;
+    switch (mode) {
+        .retire => connection.retire(),
+        .abort => connection.close(.abrupt),
+    }
+    if (blocked) self.wake();
 }
 
 fn setupFailed(self: *Engine, connection: *Connection, cause: policy.Cause) void {
@@ -519,7 +528,7 @@ fn submitPending(self: *Engine) void {
         for (self.active()) |*connection| {
             if (connection.origin != origin_index) continue;
             if (connection.settingUp()) live.setting_up += 1;
-            if (connection.readyLimit() == 0) live.has_zero_limit = true;
+            if (connection.blocksDiscovery()) live.has_zero_limit = true;
             while (pending.head) |record| {
                 if (!connection.hasRoom()) break;
                 const stream_id = connection.submit(record, origin, self.endpoints.items[record.endpoint].path) orelse {
@@ -554,7 +563,7 @@ fn freeConnection(self: *Engine) ?*Connection {
     }
     for (self.active()) |*connection| {
         if (connection_state.reclaimable(connection.state, connection.inFlight())) {
-            connection.close(.goaway);
+            self.removePeer(connection, .retire);
             return connection;
         }
     }
@@ -567,7 +576,7 @@ pub fn retireConnections(self: *Engine, endpoint: http.Endpoint) void {
     for (self.active()) |*connection| {
         if (connection.origin != origin) continue;
         switch (connection.state) {
-            .ready, .draining => connection.retire(),
+            .ready, .draining => self.removePeer(connection, .retire),
             .free => {},
             else => {
                 if (self.pending[origin].len == 0) connection.close(.abrupt);
@@ -598,7 +607,7 @@ fn checkLiveness(self: *Engine) void {
             .none => {},
             .ping => connection.ping(time),
             .dead => self.lose(connection, connection.lost(.peer_silent)),
-            .close => connection.close(.goaway),
+            .close => self.removePeer(connection, .retire),
         }
     }
 }
