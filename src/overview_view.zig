@@ -312,7 +312,7 @@ pub const Page = struct {
     }
 };
 
-pub const ListReply = union(enum) { page: Page, failed, discarded };
+pub const ListReply = union(enum) { page: Page, failed };
 
 pub const FirstLine = struct {
     reference: Reference,
@@ -1094,7 +1094,7 @@ const Walk = struct {
         return .{ .ticket = self.phase.walking.ticket, .read = read };
     }
 
-    pub fn discarding(self: *const Walk) bool {
+    fn discarding(self: *const Walk) bool {
         return self.phase == .walking and !self.phase.walking.wanted;
     }
 
@@ -2498,6 +2498,12 @@ pub const State = struct {
         return self.walk.listed;
     }
 
+    pub fn admitListBatch(self: *State, effects: *Effects) bool {
+        if (!self.walk.discarding()) return true;
+        _ = self.walked(.discarded, effects);
+        return false;
+    }
+
     fn walked(self: *State, event: WalkEvent, effects: *Effects) WalkEffect {
         self.multi.staged.clearRetainingCapacity();
         if (self.walk.shown != 0) self.presentation_revision +%= 1;
@@ -3259,7 +3265,6 @@ fn stepEvent(gpa: Allocator, state: *State, event: Event) error{OutOfMemory}!Eff
             switch (reply) {
                 .page => |page| try listPage(gpa, state, page, &effects),
                 .failed => _ = state.walked(.failed, &effects),
-                .discarded => _ = state.walked(.discarded, &effects),
             }
             state.started(.{ .listed = .{ .listed = state.walk.listed, .stale = state.walk.stale } });
         },
@@ -3683,10 +3688,7 @@ pub fn admitsDefaultsEdit(state: *const State) bool {
 
 fn listPage(gpa: Allocator, state: *State, page: Page, effects: *Effects) error{OutOfMemory}!void {
     std.debug.assert(state.walk.phase == .walking);
-    if (state.walk.discarding()) {
-        _ = state.walked(.discarded, effects);
-        return;
-    }
+    if (!state.admitListBatch(effects)) return;
     if (page.answer) |answer| if (!state.accepts(answer.since)) {
         _ = state.walked(.page_rejected, effects);
         return;

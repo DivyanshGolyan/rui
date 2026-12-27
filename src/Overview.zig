@@ -2345,8 +2345,10 @@ fn dispatch(self: *Self, jobs: enum { all, lent }) !void {
     const refresh = self.state.modelRefreshOpportunity(now, !self.commands.empty() or self.worker.thread != null);
     if (self.worker.thread != null) return;
     const next: Job = while (self.commands.next(jobs == .lent)) |job| {
-        if (job != .list or !self.state.walk.discarding()) break job;
-        _ = try self.event(.{ .list = .discarded });
+        if (job != .list) break job;
+        var effects: view.Effects = .{};
+        if (self.state.admitListBatch(&effects)) break job;
+        _ = try self.runEffects(effects);
     } else if (refresh) |value|
         .{ .models = .{ .refresh = value } }
     else if (view.lookupModel(&self.state, &self.models_menu, self.modelTarget())) |lookup|
