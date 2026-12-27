@@ -711,6 +711,20 @@ class PrepushTest(unittest.TestCase):
         code, _ = run("--quick", "--base", "main", pushed=orphan)
         self.assertIn("whose HEAD is the pushed commit", code, "an uncovered commit other than HEAD is refused, not judged by HEAD's tree")
 
+    def test_a_failed_whitespace_check_reports_git_errors_without_editing_files(self):
+        self.git("init", "-q")
+        self.file("a.md", "original\n")
+        base = self.commit("z.md", "original\n", "base")
+        self.file("a.md", "changed  \n")
+        self.commit("z.md", "unreadable\n", "change")
+        missing = self.git("rev-parse", "HEAD:z.md")
+        (self.root / ".git/objects" / missing[:2] / missing[2:]).unlink()
+        for ref, diagnostic in (("missing-base", "missing-base"), (base, missing)):
+            with self.subTest(ref=ref), redirect_stderr(io.StringIO()) as error:
+                self.assertNotEqual(prepush.fix_whitespace(ref), 0)
+                self.assertEqual((self.root / "a.md").read_text(), "changed  \n")
+                self.assertIn(diagnostic, error.getvalue())
+
     def test_whitespace_in_committed_lines_is_fixed_in_the_working_tree_and_still_fails(self):
         self.git("init", "-q")
         self.file("clean.zig", "const a = 1;\n")
