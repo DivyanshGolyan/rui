@@ -24,23 +24,16 @@ test "the full Store test registry contains each neighbour scenario exactly once
     _ = try resolve(mixed_cases);
 }
 
-fn run(mixed: bool, n: usize) !void {
-    for (if (mixed) mixed_cases else waiting_cases) |name| {
-        std.debug.print("CASE {d} {s} {s}\n", .{ n, if (mixed) "mixed" else "waiting", name });
-        for (@import("builtin").test_functions) |scenario| {
-            if (!std.mem.eql(u8, scenario.name, name)) continue;
-            try meter.measure(scenario.func);
-            break;
-        } else return error.UnknownScenario;
-    }
-}
-
 test "query growth with neighbouring chats" {
     const target = std.mem.span(std.c.getenv("RUI_NEIGHBOURS") orelse return error.SkipZigTest);
-    meter.engine = std.meta.stringToEnum(meter.Engine, target).?;
+    const waiting = try resolve(waiting_cases);
+    const mixed = try resolve(mixed_cases);
+    const engine = std.meta.stringToEnum(meter.Engine, target).?;
+    meter.engine = engine;
     defer meter.engine = null;
-    for ([_]bool{ false, true }) |mixed| {
-        for ([_]usize{ 32, 512 }) |n| try testing.replay(meter.engine.?, mixed, n, run);
+    for ([_]bool{ false, true }) |is_mixed| {
+        const cases: []const std.builtin.TestFn = if (is_mixed) &mixed else &waiting;
+        for ([_]usize{ 32, 512 }) |n| try testing.replay(engine, is_mixed, n, cases);
     }
 }
 
@@ -51,7 +44,7 @@ const mixed_cases: []const []const u8 = &.{
     "store.tests.history_import.test.an imported user Message keeps its images, stored as a live Message's parts are",
     "store.tests.message.test.creating Message replay reads independently of Session history in rounds",
     "store.tests.model_admission.test.model admission skips Sessions of a provider the Host does not serve",
-    "store.tests.model_admission.test.the dispatch work read fences a Store whose blocked Operation's calls fail the tool outcome rule",
+    "store.tests.model_admission.test.the dispatch work read leaves out a Session whose blocked Operation's calls fail the tool outcome rule",
     "store.tests.obligation.test.obligation frontier preserves eligible admission times when clocks step backward",
     "store.tests.obligation.test.obligation projection recomputes a dirty forest together in either head order",
     "store.tests.session_list.test.SL-4: changed Session pages include eligible creator ancestors",
