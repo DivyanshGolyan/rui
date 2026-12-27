@@ -360,3 +360,60 @@ func TestRuiHoldsAtMost32Requests(t *testing.T) {
 func contains(s, sub string) bool {
 	return bytes.Contains([]byte(s), []byte(sub))
 }
+
+func TestRuiCloseSettlesActiveAndQueuedMessages(t *testing.T) {
+	for _, abort := range []bool{false, true} {
+		t.Run(fmt.Sprintf("abort=%t", abort), func(t *testing.T) {
+			const n = ruiClients + 1
+			arrived := make(chan struct{}, n)
+			gate := make(chan struct{})
+			release := sync.OnceFunc(func() { close(gate) })
+			defer release()
+			host := newRuiHost(t, func(req ruiRequest) ruiReply {
+				if req.path == "/v1/message" {
+					arrived <- struct{}{}
+					<-gate
+				}
+				return accepted(req)
+			})
+			c := NewRui(ruiTestConfig(host.socket))
+			if err := c.Open(0, 1); err != nil {
+				t.Fatal(err)
+			}
+			out := make(chan Outcome, n)
+			submit := func(turn int) { c.Submit(0, turn, "hello", func(o Outcome) { out <- o }) }
+			for turn := range ruiClients {
+				submit(turn)
+			}
+			for range ruiClients {
+				<-arrived
+			}
+			submit(ruiClients)
+			if abort {
+				if err := c.Close(); err != nil || len(out) != n {
+					t.Errorf("Close returned %v with %d of %d outcomes", err, len(out), n)
+				}
+			}
+			release()
+			seen := map[int]bool{}
+			for range n {
+				o := awaitRuiOutcome(t, out)
+				if seen[o.Turn] || o.Turn < 0 || o.Turn >= n || (o.Err != "") != abort {
+					t.Errorf("unexpected outcome %+v", o)
+				}
+				seen[o.Turn] = true
+				if abort && o.Turn == ruiClients && o.SubmittedNs != 0 {
+					t.Errorf("queued message dispatched at %d after close", o.SubmittedNs)
+				}
+			}
+			if !abort {
+				if err := c.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if (len(arrived) == 0) != abort || len(out) != 0 {
+				t.Errorf("extra Host requests %d, extra outcomes %d", len(arrived), len(out))
+			}
+		})
+	}
+}

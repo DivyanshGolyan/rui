@@ -1,0 +1,292 @@
+package run
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"harnessbench/loadgen/clock"
+	"harnessbench/loadgen/core"
+	"harnessbench/loadgen/users"
+)
+
+func shutdownDriver(t *testing.T, levels bool) *driver {
+	t.Helper()
+	dir := t.TempDir()
+	plan := writePlan(t, dir, 3, 1, 0)
+	if levels {
+		writeJSON(t, filepath.Join(plan, "plan.json"), map[string]any{
+			"version": 2, "profile": "fake", "agents": 3, "mode": "levels", "levels": []int{2, 3},
+			"settle_ns": 0, "window_ns": 1e9, "min_calls": 0, "max_window_ns": 1e9,
+			"turn_timeout_ns": 5e9, "drain_ns": 1e9, "cutoff_reply_bytes": 1, "reply_line": "test",
+			"trailer": "immediate", "history_turns_parallel": 1,
+		})
+		var rows []map[string]any
+		for i := range 3 {
+			rows = append(rows, map[string]any{"agent": i, "turn": 0, "call": 0, "offset_ns": 0,
+				"prompt": fmt.Sprintf("p%d", i), "first_ns": 0, "finish_ns": 0, "reply_bytes": 5, "action": nil})
+		}
+		if err := writeNDJSON(filepath.Join(plan, "steps.ndjson"), rows); err != nil {
+			t.Fatal(err)
+		}
+	}
+	profile := writeProfile(t, dir, map[string]any{"transport": map[string]any{"tls": false, "http2": false, "max_streams": 10}})
+	d, err := newDriver(plan, profile, filepath.Join(dir, "out"), "", 2, &bytes.Buffer{}, &bytes.Buffer{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(d.shutdown)
+	return d
+}
+
+func TestFailedRunKeepsCompletedWrites(t *testing.T) {
+	for _, order := range []string{"before rejection", "after rejection", "after abort"} {
+		t.Run(order, func(t *testing.T) {
+			d := shutdownDriver(t, true)
+			d.phase = "running"
+			now := clock.Now()
+			d.mach.Step(core.Start{Now: now})
+			d.mach.Step(core.Opened{Now: now})
+			d.mach.Step(core.Due{Agent: 0, Now: now})
+			d.mach.Step(core.Accepted{Agent: 0, Now: now})
+			d.mach.Step(core.Due{Agent: 1, Now: now})
+			d.lv.level = 0
+			d.lv.window = startSampler(2)
+
+			body := strings.NewReader(`{"input":[{"role":"user","content":"p0"}]}`)
+			r := httptest.NewRequest(http.MethodPost, d.url, body)
+			w := &flakyFlusher{header: make(http.Header)}
+			served := make(chan struct{})
+			go func() { d.serveCall(w, r); close(served) }()
+			d.handle(<-d.events)
+			<-served
+			reply := (<-d.events).(replyDone)
+			trailer := (<-d.events).(trailerDone)
+			d.handle(core.Tick{Now: now + 2e9})
+			window := (<-d.events).(windowEvent)
+			if reply.t.SentNs == 0 || trailer.t.DoneOutcome != "flushed" || window.err != nil {
+				t.Fatalf("producer results %+v %+v %v", reply, trailer, window.err)
+			}
+			failure := core.Rejected{Agent: 1, Reason: "declined"}
+			phase := "submit"
+			switch order {
+			case "after rejection":
+				d.post(failure)
+			case "after abort":
+				phase = "runner"
+				d.post(ctlMsg{Type: "abort", Reason: "declined"})
+				d.post(ctlMsg{Type: "next"})
+			}
+			d.post(reply)
+			d.post(trailer)
+			d.post(window)
+			if order == "before rejection" {
+				d.post(failure)
+			}
+			if code := d.loop(); code != 1 {
+				t.Fatalf("exit %d, control %s", code, d.stdout)
+			}
+			calls := readRows[callOut](t, filepath.Join(d.out, "calls.ndjson"))
+			if len(calls) != 1 || calls[0].SentNs != reply.t.SentNs || calls[0].DoneOutcome != "flushed" || calls[0].DoneFlushedNs != trailer.t.DoneFlushedNs {
+				t.Errorf("saved calls %+v, want send %d and trailer %d", calls, reply.t.SentNs, trailer.t.DoneFlushedNs)
+			}
+			run := readRun(t, d.out)
+			if run.Failure == nil || run.Failure.Phase != phase || !strings.Contains(run.Failure.Reason, "declined") || len(run.Levels) != 1 || run.Levels[0].Rows != "levels/0-0.ndjson" {
+				t.Errorf("failure %+v and levels %+v", run.Failure, run.Levels)
+			}
+			control := fmt.Sprint(d.stdout)
+			if strings.Count(control, `"type":"failed"`) != 1 || strings.Contains(control, `"type":"level"`) || strings.Contains(control, `"type":"measured"`) != (order == "before rejection") {
+				t.Errorf("unexpected control output %s", control)
+			}
+		})
+	}
+}
+
+type openingClient struct {
+	users.Client
+	open   func() error
+	closed int
+}
+
+func (c *openingClient) Open(int, int) error { return c.open() }
+
+func (c *openingClient) Close() error {
+	c.closed++
+	return errors.New("close failed")
+}
+
+func TestAttachmentClosesAcquiredClientOnce(t *testing.T) {
+	for _, tc := range []struct {
+		when     string
+		capacity int
+	}{
+		{"queued", 2}, {"queued", 8}, {"dialing", 0}, {"dialing", 8},
+		{"opening", 0}, {"opening", 8}, {"opening with error", 0}, {"open failed", 8},
+	} {
+		when := tc.when
+		t.Run(fmt.Sprintf("%s/cap=%d", when, tc.capacity), func(t *testing.T) {
+			d := shutdownDriver(t, false)
+			d.events = make(chan any, tc.capacity)
+			abort := ctlMsg{Type: "abort", Reason: "cancelled"}
+			c := &openingClient{open: func() error {
+				if strings.HasPrefix(when, "opening") {
+					d.post(abort)
+					<-d.stop
+				}
+				if when == "opening with error" || when == "open failed" {
+					return errors.New("open failed")
+				}
+				return nil
+			}}
+			done := make(chan struct{})
+			dial := func() (users.Client, error) {
+				if when == "dialing" {
+					d.post(abort)
+					<-d.stop
+				}
+				return c, nil
+			}
+			go func() { d.attach(dial); close(done) }()
+			if when == "queued" {
+				acquired := <-d.events
+				d.post(abort)
+				d.post(acquired)
+			}
+			code := d.loop()
+			<-done
+			phase, reason := "runner", "cancelled"
+			if when == "open failed" {
+				phase, reason = "attach", "open failed"
+			}
+			var msg failedOut
+			if err := json.Unmarshal([]byte(fmt.Sprint(d.stdout)), &msg); err != nil || code != 1 || msg.Type != "failed" || msg.Phase != phase || msg.Reason != reason {
+				t.Errorf("exit %d, control %s", code, d.stdout)
+			}
+			stderr := fmt.Sprint(d.stderr)
+			if c.closed != 1 || strings.Count(stderr, "close failed") != 1 || when == "opening with error" && !strings.Contains(stderr, "open failed") {
+				t.Errorf("closed %d, stderr %q", c.closed, stderr)
+			}
+		})
+	}
+}
+
+func TestAbortInterruptsRuiOpen(t *testing.T) {
+	dir := t.TempDir()
+	socket := filepath.Join(dir, "host.sock")
+	ln, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	profile := writeProfile(t, dir, map[string]any{"users": "rui"})
+	s := startSession(t, "--plan", writePlan(t, dir, 1, 1, 0), "--harness", profile, "--out", filepath.Join(dir, "out"), "--cpus", "2")
+	s.expect("listening")
+	s.send(map[string]any{"type": "attach", "users": users.RuiConfig{Socket: socket, WireVersion: "7"}})
+	conn, err := ln.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	req, err := http.ReadRequest(bufio.NewReader(conn))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.Copy(io.Discard, req.Body); err != nil || req.URL.Path != "/v1/configure" {
+		t.Fatalf("unexpected request %s, error %v", req.URL.Path, err)
+	}
+	s.send(map[string]any{"type": "abort", "reason": "cancelled"})
+	failure := s.expect("failed")
+	if code := s.end(); code != 1 || failure["reason"] != "cancelled" || !strings.Contains(s.stderr.String(), "configure agent 0") {
+		t.Fatalf("exit %d, control %v, stderr %s", code, failure, s.stderr)
+	}
+	if _, err := conn.Read(make([]byte, 1)); err != io.EOF {
+		t.Errorf("Host connection error %v, want EOF", err)
+	}
+}
+
+type closingClient struct {
+	users.Client
+	done []func(users.Outcome)
+}
+
+func (c *closingClient) Submit(_, _ int, _ string, done func(users.Outcome)) {
+	c.done = append(c.done, done)
+}
+
+func (c *closingClient) Close() error {
+	for i, done := range c.done {
+		done(users.Outcome{Agent: i, ReadyNs: 10, SubmittedNs: 20, AcceptedNs: 30})
+	}
+	return errors.New("close failed")
+}
+
+func TestAbortCollectsCallbacksWhileClosing(t *testing.T) {
+	d := shutdownDriver(t, true)
+	d.events = make(chan any, 3)
+	d.client = &closingClient{}
+	d.apply([]core.Effect{core.Submit{Agent: 0}, core.Submit{Agent: 1}}, nil)
+	d.post(ctlMsg{Type: "abort", Reason: "cancelled"})
+	d.post(settledEvent{s: users.Settlement{Agent: 0, At: 40}})
+	d.post(settledEvent{s: users.Settlement{Agent: 1, At: 41, Err: "turn lost"}})
+	code := d.loop()
+	failure := readRun(t, d.out).Failure
+	if code != 1 || failure == nil || failure.Reason != "cancelled" {
+		t.Fatalf("exit %d, control %s", code, d.stdout)
+	}
+	rows := readRows[userOut](t, filepath.Join(d.out, "users.ndjson"))
+	if len(rows) != 2 || rows[0].SettledNs != 40 || rows[1].SettledNs != 0 {
+		t.Errorf("settlements %+v", rows)
+	}
+	for _, row := range rows {
+		if row.ReadyNs != 10 || row.SubmittedNs != 20 || row.AcceptedNs != 30 {
+			t.Errorf("submission %+v", row)
+		}
+	}
+	for _, want := range []string{"turn lost", "close failed"} {
+		if strings.Count(fmt.Sprint(d.stderr), want) != 1 {
+			t.Errorf("stderr %q, want one %q", d.stderr, want)
+		}
+	}
+}
+
+func TestAbortWaitsForLastFlush(t *testing.T) {
+	for _, lost := range []bool{true, false} {
+		t.Run(fmt.Sprintf("lost=%t", lost), func(t *testing.T) {
+			d := shutdownDriver(t, true)
+			d.events = make(chan any, 1)
+			now := clock.Now()
+			d.mach.Step(core.Start{Now: now})
+			d.mach.Step(core.Opened{Now: now})
+			d.mach.Step(core.Due{Agent: 0, Now: now})
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			r := httptest.NewRequestWithContext(ctx, http.MethodPost, d.url, strings.NewReader(`{"input":[{"role":"user","content":"p0"}]}`))
+			w := &flakyFlusher{header: make(http.Header), failFlush: func(_ []byte, _ int) bool {
+				d.post(ctlMsg{Type: "abort", Reason: "cancelled"})
+				<-d.stop
+				if lost {
+					cancel()
+				}
+				return lost
+			}}
+			served := make(chan struct{})
+			go func() { d.serveCall(w, r); close(served) }()
+			code := d.loop()
+			<-served
+			calls := readRows[callOut](t, filepath.Join(d.out, "calls.ndjson"))
+			if code != 1 || len(calls) != 1 || (calls[0].SentNs == 0) != lost || calls[0].DoneOutcome != "skipped" || calls[0].DoneFlushedNs != 0 {
+				t.Errorf("exit %d, calls %+v", code, calls)
+			}
+		})
+	}
+}

@@ -672,6 +672,9 @@ type userOut struct {
 }
 
 type runOut struct {
+	Levels []struct {
+		Rows string `json:"rows"`
+	} `json:"levels"`
 	AuxCalls      int    `json:"aux_calls"`
 	Status        string `json:"status"`
 	PlanDigest    string `json:"plan_digest"`
