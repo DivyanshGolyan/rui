@@ -2040,9 +2040,9 @@ test "store.mysql live an Access pass sent, then received once answered, reads w
     }
 }
 
-pub fn connectionReads(source: *wire.Connection) !u64 {
-    try source.query("SHOW SESSION STATUS LIKE 'Handler_read%'");
-    return @import("engine/Mysql.zig").readHandlerStatus(source);
+pub fn tableReads(source: *wire.Connection, comptime table: []const u8) !u64 {
+    try source.query("SELECT COALESCE(SUM(COUNT_READ),0) FROM performance_schema.table_io_waits_summary_by_table WHERE OBJECT_SCHEMA=DATABASE() AND OBJECT_NAME='" ++ table ++ "'");
+    return readU64(source);
 }
 
 const HistoryReads = struct {
