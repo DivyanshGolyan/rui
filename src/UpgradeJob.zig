@@ -588,6 +588,18 @@ test "a stop asked for shows until the run ends, before the worker starts and wh
     published.checked = null;
 }
 
+test "a selected release still shows unresolved sources when discovery verified no Hosts" {
+    var entries = [_]@import("host_restart_report.zig").Entry{
+        .{ .socket = "/unknown.sock", .state = .{ .failed = .of(.discovery, error.AccessDenied) } },
+    };
+    var job: Self = .{ .life = .{ .stage = .{ .running = .install } }, .checked = news_check };
+    job.checked.?.selected.released.version = job.checked.?.candidate.version;
+    job.checked.?.hosts = .{ .entries = &entries };
+    var buffer: [upgrade_status.max_line_bytes]u8 = undefined;
+    const text = upgrade_status.line(job.status(), &buffer, .unicode).text;
+    try std.testing.expect(std.mem.indexOf(u8, text, "0 verified, 1 unresolved source") != null);
+}
+
 test "a selected release still shows the census while its Hosts are checked for restart" {
     var job: Self = .{ .life = .{ .stage = .{ .running = .install } }, .checked = news_check };
     job.checked.?.selected = .{ .released = .{ .build = "/synthetic/build", .version = .{ .schema = 60, .patch = 1 } } };
@@ -625,7 +637,7 @@ test "relaunch uses only an installed receipt selection and keeps every guidance
     const Installation = @import("Installation.zig");
     const receipt: Installation.Receipt = .{ .operation_build = "/downloaded/target", .selected_after = "/published/selection", .selected_version = .{ .schema = 60, .patch = 1 } };
     for ([_]bool{ false, true }) |installed| {
-        var job: Self = .{ .life = .{ .stage = .{ .finished = .check } }, .result = .{ .installation = if (installed) .{ .installed = receipt } else .{ .unchanged = receipt }, .hosts = .{ .version = .{ .schema = 1, .patch = 2 }, .entries = @constCast(&[_]@import("host_restart_report.zig").Entry{.{ .socket = "", .store = "/store", .state = .{ .outcome = .not_needed } }}) }, .store = "/store" } };
+        var job: Self = .{ .life = .{ .stage = .{ .finished = .install } }, .result = .{ .installation = if (installed) .{ .installed = receipt } else .{ .unchanged = receipt }, .hosts = .{ .version = .{ .schema = 1, .patch = 2 }, .entries = @constCast(&[_]@import("host_restart_report.zig").Entry{.{ .socket = "", .store = "/store", .state = .{ .outcome = .not_needed } }}) }, .store = "/store" } };
         if (installed) try std.testing.expectEqualStrings("/published/selection", job.relaunchBuild().?) else try std.testing.expect(job.relaunchBuild() == null);
         try std.testing.expect(!job.hasWindowGuidance());
         job.failure = error.ConnectionRefused;
@@ -697,8 +709,38 @@ test "window guidance ignores only other Store warnings after selected Host read
 test "a failed release check never offers a relaunch" {
     const job: Self = .{ .life = .{ .stage = .{ .finished = .check } }, .failure = error.ReleaseDownloadFailed };
     try std.testing.expect(job.relaunchBuild() == null);
-    try std.testing.expect(job.hasWindowGuidance());
+    try std.testing.expect(!job.hasWindowGuidance());
     try std.testing.expectEqualDeep(upgrade_status.Ended{ .failed = .download }, job.ending());
+}
+
+test "a failed release check keeps its diagnostic without blocking a later clean relaunch" {
+    const gpa = std.testing.allocator;
+    const session_upgrade = @import("session_upgrade.zig");
+    for ([_]Operation{ .check, .install }) |operation| for ([_]bool{ false, true }) |cleanup| for ([_]bool{ false, true }) |prior| {
+        var kept: @import("upgrade_kept.zig") = .{ .guidance = prior };
+        defer kept.deinit(gpa);
+        var checked = news_check;
+        checked.path.state = .selected;
+        var failed: Self = .{
+            .life = .{ .stage = .{ .finished = operation } },
+            .checked = if (operation == .install) checked else null,
+            .failure = error.ReleaseDownloadFailed,
+        };
+        if (cleanup) {
+            const reporter = failed.cleanup.reporter(.preparation);
+            reporter.report(reporter.context, .{ .primary = null, .secondary = error.AccessDenied, .retained_path = "/retained" });
+        }
+        try std.testing.expectEqual(operation == .install or cleanup, failed.hasWindowGuidance());
+        try kept.keep(gpa, &failed, .unicode);
+        try std.testing.expect(std.mem.indexOf(u8, kept.receipt(), if (operation == .check) "Upgrade check failed" else "Upgrade installation failed") != null);
+
+        var retry: Self = .{ .life = .{ .stage = .{ .running = .install } }, .checked = checked, .result = test_result };
+        retry.result.?.hosts = .{};
+        endForTest(&retry);
+        try kept.keep(gpa, &retry, .unicode);
+        try std.testing.expectEqualStrings("/synthetic/installed", kept.build.?);
+        try std.testing.expectEqual(operation == .check and !cleanup and !prior, session_upgrade.relaunch(retry.outcome, kept.guidance));
+    };
 }
 
 test "#1792 Esc while preparing ends cancelled without failure guidance" {

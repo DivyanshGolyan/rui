@@ -61,6 +61,34 @@ pub const Text = struct {
     method: ?viewport.Method = null,
     bytes: []const u8,
     styles: []const viewport.RetainedStyle = &.{},
+    tail: Tail = .{},
+
+    const Tail = struct {
+        pinned: u16 = 0,
+        separator: u1 = 0,
+
+        fn shownEnd(tail: Tail, end: usize) usize {
+            return end - tail.pinned;
+        }
+    };
+
+    fn body(text: Text) []const u8 {
+        return text.bytes[0..text.tail.shownEnd(text.bytes.len)];
+    }
+
+    pub fn finishPiece(document: anytype, raw_head: []const u8) !Text {
+        const separator = !std.mem.endsWith(u8, document.text(), "\n");
+        if (separator) try document.append("\n");
+        try document.prepare();
+        const head_at = document.text().len;
+        if (raw_head.len != 0) {
+            try document.append(raw_head);
+            try document.prepare();
+        }
+        var text = fromDocument(document);
+        text.tail = .{ .pinned = @intCast(text.bytes.len - head_at), .separator = @intFromBool(separator) };
+        return text;
+    }
 
     pub fn fromDocument(document: anytype) Text {
         std.debug.assert(!document.escapeOwed());
@@ -105,25 +133,11 @@ pub const Entry = struct {
     steps: Steps = .ordinary,
     images: Images = .{},
     pieces: u32 = 1,
-    head_lines: u2 = 0,
 
     pub fn summary(range: StepRange) Entry {
         return .{ .key = .from(range.first), .text = .{ .bytes = "\n" }, .at = range.last_at, .tight = true, .joins_group = true, .steps = .{ .collapsed = range } };
     }
 };
-
-fn lastLines(bytes: []const u8, lines: u2) usize {
-    if (lines == 0 or bytes.len == 0) return 0;
-    var found: u2 = 0;
-    var at = bytes.len - 1;
-    while (at > 0) {
-        at -= 1;
-        if (bytes[at] != '\n') continue;
-        found += 1;
-        if (found == lines) return bytes.len - at - 1;
-    }
-    return 0;
-}
 
 pub const max_row_images = 8;
 const tile_layout = @import("tile_layout.zig");
@@ -335,7 +349,7 @@ const NoteLine = struct {
 
 fn carriesNote(entry: Window.Stored, message_key: [36]u8) bool {
     const key = entry.message_key orelse return false;
-    return entry.key.piece + 1 >= entry.pieces and std.mem.eql(u8, &key, &message_key);
+    return !entry.continues() and std.mem.eql(u8, &key, &message_key);
 }
 
 const EndingSuffix = struct {
@@ -473,7 +487,8 @@ const Fold = struct {
 
     fn sourceEnd(fold: *const Fold, entry: Window.Stored) usize {
         if (fold.first) |*first| if (first.copied == null) return entry.offset;
-        return fold.shown_end;
+        if (!entry.continues()) return fold.shown_end;
+        return @min(fold.shown_end, entry.shownEnd() - entry.tail.separator);
     }
 
     fn leads(fold: *const Fold, entry: Window.Stored, offset: usize) bool {
@@ -500,10 +515,14 @@ pub const Window = struct {
         joins_group: bool = false,
         images: Images = .{},
         pieces: u32 = 1,
-        head: u32 = 0,
+        tail: Text.Tail = .{},
+
+        fn continues(entry: Stored) bool {
+            return entry.key.piece + 1 < entry.pieces;
+        }
 
         fn shownEnd(entry: Stored) usize {
-            return entry.offset + entry.length - entry.head;
+            return entry.tail.shownEnd(entry.offset + entry.length);
         }
     };
 
@@ -683,7 +702,7 @@ pub const Window = struct {
             }
         }
         for (rows) |row| {
-            const body = row.text.bytes[0 .. row.text.bytes.len - lastLines(row.text.bytes, row.head_lines)];
+            const body = row.text.body();
             var offset: usize = 0;
             var line: u32 = 0;
             while (offset < body.len) : (line += 1) {
@@ -954,8 +973,7 @@ pub const Window = struct {
 
     pub fn highContinues(self: *const Window) bool {
         if (self.count == 0) return false;
-        const last = self.entries[self.count - 1];
-        return last.key.piece + 1 < last.pieces;
+        return self.entries[self.count - 1].continues();
     }
 
     pub fn lowContinued(self: *const Window) bool {
@@ -1060,7 +1078,7 @@ pub const Window = struct {
 
     pub fn text(self: *const Window, key: Key) Text {
         const entry = self.entries[self.indexOf(key) orelse unreachable];
-        return .{ .method = entry.method, .bytes = self.document.bytes[entry.offset..][0..entry.length], .styles = self.document.styles[entry.offset..][0..entry.length] };
+        return .{ .method = entry.method, .bytes = self.document.bytes[entry.offset..][0..entry.length], .styles = self.document.styles[entry.offset..][0..entry.length], .tail = entry.tail };
     }
 
     const Measurement = struct {
@@ -1401,7 +1419,7 @@ pub const Window = struct {
     fn leadLine(self: *const Window, entry: Stored) ?usize {
         _ = self;
         if (entry.key.piece == 0) return entry.offset;
-        return if (entry.head != 0) entry.shownEnd() else null;
+        return if (entry.tail.pinned != 0) entry.shownEnd() else null;
     }
 
     fn toolPin(self: *const Window, visible: Feed.Visible, fold: *const Fold, layout: viewport.Layout, heading: usize) Pin {
@@ -1962,7 +1980,7 @@ pub const Window = struct {
             .hidden => .{ .shown_end = entry.offset },
             .piece => |piece| piece: {
                 const head = end;
-                const step = if (piece.in_run and entry.head != 0 and self.document.toolHeading(head)) self.activityHeading(entry, head, presentation).grouped(layout, presentation, null) else null;
+                const step = if (piece.in_run and entry.tail.pinned != 0 and self.document.toolHeading(head)) self.activityHeading(entry, head, presentation).grouped(layout, presentation, null) else null;
                 break :piece .{ .shown_end = end, .gap = gap, .inset = if (piece.in_run) marker_cells else 0, .first = step, .lead = if (step != null) head else null };
             },
             .member => member: {
@@ -2229,14 +2247,20 @@ pub const Window = struct {
         marker: [64]u8 = undefined,
         marker_length: usize = 0,
         length: usize,
+        tail: Text.Tail = .{},
     };
 
     fn plan(text_: Text) Plan {
-        const bytes = text_.bytes;
+        var bytes = text_.bytes;
+        var tail = text_.tail;
         std.debug.assert(text_.styles.len == 0 or text_.styles.len == bytes.len);
+        if (bytes.len > row_capacity) {
+            bytes = text_.body();
+            tail.pinned = 0;
+        }
         const newline = bytes.len == 0 or bytes[bytes.len - 1] != '\n';
         if (bytes.len + @intFromBool(newline) <= row_capacity)
-            return .{ .head = bytes.len, .length = @max(1, bytes.len + @intFromBool(newline)) };
+            return .{ .head = bytes.len, .length = @max(1, bytes.len + @intFromBool(newline)), .tail = tail };
         const limit = row_capacity - 64;
         const head = if (std.mem.lastIndexOfScalar(u8, bytes[0..limit], '\n')) |end| end + 1 else blk: {
             var clusters = unicode.graphemeIterator(bytes);
@@ -2352,7 +2376,7 @@ pub const Window = struct {
                 .member => self.projected.putAssumeCapacity(entry.key, .member),
             }
             if (entry.key.piece == 0) if (entry.error_copy) |copy| self.errors.putAssumeCapacity(entry.key, copy);
-            self.entries[first + i] = .{ .key = entry.key, .inserted = self.revision, .method = entry.text.method, .offset = offset, .length = p.length, .tight = entry.tight, .ended_turn = entry.ended_turn, .message_key = entry.message_key, .has_source = entry.has_source, .at = entry.at, .joins_group = entry.joins_group, .images = entry.images, .pieces = entry.pieces, .head = if (p.head == entry.text.bytes.len) @intCast(lastLines(entry.text.bytes, entry.head_lines)) else 0 };
+            self.entries[first + i] = .{ .key = entry.key, .inserted = self.revision, .method = entry.text.method, .offset = offset, .length = p.length, .tight = entry.tight, .ended_turn = entry.ended_turn, .message_key = entry.message_key, .has_source = entry.has_source, .at = entry.at, .joins_group = entry.joins_group, .images = entry.images, .pieces = entry.pieces, .tail = p.tail };
             for (entry.messages) |target| {
                 if (target.offset >= p.head) continue;
                 self.targets[self.target_count] = .{ .point = .{ .key = entry.key, .offset = target.offset }, .target = target.target };
@@ -2403,16 +2427,20 @@ test "late image refresh follows a numbered caption across unchanged and reduced
     for ([_]u32{ 2, 1 }) |pieces| {
         var window: Window = .{};
         defer window.deinit();
+        var doc: viewport.Sized(128, true) = .{};
+        try doc.append("caption 42\ncaption 43\n");
         try window.append(&.{
             .{ .key = key, .pieces = 2, .images = .{ .mode = .labelled }, .text = .{ .bytes = "caption 41\n[Image 1]\n" } },
-            .{ .key = second, .pieces = 2, .text = .{ .bytes = "caption 42\ncaption 43\nOutput\n" }, .head_lines = 1 },
+            .{ .key = second, .pieces = 2, .text = try Text.finishPiece(&doc, "Output\n") },
         });
         var feed: Feed = .{};
         feed.apply(.{ .pin = .{ .key = second, .row = 1 } });
         const refresh = window.nextRowRefresh(.unicode, true).?;
+        doc.clear();
+        try doc.append("caption 43");
         var rows = [_]Entry{
             .{ .key = key, .pieces = pieces, .text = .{ .bytes = if (pieces == 2) "caption 41\ncaption 42\n" else "caption 41\ncaption 42\ncaption 43\n" } },
-            .{ .key = second, .pieces = pieces, .text = .{ .bytes = "caption 43\nOutput\n" }, .head_lines = 1 },
+            .{ .key = second, .pieces = pieces, .text = try Text.finishPiece(&doc, "Output\n") },
         };
         try window.refreshRows(0, refresh, rows[0..pieces], &feed, test_layout, .{});
         try testing.expectEqualDeep(Feed.Pin{ .key = key, .line = 1, .row = 1 }, feed.anchor.at);
@@ -2566,6 +2594,25 @@ test "feed_window caps oversized rows at their head and counts omitted lines" {
     try testing.expect(std.unicode.utf8ValidateSlice(head.bytes));
     try testing.expect(std.mem.startsWith(u8, head.bytes, "界界"));
     try testing.expect(std.mem.endsWith(u8, head.bytes, "\n┄ 1 more line\n"));
+}
+
+test "feed_window keeps a full body ahead of its carry and joins only pieces of the same item" {
+    var window: Window = .{};
+    defer window.deinit();
+    const body: [row_capacity - 1]u8 = @splat('x');
+    var full: viewport.Sized(row_capacity + 64, true) = .{};
+    try full.append(&body);
+    var last: viewport.Sized(64, true) = .{};
+    try last.append("end");
+    try window.append(&.{
+        .{ .key = .{ .position = 1, .piece = 1 }, .pieces = 3, .text = try Text.finishPiece(&full, "Heading\n") },
+        .{ .key = .{ .position = 1, .piece = 2 }, .pieces = 3, .text = try Text.finishPiece(&last, "Heading\n") },
+        testEntry(2, "next"),
+    });
+    const selected = window.selection(null, .point(0), null, .point(window.document.length)).?;
+    const copy = try window.extractSelection(testing.allocator, selected, test_layout, .{}, .clipboard);
+    defer testing.allocator.free(copy.text.bytes);
+    try testing.expectEqualStrings(&body ++ "end\nnext", copy.text.bytes);
 }
 
 test "SUI-238 a staged page moves only the edge it read, and an incomplete page stops at the last entry it stored" {
@@ -4290,15 +4337,14 @@ test "feed_window pins a later piece of an open tool or message by the lines it 
         .{ .body = out ++ "  five\n" ++ out ++ "  six\n" ++ out ++ "  seven\n" ++ out ++ "  eight\n", .head = carried_tool, .pinned = &.{ "Run tests", "Output" } },
         .{ .body = TerminalText.user_message_resume ++ "five\nsix\nseven\neight\n", .head = carried_message, .pinned = &.{"first"} },
     };
-    for (cases) |case| {
+    for (cases) |case| for ([_]bool{ true, false }) |terminated| {
         const item: Key = .{ .position = 10 };
         var prepared: viewport.Sized(512, true) = .{};
-        try prepared.append(case.body);
-        try prepared.append(case.head);
-        try prepared.prepare();
+        try prepared.append(if (terminated) case.body else case.body[0 .. case.body.len - 1]);
+        const text = try Text.finishPiece(&prepared, case.head);
         var window: Window = .{};
         defer window.deinit();
-        try window.append(&.{.{ .key = .{ .position = 10, .piece = 1 }, .text = Text.fromDocument(&prepared), .pieces = 3, .head_lines = @intCast(case.pinned.len) }});
+        try window.append(&.{.{ .key = .{ .position = 10, .piece = 1 }, .text = text, .pieces = 3 }});
         try window.tools.set(item, .{ .open = true });
         const layout: viewport.Layout = .{ .width = 30, .method = .unicode };
         try testing.expectEqual(@as(usize, 4), window.heights(layout)[0].lines.len);
@@ -4336,11 +4382,11 @@ test "feed_window pins a later piece of an open tool or message by the lines it 
         const selected = window.selection(pin, from, null, to).?;
         const copy = try window.extractSelection(arena.allocator(), selected, layout, .{}, .clipboard);
         try testing.expectEqualStrings(if (case.pinned.len == 2) "Run tests\n  Output\n  eight" else "first\nseven", copy.text.bytes);
-        try window.replace(key, Text.fromDocument(&prepared));
+        try window.replace(key, text);
         try testing.expect(window.selection(pin, from, null, to) == null);
         window.trim(0, 1);
         try testing.expect(window.selection(pin, from, null, to) == null);
-    }
+    };
 }
 
 test "feed_window pins bound text before and after their exposed body in source order" {
@@ -4358,10 +4404,10 @@ test "feed_window pins bound text before and after their exposed body in source 
         var hits: [2]TextSpot = undefined;
         for ([_]bool{ first_carried, last_carried }, 0..) |carried, i| {
             var doc: viewport.Sized(512, true) = .{};
-            try doc.append(if (carried) body ++ "\x1b[0m" ++ @import("TerminalText.zig").body_off ++ lead else lead ++ body);
-            try doc.prepare();
+            try doc.append(if (carried) body else lead ++ body);
+            const text = try Text.finishPiece(&doc, if (carried) "\x1b[0m" ++ @import("TerminalText.zig").body_off ++ lead else "");
             const key: Key = .{ .position = i + 1, .piece = @intFromBool(carried) };
-            try window.append(&.{.{ .key = key, .text = Text.fromDocument(&doc), .head_lines = if (carried) 2 else 0, .pieces = if (carried) 2 else 1 }});
+            try window.append(&.{.{ .key = key, .text = text, .pieces = if (carried) 2 else 1 }});
             try window.tools.set(key.item(), .{ .open = true });
             _ = window.heights(layout);
             const visible: Feed.Visible = .{ .first = i, .line = if (carried) 1 else 3 };

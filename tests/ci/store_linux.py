@@ -21,9 +21,13 @@ def git(*args):
     return subprocess.check_output(['git', *args], text=True).strip()
 
 
-def revisions(head, base, test):
+def revisions(head, base, test, workload):
     if bool(base) == bool(test.strip()):
         raise ValueError('supply either an ancestor SHA or one Store test substring')
+    if workload not in ('bench', *mixed_workload.TIMED):
+        raise ValueError('expected bench or mixed workload')
+    if not base and workload != 'bench':
+        raise ValueError('timed workloads require a base SHA')
     refs = {'base': base, 'head': head} if base else {'head': head}
     if not all(re.fullmatch('[0-9a-f]{40}', sha) for sha in refs.values()):
         raise ValueError('use full commit SHAs')
@@ -87,8 +91,6 @@ ADDED_RTT_MS = ('0', '0.1', '0.15', '0.2', '0.5', '1')
 
 
 def metrics_settings(choice, base, workload='bench'):
-    if workload not in ('bench', *mixed_workload.TIMED):
-        raise ValueError('expected bench or mixed workload')
     if workload.endswith('-trace') and choice == 'off':
         raise ValueError('mixed tracing requires MySQL metrics')
     if choice == 'off':
@@ -217,7 +219,7 @@ def benchmark(trees, results, name, socket, password, settings, workload='bench'
 
 
 def main(head, base, test, output, mysql_added_rtt_ms='off', workload='bench', agents=''):
-    refs = revisions(head, base, test)
+    refs = revisions(head, base, test, workload)
     settings = metrics_settings(mysql_added_rtt_ms, base, workload)
     results = Path(output).resolve()
     results.mkdir()
@@ -237,7 +239,7 @@ def main(head, base, test, output, mysql_added_rtt_ms='off', workload='bench', a
     print(f'::add-mask::{password}', flush=True)
     name = f'rui-store-{os.getpid()}'
     with mysql_server.fixture_socket(name) as socket:
-        if base:
+        if 'base' in refs:
             benchmark(trees, results, name, socket, password, settings, workload, agents or None)
         else:
             store_test(trees['head'], test, results, name, socket, password)

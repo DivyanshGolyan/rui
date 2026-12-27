@@ -4903,18 +4903,28 @@ fn showImageFailure(self: *Self, row: *const reads.RenderedRow) void {
     self.notice.update(.{ .show = .{ .say = say, .now_ms = self.nowMs() } });
 }
 
-fn stagedRow(self: *Self, row: *const reads.RenderedRow, document: *viewport.Document) !void {
+fn readStaged(self: *Self, at: u64, bytes: []u8) !void {
+    if (try self.files.inspection.readPositionalAll(self.init.io, bytes, at) != bytes.len) return error.TruncatedDisplayScratch;
+}
+
+fn stagedRow(self: *Self, row: *const reads.RenderedRow, document: *viewport.Document) !feed_window.Text {
     document.* = .{ .quotes = true, .width_method = self.screen.vx.caps.unicode };
-    var buffer: [4096]u8 = undefined;
+    var buffer: [@max(4096, @import("feed_pieces.zig").max_head_bytes)]u8 = undefined;
+    const body = row.length - row.head_bytes;
     var copied: u64 = 0;
-    while (copied < row.length) {
-        const wanted: usize = @intCast(@min(buffer.len, row.length - copied));
-        const got = try self.files.inspection.readPositionalAll(self.init.io, buffer[0..wanted], row.offset + copied);
-        if (got != wanted) return error.TruncatedDisplayScratch;
-        try document.append(buffer[0..got]);
-        copied += got;
+    while (copied < body) {
+        const part = buffer[0..@min(buffer.len, body - copied)];
+        try self.readStaged(row.offset + copied, part);
+        try document.append(part);
+        copied += part.len;
+    }
+    if (row.pieces > 1) {
+        const head = buffer[0..row.head_bytes];
+        try self.readStaged(row.offset + body, head);
+        return .finishPiece(document, head);
     }
     try document.prepare();
+    return .fromDocument(document);
 }
 
 fn holdPlace(self: *Self, pieces: u32) void {
@@ -4930,8 +4940,8 @@ fn pinIfGone(self: *Self, key: feed_window.Key) void {
 
 fn stagedEntry(self: *Self, row: *const reads.RenderedRow, document: *viewport.Document, targets: *[16]feed_window.MessageTarget) !feed_window.Entry {
     if (row.steps == .collapsed) return .summary(row.steps.collapsed);
-    try self.stagedRow(row, document);
-    return .{ .key = row.key, .text = feed_window.Text.fromDocument(document), .tight = row.tight, .messages = rowTargets(row, document, targets), .message_key = row.message_key, .has_source = row.has_source, .ended_turn = row.ended_turn, .error_copy = row.error_copy, .at = row.at, .joins_group = row.joins_group, .steps = row.steps, .images = row.residentImages(), .pieces = row.pieces, .head_lines = row.head_lines };
+    const text = try self.stagedRow(row, document);
+    return .{ .key = row.key, .text = text, .tight = row.tight, .messages = rowTargets(row, document, targets), .message_key = row.message_key, .has_source = row.has_source, .ended_turn = row.ended_turn, .error_copy = row.error_copy, .at = row.at, .joins_group = row.joins_group, .steps = row.steps, .images = row.residentImages(), .pieces = row.pieces };
 }
 
 fn rowTargets(row: *const reads.RenderedRow, document: *const viewport.Document, targets: *[16]feed_window.MessageTarget) []const feed_window.MessageTarget {
@@ -5006,12 +5016,12 @@ fn showTool(self: *Self, key: feed_window.Key, open: bool, parts: tool_fold.Part
     const document = try self.init.gpa.create(viewport.Document);
     defer self.init.gpa.destroy(document);
     const row = &self.job.result.shownRows()[0];
-    try self.stagedRow(row, document);
+    const text = try self.stagedRow(row, document);
     self.holdPlace(row.pieces);
     defer self.pinIfGone(key);
     while (true) {
         var targets: [16]feed_window.MessageTarget = undefined;
-        if (window.showTool(key, open, parts, feed_window.Text.fromDocument(document), row.residentImages(), rowTargets(row, document, &targets), row.pieces)) |shown| {
+        if (window.showTool(key, open, parts, text, row.residentImages(), rowTargets(row, document, &targets), row.pieces)) |shown| {
             const index = shown orelse return;
             self.showImageFailure(row);
             self.screen.anchor.replace(window.anchored(&self.screen.anchor, self.screen.textLayout(), self.app_content.presentation())[index]);
@@ -10347,6 +10357,16 @@ const FeedFixture = struct {
         held.root.visit(.{ .select = visit });
         held.root.visit(.{ .bound = visits.bind(visit, held.self.session).? });
     }
+    fn appendPieces(self: FeedFixture, alloc: std.mem.Allocator, segments: std.Io.File, drawn: reads.Env.Drawn) !void {
+        const pieces = &self.held.self.pieces;
+        const rows = try alloc.alloc(reads.RenderedRow, pieces.of(drawn).?);
+        var offset: u64 = 0;
+        for (rows, 0..) |*row, i| {
+            row.* = try pieces.copy(std.testing.io, segments, @intCast(i), self.file, offset);
+            offset += row.length;
+        }
+        try self.held.screen.feed.append(try self.held.self.stagedEntries(alloc, rows));
+    }
     fn longPage(self: FeedFixture, read: feed_reads.Read, first: u64) !void {
         var rows: [16]Row = undefined;
         var words: [16][160]u8 = undefined;
@@ -10363,6 +10383,80 @@ fn firstRows(text: []const u8, count: usize) []const u8 {
     var end: usize = 0;
     for (0..count) |_| end = 1 + (std.mem.indexOfScalarPos(u8, text, end, '\n') orelse return text);
     return text[0..end];
+}
+
+test "feed selection joins forced cuts and copies each displayed body byte once" {
+    const io = std.testing.io;
+    const fixture = try FeedFixture.create();
+    defer fixture.destroy();
+    const segments = try fixture.held.tmp.dir.createFile(io, "segments", .{ .read = true });
+    defer segments.close(io);
+    const drawn: reads.Env.Drawn = .{ .key = .{ .position = 7 }, .fold = .closed, .colour = true, .width_method = .unicode, .tiles = false };
+    const left: [feed_window.row_capacity]u8 = @splat('a');
+    const right: [feed_window.row_capacity]u8 = @splat('b');
+    const tool = tool_fold.heading_marker ++ "Run\n" ++ tool_fold.output_marker ++ "  Output\n" ++ tool_fold.output_marker;
+    const sent = TerminalText.user_message_on ++ "Sent\n";
+    const window = &fixture.held.screen.feed;
+    try window.tools.set(drawn.key, .{ .open = true });
+    for ([_]bool{ true, false }) |is_tool| for ([_][]const u8{ "\n", "" }) |separator| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const alloc = arena.allocator();
+        var writer = reads.Env.Pieces.Writer.begin(io, segments, &fixture.held.self.pieces, drawn);
+        try writer.feed(if (is_tool) tool else sent);
+        try writer.feed(&left);
+        try writer.feed(separator);
+        try writer.feed("\x1b[1m\u{200b}\x1b[0m");
+        try writer.feed(&right);
+        try writer.feed("\n");
+        try writer.finish(.{ .key = drawn.key, .offset = 0, .length = writer.length, .tight = true });
+        try fixture.appendPieces(alloc, segments, drawn);
+        defer window.trim(window.count, 0);
+        const layout: viewport.Layout = .{ .width = 96, .method = .unicode };
+        const copy = try window.extractSelection(alloc, .{ .body = .{ .text = .{ .from = 0, .to = window.document.length } } }, layout, .{}, .clipboard);
+        const expected = try std.mem.concat(alloc, u8, &.{ if (is_tool) "Run\n  Output\n" else "Sent\n", &left, separator, "\\u{200b}", &right });
+        try std.testing.expectEqual(expected.len, copy.text.bytes.len);
+        try std.testing.expectEqualStrings(expected, copy.text.bytes);
+    };
+}
+
+test "feed selection from a closing mark into the next item has one line break at a piece cut" {
+    const io = std.testing.io;
+    const fixture = try FeedFixture.create();
+    defer fixture.destroy();
+    const held = fixture.held;
+    const segments = try held.tmp.dir.createFile(io, "segments", .{ .read = true });
+    defer segments.close(io);
+    const drawn: reads.Env.Drawn = .{ .key = .{ .position = 7 }, .fold = .{ .open = .{ .output = true } }, .colour = true, .width_method = .unicode, .tiles = false };
+    const window = &held.screen.feed;
+    try window.tools.set(drawn.key, .{ .open = true, .parts = .{ .output = true } });
+    const line: [@import("feed_pieces.zig").piece_bytes]u8 = @splat('x');
+    var writer = reads.Env.Pieces.Writer.begin(io, segments, &held.self.pieces, drawn);
+    try writer.feed(tool_fold.heading_marker ++ "Run\n" ++ tool_fold.output_marker ++ "  Output\n" ++ tool_fold.output_marker);
+    try writer.feed(&line);
+    try writer.feed("\n");
+    const output = line[0 .. line.len - View.Mark.body.len - 2];
+    var body: View.UserBody(*reads.Env.Pieces.Writer) = undefined;
+    try body.init(&writer, output.len, true);
+    try body.feed(output);
+    _ = try body.finishMessage(.{ .position = drawn.key.position, .ordinal = 0, .content = .{ .text = .{ .length = output.len, .digest = @splat(0) } }, .part = .output });
+    try writer.feed("\n");
+    try writer.finish(.{ .key = drawn.key, .offset = 0, .length = writer.length, .tight = true });
+    const alloc = held.arena.allocator();
+    try fixture.appendPieces(alloc, segments, drawn);
+    try window.append(&.{.{ .key = .{ .position = 8 }, .text = .{ .bytes = "next\n" }, .tight = true }});
+
+    const view = &held.self.app_content;
+    const frame = try view.widget().draw(.{ .arena = alloc, .cell_arena = alloc, .min = .{}, .max = held.size, .cell_size = .{} });
+    const start = screenTextPoint(frame, "show less", 0, 0) orelse return error.TestUnexpectedResult;
+    const end = screenTextPoint(frame, "next", 0, 0) orelse return error.TestUnexpectedResult;
+    var ctx = held.context();
+    for ([_]vaxis.Mouse.Type{ .press, .drag, .release }) |kind| {
+        const at: ScreenPoint = if (kind == .press) start else .{ .col = end.col + 4, .row = end.row };
+        try view.screenMouse(&ctx, .{ .row = at.row, .col = at.col, .button = .left, .type = kind, .mods = .{} });
+    }
+    try std.testing.expectEqualStrings("show less\nnext", lastClipboard(&ctx).?);
+    try std.testing.expectEqual(start.row + 1, end.row);
 }
 
 test "SessionFrontend a feed read started before a send is retried without advancing or losing a reveal" {

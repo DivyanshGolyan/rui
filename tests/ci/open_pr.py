@@ -17,7 +17,8 @@ current-head admission and the evidence in docs/agents/landing.md#review-evidenc
 lapses 30 minutes after that PR's last update, so a silent claimant cannot block the fix.
 
 Use Claude pr-reviewer only if Rui is unreachable. Post the reported head and base with `review`.
-A clean verdict, `--fixed` or `--answered` marks the PR ready. The reviewed-merge workflow rechecks it on main.
+A clean verdict, `--fixed` or `--answered` marks the PR ready. A dirty or unreadable checkout leaves
+the verdict posted and the PR in draft. The reviewed-merge workflow rechecks it on main.
 """
 import argparse
 import json
@@ -28,6 +29,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import quote
 
+import git_command
+import trusted_main
 from conflict_alert import gh, github, pages
 from land_reviewed import missing_parents
 from merge_review import NEXT_STEP, READ_ERRORS, full_id, pull_context, record, reviewer_refusal, unresolved
@@ -45,9 +48,20 @@ def create_args(repo, title, body, base, branch, draft):
             "-f", f"base={base}", "-F", f"draft={str(draft).lower()}", "-f", f"body={body}"]
 
 
-def open_refusal(local_head, pushed_head, dirty=False):
-    if dirty:
-        return "Commit or discard local changes first: open requires a committed head."
+def local_checkout():
+    return git_command.git("branch", "--show-current"), git_command.git("rev-parse", "HEAD")
+
+
+def checkout_refusal(expected):
+    if expected is not None and local_checkout() != expected:
+        return "The checked-out branch or commit changed."
+    if not git_command.is_clean(Path.cwd(), paths=()):
+        return "Commit or discard local changes first."
+    return None
+
+
+def open_refusal(branch, local_head):
+    pushed_head = trusted_main.origin_branch(Path.cwd(), branch)
     if pushed_head is None:
         return "Push the branch first: it has no upstream on origin."
     if local_head != pushed_head:
@@ -55,13 +69,11 @@ def open_refusal(local_head, pushed_head, dirty=False):
     return None
 
 
-def ready_refusal(pr, local_head, dirty):
+def ready_refusal(pr, local_head):
     if pr is None:
         return "This branch has no open PR; open one with `open_pr.py open`."
     if not pr["draft"]:
         return f"PR #{pr['number']} is already ready for review."
-    if dirty:
-        return "Commit or discard local changes first: ready requires a committed head."
     head = pr["head"]["sha"]
     if head != local_head:
         return (f"PR #{pr['number']}'s head on GitHub is {head[:10]}, not this checkout's "
@@ -93,17 +105,7 @@ def review_comment(verdict, reviewer, text, without=None):
 PROXY_REFUSAL = "GraphQL is not available"
 
 
-def mark_ready(repo, number, run=None):
-    run = run or gh
-    try:
-        return run("pr", "ready", str(number), "--repo", repo)
-    except subprocess.CalledProcessError as error:
-        if PROXY_REFUSAL not in (error.stderr or ""):
-            raise
-        return run("api", "-X", "POST", f"repos/{repo}/pulls/{number}/ccr/ready_for_review")
-
-
-def ready_draft(repo, pr, run=None):
+def ready_draft(repo, pr, run=None, *, checkout=None):
     number = pr["number"]
     if pr["base"]["ref"] == "main":
         if "commits" not in pr:
@@ -112,8 +114,18 @@ def ready_draft(repo, pr, run=None):
             parents = ", ".join(f"#{parent}" for parent in missing)
             return (f"PR #{number} is missing the final head of {parents}. Merge each missing head into the branch, "
                     "push, get a fresh review, then run `open_pr.py ready`.")
-    mark_ready(repo, number, run)
-    return None
+
+    ready = ("pr", "ready", str(number), "--repo", repo)
+    fallback = ("api", "-X", "POST", f"repos/{repo}/pulls/{number}/ccr/ready_for_review")
+    for request in (ready, fallback):
+        if refusal := checkout_refusal(checkout):
+            return f"PR #{number} remains a draft. {refusal} Retry with `open_pr.py ready`."
+        try:
+            (run or gh)(*request)
+            return None
+        except subprocess.CalledProcessError as error:
+            if request == fallback or PROXY_REFUSAL not in (error.stderr or ""):
+                raise
 
 
 def pr_changes(repo, number):
@@ -272,11 +284,6 @@ def red_claim(api, repo, branch, title, body, now):
     return red_claim_refusal(targets, pages(api, f"repos/{repo}/pulls?state=open"), red, repo, branch, now)
 
 
-def git(*args):
-    result = subprocess.run(["git", *args], capture_output=True, text=True)
-    return result.stdout.strip() if result.returncode == 0 else None
-
-
 def body_refusal(pr, repo, changes=None):
     base = f"origin/{pr['base']['ref']}"
     paths, _ = (changes or branch_changes)(base)
@@ -311,11 +318,15 @@ def main():
     review.add_argument("--without", metavar="FILE",
                         help="file saying what a person would lose if the failing part were deleted, and why it stays if it does")
     args = parser.parse_args()
-    branch, head = git("branch", "--show-current"), git("rev-parse", "HEAD")
+    number = args.pr if args.command == "review" else None
     try:
         repo = origin_repo()
+        if args.command != "review":
+            branch, head = local_checkout()
+        elif not number:
+            branch = git_command.git("branch", "--show-current")
         if args.command == "open":
-            if refusal := open_refusal(head, git("rev-parse", "--verify", "-q", f"origin/{branch}"), bool(git("status", "--porcelain"))):
+            if refusal := open_refusal(branch, head):
                 print(refusal, file=sys.stderr)
                 return 1
             try:
@@ -334,6 +345,9 @@ def main():
                 print(refusal, file=sys.stderr)
                 return 1
             report(overlaps(github, repo, branch, paths, removed))
+            if refusal := open_refusal(branch, head) or checkout_refusal((branch, head)):
+                print(refusal, file=sys.stderr)
+                return 1
             pr = json.loads(gh(*create_args(repo, args.title, body, args.base, branch, draft=not args.ready)))
             print(pr["html_url"])
             if args.codex:
@@ -347,10 +361,10 @@ def main():
             print("Merge requires current-candidate admission and review evidence; "
                   "after a push, follow docs/agents/landing.md#review-evidence.")
             return 0
-        owner = repo.split("/")[0]
-        if args.command == "review" and args.pr:
-            pr = github("GET", f"repos/{repo}/pulls/{args.pr}")
+        if number:
+            pr = github("GET", f"repos/{repo}/pulls/{number}")
         else:
+            owner = repo.split("/")[0]
             found = github("GET", f"repos/{repo}/pulls?state=open&head={quote(f'{owner}:{branch}', safe=':/')}")
             pr = found[0] if found else None
         if args.command == "resolve":
@@ -364,16 +378,19 @@ def main():
             code, message = post_review(github, repo, pr, args)
             print(message, file=sys.stderr if code else sys.stdout)
             return code
-        if refusal := ready_refusal(pr, head, bool(git("status", "--porcelain"))):
+        if refusal := ready_refusal(pr, head):
             print(refusal, file=sys.stderr)
             return 1
-        if refusal := body_refusal(pr, repo) or ready_draft(repo, pr):
+        if refusal := body_refusal(pr, repo) or ready_draft(repo, pr, checkout=(branch, head)):
             print(refusal, file=sys.stderr)
             return 1
         print(f"PR #{pr['number']} is ready; its full selected suite now runs on {head[:10]}.")
         return 0
+    except git_command.GitError as error:
+        print(f"Cannot read local checkout: {error}", file=sys.stderr)
+        return 1
     except READ_ERRORS as error:
-        print(f"Cannot reach GitHub: {getattr(error, 'stderr', '') or error}", file=sys.stderr)
+        print(f"open_pr.py {args.command}: {getattr(error, 'stderr', '') or error}", file=sys.stderr)
         return 1
 
 

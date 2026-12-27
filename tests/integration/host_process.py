@@ -1341,7 +1341,7 @@ def cleanup_failure(error):
     return f"{type(error).__name__}{location}: {detail}"
 
 
-def dispose_all(*disposals):
+def dispose_all(*disposals, label=None):
     incoming_error = sys.exception()
     errors = []
     for index, dispose in enumerate(disposals, 1):
@@ -1354,9 +1354,10 @@ def dispose_all(*disposals):
         for index, error in errors:
             try:
                 nested = [] if error is primary else list(getattr(error, "__notes__", ()))
-                primary.add_note(f"Fixture disposal {index} failed: {cleanup_failure(error)}")
+                subject = label or f"Fixture disposal {index}"
+                primary.add_note(f"{subject} failed: {cleanup_failure(error)}")
                 for note in nested:
-                    primary.add_note(f"Fixture disposal {index}: {bounded_detail(note)}")
+                    primary.add_note(f"{subject}: {bounded_detail(note)}")
             except BaseException:
                 pass
         if incoming_error is None:
