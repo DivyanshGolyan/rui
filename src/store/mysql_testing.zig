@@ -119,8 +119,7 @@ fn acquire(path: []const u8, io: std.Io, seed: ?*Store) ![40]u8 {
             else => return err,
         }
         const database_name = std.mem.sliceTo(&entry.name, 0);
-        try root.query(try std.fmt.bufPrint(&buffer, "SELECT IS_USED_LOCK('{s}') IS NULL", .{database_name}));
-        if (try readU64(&root) == 0) continue;
+        if (!try lanesFree(database_name)) continue;
         entry.dirty = true;
         try empty(database_name);
         if (seed) |source| try copy(source, database_name, path);
@@ -900,13 +899,32 @@ fn expectLockFree(name: []const u8) !void {
     try std.testing.expectEqual(@as(u64, 1), try readU64(&root));
 }
 
+fn laneLock(buffer: []u8, name: []const u8, lane: usize) ![]const u8 {
+    if (lane == 0) return std.fmt.bufPrint(buffer, "'{s}'", .{name});
+    return std.fmt.bufPrint(buffer, "SHA2(CONCAT('{s}','#{d}'),224)", .{ name, lane });
+}
+
+fn lanesFree(name: []const u8) !bool {
+    for (0..store_core.compiled_lanes) |lane| {
+        var lock: [96]u8 = undefined;
+        var buffer: [160]u8 = undefined;
+        try root.query(try std.fmt.bufPrint(&buffer, "SELECT IS_USED_LOCK({s}) IS NULL", .{try laneLock(&lock, name, lane)}));
+        if (try readU64(&root) == 0) return false;
+    }
+    return true;
+}
+
 pub fn awaitLockFree(name: []const u8) !void {
     mutex.lockUncancelable(std.testing.io);
     defer mutex.unlock(std.testing.io);
     _ = try connection();
-    var buffer: [256]u8 = undefined;
-    try root.query(try std.fmt.bufPrint(&buffer, "SELECT IF(GET_LOCK('{s}',60),RELEASE_LOCK('{s}'),0)", .{ name, name }));
-    try std.testing.expectEqual(@as(u64, 1), try readU64(&root));
+    for (0..store_core.compiled_lanes) |lane| {
+        var lock: [96]u8 = undefined;
+        var buffer: [256]u8 = undefined;
+        const held = try laneLock(&lock, name, lane);
+        try root.query(try std.fmt.bufPrint(&buffer, "SELECT IF(GET_LOCK({s},60),RELEASE_LOCK({s}),0)", .{ held, held }));
+        try std.testing.expectEqual(@as(u64, 1), try readU64(&root));
+    }
 }
 
 fn refusesMetadata(name: []const u8, selector: []const u8, expected: anyerror) !void {
