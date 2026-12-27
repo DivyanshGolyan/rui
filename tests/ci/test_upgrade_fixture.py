@@ -197,15 +197,16 @@ class UpgradeEmptyChatTest(unittest.TestCase):
             self.observe("", model="wrong-model")
 
     def test_sidebar_keeps_memory_with_settings_and_hides_current_version(self):
-        valid = ["Settings    38 MB", "  Settings    1.5 GB".ljust(40) + "│ chat\n" + " footer".ljust(40) + "│ model"]
-        invalid = ["Settings\n  38 MB", "Settings 0.76.0\n footer",
-                   "Settings\n38 MB 0.76.0", "Settings    38 MB 0.76.0",
-                   "Settings    38 MB\n0.76.1", "Settings    38 MB\nunreleased",
-                   "Settings    rui 38 MB", "Settings    38 MB · tools 12 MB",
-                   "Settings    38 MB    Update to 0.76.0", "Settings    38 MB    Updating…",
-                   "Settings    38 MB    Update failed", "Settings".ljust(40) + "│ 38 MB",
-                   "Settings    38 MB\nUpgraded to 0.76.0",
-                   "Settings    38 MB\n · upgraded to 0.76.0"]
+        memory = "Rui footprint 38 MB"
+        row = f"Settings    {memory}"
+        valid = [row, "  Settings    Rui footprint 1.5 GB".ljust(40) + "│ chat\n" + " footer".ljust(40) + "│ model"]
+        invalid = [f"Settings\n  {memory}", "Settings 0.76.0\n footer",
+                   f"Settings\n{memory} 0.76.0", f"{row} 0.76.0",
+                   f"{row}\n0.76.1", f"{row}\nunreleased",
+                   "Settings    38 MB", "Settings    rui 38 MB", f"{row} · tools 12 MB",
+                   f"{row}    Update to 0.76.0", f"{row}    Updating…",
+                   f"{row}    Update failed", "Settings".ljust(40) + f"│ {memory}",
+                   f"{row}\nUpgraded to 0.76.0", f"{row}\n · upgraded to 0.76.0"]
         for frame in valid:
             self.screen.observe = lambda: frame
             with self.subTest(frame=frame):
@@ -219,11 +220,11 @@ class UpgradeEmptyChatTest(unittest.TestCase):
         for horizontal, vertical, crossing, ending in (("─", "│", "┼", "┤"), ("-", "|", "+", "+")):
             for junction, pane in ((crossing, horizontal * 30), (ending, " " * 30)):
                 frame = "\n".join((horizontal * 40 + junction + pane,
-                                   "  Settings    38 MB".ljust(40) + vertical + " gpt-6-luna 0.76.0"))
+                                   "  Settings    Rui footprint 38 MB".ljust(40) + vertical + " gpt-6-luna 0.76.0"))
                 self.screen.observe = lambda: frame
                 with self.subTest(junction=junction, horizontal=horizontal):
                     self.assertEqual(frame, self.screen.sidebar())
-            self.screen.observe = lambda: horizontal * 46 + "\n  Settings    38 MB"
+            self.screen.observe = lambda: horizontal * 46 + "\n  Settings    Rui footprint 38 MB"
             self.assertEqual(self.screen.observe(), self.screen.sidebar())
 
     def test_empty_chat_accepts_ascii_and_unsplit_footer_rows(self):
@@ -241,8 +242,8 @@ class UpgradeEmptyChatTest(unittest.TestCase):
             self.screen.observe = lambda: frame
             with self.subTest(frame=frame):
                 self.assertEqual(frame, self.screen.sidebar(failed=True))
-        for frame in ("Settings\nUpdate failed", "Settings    38 MB\nUpdate failed",
-                      "Settings    38 MB    Update failed", "Settings    1.5 GB    Update failed".ljust(40) + "│ chat",
+        for frame in ("Settings\nUpdate failed", "Settings    Rui footprint 38 MB\nUpdate failed",
+                      "Settings    Rui footprint 38 MB    Update failed", "Settings    Rui footprint 1.5 GB    Update failed".ljust(40) + "│ chat",
                       "Settings    Update failed: Couldn't reach GitHub",
                       "Settings    Update failed: Upgrade failed",
                       "Settings    Update failed 0.76.0",
@@ -319,8 +320,8 @@ class UpgradeEmptyChatTest(unittest.TestCase):
                     if divider == "|":
                         box = [row.translate(str.maketrans("─╮│╯", "-+|+")) for row in box]
                     self.hidden(sidebar + "\n".join(f"{''.ljust(40)}{divider} {row}" for row in box))
-                self.screen.observe = lambda: f"{'Settings 38 MB'.ljust(40)}{divider} chat"
-                self.assertIn("38 MB", self.screen.sidebar())
+                self.screen.observe = lambda: f"{'Settings Rui footprint 38 MB'.ljust(40)}{divider} chat"
+                self.assertIn("Rui footprint 38 MB", self.screen.sidebar())
                 self.case.json.side_effect = [copy.deepcopy(self.report), copy.deepcopy(self.listing)]
                 self.screen.observe = lambda: f"{''.ljust(40)}{divider} gpt-6-luna · low"
                 self.assertIn("gpt-6-luna", self.screen.empty_chat(self.case, self.session))

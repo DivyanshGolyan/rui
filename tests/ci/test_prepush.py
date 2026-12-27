@@ -94,14 +94,16 @@ class PrepushTest(unittest.TestCase):
         subprocess.run(["git", "merge", "-q", "main"], cwd=self.root, capture_output=True)
         self.file("shared", "resolved\n")
         run("commit", "-qam", "merge main")
-        self.assertEqual(prepush.merge_only_paths({pushed}, "main"), ["shared"])
-        self.assertIsNone(prepush.merge_only_paths({"0" * 40}, "main"), "a new branch, or its own commit is new too")
+        merge = run("rev-parse", "HEAD")
+        self.assertEqual(prepush.merge_only_paths(merge, {pushed}, "main"), ["shared"])
+        self.assertIsNone(prepush.merge_only_paths(merge, {"0" * 40}, "main"), "a new branch, or its own commit is new too")
         with redirect_stdout(io.StringIO()):
             prepush.run([], "quick", "BASE", reusable=False)
         self.assertIsNone(prepush.read_receipt()["tree"],
                           "a merge-scoped receipt covers no later push, such as the same HEAD to a new branch")
         run("checkout", "-q", "main")
-        self.assertIsNone(prepush.merge_only_paths({pushed}, "main"), "not a merge")
+        self.assertEqual(prepush.merge_only_paths(merge, {pushed}, "main"), ["shared"])
+        self.assertIsNone(prepush.merge_only_paths("main", {pushed}, "main"), "not a merge")
 
     def test_red_reruns_compile_no_zig_outside_full(self):
         planned = [("unit", ["env", "x", "zig", "build", "test"]), ("python", ["python3", "-m", "unittest"]),
@@ -619,6 +621,59 @@ class PrepushTest(unittest.TestCase):
         self.run_checks(["true"])
         self.assertTrue(prepush.receipt_covers(prepush.read_receipt(), [(tree, "BASE")]))
 
+    def test_an_incomplete_status_cannot_certify_a_prepush_receipt(self):
+        tree = self.receipt_repository()
+        self.run_checks(["true"])
+        self.assertTrue(prepush.receipt_covers(prepush.read_receipt(), [(tree, "BASE")]))
+        self.file("private/untracked")
+        directory = self.root / "private"
+        self.addCleanup(directory.chmod, directory.stat().st_mode)
+        directory.chmod(0o111)
+        if os.access(directory, os.R_OK):
+            self.skipTest("requires directory read restrictions")
+        with self.assertRaisesRegex(subprocess.SubprocessError, "private"):
+            self.run_checks(["true"])
+        self.assertFalse(prepush.receipt_covers(prepush.read_receipt(), [(tree, "BASE")]))
+
+    def test_failed_rerun_with_incomplete_final_status_forces_the_next_push_to_run(self):
+        self.git("init", "-q", "-b", "main")
+        script = self.root / "tests" / "ci" / "prepush.py"
+        script.parent.mkdir(parents=True)
+        shutil.copyfile(prepush.__file__, script)
+        base = self.commit("note.md", "base\n", "base")
+        self.git("switch", "-qc", "feature")
+        head = self.commit("note.md", "change  \n", "change")
+        key = (self.git("rev-parse", "HEAD^{tree}"), base)
+        self.run_checks(["true"], base=base)
+        self.assertTrue(prepush.receipt_covers(prepush.read_receipt(), [key]))
+
+        excludes = self.root / ".git" / "excludes"
+        self.git("config", "core.excludesFile", str(excludes))
+        with self.assertRaisesRegex(subprocess.SubprocessError, "excludes"):
+            self.run_checks(["sh", "-c", "ln -s excludes .git/excludes; exit 1"], base=base)
+        excludes.unlink()
+        receipt = prepush.read_receipt()
+        self.assertIsNone(receipt["tree"])
+        self.assertEqual(receipt["results"][0]["exit"], 1)
+
+        pythonpath = os.pathsep.join(str(ROOT / "tests" / path) for path in ("ci", "integration"))
+        env = dict(HOME=str(self.root), PATH=os.defpath, PYTHONPATH=pythonpath, RUI_PREPUSH_PUSHED=head)
+        push = subprocess.run([sys.executable, "-B", script, "--quick", "--base", "main"], cwd=self.root, env=env,
+                              capture_output=True, text=True, timeout=30)
+        self.assertEqual(push.returncode, 1, push.stdout + push.stderr)
+        self.assertEqual((self.root / "note.md").read_text(), "change\n", "the push must execute the whitespace check")
+
+    def test_a_plan_cannot_certify_a_different_commit(self):
+        self.receipt_repository()
+        base = self.git("rev-parse", "HEAD")
+        head = self.commit("b", "first", "first")
+        self.commit("c", "second", "second")
+        with self.assertRaises(SystemExit) as result:
+            prepush.run([("first only", ["true"])], "default", base, planned_head=head)
+        tree = self.git("rev-parse", "HEAD^{tree}")
+        self.assertFalse(prepush.receipt_covers(prepush.read_receipt(), [(tree, base)]))
+        self.assertNotEqual(result.exception.code, 0)
+
     def test_pushing_a_tree_with_a_passing_receipt_does_not_run_the_checks_again(self):
         self.git("init", "-q", "-b", "main")
         self.commit("a", "1\n", "root")
@@ -770,12 +825,18 @@ class PrepushTest(unittest.TestCase):
 
     def test_execution_runs_each_command_once_and_reports_failures(self):
         self.file("build.zig")
-        checks = [("first", ["first"]), ("second", ["second"])]
-        with patch("sys.argv", ["prepush.py"]), patch.object(prepush, "changed_paths", return_value=(["file"], "BASE")), patch.object(prepush.subprocess, "check_output", return_value="BASE\n"), patch.object(prepush, "checks", return_value=iter(checks)), patch.object(prepush.subprocess, "run", side_effect=[type("Result", (), {"returncode": 1})(), type("Result", (), {"returncode": 0})()]) as run, patch.object(prepush, "receipt_path", return_value=self.root / "receipt"), redirect_stdout(io.StringIO()) as output:
-            with self.assertRaises(SystemExit) as result:
-                prepush.main()
+        checks = [("first", ["sh", "-c", "echo first >> calls; exit 1"]),
+                  ("second", ["sh", "-c", "echo second >> calls"])]
+        with patch("sys.argv", ["prepush.py"]), \
+             patch.object(prepush, "changed_paths", return_value=(["file"], "BASE")), \
+             patch.object(prepush, "git", return_value="BASE"), \
+             patch.object(prepush, "checks", return_value=iter(checks)), \
+             patch.object(prepush, "clean_tree", return_value=None), \
+             patch.object(prepush, "receipt_path", return_value=self.root / "receipt"), \
+             redirect_stdout(io.StringIO()) as output, self.assertRaises(SystemExit) as result:
+            prepush.main()
         self.assertEqual(result.exception.code, 1)
-        self.assertEqual(run.call_count, 2)
+        self.assertEqual((self.root / "calls").read_text().splitlines(), ["first", "second"])
         self.assertEqual(json.loads(output.getvalue().splitlines()[-1]), {"failed": ["first"], "skipped": []})
         self.assertEqual([result["exit"] for result in json.loads((self.root / "receipt").read_text())["results"]], [1, 0])
 

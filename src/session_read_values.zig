@@ -29,7 +29,7 @@ pub const RenderedRow = struct {
     steps: feed_window.Steps = .ordinary,
     images: RowImages = .{},
     pieces: u32 = 1,
-    head_lines: u2 = 0,
+    head_bytes: u16 = 0,
     image_mode: @import("part_text.zig").ImageMode = .none,
 
     pub fn residentImages(self: *const RenderedRow) feed_window.Images {
