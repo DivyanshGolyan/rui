@@ -5933,6 +5933,32 @@ test "loop range joins fix one key prefix and find one row per key on every othe
     }
 }
 
+test "loop range joins require integer arguments even when served from the statement table" {
+    const sql = "SELECT @ordered i.operation_id FROM model_call o JOIN model_output_item i ON i.operation_id=o.operation_id WHERE o.operation_id=?1 AND i.item_ordinal BETWEEN 0 AND 1";
+    const Id = struct { operation: u64 };
+    const Row = struct { operation_id: u64 };
+    const Uncached = struct {
+        pub const entries = struct {};
+    };
+    const Cached = struct {
+        pub const entries = struct {
+            pub const @"SELECT @ordered i.operation_id FROM model_call o JOIN model_output_item i ON i.operation_id=o.operation_id WHERE o.operation_id=?1 AND i.item_ordinal BETWEEN 0 AND 1": TableEntry = .{
+                .variants = &.{.{ .signature = signature(.read, Id, Row, false), .sqlite = "cached" }},
+                .mysql = .{ .parts = &.{"cached"}, .slots = &.{} },
+                .facts = factsOf(accepted(.read, sql, Id, Row, false)),
+                .key = .{ .checker = checkerKey(), .tables = &.{} },
+            };
+        };
+    };
+    inline for (.{ Uncached, Cached }) |Table| {
+        const by_id = ReadFrom(Table, .{ .sql = sql, .Args = Id, .Row = Row, .cardinality = .{ .at_most = 2 } });
+        const by_text = ReadFrom(Table, .{ .sql = sql, .Args = struct { operation: []const u8 }, .Row = Row, .cardinality = .{ .at_most = 2 } });
+        if (Table == Cached and !collecting()) try std.testing.expectEqualStrings("cached", by_id.sql);
+        try std.testing.expectEqual(null, comptime loopError(by_id));
+        try std.testing.expect(comptime loopError(by_text) != null);
+    }
+}
+
 test "the per-call loop takes a simple statement or one marked as debt, and names what any other holds" {
     const Args = struct { turn_id: u64 };
     const Row = struct { turn_id: u64 };
