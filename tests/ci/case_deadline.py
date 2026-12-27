@@ -4,6 +4,19 @@ import subprocess
 import sys
 
 
+def stop_group(child, *, term_grace=10):
+    for sig, grace in ((signal.SIGTERM, term_grace), (signal.SIGKILL, 10)):
+        try:
+            os.killpg(child.pid, sig)
+        except ProcessLookupError:
+            break
+        try:
+            child.wait(timeout=grace)
+            break
+        except subprocess.TimeoutExpired:
+            continue
+
+
 def main():
     if len(sys.argv) < 3:
         sys.exit("usage: case_deadline.py SECONDS COMMAND...")
@@ -14,16 +27,7 @@ def main():
     except subprocess.TimeoutExpired:
         print(f"case_deadline: still running after {seconds:g}s; stopping its process group "
               f"(raise RUI_CASE_TIMEOUT_SECONDS only for a case that is slow, not hung)", file=sys.stderr, flush=True)
-        for sig, grace in ((signal.SIGTERM, 10), (signal.SIGKILL, 10)):
-            try:
-                os.killpg(child.pid, sig)
-            except ProcessLookupError:
-                break
-            try:
-                child.wait(timeout=grace)
-                break
-            except subprocess.TimeoutExpired:
-                continue
+        stop_group(child)
         sys.exit(124)
 
 
