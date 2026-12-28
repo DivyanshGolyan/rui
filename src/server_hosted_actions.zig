@@ -639,177 +639,213 @@ test "hosted home proves timer publications and image and watch results before r
     }
 }
 
-test "recurring timer holds foreground values, wakes background input, skips elapsed ticks, and stops before the next tick" {
-    try store.testing.forEachEngine(struct {
-        fn run(engine: *const store.testing.Case) !void {
-            var home: TestHome = undefined;
-            const first_due = try home.startTimer(engine);
-            defer home.close();
-            try std.testing.expect(try home.advance(first_due - 1) == null);
-            var read: TestHome.Read = undefined;
-            try home.read(0, &read);
-            try std.testing.expectEqual(0, read.values.count);
-            try std.testing.expect((try home.advance(first_due)).? == .held);
-            try home.expectValue(0, "timer/1");
-            try std.testing.expect(try home.storage.admitNextModelAttempt(.{}) == null);
-            try home.background();
-            const continuation = (try home.storage.admitNextModelAttempt(.{}) orelse return error.ExpectedContinuation).permit.binding;
-            try store.testing.settleItemsForTesting(&home.storage, &home.tmp, continuation, &.{"{\"type\":\"message\",\"id\":\"done\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"done\"}]}"}, "done");
-            try std.testing.expect(try home.storage.admitNextModelAttempt(.{}) == null);
-            const fourth_due = first_due + 3 * std.time.ns_per_min;
-            const later = fourth_due + 5 * std.time.ns_per_s;
-            try std.testing.expect((try home.advance(later)).? == .delivered);
-            try std.testing.expect(try home.advance(later) == null);
-            try home.expectValue(1, "timer/4");
-            try std.testing.expect(try home.storage.admitNextModelAttempt(.{}) != null);
-
-            var stop: @import("command_input.zig").ActionStopCommand = .{ .session = home.session, .action_id = home.selected.action_id };
-            try stop.key.set("timer-stop");
-            try std.testing.expect(home.storage.requestActionStop(&stop, .{}) == .accepted);
-            try std.testing.expect(try home.advance(later) == null);
-            try home.expectResolution("cancelled");
-            try home.expectValue(1, "timer/4");
-        }
-    }.run);
+fn onMysql(comptime run: anytype) !void {
+    run(&.{ .engine = .mysql }) catch |err| return if (err == error.MysqlRequired) error.SkipZigTest else err;
 }
 
-test "recurring timer expires at 24 hours before publishing a coincident tick" {
-    try store.testing.forEachEngine(struct {
-        fn run(engine: *const store.testing.Case) !void {
-            var home: TestHome = undefined;
-            const first_due = try home.startTimer(engine);
-            defer home.close();
-            try home.background();
-            try std.testing.expect((try home.advance(first_due)).? == .delivered);
-            const deadline = first_due - std.time.ns_per_min + 24 * std.time.ns_per_hour;
-            try std.testing.expect(try home.advance(deadline) == null);
-            try home.expectResolution("timed_out");
-            try home.expectValue(0, "timer/1");
-            try std.testing.expect(try home.storage.nextCoreWork(.fromFree(1, true)) == null);
-        }
-    }.run);
+test "recurring timer holds foreground ticks, wakes background input, skips missed ticks and stops" {
+    try timerPublicationsAndStop(&.{ .engine = .sqlite });
 }
 
-test "recurring timer recovery keeps prior publications without rearming the timer" {
-    try store.testing.forEachEngine(struct {
-        fn run(engine: *const store.testing.Case) !void {
-            var home: TestHome = undefined;
-            const first_due = try home.startTimer(engine);
-            defer home.tmp.cleanup();
-            {
-                defer home.closeStore();
-                try home.background();
-                try std.testing.expect((try home.advance(first_due)).? == .delivered);
-            }
-            try store.testing.testingStoreLanes(engine, &home.storage, &home.tmp, TestHome.io);
-            defer home.storage.close() catch unreachable;
-            try std.testing.expect(try home.storage.recoverOneUncertainAction(.empty()));
-            try home.expectResolution("indeterminate");
-            try home.expectValue(0, "timer/1");
-            try std.testing.expect(try home.storage.nextCoreWork(.fromFree(1, true)) == null);
-        }
-    }.run);
+test "recurring timer on MySQL holds foreground ticks, wakes background input, skips missed ticks and stops" {
+    try onMysql(timerPublicationsAndStop);
+}
+
+fn timerPublicationsAndStop(engine: *const store.testing.Case) !void {
+    var home: TestHome = undefined;
+    const first_due = try home.startTimer(engine);
+    defer home.close();
+    try std.testing.expect(try home.advance(first_due - 1) == null);
+    var read: TestHome.Read = undefined;
+    try home.read(0, &read);
+    try std.testing.expectEqual(0, read.values.count);
+    try std.testing.expect((try home.advance(first_due)).? == .held);
+    try home.expectValue(0, "timer/1");
+    try std.testing.expect(try home.storage.admitNextModelAttempt(.{}) == null);
+    try home.background();
+    const continuation = (try home.storage.admitNextModelAttempt(.{}) orelse return error.ExpectedContinuation).permit.binding;
+    try store.testing.settleItemsForTesting(&home.storage, &home.tmp, continuation, &.{"{\"type\":\"message\",\"id\":\"done\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"done\"}]}"}, "done");
+    try std.testing.expect(try home.storage.admitNextModelAttempt(.{}) == null);
+    const fourth_due = first_due + 3 * std.time.ns_per_min;
+    const later = fourth_due + 5 * std.time.ns_per_s;
+    try std.testing.expect((try home.advance(later)).? == .delivered);
+    try std.testing.expect(try home.advance(later) == null);
+    try home.expectValue(1, "timer/4");
+    try std.testing.expect(try home.storage.admitNextModelAttempt(.{}) != null);
+
+    var stop: @import("command_input.zig").ActionStopCommand = .{ .session = home.session, .action_id = home.selected.action_id };
+    try stop.key.set("timer-stop");
+    try std.testing.expect(home.storage.requestActionStop(&stop, .{}) == .accepted);
+    try std.testing.expect(try home.advance(later) == null);
+    try home.expectResolution("cancelled");
+    try home.expectValue(1, "timer/4");
+}
+
+test "recurring timer expires at 24 hours before a coincident tick" {
+    try timerExpiry(&.{ .engine = .sqlite });
+}
+
+test "recurring timer on MySQL expires at 24 hours before a coincident tick" {
+    try onMysql(timerExpiry);
+}
+
+fn timerExpiry(engine: *const store.testing.Case) !void {
+    var home: TestHome = undefined;
+    const first_due = try home.startTimer(engine);
+    defer home.close();
+    try home.background();
+    try std.testing.expect((try home.advance(first_due)).? == .delivered);
+    const deadline = first_due - std.time.ns_per_min + 24 * std.time.ns_per_hour;
+    try std.testing.expect(try home.advance(deadline) == null);
+    try home.expectResolution("timed_out");
+    try home.expectValue(0, "timer/1");
+    try std.testing.expect(try home.storage.nextCoreWork(.fromFree(1, true)) == null);
+}
+
+test "recurring timer keeps prior publications without rearming on recovery" {
+    try timerRecovery(&.{ .engine = .sqlite });
+}
+
+test "recurring timer on MySQL keeps prior publications without rearming on recovery" {
+    try onMysql(timerRecovery);
+}
+
+fn timerRecovery(engine: *const store.testing.Case) !void {
+    var home: TestHome = undefined;
+    const first_due = try home.startTimer(engine);
+    defer home.tmp.cleanup();
+    {
+        defer home.closeStore();
+        try home.background();
+        try std.testing.expect((try home.advance(first_due)).? == .delivered);
+    }
+    try store.testing.testingStoreLanes(engine, &home.storage, &home.tmp, TestHome.io);
+    defer home.storage.close() catch unreachable;
+    try std.testing.expect(try home.storage.recoverOneUncertainAction(.empty()));
+    try home.expectResolution("indeterminate");
+    try home.expectValue(0, "timer/1");
+    try std.testing.expect(try home.storage.nextCoreWork(.fromFree(1, true)) == null);
 }
 
 test "recurring timer drops a tick at full backlog and resumes on a later interval" {
-    try store.testing.forEachEngine(struct {
-        fn run(engine: *const store.testing.Case) !void {
-            var home: TestHome = undefined;
-            const first_due = try home.startTimer(engine);
-            defer home.close();
-            try home.background();
-            const capacity = store.testing.action_value_backlog_limit;
-            var due = first_due;
-            for (0..capacity) |_| {
-                try std.testing.expect((try home.advance(due)).? == .delivered);
-                due += std.time.ns_per_min;
-            }
-            try std.testing.expectEqual(Published{ .refused = .backlog_full }, (try home.advance(due)).?);
-            var read: TestHome.Read = undefined;
-            try home.read(capacity, &read);
-            try std.testing.expectEqual(0, read.values.count);
-            try std.testing.expect(try home.storage.admitNextModelAttempt(.{}) != null);
-            try std.testing.expect(try home.advance(due) == null);
-            try std.testing.expect((try home.advance(due + std.time.ns_per_min)).? == .delivered);
-            var key: [32]u8 = undefined;
-            try home.expectValue(capacity, try std.fmt.bufPrint(&key, "timer/{d}", .{capacity + 2}));
-        }
-    }.run);
+    try timerBacklog(&.{ .engine = .sqlite });
 }
 
-test "recurring timer retries after a failed allocation without taking custody or starting its Action" {
-    try store.testing.forEachEngine(struct {
-        fn run(engine: *const store.testing.Case) !void {
-            var home: TestHome = undefined;
-            try home.open(engine, "timer", TestHome.timer_arguments);
-            defer home.close();
-            var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = 0 });
-            try home.admitTimer(failing.allocator());
-            try std.testing.expect(failing.has_induced_failure);
-            try home.expectReleased();
-            var read: TestHome.Read = undefined;
-            try home.read(0, &read);
-            try std.testing.expectEqual(.queued, read.status.pending);
-            try home.admitTimer(std.testing.allocator);
-            try std.testing.expect(home.local.contains(home.selected.action_id));
-            try std.testing.expectEqual(1, home.custody.occupied());
-        }
-    }.run);
+test "recurring timer on MySQL drops a tick at full backlog and resumes on a later interval" {
+    try onMysql(timerBacklog);
 }
 
-test "recurring timer suppressed before launch leaves the Action pending and releases custody at shutdown" {
-    try store.testing.forEachEngine(struct {
-        fn run(engine: *const store.testing.Case) !void {
-            var home: TestHome = undefined;
-            try home.open(engine, "timer", TestHome.timer_arguments);
-            defer home.close();
-            const HostDiagnostics = @import("HostDiagnostics.zig");
-            var diagnostics = try HostDiagnostics.open(TestHome.io, home.tmp.dir, HostDiagnostics.default_cap_bytes);
-            defer diagnostics.close();
-            home.lifecycle.attachDiagnostics(&diagnostics);
-            _ = home.lifecycle.advance(.stopping);
-            try home.admitTimer(std.testing.allocator);
-            try std.testing.expect(try home.advance(std.math.maxInt(i96)) == null);
-            home.shutdown();
-            try home.expectReleased();
-            try std.testing.expectError(error.FileNotFound, home.tmp.dir.statFile(TestHome.io, "diagnostics/host-1.jsonl", .{}));
-            var result: TestHome.Read = undefined;
-            try home.read(0, &result);
-            try std.testing.expectEqual(.attempted, result.status.pending);
-            try std.testing.expectEqual(0, result.values.count);
-            try std.testing.expect(!home.storage.isFenced());
-        }
-    }.run);
+fn timerBacklog(engine: *const store.testing.Case) !void {
+    var home: TestHome = undefined;
+    const first_due = try home.startTimer(engine);
+    defer home.close();
+    try home.background();
+    const capacity = store.testing.action_value_backlog_limit;
+    var due = first_due;
+    for (0..capacity) |_| {
+        try std.testing.expect((try home.advance(due)).? == .delivered);
+        due += std.time.ns_per_min;
+    }
+    try std.testing.expectEqual(Published{ .refused = .backlog_full }, (try home.advance(due)).?);
+    var read: TestHome.Read = undefined;
+    try home.read(capacity, &read);
+    try std.testing.expectEqual(0, read.values.count);
+    try std.testing.expect(try home.storage.admitNextModelAttempt(.{}) != null);
+    try std.testing.expect(try home.advance(due) == null);
+    try std.testing.expect((try home.advance(due + std.time.ns_per_min)).? == .delivered);
+    var key: [32]u8 = undefined;
+    try home.expectValue(capacity, try std.fmt.bufPrint(&key, "timer/{d}", .{capacity + 2}));
 }
 
-test "recurring timer admission leaves out a Session whose arguments disappeared after selection" {
-    try store.testing.forEachEngine(struct {
-        fn run(engine: *const store.testing.Case) !void {
-            var home: TestHome = undefined;
-            try home.open(engine, "timer", TestHome.timer_arguments);
-            defer home.close();
-            const content_id = try store.testing.queryU64(&home.storage, "SELECT t.arguments_content_id FROM model_output_item t JOIN action_operation a ON a.parent_operation_id=t.operation_id AND a.call_ordinal=t.call_ordinal WHERE a.action_id=?1", .{home.selected.action_id});
-            try store.testing.withoutForeignKeys(&home.storage, "DELETE FROM content WHERE content_id=?1", .{content_id});
-            try home.admitTimer(std.testing.allocator);
-            try home.expectReleased();
-            try std.testing.expect(home.storage.leavesOut(&home.selected.session));
-            try std.testing.expect(!home.storage.isFenced() and home.lifecycle.launchAllowed());
-            var result: TestHome.Read = undefined;
-            try home.read(0, &result);
-            try std.testing.expectEqual(.queued, result.status.pending);
-        }
-    }.run);
+test "recurring timer retries a failed allocation without taking custody or starting its Action" {
+    try timerAllocationRetry(&.{ .engine = .sqlite });
+}
+
+test "recurring timer on MySQL retries a failed allocation without taking custody or starting its Action" {
+    try onMysql(timerAllocationRetry);
+}
+
+fn timerAllocationRetry(engine: *const store.testing.Case) !void {
+    var home: TestHome = undefined;
+    try home.open(engine, "timer", TestHome.timer_arguments);
+    defer home.close();
+    var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = 0 });
+    try home.admitTimer(failing.allocator());
+    try std.testing.expect(failing.has_induced_failure);
+    try home.expectReleased();
+    var read: TestHome.Read = undefined;
+    try home.read(0, &read);
+    try std.testing.expectEqual(.queued, read.status.pending);
+    try home.admitTimer(std.testing.allocator);
+    try std.testing.expect(home.local.contains(home.selected.action_id));
+    try std.testing.expectEqual(1, home.custody.occupied());
+}
+
+test "recurring timer stays pending without diagnostics when the Host suppresses launch" {
+    try timerSuppression(&.{ .engine = .sqlite });
+}
+
+test "recurring timer on MySQL stays pending without diagnostics when the Host suppresses launch" {
+    try onMysql(timerSuppression);
+}
+
+fn timerSuppression(engine: *const store.testing.Case) !void {
+    var home: TestHome = undefined;
+    try home.open(engine, "timer", TestHome.timer_arguments);
+    defer home.close();
+    const HostDiagnostics = @import("HostDiagnostics.zig");
+    var diagnostics = try HostDiagnostics.open(TestHome.io, home.tmp.dir, HostDiagnostics.default_cap_bytes);
+    defer diagnostics.close();
+    home.lifecycle.attachDiagnostics(&diagnostics);
+    _ = home.lifecycle.advance(.stopping);
+    try home.admitTimer(std.testing.allocator);
+    try std.testing.expect(try home.advance(std.math.maxInt(i96)) == null);
+    home.shutdown();
+    try home.expectReleased();
+    try std.testing.expectError(error.FileNotFound, home.tmp.dir.statFile(TestHome.io, "diagnostics/host-1.jsonl", .{}));
+    var result: TestHome.Read = undefined;
+    try home.read(0, &result);
+    try std.testing.expectEqual(.attempted, result.status.pending);
+    try std.testing.expectEqual(0, result.values.count);
+    try std.testing.expect(!home.storage.isFenced());
+}
+
+test "recurring timer leaves out a Session whose arguments disappeared after selection" {
+    try timerMissingArguments(&.{ .engine = .sqlite });
+}
+
+test "recurring timer on MySQL leaves out a Session whose arguments disappeared after selection" {
+    try onMysql(timerMissingArguments);
+}
+
+fn timerMissingArguments(engine: *const store.testing.Case) !void {
+    var home: TestHome = undefined;
+    try home.open(engine, "timer", TestHome.timer_arguments);
+    defer home.close();
+    const content_id = try store.testing.queryU64(&home.storage, "SELECT t.arguments_content_id FROM model_output_item t JOIN action_operation a ON a.parent_operation_id=t.operation_id AND a.call_ordinal=t.call_ordinal WHERE a.action_id=?1", .{home.selected.action_id});
+    try store.testing.withoutForeignKeys(&home.storage, "DELETE FROM content WHERE content_id=?1", .{content_id});
+    try home.admitTimer(std.testing.allocator);
+    try home.expectReleased();
+    try std.testing.expect(home.storage.leavesOut(&home.selected.session));
+    try std.testing.expect(!home.storage.isFenced() and home.lifecycle.launchAllowed());
+    var result: TestHome.Read = undefined;
+    try home.read(0, &result);
+    try std.testing.expectEqual(.queued, result.status.pending);
 }
 
 test "recurring timer reports a failed admission commit and releases custody" {
-    try store.testing.forEachEngine(struct {
-        fn run(engine: *const store.testing.Case) !void {
-            var home: TestHome = undefined;
-            try home.open(engine, "timer", TestHome.timer_arguments);
-            defer home.close();
-            home.probes.arm(.attempt_before_commit);
-            try std.testing.expectError(error.InjectedAttemptCommitFailure, home.admitTimer(std.testing.allocator));
-            try home.expectReleased();
-        }
-    }.run);
+    try timerAdmissionFailure(&.{ .engine = .sqlite });
+}
+
+test "recurring timer on MySQL reports a failed admission commit and releases custody" {
+    try onMysql(timerAdmissionFailure);
+}
+
+fn timerAdmissionFailure(engine: *const store.testing.Case) !void {
+    var home: TestHome = undefined;
+    try home.open(engine, "timer", TestHome.timer_arguments);
+    defer home.close();
+    home.probes.arm(.attempt_before_commit);
+    try std.testing.expectError(error.InjectedAttemptCommitFailure, home.admitTimer(std.testing.allocator));
+    try home.expectReleased();
 }
