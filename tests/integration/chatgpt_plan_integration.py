@@ -304,7 +304,7 @@ def run():
         for secret in (second.encode(), third.encode(), b"plan-refresh-3"):
             assert not bash.rows(store, "SELECT 1 FROM content WHERE instr(payload, ?) > 0", (secret,))
         print("chatgpt plan passed: bearer only, codec 3, refresh at expiry and on a 401 over the plan wire, "
-              "HTTP/1-only refresh stays unsent and leaves the credential ready at the same generation, "
+              "HTTP/1-only refresh stays unsent and leaves the same tokens due for renewal, "
               "a plan limit refused once, and model refresh retention and initial catalog fallback")
         complete = True
     finally:

@@ -407,6 +407,49 @@ test "only a refresh proven not sent leaves the sign-in due for renewal and perm
     try std.testing.expectEqualStrings("rotated", rotated.record.refresh_token.slice());
 }
 
+test "a token another Host found rejected right after this Host's renewal is not launched" {
+    var scratch: Scratch = undefined;
+    var claims: policy.ClaimScratch = undefined;
+    var evidence: diagnostic.Evidence = .{};
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = try testPath(&tmp, "auth", &path_buffer);
+    var original = try testRecord(policy.fixture_account_id, 0);
+    try original.id_token.set(policy.fixture_id_token);
+    try original.access_token.set(policy.fixture_access_token);
+    original.expires_at = 4_102_444_800;
+    try install(path, &original, null, &scratch);
+    const Hosts = struct {
+        path: []const u8,
+        evidence: *diagnostic.Evidence,
+
+        fn issuerUnreachable(_: void, _: *const Record, _: *Record) !void {
+            return error.RefreshUnreachable;
+        }
+
+        fn renew(_: void, current: *const Record, replacement: *Record) !void {
+            replacement.* = current.*;
+            try policy.apply(replacement, .replacement_ready);
+        }
+
+        fn renewThenReject(self: @This(), generation: u64) !void {
+            var own: Scratch = undefined;
+            var built: Record = undefined;
+            try std.testing.expect(try exchangeObserved(self.path, generation, &own, &built, self.evidence, {}, renew));
+            try std.testing.expectError(error.RefreshUnreachable, exchangeObserved(self.path, generation + 1, &own, &built, self.evidence, {}, issuerUnreachable));
+        }
+    };
+    var built: Record = undefined;
+    try std.testing.expectError(error.RefreshUnreachable, exchangeObserved(path, 1, &scratch, &built, &evidence, {}, Hosts.issuerUnreachable));
+    var lease: Lease = undefined;
+    const admission: Admission = .{ .io = io, .synthetic = false, .fixture_endpoint = false, .claims = &claims };
+    try std.testing.expectError(error.RefreshUnreachable, acquireInto(path, &lease, &scratch, admission, &evidence, Hosts{ .path = path, .evidence = &evidence }, Hosts.renewThenReject));
+    const left = try testLoad(path, &scratch);
+    try std.testing.expectEqual(@as(u64, 2), left.generation);
+    try std.testing.expectEqual(State.renewal_due, left.state);
+}
+
 test "a lease's routing owner is the digest of its region flag and account" {
     var scratch: Scratch = undefined;
     var tmp = std.testing.tmpDir(.{});

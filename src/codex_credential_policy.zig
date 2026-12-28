@@ -195,6 +195,7 @@ pub fn select(record: *const Record, fixture: bool, now_seconds: i64, scratch: *
 
 pub fn launchCheck(record: *const Record, fixture: bool, now_seconds: i64, scratch: *ClaimScratch) !void {
     try validateSelected(record, fixture, scratch);
+    if (record.state == .renewal_due) return error.RefreshUnreachable;
     if (record.expires_at != 0 and record.expires_at <= now_seconds) return error.ExpiredCredential;
 }
 
@@ -806,6 +807,7 @@ test "local status reports renewal only at expiry, without the launch margin" {
     try std.testing.expect(!LocalStatus.missing.usable() and !LocalStatus.refresh_required.usable());
     record.state = .renewal_due;
     try std.testing.expectEqual(Selection.refresh, try select(&record, false, 0, &claims));
+    try std.testing.expectError(error.RefreshUnreachable, launchCheck(&record, false, 0, &claims));
     try std.testing.expectEqual(LocalStatus.renewal_due, try localStatus(&record, 0, &claims));
     record.state = .refresh_pending;
     try std.testing.expectEqual(LocalStatus.refresh_required, try localStatus(&record, 0, &claims));
