@@ -32,6 +32,7 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "integration"))
 import host_process
 import live_engines
+from case_deadline import kill_group
 import unit_test_metadata as metadata
 from select_tests import MYSQL_QUICK, mysql_test_names
 from unit_reach import names_file
@@ -151,10 +152,7 @@ def execute(binary, arguments, environ, timeout, label, stop=None, test_timeout=
             except ValueError as error:
                 status, diagnostic = 1, str(error)
     finally:
-        try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+        kill_group(process.pid)
         process.wait()
         process.stdout.close()
     failures = [(name, "failed" + state.removeprefix("FAIL"))
