@@ -605,7 +605,7 @@ pub fn statusLine(state: *const State, caps: Caps, buffer: *StatusBuffer) ?Statu
     return .{ .say = said, .colour = .attention };
 }
 
-pub const max_notice_rows = 2;
+pub const max_notice_rows = 4;
 
 fn noticeRows(text: []const u8, width: u16, caps: Caps, rows: *[max_notice_rows][]const u8) []const []const u8 {
     const glyphs = if (caps.unicode) unicode_glyphs else ascii_glyphs;
@@ -636,7 +636,15 @@ fn wrapAt(caps: Caps, glyphs: Glyphs, line: []const u8, room: usize) ?usize {
         if (measured(caps, glyphs, line[0..space]) > room) break;
         if (space != 0) cut = space;
     }
-    return cut;
+    if (cut) |space| return space;
+    var pieces: Pieces = .{ .bytes = line, .caps = caps, .glyphs = glyphs };
+    var end: usize = 0;
+    var cells: usize = 0;
+    while (pieces.next()) |piece| : (end = pieces.at) {
+        cells += piece.cells;
+        if (cells > room) break;
+    }
+    return if (end == 0) null else end;
 }
 
 pub fn noticeSegments(arena: Allocator, state: *const State, width: u16, caps: Caps) error{OutOfMemory}!?[]const Segment {
@@ -2685,9 +2693,9 @@ pub const State = struct {
         return self.carry.pressed != null;
     }
 
-    pub fn hasUnconfirmed(self: *const State) bool {
-        for (self.requests[0..self.request_count]) |*held| if (held.status == .unknown) return true;
-        return false;
+    pub fn holdsRequests(self: *const State) bool {
+        for (self.requests[0..self.request_count]) |*held| if (held.status == .unknown or held.status == .pending) return true;
+        return self.multi.busy();
     }
 
     pub fn relaunchHeld(self: *State, held: upgrade_status.Held) state_marks.Say {
@@ -16247,6 +16255,7 @@ test "multi-select upgrade preserves unsent requests for departure and resumes a
         try std.testing.expect(!hasEffect(try step(&state, reply), std.meta.activeTag(first)));
         const ended = try step(&state, .{ .upgrade = .{ .ended = .{ .how = .{ .upgraded = .{ .version = .{ .schema = 61, .patch = 1 }, .restarted = true } }, .outcome = .compatible } } });
         try std.testing.expect(!hasEffect(ended, std.meta.activeTag(first)));
+        try std.testing.expect(state.holdsRequests());
         var bytes: [max_departure_bytes]u8 = undefined;
         var out = std.Io.Writer.fixed(&bytes);
         try writeDeparture(&state, null, &out);

@@ -1508,7 +1508,7 @@ fn relaunchNotice(self: *Self, ctx: *vxfw.EventContext, notice: marks.Say) void 
 fn relaunchHold(self: *const Self) ?upgrade_status.Held {
     if (self.kept.leaves_host) return .host;
     const shown = if (self.app_session) |left| left.frontend else null;
-    return if (self.state.hasUnconfirmed() or (shown != null and shown.?.holdsRequest())) .request else null;
+    return if (self.state.holdsRequests() or (shown != null and shown.?.holdsRequest())) .request else null;
 }
 
 fn conversationSettled(self: *const Self) bool {
@@ -8651,11 +8651,11 @@ test "a held relaunch keeps its whole reason in the list at every width, and an 
     try std.testing.expectEqual(null, overview.relaunchHold());
     for (std.enums.values(upgrade_status.Held)) |held| {
         _ = overview.state.relaunchHeld(held);
-        for ([_]u16{ 46, 80, 140 }) |width| {
+        for ([_]u16{ 24, 40, 80, 140 }) |width| {
             var shown = try rig.shown(width, 24);
             defer shown.deinit();
-            var rows: [3][]const u8 = undefined;
-            for (&rows, 20..) |*row, at| row.* = std.mem.trim(u8, cardInside(try shown.line(@intCast(at))), " ");
+            var rows: [4][]const u8 = undefined;
+            for (&rows, 19..) |*row, at| row.* = std.mem.trim(u8, cardInside(try shown.line(@intCast(at))), " ");
             const joined = try std.mem.join(shown.arena.allocator(), " ", &rows);
             try std.testing.expect(std.mem.indexOf(u8, joined, held.words()) != null);
         }
@@ -8663,6 +8663,13 @@ test "a held relaunch keeps its whole reason in the list at every width, and an 
     const key: [36]u8 = "01234567-89ab-4cde-8012-0123456789ab".*;
     _ = try view.step(&overview.state, .{ .unconfirmed = .{ .reference = overview.state.cursor.selected.session, .recovery = .{ .saved = .{ .original = .{ .kind = .message, .key = key }, .rejected = false } } } });
     try std.testing.expectEqual(upgrade_status.Held.request, overview.relaunchHold().?);
+    for ([_]u16{ 24, 40 }) |width| {
+        var shown = try rig.shown(width, 24);
+        defer shown.deinit();
+        var joined: std.ArrayList(u8) = .empty;
+        for (19..23) |at| try joined.appendSlice(shown.arena.allocator(), std.mem.trim(u8, cardInside(try shown.line(@intCast(at))), " "));
+        try std.testing.expect(std.mem.endsWith(u8, joined.items, &key));
+    }
     overview.kept.leaves_host = true;
     try std.testing.expectEqual(upgrade_status.Held.host, overview.relaunchHold().?);
     overview.kept.leaves_host = false;
@@ -8678,8 +8685,8 @@ test "a held relaunch stays in the sidebar beside an open chat" {
         overview.state.notice = null;
         var shown = try fixture.rig.shown(140, 24);
         defer shown.deinit();
-        const first = held.words()[0..std.mem.indexOfScalar(u8, held.words(), '.').?];
-        try std.testing.expect(std.mem.indexOf(u8, try shown.text(), first) != null);
+        var words = std.mem.tokenizeAny(u8, held.words(), " ");
+        while (words.next()) |word| try std.testing.expect(std.mem.indexOf(u8, try shown.text(), word) != null);
         try std.testing.expect(std.mem.indexOf(u8, try shown.text(), "Settings") != null);
     }
 }
