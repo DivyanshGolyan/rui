@@ -724,9 +724,14 @@ fn checkLaneTranscript(database: *storage.Store, caller: []const u8, args: []con
 }
 
 fn laneTranscript(database: *storage.Store, arena: std.mem.Allocator, caller: []const u8, arguments: core.ReadTranscript) ![]const u8 {
+    return laneTranscriptWithBudget(database, arena, caller, arguments, null);
+}
+
+fn laneTranscriptWithBudget(database: *storage.Store, arena: std.mem.Allocator, caller: []const u8, arguments: core.ReadTranscript, budget: ?usize) ![]const u8 {
     const snapshot = try arena.create(Reading);
     snapshot.* = .{ .arguments = arguments };
     const question = try snapshot.start(arena, caller);
+    if (budget) |bytes| question.search.state.budget = bytes;
     var unit: storage.LaneUnit = .{ .lane = database.bindToRef(snapshot.request.session.slice()) };
     var active: ?storage.ContentReader = null;
     defer if (active) |*reader| reader.close();
@@ -766,10 +771,59 @@ test "read_transcript query checks damage only through the last scanned entry" {
             try std.testing.expect(std.mem.indexOf(u8, expected, "\"later match\"") != null);
             const first = try laneTranscript(&database, arena, session, args);
             try std.testing.expectEqualStrings(expected, first);
-            const more = "More: call read_transcript with ";
-            const start = std.mem.indexOf(u8, first, more).? + more.len;
-            try std.testing.expect(try core.checkReadTranscript(arena, first[start .. first.len - 2], &args) == .accepted);
-            try std.testing.expectError(error.SessionDamaged, laneTranscript(&database, arena, session, args));
+            const next = try transcriptContinuation(arena, first);
+            try std.testing.expectError(error.SessionDamaged, laneTranscript(&database, arena, session, next));
+            try std.testing.expect(!database.isFenced());
+        }
+    }.check);
+}
+
+fn transcriptContinuation(arena: std.mem.Allocator, page: []const u8) !core.ReadTranscript {
+    const more = "More: call read_transcript with ";
+    const start = (std.mem.lastIndexOf(u8, page, more) orelse return error.MissingContinuation) + more.len;
+    var args: core.ReadTranscript = .{};
+    try std.testing.expect(try core.checkReadTranscript(arena, page[start .. page.len - 2], &args) == .accepted);
+    return args;
+}
+
+test "read_transcript assistant search keeps the last cursor only for remaining history" {
+    try storage.testing.forEachEngine(struct {
+        fn check(case: *storage.testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var database: storage.Store = undefined;
+            try storage.testing.testingStore(case, &database, &tmp, std.testing.io);
+            defer database.close() catch unreachable;
+            var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
+            defer memory.deinit();
+            const arena = memory.allocator();
+            const earlier = "older match";
+            const older = try storage.testingPublicProjection(&database, &tmp, &.{.{ .encoded = earlier, .decoded = earlier }});
+            const session = older.session.slice();
+            const recent = "later match";
+            try storage.testing.answerTestTurn(&database, &tmp, session, "later", &.{.{ .encoded = recent, .decoded = recent }});
+
+            var args: core.ReadTranscript = .{};
+            try std.testing.expect(try core.checkReadTranscript(arena, "{\"query\":\"match\",\"kinds\":[\"assistant\"],\"limit\":1}", &args) == .accepted);
+            const first = try laneTranscript(&database, arena, session, args);
+            try std.testing.expect(std.mem.indexOf(u8, first, "\"later match\"") != null);
+            const next = try transcriptContinuation(arena, first);
+            const last = try laneTranscript(&database, arena, session, next);
+            try std.testing.expect(std.mem.endsWith(u8, last, "\"older match\"\nStart of the Session.\n"));
+
+            var absent = args;
+            try absent.query.?.set("absent");
+            const empty = try laneTranscriptWithBudget(&database, arena, session, absent, recent.len);
+            try std.testing.expect(std.mem.indexOf(u8, empty, " assistant ") == null);
+            const after_empty = try transcriptContinuation(arena, empty);
+            const end = try laneTranscriptWithBudget(&database, arena, session, after_empty, earlier.len);
+            try std.testing.expect(std.mem.endsWith(u8, end, "search matches.\nStart of the Session.\n"));
+
+            try storage.testing.exec(&database, "DELETE FROM conversation_entry WHERE session_ref=?1 AND session_position=?2 AND entry_kind=3", .{ session, older.position });
+            try std.testing.expectEqualStrings(first, try laneTranscript(&database, arena, session, args));
+            try std.testing.expectEqualStrings(empty, try laneTranscriptWithBudget(&database, arena, session, absent, recent.len));
+            try std.testing.expectError(error.SessionDamaged, laneTranscript(&database, arena, session, next));
+            try std.testing.expectError(error.SessionDamaged, laneTranscript(&database, arena, session, after_empty));
             try std.testing.expect(!database.isFenced());
         }
     }.check);

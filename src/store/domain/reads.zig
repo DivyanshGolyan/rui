@@ -1533,6 +1533,7 @@ pub const ActivitySearchState = struct {
     position: u64 = undefined,
     ordinal: u64 = undefined,
     missing: missing_assistant_entry.Result = null,
+    older_missing: missing_assistant_entry.Result = null,
     budget: usize = activity_search_budget,
     read_bytes: usize = 0,
     buffer: [content_domain.Windows.max_bytes]u8 = undefined,
@@ -1635,10 +1636,7 @@ pub const ActivityRead = struct {
                     t.phase = .fetch;
                     continue;
                 }
-                if (s.index == s.rows.len) {
-                    t.phase = .missing;
-                    return t.finish(r, 0);
-                }
+                if (s.index == s.rows.len) return t.checkAssistants(r, 0);
                 const row = s.rows.items[s.index];
                 try t.startItem(scratch, session, .{ .position = row.position.get(), .ordinal = row.ordinal });
                 t.phase = .item;
@@ -1646,11 +1644,7 @@ pub const ActivityRead = struct {
             .item => {
                 if (try t.items.advance(r, &t.scan)) return .rows;
                 switch (t.project(request)) {
-                    .budget => {
-                        out.next = .{ .position = s.position, .ordinal = s.ordinal };
-                        t.phase = .missing;
-                        return t.finish(r, s.position);
-                    },
+                    .budget => return t.checkAssistants(r, s.position),
                     .parts => t.phase = .parts,
                     .fields => t.phase = .fields,
                 }
@@ -1693,13 +1687,10 @@ pub const ActivityRead = struct {
                     t.phase = .preview;
                     return .raw;
                 }
-                if (t.completeItem()) {
-                    t.phase = .missing;
-                    return t.finish(r, s.position);
-                }
+                if (t.completeItem()) return t.checkAssistants(r, s.position);
                 t.phase = .rows;
             },
-            .missing => return if (s.missing != null) error.CorruptStore else .done,
+            .missing => return if (s.missing != null) error.CorruptStore else t.finish(),
         };
     }
 
@@ -1809,20 +1800,26 @@ pub const ActivityRead = struct {
             @memcpy(item.hits[0..item.count], s.hits[0..item.count]);
             out.count += 1;
         }
-        if (s.budget == 0 or out.count == s.request.limit) {
-            if (s.index < s.rows.len) out.next = .{ .position = s.position, .ordinal = s.ordinal };
-            return true;
-        }
-        return false;
+        return s.budget == 0 or out.count == s.request.limit;
     }
 
-    fn finish(t: *ActivityRead, r: anytype, lower: u64) Step {
+    fn checkAssistants(t: *ActivityRead, r: anytype, lower: u64) Step {
         const s = t.input.search;
         const request = s.request;
         const upper = if (request.before_position) |before| before - @intFromBool((request.before_ordinal orelse 0) == 0) else t.end;
-        if (!request.kinds.contains(.assistant) or lower > upper) return .done;
+        if (!request.kinds.contains(.assistant) or lower > upper) return t.finish();
+        t.phase = .missing;
         r.read(missing_assistant_entry, .{ .session = request.session.slice(), .lower = lower, .upper = upper }, &s.missing);
+        if (lower > 1 and s.index == s.rows.len) {
+            r.read(missing_assistant_entry, .{ .session = request.session.slice(), .lower = 1, .upper = lower - 1 }, &s.older_missing);
+        }
         return .rows;
+    }
+
+    fn finish(t: *ActivityRead) Step {
+        const s = t.input.search;
+        if (s.index < s.rows.len or s.older_missing != null) s.out.next = .{ .position = s.position, .ordinal = s.ordinal };
+        return .done;
     }
 };
 
