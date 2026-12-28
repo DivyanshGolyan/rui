@@ -125,15 +125,6 @@ test "Action diagnostics distinguish unsent MCP calls from lost replies" {
     }
 }
 
-pub noinline fn complete(results: tool_result.Results, settler: anytype, profile: @import("tool_record.zig").Profile, ended: result_text.Ended) void {
-    const result = results.create(settler.binding.action_id, profile) catch |err| {
-        _ = settler.settle(.{ .fence = .{ .phase = "MCP result creation", .fault = .{ .capture = err } } });
-        return;
-    };
-    defer result.destroy();
-    materialize(settler, result, ended);
-}
-
 pub fn materialize(settler: anytype, result: *tool_result.Result, ended: result_text.Ended) void {
     const rendered = renderResult(result, ended);
     const code = switch (rendered) {
