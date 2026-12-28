@@ -979,6 +979,13 @@ pub fn zeroContent(storage: *Store, comptime ids: [:0]const u8) !void {
     return sqliteExec(storage.sqliteDatabase(), sql, .{});
 }
 
+pub fn deleteActionArguments(storage: *Store, action_id: u64) !void {
+    const content_id = try queryU64(storage, "SELECT t.arguments_content_id FROM model_output_item t " ++
+        "JOIN action_operation a ON a.parent_operation_id=t.operation_id AND a.call_ordinal=t.call_ordinal " ++
+        "WHERE a.action_id=?1", .{action_id});
+    try withoutForeignKeys(storage, "DELETE FROM content WHERE content_id=?1", .{content_id});
+}
+
 pub fn withoutForeignKeys(storage: *Store, comptime sql: [:0]const u8, args: anytype) !void {
     if (storage.kind() == .mysql) {
         _ = fixtureText(sql);

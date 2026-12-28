@@ -822,8 +822,7 @@ fn timerMissingArguments(engine: *const store.testing.Case) !void {
     var home: TestHome = undefined;
     try home.open(engine, "timer", TestHome.timer_arguments);
     defer home.close();
-    const content_id = try store.testing.queryU64(&home.storage, "SELECT t.arguments_content_id FROM model_output_item t JOIN action_operation a ON a.parent_operation_id=t.operation_id AND a.call_ordinal=t.call_ordinal WHERE a.action_id=?1", .{home.selected.action_id});
-    try store.testing.withoutForeignKeys(&home.storage, "DELETE FROM content WHERE content_id=?1", .{content_id});
+    try store.testing.deleteActionArguments(&home.storage, home.selected.action_id);
     try home.admitTimer(std.testing.allocator);
     try home.expectReleased();
     try std.testing.expect(home.storage.leavesOut(&home.selected.session));
