@@ -767,7 +767,7 @@ pub const Unit = struct {
         },
         search: *Search,
 
-        pub const Preview = reads.ActivityQuery.Preview;
+        pub const Preview = reads.ActivityPreview;
         pub const Workspace = struct { scratch: reads.ActivityQuery.Scratch, items: reads.ActivityItemReads };
         pub const Search = struct {
             request: @import("../activity_read.zig").ActivitySearch,

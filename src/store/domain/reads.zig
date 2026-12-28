@@ -1147,55 +1147,56 @@ const page_session = rsql.Read(.{
     .cardinality = .optional,
 });
 
+pub const ActivityPreview = struct {
+    stored: ?content_domain.StoredContent = null,
+    fields: [activity_facts.Item.HostedAction.Targets.max_served + 1]?content_domain.StoredContent = @splat(null),
+    bytes: [100]u8 = undefined,
+    reference: ?ContentReference = null,
+    len: usize = 0,
+
+    fn queue(entry: *ActivityPreview, read: *const ItemRead, r: anytype) !bool {
+        entry.* = .{};
+        const item = read.item;
+        if (read.content) |body| entry.stored = .{ .content_id = body.id, .reference = body.value.identity() };
+        if (item.value == .hosted_call) {
+            var field: u8 = 0;
+            var index: usize = 0;
+            while (field < entry.fields.len) : (field += 1) {
+                const piece = read.state.hosted.content(field) orelse continue;
+                entry.fields[index] = .{ .content_id = piece.id, .reference = piece.reference };
+                index += 1;
+            }
+        }
+        const id = switch (item.value) {
+            .call, .tool_result => name: {
+                const call_data = if (item.value == .call) &read.state.call.proposal else &read.state.content.presentation.proposal;
+                if (item.value == .call) entry.fields[1] = entry.stored;
+                entry.reference = call_data.name orelse return false;
+                entry.fields[0] = .{ .content_id = call_data.name_content_id, .reference = entry.reference.? };
+                entry.len = @intCast(@min(entry.reference.?.length, activity_read.CallText.max_tool_bytes));
+                break :name call_data.name_content_id;
+            },
+            else => text: {
+                if (item.body() != .value or item.body().value != .text) return false;
+                const content = read.content orelse return error.CorruptStore;
+                entry.reference = item.body().value.text;
+                entry.len = @intCast(@min(entry.reference.?.length, entry.bytes.len));
+                break :text content.id;
+            },
+        };
+        if (entry.len == 0) return false;
+        try r.readRaw(id, 0, entry.bytes[0..entry.len]);
+        return true;
+    }
+
+    fn verify(entry: *const ActivityPreview) !void {
+        var check: content_domain.DigestCheck = .{};
+        if (!check.absorb(entry.reference.?, 0, entry.bytes[0..entry.len])) return error.CorruptStore;
+    }
+};
+
 pub const ActivityQuery = struct {
     pub const Ordinary = error{ SessionNotFound, InvalidCursor };
-    pub const Preview = struct {
-        stored: ?content_domain.StoredContent = null,
-        fields: [activity_facts.Item.HostedAction.Targets.max_served + 1]?content_domain.StoredContent = @splat(null),
-        bytes: [100]u8 = undefined,
-        reference: ?ContentReference = null,
-        len: usize = 0,
-
-        fn queue(entry: *Preview, read: *const ItemRead, r: anytype) !bool {
-            entry.* = .{};
-            const item = read.item;
-            if (read.content) |body| entry.stored = .{ .content_id = body.id, .reference = body.value.identity() };
-            if (item.value == .hosted_call) {
-                var field: u8 = 0;
-                var index: usize = 0;
-                while (field < entry.fields.len) : (field += 1) {
-                    const piece = read.state.hosted.content(field) orelse continue;
-                    entry.fields[index] = .{ .content_id = piece.id, .reference = piece.reference };
-                    index += 1;
-                }
-            }
-            const id = switch (item.value) {
-                .call, .tool_result => name: {
-                    const call_data = if (item.value == .call) &read.state.call.proposal else &read.state.content.presentation.proposal;
-                    if (item.value == .call) entry.fields[1] = entry.stored;
-                    entry.reference = call_data.name orelse return false;
-                    entry.fields[0] = .{ .content_id = call_data.name_content_id, .reference = entry.reference.? };
-                    entry.len = @intCast(@min(entry.reference.?.length, activity_read.CallText.max_tool_bytes));
-                    break :name call_data.name_content_id;
-                },
-                else => text: {
-                    if (item.body() != .value or item.body().value != .text) return false;
-                    const content = read.content orelse return error.CorruptStore;
-                    entry.reference = item.body().value.text;
-                    entry.len = @intCast(@min(entry.reference.?.length, entry.bytes.len));
-                    break :text content.id;
-                },
-            };
-            if (entry.len == 0) return false;
-            try r.readRaw(id, 0, entry.bytes[0..entry.len]);
-            return true;
-        }
-
-        fn verify(entry: *const Preview) !void {
-            var check: content_domain.DigestCheck = .{};
-            if (!check.absorb(entry.reference.?, 0, entry.bytes[0..entry.len])) return error.CorruptStore;
-        }
-    };
 
     pub const path: transition.Path = .activity;
     pub const max_statements = 2 * activity_read.ActivityPage.items + CallRows.max_operations + activity_facts.CallActivity.max_entries;
@@ -1258,7 +1259,7 @@ pub const ActivityQuery = struct {
     scratch: *Scratch,
     scan: ReasoningScan.Storage = .{},
     details: ?*Details = null,
-    previews: ?[]Preview = null,
+    previews: ?[]ActivityPreview = null,
     next_preview: usize = 0,
 
     pub fn restart(t: *ActivityQuery) void {
@@ -1518,7 +1519,7 @@ pub const activity_failures = .{ .{ page_session, error.SessionReadFailed }, .{ 
 pub const ActivitySearchState = struct {
     pub const Outlines = struct {
         items: *@FieldType(activity_facts.Page, "items"),
-        previews: *[activity_read.ActivityPage.items]ActivityQuery.Preview,
+        previews: *[activity_read.ActivityPage.items]ActivityPreview,
     };
 
     request: *const activity_read.ActivitySearch,
