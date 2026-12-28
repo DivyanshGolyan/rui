@@ -4043,4 +4043,14 @@ pub const steps = [_]Step{
             "SET @rui_drop=NULL",
         },
     },
+    .{
+        .sqlite = &.{"ALTER TABLE session_revision DROP COLUMN workspace"},
+        .mysql = &.{
+            "SET @rui_drop=(SELECT IF(COUNT(*)=0,'DO 0',CONCAT('ALTER TABLE session_revision DROP COLUMN workspace',COALESCE((SELECT GROUP_CONCAT(CONCAT(', DROP CHECK `',REPLACE(tc.CONSTRAINT_NAME,'`','``'),'`') SEPARATOR '') FROM information_schema.TABLE_CONSTRAINTS tc JOIN information_schema.CHECK_CONSTRAINTS cc ON cc.CONSTRAINT_SCHEMA=tc.CONSTRAINT_SCHEMA AND cc.CONSTRAINT_NAME=tc.CONSTRAINT_NAME WHERE tc.TABLE_SCHEMA=DATABASE() AND tc.TABLE_NAME='session_revision' AND tc.CONSTRAINT_TYPE='CHECK' AND cc.CHECK_CLAUSE LIKE '%`workspace`%'),''))) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='session_revision' AND COLUMN_NAME='workspace')",
+            "PREPARE rui_drop FROM @rui_drop",
+            "EXECUTE rui_drop",
+            "DEALLOCATE PREPARE rui_drop",
+            "SET @rui_drop=NULL",
+        },
+    },
 };

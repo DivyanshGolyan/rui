@@ -557,7 +557,6 @@ const written_tables = blk: {
                 .{ .name = "session_ref", .text_role = .exact, .type = .{ .text = null } },
                 .{ .name = "revision", .type = .int, .range = .{ .min = 1 } },
                 .{ .name = "command_key", .text_role = .exact, .type = .{ .text = null } },
-                workspace_column,
                 provider_column,
                 codec_column,
                 model_column,
