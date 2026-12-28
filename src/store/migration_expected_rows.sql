@@ -42,10 +42,10 @@ INSERT INTO command(command_key,kind,target,input_digest,primary_content_id,seco
 ('fixture-stop',3,'rhvzwc',X'd3a4ebf602e078b77bf4e4ccc2b6ab98d0c70d556138a870ca01f9a655dca65f',NULL,NULL,1,'',0,0,7,NULL,NULL,NULL,'rhvzwc',NULL,1,0,0,1793781720,0,NULL),
 ('fixture-interrupt',4,'d8mv7p',X'f36b025999732c650e4e9c3ff7505e214dfcfd0c0e8cf3ef162d75d9f32d6129',NULL,NULL,0,'operation_resolved',0,0,8,1,1,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL),
 ('fixture-rejected',2,'k7m2qx',X'cc0e17dc4472ec1578e9a655c97150feecee8729a14928bc7382c9a61005e1b9',NULL,NULL,0,'unknown_session',0,0,9,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL);
-INSERT INTO session_revision(session_ref,revision,command_key,workspace,provider,codec,model,instructions_content_id,instructions_updated,tool_set_id,permission_mode,output_schema_content_id,compaction_trigger,output_reservation,reasoning_effort,label) VALUES
-('brhkcj',1,'fixture-ask-config','/home/user/rui-pr6d','codex','openai-responses/1','model-a',1,1,2,0,NULL,NULL,NULL,NULL,NULL),
-('d8mv7p',1,'fixture-answer-config','/home/user/rui-pr6d','codex','openai-responses/1','model-a',1,1,4,1,NULL,NULL,NULL,NULL,NULL),
-('rhvzwc',1,'fixture-stop-config','/home/user/rui-pr6d','codex','openai-responses/1','model-a',1,1,4,1,NULL,NULL,NULL,NULL,NULL);
+INSERT INTO session_revision(session_ref,revision,command_key,provider,codec,model,instructions_content_id,instructions_updated,tool_set_id,permission_mode,output_schema_content_id,compaction_trigger,output_reservation,reasoning_effort,label) VALUES
+('brhkcj',1,'fixture-ask-config','codex','openai-responses/1','model-a',1,1,2,0,NULL,NULL,NULL,NULL,NULL),
+('d8mv7p',1,'fixture-answer-config','codex','openai-responses/1','model-a',1,1,4,1,NULL,NULL,NULL,NULL,NULL),
+('rhvzwc',1,'fixture-stop-config','codex','openai-responses/1','model-a',1,1,4,1,NULL,NULL,NULL,NULL,NULL);
 INSERT INTO admission(admission_id,session_ref,command_key,turn_id,admitted_at,retry_turn_id,source_kind,content_id,admission_position,sender_session_ref,source_action_id) VALUES
 (1,'d8mv7p','fixture-answer-key',1,1793781720,NULL,1,2,1,NULL,NULL),
 (2,'brhkcj','fixture-ask-message',2,1793781720,NULL,1,6,1,NULL,NULL);

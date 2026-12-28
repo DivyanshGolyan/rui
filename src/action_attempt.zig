@@ -209,14 +209,11 @@ pub const Attempt = struct {
     }
 
     pub fn settle(self: *Attempt, resolution: Resolution) Delivered {
-        return settleBinding(self.parts, self.labels, self.binding, self.token, resolution);
-    }
-
-    pub fn handToServer(self: *Attempt, handle: store.ServerTaskHandle) !Closing {
-        try self.parts.store.handActionToServer(self.binding, handle, self.parts.probes.storeFaults(.action_result));
-        const claimed = self.parts.custody.claimTerminalDelivery(self.token);
-        std.debug.assert(claimed);
-        return self.close();
+        return switch (resolution) {
+            .text => |text| deliver(self, text.code, text.evidence, .{ .text = text.text }, &.{}, null, self.labels.failure),
+            .result => |result| deliver(self, result.code, result.evidence, result.value, result.agents_md, result.retained, self.labels.result),
+            .fence => |fence| fenceAt(self.parts, fence.phase, fence.fault),
+        };
     }
 
     pub fn close(self: *Attempt) Closing {
@@ -226,39 +223,14 @@ pub const Attempt = struct {
     }
 };
 
-pub const Held = struct {
-    parts: Parts,
-    labels: Labels,
-    binding: store.ActionAttemptBinding,
-
-    pub fn stopped(self: *Held) Stop {
-        const control = self.parts.store.actionSupersededByStop(self.binding) catch |err| {
-            self.parts.lifecycle.storeFailure(self.parts.store, self.labels.stop, err);
-            return .fenced;
-        };
-        return if (control) |value| .{ .stopped = value } else .running;
-    }
-
-    pub fn settle(self: *Held, resolution: Resolution) Delivered {
-        return settleBinding(self.parts, self.labels, self.binding, null, resolution);
-    }
-};
-
-fn settleBinding(parts: Parts, labels: Labels, binding: store.ActionAttemptBinding, custody: ?execution.CustodyToken, resolution: Resolution) Delivered {
-    return switch (resolution) {
-        .text => |text| deliver(parts, binding, custody, text.code, text.evidence, .{ .text = text.text }, &.{}, null, labels.failure),
-        .result => |result| deliver(parts, binding, custody, result.code, result.evidence, result.value, result.agents_md, result.retained, labels.result),
-        .fence => |fence| fenceAt(parts, fence.phase, fence.fault),
-    };
-}
-
-fn deliver(parts: Parts, binding: store.ActionAttemptBinding, custody: ?execution.CustodyToken, code: store.ActionResolutionCode, evidence: ?Evidence, value: tool_delivery.Value, agents_md: []const store.AgentsMdCandidate, retained: ?*tool_result.Result, phase: []const u8) Delivered {
+fn deliver(attempt: *const Attempt, code: store.ActionResolutionCode, evidence: ?Evidence, value: tool_delivery.Value, agents_md: []const store.AgentsMdCandidate, retained: ?*tool_result.Result, phase: []const u8) Delivered {
     var kept = false;
     defer if (retained) |result_value| result_value.settleRetention(kept);
-    if (custody) |token| if (!parts.custody.claimTerminalDelivery(token)) return .lost;
+    const parts = attempt.parts;
+    if (!parts.custody.claimTerminalDelivery(attempt.token)) return .lost;
     const faults = parts.probes.storeFaults(.action_result);
     const settled = tool_delivery.deliver(parts.store, .{ .attempt = .{
-        .binding = binding,
+        .binding = attempt.binding,
         .agents_md = agents_md,
         .evidence = evidence,
     } }, code, value, faults) catch |err| return fenceAt(parts, phase, .{ .store = err });

@@ -1147,15 +1147,56 @@ const page_session = rsql.Read(.{
     .cardinality = .optional,
 });
 
+pub const ActivityPreview = struct {
+    stored: ?content_domain.StoredContent = null,
+    fields: [activity_facts.Item.HostedAction.Targets.max_served + 1]?content_domain.StoredContent = @splat(null),
+    bytes: [100]u8 = undefined,
+    reference: ?ContentReference = null,
+    len: usize = 0,
+
+    fn queue(entry: *ActivityPreview, read: *const ItemRead, r: anytype) !bool {
+        entry.* = .{};
+        const item = read.item;
+        if (read.content) |body| entry.stored = .{ .content_id = body.id, .reference = body.value.identity() };
+        if (item.value == .hosted_call) {
+            var field: u8 = 0;
+            var index: usize = 0;
+            while (field < entry.fields.len) : (field += 1) {
+                const piece = read.state.hosted.content(field) orelse continue;
+                entry.fields[index] = .{ .content_id = piece.id, .reference = piece.reference };
+                index += 1;
+            }
+        }
+        const id = switch (item.value) {
+            .call, .tool_result => name: {
+                const call_data = if (item.value == .call) &read.state.call.proposal else &read.state.content.presentation.proposal;
+                if (item.value == .call) entry.fields[1] = entry.stored;
+                entry.reference = call_data.name orelse return false;
+                entry.fields[0] = .{ .content_id = call_data.name_content_id, .reference = entry.reference.? };
+                entry.len = @intCast(@min(entry.reference.?.length, activity_read.CallText.max_tool_bytes));
+                break :name call_data.name_content_id;
+            },
+            else => text: {
+                if (item.body() != .value or item.body().value != .text) return false;
+                const content = read.content orelse return error.CorruptStore;
+                entry.reference = item.body().value.text;
+                entry.len = @intCast(@min(entry.reference.?.length, entry.bytes.len));
+                break :text content.id;
+            },
+        };
+        if (entry.len == 0) return false;
+        try r.readRaw(id, 0, entry.bytes[0..entry.len]);
+        return true;
+    }
+
+    fn verify(entry: *const ActivityPreview) !void {
+        var check: content_domain.DigestCheck = .{};
+        if (!check.absorb(entry.reference.?, 0, entry.bytes[0..entry.len])) return error.CorruptStore;
+    }
+};
+
 pub const ActivityQuery = struct {
     pub const Ordinary = error{ SessionNotFound, InvalidCursor };
-    pub const Preview = struct {
-        stored: ?content_domain.StoredContent = null,
-        fields: [activity_facts.Item.HostedAction.Targets.max_served + 1]?content_domain.StoredContent = @splat(null),
-        bytes: [100]u8 = undefined,
-        reference: ?ContentReference = null,
-        len: usize = 0,
-    };
 
     pub const path: transition.Path = .activity;
     pub const max_statements = 2 * activity_read.ActivityPage.items + CallRows.max_operations + activity_facts.CallActivity.max_entries;
@@ -1218,7 +1259,7 @@ pub const ActivityQuery = struct {
     scratch: *Scratch,
     scan: ReasoningScan.Storage = .{},
     details: ?*Details = null,
-    previews: ?[]Preview = null,
+    previews: ?[]ActivityPreview = null,
     next_preview: usize = 0,
 
     pub fn restart(t: *ActivityQuery) void {
@@ -1288,9 +1329,7 @@ pub const ActivityQuery = struct {
                 return t.preview(r);
             },
             .preview => {
-                const entry = &t.previews.?[t.next_preview - 1];
-                var check: content_domain.DigestCheck = .{};
-                if (!check.absorb(entry.reference.?, 0, entry.bytes[0..entry.len])) return error.CorruptStore;
+                try t.previews.?[t.next_preview - 1].verify();
                 return t.preview(r);
             },
         }
@@ -1453,38 +1492,7 @@ pub const ActivityQuery = struct {
             const i = t.next_preview;
             t.next_preview += 1;
             const entry = &output[i];
-            entry.* = .{};
-            const read = &t.scratch.items.reads[i];
-            const item = read.item;
-            if (read.content) |body| entry.stored = .{ .content_id = body.id, .reference = body.value.identity() };
-            if (item.value == .hosted_call) {
-                var field: u8 = 0;
-                var index: usize = 0;
-                while (field < entry.fields.len) : (field += 1) {
-                    const piece = read.state.hosted.content(field) orelse continue;
-                    entry.fields[index] = .{ .content_id = piece.id, .reference = piece.reference };
-                    index += 1;
-                }
-            }
-            const id = switch (item.value) {
-                .call, .tool_result => name: {
-                    const call_data = if (item.value == .call) &read.state.call.proposal else &read.state.content.presentation.proposal;
-                    if (item.value == .call) entry.fields[1] = entry.stored;
-                    entry.reference = call_data.name orelse continue;
-                    entry.fields[0] = .{ .content_id = call_data.name_content_id, .reference = entry.reference.? };
-                    entry.len = @intCast(@min(entry.reference.?.length, activity_read.CallText.max_tool_bytes));
-                    break :name call_data.name_content_id;
-                },
-                else => text: {
-                    if (item.body() != .value or item.body().value != .text) continue;
-                    const content = read.content orelse return error.CorruptStore;
-                    entry.reference = item.body().value.text;
-                    entry.len = @intCast(@min(entry.reference.?.length, entry.bytes.len));
-                    break :text content.id;
-                },
-            };
-            if (entry.len == 0) continue;
-            try r.readRaw(id, 0, entry.bytes[0..entry.len]);
+            if (!try entry.queue(&t.scratch.items.reads[i], r)) continue;
             return .{ .round = .preview };
         }
         return .{ .done = {} };
@@ -1509,8 +1517,14 @@ pub const activity_search_budget = 8 * 1024 * 1024;
 pub const activity_failures = .{ .{ page_session, error.SessionReadFailed }, .{ activity_sequence_guard, error.StatementFailed } } ++ read_failures;
 
 pub const ActivitySearchState = struct {
+    pub const Outlines = struct {
+        items: *@FieldType(activity_facts.Page, "items"),
+        previews: *[activity_read.ActivityPage.items]ActivityPreview,
+    };
+
     request: *const activity_read.ActivitySearch,
     out: *activity_facts.Search,
+    outlines: ?Outlines = null,
     session: page_session.Row = undefined,
     workspace: Bounded(workspace_path.max_bytes) = undefined,
     found: store_access.Found = undefined,
@@ -1519,6 +1533,7 @@ pub const ActivitySearchState = struct {
     position: u64 = undefined,
     ordinal: u64 = undefined,
     missing: missing_assistant_entry.Result = null,
+    older_missing: missing_assistant_entry.Result = null,
     budget: usize = activity_search_budget,
     read_bytes: usize = 0,
     buffer: [content_domain.Windows.max_bytes]u8 = undefined,
@@ -1545,7 +1560,7 @@ pub const ActivityRead = struct {
     items: Items = undefined,
     item: activity_facts.Item = undefined,
     guard: activity_sequence_guard.Result = null,
-    phase: enum { start, session, cursor, fetch, rows, item, fields, parts, window, complete, missing } = .start,
+    phase: enum { start, session, cursor, fetch, rows, item, fields, parts, window, complete, preview, missing } = .start,
     end: u64 = std.math.maxInt(i64),
 
     pub fn deinit(t: *ActivityRead) void {
@@ -1555,7 +1570,7 @@ pub const ActivityRead = struct {
     pub fn restart(t: *ActivityRead) void {
         t.deinit();
         switch (t.input) {
-            .search => |s| s.* = .{ .request = s.request, .out = s.out },
+            .search => |s| s.* = .{ .request = s.request, .out = s.out, .outlines = s.outlines },
             .body => {},
         }
         t.* = .{ .input = t.input };
@@ -1592,7 +1607,7 @@ pub const ActivityRead = struct {
         const s = t.input.search;
         const request = s.request;
         const out = s.out;
-        while (true) switch (t.phase) {
+        const lower: u64 = while (true) switch (t.phase) {
             .start => unreachable,
             .session => {
                 if (!s.found.get()) return error.SessionNotFound;
@@ -1621,10 +1636,7 @@ pub const ActivityRead = struct {
                     t.phase = .fetch;
                     continue;
                 }
-                if (s.index == s.rows.len) {
-                    t.phase = .missing;
-                    return t.finish(r, 0);
-                }
+                if (s.index == s.rows.len) break 0;
                 const row = s.rows.items[s.index];
                 try t.startItem(scratch, session, .{ .position = row.position.get(), .ordinal = row.ordinal });
                 t.phase = .item;
@@ -1632,11 +1644,7 @@ pub const ActivityRead = struct {
             .item => {
                 if (try t.items.advance(r, &t.scan)) return .rows;
                 switch (t.project(request)) {
-                    .budget => {
-                        out.next = .{ .position = s.position, .ordinal = s.ordinal };
-                        t.phase = .missing;
-                        return t.finish(r, s.position);
-                    },
+                    .budget => break s.position,
                     .parts => t.phase = .parts,
                     .fields => t.phase = .fields,
                 }
@@ -1672,15 +1680,26 @@ pub const ActivityRead = struct {
                 if (try s.windows.nextWithin(r, s.budget)) return .raw;
                 t.phase = .fields;
             },
-            .complete => {
-                if (t.completeItem()) {
-                    t.phase = .missing;
-                    return t.finish(r, s.position);
+            .complete, .preview => {
+                if (t.phase == .preview) {
+                    try s.outlines.?.previews[out.count].verify();
+                } else if (try t.queuePreview(r)) {
+                    t.phase = .preview;
+                    return .raw;
                 }
+                if (t.completeItem()) break s.position;
                 t.phase = .rows;
             },
-            .missing => return if (s.missing != null) error.CorruptStore else .done,
+            .missing => return if (s.missing != null) error.CorruptStore else t.finish(),
         };
+        const upper = if (request.before_position) |before| before - @intFromBool((request.before_ordinal orelse 0) == 0) else t.end;
+        if (!request.kinds.contains(.assistant) or lower > upper) return t.finish();
+        t.phase = .missing;
+        r.read(missing_assistant_entry, .{ .session = session, .lower = lower, .upper = upper }, &s.missing);
+        if (lower > 1 and s.index == s.rows.len) {
+            r.read(missing_assistant_entry, .{ .session = session, .lower = 1, .upper = lower - 1 }, &s.older_missing);
+        }
+        return .rows;
     }
 
     fn project(t: *ActivityRead, request: *const activity_read.ActivitySearch) enum { fields, parts, budget } {
@@ -1765,6 +1784,14 @@ pub const ActivityRead = struct {
         }
     }
 
+    fn queuePreview(t: *ActivityRead, r: anytype) !bool {
+        const s = t.input.search;
+        const outlines = s.outlines orelse return false;
+        if (s.hit_count == 0) return false;
+        outlines.items[s.out.count] = t.item;
+        return outlines.previews[s.out.count].queue(&t.items.reads[0], r);
+    }
+
     fn completeItem(t: *ActivityRead) bool {
         const s = t.input.search;
         const out = s.out;
@@ -1781,20 +1808,13 @@ pub const ActivityRead = struct {
             @memcpy(item.hits[0..item.count], s.hits[0..item.count]);
             out.count += 1;
         }
-        if (s.budget == 0 or out.count == s.request.limit) {
-            if (s.index < s.rows.len) out.next = .{ .position = s.position, .ordinal = s.ordinal };
-            return true;
-        }
-        return false;
+        return s.budget == 0 or out.count == s.request.limit;
     }
 
-    fn finish(t: *ActivityRead, r: anytype, lower: u64) Step {
+    fn finish(t: *ActivityRead) Step {
         const s = t.input.search;
-        const request = s.request;
-        const upper = if (request.before_position) |before| before - @intFromBool((request.before_ordinal orelse 0) == 0) else t.end;
-        if (!request.kinds.contains(.assistant) or lower > upper) return .done;
-        r.read(missing_assistant_entry, .{ .session = request.session.slice(), .lower = lower, .upper = upper }, &s.missing);
-        return .rows;
+        if (s.index < s.rows.len or s.older_missing != null) s.out.next = .{ .position = s.position, .ordinal = s.ordinal };
+        return .done;
     }
 };
 

@@ -485,20 +485,19 @@ test "the store row keeps each single-row table's facts from the format before i
     }.run);
 }
 
-test "the longest workspace and model a revision may hold survive the step that bounds them" {
+test "the longest model a revision may hold survive the step that bounds them" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
-            const workspace = "/" ++ @as([4095]u8, @splat('w'));
             const model = @as([256]u8, @splat('m'));
-            const start: Start = .{ .format = 194, .sql = .neutral("UPDATE session_revision SET workspace='" ++ workspace ++ "',model='" ++ model ++ "'") };
+            const start: Start = .{ .format = 194, .sql = .neutral("UPDATE session_revision SET model='" ++ model ++ "'") };
             var storage: store_core.Store = undefined;
             try openAt(case, &storage, &tmp, std.testing.io, &start);
             defer storage.close() catch unreachable;
             const revisions = try store_testing.queryU64(&storage, "SELECT count(*) FROM session_revision", .{});
             try std.testing.expect(revisions > 0);
-            try std.testing.expectEqual(revisions, try store_testing.queryU64(&storage, "SELECT count(*) FROM session_revision WHERE workspace=?1 AND model=?2", .{ @as([]const u8, workspace), @as([]const u8, &model) }));
+            try std.testing.expectEqual(revisions, try store_testing.queryU64(&storage, "SELECT count(*) FROM session_revision WHERE model=?1", .{@as([]const u8, &model)}));
         }
     }.run);
 }

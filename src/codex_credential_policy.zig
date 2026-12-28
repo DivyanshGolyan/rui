@@ -63,7 +63,16 @@ pub fn Required(comptime capacity: usize) type {
     };
 }
 
-pub const State = enum { ready, refresh_pending, signed_out };
+pub const State = enum {
+    ready,
+    renewal_due,
+    refresh_pending,
+    signed_out,
+
+    pub fn usable(state: State) bool {
+        return state == .ready or state == .renewal_due;
+    }
+};
 
 pub const ClaimScratch = struct {
     decoded: [max_token_bytes]u8 = undefined,
@@ -97,6 +106,7 @@ pub fn opaqueRefreshDue(refreshed_at: i64, now_seconds: i64) bool {
 }
 
 pub fn refreshDue(record: *const Record, now_seconds: i64, margin_seconds: i64) bool {
+    if (record.state == .renewal_due) return true;
     if (record.expires_at != 0) return record.expires_at <= now_seconds +| margin_seconds;
     return opaqueRefreshDue(record.refreshed_at, now_seconds);
 }
@@ -139,7 +149,7 @@ pub fn expiryOf(record: *const Record, scratch: *ClaimScratch) !i64 {
 
 pub fn requireReady(record: *const Record) !void {
     switch (record.state) {
-        .ready => {},
+        .ready, .renewal_due => {},
         .refresh_pending => return error.RefreshRequiresLogin,
         .signed_out => return error.SignedOut,
     }
@@ -151,11 +161,11 @@ fn next(state: State, event: Event) error{ RefreshRequiresLogin, SignedOut }!Sta
     return switch (event) {
         .signed_out => .signed_out,
         .refresh_claimed => switch (state) {
-            .ready => .refresh_pending,
+            .ready, .renewal_due => .refresh_pending,
             .refresh_pending => error.RefreshRequiresLogin,
             .signed_out => error.SignedOut,
         },
-        .refresh_rolled_back => if (state == .refresh_pending) .ready else state,
+        .refresh_rolled_back => if (state == .refresh_pending) .renewal_due else state,
         .replacement_ready => .ready,
     };
 }
@@ -185,6 +195,7 @@ pub fn select(record: *const Record, fixture: bool, now_seconds: i64, scratch: *
 
 pub fn launchCheck(record: *const Record, fixture: bool, now_seconds: i64, scratch: *ClaimScratch) !void {
     try validateSelected(record, fixture, scratch);
+    if (record.state == .renewal_due) return error.RefreshUnreachable;
     if (record.expires_at != 0 and record.expires_at <= now_seconds) return error.ExpiredCredential;
 }
 
@@ -201,7 +212,7 @@ pub const LocalStatus = enum {
 
 pub fn localStatus(record: *const Record, now_seconds: i64, scratch: *ClaimScratch) !LocalStatus {
     switch (record.state) {
-        .ready => {},
+        .ready, .renewal_due => {},
         .refresh_pending => return .refresh_required,
         .signed_out => return .missing,
     }
@@ -216,12 +227,17 @@ pub fn failureCode(err: anyerror) []const u8 {
         error.RefreshTokenReused => return sign_in ++ "refresh_token_reused",
         error.RefreshTokenInvalidated => return sign_in ++ "refresh_token_invalidated",
         error.PlanScopeMissing => return sign_in ++ "plan_scope_missing",
+        error.RefreshUnreachable => return failure_class.connection_failed,
         else => {},
     }
     inline for (@typeInfo(LoginRequired).error_set.error_names.?) |name| {
         if (err == @field(anyerror, name)) return sign_in ++ "required";
     }
     return failure_class.authentication_backend_failed;
+}
+
+pub fn refreshUnsent(err: anyerror) bool {
+    return err == error.RefreshRequestNotSent or err == error.RefreshUnreachable;
 }
 
 pub const LoginRequired = error{ RefreshRejected, RefreshTokenExpired, RefreshTokenReused, RefreshTokenInvalidated, RefreshRequiresLogin, SignedOut, ExpiredCredential, AccountMismatch, AccountChanged, InvalidCredentialExpiry, PlanScopeMissing };
@@ -789,6 +805,10 @@ test "local status reports renewal only at expiry, without the launch margin" {
     try std.testing.expectEqual(Selection.refresh, try select(&record, false, fixture_expires_at - 1, &claims));
     try std.testing.expect((try localStatus(&record, fixture_expires_at, &claims)).usable());
     try std.testing.expect(!LocalStatus.missing.usable() and !LocalStatus.refresh_required.usable());
+    record.state = .renewal_due;
+    try std.testing.expectEqual(Selection.refresh, try select(&record, false, 0, &claims));
+    try std.testing.expectError(error.RefreshUnreachable, launchCheck(&record, false, 0, &claims));
+    try std.testing.expectEqual(LocalStatus.renewal_due, try localStatus(&record, 0, &claims));
     record.state = .refresh_pending;
     try std.testing.expectEqual(LocalStatus.refresh_required, try localStatus(&record, 0, &claims));
     record.state = .ready;
@@ -797,12 +817,12 @@ test "local status reports renewal only at expiry, without the launch margin" {
 }
 
 test "EXR-108 a credential record moves through every state x event as its rules say" {
-    for ([_]State{ .ready, .refresh_pending, .signed_out }) |state| {
+    for (std.enums.values(State)) |state| {
         var record: Record = undefined;
         try fixtureRecord(&record);
         record.state = state;
         const claim: anyerror!Claim = switch (state) {
-            .ready => .claimed,
+            .ready, .renewal_due => .claimed,
             .refresh_pending => error.RefreshRequiresLogin,
             .signed_out => error.SignedOut,
         };
@@ -815,7 +835,7 @@ test "EXR-108 a credential record moves through every state x event as its rules
 
         if (claim) |expected| try std.testing.expectEqual(expected, try claimRefresh(&record, 5)) else |expected| try std.testing.expectError(expected, claimRefresh(&record, 5));
         const after_claim: State = switch (state) {
-            .ready => .refresh_pending,
+            .ready, .renewal_due => .refresh_pending,
             .refresh_pending, .signed_out => state,
         };
         try std.testing.expectEqual(after_claim, record.state);
@@ -840,9 +860,13 @@ test "EXR-108 a credential record moves through every state x event as its rules
         .{ .ready, .refresh_claimed, .refresh_pending },
         .{ .ready, .refresh_rolled_back, .ready },
         .{ .ready, .replacement_ready, .ready },
+        .{ .renewal_due, .signed_out, .signed_out },
+        .{ .renewal_due, .refresh_claimed, .refresh_pending },
+        .{ .renewal_due, .refresh_rolled_back, .renewal_due },
+        .{ .renewal_due, .replacement_ready, .ready },
         .{ .refresh_pending, .signed_out, .signed_out },
         .{ .refresh_pending, .refresh_claimed, error.RefreshRequiresLogin },
-        .{ .refresh_pending, .refresh_rolled_back, .ready },
+        .{ .refresh_pending, .refresh_rolled_back, .renewal_due },
         .{ .refresh_pending, .replacement_ready, .ready },
         .{ .signed_out, .signed_out, .signed_out },
         .{ .signed_out, .refresh_claimed, error.SignedOut },
@@ -918,6 +942,7 @@ test "only failures resolved by logging in again save a sign-in code" {
     for ([_]anyerror{ error.RefreshRejected, error.RefreshRequiresLogin, error.ExpiredCredential, error.AccountMismatch, error.AccountChanged, error.InvalidCredentialExpiry }) |err|
         try std.testing.expectEqualStrings("provider_sign_in_required", failureCode(err));
     inline for (@typeInfo(LoginRequired).error_set.error_names.?) |name| try std.testing.expectEqual(failure_class.Class.sign_in, failure_class.of(failureCode(@field(anyerror, name))));
-    for ([_]anyerror{ error.TransportFailed, error.GenerationMismatch, error.CredentialFileTooLarge, error.FixtureRequiresSyntheticCredential }) |err|
+    try std.testing.expectEqualStrings("provider_transport_failure", failureCode(error.RefreshUnreachable));
+    for ([_]anyerror{ error.TransportFailed, error.RefreshRequestNotSent, error.GenerationMismatch, error.CredentialFileTooLarge, error.FixtureRequiresSyntheticCredential }) |err|
         try std.testing.expectEqualStrings("provider_authentication_backend_failed", failureCode(err));
 }

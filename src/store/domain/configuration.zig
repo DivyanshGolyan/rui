@@ -738,10 +738,10 @@ pub const update_session_sql = update_session.sql;
 
 const insert_revision = rsql.Write(.{
     .loop_debt = true,
-    .sql = "INSERT INTO session_revision(session_ref,revision,command_key,workspace,model,instructions_content_id,instructions_updated,tool_set_id,loaded_tool_set_id,app_tool_set_id," ++
+    .sql = "INSERT INTO session_revision(session_ref,revision,command_key,model,instructions_content_id,instructions_updated,tool_set_id,loaded_tool_set_id,app_tool_set_id," ++
         "permission_mode,output_schema_content_id,provider,codec,compaction_trigger,output_reservation,reasoning_effort,label,effort_source_revision," ++
         "compaction_instructions_content_id,metadata_content_id,changed_fields,change_position,changed_at) " ++
-        "SELECT s.session_ref,s.revision,?2,s.workspace,CASE WHEN ?6 THEN ?13 ELSE prior.model END,CASE WHEN ?6 THEN ?14 ELSE prior.instructions_content_id END,?3,?11 AS tool_set_id,?12 AS loaded_tool_set_id," ++
+        "SELECT s.session_ref,s.revision,?2,CASE WHEN ?6 THEN ?13 ELSE prior.model END,CASE WHEN ?6 THEN ?14 ELSE prior.instructions_content_id END,?3,?11 AS tool_set_id,?12 AS loaded_tool_set_id," ++
         "CASE WHEN ?6 THEN ?15 ELSE prior.app_tool_set_id END,CASE WHEN ?6 THEN ?16 ELSE prior.permission_mode END," ++
         "CASE WHEN ?6 THEN ?17 ELSE prior.output_schema_content_id END,s.provider," ++
         "CASE WHEN ?5 IS NULL THEN prior.codec ELSE ?5 END," ++
@@ -1893,23 +1893,27 @@ test "Session settings cover every hand-written Store SQL and schema projection"
         const session_holds = comptime for (.{ "workspace", "provider", "label", "parent_ref" }) |column| {
             if (std.mem.eql(u8, column, entry.column)) break true;
         } else false;
+        const session_only = comptime std.mem.eql(u8, entry.column, "workspace");
         inline for (.{ "session", "session_revision" }) |table_name| {
-            var found = !session_holds and std.mem.eql(u8, table_name, "session");
+            const revision = comptime std.mem.eql(u8, table_name, "session_revision");
+            var found = !session_holds and !revision;
             for (schema.tables) |table| {
                 if (!std.mem.eql(u8, table.name, table_name)) continue;
                 for (table.columns) |column| {
                     if (std.mem.eql(u8, column.name, entry.column)) found = true;
                 }
             }
-            if (!found) try missing.print("{s}: schema.{s}.{s}\n", .{ entry.field, table_name, entry.column });
+            if (found == (session_only and revision)) try missing.print("{s}: schema.{s}.{s}\n", .{ entry.field, table_name, entry.column });
         }
         inline for (.{
             .{ "saved_session", saved_session.sql, @as(usize, 1) },
-            .{ "insert_revision (INSERT and SELECT)", insert_revision.sql, @as(usize, 2) },
+            .{ "insert_revision (INSERT and SELECT)", insert_revision.sql, @as(usize, if (session_only) 0 else 2) },
         }) |site| {
             if (columnMentions(site[1], entry.column) < site[2])
                 try missing.print("{s}: {s}.{s}\n", .{ entry.field, site[0], entry.column });
         }
+        if (session_only and columnMentions(insert_session.sql, entry.column) == 0)
+            try missing.print("{s}: insert_session.{s}\n", .{ entry.field, entry.column });
         if (comptime std.mem.eql(u8, entry.field, "provider") or std.mem.eql(u8, entry.field, "label")) {
             if (columnMentions(insert_session.sql, entry.column) == 0 or columnMentions(update_session.sql, entry.column) == 0)
                 try missing.print("{s}: session write.{s}\n", .{ entry.field, entry.column });

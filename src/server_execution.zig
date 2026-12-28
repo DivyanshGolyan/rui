@@ -1490,12 +1490,11 @@ const CoreCall = struct {
         const arena = call.memory.allocator();
         const transcript = call.transcript.?;
         if (try transcript.acceptRound(arena, try completed)) |request| return call.submitTranscript(run, unit, request);
-        if (try transcript.nextWindow()) |win| {
+        if (transcript.nextWindow()) |win| {
             const target = run.shared.store.bindToRef(transcript.request.session.slice());
             try call.submitTranscript(run, unit, win.request(run.shared.store, target, &call.reader));
             return;
         }
-        if (try transcript.afterWindows(arena)) |request| return call.submitTranscript(run, unit, request);
         call.remote = null;
         return call.resolve(run, unit, true, try transcript.finish(arena));
     }
@@ -4188,7 +4187,11 @@ fn advanceRefresh(run: *Run, reactor: *provider.Reactor, claim: RefreshClaim) bo
                 .ready => unreachable,
             }),
         } };
-        settleFailure(run, active.owner.token, active.owner.binding, rejected, if (result == .refreshed and result.refreshed.changed) .refreshed else .ordinary);
+        settleFailure(run, active.owner.token, active.owner.binding, rejected, switch (result) {
+            .refreshed => |refreshed| if (refreshed.changed) .refreshed else .ordinary,
+            .failed => |failure| if (providers.leaseUnreachable(failure.err)) failureClass(run.settings.limits, .temporary, null, null) else .ordinary,
+            .ready => unreachable,
+        });
     }
     run.release(claim.slot);
     return true;
@@ -4285,8 +4288,11 @@ fn advanceAuthentication(run: *Run, reactor: *provider.Reactor, claim: Authentic
         .launch => launchPreparedRequest(run, reactor, slot, owner, request, result.?.ready),
         .abandon, .settle_authentication_failure => {
             request.deinit(run.shared.io, run.scratch_budget.?);
-            if (decision == .settle_authentication_failure)
-                settleUnansweredFailure(run, owner.token, owner.binding, providers.leaseFailureCode(result.?.failed.err), result.?.failed.evidence, .ordinary);
+            if (decision == .settle_authentication_failure) {
+                const failed = result.?.failed;
+                const kind: execution.FailureKind = if (providers.leaseUnreachable(failed.err)) .temporary else .permanent;
+                settleUnansweredFailure(run, owner.token, owner.binding, providers.leaseFailureCode(failed.err), failed.evidence, failureClass(run.settings.limits, kind, null, null));
+            }
             run.release(slot);
         },
         else => unreachable,
@@ -5504,7 +5510,7 @@ test "definite signed-out model authentication and refresh clear usage even afte
     const names = [_]connection.Name{ connection.Name.parse("work").?, connection.Name.parse("home").? };
     for ([_]bool{ false, true }) |refreshing| {
         for ([_]bool{ false, true }) |cancelled| {
-            for ([_]anyerror{ error.AccessDenied, error.SignedOut }) |err| {
+            for ([_]anyerror{ error.AccessDenied, error.SignedOut, error.RefreshUnreachable }) |err| {
                 var tmp = std.testing.tmpDir(.{});
                 defer tmp.cleanup();
                 var storage: store_module.Store = undefined;
@@ -5594,7 +5600,9 @@ test "definite signed-out model authentication and refresh clear usage even afte
                     .{ .primary = provider_facts.answered(401), .capture = .empty, .renewal = phase }
                 else
                     .{ .primary = phase, .capture = .inapplicable });
-                if (!cancelled) {
+                if (!cancelled and err == error.RefreshUnreachable) {
+                    try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND resolution_code IS NULL AND retry_due_at_ms IS NOT NULL AND last_failure_code='provider_transport_failure'", .{binding.operation_id}));
+                } else if (!cancelled) {
                     const code = if (err == error.SignedOut) "provider_sign_in_required" else "provider_authentication_backend_failed";
                     try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND resolution_code=?2", .{ binding.operation_id, code }));
                 }
@@ -6141,7 +6149,7 @@ test "HTTP error capture retires before execution custody" {
 }
 
 test "forced refresh captures retire before custody publication across Store claims" {
-    const Case = enum { superseded, replaced, unreadable_store, declined, changed, unchanged, accepted, issuer_unavailable };
+    const Case = enum { superseded, replaced, unreadable_store, declined, changed, unchanged, accepted, issuer_unavailable, issuer_unreachable };
     const Scene = struct {
         tmp: std.testing.TmpDir,
         storage: store_module.Store,
@@ -6201,7 +6209,7 @@ test "forced refresh captures retire before custody publication across Store cla
         if (lanes and kind == .unreadable_store) continue;
         if (dispatch == .mysql_lanes and store_module.compiled_lanes < 2) continue;
         errdefer std.debug.print("failed refresh case {s} {s}\n", .{ @tagName(kind), @tagName(dispatch) });
-        const claimed = kind == .changed or kind == .unchanged or kind == .accepted or kind == .issuer_unavailable;
+        const claimed = kind == .changed or kind == .unchanged or kind == .accepted or kind == .issuer_unavailable or kind == .issuer_unreachable;
         const mapped = try pages.Mapped(Scene).map();
         defer mapped.unmap();
         const fixture = mapped.value;
@@ -6312,7 +6320,7 @@ test "forced refresh captures retire before custody publication across Store cla
             .replaced => try store_module.testing.handDelete(&fixture.storage, "UPDATE model_call SET attempt_ordinal=2 WHERE session_ref=?1", .{session.slice()}),
             .unreadable_store => try store_module.testingFailReadsOf(&fixture.storage, "model_call"),
             .declined => try std.testing.expect(try fixture.storage.claimModelAuthRefresh(binding)),
-            .changed, .unchanged, .accepted, .issuer_unavailable => {},
+            .changed, .unchanged, .accepted, .issuer_unavailable, .issuer_unreachable => {},
         }
         Boundary.slot = slot;
         Boundary.custody = &fixture.execution.custody;
@@ -6396,6 +6404,8 @@ test "forced refresh captures retire before custody publication across Store cla
             try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&fixture.storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND auth_refresh_claimed=1 AND last_failure_code IS NULL AND resolution_code IS NULL", .{binding.operation_id}));
             const renewal: diagnostics.Fact = if (kind == .issuer_unavailable)
                 provider_facts.answered(503)
+            else if (kind == .issuer_unreachable)
+                .{ .cause = .{ .transport = .connection }, .effect = .excluded }
             else
                 .{ .cause = .{ .credential = .login_required }, .effect = .excluded };
             var worker: AuthWorker = .{ .io = io };
@@ -6403,7 +6413,7 @@ test "forced refresh captures retire before custody publication across Store cla
                 .{ .refreshed = .{ .changed = kind == .changed } }
             else
                 .{ .failed = .{
-                    .err = if (kind == .issuer_unavailable) error.RefreshRejected else error.SignedOut,
+                    .err = if (kind == .issuer_unavailable) error.RefreshRejected else if (kind == .issuer_unreachable) error.RefreshUnreachable else error.SignedOut,
                     .evidence = .{ .renewal = renewal },
                 } });
             fixture.workspace.provider_failure.report = .ofMessage("later failure");
@@ -6419,6 +6429,8 @@ test "forced refresh captures retire before custody publication across Store cla
             if (kind == .accepted) try std.testing.expectEqualDeep(ConnectionUsage.Fact{}, fixture.host.usage.fact(selected));
             if (kind == .changed) {
                 try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&fixture.storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND resolution_code IS NULL AND retry_due_at_ms IS NOT NULL AND last_failure_code='provider_http_401'", .{binding.operation_id}));
+            } else if (kind == .issuer_unreachable) {
+                try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&fixture.storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND resolution_code IS NULL AND retry_due_at_ms IS NOT NULL AND auth_refresh_claimed=1 AND last_failure_code='provider_transport_failure'", .{binding.operation_id}));
             } else {
                 try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&fixture.storage, "SELECT count(*) FROM model_call m JOIN turn t ON t.turn_id=m.turn_id WHERE m.operation_id=?1 AND m.request_id='refused-request' AND t.outcome_report=?2", .{ binding.operation_id, "{\"v\":1,\"code\":\"invalid_api_key\",\"message\":\"" ++ &@as([failure_report.max_part_bytes]u8, @splat('x')) ++ "\",\"message_cut\":true}" }));
             }
@@ -10000,6 +10012,9 @@ test "a quiet command with no pipe event is stopped once supplied time reaches i
     try fixture.init();
     defer fixture.deinit();
     const run = &fixture.run;
+    var home: LaneLink = .{ .unit = .{ .lane = &fixture.storage.lanes()[0] } };
+    run.homes = &.{&home};
+    defer run.homes = &.{};
     run.bash_ready = try bash.ReadySet.open();
     defer {
         run.bash_ready.?.close();
@@ -10009,16 +10024,19 @@ test "a quiet command with no pipe event is stopped once supplied time reaches i
     const live = std.Io.Clock.Timestamp.now(std.testing.io, .awake);
     if (live.raw.nanoseconds < age.nanoseconds) return error.SkipZigTest;
     const started = live.subDuration(.{ .raw = age, .clock = .awake });
-    const later = try TestBashChild.start();
-    defer TestBashChild.stop(later);
-    const sooner = try TestBashChild.start();
-    defer TestBashChild.stop(sooner);
-    var commands = [_]bash.Execution{ Slots.testExecution(later, started, 20, (try bash.ReadySet.open()).handle), Slots.testExecution(sooner, started, 10, (try bash.ReadySet.open()).handle) };
-    defer for (commands) |command| if (command.exit_watch) |idle| {
-        _ = std.c.close(idle);
+    var commands: [2]bash.Execution = undefined;
+    var count: usize = 0;
+    defer for (commands[0..count], 0..) |command, index| {
+        TestBashChild.detach(run, index);
+        if (command.leader) |pid| TestBashChild.stop(pid);
+        if (command.exit_watch) |idle| _ = std.c.close(idle);
     };
-    defer for (0..commands.len) |index| TestBashChild.detach(run, index);
-    for (&commands, 0..) |*command, index| TestBashChild.attach(run, index, command);
+    for (&commands, [_]u64{ 20, 10 }, 0..) |*command, timeout_ms, index| {
+        command.* = Slots.testExecution(try TestBashChild.start(), started, timeout_ms, null);
+        count += 1;
+        command.exit_watch = (try bash.ReadySet.open()).handle;
+        TestBashChild.attach(run, index, command);
+    }
     const later_deadline = commands[0].lifecycle.view().deadline.?;
     const sooner_deadline = commands[1].lifecycle.view().deadline.?;
     const tick: std.Io.Clock.Duration = .{ .raw = .fromNanoseconds(1), .clock = .awake };
@@ -10033,6 +10051,7 @@ test "a quiet command with no pipe event is stopped once supplied time reaches i
     try std.testing.expectEqual(run.slots.at(1), run.slots.table.first(.bash).?);
     try std.testing.expectEqual(run.slots.at(0), run.slots.table.first(.bash_quiet).?);
     try std.testing.expectEqual(commands[0].deadlineNs(), run.slots.quiet_deadline_ns);
+    home.ready = .{};
     TestBashChild.detach(run, 1);
 
     try std.testing.expect(!advanceBash(run, fixture.work.value, later_deadline.subDuration(tick)));
@@ -11534,7 +11553,7 @@ fn mysqlCoreContinuation(loss: TranscriptLoss) !void {
 fn coreContinuation(loss: TranscriptLoss, engine: *const store_module.testing.Case) !void {
     const testing = store_module.testing;
     const io = std.testing.io;
-    const Case = struct { name: []const u8, args: []const u8 = "", peer: enum { none, intact, damaged } = .none, expected: []const u8 = "succeeded", mysql: ?[]const u8 = null };
+    const Case = struct { name: []const u8, args: []const u8 = "", peer: enum { none, intact, damaged, search } = .none, expected: []const u8 = "succeeded", mysql: ?[]const u8 = null };
     for ([_]Case{
         .{ .name = "skill", .args = "{\"operation\":\"invoke\",\"name\":\"demo\"}" },
         .{ .name = "skill", .args = "{\"operation\":\"reload\"}" },
@@ -11550,9 +11569,10 @@ fn coreContinuation(loss: TranscriptLoss, engine: *const store_module.testing.Ca
         .{ .name = "read_transcript", .args = "{}" },
         .{ .name = "read_transcript", .args = "{\"query\":\"work\"}" },
         .{ .name = "read_transcript", .peer = .intact },
+        .{ .name = "read_transcript", .peer = .search },
         .{ .name = "read_transcript", .peer = .damaged, .expected = "failed" },
     }) |case| {
-        if (loss != .normal and case.peer != .intact) continue;
+        if (loss != .normal and case.peer != .intact and case.peer != .search) continue;
         errdefer std.debug.print("failed tool {s} {s}\n", .{ case.name, case.args });
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
@@ -11594,6 +11614,12 @@ fn coreContinuation(loss: TranscriptLoss, engine: *const store_module.testing.Ca
             try testing.submitTestMessageParts(&storage, &tmp, "peer-task", peer.slice(), &.{
                 .{ .bytes = "first" }, .{ .bytes = @embedFile("codecs/fixtures/image-input/pixel.png"), .kind = .{ .image = .{} } }, .{ .bytes = "last" },
             });
+            if (storage.lanes().len > 1) {
+                const borrower = &homes[1];
+                borrower.* = .{ .link = .{ .unit = .{ .lane = storage.bindToRef(peer.slice()) } }, .scratch = undefined };
+                target = &borrower.link.unit;
+            }
+            if (case.peer == .search) break :blk try std.fmt.allocPrint(memory.allocator(), "{{\"id\":\"{s}\",\"query\":\"last\"}}", .{peer.slice()});
             const page = try memory.allocator().create(protocol.ActivityFacts);
             try storage.activityPage(&.{ .session = peer, .direction = .backward }, page);
             const display = "first\n[image 1: PNG 1x1, 70 B]\nlast";
@@ -11601,11 +11627,6 @@ fn coreContinuation(loss: TranscriptLoss, engine: *const store_module.testing.Ca
                 try testing.zeroContent(&storage, "SELECT part_content_id FROM content_part WHERE ordinal=2");
                 expected_text = try read_transcript.refusal(memory.allocator(), @import("transcript_read.zig").failure(error.SessionDamaged, true).?);
             } else expected_text = try std.fmt.allocPrint(memory.allocator(), "Entry {d}.0 admission, bytes 0 to {d} of {d}:\n{s}", .{ page.items[0].position, display.len, display.len, display });
-            if (storage.lanes().len > 1) {
-                const borrower = &homes[1];
-                borrower.* = .{ .link = .{ .unit = .{ .lane = storage.bindToRef(peer.slice()) } }, .scratch = undefined };
-                target = &borrower.link.unit;
-            }
             break :blk try std.fmt.allocPrint(memory.allocator(), "{{\"id\":\"{s}\",\"full\":\"{d}.0\"}}", .{ peer.slice(), page.items[0].position });
         } else case.args;
         const encoded = try std.json.Stringify.valueAlloc(std.testing.allocator, args, .{});
@@ -11709,11 +11730,16 @@ fn coreContinuation(loss: TranscriptLoss, engine: *const store_module.testing.Ca
         }
         const expected = if (engine.engine == .mysql) case.mysql orelse case.expected else case.expected;
         try std.testing.expectEqual(1, try testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE resolution_code=?1 AND parent_operation_id=?2", .{ expected, model.operation_id }));
-        if (std.mem.eql(u8, case.name, "search_sessions") and std.mem.eql(u8, expected, "succeeded")) {
+        if ((case.peer == .search or std.mem.eql(u8, case.name, "search_sessions")) and std.mem.eql(u8, expected, "succeeded")) {
             const result = try memory.allocator().create(action_page.Read);
             const action_id = try testing.queryU64(&storage, "SELECT action_id FROM action_operation WHERE parent_operation_id=?1", .{model.operation_id});
             try storage.readAction(&.{ .session = session, .action_id = action_id }, result);
-            const page = (try std.json.parseFromSliceLeaky(std.json.Value, memory.allocator(), result.status.resolved.window.text.slice(), .{})).object;
+            const text = result.status.resolved.window.text.slice();
+            if (case.peer == .search) {
+                try std.testing.expect(std.mem.endsWith(u8, text, " 3 parts, 1 images: \"first\"\npart 2: \"last\"\nStart of the Session.\n"));
+                continue;
+            }
+            const page = (try std.json.parseFromSliceLeaky(std.json.Value, memory.allocator(), text, .{})).object;
             const searched = engine.engine == .sqlite;
             try std.testing.expectEqualStrings(if (searched) "ready" else "unsupported", page.get("status").?.string);
             try std.testing.expectEqual(searched, page.get("hits").?.array.items.len != 0);

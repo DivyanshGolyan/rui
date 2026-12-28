@@ -166,6 +166,7 @@ Providers:
 Refresh rotation and local replacement are not one transaction, so a crash requires explicit login rather than retrying a possibly consumed token.
 A competing Host and the authentication worker wait outside Store/Host launch locks.
 Failed load, refresh or save is an explicit authentication/backend failure, with no model request or alternate backend.
+A refresh proven unsent because the network was unreachable is retried like a model call that lost its connection. The sign-in stays due for renewal, so the retry renews it before calling the model.
 Per-transfer HTTP version, connection reuse and hashed correlation are opt-in test-phase traces, never required for settlement; warnings follow the [shared optional stderr contract](diagnostics.md#shared-optional-stderr).
 Cancellation requests local teardown without asserting remote termination.
 
