@@ -1607,7 +1607,7 @@ pub const ActivityRead = struct {
         const s = t.input.search;
         const request = s.request;
         const out = s.out;
-        while (true) switch (t.phase) {
+        const lower: u64 = while (true) switch (t.phase) {
             .start => unreachable,
             .session => {
                 if (!s.found.get()) return error.SessionNotFound;
@@ -1636,7 +1636,7 @@ pub const ActivityRead = struct {
                     t.phase = .fetch;
                     continue;
                 }
-                if (s.index == s.rows.len) return t.checkAssistants(r, 0);
+                if (s.index == s.rows.len) break 0;
                 const row = s.rows.items[s.index];
                 try t.startItem(scratch, session, .{ .position = row.position.get(), .ordinal = row.ordinal });
                 t.phase = .item;
@@ -1644,7 +1644,7 @@ pub const ActivityRead = struct {
             .item => {
                 if (try t.items.advance(r, &t.scan)) return .rows;
                 switch (t.project(request)) {
-                    .budget => return t.checkAssistants(r, s.position),
+                    .budget => break s.position,
                     .parts => t.phase = .parts,
                     .fields => t.phase = .fields,
                 }
@@ -1687,11 +1687,19 @@ pub const ActivityRead = struct {
                     t.phase = .preview;
                     return .raw;
                 }
-                if (t.completeItem()) return t.checkAssistants(r, s.position);
+                if (t.completeItem()) break s.position;
                 t.phase = .rows;
             },
             .missing => return if (s.missing != null) error.CorruptStore else t.finish(),
         };
+        const upper = if (request.before_position) |before| before - @intFromBool((request.before_ordinal orelse 0) == 0) else t.end;
+        if (!request.kinds.contains(.assistant) or lower > upper) return t.finish();
+        t.phase = .missing;
+        r.read(missing_assistant_entry, .{ .session = session, .lower = lower, .upper = upper }, &s.missing);
+        if (lower > 1 and s.index == s.rows.len) {
+            r.read(missing_assistant_entry, .{ .session = session, .lower = 1, .upper = lower - 1 }, &s.older_missing);
+        }
+        return .rows;
     }
 
     fn project(t: *ActivityRead, request: *const activity_read.ActivitySearch) enum { fields, parts, budget } {
@@ -1801,19 +1809,6 @@ pub const ActivityRead = struct {
             out.count += 1;
         }
         return s.budget == 0 or out.count == s.request.limit;
-    }
-
-    fn checkAssistants(t: *ActivityRead, r: anytype, lower: u64) Step {
-        const s = t.input.search;
-        const request = s.request;
-        const upper = if (request.before_position) |before| before - @intFromBool((request.before_ordinal orelse 0) == 0) else t.end;
-        if (!request.kinds.contains(.assistant) or lower > upper) return t.finish();
-        t.phase = .missing;
-        r.read(missing_assistant_entry, .{ .session = request.session.slice(), .lower = lower, .upper = upper }, &s.missing);
-        if (lower > 1 and s.index == s.rows.len) {
-            r.read(missing_assistant_entry, .{ .session = request.session.slice(), .lower = 1, .upper = lower - 1 }, &s.older_missing);
-        }
-        return .rows;
     }
 
     fn finish(t: *ActivityRead) Step {
