@@ -2112,30 +2112,32 @@ def recording_failure_case():
                            stdin=slave, stdout=slave, stderr=slave)
             output = bytearray()
             capture = human.terminal_capture(master)
+            parse = capture.feed
 
             def feed(chunk):
                 output.extend(chunk)
-                capture.feed(chunk)
+                parse(chunk)
 
+            capture.feed = feed
             notice = message.rstrip(b"\n")
-            fixture.wait_for(human.draining(master, lambda: "Settings" in capture.completed, feed),
+            fixture.wait_for(human.draining(master, lambda: "Settings" in capture.completed),
                              "the overview", timeout=15)
             with ring.open("rb") as held:
                 fcntl.flock(held, fcntl.LOCK_SH)
 
                 def shown_incomplete():
-                    human.settled_frame(master, b"\x1b[F", output=output)
-                    settings = human.settled_frame(master, b"\r", output=output)
+                    human.settled_frame(master, b"\x1b[F")
+                    settings = human.settled_frame(master, b"\r")
                     assert human.settings_dialog_open(settings), settings
-                    human.settled_frame(master, ESCAPE, output=output)
+                    human.settled_frame(master, ESCAPE)
                     return "(recording incomplete)" in settings
 
                 fixture.wait_for(shown_incomplete, "Settings to show the failed recording", timeout=15)
                 assert notice not in output, bytes(output[-4096:])
                 caller.send_signal(signal.SIGTERM)
-                fixture.wait_for(human.draining(master, lambda: caller.poll() is not None, feed),
+                fixture.wait_for(human.draining(master, lambda: caller.poll() is not None),
                                  "the TUI to exit", timeout=5)
-                drain_ready(master, feed)
+                drain_ready(master, capture.feed)
             assert caller.returncode == 0, (caller.returncode, bytes(output[-4096:]))
             left = output.rfind(b"\x1b[?1049l")
             assert left >= 0 and output.count(notice) == 1 and output.find(notice) > left, bytes(output[-4096:])
