@@ -1044,7 +1044,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             comptime std.debug.assert(!reads_only and mode != .single);
             a.ensureOpen();
             if (a.failure) |err| return err;
-            const id = try store_core.takeIdentity(a.lane, column);
+            const id = try store_core.takeIdentity(a.lane, column, 1);
             if (column == .content_id) {
                 a.taken[a.taken_count % max_taken] = id;
                 a.taken_rows[a.taken_count % max_taken] = false;
@@ -1057,7 +1057,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             comptime std.debug.assert(!reads_only and mode != .single and column != .content_id);
             a.ensureOpen();
             if (a.failure) |err| return err;
-            return store_core.takeIdentities(a.lane, column, count);
+            return store_core.takeIdentity(a.lane, column, count);
         }
 
         pub fn writeContent(a: *Self, content_id: u64, bytes: []const u8) void {

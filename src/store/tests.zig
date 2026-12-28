@@ -1500,7 +1500,6 @@ pub const round_budgets: std.EnumArray(EntryPoint, u32) = .init(.{
     .openImportedHead = 2,
     .resolveImportedCall = 2,
     .sealHistoryImport = 2,
-    .forkCut = 1,
     .claimAppCall = 3,
     .cutOffAppCall = 4,
     .expireAppCall = 3,

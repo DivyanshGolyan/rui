@@ -39,8 +39,6 @@ const action_domain = @import("domain/action.zig");
 const action_value = @import("domain/action_value.zig");
 const action_task_domain = @import("domain/action_task.zig");
 const history_import_domain = @import("domain/history_import.zig");
-const fork_cut = @import("domain/fork_cut.zig");
-const fork_domain = @import("domain/fork.zig");
 const import_open = @import("domain/import_open.zig");
 const import_result = @import("domain/import_result.zig");
 const app_call_domain = @import("domain/app_call.zig");
@@ -2338,46 +2336,6 @@ pub const Store = struct {
 
     fn handActionToServerHeld(lane: *Lane, binding: ActionAttemptBinding, handle: action_task_domain.Handle, faults: Faults) !void {
         return transition.apply(lane, action_task_domain.HandToServer, .{ .binding = binding, .handle = handle }, faults);
-    }
-
-    pub fn forkCut(self: *Store, session: []const u8, message: ?u64) !?u64 {
-        return self.queue().write(forkCutHeld, self.bindToRef(session), .{ session, message });
-    }
-
-    fn forkCutHeld(lane: *Lane, session: []const u8, message: ?u64) !?u64 {
-        const entry = try enter(lane, .forkCut, .none);
-        defer entry.release();
-        return entry.finishSessionRead(Ordinary.none, "fork cut", entry.lookup(fork_cut.Cut, .{ .session = session, .message = message }));
-    }
-
-    pub fn openFork(self: *Store, io: std.Io, source: []const u8, message: ?u64, faults: Faults) !fork_domain.Opened {
-        if (source.len != session_id.bytes) return .{ .refused = .session_not_found };
-        return self.queue().write(openForkHeld, self.bindToRef(source), .{ io, source, message, faults });
-    }
-
-    fn openForkHeld(lane: *Lane, io: std.Io, source: []const u8, message: ?u64, faults: Faults) !fork_domain.Opened {
-        return transition.apply(lane, fork_domain.Open, .{ .source = source, .message = message, .io = io }, faults);
-    }
-
-    pub fn forkPage(self: *Store, io: std.Io, fork: []const u8, window: u32, faults: Faults) !fork_domain.Paged {
-        std.debug.assert(window != 0 and window <= fork_domain.window_positions);
-        if (fork.len != session_id.bytes) return .not_open;
-        return self.queue().write(forkPageHeld, self.bindToRef(fork), .{ io, fork, window, faults });
-    }
-
-    fn forkPageHeld(lane: *Lane, io: std.Io, fork: []const u8, window: u32, faults: Faults) !fork_domain.Paged {
-        var scratch: fork_domain.Page.Scratch = undefined;
-        return transition.apply(lane, fork_domain.Page, .{ .fork = fork, .window = window, .scratch = &scratch, .io = io }, faults);
-    }
-
-    pub fn sealFork(self: *Store, fork: []const u8, faults: Faults) !fork_domain.Sealed {
-        if (fork.len != session_id.bytes) return .not_open;
-        return self.queue().write(sealForkHeld, self.bindToRef(fork), .{ fork, faults });
-    }
-
-    fn sealForkHeld(lane: *Lane, fork: []const u8, faults: Faults) !fork_domain.Sealed {
-        var scratch: fork_domain.Seal.Scratch = undefined;
-        return transition.apply(lane, fork_domain.Seal, .{ .fork = fork, .scratch = &scratch }, faults);
     }
 
     pub fn beginHistoryImport(self: *Store, session: []const u8, source: history_import_domain.Source, transcript_version: u32, faults: Faults) !history_import_domain.BeginAnswer {
@@ -6553,7 +6511,7 @@ test "a savepoint rollback leaves another executor's second, identities, touched
     try begin(first);
     try commit(first);
     try begin(first);
-    _ = try takeIdentity(first, .content_id);
+    _ = try takeIdentity(first, .content_id, 1);
     first.shard.touched.touch("firsta", 1);
     var undo = a.startRollback(.{});
 
@@ -6589,11 +6547,7 @@ const Admitted = struct {
     }
 };
 
-pub fn takeIdentity(lane: *Lane, comptime column: Identity) error{ IdentityExhausted, IdentityOutsideTransaction }!u64 {
-    return takeIdentities(lane, column, 1);
-}
-
-pub fn takeIdentities(lane: *Lane, comptime column: Identity, count: u64) error{ IdentityExhausted, IdentityOutsideTransaction }!u64 {
+pub fn takeIdentity(lane: *Lane, comptime column: Identity, count: u64) error{ IdentityExhausted, IdentityOutsideTransaction }!u64 {
     if (!lane.engine.inTransaction()) return error.IdentityOutsideTransaction;
     const counter = lane.host.identities().next.getPtr(column);
     const value = if (lane.unit != null) @atomicRmw(u64, counter, .Add, count, .monotonic) else counter.*;

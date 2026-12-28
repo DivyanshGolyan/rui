@@ -1,6 +1,5 @@
 const std = @import("std");
 const rsql = @import("../rsql.zig");
-const transition = @import("../transition.zig");
 
 pub const facts = rsql.Read(.{
     .sql = "SELECT h.next_position AS history_end," ++
@@ -21,25 +20,6 @@ pub const facts = rsql.Read(.{
     .cardinality = .optional,
 });
 
-pub const Cut = struct {
-    pub const path: transition.Path = .edge;
-    pub const Input = struct { session: []const u8, message: ?u64 };
-    pub const Result = ?u64;
-
-    input: Input,
-    found: facts.Result = null,
-
-    pub fn queue(t: *Cut, r: anytype) void {
-        r.read(facts, .{ .session = t.input.session, .message = t.input.message }, &t.found);
-    }
-
-    pub fn result(t: *const Cut) !Result {
-        const found = t.found orelse return null;
-        const at = point(found, t.input.message) orelse return null;
-        return at.position;
-    }
-};
-
 pub const Point = struct { position: u64, running: bool };
 
 pub fn point(found: @typeInfo(facts.Result).optional.child, message: ?u64) ?Point {
@@ -53,14 +33,26 @@ test "a fork cuts before the opening that projected the named message, else afte
     const fixtures = @import("../tests.zig");
     const protocol = @import("../../protocol.zig");
     const Store = @import("../Store.zig").Store;
+    const forking = @import("../forking.zig");
     const Cases = struct {
         const Case = struct { name: []const u8, message: ?u64, cut: ?u64 };
 
         fn expect(storage: *Store, session: []const u8, cases: []const Case) !void {
-            for (cases) |case| std.testing.expectEqual(case.cut, try storage.forkCut(session, case.message)) catch |err| {
+            for (cases) |case| std.testing.expectEqual(case.cut, try openedCut(storage, session, case.message)) catch |err| {
                 std.debug.print("{s}\n", .{case.name});
                 return err;
             };
+        }
+
+        fn openedCut(storage: *Store, session: []const u8, at: ?u64) !?u64 {
+            const fork = switch (try forking.openFork(storage, std.testing.io, session, at, .{})) {
+                .opened => |opened| opened,
+                .refused => return null,
+            };
+            const origin = try store_testing.queryText(128, storage, "SELECT import_source_id FROM session WHERE session_ref=?1", .{@as([]const u8, &fork)});
+            var parts = std.mem.splitScalar(u8, origin.slice(), '/');
+            _ = parts.next();
+            return try std.fmt.parseInt(u64, parts.next().?, 10);
         }
 
         fn message(storage: *Store, session: []const u8, nth: u64) !u64 {
@@ -122,7 +114,7 @@ test "a fork cuts before the opening that projected the named message, else afte
                 .{ .name = "waiting for an Action", .message = null, .cut = try call(&storage, session, 2) },
                 .{ .name = "the running turn's message", .message = try message(&storage, session, 3), .cut = try message(&storage, session, 3) },
             });
-            try std.testing.expectEqual(@as(?u64, null), try storage.forkCut("zzzzzz", null));
+            try std.testing.expectEqual(@as(?u64, null), try openedCut(&storage, "zzzzzz", null));
         }
     };
     try store_testing.forEachEngine(Cases.run);

@@ -6,6 +6,7 @@ const Paged = fork_domain.Paged;
 const Refusal = fork_domain.Refusal;
 const window_positions = fork_domain.window_positions;
 const lost_result = fork_domain.lost_result;
+const forking = @import("forking.zig");
 const store_testing = @import("testing.zig");
 const protocol = @import("../protocol.zig");
 const Store = @import("Store.zig").Store;
@@ -30,28 +31,28 @@ test "a fork at the first message opens empty, takes no input until sealed, and 
             _ = (try storage.admitNextModelAttempt(.{})).?;
             const first_at = try store_testing.queryU64(&storage, "SELECT session_position FROM conversation_entry WHERE session_ref=?1 AND entry_kind=1", .{source});
 
-            const fork = (try storage.openFork(std.testing.io, source, first_at, .{})).opened;
+            const fork = (try forking.openFork(&storage, std.testing.io, source, first_at, .{})).opened;
             const import_id = try store_testing.queryU64(&storage, "SELECT import_id FROM session WHERE session_ref=?1", .{@as([]const u8, &fork)});
             try std.testing.expect((try storage.sealHistoryImport(import_id, 1, .{})) == .import_not_found);
-            try std.testing.expectEqual(Sealed.pages_remain, try storage.sealFork(&fork, .{}));
-            try std.testing.expectEqual(Paged.complete, try storage.forkPage(std.testing.io, &fork, window_positions, .{}));
-            try std.testing.expectEqual(Paged.complete, try storage.forkPage(std.testing.io, &fork, window_positions, .{}));
-            try std.testing.expectEqual(Sealed.sealed, try storage.sealFork(&fork, .{}));
-            try std.testing.expectEqual(Paged.not_open, try storage.forkPage(std.testing.io, &fork, window_positions, .{}));
-            try std.testing.expectEqual(Sealed.not_open, try storage.sealFork(&fork, .{}));
-            try std.testing.expectEqual(Sealed.not_open, try storage.sealFork(source, .{}));
+            try std.testing.expectEqual(Sealed.pages_remain, try forking.sealFork(&storage, &fork, .{}));
+            try std.testing.expectEqual(Paged.complete, try forking.forkPage(&storage, std.testing.io, &fork, window_positions, .{}));
+            try std.testing.expectEqual(Paged.complete, try forking.forkPage(&storage, std.testing.io, &fork, window_positions, .{}));
+            try std.testing.expectEqual(Sealed.sealed, try forking.sealFork(&storage, &fork, .{}));
+            try std.testing.expectEqual(Paged.not_open, try forking.forkPage(&storage, std.testing.io, &fork, window_positions, .{}));
+            try std.testing.expectEqual(Sealed.not_open, try forking.sealFork(&storage, &fork, .{}));
+            try std.testing.expectEqual(Sealed.not_open, try forking.sealFork(&storage, source, .{}));
             try store_testing.expectChecks(&storage);
-            try std.testing.expectEqual(Refusal.message_not_found, (try storage.openFork(std.testing.io, source, 0, .{})).refused);
-            try std.testing.expectEqual(Refusal.session_not_found, (try storage.openFork(std.testing.io, "zzzzzz", null, .{})).refused);
+            try std.testing.expectEqual(Refusal.message_not_found, (try forking.openFork(&storage, std.testing.io, source, 0, .{})).refused);
+            try std.testing.expectEqual(Refusal.session_not_found, (try forking.openFork(&storage, std.testing.io, "zzzzzz", null, .{})).refused);
         }
     };
     try store_testing.forEachEngine(Case.run);
 }
 
 fn forkWhole(storage: *Store, source: []const u8, message: ?u64, window: u32) !change_ring.Id {
-    const fork = (try storage.openFork(std.testing.io, source, message, .{})).opened;
-    while (try storage.forkPage(std.testing.io, &fork, window, .{}) == .more) {}
-    try std.testing.expectEqual(Sealed.sealed, try storage.sealFork(&fork, .{}));
+    const fork = (try forking.openFork(storage, std.testing.io, source, message, .{})).opened;
+    while (try forking.forkPage(storage, std.testing.io, &fork, window, .{}) == .more) {}
+    try std.testing.expectEqual(Sealed.sealed, try forking.sealFork(storage, &fork, .{}));
     store_testing.expectChecks(storage) catch |err| {
         std.debug.print("fork of {s} at {?d}, window {d}\n", .{ source, message, window });
         return err;
@@ -315,7 +316,7 @@ test "a fork of a long chat is given what the source was given, and stands witho
             try std.testing.expect((try storage.publishActionValueFrom(actions[1].session, inputs[1].sender_handle.slice(), "late", "published while running", .{})) == .accepted);
             try settleText(&storage, &tmp, fifth);
             try settleText(&storage, &tmp, try admit(&storage, source));
-            try std.testing.expectEqual(Refusal.running_action_value, (try storage.openFork(std.testing.io, source, null, .{})).refused);
+            try std.testing.expectEqual(Refusal.running_action_value, (try forking.openFork(&storage, std.testing.io, source, null, .{})).refused);
             try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_value v JOIN action_operation a ON a.action_id=v.action_id WHERE a.session_ref=?1", .{source}));
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_value v JOIN action_operation a ON a.action_id=v.action_id WHERE a.session_ref=?1", .{@as([]const u8, &last_fork)}));
 

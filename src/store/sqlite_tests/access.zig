@@ -131,7 +131,7 @@ fn takeEveryIdentityForTesting(storage: *Store) ![std.enums.values(store_core.Id
     inline for (comptime std.enums.values(store_core.Identity), maxima, &taken) |column, maximum, *value| {
         const committed = try store_testing.sqliteQueryU64(storage.sqliteDatabase(), maximum, .{});
         try std.testing.expect(committed > 0);
-        value.* = try store_core.takeIdentity(storage.testingLane(), column);
+        value.* = try store_core.takeIdentity(storage.testingLane(), column, 1);
         try std.testing.expectEqual(committed + 1, value.*);
     }
     try store_core.rollbackAfterError(storage.testingLane(), .{});
