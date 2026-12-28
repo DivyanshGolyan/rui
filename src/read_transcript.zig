@@ -52,101 +52,17 @@ pub const Reading = struct {
     full_text: ?struct { text: []const u8, total: u64 } = null,
     windows: std.ArrayList(Window) = .empty,
     pending: usize = 0,
-    workspace: *storage.LaneUnit.Transcript.Workspace = undefined,
-    search: ?*Search = null,
-
-    const Search = struct {
-        output: std.Io.Writer.Allocating,
-        remaining: usize = storage.LaneUnit.Transcript.search_budget,
-        matches: usize = 0,
-        hits: usize = 0,
-        field: usize = 0,
-        offset: u64 = 0,
-        length: usize = 0,
-        joined: bool = false,
-        stopped: bool = false,
-        matcher: @import("word_search.zig").Matcher = undefined,
-        buffer: [storage.ContentReader.content_window_bytes]u8 = undefined,
-
-        fn collect(q: *Search, self: *Reading, part: ?u32) !void {
-            const out = &q.output.writer;
-            for (q.matcher.finishHits()) |*hit| {
-                if (q.hits == 3) break;
-                if (q.hits == 0) {
-                    try self.writeItem(out, self.index);
-                    q.matches += 1;
-                }
-                q.hits += 1;
-                if (part) |ordinal| try out.print("part {d}: ", .{ordinal});
-                try std.json.Stringify.value(hit.snippet.slice(), .{}, out);
-                try out.writeByte('\n');
-            }
-        }
-
-        fn scan(q: *Search, self: *Reading) !?Window {
-            const saved = &self.previews[self.index];
-            const body = self.page.items[self.index].body();
-            const parts = body == .value and body.value == .parts;
-            const query = self.arguments.query.?.slice();
-            if (q.length != 0) {
-                q.matcher.feed(q.buffer[0..q.length]);
-                q.offset += q.length;
-                q.remaining -= q.length;
-                q.length = 0;
-            } else {
-                q.matcher.init(query);
-                if (body == .report) {
-                    var line: [outcome_code.max_report_bytes]u8 = undefined;
-                    const bytes = body.report.joined(&line);
-                    const count = @min(bytes.len, q.remaining);
-                    q.matcher.feed(bytes[0..count]);
-                    q.remaining -= count;
-                }
-                if (body == .value and !parts) saved.fields[0] = saved.stored orelse return error.CorruptStore;
-            }
-            const count: usize = if (parts) self.walk.?.slice().len else switch (body) {
-                .value => 1,
-                .hosted, .call => saved.fields.len,
-                else => 0,
-            };
-            while (q.field < count) : (q.field += 1) {
-                const source: storage.StoredContent = if (parts) blk: {
-                    const part = self.walk.?.slice()[q.field];
-                    if (part.kind != .text) continue;
-                    break :blk .{ .content_id = part.content_id, .reference = part.reference };
-                } else saved.fields[q.field] orelse continue;
-                if (q.offset == 0) {
-                    if (q.remaining == 0 or q.hits == 3) break;
-                    if (parts) q.matcher.init(query) else if (q.joined) q.matcher.feed("\n");
-                    q.joined = true;
-                }
-                if (q.offset < source.reference.length and q.remaining != 0) {
-                    q.length = @intCast(@min(q.buffer.len, source.reference.length - q.offset, q.remaining));
-                    return .{ .source = source, .start = q.offset, .into = q.buffer[0..q.length], .continues = q.offset != 0 };
-                }
-                if (parts) try q.collect(self, self.walk.?.slice()[q.field].ordinal);
-                q.offset = 0;
-            }
-            if (!parts) try q.collect(self, null);
-            q.field = 0;
-            q.hits = 0;
-            q.joined = false;
-            return null;
-        }
-    };
+    input: storage.LaneUnit.Transcript = undefined,
 
     const Window = struct {
         source: storage.StoredContent,
         start: u64,
         into: []u8,
-        continues: bool = false,
 
         pub fn request(win: Window, db: *storage.Store, lane: *storage.Store.WaitingLane, active: *?storage.ContentReader) storage.LaneUnit.Request {
-            if (!win.continues) {
-                if (active.*) |*reader| reader.close();
-                active.* = @as(storage.ContentReader, undefined);
-                active.*.?.openReply(db.locate(lane, win.source), false);
-            }
+            if (active.*) |*reader| reader.close();
+            active.* = @as(storage.ContentReader, undefined);
+            active.*.?.openReply(db.locate(lane, win.source), false);
             return .{ .arguments = .{ .reader = &active.*.?, .start = win.start, .into = win.into } };
         }
     };
@@ -189,47 +105,10 @@ pub const Reading = struct {
         }
     };
 
-    pub fn nextWindow(self: *Reading) !?Window {
-        if (self.pending == self.windows.items.len) {
-            if (self.search) |q| {
-                if (q.stopped) return null;
-                while (self.index < self.page.count) {
-                    if (try q.scan(self)) |win| return win;
-                    self.index += 1;
-                    if (q.remaining == 0 or q.matches == self.arguments.limit) break;
-                    if (self.index < self.page.count) {
-                        const body = self.page.items[self.index].body();
-                        if (body == .value and body.value == .parts) break;
-                    }
-                }
-            }
-            return null;
-        }
+    pub fn nextWindow(self: *Reading) ?Window {
+        if (self.pending == self.windows.items.len) return null;
         defer self.pending += 1;
         return self.windows.items[self.pending];
-    }
-
-    pub fn afterWindows(self: *Reading, arena: std.mem.Allocator) !?storage.LaneUnit.Request {
-        const q = self.search orelse return null;
-        if (q.stopped) return null;
-        self.windows.clearRetainingCapacity();
-        self.pending = 0;
-        if (self.index == self.page.count and !self.page.more) {
-            try q.output.writer.writeAll("Start of the Session.\n");
-            return null;
-        }
-        const last = &self.page.items[self.index - 1];
-        if (q.remaining == 0 or q.matches == self.arguments.limit) {
-            try self.arguments.writeContinuation(&q.output.writer, self.request.session.slice(), last.position, last.ordinal);
-            return null;
-        }
-        if (self.index < self.page.count) return self.advance(arena);
-        self.request.end = self.page.end;
-        self.request.position = last.position;
-        self.request.ordinal = last.ordinal;
-        self.index = 0;
-        self.collected = @splat(null);
-        return .{ .transcript = self.input() };
     }
 
     pub fn partsRead(self: *Reading, arena: std.mem.Allocator) !void {
@@ -252,10 +131,7 @@ pub const Reading = struct {
 
     pub fn acceptRound(self: *Reading, arena: std.mem.Allocator, completed: storage.LaneUnit.Result) !?storage.LaneUnit.Request {
         switch (completed) {
-            .transcript => |result| {
-                try result;
-                if (self.search) |q| if (q.stopped) return null;
-            },
+            .transcript => |result| try result,
             .parts => |result| {
                 if (try result == .more) return .{ .parts = self.walk.? };
                 try self.partsRead(arena);
@@ -285,26 +161,18 @@ pub const Reading = struct {
                 self.request.position = last.position;
                 self.request.ordinal = last.ordinal;
                 self.index = 0;
-                return .{ .transcript = self.input() };
+                return .{ .transcript = self.input };
             }
             if (self.arguments.diagnostic != null) return null;
         }
-        while (self.index < self.page.count) : (self.index += 1) {
+        const count = switch (self.input) {
+            .page => self.page.count,
+            .search => |search| search.facts.count,
+        };
+        while (self.index < count) : (self.index += 1) {
             const body = self.page.items[self.index].body();
             if (body == .value and body.value == .parts) {
                 if (self.collected[self.index] == null) {
-                    if (self.search) |q| {
-                        const length = body.value.parts.identity.length;
-                        if (length > q.remaining) {
-                            const prev = if (self.index == 0) null else &self.page.items[self.index - 1];
-                            const position = if (prev) |item| item.position else if (self.request.position == 0) self.page.end else self.request.position;
-                            const ordinal = if (prev) |item| item.ordinal else self.request.ordinal orelse if (self.request.position == 0) @as(u64, std.math.maxInt(i64)) else 0;
-                            try self.arguments.writeContinuation(&q.output.writer, self.request.session.slice(), position, ordinal);
-                            q.stopped = true;
-                            return null;
-                        }
-                        q.remaining -= @intCast(length);
-                    }
                     if (self.walk == null) {
                         self.walk = try arena.create(storage.LaneUnit.Parts);
                         self.walk.?.* = .{ .arena = arena };
@@ -313,7 +181,7 @@ pub const Reading = struct {
                     return .{ .parts = self.walk.? };
                 }
             } else if (self.arguments.full != null) try self.planFull(arena);
-            if (self.arguments.full != null or self.search != null) break;
+            if (self.arguments.full != null) break;
         }
         return null;
     }
@@ -371,41 +239,43 @@ pub const Reading = struct {
     }
 
     pub fn start(self: *Reading, arena: std.mem.Allocator, session: []const u8) !storage.LaneUnit.Transcript {
-        self.workspace = try arena.create(storage.LaneUnit.Transcript.Workspace);
         try prepare(&self.request, if (self.arguments.id) |*id| id.slice() else session, &self.arguments);
-        if (self.arguments.query != null) {
-            const q = try arena.create(Search);
-            q.* = .{ .output = .init(arena) };
-            try q.output.writer.print("Session {s}, newest first: search matches.\n", .{self.request.session.slice()});
-            self.search = q;
-            self.request.limit = protocol.ActivityPage.items;
-            self.request.kinds.setIntersection(protocol.ActivitySearch.searchable);
-            if (self.request.kinds.count() == 0) {
-                self.request.kinds = self.arguments.kinds;
-                self.request.limit = 1;
-                try q.output.writer.writeAll("Start of the Session.\n");
-                q.stopped = true;
+        if (self.arguments.query) |query| {
+            const search = try arena.create(storage.LaneUnit.Transcript.Search);
+            search.init(searchRequest(&self.request, query), .{ .items = &self.page.items, .previews = &self.previews });
+            self.input = .{ .search = search };
+        } else {
+            if (self.arguments.full orelse self.arguments.diagnostic) |address| {
+                if (self.arguments.diagnostic != null) self.request.end = address.position;
+                setAddress(&self.request, address);
             }
+            self.input = .{ .page = .{
+                .workspace = try arena.create(storage.LaneUnit.Transcript.Workspace),
+                .request = &self.request,
+                .page = &self.page,
+                .previews = &self.previews,
+            } };
         }
-        if (self.arguments.full orelse self.arguments.diagnostic) |address| {
-            if (self.arguments.diagnostic != null) self.request.end = address.position;
-            setAddress(&self.request, address);
-        }
-        return self.input();
-    }
-
-    fn input(self: *Reading) storage.LaneUnit.Transcript {
-        return .{ .workspace = self.workspace, .request = &self.request, .page = &self.page, .previews = &self.previews };
+        return self.input;
     }
 
     pub fn finish(self: *Reading, arena: std.mem.Allocator) ![]const u8 {
-        if (self.search) |q| return q.output.written();
         var output: std.Io.Writer.Allocating = .init(arena);
         const out = &output.writer;
         const session = self.request.session.slice();
         if (self.arguments.diagnostic != null) return explainEntry(arena, session, &self.page.items[self.index]);
         if (self.full_text) |result| {
             try writeFull(out, session, &self.page.items[self.index], self.arguments.offset, result.text, result.total);
+            return output.written();
+        }
+        if (self.input == .search) {
+            const facts = &self.input.search.facts;
+            try writeSearchHeading(out, session);
+            for (facts.items[0..facts.count], 0..) |*match, i| {
+                try self.writeItem(out, i);
+                try writeHits(out, match);
+            }
+            try searchContinuation(out, session, &self.arguments, facts);
             return output.written();
         }
         const only = self.arguments.full != null;
@@ -417,6 +287,7 @@ pub const Reading = struct {
         if (!only) try continuation(out, session, &self.arguments, &self.page);
         return output.written();
     }
+
     fn writeItem(self: *Reading, out: *std.Io.Writer, i: usize) !void {
         const item = &self.page.items[i];
         const preview = &self.previews[i];
@@ -454,6 +325,35 @@ fn prepare(request: *protocol.ActivityPage, session: []const u8, arguments: *con
     }
 }
 
+fn searchRequest(page: *const protocol.ActivityPage, query: @FieldType(protocol.ActivitySearch, "query")) protocol.ActivitySearch {
+    return .{
+        .session = page.session,
+        .query = query,
+        .kinds = page.kinds,
+        .limit = page.limit,
+        .before_position = if (page.position == 0) null else page.position,
+        .before_ordinal = page.ordinal,
+    };
+}
+
+fn writeSearchHeading(out: *std.Io.Writer, session: []const u8) !void {
+    try out.print("Session {s}, newest first: search matches.\n", .{session});
+}
+
+fn writeHits(out: *std.Io.Writer, match: *const protocol.ActivitySearchFacts.Match) !void {
+    for (match.hits[0..match.count]) |*hit| {
+        if (hit.part) |part| try out.print("part {d}: ", .{part});
+        try std.json.Stringify.value(hit.snippet.slice(), .{}, out);
+        try out.writeByte('\n');
+    }
+}
+
+fn searchContinuation(out: *std.Io.Writer, session: []const u8, arguments: *const core.ReadTranscript, facts: *const protocol.ActivitySearchFacts) !void {
+    if (facts.next) |next| {
+        try arguments.writeContinuation(out, session, next.position, next.ordinal);
+    } else try out.writeAll("Start of the Session.\n");
+}
+
 fn render(store: *storage.Store, arena: std.mem.Allocator, session: []const u8, arguments: *const core.ReadTranscript) ![]const u8 {
     const request = try arena.create(protocol.ActivityPage);
     try prepare(request, session, arguments);
@@ -470,27 +370,16 @@ fn render(store: *storage.Store, arena: std.mem.Allocator, session: []const u8, 
     }
     if (arguments.query) |query| {
         const search = try arena.create(protocol.ActivitySearch);
-        search.* = .{ .query = query, .kinds = arguments.kinds, .limit = arguments.limit };
-        try search.session.set(session);
-        if (arguments.before) |before| {
-            search.before_position = before.position;
-            search.before_ordinal = before.ordinal;
-        }
+        search.* = searchRequest(request, query);
         const facts = try arena.create(protocol.ActivitySearchFacts);
         try store.searchActivity(search, facts);
-        try out.print("Session {s}, newest first: search matches.\n", .{session});
+        try writeSearchHeading(out, session);
         for (facts.items[0..facts.count]) |*match| {
             const item = try findEntry(store, page, request, .{ .position = match.position, .ordinal = match.ordinal });
             try outline(store, arena, session, item, out);
-            for (match.hits[0..match.count]) |*hit| {
-                if (hit.part) |part| try out.print("part {d}: ", .{part});
-                try std.json.Stringify.value(hit.snippet.slice(), .{}, out);
-                try out.writeByte('\n');
-            }
+            try writeHits(out, match);
         }
-        if (facts.next) |next| {
-            try arguments.writeContinuation(out, session, next.position, next.ordinal);
-        } else try out.writeAll("Start of the Session.\n");
+        try searchContinuation(out, session, arguments, facts);
     } else if (arguments.full) |address| {
         const item = try findEntry(store, page, request, address);
         try full(store, arena, session, item, arguments.offset, out);
@@ -835,27 +724,109 @@ fn checkLaneTranscript(database: *storage.Store, caller: []const u8, args: []con
 }
 
 fn laneTranscript(database: *storage.Store, arena: std.mem.Allocator, caller: []const u8, arguments: core.ReadTranscript) ![]const u8 {
+    return laneTranscriptWithBudget(database, arena, caller, arguments, null);
+}
+
+fn laneTranscriptWithBudget(database: *storage.Store, arena: std.mem.Allocator, caller: []const u8, arguments: core.ReadTranscript, budget: ?usize) ![]const u8 {
     const snapshot = try arena.create(Reading);
     snapshot.* = .{ .arguments = arguments };
     const question = try snapshot.start(arena, caller);
-    var unit: storage.LaneUnit = .{ .lane = database.bindToRef(question.request.session.slice()) };
+    if (budget) |bytes| question.search.state.budget = bytes;
+    var unit: storage.LaneUnit = .{ .lane = database.bindToRef(snapshot.request.session.slice()) };
     var active: ?storage.ContentReader = null;
     defer if (active) |*reader| reader.close();
     var request: ?storage.LaneUnit.Request = .{ .transcript = question };
-    while (true) {
-        while (request) |next| {
-            try std.testing.expect(try unit.submit(next));
-            while (!unit.advance()) unit.awaitForTesting();
-            request = try snapshot.acceptRound(arena, unit.completion());
-        }
-        while (try snapshot.nextWindow()) |win| {
-            try std.testing.expect(try unit.submit(win.request(database, unit.lane, &active)));
-            while (!unit.advance()) {}
-            try unit.completion().arguments.result;
-        }
-        request = try snapshot.afterWindows(arena) orelse break;
+    while (request) |next| {
+        try std.testing.expect(try unit.submit(next));
+        while (!unit.advance()) unit.awaitForTesting();
+        request = try snapshot.acceptRound(arena, unit.completion());
+    }
+    while (snapshot.nextWindow()) |win| {
+        try std.testing.expect(try unit.submit(win.request(database, unit.lane, &active)));
+        while (!unit.advance()) unit.awaitForTesting();
+        try unit.completion().arguments.result;
     }
     return snapshot.finish(arena);
+}
+
+test "read_transcript query checks damage only through the last scanned entry" {
+    try storage.testing.forEachEngine(struct {
+        fn check(case: *storage.testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var database: storage.Store = undefined;
+            try storage.testing.testingStore(case, &database, &tmp, std.testing.io);
+            defer database.close() catch unreachable;
+            var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
+            defer memory.deinit();
+            const arena = memory.allocator();
+            const older = try storage.testingPublicProjection(&database, &tmp, &.{.{ .encoded = "lost answer", .decoded = "lost answer" }});
+            const session = older.session.slice();
+            try storage.testingSubmitMessage(&database, &tmp, "newer", "newer", session, "later match");
+            try storage.testing.exec(&database, "DELETE FROM conversation_entry WHERE entry_kind=3", .{});
+
+            var args: core.ReadTranscript = .{};
+            try std.testing.expect(try core.checkReadTranscript(arena, "{\"query\":\"later match\",\"limit\":1}", &args) == .accepted);
+            const expected = try render(&database, arena, session, &args);
+            try std.testing.expect(std.mem.indexOf(u8, expected, "\"later match\"") != null);
+            const first = try laneTranscript(&database, arena, session, args);
+            try std.testing.expectEqualStrings(expected, first);
+            const next = try transcriptContinuation(arena, first);
+            try std.testing.expectError(error.SessionDamaged, laneTranscript(&database, arena, session, next));
+            try std.testing.expect(!database.isFenced());
+        }
+    }.check);
+}
+
+fn transcriptContinuation(arena: std.mem.Allocator, page: []const u8) !core.ReadTranscript {
+    const more = "More: call read_transcript with ";
+    const start = (std.mem.lastIndexOf(u8, page, more) orelse return error.MissingContinuation) + more.len;
+    var args: core.ReadTranscript = .{};
+    try std.testing.expect(try core.checkReadTranscript(arena, page[start .. page.len - 2], &args) == .accepted);
+    return args;
+}
+
+test "read_transcript assistant search keeps the last cursor only for remaining history" {
+    try storage.testing.forEachEngine(struct {
+        fn check(case: *storage.testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var database: storage.Store = undefined;
+            try storage.testing.testingStore(case, &database, &tmp, std.testing.io);
+            defer database.close() catch unreachable;
+            var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
+            defer memory.deinit();
+            const arena = memory.allocator();
+            const earlier = "older match";
+            const older = try storage.testingPublicProjection(&database, &tmp, &.{.{ .encoded = earlier, .decoded = earlier }});
+            const session = older.session.slice();
+            const recent = "later match";
+            try storage.testing.answerTestTurn(&database, &tmp, session, "later", &.{.{ .encoded = recent, .decoded = recent }});
+
+            var args: core.ReadTranscript = .{};
+            try std.testing.expect(try core.checkReadTranscript(arena, "{\"query\":\"match\",\"kinds\":[\"assistant\"],\"limit\":1}", &args) == .accepted);
+            const first = try laneTranscript(&database, arena, session, args);
+            try std.testing.expect(std.mem.indexOf(u8, first, "\"later match\"") != null);
+            const next = try transcriptContinuation(arena, first);
+            const last = try laneTranscript(&database, arena, session, next);
+            try std.testing.expect(std.mem.endsWith(u8, last, "\"older match\"\nStart of the Session.\n"));
+
+            var absent = args;
+            try absent.query.?.set("absent");
+            const empty = try laneTranscriptWithBudget(&database, arena, session, absent, recent.len);
+            try std.testing.expect(std.mem.indexOf(u8, empty, " assistant ") == null);
+            const after_empty = try transcriptContinuation(arena, empty);
+            const end = try laneTranscriptWithBudget(&database, arena, session, after_empty, earlier.len);
+            try std.testing.expect(std.mem.endsWith(u8, end, "search matches.\nStart of the Session.\n"));
+
+            try storage.testing.exec(&database, "DELETE FROM conversation_entry WHERE session_ref=?1 AND session_position=?2 AND entry_kind=3", .{ session, older.position });
+            try std.testing.expectEqualStrings(first, try laneTranscript(&database, arena, session, args));
+            try std.testing.expectEqualStrings(empty, try laneTranscriptWithBudget(&database, arena, session, absent, recent.len));
+            try std.testing.expectError(error.SessionDamaged, laneTranscript(&database, arena, session, next));
+            try std.testing.expectError(error.SessionDamaged, laneTranscript(&database, arena, session, after_empty));
+            try std.testing.expect(!database.isFenced());
+        }
+    }.check);
 }
 
 test "read_transcript query spans a page and a content window" {
