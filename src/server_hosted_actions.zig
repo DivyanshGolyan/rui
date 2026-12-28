@@ -538,6 +538,28 @@ const TestHome = struct {
         try std.testing.expectEqualStrings(reminder, result.values.bytes[value.start..][0..value.length]);
     }
 
+    fn launch(home: *TestHome, result_allocator: std.mem.Allocator) !Runner {
+        home.unit.attach(home.wake.sender());
+        defer home.detach();
+        try home.admit(std.testing.allocator);
+        var output = home.results();
+        output.allocator = result_allocator;
+        while (!home.unit.idle() or try home.local.start(&home.unit, home.parts(), output, .now(io, .awake))) {
+            const completed = try home.finish(output);
+            if (completed != .hosted_check) continue;
+            const call: *Call = @fieldParentPtr("node", home.local.calls.first.?);
+            if (call.state == .launch) continue;
+            try std.testing.expect(home.local.contains(home.selected.action_id));
+            try home.admit(std.testing.allocator);
+            try std.testing.expect(home.unit.idle());
+            try std.testing.expectEqual(1, home.custody.occupied());
+            const attempt = call.runner.attempt();
+            try std.testing.expectError(error.DispatchPermitConsumed, home.custody.consumeLaunchAuthority(attempt.token, .{ .action = attempt.binding }, .now(io, .awake), null));
+            return call.runner;
+        }
+        return error.MissingLocalLaunch;
+    }
+
     fn timerLaunchTime(userdata: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
         if (clock != .awake) return io.vtable.now(userdata, clock);
         return .fromNanoseconds(timer_launch_ns);
@@ -873,25 +895,6 @@ const ImageTest = struct {
         if (bytes) |data| try home.tmp.dir.writeFile(io, .{ .sub_path = "image.png", .data = data });
     }
 
-    fn launch(home: *TestHome, allocator: std.mem.Allocator) !*Image {
-        home.unit.attach(home.wake.sender());
-        defer home.detach();
-        try home.admit(std.testing.allocator);
-        var output = home.results();
-        output.allocator = allocator;
-        while (!home.unit.idle() or try home.local.start(&home.unit, home.parts(), output, .now(io, .awake))) {
-            const completed = try home.finish(output);
-            if (completed != .hosted_check) continue;
-            const call: *Call = @fieldParentPtr("node", home.local.calls.first.?);
-            if (call.state == .launch) continue;
-            try std.testing.expect(home.local.contains(home.selected.action_id));
-            const image = call.runner.read_image;
-            try std.testing.expectError(error.DispatchPermitConsumed, home.custody.consumeLaunchAuthority(image.attempt.token, .{ .action = image.attempt.binding }, .now(io, .awake), null));
-            return image;
-        }
-        return error.MissingImageLaunch;
-    }
-
     fn expectReleased(home: *TestHome, baseline: u64) !void {
         try home.expectReleased();
         try std.testing.expectEqual(baseline, home.used.load(.acquire));
@@ -921,7 +924,7 @@ const ImageTest = struct {
             var home: TestHome = undefined;
             try open(&home, engine, bytes);
             defer home.close();
-            _ = try launch(&home, std.testing.allocator);
+            _ = try home.launch(std.testing.allocator);
             if (case == .snapshot) {
                 try home.tmp.dir.rename("image.png", home.tmp.dir, "original.png", io);
                 try home.tmp.dir.writeFile(io, .{ .sub_path = "image.png", .data = "replacement" });
@@ -970,10 +973,10 @@ const ImageTest = struct {
                 try file.setLength(io, (media.Limits{}).max_bytes + 1);
             }
             var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = 0 });
-            const image = try launch(&home, switch (case) {
+            const image = (try home.launch(switch (case) {
                 .missing, .empty, .oversized => failing.allocator(),
                 else => std.testing.allocator,
-            });
+            })).read_image;
             try std.testing.expect(!failing.has_induced_failure);
             var attempted = false;
             if (case == .source_io) image.file_source.io = .{ .userdata = &attempted, .vtable = &read_fault };
@@ -1005,7 +1008,7 @@ const ImageTest = struct {
                 .index_capacity => png.len + @import("input_parts.zig").Record.byte_length - 1,
                 else => multi_png.len + @import("input_parts.zig").Record.byte_length,
             };
-            const image = try launch(&home, std.testing.allocator);
+            const image = (try home.launch(std.testing.allocator)).read_image;
             if (multiple) {
                 home.unit.attach(home.wake.sender());
                 defer home.detach();
@@ -1043,7 +1046,7 @@ const ImageTest = struct {
             {
                 defer home.closeStore();
                 var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = 0 });
-                const image = try launch(&home, if (case == .result_allocation) failing.allocator() else std.testing.allocator);
+                const image = (try home.launch(if (case == .result_allocation) failing.allocator() else std.testing.allocator)).read_image;
                 var vtable = io.vtable.*;
                 switch (case) {
                     .result_allocation => try std.testing.expect(failing.has_induced_failure),
@@ -1119,4 +1122,520 @@ test "read_image recovers an unfinished attempt without reopening the source aft
 
 test "read_image on MySQL recovers an unfinished attempt without reopening the source after a fence or shutdown" {
     try onMysql(ImageTest.recovery);
+}
+
+const WatchTest = struct {
+    const io = std.testing.io;
+    const http = @import("http");
+    const poll = @import("test_poll");
+
+    const Github = struct {
+        arena: std.mem.Allocator,
+        pull_reads: u32 = 0,
+        check_reads: u32 = 0,
+        fn handle(peer: *http.testing.Peer, stream: *http.testing.Peer.Stream) void {
+            const self: *Github = @ptrCast(@alignCast(peer.options.context.?));
+            const path = stream.path.items;
+            const authorization = stream.authorization.items;
+            const login = if (std.mem.startsWith(u8, authorization, "Bearer token-")) authorization["Bearer token-".len..] else "";
+            const allocator = self.arena;
+            if (std.mem.eql(u8, path, "/user")) {
+                peer.respond(stream, 200, std.fmt.allocPrint(allocator, "{{\"login\":\"{s}\"}}", .{login}) catch unreachable);
+            } else if (std.mem.eql(u8, path, "/repos/org/repo/check-runs/18")) {
+                self.check_reads += 1;
+                if (self.check_reads >= 2 and self.check_reads <= 4) return peer.respond(stream, 503, "{}");
+                const completed = self.check_reads >= 7;
+                const status = if (completed) "completed" else if (self.check_reads == 1) "queued" else "in_progress";
+                peer.respond(stream, 200, std.json.Stringify.valueAlloc(allocator, .{
+                    .id = 18,
+                    .name = "tests",
+                    .status = status,
+                    .conclusion = if (completed) @as(?[]const u8, "success") else null,
+                    .head_sha = "1111111111111111111111111111111111111111",
+                    .html_url = null,
+                }, .{}) catch unreachable);
+            } else if (std.mem.eql(u8, path, "/repos/org/repo/check-runs/17")) {
+                peer.respond(stream, 200,
+                    \\{"id":17,"name":"tests","status":"completed","conclusion":"skipped","head_sha":"1111111111111111111111111111111111111111","html_url":null}
+                );
+            } else if (std.mem.eql(u8, path, "/repos/org/repo/pulls/42")) {
+                self.pull_reads += 1;
+                peer.respond(stream, 503, "{}");
+            } else peer.respond(stream, 404, "{}");
+        }
+    };
+
+    const Case = struct {
+        arguments: []const u8 = "{\"url\":\"https://github.com/org/repo/pull/42\",\"account\":\"alice\"}",
+        accounts: []const []const u8 = &.{"alice"},
+        gh: enum { installed, missing } = .installed,
+        discovery: enum { listed, exits, garbage } = .listed,
+        gh_blocks: bool = false,
+        scratch_limit: u64 = 1024 * 1024,
+        ending: enum { natural, stop, stop_while_binding, shutdown, stop_pending, shutdown_pending } = .natural,
+        background: bool = false,
+    };
+
+    const Finished = struct {
+        code: []const u8,
+        text: []const u8,
+        gh_calls: []const u8,
+        requests: usize,
+        check_reads: u32,
+        values: []const []const u8,
+    };
+
+    fn installGh(dir: std.Io.Dir, arena: std.mem.Allocator, case: Case) !void {
+        try dir.createDir(io, "bin", .default_dir);
+        try dir.createDir(io, "empty", .default_dir);
+        var accounts_file: std.ArrayList(u8) = .empty;
+        for (case.accounts) |name| try accounts_file.print(arena, "{s}\n", .{name});
+        try dir.writeFile(io, .{ .sub_path = "bin/accounts", .data = accounts_file.items });
+        try dir.writeFile(io, .{ .sub_path = "bin/gh", .flags = .{ .permissions = .fromMode(0o700) }, .data =
+            \\#!/bin/sh
+            \\dir=$(dirname "$0")
+            \\echo "$*" >> "$dir/calls.log"
+            \\[ -e "$dir/blocks" ] && exec sleep 30
+            \\if [ "$1 $2" = "auth status" ]; then
+            \\  [ -e "$dir/status-exits" ] && exit 1
+            \\  [ -e "$dir/status-garbage" ] && { echo 'not json'; exit 0; }
+            \\  printf '{"hosts":{"github.com":['
+            \\  separator=''
+            \\  while IFS=: read -r name state; do printf '%s{"login":"%s","state":"%s"}' "$separator" "$name" "${state:-success}"; separator=','; done < "$dir/accounts"
+            \\  printf ']}}\n'
+            \\elif [ "$1 $2" = "auth token" ]; then
+            \\  cut -d: -f1 "$dir/accounts" | grep -qx "$6" || exit 1
+            \\  printf 'token-%s\n' "$6"
+            \\else
+            \\  exit 2
+            \\fi
+        });
+        switch (case.discovery) {
+            .listed => {},
+            .exits => try dir.writeFile(io, .{ .sub_path = "bin/status-exits", .data = "" }),
+            .garbage => try dir.writeFile(io, .{ .sub_path = "bin/status-garbage", .data = "" }),
+        }
+        if (case.gh_blocks) try dir.writeFile(io, .{ .sub_path = "bin/blocks", .data = "" });
+    }
+
+    const Driver = struct {
+        home: *TestHome,
+        peer: *http.testing.Peer,
+        github: *Github,
+        case: Case,
+        receipts: usize = 0,
+
+        fn ready(self: *Driver) !bool {
+            try self.peer.pump();
+            switch (self.case.ending) {
+                .natural => unreachable,
+                .stop, .shutdown => return self.github.pull_reads >= 2,
+                .stop_while_binding => {
+                    self.home.tmp.dir.access(io, "bin/calls.log", .{}) catch |err| return if (err == error.FileNotFound) false else err;
+                    return true;
+                },
+                .stop_pending, .shutdown_pending => {
+                    const call: *Call = @fieldParentPtr("node", self.home.local.calls.first.?);
+                    return call.runner.github_pr_watch.loan.pending();
+                },
+            }
+        }
+
+        fn progress(self: *Driver) !bool {
+            try self.peer.pump();
+            const home = self.home;
+            if (!try home.local.start(&home.unit, home.parts(), home.results(), .now(io, .awake))) return false;
+            if (home.unit.idle()) return false;
+            const completed = try home.finish(home.results());
+            if (completed == .publish) switch (try completed.publish) {
+                .accepted => |receipt| {
+                    self.receipts += 1;
+                    try std.testing.expectEqual(home.selected.action_id, receipt.action_id);
+                    try std.testing.expectEqual(self.receipts, receipt.ordinal);
+                    try std.testing.expectEqual(self.case.background, receipt.admission_id != null);
+                    try std.testing.expect(!receipt.replayed);
+                },
+                .refused => |reason| try std.testing.expect(self.case.ending == .stop_pending and reason == .stopped),
+            };
+            return !home.local.any();
+        }
+
+        fn drive(self: *Driver) !void {
+            const home = self.home;
+            _ = try home.launch(std.testing.allocator);
+            if (self.case.background) try home.background();
+            const deadline = poll.after(io, .fromSeconds(20));
+            if (self.case.ending != .natural) try poll.waitUntil(io, deadline, self, ready);
+            if (self.case.ending == .stop_pending or self.case.ending == .shutdown_pending) {
+                try std.testing.expect((try home.advance(0)).? == .delivered);
+                self.receipts += 1;
+                try poll.waitUntil(io, deadline, self, ready);
+                try std.testing.expect(home.used.load(.acquire) != 0);
+            }
+            switch (self.case.ending) {
+                .natural => {},
+                .stop, .stop_while_binding, .stop_pending => {
+                    var stop = try store.testingCompleteSessionStop("watch-stop", home.session.slice());
+                    try std.testing.expect(home.storage.stopSession(&stop, .{}) == .accepted);
+                },
+                .shutdown, .shutdown_pending => return home.shutdown(),
+            }
+            home.unit.attach(home.wake.sender());
+            defer home.detach();
+            try poll.waitUntil(io, deadline, self, progress);
+        }
+    };
+
+    fn run(engine: *const store.testing.Case, arena: std.mem.Allocator, case: Case) !Finished {
+        if (!@import("os").supported) return error.SkipZigTest;
+        var environment: std.process.Environ.Map = .init(std.testing.allocator);
+        defer environment.deinit();
+        var github: Github = .{ .arena = arena };
+        var peer = try http.testing.Peer.start(std.testing.allocator, .{ .context = &github, .on_request = Github.handle });
+        defer peer.stop();
+        var home: TestHome = undefined;
+        try home.open(engine, "watch_github", case.arguments);
+        defer home.tmp.cleanup();
+        var driver: Driver = .{ .home = &home, .peer = peer, .github = &github, .case = case };
+        var read: TestHome.Read = undefined;
+        {
+            defer home.closeStore();
+            const root = home.queue.scratch_path;
+            try installGh(home.tmp.dir, arena, case);
+            try environment.put("PATH", "/usr/bin:/bin");
+            try environment.put("HOME", root);
+            const origin = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}", .{peer.port});
+            home.hosted = .init(&environment, origin);
+            home.hosted.watches.gh = try std.fmt.allocPrint(arena, "{s}/{s}/gh", .{ root, if (case.gh == .installed) "bin" else "empty" });
+            home.queue.budget.limit = case.scratch_limit;
+            try driver.drive();
+            try home.expectReleased();
+            try std.testing.expectEqual(0, home.used.load(.acquire));
+            try std.testing.expectEqual(0, home.queue.occupied());
+            try home.read(0, &read);
+            try std.testing.expectEqual(1, try store.testing.queryU64(&home.storage, "SELECT attempt_ordinal FROM action_operation WHERE action_id=?1", .{home.selected.action_id}));
+            try std.testing.expect(try home.storage.nextCoreWork(.fromFree(1, true)) == null);
+        }
+        if (case.ending == .shutdown or case.ending == .shutdown_pending) {
+            try std.testing.expectEqual(.attempted, read.status.pending);
+            try store.testing.testingStoreLanes(engine, &home.storage, &home.tmp, io);
+            defer home.storage.close() catch unreachable;
+            try std.testing.expect(try home.storage.recoverOneUncertainAction(.empty()));
+            try home.read(0, &read);
+            try std.testing.expectEqualStrings("indeterminate", read.status.resolved.resolution.code.slice());
+            try std.testing.expect(try home.storage.nextCoreWork(.fromFree(1, true)) == null);
+        }
+        try std.testing.expect(read.status == .resolved and !read.status.resolved.window.more);
+        try std.testing.expect(!read.values.more);
+        try std.testing.expectEqual(driver.receipts, read.values.count);
+        const values = try arena.alloc([]const u8, read.values.count);
+        for (values, read.values.items[0..read.values.count], 1..) |*text, value, ordinal| {
+            var key: [32]u8 = undefined;
+            try std.testing.expectEqualStrings(try std.fmt.bufPrint(&key, "change-{d}", .{ordinal}), value.key.slice());
+            text.* = try arena.dupe(u8, read.values.bytes[value.start..][0..value.length]);
+        }
+        const gh_calls: []const u8 = home.tmp.dir.readFileAlloc(io, "bin/calls.log", arena, .limited(4096)) catch |err| if (err == error.FileNotFound) "" else return err;
+        for (peer.streams.items) |stream| try std.testing.expectEqualStrings("Bearer token-alice", stream.authorization.items);
+        return .{
+            .code = try arena.dupe(u8, read.status.resolved.resolution.code.slice()),
+            .text = try arena.dupe(u8, read.status.resolved.window.text.slice()),
+            .gh_calls = gh_calls,
+            .requests = peer.streams.items.len,
+            .check_reads = github.check_reads,
+            .values = values,
+        };
+    }
+
+    fn expectJson(allocator: std.mem.Allocator, text: []const u8) !std.json.Parsed(std.json.Value) {
+        return std.json.parseFromSlice(std.json.Value, allocator, text, .{});
+    }
+
+    fn expectOutcome(finished: Finished, code: []const u8, outcome: []const u8) !std.json.Parsed(std.json.Value) {
+        try std.testing.expectEqualStrings(code, finished.code);
+        const parsed = try expectJson(std.testing.allocator, finished.text);
+        errdefer parsed.deinit();
+        try std.testing.expectEqualStrings(outcome, parsed.value.object.get("outcome").?.string);
+        return parsed;
+    }
+
+    const check_run =
+        \\{"url":"https://github.com/org/repo/runs/18","account":"alice","timeout_ms":10000}
+    ;
+
+    fn accounts(engine: *const store.testing.Case) !void {
+        var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const without_account = "{\"url\":\"https://github.com/org/repo/pull/42\"}";
+
+        const several = try run(engine, arena, .{ .arguments = without_account, .accounts = &.{ "bob", "alice" } });
+        const several_parsed = try expectOutcome(several, "succeeded", "account_required");
+        defer several_parsed.deinit();
+        const names = several_parsed.value.object.get("usernames").?.array.items;
+        try std.testing.expectEqual(@as(usize, 2), names.len);
+        try std.testing.expectEqualStrings("alice", names[0].string);
+        try std.testing.expectEqualStrings("bob", names[1].string);
+        try std.testing.expectEqual(@as(usize, 0), several.requests);
+        try std.testing.expectEqualStrings("auth status --hostname github.com --json hosts --no-refresh\n", several.gh_calls);
+
+        const none = try run(engine, arena, .{ .arguments = without_account, .accounts = &.{} });
+        const none_parsed = try expectOutcome(none, "succeeded", "auth_required");
+        defer none_parsed.deinit();
+        try std.testing.expectEqual(@as(usize, 0), none.requests);
+
+        const unavailable = try run(engine, arena, .{ .arguments = "{\"url\":\"https://github.com/org/repo/pull/42\",\"account\":\"carol\"}", .accounts = &.{ "alice", "bob" } });
+        const unavailable_parsed = try expectOutcome(unavailable, "failed", "account_unavailable");
+        defer unavailable_parsed.deinit();
+        try std.testing.expectEqualStrings("auth token --hostname github.com --user carol --no-refresh\n", unavailable.gh_calls);
+        try std.testing.expectEqual(@as(usize, 0), unavailable.requests);
+
+        const missing = try run(engine, arena, .{ .gh = .missing });
+        const missing_parsed = try expectOutcome(missing, "failed", "gh_unavailable");
+        defer missing_parsed.deinit();
+        const missing_discovery = try run(engine, arena, .{ .arguments = without_account, .gh = .missing });
+        const missing_discovery_parsed = try expectOutcome(missing_discovery, "failed", "gh_unavailable");
+        defer missing_discovery_parsed.deinit();
+    }
+
+    fn stopPolling(engine: *const store.testing.Case) !void {
+        var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const finished = try run(engine, arena, .{ .ending = .stop });
+        try std.testing.expectEqualStrings("cancelled", finished.code);
+        try std.testing.expectEqualStrings("Stopped before this GitHub watch completed.", finished.text);
+    }
+
+    fn shutdownPolling(engine: *const store.testing.Case) !void {
+        var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const finished = try run(engine, arena, .{ .ending = .shutdown });
+        try std.testing.expectEqualStrings("indeterminate", finished.code);
+        try std.testing.expectEqual(0, finished.values.len);
+    }
+
+    fn failedDiscovery(engine: *const store.testing.Case) !void {
+        var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const without_account = "{\"url\":\"https://github.com/org/repo/pull/42\"}";
+
+        for ([_]@FieldType(Case, "discovery"){ .exits, .garbage }) |discovery| {
+            const failed = try run(engine, arena, .{ .arguments = without_account, .discovery = discovery });
+            const parsed = try expectOutcome(failed, "failed", "account_discovery_failed");
+            defer parsed.deinit();
+            try std.testing.expectEqualStrings("{\"outcome\":\"account_discovery_failed\"}", failed.text);
+            try std.testing.expectEqual(@as(usize, 0), failed.requests);
+        }
+        const signed_out = try run(engine, arena, .{ .arguments = without_account, .accounts = &.{"alice:error"} });
+        const signed_out_parsed = try expectOutcome(signed_out, "succeeded", "auth_required");
+        defer signed_out_parsed.deinit();
+        try std.testing.expectEqual(@as(usize, 0), signed_out.requests);
+    }
+
+    fn stopBinding(engine: *const store.testing.Case) !void {
+        var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        for ([_][]const u8{ "{\"url\":\"https://github.com/org/repo/pull/42\",\"account\":\"alice\"}", "{\"url\":\"https://github.com/org/repo/pull/42\"}" }) |arguments| {
+            const finished = try run(engine, arena, .{ .arguments = arguments, .gh_blocks = true, .ending = .stop_while_binding });
+            try std.testing.expectEqualStrings("cancelled", finished.code);
+            try std.testing.expectEqualStrings("Stopped before this GitHub watch completed.", finished.text);
+            try std.testing.expectEqual(@as(usize, 0), finished.requests);
+        }
+    }
+
+    fn describe(engine: *const store.testing.Case) !void {
+        var memory = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer memory.deinit();
+        const result = try run(engine, memory.allocator(), .{ .gh = .missing, .arguments = "{\"describe\":{\"event\":\"check_run\"}}" });
+        try std.testing.expectEqualStrings("succeeded", result.code);
+        try std.testing.expectEqual(0, result.requests);
+        try std.testing.expectEqualStrings("", result.gh_calls);
+        const parsed = try expectJson(std.testing.allocator, result.text);
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("check_run", parsed.value.object.get("event").?.string);
+    }
+
+    fn terminalCheck(engine: *const store.testing.Case) !void {
+        var memory = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer memory.deinit();
+        const result = try run(engine, memory.allocator(), .{ .arguments =
+            \\{"url":"https://github.com/org/repo/runs/17","account":"alice","only":[{"event":"check_run","match":{"check_run":{"conclusion":"failure"}}}],"timeout_ms":3000}
+        });
+        const parsed = try expectOutcome(result, "succeeded", "completed");
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("target_terminal", parsed.value.object.get("reason").?.string);
+        try std.testing.expectEqualStrings("skipped", parsed.value.object.get("check_run").?.object.get("conclusion").?.string);
+        try std.testing.expectEqual(0, result.values.len);
+    }
+
+    fn timeout(engine: *const store.testing.Case) !void {
+        for ([_][]const u8{
+            \\{"url":"https://github.com/org/repo/issues/42","timeout_ms":200}
+            ,
+            \\{"url":"https://github.com/org/repo/issues/42","account":"alice","timeout_ms":200}
+            ,
+        }) |args| {
+            var memory = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer memory.deinit();
+            const result = try run(engine, memory.allocator(), .{ .gh_blocks = true, .arguments = args });
+            const parsed = try expectOutcome(result, "timed_out", "timed_out");
+            defer parsed.deinit();
+            try std.testing.expectEqual(0, result.requests);
+        }
+    }
+
+    fn outage(engine: *const store.testing.Case) !void {
+        var memory = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer memory.deinit();
+        const result = try run(engine, memory.allocator(), .{ .background = true, .arguments = check_run });
+        try std.testing.expectEqualStrings("auth token --hostname github.com --user alice --no-refresh\n", result.gh_calls);
+        const parsed = try expectOutcome(result, "succeeded", "completed");
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("success", parsed.value.object.get("check_run").?.object.get("conclusion").?.string);
+        try std.testing.expectEqual(7, result.check_reads);
+        try std.testing.expectEqual(3, result.values.len);
+        for (result.values, [_][]const u8{ "watch.degraded", "check_run", "watch.recovered" }) |value, expected| {
+            const item = try expectJson(std.testing.allocator, value);
+            defer item.deinit();
+            try std.testing.expectEqualStrings(expected, item.value.object.get("event").?.string);
+        }
+    }
+
+    fn exhaustion(engine: *const store.testing.Case) !void {
+        var memory = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer memory.deinit();
+        const result = try run(engine, memory.allocator(), .{ .scratch_limit = 1, .background = true, .arguments = check_run });
+        const parsed = try expectOutcome(result, "failed", "resource_exhausted");
+        defer parsed.deinit();
+        try std.testing.expectEqual(0, result.values.len);
+    }
+
+    fn held(engine: *const store.testing.Case) !void {
+        var memory = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer memory.deinit();
+        const result = try run(engine, memory.allocator(), .{ .arguments = check_run });
+        try std.testing.expectEqualStrings("succeeded", result.code);
+        try std.testing.expectEqual(4, result.check_reads);
+        try std.testing.expectEqual(1, result.values.len);
+        try std.testing.expectEqualStrings(result.values[0], result.text);
+        const notice = try expectJson(std.testing.allocator, result.text);
+        defer notice.deinit();
+        try std.testing.expectEqualStrings("watch.degraded", notice.value.object.get("event").?.string);
+    }
+
+    fn interruptedPublication(engine: *const store.testing.Case) !void {
+        for ([_]@FieldType(Case, "ending"){ .stop_pending, .shutdown_pending }) |ending| {
+            var memory = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer memory.deinit();
+            const result = try run(engine, memory.allocator(), .{ .arguments = check_run, .background = true, .ending = ending });
+            if (ending == .stop_pending) {
+                try std.testing.expectEqualStrings("cancelled", result.code);
+                try std.testing.expectEqualStrings("Stopped before this GitHub watch completed.", result.text);
+            } else try std.testing.expectEqualStrings("indeterminate", result.code);
+            try std.testing.expectEqual(5, result.check_reads);
+            try std.testing.expectEqual(1, result.values.len);
+            const notice = try expectJson(std.testing.allocator, result.values[0]);
+            defer notice.deinit();
+            try std.testing.expectEqualStrings("watch.degraded", notice.value.object.get("event").?.string);
+        }
+    }
+};
+
+test "PRW-67 the account is bound when the watch starts and never replaced" {
+    try WatchTest.accounts(&.{ .engine = .sqlite });
+}
+
+test "PRW-67 the account is bound when the watch starts and never replaced on MySQL" {
+    try onMysql(WatchTest.accounts);
+}
+
+test "PRW-70 a Stop cancels the watch and settles it cancelled" {
+    try WatchTest.stopPolling(&.{ .engine = .sqlite });
+}
+
+test "PRW-70 a Stop cancels the watch and settles it cancelled on MySQL" {
+    try onMysql(WatchTest.stopPolling);
+}
+
+test "PRW-71 a Host that stops mid-watch releases custody and leaves the Action to recovery" {
+    try WatchTest.shutdownPolling(&.{ .engine = .sqlite });
+}
+
+test "PRW-71 a Host that stops mid-watch releases custody and leaves the Action to recovery on MySQL" {
+    try onMysql(WatchTest.shutdownPolling);
+}
+
+test "PRW-79 an account that cannot be listed or is not signed in ends the watch before any request" {
+    try WatchTest.failedDiscovery(&.{ .engine = .sqlite });
+}
+
+test "PRW-79 an account that cannot be listed or is not signed in ends the watch before any request on MySQL" {
+    try onMysql(WatchTest.failedDiscovery);
+}
+
+test "PRW-80 a Stop while the account is still being bound settles the watch cancelled" {
+    try WatchTest.stopBinding(&.{ .engine = .sqlite });
+}
+
+test "PRW-80 a Stop while the account is still being bound settles the watch cancelled on MySQL" {
+    try onMysql(WatchTest.stopBinding);
+}
+
+test "GitHub Action describes supported events before account lookup" {
+    try WatchTest.describe(&.{ .engine = .sqlite });
+}
+
+test "GitHub Action describes supported events before account lookup on MySQL" {
+    try onMysql(WatchTest.describe);
+}
+
+test "GitHub Action resolves an already completed check even if skipped is excluded" {
+    try WatchTest.terminalCheck(&.{ .engine = .sqlite });
+}
+
+test "GitHub Action resolves an already completed check even if skipped is excluded on MySQL" {
+    try onMysql(WatchTest.terminalCheck);
+}
+
+test "GitHub Action timeout covers discovery and credential binding" {
+    try WatchTest.timeout(&.{ .engine = .sqlite });
+}
+
+test "GitHub Action timeout covers discovery and credential binding on MySQL" {
+    try onMysql(WatchTest.timeout);
+}
+
+test "GitHub Action retries a partial outage, emits one change and resolves once" {
+    try WatchTest.outage(&.{ .engine = .sqlite });
+}
+
+test "GitHub Action retries a partial outage, emits one change and resolves once on MySQL" {
+    try onMysql(WatchTest.outage);
+}
+
+test "GitHub Action releases scratch after a refused baseline without publication" {
+    try WatchTest.exhaustion(&.{ .engine = .sqlite });
+}
+
+test "GitHub Action releases scratch after a refused baseline without publication on MySQL" {
+    try onMysql(WatchTest.exhaustion);
+}
+
+test "GitHub Action resolves the first held change in the foreground" {
+    try WatchTest.held(&.{ .engine = .sqlite });
+}
+
+test "GitHub Action resolves the first held change in the foreground on MySQL" {
+    try onMysql(WatchTest.held);
+}
+
+test "GitHub Action keeps the delivered change when Stop or shutdown interrupts the next receipt" {
+    try WatchTest.interruptedPublication(&.{ .engine = .sqlite });
+}
+
+test "GitHub Action keeps the delivered change when Stop or shutdown interrupts the next receipt on MySQL" {
+    try onMysql(WatchTest.interruptedPublication);
 }
