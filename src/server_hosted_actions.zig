@@ -14,7 +14,6 @@ pub const HostedActions = struct {
     mcp_tools: McpToolCalls = .{},
     images: server_read_image.Calls = .{},
     watches: server_github_pr_watch.Calls = .{},
-    timers: server_timer.Calls = .{},
 
     const kinds = std.enums.values(std.meta.FieldEnum(HostedActions));
 
@@ -45,7 +44,6 @@ pub const HostedActions = struct {
                 .mcp_tools => _ = self.mcp_tools.service(true),
                 .images => self.images.shutdown(results),
                 .watches => self.watches.shutdown(results),
-                .timers => self.timers.shutdown(results.allocator),
             }
         }
     }
@@ -58,7 +56,6 @@ test "every kind keeps the Host busy" {
     var job: std.meta.Child(std.meta.Child(@TypeOf(hosted.mcp_tools.first))) = undefined;
     var image: [1]std.meta.Child(@TypeOf(hosted.images.tracked.entries.items)) = undefined;
     var watch: [1]std.meta.Child(@TypeOf(hosted.watches.tracked.entries.items)) = undefined;
-    var timer: [1]std.meta.Child(@TypeOf(hosted.timers.tracked.entries.items)) = undefined;
     for (std.enums.values(std.meta.FieldEnum(HostedActions))) |kind| {
         hosted = .{};
         switch (kind) {
@@ -66,7 +63,6 @@ test "every kind keeps the Host busy" {
             .mcp_tools => hosted.mcp_tools.first = &job,
             .images => hosted.images.tracked.entries.items = &image,
             .watches => hosted.watches.tracked.entries.items = &watch,
-            .timers => hosted.timers.tracked.entries.items = &timer,
         }
         try std.testing.expect(hosted.any());
     }
@@ -238,7 +234,7 @@ pub const Local = struct {
         defer if (!started) allocator.destroy(active);
         active.* = switch (kind) {
             .read_image, .github_pr_watch => .{ .store = parts.store },
-            .timer => .{ .attempt = undefined, .controls_seen = undefined, .sender = undefined, .message = undefined },
+            .timer => .{ .attempt = undefined, .sender = undefined, .message = undefined },
             else => unreachable,
         };
         const timeout = switch (kind) {
@@ -388,141 +384,432 @@ pub const Local = struct {
     }
 };
 
-test "hosted home proves timer publications and image and watch results before returning custody" {
+const TestHome = struct {
     const testing = store.testing;
     const io = std.testing.io;
+    const allocator = std.testing.allocator;
     const execution = @import("execution.zig");
     const retention = @import("output_retention.zig");
-    const poll = @import("test_poll");
     const Wake = @import("DispatchWake.zig");
-    const Case = struct { tool: []const u8, arguments: []const u8, code: []const u8, stop: bool = false };
-    for ([_]Case{
-        .{ .tool = "timer", .arguments = "{\"interval_minutes\":1,\"message\":\"tick\"}", .code = "timed_out" },
-        .{ .tool = "timer", .arguments = "{\"interval_minutes\":1,\"message\":\"tick\"}", .code = "cancelled", .stop = true },
-        .{ .tool = "read_image", .arguments = "{\"path\":\"pixel.png\"}", .code = "succeeded" },
-        .{ .tool = "read_image", .arguments = "{\"path\":\"missing.png\"}", .code = "failed" },
-        .{ .tool = "watch_github", .arguments = "{\"describe\":{\"event\":\"check_run\"}}", .code = "succeeded" },
-    }) |case| {
-        var tmp = std.testing.tmpDir(.{});
-        defer tmp.cleanup();
-        var storage: store.Store = undefined;
-        testing.openMysql(&storage, &tmp, io, .{ .lanes = store.compiled_lanes }) catch |err| switch (err) {
-            error.MysqlRequired => return error.SkipZigTest,
-            else => return err,
-        };
-        defer storage.close() catch unreachable;
-        var root_buffer: [@import("workspace_path.zig").max_bytes]u8 = undefined;
-        const root = root_buffer[0..try tmp.dir.realPath(io, &root_buffer)];
-        try tmp.dir.writeFile(io, .{ .sub_path = "pixel.png", .data = @embedFile("codecs/fixtures/image-input/pixel.png") });
+    const Read = @import("action_read.zig").Read;
+    const reminder = "Check café.";
+    const timer_arguments = "{\"interval_minutes\":1,\"message\":\"" ++ reminder ++ "\"}";
+
+    tmp: std.testing.TmpDir,
+    storage: store.Store,
+    session: @FieldType(Read, "session"),
+    selected: store.ReadyAction,
+    lifecycle: Lifecycle,
+    probes: @import("server_host.zig").Probes,
+    records: [1]execution.CustodyRecord,
+    custody: execution.CustodyPool,
+    root_buffer: [@import("workspace_path.zig").max_bytes]u8,
+    used: std.atomic.Value(u64),
+    entries: [2]retention.Entry,
+    queue: retention.Queue,
+    hosted: HostedActions,
+    local: Local,
+    wake: Wake,
+    unit: store.LaneUnit,
+
+    fn open(self: *TestHome, engine: *const testing.Case, tool: []const u8, arguments: []const u8) !void {
+        self.tmp = std.testing.tmpDir(.{});
+        errdefer self.tmp.cleanup();
+        try testing.testingStoreLanes(engine, &self.storage, &self.tmp, io);
+        errdefer self.storage.close() catch unreachable;
+        const root = self.root_buffer[0..try self.tmp.dir.realPath(io, &self.root_buffer)];
         var config = try testing.completeConfiguration("config", "", root, "gpt-6.2-sol");
-        config.configuration.tools = try .of(&.{case.tool});
+        config.configuration.tools = try .of(&.{tool});
         config.configuration.permission_mode.state = .value;
         try config.configuration.permission_mode.value.set("bypass");
-        const session = (try storage.configure(&config, .{})).accepted.session;
-        try testing.submitTestMessage(&storage, &tmp, "message", "input", session.slice(), "Run the tool.");
-        const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-        var encoded: std.ArrayList(u8) = .empty;
-        defer encoded.deinit(std.testing.allocator);
-        for (case.arguments) |byte| {
-            if (byte == '"') try encoded.append(std.testing.allocator, '\\');
-            try encoded.append(std.testing.allocator, byte);
-        }
-        try store.settleCallsForTesting(&storage, &tmp, model, "call", &.{.{
+        self.session = (try self.storage.configure(&config, .{})).accepted.session;
+        try testing.submitTestMessage(&self.storage, &self.tmp, "message", "input", self.session.slice(), "Run the tool.");
+        const model = (try self.storage.admitNextModelAttempt(.{})).?.permit.binding;
+        const encoded = try std.json.Stringify.valueAlloc(allocator, arguments, .{});
+        defer allocator.free(encoded);
+        try store.settleCallsForTesting(&self.storage, &self.tmp, model, "call", &.{.{
             .item_id = "item",
-            .name = case.tool,
+            .name = tool,
             .encoded_call_id = "call",
             .decoded_call_id = "call",
-            .encoded_arguments = encoded.items,
-            .decoded_arguments = case.arguments,
+            .encoded_arguments = encoded[1 .. encoded.len - 1],
+            .decoded_arguments = arguments,
         }});
-        const work = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?;
-        var lifecycle: Lifecycle = .init(io, undefined, false, null, null);
-        var probes: @import("server_host.zig").Probes = .{};
-        var records: [1]execution.CustodyRecord = @splat(.{});
-        var custody: execution.CustodyPool = .initialize(&records);
-        const parts: action_attempt.Parts = .{ .store = &storage, .lifecycle = &lifecycle, .probes = &probes, .custody = &custody, .background_after_ms = null };
-        var used: std.atomic.Value(u64) = .init(0);
-        var entries: [2]retention.Entry = @splat(.{});
-        var queue = retention.Queue.initialize(io, root, .{ .used = &used, .limit = 1024 * 1024 }, &entries);
-        defer queue.cleanupAll();
-        const results: tool_result.Results = .{ .io = io, .allocator = std.testing.allocator, .retention = &queue };
-        var hosted: HostedActions = .{};
-        var local: Local = .{};
-        defer {
-            _ = lifecycle.advance(.stopping);
-            local.shutdown(parts, results);
+        self.selected = switch ((try self.storage.nextCoreWork(.fromFree(1, true))).?) {
+            .timer, .read_image, .github_pr_watch => |selected| selected,
+            else => return error.UnexpectedTool,
+        };
+        self.wake = try Wake.init();
+        self.unit.init(self.storage.bindTo(&model.session));
+        self.lifecycle = .init(io, undefined, false, null, self.storage.launchGate());
+        self.probes = .{};
+        self.records = @splat(.{});
+        self.custody = .initialize(&self.records);
+        self.used = .init(0);
+        self.entries = @splat(.{});
+        self.queue = retention.Queue.initialize(io, root, .{ .used = &self.used, .limit = 1024 * 1024 }, &self.entries);
+        self.hosted = .{};
+        self.local = .{};
+    }
+
+    fn parts(self: *TestHome) action_attempt.Parts {
+        return .{ .store = &self.storage, .lifecycle = &self.lifecycle, .probes = &self.probes, .custody = &self.custody, .background_after_ms = null };
+    }
+
+    fn results(self: *TestHome) tool_result.Results {
+        return .{ .io = io, .allocator = allocator, .retention = &self.queue };
+    }
+
+    fn shutdown(self: *TestHome) void {
+        _ = self.lifecycle.advance(.stopping);
+        self.local.shutdown(self.parts(), self.results());
+        std.debug.assert(!self.local.any() and self.custody.occupied() == 0);
+    }
+
+    fn closeStore(self: *TestHome) void {
+        self.shutdown();
+        self.wake.deinit();
+        self.queue.cleanupAll();
+        self.storage.close() catch unreachable;
+    }
+
+    fn close(self: *TestHome) void {
+        self.closeStore();
+        self.tmp.cleanup();
+    }
+
+    fn expectReleased(self: *TestHome) !void {
+        try std.testing.expect(!self.local.any());
+        try std.testing.expectEqual(0, self.custody.occupied());
+    }
+
+    fn admit(self: *TestHome, alloc: std.mem.Allocator) !void {
+        var output = self.results();
+        output.allocator = alloc;
+        switch (self.selected.runner) {
+            inline .timer, .read_image, .github_pr_watch => |runner| try self.local.admit(@field(std.meta.Tag(store.CoreWork), @tagName(runner)), self.parts(), output, self.selected, &self.unit, &self.hosted),
+            else => unreachable,
         }
-        var id: u64 = undefined;
-        var wake = try Wake.init();
-        defer wake.deinit();
-        var unit: store.LaneUnit = .{ .lane = storage.bindTo(&model.session) };
-        {
-            var held: store.LaneUnit = undefined;
-            if (store.compiled_lanes > 1) {
-                held = .{ .lane = &storage.lanes()[(unit.lane.index + 1) % store.compiled_lanes] };
-                held.attach(wake.sender());
-                _ = try held.submit(.{ .survey = .{ .paused = false, .capacity = .fromFree(1, true) } });
-            }
-            defer if (store.compiled_lanes > 1) {
-                while (!held.advance()) held.awaitForTesting();
-                held.stop();
-                held.detach();
-            };
-            unit.attach(wake.sender());
-            defer {
-                unit.stop();
-                unit.detach();
-            }
-            id = switch (work) {
-                inline .timer, .read_image, .github_pr_watch => |selected, kind| blk: {
-                    const occupied = custody.reserve().?;
-                    try local.admit(kind, parts, results, selected, &unit, &hosted);
-                    try std.testing.expect(unit.idle() and local.calls.first == null);
-                    try custody.releaseUnused(occupied);
-                    try local.admit(kind, parts, results, selected, &unit, &hosted);
-                    break :blk selected.action_id;
-                },
-                else => return error.UnexpectedTool,
-            };
-            const deadline = poll.after(io, .fromSeconds(10));
-            var published = false;
-            while (local.calls.first != null) {
-                if (deadline.durationFromNow(io).raw.nanoseconds <= 0) return error.Timeout;
-                const now = poll.after(io, .fromSeconds(if (published) 90000 else 62));
-                if (unit.idle() and !try local.start(&unit, parts, results, now)) {
-                    std.Thread.yield() catch {};
-                    continue;
-                }
-                if (unit.idle()) continue;
-                while (!unit.advance()) {
-                    wake.reset();
-                    if (!unit.ready()) store.Store.awaitDispatch(&.{unit.lane}, wake.waitUntil(Wake.afterMs(100)));
-                }
-                const completed = unit.completion();
-                if (completed == .publish) published = true;
-                try std.testing.expectEqual(1, custody.occupied());
-                try local.finish(&unit, &completed, parts, results, &hosted, false);
-                if (case.stop and completed == .arguments) {
-                    const call: *Call = @fieldParentPtr("node", local.calls.first.?);
-                    try std.testing.expectEqual(action_attempt.Revoked.settling, try local.revoke(parts, results, call.runner.attempt().binding, true));
-                }
-                try std.testing.expectEqual(completed != .action, local.contains(id));
-            }
-            if (store.compiled_lanes > 1) try std.testing.expect(!held.idle());
-            try std.testing.expectEqual(work == .timer and !case.stop, published);
-            try std.testing.expectEqual(0, custody.occupied());
-        }
-        var read: @import("action_read.zig").Read = undefined;
-        try storage.readAction(&.{ .session = session, .action_id = id, .after = 0 }, &read);
-        const resolution = switch (read.status) {
+    }
+
+    fn finish(self: *TestHome) !store.LaneUnit.Result {
+        self.unit.settleForTesting();
+        const completed = self.unit.completion();
+        try std.testing.expectEqual(1, self.custody.occupied());
+        try self.local.finish(&self.unit, &completed, self.parts(), self.results(), &self.hosted, false);
+        return completed;
+    }
+
+    fn detach(self: *TestHome) void {
+        self.unit.stop();
+        self.unit.detach();
+    }
+
+    fn read(self: *TestHome, after: u64, result: *Read) !void {
+        try self.storage.readAction(&.{ .session = self.session, .action_id = self.selected.action_id, .after = after }, result);
+        try std.testing.expectEqual(self.selected.action_id, result.action_id);
+    }
+
+    fn expectResolution(self: *TestHome, code: []const u8) !void {
+        var result: Read = undefined;
+        try self.read(0, &result);
+        const resolution = switch (result.status) {
             .pending => return error.MissingResolution,
             .resolved => |final| final.resolution,
             .resolved_without_window => |resolution| resolution,
         };
-        try std.testing.expectEqualStrings(case.code, resolution.code.slice());
-        if (work == .timer and !case.stop) {
-            try std.testing.expectEqual(1, read.values.count);
-            try std.testing.expectEqualStrings("timer/1", read.values.items[0].key.slice());
-        }
+        try std.testing.expectEqualStrings(code, resolution.code.slice());
+        if (self.selected.runner == .timer) try std.testing.expect(result.status == .resolved);
+        try self.expectReleased();
     }
+
+    fn background(self: *TestHome) !void {
+        try std.testing.expect(self.storage.backgroundAction(.{ .live_action = .{ .session = self.selected.session, .action_id = self.selected.action_id } }, .{}) == .accepted);
+    }
+
+    fn expectValue(self: *TestHome, after: u64, expected_key: []const u8) !void {
+        var result: Read = undefined;
+        try self.read(after, &result);
+        try std.testing.expectEqual(1, result.values.count);
+        const value = result.values.items[0];
+        try std.testing.expectEqualStrings(expected_key, value.key.slice());
+        try std.testing.expectEqualStrings(reminder, result.values.bytes[value.start..][0..value.length]);
+    }
+
+    fn admitTimer(self: *TestHome, alloc: std.mem.Allocator) !void {
+        self.unit.attach(self.wake.sender());
+        defer self.detach();
+        try self.admit(alloc);
+        try std.testing.expect(try self.drive(0) == null);
+    }
+
+    fn advance(self: *TestHome, at_ns: i96) !?Published {
+        self.unit.attach(self.wake.sender());
+        defer self.detach();
+        return self.drive(at_ns);
+    }
+
+    fn drive(self: *TestHome, at_ns: i96) !?Published {
+        const now = std.Io.Timestamp.fromNanoseconds(at_ns).withClock(.awake);
+        var publication: ?Published = null;
+        while (!self.unit.idle() or try self.local.start(&self.unit, self.parts(), self.results(), now)) {
+            if (self.unit.idle()) continue;
+            const completed = try self.finish();
+            if (completed == .publish) {
+                try std.testing.expect(publication == null);
+                publication = .from(try completed.publish);
+            }
+        }
+        return publication;
+    }
+
+    fn startTimer(self: *TestHome, engine: *const testing.Case) !i96 {
+        try self.open(engine, "timer", timer_arguments);
+        errdefer self.close();
+        try self.admitTimer(allocator);
+        try std.testing.expect(self.local.contains(self.selected.action_id));
+        try std.testing.expectEqual(1, self.custody.occupied());
+        const call: *Call = @fieldParentPtr("node", self.local.calls.first.?);
+        try std.testing.expect(call.state == .running);
+        return call.runner.timer.interval.next_due_ns;
+    }
+};
+
+test "hosted home proves timer publications and image and watch results before returning custody" {
+    const io = std.testing.io;
+    const poll = @import("test_poll");
+    const Case = struct { tool: []const u8, arguments: []const u8, code: []const u8, stop: bool = false };
+    for ([_]Case{
+        .{ .tool = "timer", .arguments = TestHome.timer_arguments, .code = "timed_out" },
+        .{ .tool = "timer", .arguments = TestHome.timer_arguments, .code = "cancelled", .stop = true },
+        .{ .tool = "read_image", .arguments = "{\"path\":\"pixel.png\"}", .code = "succeeded" },
+        .{ .tool = "read_image", .arguments = "{\"path\":\"missing.png\"}", .code = "failed" },
+        .{ .tool = "watch_github", .arguments = "{\"describe\":{\"event\":\"check_run\"}}", .code = "succeeded" },
+    }) |case| {
+        var home: TestHome = undefined;
+        home.open(&.{ .engine = .mysql }, case.tool, case.arguments) catch |err| switch (err) {
+            error.MysqlRequired => return error.SkipZigTest,
+            else => return err,
+        };
+        defer home.close();
+        try home.tmp.dir.writeFile(io, .{ .sub_path = "pixel.png", .data = @embedFile("codecs/fixtures/image-input/pixel.png") });
+        {
+            const unit = &home.unit;
+            var held: store.LaneUnit = undefined;
+            if (store.compiled_lanes > 1) {
+                held.init(&home.storage.lanes()[(unit.lane.index + 1) % store.compiled_lanes]);
+                held.attach(home.wake.sender());
+                _ = try held.submit(.{ .survey = .{ .paused = false, .capacity = .fromFree(1, true) } });
+            }
+            defer if (store.compiled_lanes > 1) {
+                held.settleForTesting();
+                held.stop();
+                held.detach();
+            };
+            unit.attach(home.wake.sender());
+            defer home.detach();
+            const occupied = home.custody.reserve().?;
+            try home.admit(std.testing.allocator);
+            try std.testing.expect(unit.idle() and !home.local.any());
+            try home.custody.releaseUnused(occupied);
+            try home.admit(std.testing.allocator);
+            const deadline = poll.after(io, .fromSeconds(10));
+            var published = false;
+            while (home.local.any()) {
+                if (deadline.durationFromNow(io).raw.nanoseconds <= 0) return error.Timeout;
+                const now = poll.after(io, .fromSeconds(if (published) 90000 else 62));
+                if (unit.idle() and !try home.local.start(unit, home.parts(), home.results(), now)) {
+                    std.Thread.yield() catch {};
+                    continue;
+                }
+                if (unit.idle()) continue;
+                const completed = try home.finish();
+                if (completed == .publish) published = true;
+                if (case.stop and completed == .arguments) {
+                    const call: *Call = @fieldParentPtr("node", home.local.calls.first.?);
+                    try std.testing.expectEqual(action_attempt.Revoked.settling, try home.local.revoke(home.parts(), home.results(), call.runner.attempt().binding, true));
+                }
+                try std.testing.expectEqual(completed != .action, home.local.contains(home.selected.action_id));
+            }
+            if (store.compiled_lanes > 1) try std.testing.expect(!held.idle());
+            try std.testing.expectEqual(home.selected.runner == .timer and !case.stop, published);
+        }
+        try home.expectResolution(case.code);
+        if (home.selected.runner == .timer and !case.stop) try home.expectValue(0, "timer/1");
+    }
+}
+
+test "recurring timer holds foreground values, wakes background input, skips elapsed ticks, and stops before the next tick" {
+    try store.testing.forEachEngine(struct {
+        fn run(engine: *const store.testing.Case) !void {
+            var home: TestHome = undefined;
+            const first_due = try home.startTimer(engine);
+            defer home.close();
+            try std.testing.expect(try home.advance(first_due - 1) == null);
+            var read: TestHome.Read = undefined;
+            try home.read(0, &read);
+            try std.testing.expectEqual(0, read.values.count);
+            try std.testing.expect((try home.advance(first_due)).? == .held);
+            try home.expectValue(0, "timer/1");
+            try std.testing.expect(try home.storage.admitNextModelAttempt(.{}) == null);
+            try home.background();
+            const continuation = (try home.storage.admitNextModelAttempt(.{}) orelse return error.ExpectedContinuation).permit.binding;
+            try store.testing.settleItemsForTesting(&home.storage, &home.tmp, continuation, &.{"{\"type\":\"message\",\"id\":\"done\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"done\"}]}"}, "done");
+            try std.testing.expect(try home.storage.admitNextModelAttempt(.{}) == null);
+            const fourth_due = first_due + 3 * std.time.ns_per_min;
+            const later = fourth_due + 5 * std.time.ns_per_s;
+            try std.testing.expect((try home.advance(later)).? == .delivered);
+            try std.testing.expect(try home.advance(later) == null);
+            try home.expectValue(1, "timer/4");
+            try std.testing.expect(try home.storage.admitNextModelAttempt(.{}) != null);
+
+            var stop: @import("command_input.zig").ActionStopCommand = .{ .session = home.session, .action_id = home.selected.action_id };
+            try stop.key.set("timer-stop");
+            try std.testing.expect(home.storage.requestActionStop(&stop, .{}) == .accepted);
+            try std.testing.expect(try home.advance(later) == null);
+            try home.expectResolution("cancelled");
+            try home.expectValue(1, "timer/4");
+        }
+    }.run);
+}
+
+test "recurring timer expires at 24 hours before publishing a coincident tick" {
+    try store.testing.forEachEngine(struct {
+        fn run(engine: *const store.testing.Case) !void {
+            var home: TestHome = undefined;
+            const first_due = try home.startTimer(engine);
+            defer home.close();
+            try home.background();
+            try std.testing.expect((try home.advance(first_due)).? == .delivered);
+            const deadline = first_due - std.time.ns_per_min + 24 * std.time.ns_per_hour;
+            try std.testing.expect(try home.advance(deadline) == null);
+            try home.expectResolution("timed_out");
+            try home.expectValue(0, "timer/1");
+            try std.testing.expect(try home.storage.nextCoreWork(.fromFree(1, true)) == null);
+        }
+    }.run);
+}
+
+test "recurring timer recovery keeps prior publications without rearming the timer" {
+    try store.testing.forEachEngine(struct {
+        fn run(engine: *const store.testing.Case) !void {
+            var home: TestHome = undefined;
+            const first_due = try home.startTimer(engine);
+            defer home.tmp.cleanup();
+            {
+                defer home.closeStore();
+                try home.background();
+                try std.testing.expect((try home.advance(first_due)).? == .delivered);
+            }
+            try store.testing.testingStoreLanes(engine, &home.storage, &home.tmp, TestHome.io);
+            defer home.storage.close() catch unreachable;
+            try std.testing.expect(try home.storage.recoverOneUncertainAction(.empty()));
+            try home.expectResolution("indeterminate");
+            try home.expectValue(0, "timer/1");
+            try std.testing.expect(try home.storage.nextCoreWork(.fromFree(1, true)) == null);
+        }
+    }.run);
+}
+
+test "recurring timer drops a tick at full backlog and resumes on a later interval" {
+    try store.testing.forEachEngine(struct {
+        fn run(engine: *const store.testing.Case) !void {
+            var home: TestHome = undefined;
+            const first_due = try home.startTimer(engine);
+            defer home.close();
+            try home.background();
+            const capacity = store.testing.action_value_backlog_limit;
+            var due = first_due;
+            for (0..capacity) |_| {
+                try std.testing.expect((try home.advance(due)).? == .delivered);
+                due += std.time.ns_per_min;
+            }
+            try std.testing.expectEqual(Published{ .refused = .backlog_full }, (try home.advance(due)).?);
+            var read: TestHome.Read = undefined;
+            try home.read(capacity, &read);
+            try std.testing.expectEqual(0, read.values.count);
+            try std.testing.expect(try home.storage.admitNextModelAttempt(.{}) != null);
+            try std.testing.expect(try home.advance(due) == null);
+            try std.testing.expect((try home.advance(due + std.time.ns_per_min)).? == .delivered);
+            var key: [32]u8 = undefined;
+            try home.expectValue(capacity, try std.fmt.bufPrint(&key, "timer/{d}", .{capacity + 2}));
+        }
+    }.run);
+}
+
+test "recurring timer retries after a failed allocation without taking custody or starting its Action" {
+    try store.testing.forEachEngine(struct {
+        fn run(engine: *const store.testing.Case) !void {
+            var home: TestHome = undefined;
+            try home.open(engine, "timer", TestHome.timer_arguments);
+            defer home.close();
+            var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = 0 });
+            try home.admitTimer(failing.allocator());
+            try std.testing.expect(failing.has_induced_failure);
+            try home.expectReleased();
+            var read: TestHome.Read = undefined;
+            try home.read(0, &read);
+            try std.testing.expectEqual(.queued, read.status.pending);
+            try home.admitTimer(std.testing.allocator);
+            try std.testing.expect(home.local.contains(home.selected.action_id));
+            try std.testing.expectEqual(1, home.custody.occupied());
+        }
+    }.run);
+}
+
+test "recurring timer suppressed before launch leaves the Action pending and releases custody at shutdown" {
+    try store.testing.forEachEngine(struct {
+        fn run(engine: *const store.testing.Case) !void {
+            var home: TestHome = undefined;
+            try home.open(engine, "timer", TestHome.timer_arguments);
+            defer home.close();
+            const HostDiagnostics = @import("HostDiagnostics.zig");
+            var diagnostics = try HostDiagnostics.open(TestHome.io, home.tmp.dir, HostDiagnostics.default_cap_bytes);
+            defer diagnostics.close();
+            home.lifecycle.attachDiagnostics(&diagnostics);
+            _ = home.lifecycle.advance(.stopping);
+            try home.admitTimer(std.testing.allocator);
+            try std.testing.expect(try home.advance(std.math.maxInt(i96)) == null);
+            home.shutdown();
+            try home.expectReleased();
+            try std.testing.expectError(error.FileNotFound, home.tmp.dir.statFile(TestHome.io, "diagnostics/host-1.jsonl", .{}));
+            var result: TestHome.Read = undefined;
+            try home.read(0, &result);
+            try std.testing.expectEqual(.attempted, result.status.pending);
+            try std.testing.expectEqual(0, result.values.count);
+            try std.testing.expect(!home.storage.isFenced());
+        }
+    }.run);
+}
+
+test "recurring timer admission leaves out a Session whose arguments disappeared after selection" {
+    try store.testing.forEachEngine(struct {
+        fn run(engine: *const store.testing.Case) !void {
+            var home: TestHome = undefined;
+            try home.open(engine, "timer", TestHome.timer_arguments);
+            defer home.close();
+            const content_id = try store.testing.queryU64(&home.storage, "SELECT t.arguments_content_id FROM model_output_item t JOIN action_operation a ON a.parent_operation_id=t.operation_id AND a.call_ordinal=t.call_ordinal WHERE a.action_id=?1", .{home.selected.action_id});
+            try store.testing.withoutForeignKeys(&home.storage, "DELETE FROM content WHERE content_id=?1", .{content_id});
+            try home.admitTimer(std.testing.allocator);
+            try home.expectReleased();
+            try std.testing.expect(home.storage.leavesOut(&home.selected.session));
+            try std.testing.expect(!home.storage.isFenced() and home.lifecycle.launchAllowed());
+            var result: TestHome.Read = undefined;
+            try home.read(0, &result);
+            try std.testing.expectEqual(.queued, result.status.pending);
+        }
+    }.run);
+}
+
+test "recurring timer reports a failed admission commit and releases custody" {
+    try store.testing.forEachEngine(struct {
+        fn run(engine: *const store.testing.Case) !void {
+            var home: TestHome = undefined;
+            try home.open(engine, "timer", TestHome.timer_arguments);
+            defer home.close();
+            home.probes.arm(.attempt_before_commit);
+            try std.testing.expectError(error.InjectedAttemptCommitFailure, home.admitTimer(std.testing.allocator));
+            try home.expectReleased();
+        }
+    }.run);
 }
