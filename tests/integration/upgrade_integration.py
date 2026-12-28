@@ -1704,6 +1704,7 @@ def terminal_download_recovery(root, binary, releases, artifacts):
             assert b"Upgraded to Rui" in receipt and b"restarted on " in receipt, receipt.decode()
             assert b"curl fixture final" not in receipt, receipt.decode()
             assert os.fsencode(shadow) in receipt, "recovery lost the retained PATH guidance"
+            assert b"sealed-store" in receipt, "recovery lost the unreachable Host's report"
             exit_on_sigint(screen, process, "exit after the recovered download relaunched")
             assert (c.home / ".config/rui/codex.json").read_bytes() == credential
             if artifacts is not None:
