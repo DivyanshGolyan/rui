@@ -601,8 +601,8 @@ const max_status_bytes = state_marks.attention_sign.len + @typeInfo(StatusBuffer
 
 pub fn statusLine(state: *const State, caps: Caps, buffer: *StatusBuffer) ?StatusLine {
     if (statusSaid(state, caps, buffer[0..upgrade_status.max_line_bytes])) |line| return line;
-    const unconfirmed = unconfirmedLine(state, buffer[0..max_unconfirmed_line_bytes]) orelse return null;
-    return .{ .say = unconfirmed, .colour = .attention };
+    const said = unconfirmedLine(state, buffer[0..max_unconfirmed_line_bytes]) orelse if (state.upgrade.relaunch_held) |held| state_marks.Say.attention(held.words()) else return null;
+    return .{ .say = said, .colour = .attention };
 }
 
 pub const max_notice_rows = 2;
@@ -2685,10 +2685,14 @@ pub const State = struct {
         return self.carry.pressed != null;
     }
 
-    pub fn relaunchHeld(self: *State) state_marks.Say {
-        self.upgrade.relaunch_held = true;
-        self.say(.attention, upgrade_status.recovery_notice, .{});
-        return self.notice.?.said();
+    pub fn hasUnconfirmed(self: *const State) bool {
+        for (self.requests[0..self.request_count]) |*held| if (held.status == .unknown) return true;
+        return false;
+    }
+
+    pub fn relaunchHeld(self: *State, held: upgrade_status.Held) state_marks.Say {
+        self.upgrade.relaunch_held = held;
+        return .attention(held.words());
     }
 
     pub fn relaunchFailed(self: *State, err: anyerror) state_marks.Say {

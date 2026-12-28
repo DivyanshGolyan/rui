@@ -1487,12 +1487,12 @@ fn appUpgrade(self: *Self, ctx: *vxfw.EventContext) !void {
 
 fn leaveForUpgrade(self: *Self, ctx: *vxfw.EventContext, outcome: session_upgrade.Outcome) void {
     if (self.kept.build == null) return;
-    const guidance = self.kept.guidance or self.connection_failures.any() or self.pendingDepartureGuidance();
-    if (!session_upgrade.relaunch(outcome, guidance)) {
-        if (outcome == .compatible) self.relaunchNotice(ctx, self.state.relaunchHeld());
+    const held = self.relaunchHold();
+    if (!session_upgrade.relaunch(outcome, held)) {
+        if (outcome == .compatible) self.relaunchNotice(ctx, self.state.relaunchHeld(held.?));
         return self.kept.forget(self.init.gpa);
     }
-    self.prepared_relaunch = self.makeRelaunch(self.app_session, guidance) catch |err| return self.relaunchFailed(ctx, err);
+    self.prepared_relaunch = self.makeRelaunch(self.app_session) catch |err| return self.relaunchFailed(ctx, err);
     ctx.quit = true;
 }
 
@@ -1505,13 +1505,10 @@ fn relaunchNotice(self: *Self, ctx: *vxfw.EventContext, notice: marks.Say) void 
     ctx.redraw = true;
 }
 
-noinline fn pendingDepartureGuidance(self: *const Self) bool {
-    var bytes: [view.max_departure_bytes]u8 = undefined;
-    var text = std.Io.Writer.fixed(&bytes);
-    self.departureText(&text);
-    if (text.buffered().len != 0) return true;
-    if (self.app_session) |left| return if (left.frontend) |frontend| frontend.hasDepartureGuidance() else true;
-    return false;
+fn relaunchHold(self: *const Self) ?upgrade_status.Held {
+    if (self.kept.leaves_host) return .host;
+    const shown = if (self.app_session) |left| left.frontend else null;
+    return if (self.state.hasUnconfirmed() or (shown != null and shown.?.holdsRequest())) .request else null;
 }
 
 fn conversationSettled(self: *const Self) bool {
@@ -1600,7 +1597,7 @@ noinline fn finishDeparture(self: *Self, ended: anyerror!void, answered: anyerro
     if (self.prepared_relaunch) |prepared| {
         self.prepared_relaunch = null;
         var request = prepared;
-        if (guidance or request.fallback == null) {
+        if (guidance) {
             if (request.fallback) |fallback| self.init.gpa.free(fallback.receipt);
             request.fallback = null;
             self.departGuided(ended, answered, saved, kept, sign_in_ended, left, departure, text.buffered()) catch |err|
@@ -1643,7 +1640,7 @@ fn writeConnectionFailures(self: *const Self, writer: *std.Io.Writer) !void {
     try self.connection_failures.write(writer);
 }
 
-fn makeRelaunch(self: *Self, left: ?Left, guided: bool) !Relaunch {
+fn makeRelaunch(self: *Self, left: ?Left) !Relaunch {
     const gpa = self.init.gpa;
     if (left) |held| if (held.frontend) |frontend| {
         try frontend.keepDraft();
@@ -1689,8 +1686,8 @@ fn makeRelaunch(self: *Self, left: ?Left, guided: bool) !Relaunch {
     errdefer gpa.free(bytes);
     const executable = try std.fmt.allocPrint(gpa, "{s}/bin/rui", .{self.kept.build.?});
     errdefer gpa.free(executable);
-    const fallback: ?Relaunch.Fallback = if (guided) null else .{ .receipt = try gpa.dupe(u8, self.kept.relaunchReceipts().fallback), .open = open };
-    errdefer if (fallback) |value| gpa.free(value.receipt);
+    const fallback: Relaunch.Fallback = .{ .receipt = try gpa.dupe(u8, self.kept.relaunchReceipts().fallback), .open = open };
+    errdefer gpa.free(fallback.receipt);
     try self.images.handOver();
     return .{ .executable = executable, .handoff = bytes, .fallback = fallback };
 }
@@ -8636,22 +8633,49 @@ test "relaunch departure matrix retains the recovery notice through failed and c
     const installed: upgrade_status.Version = .{ .schema = 191, .patch = 1 };
     try std.testing.expect(state.upgrade.start());
     state.upgrade.stand(.{ .ended = .{ .how = .{ .upgraded = .{ .version = installed, .restarted = true } }, .outcome = .compatible } });
-    _ = state.relaunchHeld();
+    _ = state.relaunchHeld(.host);
     const backend = rig.overview.settingsBackend();
     for ([_]upgrade_status.Ended{ .{ .failed = .download }, .cancelled }) |ending| {
         try std.testing.expect(state.upgrade.start());
         state.upgrade.stand(.{ .ended = .{ .how = ending, .outcome = .unchanged } });
         const shown = backend.upgrade_facts(backend.context);
         try std.testing.expectEqualDeep(ending, shown.run.?.ended.how);
-        try std.testing.expect(shown.relaunch_held);
+        try std.testing.expectEqual(upgrade_status.Held.host, shown.relaunch_held.?);
     }
+}
+
+test "a held relaunch keeps its whole reason in the list at every width, and an unconfirmed send holds the window" {
+    const rig = try openListed();
+    defer rig.close();
+    const overview = rig.overview;
+    try std.testing.expectEqual(null, overview.relaunchHold());
+    for (std.enums.values(upgrade_status.Held)) |held| {
+        _ = overview.state.relaunchHeld(held);
+        for ([_]u16{ 46, 80, 140 }) |width| {
+            var shown = try rig.shown(width, 24);
+            defer shown.deinit();
+            var rows: [3][]const u8 = undefined;
+            for (&rows, 20..) |*row, at| row.* = std.mem.trim(u8, cardInside(try shown.line(@intCast(at))), " ");
+            const joined = try std.mem.join(shown.arena.allocator(), " ", &rows);
+            try std.testing.expect(std.mem.indexOf(u8, joined, held.words()) != null);
+        }
+    }
+    const key: [36]u8 = "01234567-89ab-4cde-8012-0123456789ab".*;
+    _ = try view.step(&overview.state, .{ .unconfirmed = .{ .reference = overview.state.cursor.selected.session, .recovery = .{ .saved = .{ .original = .{ .kind = .message, .key = key }, .rejected = false } } } });
+    try std.testing.expectEqual(upgrade_status.Held.request, overview.relaunchHold().?);
+    overview.kept.leaves_host = true;
+    try std.testing.expectEqual(upgrade_status.Held.host, overview.relaunchHold().?);
+    overview.kept.leaves_host = false;
 }
 
 test "relaunch departure matrix preserves every screen and all unsent drafts" {
     const gpa = std.testing.allocator;
     for (std.enums.values(session_upgrade.Outcome)) |outcome| {
         for ([_]bool{ false, true }) |conversation| {
-            for ([_]bool{ false, true }) |guidance| {
+            for (std.enums.values(enum { clean, reported, host_left })) |ending_kind| {
+                const host_left = ending_kind == .host_left and outcome == .compatible;
+                const guidance = ending_kind == .reported or host_left;
+                const relaunches = session_upgrade.relaunch(outcome, if (host_left) .host else null);
                 for ([_]bool{ false, true }) |drafted| {
                     var cancellation: client.Cancellation = .{};
                     const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "", .directory = "/requests" }, fake_operations, &cancellation);
@@ -8669,7 +8693,7 @@ test "relaunch departure matrix preserves every screen and all unsent drafts" {
                         .allocator = a,
                         .life = .{ .stage = .{ .finished = .install } },
                         .outcome = outcome,
-                        .failure = if (guidance) error.ConnectionRefused else null,
+                        .failure = if (ending_kind == .reported) error.ConnectionRefused else null,
                         .checked = .{
                             .candidate = .{
                                 .version = .{ .schema = 60, .patch = 0 },
@@ -8690,7 +8714,7 @@ test "relaunch departure matrix preserves every screen and all unsent drafts" {
                             .installation = if (outcome == .unchanged) .{ .unchanged = receipt } else .{ .installed = receipt },
                             .hosts = .{ .version = .{ .schema = 1, .patch = 2 }, .entries = try a.dupe(@import("host_restart_report.zig").Entry, &.{.{ .socket = try a.dupe(u8, ""), .store = try a.dupe(u8, "/store"), .state = .{ .outcome = switch (outcome) {
                                 .unchanged => .not_needed,
-                                .compatible => .{ .ready = .{ .instance = @splat(1), .pid = 42, .settings_matched = true } },
+                                .compatible => if (host_left) .{ .unsupported = .of(.application_owned) } else .{ .ready = .{ .instance = @splat(1), .pid = 42, .settings_matched = true } },
                                 .incompatible => .{ .client_incompatible = 42 },
                             } } }}) },
                             .store = try a.dupe(u8, "/store"),
@@ -8722,7 +8746,7 @@ test "relaunch departure matrix preserves every screen and all unsent drafts" {
                     }
                     var ctx = rig.context();
                     defer ctx.cmds.deinit(gpa);
-                    if (drafted and session_upgrade.relaunch(outcome, guidance)) {
+                    if (drafted and relaunches) {
                         var failing: std.testing.FailingAllocator = .init(gpa, .{ .fail_index = 0 });
                         overview.init.gpa = failing.allocator();
                         overview.leaveForUpgrade(&ctx, outcome);
@@ -8732,12 +8756,10 @@ test "relaunch departure matrix preserves every screen and all unsent drafts" {
                         if (overview.app_session) |held| try std.testing.expectEqualStrings("open α", held.frontend.?.input.snapshot().bytes);
                     }
                     overview.leaveForUpgrade(&ctx, outcome);
-                    try std.testing.expectEqual(session_upgrade.relaunch(outcome, guidance), ctx.quit);
-                    const held = outcome == .compatible and guidance;
-                    try std.testing.expectEqual(held, overview.state.upgradeFacts().relaunch_held);
-                    if (held) try std.testing.expectEqualStrings(upgrade_status.recovery_notice, overview.state.noticeShown().?.text());
+                    try std.testing.expectEqual(relaunches, ctx.quit);
+                    try std.testing.expectEqual(if (host_left) upgrade_status.Held.host else null, overview.state.upgradeFacts().relaunch_held);
                     const request = try overview.finishApp({});
-                    try std.testing.expectEqual(session_upgrade.relaunch(outcome, guidance), request != null);
+                    try std.testing.expectEqual(relaunches, request != null);
                     if (request) |value| {
                         defer value.deinit(gpa);
                         try std.testing.expectEqualStrings("/published/build/bin/rui", value.executable);
@@ -10340,7 +10362,7 @@ test "historical empty Session upgrade handoff preserves model draft and caret t
     try std.testing.expect(try fixture.rig.press("Unsent café\x1b[D\x1b[D") == null);
     const cursor = fixture.frontend().input.composition().cursor;
     fixture.rig.overview.kept.build = try std.testing.allocator.dupe(u8, "/published/build");
-    const request = try fixture.rig.overview.makeRelaunch(fixture.rig.overview.app_session, false);
+    const request = try fixture.rig.overview.makeRelaunch(fixture.rig.overview.app_session);
     defer request.deinit(std.testing.allocator);
     var parsed = try handoff.decode(std.testing.allocator, request.handoff, fixture.home());
     defer parsed.deinit();
@@ -10445,7 +10467,7 @@ test "upgrade handoff settles a pending paste into a new or existing draft" {
         try root.captureEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.multicodepoint, .text = "é\r\nx" } });
         try std.testing.expectEqualStrings(if (existing) "ab" else "", fixture.frontend().input.composition().bytes);
         overview.kept.build = try std.testing.allocator.dupe(u8, "/published/build");
-        const request = try overview.makeRelaunch(overview.app_session, false);
+        const request = try overview.makeRelaunch(overview.app_session);
         defer request.deinit(std.testing.allocator);
         var parsed = try handoff.decode(std.testing.allocator, request.handoff, fixture.home());
         defer parsed.deinit();
@@ -10465,7 +10487,7 @@ test "a prospective composer survives upgrade handoff without a Session ID" {
     const cursor = fixture.frontend().input.composition().cursor;
     const overview = fixture.rig.overview;
     overview.kept.build = try std.testing.allocator.dupe(u8, "/published/build");
-    const request = try overview.makeRelaunch(overview.app_session, false);
+    const request = try overview.makeRelaunch(overview.app_session);
     defer request.deinit(std.testing.allocator);
     var parsed = try handoff.decode(std.testing.allocator, request.handoff, fixture.home());
     defer parsed.deinit();

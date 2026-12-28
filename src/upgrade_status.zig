@@ -92,7 +92,17 @@ pub const Ended = union(enum) {
     incompatible: Version,
 };
 
-pub const recovery_notice = "Restart held for recovery instructions on exit. Then reopen Rui.";
+pub const Held = enum {
+    host,
+    request,
+
+    pub fn words(self: Held) []const u8 {
+        return switch (self) {
+            .host => "Host not updated. Exit Rui to see what to do.",
+            .request => "A request is unconfirmed. Exit Rui to see how to check it, then reopen Rui.",
+        };
+    }
+};
 
 pub const Run = union(enum) {
     checking,

@@ -156,7 +156,7 @@ pub const Batch = struct {
 
     pub fn hasGuidance(self: *const Batch) bool {
         self.assertSettled();
-        return self.summary(null).guidance != .none;
+        return self.summary(null).guidance;
     }
 
     pub fn totals(self: *const Batch) Totals {
@@ -169,11 +169,7 @@ pub const Batch = struct {
         for (self.entries) |entry| tally.add(.{
             .place = place: {
                 const path = entry.directory orelse entry.store orelse break :place .unlocated;
-                if (store) |selected_store| {
-                    if (std.mem.eql(u8, path, selected_store)) break :place .own;
-                }
-                if (entry.state == .failed and entry.state.failed.stage == .discovery and entry.socket == null and entry.store == null) break :place .unverified_store;
-                break :place .other;
+                break :place if (store != null and std.mem.eql(u8, path, store.?)) .own else .other;
             },
             .state = switch (entry.state) {
                 .outcome => |outcome| .{ .outcome = outcome },
@@ -402,7 +398,7 @@ test "unresolved discovery sources keep both diagnostics and never inflate the H
         const batch: Batch = .{ .entries = entries[0..len] };
         try std.testing.expectError(error.HostRestartFailed, batch.result());
         const summary = batch.summary("/own");
-        try std.testing.expectEqual(activation.GuidanceScope.local_or_unknown, summary.guidance);
+        try std.testing.expect(summary.guidance);
         try std.testing.expectEqual(len == 3, activation.selectedClientSafe(summary.own));
         var buffer: [2048]u8 = undefined;
         for ([_]bool{ true, false }) |warning| {
