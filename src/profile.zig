@@ -339,14 +339,14 @@ pub fn configure(io: Io, home: []const u8, action: Action, changes: *Changes) !v
             const next = result catch |err| blk: {
                 if (changes.unchanged()) return err;
                 break :blk storage.status(io, path) catch |read_err| {
-                    _ = stopWriter();
+                    if (!stopWriter()) earlier_failure = true;
                     return read_err;
                 };
             };
             if (enabled() and next.enabled and writing_generation.load(.acquire) == next.generation) {
                 if (action == .memory or action == .timings) try refreshSampling(io, current, next.generation);
             } else {
-                _ = stopWriter();
+                if (!stopWriter()) earlier_failure = true;
                 if (next.enabled) try startWriter(io, current, next.generation, .follow);
             }
         }
@@ -357,6 +357,7 @@ pub fn configure(io: Io, home: []const u8, action: Action, changes: *Changes) !v
 var terminal_path: ?[]const u8 = null;
 var worker: ?std.Thread = null;
 var stopping: Atomic(bool) = .init(false);
+var earlier_failure = false;
 
 const Recording = enum { follow, pinned };
 
@@ -373,6 +374,7 @@ fn startWithPolicy(io: Io, home: []const u8, recording: Recording) !void {
     const path = try filePath(home, &buf);
     if (terminal_path != null) return error.AlreadyStarted;
     terminal_path = try std.heap.page_allocator.dupe(u8, path);
+    earlier_failure = false;
     errdefer stop();
     const current = try storage.status(io, path);
     if (current.enabled) try startWriter(io, terminal_path.?, current.generation, recording);
@@ -430,7 +432,7 @@ pub fn stop() void {
 }
 
 pub fn stopChecked() bool {
-    const ok = stopWriter();
+    const ok = stopWriter() and !earlier_failure;
     if (terminal_path) |path| std.heap.page_allocator.free(path);
     terminal_path = null;
     if (!ok and !@import("builtin").is_test) @import("stderr.zig").diagnosticBytes("rui: performance recording incomplete. Check disk space and permissions, then run rui profile status.\n");
@@ -620,6 +622,32 @@ test "profile persistent append failure survives a successful poll and reports f
     end(begin(), .paint, 0);
     try t.expect(!stopChecked());
     try t.expectEqual(1, unresolved.load(.acquire));
+}
+
+test "profile failure is still reported at stop after recording is turned off and on" {
+    const t = std.testing;
+    var changes: Changes = .{};
+    if (!@import("os").supported) return error.SkipZigTest;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const home = buf[0..try tmp.dir.realPath(t.io, &buf)];
+    try configure(t.io, home, .{ .enable = null }, &changes);
+    try start(t.io, home);
+    defer stop();
+    const lock = try Io.Dir.openFileAbsolute(t.io, terminal_path.?, .{ .mode = .read_write });
+    defer lock.close(t.io);
+    var generation = writing_generation.load(.acquire);
+    var batch: Batch = .{};
+    try lock.lock(t.io, .exclusive);
+    poll(t.io, terminal_path.?, &generation, &batch, .follow);
+    try t.expect(writerFailed());
+    lock.unlock(t.io);
+    try setMode(t.io, home, .off, &changes);
+    try setMode(t.io, home, .timings, &changes);
+    try t.expect(!stopChecked());
+    try start(t.io, home);
+    try t.expect(stopChecked());
 }
 
 test "profile live enable, flush on shutdown, private snapshot and restart" {

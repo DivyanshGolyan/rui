@@ -2,7 +2,7 @@ import fcntl
 import json
 import os
 import pathlib
-from terminal_process import close_pty, open_pty, resize_live, spawn
+from terminal_process import close_pty, drain_ready, open_pty, resize_live, spawn
 import select
 import shutil
 import signal
@@ -2109,25 +2109,36 @@ def recording_failure_case():
         caller = None
         try:
             caller = spawn([str(fixture.RUI), "--store", str(store)], cwd=state, env=env,
-                           stdin=slave, stdout=slave, stderr=subprocess.PIPE)
-            fixture.wait_for(human.draining(master, lambda: "Settings" in human.current_screen(master)),
+                           stdin=slave, stdout=slave, stderr=slave)
+            output = bytearray()
+            capture = human.terminal_capture(master)
+
+            def feed(chunk):
+                output.extend(chunk)
+                capture.feed(chunk)
+
+            notice = message.rstrip(b"\n")
+            fixture.wait_for(human.draining(master, lambda: "Settings" in capture.completed, feed),
                              "the overview", timeout=15)
             with ring.open("rb") as held:
                 fcntl.flock(held, fcntl.LOCK_SH)
 
                 def shown_incomplete():
-                    human.settled_frame(master, b"\x1b[F")
-                    settings = human.settled_frame(master, b"\r")
+                    human.settled_frame(master, b"\x1b[F", output=output)
+                    settings = human.settled_frame(master, b"\r", output=output)
                     assert human.settings_dialog_open(settings), settings
-                    human.settled_frame(master, ESCAPE)
+                    human.settled_frame(master, ESCAPE, output=output)
                     return "(recording incomplete)" in settings
 
                 fixture.wait_for(shown_incomplete, "Settings to show the failed recording", timeout=15)
-                assert not select.select([caller.stderr], [], [], 0)[0], os.read(caller.stderr.fileno(), 4096)
+                assert notice not in output, bytes(output[-4096:])
                 caller.send_signal(signal.SIGTERM)
-                _, diagnostic = human.terminal_exit(caller, master)
-            assert caller.returncode == 0, (caller.returncode, diagnostic)
-            assert diagnostic.count(message) == 1, diagnostic
+                fixture.wait_for(human.draining(master, lambda: caller.poll() is not None, feed),
+                                 "the TUI to exit", timeout=5)
+                drain_ready(master, feed)
+            assert caller.returncode == 0, (caller.returncode, bytes(output[-4096:]))
+            left = output.rfind(b"\x1b[?1049l")
+            assert left >= 0 and output.count(notice) == 1 and output.find(notice) > left, bytes(output[-4096:])
         finally:
             dispose_all(lambda: stop_process(caller, timeout=5) if caller is not None else None,
                         lambda: close_pty(master), lambda: close_pty(slave))
