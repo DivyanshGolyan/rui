@@ -40,7 +40,6 @@ pub const Cut = struct {
     }
 };
 
-/// `running` says a call stands at the cut and the fork copies it stopped.
 pub const Point = struct { position: u64, running: bool };
 
 pub fn point(found: @typeInfo(facts.Result).optional.child, message: ?u64) ?Point {

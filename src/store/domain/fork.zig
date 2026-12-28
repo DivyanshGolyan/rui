@@ -1,6 +1,3 @@
-//! A fork is a new Session holding another's history up to a cut. One transaction opens it, one
-//! copies each window of positions, and one seals it. Rows go from set to set in the Store.
-
 const std = @import("std");
 const rsql = @import("../rsql.zig");
 const transition = @import("../transition.zig");
@@ -30,8 +27,6 @@ pub const Refusal = enum {
     session_not_found,
     session_importing,
     message_not_found,
-    /// A value published by an Action still running at the cut is already in the history: the
-    /// fork's settled Action could not own it.
     running_action_value,
 };
 
@@ -49,7 +44,6 @@ const source_id_bytes = 2 * (session_id.bytes + 1) + 20 + 2;
 
 const Ref = Bounded(session_id.bytes);
 
-/// What an unsealed fork's `import_source_id` holds, so a page needs only the fork.
 const Origin = struct {
     source: Ref,
     cut: u64,
@@ -68,8 +62,6 @@ const Origin = struct {
     }
 };
 
-/// The INSERT of a copy from `@rows(?1) batch` and `from`: `set` names the columns whose value
-/// is not the one `alias` holds or the fork's ref, as catalog.copies classifies them.
 fn copying(comptime table: []const u8, comptime alias: []const u8, comptime set: anytype, comptime from: []const u8) []const u8 {
     return comptime blk: {
         @setEvalBranchQuota(400_000);
@@ -103,12 +95,10 @@ fn forkedKey(comptime command: []const u8) []const u8 {
     return "@concat(batch.prefix," ++ command ++ ".command_seq)";
 }
 
-/// A fork's turn ends before the cut where the source's did, and is otherwise the one the cut ends.
 fn forkedOutcomePosition(comptime turn: []const u8) []const u8 {
     return "coalesce(" ++ beforeCut(turn ++ ".outcome_position", turn ++ ".outcome_position") ++ ",batch.closing)";
 }
 
-/// Joins `as`, the fork's turn for the source turn `id`.
 fn forkedTurn(comptime as: []const u8, comptime id: []const u8) []const u8 {
     const source = as ++ "s";
     return " LEFT JOIN turn " ++ source ++ " ON " ++ source ++ ".turn_id=" ++ id ++
@@ -116,7 +106,6 @@ fn forkedTurn(comptime as: []const u8, comptime id: []const u8) []const u8 {
         " AND " ++ source ++ ".turn_id IS NOT NULL";
 }
 
-/// Joins `as`, the fork's admission for the source admission `id`, by its command.
 fn forkedAdmission(comptime as: []const u8, comptime id: []const u8) []const u8 {
     const source = as ++ "s";
     const command = as ++ "k";
@@ -125,14 +114,12 @@ fn forkedAdmission(comptime as: []const u8, comptime id: []const u8) []const u8 
         " LEFT JOIN admission " ++ as ++ " ON " ++ as ++ ".command_key=" ++ forkedKey(command);
 }
 
-/// Joins `as`, the fork's call for the source call `id`, by its position.
 fn forkedCall(comptime as: []const u8, comptime id: []const u8) []const u8 {
     const source = as ++ "s";
     return " LEFT JOIN model_call " ++ source ++ " ON " ++ source ++ ".operation_id=" ++ id ++
         " LEFT JOIN model_call " ++ as ++ " ON " ++ as ++ ".session_ref=batch.session AND " ++ as ++ ".admission_position=" ++ source ++ ".admission_position";
 }
 
-/// Joins `as`, the fork's Action for the source Action `id`, by its call and ordinal.
 fn forkedAction(comptime as: []const u8, comptime id: []const u8) []const u8 {
     const source = as ++ "s";
     return " LEFT JOIN action_operation " ++ source ++ " ON " ++ source ++ ".action_id=" ++ id ++
@@ -144,7 +131,6 @@ fn newId(comptime base: []const u8, comptime order: []const u8) []const u8 {
     return "batch." ++ base ++ "+row_number() OVER (ORDER BY " ++ order ++ ")-1";
 }
 
-/// A command's columns: `set` names what differs where the command is copied from.
 const CommandValues = struct {
     command_key: []const u8,
     command_seq: []const u8,
@@ -170,7 +156,6 @@ fn commandValues(comptime base: []const u8, comptime turn: []const u8, comptime 
         .session_ref = "CASE WHEN c.session_ref IS NULL THEN NULL ELSE batch.session END",
         .target = "batch.session",
         .selected_turn_id = selected,
-        // A stop excludes what was admitted or proposed before it.
         .admission_cutoff = "CASE WHEN c.session_ref IS NULL THEN NULL ELSE (SELECT coalesce(max(earlier.admission_id),0) FROM admission earlier " ++
             "WHERE earlier.session_ref=batch.session AND earlier.admission_position<c.stop_position) END",
         .action_cutoff = "CASE WHEN c.session_ref IS NULL THEN NULL ELSE (SELECT coalesce(max(acted.action_id),0) FROM action_operation acted " ++
@@ -227,7 +212,6 @@ const open_revisions = rsql.Write(.{
         .changed_fields = beforeCut("v.change_position", "v.changed_fields"),
         .change_position = beforeCut("v.change_position", "v.change_position"),
         .changed_at = beforeCut("v.change_position", "v.changed_at"),
-        // A refusal names a call, which a page copies; the seal writes all three.
         .refused_operation_id = "NULL",
         .refused_position = "NULL",
         .refused_at = "NULL",
@@ -237,7 +221,6 @@ const open_revisions = rsql.Write(.{
     .expect = .{ .counted = .{ .otherwise = error.CorruptStore } },
 });
 
-/// The command the stopped call of a running cut names, as a person's stop would.
 const open_stop = rsql.Write(.{
     .sql = "INSERT INTO command(command_key,kind,target,input_digest,accepted,code,revision,created,command_seq," ++
         "session_ref,admission_cutoff,action_cutoff,stop_position,stopped_at,parent_caused) " ++
@@ -288,7 +271,6 @@ pub const Open = struct {
     reference: change_ring.Id = undefined,
     taken: creation_domain.reference_taken.Result = undefined,
     publication: configuration_domain.Publication = undefined,
-    // Queued writes read their bytes in place.
     rows: [OpeningRows.bufferBytes(1)]u8 = undefined,
     stop_key: [prefix_bytes + "stop".len]u8 = undefined,
 
@@ -331,7 +313,6 @@ pub const Open = struct {
         const source = t.source.?;
         const fork: []const u8 = &t.reference;
         const running: u64 = @intFromBool(t.point.running);
-        // A cancelled turn takes the position after its stopped call.
         const next = t.point.position + running + 1;
         const head: rsql.SessionHead = .{ .ref = t.reference, .workspace_key = .of(source.workspace_key.get()), .next_position = .of(next) };
         r.created(head, .idle);
@@ -382,17 +363,14 @@ const fork_facts = rsql.Read(.{
     .cardinality = .optional,
 });
 
-/// One row every statement of a page reads: the window, and the first id it takes of each kind.
 const Window = struct {
     session: change_ring.Id,
     source: Ref,
     window_start: u64,
     window_end: u64,
-    /// Past `window_end` by the one call a running cut copies stopped.
     calls_end: u64,
     cut: u64,
     running: bool,
-    /// The position the turn open at the cut ends at.
     closing: u64,
     prefix: Bounded(prefix_bytes),
     turn_base: u64,
@@ -402,7 +380,6 @@ const Window = struct {
     command_base: u64,
     stop_base: u64,
     action_base: u64,
-    /// The result of an Action the cut leaves running.
     lost_content_id: u64,
 };
 const WindowRows = rsql.RowListOf(Window, 1);
@@ -424,8 +401,6 @@ const named_admission = "(m.admission_id IN (SELECT e.source_admission_id FROM c
 
 const held_command = " LEFT JOIN command held ON held.command_key=" ++ forkedKey("c");
 
-// What each copy takes: the count and the insert share it.
-
 const turns_from = "turn st LEFT JOIN turn held ON held.session_ref=batch.session AND held.outcome_position=" ++ forkedOutcomePosition("st") ++
     " WHERE st.session_ref=batch.source AND " ++ namedTurn("st") ++ " AND held.turn_id IS NULL";
 
@@ -438,7 +413,6 @@ const calls_where = " WHERE " ++ window_calls;
 const items_joins = forkedCall("fc", "i.operation_id");
 const items_where = " WHERE i.session_ref=batch.source AND " ++ inWindow("i.session_position", "window_end");
 
-/// The pages of the window's items. A page carries no Session, so this binds no rows.
 fn pagesFrom(comptime source: []const u8, comptime start: []const u8, comptime end: []const u8, comptime fork: []const u8) []const u8 {
     return "model_output_item i CROSS JOIN model_output_page p ON p.operation_id=i.operation_id AND p.item_ordinal=i.item_ordinal " ++
         "LEFT JOIN model_call fcs ON fcs.operation_id=i.operation_id " ++
@@ -465,7 +439,6 @@ const entries_where = " WHERE " ++ window_entries;
 
 const window_actions = "model_output_item i CROSS JOIN action_operation a ON a.parent_operation_id=i.operation_id AND a.call_ordinal=i.call_ordinal";
 
-/// Whether the Action had its result before the cut. One without, past a settled call, runs in the background.
 const settled = "a.acceptance_position<batch.cut";
 
 fn whenSettled(comptime column: []const u8, comptime otherwise: []const u8) []const u8 {
@@ -475,27 +448,23 @@ fn whenSettled(comptime column: []const u8, comptime otherwise: []const u8) []co
 const window_instructions = "conversation_entry e CROSS JOIN context_capture k ON k.session_ref=e.session_ref AND k.sequence=e.source_capture_sequence";
 const window_skills = "conversation_entry e CROSS JOIN context_capture k ON k.admission_id=e.source_skill_admission_id AND k.position=e.source_skill_position";
 
-/// The fork's Action `f` for the source's `a`.
 fn valueAction(comptime fork: []const u8) []const u8 {
     return " CROSS JOIN model_call made ON made.operation_id=a.parent_operation_id " ++
         "CROSS JOIN model_call fc ON fc.session_ref=" ++ fork ++ " AND fc.admission_position=made.admission_position " ++
         "CROSS JOIN action_operation f ON f.parent_operation_id=fc.operation_id AND f.call_ordinal=a.call_ordinal";
 }
 
-/// Values no message carries, with their Action. A value carries no Session, so these bind no rows.
 fn heldValuesFrom(comptime source: []const u8, comptime start: []const u8, comptime end: []const u8, comptime cut: []const u8, comptime joins: []const u8) []const u8 {
     return window_actions ++ " CROSS JOIN action_value v ON v.action_id=a.action_id" ++ joins ++
         " WHERE i.session_ref=" ++ source ++ " AND i.session_position>=" ++ start ++ " AND i.session_position<" ++ end ++
         " AND v.admission_id IS NULL AND a.acceptance_position<" ++ cut;
 }
 
-/// Values a message of the window carries, with that message.
 fn sentValuesFrom(comptime source: []const u8, comptime start: []const u8, comptime end: []const u8, comptime joins: []const u8) []const u8 {
     return "conversation_entry e CROSS JOIN action_value v ON v.admission_id=e.source_admission_id" ++ joins ++
         " WHERE e.session_ref=" ++ source ++ " AND e.session_position>=" ++ start ++ " AND e.session_position<" ++ end ++ " AND e.entry_kind=1";
 }
 
-/// The joins from a sent value to the fork's Action and admission for it.
 fn sentValueJoins(comptime fork: []const u8, comptime prefix: []const u8) []const u8 {
     return " CROSS JOIN action_operation a ON a.action_id=v.action_id" ++ valueAction(fork) ++
         " CROSS JOIN admission m ON m.admission_id=v.admission_id CROSS JOIN command k ON k.command_key=m.command_key " ++
@@ -547,7 +516,6 @@ fn copy(comptime sql: []const u8) type {
 
 const copy_turns = copy(copying("turn", "st", .{
     .turn_id = newId("turn_base", "st.turn_id"),
-    // The seal renews these three, once what they name is copied.
     .first_admission_id = "st.first_admission_id",
     .input_cutoff = "st.input_cutoff",
     .operation_id = "st.operation_id",
@@ -558,7 +526,6 @@ const copy_turns = copy(copying("turn", "st", .{
     .outcome_report = beforeCut("st.outcome_position", "st.outcome_report"),
 }, "CROSS JOIN " ++ turns_from));
 
-/// The call a running cut stands at, copied as a stop then would leave it.
 const stopped = "(batch.running=1 AND o.admission_position=batch.cut)";
 
 fn unsettled(comptime column: []const u8) []const u8 {
@@ -577,7 +544,6 @@ const copy_interrupts = copy(copying("command", "c", commandValues(
 const copy_calls = copy(copying("model_call", "o", .{
     .operation_id = newId("operation_base", "o.operation_id"),
     .turn_id = "ft.turn_id",
-    // The seal renews it from the entries before the call.
     .input_cutoff = "o.input_cutoff",
     .output_item_count = unsettled("output_item_count"),
     .resolution_code = "CASE WHEN " ++ stopped ++ " THEN 'interrupted' ELSE o.resolution_code END",
@@ -635,7 +601,6 @@ const copy_actions = copy(copying("action_operation", "a", .{
     .resolution_content_id = whenSettled("resolution_content_id", "batch.lost_content_id"),
     .acceptance_position = whenSettled("acceptance_position", "a.background_position"),
     .resolved_at = whenSettled("resolved_at", "@now"),
-    // Written again under the new Action id below.
     .background_content_id = whenSettled("background_content_id", "NULL"),
     .background_position = whenSettled("background_position", "NULL"),
     .background_at = whenSettled("background_at", "NULL"),
@@ -655,7 +620,6 @@ const copy_skills = copy(copying("context_capture", "k", .{
 
 const value_columns = "INSERT INTO action_value(action_id,ordinal,handle,publication_key,content_id,admission_id,published_at) ";
 
-/// A handle is unguessable and 32 hex digits: the page's random half, then the Action's id.
 fn handleSql(comptime prefix: []const u8) []const u8 {
     return "@concat(" ++ prefix ++ ",1000000000000000+f.action_id)";
 }
@@ -677,7 +641,6 @@ const copy_sent_values = rsql.Write(.{
 
 const lost_result = "{\"error\":\"This command was still running when this chat was forked. It kept running in the original chat, and its result is not available here.\"}";
 
-/// The window's Actions whose background receipt still names the source's Action.
 const background_actions = rsql.Read(.{
     .sql = "SELECT action_id FROM action_operation WHERE session_ref=?1 AND action_id>?2 AND action_id<?3 AND background_content_id IS NOT NULL ORDER BY action_id",
     .Args = struct { session: []const u8, after: u64, end: u64 },
@@ -711,7 +674,6 @@ const advance = rsql.Write(.{
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
-/// Copies the rows at positions [from, to) and moves `from` to `to` in one transaction.
 pub const Page = struct {
     pub const path: transition.Path = .edge;
     pub const rounds = transition.rounds(.{ .facts = .{.always}, .counts = .{.always}, .receipts = .{.paged} });
@@ -800,7 +762,6 @@ pub const Page = struct {
         }
     }
 
-    /// The bytes a queued statement reads in place; rewritten only between rounds.
     fn bind(t: *Page) WindowRows {
         var rows: WindowRows.Slice = .init(&t.input.scratch.rows);
         rows.add(t.row);
@@ -833,7 +794,6 @@ pub const Page = struct {
         try std.Io.randomSecure(t.input.io, &random);
         scratch.handle = std.fmt.bytesToHex(random, .lower);
         const rows = t.bind();
-        // Each follows what it refers to.
         r.writeCount(copy_turns, rows, n.turns);
         r.writeCount(copy_interrupts, rows, n.interrupts);
         r.writeCount(copy_calls, rows, n.calls);
@@ -875,8 +835,6 @@ pub const Page = struct {
     }
 };
 
-// The seal renews what a page could only name by the source's id.
-
 const Sealing = struct {
     session: change_ring.Id,
     prefix: Bounded(prefix_bytes),
@@ -908,7 +866,6 @@ const renew_call_inputs = rsql.Write(.{
 
 const Refused = struct { revision: u64, call_position: u64, position: u64, at: u64 };
 
-/// Revisions whose compaction refusal the cut keeps.
 const source_refusals = rsql.Read(.{
     .sql = "SELECT r.revision,m.admission_position AS call_position,r.refused_position AS position,r.refused_at AS at " ++
         "FROM session_revision r JOIN model_call m ON m.operation_id=r.refused_operation_id " ++
@@ -963,7 +920,6 @@ const History = struct {
     }
 };
 
-/// The totals a Session's writes add up, over the whole fork once.
 const history_read = rsql.Read(.{
     .sql = "SELECT (SELECT coalesce(sum(c.byte_length),0) " ++ entry_totals ++ ") AS entry_bytes," ++
         "(SELECT count(*) " ++ entry_totals ++ " AND c.form<>0) AS entry_parts," ++
@@ -981,7 +937,6 @@ const history_read = rsql.Read(.{
     .cardinality = .one,
 });
 
-/// A call whose response the provider kept, as the Session's stored context names it.
 const Settled = struct {
     operation_id: rsql.Positive,
     admission_position: rsql.Positive,
@@ -1083,7 +1038,6 @@ const seal_session = rsql.Write(.{
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
-/// Renews late references, derives the head and lets the fork take input.
 pub const Seal = struct {
     pub const path: transition.Path = .edge;
     pub const rounds = transition.rounds(.{ .facts = .{.always}, .counts = .{.always}, .history = .{.always}, .refusals = .{.paged}, .derived = .{.always} });
@@ -1136,7 +1090,6 @@ pub const Seal = struct {
                     .session = found.session.ref,
                     .prefix = try .from(std.fmt.bufPrint(&prefix, "rui.core/fork/{s}/", .{found.session.ref}) catch unreachable),
                 });
-                // A call's input reads its turn's renewed first admission.
                 r.writeCount(renew_turns, rows.args(), t.counts.turns);
                 r.writeCount(renew_call_inputs, rows.args(), t.counts.calls);
                 scratch.settled = .{};
@@ -1180,7 +1133,6 @@ pub const Seal = struct {
         return .{ .round = .refusals };
     }
 
-    /// The newest compacted response is the base; the newest response carries what it saw.
     fn writeHistory(t: *Seal, r: *transition.Round(Seal)) !void {
         const scratch = t.input.scratch;
         const history = &scratch.history;
@@ -1230,7 +1182,6 @@ const sqlite = @import("../sqlite.zig");
 const protocol = @import("../../protocol.zig");
 const Store = @import("../Store.zig").Store;
 
-/// SQLite only: the check's statements are not in the portable dialect.
 fn expectChecks(storage: *Store) !void {
     if (storage.kind() != .sqlite) return;
     var breaking: usize = 0;
@@ -1283,7 +1234,6 @@ test "a fork at the first message opens empty, takes no input until sealed, and 
 const fixtures = @import("../tests.zig");
 const AttemptBinding = @import("../Store.zig").AttemptBinding;
 
-/// Copies every page `window` positions at a time and seals.
 fn forkWhole(storage: *Store, source: []const u8, message: ?u64, window: u32) !change_ring.Id {
     const fork = (try storage.openFork(std.testing.io, source, message, .{})).opened;
     while (try storage.forkPage(std.testing.io, &fork, window, .{}) == .more) {}
@@ -1297,7 +1247,6 @@ fn forkWhole(storage: *Store, source: []const u8, message: ?u64, window: u32) !c
 
 const Next = struct { binding: AttemptBinding, request: []const u8 };
 
-/// Sends `texts` and renders what the Session's next call is given. The call stays open.
 fn nextRequest(storage: *Store, tmp: *std.testing.TmpDir, session: []const u8, key: []const u8, texts: []const []const u8, buffer: []u8) !Next {
     for (texts, 0..) |text, index| {
         var key_buffer: [64]u8 = undefined;
@@ -1334,7 +1283,6 @@ test "a fork of text turns is given what the source's next call was given at tha
                 if (at + 1 != openings.len) try fixtures.settleMessagesForTesting(&storage, &tmp, running, 1, false, null);
             }
 
-            // A running Session forks with its open call stopped, as a stop would leave the source.
             const stopped_fork = try forkWhole(&storage, source, null, 3);
             var from_fork: [2048]u8 = undefined;
             var from_source: [2048]u8 = undefined;
@@ -1359,7 +1307,6 @@ test "a fork of text turns is given what the source's next call was given at tha
                         try std.testing.expectEqualStrings(expected, next.request);
                         try fixtures.settleMessagesForTesting(&storage, &tmp, next.binding, 1, false, null);
 
-                        // A fork of the fork holds the same history.
                         const again = try forkWhole(&storage, &fork, null, window);
                         const follow = try nextRequest(&storage, &tmp, &again, try std.fmt.bufPrint(&key, "again-{s}-{d}", .{ text, window }), &.{"later"}, &from_fork);
                         const original = try nextRequest(&storage, &tmp, &fork, try std.fmt.bufPrint(&key, "fork-{s}-{d}", .{ text, window }), &.{"later"}, &from_source);
@@ -1391,7 +1338,6 @@ fn testingCall(comptime id: []const u8, comptime name: []const u8) fixtures.Test
     };
 }
 
-/// `request` with every Action id masked, as two Sessions' ids differ.
 fn masked(arena: std.mem.Allocator, request: []const u8) ![]const u8 {
     const mark = "\"action\":\"";
     var out: std.ArrayList(u8) = .empty;
@@ -1410,7 +1356,6 @@ const first_bound: @import("skills.zig").Bound = .{
     .agents_md = &.{.{ .directory = "/repo", .text = "root instructions" }},
 };
 
-/// Sends one of the source's openings again, with what each message carried.
 fn sendOpening(storage: *Store, tmp: *std.testing.TmpDir, session: []const u8, key: []const u8, opening: usize) !void {
     for (rich_openings[opening]) |text| {
         var key_buffer: [64]u8 = undefined;
@@ -1498,7 +1443,6 @@ test "a fork of a long chat is given what the source was given, and stands witho
             });
             var after: [64 * 1024]u8 = undefined;
             {
-                // Waiting for its Actions, the source forks with that call stopped.
                 const fork = try forkWhole(&storage, source, null, window);
                 try store_testing.submitTestMessage(&storage, &tmp, "waiting-fork", "waiting-fork", &fork, "after");
                 const binding = try admit(&storage, &fork);
@@ -1547,7 +1491,6 @@ test "a fork of a long chat is given what the source was given, and stands witho
                     try sendOpening(&storage, &tmp, &fork, try std.fmt.bufPrint(&key, "fork{d}-{d}", .{ message, window }), opening);
                     last = try admit(&storage, &fork);
                     last_fork = fork;
-                    // The Action still running at the cut has its lost result where its receipt stood.
                     const expected = try std.mem.replaceOwned(u8, arena, sent[opening], receipt, lost_result);
                     try std.testing.expectEqualStrings(try masked(arena, expected), try masked(arena, try renderCopy(arena, &storage, last)));
                     message += 1;
@@ -1557,7 +1500,6 @@ test "a fork of a long chat is given what the source was given, and stands witho
             try expectChecks(&storage);
             try settleText(&storage, &tmp, last);
 
-            // A fork cannot hold a value of the Action it shows as settled with its result lost.
             try std.testing.expect((try storage.publishActionValueFrom(actions[1].session, inputs[1].sender_handle.slice(), "late", "published while running", .{})) == .accepted);
             try settleText(&storage, &tmp, fifth);
             try settleText(&storage, &tmp, try admit(&storage, source));
