@@ -2,47 +2,10 @@ const std = @import("std");
 const action_attempt = @import("action_attempt.zig");
 const Lifecycle = @import("server_host.zig").Lifecycle;
 const server_github_pr_watch = @import("server_github_pr_watch.zig");
-const server_mcp = @import("server_mcp.zig");
-const McpToolCalls = @import("server_mcp_tools.zig").Calls;
 const server_read_image = @import("server_read_image.zig");
 const server_timer = @import("server_timer.zig");
 const store = @import("store.zig");
 const tool_result = @import("tool_result.zig");
-
-pub const HostedActions = struct {
-    mcp: server_mcp.Calls = .{},
-    mcp_tools: McpToolCalls = .{},
-    watch_config: server_github_pr_watch.Config = .{},
-
-    pub fn init(environment: ?*const std.process.Environ.Map, fixture_origin: ?[]const u8) HostedActions {
-        return .{ .watch_config = .init(environment, fixture_origin) };
-    }
-
-    pub fn any(self: *const HostedActions) bool {
-        return self.mcp.any() or self.mcp_tools.any();
-    }
-
-    pub fn contains(self: *const HostedActions, action_id: u64) bool {
-        return self.mcp.contains(action_id) or self.mcp_tools.contains(action_id);
-    }
-
-    pub fn shutdown(self: *HostedActions, results: tool_result.Results) void {
-        self.mcp.shutdown(results);
-        _ = self.mcp_tools.service(true);
-    }
-};
-
-test "MCP calls and management jobs each keep the Host busy" {
-    var hosted: HostedActions = .{};
-    try std.testing.expect(!hosted.any());
-    var call: std.meta.Child(@TypeOf(hosted.mcp.entries.items)) = undefined;
-    hosted.mcp.entries.items = (&call)[0..1];
-    try std.testing.expect(hosted.any());
-    hosted = .{};
-    var job: std.meta.Child(std.meta.Child(@TypeOf(hosted.mcp_tools.first))) = undefined;
-    hosted.mcp_tools.first = &job;
-    try std.testing.expect(hosted.any());
-}
 
 const Token = @import("execution.zig").CustodyToken;
 const Resolution = action_attempt.Resolution;
@@ -194,7 +157,7 @@ pub const Local = struct {
         return .absent;
     }
 
-    pub fn admit(local: *Local, comptime kind: std.meta.Tag(store.CoreWork), parts: action_attempt.Parts, results: tool_result.Results, selected: store.ReadyAction, unit: *store.LaneUnit, hosted: *const HostedActions) !void {
+    pub fn admit(local: *Local, comptime kind: std.meta.Tag(store.CoreWork), parts: action_attempt.Parts, results: tool_result.Results, selected: store.ReadyAction, unit: *store.LaneUnit, watch_config: *const server_github_pr_watch.Config) !void {
         std.debug.assert(local.pending == null);
         const allocator = results.allocator;
         const token = parts.custody.reserve() orelse return;
@@ -216,7 +179,7 @@ pub const Local = struct {
         const timeout = switch (kind) {
             .timer => server_timer.timeout_ms,
             .read_image => server_read_image.timeout_ms,
-            .github_pr_watch => hosted.watch_config.limits.deadline_ms,
+            .github_pr_watch => watch_config.limits.deadline_ms,
             else => unreachable,
         };
         started = try unit.submit(.{ .hosted_admit = .{ .selected = selected, .timeout_ms = timeout, .local = &prep.input, .faults = parts.probes.storeFaults(.attempt_admission) } });
@@ -282,7 +245,7 @@ pub const Local = struct {
         return true;
     }
 
-    pub fn finish(local: *Local, unit: *store.LaneUnit, completed: *const store.LaneUnit.Result, parts: action_attempt.Parts, results: tool_result.Results, hosted: *const HostedActions, draining: bool) !void {
+    pub fn finish(local: *Local, unit: *store.LaneUnit, completed: *const store.LaneUnit.Result, parts: action_attempt.Parts, results: tool_result.Results, watch_config: *const server_github_pr_watch.Config, draining: bool) !void {
         const call = local.pending.?;
         local.pending = null;
         const attempt = call.runner.attempt();
@@ -318,7 +281,7 @@ pub const Local = struct {
                 if (call.state == .launch) {
                     if (!parts.lifecycle.launchAllowed()) return;
                     const prep = call.state.launch;
-                    const failure = prep.launch(call.runner, results, &hosted.watch_config) catch |err| {
+                    const failure = prep.launch(call.runner, results, watch_config) catch |err| {
                         if (parts.lifecycle.retryLaunch(err)) return;
                         return err;
                     };
@@ -388,7 +351,7 @@ const TestHome = struct {
     used: std.atomic.Value(u64),
     entries: [2]retention.Entry,
     queue: retention.Queue,
-    hosted: HostedActions,
+    watch_config: server_github_pr_watch.Config,
     local: Local,
     wake: Wake,
     unit: store.LaneUnit,
@@ -429,7 +392,7 @@ const TestHome = struct {
         self.used = .init(0);
         self.entries = @splat(.{});
         self.queue = retention.Queue.initialize(io, root, .{ .used = &self.used, .limit = 1024 * 1024 }, &self.entries);
-        self.hosted = .{};
+        self.watch_config = .{};
         self.local = .{};
     }
 
@@ -468,7 +431,7 @@ const TestHome = struct {
         var output = self.results();
         output.allocator = alloc;
         switch (self.selected.runner) {
-            inline .timer, .read_image, .github_pr_watch => |runner| try self.local.admit(@field(std.meta.Tag(store.CoreWork), @tagName(runner)), self.parts(), output, self.selected, &self.unit, &self.hosted),
+            inline .timer, .read_image, .github_pr_watch => |runner| try self.local.admit(@field(std.meta.Tag(store.CoreWork), @tagName(runner)), self.parts(), output, self.selected, &self.unit, &self.watch_config),
             else => unreachable,
         }
     }
@@ -477,7 +440,7 @@ const TestHome = struct {
         self.unit.settleForTesting();
         const completed = self.unit.completion();
         try std.testing.expectEqual(1, self.custody.occupied());
-        try self.local.finish(&self.unit, &completed, self.parts(), output, &self.hosted, false);
+        try self.local.finish(&self.unit, &completed, self.parts(), output, &self.watch_config, false);
         return completed;
     }
 
@@ -1284,8 +1247,8 @@ const WatchTest = struct {
             try environment.put("PATH", "/usr/bin:/bin");
             try environment.put("HOME", root);
             const origin = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}", .{peer.port});
-            home.hosted = .init(&environment, origin);
-            home.hosted.watch_config.gh = try std.fmt.allocPrint(arena, "{s}/{s}/gh", .{ root, if (case.gh == .installed) "bin" else "empty" });
+            home.watch_config = .init(&environment, origin);
+            home.watch_config.gh = try std.fmt.allocPrint(arena, "{s}/{s}/gh", .{ root, if (case.gh == .installed) "bin" else "empty" });
             home.queue.budget.limit = case.scratch_limit;
             try driver.drive();
             try home.expectReleased();
