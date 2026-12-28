@@ -1,4 +1,5 @@
 from contextlib import contextmanager
+import errno
 import os
 import pathlib
 import select
@@ -6,6 +7,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 import case_deadline
@@ -81,6 +83,33 @@ os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
                     result = self.run_case(0, sys.executable, "-c", HANG, env=dict(os.environ, PATH=directory))
                     self.assertEqual(result.returncode, 124, result)
                     self.assertIn("group retirement unconfirmed", result.stderr)
+
+    def refuse(self, group, sig):
+        raise PermissionError(errno.EPERM, "Operation not permitted")
+
+    def test_a_refused_kill_passes_once_the_group_has_only_zombies(self):
+        with subprocess.Popen([sys.executable, "-c", "pass"], process_group=0) as leader:
+            wait_for(lambda: process_state(leader.pid), "unreaped exit",
+                     ready=lambda state: state and state.startswith("Z"))
+            case_deadline.kill_group(leader.pid, kill=self.refuse)
+
+    def test_a_refused_kill_of_a_live_member_fails_and_names_it(self):
+        with self.ready_group(CASE, "SIG_DFL") as (leader, pid):
+            try:
+                with self.assertRaises(PermissionError) as refused:
+                    case_deadline.kill_group(leader.pid, grace=1, kill=self.refuse)
+                self.assertEqual(refused.exception.errno, errno.EPERM)
+                self.assertIn(f"process group {leader.pid} to stop", str(refused.exception))
+                self.assertIn(str(pid), str(refused.exception))
+            finally:
+                case_deadline.kill_group(leader.pid)
+
+    def test_killing_a_group_stops_its_members_and_accepts_a_gone_group(self):
+        with self.ready_group(CASE, "SIG_IGN") as (leader, pid):
+            case_deadline.kill_group(leader.pid)
+            self.assertEqual(leader.wait(timeout=30), -signal.SIGKILL)
+        self.assertIsNone(case_deadline.wait_for_group_exit(leader.pid, time.monotonic() + 30))
+        case_deadline.kill_group(leader.pid)
 
     @contextmanager
     def ready_group(self, *case):

@@ -28,6 +28,17 @@ def wait_for_group_exit(group, deadline):
         return str(error)
 
 
+def kill_group(group, *, grace=5, kill=os.killpg):
+    try:
+        kill(group, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except PermissionError as error:
+        # Darwin: kill(-pgid) of a zombie group is EPERM.
+        if pending := wait_for_group_exit(group, time.monotonic() + grace):
+            raise PermissionError(error.errno, f"{error.strerror}: {pending}") from error
+
+
 def stop_group(child, *, term_grace=10):
     failures = []
     # POSIX: an unreaped leader keeps its process group ID reserved through the last signal.
