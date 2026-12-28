@@ -103,6 +103,34 @@ fn startServerTask(storage: *Store, tmp: *std.testing.TmpDir, home: u8, comptime
     return (try storage.admitActionAttempt((try storage.nextCoreWork(capacity)).?.mcp, 1000, .{})).?.permit.binding;
 }
 
+test "only a handed-off MCP task keeps readable input after reopening clears senders" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            var input: action_domain.ActionExecutionInput = undefined;
+            const held, const local = blk: {
+                try openLanes(case, &storage, &tmp, &mcp_tool_set);
+                defer storage.close() catch unreachable;
+                const held = try startServerTask(&storage, &tmp, 0, "held");
+                const local = try startServerTask(&storage, &tmp, 0, "local");
+                try storage.handActionToServer(held, .{ .server = "docs", .task_id = "task", .ttl_ms = null, .poll_interval_ms = null }, .{});
+                try storage.readActionExecutionInput(.mcp, held, &input);
+                try std.testing.expectEqual(32, input.sender_handle.slice().len);
+                break :blk .{ held, local };
+            };
+            try openLanes(case, &storage, &tmp, &mcp_tool_set);
+            defer storage.close() catch unreachable;
+            try storage.readActionExecutionInput(.mcp, held, &input);
+            try std.testing.expectEqualStrings("", input.sender_handle.slice());
+            try std.testing.expectEqualStrings("fetch_page", input.runner.mcp.name.slice());
+            try std.testing.expectEqualStrings("docs", input.runner.mcp.server.slice());
+            try std.testing.expectError(error.StaleActionAttemptBinding, storage.readActionExecutionInput(.mcp, local, &input));
+        }
+    }.run);
+}
+
 test "opening skips missing Session state when restoring server tasks" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
