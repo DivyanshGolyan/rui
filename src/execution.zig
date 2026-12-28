@@ -101,7 +101,7 @@ fn classify(outcome: TransferOutcome, error_response: ErrorResponse) TransferDec
             .success => unreachable,
             .permanent_http => .{ .http = evidence.http_status },
             .temporary_http => .{ .temporary_http = evidence.http_status },
-            .temporary_connection => .{ .named = "provider_transport_failure" },
+            .temporary_connection => .{ .named = failure_class.connection_failed },
             .permanent_transport => .{ .named = "provider_transport_permanent" },
             .tls_verification_failure => .{ .named = "provider_tls_verification_failed" },
             .invalid_headers => .{ .named = "invalid_provider_headers" },
