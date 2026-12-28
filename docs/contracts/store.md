@@ -88,7 +88,7 @@ Restoring a backup requires exclusive access to the original path and preserving
 A conversation never projects upgrade progress into its footer.
 A background release-watch failure never becomes a requested run's outcome.
 Divyansh chose in-place TUI restart on 2026-11-12, superseding manual restart after inline installation.
-A client writes its remaining guidance to the terminal scrollback before it relaunches; reports about other Hosts, PATH or cleanup never hold it.
+A client the new Host's protocol excludes writes its remaining guidance to the terminal scrollback before it relaunches.
 Shell `rui upgrade` never replaces another terminal's client.
 The relaunch handoff is a cross-version contract: the departing binary writes it and the selected binary reads it.
 A valid handoff reenters through the startup owner `rui session resume` uses, and can trigger neither fresh-Session admission nor login.

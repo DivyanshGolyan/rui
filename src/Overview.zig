@@ -1686,8 +1686,8 @@ fn makeRelaunch(self: *Self, left: ?Left) !Relaunch {
     errdefer gpa.free(bytes);
     const executable = try std.fmt.allocPrint(gpa, "{s}/bin/rui", .{self.kept.build.?});
     errdefer gpa.free(executable);
-    const fallback: Relaunch.Fallback = .{ .receipt = try gpa.dupe(u8, self.kept.relaunchReceipts().fallback), .open = open };
-    errdefer gpa.free(fallback.receipt);
+    const fallback: ?Relaunch.Fallback = if (self.kept.guidance) null else .{ .receipt = try gpa.dupe(u8, self.kept.relaunchReceipts().fallback), .open = open };
+    errdefer if (fallback) |value| gpa.free(value.receipt);
     try self.images.handOver();
     return .{ .executable = executable, .handoff = bytes, .fallback = fallback };
 }
@@ -8688,6 +8688,14 @@ test "a held relaunch stays in the sidebar beside an open chat" {
         var words = std.mem.tokenizeAny(u8, held.words(), " ");
         while (words.next()) |word| try std.testing.expect(std.mem.indexOf(u8, try shown.text(), word) != null);
         try std.testing.expect(std.mem.indexOf(u8, try shown.text(), "Settings") != null);
+        overview.app_session.?.frontend.?.showNotice(.attention(held.words()));
+        var narrow = try fixture.rig.shown(40, 24);
+        defer narrow.deinit();
+        const instruction = switch (held) {
+            .host => "Exit Rui to see why",
+            .request => "Exit Rui to check your requests",
+        };
+        try std.testing.expect(std.mem.indexOf(u8, try narrow.text(), instruction) != null);
     }
 }
 
