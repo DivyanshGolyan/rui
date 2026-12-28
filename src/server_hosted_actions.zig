@@ -393,7 +393,12 @@ const TestHome = struct {
     const Wake = @import("DispatchWake.zig");
     const Read = @import("action_read.zig").Read;
     const reminder = "Check café.";
-    const timer_arguments = "{\"interval_minutes\":1,\"message\":\"" ++ reminder ++ "\"}";
+    const timer_launch_ns: i96 = 37;
+    const timer_minutes = 1;
+    const timer_period_ns = timer_minutes * std.time.ns_per_min;
+    const timer_arguments = std.fmt.comptimePrint(
+        \\{{"interval_minutes":{d},"message":"{s}"}}
+    , .{ timer_minutes, reminder });
 
     tmp: std.testing.TmpDir,
     storage: store.Store,
@@ -492,11 +497,11 @@ const TestHome = struct {
         }
     }
 
-    fn finish(self: *TestHome) !store.LaneUnit.Result {
+    fn finish(self: *TestHome, output: tool_result.Results) !store.LaneUnit.Result {
         self.unit.settleForTesting();
         const completed = self.unit.completion();
         try std.testing.expectEqual(1, self.custody.occupied());
-        try self.local.finish(&self.unit, &completed, self.parts(), self.results(), &self.hosted, false);
+        try self.local.finish(&self.unit, &completed, self.parts(), output, &self.hosted, false);
         return completed;
     }
 
@@ -536,25 +541,34 @@ const TestHome = struct {
         try std.testing.expectEqualStrings(reminder, result.values.bytes[value.start..][0..value.length]);
     }
 
+    fn timerLaunchTime(userdata: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
+        if (clock != .awake) return io.vtable.now(userdata, clock);
+        return .fromNanoseconds(timer_launch_ns);
+    }
+
     fn admitTimer(self: *TestHome, alloc: std.mem.Allocator) !void {
         self.unit.attach(self.wake.sender());
         defer self.detach();
         try self.admit(alloc);
-        try std.testing.expect(try self.drive(0) == null);
+        var vtable = io.vtable.*;
+        vtable.now = timerLaunchTime;
+        var output = self.results();
+        output.io.vtable = &vtable;
+        try std.testing.expect(try self.drive(output, timer_launch_ns) == null);
     }
 
     fn advance(self: *TestHome, at_ns: i96) !?Published {
         self.unit.attach(self.wake.sender());
         defer self.detach();
-        return self.drive(at_ns);
+        return self.drive(self.results(), at_ns);
     }
 
-    fn drive(self: *TestHome, at_ns: i96) !?Published {
+    fn drive(self: *TestHome, output: tool_result.Results, at_ns: i96) !?Published {
         const now = std.Io.Timestamp.fromNanoseconds(at_ns).withClock(.awake);
         var publication: ?Published = null;
-        while (!self.unit.idle() or try self.local.start(&self.unit, self.parts(), self.results(), now)) {
+        while (!self.unit.idle() or try self.local.start(&self.unit, self.parts(), output, now)) {
             if (self.unit.idle()) continue;
-            const completed = try self.finish();
+            const completed = try self.finish(output);
             if (completed == .publish) {
                 try std.testing.expect(publication == null);
                 publication = .from(try completed.publish);
@@ -569,9 +583,7 @@ const TestHome = struct {
         try self.admitTimer(allocator);
         try std.testing.expect(self.local.contains(self.selected.action_id));
         try std.testing.expectEqual(1, self.custody.occupied());
-        const call: *Call = @fieldParentPtr("node", self.local.calls.first.?);
-        try std.testing.expect(call.state == .running);
-        return call.runner.timer.interval.next_due_ns;
+        return timer_launch_ns + timer_period_ns;
     }
 };
 
@@ -623,7 +635,7 @@ test "hosted home proves timer publications and image and watch results before r
                     continue;
                 }
                 if (unit.idle()) continue;
-                const completed = try home.finish();
+                const completed = try home.finish(home.results());
                 if (completed == .publish) published = true;
                 if (case.stop and completed == .arguments) {
                     const call: *Call = @fieldParentPtr("node", home.local.calls.first.?);
@@ -659,14 +671,15 @@ fn timerPublicationsAndStop(engine: *const store.testing.Case) !void {
     var read: TestHome.Read = undefined;
     try home.read(0, &read);
     try std.testing.expectEqual(0, read.values.count);
-    try std.testing.expect((try home.advance(first_due)).? == .held);
+    const first_tick = try home.advance(first_due) orelse return error.MissingFirstTick;
+    try std.testing.expect(first_tick == .held);
     try home.expectValue(0, "timer/1");
     try std.testing.expect(try home.storage.admitNextModelAttempt(.{}) == null);
     try home.background();
     const continuation = (try home.storage.admitNextModelAttempt(.{}) orelse return error.ExpectedContinuation).permit.binding;
     try store.testing.settleItemsForTesting(&home.storage, &home.tmp, continuation, &.{"{\"type\":\"message\",\"id\":\"done\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"done\"}]}"}, "done");
     try std.testing.expect(try home.storage.admitNextModelAttempt(.{}) == null);
-    const fourth_due = first_due + 3 * std.time.ns_per_min;
+    const fourth_due = first_due + 3 * TestHome.timer_period_ns;
     const later = fourth_due + 5 * std.time.ns_per_s;
     try std.testing.expect((try home.advance(later)).? == .delivered);
     try std.testing.expect(try home.advance(later) == null);
@@ -695,7 +708,7 @@ fn timerExpiry(engine: *const store.testing.Case) !void {
     defer home.close();
     try home.background();
     try std.testing.expect((try home.advance(first_due)).? == .delivered);
-    const deadline = first_due - std.time.ns_per_min + 24 * std.time.ns_per_hour;
+    const deadline = TestHome.timer_launch_ns + 24 * std.time.ns_per_hour;
     try std.testing.expect(try home.advance(deadline) == null);
     try home.expectResolution("timed_out");
     try home.expectValue(0, "timer/1");
@@ -744,7 +757,7 @@ fn timerBacklog(engine: *const store.testing.Case) !void {
     var due = first_due;
     for (0..capacity) |_| {
         try std.testing.expect((try home.advance(due)).? == .delivered);
-        due += std.time.ns_per_min;
+        due += TestHome.timer_period_ns;
     }
     try std.testing.expectEqual(Published{ .refused = .backlog_full }, (try home.advance(due)).?);
     var read: TestHome.Read = undefined;
@@ -752,7 +765,7 @@ fn timerBacklog(engine: *const store.testing.Case) !void {
     try std.testing.expectEqual(0, read.values.count);
     try std.testing.expect(try home.storage.admitNextModelAttempt(.{}) != null);
     try std.testing.expect(try home.advance(due) == null);
-    try std.testing.expect((try home.advance(due + std.time.ns_per_min)).? == .delivered);
+    try std.testing.expect((try home.advance(due + TestHome.timer_period_ns)).? == .delivered);
     var key: [32]u8 = undefined;
     try home.expectValue(capacity, try std.fmt.bufPrint(&key, "timer/{d}", .{capacity + 2}));
 }
