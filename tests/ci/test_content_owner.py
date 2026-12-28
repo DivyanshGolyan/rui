@@ -26,9 +26,7 @@ TEST_FILES = {"src/store/testing.zig", "src/store/mysql_testing.zig", "src/store
 RULE = ("read content through src/store/domain/content.zig (Field.columns, Field.textColumns, Field.join, "
         "content_parts.publicAvailable), which answers a deleted row as unavailable")
 
-CONTENT_READERS = {
-    "src/server_read_image.zig": 4,
-}
+CONTENT_READERS = {}
 
 TOKEN = re.compile(
     r'//[^\n]*|\\\\[^\n]*|@"(?:\\.|[^"\\])*"|"(?:\\.|[^"\\])*"|'
@@ -116,11 +114,11 @@ class ContentOwnerTest(unittest.TestCase):
     def test_a_reader_that_drops_fails_until_its_entry_is_lowered(self):
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)
-            shutil.copytree(ROOT / SOURCES, root / SOURCES)
-            name, allowed = min(CONTENT_READERS.items())
+            name = "src/reader.zig"
+            (root / SOURCES).mkdir()
             (root / name).write_text("const std = @import(\"std\");\n")
-            self.assertEqual(violations(root), [f"{name} names the content table 0 times, {allowed} allowed; "
-                                                "lower its CONTENT_READERS entry"])
+            self.assertEqual(violations(root, {name: 1}), [f"{name} names the content table 0 times, 1 allowed; "
+                                                          "lower its CONTENT_READERS entry"])
 
 
 if __name__ == "__main__":
