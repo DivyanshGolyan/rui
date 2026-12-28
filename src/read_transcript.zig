@@ -858,6 +858,37 @@ fn laneTranscript(database: *storage.Store, arena: std.mem.Allocator, caller: []
     return snapshot.finish(arena);
 }
 
+test "read_transcript query checks damage only through the last scanned entry" {
+    try storage.testing.forEachEngine(struct {
+        fn check(case: *storage.testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var database: storage.Store = undefined;
+            try storage.testing.testingStore(case, &database, &tmp, std.testing.io);
+            defer database.close() catch unreachable;
+            var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
+            defer memory.deinit();
+            const arena = memory.allocator();
+            const older = try storage.testingPublicProjection(&database, &tmp, &.{.{ .encoded = "lost answer", .decoded = "lost answer" }});
+            const session = older.session.slice();
+            try storage.testingSubmitMessage(&database, &tmp, "newer", "newer", session, "later match");
+            try storage.testing.exec(&database, "DELETE FROM conversation_entry WHERE entry_kind=3", .{});
+
+            var args: core.ReadTranscript = .{};
+            try std.testing.expect(try core.checkReadTranscript(arena, "{\"query\":\"later match\",\"limit\":1}", &args) == .accepted);
+            const expected = try render(&database, arena, session, &args);
+            try std.testing.expect(std.mem.indexOf(u8, expected, "\"later match\"") != null);
+            const first = try laneTranscript(&database, arena, session, args);
+            try std.testing.expectEqualStrings(expected, first);
+            const more = "More: call read_transcript with ";
+            const start = std.mem.indexOf(u8, first, more).? + more.len;
+            try std.testing.expect(try core.checkReadTranscript(arena, first[start .. first.len - 2], &args) == .accepted);
+            try std.testing.expectError(error.SessionDamaged, laneTranscript(&database, arena, session, args));
+            try std.testing.expect(!database.isFenced());
+        }
+    }.check);
+}
+
 test "read_transcript query spans a page and a content window" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
