@@ -114,7 +114,8 @@ fn run(case: Case) !void {
     const storage = try allocator.create(store.Store);
     defer allocator.destroy(storage);
     try store.testingStoreWith(&.{ .engine = .sqlite }, storage, &tmp, std.testing.io, .{ .host_tool_set = &host_tool_set });
-    defer storage.close() catch unreachable;
+    var storage_open = true;
+    defer if (storage_open) storage.close() catch unreachable;
     const workspace_buffer = try allocator.create([protocol.max_workspace_bytes]u8);
     defer allocator.destroy(workspace_buffer);
     const workspace = try store.testingCanonicalCwd(std.testing.io, workspace_buffer);
@@ -334,8 +335,10 @@ fn run(case: Case) !void {
         try std.testing.expectEqual(@as(usize, 0), queue.occupied());
         try std.testing.expectEqual(@as(u64, 0), used.load(.acquire));
         try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(std.testing.io, filename, .{}));
+        storage_open = false;
         try storage.close();
         try store.testingStoreWith(&.{ .engine = .sqlite }, storage, &tmp, std.testing.io, .{ .host_tool_set = &host_tool_set });
+        storage_open = true;
         try std.testing.expect(try storage.recoverOneUncertainAction(.empty()));
         try std.testing.expect(!try storage.recoverOneUncertainAction(.empty()));
         try std.testing.expectEqual(@as(u64, 1), try store.testing.sqlite_only.queryU64(storage, "SELECT count(*) FROM action_operation WHERE resolution_code='indeterminate'", .{}));
@@ -421,8 +424,10 @@ fn run(case: Case) !void {
             try std.testing.expect(!storage.isFenced());
         }
         if (case == .image) {
+            storage_open = false;
             try storage.close();
             try store.testingStoreWith(&.{ .engine = .sqlite }, storage, &tmp, std.testing.io, .{ .host_tool_set = &host_tool_set });
+            storage_open = true;
         }
         try std.testing.expect((try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })) == null);
         if (case == .image) {
@@ -480,7 +485,7 @@ fn run(case: Case) !void {
     try expectNextRequest(storage, &tmp, continuation, expected, count, false, null);
 }
 
-const task_created = Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"resultType\":\"task\",\"taskId\":\"t-1\",\"status\":\"working\",\"ttlMs\":600000,\"pollIntervalMs\":1000}}");
+const task_created = Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"resultType\":\"task\",\"taskId\":\"t-1\",\"status\":\"working\",\"ttlMs\":600000,\"pollIntervalMs\":60000}}");
 const task_done = Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"resultType\":\"complete\",\"taskId\":\"t-1\",\"status\":\"completed\",\"ttlMs\":600000,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"task payload\"}]}}}");
 const task_asks = Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"resultType\":\"complete\",\"taskId\":\"t-1\",\"status\":\"input_required\",\"ttlMs\":600000}}");
 const task_proxy_error = "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/html\r\nContent-Length: 9\r\n\r\n<h1>503\n";
@@ -546,6 +551,9 @@ const TaskDrive = struct {
     fn wait(self: @This(), comptime until: enum { admitted, held, polling, settled, drained }) !void {
         try poll.waitUntil(std.testing.io, poll.after(std.testing.io, .fromSeconds(10)), self, struct {
             fn step(d: TaskDrive) !bool {
+                for (d.run.home.calls.tasks.held.values()) |entry| {
+                    if (entry.want == .poll and entry.request == null) entry.due_ms = 0;
+                }
                 const answer = try d.run.next();
                 if (answer) |done| try d.run.finish(done);
                 return switch (until) {
@@ -571,7 +579,8 @@ fn runTaskOn(case: TaskCase, engine: store.testing.Engine) !void {
     defer allocator.destroy(storage);
     const options: store.testing.TestingStoreOptions = .{ .host_tool_set = &host_tool_set, .lanes = store.hostLanes(engine == .mysql) };
     try store.testingStoreWith(&.{ .engine = engine }, storage, &tmp, std.testing.io, options);
-    defer storage.close() catch unreachable;
+    var storage_open = true;
+    defer if (storage_open) storage.close() catch unreachable;
     const workspace_buffer = try allocator.create([protocol.max_workspace_bytes]u8);
     defer allocator.destroy(workspace_buffer);
     const workspace = try store.testingCanonicalCwd(std.testing.io, workspace_buffer);
@@ -682,10 +691,9 @@ fn runTaskOn(case: TaskCase, engine: store.testing.Engine) !void {
         try std.testing.expectEqual(@as(u64, 1), try store.testing.queryU64(storage, "SELECT count(*) FROM action_operation WHERE task_handed_at IS NOT NULL", .{}));
         try std.testing.expectEqual(@as(u64, 0), try store.testing.queryU64(storage, "SELECT count(*) FROM action_operation WHERE resolution_code IS NOT NULL", .{}));
         if (case == .stop_poll or case == .expire_poll) {
-            const entry = home.calls.tasks.held.values()[0];
-            entry.due_ms = 0;
             try drive.wait(.polling);
             try std.testing.expectEqual(1, execution_state.custody.occupied());
+            const entry = home.calls.tasks.held.values()[0];
             if (case == .expire_poll) entry.ttl_ms = 0 else entry.due_ms = 0;
         }
     }
@@ -724,8 +732,10 @@ fn runTaskOn(case: TaskCase, engine: store.testing.Engine) !void {
             if (case == .server_gone) {
                 drive.run.servers = .{};
             } else {
+                storage_open = false;
                 try storage.close();
                 try store.testingStoreWith(&.{ .engine = engine }, storage, &tmp, std.testing.io, options);
+                storage_open = true;
                 try expectHere(@src(), !try storage.recoverOneUncertainAction(.empty()));
                 recovered[0] = try .testingHttp(&mcp_client, "docs", target, "rotated", 4_000);
                 drive.run.servers = .{ .servers = &recovered };
