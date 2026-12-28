@@ -9,9 +9,11 @@ line: @import("bounded.zig").Bounded(upgrade_status.max_line_bytes) = .{},
 report: ?std.Io.Writer.Allocating = null,
 latest_start: usize = 0,
 guidance: bool = false,
+leaves_host: bool = false,
 
 pub fn keep(self: *Self, gpa: std.mem.Allocator, job: *const UpgradeJob, script: upgrade_status.Script) !void {
     self.guidance = self.guidance or job.hasWindowGuidance();
+    self.leaves_host = job.leavesHost();
     self.forget(gpa);
     if (job.relaunchBuild()) |build| {
         self.build = try gpa.dupe(u8, build);

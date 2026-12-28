@@ -2436,8 +2436,8 @@ pub fn settleDeparture(self: *Self, ended: anyerror!Outcome, restored: anyerror!
     return result;
 }
 
-pub fn hasDepartureGuidance(self: *const Self) bool {
-    return self.leaving().guides();
+pub fn holdsRequest(self: *const Self) bool {
+    return self.submission.facts().view != null;
 }
 
 fn leaving(self: *const Self) departure.Leaving {
