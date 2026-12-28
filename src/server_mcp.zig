@@ -10,7 +10,7 @@ const post = @import("mcp/post.zig");
 const result_text = @import("mcp/result_text.zig");
 const action_attempt = @import("action_attempt.zig");
 const management = @import("server_mcp_tools.zig");
-const Worker = management.Calls.Worker;
+const Worker = management.Worker;
 const server_mcp_tasks = @import("server_mcp_tasks.zig");
 const server_mcp_result = @import("server_mcp_result.zig");
 const renderResult = server_mcp_result.renderResult;
@@ -265,9 +265,7 @@ pub const Home = struct {
         }
         const token = parts.custody.reserve() orelse return;
         errdefer parts.custody.releaseUnused(token) catch unreachable;
-        const worker = try Worker.create(results.allocator, manager.?, parts, input.tool == .list_mcp_servers, arguments.?.len);
-        @memcpy(worker.arguments, arguments.?);
-        h.worker = worker;
+        h.worker = try Worker.create(results.allocator, manager.?, parts.lifecycle, input.tool == .list_mcp_servers, arguments.?);
         var own = parts;
         own.background_after_ms = null;
         h.pending = .{ .token = token, .limits = .{ .parts = own, .timeout_ms = 300_000 }, .call = call };
