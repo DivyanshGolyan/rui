@@ -1198,7 +1198,7 @@ pub fn renderTestingEntry(view: *TestingPage, entry: HistoricalEntry, buffer: []
     }
     if (entry.kind != .provider_output) {
         if (entry.input) |input| {
-            try view.page.openMessage(input);
+            try view.openMessage(input);
             while (try view.nextMessagePart()) |part| {
                 try out.print("|{s}=", .{@tagName(part.kind)});
                 try readTestingContent(view, part.content, &out);

@@ -62,18 +62,37 @@ const Origin = struct {
     }
 };
 
+fn copyOf(comptime table: []const u8, comptime column: []const u8) catalog.Copy {
+    return @field(@field(catalog.copies, table), column);
+}
+
+inline fn copiedColumns(comptime table: []const u8, comptime qualifier: []const u8) []const u8 {
+    return comptime blk: {
+        @setEvalBranchQuota(100_000);
+        var list: []const u8 = "";
+        for (catalog.tables) |candidate| {
+            if (!std.mem.eql(u8, candidate.name, table)) continue;
+            for (candidate.columns) |column| {
+                if (column.stamp or copyOf(table, column.name) == .clear) continue;
+                list = list ++ (if (list.len == 0) "" else ",") ++ qualifier ++ column.name;
+            }
+        }
+        break :blk list;
+    };
+}
+
 fn copying(comptime table: []const u8, comptime alias: []const u8, comptime set: anytype, comptime from: []const u8) []const u8 {
     return comptime blk: {
         @setEvalBranchQuota(400_000);
         var columns: []const u8 = "";
         var values: []const u8 = "";
         var used: usize = 0;
-        var each = std.mem.splitScalar(u8, catalog.copiedColumns(table, ""), ',');
+        var each = std.mem.splitScalar(u8, copiedColumns(table, ""), ',');
         while (each.next()) |column| {
             const value: []const u8 = if (@hasField(@TypeOf(set), column)) value: {
                 used += 1;
                 break :value @field(set, column);
-            } else switch (catalog.copyOf(table, column)) {
+            } else switch (copyOf(table, column)) {
                 .keep => alias ++ "." ++ column,
                 .fork_session => "batch.session",
                 else => @compileError(table ++ "." ++ column ++ ": a fork's copy does not say how to write it"),
@@ -1175,3 +1194,13 @@ pub const Seal = struct {
         return .sealed;
     }
 };
+
+test "a fork's copy writes every column but the cleared and stamped ones" {
+    try std.testing.expectEqualStrings("s.operation_id,s.item_ordinal,s.first_ordinal,s.item_parts", copiedColumns("model_output_page", "s."));
+    try std.testing.expectEqualStrings(
+        "session_ref,revision,command_key,provider,codec,model,instructions_content_id,instructions_updated,tool_set_id,loaded_tool_set_id,permission_mode," ++
+            "output_schema_content_id,compaction_trigger,output_reservation,reasoning_effort,effort_source_revision,app_tool_set_id," ++
+            "compaction_instructions_content_id,metadata_content_id,changed_fields,change_position,changed_at,refused_operation_id,refused_position,refused_at",
+        copiedColumns("session_revision", ""),
+    );
+}

@@ -1374,48 +1374,23 @@ fn tableNamed(comptime name: []const u8) Table {
     @compileError("no table " ++ name);
 }
 
-pub fn copyOf(comptime table: []const u8, comptime column: []const u8) Copy {
-    return @field(@field(copies, table), column);
-}
-
-pub inline fn copiedColumns(comptime table: []const u8, comptime qualifier: []const u8) []const u8 {
-    return comptime blk: {
-        @setEvalBranchQuota(100_000);
-        var list: []const u8 = "";
-        for (tableNamed(table).columns) |column| {
-            if (column.stamp or copyOf(table, column.name) == .clear) continue;
-            list = list ++ (if (list.len == 0) "" else ",") ++ qualifier ++ column.name;
-        }
-        break :blk list;
-    };
-}
-
 comptime {
     @setEvalBranchQuota(1_000_000);
     for (@typeInfo(@TypeOf(copies)).@"struct".field_names) |name| {
         const table = tableNamed(name);
-        const treatments = @TypeOf(@field(copies, name));
+        const treatments_of = @field(copies, name);
+        const treatments = @TypeOf(treatments_of);
         for (table.columns) |column| {
             if (column.stamp) continue;
             if (!@hasField(treatments, column.name))
                 @compileError(name ++ "." ++ column.name ++ ": say in catalog.copies how a fork copies it");
-            if (copyOf(name, column.name) == .clear and !column.nullable)
+            if (@field(treatments_of, column.name) == .clear and !column.nullable)
                 @compileError(name ++ "." ++ column.name ++ ": only a nullable column can be cleared");
         }
         for (@typeInfo(treatments).@"struct".field_names) |column| {
             if (!hasColumn(table, column)) @compileError(name ++ "." ++ column ++ ": no such column");
         }
     }
-}
-
-test "a fork's copy writes every column but the cleared and stamped ones" {
-    try std.testing.expectEqualStrings("s.operation_id,s.item_ordinal,s.first_ordinal,s.item_parts", copiedColumns("model_output_page", "s."));
-    try std.testing.expectEqualStrings(
-        "session_ref,revision,command_key,provider,codec,model,instructions_content_id,instructions_updated,tool_set_id,loaded_tool_set_id,permission_mode," ++
-            "output_schema_content_id,compaction_trigger,output_reservation,reasoning_effort,effort_source_revision,app_tool_set_id," ++
-            "compaction_instructions_content_id,metadata_content_id,changed_fields,change_position,changed_at,refused_operation_id,refused_position,refused_at",
-        copiedColumns("session_revision", ""),
-    );
 }
 
 pub const indexes = written_indexes ++ blk: {

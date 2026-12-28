@@ -7,29 +7,12 @@ const Refusal = fork_domain.Refusal;
 const window_positions = fork_domain.window_positions;
 const lost_result = fork_domain.lost_result;
 const store_testing = @import("testing.zig");
-const store_check = @import("store_check.zig");
-const sqlite = @import("sqlite.zig");
 const protocol = @import("../protocol.zig");
 const Store = @import("Store.zig").Store;
 const fixtures = @import("tests.zig");
 const AttemptBinding = @import("Store.zig").AttemptBinding;
 const ActionInput = @import("domain/action.zig").ActionExecutionInput;
 const action_receipt = @import("../action_receipt.zig");
-
-fn expectChecks(storage: *Store) !void {
-    if (storage.kind() != .sqlite) return;
-    var breaking: usize = 0;
-    for (comptime store_check.checks(.sqlite)) |check| {
-        const statement = try sqlite.prepare(storage.sqliteDatabase(), check.sql);
-        defer _ = sqlite.c.sqlite3_finalize(statement);
-        try std.testing.expectEqual(sqlite.c.SQLITE_ROW, sqlite.c.sqlite3_step(statement));
-        const rows = try sqlite.readCount(statement, 0);
-        if (rows == 0) continue;
-        std.debug.print("{s}\t{d}\n", .{ check.name, rows });
-        breaking += 1;
-    }
-    try std.testing.expectEqual(@as(usize, 0), breaking);
-}
 
 test "a fork at the first message opens empty, takes no input until sealed, and passes the store check" {
     const Case = struct {
@@ -57,7 +40,7 @@ test "a fork at the first message opens empty, takes no input until sealed, and 
             try std.testing.expectEqual(Paged.not_open, try storage.forkPage(std.testing.io, &fork, window_positions, .{}));
             try std.testing.expectEqual(Sealed.not_open, try storage.sealFork(&fork, .{}));
             try std.testing.expectEqual(Sealed.not_open, try storage.sealFork(source, .{}));
-            try expectChecks(&storage);
+            try store_testing.expectChecks(&storage);
             try std.testing.expectEqual(Refusal.message_not_found, (try storage.openFork(std.testing.io, source, 0, .{})).refused);
             try std.testing.expectEqual(Refusal.session_not_found, (try storage.openFork(std.testing.io, "zzzzzz", null, .{})).refused);
         }
@@ -69,7 +52,7 @@ fn forkWhole(storage: *Store, source: []const u8, message: ?u64, window: u32) !c
     const fork = (try storage.openFork(std.testing.io, source, message, .{})).opened;
     while (try storage.forkPage(std.testing.io, &fork, window, .{}) == .more) {}
     try std.testing.expectEqual(Sealed.sealed, try storage.sealFork(&fork, .{}));
-    expectChecks(storage) catch |err| {
+    store_testing.expectChecks(storage) catch |err| {
         std.debug.print("fork of {s} at {?d}, window {d}\n", .{ source, message, window });
         return err;
     };
@@ -326,7 +309,7 @@ test "a fork of a long chat is given what the source was given, and stands witho
                     if (message < 5) try settleText(&storage, &tmp, last);
                 }
             }
-            try expectChecks(&storage);
+            try store_testing.expectChecks(&storage);
             try settleText(&storage, &tmp, last);
 
             try std.testing.expect((try storage.publishActionValueFrom(actions[1].session, inputs[1].sender_handle.slice(), "late", "published while running", .{})) == .accepted);

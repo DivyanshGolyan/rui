@@ -18,6 +18,7 @@ const output_decode = @import("../output_decode.zig");
 const store_core = @import("Store.zig");
 const rsql = @import("rsql.zig");
 const sqlite = @import("sqlite.zig");
+const store_check = @import("store_check.zig");
 const mysql_testing = @import("mysql_testing.zig");
 const mysql_dialect_check = @import("mysql_dialect_check.zig");
 const required_engines = @import("wire/required_engines.zig");
@@ -173,6 +174,10 @@ pub const TestingPage = struct {
             try self.answer(err);
             continue;
         };
+    }
+
+    pub fn openMessage(self: *TestingPage, input: historical_domain.HistoricalInput) !void {
+        try self.page.openMessage(input);
     }
 
     pub fn nextMessagePart(self: *TestingPage) !?historical_domain.HistoricalInputPart {
@@ -996,6 +1001,21 @@ pub fn withoutForeignKeys(storage: *Store, comptime sql: [:0]const u8, args: any
     try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=OFF");
     defer sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=ON") catch @panic("foreign keys stayed off");
     try exec(storage, sql, args);
+}
+
+pub fn expectChecks(storage: *Store) !void {
+    if (storage.kind() != .sqlite) return;
+    var breaking: usize = 0;
+    for (comptime store_check.checks(.sqlite)) |check| {
+        const statement = try sqlite.prepare(storage.sqliteDatabase(), check.sql);
+        defer _ = sqlite.c.sqlite3_finalize(statement);
+        try std.testing.expectEqual(sqlite.c.SQLITE_ROW, sqlite.c.sqlite3_step(statement));
+        const rows = try sqlite.readCount(statement, 0);
+        if (rows == 0) continue;
+        std.debug.print("{s}\t{d}\n", .{ check.name, rows });
+        breaking += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 0), breaking);
 }
 
 pub fn handDelete(storage: *Store, comptime sql: [:0]const u8, args: anytype) !void {
