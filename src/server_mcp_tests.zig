@@ -212,20 +212,18 @@ fn run(case: Case) !void {
         if (case == .two_calls and ordinal == 0) try std.testing.expectEqual(work.mcp.action_id + 1, (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.mcp.action_id);
         const Context = struct {
             active: *mcp.Calls,
-            parts: action_attempt.Parts,
-            servers: @import("server_mcp_settings.zig").Connections,
             results: tool_result.Results,
             script: *Script,
             fn done(self: @This()) bool {
-                _ = self.active.service(self.parts, self.results, self.servers);
+                _ = self.active.service(self.results);
                 return !self.active.any();
             }
             fn sent(self: @This()) bool {
-                _ = self.active.service(self.parts, self.results, self.servers);
+                _ = self.active.service(self.results);
                 return self.script.request_received.load(.acquire);
             }
         };
-        const context: Context = .{ .active = &active, .parts = parts, .servers = host.mcp_servers, .results = .{ .allocator = host.allocator, .io = host.io, .retention = host.retention }, .script = script };
+        const context: Context = .{ .active = &active, .results = .{ .allocator = host.allocator, .io = host.io, .retention = host.retention }, .script = script };
         if (case == .image_stop_race) {
             try poll.waitUntil(std.testing.io, poll.after(std.testing.io, .fromSeconds(5)), context, Context.sent);
             const stopped_binding = active.entries.items[0].attempt.binding;
@@ -259,16 +257,14 @@ fn run(case: Case) !void {
             try std.testing.expectEqual(@import("execution_turn.zig").Admission.admitted, active.admit(parts, .{ .allocator = host.allocator, .io = host.io, .retention = host.retention }, host.mcp_servers, other_work.mcp));
             const Other = struct {
                 active: *mcp.Calls,
-                parts: action_attempt.Parts,
-                servers: @import("server_mcp_settings.zig").Connections,
                 results: tool_result.Results,
                 action: u64,
                 fn done(self: @This()) bool {
-                    _ = self.active.service(self.parts, self.results, self.servers);
+                    _ = self.active.service(self.results);
                     return !self.active.contains(self.action);
                 }
             };
-            try poll.waitUntil(std.testing.io, poll.after(std.testing.io, .fromSeconds(5)), Other{ .active = &active, .parts = parts, .servers = host.mcp_servers, .results = .{ .allocator = host.allocator, .io = host.io, .retention = host.retention }, .action = other_work.mcp.action_id }, Other.done);
+            try poll.waitUntil(std.testing.io, poll.after(std.testing.io, .fromSeconds(5)), Other{ .active = &active, .results = .{ .allocator = host.allocator, .io = host.io, .retention = host.retention }, .action = other_work.mcp.action_id }, Other.done);
             try expectHere(@src(), active.contains(work.mcp.action_id));
             try expectHere(@src(), !script.connection_closed.load(.acquire));
             const other_report = try store.testingSessionReportWithProfile(storage, &tmp, other_session.slice(), 1024 * 1024, .full);
@@ -536,7 +532,42 @@ test "Host MCP task whose server is no longer configured settles outcome unknown
     try runTask(.server_gone);
 }
 
+test "Host MCP task handoff, recovery and cancellation on MySQL" {
+    for (std.enums.values(TaskCase)) |case| {
+        runTaskOn(case, .mysql) catch |err| {
+            if (err == error.MysqlRequired) return error.SkipZigTest;
+            std.debug.print("MCP task case {s} failed on MySQL\n", .{@tagName(case)});
+            return err;
+        };
+    }
+}
+
 fn runTask(case: TaskCase) !void {
+    try runTaskOn(case, .sqlite);
+}
+
+const TaskDrive = struct {
+    run: mcp.TestDrive,
+    script: *const Script,
+
+    fn wait(self: @This(), comptime until: enum { admitted, held, polling, settled, drained }) !void {
+        try poll.waitUntil(std.testing.io, poll.after(std.testing.io, .fromSeconds(10)), self, struct {
+            fn step(d: TaskDrive) !bool {
+                const answer = try d.run.next();
+                if (answer) |done| try d.run.finish(done);
+                return switch (until) {
+                    .admitted => d.run.home.calls.any(),
+                    .held => d.run.home.heldTasks() == 1 and !d.run.home.calls.any(),
+                    .polling => d.script.requests.load(.acquire) == 2,
+                    .settled => answer != null and answer.? == .action,
+                    .drained => d.run.unit.idle() and !d.run.home.busy(),
+                };
+            }
+        }.step);
+    }
+};
+
+fn runTaskOn(case: TaskCase, engine: store.testing.Engine) !void {
     var mcp_client: @import("mcp/Transport.zig") = undefined;
     try mcp_client.init(std.testing.allocator, std.testing.io, .{});
     defer mcp_client.deinit();
@@ -545,7 +576,8 @@ fn runTask(case: TaskCase) !void {
     defer tmp.cleanup();
     const storage = try allocator.create(store.Store);
     defer allocator.destroy(storage);
-    try store.testingStoreWith(&.{ .engine = .sqlite }, storage, &tmp, std.testing.io, .{ .host_tool_set = &host_tool_set });
+    const options: store.testing.TestingStoreOptions = .{ .host_tool_set = &host_tool_set, .lanes = store.hostLanes(engine == .mysql) };
+    try store.testingStoreWith(&.{ .engine = engine }, storage, &tmp, std.testing.io, options);
     defer storage.close() catch unreachable;
     const workspace_buffer = try allocator.create([protocol.max_workspace_bytes]u8);
     defer allocator.destroy(workspace_buffer);
@@ -553,6 +585,10 @@ fn runTask(case: TaskCase) !void {
     const command = try allocator.create(wire_request.ConfigureCommand);
     defer allocator.destroy(command);
     command.* = try store.testingCompleteConfiguration("mcp-config", "", workspace, "model-a");
+    if (options.lanes > 1) {
+        const lane: u8 = if (case == .live_remove) 0 else 1;
+        command.session = try store.testing.configureTestSessionHomedOn(storage, lane, options.lanes, "mcp-task");
+    }
     command.configuration.tools = try .of(&.{"fetch_page"});
     command.configuration.permission_mode.state = .value;
     try command.configuration.permission_mode.value.set("bypass");
@@ -604,64 +640,72 @@ fn runTask(case: TaskCase) !void {
     var owner = try @import("server_mcp_relist.zig").Relist.init(allocator, &servers, 1);
     defer owner.deinit();
     if (case == .live_remove or changed) owner.enableLive(std.testing.io, &host.mcp_servers);
-    var active: mcp.Calls = .{};
-    defer active.shutdown(results);
-    const work = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?;
-    try expectHere(@src(), work == .mcp);
-    try std.testing.expectEqual(@import("execution_turn.zig").Admission.admitted, active.admit(parts, results, host.mcp_servers, work.mcp));
-
-    if (case == .live_remove) {
-        const settings = try allocator.create(@import("host_settings.zig").Settings);
-        defer allocator.destroy(settings);
-        settings.* = .{};
-        defer settings.deinit();
-        try owner.reconcile(settings, "docs", false);
-        try std.testing.expectEqual(@as(?anyerror, null), try owner.settleForTesting(std.testing.io, storage, 0));
-        try std.testing.expect(host.mcp_servers.find("docs") == null);
+    var wake = try @import("DispatchWake.zig").init();
+    defer wake.deinit();
+    const unit = try allocator.create(store.LaneUnit);
+    defer allocator.destroy(unit);
+    var homes: [store.compiled_lanes]mcp.Home = @splat(.{});
+    defer {
+        _ = host.lifecycle.advance(.stopping);
+        for (&homes) |*h| h.shutdown(results);
     }
+    const home = &homes[storage.bindToRef(session.slice()).index];
+    var drive: TaskDrive = .{ .run = .{ .unit = unit, .home = home, .parts = parts, .results = results, .servers = host.mcp_servers }, .script = script };
+    {
+        unit.init(storage.bindToRef(session.slice()));
+        unit.attach(wake.sender());
+        defer unit.detach();
+        defer unit.stop();
+        const work = (try store.testing.pickHomeTool(unit)) orelse return error.MissingConnectorCall;
+        try expectHere(@src(), work == .mcp);
+        try std.testing.expectEqualSlices(u8, session.slice(), &work.mcp.session);
+        try home.admit(parts, results, host.mcp_servers, work.mcp);
+        if (case == .live_remove) {
+            try drive.wait(.admitted);
+            try std.testing.expectEqual(1, servers[0].pins);
+            const settings = try allocator.create(@import("host_settings.zig").Settings);
+            defer allocator.destroy(settings);
+            settings.* = .{};
+            defer settings.deinit();
+            try owner.reconcile(settings, "docs", false);
+            _ = try owner.serviceShared(0, true);
+            while (try owner.saveCatalog(unit)) {
+                unit.settleForTesting();
+                owner.catalogSaved(try unit.completion().mcp_catalog, 0);
+            }
+            try std.testing.expect(host.mcp_servers.find("docs") == null);
+            while (unit.reconcile()) {
+                unit.settleForTesting();
+                const check = unit.completion().standing;
+                try std.testing.expectEqual(.current, try check.result);
+                unit.lane.checkedLaunch(check.check);
+            }
+        }
 
-    const Drive = struct {
-        active: *mcp.Calls,
-        parts: action_attempt.Parts,
-        results: tool_result.Results,
-        servers: @import("server_mcp_settings.zig").Connections,
-        script: *Script,
-        requests: usize,
-        fn held(self: @This()) bool {
-            _ = self.active.service(self.parts, self.results, self.servers);
-            return !self.active.any() and self.active.tasks.heldCount() != 0;
+        try drive.wait(.held);
+        try std.testing.expectEqual(0, execution_state.custody.occupied());
+        try std.testing.expectEqual(1, servers[0].pins);
+        try std.testing.expectEqual(0, used.load(.acquire));
+        try std.testing.expectEqual(@as(u64, 1), try store.testing.queryU64(storage, "SELECT count(*) FROM action_operation WHERE task_handed_at IS NOT NULL", .{}));
+        try std.testing.expectEqual(@as(u64, 0), try store.testing.queryU64(storage, "SELECT count(*) FROM action_operation WHERE resolution_code IS NOT NULL", .{}));
+        if (case == .stop_poll or case == .expire_poll) {
+            const entry = home.calls.tasks.held.values()[0];
+            entry.due_ms = 0;
+            try drive.wait(.polling);
+            try std.testing.expectEqual(1, execution_state.custody.occupied());
+            if (case == .expire_poll) entry.ttl_ms = 0 else entry.due_ms = 0;
         }
-        fn polling(self: @This()) bool {
-            _ = self.active.service(self.parts, self.results, self.servers);
-            return self.script.requests.load(.acquire) == 2;
-        }
-        fn done(self: @This()) bool {
-            _ = self.active.service(self.parts, self.results, self.servers);
-            return !self.active.any() and self.active.tasks.heldCount() == 0 and self.script.requests.load(.acquire) == self.requests;
-        }
-    };
+    }
     const requests: usize = switch (case) {
         .completed, .live_remove, .restart, .stop, .expire_poll => 2,
         .question, .unreadable_poll, .stop_poll => 3,
         .server_gone, .replaced, .readded => 1,
     };
-    var drive: Drive = .{ .active = &active, .parts = parts, .results = results, .servers = host.mcp_servers, .script = script, .requests = requests };
-    try poll.waitUntil(std.testing.io, poll.after(std.testing.io, .fromSeconds(5)), drive, Drive.held);
-    try std.testing.expectEqual(@as(usize, 0), execution_state.custody.occupied());
-    const sql = store.testing.sqlite_only;
-    try std.testing.expectEqual(@as(u64, 1), try sql.queryU64(storage, "SELECT count(*) FROM action_operation WHERE task_handed_at IS NOT NULL", .{}));
-    try std.testing.expectEqual(@as(u64, 0), try sql.queryU64(storage, "SELECT count(*) FROM action_operation WHERE resolution_code IS NOT NULL", .{}));
-    if (case == .stop_poll or case == .expire_poll) {
-        const entry = active.tasks.held.values()[0];
-        entry.due_ms = 0;
-        try poll.waitUntil(std.testing.io, poll.after(std.testing.io, .fromSeconds(5)), drive, Drive.polling);
-        try std.testing.expectEqual(1, execution_state.custody.occupied());
-        if (case == .expire_poll) entry.ttl_ms = 0 else entry.due_ms = 0;
-    }
+    var discovery: mcp.Discovery = .{};
     var recovered: [1]mcp.Server = undefined;
     var replacement_url: [128]u8 = undefined;
     switch (case) {
-        .restart, .replaced, .readded => {
+        .restart, .replaced, .readded, .server_gone => {
             const target = if (changed) try std.fmt.bufPrint(&replacement_url, "http://127.0.0.1:{d}/mcp", .{replacement.port}) else url;
             if (changed) {
                 const settings = try allocator.create(@import("host_settings.zig").Settings);
@@ -681,12 +725,28 @@ fn runTask(case: TaskCase) !void {
                 try std.testing.expectEqual(@as(?anyerror, null), try owner.settleForTesting(std.testing.io, storage, 0));
                 try std.testing.expectEqual(.connected, owner.inspectServer("docs").?.status);
             }
-            recovered[0] = try .testingHttp(&mcp_client, "docs", target, "rotated", 4_000);
-            drive.servers = .{ .servers = &recovered };
-            active.shutdown(results);
-            try storage.close();
-            try store.testingStoreWith(&.{ .engine = .sqlite }, storage, &tmp, std.testing.io, .{ .host_tool_set = &host_tool_set });
-            try expectHere(@src(), !try storage.recoverOneUncertainAction(.empty()));
+            home.shutdown(results);
+            home.* = .{};
+            try std.testing.expectEqual(0, servers[0].pins);
+            if (case == .server_gone) {
+                drive.run.servers = .{};
+            } else {
+                try storage.close();
+                try store.testingStoreWith(&.{ .engine = engine }, storage, &tmp, std.testing.io, options);
+                try expectHere(@src(), !try storage.recoverOneUncertainAction(.empty()));
+                recovered[0] = try .testingHttp(&mcp_client, "docs", target, "rotated", 4_000);
+                drive.run.servers = .{ .servers = &recovered };
+            }
+            for (homes[0..options.lanes]) |*h| h.register(&discovery);
+            unit.init(&storage.lanes()[0]);
+            unit.attach(wake.sender());
+            defer unit.detach();
+            defer unit.stop();
+            while (try homes[0].discover(unit)) {
+                unit.settleForTesting();
+                try homes[0].finish(unit, parts, results, drive.run.servers, unit.completion(), false);
+            }
+            try std.testing.expectEqual(1, home.heldTasks());
         },
         .stop, .stop_poll => {
             var stop: protocol.SessionStopCommand = .{};
@@ -694,17 +754,29 @@ fn runTask(case: TaskCase) !void {
             stop.session = session;
             try expectHere(@src(), storage.stopSession(&stop, .{}) == .accepted);
         },
-        .server_gone => {
-            active.shutdown(results);
-            drive.servers = .{};
-        },
         .completed, .live_remove, .unreadable_poll, .question, .expire_poll => {},
     }
     if (case == .live_remove) try std.testing.expectEqual(@as(?anyerror, null), try owner.settleForTesting(std.testing.io, storage, 0));
-    try poll.waitUntil(std.testing.io, poll.after(std.testing.io, .fromSeconds(10)), drive, Drive.done);
+    {
+        unit.init(storage.bindToRef(session.slice()));
+        unit.attach(wake.sender());
+        defer unit.detach();
+        defer unit.stop();
+        try drive.wait(.settled);
+        if (case == .stop or case == .stop_poll or case == .question) {
+            try std.testing.expectEqual(requests - 1, script.requests.load(.acquire));
+            try drive.wait(.drained);
+        }
+        try std.testing.expect(unit.idle() and !home.busy());
+    }
+    try std.testing.expectEqual(requests, script.requests.load(.acquire));
     if (changed) try std.testing.expectEqual(1, replacement.requests.load(.acquire));
     try expectHere(@src(), !storage.isFenced());
     try std.testing.expectEqual(@as(usize, 0), execution_state.custody.occupied());
+    try std.testing.expectEqual(0, servers[0].pins);
+    for (drive.run.servers.servers) |*server| try std.testing.expectEqual(0, server.pins);
+    try std.testing.expectEqual(0, used.load(.acquire));
+    try std.testing.expectEqual(0, queue.occupied());
     const seen = script.seen[0..script.seen_len];
     const body_start = (std.mem.indexOf(u8, seen, "\r\n\r\n") orelse return error.MissingHttpBody) + 4;
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, seen[body_start..], .{});
@@ -720,7 +792,7 @@ fn runTask(case: TaskCase) !void {
         .completed, .live_remove, .unreadable_poll, .restart => "succeeded",
         .stop, .stop_poll, .question, .server_gone, .replaced, .readded, .expire_poll => "indeterminate",
     };
-    try std.testing.expectEqual(@as(u64, 1), try sql.queryU64(storage, "SELECT count(*) FROM action_operation WHERE resolution_code=?1", .{code}));
+    try std.testing.expectEqual(@as(u64, 1), try store.testing.queryU64(storage, "SELECT count(*) FROM action_operation WHERE resolution_code=?1", .{code}));
     const report = try store.testingSessionReportWithProfile(storage, &tmp, session.slice(), 1024 * 1024, .full);
     defer allocator.free(report);
     try expectHere(@src(), std.mem.indexOf(u8, report, switch (case) {
