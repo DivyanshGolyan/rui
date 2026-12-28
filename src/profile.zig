@@ -339,14 +339,14 @@ pub fn configure(io: Io, home: []const u8, action: Action, changes: *Changes) !v
             const next = result catch |err| blk: {
                 if (changes.unchanged()) return err;
                 break :blk storage.status(io, path) catch |read_err| {
-                    if (!stopWriter()) reportFailure();
+                    _ = stopWriter();
                     return read_err;
                 };
             };
             if (enabled() and next.enabled and writing_generation.load(.acquire) == next.generation) {
                 if (action == .memory or action == .timings) try refreshSampling(io, current, next.generation);
             } else {
-                if (!stopWriter()) reportFailure();
+                _ = stopWriter();
                 if (next.enabled) try startWriter(io, current, next.generation, .follow);
             }
         }
@@ -410,13 +410,9 @@ pub fn writerFailed() bool {
     return degraded.load(.acquire) or memory_losses.load(.acquire) != 0;
 }
 
-fn reportFailure() void {
-    if (!@import("builtin").is_test) @import("stderr.zig").diagnosticBytes("rui: performance recording incomplete. Check disk space and permissions, then run rui profile status.\n");
-}
-
 fn failed(losses: u64) void {
     unresolved.store(losses, .release);
-    if (!degraded.swap(true, .acq_rel)) reportFailure();
+    degraded.store(true, .release);
 }
 
 fn stopWriter() bool {
@@ -430,13 +426,14 @@ fn stopWriter() bool {
 }
 
 pub fn stop() void {
-    if (!stopChecked()) reportFailure();
+    _ = stopChecked();
 }
 
 pub fn stopChecked() bool {
     const ok = stopWriter();
     if (terminal_path) |path| std.heap.page_allocator.free(path);
     terminal_path = null;
+    if (!ok and !@import("builtin").is_test) @import("stderr.zig").diagnosticBytes("rui: performance recording incomplete. Check disk space and permissions, then run rui profile status.\n");
     return ok;
 }
 

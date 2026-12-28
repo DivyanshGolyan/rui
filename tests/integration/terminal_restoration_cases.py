@@ -17,13 +17,14 @@ import time
 from collections import Counter
 
 import canonical_fixture as canonical
+import codex_fixture
 import model_fixture as fixture
 import human_cli_fixture as human
 from host_process import HostStartError, READY_TRANSPORT, canonical_fixture_root, cleanup_failure, dispose_all, preserve_failure_metadata, retain_failure_state, start_ready_process, stop_process
 import os_semantics
 from product_defaults import DEFAULTS
 from terminal_restoration_fixture import assert_file_flags, stop_receipt_case
-from terminal_screen import composer_text
+from terminal_screen import ESCAPE, composer_text
 
 
 PROBE = r"""
@@ -2070,6 +2071,76 @@ def app_ready_failure_case():
                     lambda: os.close(ready_write))
 
 
+def recording_failure_case():
+    state = canonical_fixture_root(tempfile.mkdtemp(prefix="rui-recording-failure."))
+    home, store = state / "home", state / "store"
+    home.mkdir(mode=0o700)
+    env = {**os.environ, "HOME": str(home)}
+    message = (b"rui: performance recording incomplete. "
+               b"Check disk space and permissions, then run rui profile status.\n")
+    subprocess.run([str(fixture.RUI), "profile", "enable"], env=env, check=True, capture_output=True)
+    ring = home / ".rui-profile/profile.bin"
+    config = home / ".config/rui"
+    config.mkdir(parents=True, mode=0o700)
+    codex_fixture.credentials(config / "codex.json")
+    (config / "preferences").write_text(f"version=4\nstore={store}\nconnection=codex\nmodel=gpt-6-sol\nnotifications=on\nreasoning_effort=high\npermission_mode=ask\n")
+    (config / "preferences").chmod(0o600)
+
+    recorder = subprocess.Popen([str(fixture.RUI), "profile", "record"], env=env, stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        assert recorder.stdout.readline() == b"1\n"
+        with ring.open("rb") as held:
+            fcntl.flock(held, fcntl.LOCK_SH)
+            recorder.stdin.write(b"1,100,250,0\n")
+            recorder.stdin.flush()
+            assert recorder.wait(timeout=10) == 1
+        assert recorder.stderr.read() == message
+    finally:
+        stop_process(recorder, timeout=5)
+
+    endpoint = fixture.SuccessEndpoint([])
+    endpoint.start()
+    host = None
+    completed = False
+    try:
+        host = fixture.start_host(store, f"http://127.0.0.1:{endpoint.server_port}/responses")
+        master, slave = open_pty()
+        caller = None
+        try:
+            caller = spawn([str(fixture.RUI), "--store", str(store)], cwd=state, env=env,
+                           stdin=slave, stdout=slave, stderr=subprocess.PIPE)
+            fixture.wait_for(human.draining(master, lambda: "Settings" in human.current_screen(master)),
+                             "the overview", timeout=15)
+            with ring.open("rb") as held:
+                fcntl.flock(held, fcntl.LOCK_SH)
+
+                def shown_incomplete():
+                    human.settled_frame(master, b"\x1b[F")
+                    settings = human.settled_frame(master, b"\r")
+                    assert human.settings_dialog_open(settings), settings
+                    human.settled_frame(master, ESCAPE)
+                    return "(recording incomplete)" in settings
+
+                fixture.wait_for(shown_incomplete, "Settings to show the failed recording", timeout=15)
+                assert not select.select([caller.stderr], [], [], 0)[0], os.read(caller.stderr.fileno(), 4096)
+                caller.send_signal(signal.SIGTERM)
+                _, diagnostic = human.terminal_exit(caller, master)
+            assert caller.returncode == 0, (caller.returncode, diagnostic)
+            assert diagnostic.count(message) == 1, diagnostic
+        finally:
+            dispose_all(lambda: stop_process(caller, timeout=5) if caller is not None else None,
+                        lambda: close_pty(master), lambda: close_pty(slave))
+        completed = True
+        print("failed recording: silent while open, reported once after exit and by profile record", flush=True)
+    finally:
+        dispose_all(lambda: fixture.stop_host(host) if host is not None else None, endpoint.retire)
+        if completed:
+            shutil.rmtree(state)
+        else:
+            retain_failure_state("recording failure state", state)
+
+
 def main(selected=None):
     state = canonical_fixture_root(tempfile.mkdtemp(prefix="rui-terminal-restoration."))
     home = state / "home"
@@ -2105,6 +2176,11 @@ def main(selected=None):
         if selected in (None, "app-ready-error"):
             app_ready_failure_case()
         if selected == "app-ready-error":
+            completed = True
+            return
+        if selected in (None, "recording-failure"):
+            recording_failure_case()
+        if selected == "recording-failure":
             completed = True
             return
         source, library = state / "probe.c", state / "probe.so"
