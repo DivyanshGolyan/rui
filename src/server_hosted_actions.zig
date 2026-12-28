@@ -113,7 +113,7 @@ const Preparing = struct {
                 const parsed = @import("timer_arguments.zig").parse(bytes) orelse return error.CorruptStore;
                 try server_timer.launchTimer(timer, results.io, input, parsed, prep.ticket);
             },
-            .read_image => |image| return server_read_image.startLocal(results, image, input, bytes, prep.ticket),
+            .read_image => |image| return server_read_image.startLocal(results, image, input.imageRead(), bytes, prep.ticket),
             .github_pr_watch => |active| return active.startLocal(results, watches, input, bytes, prep.ticket),
         }
         return null;

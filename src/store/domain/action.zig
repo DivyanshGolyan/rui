@@ -603,6 +603,11 @@ pub const ActionExecutionInput = struct {
             metadata: ?ContentReference,
         },
     },
+    pub const ImageRead = struct { workspace: []const u8, timeout_ms: u64 };
+    pub fn imageRead(input: *const ActionExecutionInput) ImageRead {
+        return .{ .workspace = input.runner.read_image.workspace.slice(), .timeout_ms = input.timeout_ms };
+    }
+
     pub const McpCall = struct {
         bash_offered: bool,
         server: []const u8,
