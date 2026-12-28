@@ -599,8 +599,19 @@ pub const TestDrive = if (@import("builtin").is_test) struct {
         return .{ .unit = unit, .home = home, .parts = parts, .results = results, .servers = servers };
     }
 
-    pub fn detach(d: @This()) void {
+    pub fn drain(d: @This()) void {
         d.unit.stop();
+        if (d.unit.idle()) return;
+        d.unit.settleForTesting();
+        d.home.finish(d.unit, d.parts, d.results, d.servers, d.unit.completion(), true) catch |err| {
+            d.parts.lifecycle.fenceDispatch("lane shutdown", err);
+        };
+    }
+
+    pub fn deinit(d: @This()) void {
+        if (d.home.busy()) _ = d.parts.lifecycle.advance(.stopping);
+        d.drain();
+        d.home.shutdown(d.results);
         d.unit.detach();
         std.testing.allocator.destroy(d.unit);
     }
@@ -788,9 +799,8 @@ fn mcpOutput(engine: store.testing.Engine) !void {
                 slow.detach();
             };
             var home: Home = .{};
-            defer home.shutdown(results);
             const run = try TestDrive.attach(&home, parts, results, servers, session.slice());
-            defer run.detach();
+            defer run.deinit();
             selected = try run.admit();
             try std.testing.expectEqualSlices(u8, session.slice(), &selected.session);
             const Drive = struct {
@@ -918,9 +928,8 @@ fn runDocsCall(comptime names: []const []const u8, remote: []const u8, reply: []
     execution_state.init(&custody_records, null, &host_parts.lifecycle, &host.scratch_used, null);
     const parts: action_attempt.Parts = .{ .store = &storage, .lifecycle = host.lifecycle, .probes = host.probes, .custody = &execution_state.custody, .background_after_ms = 30_000 };
     var home: Home = .{};
-    defer home.shutdown(results);
     const drive = try TestDrive.attach(&home, parts, results, host.mcp_servers, session.slice());
-    defer drive.detach();
+    defer drive.deinit();
     _ = try drive.admit();
     _ = try drive.wait(.action);
     try std.testing.expect(!home.busy());
@@ -1069,9 +1078,7 @@ test "MCP ordinary custody covers preparation failure init failure stop shutdown
         var selected: store.ReadyAction = undefined;
         {
             const drive = try TestDrive.attach(&home, parts, results, host.mcp_servers, session.slice());
-            defer drive.detach();
-            defer home.shutdown(results);
-            errdefer _ = host.lifecycle.advance(.stopping);
+            defer drive.deinit();
             if (case == .capacity_zero or case == .capacity_occupied or case == .capacity_detached) {
                 const detached = if (case == .capacity_detached) detach: {
                     const token = parts.custody.reserve().?;
@@ -1597,9 +1604,7 @@ test "MCP retained response follows the actual delivery outcome" {
         const selected = blk: {
             var home: Home = .{};
             const drive = try TestDrive.attach(&home, parts, results, .{ .servers = &servers }, session.slice());
-            defer drive.detach();
-            defer home.shutdown(results);
-            errdefer _ = host.lifecycle.advance(.stopping);
+            defer drive.deinit();
             const target = try drive.admit();
             try drive.waitForRequest(&script);
             const active = home.calls.entries.items[0];

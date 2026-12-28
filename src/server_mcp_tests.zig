@@ -43,7 +43,7 @@ const image_reply = Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{
     "{\"type\":\"image\",\"data\":\"" ++ media.fixtureBase64(media.gif_fixture) ++ "\",\"mimeType\":\"Image/GIF\"}," ++
     "{\"type\":\"text\",\"text\":\"after\"}]}}");
 const bad_image_reply = Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"image\",\"data\":\"not-base64-secret\",\"mimeType\":\"image/png\"}]}}");
-const Case = enum { success, image, image_bad, image_exhausted, image_stop_race, retention_saved, retention_refused, retention_tight, retention_no_bash, retention_settlement_failure, retention_settlement_unlink_failure, two_calls, timeout, down, stop, stop_unsent, shutdown, concurrent };
+const Case = enum { success, image, image_bad, image_exhausted, image_stop_race, retention_saved, retention_refused, retention_tight, retention_no_bash, retention_settlement_failure, retention_settlement_unlink_failure, two_calls, timeout, down, stop, stop_unsent, shutdown, interrupted_input, concurrent };
 
 const TestParts = if (@import("builtin").is_test) @import("server_host_testing.zig").TestParts else void;
 
@@ -98,6 +98,17 @@ test "Host MCP Session stop after send preserves indeterminate through Action se
 
 test "Host MCP shutdown closes sent socket and recovery records indeterminate without retry" {
     try run(.shutdown);
+}
+
+test "Host MCP teardown preserves an early error and releases custody without sending the request" {
+    try run(.interrupted_input);
+}
+
+fn failAfterInput(drive: mcp.TestDrive) !void {
+    defer drive.deinit();
+    _ = try drive.admit();
+    _ = try drive.wait(.mcp_input);
+    return error.InjectedFailure;
 }
 
 test "Host MCP independent Sessions progress while another Session holds a reply" {
@@ -220,9 +231,14 @@ fn run(case: Case) !void {
     {
         var home: mcp.Home = .{};
         const drive = try mcp.TestDrive.attach(&home, parts, results, host.mcp_servers, session.slice());
-        defer drive.detach();
-        defer home.shutdown(results);
-        errdefer _ = host.lifecycle.advance(.stopping);
+        if (case == .interrupted_input) {
+            try std.testing.expectError(error.InjectedFailure, failAfterInput(drive));
+            try std.testing.expectEqual(0, parts.custody.occupied());
+            try std.testing.expectEqual(0, servers[0].pins);
+            try std.testing.expectEqual(0, script.requests.load(.acquire));
+            return;
+        }
+        defer drive.deinit();
         for (0..count) |ordinal| {
             const selected = try drive.admit();
             try std.testing.expectEqual(binding.session, selected.session);
@@ -439,7 +455,7 @@ fn run(case: Case) !void {
     }
     const expected = switch (case) {
         .success, .two_calls => "page payload",
-        .image, .image_bad, .image_exhausted, .image_stop_race, .retention_saved, .retention_refused, .retention_tight, .retention_no_bash, .retention_settlement_failure, .retention_settlement_unlink_failure => unreachable,
+        .image, .image_bad, .image_exhausted, .image_stop_race, .retention_saved, .retention_refused, .retention_tight, .retention_no_bash, .retention_settlement_failure, .retention_settlement_unlink_failure, .interrupted_input => unreachable,
         .timeout => "Outcome unknown",
         .stop => "Outcome unknown: Session stop closed the connection after the MCP request was sent. The call may or may not have run; it was not retried.",
         .stop_unsent => "Cancelled by Session stop. Failed, not run: the MCP request was not sent.",
@@ -657,7 +673,7 @@ fn runTaskOn(case: TaskCase, engine: store.testing.Engine) !void {
         unit.init(storage.bindToRef(session.slice()));
         unit.attach(wake.sender());
         defer unit.detach();
-        defer unit.stop();
+        defer drive.run.drain();
         const work = (try store.testing.pickHomeTool(unit)) orelse return error.MissingConnectorCall;
         try expectHere(@src(), work == .mcp);
         try std.testing.expectEqualSlices(u8, session.slice(), &work.mcp.session);
@@ -764,7 +780,7 @@ fn runTaskOn(case: TaskCase, engine: store.testing.Engine) !void {
         unit.init(storage.bindToRef(session.slice()));
         unit.attach(wake.sender());
         defer unit.detach();
-        defer unit.stop();
+        defer drive.run.drain();
         try drive.wait(.settled);
         if (case == .stop or case == .stop_poll or case == .question) {
             try std.testing.expectEqual(requests - 1, script.requests.load(.acquire));
