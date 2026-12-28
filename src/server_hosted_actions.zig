@@ -12,56 +12,36 @@ const tool_result = @import("tool_result.zig");
 pub const HostedActions = struct {
     mcp: server_mcp.Calls = .{},
     mcp_tools: McpToolCalls = .{},
-    watches: server_github_pr_watch.Calls = .{},
-
-    const kinds = std.enums.values(std.meta.FieldEnum(HostedActions));
+    watch_config: server_github_pr_watch.Config = .{},
 
     pub fn init(environment: ?*const std.process.Environ.Map, fixture_origin: ?[]const u8) HostedActions {
-        var self: HostedActions = .{ .watches = .{ .environment = environment } };
-        self.watches.useFixtureOrigin(fixture_origin);
-        return self;
+        return .{ .watch_config = .init(environment, fixture_origin) };
     }
 
     pub fn any(self: *const HostedActions) bool {
-        inline for (comptime std.meta.fieldNames(HostedActions)) |name| {
-            if (@field(self, name).any()) return true;
-        }
-        return false;
+        return self.mcp.any() or self.mcp_tools.any();
     }
 
     pub fn contains(self: *const HostedActions, action_id: u64) bool {
-        inline for (comptime std.meta.fieldNames(HostedActions)) |name| {
-            if (@field(self, name).contains(action_id)) return true;
-        }
-        return false;
+        return self.mcp.contains(action_id) or self.mcp_tools.contains(action_id);
     }
 
     pub fn shutdown(self: *HostedActions, results: tool_result.Results) void {
-        inline for (kinds) |kind| {
-            switch (kind) {
-                .mcp => self.mcp.shutdown(results),
-                .mcp_tools => _ = self.mcp_tools.service(true),
-                .watches => self.watches.shutdown(results),
-            }
-        }
+        self.mcp.shutdown(results);
+        _ = self.mcp_tools.service(true);
     }
 };
 
-test "every kind keeps the Host busy" {
+test "MCP calls and management jobs each keep the Host busy" {
     var hosted: HostedActions = .{};
     try std.testing.expect(!hosted.any());
     var call: std.meta.Child(@TypeOf(hosted.mcp.entries.items)) = undefined;
+    hosted.mcp.entries.items = (&call)[0..1];
+    try std.testing.expect(hosted.any());
+    hosted = .{};
     var job: std.meta.Child(std.meta.Child(@TypeOf(hosted.mcp_tools.first))) = undefined;
-    var watch: [1]std.meta.Child(@TypeOf(hosted.watches.tracked.entries.items)) = undefined;
-    for (std.enums.values(std.meta.FieldEnum(HostedActions))) |kind| {
-        hosted = .{};
-        switch (kind) {
-            .mcp => hosted.mcp.entries.items = (&call)[0..1],
-            .mcp_tools => hosted.mcp_tools.first = &job,
-            .watches => hosted.watches.tracked.entries.items = &watch,
-        }
-        try std.testing.expect(hosted.any());
-    }
+    hosted.mcp_tools.first = &job;
+    try std.testing.expect(hosted.any());
 }
 
 const Token = @import("execution.zig").CustodyToken;
@@ -105,7 +85,7 @@ const Preparing = struct {
     ticket: store.Ticket = undefined,
     bytes: [@max(@import("read_image_arguments.zig").max_argument_bytes, @import("timer_arguments.zig").max_argument_bytes, @import("github_arguments.zig").max_bytes)]u8 = undefined,
 
-    fn launch(prep: *Preparing, runner: Runner, results: tool_result.Results, watches: *server_github_pr_watch.Calls) !?Resolution {
+    fn launch(prep: *Preparing, runner: Runner, results: tool_result.Results, watch_config: *const server_github_pr_watch.Config) !?Resolution {
         const input = prep.input.forLaunch(runner.attempt().binding);
         const bytes = prep.bytes[0..@intCast(input.arguments.length)];
         switch (runner) {
@@ -114,7 +94,7 @@ const Preparing = struct {
                 try server_timer.launchTimer(timer, results.io, input, parsed, prep.ticket);
             },
             .read_image => |image| return server_read_image.startLocal(results, image, input.imageRead(), bytes, prep.ticket),
-            .github_pr_watch => |active| return active.startLocal(results, watches, input, bytes, prep.ticket),
+            .github_pr_watch => |active| return active.startLocal(results, watch_config, input, bytes, prep.ticket),
         }
         return null;
     }
@@ -214,7 +194,7 @@ pub const Local = struct {
         return .absent;
     }
 
-    pub fn admit(local: *Local, comptime kind: std.meta.Tag(store.CoreWork), parts: action_attempt.Parts, results: tool_result.Results, selected: store.ReadyAction, unit: *store.LaneUnit, hosted: *HostedActions) !void {
+    pub fn admit(local: *Local, comptime kind: std.meta.Tag(store.CoreWork), parts: action_attempt.Parts, results: tool_result.Results, selected: store.ReadyAction, unit: *store.LaneUnit, hosted: *const HostedActions) !void {
         std.debug.assert(local.pending == null);
         const allocator = results.allocator;
         const token = parts.custody.reserve() orelse return;
@@ -229,15 +209,14 @@ pub const Local = struct {
         const active = allocator.create(Active) catch return;
         defer if (!started) allocator.destroy(active);
         active.* = switch (kind) {
-            .read_image => .{},
-            .github_pr_watch => .{ .store = parts.store },
+            .read_image, .github_pr_watch => .{},
             .timer => .{ .attempt = undefined, .sender = undefined, .message = undefined },
             else => unreachable,
         };
         const timeout = switch (kind) {
             .timer => server_timer.timeout_ms,
             .read_image => server_read_image.timeout_ms,
-            .github_pr_watch => hosted.watches.limits.deadline_ms,
+            .github_pr_watch => hosted.watch_config.limits.deadline_ms,
             else => unreachable,
         };
         started = try unit.submit(.{ .hosted_admit = .{ .selected = selected, .timeout_ms = timeout, .local = &prep.input, .faults = parts.probes.storeFaults(.attempt_admission) } });
@@ -303,7 +282,7 @@ pub const Local = struct {
         return true;
     }
 
-    pub fn finish(local: *Local, unit: *store.LaneUnit, completed: *const store.LaneUnit.Result, parts: action_attempt.Parts, results: tool_result.Results, hosted: *HostedActions, draining: bool) !void {
+    pub fn finish(local: *Local, unit: *store.LaneUnit, completed: *const store.LaneUnit.Result, parts: action_attempt.Parts, results: tool_result.Results, hosted: *const HostedActions, draining: bool) !void {
         const call = local.pending.?;
         local.pending = null;
         const attempt = call.runner.attempt();
@@ -339,7 +318,7 @@ pub const Local = struct {
                 if (call.state == .launch) {
                     if (!parts.lifecycle.launchAllowed()) return;
                     const prep = call.state.launch;
-                    const failure = prep.launch(call.runner, results, &hosted.watches) catch |err| {
+                    const failure = prep.launch(call.runner, results, &hosted.watch_config) catch |err| {
                         if (parts.lifecycle.retryLaunch(err)) return;
                         return err;
                     };
@@ -1236,7 +1215,7 @@ const WatchTest = struct {
                 },
                 .stop_pending, .shutdown_pending => {
                     const call: *Call = @fieldParentPtr("node", self.home.local.calls.first.?);
-                    return call.runner.github_pr_watch.loan.pending();
+                    return call.runner.github_pr_watch.worker.loan.pending();
                 },
             }
         }
@@ -1306,7 +1285,7 @@ const WatchTest = struct {
             try environment.put("HOME", root);
             const origin = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}", .{peer.port});
             home.hosted = .init(&environment, origin);
-            home.hosted.watches.gh = try std.fmt.allocPrint(arena, "{s}/{s}/gh", .{ root, if (case.gh == .installed) "bin" else "empty" });
+            home.hosted.watch_config.gh = try std.fmt.allocPrint(arena, "{s}/{s}/gh", .{ root, if (case.gh == .installed) "bin" else "empty" });
             home.queue.budget.limit = case.scratch_limit;
             try driver.drive();
             try home.expectReleased();
