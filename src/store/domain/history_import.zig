@@ -65,12 +65,15 @@ test "an import step is keyed by import and ordinal, and holds by that key" {
     try std.testing.expectEqual(Step.max_key_bytes, widest.key(&buffer).len);
 }
 
+pub const fork_source_system = "rui.fork";
+
 pub const Source = struct {
     system: []const u8,
     version: []const u8,
     id: []const u8,
 
     pub fn valid(source: Source) bool {
+        if (std.mem.eql(u8, source.system, fork_source_system)) return false;
         return between(source.system, limits.max_system_bytes) and between(source.version, limits.max_version_bytes) and between(source.id, limits.max_source_id_bytes);
     }
 
@@ -78,6 +81,14 @@ pub const Source = struct {
         return text.len != 0 and text.len <= max;
     }
 };
+
+test "an import cannot name the source a fork writes" {
+    const source: Source = .{ .system = fork_source_system, .version = "1", .id = "1" };
+    try std.testing.expect(!source.valid());
+    var other = source;
+    other.system = "rui.forks";
+    try std.testing.expect(other.valid());
+}
 
 pub const Refusal = enum {
     session_not_found,
