@@ -4190,7 +4190,7 @@ fn advanceRefresh(run: *Run, reactor: *provider.Reactor, claim: RefreshClaim) bo
         } };
         settleFailure(run, active.owner.token, active.owner.binding, rejected, switch (result) {
             .refreshed => |refreshed| if (refreshed.changed) .refreshed else .ordinary,
-            .failed => |failure| if (providers.leaseUnreachable(failure.err)) .{ .refresh_unsent = .{ .waits_ms = run.settings.limits.retry_waits_ms } } else .ordinary,
+            .failed => |failure| if (providers.leaseUnreachable(failure.err)) failureClass(run.settings.limits, .temporary, null, null) else .ordinary,
             .ready => unreachable,
         });
     }
@@ -6431,7 +6431,7 @@ test "forced refresh captures retire before custody publication across Store cla
             if (kind == .changed) {
                 try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&fixture.storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND resolution_code IS NULL AND retry_due_at_ms IS NOT NULL AND last_failure_code='provider_http_401'", .{binding.operation_id}));
             } else if (kind == .issuer_unreachable) {
-                try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&fixture.storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND resolution_code IS NULL AND retry_due_at_ms IS NOT NULL AND auth_refresh_claimed=0 AND last_failure_code='provider_transport_failure'", .{binding.operation_id}));
+                try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&fixture.storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND resolution_code IS NULL AND retry_due_at_ms IS NOT NULL AND auth_refresh_claimed=1 AND last_failure_code='provider_transport_failure'", .{binding.operation_id}));
             } else {
                 try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&fixture.storage, "SELECT count(*) FROM model_call m JOIN turn t ON t.turn_id=m.turn_id WHERE m.operation_id=?1 AND m.request_id='refused-request' AND t.outcome_report=?2", .{ binding.operation_id, "{\"v\":1,\"code\":\"invalid_api_key\",\"message\":\"" ++ &@as([failure_report.max_part_bytes]u8, @splat('x')) ++ "\",\"message_cut\":true}" }));
             }

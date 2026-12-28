@@ -102,10 +102,10 @@ class PlanHandler(fixture.SuccessHandler):
         super().do_POST()
 
 
-def start(store, endpoint):
+def start(store, endpoint, *extra):
     host, _ = start_ready_process(
         [fixture.RUI, "host", "serve", "--store", store, "--test-call-ceiling", "2",
-         "--set", f"providers.chatgpt.endpoint={endpoint}", "--set", f"providers.chatgpt.tokenEndpoint={endpoint.removesuffix('/responses')}/oauth/token"],
+         "--set", f"providers.chatgpt.endpoint={endpoint}", "--set", f"providers.chatgpt.tokenEndpoint={endpoint.removesuffix('/responses')}/oauth/token", *extra],
         required_fields={"execution": "enabled"},
     )
     return host
@@ -177,7 +177,7 @@ def run():
     host = None
     complete = False
     try:
-        host = start(store, url)
+        host = start(store, url, "--test-retry-waits-ms", "1,1,1")
         status = fixture.command("host", "status", "--store", store)
         assert host_process.capability_routes(status["capabilities"])["chatgpt"] == "chatgpt_plan", status
         configured = fixture.command(
@@ -196,9 +196,9 @@ def run():
         with endpoint.lock:
             assert not endpoint.token_requests, "the HTTP/1-only peer received a refresh POST"
             assert not endpoint.observed, "the model received a request without a refreshed credential"
-        assert failed == {"status": "failed", "code": "provider_authentication_backend_failed"}, failed
+        assert failed == {"status": "failed", "code": "retry_exhausted"}, failed
         facts = credential_facts(credential_file)
-        assert facts == original_credential, (facts["generation"], facts["state"])
+        assert facts == original_credential | {"state": "renewal_due"}, (facts["generation"], facts["state"])
 
         endpoint.h2c = True
         host = start(store, url)

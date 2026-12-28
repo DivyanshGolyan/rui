@@ -370,7 +370,7 @@ test "a rejected refresh replacement leaves the claim pending until login" {
     try std.testing.expect(selected.record.fedramp);
 }
 
-test "only a refresh proven not sent restores ready and permits a later exchange" {
+test "only a refresh proven not sent leaves the sign-in due for renewal and permits a later exchange" {
     var built: Record = undefined;
     var scratch: Scratch = undefined;
     var evidence: diagnostic.Evidence = .{};
@@ -386,10 +386,8 @@ test "only a refresh proven not sent restores ready and permits a later exchange
                 return unsent;
             }
         }.fail));
-        try std.testing.expectEqual(State.ready, (try testLoad(path, &scratch)).state);
+        try std.testing.expectEqual(State.renewal_due, (try testLoad(path, &scratch)).state);
     }
-    const recovered = try testLoad(path, &scratch);
-    try std.testing.expectEqual(State.ready, recovered.state);
     var ready: Lease = undefined;
     try leaseInto(path, &ready, &scratch);
     try std.testing.expectEqual(@as(u64, 1), ready.record.generation);

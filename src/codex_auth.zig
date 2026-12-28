@@ -148,7 +148,7 @@ fn exchangeAt(io: std.Io, source: Source, expected_generation: u64, evidence: *d
     }.exchange);
 }
 
-test "a refresh that cannot reach the issuer leaves the sign-in ready and says so" {
+test "an acquired or forced refresh that cannot reach the issuer says so and makes the next lease renew first" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -158,10 +158,10 @@ test "a refresh that cannot reach the issuer leaves the sign-in ready and says s
     const root_len = try tmp.dir.realPath(io, &root);
     var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buffer, "{s}/private/chatgpt.json", .{root[0..root_len]});
-    var record: credentials.Record = .{ .generation = 0, .account_id = .{}, .id_token = .{}, .access_token = .{}, .refresh_token = .{}, .expires_at = 1, .refreshed_at = 1 };
+    var record: credentials.Record = .{ .generation = 0, .account_id = .{}, .id_token = .{}, .access_token = .{}, .refresh_token = .{}, .expires_at = 4_102_444_800, .refreshed_at = 1 };
     try record.account_id.set("plan-subject");
     try record.id_token.set("e30.eyJzdWIiOiJwbGFuLXN1YmplY3QifQ.c2ln");
-    try record.access_token.set("e30.eyJleHAiOjF9.c2ln");
+    try record.access_token.set(fixture_access_token);
     try record.refresh_token.set("test-refresh");
     try record.client_id.set(policy.fixture_client_id);
     var scratch: credentials.Scratch = undefined;
@@ -170,9 +170,15 @@ test "a refresh that cannot reach the issuer leaves the sign-in ready and says s
     var url: [64]u8 = undefined;
     const source: Source = .{ .path = path, .wire = .chatgpt_plan, .refresh = .{ .fixture_endpoint = try testUrl(&url, try @import("socket_fixture.zig").refusedPort()) } };
     var lease: credentials.Lease = undefined;
-    for (0..2) |_| {
+    var first: diagnostic.Evidence = .{};
+    try acquireInto(io, source, &lease, &first);
+    lease.release();
+    for ([_]bool{ true, false, false }) |forced| {
         var evidence: diagnostic.Evidence = .{};
-        try std.testing.expectError(error.RefreshUnreachable, acquireInto(io, source, &lease, &evidence));
+        if (forced)
+            try std.testing.expectError(error.RefreshUnreachable, forceRefresh(io, source, 1, &evidence))
+        else
+            try std.testing.expectError(error.RefreshUnreachable, acquireInto(io, source, &lease, &evidence));
         try std.testing.expectEqualDeep(diagnostic.Fact{ .cause = .{ .transport = .connection }, .effect = .excluded }, evidence.renewal.?);
     }
 }
