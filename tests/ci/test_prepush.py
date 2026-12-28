@@ -255,25 +255,35 @@ class PrepushTest(unittest.TestCase):
             self.assertIn("generated files", full(["src/protocol.zig"]))
             self.assertNotIn("generated files", full(["src/Root.zig"]))
             self.assertIn("generated files", full(["openapi.json"]))
-            self.assertNotIn("generated files", self.commands(["openapi.json"]), "default feedback builds no Zig but deep-modules")
+            self.assertNotIn("generated files", self.commands(["openapi.json"]), "default feedback generates no files")
 
-    def test_core_boundary_runs_only_in_full_feedback(self):
+    def test_core_boundary_runs_in_every_mode_for_a_checked_file(self):
         graph = select_tests.tree_graph()
         self.assertTrue(graph.cores)
+        self.assertLess(graph.cores, graph.boundary)
+        self.assertIn("src/http1/Parser.zig", graph.boundary)
         expected = ["zig", "build", "-j1", "test-logic-only",
-                    "-Dtest-filter=functional cores stay within the core boundary"]
+                    "-Dtest-filter=within the core boundary", "--summary", "line"]
+        self.file("build.zig.zon", '.{ .dependencies = .{ .far = .{ .url = "u", .hash = "far-1" } } }')
+        self.file("zig-pkg/far-1/build.zig")
+        unfetched = {"HOME": str(self.root), "ZIG_LOCAL_PKG_DIR": "absent"}
         with patch.object(prepush, "tree_graph", return_value=graph):
             for mode in ("default", "quick", "full"):
-                for path in sorted(graph.cores):
+                def planned(path, zig="zig", environ={"HOME": str(self.root)}):
+                    return dict(prepush.checks([path], AVAILABLE, "BASE", mode, which=lambda _: zig, environ=environ))
+                for path in sorted(graph.boundary):
                     with self.subTest(mode=mode, path=path):
-                        commands = dict(prepush.checks([path], AVAILABLE, "BASE", mode))
-                        if mode == "full":
-                            self.assertEqual(commands["core boundary"], expected)
-                        else:
-                            self.assertNotIn("core boundary", commands, "default feedback builds no Zig but deep-modules")
+                        self.assertEqual(planned(path)["core boundary"], expected)
+                path = min(graph.cores)
+                for zig, environ, reason in ((None, {"HOME": str(self.root)}, "zig is not on PATH"),
+                                             ("zig", unfetched, "no local copy of far")):
+                    with self.subTest(mode=mode, reason=reason):
+                        skipped = planned(path, zig, environ)["core boundary"]
+                        self.assertIsInstance(skipped, prepush.Skipped)
+                        self.assertIn(reason, skipped.reason)
                 for path in ("src/server.zig", "docs/example.md", "tests/ci/prepush.py"):
                     with self.subTest(mode=mode, path=path):
-                        self.assertNotIn("core boundary", dict(prepush.checks([path], AVAILABLE, "BASE", mode)))
+                        self.assertNotIn("core boundary", planned(path))
 
     def test_client_changes_defer_broad_client_checks(self):
         commands = self.commands(["clients/ts/src/index.ts"])
@@ -314,8 +324,8 @@ class PrepushTest(unittest.TestCase):
         policy = (Path(__file__).resolve().parents[2] / ".github/actions/policy/checks.sh").read_text()
         self.assertIn(" python3 -B tests/ci/deep_modules_allowance.py\n", policy)
 
-    def test_default_feedback_builds_zig_only_for_a_deep_modules_input(self):
-        lint = prepush.deep_modules_check(shutil.which("zig"), [])
+    def test_default_feedback_builds_deep_modules_only_for_its_input(self):
+        lint = prepush.zig_build_check(shutil.which("zig"), [], "deep-modules")
         cases = {
             "src/store.zig": True,
             "src/store/rsql.zig": True,
@@ -370,11 +380,11 @@ class PrepushTest(unittest.TestCase):
                     (self.root / path).unlink()
                     if path.endswith(("/build.zig", "/x")):
                         (self.root / path).parent.rmdir()
-        self.assertEqual(prepush.deep_modules_check("zig", [])[:3], ["zig", "build", "deep-modules"])
+        self.assertEqual(prepush.zig_build_check("zig", [], "deep-modules")[:3], ["zig", "build", "deep-modules"])
         for zig, missing, texts in ((None, [], ["zig is not on PATH"]),
                                     ("zig", ["far"], ["far", "bash src/fetch_dependencies.sh"])):
             with self.subTest(zig=zig, missing=missing):
-                skipped = prepush.deep_modules_check(zig, missing)
+                skipped = prepush.zig_build_check(zig, missing, "deep-modules")
                 self.assertIsInstance(skipped, prepush.Skipped)
                 self.assertTrue(skipped.reason.endswith("PR CI runs it"))
                 for text in texts:

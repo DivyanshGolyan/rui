@@ -70,7 +70,7 @@ After retargeting, follow [Review evidence](#review-evidence). Green admission o
 ## CI failures
 
 Diagnose failures through [rui-ci-triage](../../.claude/skills/rui-ci-triage/SKILL.md).
-The pre-push hook re-runs the last CI red, except a red that is a Zig build, which PR CI re-runs (`prepush.py --full` runs it locally). Checks get stricter by tier: pre-push's one Zig build is `zig build deep-modules`, for an edit to that lint's inputs; PR CI runs the selected suites, Promote runs everything.
+The pre-push hook re-runs the last CI red, except a red that is a Zig build, which PR CI re-runs (`prepush.py --full` runs it locally). Checks get stricter by tier: pre-push's Zig builds are `zig build deep-modules`, for an edit to that lint's inputs, and the core-boundary tests, for an edit to a file they check; PR CI runs the selected suites, Promote runs everything.
 A red whose failing file or fixture is outside the PR's diff is first reproduced on `main`, unless an open `main-red` issue or a recent run already answers it; when `main` itself is red, it gets one fix owner, and the PR's owner is not asked to fix it.
 
 `main` is red while an open `main-red` issue says so. PR CI runs as usual while it is red: a PR that a red target fails reads that issue rather than fixing it.
