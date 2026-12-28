@@ -316,10 +316,9 @@ test "a fork of a long chat is given what the source was given, and stands witho
             try std.testing.expect((try storage.publishActionValueFrom(actions[1].session, inputs[1].sender_handle.slice(), "late", "published while running", .{})) == .accepted);
             try settleText(&storage, &tmp, fifth);
             try settleText(&storage, &tmp, try admit(&storage, source));
-            try std.testing.expectEqual(Refusal.running_action_value, (try forking.openFork(&storage, std.testing.io, source, null, .{})).refused);
-            try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_value v JOIN action_operation a ON a.action_id=v.action_id WHERE a.session_ref=?1", .{source}));
-            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_value v JOIN action_operation a ON a.action_id=v.action_id WHERE a.session_ref=?1", .{@as([]const u8, &last_fork)}));
-
+            const late = try forkWhole(&storage, source, null, window);
+            try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_value v JOIN action_operation a ON a.action_id=v.action_id WHERE a.session_ref=?1", .{@as([]const u8, &late)}));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE session_ref=?1 AND background_position IS NOT NULL AND resolution_code='indeterminate'", .{@as([]const u8, &late)}));
             const again = try forkWhole(&storage, &last_fork, null, window);
             try store_testing.submitTestMessage(&storage, &tmp, "again", "again", &again, "later");
             const again_call = try admit(&storage, &again);
@@ -328,6 +327,74 @@ test "a fork of a long chat is given what the source was given, and stands witho
             try deleteSession(&storage, source);
             try deleteSession(&storage, &last_fork);
             try std.testing.expectEqualStrings(stands, try renderCopy(arena, &storage, again_call));
+        }
+    };
+    try store_testing.forEachEngine(Case.run);
+}
+
+const Background = struct { publishes: bool, settles: bool, heard: bool, cut: enum { idle, message, running } };
+
+test "a background Action stays in the background in a fork only where its value or final notice was projected" {
+    const Case = struct {
+        fn run(engine: *store_testing.Case) !void {
+            for ([_]bool{ false, true }) |publishes| for (std.enums.values(@FieldType(Background, "cut"))) |cut| for ([_][2]bool{ .{ false, false }, .{ true, false }, .{ true, true } }) |end| {
+                const background: Background = .{ .publishes = publishes, .settles = end[0], .heard = end[1], .cut = cut };
+                errdefer std.debug.print("{any}\n", .{background});
+                try forked(engine, background);
+            };
+        }
+
+        fn forked(engine: *store_testing.Case, background: Background) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(engine, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena_state.deinit();
+            const arena = arena_state.allocator();
+            const created = try fixtures.configureTestSessionWithMode(&storage, "background-config", "bypass");
+            const source = created.slice();
+
+            try store_testing.submitTestMessage(&storage, &tmp, "go", "go", source, "go");
+            try fixtures.settleCallsForTesting(&storage, &tmp, try admit(&storage, source), "background-call", &.{testingCall("background", "bash")});
+            var input: ActionInput = undefined;
+            const action = (try storage.admitNextBash(.fromFree(3, true), 30_000, .{}, &input)).?.permit.binding;
+            var command: @import("../command_input.zig").ActionBackgroundCommand = .{ .action_id = action.action_id };
+            try command.session.set(source);
+            try command.key.set("background");
+            try std.testing.expect(storage.backgroundAction(.{ .command = &command }, .{}) == .accepted);
+            if (background.publishes)
+                try std.testing.expect((try storage.publishActionValueFrom(action.session, input.sender_handle.slice(), "value", "shown value", .{})) == .accepted);
+            try settleText(&storage, &tmp, try admit(&storage, source));
+
+            const unheard_while_running = background.settles and !background.heard and background.cut == .running;
+            if (background.settles and !unheard_while_running) _ = try storage.settleActionAttempt(action, .succeeded, "the result", .{});
+            if (background.heard) try settleText(&storage, &tmp, try admit(&storage, source));
+            if (background.cut != .idle) {
+                try store_testing.submitTestMessage(&storage, &tmp, "busy", "busy", source, "busy");
+                _ = try admit(&storage, source);
+            }
+            if (unheard_while_running) _ = try storage.settleActionAttempt(action, .succeeded, "the result", .{});
+
+            const fork = try forkWhole(&storage, source, if (background.cut == .message) try personMessage(&storage, source, 1) else null, 3);
+            const settled = background.settles and !unheard_while_running;
+            const kept = background.publishes or background.heard;
+            const fork_ref: []const u8 = &fork;
+            const row = "SELECT count(*) FROM action_operation WHERE session_ref=?1 AND ";
+            try std.testing.expectEqual(@as(u64, @intFromBool(kept)), try store_testing.queryU64(&storage, row ++ "background_position IS NOT NULL", .{fork_ref}));
+            try std.testing.expectEqual(@as(u64, @intFromBool(settled)), try store_testing.queryU64(&storage, row ++ "resolution_code='succeeded'", .{fork_ref}));
+            try std.testing.expectEqual(@as(u64, @intFromBool(!settled)), try store_testing.queryU64(&storage, row ++ "resolution_code='indeterminate'", .{fork_ref}));
+
+            var receipt_bytes: action_receipt.Bytes = undefined;
+            const receipt = action_receipt.format(try store_testing.queryU64(&storage, "SELECT action_id FROM action_operation WHERE session_ref=?1", .{fork_ref}), &receipt_bytes);
+            if (background.settles and !background.heard and background.cut == .idle) try settleText(&storage, &tmp, try admit(&storage, source));
+            try store_testing.submitTestMessage(&storage, &tmp, "after", "after", &fork, "after");
+            const request = try renderCopy(arena, &storage, try admit(&storage, &fork));
+            try std.testing.expectEqual(kept, std.mem.indexOf(u8, request, receipt) != null);
+            try std.testing.expectEqual(settled and (background.heard or !kept), std.mem.indexOf(u8, request, "the result") != null);
+            try std.testing.expectEqual(!settled and !kept, std.mem.indexOf(u8, request, lost_result) != null);
+            try std.testing.expectEqual(background.publishes, std.mem.indexOf(u8, request, "shown value") != null);
         }
     };
     try store_testing.forEachEngine(Case.run);

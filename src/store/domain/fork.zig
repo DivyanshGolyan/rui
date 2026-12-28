@@ -27,7 +27,6 @@ pub const Refusal = enum {
     session_not_found,
     session_importing,
     message_not_found,
-    running_action_value,
 };
 
 pub const Opened = union(enum) {
@@ -248,15 +247,6 @@ const open_stop = rsql.Write(.{
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
-const running_value = rsql.Read(.{
-    .sql = "SELECT EXISTS(SELECT 1 FROM action_operation a JOIN action_value v ON v.action_id=a.action_id " ++
-        "JOIN conversation_entry e ON e.source_admission_id=v.admission_id WHERE a.session_ref=?1 AND a.background_position<?2 " ++
-        "AND (a.acceptance_position IS NULL OR a.acceptance_position>=?2) AND e.session_position<?2) AS found",
-    .Args = struct { session: []const u8, cut: u64 },
-    .Row = struct { found: bool },
-    .cardinality = .one,
-});
-
 const source_facts = rsql.Read(.{
     .sql = "SELECT workspace_key," ++ history_import.importOpenSql("session") ++ " AS importing," ++
         "(SELECT count(*) FROM session_revision v WHERE v.session_ref=session.session_ref) AS revisions," ++
@@ -286,7 +276,6 @@ pub const Open = struct {
     source: source_facts.Result = null,
     cut_facts: fork_cut.facts.Result = null,
     point: fork_cut.Point = undefined,
-    running: running_value.Result = undefined,
     reference: change_ring.Id = undefined,
     taken: creation_domain.reference_taken.Result = undefined,
     publication: configuration_domain.Publication = undefined,
@@ -306,11 +295,9 @@ pub const Open = struct {
                 if (found.importing) return .{ .done = .{ .refused = .session_importing } };
                 const cut_facts = t.cut_facts orelse return error.CorruptStore;
                 t.point = fork_cut.point(cut_facts, input.message) orelse return .{ .done = .{ .refused = .message_not_found } };
-                r.read(running_value, .{ .session = input.source, .cut = t.point.position }, &t.running);
                 return t.draw(r);
             },
             .draw => {
-                if (t.running.found) return .{ .done = .{ .refused = .running_action_value } };
                 if (t.taken.taken) return t.draw(r);
                 try t.publication.allocate(r, 1);
                 return .{ .round = .publication };
@@ -332,7 +319,7 @@ pub const Open = struct {
         const source = t.source.?;
         const fork: []const u8 = &t.reference;
         const running: u64 = @intFromBool(t.point.running);
-        const next = t.point.position + running + 1;
+        const next = t.point.position + running + 2;
         const head: rsql.SessionHead = .{ .ref = t.reference, .workspace_key = .of(source.workspace_key.get()), .next_position = .of(next) };
         r.created(head, .idle);
 
@@ -460,8 +447,18 @@ const window_actions = "model_output_item i CROSS JOIN action_operation a ON a.p
 
 const settled = "a.acceptance_position<batch.cut";
 
+const told = "EXISTS(SELECT 1 FROM admission told JOIN conversation_entry heard ON heard.source_admission_id=told.admission_id " ++
+    "WHERE told.source_action_id=a.action_id AND heard.session_position<batch.cut)";
+const shown = "EXISTS(SELECT 1 FROM action_value v JOIN conversation_entry heard ON heard.source_admission_id=v.admission_id " ++
+    "WHERE v.action_id=a.action_id AND heard.session_position<batch.cut)";
+const background = "(" ++ shown ++ " OR (" ++ settled ++ " AND " ++ told ++ "))";
+
 fn whenSettled(comptime column: []const u8, comptime otherwise: []const u8) []const u8 {
     return "CASE WHEN " ++ settled ++ " THEN a." ++ column ++ " ELSE " ++ otherwise ++ " END";
+}
+
+fn whenBackground(comptime column: []const u8) []const u8 {
+    return "CASE WHEN " ++ background ++ " THEN a." ++ column ++ " END";
 }
 
 const window_instructions = "conversation_entry e CROSS JOIN context_capture k ON k.session_ref=e.session_ref AND k.sequence=e.source_capture_sequence";
@@ -618,11 +615,12 @@ const copy_actions = copy(copying("action_operation", "a", .{
     .parent_operation_id = "fc.operation_id",
     .resolution_code = whenSettled("resolution_code", "'indeterminate'"),
     .resolution_content_id = whenSettled("resolution_content_id", "batch.lost_content_id"),
-    .acceptance_position = whenSettled("acceptance_position", "a.background_position"),
+    .acceptance_position = "CASE WHEN " ++ background ++ " THEN " ++ whenSettled("acceptance_position", "batch.closing+1") ++
+        " ELSE coalesce(a.background_position,a.acceptance_position) END",
     .resolved_at = whenSettled("resolved_at", "@now"),
-    .background_content_id = whenSettled("background_content_id", "NULL"),
-    .background_position = whenSettled("background_position", "NULL"),
-    .background_at = whenSettled("background_at", "NULL"),
+    .background_content_id = whenBackground("background_content_id"),
+    .background_position = whenBackground("background_position"),
+    .background_at = whenBackground("background_at"),
     .outcome_text = whenSettled("outcome_text", "NULL"),
     .outcome_link_at = whenSettled("outcome_link_at", "NULL"),
     .outcome_link_session = whenSettled("outcome_link_session", "NULL"),
