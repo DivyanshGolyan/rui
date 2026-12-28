@@ -1039,7 +1039,7 @@ pub const Transfer = struct {
 
     fn outcome(self: *const Transfer) error{InvalidHttpEvidence}!transport_policy.TransferOutcome {
         const end = self.stream.end().?;
-        return self.headers.outcome(policyCause(end.cause), self.stream.status());
+        return self.headers.outcome(@import("provider_diagnostics.zig").policyCause(end.cause), self.stream.status());
     }
 
     pub fn takeResponse(self: *Transfer) SealedResponse {
@@ -1096,16 +1096,6 @@ pub const Transfer = struct {
         return self.request.codec;
     }
 };
-
-fn policyCause(cause: http.Cause) transport_policy.Cause {
-    return switch (cause) {
-        inline else => |tag| @field(transport_policy.Cause, @tagName(tag)),
-    };
-}
-
-comptime {
-    for (std.meta.fieldNames(transport_policy.Cause)) |name| _ = @field(http.Cause, name);
-}
 
 pub const validateEndpoint = @import("endpoint_value.zig").validateEndpoint;
 

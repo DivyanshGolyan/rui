@@ -23,6 +23,8 @@ pub const output_limit = "provider_output_limit";
 
 pub const sign_in_prefix = "provider_sign_in_";
 
+pub const connection_failed = "provider_transport_failure";
+
 pub const authentication_backend_failed = "provider_authentication_backend_failed";
 
 pub const api_key_rejected = "provider_api_key_rejected";
