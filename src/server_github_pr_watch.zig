@@ -1,5 +1,4 @@
 const std = @import("std");
-const hosted_calls = @import("hosted_calls.zig");
 const store = @import("store.zig");
 const tool_result = @import("tool_result.zig");
 const action_attempt = @import("action_attempt.zig");
@@ -14,7 +13,6 @@ const transport = @import("github_transport.zig");
 const retention = @import("output_retention.zig");
 const signal_stack = @import("signal_stack.zig");
 const Bounded = @import("bounded.zig").Bounded;
-const Admission = @import("execution_turn.zig").Admission;
 
 const test_hooks = @import("builtin").is_test or @import("build_options").test_pauses;
 
@@ -31,6 +29,18 @@ pub const Limits = struct {
     second_ms: u64 = 1000,
 
     pub const loopback: Limits = .{ .second_ms = 10 };
+};
+
+pub const Config = struct {
+    limits: Limits = .{},
+    environment: ?*const std.process.Environ.Map = null,
+    gh: []const u8 = "gh",
+    origin: if (test_hooks) ?[]const u8 else void = if (test_hooks) null else {},
+
+    pub fn init(environment: ?*const std.process.Environ.Map, fixture_origin: ?[]const u8) Config {
+        if (comptime test_hooks) if (fixture_origin) |origin| return .{ .environment = environment, .origin = origin, .limits = .loopback };
+        return .{ .environment = environment };
+    }
 };
 
 const step_ms = 30_000;
@@ -53,11 +63,11 @@ const Publication = struct {
         return self.receipt;
     }
 
-    pub fn pending(self: *Publication) bool {
+    pub fn pending(self: *const Publication) bool {
         return self.state.load(.acquire) == .pending;
     }
 
-    pub fn answer(self: *Publication, io: std.Io, receipt: action_publication.Published) void {
+    fn answer(self: *Publication, io: std.Io, receipt: action_publication.Published) void {
         std.debug.assert(self.pending());
         self.receipt = receipt;
         self.state.store(.idle, .release);
@@ -76,7 +86,7 @@ const Worker = struct {
     io: std.Io,
     allocator: std.mem.Allocator = std.heap.page_allocator,
     wake: *server_host.Lifecycle,
-    publisher: union(enum) { direct: action_publication.Publisher, home: *Publication },
+    loan: Publication = .{},
     scratch: *retention.Queue,
     reports: u64 = 0,
     environment: ?*const std.process.Environ.Map,
@@ -94,15 +104,13 @@ const Worker = struct {
     text_len: usize = 0,
 
     fn run(self: *Worker) void {
-        self.execute();
+        self.subscribe(self.request.slice()) catch |err| switch (err) {
+            error.Cancelled => self.cancelled = true,
+            error.Timeout => self.complete(.timed_out, "{\"outcome\":\"timed_out\"}"),
+            else => self.exhausted(),
+        };
         self.done.store(true, .release);
         self.wake.wakeDispatch();
-    }
-
-    fn execute(self: *Worker) void {
-        self.work() catch |err| switch (err) {
-            error.Cancelled => self.cancelled = true,
-        };
     }
 
     fn requestCancel(self: *Worker) void {
@@ -121,14 +129,6 @@ const Worker = struct {
         return .{ .finished = .{ .code = self.code, .text = self.text[0..self.text_len] } };
     }
 
-    fn work(self: *Worker) error{Cancelled}!void {
-        self.subscribe(self.request.slice()) catch |err| switch (err) {
-            error.Cancelled => return error.Cancelled,
-            error.Timeout => self.complete(.timed_out, "{\"outcome\":\"timed_out\"}"),
-            else => self.exhausted(),
-        };
-    }
-
     fn complete(self: *Worker, code: store.ActionResolutionCode, bytes: []const u8) void {
         if (bytes.len > self.text.len) return self.exhausted();
         @memcpy(self.text[0..bytes.len], bytes);
@@ -140,10 +140,7 @@ const Worker = struct {
         const id = try std.fmt.bufPrint(&key, "change-{d}", .{self.reports + 1});
         while (!self.expired()) {
             if (self.cancel.load(.acquire)) return error.Cancelled;
-            const receipt = switch (self.publisher) {
-                .direct => |publisher| publisher.publish(id, bytes),
-                .home => |loan| loan.submit(self, id, bytes),
-            };
+            const receipt = self.loan.submit(self, id, bytes);
             switch (receipt) {
                 .delivered, .held => {
                     self.reports += 1;
@@ -319,135 +316,61 @@ const Worker = struct {
     }
 };
 
-const Setup = struct {
-    environment: ?*const std.process.Environ.Map,
-    gh: []const u8,
-    limits: Limits,
-    origin: if (test_hooks) ?[]const u8 else void,
-};
-
 pub const Active = struct {
-    loan: Publication = .{},
     failure_text: [128]u8 = undefined,
     attempt: action_attempt.Attempt = undefined,
-    store: *store.Store = undefined,
     sender: @FieldType(store.ActionExecutionInput, "sender_handle") = undefined,
     worker: Worker = undefined,
     thread: ?std.Thread = null,
     stopping: bool = false,
 
-    const Opening = union(enum) { active: *Active, answer: Admission };
-
-    fn open(parts: action_attempt.Parts, results: tool_result.Results, call: store.ReadyAction, deadline_ms: u64) Opening {
-        const active = results.allocator.create(Active) catch return .{ .answer = .retry_later };
-        active.* = .{ .store = parts.store };
-        active.attempt = switch (action_attempt.admit(parts, call, deadline_ms, labels)) {
-            .attempt => |attempt| attempt,
-            .declined => |declined| {
-                results.allocator.destroy(active);
-                return .{ .answer = declined.answer() };
-            },
-        };
-        return .{ .active = active };
-    }
-
-    fn action(self: *const Active) u64 {
-        return self.attempt.binding.action_id;
-    }
-
-    fn begin(self: *Active, parts: action_attempt.Parts, results: tool_result.Results, setup: Setup) !void {
-        var input: store.ActionExecutionInput = undefined;
-        try self.store.readActionExecutionInput(.github_pr_watch, self.attempt.binding, &input);
-        self.sender = input.sender_handle;
-        const arguments = try self.readArguments(&input);
-        try self.start(parts, results, setup, arguments, input.timeout_ms, null);
-    }
-
-    pub fn startLocal(self: *Active, results: tool_result.Results, calls: *const Calls, input: *const store.ActionExecutionInput, bytes: []const u8, ticket: store.Ticket) !?action_attempt.Resolution {
-        self.sender = input.sender_handle;
-        self.start(self.attempt.parts, results, calls.setup(), try .from(bytes), input.timeout_ms, ticket) catch |err| return if (action_attempt.launchDeferred(err)) err else self.startFailure(err) orelse return err;
-        return null;
-    }
-
-    pub fn publish(self: *Active, unit: *store.LaneUnit) !bool {
-        if (!self.loan.pending()) return false;
-        return unit.submit(.{ .publish = .{ .session = self.attempt.binding.session, .handle = self.sender.slice(), .key = self.loan.key, .bytes = self.loan.bytes } });
-    }
-
-    pub fn published(self: *Active, io: std.Io, receipt: action_publication.Published) void {
-        self.loan.answer(io, receipt);
-    }
-
-    fn start(self: *Active, parts: action_attempt.Parts, results: tool_result.Results, setup: Setup, arguments: Bounded(arguments_api.max_bytes), timeout_ms: u64, ticket: ?store.Ticket) !void {
+    pub fn startLocal(self: *Active, results: tool_result.Results, config: *const Config, input: *const store.ActionExecutionInput, bytes: []const u8, ticket: store.Ticket) !?action_attempt.Resolution {
         const now = std.Io.Clock.Timestamp.now(results.io, .awake);
+        self.sender = input.sender_handle;
         self.worker = .{
             .io = results.io,
-            .wake = parts.lifecycle,
+            .wake = self.attempt.parts.lifecycle,
             .scratch = results.retention,
-            .publisher = if (ticket != null) .{ .home = &self.loan } else .{ .direct = self.attempt.publisher(self.sender.slice()) },
-            .environment = setup.environment,
-            .gh = setup.gh,
-            .request = arguments,
-            .seed = self.action(),
-            .second_ms = setup.limits.second_ms,
-            .deadline = now.addDuration(.{ .raw = .fromMilliseconds(@intCast(timeout_ms)), .clock = .awake }),
-            .origin = setup.origin,
+            .environment = config.environment,
+            .gh = config.gh,
+            .request = try .from(bytes),
+            .seed = self.attempt.binding.action_id,
+            .second_ms = config.limits.second_ms,
+            .deadline = now.addDuration(.{ .raw = .fromMilliseconds(@intCast(input.timeout_ms)), .clock = .awake }),
+            .origin = config.origin,
         };
-        switch (self.attempt.launchDurable(.effect, now, ticket, self, spawn)) {
-            .started => {},
-            .authority, .handoff => |err| return err,
-        }
+        const err = switch (self.attempt.launchDurable(.effect, now, ticket, self, spawn)) {
+            .started => return null,
+            .authority, .handoff => |failure| failure,
+        };
+        if (action_attempt.launchDeferred(err)) return err;
+        return switch (result_fault.storeFailure(self.attempt.parts.store.isFenced(), err)) {
+            .fence => .{ .fence = .{ .phase = "pull request watch start", .fault = .{ .store = err } } },
+            .unsettled => return err,
+            .stopped => stopped,
+            .unproven => .{ .text = .{ .code = .failed, .text = std.fmt.bufPrint(&self.failure_text, "Pull request watch failed to start: {s}.", .{@errorName(err)}) catch unreachable } },
+        };
     }
 
     fn spawn(self: *Active) !void {
         self.thread = try signal_stack.spawn(.{}, Worker.run, .{&self.worker});
     }
 
-    fn readArguments(self: *Active, input: *const store.ActionExecutionInput) !Bounded(arguments_api.max_bytes) {
-        var bytes: [arguments_api.max_bytes]u8 = undefined;
-        const length = std.math.cast(usize, input.arguments.length) orelse return error.InvalidArguments;
-        if (length > bytes.len) return error.InvalidArguments;
-        var reader: store.ContentReader = undefined;
-        reader.open(try self.store.openContent(self.store.bindToRef(input.session.slice()), input.arguments));
-        defer reader.close();
-        var offset: usize = 0;
-        while (offset < length) {
-            const count = try reader.read(offset, bytes[offset..length]);
-            if (count == 0) return error.ShortCanonicalRead;
-            offset += count;
-        }
-        return .from(bytes[0..length]);
+    pub fn publish(self: *Active, unit: *store.LaneUnit) !bool {
+        const loan = &self.worker.loan;
+        if (!loan.pending()) return false;
+        return unit.submit(.{ .publish = .{ .session = self.attempt.binding.session, .handle = self.sender.slice(), .key = loan.key, .bytes = loan.bytes } });
+    }
+
+    pub fn published(self: *Active, io: std.Io, receipt: action_publication.Published) void {
+        self.worker.loan.answer(io, receipt);
     }
 
     pub const stopped: action_attempt.Resolution = .{ .text = .{ .code = .cancelled, .text = tool_record.Runner.github_pr_watch.stoppedText(false, "") } };
 
-    fn startFailure(self: *Active, err: anyerror) ?action_attempt.Resolution {
-        return switch (result_fault.storeFailure(self.store.isFenced(), err)) {
-            .fence => .{ .fence = .{ .phase = "pull request watch start", .fault = .{ .store = err } } },
-            .unsettled => null,
-            .stopped => stopped,
-            .unproven => .{ .text = .{ .code = .failed, .text = std.fmt.bufPrint(&self.failure_text, "Pull request watch failed to start: {s}.", .{@errorName(err)}) catch unreachable } },
-        };
-    }
-
-    const Step = enum { running, settled, fenced };
-
-    fn advance(self: *Active) Step {
-        if (!self.stopping) switch (self.attempt.stopped()) {
-            .fenced => {
-                self.worker.requestCancel();
-                return .fenced;
-            },
-            .stopped => self.stop(),
-            .running => {},
-        };
-        _ = self.attempt.settle(self.finished() orelse return .running);
-        return .settled;
-    }
-
     pub fn stop(self: *Active) void {
         self.stopping = true;
-        self.cancel();
+        self.worker.requestCancel();
     }
 
     pub fn finished(self: *Active) ?action_attempt.Resolution {
@@ -461,14 +384,10 @@ pub const Active = struct {
         };
     }
 
-    fn cancel(self: *Active) void {
-        self.worker.requestCancel();
-    }
-
     pub fn destroy(self: *Active, results: tool_result.Results) void {
         if (self.thread) |thread| {
-            self.cancel();
-            self.loan.close(results.io);
+            self.worker.requestCancel();
+            self.worker.loan.close(results.io);
             thread.join();
         }
         const closing = self.attempt.close();
@@ -477,104 +396,29 @@ pub const Active = struct {
     }
 };
 
-pub const Calls = struct {
-    tracked: hosted_calls.Table(Active, .first_free) = .{},
-    limits: Limits = .{},
-    environment: ?*const std.process.Environ.Map = null,
-    gh: []const u8 = "gh",
-    origin: if (test_hooks) ?[]const u8 else void = if (test_hooks) null else {},
-
-    pub fn useFixtureOrigin(self: *Calls, fixture: ?[]const u8) void {
-        if (comptime test_hooks) if (fixture) |origin| {
-            self.origin = origin;
-            self.limits = .loopback;
-        };
-    }
-
-    fn setup(self: *const Calls) Setup {
-        return .{
-            .environment = self.environment,
-            .gh = self.gh,
-            .limits = self.limits,
-            .origin = if (test_hooks) self.origin else {},
-        };
-    }
-
-    pub fn any(self: *const Calls) bool {
-        return self.tracked.any();
-    }
-
-    pub fn contains(self: *const Calls, action: u64) bool {
-        return self.tracked.contains(action);
-    }
-
-    pub noinline fn admit(self: *Calls, parts: action_attempt.Parts, results: tool_result.Results, call: store.ReadyAction) Admission {
-        self.tracked.reserveOne(results.allocator) catch return .retry_later;
-        const active = switch (Active.open(parts, results, call, self.limits.deadline_ms)) {
-            .active => |active| active,
-            .answer => |answer| return answer,
-        };
-        active.begin(parts, results, self.setup()) catch |err| {
-            if (active.startFailure(err)) |resolution| _ = active.attempt.settle(resolution);
-            active.destroy(results);
-            return .admitted;
-        };
-        self.tracked.install(active);
-        return .admitted;
-    }
-
-    pub fn service(self: *Calls, results: tool_result.Results) bool {
-        return self.tracked.service(results.allocator, results, step);
-    }
-
-    fn step(active: *Active, results: tool_result.Results) hosted_calls.Step {
-        switch (active.advance()) {
-            .running => return .waiting,
-            .fenced => return .halt,
-            .settled => {
-                active.destroy(results);
-                return .retired;
-            },
-        }
-    }
-
-    pub fn shutdown(self: *Calls, results: tool_result.Results) void {
-        for (self.tracked.entries.items) |entry| entry.active.cancel();
-        for (self.tracked.entries.items) |entry| entry.active.destroy(results);
-        self.tracked.deinit(results.allocator);
-    }
-};
-
-const os = @import("os");
-
 test "PRW-81 a cancelled worker holds no Resolution and a finished one always does" {
-    if (!os.supported) return error.SkipZigTest;
+    if (!@import("os").supported) return error.SkipZigTest;
     var environment: std.process.Environ.Map = .init(std.testing.allocator);
     defer environment.deinit();
+    var lifecycle: server_host.Lifecycle = .init(std.testing.io, undefined, false, null, null);
     var worker: Worker = .{
         .io = std.testing.io,
-        .wake = undefined,
+        .wake = &lifecycle,
         .scratch = undefined,
-        .publisher = undefined,
         .environment = &environment,
         .gh = "/nonexistent/gh",
         .request = try .from("{\"url\":\"https://github.com/org/repo/pull/42\",\"account\":\"alice\"}"),
         .deadline = std.Io.Clock.Timestamp.now(std.testing.io, .awake).addDuration(.{ .raw = .fromSeconds(60), .clock = .awake }),
         .origin = if (test_hooks) null else {},
     };
+    var finished = worker;
     try std.testing.expect(worker.state() == .running);
     worker.requestCancel();
-    worker.execute();
-    worker.done.store(true, .release);
+    worker.run();
     try std.testing.expect(worker.state() == .cancelled);
 
-    var finished: Worker = worker;
-    finished.cancel = .init(false);
-    finished.cancelled = false;
-    finished.done = .init(false);
     finished.environment = null;
-    finished.execute();
-    finished.done.store(true, .release);
+    finished.run();
     try std.testing.expect(finished.state() == .finished);
     try std.testing.expectEqualStrings("{\"outcome\":\"gh_unavailable\"}", finished.state().finished.text);
     try std.testing.expectEqual(store.ActionResolutionCode.failed, finished.state().finished.code);
