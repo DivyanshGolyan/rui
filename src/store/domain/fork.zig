@@ -259,7 +259,7 @@ const source_facts = rsql.Read(.{
 
 pub const Open = struct {
     pub const path: transition.Path = .edge;
-    pub const rounds = transition.rounds(.{ .facts = .{.always}, .draw = .{.paged}, .publication = .{.always} });
+    pub const rounds = transition.rounds(.{ .facts = .{.always}, .draw = .{.paged}, .publication = .{.always}, .fault = .{.branch} });
     pub const round_budget = 3;
     pub const commit: transition.Commit = .transaction;
     pub fn owner(t: *const Open) transition.Owner {
@@ -268,7 +268,7 @@ pub const Open = struct {
     pub const begin: ?rounds.At = .facts;
     pub const Input = struct { source: []const u8, message: ?u64, io: std.Io };
     pub const Result = Opened;
-    pub const Ordinary = error{};
+    pub const Ordinary = error{InjectedCommitFailure};
     pub const Guards = Ordinary;
     pub const Declined = error{};
 
@@ -304,8 +304,10 @@ pub const Open = struct {
             },
             .publication => {
                 try t.write(r);
+                if (r.faults().before_commit) return .{ .round = .fault };
                 return .commit;
             },
+            .fault => return error.InjectedCommitFailure,
         }
     }
 
@@ -693,7 +695,7 @@ const advance = rsql.Write(.{
 
 pub const Page = struct {
     pub const path: transition.Path = .edge;
-    pub const rounds = transition.rounds(.{ .facts = .{.always}, .counts = .{.always}, .receipts = .{.paged} });
+    pub const rounds = transition.rounds(.{ .facts = .{.always}, .counts = .{.always}, .receipts = .{.paged}, .fault = .{.branch} });
     pub const round_budget = 3;
     pub const commit: transition.Commit = .transaction;
     pub fn owner(t: *const Page) transition.Owner {
@@ -709,7 +711,7 @@ pub const Page = struct {
     };
     pub const Input = struct { fork: []const u8, window: u32, scratch: *Scratch, io: std.Io };
     pub const Result = Paged;
-    pub const Ordinary = error{};
+    pub const Ordinary = error{InjectedCommitFailure};
     pub const Guards = Ordinary;
     pub const Declined = error{};
 
@@ -774,8 +776,10 @@ pub const Page = struct {
                     t.receipt_after = id;
                 }
                 if (receipts.count == Receipts.capacity) return t.readReceipts(r);
+                if (r.faults().before_commit) return .{ .round = .fault };
                 return .commit;
             },
+            .fault => return error.InjectedCommitFailure,
         }
     }
 
@@ -1057,7 +1061,7 @@ const seal_session = rsql.Write(.{
 
 pub const Seal = struct {
     pub const path: transition.Path = .edge;
-    pub const rounds = transition.rounds(.{ .facts = .{.always}, .counts = .{.always}, .history = .{.always}, .refusals = .{.paged}, .derived = .{.always} });
+    pub const rounds = transition.rounds(.{ .facts = .{.always}, .counts = .{.always}, .history = .{.always}, .refusals = .{.paged}, .derived = .{.always}, .fault = .{.branch} });
     pub const round_budget = 5;
     pub const commit: transition.Commit = .transaction;
     pub fn owner(t: *const Seal) transition.Owner {
@@ -1076,7 +1080,7 @@ pub const Seal = struct {
     };
     pub const Input = struct { fork: []const u8, scratch: *Scratch };
     pub const Result = Sealed;
-    pub const Ordinary = error{};
+    pub const Ordinary = error{InjectedCommitFailure};
     pub const Guards = Ordinary;
     pub const Declined = error{};
 
@@ -1138,8 +1142,10 @@ pub const Seal = struct {
                     (try r.positions(head)).derived(state);
                     r.obligationsChanged(head);
                 }
+                if (r.faults().before_commit) return .{ .round = .fault };
                 return .commit;
             },
+            .fault => return error.InjectedCommitFailure,
         }
     }
 

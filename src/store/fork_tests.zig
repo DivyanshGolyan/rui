@@ -10,6 +10,7 @@ const forking = @import("forking.zig");
 const store_testing = @import("testing.zig");
 const protocol = @import("../protocol.zig");
 const Store = @import("Store.zig").Store;
+const Faults = @import("Store.zig").Faults;
 const fixtures = @import("tests.zig");
 const AttemptBinding = @import("Store.zig").AttemptBinding;
 const ActionInput = @import("domain/action.zig").ActionExecutionInput;
@@ -395,6 +396,68 @@ test "a background Action stays in the background in a fork only where its value
             try std.testing.expectEqual(settled and (background.heard or !kept), std.mem.indexOf(u8, request, "the result") != null);
             try std.testing.expectEqual(!settled and !kept, std.mem.indexOf(u8, request, lost_result) != null);
             try std.testing.expectEqual(background.publishes, std.mem.indexOf(u8, request, "shown value") != null);
+        }
+    };
+    try store_testing.forEachEngine(Case.run);
+}
+
+fn rowsOf(storage: *Store, session: []const u8) !u64 {
+    return store_testing.queryU64(storage, "SELECT (SELECT count(*) FROM conversation_entry WHERE session_ref=?1)+(SELECT count(*) FROM model_call WHERE session_ref=?1)+" ++
+        "(SELECT count(*) FROM action_operation WHERE session_ref=?1)+(SELECT count(*) FROM admission WHERE session_ref=?1)+(SELECT count(*) FROM turn WHERE session_ref=?1)", .{session});
+}
+
+test "a fork finishes after a reopened Store, repeated steps and a failed commit" {
+    const Case = struct {
+        fn run(engine: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(engine, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const created = try fixtures.configureTestSessionWithMode(&storage, "crash-config", "bypass");
+            const source = created.slice();
+            try store_testing.submitTestMessage(&storage, &tmp, "go", "go", source, "go");
+            try fixtures.settleCallsForTesting(&storage, &tmp, try admit(&storage, source), "crash-call", &.{testingCall("crash", "bash")});
+            var input: ActionInput = undefined;
+            const action = (try storage.admitNextBash(.fromFree(3, true), 30_000, .{}, &input)).?.permit.binding;
+            _ = try storage.settleActionAttempt(action, .succeeded, "done", .{});
+            try settleText(&storage, &tmp, try admit(&storage, source));
+            try store_testing.submitTestMessage(&storage, &tmp, "more", "more", source, "more");
+            try settleText(&storage, &tmp, try admit(&storage, source));
+
+            const failing: Faults = .{ .before_commit = true };
+            const sessions = "SELECT count(*) FROM session";
+            const before = try store_testing.queryU64(&storage, sessions, .{});
+            try std.testing.expectError(error.InjectedCommitFailure, forking.openFork(&storage, std.testing.io, source, null, failing));
+            try std.testing.expectEqual(before, try store_testing.queryU64(&storage, sessions, .{}));
+            const fork = (try forking.openFork(&storage, std.testing.io, source, null, .{})).opened;
+
+            try std.testing.expectError(error.InjectedCommitFailure, forking.forkPage(&storage, std.testing.io, &fork, 3, failing));
+            try std.testing.expectEqual(@as(u64, 0), try rowsOf(&storage, &fork));
+            try std.testing.expectEqual(Paged.more, try forking.forkPage(&storage, std.testing.io, &fork, 3, .{}));
+
+            try storage.close();
+            try store_testing.testingStore(engine, &storage, &tmp, std.testing.io);
+            while (try forking.forkPage(&storage, std.testing.io, &fork, 3, .{}) == .more) {}
+            const copied = try rowsOf(&storage, &fork);
+            try std.testing.expectEqual(Paged.complete, try forking.forkPage(&storage, std.testing.io, &fork, 3, .{}));
+            try std.testing.expectEqual(copied, try rowsOf(&storage, &fork));
+
+            try std.testing.expectError(error.InjectedCommitFailure, forking.sealFork(&storage, &fork, failing));
+            try std.testing.expectEqual(Sealed.sealed, try forking.sealFork(&storage, &fork, .{}));
+            try std.testing.expectEqual(Sealed.not_open, try forking.sealFork(&storage, &fork, .{}));
+            try std.testing.expectEqual(Paged.not_open, try forking.forkPage(&storage, std.testing.io, &fork, 3, .{}));
+            try std.testing.expectEqual(copied, try rowsOf(&storage, &fork));
+            try store_testing.expectChecks(&storage);
+
+            var from_fork: [4096]u8 = undefined;
+            var from_source: [4096]u8 = undefined;
+            const original = try nextRequest(&storage, &tmp, source, "source-after", &.{"after"}, &from_source);
+            try settleText(&storage, &tmp, original.binding);
+            const forked = try nextRequest(&storage, &tmp, &fork, "fork-after", &.{"after"}, &from_fork);
+            var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena_state.deinit();
+            try std.testing.expectEqualStrings(try masked(arena_state.allocator(), original.request), try masked(arena_state.allocator(), forked.request));
         }
     };
     try store_testing.forEachEngine(Case.run);
