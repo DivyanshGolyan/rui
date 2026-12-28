@@ -30,7 +30,9 @@ from loop_cost import Mysql
 
 
 RELEASE = ("delayed", "vanished")
-FENCES = ("exhaust", "reload-error", "foreign")
+FOREIGN = ("foreign", "unproved")
+LOST_COMMIT = ("commit", "unproved")
+FENCES = ("exhaust", "reload-error") + FOREIGN
 SIBLINGS = ("greeting", "backpressure")
 MULTI = SIBLINGS + ("reload-query", "reload-result")
 MOMENTS = ("before", "commit", "result", "reconnect", "acquire") + RELEASE + FENCES + MULTI
@@ -140,10 +142,10 @@ class Cut:
         link.unsaved = 0 if b"COMMIT;" in sql else link.unsaved + len(sql)
         if self.target is None and chosen and b"INSERT INTO action_operation(" in sql:
             self.target = link
-            if self.moment not in ("commit", "result"):
+            if self.moment not in (*LOST_COMMIT, "result"):
                 self.events.append("before")
                 return False
-        if link is self.target and self.moment == "commit" and b";COMMIT;" in sql:
+        if link is self.target and self.moment in LOST_COMMIT and b";COMMIT;" in sql:
             self.commit_without_reply(link.server, packet)
             return False
         if self.events == ["before"] and link.lane == self.target.lane:
@@ -173,7 +175,8 @@ class Cut:
             assert self.held is None, "Host replaced the stalled connection before release"
             offset = body.index(0, 1) + 1
             link.connection_id = int.from_bytes(body[offset:offset + 4], "little")
-            if self.events == ["before"] and self.moment in ("greeting", "foreign"):
+            if (self.events == ["before"] and self.moment in ("greeting", "foreign") or
+                    self.events == ["commit"] and self.moment == "unproved"):
                 self.hold(link, packet)
                 return True
             if (self.moment in RELEASE and self.events == ["before", "acquire"] or
@@ -334,6 +337,11 @@ def wait_for_turns(mysql, accepted, deadline):
                           ready=lambda observed: observed == expected)
 
 
+def runs(root):
+    path = root / "runs"
+    return path.read_text().splitlines() if path.exists() else []
+
+
 def saved(mysql, root, accepted):
     checks = {
         "admissions": (rows(mysql, "SELECT command_key,session_ref,admission_id FROM admission"), accepted),
@@ -345,21 +353,30 @@ def saved(mysql, root, accepted):
         "actions": (rows(mysql, "SELECT a.session_ref,m.request_id,a.resolution_code,a.resolution_content_id IS NOT NULL "
                                 "FROM action_operation a LEFT JOIN model_call m ON m.operation_id=a.parent_operation_id"),
                     [(session, tag + "-tool", "succeeded", "1") for tag, session, _ in accepted]),
-        "runs": (sorted((root / "runs").read_text().splitlines()) if (root / "runs").exists() else [],
+        "runs": (sorted(runs(root)),
                  [tag + "-call" for tag, _, _ in accepted]),
     }
     return [f"{name}: {actual} expected {sorted(expected)}" for name, (actual, expected) in checks.items()
             if actual != sorted(expected)]
 
 
-def exercise_sibling(ready, accepted, lanes, blocked, deadline):
-    def home(session):
-        value = 0xcbf29ce484222325
-        for byte in session.encode():
-            value = ((value ^ byte) * 0x100000001b3) % (1 << 64)
-        return value % lanes
+def home(session, lanes):
+    value = 0xcbf29ce484222325
+    for byte in session.encode():
+        value = ((value ^ byte) * 0x100000001b3) % (1 << 64)
+    return value % lanes
 
-    session = next(session for _, session, _ in accepted if home(session) != blocked)
+
+def check_unproved(mysql, root, accepted, lanes, blocked):
+    admitted = {session for session, in rows(mysql, "SELECT session_ref FROM action_operation WHERE attempt_ordinal > 0")}
+    held = {tag + "-call" for tag, session, _ in accepted if session in admitted and home(session, lanes) == blocked}
+    assert held, "No Bash attempt was saved on the lost connection"
+    unexpected = held.intersection(runs(root))
+    assert not unexpected, f"Bash ran without proof of its save: {unexpected}"
+
+
+def exercise_sibling(ready, accepted, lanes, blocked, deadline):
+    session = next(session for _, session, _ in accepted if home(session, lanes) != blocked)
     for _ in range(2):
         result = h2_fixture.closed_host_request(ready["socket"], ready["store"], "inspect_session",
                                                 session=session, deadline=deadline)
@@ -425,11 +442,11 @@ def run_case(binary, lanes, moment, certs, url, client, upstream):
         control.send("release")
         problems = []
         try:
-            if moment in SIBLINGS or moment == "foreign":
+            if moment in SIBLINGS or moment in FOREIGN:
                 assert control.poll(5), f"Never reached {moment}"
                 blocked = control.recv()
                 assert blocked in range(lanes), blocked
-                if moment == "foreign":
+                if moment in FOREIGN:
                     stack.enter_context(foreign_owner(mysql, blocked))
                 else:
                     exercise_sibling(ready, accepted, lanes, blocked, min(deadline, time.monotonic() + 3))
@@ -438,6 +455,8 @@ def run_case(binary, lanes, moment, certs, url, client, upstream):
                 assert host.wait(timeout=10) == 1
                 output = host.stdout.read()
                 assert json.loads(output)["rui_start_error"]["code"] == "store_fenced", output
+                if moment == "unproved":
+                    check_unproved(mysql, root, accepted, lanes, blocked)
             else:
                 wait_for_turns(mysql, accepted, deadline)
                 cli("host", "pause", "--store", store)
@@ -449,6 +468,8 @@ def run_case(binary, lanes, moment, certs, url, client, upstream):
         events, provider_errors = control.recv()
         problems.extend(provider_errors)
         expected = [moment] if moment in ("before", "commit", "result") else ["before", moment]
+        if moment == "unproved":
+            expected = ["commit", moment]
         if moment in RELEASE:
             expected = ["before", "acquire", "reconnect", moment, "rechecked"]
         if moment == "exhaust":
