@@ -2962,8 +2962,8 @@ const projection_sequence = "WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT
 fn seedProjectionRows(storage: *Store, session: []const u8, turn: u64, first: u64, count: u64) !void {
     try store_testing.withoutForeignKeys(storage, "INSERT INTO admission(admission_id,session_ref,command_key,turn_id,content_id,admission_position,admitted_at,source_kind) " ++ projection_sequence ++
         "SELECT ?2+i-1,?3,?2+i,?4,instructions_content_id,100+i,1,1 FROM seq JOIN session_revision s ON s.session_ref=?3 AND s.revision=1", .{ count, first, session, turn });
-    try store_testing.withoutForeignKeys(storage, "INSERT INTO session_revision(session_ref,revision,command_key,workspace,provider,codec,model,instructions_content_id,instructions_updated,tool_set_id,permission_mode,compaction_trigger) " ++ projection_sequence ++
-        "SELECT session_ref,i+1,?2+i,workspace,provider,codec,model,instructions_content_id,1,tool_set_id,permission_mode,compaction_trigger FROM seq JOIN session_revision r ON r.session_ref=?3 AND r.revision=1", .{ count, first, session });
+    try store_testing.withoutForeignKeys(storage, "INSERT INTO session_revision(session_ref,revision,command_key,provider,codec,model,instructions_content_id,instructions_updated,tool_set_id,permission_mode,compaction_trigger) " ++ projection_sequence ++
+        "SELECT session_ref,i+1,?2+i,provider,codec,model,instructions_content_id,1,tool_set_id,permission_mode,compaction_trigger FROM seq JOIN session_revision r ON r.session_ref=?3 AND r.revision=1", .{ count, first, session });
     try store_testing.exec(storage, "INSERT INTO context_capture(session_ref,sequence,kind,directory,directory_digest,content_id) " ++ projection_sequence ++
         "SELECT ?2,i,'agents_md','/repo',zeroblob(32),instructions_content_id FROM seq JOIN session_revision s ON s.session_ref=?2 AND s.revision=1", .{ count, session });
 }

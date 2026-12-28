@@ -9,14 +9,6 @@ const server_settings = @import("server_mcp_settings.zig");
 const Bounded = @import("bounded.zig").Bounded;
 const task_poll = @import("mcp_task_poll.zig");
 
-const labels: action_attempt.Labels = .{
-    .admission = "MCP task admission",
-    .custody = "MCP task custody",
-    .stop = "MCP task stop reconciliation",
-    .result = "MCP task settlement",
-    .failure = "MCP task settlement",
-};
-
 const pollDelayMs = task_poll.delayMs;
 const expired = task_poll.expired;
 const Want = task_poll.Want;
@@ -88,7 +80,6 @@ pub const Discovery = struct {
 pub const Tasks = struct {
     held: std.array_hash_map.Auto(u64, *Held) = .empty,
     next: usize = 0,
-    loaded: bool = false,
 
     pub fn handedOff(self: *Tasks, results: tool_result.Results, handed: Handed) !void {
         try self.push(results, handed, .poll);
@@ -122,12 +113,6 @@ pub const Tasks = struct {
         return count;
     }
 
-    pub fn adopt(self: *Tasks, results: tool_result.Results, handed: Handed) void {
-        self.handedOff(results, handed) catch {
-            self.loaded = false;
-        };
-    }
-
     pub fn cancel(self: *Tasks, results: tool_result.Results, handed: Handed) void {
         self.push(results, handed, .cancel) catch return;
     }
@@ -146,19 +131,6 @@ pub const Tasks = struct {
         try entry.task_id.set(handed.task.id);
         entry.due_ms = if (want == .cancel) 0 else server_settings.nowMs(results.io) +| entry.delay_ms;
         try self.add(results.allocator, entry);
-    }
-
-    fn load(self: *Tasks, parts: action_attempt.Parts, results: tool_result.Results, servers: server_settings.Connections) !void {
-        var after: u64 = 0;
-        var page: [store.server_task_page]store.ServerTask = undefined;
-        while (true) {
-            const count = try parts.store.readServerTasks(after, &page);
-            for (page[0..count]) |found| {
-                after = found.binding.action_id;
-                try self.restore(results, servers, found);
-            }
-            if (count < page.len) return;
-        }
     }
 
     fn restore(self: *Tasks, results: tool_result.Results, servers: server_settings.Connections, found: store.ServerTask) !void {
@@ -220,7 +192,7 @@ pub const Tasks = struct {
     }
 
     fn advance(self: *Tasks, entry: *Held, parts: action_attempt.Parts, results: tool_result.Results, now: u64, stopped: bool) Step {
-        switch (serviceEntry(entry, parts, results, now, stopped, .independent)) {
+        switch (serviceEntry(entry, parts, results, now, stopped)) {
             .wait => return .wait,
             .keep => {},
             .drop => self.remove(results, entry),
@@ -228,46 +200,6 @@ pub const Tasks = struct {
             .answer => |result| return .{ .answer = .{ .entry = entry, .result = result } },
         }
         return .progress;
-    }
-
-    pub fn service(self: *Tasks, parts: action_attempt.Parts, results: tool_result.Results, servers: server_settings.Connections) bool {
-        if (!self.loaded) {
-            self.load(parts, results, servers) catch |err| {
-                parts.lifecycle.storeFailure(parts.store, "MCP task recovery", err);
-                return false;
-            };
-            self.loaded = true;
-        }
-        var progress = false;
-        var index = self.held.count();
-        while (index > 0) {
-            index -= 1;
-            const entry = self.held.values()[index];
-            const now = server_settings.nowMs(results.io);
-            const stopped = if (needsCheck(entry, results, now)) check: {
-                var held = settler(parts, entry);
-                break :check switch (held.stopped()) {
-                    .fenced => continue,
-                    .stopped => true,
-                    .running => false,
-                };
-            } else false;
-            switch (serviceEntry(entry, parts, results, now, stopped, .serial)) {
-                .wait => continue,
-                .keep => {},
-                .drop => self.remove(results, entry),
-                .answer => |answer| {
-                    settleAnswer(parts, results, entry, answer);
-                    self.remove(results, entry);
-                },
-                .failure => |body| {
-                    settleText(parts, entry, body);
-                    if (entry.want != .cancel) self.remove(results, entry);
-                },
-            }
-            progress = true;
-        }
-        return progress;
     }
 
     pub fn shutdown(self: *Tasks, results: tool_result.Results) void {
@@ -278,15 +210,6 @@ pub const Tasks = struct {
 };
 
 const Next = union(enum) { wait, keep, drop, failure: []const u8, answer: result_text.Ended };
-
-fn settler(parts: action_attempt.Parts, entry: *const Held) action_attempt.Held {
-    return .{ .parts = parts, .labels = labels, .binding = entry.binding };
-}
-
-fn settleText(parts: action_attempt.Parts, entry: *const Held, body: []const u8) void {
-    var held = settler(parts, entry);
-    _ = held.settle(.{ .text = .{ .code = .indeterminate, .text = body } });
-}
 
 fn needsCheck(entry: *Held, results: tool_result.Results, now: u64) bool {
     return entry.want == .poll and (now >= entry.due_ms or expired(entry.handed_at_s, entry.ttl_ms, unixMs(results.io)));
@@ -304,7 +227,7 @@ const Interruption = enum {
     }
 };
 
-fn serviceEntry(entry: *Held, parts: action_attempt.Parts, results: tool_result.Results, now: u64, stopped: bool, driver: enum { serial, independent }) Next {
+fn serviceEntry(entry: *Held, parts: action_attempt.Parts, results: tool_result.Results, now: u64, stopped: bool) Next {
     const interruption: ?Interruption = if (stopped) .stop else if (entry.want == .poll and expired(entry.handed_at_s, entry.ttl_ms, unixMs(results.io))) .expiry else null;
     if (entry.request) |request| {
         if (entry.want == .poll and now >= entry.due_ms) entry.due_ms = now +| entry.delay_ms;
@@ -321,8 +244,8 @@ fn serviceEntry(entry: *Held, parts: action_attempt.Parts, results: tool_result.
     }
     if (interruption) |cause| return cause.settle(entry, now);
     if (now < entry.due_ms) return .wait;
-    if (driver == .independent and !parts.lifecycle.beginSharedLaunch()) return .wait;
-    defer if (driver == .independent) parts.lifecycle.endLaunch();
+    if (!parts.lifecycle.beginSharedLaunch()) return .wait;
+    defer parts.lifecycle.endLaunch();
     return begin(entry, parts, results, now);
 }
 
@@ -392,21 +315,6 @@ fn afterPoll(entry: *Held, ended: Running.Ended, interruption: ?Interruption, no
     }
 }
 
-fn settleAnswer(parts: action_attempt.Parts, results: tool_result.Results, entry: *const Held, answer: result_text.Ended) void {
-    var held = settler(parts, entry);
-    const input = results.allocator.create(store.ActionExecutionInput) catch |err| {
-        _ = held.settle(.{ .fence = .{ .phase = "MCP task result", .fault = .{ .capture = err } } });
-        return;
-    };
-    defer results.allocator.destroy(input);
-    parts.store.readActionExecutionInput(.mcp, entry.binding, input) catch |err| {
-        _ = held.settle(.{ .fence = .{ .phase = "MCP task result", .fault = .{ .store = err } } });
-        return;
-    };
-    const profile = @import("tool_record.zig").Runner.mcp.resultProfile(input.runner.mcp.bash_offered);
-    @import("server_mcp_result.zig").complete(results, &held, profile, answer);
-}
-
 fn unixMs(io: std.Io) u64 {
     return @intCast(@divTrunc(std.Io.Clock.Timestamp.now(io, .real).raw.nanoseconds, std.time.ns_per_ms));
 }
@@ -426,12 +334,12 @@ test "a held task keeps its address while other tasks join and leave" {
     var ids: [40][8]u8 = undefined;
     for (&ids, 0..) |*id, index| {
         const text_id = try std.fmt.bufPrint(id, "t-{d}", .{index});
-        tasks.adopt(results, .{ .binding = .{ .session = "abcdef".*, .action_id = index + 1, .parent_operation_id = 1, .turn_id = 1 }, .task = .{ .id = text_id, .status = .working, .ttl_ms = null, .poll_interval_ms = null } });
+        try tasks.handedOff(results, .{ .binding = .{ .session = "abcdef".*, .action_id = index + 1, .parent_operation_id = 1, .turn_id = 1 }, .task = .{ .id = text_id, .status = .working, .ttl_ms = null, .poll_interval_ms = null } });
     }
     const first = tasks.held.values()[0];
     const borrowed = first.task_id.slice();
     tasks.remove(results, tasks.held.values()[1]);
-    for (0..20) |index| tasks.adopt(results, .{ .binding = .{ .session = "abcdef".*, .action_id = 100 + index, .parent_operation_id = 1, .turn_id = 1 }, .task = .{ .id = "late", .status = .working, .ttl_ms = null, .poll_interval_ms = null } });
+    for (0..20) |index| try tasks.handedOff(results, .{ .binding = .{ .session = "abcdef".*, .action_id = 100 + index, .parent_operation_id = 1, .turn_id = 1 }, .task = .{ .id = "late", .status = .working, .ttl_ms = null, .poll_interval_ms = null } });
     try std.testing.expectEqual(first, tasks.held.values()[0]);
     try std.testing.expectEqual(borrowed.ptr, first.task_id.slice().ptr);
     try std.testing.expectEqualStrings("t-0", borrowed);
@@ -519,11 +427,12 @@ test "MCP task cancellation shares custody with other work and releases all requ
     defer custody.deinit();
     try custody.growWhenFull();
     const other = custody.reserve().?;
-    const parts: action_attempt.Parts = .{ .custody = &custody, .store = undefined, .lifecycle = undefined, .probes = undefined, .background_after_ms = null };
-    var tasks: Tasks = .{ .loaded = true };
+    var lifecycle: @import("server_host.zig").Lifecycle = .init(std.testing.io, undefined, false, null, null);
+    const parts: action_attempt.Parts = .{ .custody = &custody, .store = undefined, .lifecycle = &lifecycle, .probes = undefined, .background_after_ms = null };
+    var tasks: Tasks = .{};
     defer tasks.shutdown(results);
     for (0..capacity) |index| tasks.cancel(results, .{ .target = &target, .binding = .{ .session = "abcdef".*, .action_id = index + 1, .parent_operation_id = 1, .turn_id = 1 }, .task = .{ .id = "task", .status = .working, .ttl_ms = null, .poll_interval_ms = null } });
-    try std.testing.expect(tasks.service(parts, results, .{}));
+    for (0..capacity - 1) |_| try std.testing.expectEqual(.progress, tasks.poll(parts, results, null, true));
     try std.testing.expectEqual(capacity - 1, try tasks.checkCustody(&custody));
     try std.testing.expect(custody.reserve() == null);
     try std.testing.expectEqual(capacity, target.pins);
@@ -618,7 +527,7 @@ test "MCP tasks that stay due are each checked before any is checked again" {
     const results: tool_result.Results = .{ .allocator = std.testing.allocator, .io = std.testing.io, .retention = undefined };
     var tasks: Tasks = .{};
     defer tasks.shutdown(results);
-    for (1..4) |id| tasks.adopt(results, .{ .binding = .{ .session = "abcdef".*, .action_id = id, .parent_operation_id = 1, .turn_id = 1 }, .task = .{ .id = "task", .status = .working, .ttl_ms = null, .poll_interval_ms = null } });
+    for (1..4) |id| try tasks.handedOff(results, .{ .binding = .{ .session = "abcdef".*, .action_id = id, .parent_operation_id = 1, .turn_id = 1 }, .task = .{ .id = "task", .status = .working, .ttl_ms = null, .poll_interval_ms = null } });
     for (tasks.held.values()) |entry| entry.due_ms = 0;
     for (0..2) |_| {
         try std.testing.expect(tasks.poll(undefined, results, null, false) == .wait);

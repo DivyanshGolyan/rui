@@ -81,10 +81,7 @@ pub const Active = struct {
     }
 
     fn destroy(self: *Active, results: tool_result.Results) void {
-        self.release(results, self.attempt.close());
-    }
-
-    fn release(self: *Active, results: tool_result.Results, closing: action_attempt.Closing) void {
+        const closing = self.attempt.close();
         if (self.running) |*running| running.deinit();
         self.freeLocal(results.allocator);
         closing.finish();
@@ -155,7 +152,7 @@ pub const Calls = struct {
         return .admitted;
     }
 
-    pub fn service(self: *Calls, parts: action_attempt.Parts, results: tool_result.Results, servers: Servers) bool {
+    pub fn service(self: *Calls, results: tool_result.Results) bool {
         var progress = false;
         var index = self.entries.items.len;
         while (index > 0) {
@@ -197,20 +194,20 @@ pub const Calls = struct {
                 .waiting => {},
                 .progress => progress = true,
                 .ended => |ended| {
-                    const handed: ?action_attempt.Closing = switch (ended) {
-                        .answer => |answer| finishAnswer(self, results, active, answer),
-                        .stopped => |sent| handed: {
-                            settleStop(active, sent);
-                            break :handed null;
+                    switch (ended) {
+                        .answer => |answer| {
+                            std.debug.assert(runningTask(answer) == null);
+                            complete(results, &active.attempt, active.profile, answer);
                         },
-                    };
-                    active.release(results, handed orelse active.attempt.close());
+                        .stopped => |sent| settleStop(active, sent),
+                    }
+                    active.destroy(results);
                     _ = self.entries.swapRemove(index);
                     progress = true;
                 },
             }
         }
-        return self.tasks.service(parts, results, servers) or progress;
+        return progress;
     }
 
     pub fn shutdown(self: *Calls, results: tool_result.Results) void {
@@ -220,33 +217,6 @@ pub const Calls = struct {
         self.tasks.shutdown(results);
     }
 };
-
-fn finishAnswer(calls: *Calls, results: tool_result.Results, active: *Active, answer: result_text.Ended) ?action_attempt.Closing {
-    const task = runningTask(answer) orelse {
-        complete(results, &active.attempt, active.profile, answer);
-        return null;
-    };
-    const handed: server_mcp_tasks.Handed = .{ .binding = active.attempt.binding, .target = active.target, .task = task };
-    if (task.status == .input_required) {
-        settle(active, .indeterminate, @import("mcp_action_text.zig").task_question);
-        calls.tasks.cancel(results, handed);
-        return null;
-    }
-    const task_key = active.target.?.taskKey();
-    const closing = active.attempt.handToServer(.{ .server = &task_key, .task_id = task.id, .ttl_ms = task.ttl_ms, .poll_interval_ms = task.poll_interval_ms }) catch |err| {
-        switch (err) {
-            error.SupersededByControl => {
-                settleStop(active, true);
-                calls.tasks.cancel(results, handed);
-            },
-            error.InvalidActionTask => complete(results, &active.attempt, active.profile, answer),
-            else => _ = active.attempt.settle(.{ .fence = .{ .phase = "MCP task hand-off", .fault = .{ .store = err } } }),
-        }
-        return null;
-    };
-    calls.tasks.adopt(results, handed);
-    return closing;
-}
 
 fn runningTask(answer: result_text.Ended) ?@import("mcp/reply.zig").Task {
     const outcome = if (answer.ended == .outcome) answer.ended.outcome else return null;
@@ -759,6 +729,24 @@ fn stdioForTesting() !Servers {
     return Servers.init(gpa, std.testing.io, settings, "/", null);
 }
 
+pub const TestDrive = if (@import("builtin").is_test) struct {
+    unit: *store.LaneUnit,
+    home: *Home,
+    parts: action_attempt.Parts,
+    results: tool_result.Results,
+    servers: Servers,
+
+    pub fn next(d: @This()) !?store.LaneUnit.Result {
+        if (d.unit.idle()) _ = try d.home.start(d.unit, d.parts, d.results);
+        if (d.unit.idle() or !d.unit.advance()) return null;
+        return d.unit.completion();
+    }
+
+    pub fn finish(d: @This(), answer: store.LaneUnit.Result) !void {
+        try d.home.finish(d.unit, d.parts, d.results, d.servers, answer, false);
+    }
+} else void;
+
 fn mcpOutput(engine: store.testing.Engine) !void {
     var mcp_client: @import("mcp/Transport.zig") = undefined;
     try mcp_client.init(std.testing.allocator, std.testing.io, .{});
@@ -876,45 +864,40 @@ fn mcpOutput(engine: store.testing.Engine) !void {
             };
             try home.admit(parts, results, servers, selected);
             const Drive = struct {
-                unit: *store.LaneUnit,
-                home: *Home,
-                parts: action_attempt.Parts,
-                results: tool_result.Results,
-                servers: Servers,
+                run: TestDrive,
                 shared: ?*Relist,
                 proved: bool = false,
                 deferred: bool = false,
                 fn step(self: *@This()) !bool {
+                    const d = self.run;
                     if (self.shared) |registry| {
-                        _ = try registry.serviceShared(nowMs(self.results.io), true);
-                        if (self.servers.servers[0].link() != .connected) return false;
+                        _ = try registry.serviceShared(nowMs(d.results.io), true);
+                        if (d.servers.servers[0].link() != .connected) return false;
                     }
-                    if (self.unit.idle() and !self.deferred and self.home.calls.entries.items.len != 0) {
-                        const active = self.home.calls.entries.items[0];
-                        try self.parts.lifecycle.tryLaunch();
-                        defer self.parts.lifecycle.endLaunch();
-                        try std.testing.expect(!try self.home.start(self.unit, self.parts, self.results));
-                        try std.testing.expect(self.home.calls.entries.items[0] == active and active.attempt.stage == .admitted);
-                        try std.testing.expect(self.home.arena == null and active.running != null);
-                        try std.testing.expectEqual(1, try self.home.calls.checkCustody(self.parts.custody));
+                    if (d.unit.idle() and !self.deferred and d.home.calls.entries.items.len != 0) {
+                        const active = d.home.calls.entries.items[0];
+                        try d.parts.lifecycle.tryLaunch();
+                        defer d.parts.lifecycle.endLaunch();
+                        try std.testing.expect(!try d.home.start(d.unit, d.parts, d.results));
+                        try std.testing.expect(d.home.calls.entries.items[0] == active and active.attempt.stage == .admitted);
+                        try std.testing.expect(d.home.arena == null and active.running != null);
+                        try std.testing.expectEqual(1, try d.home.calls.checkCustody(d.parts.custody));
                         self.deferred = true;
                         return false;
                     }
-                    if (self.unit.idle()) _ = try self.home.start(self.unit, self.parts, self.results);
-                    if (!self.unit.idle() and self.unit.advance()) {
-                        const answer = self.unit.completion();
+                    if (try d.next()) |answer| {
                         if (answer == .action) {
-                            try std.testing.expect(!self.proved and self.home.delivering());
-                            try std.testing.expectEqual(self.servers.servers.len != 0, self.home.result != null);
-                            try std.testing.expectEqual(1, self.parts.custody.occupied());
+                            try std.testing.expect(!self.proved and d.home.delivering());
+                            try std.testing.expectEqual(d.servers.servers.len != 0, d.home.result != null);
+                            try std.testing.expectEqual(1, d.parts.custody.occupied());
                             self.proved = true;
                         }
-                        try self.home.finish(self.unit, self.parts, self.results, self.servers, answer, false);
+                        try d.finish(answer);
                     }
-                    return self.proved and !self.home.busy();
+                    return self.proved and !d.home.busy();
                 }
             };
-            var drive: Drive = .{ .unit = unit, .home = &home, .parts = parts, .results = results, .servers = servers, .shared = if (stdio) &shared else null };
+            var drive: Drive = .{ .run = .{ .unit = unit, .home = &home, .parts = parts, .results = results, .servers = servers }, .shared = if (stdio) &shared else null };
             try poll.waitUntil(std.testing.io, poll.after(std.testing.io, .fromSeconds(10)), &drive, Drive.step);
             try std.testing.expectEqual(!refused, drive.deferred);
             if (stdio) try std.testing.expect(drive.proved and !slow.idle());
@@ -925,15 +908,13 @@ fn mcpOutput(engine: store.testing.Engine) !void {
             try std.testing.expectEqual(@import("execution_turn.zig").Admission.admitted, calls.admit(.{ .store = &storage, .lifecycle = host.lifecycle, .probes = host.probes, .custody = &execution_state.custody, .background_after_ms = 30_000 }, results, host.mcp_servers, selected));
             const Drive = struct {
                 calls: *Calls,
-                parts: action_attempt.Parts,
                 results: tool_result.Results,
-                servers: Servers,
                 fn step(self: *@This()) !bool {
-                    _ = self.calls.service(self.parts, self.results, self.servers);
+                    _ = self.calls.service(self.results);
                     return !self.calls.any();
                 }
             };
-            var drive: Drive = .{ .calls = &calls, .parts = parts, .results = results, .servers = host.mcp_servers };
+            var drive: Drive = .{ .calls = &calls, .results = results };
             try poll.waitUntil(std.testing.io, poll.after(std.testing.io, .fromSeconds(10)), &drive, Drive.step);
         }
         try std.testing.expectEqual(!refused and !stdio, script.request_received.load(.acquire));
@@ -1025,18 +1006,15 @@ fn runDocsCall(comptime names: []const []const u8, remote: []const u8, reply: []
     var calls: Calls = .{};
     defer calls.shutdown(results);
     try std.testing.expectEqual(@import("execution_turn.zig").Admission.admitted, calls.admit(.{ .store = &storage, .lifecycle = host.lifecycle, .probes = host.probes, .custody = &execution_state.custody, .background_after_ms = 30_000 }, results, host.mcp_servers, selected));
-    const parts: action_attempt.Parts = .{ .store = &storage, .lifecycle = host.lifecycle, .probes = host.probes, .custody = &execution_state.custody, .background_after_ms = 30_000 };
     const Drive = struct {
         calls: *Calls,
-        parts: action_attempt.Parts,
         results: tool_result.Results,
-        servers: Servers,
         fn step(self: *@This()) !bool {
-            _ = self.calls.service(self.parts, self.results, self.servers);
+            _ = self.calls.service(self.results);
             return !self.calls.any();
         }
     };
-    var drive: Drive = .{ .calls = &calls, .parts = parts, .results = results, .servers = host.mcp_servers };
+    var drive: Drive = .{ .calls = &calls, .results = results };
     try poll.waitUntil(std.testing.io, poll.after(std.testing.io, .fromSeconds(10)), &drive, Drive.step);
     try std.testing.expectEqual(2, script.requests.load(.acquire));
     const seen = script.seen[0..script.seen_len];
@@ -1258,7 +1236,7 @@ test "MCP ordinary custody covers preparation failure init failure stop shutdown
                         try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
                     }
                     if (case == .settlement) host.probes.arm(.result_before_commit);
-                    try std.testing.expect(calls.service(parts, results, host.mcp_servers));
+                    try std.testing.expect(calls.service(results));
                 }
             }
             const unresolved: u64 = @intFromBool(case == .shutdown or case == .settlement);
