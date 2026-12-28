@@ -1118,6 +1118,306 @@ const written_tables = blk: {
     };
 };
 
+pub const Copy = enum {
+    keep,
+    fork_session,
+    command_key,
+    new_command,
+    new_admission,
+    new_turn,
+    new_operation,
+    new_action,
+    new_handle,
+    admission_cutoff,
+    action_cutoff,
+    at_cut,
+    operation_at_cut,
+    receipt,
+    clear,
+};
+
+pub const copies = .{
+    .command = .{
+        .command_key = .command_key,
+        .kind = .keep,
+        .target = .fork_session,
+        .input_digest = .keep,
+        .primary_content_id = .keep,
+        .secondary_content_id = .keep,
+        .accepted = .keep,
+        .code = .keep,
+        .revision = .keep,
+        .created = .keep,
+        .command_seq = .new_command,
+        .turn_id = .new_turn,
+        .operation_id = .new_operation,
+        .action_id = .new_action,
+        .archived = .keep,
+        .resolution_position = .at_cut,
+        .session_ref = .fork_session,
+        .selected_turn_id = .new_turn,
+        .stop_position = .keep,
+        .admission_cutoff = .admission_cutoff,
+        .action_cutoff = .action_cutoff,
+        .stopped_at = .keep,
+        .parent_caused = .keep,
+        .reply = .clear,
+    },
+    .session_revision = .{
+        .session_ref = .fork_session,
+        .revision = .keep,
+        .command_key = .command_key,
+        .provider = .keep,
+        .codec = .keep,
+        .model = .keep,
+        .instructions_content_id = .keep,
+        .instructions_updated = .keep,
+        .tool_set_id = .keep,
+        .loaded_tool_set_id = .keep,
+        .permission_mode = .keep,
+        .output_schema_content_id = .keep,
+        .compaction_trigger = .keep,
+        .output_reservation = .keep,
+        .reasoning_effort = .keep,
+        .label = .clear,
+        .effort_source_revision = .keep,
+        .app_tool_set_id = .keep,
+        .compaction_instructions_content_id = .keep,
+        .metadata_content_id = .keep,
+        .changed_fields = .at_cut,
+        .change_position = .at_cut,
+        .changed_at = .at_cut,
+        .refused_operation_id = .operation_at_cut,
+        .refused_position = .at_cut,
+        .refused_at = .at_cut,
+    },
+    .admission = .{
+        .admission_id = .new_admission,
+        .session_ref = .fork_session,
+        .command_key = .command_key,
+        .turn_id = .new_turn,
+        .admitted_at = .keep,
+        .retry_turn_id = .new_turn,
+        .source_kind = .keep,
+        .content_id = .keep,
+        .admission_position = .keep,
+        .sender_session_ref = .keep,
+        .source_action_id = .new_action,
+    },
+    .context_capture = .{
+        .session_ref = .fork_session,
+        .sequence = .keep,
+        .kind = .keep,
+        .admission_id = .new_admission,
+        .position = .keep,
+        .name = .keep,
+        .directory = .keep,
+        .directory_digest = .keep,
+        .content_id = .keep,
+    },
+    .turn = .{
+        .turn_id = .new_turn,
+        .session_ref = .fork_session,
+        .first_admission_id = .new_admission,
+        .input_cutoff = .admission_cutoff,
+        .operation_id = .operation_at_cut,
+        .outcome_code = .at_cut,
+        .outcome_content_id = .at_cut,
+        .outcome_position = .at_cut,
+        .outcome_at = .at_cut,
+        .outcome_report = .at_cut,
+    },
+    .model_call = .{
+        .operation_id = .new_operation,
+        .turn_id = .new_turn,
+        .session_ref = .fork_session,
+        .settings_revision = .keep,
+        .input_cutoff = .admission_cutoff,
+        .admission_position = .keep,
+        .purpose = .keep,
+        .compaction_trigger = .keep,
+        .output_reservation = .keep,
+        .reasoning_effort = .keep,
+        .output_item_count = .keep,
+        .attempt_ordinal = .keep,
+        .auth_refresh_claimed = .keep,
+        .retry_due_at_ms = .clear,
+        .last_failure_code = .keep,
+        .resolution_code = .keep,
+        .resolution_content_id = .keep,
+        .model_evidence = .keep,
+        .request_id = .keep,
+        .usage_uncached_tokens = .keep,
+        .usage_cache_read_tokens = .keep,
+        .usage_cache_write_tokens = .keep,
+        .usage_output_tokens = .keep,
+        .interrupted_by_command_key = .command_key,
+        .attempt_at = .clear,
+        .retry_scheduled_at = .clear,
+        .resolved_at = .keep,
+        .history_floor = .keep,
+        .history_level = .keep,
+        .history_dropped = .keep,
+        .tool_set_id = .keep,
+        .previous_reasoning_effort = .keep,
+        .effort_update = .keep,
+        .previous_effort_override = .keep,
+        .latency_ms = .keep,
+        .first_event_ms = .keep,
+        .context_window = .keep,
+        .output_limit = .keep,
+        .import_ordinal = .keep,
+        .starting_effort = .keep,
+        .returned_effort = .keep,
+        .refusal_report = .keep,
+    },
+    .model_output_item = .{
+        .operation_id = .new_operation,
+        .item_ordinal = .keep,
+        .session_ref = .fork_session,
+        .session_position = .keep,
+        .item_kind = .keep,
+        .message_content_id = .keep,
+        .attempt_ordinal = .keep,
+        .item_id_digest = .keep,
+        .phase = .keep,
+        .extras_content_id = .keep,
+        .hosted_action = .keep,
+        .hosted_pattern_content_id = .keep,
+        .call_failed = .keep,
+        .call_ordinal = .keep,
+        .name_content_id = .keep,
+        .call_id_content_id = .keep,
+        .arguments_content_id = .keep,
+        .call_label = .keep,
+        .call_subject = .keep,
+        .field_metadata = .keep,
+        .rejection_code = .keep,
+        .rejection_content_id = .keep,
+        .acceptance_position = .keep,
+        .action_kind = .keep,
+    },
+    .model_output_page = .{
+        .operation_id = .new_operation,
+        .item_ordinal = .keep,
+        .first_ordinal = .keep,
+        .item_parts = .keep,
+    },
+    .action_operation = .{
+        .action_id = .new_action,
+        .parent_operation_id = .new_operation,
+        .call_ordinal = .keep,
+        .session_ref = .fork_session,
+        .tool_kind = .keep,
+        .permission_revision = .keep,
+        .authorized = .keep,
+        .attempt_ordinal = .keep,
+        .bash_timeout_override_ms = .keep,
+        .attempt_timeout_ms = .keep,
+        .sender_handle = .clear,
+        .resolution_code = .at_cut,
+        .resolution_content_id = .at_cut,
+        .acceptance_position = .at_cut,
+        .attempt_at = .keep,
+        .decided_at = .keep,
+        .resolved_at = .at_cut,
+        .approval_position = .keep,
+        .background_content_id = .receipt,
+        .background_position = .at_cut,
+        .background_at = .at_cut,
+        .outcome_text = .at_cut,
+        .outcome_link_at = .at_cut,
+        .outcome_link_session = .at_cut,
+        .outcome_completion = .at_cut,
+        .app_wait_ms = .keep,
+        .app_wait_until = .clear,
+        .app_restarts_left = .clear,
+        .task_handed_at = .clear,
+        .peer_outbox_id = .clear,
+        .task = .clear,
+    },
+    .action_value = .{
+        .action_id = .new_action,
+        .ordinal = .keep,
+        .handle = .new_handle,
+        .publication_key = .keep,
+        .content_id = .keep,
+        .admission_id = .new_admission,
+        .published_at = .keep,
+    },
+    .conversation_entry = .{
+        .session_ref = .fork_session,
+        .entry_ordinal = .keep,
+        .session_position = .keep,
+        .entry_kind = .keep,
+        .turn_id = .new_turn,
+        .source_admission_id = .new_admission,
+        .source_kind = .keep,
+        .source_revision = .keep,
+        .catalog_content_id = .keep,
+        .source_skill_admission_id = .new_admission,
+        .source_skill_position = .keep,
+        .source_operation_id = .new_operation,
+        .source_item_ordinal = .keep,
+        .content_id = .keep,
+        .recorded_at = .keep,
+        .source_capture_sequence = .keep,
+        .item_omits_reasoning_text = .keep,
+        .item_part_count = .keep,
+        .item_parts = .keep,
+        .item_part_bytes = .keep,
+    },
+};
+
+fn tableNamed(comptime name: []const u8) Table {
+    for (tables) |table| if (std.mem.eql(u8, table.name, name)) return table;
+    @compileError("no table " ++ name);
+}
+
+pub fn copyOf(comptime table: []const u8, comptime column: []const u8) Copy {
+    return @field(@field(copies, table), column);
+}
+
+pub inline fn copiedColumns(comptime table: []const u8, comptime qualifier: []const u8) []const u8 {
+    return comptime blk: {
+        @setEvalBranchQuota(100_000);
+        var list: []const u8 = "";
+        for (tableNamed(table).columns) |column| {
+            if (column.stamp or copyOf(table, column.name) == .clear) continue;
+            list = list ++ (if (list.len == 0) "" else ",") ++ qualifier ++ column.name;
+        }
+        break :blk list;
+    };
+}
+
+comptime {
+    @setEvalBranchQuota(1_000_000);
+    for (@typeInfo(@TypeOf(copies)).@"struct".field_names) |name| {
+        const table = tableNamed(name);
+        const treatments = @TypeOf(@field(copies, name));
+        for (table.columns) |column| {
+            if (column.stamp) continue;
+            if (!@hasField(treatments, column.name))
+                @compileError(name ++ "." ++ column.name ++ ": say in catalog.copies how a fork copies it");
+            if (copyOf(name, column.name) == .clear and !column.nullable)
+                @compileError(name ++ "." ++ column.name ++ ": only a nullable column can be cleared");
+        }
+        for (@typeInfo(treatments).@"struct".field_names) |column| {
+            if (!hasColumn(table, column)) @compileError(name ++ "." ++ column ++ ": no such column");
+        }
+    }
+}
+
+test "a fork's copy writes every column but the cleared and stamped ones" {
+    try std.testing.expectEqualStrings("s.operation_id,s.item_ordinal,s.first_ordinal,s.item_parts", copiedColumns("model_output_page", "s."));
+    try std.testing.expectEqualStrings(
+        "session_ref,revision,command_key,provider,codec,model,instructions_content_id,instructions_updated,tool_set_id,loaded_tool_set_id,permission_mode," ++
+            "output_schema_content_id,compaction_trigger,output_reservation,reasoning_effort,effort_source_revision,app_tool_set_id," ++
+            "compaction_instructions_content_id,metadata_content_id,changed_fields,change_position,changed_at,refused_operation_id,refused_position,refused_at",
+        copiedColumns("session_revision", ""),
+    );
+}
+
 pub const indexes = written_indexes ++ blk: {
     @setEvalBranchQuota(20_000);
     var stamps: [tables.len * stamp_columns.len]Index = undefined;
