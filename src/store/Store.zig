@@ -2369,7 +2369,8 @@ pub const Store = struct {
     }
 
     fn forkPageHeld(lane: *Lane, fork: []const u8, window: u32, faults: Faults) !fork_domain.Paged {
-        return transition.apply(lane, fork_domain.Page, .{ .fork = fork, .window = window }, faults);
+        var scratch: fork_domain.Page.Scratch = undefined;
+        return transition.apply(lane, fork_domain.Page, .{ .fork = fork, .window = window, .scratch = &scratch }, faults);
     }
 
     pub fn sealFork(self: *Store, fork: []const u8, faults: Faults) !fork_domain.Sealed {
@@ -2378,7 +2379,8 @@ pub const Store = struct {
     }
 
     fn sealForkHeld(lane: *Lane, fork: []const u8, faults: Faults) !fork_domain.Sealed {
-        return transition.apply(lane, fork_domain.Seal, fork, faults);
+        var scratch: fork_domain.Seal.Scratch = undefined;
+        return transition.apply(lane, fork_domain.Seal, .{ .fork = fork, .scratch = &scratch }, faults);
     }
 
     pub fn beginHistoryImport(self: *Store, session: []const u8, source: history_import_domain.Source, transcript_version: u32, faults: Faults) !history_import_domain.BeginAnswer {
