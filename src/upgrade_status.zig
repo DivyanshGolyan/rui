@@ -99,7 +99,7 @@ pub const Held = enum {
     pub fn words(self: Held) []const u8 {
         return switch (self) {
             .host => "Host not updated. Exit Rui to see what to do.",
-            .request => "A request is unconfirmed. Exit Rui to see how to check it, then reopen Rui.",
+            .request => "Rui is updated. Finish your last request, then reopen it.",
         };
     }
 };

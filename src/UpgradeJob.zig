@@ -663,7 +663,7 @@ test "relaunch uses only an installed receipt selection and keeps every guidance
     }
 }
 
-test "the window reopens past every other Host warning once its own Host is ready, and stays only when its own Host was left behind" {
+test "window guidance ignores only other Store warnings after selected Host readiness, and only its own Host holds the window" {
     const Installation = @import("Installation.zig");
     const host_report = @import("host_restart_report.zig");
     const HostLifecycle = @import("HostLifecycle.zig");
@@ -677,17 +677,17 @@ test "the window reopens past every other Host warning once its own Host is read
         .{ .outcome = .{ .unsupported = .of(.application_owned) }, .guidance = true },
         .{ .outcome = .{ .failed = .starting }, .guidance = true },
     };
-    const warnings = [_]struct { entry: ?host_report.Entry = null, failure: ?anyerror = null }{
-        .{},
-        .{ .entry = .{ .store = "/other", .state = .{ .outcome = .{ .unsupported = .of(.application_owned) } } } },
-        .{ .entry = .{ .store = "/other", .state = .{ .outcome = .{ .failed = .starting } } } },
-        .{ .entry = .{ .directory = "/other", .socket = "/other.sock", .pid = 2, .state = .{ .failed = .of(.discovery, error.ConnectionRefused) } } },
-        .{ .entry = .{ .store = "/store", .state = .{ .outcome = .{ .unsupported = .of(.application_owned) } } } },
-        .{ .entry = .{ .socket = "/unknown.sock", .state = .{ .failed = .of(.observation, error.AccessDenied) } } },
-        .{ .entry = .{ .directory = "store", .pid = 2, .state = .{ .failed = .of(.discovery, error.HostServeStoreRelative) } } },
-        .{ .entry = .{ .directory = "/unresolved", .pid = 2, .state = .{ .failed = .of(.discovery, error.AccessDenied) } } },
-        .{ .failure = error.HostRestartFailed },
-        .{ .failure = error.Cancelled },
+    const warnings = [_]struct { entry: ?host_report.Entry = null, failure: ?anyerror = null, scope: enum { none, other, local_or_unknown } }{
+        .{ .scope = .none },
+        .{ .entry = .{ .store = "/other", .state = .{ .outcome = .{ .unsupported = .of(.application_owned) } } }, .scope = .other },
+        .{ .entry = .{ .store = "/other", .state = .{ .outcome = .{ .failed = .starting } } }, .scope = .other },
+        .{ .entry = .{ .directory = "/other", .socket = "/other.sock", .pid = 2, .state = .{ .failed = .of(.discovery, error.ConnectionRefused) } }, .scope = .other },
+        .{ .entry = .{ .store = "/store", .state = .{ .outcome = .{ .unsupported = .of(.application_owned) } } }, .scope = .local_or_unknown },
+        .{ .entry = .{ .socket = "/unknown.sock", .state = .{ .failed = .of(.observation, error.AccessDenied) } }, .scope = .local_or_unknown },
+        .{ .entry = .{ .directory = "store", .pid = 2, .state = .{ .failed = .of(.discovery, error.HostServeStoreRelative) } }, .scope = .local_or_unknown },
+        .{ .entry = .{ .directory = "/unresolved", .pid = 2, .state = .{ .failed = .of(.discovery, error.AccessDenied) } }, .scope = .local_or_unknown },
+        .{ .failure = error.HostRestartFailed, .scope = .local_or_unknown },
+        .{ .failure = error.Cancelled, .scope = .local_or_unknown },
     };
     for (selected_rows) |row| for (warnings) |warning| for ([_]bool{ false, true }) |installed| {
         var entries = [_]host_report.Entry{
@@ -700,8 +700,13 @@ test "the window reopens past every other Host warning once its own Host is read
             .store = "/store",
         };
         const job: Self = .{ .life = .{ .stage = .{ .finished = .check } }, .result = result };
-        try std.testing.expectEqual(row.guidance or warning.entry != null or warning.failure != null, upgrade.hasGuidance(&result));
-        try std.testing.expectEqual(!row.ready and (row.guidance or warning.entry != null or warning.failure != null), job.hasWindowGuidance());
+        try std.testing.expectEqual(row.guidance or warning.scope != .none, upgrade.hasGuidance(&result));
+        const expect_guidance = row.guidance or switch (warning.scope) {
+            .none => false,
+            .other => !row.ready,
+            .local_or_unknown => true,
+        };
+        try std.testing.expectEqual(expect_guidance, job.hasWindowGuidance());
         try std.testing.expectEqual(row.guidance, job.leavesHost());
     };
 }
@@ -806,7 +811,7 @@ test "SH-76 Upgrade job adapts joined errors and receipts through the shared own
         const value = job.facts();
         try std.testing.expectEqualDeep(upgrade_run.Published{ .changed = changed, .selected = .{ .schema = 60, .patch = 1 } }, value.published.?.ok);
         try std.testing.expectEqual(@as(usize, 1), value.hosts.?.ok.counts.failed);
-        try std.testing.expect(value.hosts.?.ok.guidance);
+        try std.testing.expect(value.hosts.?.ok.guidance == .local_or_unknown);
     };
 }
 

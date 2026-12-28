@@ -384,7 +384,7 @@ test "SH-74 nothing reaches a Host before publication, and nothing after it undo
                     try std.testing.expectEqual(kind == .hosts, trace.has(.restart_hosts));
                     const hosts = hostsOf(trace.facts);
                     try std.testing.expectEqual(activation.Counts{ .batch_failure = if (cause == .cancelled) .cancelled else .other }, hosts.counts);
-                    try std.testing.expect(hosts.guidance);
+                    try std.testing.expectEqual(activation.GuidanceScope.local_or_unknown, hosts.guidance);
                     try std.testing.expectEqual(cause == .cancelled, activation.selectedClientSafe(hosts.own));
                     const receipt = trace.facts.published.?.ok.selected;
                     const ended = ending(trace.facts, false);
@@ -478,11 +478,15 @@ pub fn failedBeyondCancel(f: Facts) bool {
 pub fn windowGuidance(f: Facts, cleanup_retained: bool, path_selected: bool) bool {
     if (cleanup_retained or !path_selected or (f.resumed and failedBeyondCancel(f))) return true;
     const hosts = hostsOf(f);
-    return hosts.guidance and switch (hosts.own) {
-        .failed => true,
-        .outcome => |own| switch (own) {
-            .ready, .already_ready, .client_incompatible => false,
-            else => true,
+    return switch (hosts.guidance) {
+        .none => false,
+        .local_or_unknown => true,
+        .other_stores => switch (hosts.own) {
+            .failed => true,
+            .outcome => |own| switch (own) {
+                .ready, .already_ready, .client_incompatible => false,
+                else => true,
+            },
         },
     };
 }
@@ -516,12 +520,12 @@ test "SH-75 a run's ending outcome exit and relaunch follow its facts" {
         guidance: bool,
         exit_class: Exit,
     };
-    const empty = activation.Summary{ .counts = .{}, .guidance = false, .own = .{ .outcome = .not_needed } };
-    const restarted = activation.Summary{ .counts = .{ .restarted = 1 }, .guidance = false, .own = .{ .outcome = .{ .ready = .{ .instance = @splat(0), .pid = 1, .settings_matched = true } } } };
-    const current = activation.Summary{ .counts = .{ .current = 1 }, .guidance = false, .own = .{ .outcome = .{ .already_ready = .{ .instance = @splat(0), .pid = 1, .settings_matched = false } } } };
-    const failed_other = activation.Summary{ .counts = .{ .failed = 1 }, .guidance = true, .own = .{ .outcome = .not_needed } };
-    const unsafe_host = activation.Summary{ .counts = .{ .failed = 1 }, .guidance = true, .own = .{ .outcome = .{ .unconfirmed = .verifying } } };
-    const cancelled = activation.Summary{ .counts = .{ .failed = 1 }, .guidance = true, .own = .{ .outcome = .cancelled } };
+    const empty = activation.Summary{ .counts = .{}, .guidance = .none, .own = .{ .outcome = .not_needed } };
+    const restarted = activation.Summary{ .counts = .{ .restarted = 1 }, .guidance = .none, .own = .{ .outcome = .{ .ready = .{ .instance = @splat(0), .pid = 1, .settings_matched = true } } } };
+    const current = activation.Summary{ .counts = .{ .current = 1 }, .guidance = .none, .own = .{ .outcome = .{ .already_ready = .{ .instance = @splat(0), .pid = 1, .settings_matched = false } } } };
+    const failed_other = activation.Summary{ .counts = .{ .failed = 1 }, .guidance = .other_stores, .own = .{ .outcome = .not_needed } };
+    const unsafe_host = activation.Summary{ .counts = .{ .failed = 1 }, .guidance = .local_or_unknown, .own = .{ .outcome = .{ .unconfirmed = .verifying } } };
+    const cancelled = activation.Summary{ .counts = .{ .failed = 1 }, .guidance = .local_or_unknown, .own = .{ .outcome = .cancelled } };
     const rows = [_]Row{
         .{ .changed = true, .hosts = empty, .ended = .{ .upgraded = .{ .version = receipt, .restarted = false } }, .result = .compatible, .relaunch = true, .guidance = false, .exit_class = .done },
         .{ .changed = false, .hosts = empty, .ended = .{ .superseded = receipt }, .result = .compatible, .relaunch = false, .guidance = false, .exit_class = .done },
@@ -572,7 +576,7 @@ test "SH-75 a run's ending outcome exit and relaunch follow its facts" {
         try std.testing.expect(windowGuidance(f, false, false));
         try std.testing.expectEqual(warning[1], exit(f));
         f.hosts = .{ .ok = tally.finish(.other) };
-        try std.testing.expect(!windowGuidance(f, false, true));
+        try std.testing.expect(windowGuidance(f, false, true));
         try std.testing.expect(!leavesHost(f));
         try std.testing.expectEqual(Exit.restart_failed, exit(f));
     };

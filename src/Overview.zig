@@ -1902,7 +1902,7 @@ fn drawPart(self: *Self, ctx: vxfw.DrawContext, part: AppScreen.Overview.Part) s
         .caps = self.caps,
         .edge = card,
     });
-    self.app_screen.input = if (part == .whole or view.showsActions(&self.state)) self.bottomWidget() else self.app_settings_line.widget();
+    self.app_screen.input = if (part == .whole or view.showsActions(&self.state) or self.state.upgradeFacts().relaunch_held != null) self.bottomWidget() else self.app_settings_line.widget();
     self.app_header.caps = self.caps;
     self.app_new_session.present(self.caps, card, scene.search_lit, !scene.chat_in_front);
     const header = try ctx.arena.create(vxfw.BoundedColumn);
@@ -8666,6 +8666,22 @@ test "a held relaunch keeps its whole reason in the list at every width, and an 
     overview.kept.leaves_host = true;
     try std.testing.expectEqual(upgrade_status.Held.host, overview.relaunchHold().?);
     overview.kept.leaves_host = false;
+}
+
+test "a held relaunch stays in the sidebar beside an open chat" {
+    const fixture = try EmptySessionOwner.create();
+    defer fixture.destroy();
+    try std.testing.expect(try fixture.rig.press("\r") == null);
+    const overview = fixture.rig.overview;
+    for (std.enums.values(upgrade_status.Held)) |held| {
+        _ = overview.state.relaunchHeld(held);
+        overview.state.notice = null;
+        var shown = try fixture.rig.shown(140, 24);
+        defer shown.deinit();
+        const first = held.words()[0..std.mem.indexOfScalar(u8, held.words(), '.').?];
+        try std.testing.expect(std.mem.indexOf(u8, try shown.text(), first) != null);
+        try std.testing.expect(std.mem.indexOf(u8, try shown.text(), "Settings") != null);
+    }
 }
 
 test "relaunch departure matrix preserves every screen and all unsent drafts" {

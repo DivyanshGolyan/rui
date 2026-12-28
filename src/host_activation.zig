@@ -620,21 +620,23 @@ pub fn selectedClientSafe(selected: Selected) bool {
 }
 
 pub const Line = struct {
-    place: enum { own, other, unlocated },
+    place: enum { own, other, unverified_store, unlocated },
     state: union(enum) { outcome: Outcome, failed: EntryFailure },
 };
 
 pub const BatchFailure = enum { cancelled, other };
 
+pub const GuidanceScope = enum { none, other_stores, local_or_unknown };
+
 pub const Summary = struct {
     counts: Counts,
-    guidance: bool,
+    guidance: GuidanceScope,
     own: Selected,
 };
 
 pub const Tally = struct {
     counts: Counts = .{},
-    guidance: bool = false,
+    guidance: GuidanceScope = .none,
     own: ?Selected = null,
     unlocated: bool = false,
 
@@ -646,12 +648,17 @@ pub const Tally = struct {
         if (selected == .failed and selected.failed.stage == .discovery) {
             self.counts.unresolved += 1;
         } else self.counts.add(selectedCategory(selected));
-        self.guidance = self.guidance or selectedGuides(selected);
+        if (selectedGuides(selected)) switch (line.place) {
+            .own, .unverified_store, .unlocated => self.guidance = .local_or_unknown,
+            .other => if (self.guidance == .none) {
+                self.guidance = .other_stores;
+            },
+        };
         switch (line.place) {
             .own => if (self.own == null) {
                 self.own = selected;
             },
-            .other => {},
+            .other, .unverified_store => {},
             .unlocated => self.unlocated = true,
         }
     }
@@ -661,7 +668,7 @@ pub const Tally = struct {
         counts.batch_failure = failure;
         return .{
             .counts = counts,
-            .guidance = self.guidance or failure != null,
+            .guidance = if (failure == null) self.guidance else .local_or_unknown,
             .own = self.own orelse .{ .outcome = if (failure == .cancelled)
                 .cancelled
             else if (self.unlocated or failure != null)
@@ -721,7 +728,7 @@ const sh60 = struct {
 
     const entry_failure: EntryFailure = .of(.observation, error.OutOfMemory);
 
-    fn expectSummary(expected: struct { failure: ?BatchFailure = null, restarted: usize = 0, current: usize = 0, skipped: usize = 0, failed: usize = 0, guidance: bool, own: Selected, safe: bool }, actual: Summary) !void {
+    fn expectSummary(expected: struct { failure: ?BatchFailure = null, restarted: usize = 0, current: usize = 0, skipped: usize = 0, failed: usize = 0, guidance: GuidanceScope, own: Selected, safe: bool }, actual: Summary) !void {
         try std.testing.expectEqual(expected.restarted, actual.counts.restarted);
         try std.testing.expectEqual(expected.current, actual.counts.current);
         try std.testing.expectEqual(expected.skipped, actual.counts.skipped);
@@ -772,7 +779,10 @@ test "SH-69 every outcome counts once and only the client's own Store decides it
                 .skipped = @intFromBool(kind == .skipped),
                 .failed = @intFromBool(kind == .failed),
                 .failure = failure,
-                .guidance = failure != null or row == null or row.?.guides,
+                .guidance = if (failure != null) .local_or_unknown else if (row == null or row.?.guides) switch (place) {
+                    .own, .unverified_store, .unlocated => .local_or_unknown,
+                    .other => .other_stores,
+                } else .none,
                 .own = own,
                 .safe = own_safe,
             }, tally.finish(failure));
@@ -781,7 +791,7 @@ test "SH-69 every outcome counts once and only the client's own Store decides it
 
     const ready: Outcome = .{ .ready = .{ .instance = @splat(1), .pid = 42, .settings_matched = true } };
     const unrelated: Line = .{ .place = .other, .state = .{ .outcome = .{ .unsupported = .of(.application_owned) } } };
-    for ([_]@FieldType(Line, "place"){ .own, .unlocated }) |place| {
+    for ([_]@FieldType(Line, "place"){ .own, .unverified_store, .unlocated }) |place| {
         const concern: Line = .{ .place = place, .state = .{ .failed = sh60.entry_failure } };
         for ([_][2]Line{ .{ unrelated, concern }, .{ concern, unrelated } }) |lines| {
             var tally: Tally = .{};
@@ -791,47 +801,47 @@ test "SH-69 every outcome counts once and only the client's own Store decides it
                 .restarted = 1,
                 .skipped = 1,
                 .failed = 1,
-                .guidance = true,
+                .guidance = .local_or_unknown,
                 .own = .{ .outcome = ready },
                 .safe = true,
             }, tally.finish(null));
         }
     }
-    const Batch = struct { lines: []const Line, failure: ?BatchFailure = null, restarted: usize = 0, current: usize = 0, skipped: usize = 0, failed: usize = 0, guidance: bool, own: Selected, safe: bool };
+    const Batch = struct { lines: []const Line, failure: ?BatchFailure = null, restarted: usize = 0, current: usize = 0, skipped: usize = 0, failed: usize = 0, guidance: GuidanceScope, own: Selected, safe: bool };
     const failed_own: Selected = .{ .failed = sh60.entry_failure };
     for ([_]Batch{
-        .{ .lines = &.{}, .guidance = false, .own = .{ .outcome = .not_needed }, .safe = true },
-        .{ .lines = &.{}, .failure = .other, .guidance = true, .own = .{ .outcome = .{ .unconfirmed = .verifying } }, .safe = false },
-        .{ .lines = &.{}, .failure = .cancelled, .guidance = true, .own = .{ .outcome = .cancelled }, .safe = true },
+        .{ .lines = &.{}, .guidance = .none, .own = .{ .outcome = .not_needed }, .safe = true },
+        .{ .lines = &.{}, .failure = .other, .guidance = .local_or_unknown, .own = .{ .outcome = .{ .unconfirmed = .verifying } }, .safe = false },
+        .{ .lines = &.{}, .failure = .cancelled, .guidance = .local_or_unknown, .own = .{ .outcome = .cancelled }, .safe = true },
         .{ .lines = &.{
             .{ .place = .other, .state = .{ .outcome = .{ .client_incompatible = 123 } } },
             .{ .place = .own, .state = .{ .outcome = ready } },
-        }, .restarted = 2, .guidance = false, .own = .{ .outcome = ready }, .safe = true },
+        }, .restarted = 2, .guidance = .none, .own = .{ .outcome = ready }, .safe = true },
         .{ .lines = &.{
             .{ .place = .other, .state = .{ .outcome = .{ .failed = .starting } } },
             .{ .place = .own, .state = .{ .outcome = ready } },
-        }, .restarted = 1, .failed = 1, .guidance = true, .own = .{ .outcome = ready }, .safe = true },
+        }, .restarted = 1, .failed = 1, .guidance = .other_stores, .own = .{ .outcome = ready }, .safe = true },
         .{ .lines = &.{
             .{ .place = .unlocated, .state = .{ .failed = sh60.entry_failure } },
             .{ .place = .own, .state = .{ .outcome = ready } },
-        }, .restarted = 1, .failed = 1, .guidance = true, .own = .{ .outcome = ready }, .safe = true },
+        }, .restarted = 1, .failed = 1, .guidance = .local_or_unknown, .own = .{ .outcome = ready }, .safe = true },
         .{ .lines = &.{
             .{ .place = .unlocated, .state = .{ .failed = sh60.entry_failure } },
-        }, .failed = 1, .guidance = true, .own = .{ .outcome = .{ .unconfirmed = .verifying } }, .safe = false },
+        }, .failed = 1, .guidance = .local_or_unknown, .own = .{ .outcome = .{ .unconfirmed = .verifying } }, .safe = false },
         .{ .lines = &.{
             .{ .place = .own, .state = .{ .failed = sh60.entry_failure } },
             .{ .place = .own, .state = .{ .outcome = ready } },
-        }, .failed = 1, .restarted = 1, .guidance = true, .own = failed_own, .safe = false },
+        }, .failed = 1, .restarted = 1, .guidance = .local_or_unknown, .own = failed_own, .safe = false },
         .{ .lines = &.{
             .{ .place = .own, .state = .{ .outcome = ready } },
             .{ .place = .own, .state = .{ .outcome = .{ .client_incompatible = 7 } } },
             .{ .place = .other, .state = .{ .outcome = .{ .unsupported = .of(.application_owned) } } },
             .{ .place = .other, .state = .{ .outcome = .{ .already_ready = .{ .instance = @splat(3), .pid = 9, .settings_matched = false } } } },
-        }, .restarted = 2, .current = 1, .skipped = 1, .guidance = true, .own = .{ .outcome = ready }, .safe = true },
+        }, .restarted = 2, .current = 1, .skipped = 1, .guidance = .other_stores, .own = .{ .outcome = ready }, .safe = true },
         .{ .lines = &.{
             .{ .place = .own, .state = .{ .failed = sh60.entry_failure } },
             .{ .place = .own, .state = .{ .outcome = ready } },
-        }, .failure = .cancelled, .restarted = 1, .failed = 1, .guidance = true, .own = failed_own, .safe = false },
+        }, .failure = .cancelled, .restarted = 1, .failed = 1, .guidance = .local_or_unknown, .own = failed_own, .safe = false },
     }) |batch| {
         var tally: Tally = .{};
         for (batch.lines) |line| tally.add(line);
