@@ -576,6 +576,12 @@ pub const Selection = struct {
         return .{ .id = try a.identity(.tool_set_id), .digest = selection.digest, .count = selection.names.count, .detail = selection.detail };
     }
 
+    pub fn reuse(selection: *Selection, apps: *const AppSet) void {
+        if (!std.mem.eql(u8, &selection.digest, &apps.digest)) return;
+        const saved: lookup_set.Row = .{ .tool_set_id = .of(apps.set_id.?) };
+        selection.set = saved;
+    }
+
     pub fn of(tool_set: *const tool_record.HostToolSet, names: *const command_input.ToolsField, detail: *SelectionDetail) ?Selection {
         var digest: tool_record.SetDigest = .init();
         var owners: [tool_name.max_tools]tool_record.Owner = undefined;
