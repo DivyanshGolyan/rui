@@ -10012,15 +10012,19 @@ test "a quiet command with no pipe event is stopped once supplied time reaches i
     const live = std.Io.Clock.Timestamp.now(std.testing.io, .awake);
     if (live.raw.nanoseconds < age.nanoseconds) return error.SkipZigTest;
     const started = live.subDuration(.{ .raw = age, .clock = .awake });
-    const later = try TestBashChild.start();
-    const sooner = try TestBashChild.start();
-    var commands = [_]bash.Execution{ Slots.testExecution(later, started, 20, (try bash.ReadySet.open()).handle), Slots.testExecution(sooner, started, 10, (try bash.ReadySet.open()).handle) };
-    defer for (commands) |command| {
+    var commands: [2]bash.Execution = undefined;
+    var count: usize = 0;
+    defer for (commands[0..count], 0..) |command, index| {
+        TestBashChild.detach(run, index);
         if (command.leader) |pid| TestBashChild.stop(pid);
         if (command.exit_watch) |idle| _ = std.c.close(idle);
     };
-    defer for (0..commands.len) |index| TestBashChild.detach(run, index);
-    for (&commands, 0..) |*command, index| TestBashChild.attach(run, index, command);
+    for (&commands, [_]u64{ 20, 10 }, 0..) |*command, timeout_ms, index| {
+        command.* = Slots.testExecution(try TestBashChild.start(), started, timeout_ms, null);
+        count += 1;
+        command.exit_watch = (try bash.ReadySet.open()).handle;
+        TestBashChild.attach(run, index, command);
+    }
     const later_deadline = commands[0].lifecycle.view().deadline.?;
     const sooner_deadline = commands[1].lifecycle.view().deadline.?;
     const tick: std.Io.Clock.Duration = .{ .raw = .fromNanoseconds(1), .clock = .awake };
