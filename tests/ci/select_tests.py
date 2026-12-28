@@ -221,8 +221,11 @@ class Graph:
         self.compiled = set(self.every).union(*self.every.values())
         self.links = ({target: set(packages) for target, packages in json.loads(read(LINK_TABLE))["targets"].items()}
                       if LINK_TABLE in names else {})
+        unit_tests = read(FUNCTIONAL_CORES)
         self.cores = {"src/" + core for core in re.findall(
-            r'\.\{ "([^"]+\.zig)", @import', read(FUNCTIONAL_CORES).split("const cores = .{", 1)[1].split("\n};", 1)[0])}
+            r'\.\{ "([^"]+\.zig)", @import', unit_tests.split("const cores = .{", 1)[1].split("\n};", 1)[0])}
+        self.boundary = self.cores | {"src/" + path for path in re.findall(
+            r'core_boundary\.check\(@embedFile\("([^"]+\.zig)"\)', unit_tests)}
         self.tests = {name for name in self.production if matches(name, TEST_CODE)}
         product = {source: targets - self.tests for source, targets in self.production.items() if source not in self.tests}
         self.host = self.closure(product, HOST_ROOTS)
