@@ -917,7 +917,7 @@ class PrepushTest(unittest.TestCase):
 
     def test_plan_does_not_execute_checks(self):
         self.file("build.zig")
-        with patch("sys.argv", ["prepush.py", "--plan"]), patch.object(prepush, "changed_paths", return_value=(["AGENTS.md"], "BASE")), patch.object(prepush.subprocess, "check_output", return_value="BASE\n"), patch.object(prepush.subprocess, "run") as run, redirect_stdout(io.StringIO()) as output:
+        with patch("sys.argv", ["prepush.py", "--plan"]), patch.object(prepush, "changed_paths", return_value=(["AGENTS.md"], "BASE")), patch.object(prepush, "git", return_value="BASE"), patch.object(prepush, "run") as run, redirect_stdout(io.StringIO()) as output:
             with self.assertRaises(SystemExit) as result:
                 prepush.main()
         self.assertEqual(result.exception.code, 0)
