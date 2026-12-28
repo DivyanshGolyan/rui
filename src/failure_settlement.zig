@@ -8,6 +8,7 @@ pub const Class = union(enum) {
     context_overflow,
     retryable: retry_policy.Input,
     refreshed,
+    refresh_unsent: retry_policy.Input,
 };
 
 pub const Settling = union(enum) {
@@ -15,6 +16,7 @@ pub const Settling = union(enum) {
     context_overflow,
     retryable: retry_policy.Input,
     refreshed,
+    refresh_unsent: retry_policy.Input,
     effort_refused,
 
     pub fn of(class: Class, refused_revision: ?u64, attempt_ordinal: u64) Settling {
@@ -23,6 +25,7 @@ pub const Settling = union(enum) {
             .context_overflow => .context_overflow,
             .retryable => |policy| .{ .retryable = policy },
             .refreshed => .refreshed,
+            .refresh_unsent => |policy| .{ .refresh_unsent = policy },
             .effort_change_refused => if (refused_revision == null)
                 .ordinary
             else if (retry_policy.isFinal(attempt_ordinal))
@@ -32,10 +35,14 @@ pub const Settling = union(enum) {
         };
     }
 
+    pub fn keepsRefreshClaim(settling: Settling) bool {
+        return settling != .refresh_unsent;
+    }
+
     pub fn reading(settling: Settling, attempt_ordinal: u64, code: []const u8) Reading {
         const close = settling.closing(attempt_ordinal, code);
         return .{
-            .draws_random = settling == .retryable,
+            .draws_random = settling == .retryable or settling == .refresh_unsent,
             .closes = close != null,
             .counts_children = if (close) |closed| closed.fillsContext() else false,
         };
@@ -44,11 +51,11 @@ pub const Settling = union(enum) {
     pub fn settle(settling: Settling, code: []const u8, facts: Facts) Refusal!Settlement {
         switch (settling) {
             .refreshed => if (!facts.refresh_claimed or retry_policy.isFinal(facts.attempt_ordinal)) return error.StaleAttemptBinding,
-            .retryable => |policy| try retry_policy.check(facts.attempt_ordinal, policy),
+            .retryable, .refresh_unsent => |policy| try retry_policy.check(facts.attempt_ordinal, policy),
             .ordinary, .context_overflow, .effort_refused => {},
         }
         const close = settling.closing(facts.attempt_ordinal, code) orelse return .{ .retries = switch (settling) {
-            .retryable => |policy| .{ .policy = .{ .attempt_ordinal = facts.attempt_ordinal, .input = policy, .random = facts.random } },
+            .retryable, .refresh_unsent => |policy| .{ .policy = .{ .attempt_ordinal = facts.attempt_ordinal, .input = policy, .random = facts.random } },
             .ordinary, .context_overflow, .refreshed, .effort_refused => .soon,
         } };
         const after: After = if (facts.compact and close != .retry_exhausted)
@@ -65,7 +72,7 @@ pub const Settling = union(enum) {
             .ordinary => .{ .failed = code },
             .context_overflow => .resource_exceeded,
             .refreshed, .effort_refused => null,
-            .retryable => if (retry_policy.isFinal(attempt_ordinal)) .retry_exhausted else null,
+            .retryable, .refresh_unsent => if (retry_policy.isFinal(attempt_ordinal)) .retry_exhausted else null,
         };
     }
 };
@@ -144,6 +151,7 @@ test "a refused effort change settles as ordinary without a source, retries whil
         .{ .class = .ordinary, .revision = 5, .attempt = 1, .want = .ordinary },
         .{ .class = .context_overflow, .revision = null, .attempt = 4, .want = .context_overflow },
         .{ .class = .refreshed, .revision = 5, .attempt = 2, .want = .refreshed },
+        .{ .class = .{ .refresh_unsent = policy }, .revision = 5, .attempt = 2, .want = .{ .refresh_unsent = policy } },
         .{ .class = .{ .retryable = policy }, .revision = 5, .attempt = 4, .want = .{ .retryable = policy } },
         .{ .class = .effort_change_refused, .revision = null, .attempt = 1, .want = .ordinary },
         .{ .class = .effort_change_refused, .revision = null, .attempt = 4, .want = .ordinary },
@@ -187,6 +195,8 @@ test "a failure resolves its attempt and closes or continues the turn, or schedu
         .{ .settling = .refreshed, .facts = .{ .attempt_ordinal = 4, .compact = false, .turn_open = false, .refresh_claimed = true, .random = 0 }, .want = error.StaleAttemptBinding },
         .{ .settling = .refreshed, .facts = .{ .attempt_ordinal = 1, .compact = false, .turn_open = true, .refresh_claimed = false, .random = 0 }, .want = error.StaleAttemptBinding },
         .{ .settling = .effort_refused, .facts = .{ .attempt_ordinal = 3, .compact = false, .turn_open = false, .refresh_claimed = false, .random = 0 }, .want = .{ .retries = .soon } },
+        .{ .settling = .{ .refresh_unsent = policy }, .facts = .{ .attempt_ordinal = 1, .compact = false, .turn_open = false, .refresh_claimed = true, .random = 7 }, .want = .{ .retries = .{ .policy = .{ .attempt_ordinal = 1, .input = policy, .random = 7 } } } },
+        .{ .settling = .{ .refresh_unsent = policy }, .facts = .{ .attempt_ordinal = 4, .compact = false, .turn_open = true, .refresh_claimed = true, .random = 0 }, .want = .{ .resolves = .{ .resolution = "retry_exhausted", .last_failure_code = code, .after = .{ .closes = .retry_exhausted } } } },
         .{ .settling = .{ .retryable = policy }, .facts = open, .want = .{ .retries = .{ .policy = .{ .attempt_ordinal = 1, .input = policy, .random = 7 } } } },
         .{ .settling = .{ .retryable = policy }, .facts = .{ .attempt_ordinal = 3, .compact = false, .turn_open = false, .refresh_claimed = false, .random = 0 }, .want = .{ .retries = .{ .policy = .{ .attempt_ordinal = 3, .input = policy, .random = 0 } } } },
         .{ .settling = .{ .retryable = policy }, .facts = .{ .attempt_ordinal = 4, .compact = false, .turn_open = true, .refresh_claimed = false, .random = 0 }, .want = .{ .resolves = .{ .resolution = "retry_exhausted", .last_failure_code = code, .after = .{ .closes = .retry_exhausted } } } },

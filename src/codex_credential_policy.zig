@@ -216,12 +216,17 @@ pub fn failureCode(err: anyerror) []const u8 {
         error.RefreshTokenReused => return sign_in ++ "refresh_token_reused",
         error.RefreshTokenInvalidated => return sign_in ++ "refresh_token_invalidated",
         error.PlanScopeMissing => return sign_in ++ "plan_scope_missing",
+        error.RefreshUnreachable => return failure_class.connection_failed,
         else => {},
     }
     inline for (@typeInfo(LoginRequired).error_set.error_names.?) |name| {
         if (err == @field(anyerror, name)) return sign_in ++ "required";
     }
     return failure_class.authentication_backend_failed;
+}
+
+pub fn refreshUnsent(err: anyerror) bool {
+    return err == error.RefreshRequestNotSent or err == error.RefreshUnreachable;
 }
 
 pub const LoginRequired = error{ RefreshRejected, RefreshTokenExpired, RefreshTokenReused, RefreshTokenInvalidated, RefreshRequiresLogin, SignedOut, ExpiredCredential, AccountMismatch, AccountChanged, InvalidCredentialExpiry, PlanScopeMissing };
@@ -918,6 +923,7 @@ test "only failures resolved by logging in again save a sign-in code" {
     for ([_]anyerror{ error.RefreshRejected, error.RefreshRequiresLogin, error.ExpiredCredential, error.AccountMismatch, error.AccountChanged, error.InvalidCredentialExpiry }) |err|
         try std.testing.expectEqualStrings("provider_sign_in_required", failureCode(err));
     inline for (@typeInfo(LoginRequired).error_set.error_names.?) |name| try std.testing.expectEqual(failure_class.Class.sign_in, failure_class.of(failureCode(@field(anyerror, name))));
-    for ([_]anyerror{ error.TransportFailed, error.GenerationMismatch, error.CredentialFileTooLarge, error.FixtureRequiresSyntheticCredential }) |err|
+    try std.testing.expectEqualStrings("provider_transport_failure", failureCode(error.RefreshUnreachable));
+    for ([_]anyerror{ error.TransportFailed, error.RefreshRequestNotSent, error.GenerationMismatch, error.CredentialFileTooLarge, error.FixtureRequiresSyntheticCredential }) |err|
         try std.testing.expectEqualStrings("provider_authentication_backend_failed", failureCode(err));
 }

@@ -166,6 +166,16 @@ pub fn outcome(finished: Finished) error{InvalidHttpEvidence}!TransferOutcome {
     } };
 }
 
+pub fn mayReconnect(cause: Cause) bool {
+    const finished = outcome(.{ .cause = cause, .status = null }) catch return false;
+    return finished == .transport_finished and finished.transport_finished.disposition == .temporary_connection;
+}
+
+test "a connection may come back after a network failure, but not after an untrusted peer or a local fault" {
+    for ([_]Cause{ .resolve_failed, .connect_failed, .connect_timeout, .proxy_failed, .tls_failed, .connection_lost }) |cause| try std.testing.expect(mayReconnect(cause));
+    for ([_]Cause{ .untrusted_peer, .proxy_auth_required, .proxy_refused, .local_failure, .complete, .sink_refused, .body_failed }) |cause| try std.testing.expect(!mayReconnect(cause));
+}
+
 fn causeWords(cause: Cause) []const u8 {
     return switch (cause) {
         .complete => "",

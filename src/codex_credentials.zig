@@ -170,7 +170,7 @@ pub fn exchangeObserved(path: []const u8, expected_generation: u64, scratch: *Sc
     defer std.crypto.secureZero(u8, std.mem.asBytes(replacement));
     fact.cause = .{ .credential = .validation };
     exchange(context, record, replacement) catch |err| {
-        if (err == error.RefreshRequestNotSent) {
+        if (policy.refreshUnsent(err)) {
             errdefer evidence.cleanup = .{ .credential = .publication };
             try policy.apply(record, .refresh_rolled_back);
             try publishRecord(&file, record, &scratch.file);
@@ -380,11 +380,14 @@ test "only a refresh proven not sent restores ready and permits a later exchange
     const path = try testPath(&tmp, "auth", &path_buffer);
     var original = try testRecord("acct", 0);
     try install(path, &original, null, &scratch);
-    try std.testing.expectError(error.RefreshRequestNotSent, exchangeObserved(path, 1, &scratch, &built, &evidence, {}, struct {
-        fn fail(_: void, _: *const Record, _: *Record) !void {
-            return error.RefreshRequestNotSent;
-        }
-    }.fail));
+    inline for (.{ error.RefreshRequestNotSent, error.RefreshUnreachable }) |unsent| {
+        try std.testing.expectError(unsent, exchangeObserved(path, 1, &scratch, &built, &evidence, {}, struct {
+            fn fail(_: void, _: *const Record, _: *Record) !void {
+                return unsent;
+            }
+        }.fail));
+        try std.testing.expectEqual(State.ready, (try testLoad(path, &scratch)).state);
+    }
     const recovered = try testLoad(path, &scratch);
     try std.testing.expectEqual(State.ready, recovered.state);
     var ready: Lease = undefined;

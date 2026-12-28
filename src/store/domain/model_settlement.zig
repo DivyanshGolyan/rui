@@ -384,9 +384,9 @@ const resolve_failure = model_attempt.Write(.{
 
 const schedule_retry = model_attempt.Write(.{
     .end = .retry,
-    .set = "retry_due_at_ms=?2,last_failure_code=?3",
+    .set = "retry_due_at_ms=?2,last_failure_code=?3,auth_refresh_claimed=?6",
     .where = "operation_id=?1 AND session_ref=@session(?5) AND resolution_code IS NULL AND attempt_ordinal=?4",
-    .Args = struct { operation_id: u64, due_at_ms: u64, code: []const u8, attempt_ordinal: u64, session: rsql.SessionHead },
+    .Args = struct { operation_id: u64, due_at_ms: u64, code: []const u8, attempt_ordinal: u64, session: rsql.SessionHead, refresh_claimed: bool },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.StaleAttemptBinding } },
     .effect = .schedules_retry,
 });
@@ -544,6 +544,7 @@ pub const SettleFailure = struct {
                     .code = code,
                     .attempt_ordinal = binding.attempt_ordinal,
                     .session = session,
+                    .refresh_claimed = row.refresh_claimed and t.settling().keepsRefreshClaim(),
                 });
             },
             .resolves => |resolved| {
