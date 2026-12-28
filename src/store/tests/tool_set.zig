@@ -1490,6 +1490,31 @@ fn declareAppTools(configuration: *wire_request.Configuration, bytes: []const u8
     configuration.app_tools = .{ .state = .value, .borrowed = bytes.ptr, .length = bytes.len, .digest = protocol.contentDigest(bytes) };
 }
 
+test "a lane root whose tools are exactly its declared app tools saves them as one set" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
+            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
+            const declared = "[{\"name\":\"ask\",\"description\":\"Ask.\",\"input_schema\":{\"type\":\"object\"}},{\"name\":\"tell\",\"description\":\"Tell.\",\"input_schema\":{\"type\":\"object\"}}]";
+            for ([_][]const u8{ "app-only", "app-only-again" }) |key| {
+                var create = try store_testing.completeConfiguration(key, "", workspace, "model-a");
+                create.configuration.tools = try .of(&.{ "ask", "tell" });
+                declareAppTools(&create.configuration, declared);
+                const reply = try storage.configure(&create, .{});
+                try std.testing.expect(reply == .accepted);
+                const root = reply.accepted.session.slice();
+                try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, store_testing.head_settings ++ "SELECT count(*) FROM head_settings session WHERE session_ref=?1 AND app_tool_set_id=tool_set_id", .{root}));
+            }
+            try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT count(*) FROM tool_set_member member JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id WHERE tool.owner='app'", .{}));
+        }
+    }.run);
+}
+
 test "SH-144 a lane root saves its app tools as one set; replacing, clearing and a child's refusal hold on both engines" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
