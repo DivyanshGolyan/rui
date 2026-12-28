@@ -12,7 +12,6 @@ const tool_result = @import("tool_result.zig");
 pub const HostedActions = struct {
     mcp: server_mcp.Calls = .{},
     mcp_tools: McpToolCalls = .{},
-    images: server_read_image.Calls = .{},
     watches: server_github_pr_watch.Calls = .{},
 
     const kinds = std.enums.values(std.meta.FieldEnum(HostedActions));
@@ -42,7 +41,6 @@ pub const HostedActions = struct {
             switch (kind) {
                 .mcp => self.mcp.shutdown(results),
                 .mcp_tools => _ = self.mcp_tools.service(true),
-                .images => self.images.shutdown(results),
                 .watches => self.watches.shutdown(results),
             }
         }
@@ -54,14 +52,12 @@ test "every kind keeps the Host busy" {
     try std.testing.expect(!hosted.any());
     var call: std.meta.Child(@TypeOf(hosted.mcp.entries.items)) = undefined;
     var job: std.meta.Child(std.meta.Child(@TypeOf(hosted.mcp_tools.first))) = undefined;
-    var image: [1]std.meta.Child(@TypeOf(hosted.images.tracked.entries.items)) = undefined;
     var watch: [1]std.meta.Child(@TypeOf(hosted.watches.tracked.entries.items)) = undefined;
     for (std.enums.values(std.meta.FieldEnum(HostedActions))) |kind| {
         hosted = .{};
         switch (kind) {
             .mcp => hosted.mcp.entries.items = (&call)[0..1],
             .mcp_tools => hosted.mcp_tools.first = &job,
-            .images => hosted.images.tracked.entries.items = &image,
             .watches => hosted.watches.tracked.entries.items = &watch,
         }
         try std.testing.expect(hosted.any());
@@ -117,7 +113,7 @@ const Preparing = struct {
                 const parsed = @import("timer_arguments.zig").parse(bytes) orelse return error.CorruptStore;
                 try server_timer.launchTimer(timer, results.io, input, parsed, prep.ticket);
             },
-            .read_image => |image| return server_read_image.startLocal(results, image, input, bytes, prep.ticket),
+            .read_image => |image| return server_read_image.startLocal(results, image, input.imageRead(), bytes, prep.ticket),
             .github_pr_watch => |active| return active.startLocal(results, watches, input, bytes, prep.ticket),
         }
         return null;
@@ -233,7 +229,8 @@ pub const Local = struct {
         const active = allocator.create(Active) catch return;
         defer if (!started) allocator.destroy(active);
         active.* = switch (kind) {
-            .read_image, .github_pr_watch => .{ .store = parts.store },
+            .read_image => .{},
+            .github_pr_watch => .{ .store = parts.store },
             .timer => .{ .attempt = undefined, .sender = undefined, .message = undefined },
             else => unreachable,
         };
@@ -860,4 +857,266 @@ fn timerAdmissionFailure(engine: *const store.testing.Case) !void {
     home.probes.arm(.attempt_before_commit);
     try std.testing.expectError(error.InjectedAttemptCommitFailure, home.admitTimer(std.testing.allocator));
     try home.expectReleased();
+}
+
+const ImageTest = struct {
+    const io = std.testing.io;
+    const png = @embedFile("codecs/fixtures/image-input/pixel.png");
+    const multi_png = @embedFile("codecs/fixtures/image-input/pixel-multi-window.png");
+    const media = @import("input_media.zig");
+    const window = @import("InputCapture.zig").window_bytes;
+
+    fn open(home: *TestHome, engine: *const store.testing.Case, bytes: ?[]const u8) !void {
+        if (!@import("os/read_image_file.zig").available) return error.SkipZigTest;
+        try home.open(engine, "read_image", "{\"path\":\"image.png\"}");
+        errdefer home.close();
+        if (bytes) |data| try home.tmp.dir.writeFile(io, .{ .sub_path = "image.png", .data = data });
+    }
+
+    fn launch(home: *TestHome, allocator: std.mem.Allocator) !*Image {
+        home.unit.attach(home.wake.sender());
+        defer home.detach();
+        try home.admit(std.testing.allocator);
+        var output = home.results();
+        output.allocator = allocator;
+        while (!home.unit.idle() or try home.local.start(&home.unit, home.parts(), output, .now(io, .awake))) {
+            const completed = try home.finish(output);
+            if (completed != .hosted_check) continue;
+            const call: *Call = @fieldParentPtr("node", home.local.calls.first.?);
+            if (call.state == .launch) continue;
+            try std.testing.expect(home.local.contains(home.selected.action_id));
+            const image = call.runner.read_image;
+            try std.testing.expectError(error.DispatchPermitConsumed, home.custody.consumeLaunchAuthority(image.attempt.token, .{ .action = image.attempt.binding }, .now(io, .awake), null));
+            return image;
+        }
+        return error.MissingImageLaunch;
+    }
+
+    fn expectReleased(home: *TestHome, baseline: u64) !void {
+        try home.expectReleased();
+        try std.testing.expectEqual(baseline, home.used.load(.acquire));
+        try std.testing.expectEqual(0, home.queue.occupied());
+    }
+
+    fn expectSaved(home: *TestHome, code: []const u8, text: ?[]const u8) !void {
+        try home.expectResolution(code);
+        if (text) |expected| {
+            var read: TestHome.Read = undefined;
+            try home.read(0, &read);
+            try std.testing.expect(read.status == .resolved and !read.status.resolved.window.more);
+            try std.testing.expectEqualStrings(expected, read.status.resolved.window.text.slice());
+        }
+        try std.testing.expectEqual(1, try store.testing.queryU64(&home.storage, "SELECT attempt_ordinal FROM action_operation WHERE action_id=?1", .{home.selected.action_id}));
+        try std.testing.expect(try home.storage.nextCoreWork(.fromFree(1, true)) == null);
+    }
+
+    fn snapshots(engine: *const store.testing.Case) !void {
+        const Case = enum { snapshot, background, gif, webp };
+        for (std.enums.values(Case)) |case| {
+            const bytes: []const u8 = switch (case) {
+                .gif => media.gif_fixture,
+                .webp => media.webp_fixture,
+                else => png,
+            };
+            var home: TestHome = undefined;
+            try open(&home, engine, bytes);
+            defer home.close();
+            _ = try launch(&home, std.testing.allocator);
+            if (case == .snapshot) {
+                try home.tmp.dir.rename("image.png", home.tmp.dir, "original.png", io);
+                try home.tmp.dir.writeFile(io, .{ .sub_path = "image.png", .data = "replacement" });
+            }
+            if (case == .background) try home.background();
+            try std.testing.expect(try home.advance(0) == null);
+            try expectReleased(&home, 0);
+            try expectSaved(&home, "succeeded", null);
+            const part = try home.storage.openPublicPart(home.session.slice(), .{ .action = home.selected.action_id }, 0, 0);
+            try std.testing.expectEqual(bytes.len, part.reference.length);
+            var reader: store.ContentReader = undefined;
+            reader.open(part);
+            defer reader.close();
+            var saved: [@max(png.len, media.gif_fixture.len, media.webp_fixture.len)]u8 = undefined;
+            try std.testing.expectEqualSlices(u8, bytes, saved[0..try reader.read(0, &saved)]);
+        }
+    }
+
+    const read_fault = blk: {
+        var vtable = io.vtable.*;
+        vtable.fileReadPositional = struct {
+            fn read(context: ?*anyopaque, _: std.Io.File, _: []const []u8, _: u64) std.Io.File.ReadPositionalError!usize {
+                const attempted: *bool = @ptrCast(context.?);
+                attempted.* = true;
+                return error.InputOutput;
+            }
+        }.read;
+        break :blk vtable;
+    };
+
+    fn failures(engine: *const store.testing.Case) !void {
+        const Case = enum { missing, empty, oversized, invalid, animated, source_io };
+        for (std.enums.values(Case)) |case| {
+            var home: TestHome = undefined;
+            try open(&home, engine, switch (case) {
+                .missing => null,
+                .empty => "",
+                .invalid => "not an image",
+                .animated => media.animated_webp,
+                else => png,
+            });
+            defer home.close();
+            if (case == .oversized) {
+                const file = try home.tmp.dir.openFile(io, "image.png", .{ .mode = .read_write });
+                defer file.close(io);
+                try file.setLength(io, (media.Limits{}).max_bytes + 1);
+            }
+            var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = 0 });
+            const image = try launch(&home, switch (case) {
+                .missing, .empty, .oversized => failing.allocator(),
+                else => std.testing.allocator,
+            });
+            try std.testing.expect(!failing.has_induced_failure);
+            var attempted = false;
+            if (case == .source_io) image.file_source.io = .{ .userdata = &attempted, .vtable = &read_fault };
+            try std.testing.expect(try home.advance(0) == null);
+            try std.testing.expectEqual(case == .source_io, attempted);
+            try std.testing.expect(home.lifecycle.launchAllowed());
+            try expectReleased(&home, 0);
+            try expectSaved(&home, "failed", switch (case) {
+                .empty => "Image read failed: TruncatedImage.",
+                .oversized => "Image read failed: ImageResourceLimit.",
+                .animated => "Image read failed: animated images are not supported.",
+                .source_io => "Image read failed: InputOutput.",
+                else => null,
+            });
+        }
+    }
+
+    fn stoppedOrFull(engine: *const store.testing.Case) !void {
+        const Case = enum { stop, stop_between_reads, payload_capacity, index_capacity };
+        for (std.enums.values(Case)) |case| {
+            var home: TestHome = undefined;
+            const multiple = case == .payload_capacity or case == .stop_between_reads;
+            try open(&home, engine, if (multiple) multi_png else png);
+            defer home.close();
+            const baseline = 17;
+            home.used.store(baseline, .release);
+            home.queue.budget.limit = baseline + switch (case) {
+                .payload_capacity => window + 1,
+                .index_capacity => png.len + @import("input_parts.zig").Record.byte_length - 1,
+                else => multi_png.len + @import("input_parts.zig").Record.byte_length,
+            };
+            const image = try launch(&home, std.testing.allocator);
+            if (multiple) {
+                home.unit.attach(home.wake.sender());
+                defer home.detach();
+                try std.testing.expect(try home.local.start(&home.unit, home.parts(), home.results(), .now(io, .awake)));
+                try std.testing.expect(home.unit.idle() and home.local.contains(home.selected.action_id));
+                try std.testing.expectEqual(window, image.file_source.offset);
+                try std.testing.expectEqual(baseline + window, home.used.load(.acquire));
+            }
+            var attempted = false;
+            const stopped = case == .stop or case == .stop_between_reads;
+            if (stopped) {
+                var stop = try store.testingCompleteSessionStop("image-stop", home.session.slice());
+                try std.testing.expect(home.storage.stopSession(&stop, .{}) == .accepted);
+                image.file_source.io = .{ .userdata = &attempted, .vtable = &read_fault };
+            }
+            try std.testing.expect(try home.advance(0) == null);
+            try std.testing.expect(!attempted);
+            try expectReleased(&home, baseline);
+            try std.testing.expect(home.lifecycle.launchAllowed() and !home.storage.isFenced());
+            if (stopped) {
+                try expectSaved(&home, "cancelled", null);
+            } else {
+                try expectSaved(&home, "storage_failed", @import("result_fault.zig").storage_failed_text);
+                try std.testing.expect(!try home.storage.recoverOneUncertainAction(.empty()));
+            }
+        }
+    }
+
+    fn recovery(engine: *const store.testing.Case) !void {
+        const Case = enum { result_allocation, capture, seal, publication, shutdown };
+        for (std.enums.values(Case)) |case| {
+            var home: TestHome = undefined;
+            try open(&home, engine, png);
+            defer home.tmp.cleanup();
+            {
+                defer home.closeStore();
+                var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = 0 });
+                const image = try launch(&home, if (case == .result_allocation) failing.allocator() else std.testing.allocator);
+                var vtable = io.vtable.*;
+                switch (case) {
+                    .result_allocation => try std.testing.expect(failing.has_induced_failure),
+                    .capture => {
+                        vtable.fileWritePositional = struct {
+                            fn write(_: ?*anyopaque, _: std.Io.File, _: []const u8, _: []const []const u8, _: usize, _: u64) std.Io.File.WritePositionalError!usize {
+                                return error.InputOutput;
+                            }
+                        }.write;
+                        image.result.?.capture.?.io.vtable = &vtable;
+                    },
+                    .seal => {
+                        vtable.fileLength = struct {
+                            fn length(_: ?*anyopaque, _: std.Io.File) std.Io.File.LengthError!u64 {
+                                return 0;
+                            }
+                        }.length;
+                        image.result.?.capture.?.io.vtable = &vtable;
+                    },
+                    .publication => home.probes.arm(.result_before_commit),
+                    .shutdown => {},
+                }
+                if (case == .publication) {
+                    try std.testing.expectError(error.InjectedCommitFailure, home.advance(0));
+                    try std.testing.expect(home.storage.isFenced());
+                    try expectReleased(&home, 0);
+                } else if (case != .shutdown) {
+                    try std.testing.expectError(error.StoreFenced, home.advance(0));
+                }
+                if (case != .shutdown) try std.testing.expect(!home.lifecycle.launchAllowed());
+                home.shutdown();
+                try expectReleased(&home, 0);
+                try home.tmp.dir.deleteFile(io, "image.png");
+            }
+            try store.testing.testingStoreLanes(engine, &home.storage, &home.tmp, io);
+            defer home.storage.close() catch unreachable;
+            var read: TestHome.Read = undefined;
+            try home.read(0, &read);
+            try std.testing.expectEqual(.attempted, read.status.pending);
+            try std.testing.expect(try home.storage.recoverOneUncertainAction(.empty()));
+            try expectSaved(&home, "indeterminate", null);
+        }
+    }
+};
+
+test "read_image saves the opened still image in the foreground and background" {
+    try ImageTest.snapshots(&.{ .engine = .sqlite });
+}
+
+test "read_image on MySQL saves the opened still image in the foreground and background" {
+    try onMysql(ImageTest.snapshots);
+}
+
+test "read_image checks size before result allocation and explains unusable images" {
+    try ImageTest.failures(&.{ .engine = .sqlite });
+}
+
+test "read_image on MySQL checks size before result allocation and explains unusable images" {
+    try onMysql(ImageTest.failures);
+}
+
+test "read_image releases scratch and custody on stop between reads or payload and index exhaustion" {
+    try ImageTest.stoppedOrFull(&.{ .engine = .sqlite });
+}
+
+test "read_image on MySQL releases scratch and custody on stop between reads or payload and index exhaustion" {
+    try onMysql(ImageTest.stoppedOrFull);
+}
+
+test "read_image recovers an unfinished attempt without reopening the source after a fence or shutdown" {
+    try ImageTest.recovery(&.{ .engine = .sqlite });
+}
+
+test "read_image on MySQL recovers an unfinished attempt without reopening the source after a fence or shutdown" {
+    try onMysql(ImageTest.recovery);
 }
