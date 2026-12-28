@@ -1197,6 +1197,14 @@ pub fn renderTestingEntry(view: *TestingPage, entry: HistoricalEntry, buffer: []
         return out.buffered();
     }
     if (entry.kind != .provider_output) {
+        if (entry.input) |input| {
+            try view.page.openMessage(input);
+            while (try view.nextMessagePart()) |part| {
+                try out.print("|{s}=", .{@tagName(part.kind)});
+                try readTestingContent(view, part.content, &out);
+            }
+            return out.buffered();
+        }
         try readTestingContent(view, entry.content.?, &out);
         return out.buffered();
     }
@@ -1233,7 +1241,7 @@ pub fn renderTestingRequest(storage: *Store, binding: AttemptBinding, buffer: []
     var out = std.Io.Writer.fixed(buffer);
     try readTestingContent(&view, settings.baseline_instructions, &out);
     var cursor: TestingHistoryCursor = .{};
-    var entry_buffer: [512]u8 = undefined;
+    var entry_buffer: [2048]u8 = undefined;
     while (try cursor.next(&view)) |entry| {
         try out.writeByte(';');
         if (entry.kind != .tool_results) {

@@ -1379,3 +1379,201 @@ const ActionInput = @import("action.zig").ActionExecutionInput;
 fn settleText(storage: *Store, tmp: *std.testing.TmpDir, binding: AttemptBinding) !void {
     return fixtures.settleMessagesForTesting(storage, tmp, binding, 1, false, null);
 }
+
+fn testingCall(comptime id: []const u8, comptime name: []const u8) fixtures.TestingCall {
+    return .{
+        .item_id = id,
+        .name = name,
+        .encoded_call_id = id,
+        .decoded_call_id = id,
+        .encoded_arguments = "{\\\"description\\\":\\\"" ++ id ++ "\\\",\\\"cmd\\\":\\\"true\\\"}",
+        .decoded_arguments = "{\"description\":\"" ++ id ++ "\",\"cmd\":\"true\"}",
+    };
+}
+
+/// `request` with every Action id masked, as two Sessions' ids differ.
+fn masked(arena: std.mem.Allocator, request: []const u8) ![]const u8 {
+    const mark = "\"action\":\"";
+    var out: std.ArrayList(u8) = .empty;
+    var rest = request;
+    while (std.mem.indexOf(u8, rest, mark)) |at| {
+        try out.appendSlice(arena, rest[0 .. at + mark.len]);
+        rest = std.mem.trimStart(u8, rest[at + mark.len ..], "0123456789");
+    }
+    try out.appendSlice(arena, rest);
+    return out.items;
+}
+
+const rich_openings = [_][]const []const u8{ &.{"first"}, &.{ "second", "third" }, &.{"fourth"}, &.{"fifth"} };
+const first_bound: @import("skills.zig").Bound = .{
+    .skills = &.{.{ .name = "demo", .bytes = "demo body" }},
+    .agents_md = &.{.{ .directory = "/repo", .text = "root instructions" }},
+};
+
+/// Sends one of the source's openings again, with what each message carried.
+fn sendOpening(storage: *Store, tmp: *std.testing.TmpDir, session: []const u8, key: []const u8, opening: usize) !void {
+    for (rich_openings[opening]) |text| {
+        var key_buffer: [64]u8 = undefined;
+        const own = try std.fmt.bufPrint(&key_buffer, "{s}-{s}", .{ key, text });
+        if (opening == 0) {
+            try store_testing.submitTestMessageBound(storage, tmp, own, own, session, text, first_bound);
+        } else if (std.mem.eql(u8, text, "third")) {
+            try store_testing.submitTestMessageParts(storage, tmp, own, session, &.{
+                .{ .bytes = text, .kind = .text },
+                .{ .bytes = @embedFile("../../testing/fixtures/input-baseline.jpg"), .kind = .{ .image = .{ .assertion = .jpeg } } },
+            });
+        } else try store_testing.submitTestMessage(storage, tmp, own, own, session, text);
+    }
+}
+
+fn admit(storage: *Store, session: []const u8) !AttemptBinding {
+    const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+    try std.testing.expectEqualStrings(session, &binding.session);
+    return binding;
+}
+
+fn renderCopy(arena: std.mem.Allocator, storage: *Store, binding: AttemptBinding) ![]const u8 {
+    const buffer = try arena.alloc(u8, 256 * 1024);
+    return fixtures.renderTestingRequest(storage, binding, buffer);
+}
+
+fn personMessage(storage: *Store, session: []const u8, nth: u64) !u64 {
+    return store_testing.queryU64(storage, "SELECT session_position FROM conversation_entry WHERE session_ref=?1 AND entry_kind=1 AND source_kind NOT IN (3,4) ORDER BY session_position LIMIT 1 OFFSET ?2", .{ session, nth });
+}
+
+fn deleteSession(storage: *Store, session: []const u8) !void {
+    inline for (.{
+        "DELETE FROM action_value WHERE action_id IN (SELECT action_id FROM action_operation WHERE session_ref=?1)",
+        "DELETE FROM model_output_page WHERE operation_id IN (SELECT operation_id FROM model_call WHERE session_ref=?1)",
+        "DELETE FROM conversation_entry WHERE session_ref=?1",
+        "DELETE FROM context_capture WHERE session_ref=?1",
+        "DELETE FROM action_operation WHERE session_ref=?1",
+        "DELETE FROM model_output_item WHERE session_ref=?1",
+        "DELETE FROM model_call WHERE session_ref=?1",
+        "DELETE FROM turn WHERE session_ref=?1",
+        "DELETE FROM admission WHERE session_ref=?1",
+        "DELETE FROM session_revision WHERE session_ref=?1",
+        "DELETE FROM command WHERE target=?1",
+        "DELETE FROM session_state WHERE session_ref=?1",
+        "DELETE FROM session WHERE session_ref=?1",
+    }) |sql| try store_testing.handDelete(storage, sql, .{session});
+}
+
+test "a fork of a long chat is given what the source was given, and stands without the source" {
+    const Case = struct {
+        fn run(engine: *store_testing.Case) !void {
+            for ([_]u32{ 3, window_positions }) |window| try forks(engine, window);
+        }
+
+        fn forks(engine: *store_testing.Case, window: u32) !void {
+            errdefer std.debug.print("window {d}\n", .{window});
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(engine, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena_state.deinit();
+            const arena = arena_state.allocator();
+            const created = try fixtures.configureTestSessionWithMode(&storage, "rich-config", "bypass");
+            const source = created.slice();
+            var sent: [rich_openings.len][]const u8 = undefined;
+
+            try sendOpening(&storage, &tmp, source, "source", 0);
+            const first = try admit(&storage, source);
+            sent[0] = try renderCopy(arena, &storage, first);
+            try store_testing.settleItemsForTesting(&storage, &tmp, first, &.{
+                "{\"type\":\"reasoning\",\"id\":\"r1\",\"summary\":[],\"encrypted_content\":\"private\"}",
+                "{\"type\":\"message\",\"id\":\"a1\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"one\"}]}",
+            }, "one");
+
+            try sendOpening(&storage, &tmp, source, "source", 1);
+            const second = try admit(&storage, source);
+            sent[1] = try renderCopy(arena, &storage, second);
+            try fixtures.settleCallsForTesting(&storage, &tmp, second, "rich-calls", &.{
+                testingCall("foreground", "bash"),
+                testingCall("running", "bash"),
+                testingCall("finishing", "bash"),
+                testingCall("rejected", "no_such_tool"),
+            });
+            var after: [64 * 1024]u8 = undefined;
+            {
+                // Waiting for its Actions, the source forks with that call stopped.
+                const fork = try forkWhole(&storage, source, null, window);
+                try store_testing.submitTestMessage(&storage, &tmp, "waiting-fork", "waiting-fork", &fork, "after");
+                const binding = try admit(&storage, &fork);
+                try std.testing.expectEqualStrings(try std.fmt.allocPrint(arena, "{s};after", .{sent[1]}), try fixtures.renderTestingRequest(&storage, binding, &after));
+                try settleText(&storage, &tmp, binding);
+            }
+
+            var inputs: [3]ActionInput = undefined;
+            var actions: [3]@import("action.zig").ActionAttemptBinding = undefined;
+            for (&actions, &inputs) |*action, *input|
+                action.* = (try storage.admitNextBash(.fromFree(3, true), 30_000, .{}, input)).?.permit.binding;
+            for ([_]usize{ 1, 2 }) |at| {
+                var command: @import("../../command_input.zig").ActionBackgroundCommand = .{ .action_id = actions[at].action_id };
+                try command.session.set(source);
+                try command.key.set(if (at == 1) "background-running" else "background-finishing");
+                try std.testing.expect(storage.backgroundAction(.{ .command = &command }, .{}) == .accepted);
+            }
+            _ = try storage.settleActionAttempt(actions[0], .succeeded, "foreground done", .{});
+            try std.testing.expect((try storage.publishActionValueFrom(actions[2].session, inputs[2].sender_handle.slice(), "kept", "published by finishing", .{})) == .accepted);
+            const continuation = try admit(&storage, source);
+            try settleText(&storage, &tmp, continuation);
+            _ = try storage.settleActionAttempt(actions[2], .succeeded, "finishing done", .{});
+            try settleText(&storage, &tmp, try admit(&storage, source));
+
+            try sendOpening(&storage, &tmp, source, "source", 2);
+            const fourth = try admit(&storage, source);
+            sent[2] = try renderCopy(arena, &storage, fourth);
+            try storage.settleModelAttemptFailure(fourth, .{ .uncorrelated = "provider_context_overflow" }, .context_overflow, .{});
+            try store_testing.settleCompactionForTesting(&storage, &tmp, try admit(&storage, source), &.{.compaction});
+            try settleText(&storage, &tmp, try admit(&storage, source));
+
+            try sendOpening(&storage, &tmp, source, "source", 3);
+            const fifth = try admit(&storage, source);
+            sent[3] = try renderCopy(arena, &storage, fifth);
+
+            var receipt_bytes: action_receipt.Bytes = undefined;
+            const receipt = action_receipt.format(actions[1].action_id, &receipt_bytes);
+            var last: AttemptBinding = undefined;
+            var last_fork: change_ring.Id = undefined;
+            var message: u64 = 0;
+            for (rich_openings, 0..) |texts, opening| {
+                for (texts) |_| {
+                    errdefer std.debug.print("message {d}\n", .{message});
+                    const fork = try forkWhole(&storage, source, try personMessage(&storage, source, message), window);
+                    var key: [32]u8 = undefined;
+                    try sendOpening(&storage, &tmp, &fork, try std.fmt.bufPrint(&key, "fork{d}-{d}", .{ message, window }), opening);
+                    last = try admit(&storage, &fork);
+                    last_fork = fork;
+                    // The Action still running at the cut has its lost result where its receipt stood.
+                    const expected = try std.mem.replaceOwned(u8, arena, sent[opening], receipt, lost_result);
+                    try std.testing.expectEqualStrings(try masked(arena, expected), try masked(arena, try renderCopy(arena, &storage, last)));
+                    message += 1;
+                    if (message < 5) try settleText(&storage, &tmp, last);
+                }
+            }
+            try expectChecks(&storage);
+            try settleText(&storage, &tmp, last);
+
+            // A fork cannot hold a value of the Action it shows as settled with its result lost.
+            try std.testing.expect((try storage.publishActionValueFrom(actions[1].session, inputs[1].sender_handle.slice(), "late", "published while running", .{})) == .accepted);
+            try settleText(&storage, &tmp, fifth);
+            try settleText(&storage, &tmp, try admit(&storage, source));
+            try std.testing.expectEqual(Refusal.running_action_value, (try storage.openFork(std.testing.io, source, null, .{})).refused);
+            try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_value v JOIN action_operation a ON a.action_id=v.action_id WHERE a.session_ref=?1", .{source}));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_value v JOIN action_operation a ON a.action_id=v.action_id WHERE a.session_ref=?1", .{@as([]const u8, &last_fork)}));
+
+            const again = try forkWhole(&storage, &last_fork, null, window);
+            try store_testing.submitTestMessage(&storage, &tmp, "again", "again", &again, "later");
+            const again_call = try admit(&storage, &again);
+            const stands = try renderCopy(arena, &storage, again_call);
+            try std.testing.expect(std.mem.endsWith(u8, stands, ";later"));
+            try deleteSession(&storage, source);
+            try deleteSession(&storage, &last_fork);
+            try std.testing.expectEqualStrings(stands, try renderCopy(arena, &storage, again_call));
+        }
+    };
+    try store_testing.forEachEngine(Case.run);
+}
