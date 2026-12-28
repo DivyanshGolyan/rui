@@ -5135,6 +5135,10 @@ pub fn restoreTarget(state: *const State) ?Reference {
     return if (archiveBlock(state, row.reference, row.archive_state, false) == null) row.reference else null;
 }
 
+pub fn showsBottom(state: *const State) bool {
+    return showsActions(state) or state.upgrade.relaunch_held != null;
+}
+
 pub fn showsActions(state: *const State) bool {
     return state.showsMarks() or restoreTarget(state) != null;
 }

@@ -491,10 +491,6 @@ pub fn windowGuidance(f: Facts, cleanup_retained: bool, path_selected: bool) boo
     };
 }
 
-pub fn leavesHost(f: Facts) bool {
-    return activation.selectedGuides(hostsOf(f).own);
-}
-
 pub fn run(f: Facts, stopping: bool, finished: bool, phase: Phase) status.Run {
     if (finished) return .{ .ended = .{ .how = ending(f, stopping), .outcome = outcome(f) } };
     if (stopping) return .cancelling;
@@ -577,7 +573,7 @@ test "SH-75 a run's ending outcome exit and relaunch follow its facts" {
         try std.testing.expectEqual(warning[1], exit(f));
         f.hosts = .{ .ok = tally.finish(.other) };
         try std.testing.expect(windowGuidance(f, false, true));
-        try std.testing.expect(!leavesHost(f));
+        try std.testing.expect(!hostsOf(f).leavesOwn());
         try std.testing.expectEqual(Exit.restart_failed, exit(f));
     };
     const cases = [_]struct { Selection, status.Refusal }{

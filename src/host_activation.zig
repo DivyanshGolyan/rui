@@ -561,7 +561,7 @@ pub fn guides(outcome: Outcome) bool {
     };
 }
 
-pub fn selectedGuides(selected: Selected) bool {
+fn selectedGuides(selected: Selected) bool {
     return switch (selected) {
         .outcome => |outcome| guides(outcome),
         .failed => true,
@@ -632,6 +632,10 @@ pub const Summary = struct {
     counts: Counts,
     guidance: GuidanceScope,
     own: Selected,
+
+    pub fn leavesOwn(self: Summary) bool {
+        return selectedGuides(self.own);
+    }
 };
 
 pub const Tally = struct {

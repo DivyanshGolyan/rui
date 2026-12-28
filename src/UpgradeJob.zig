@@ -218,7 +218,8 @@ pub fn hasWindowGuidance(self: *const Self) bool {
 }
 
 pub fn leavesHost(self: *const Self) bool {
-    return upgrade_run.leavesHost(self.facts());
+    const result = &(self.result orelse return false);
+    return result.hosts.summary(result.store).leavesOwn();
 }
 
 fn writeReport(self: *const Self, writer: *std.Io.Writer) !void {

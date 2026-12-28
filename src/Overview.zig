@@ -1902,7 +1902,7 @@ fn drawPart(self: *Self, ctx: vxfw.DrawContext, part: AppScreen.Overview.Part) s
         .caps = self.caps,
         .edge = card,
     });
-    self.app_screen.input = if (part == .whole or view.showsActions(&self.state) or self.state.upgradeFacts().relaunch_held != null) self.bottomWidget() else self.app_settings_line.widget();
+    self.app_screen.input = if (part == .whole or view.showsBottom(&self.state)) self.bottomWidget() else self.app_settings_line.widget();
     self.app_header.caps = self.caps;
     self.app_new_session.present(self.caps, card, scene.search_lit, !scene.chat_in_front);
     const header = try ctx.arena.create(vxfw.BoundedColumn);
