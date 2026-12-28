@@ -242,7 +242,6 @@ pub const Home = struct {
     key: @typeInfo(@TypeOf(Server.taskKey)).@"fn".return_type.? = undefined,
     discovery: ?*Discovery = null,
     task: ?*server_mcp_tasks.Held = null,
-    resolution: action_attempt.Resolution = undefined,
 
     pub fn register(h: *Home, discovery: *Discovery) void {
         if (discovery.register(&h.calls.tasks)) h.discovery = discovery;
@@ -401,13 +400,10 @@ pub const Home = struct {
         }
         return h.answerResult(u, parts, results, binding, active.profile, answer);
     }
-    pub fn settle(h: *Home, resolution: action_attempt.Resolution) void {
-        h.resolution = resolution;
-    }
     fn answerResult(h: *Home, u: *store.LaneUnit, parts: action_attempt.Parts, results: tool_result.Results, binding: store.ActionAttemptBinding, profile: @import("tool_record.zig").Profile, answer: result_text.Ended) !void {
         h.result = try results.create(binding.action_id, profile);
-        server_mcp_result.materialize(h, h.result.?, answer);
-        try h.deliver(u, parts, binding, h.resolution);
+        const resolution = server_mcp_result.materialize(h.result.?, answer);
+        try h.deliver(u, parts, binding, resolution);
     }
     fn deliver(h: *Home, u: *store.LaneUnit, parts: action_attempt.Parts, binding: store.ActionAttemptBinding, resolution: action_attempt.Resolution) !void {
         try resolution.submit(u, parts, binding, if (h.current) |active| active.attempt.token else null);
@@ -1107,14 +1103,14 @@ test "MCP ordinary custody covers preparation failure init failure stop shutdown
                     const call = try drive.admit();
                     _ = try drive.wait(.hosted_check);
                     try poll.waitUntil(host.io, poll.after(host.io, .fromSeconds(5)), drive, struct {
-                        fn launched(d: TestDrive) !bool {
+                        fn requestSent(d: TestDrive) !bool {
                             if (try d.next()) |done| {
                                 try d.finish(done);
                                 return error.UnexpectedResponse;
                             }
                             return d.unit.idle() and d.home.calls.entries.getLast().running.?.channel.http.requestSent();
                         }
-                    }.launched);
+                    }.requestSent);
                     try std.testing.expect(home.calls.contains(call.action_id));
                 }
                 try std.testing.expectEqual(credits, try home.calls.checkCustody(parts.custody));

@@ -1,4 +1,5 @@
 const std = @import("std");
+const Resolution = @import("action_attempt.zig").Resolution;
 const store = @import("store.zig");
 const tool_result = @import("tool_result.zig");
 const result_fault = @import("result_fault.zig");
@@ -125,13 +126,9 @@ test "Action diagnostics distinguish unsent MCP calls from lost replies" {
     }
 }
 
-pub fn materialize(settler: anytype, result: *tool_result.Result, ended: result_text.Ended) void {
-    const rendered = renderResult(result, ended);
-    const code = switch (rendered) {
-        .failed => |failure| {
-            settleFailure(settler, failure, false, outcomeEvidence(ended.ended, result_text.classify(ended.ended)));
-            return;
-        },
+pub fn materialize(result: *tool_result.Result, ended: result_text.Ended) Resolution {
+    const code = switch (renderResult(result, ended)) {
+        .failed => |failure| return failureResolution(failure, false, outcomeEvidence(ended.ended, result_text.classify(ended.ended))),
         .code => |code| code,
     };
     const resolution: store.ActionResolutionCode = switch (code) {
@@ -142,32 +139,19 @@ pub fn materialize(settler: anytype, result: *tool_result.Result, ended: result_
         .cancelled => .cancelled,
     };
     const evidence = outcomeEvidence(ended.ended, code);
-    const finished = result.finish();
-    switch (finished) {
-        .failed => |failed| settleFailure(settler, failed.failure, failed.seal, evidence),
-        .value => |value| _ = settler.settle(.{ .result = .{ .code = resolution, .value = value, .retained = result, .evidence = evidence } }),
-    }
+    return switch (result.finish()) {
+        .failed => |failed| failureResolution(failed.failure, failed.seal, evidence),
+        .value => |value| .{ .result = .{ .code = resolution, .value = value, .retained = result, .evidence = evidence } },
+    };
 }
 
-fn settleFailure(settler: anytype, failure: result_fault.Failure, seal: bool, evidence: @import("diagnostic.zig").Evidence) void {
-    if (seal) {
-        _ = settler.settle(.{ .fence = .{ .phase = "MCP image sealing", .fault = failure } });
-    } else if (result_fault.classify(failure) == .storage_full) {
-        _ = settler.settle(@import("action_attempt.zig").Resolution.storageFull(evidence.primary.effect));
-    } else {
-        _ = settler.settle(.{ .fence = .{ .phase = "MCP result capture", .fault = failure } });
-    }
+fn failureResolution(failure: result_fault.Failure, seal: bool, evidence: @import("diagnostic.zig").Evidence) Resolution {
+    if (seal) return .{ .fence = .{ .phase = "MCP image sealing", .fault = failure } };
+    if (result_fault.classify(failure) == .storage_full) return Resolution.storageFull(evidence.primary.effect);
+    return .{ .fence = .{ .phase = "MCP result capture", .fault = failure } };
 }
 
 test "MCP capture exhaustion preserves the observed execution effect" {
-    const Resolution = @import("action_attempt.zig").Resolution;
-    const Sink = struct {
-        resolution: Resolution = undefined,
-
-        fn settle(self: *@This(), resolution: Resolution) void {
-            self.resolution = resolution;
-        }
-    };
     const Case = struct { ending: result_text.Ending, effect: @import("diagnostic.zig").Effect };
     for ([_]Case{
         .{ .ending = .{ .not_sent = error.ConnectFailed }, .effect = .excluded },
@@ -177,10 +161,9 @@ test "MCP capture exhaustion preserves the observed execution effect" {
         .{ .ending = .{ .outcome = .{ .refused = .{ .status = 503, .body = "" } } }, .effect = .possible },
         .{ .ending = .{ .outcome = .{ .result = .{ .content = "[]", .structured = null, .is_error = false } } }, .effect = .answered },
     }) |case| {
-        var sink: Sink = .{};
-        settleFailure(&sink, .{ .capture = error.ScratchCapacityExceeded }, false, outcomeEvidence(case.ending, result_text.classify(case.ending)));
-        try std.testing.expectEqual(.storage_failed, sink.resolution.text.code);
-        const evidence = sink.resolution.text.evidence.?;
+        const resolution = failureResolution(.{ .capture = error.ScratchCapacityExceeded }, false, outcomeEvidence(case.ending, result_text.classify(case.ending)));
+        try std.testing.expectEqual(.storage_failed, resolution.text.code);
+        const evidence = resolution.text.evidence.?;
         try std.testing.expectEqual(case.effect, evidence.primary.effect);
         try std.testing.expectEqual(.capacity, evidence.primary.cause.storage);
         try std.testing.expectEqual(.failed, evidence.capture);
