@@ -78,6 +78,7 @@ pub const EntryPoint = enum {
     openImportedHead,
     resolveImportedCall,
     sealHistoryImport,
+    forkCut,
     claimAppCall,
     cutOffAppCall,
     expireAppCall,

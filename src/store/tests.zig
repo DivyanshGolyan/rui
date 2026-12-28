@@ -114,6 +114,7 @@ test {
     _ = @import("domain/session_inbox.zig");
     _ = @import("domain/readiness.zig");
     _ = @import("domain/head_derivation.zig");
+    _ = @import("domain/fork_cut.zig");
     _ = @import("lane_turns.zig");
     _ = @import("rsql.zig");
     _ = @import("column_rules_tests.zig");
@@ -1489,6 +1490,7 @@ pub const round_budgets: std.EnumArray(EntryPoint, u32) = .init(.{
     .openImportedHead = 2,
     .resolveImportedCall = 2,
     .sealHistoryImport = 2,
+    .forkCut = 1,
     .claimAppCall = 3,
     .cutOffAppCall = 4,
     .expireAppCall = 3,

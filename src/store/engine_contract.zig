@@ -2984,6 +2984,9 @@ fn mcpTurn(case: *store_testing.Case, meter: *RoundMeter, replies: *store_testin
     meter.start();
     try std.testing.expectEqual(@import("domain/history_import.zig").SealAnswer.sealed, try replies.keep(storage.sealHistoryImport(begun.begun.import_id, 3, .{})));
     try meter.stop(.sealHistoryImport);
+    meter.start();
+    _ = try replies.keep(storage.forkCut(imported.accepted.session.slice(), null));
+    try meter.stop(.forkCut);
     _ = try replies.keep(storage.settleActionAttempt(binding, .succeeded, "done", .{}));
     try std.testing.expect((try replies.keep(storage.nextAction(.mcp, .{ .free_credit = .one, .mcp_open = true }))) == null);
     try std.testing.expect((try replies.keep(storage.admitNextModelAttempt(.{}))) != null);

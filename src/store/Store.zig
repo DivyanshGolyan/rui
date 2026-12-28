@@ -39,6 +39,7 @@ const action_domain = @import("domain/action.zig");
 const action_value = @import("domain/action_value.zig");
 const action_task_domain = @import("domain/action_task.zig");
 const history_import_domain = @import("domain/history_import.zig");
+const fork_cut = @import("domain/fork_cut.zig");
 const import_open = @import("domain/import_open.zig");
 const import_result = @import("domain/import_result.zig");
 const app_call_domain = @import("domain/app_call.zig");
@@ -2336,6 +2337,16 @@ pub const Store = struct {
 
     fn handActionToServerHeld(lane: *Lane, binding: ActionAttemptBinding, handle: action_task_domain.Handle, faults: Faults) !void {
         return transition.apply(lane, action_task_domain.HandToServer, .{ .binding = binding, .handle = handle }, faults);
+    }
+
+    pub fn forkCut(self: *Store, session: []const u8, message: ?u64) !?u64 {
+        return self.queue().write(forkCutHeld, self.bindToRef(session), .{ session, message });
+    }
+
+    fn forkCutHeld(lane: *Lane, session: []const u8, message: ?u64) !?u64 {
+        const entry = try enter(lane, .forkCut, .none);
+        defer entry.release();
+        return entry.finishSessionRead(Ordinary.none, "fork cut", entry.lookup(fork_cut.Cut, .{ .session = session, .message = message }));
     }
 
     pub fn beginHistoryImport(self: *Store, session: []const u8, source: history_import_domain.Source, transcript_version: u32, faults: Faults) !history_import_domain.BeginAnswer {
