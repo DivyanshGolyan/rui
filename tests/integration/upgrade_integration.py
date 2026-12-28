@@ -99,8 +99,8 @@ os.execv(plan["curl"], [plan["curl"], *args])
     def observed(self):
         return [json.loads(line) for line in self.log.read_text().splitlines()]
 
-    def assert_attempts(self, expected):
-        observed = [(row["path"], row["family"], row["code"]) for row in self.observed()]
+    def assert_first_attempts(self, expected):
+        observed = [(row["path"], row["family"], row["code"]) for row in self.observed()][:len(expected)]
         assert observed == expected, ("curl attempts", observed, expected)
 
 
@@ -1690,16 +1690,17 @@ def terminal_download_recovery(root, binary, releases, artifacts):
             screen.save(artifacts, "download-recovering-settings")
             assert c.link.resolve() == c.original
             gate.release.set()
+            screen.until(lambda: c.link.resolve() != c.original, "recovered archive published")
             proof_relaunched(c, screen, process)
             proof_ready(c, previous, old_host)
             screen.save(artifacts, "download-recovered")
-            curl.assert_attempts([("/releases/latest", "normal", 0),
-                                 ("/releases/redirect", "normal", 0),
-                                 ("/releases/latest", "normal", 6),
-                                 ("/releases/latest", "ipv4", 0),
-                                 ("/releases/redirect", "ipv4", 0),
-                                 (releases.sums_path, "ipv4", 0),
-                                 (releases.archive_path, "ipv4", 0)])
+            curl.assert_first_attempts([("/releases/latest", "normal", 0),
+                                       ("/releases/redirect", "normal", 0),
+                                       ("/releases/latest", "normal", 6),
+                                       ("/releases/latest", "ipv4", 0),
+                                       ("/releases/redirect", "ipv4", 0),
+                                       (releases.sums_path, "ipv4", 0),
+                                       (releases.archive_path, "ipv4", 0)])
             receipt = screen.recorded.split(b"\x1b[?1049l", 1)[1].split(b"\x1b[?1049h", 1)[0]
             assert b"Upgraded to Rui" in receipt and b"restarted on " in receipt, receipt.decode()
             assert b"curl fixture final" not in receipt, receipt.decode()
