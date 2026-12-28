@@ -3527,7 +3527,7 @@ pub const CatalogBinding = RowListOf(struct {
 }, 1);
 const expression_markers = [_]ExpressionMarker{
     .{ .name = "operand", .arity = 2, .sqlite = arg_b, .mysql = arg_b },
-    .{ .name = "concat", .arity = 2, .sqlite = "(" ++ arg_a ++ "||" ++ arg_b ++ ")", .mysql = "CONCAT(" ++ arg_a ++ "," ++ arg_b ++ ")" },
+    .{ .name = "concat", .arity = 2, .sqlite = "((" ++ arg_a ++ ")||(" ++ arg_b ++ "))", .mysql = "CONCAT(" ++ arg_a ++ "," ++ arg_b ++ ")" },
     .{ .name = "bytes", .arity = 1, .sqlite = "CAST(" ++ arg_a ++ " AS BLOB)", .mysql = "CAST(" ++ arg_a ++ " AS BINARY)" },
     .{ .name = "octets", .arity = 1, .sqlite = "length(CAST(" ++ arg_a ++ " AS BLOB))", .mysql = "OCTET_LENGTH(" ++ arg_a ++ ")" },
     .{

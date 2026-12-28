@@ -2362,15 +2362,15 @@ pub const Store = struct {
     }
 
     /// Copies the next `window` positions of an open fork, at most `fork.window_positions`.
-    pub fn forkPage(self: *Store, fork: []const u8, window: u32, faults: Faults) !fork_domain.Paged {
+    pub fn forkPage(self: *Store, io: std.Io, fork: []const u8, window: u32, faults: Faults) !fork_domain.Paged {
         std.debug.assert(window != 0 and window <= fork_domain.window_positions);
         if (fork.len != session_id.bytes) return .not_open;
-        return self.queue().write(forkPageHeld, self.bindToRef(fork), .{ fork, window, faults });
+        return self.queue().write(forkPageHeld, self.bindToRef(fork), .{ io, fork, window, faults });
     }
 
-    fn forkPageHeld(lane: *Lane, fork: []const u8, window: u32, faults: Faults) !fork_domain.Paged {
+    fn forkPageHeld(lane: *Lane, io: std.Io, fork: []const u8, window: u32, faults: Faults) !fork_domain.Paged {
         var scratch: fork_domain.Page.Scratch = undefined;
-        return transition.apply(lane, fork_domain.Page, .{ .fork = fork, .window = window, .scratch = &scratch }, faults);
+        return transition.apply(lane, fork_domain.Page, .{ .fork = fork, .window = window, .scratch = &scratch, .io = io }, faults);
     }
 
     pub fn sealFork(self: *Store, fork: []const u8, faults: Faults) !fork_domain.Sealed {

@@ -17,6 +17,8 @@ const session_facts_domain = @import("session_facts.zig");
 const model_admission = @import("model_admission.zig");
 const compaction_writer = @import("compaction_writer.zig");
 const history_floor = @import("history_floor.zig");
+const content_domain = @import("content.zig");
+const action_receipt = @import("../../action_receipt.zig");
 const connection = @import("../../connection.zig");
 const provider_name = @import("../../provider_name.zig");
 const model_capability = @import("../../model_capability.zig");
@@ -28,6 +30,9 @@ pub const Refusal = enum {
     session_not_found,
     session_importing,
     message_not_found,
+    /// A value published by an Action still running at the cut is already in the history: the
+    /// fork's settled Action could not own it.
+    running_action_value,
 };
 
 pub const Opened = union(enum) {
@@ -127,6 +132,14 @@ fn forkedCall(comptime as: []const u8, comptime id: []const u8) []const u8 {
         " LEFT JOIN model_call " ++ as ++ " ON " ++ as ++ ".session_ref=batch.session AND " ++ as ++ ".admission_position=" ++ source ++ ".admission_position";
 }
 
+/// Joins `as`, the fork's Action for the source Action `id`, by its call and ordinal.
+fn forkedAction(comptime as: []const u8, comptime id: []const u8) []const u8 {
+    const source = as ++ "s";
+    return " LEFT JOIN action_operation " ++ source ++ " ON " ++ source ++ ".action_id=" ++ id ++
+        forkedCall(as ++ "c", source ++ ".parent_operation_id") ++
+        " LEFT JOIN action_operation " ++ as ++ " ON " ++ as ++ ".parent_operation_id=" ++ as ++ "c.operation_id AND " ++ as ++ ".call_ordinal=" ++ source ++ ".call_ordinal";
+}
+
 fn newId(comptime base: []const u8, comptime order: []const u8) []const u8 {
     return "batch." ++ base ++ "+row_number() OVER (ORDER BY " ++ order ++ ")-1";
 }
@@ -146,13 +159,13 @@ const CommandValues = struct {
     action_cutoff: []const u8,
 };
 
-fn commandValues(comptime base: []const u8, comptime turn: []const u8, comptime selected: []const u8, comptime operation: []const u8) CommandValues {
+fn commandValues(comptime base: []const u8, comptime turn: []const u8, comptime selected: []const u8, comptime operation: []const u8, comptime action: []const u8) CommandValues {
     return .{
         .command_key = forkedKey("c"),
         .command_seq = newId(base, "c.command_seq"),
         .turn_id = turn,
         .operation_id = operation,
-        .action_id = "NULL",
+        .action_id = action,
         .resolution_position = beforeCut("c.resolution_position", "c.resolution_position"),
         .session_ref = "CASE WHEN c.session_ref IS NULL THEN NULL ELSE batch.session END",
         .target = "batch.session",
@@ -202,7 +215,7 @@ const open_model_choices = rsql.Write(.{
 });
 
 const open_revision_commands = rsql.Write(.{
-    .sql = copying("command", "c", commandValues("command_base", "NULL", "NULL", "NULL"), "CROSS JOIN session_revision v CROSS JOIN command c " ++
+    .sql = copying("command", "c", commandValues("command_base", "NULL", "NULL", "NULL", "NULL"), "CROSS JOIN session_revision v CROSS JOIN command c " ++
         "WHERE v.session_ref=batch.source AND c.command_key=v.command_key"),
     .Args = OpeningRows,
     .expect = .{ .counted = .{ .otherwise = error.CorruptStore } },
@@ -231,6 +244,15 @@ const open_stop = rsql.Write(.{
         "VALUES(?2,?3,@session(?1),?4,1,'',0,0,?5,@session(?1),0,0,?6,@now,0)",
     .Args = struct { session: rsql.SessionHead, key: []const u8, kind: u8, digest: [32]u8, command_seq: u64, position: u64 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
+});
+
+const running_value = rsql.Read(.{
+    .sql = "SELECT EXISTS(SELECT 1 FROM action_operation a JOIN action_value v ON v.action_id=a.action_id " ++
+        "JOIN conversation_entry e ON e.source_admission_id=v.admission_id WHERE a.session_ref=?1 AND a.background_position<?2 " ++
+        "AND (a.acceptance_position IS NULL OR a.acceptance_position>=?2) AND e.session_position<?2) AS found",
+    .Args = struct { session: []const u8, cut: u64 },
+    .Row = struct { found: bool },
+    .cardinality = .one,
 });
 
 const source_facts = rsql.Read(.{
@@ -262,6 +284,7 @@ pub const Open = struct {
     source: source_facts.Result = null,
     cut_facts: fork_cut.facts.Result = null,
     point: fork_cut.Point = undefined,
+    running: running_value.Result = undefined,
     reference: change_ring.Id = undefined,
     taken: creation_domain.reference_taken.Result = undefined,
     publication: configuration_domain.Publication = undefined,
@@ -282,9 +305,11 @@ pub const Open = struct {
                 if (found.importing) return .{ .done = .{ .refused = .session_importing } };
                 const cut_facts = t.cut_facts orelse return error.CorruptStore;
                 t.point = fork_cut.point(cut_facts, input.message) orelse return .{ .done = .{ .refused = .message_not_found } };
+                r.read(running_value, .{ .session = input.source, .cut = t.point.position }, &t.running);
                 return t.draw(r);
             },
             .draw => {
+                if (t.running.found) return .{ .done = .{ .refused = .running_action_value } };
                 if (t.taken.taken) return t.draw(r);
                 try t.publication.allocate(r, 1);
                 return .{ .round = .publication };
@@ -376,6 +401,9 @@ const Window = struct {
     interrupt_base: u64,
     command_base: u64,
     stop_base: u64,
+    action_base: u64,
+    /// The result of an Action the cut leaves running.
+    lost_content_id: u64,
 };
 const WindowRows = rsql.RowListOf(Window, 1);
 
@@ -418,21 +446,61 @@ fn pagesFrom(comptime source: []const u8, comptime start: []const u8, comptime e
         "WHERE i.session_ref=" ++ source ++ " AND i.session_position>=" ++ start ++ " AND i.session_position<" ++ end;
 }
 
-const admission_commands_joins = forkedTurn("ft", "c.turn_id") ++ forkedCall("fc", "c.operation_id") ++ held_command;
+const admission_commands_joins = forkedTurn("ft", "c.turn_id") ++ forkedCall("fc", "c.operation_id") ++ forkedAction("fx", "c.action_id") ++ held_command;
 const admission_commands_where = " WHERE c.command_key IN (SELECT m.command_key FROM admission m WHERE m.session_ref=batch.source AND " ++ named_admission ++
     ") AND held.command_seq IS NULL";
 
-const stops_joins = forkedTurn("ft", "c.turn_id") ++ forkedTurn("sel", "c.selected_turn_id") ++ forkedCall("fc", "c.operation_id") ++ held_command;
+const stops_joins = forkedTurn("ft", "c.turn_id") ++ forkedTurn("sel", "c.selected_turn_id") ++ forkedCall("fc", "c.operation_id") ++ forkedAction("fx", "c.action_id") ++ held_command;
 const stops_where = " WHERE c.session_ref=batch.source AND " ++ inWindow("c.stop_position", "window_end") ++ " AND held.command_seq IS NULL AND " ++
     "NOT EXISTS(SELECT 1 FROM model_call o WHERE o.interrupted_by_command_key=c.command_key AND " ++ window_calls ++ ")";
 
 const admissions_joins = " LEFT JOIN command k ON k.command_key=m.command_key LEFT JOIN admission held ON held.command_key=" ++ forkedKey("k") ++
-    forkedTurn("ft", "m.turn_id") ++ forkedTurn("rt", "m.retry_turn_id");
+    forkedTurn("ft", "m.turn_id") ++ forkedTurn("rt", "m.retry_turn_id") ++
+    forkedAction("fx", "m.source_action_id");
 const admissions_where = " WHERE m.session_ref=batch.source AND " ++ named_admission ++ " AND held.admission_id IS NULL";
 
 const entries_joins = forkedTurn("ft", "e.turn_id") ++ forkedAdmission("fa", "e.source_admission_id") ++
     forkedAdmission("sa", "e.source_skill_admission_id") ++ forkedCall("fc", "e.source_operation_id");
 const entries_where = " WHERE " ++ window_entries;
+
+const window_actions = "model_output_item i CROSS JOIN action_operation a ON a.parent_operation_id=i.operation_id AND a.call_ordinal=i.call_ordinal";
+
+/// Whether the Action had its result before the cut. One without, past a settled call, runs in the background.
+const settled = "a.acceptance_position<batch.cut";
+
+fn whenSettled(comptime column: []const u8, comptime otherwise: []const u8) []const u8 {
+    return "CASE WHEN " ++ settled ++ " THEN a." ++ column ++ " ELSE " ++ otherwise ++ " END";
+}
+
+const window_instructions = "conversation_entry e CROSS JOIN context_capture k ON k.session_ref=e.session_ref AND k.sequence=e.source_capture_sequence";
+const window_skills = "conversation_entry e CROSS JOIN context_capture k ON k.admission_id=e.source_skill_admission_id AND k.position=e.source_skill_position";
+
+/// The fork's Action `f` for the source's `a`.
+fn valueAction(comptime fork: []const u8) []const u8 {
+    return " CROSS JOIN model_call made ON made.operation_id=a.parent_operation_id " ++
+        "CROSS JOIN model_call fc ON fc.session_ref=" ++ fork ++ " AND fc.admission_position=made.admission_position " ++
+        "CROSS JOIN action_operation f ON f.parent_operation_id=fc.operation_id AND f.call_ordinal=a.call_ordinal";
+}
+
+/// Values no message carries, with their Action. A value carries no Session, so these bind no rows.
+fn heldValuesFrom(comptime source: []const u8, comptime start: []const u8, comptime end: []const u8, comptime cut: []const u8, comptime joins: []const u8) []const u8 {
+    return window_actions ++ " CROSS JOIN action_value v ON v.action_id=a.action_id" ++ joins ++
+        " WHERE i.session_ref=" ++ source ++ " AND i.session_position>=" ++ start ++ " AND i.session_position<" ++ end ++
+        " AND v.admission_id IS NULL AND a.acceptance_position<" ++ cut;
+}
+
+/// Values a message of the window carries, with that message.
+fn sentValuesFrom(comptime source: []const u8, comptime start: []const u8, comptime end: []const u8, comptime joins: []const u8) []const u8 {
+    return "conversation_entry e CROSS JOIN action_value v ON v.admission_id=e.source_admission_id" ++ joins ++
+        " WHERE e.session_ref=" ++ source ++ " AND e.session_position>=" ++ start ++ " AND e.session_position<" ++ end ++ " AND e.entry_kind=1";
+}
+
+/// The joins from a sent value to the fork's Action and admission for it.
+fn sentValueJoins(comptime fork: []const u8, comptime prefix: []const u8) []const u8 {
+    return " CROSS JOIN action_operation a ON a.action_id=v.action_id" ++ valueAction(fork) ++
+        " CROSS JOIN admission m ON m.admission_id=v.admission_id CROSS JOIN command k ON k.command_key=m.command_key " ++
+        "CROSS JOIN admission fa ON fa.command_key=@concat(" ++ prefix ++ ",k.command_seq)";
+}
 
 const Counts = struct {
     turns: u64,
@@ -444,6 +512,12 @@ const Counts = struct {
     admissions: u64,
     stops: u64,
     entries: u64,
+    actions: u64,
+    unsettled_actions: u64,
+    instructions: u64,
+    skills: u64,
+    held_values: u64,
+    sent_values: u64,
 };
 
 fn counted(comptime from: []const u8, comptime as: []const u8) []const u8 {
@@ -455,7 +529,12 @@ const count_window = rsql.Read(.{
         counted("model_call o" ++ calls_where, "calls") ++ "," ++ counted("model_output_item i" ++ items_where, "items") ++ "," ++
         counted(pagesFrom("batch.source", "batch.window_start", "batch.window_end", "batch.session"), "pages") ++ "," ++ counted("command c" ++ admission_commands_joins ++ admission_commands_where, "admission_commands") ++ "," ++
         counted("admission m" ++ admissions_joins ++ admissions_where, "admissions") ++ "," ++
-        counted("command c" ++ stops_joins ++ stops_where, "stops") ++ "," ++ counted("conversation_entry e" ++ entries_where, "entries") ++
+        counted("command c" ++ stops_joins ++ stops_where, "stops") ++ "," ++ counted("conversation_entry e" ++ entries_where, "entries") ++ "," ++
+        counted(window_actions ++ items_where, "actions") ++ "," ++
+        counted(window_actions ++ items_where ++ " AND (a.acceptance_position IS NULL OR a.acceptance_position>=batch.cut)", "unsettled_actions") ++ "," ++
+        counted(window_instructions ++ entries_where, "instructions") ++ "," ++ counted(window_skills ++ entries_where, "skills") ++ "," ++
+        counted(heldValuesFrom("batch.source", "batch.window_start", "batch.window_end", "batch.cut", ""), "held_values") ++ "," ++
+        counted(sentValuesFrom("batch.source", "batch.window_start", "batch.window_end", ""), "sent_values") ++
         " FROM @rows(?1) batch",
     .Args = WindowRows,
     .Row = Counts,
@@ -491,6 +570,7 @@ const copy_interrupts = copy(copying("command", "c", commandValues(
     "ft.turn_id",
     "NULL",
     "(SELECT batch.operation_base+count(*) FROM model_call o WHERE " ++ window_calls ++ " AND o.operation_id<c.operation_id)",
+    "NULL",
 ), "CROSS JOIN command c" ++ forkedTurn("ft", "c.turn_id") ++ held_command ++
     " WHERE c.command_key IN (SELECT o.interrupted_by_command_key FROM model_call o WHERE " ++ window_calls ++ ") AND held.command_seq IS NULL"));
 
@@ -527,7 +607,7 @@ const copy_pages = rsql.Write(.{
     .expect = .{ .counted = .{ .otherwise = error.CorruptStore } },
 });
 
-const copy_admission_commands = copy(copying("command", "c", commandValues("command_base", "ft.turn_id", "NULL", "fc.operation_id"), "CROSS JOIN command c" ++
+const copy_admission_commands = copy(copying("command", "c", commandValues("command_base", "ft.turn_id", "NULL", "fc.operation_id", "fx.action_id"), "CROSS JOIN command c" ++
     admission_commands_joins ++ admission_commands_where));
 
 const copy_admissions = copy(copying("admission", "m", .{
@@ -535,10 +615,10 @@ const copy_admissions = copy(copying("admission", "m", .{
     .command_key = forkedKey("k"),
     .turn_id = "ft.turn_id",
     .retry_turn_id = "rt.turn_id",
-    .source_action_id = "NULL",
+    .source_action_id = "fx.action_id",
 }, "CROSS JOIN admission m" ++ admissions_joins ++ admissions_where));
 
-const copy_stops = copy(copying("command", "c", commandValues("stop_base", "ft.turn_id", "sel.turn_id", "fc.operation_id"), "CROSS JOIN command c" ++
+const copy_stops = copy(copying("command", "c", commandValues("stop_base", "ft.turn_id", "sel.turn_id", "fc.operation_id", "fx.action_id"), "CROSS JOIN command c" ++
     stops_joins ++ stops_where));
 
 const copy_entries = copy(copying("conversation_entry", "e", .{
@@ -547,6 +627,83 @@ const copy_entries = copy(copying("conversation_entry", "e", .{
     .source_skill_admission_id = "sa.admission_id",
     .source_operation_id = "fc.operation_id",
 }, "CROSS JOIN conversation_entry e" ++ entries_joins ++ entries_where));
+
+const copy_actions = copy(copying("action_operation", "a", .{
+    .action_id = newId("action_base", "a.action_id"),
+    .parent_operation_id = "fc.operation_id",
+    .resolution_code = whenSettled("resolution_code", "'indeterminate'"),
+    .resolution_content_id = whenSettled("resolution_content_id", "batch.lost_content_id"),
+    .acceptance_position = whenSettled("acceptance_position", "a.background_position"),
+    .resolved_at = whenSettled("resolved_at", "@now"),
+    // Written again under the new Action id below.
+    .background_content_id = whenSettled("background_content_id", "NULL"),
+    .background_position = whenSettled("background_position", "NULL"),
+    .background_at = whenSettled("background_at", "NULL"),
+    .outcome_text = whenSettled("outcome_text", "NULL"),
+    .outcome_link_at = whenSettled("outcome_link_at", "NULL"),
+    .outcome_link_session = whenSettled("outcome_link_session", "NULL"),
+    .outcome_completion = whenSettled("outcome_completion", "NULL"),
+}, "CROSS JOIN " ++ window_actions ++ forkedCall("fc", "a.parent_operation_id") ++ items_where));
+
+const copy_instructions = copy(copying("context_capture", "k", .{
+    .admission_id = "NULL",
+}, "CROSS JOIN " ++ window_instructions ++ entries_where));
+
+const copy_skills = copy(copying("context_capture", "k", .{
+    .admission_id = "fa.admission_id",
+}, "CROSS JOIN " ++ window_skills ++ forkedAdmission("fa", "k.admission_id") ++ entries_where));
+
+const value_columns = "INSERT INTO action_value(action_id,ordinal,handle,publication_key,content_id,admission_id,published_at) ";
+
+/// A handle is unguessable and 32 hex digits: the page's random half, then the Action's id.
+fn handleSql(comptime prefix: []const u8) []const u8 {
+    return "@concat(" ++ prefix ++ ",1000000000000000+f.action_id)";
+}
+const handle_random_bytes = 8;
+
+const copy_held_values = rsql.Write(.{
+    .sql = value_columns ++ "SELECT f.action_id,v.ordinal," ++ handleSql("?6") ++ ",v.publication_key,v.content_id,NULL,v.published_at FROM " ++
+        heldValuesFrom("?1", "?2", "?3", "?5", valueAction("?4")),
+    .Args = struct { source: []const u8, start: u64, end: u64, fork: []const u8, cut: u64, handle: []const u8 },
+    .expect = .{ .counted = .{ .otherwise = error.CorruptStore } },
+});
+
+const copy_sent_values = rsql.Write(.{
+    .sql = value_columns ++ "SELECT f.action_id,v.ordinal," ++ handleSql("?6") ++ ",v.publication_key,v.content_id,fa.admission_id,v.published_at FROM " ++
+        sentValuesFrom("?1", "?2", "?3", sentValueJoins("?4", "?5")),
+    .Args = struct { source: []const u8, start: u64, end: u64, fork: []const u8, prefix: []const u8, handle: []const u8 },
+    .expect = .{ .counted = .{ .otherwise = error.CorruptStore } },
+});
+
+const lost_result = "{\"error\":\"This command was still running when this chat was forked. It kept running in the original chat, and its result is not available here.\"}";
+
+/// The window's Actions whose background receipt still names the source's Action.
+const background_actions = rsql.Read(.{
+    .sql = "SELECT action_id FROM action_operation WHERE session_ref=?1 AND action_id>?2 AND action_id<?3 AND background_content_id IS NOT NULL ORDER BY action_id",
+    .Args = struct { session: []const u8, after: u64, end: u64 },
+    .Row = struct { action_id: rsql.Positive },
+    .cardinality = .each,
+});
+
+const write_receipt = rsql.Write(.{
+    .sql = "UPDATE action_operation SET background_content_id=?3 WHERE session_ref=@session(?1) AND action_id=?2",
+    .Args = struct { session: rsql.SessionHead, action_id: u64, content_id: u64 },
+    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
+});
+
+const Receipts = struct {
+    const capacity = 8;
+
+    ids: [capacity]u64 = undefined,
+    texts: [capacity]action_receipt.Bytes = undefined,
+    count: u8 = 0,
+
+    pub fn visit(receipts: *Receipts, row: *const background_actions.Row) bool {
+        receipts.ids[receipts.count] = row.action_id.get();
+        receipts.count += 1;
+        return true;
+    }
+};
 
 const advance = rsql.Write(.{
     .sql = "UPDATE session SET import_next_ordinal=?3 WHERE session_ref=@session(?1) AND import_next_ordinal=?2 AND import_sealed_at IS NULL",
@@ -557,7 +714,7 @@ const advance = rsql.Write(.{
 /// Copies the rows at positions [from, to) and moves `from` to `to` in one transaction.
 pub const Page = struct {
     pub const path: transition.Path = .edge;
-    pub const rounds = transition.rounds(.{ .facts = .{.always}, .counts = .{.always} });
+    pub const rounds = transition.rounds(.{ .facts = .{.always}, .counts = .{.always}, .receipts = .{.paged} });
     pub const round_budget = 3;
     pub const commit: transition.Commit = .transaction;
     pub fn owner(t: *const Page) transition.Owner {
@@ -567,8 +724,11 @@ pub const Page = struct {
     pub const Scratch = struct {
         origin: Origin,
         rows: [WindowRows.bufferBytes(1)]u8,
+        handle: [2 * handle_random_bytes]u8,
+        lost: content_domain.Import,
+        receipts: Receipts,
     };
-    pub const Input = struct { fork: []const u8, window: u32, scratch: *Scratch };
+    pub const Input = struct { fork: []const u8, window: u32, scratch: *Scratch, io: std.Io };
     pub const Result = Paged;
     pub const Ordinary = error{};
     pub const Guards = Ordinary;
@@ -578,10 +738,13 @@ pub const Page = struct {
     found: fork_facts.Result = null,
     counts: Counts = undefined,
     row: Window = undefined,
+    receipt_after: u64 = 0,
 
     pub fn step(t: *Page, r: *transition.Round(Page), ran: ?rounds.At) !transition.Next(Page) {
         const at = ran orelse {
             r.read(fork_facts, .{ .session = t.input.fork }, &t.found);
+            t.input.scratch.lost = .ofBytes(lost_result, false);
+            content_domain.lookup(r, &t.input.scratch.lost);
             return .{ .round = .facts };
         };
         switch (at) {
@@ -611,12 +774,27 @@ pub const Page = struct {
                     .interrupt_base = 0,
                     .command_base = 0,
                     .stop_base = 0,
+                    .action_base = 0,
+                    .lost_content_id = 0,
                 };
                 r.read(count_window, t.bind(), &t.counts);
                 return .{ .round = .counts };
             },
             .counts => {
                 try t.write(r);
+                return t.readReceipts(r);
+            },
+            .receipts => {
+                const receipts = &t.input.scratch.receipts;
+                for (receipts.ids[0..receipts.count], receipts.texts[0..receipts.count]) |id, *bytes| {
+                    const text = action_receipt.format(id, bytes);
+                    const value: content_domain.Import = .ofBytes(text, false);
+                    const content_id = try content_domain.insertRow(r, &value);
+                    r.writeContent(content_id, text);
+                    r.write(write_receipt, .{ .session = t.found.?.session, .action_id = id, .content_id = content_id });
+                    t.receipt_after = id;
+                }
+                if (receipts.count == Receipts.capacity) return t.readReceipts(r);
                 return .commit;
             },
         }
@@ -629,6 +807,17 @@ pub const Page = struct {
         return rows.args();
     }
 
+    fn readReceipts(t: *Page, r: *transition.Round(Page)) transition.Next(Page) {
+        const receipts = &t.input.scratch.receipts;
+        receipts.count = 0;
+        r.readEach(background_actions, .{
+            .session = &t.found.?.session.ref,
+            .after = @max(t.receipt_after, t.row.action_base -| 1),
+            .end = t.row.action_base + t.counts.actions,
+        }, Receipts.capacity, receipts);
+        return .{ .round = .receipts };
+    }
+
     fn write(t: *Page, r: *transition.Round(Page)) !void {
         const n = t.counts;
         t.row.turn_base = try r.identities(.turn_id, n.turns);
@@ -637,12 +826,19 @@ pub const Page = struct {
         t.row.interrupt_base = try r.identities(.command_seq, n.interrupts + n.admission_commands + n.stops);
         t.row.command_base = t.row.interrupt_base + n.interrupts;
         t.row.stop_base = t.row.command_base + n.admission_commands;
+        t.row.action_base = try r.identities(.action_id, n.actions);
+        const scratch = t.input.scratch;
+        if (n.unsettled_actions != 0) t.row.lost_content_id = try content_domain.singleChunk(r, &scratch.lost, lost_result);
+        var random: [handle_random_bytes]u8 = undefined;
+        try std.Io.randomSecure(t.input.io, &random);
+        scratch.handle = std.fmt.bytesToHex(random, .lower);
         const rows = t.bind();
         // Each follows what it refers to.
         r.writeCount(copy_turns, rows, n.turns);
         r.writeCount(copy_interrupts, rows, n.interrupts);
         r.writeCount(copy_calls, rows, n.calls);
         r.writeCount(copy_items, rows, n.items);
+        r.writeCount(copy_actions, rows, n.actions);
         r.writeCount(copy_pages, .{
             .source = t.input.scratch.origin.source.slice(),
             .start = t.row.window_start,
@@ -652,7 +848,25 @@ pub const Page = struct {
         r.writeCount(copy_admission_commands, rows, n.admission_commands);
         r.writeCount(copy_admissions, rows, n.admissions);
         r.writeCount(copy_stops, rows, n.stops);
+        r.writeCount(copy_instructions, rows, n.instructions);
+        r.writeCount(copy_skills, rows, n.skills);
         r.writeCount(copy_entries, rows, n.entries);
+        r.writeCount(copy_held_values, .{
+            .source = scratch.origin.source.slice(),
+            .start = t.row.window_start,
+            .end = t.row.window_end,
+            .fork = &t.found.?.session.ref,
+            .cut = t.row.cut,
+            .handle = &scratch.handle,
+        }, n.held_values);
+        r.writeCount(copy_sent_values, .{
+            .source = scratch.origin.source.slice(),
+            .start = t.row.window_start,
+            .end = t.row.window_end,
+            .fork = &t.found.?.session.ref,
+            .prefix = t.row.prefix.slice(),
+            .handle = &scratch.handle,
+        }, n.sent_values);
         r.write(advance, .{ .session = t.found.?.session, .from = t.row.window_start, .to = t.row.window_end });
     }
 
@@ -1052,10 +1266,10 @@ test "a fork at the first message opens empty, takes no input until sealed, and 
             const import_id = try store_testing.queryU64(&storage, "SELECT import_id FROM session WHERE session_ref=?1", .{@as([]const u8, &fork)});
             try std.testing.expect((try storage.sealHistoryImport(import_id, 1, .{})) == .import_not_found);
             try std.testing.expectEqual(Sealed.pages_remain, try storage.sealFork(&fork, .{}));
-            try std.testing.expectEqual(Paged.complete, try storage.forkPage(&fork, window_positions, .{}));
-            try std.testing.expectEqual(Paged.complete, try storage.forkPage(&fork, window_positions, .{}));
+            try std.testing.expectEqual(Paged.complete, try storage.forkPage(std.testing.io, &fork, window_positions, .{}));
+            try std.testing.expectEqual(Paged.complete, try storage.forkPage(std.testing.io, &fork, window_positions, .{}));
             try std.testing.expectEqual(Sealed.sealed, try storage.sealFork(&fork, .{}));
-            try std.testing.expectEqual(Paged.not_open, try storage.forkPage(&fork, window_positions, .{}));
+            try std.testing.expectEqual(Paged.not_open, try storage.forkPage(std.testing.io, &fork, window_positions, .{}));
             try std.testing.expectEqual(Sealed.not_open, try storage.sealFork(&fork, .{}));
             try std.testing.expectEqual(Sealed.not_open, try storage.sealFork(source, .{}));
             try expectChecks(&storage);
@@ -1072,7 +1286,7 @@ const AttemptBinding = @import("../Store.zig").AttemptBinding;
 /// Copies every page `window` positions at a time and seals.
 fn forkWhole(storage: *Store, source: []const u8, message: ?u64, window: u32) !change_ring.Id {
     const fork = (try storage.openFork(std.testing.io, source, message, .{})).opened;
-    while (try storage.forkPage(&fork, window, .{}) == .more) {}
+    while (try storage.forkPage(std.testing.io, &fork, window, .{}) == .more) {}
     try std.testing.expectEqual(Sealed.sealed, try storage.sealFork(&fork, .{}));
     expectChecks(storage) catch |err| {
         std.debug.print("fork of {s} at {?d}, window {d}\n", .{ source, message, window });
@@ -1158,4 +1372,10 @@ test "a fork of text turns is given what the source's next call was given at tha
         }
     };
     try store_testing.forEachEngine(Case.run);
+}
+
+const ActionInput = @import("action.zig").ActionExecutionInput;
+
+fn settleText(storage: *Store, tmp: *std.testing.TmpDir, binding: AttemptBinding) !void {
+    return fixtures.settleMessagesForTesting(storage, tmp, binding, 1, false, null);
 }
