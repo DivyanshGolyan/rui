@@ -738,10 +738,10 @@ pub const update_session_sql = update_session.sql;
 
 const insert_revision = rsql.Write(.{
     .loop_debt = true,
-    .sql = "INSERT INTO session_revision(session_ref,revision,command_key,workspace,model,instructions_content_id,instructions_updated,tool_set_id,loaded_tool_set_id,app_tool_set_id," ++
+    .sql = "INSERT INTO session_revision(session_ref,revision,command_key,model,instructions_content_id,instructions_updated,tool_set_id,loaded_tool_set_id,app_tool_set_id," ++
         "permission_mode,output_schema_content_id,provider,codec,compaction_trigger,output_reservation,reasoning_effort,label,effort_source_revision," ++
         "compaction_instructions_content_id,metadata_content_id,changed_fields,change_position,changed_at) " ++
-        "SELECT s.session_ref,s.revision,?2,s.workspace,CASE WHEN ?6 THEN ?13 ELSE prior.model END,CASE WHEN ?6 THEN ?14 ELSE prior.instructions_content_id END,?3,?11 AS tool_set_id,?12 AS loaded_tool_set_id," ++
+        "SELECT s.session_ref,s.revision,?2,CASE WHEN ?6 THEN ?13 ELSE prior.model END,CASE WHEN ?6 THEN ?14 ELSE prior.instructions_content_id END,?3,?11 AS tool_set_id,?12 AS loaded_tool_set_id," ++
         "CASE WHEN ?6 THEN ?15 ELSE prior.app_tool_set_id END,CASE WHEN ?6 THEN ?16 ELSE prior.permission_mode END," ++
         "CASE WHEN ?6 THEN ?17 ELSE prior.output_schema_content_id END,s.provider," ++
         "CASE WHEN ?5 IS NULL THEN prior.codec ELSE ?5 END," ++
