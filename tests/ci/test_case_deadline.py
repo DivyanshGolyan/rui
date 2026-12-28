@@ -151,24 +151,49 @@ os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
             self.assertEqual(case_deadline.stop_group(leader, term_grace=1), [])
             self.assert_retired(leader, pid)
 
-    def test_successful_escalation_preserves_a_failed_term_observation(self):
+    @contextmanager
+    def fail_ps_once(self, command, *, after_first=False):
         with tempfile.TemporaryDirectory() as directory:
             ps = pathlib.Path(directory) / "ps"
             os.mkfifo(ps.with_suffix(".fifo"))
+            script = "#!/bin/sh\n"
+            if after_first:
+                script += """if [ ! -e "$0.seen" ]; then
+    > "$0.seen"
+    PATH="${PATH#*:}" exec ps "$@"
+fi
+"""
+            ps.write_text(script + f'rm "$0"\n{command}\n')
+            ps.chmod(0o700)
             search = os.environ["PATH"]
-            for command, error in (('read line < "$0.fifo"', "timed out"), ("exit 7", "exit status 7")):
-                with self.subTest(error=error), self.ready_group(CASE, "SIG_IGN") as (leader, pid):
-                    ps.write_text(f'#!/bin/sh\nrm "$0"\n{command}\n')
-                    ps.chmod(0o700)
-                    os.environ["PATH"] = f"{directory}{os.pathsep}{search}"
-                    try:
-                        failures = case_deadline.stop_group(leader, term_grace=1)
-                    finally:
-                        os.environ["PATH"] = search
-                    self.assert_retired(leader, pid)
-                    self.assertEqual(len(failures), 1, failures)
-                    self.assertIn("SIGTERM", failures[0])
-                    self.assertIn(error, failures[0])
+            os.environ["PATH"] = f"{directory}{os.pathsep}{search}"
+            try:
+                yield
+            finally:
+                os.environ["PATH"] = search
+            self.assertFalse(ps.exists(), "ps did not reach the injected failure")
+
+    def test_a_late_ps_keeps_a_live_group_pending(self):
+        with self.ready_group(CASE, "SIG_IGN") as (leader, pid):
+            with self.subTest(signal="refused KILL"), self.fail_ps_once('read line < "$0.fifo"', after_first=True):
+                with self.assertRaises(PermissionError) as refused:
+                    case_deadline.kill_group(leader.pid, grace=1, kill=self.refuse)
+                self.assertEqual(refused.exception.errno, errno.EPERM)
+                self.assertIn(str(pid), str(refused.exception))
+            with self.subTest(signal="TERM"), self.fail_ps_once('read line < "$0.fifo"', after_first=True):
+                failures = case_deadline.stop_group(leader, term_grace=1)
+                self.assert_retired(leader, pid)
+                self.assertEqual(failures, [])
+
+    def test_successful_escalation_preserves_a_failed_term_observation(self):
+        for command, error in (('read line < "$0.fifo"', "timed out"), ("exit 7", "exit status 7")):
+            with self.subTest(error=error), self.ready_group(CASE, "SIG_IGN") as (leader, pid):
+                with self.fail_ps_once(command):
+                    failures = case_deadline.stop_group(leader, term_grace=1)
+                self.assert_retired(leader, pid)
+                self.assertEqual(len(failures), 1, failures)
+                self.assertIn("SIGTERM", failures[0])
+                self.assertIn(error, failures[0])
 
 
 if __name__ == "__main__":
