@@ -1490,12 +1490,11 @@ const CoreCall = struct {
         const arena = call.memory.allocator();
         const transcript = call.transcript.?;
         if (try transcript.acceptRound(arena, try completed)) |request| return call.submitTranscript(run, unit, request);
-        if (try transcript.nextWindow()) |win| {
+        if (transcript.nextWindow()) |win| {
             const target = run.shared.store.bindToRef(transcript.request.session.slice());
             try call.submitTranscript(run, unit, win.request(run.shared.store, target, &call.reader));
             return;
         }
-        if (try transcript.afterWindows(arena)) |request| return call.submitTranscript(run, unit, request);
         call.remote = null;
         return call.resolve(run, unit, true, try transcript.finish(arena));
     }
@@ -11534,7 +11533,7 @@ fn mysqlCoreContinuation(loss: TranscriptLoss) !void {
 fn coreContinuation(loss: TranscriptLoss, engine: *const store_module.testing.Case) !void {
     const testing = store_module.testing;
     const io = std.testing.io;
-    const Case = struct { name: []const u8, args: []const u8 = "", peer: enum { none, intact, damaged } = .none, expected: []const u8 = "succeeded", mysql: ?[]const u8 = null };
+    const Case = struct { name: []const u8, args: []const u8 = "", peer: enum { none, intact, damaged, search } = .none, expected: []const u8 = "succeeded", mysql: ?[]const u8 = null };
     for ([_]Case{
         .{ .name = "skill", .args = "{\"operation\":\"invoke\",\"name\":\"demo\"}" },
         .{ .name = "skill", .args = "{\"operation\":\"reload\"}" },
@@ -11550,9 +11549,10 @@ fn coreContinuation(loss: TranscriptLoss, engine: *const store_module.testing.Ca
         .{ .name = "read_transcript", .args = "{}" },
         .{ .name = "read_transcript", .args = "{\"query\":\"work\"}" },
         .{ .name = "read_transcript", .peer = .intact },
+        .{ .name = "read_transcript", .peer = .search },
         .{ .name = "read_transcript", .peer = .damaged, .expected = "failed" },
     }) |case| {
-        if (loss != .normal and case.peer != .intact) continue;
+        if (loss != .normal and case.peer != .intact and case.peer != .search) continue;
         errdefer std.debug.print("failed tool {s} {s}\n", .{ case.name, case.args });
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
@@ -11594,6 +11594,12 @@ fn coreContinuation(loss: TranscriptLoss, engine: *const store_module.testing.Ca
             try testing.submitTestMessageParts(&storage, &tmp, "peer-task", peer.slice(), &.{
                 .{ .bytes = "first" }, .{ .bytes = @embedFile("codecs/fixtures/image-input/pixel.png"), .kind = .{ .image = .{} } }, .{ .bytes = "last" },
             });
+            if (storage.lanes().len > 1) {
+                const borrower = &homes[1];
+                borrower.* = .{ .link = .{ .unit = .{ .lane = storage.bindToRef(peer.slice()) } }, .scratch = undefined };
+                target = &borrower.link.unit;
+            }
+            if (case.peer == .search) break :blk try std.fmt.allocPrint(memory.allocator(), "{{\"id\":\"{s}\",\"query\":\"last\"}}", .{peer.slice()});
             const page = try memory.allocator().create(protocol.ActivityFacts);
             try storage.activityPage(&.{ .session = peer, .direction = .backward }, page);
             const display = "first\n[image 1: PNG 1x1, 70 B]\nlast";
@@ -11601,11 +11607,6 @@ fn coreContinuation(loss: TranscriptLoss, engine: *const store_module.testing.Ca
                 try testing.zeroContent(&storage, "SELECT part_content_id FROM content_part WHERE ordinal=2");
                 expected_text = try read_transcript.refusal(memory.allocator(), @import("transcript_read.zig").failure(error.SessionDamaged, true).?);
             } else expected_text = try std.fmt.allocPrint(memory.allocator(), "Entry {d}.0 admission, bytes 0 to {d} of {d}:\n{s}", .{ page.items[0].position, display.len, display.len, display });
-            if (storage.lanes().len > 1) {
-                const borrower = &homes[1];
-                borrower.* = .{ .link = .{ .unit = .{ .lane = storage.bindToRef(peer.slice()) } }, .scratch = undefined };
-                target = &borrower.link.unit;
-            }
             break :blk try std.fmt.allocPrint(memory.allocator(), "{{\"id\":\"{s}\",\"full\":\"{d}.0\"}}", .{ peer.slice(), page.items[0].position });
         } else case.args;
         const encoded = try std.json.Stringify.valueAlloc(std.testing.allocator, args, .{});
@@ -11709,11 +11710,16 @@ fn coreContinuation(loss: TranscriptLoss, engine: *const store_module.testing.Ca
         }
         const expected = if (engine.engine == .mysql) case.mysql orelse case.expected else case.expected;
         try std.testing.expectEqual(1, try testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE resolution_code=?1 AND parent_operation_id=?2", .{ expected, model.operation_id }));
-        if (std.mem.eql(u8, case.name, "search_sessions") and std.mem.eql(u8, expected, "succeeded")) {
+        if ((case.peer == .search or std.mem.eql(u8, case.name, "search_sessions")) and std.mem.eql(u8, expected, "succeeded")) {
             const result = try memory.allocator().create(action_page.Read);
             const action_id = try testing.queryU64(&storage, "SELECT action_id FROM action_operation WHERE parent_operation_id=?1", .{model.operation_id});
             try storage.readAction(&.{ .session = session, .action_id = action_id }, result);
-            const page = (try std.json.parseFromSliceLeaky(std.json.Value, memory.allocator(), result.status.resolved.window.text.slice(), .{})).object;
+            const text = result.status.resolved.window.text.slice();
+            if (case.peer == .search) {
+                try std.testing.expect(std.mem.endsWith(u8, text, " 3 parts, 1 images: \"first\"\npart 2: \"last\"\nStart of the Session.\n"));
+                continue;
+            }
+            const page = (try std.json.parseFromSliceLeaky(std.json.Value, memory.allocator(), text, .{})).object;
             const searched = engine.engine == .sqlite;
             try std.testing.expectEqualStrings(if (searched) "ready" else "unsupported", page.get("status").?.string);
             try std.testing.expectEqual(searched, page.get("hits").?.array.items.len != 0);

@@ -1155,6 +1155,46 @@ pub const ActivityQuery = struct {
         bytes: [100]u8 = undefined,
         reference: ?ContentReference = null,
         len: usize = 0,
+
+        fn queue(entry: *Preview, read: *const ItemRead, r: anytype) !bool {
+            entry.* = .{};
+            const item = read.item;
+            if (read.content) |body| entry.stored = .{ .content_id = body.id, .reference = body.value.identity() };
+            if (item.value == .hosted_call) {
+                var field: u8 = 0;
+                var index: usize = 0;
+                while (field < entry.fields.len) : (field += 1) {
+                    const piece = read.state.hosted.content(field) orelse continue;
+                    entry.fields[index] = .{ .content_id = piece.id, .reference = piece.reference };
+                    index += 1;
+                }
+            }
+            const id = switch (item.value) {
+                .call, .tool_result => name: {
+                    const call_data = if (item.value == .call) &read.state.call.proposal else &read.state.content.presentation.proposal;
+                    if (item.value == .call) entry.fields[1] = entry.stored;
+                    entry.reference = call_data.name orelse return false;
+                    entry.fields[0] = .{ .content_id = call_data.name_content_id, .reference = entry.reference.? };
+                    entry.len = @intCast(@min(entry.reference.?.length, activity_read.CallText.max_tool_bytes));
+                    break :name call_data.name_content_id;
+                },
+                else => text: {
+                    if (item.body() != .value or item.body().value != .text) return false;
+                    const content = read.content orelse return error.CorruptStore;
+                    entry.reference = item.body().value.text;
+                    entry.len = @intCast(@min(entry.reference.?.length, entry.bytes.len));
+                    break :text content.id;
+                },
+            };
+            if (entry.len == 0) return false;
+            try r.readRaw(id, 0, entry.bytes[0..entry.len]);
+            return true;
+        }
+
+        fn verify(entry: *const Preview) !void {
+            var check: content_domain.DigestCheck = .{};
+            if (!check.absorb(entry.reference.?, 0, entry.bytes[0..entry.len])) return error.CorruptStore;
+        }
     };
 
     pub const path: transition.Path = .activity;
@@ -1288,9 +1328,7 @@ pub const ActivityQuery = struct {
                 return t.preview(r);
             },
             .preview => {
-                const entry = &t.previews.?[t.next_preview - 1];
-                var check: content_domain.DigestCheck = .{};
-                if (!check.absorb(entry.reference.?, 0, entry.bytes[0..entry.len])) return error.CorruptStore;
+                try t.previews.?[t.next_preview - 1].verify();
                 return t.preview(r);
             },
         }
@@ -1453,38 +1491,7 @@ pub const ActivityQuery = struct {
             const i = t.next_preview;
             t.next_preview += 1;
             const entry = &output[i];
-            entry.* = .{};
-            const read = &t.scratch.items.reads[i];
-            const item = read.item;
-            if (read.content) |body| entry.stored = .{ .content_id = body.id, .reference = body.value.identity() };
-            if (item.value == .hosted_call) {
-                var field: u8 = 0;
-                var index: usize = 0;
-                while (field < entry.fields.len) : (field += 1) {
-                    const piece = read.state.hosted.content(field) orelse continue;
-                    entry.fields[index] = .{ .content_id = piece.id, .reference = piece.reference };
-                    index += 1;
-                }
-            }
-            const id = switch (item.value) {
-                .call, .tool_result => name: {
-                    const call_data = if (item.value == .call) &read.state.call.proposal else &read.state.content.presentation.proposal;
-                    if (item.value == .call) entry.fields[1] = entry.stored;
-                    entry.reference = call_data.name orelse continue;
-                    entry.fields[0] = .{ .content_id = call_data.name_content_id, .reference = entry.reference.? };
-                    entry.len = @intCast(@min(entry.reference.?.length, activity_read.CallText.max_tool_bytes));
-                    break :name call_data.name_content_id;
-                },
-                else => text: {
-                    if (item.body() != .value or item.body().value != .text) continue;
-                    const content = read.content orelse return error.CorruptStore;
-                    entry.reference = item.body().value.text;
-                    entry.len = @intCast(@min(entry.reference.?.length, entry.bytes.len));
-                    break :text content.id;
-                },
-            };
-            if (entry.len == 0) continue;
-            try r.readRaw(id, 0, entry.bytes[0..entry.len]);
+            if (!try entry.queue(&t.scratch.items.reads[i], r)) continue;
             return .{ .round = .preview };
         }
         return .{ .done = {} };
@@ -1509,8 +1516,14 @@ pub const activity_search_budget = 8 * 1024 * 1024;
 pub const activity_failures = .{ .{ page_session, error.SessionReadFailed }, .{ activity_sequence_guard, error.StatementFailed } } ++ read_failures;
 
 pub const ActivitySearchState = struct {
+    pub const Outlines = struct {
+        items: *@FieldType(activity_facts.Page, "items"),
+        previews: *[activity_read.ActivityPage.items]ActivityQuery.Preview,
+    };
+
     request: *const activity_read.ActivitySearch,
     out: *activity_facts.Search,
+    outlines: ?Outlines = null,
     session: page_session.Row = undefined,
     workspace: Bounded(workspace_path.max_bytes) = undefined,
     found: store_access.Found = undefined,
@@ -1545,7 +1558,7 @@ pub const ActivityRead = struct {
     items: Items = undefined,
     item: activity_facts.Item = undefined,
     guard: activity_sequence_guard.Result = null,
-    phase: enum { start, session, cursor, fetch, rows, item, fields, parts, window, complete, missing } = .start,
+    phase: enum { start, session, cursor, fetch, rows, item, fields, parts, window, complete, preview, missing } = .start,
     end: u64 = std.math.maxInt(i64),
 
     pub fn deinit(t: *ActivityRead) void {
@@ -1555,7 +1568,7 @@ pub const ActivityRead = struct {
     pub fn restart(t: *ActivityRead) void {
         t.deinit();
         switch (t.input) {
-            .search => |s| s.* = .{ .request = s.request, .out = s.out },
+            .search => |s| s.* = .{ .request = s.request, .out = s.out, .outlines = s.outlines },
             .body => {},
         }
         t.* = .{ .input = t.input };
@@ -1672,7 +1685,13 @@ pub const ActivityRead = struct {
                 if (try s.windows.nextWithin(r, s.budget)) return .raw;
                 t.phase = .fields;
             },
-            .complete => {
+            .complete, .preview => {
+                if (t.phase == .preview) {
+                    try s.outlines.?.previews[out.count].verify();
+                } else if (try t.queuePreview(r)) {
+                    t.phase = .preview;
+                    return .raw;
+                }
                 if (t.completeItem()) {
                     t.phase = .missing;
                     return t.finish(r, s.position);
@@ -1763,6 +1782,14 @@ pub const ActivityRead = struct {
             s.hits[s.hit_count] = .{ .snippet = hit.snippet, .offset = hit.offset, .length = hit.length, .part = s.part };
             s.hit_count += 1;
         }
+    }
+
+    fn queuePreview(t: *ActivityRead, r: anytype) !bool {
+        const s = t.input.search;
+        const outlines = s.outlines orelse return false;
+        if (s.hit_count == 0) return false;
+        outlines.items[s.out.count] = t.item;
+        return outlines.previews[s.out.count].queue(&t.items.reads[0], r);
     }
 
     fn completeItem(t: *ActivityRead) bool {
