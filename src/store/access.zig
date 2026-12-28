@@ -1053,6 +1053,14 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             return id;
         }
 
+        /// The first of `count` identities.
+        pub fn identities(a: *Self, comptime column: store_core.Identity, count: u64) !u64 {
+            comptime std.debug.assert(!reads_only and mode != .single and column != .content_id);
+            a.ensureOpen();
+            if (a.failure) |err| return err;
+            return store_core.takeIdentities(a.lane, column, count);
+        }
+
         pub fn writeContent(a: *Self, content_id: u64, bytes: []const u8) void {
             comptime std.debug.assert(!reads_only and mode != .single);
             a.ensureOpen();

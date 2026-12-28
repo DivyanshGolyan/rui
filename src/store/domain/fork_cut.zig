@@ -2,7 +2,7 @@ const std = @import("std");
 const rsql = @import("../rsql.zig");
 const transition = @import("../transition.zig");
 
-const facts = rsql.Read(.{
+pub const facts = rsql.Read(.{
     .sql = "SELECT h.next_position AS history_end," ++
         "(SELECT o.admission_position FROM model_call o WHERE o.operation_id=h.open_operation_id AND o.session_ref=h.session_ref) AS open_call," ++
         "(SELECT o.admission_position FROM turn t JOIN model_call o ON o.operation_id=t.operation_id AND o.session_ref=t.session_ref " ++
@@ -35,10 +35,19 @@ pub const Cut = struct {
 
     pub fn result(t: *const Cut) !Result {
         const found = t.found orelse return null;
-        if (t.input.message != null) return found.opening_start;
-        return found.open_call orelse found.unfulfilled_call orelse found.history_end;
+        const at = point(found, t.input.message) orelse return null;
+        return at.position;
     }
 };
+
+/// `running` says a call stands at the cut and the fork copies it stopped.
+pub const Point = struct { position: u64, running: bool };
+
+pub fn point(found: @typeInfo(facts.Result).optional.child, message: ?u64) ?Point {
+    if (message != null) return .{ .position = found.opening_start orelse return null, .running = false };
+    if (found.open_call orelse found.unfulfilled_call) |call| return .{ .position = call, .running = true };
+    return .{ .position = found.history_end, .running = false };
+}
 
 test "a fork cuts before the opening that projected the named message, else after what the running call was sent" {
     const store_testing = @import("../testing.zig");

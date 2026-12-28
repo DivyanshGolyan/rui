@@ -40,6 +40,7 @@ const action_value = @import("domain/action_value.zig");
 const action_task_domain = @import("domain/action_task.zig");
 const history_import_domain = @import("domain/history_import.zig");
 const fork_cut = @import("domain/fork_cut.zig");
+const fork_domain = @import("domain/fork.zig");
 const import_open = @import("domain/import_open.zig");
 const import_result = @import("domain/import_result.zig");
 const app_call_domain = @import("domain/app_call.zig");
@@ -2347,6 +2348,37 @@ pub const Store = struct {
         const entry = try enter(lane, .forkCut, .none);
         defer entry.release();
         return entry.finishSessionRead(Ordinary.none, "fork cut", entry.lookup(fork_cut.Cut, .{ .session = session, .message = message }));
+    }
+
+    /// Opens a fork of `source` as it stands before the opening that projected `message`, or
+    /// as it stands now. The fork takes no input until every page is copied and it is sealed.
+    pub fn openFork(self: *Store, io: std.Io, source: []const u8, message: ?u64, faults: Faults) !fork_domain.Opened {
+        if (source.len != session_id.bytes) return .{ .refused = .session_not_found };
+        return self.queue().write(openForkHeld, self.bindToRef(source), .{ io, source, message, faults });
+    }
+
+    fn openForkHeld(lane: *Lane, io: std.Io, source: []const u8, message: ?u64, faults: Faults) !fork_domain.Opened {
+        return transition.apply(lane, fork_domain.Open, .{ .source = source, .message = message, .io = io }, faults);
+    }
+
+    /// Copies the next `window` positions of an open fork, at most `fork.window_positions`.
+    pub fn forkPage(self: *Store, fork: []const u8, window: u32, faults: Faults) !fork_domain.Paged {
+        std.debug.assert(window != 0 and window <= fork_domain.window_positions);
+        if (fork.len != session_id.bytes) return .not_open;
+        return self.queue().write(forkPageHeld, self.bindToRef(fork), .{ fork, window, faults });
+    }
+
+    fn forkPageHeld(lane: *Lane, fork: []const u8, window: u32, faults: Faults) !fork_domain.Paged {
+        return transition.apply(lane, fork_domain.Page, .{ .fork = fork, .window = window }, faults);
+    }
+
+    pub fn sealFork(self: *Store, fork: []const u8, faults: Faults) !fork_domain.Sealed {
+        if (fork.len != session_id.bytes) return .not_open;
+        return self.queue().write(sealForkHeld, self.bindToRef(fork), .{ fork, faults });
+    }
+
+    fn sealForkHeld(lane: *Lane, fork: []const u8, faults: Faults) !fork_domain.Sealed {
+        return transition.apply(lane, fork_domain.Seal, fork, faults);
     }
 
     pub fn beginHistoryImport(self: *Store, session: []const u8, source: history_import_domain.Source, transcript_version: u32, faults: Faults) !history_import_domain.BeginAnswer {
@@ -6559,11 +6591,16 @@ const Admitted = struct {
 };
 
 pub fn takeIdentity(lane: *Lane, comptime column: Identity) error{ IdentityExhausted, IdentityOutsideTransaction }!u64 {
+    return takeIdentities(lane, column, 1);
+}
+
+/// The first of `count` identities.
+pub fn takeIdentities(lane: *Lane, comptime column: Identity, count: u64) error{ IdentityExhausted, IdentityOutsideTransaction }!u64 {
     if (!lane.engine.inTransaction()) return error.IdentityOutsideTransaction;
     const counter = lane.host.identities().next.getPtr(column);
-    const value = if (lane.unit != null) @atomicRmw(u64, counter, .Add, 1, .monotonic) else counter.*;
-    if (value > std.math.maxInt(i64)) return error.IdentityExhausted;
-    if (lane.unit == null) counter.* = value + 1;
+    const value = if (lane.unit != null) @atomicRmw(u64, counter, .Add, count, .monotonic) else counter.*;
+    if (value > std.math.maxInt(i64) - (count -| 1)) return error.IdentityExhausted;
+    if (lane.unit == null) counter.* = value + count;
     lane.shard.transaction.taken.insert(column);
     return value;
 }

@@ -232,6 +232,11 @@ fn RoundOf(comptime R: type, comptime commit: Commit, comptime Guards: type, com
             return r.get().writer.identity(column);
         }
 
+        pub fn identities(r: *Self, comptime column: store_core.Identity, count: u64) !u64 {
+            transacts("takes identities");
+            return r.get().writer.identities(column, count);
+        }
+
         pub fn writeContent(r: *Self, content_id: u64, bytes: []const u8) void {
             transacts("writes content");
             r.get().writer.writeContent(content_id, bytes);

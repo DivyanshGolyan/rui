@@ -115,6 +115,7 @@ test {
     _ = @import("domain/readiness.zig");
     _ = @import("domain/head_derivation.zig");
     _ = @import("domain/fork_cut.zig");
+    _ = @import("domain/fork.zig");
     _ = @import("domain/history_import.zig");
     _ = @import("lane_turns.zig");
     _ = @import("rsql.zig");
