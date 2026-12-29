@@ -4163,8 +4163,8 @@ test "SH-51 a route that cannot serve a parts value refuses it as ordinary and l
         .{ .path = "inspect-session", .body = try std.fmt.allocPrint(arena, head ++ "inspect_session\",\"store\":\"s\",\"session\":\"{s}\"}}", .{session.slice()}) },
         .{ .path = "activity-search", .body = try std.fmt.allocPrint(arena, head ++ "activity_search\",\"store\":\"s\",\"session\":\"{s}\",\"query\":\"after\",\"kinds\":[\"admission\",\"user\",\"tool_result\"],\"before_position\":null,\"before_ordinal\":null,\"limit\":\"16\"}}", .{session.slice()}), .has = "\"part\":\"2\"" },
         .{ .path = "list-sessions", .body = try std.fmt.allocPrint(arena, head ++ "list_sessions\",\"store\":\"s\",\"workspace\":null,\"before\":\"0\"}}", .{}) },
-        .{ .path = "read-action-arguments", .body = try std.fmt.allocPrint(arena, head ++ "read_action_arguments\",\"store\":\"s\",\"session\":\"{s}\",\"action\":\"{d}\"}}", .{ session.slice(), selected.action_id }) },
-        .{ .path = "read-action-call-id", .body = try std.fmt.allocPrint(arena, head ++ "read_action_call_id\",\"store\":\"s\",\"session\":\"{s}\",\"action\":\"{d}\"}}", .{ session.slice(), selected.action_id }) },
+        .{ .path = "read-action-arguments", .body = try std.fmt.allocPrint(arena, head ++ "read_action_arguments\",\"store\":\"s\",\"session\":\"{s}\",\"action\":\"{d}\"}}", .{ session.slice(), selected.action_id }), .has = call.decoded_arguments },
+        .{ .path = "read-action-call-id", .body = try std.fmt.allocPrint(arena, head ++ "read_action_call_id\",\"store\":\"s\",\"session\":\"{s}\",\"action\":\"{d}\"}}", .{ session.slice(), selected.action_id }), .has = call.decoded_call_id },
         .{ .path = "read-result", .body = try std.fmt.allocPrint(arena, head ++ "read_result\",\"store\":\"s\",\"key\":\"parts-message\"}}", .{}), .status = "409", .has = "result_not_ready" },
         .{ .path = "activity-content", .body = try std.fmt.allocPrint(arena, head ++ "activity_content\",\"store\":\"s\",\"session\":\"{s}\",\"position\":\"{d}\",\"ordinal\":\"0\"}}", .{ session.slice(), admission_position }), .status = "409", .has = "ContentIsParts" },
         .{ .path = "activity-content", .body = try std.fmt.allocPrint(arena, head ++ "activity_content\",\"store\":\"s\",\"session\":\"{s}\",\"position\":\"{d}\",\"ordinal\":\"0\"}}", .{ session.slice(), message_position }), .status = "409", .has = "ContentIsParts" },
@@ -4194,18 +4194,21 @@ test "SH-51 a route that cannot serve a parts value refuses it as ordinary and l
             try std.testing.expectEqual(.ready, exchange.state);
             const reply = try exchange.ensureReply();
             exchange.apply(.prepare);
-            exchange.prepare() catch |err| exchange.fail(err);
-            return .{
-                .status = try allocator.dupe(u8, reply.header[0..reply.header_length]),
-                .body = try allocator.dupe(u8, switch (reply.body) {
-                    .json => |bytes| bytes,
-                    .content => content: {
-                        try reply.fill();
-                        break :content reply.window[0..reply.window_length];
-                    },
-                    else => "",
-                }),
-            };
+            const saved = server_replies.testing_parts.savedRead(exchange.request.?);
+            var driver: server_replies.testing_parts.ClientDriver = undefined;
+            if (saved) {
+                try driver.init(&replies);
+                exchange.client = driver.newClient();
+            }
+            defer if (saved) driver.deinit();
+            while (true) {
+                exchange.prepare() catch |err| exchange.fail(err);
+                if (exchange.client == null) break;
+                try driver.settle();
+            }
+            const wire = try server_reply.sentWire(serving.io, allocator, reply);
+            const body = server_reply.bodyOf(wire);
+            return .{ .status = wire[0 .. wire.len - body.len], .body = body };
         }
     }.run;
 
