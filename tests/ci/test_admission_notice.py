@@ -15,6 +15,7 @@ AFTER = "2026-12-01T12:00:01Z"
 RUNS = "actions/runs"
 CHECKS = "actions/workflows/check.yml/runs"
 RETRY = f"{RUNS}/51/rerun-failed-jobs"
+SCREEN_RETRY = "actions/jobs/7/rerun"
 NOTICE = "issues/5/comments"
 CI = Path(__file__).resolve().parent
 
@@ -88,7 +89,8 @@ class AttemptTest(unittest.TestCase):
         self.run51 = run(51, 5)
         self.routes = {"pulls/5": [pull(5)], "pulls/6": [pull(6)],
                        "check-runs/7/annotations": [[]], "check-runs/8/annotations": [[]],
-                       "check-runs/9/annotations": [[]], NOTICE: [[]], "issues/6/comments": [[]]}
+                       "check-runs/9/annotations": [[]], NOTICE: [[]], "issues/6/comments": [[]],
+                       "issues/5/timeline": [[]]}
         self.runs(self.run51)
         self.jobs(51, [plan(5), ADMISSION])
 
@@ -102,8 +104,11 @@ class AttemptTest(unittest.TestCase):
         self.routes[f"{path}/jobs"] = self.routes[f"{path}/attempts/{attempt}/jobs"] = inventory("jobs", rows)
 
     def invoke(self, command, *, pr=5, attempt=1, error=None):
-        script = "failure_cause.py" if command in ("retry", "explain") else "admission_notice.py"
-        args = [sys.executable, "-B", CI / script, command]
+        if command == "screens":
+            args = [sys.executable, "-B", CI / "screens_recheck.py"]
+        else:
+            script = "failure_cause.py" if command in ("retry", "explain") else "admission_notice.py"
+            args = [sys.executable, "-B", CI / script, command]
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
             gh = directory / "gh"
@@ -115,6 +120,8 @@ class AttemptTest(unittest.TestCase):
             env = dict(PATH=tmp, GITHUB_REPOSITORY=REPO)
             if command == "explain":
                 env.update(GITHUB_RUN_ID="51", GITHUB_RUN_ATTEMPT=str(attempt))
+            elif command == "screens":
+                env.update(PR=str(pr), HEAD_SHA=HEAD)
             elif command == "rerun":
                 env.update(workflow_inputs("admission-notice.yml", {"pull_request.number": pr,
                                                                    "pull_request.head.sha": HEAD}))
@@ -151,6 +158,31 @@ class AttemptTest(unittest.TestCase):
         self.routes["pulls/6"] = [pull(6, state="closed", closed_at=AFTER)]
         self.assertEqual(self.invoke("rerun"), [RETRY])
 
+    def test_screens_and_body_edits_retry_only_their_pr_on_a_shared_head(self):
+        self.routes["issues/5/timeline"] = [[{"event": "ready_for_review", "created_at": START}]]
+        self.routes["pulls"] = [[pull(5), pull(6)]]
+        self.jobs(62, [plan(6), job(17, "admission", "failure")])
+        for other in (run(62, 6), run(62, 5, 6), run(62)):
+            with self.subTest(links=other["pull_requests"]):
+                self.runs(self.run51, other)
+                self.assertEqual(self.invoke("rerun"), [RETRY])
+                self.assertEqual(self.invoke("screens"), [SCREEN_RETRY])
+
+        self.runs(self.run51, run(62, 5, 6))
+        self.jobs(62, [job(17, "admission", "failure")])
+        self.assertEqual(self.invoke("rerun"), [])
+        self.assertEqual(self.invoke("screens"), [])
+
+    def test_ready_time_limits_screens_and_failed_peers_block_body_edits(self):
+        self.routes["issues/5/timeline"] = [[{"event": "ready_for_review", "created_at": AFTER}]]
+        self.assertEqual(self.invoke("screens"), [])
+        self.assertEqual(self.invoke("rerun"), [RETRY])
+
+        self.routes["issues/5/timeline"] = [[]]
+        self.jobs(51, [plan(5), ADMISSION, CHECK])
+        self.assertEqual(self.invoke("screens"), [SCREEN_RETRY])
+        self.assertEqual(self.invoke("rerun"), [])
+
     def test_an_edit_sees_the_matching_run_on_a_later_page(self):
         self.runs(*(run(n, 6) for n in range(100, 200)), self.run51)
         self.jobs(199, [plan(6), ADMISSION])
@@ -162,9 +194,10 @@ class AttemptTest(unittest.TestCase):
         self.routes["pulls"] = [[pull(5)]]
         self.assertEqual(self.invoke("rerun"), [RETRY])
 
-    def test_another_attempt_supersedes_the_body_failure(self):
+    def test_neither_retry_uses_a_superseded_attempt(self):
         self.routes[f"{RUNS}/51"] = [run(51, 5, run_attempt=2)]
         self.assertEqual(self.invoke("rerun"), [])
+        self.assertEqual(self.invoke("screens"), [])
 
     def test_body_edits_require_a_completed_failed_admission(self):
         for rows in ([job(1, "plan", "failure")], [job(7, "admission", "success")],
@@ -354,11 +387,13 @@ class AttemptTest(unittest.TestCase):
     def test_partial_run_or_attempt_evidence_never_authorizes_a_write(self):
         self.routes[CHECKS][0]["total_count"] += 1
         self.assertEqual(self.invoke("rerun", error="incomplete"), [])
+        self.assertEqual(self.invoke("screens", error="incomplete"), [])
         self.runs(self.run51)
         self.jobs(51, [ADMISSION, INFRA])
         self.routes[f"{RUNS}/51/attempts/1/jobs"][0]["total_count"] += 1
         self.assertEqual(self.invoke("comment", error="incomplete"), [])
         self.assertEqual(self.invoke("retry", error="incomplete"), [])
+        self.assertEqual(self.invoke("screens", error="incomplete"), [])
 
     def test_duplicate_or_unrelated_rows_cannot_complete_an_attempt(self):
         for row, error in ((ADMISSION, "incomplete"), (dict(INFRA, head_sha="b" * 40), "another head"),
