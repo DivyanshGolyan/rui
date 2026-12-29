@@ -1142,12 +1142,8 @@ pub const Store = struct {
     pub const MessagePreflight = enum { replay, session_gone, fresh };
 
     pub fn messagePreflight(self: *Store, key: []const u8, session: []const u8, workspace: *Bounded(workspace_path.max_bytes)) !MessagePreflight {
-        return self.preflightMessage(.direct, key, session, workspace);
-    }
-
-    pub fn preflightMessage(self: *Store, dispatch: MessageDispatch, key: []const u8, session: []const u8, workspace: *Bounded(workspace_path.max_bytes)) !MessagePreflight {
         var settled: PreflightRead = .{ .key = key, .session = session, .row = .{ .workspace = workspace } };
-        try self.bindToRef(session).post(&settled.loan, session, dispatch);
+        try self.bindToRef(session).post(&settled.loan, session, .direct);
         return settled.answer();
     }
 
@@ -1386,21 +1382,6 @@ pub const Store = struct {
     ) !MessageReply {
         if (!@import("builtin").is_test) @compileError("test-only compound Message fixture");
         return self.submitMessagePartsCapturedSkills(command, loan, null, initial_skills, captured_skill, .{});
-    }
-
-    pub fn submitHostMessage(
-        self: *Store,
-        dispatch: MessageDispatch,
-        command: *const content_custody.MessageCommand,
-        loan: ?@import("../InputCapture.zig").Loan,
-        committed: ?MessageCommitted,
-        initial: ?*const skills_domain.Initial,
-        captured: ?*const skills_domain.MessageCapture,
-        receipt: ?*command_reply.CreationConfiguration,
-        faults: Faults,
-    ) MessageRefusal!MessageReply {
-        var saving = if (loan) |parts| content_parts.Saving.init(.{ .captured = parts }) catch return .infrastructure_failure else null;
-        return self.submitMessageQueued(dispatch, command, committed, initial, captured, if (saving) |*value| value else null, receipt, faults);
     }
 
     fn submitMessageQueued(

@@ -124,15 +124,7 @@ pub const Text = union(enum) {
 };
 
 pub fn prepareMessage(allocator: std.mem.Allocator, scratch_allocator: std.mem.Allocator, io: std.Io, store: *storage.Store, command: *const wire_request.MessageCommand, home: ?[]const u8) !*PreparedMessage {
-    return prepareMessageInput(allocator, scratch_allocator, io, store, command, home, .{ .field = &command.text }, .direct);
-}
-
-pub fn prepareHostMessage(allocator: std.mem.Allocator, scratch_allocator: std.mem.Allocator, io: std.Io, store: *storage.Store, command: *const wire_request.MessageCommand, home: ?[]const u8, loan: ?@import("InputCapture.zig").Loan, dispatch: storage.Store.MessageDispatch) !*PreparedMessage {
-    const text: Text = if (loan) |parts| .{ .parts = parts } else .{ .field = &command.text };
-    return prepareMessageInput(allocator, scratch_allocator, io, store, command, home, text, dispatch);
-}
-
-fn prepareMessageInput(allocator: std.mem.Allocator, scratch_allocator: std.mem.Allocator, io: std.Io, store: *storage.Store, command: *const wire_request.MessageCommand, home: ?[]const u8, text: Text, dispatch: storage.Store.MessageDispatch) !*PreparedMessage {
+    const text: Text = .{ .field = &command.text };
     const prepared = try allocator.create(PreparedMessage);
     prepared.* = .{};
     if (command.configuration) |*configuration| {
@@ -142,7 +134,7 @@ fn prepareMessageInput(allocator: std.mem.Allocator, scratch_allocator: std.mem.
         prepared.* = try prepareCreation(allocator, scratch_allocator, io, creationWorkspace(configuration, inherited), home, text);
     } else {
         var workspace: protocol.Bounded(protocol.max_workspace_bytes) = .{ .len = 0 };
-        switch (try store.preflightMessage(dispatch, command.key.slice(), command.session.slice(), &workspace)) {
+        switch (try store.messagePreflight(command.key.slice(), command.session.slice(), &workspace)) {
             .replay, .session_gone => return prepared,
             .fresh => {},
         }
@@ -824,7 +816,7 @@ fn initialWorkspace(result: storage.ClientRequest.Result, config: *const wire_re
     };
 }
 
-pub fn messageText(command: *const wire_request.MessageCommand, parts: ?@import("InputCapture.zig").Loan) !Text {
+fn messageText(command: *const wire_request.MessageCommand, parts: ?@import("InputCapture.zig").Loan) !Text {
     if ((command.text.state == .value) == (parts != null)) return error.InvalidMessage;
     return if (parts) |loan| .{ .parts = loan } else .{ .field = &command.text };
 }

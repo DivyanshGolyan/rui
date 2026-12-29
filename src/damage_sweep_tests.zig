@@ -859,8 +859,7 @@ fn exchange(w: *World, step: anytype) !Exchange {
     const arena = w.arena;
     var request = step.request;
     var offer = try SessionEnvironments.Offer.init(gpa, 0);
-    var offered = false;
-    defer if (!offered) offer.deinit(gpa);
+    defer offer.deinit(gpa);
     var message_file: ?std.Io.File = null;
     defer if (message_file) |file| file.close(io);
     if (request == .message) {
@@ -869,7 +868,6 @@ fn exchange(w: *World, step: anytype) !Exchange {
         try file.writeStreamingAll(io, text);
         message_file = file;
         request.message.text = .{ .state = .value, .file = file, .length = text.len, .digest = protocol.contentDigest(text) };
-        offered = true;
     }
     switch (request) {
         inline else => |*payload| if (@typeInfo(@TypeOf(payload.*)) == .@"struct" and @hasField(@TypeOf(payload.*), "store")) try payload.store.set(w.root),
