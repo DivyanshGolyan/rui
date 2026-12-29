@@ -532,7 +532,9 @@ fn scanAt(job: Work, task: *Task, reads: client.SessionReads, plan: FeedPolicy.P
             const room = job.env.pieces.?;
             row = try room.cache.copy(task.io, room.file, row.pieces - 1, job.env.files.inspection, row.offset);
         }
-        row.steps = scan_page.stepsFor(&row, revealing) orelse if (try stepAt(reads, row.key.item(), &page.facts)) |range| .{ .member = range } else .single;
+        if (revealing and page.view == .raw and row.joins_group) {
+            row.steps = if (try stepAt(reads, row.key.item(), &page.facts)) |range| .{ .member = range } else .single;
+        } else row.steps = stepsFor(&row, page.view, members);
         if (scan_page.place(row)) break;
     }
     closePage(job.result, plan, &page, scan_page.stopped, scan_page.clipped);
@@ -571,16 +573,6 @@ const PageScan = struct {
         return null;
     }
 
-    fn stepsFor(self: *const PageScan, row: *const RenderedRow, revealing: bool) ?feed_window.Steps {
-        if (self.members) |range| return .{ .member = range };
-        if (!row.joins_group) return row.steps;
-        return switch (self.page.view) {
-            .grouped => .single,
-            .raw => if (revealing) null else row.steps,
-            .expanded => row.steps,
-        };
-    }
-
     fn place(self: *PageScan, row: RenderedRow) bool {
         const key = row.key.item();
         const length = if (row.steps == .collapsed) 1 else row.length;
@@ -600,6 +592,11 @@ const PageScan = struct {
     }
 };
 
+fn stepsFor(row: *const RenderedRow, view: protocol.ActivityPage.View, members: ?feed_window.StepRange) feed_window.Steps {
+    if (members) |range| return .{ .member = range };
+    return if (view == .grouped and row.joins_group) .single else row.steps;
+}
+
 fn nextPiece(job: Work, task: *Task, fill: *const job_types.Fill) !void {
     const plan = fill.page;
     const edge = plan.from.?;
@@ -613,7 +610,7 @@ fn nextPiece(job: Work, task: *Task, fill: *const job_types.Fill) !void {
     const row = try room.cache.copy(task.io, room.file, wanted, job.env.files.inspection, 0);
     job.result.page = plan;
     job.result.rows[0] = row;
-    if (fill.members) |range| job.result.rows[0].steps = .{ .member = range };
+    job.result.rows[0].steps = stepsFor(&row, plan.view, fill.members);
     job.result.row_count = 1;
     job.result.low = row.key;
     job.result.high = row.key;
@@ -3560,6 +3557,7 @@ test "session_reads a long answer reads in pieces: the opening page ends at its 
                 try runRead(&job, &task);
                 try std.testing.expectEqual(@as(usize, 1), job.result.row_count);
                 try std.testing.expectEqual(row.key.piece - 1, job.result.rows[0].key.piece);
+                try std.testing.expect(job.result.rows[0].steps == .ordinary);
                 row = job.result.rows[0];
             }
             try std.testing.expectEqual(contents, host.contents);
@@ -4001,6 +3999,27 @@ test "an open tool part keeps its show less target on the last piece" {
     const body = host.shown[@intCast(row.offset)..][0..@intCast(row.length - row.head_bytes)];
     try std.testing.expect(std.mem.indexOf(u8, body, "show less") != null);
     try std.testing.expectEqualDeep(View.Collapsed{ .position = 2, .ordinal = 1, .content = .{ .text = Ref.of(output) }, .part = .output }, row.collapsed_targets[row.collapsed_count - 1]);
+    try std.testing.expect(row.steps == .single);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(std.testing.io, "pieces", .{ .read = true });
+    defer file.close(std.testing.io);
+    var cache: Env.Pieces = .{};
+    job.env.pieces = .{ .file = file, .cache = &cache };
+    job.request.read = .{ .fill = .{ .page = .{ .direction = .backward, .kinds = .visible, .started_from = row.key, .from = row.key, .piece = true } } };
+    job.result = .{};
+    try host.read(&job);
+    const previous = job.result.rows[0];
+    try std.testing.expectEqual(row.key.piece - 1, previous.key.piece);
+    try std.testing.expect(previous.steps == .single);
+    const contents = host.contents;
+    job.request.read = .{ .fill = .{ .page = .{ .direction = .forward, .kinds = .visible, .started_from = previous.key, .from = previous.key, .piece = true } } };
+    job.result = .{};
+    try host.read(&job);
+    try std.testing.expectEqual(row.key, job.result.rows[0].key);
+    try std.testing.expect(job.result.rows[0].steps == .single);
+    try std.testing.expectEqual(contents, host.contents);
 }
 
 test "peer activity joins settled work through the feed scan" {
