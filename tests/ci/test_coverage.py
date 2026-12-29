@@ -85,7 +85,7 @@ class CoverageTest(unittest.TestCase):
     def test_promotion_restores_mysql_after_normalization(self):
         selected = dict(targets=["check", "host-status-integration"],
                         native_targets=["check", "test-native"], native_required=True,
-                        mac_required=True, upgrade_required=False, server_targets=[],
+                        server_targets=[],
                         cache_execution_checks=False, typecheck_macos=False, linux_memory_checks=False,
                         manual_checks=[], retry=True, mysql_suites=["host-status-integration"], policy_skips=[])
         result = plan(selected, event_name="workflow_dispatch", draft=False, promotion=True,

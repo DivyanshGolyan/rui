@@ -17,8 +17,7 @@ def selection(documentation=False):
         native_targets=[] if documentation else ['test-native', 'transport-h2-integration'],
         server_targets=[] if documentation else ['server'],
         manual_checks=[] if documentation else ['diagnostic'],
-        native_required=not documentation, mac_required=not documentation,
-        upgrade_required=not documentation, cache_execution_checks=not documentation,
+        native_required=not documentation, cache_execution_checks=not documentation,
         typecheck_macos=not documentation, linux_memory_checks=not documentation,
         retry=True, mysql_suites=['host-status-integration'], policy_skips=['test_unchanged'],
     )
@@ -64,18 +63,16 @@ class PlanTest(unittest.TestCase):
 
     def test_manual_native_diagnostics_keep_exact_targets_and_disable_retries(self):
         targets = ['test', 'test-logic', 'upgrade-integration']
-        for mac_required in (False, True):
-            with self.subTest(mac_required=mac_required):
-                selected = selection()
-                selected['mac_required'] = mac_required
-                result = plan(selected, event_name='workflow_dispatch', draft=False, promotion=False,
-                              change_kind=ChangeKind.NORMAL, native_targets=targets).outputs
-                self.assertEqual(result['native_targets'], targets)
-                self.assertIsNot(result['native_targets'], targets)
-                self.assertEqual(result['macos_matrix'], shards(targets, 'macos', mysql_suites=selected['mysql_suites'], split_native_full=True))
-                self.assertTrue(result['native'])
-                self.assertFalse(result['retry'])
-                self.assertEqual(result['quarantine'], 'off')
+        selected = selection()
+        result = plan(selected, event_name='workflow_dispatch', draft=False, promotion=False,
+                      change_kind=ChangeKind.NORMAL, native_targets=targets).outputs
+        self.assertEqual(result['native_targets'], targets)
+        self.assertIsNot(result['native_targets'], targets)
+        self.assertEqual(result['macos_matrix'], shards(targets, 'macos', mysql_suites=selected['mysql_suites'], split_native_full=True))
+        self.assertTrue(result['native'])
+        self.assertFalse(result['retry'])
+        self.assertEqual(result['quarantine'], 'off')
+
     def test_focused_linux_dispatch_uses_only_named_targets_and_their_requirements(self):
         targets = ['host-status-integration']
         for native in ({}, {'native_targets': ['overview-integration']}):
@@ -98,12 +95,11 @@ class PlanTest(unittest.TestCase):
             with self.subTest(field=field, targets=targets), self.assertRaises(ValueError):
                 plan(selection(), event_name='workflow_dispatch', draft=False, promotion=False,
                      change_kind=ChangeKind.NORMAL, **{field: targets})
-        invalid_events = (('pull_request', False, False), ('workflow_dispatch', True, False),
-                          ('workflow_dispatch', False, True), ('workflow_call', False, False))
-        for field, (event, promotion, compile_only) in product(('linux_targets', 'native_targets'), invalid_events):
-            with self.subTest(field=field, event=event, promotion=promotion, compile_only=compile_only), self.assertRaises(ValueError):
+        invalid_events = (('pull_request', False), ('workflow_dispatch', True), ('workflow_call', False))
+        for field, (event, promotion) in product(('linux_targets', 'native_targets'), invalid_events):
+            with self.subTest(field=field, event=event, promotion=promotion), self.assertRaises(ValueError):
                 plan(selection(), event_name=event, draft=False, promotion=promotion,
-                     compile_only=compile_only, change_kind=ChangeKind.NORMAL, **{field: ['test']})
+                     change_kind=ChangeKind.NORMAL, **{field: ['test']})
 
     def test_only_unit_compile_selection_uses_main_unit_cache(self):
         for targets, expected in (
@@ -164,7 +160,6 @@ class PlanTest(unittest.TestCase):
                     typecheck_macos=False,
                     policy_skips=['test_unchanged'] if event == 'pull_request' else [],
                     loadgen=False,
-                    compile_only=False,
                     pr_mysql_migration=False,
                     pr_mysql_tests='',
                 )
@@ -183,7 +178,7 @@ class PlanTest(unittest.TestCase):
 
     def test_every_selector_obligation_vetoes_documentation_even_on_a_draft(self):
         obligations = dict(targets=['test-logic'], native_targets=['test-logic'],
-            native_required=True, mac_required=True, upgrade_required=True,
+            native_required=True,
             server_targets=['server'], cache_execution_checks=True, typecheck_macos=True,
             linux_memory_checks=True, manual_checks=['diagnostic'])
         for (key, value), draft in product(obligations.items(), (False, True)):
@@ -197,13 +192,11 @@ class PlanTest(unittest.TestCase):
 
     def test_ready_pr_tier_runs_only_linux_compile_and_selected_linux_suites(self):
         left_to_promotion = ('cache_execution_checks', 'typecheck_macos', 'linux_memory_checks')
-        for mac_required, native_targets, upgrade, retry, obligations in product(
-                (False, True), ([], ['test-logic']), (False, True), (False, True), (False, True)):
-            with self.subTest(mac=mac_required, native=native_targets, upgrade=upgrade, retry=retry,
-                              obligations=obligations):
+        for native_targets, retry, obligations in product(([], ['test-logic']), (False, True), (False, True)):
+            with self.subTest(native=native_targets, retry=retry, obligations=obligations):
                 original = dict(selection(), targets=['check', 'test-store'],
-                    fast_targets=['test-logic', 'test-store'], mac_required=mac_required,
-                    native_targets=native_targets, upgrade_required=upgrade, retry=retry,
+                    fast_targets=['test-logic', 'test-store'],
+                    native_targets=native_targets, retry=retry,
                     **{key: obligations for key in left_to_promotion})
                 output = plan(original, event_name='pull_request', draft=False,
                               promotion=False, change_kind=ChangeKind.NORMAL).outputs
@@ -280,30 +273,6 @@ class PlanTest(unittest.TestCase):
                                  'both' if 'check-full' in native else 'all')
                 self.assertFalse(output['linux_split'])
 
-    def test_compile_only_builds_every_gate_and_unit_root_and_runs_nothing(self):
-        for documentation, retry in product((False, True), (False, True)):
-            with self.subTest(documentation=documentation, retry=retry):
-                original = dict(selection(documentation), retry=retry)
-                before = deepcopy(original)
-                kind = ChangeKind.DOCUMENTATION if documentation else ChangeKind.NORMAL
-                output = plan(original, event_name='push', draft=False, promotion=False,
-                              change_kind=kind, compile_only=True).outputs
-                self.assertEqual(original, before)
-                self.assertEqual(output['change_kind'], 'normal')
-                self.assertEqual(output['targets'], ['check', 'test-logic'])
-                self.assertTrue(output['linux_split'], 'the unit roots compile on their own producer')
-                self.assertTrue(output['typecheck_macos'])
-                self.assertEqual(output['native_targets'], [])
-                self.assertFalse(output['native'])
-                self.assertEqual(output['macos_matrix'], shards([], 'macos', mysql_suites=[]))
-                for key in ('retry', 'cache_execution', 'linux_memory', 'draft_run'):
-                    self.assertFalse(output[key], key)
-                self.assertEqual(output['quarantine'], 'off')
-                self.assertTrue(output['compile_only'])
-        with self.assertRaises(ValueError):
-            plan(selection(), event_name='workflow_dispatch', draft=False, promotion=True,
-                 change_kind=ChangeKind.NORMAL, compile_only=True)
-
     def test_ready_pr_and_default_diagnostics_use_fast_targets_with_a_full_opt_in(self):
         for targets, fast in ((['check'], ['test-logic', 'test-native']),
                               (['check-full', 'test-store'], ['test-logic', 'test-native', 'test-store']),
@@ -339,15 +308,13 @@ class PrMySqlMigrationTest(unittest.TestCase):
             ('draft', 'pull_request', True, False, ChangeKind.NORMAL, True, False),
             ('manual', 'workflow_dispatch', False, False, ChangeKind.NORMAL, True, True),
             ('promotion', 'workflow_dispatch', False, True, ChangeKind.NORMAL, True, False),
-            ('compile only', 'push', False, False, ChangeKind.NORMAL, True, False),
         )
         for name, event, draft, promotion, kind, migration, expected in cases:
             with self.subTest(case=name):
                 base = selection(kind is ChangeKind.DOCUMENTATION)
                 source = dict(base, fast_targets=['test-logic', 'test-store'], mysql_migration=migration,
                               mysql_tests=['store.mysql_dialect_check.', '~store.tests.tool_set.'])
-                output = plan(source, event_name=event, draft=draft, promotion=promotion, change_kind=kind,
-                              compile_only=name == 'compile only').outputs
+                output = plan(source, event_name=event, draft=draft, promotion=promotion, change_kind=kind).outputs
                 self.assertIs(output['pr_mysql_migration'], expected)
                 self.assertEqual(output['pr_mysql_tests'],
                                  'store.mysql_dialect_check. ~store.tests.tool_set.' if expected else '')
