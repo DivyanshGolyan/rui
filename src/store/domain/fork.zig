@@ -21,7 +21,7 @@ const provider_name = @import("../../provider_name.zig");
 const model_capability = @import("../../model_capability.zig");
 const fork_cut = @import("fork_cut.zig");
 
-pub const window_positions = 256;
+pub const window_positions = 512;
 
 pub const Refusal = enum {
     session_not_found,
@@ -120,7 +120,7 @@ fn forkedOutcomePosition(comptime turn: []const u8) []const u8 {
 fn forkedTurn(comptime as: []const u8, comptime id: []const u8) []const u8 {
     const source = as ++ "s";
     return " LEFT JOIN turn " ++ source ++ " ON " ++ source ++ ".turn_id=" ++ id ++
-        " LEFT JOIN turn " ++ as ++ " ON " ++ as ++ ".session_ref=batch.session AND " ++ as ++ ".outcome_position=" ++ forkedOutcomePosition(source) ++
+        " LEFT JOIN turn " ++ as ++ " @index(turn_outcome_position) ON " ++ as ++ ".session_ref=batch.session AND " ++ as ++ ".outcome_position=" ++ forkedOutcomePosition(source) ++
         " AND " ++ source ++ ".turn_id IS NOT NULL";
 }
 
@@ -135,14 +135,14 @@ fn forkedAdmission(comptime as: []const u8, comptime id: []const u8) []const u8 
 fn forkedCall(comptime as: []const u8, comptime id: []const u8) []const u8 {
     const source = as ++ "s";
     return " LEFT JOIN model_call " ++ source ++ " ON " ++ source ++ ".operation_id=" ++ id ++
-        " LEFT JOIN model_call " ++ as ++ " ON " ++ as ++ ".session_ref=batch.session AND " ++ as ++ ".admission_position=" ++ source ++ ".admission_position";
+        " LEFT JOIN model_call " ++ as ++ " @index(model_call_admission) ON " ++ as ++ ".session_ref=batch.session AND " ++ as ++ ".admission_position=" ++ source ++ ".admission_position";
 }
 
 fn forkedAction(comptime as: []const u8, comptime id: []const u8) []const u8 {
     const source = as ++ "s";
     return " LEFT JOIN action_operation " ++ source ++ " ON " ++ source ++ ".action_id=" ++ id ++
         forkedCall(as ++ "c", source ++ ".parent_operation_id") ++
-        " LEFT JOIN action_operation " ++ as ++ " ON " ++ as ++ ".parent_operation_id=" ++ as ++ "c.operation_id AND " ++ as ++ ".call_ordinal=" ++ source ++ ".call_ordinal";
+        " LEFT JOIN action_operation " ++ as ++ " @mysql_unique(parent_operation_id) ON " ++ as ++ ".parent_operation_id=" ++ as ++ "c.operation_id AND " ++ as ++ ".call_ordinal=" ++ source ++ ".call_ordinal";
 }
 
 fn newId(comptime base: []const u8, comptime order: []const u8) []const u8 {
@@ -377,8 +377,8 @@ const Window = struct {
     window_start: u64,
     window_end: u64,
     calls_end: u64,
-    calls_from: u64,
-    calls_to: u64,
+    first_turn: u64,
+    last_turn: u64,
     cut: u64,
     running: bool,
     closing: u64,
@@ -398,26 +398,33 @@ fn inWindow(comptime position: []const u8, comptime end: []const u8) []const u8 
     return position ++ ">=batch.window_start AND " ++ position ++ "<batch." ++ end;
 }
 
+const calls = "model_call o @index(model_call_admission)";
+const entries = "conversation_entry e @mysql_primary(session_ref)";
+const items = "model_output_item i @mysql_unique(session_ref)";
+
 const window_entries = "e.session_ref=batch.source AND " ++ inWindow("e.session_position", "window_end");
 const window_calls = "o.session_ref=batch.source AND " ++ inWindow("o.admission_position", "calls_end");
 
-const nearby_turns = "SELECT c.turn_id FROM model_call c WHERE c.session_ref=batch.source AND " ++
-    "c.admission_position>=batch.calls_from AND c.admission_position<=batch.calls_to";
-
-// MySQL: reruns a subquery that names a batch column for every row it filters.
-const call_bounds = rsql.Read(.{
-    .sql = "SELECT coalesce((SELECT max(p.admission_position) FROM model_call p WHERE p.session_ref=?1 AND p.admission_position<?2),0) AS calls_from," ++
-        "coalesce((SELECT min(n.admission_position) FROM model_call n WHERE n.session_ref=?1 AND n.admission_position>=?3),9223372036854775807) AS calls_to",
+// A Session runs one turn at a time, so the turns a window touches lie between those of the calls around it.
+const turn_bounds = rsql.Read(.{
+    .sql = "SELECT coalesce((SELECT p.turn_id FROM model_call p @index(model_call_admission) WHERE p.session_ref=?1 AND p.admission_position<?2 " ++
+        "ORDER BY p.admission_position DESC LIMIT 1),0) AS first_turn,coalesce((SELECT n.turn_id FROM model_call n @index(model_call_admission) " ++
+        "WHERE n.session_ref=?1 AND n.admission_position>=?3 ORDER BY n.admission_position LIMIT 1),9223372036854775807) AS last_turn",
     .Args = struct { source: []const u8, start: u64, end: u64 },
-    .Row = struct { calls_from: u64, calls_to: u64 },
+    .Row = struct { first_turn: u64, last_turn: u64 },
     .cardinality = .one,
 });
 
-const window_turns = "st.turn_id IN (" ++ nearby_turns ++ ") AND " ++
-    "(st.turn_id IN (SELECT e.turn_id FROM conversation_entry e WHERE " ++ window_entries ++ ") OR " ++
-    "st.turn_id IN (SELECT o.turn_id FROM model_call o WHERE " ++ window_calls ++ "))";
+const turns_of_window = "turn st @index(turn_session_latest)";
+// A turn strictly inside that range has all its calls in the window, so only the two at its ends read the window.
+// MySQL: reads all the Session's calls for this EXISTS unless it sits under OR.
+const window_turns = "st.session_ref=batch.source AND st.turn_id>=batch.first_turn AND st.turn_id<=batch.last_turn AND " ++
+    "(st.turn_id>batch.first_turn AND st.turn_id<batch.last_turn AND " ++
+    "EXISTS(SELECT 1 FROM model_call made @index(model_call_turn_history) WHERE made.turn_id=st.turn_id AND made.session_ref=batch.source) OR " ++
+    "st.turn_id IN (SELECT e.turn_id FROM " ++ entries ++ " WHERE " ++ window_entries ++ ") OR " ++
+    "st.turn_id IN (SELECT o.turn_id FROM " ++ calls ++ " WHERE " ++ window_calls ++ "))";
 
-const named_admissions = "turn st CROSS JOIN admission m ON m.session_ref=batch.source AND m.turn_id=st.turn_id";
+const named_admissions = turns_of_window ++ " CROSS JOIN admission m @index(admission_session_order) ON m.session_ref=batch.source AND m.turn_id=st.turn_id";
 
 const named_admission = window_turns ++ " AND (m.admission_id=st.first_admission_id OR " ++
     "m.admission_id IN (SELECT e.source_admission_id FROM conversation_entry e WHERE " ++ window_entries ++ ") OR " ++
@@ -425,11 +432,11 @@ const named_admission = window_turns ++ " AND (m.admission_id=st.first_admission
 
 const held_command = " LEFT JOIN command held ON held.command_key=" ++ forkedKey("c");
 
-const turns_from = "turn st LEFT JOIN turn held ON held.session_ref=batch.session AND held.outcome_position=" ++ forkedOutcomePosition("st") ++
+const turns_from = turns_of_window ++ " LEFT JOIN turn held @index(turn_outcome_position) ON held.session_ref=batch.session AND held.outcome_position=" ++ forkedOutcomePosition("st") ++
     " WHERE " ++ window_turns ++ " AND held.turn_id IS NULL";
 
 // MySQL: matching commands by IN scans every command, and each against every call of the Session.
-const interrupting = "model_call o CROSS JOIN command c ON c.command_key=o.interrupted_by_command_key";
+const interrupting = calls ++ " CROSS JOIN command c ON c.command_key=o.interrupted_by_command_key";
 const interrupts_where = " WHERE " ++ window_calls ++ " AND held.command_seq IS NULL";
 const interrupts_from = interrupting ++ held_command ++ interrupts_where;
 
@@ -440,9 +447,9 @@ const items_joins = forkedCall("fc", "i.operation_id");
 const items_where = " WHERE i.session_ref=batch.source AND " ++ inWindow("i.session_position", "window_end");
 
 fn pagesFrom(comptime source: []const u8, comptime start: []const u8, comptime end: []const u8, comptime fork: []const u8) []const u8 {
-    return "model_output_item i CROSS JOIN model_output_page p ON p.operation_id=i.operation_id AND p.item_ordinal=i.item_ordinal " ++
+    return items ++ " CROSS JOIN model_output_page p ON p.operation_id=i.operation_id AND p.item_ordinal=i.item_ordinal " ++
         "LEFT JOIN model_call fcs ON fcs.operation_id=i.operation_id " ++
-        "LEFT JOIN model_call fc ON fc.session_ref=" ++ fork ++ " AND fc.admission_position=fcs.admission_position " ++
+        "LEFT JOIN model_call fc @index(model_call_admission) ON fc.session_ref=" ++ fork ++ " AND fc.admission_position=fcs.admission_position " ++
         "WHERE i.session_ref=" ++ source ++ " AND i.session_position>=" ++ start ++ " AND i.session_position<" ++ end;
 }
 
@@ -452,7 +459,7 @@ const admission_commands_from = named_admissions ++ " CROSS JOIN command c ON c.
 
 const stops_joins = forkedTurn("ft", "c.turn_id") ++ forkedTurn("sel", "c.selected_turn_id") ++ forkedCall("fc", "c.operation_id") ++ forkedAction("fx", "c.action_id") ++ held_command;
 const stops_where = " WHERE c.session_ref=batch.source AND " ++ inWindow("c.stop_position", "window_end") ++ " AND held.command_seq IS NULL AND " ++
-    "NOT EXISTS(SELECT 1 FROM model_call o WHERE o.interrupted_by_command_key=c.command_key AND " ++ window_calls ++ ")";
+    "NOT EXISTS(SELECT 1 FROM " ++ calls ++ " WHERE o.interrupted_by_command_key=c.command_key AND " ++ window_calls ++ ")";
 
 const admissions_joins = " LEFT JOIN command k ON k.command_key=m.command_key LEFT JOIN admission held ON held.command_key=" ++ forkedKey("k") ++
     forkedTurn("ft", "m.turn_id") ++ forkedTurn("rt", "m.retry_turn_id") ++
@@ -463,7 +470,7 @@ const entries_joins = forkedTurn("ft", "e.turn_id") ++ forkedAdmission("fa", "e.
     forkedAdmission("sa", "e.source_skill_admission_id") ++ forkedCall("fc", "e.source_operation_id");
 const entries_where = " WHERE " ++ window_entries;
 
-const window_actions = "model_output_item i CROSS JOIN action_operation a ON a.parent_operation_id=i.operation_id AND a.call_ordinal=i.call_ordinal";
+const window_actions = items ++ " CROSS JOIN action_operation a ON a.parent_operation_id=i.operation_id AND a.call_ordinal=i.call_ordinal";
 
 const settled = "a.acceptance_position<batch.cut";
 
@@ -481,13 +488,13 @@ fn whenBackground(comptime column: []const u8) []const u8 {
     return "CASE WHEN " ++ background ++ " THEN a." ++ column ++ " END";
 }
 
-const window_instructions = "conversation_entry e CROSS JOIN context_capture k ON k.session_ref=e.session_ref AND k.sequence=e.source_capture_sequence";
-const window_skills = "conversation_entry e CROSS JOIN context_capture k ON k.admission_id=e.source_skill_admission_id AND k.position=e.source_skill_position";
+const window_instructions = entries ++ " CROSS JOIN context_capture k ON k.session_ref=e.session_ref AND k.sequence=e.source_capture_sequence";
+const window_skills = entries ++ " CROSS JOIN context_capture k ON k.admission_id=e.source_skill_admission_id AND k.position=e.source_skill_position";
 
 fn valueAction(comptime fork: []const u8) []const u8 {
     return " CROSS JOIN model_call made ON made.operation_id=a.parent_operation_id " ++
-        "CROSS JOIN model_call fc ON fc.session_ref=" ++ fork ++ " AND fc.admission_position=made.admission_position " ++
-        "CROSS JOIN action_operation f ON f.parent_operation_id=fc.operation_id AND f.call_ordinal=a.call_ordinal";
+        "CROSS JOIN model_call fc @index(model_call_admission) ON fc.session_ref=" ++ fork ++ " AND fc.admission_position=made.admission_position " ++
+        "CROSS JOIN action_operation f @mysql_unique(parent_operation_id) ON f.parent_operation_id=fc.operation_id AND f.call_ordinal=a.call_ordinal";
 }
 
 fn heldValuesFrom(comptime source: []const u8, comptime start: []const u8, comptime end: []const u8, comptime cut: []const u8, comptime joins: []const u8) []const u8 {
@@ -497,7 +504,7 @@ fn heldValuesFrom(comptime source: []const u8, comptime start: []const u8, compt
 }
 
 fn sentValuesFrom(comptime source: []const u8, comptime start: []const u8, comptime end: []const u8, comptime joins: []const u8) []const u8 {
-    return "conversation_entry e CROSS JOIN action_value v ON v.admission_id=e.source_admission_id" ++ joins ++
+    return entries ++ " CROSS JOIN action_value v ON v.admission_id=e.source_admission_id" ++ joins ++
         " WHERE e.session_ref=" ++ source ++ " AND e.session_position>=" ++ start ++ " AND e.session_position<" ++ end ++ " AND e.entry_kind=1";
 }
 
@@ -526,15 +533,15 @@ const Counts = struct {
 };
 
 fn counted(comptime from: []const u8, comptime as: []const u8) []const u8 {
-    return "(SELECT count(*) FROM " ++ from ++ ") AS " ++ as;
+    return "(SELECT @ordered count(*) FROM " ++ from ++ ") AS " ++ as;
 }
 
 const count_window = rsql.Read(.{
     .sql = "SELECT " ++ counted(turns_from, "turns") ++ "," ++ counted(interrupts_from, "interrupts") ++ "," ++
-        counted("model_call o" ++ calls_where, "calls") ++ "," ++ counted("model_output_item i" ++ items_where, "items") ++ "," ++
+        counted(calls ++ calls_where, "calls") ++ "," ++ counted(items ++ items_where, "items") ++ "," ++
         counted(pagesFrom("batch.source", "batch.window_start", "batch.window_end", "batch.session"), "pages") ++ "," ++ counted(admission_commands_from, "admission_commands") ++ "," ++
         counted(admissions_from, "admissions") ++ "," ++
-        counted("command c" ++ stops_joins ++ stops_where, "stops") ++ "," ++ counted("conversation_entry e" ++ entries_where, "entries") ++ "," ++
+        counted("command c @index(command_stop_position)" ++ stops_joins ++ stops_where, "stops") ++ "," ++ counted(entries ++ entries_where, "entries") ++ "," ++
         counted(window_actions ++ items_where, "actions") ++ "," ++
         counted(window_actions ++ items_where ++ " AND (a.acceptance_position IS NULL OR a.acceptance_position>=batch.cut)", "unsettled_actions") ++ "," ++
         counted(window_instructions ++ entries_where, "instructions") ++ "," ++ counted(window_skills ++ entries_where, "skills") ++ "," ++
@@ -572,7 +579,7 @@ const copy_interrupts = copy(copying("command", "c", commandValues(
     "interrupt_base",
     "ft.turn_id",
     "NULL",
-    "(SELECT batch.operation_base+count(*) FROM model_call o WHERE " ++ window_calls ++ " AND o.operation_id<c.operation_id)",
+    "(SELECT batch.operation_base+count(*) FROM " ++ calls ++ " WHERE " ++ window_calls ++ " AND o.operation_id<c.operation_id)",
     "NULL",
 ), "CROSS JOIN " ++ interrupting ++ forkedTurn("ft", "c.turn_id") ++ held_command ++ interrupts_where));
 
@@ -595,14 +602,14 @@ const copy_calls = copy(copying("model_call", "o", .{
     .first_event_ms = unsettled("first_event_ms"),
     .returned_effort = unsettled("returned_effort"),
     .refusal_report = unsettled("refusal_report"),
-}, "CROSS JOIN model_call o" ++ calls_joins ++ calls_where));
+}, "CROSS JOIN " ++ calls ++ calls_joins ++ calls_where));
 
 const copy_items = copy(copying("model_output_item", "i", .{
     .operation_id = "fc.operation_id",
-}, "CROSS JOIN model_output_item i" ++ items_joins ++ items_where));
+}, "CROSS JOIN " ++ items ++ items_joins ++ items_where));
 
 const copy_pages = rsql.Write(.{
-    .sql = "INSERT INTO model_output_page(operation_id,item_ordinal,first_ordinal,item_parts) SELECT fc.operation_id,p.item_ordinal,p.first_ordinal,p.item_parts FROM " ++
+    .sql = "INSERT INTO model_output_page(operation_id,item_ordinal,first_ordinal,item_parts) SELECT @ordered fc.operation_id,p.item_ordinal,p.first_ordinal,p.item_parts FROM " ++
         pagesFrom("?1", "?2", "?3", "?4"),
     .Args = struct { source: []const u8, start: u64, end: u64, fork: []const u8 },
     .expect = .{ .counted = .{ .otherwise = error.CorruptStore } },
@@ -618,7 +625,7 @@ const copy_admissions = copy(copying("admission", "m", .{
     .source_action_id = "fx.action_id",
 }, "CROSS JOIN " ++ admissions_from));
 
-const copy_stops = copy(copying("command", "c", commandValues("stop_base", "ft.turn_id", "sel.turn_id", "fc.operation_id", "fx.action_id"), "CROSS JOIN command c" ++
+const copy_stops = copy(copying("command", "c", commandValues("stop_base", "ft.turn_id", "sel.turn_id", "fc.operation_id", "fx.action_id"), "CROSS JOIN command c @index(command_stop_position)" ++
     stops_joins ++ stops_where));
 
 const copy_entries = copy(copying("conversation_entry", "e", .{
@@ -626,7 +633,7 @@ const copy_entries = copy(copying("conversation_entry", "e", .{
     .source_admission_id = "fa.admission_id",
     .source_skill_admission_id = "sa.admission_id",
     .source_operation_id = "fc.operation_id",
-}, "CROSS JOIN conversation_entry e" ++ entries_joins ++ entries_where));
+}, "CROSS JOIN " ++ entries ++ entries_joins ++ entries_where));
 
 const copy_actions = copy(copying("action_operation", "a", .{
     .action_id = newId("action_base", "a.action_id"),
@@ -660,15 +667,16 @@ fn handleSql(comptime prefix: []const u8) []const u8 {
 }
 const handle_random_bytes = 8;
 
+// MySQL: a statement over plain parameters keeps its written join order only under @ordered.
 const copy_held_values = rsql.Write(.{
-    .sql = value_columns ++ "SELECT f.action_id,v.ordinal," ++ handleSql("?6") ++ ",v.publication_key,v.content_id,NULL,v.published_at FROM " ++
+    .sql = value_columns ++ "SELECT @ordered f.action_id,v.ordinal," ++ handleSql("?6") ++ ",v.publication_key,v.content_id,NULL,v.published_at FROM " ++
         heldValuesFrom("?1", "?2", "?3", "?5", valueAction("?4")),
     .Args = struct { source: []const u8, start: u64, end: u64, fork: []const u8, cut: u64, handle: []const u8 },
     .expect = .{ .counted = .{ .otherwise = error.CorruptStore } },
 });
 
 const copy_sent_values = rsql.Write(.{
-    .sql = value_columns ++ "SELECT f.action_id,v.ordinal," ++ handleSql("?6") ++ ",v.publication_key,v.content_id,fa.admission_id,v.published_at FROM " ++
+    .sql = value_columns ++ "SELECT @ordered f.action_id,v.ordinal," ++ handleSql("?6") ++ ",v.publication_key,v.content_id,fa.admission_id,v.published_at FROM " ++
         sentValuesFrom("?1", "?2", "?3", sentValueJoins("?4", "?5")),
     .Args = struct { source: []const u8, start: u64, end: u64, fork: []const u8, prefix: []const u8, handle: []const u8 },
     .expect = .{ .counted = .{ .otherwise = error.CorruptStore } },
@@ -734,7 +742,7 @@ pub const Page = struct {
 
     input: Input,
     found: fork_facts.Result = null,
-    bounds: call_bounds.Result = undefined,
+    bounds: turn_bounds.Result = undefined,
     counts: Counts = undefined,
     row: Window = undefined,
     receipt_after: u64 = 0,
@@ -760,8 +768,8 @@ pub const Page = struct {
                     .window_start = from,
                     .window_end = to,
                     .calls_end = to + @intFromBool(origin.running and to == origin.cut),
-                    .calls_from = 0,
-                    .calls_to = 0,
+                    .first_turn = 0,
+                    .last_turn = 0,
                     .cut = origin.cut,
                     .running = origin.running,
                     .closing = origin.cut + @intFromBool(origin.running),
@@ -778,12 +786,12 @@ pub const Page = struct {
                     .action_base = 0,
                     .lost_content_id = 0,
                 };
-                r.read(call_bounds, .{ .source = t.input.scratch.origin.source.slice(), .start = from, .end = to }, &t.bounds);
+                r.read(turn_bounds, .{ .source = t.input.scratch.origin.source.slice(), .start = from, .end = to }, &t.bounds);
                 return .{ .round = .bounds };
             },
             .bounds => {
-                t.row.calls_from = t.bounds.calls_from;
-                t.row.calls_to = t.bounds.calls_to;
+                t.row.first_turn = t.bounds.first_turn;
+                t.row.last_turn = t.bounds.last_turn;
                 r.read(count_window, t.bind(), &t.counts);
                 return .{ .round = .counts };
             },
@@ -1018,24 +1026,24 @@ const Settled = struct {
     }
 };
 
-fn settledSql(comptime where: []const u8) []const u8 {
+fn settledSql(comptime index: []const u8, comptime where: []const u8) []const u8 {
     return "SELECT m.operation_id,m.admission_position,m.resolution_code='compacted' AS compacted,m.usage_uncached_tokens AS uncached,m.usage_cache_read_tokens AS cache_read," ++
         "m.usage_cache_write_tokens AS cache_write,m.usage_output_tokens AS output,m.history_floor AS floor,r.provider,r.codec,coalesce(r.model,'') AS model," ++
         "r.compaction_instructions_content_id IS NOT NULL AS compaction_instructions,m.import_ordinal IS NOT NULL AS imported," ++
-        "(SELECT max(i.session_position) FROM model_output_item i WHERE i.operation_id=m.operation_id AND i.session_ref=m.session_ref) AS last_item " ++
-        "FROM model_call m JOIN session_revision r ON r.session_ref=m.session_ref AND r.revision=m.settings_revision WHERE m.session_ref=?1 AND " ++ where ++
+        "(SELECT max(i.session_position) FROM model_output_item i @mysql_primary(operation_id) WHERE i.operation_id=m.operation_id AND i.session_ref=m.session_ref) AS last_item " ++
+        "FROM model_call m @index(" ++ index ++ ") JOIN session_revision r ON r.session_ref=m.session_ref AND r.revision=m.settings_revision WHERE m.session_ref=?1 AND " ++ where ++
         " ORDER BY m.admission_position DESC LIMIT 2";
 }
 
 const newest_settled = rsql.Read(.{
-    .sql = settledSql("m.resolution_code IN ('answer','compacted','tool_proposals')"),
+    .sql = settledSql("model_call_admission", "m.resolution_code IN ('answer','compacted','tool_proposals')"),
     .Args = struct { session: []const u8 },
     .Row = Settled,
     .cardinality = .each,
 });
 
 const newest_compacted = rsql.Read(.{
-    .sql = settledSql("m.purpose=1 AND m.resolution_code='compacted'"),
+    .sql = settledSql("model_call_compaction_bases", "m.purpose=1 AND m.resolution_code='compacted'"),
     .Args = struct { session: []const u8 },
     .Row = Settled,
     .cardinality = .each,
