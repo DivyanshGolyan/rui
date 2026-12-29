@@ -2046,7 +2046,6 @@ const Home = struct {
                     .promote => return unit.promote(binding.action),
                     .revoke => |stopped| stopped,
                 };
-                if (unit.retireFloor(binding)) |retired| return releaseFailure(run, retired);
                 switch (try home.link.revoke(native.attempts, toolResults(run), binding, stopped)) {
                     .absent => {},
                     .retired => return lane.finishAttempt(binding, null),

@@ -167,6 +167,31 @@ const PartWalk = struct {
     }
 };
 
+const FloorRead = struct {
+    pub const rounds = transition.rounds(.{ .fields = .{ .branch, error.CorruptStore }, .window = .{.raw} });
+    pub const round_budget = 0;
+    pub const begin: ?rounds.At = null;
+    pub const commit: transition.Commit = .none;
+    pub const Result = void;
+    pub const Ordinary = core.Ordinary.none;
+
+    work: *Floor,
+    pending: @import("domain/history_floor.zig").ReadStep = .local,
+
+    pub fn step(q: *FloorRead, r: *transition.Round(FloorRead), ran: ?rounds.At) !transition.Next(FloorRead) {
+        if (ran == null) {
+            q.pending = try q.work.queue(r);
+            switch (q.pending) {
+                .raw => return .{ .round = .window },
+                .local => {},
+                else => return .{ .round = .fields },
+            }
+        }
+        q.work.accept(q.pending);
+        return .{ .done = {} };
+    }
+};
+
 const PartStep = struct {
     pub const rounds = transition.rounds(.{ .rows = .{.branch}, .window = .{.raw} });
     pub const round_budget = 0;
@@ -718,7 +743,7 @@ pub const Unit = struct {
         expire: Job(app.ExpireOne),
         cut_off: struct { page: action.RecoveryPage, t: action.RecoverUncertain, run: transition.Run(action.RecoverUncertain) },
         survey: Survey,
-        standing: struct { t: Standing, run: transition.Run(Standing) },
+        standing: Job(Standing),
         promote: struct { t: Control, run: transition.Run(Control) },
         preflight: Client.Read,
         mail: *@import("mail_round.zig").Hop,
@@ -739,7 +764,7 @@ pub const Unit = struct {
         query: struct { t: history.PageQuery, scratch: history.PageQuery.Scratch, run: transition.Run(history.PageQuery) },
         seal: struct { view: *history.RequestPage, t: history.RecordSeal, run: transition.Run(history.RecordSeal) },
         failure: Job(model.SettleFailure),
-        failure_floor: Job(Floor.Query),
+        failure_floor: Job(FloorRead),
         claim: Job(model.ClaimAuthRefresh),
         model: Store.OutputUnit,
         action: Store.ActionUnit,
@@ -1201,6 +1226,13 @@ pub const Unit = struct {
         return saved;
     }
 
+    fn standingResult(u: *Unit, job: *const Job(Standing)) Result {
+        const checked: Result = .{ .standing = .{ .check = job.t.check, .result = job.run.answer, .control = job.t.control() } };
+        if ((job.run.answer catch return checked) != .retired) return checked;
+        const binding = u.retireFloor(job.t.check.binding) orelse return checked;
+        return .{ .failure = .{ .binding = binding, .result = error.SupersededByControl } };
+    }
+
     fn localResult(u: *Unit) Result {
         assert(u.idle() and u.retained.members().len <= 1);
         if (u.saving_failure) {
@@ -1244,7 +1276,7 @@ pub const Unit = struct {
             .publish => |*job| .{ .publish = job.run.provenAnswer(u.lost()) },
             .failure => .{ .preparation = {} },
             .failure_floor => |*job| blk: {
-                _ = job.run.provenAnswer(u.lost()) catch |err| {
+                job.run.provenAnswer(u.lost()) catch |err| {
                     const binding = u.retireFloor(null).?;
                     break :blk .{ .failure = .{ .binding = binding, .result = u.leftDamaged(binding, err) } };
                 };
@@ -1260,7 +1292,7 @@ pub const Unit = struct {
                 .wait => |wait| .{ .app_wait = if (s.result) wait.due else |err| err },
                 else => .{ .survey = s.result },
             },
-            .standing => |*s| .{ .standing = .{ .check = s.t.check, .result = s.run.answer, .control = s.t.control() } },
+            .standing => |*s| u.standingResult(s),
             .promote => |*p| .{ .promote = p.run.provenAnswer(u.lost()) },
             .mail, .proof, .preflight, .mutation, .activity_page, .read => .client,
             .model, .action => u.retained.members()[0].result(),
@@ -1980,7 +2012,7 @@ pub const Unit = struct {
             .failure, .claim => if (!try u.startFailure(false)) unreachable,
             .failure_floor => |*job| {
                 job.t.work.restart();
-                job.run.answer = false;
+                job.run.answer = {};
             },
             .mail => |hop| {
                 hop.restart();

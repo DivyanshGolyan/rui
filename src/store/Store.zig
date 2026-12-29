@@ -2960,9 +2960,9 @@ pub const Store = struct {
     fn advanceHistoryFloorHeld(lane: *Lane, work: *@import("domain/history_floor.zig").Preparation) !bool {
         const entry = try enter(lane, .advanceHistoryFloor, .none);
         defer entry.release();
-        const Query = @import("domain/history_floor.zig").Preparation.Query;
-        var query: Query = .{ .work = work };
-        return entry.finishRead(Query, &query, transition.run(&entry, Query, &query, .{}));
+        var access: ReadAccess = .open(&entry);
+        defer access.deinit();
+        return entry.finishSessionRead(Ordinary.none, "AdmitModel", work.step(&access));
     }
 
     pub fn settleModelAttemptFailurePrepared(
