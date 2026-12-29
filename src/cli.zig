@@ -153,17 +153,8 @@ fn run(init: std.process.Init) !void {
                 return std.Io.File.stdout().writeStreamingAll(init.io, try std.fmt.bufPrint(&line, "{s}\n", .{@tagName(observed.state)}));
             },
             .facts => |fields| {
-                const schema = @import("store.zig");
                 var output: [160]u8 = undefined;
-                var writer = std.Io.Writer.fixed(&output);
-                try writer.print("{{\"schema_version\":{d},\"minimum_schema_version\":{d}", .{ schema.schema_version, schema.minimum_schema_version });
-                if (fields) |header| {
-                    if (schema.sqliteHeaderOpening(header.application_id, header.user_version)) |opening| {
-                        try writer.print(",\"saved_version\":{d},\"opening\":\"{s}\"", .{ header.user_version, @tagName(opening) });
-                    }
-                }
-                try writer.writeAll("}\n");
-                return std.Io.File.stdout().writeStreamingAll(init.io, writer.buffered());
+                return std.Io.File.stdout().writeStreamingAll(init.io, try installationFacts(&output, fields));
             },
         },
         .new_session => |tail| return @call(.never_inline, newSession, .{ init, tail }) catch |err| return if (caller_exit.reportedByOwner(err)) reportedFailure(err) else err,
@@ -214,6 +205,19 @@ fn run(init: std.process.Init) !void {
             return;
         },
     };
+}
+
+fn installationFacts(output: []u8, fields: ?cli_invocation.SqliteHeader) ![]const u8 {
+    const schema = @import("store.zig");
+    var writer = std.Io.Writer.fixed(output);
+    try writer.print("{{\"schema_version\":{d},\"minimum_schema_version\":{d}", .{ schema.schema_version, schema.minimum_schema_version });
+    if (fields) |header| {
+        if (schema.sqliteHeaderOpening(header.application_id, header.user_version)) |opening| {
+            try writer.print(",\"saved_version\":{d},\"opening\":\"{s}\"", .{ header.user_version, @tagName(opening) });
+        }
+    }
+    try writer.writeAll("}\n");
+    return writer.buffered();
 }
 
 fn reportedFailure(err: anyerror) anyerror {

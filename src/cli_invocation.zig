@@ -153,6 +153,8 @@ pub const Refused = union(enum) {
 
 pub const host_check_connection_argument = "--host-check-connection";
 
+pub const SqliteHeader = struct { application_id: u32, user_version: i32 };
+
 pub const Route = union(enum) {
     host_coordinator,
     host_check_connection,
@@ -160,7 +162,7 @@ pub const Route = union(enum) {
     installation: union(enum) {
         path,
         state,
-        facts: ?struct { application_id: u32, user_version: i32 },
+        facts: ?SqliteHeader,
     },
     upgrade: Upgrade,
     profile: Profile,
