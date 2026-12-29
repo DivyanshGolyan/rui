@@ -20,18 +20,14 @@ import os
 import re
 import shlex
 import shutil
-import struct
 import subprocess
 import sys
 import tempfile
 import time
 from pathlib import Path
 
+import elf_data
 from select_tests import STATEMENT_TABLE_TARGETS
-
-SHT_SYMTAB = 2
-SHT_NOBITS = 8
-SHT_DYNSYM = 11
 
 ROOT = Path(__file__).resolve().parents[2]
 TABLE = ROOT / "src/store/rsql_table.zig"
@@ -41,26 +37,14 @@ REGENERATE = "python3 tests/ci/rsql_table.py generate"
 
 
 def elf_records(data):
-    if data[:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1:
+    if elf_data.identity(data) is None:
         return []
-    shoff, = struct.unpack_from("<Q", data, 0x28)
-    shentsize, shnum = struct.unpack_from("<HH", data, 0x3A)
-    sections = [struct.unpack_from("<IIQQQQIIQQ", data, shoff + i * shentsize) for i in range(shnum)]
+    sections = elf_data.sections(data)
     found = []
-    for _, kind, _, _, offset, size, link, _, _, entsize in sections:
-        if kind not in (SHT_SYMTAB, SHT_DYNSYM):
-            continue
-        strings = sections[link]
-        for at in range(offset, offset + size, entsize):
-            name_at, _, _, index, value, length = struct.unpack_from("<IBBHQQ", data, at)
-            name_start = strings[4] + name_at
-            if not data.startswith(PREFIX, name_start) or index == 0 or index >= len(sections):
-                continue
-            _, home_kind, _, address, home_offset, _, _, _, _, _ = sections[index]
-            if home_kind == SHT_NOBITS:
-                continue
-            start = home_offset + value - address
-            found.append(data[start:start + length])
+    for table in sections:
+        if table.kind in (elf_data.SHT_SYMTAB, elf_data.SHT_DYNSYM) and table.size:
+            for start, end in elf_data.symbol_ranges(data, sections, table, prefix=PREFIX):
+                found.append(data[start:end])
     return found
 
 
@@ -374,7 +358,7 @@ def collect(zig, root=ROOT, targets=TARGETS):
         binaries = 0
         for binary in sorted((Path(prefix) / "bin").iterdir()):
             data = binary.read_bytes()
-            if data[:4] != b"\x7fELF":
+            if not data.startswith(elf_data.MAGIC):
                 print(f"RSQL collector skipped non-ELF artifact={binary.name}", file=sys.stderr, flush=True)
                 continue
             found = set(elf_records(data))

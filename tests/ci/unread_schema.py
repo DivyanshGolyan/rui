@@ -1,9 +1,10 @@
 import mmap
 import re
 import sqlite3
-import struct
 import sys
 from collections import defaultdict
+
+import elf_data
 
 STRICT = 'backs a foreign key of the strict schema, which only tests create'
 PAYLOAD = "MySQL's rendering of @payload reads it, src/store/rsql.zig"
@@ -20,11 +21,7 @@ FIX = 'Drop it from src/store/catalog.zig in a new format step, or read it in a 
 
 ET_EXEC, ET_DYN = 2, 3
 EM_X86_64, EM_AARCH64 = 62, 183
-SHT_PROGBITS, SHT_SYMTAB = 1, 2
 SHF_ALLOC, SHF_EXECINSTR, SHF_STRINGS = 2, 4, 32
-STT_OBJECT = 1
-SECTION = struct.Struct('<4xIQQQQ16xQ')
-SYMBOL = struct.Struct('<4xBxHQQ')
 STATEMENT = re.compile(rb'(?:DELETE|INSERT|REPLACE|SELECT|UPDATE|WITH) [^\x00\x1c]*')
 MARKER = re.compile(rb'rui-growth\x1f([^\x00\x1c]*)\x1c([^\x00\x1c]+)\x1c')
 
@@ -34,41 +31,25 @@ def pooled_strings(data):
 
 
 def linked_strings(binary):
-    if len(binary) < 64 or binary[:7] != b'\x7fELF\x02\x01\x01':
+    identity = elf_data.identity(binary)
+    if identity is None or identity.version != 1:
         raise ValueError('Expected a little-endian ELF64 executable')
-    kind, machine = struct.unpack_from('<HH', binary, 16)
-    if kind not in (ET_EXEC, ET_DYN) or machine not in (EM_X86_64, EM_AARCH64):
+    if identity.kind not in (ET_EXEC, ET_DYN) or identity.machine not in (EM_X86_64, EM_AARCH64):
         raise ValueError('Expected an x86_64 or aarch64 ELF executable')
-    table, stride, count = struct.unpack_from('<Q10xHH', binary, 40)
-    end = table + stride * count
-    if stride != SECTION.size or not count or table < 64 or end > len(binary):
-        raise ValueError('Invalid ELF section table')
-    sections = list(SECTION.iter_unpack(binary[table:end]))
-    data = {}
-    for index, (kind, flags, base, offset, length, entry) in enumerate(sections):
-        if kind != SHT_PROGBITS or not flags & SHF_ALLOC or flags & SHF_EXECINSTR:
+    sections = elf_data.sections(binary)
+    data_sections = set()
+    for index, section in enumerate(sections):
+        if section.kind != elf_data.SHT_PROGBITS or not section.flags & SHF_ALLOC or section.flags & SHF_EXECINSTR:
             continue
-        if offset + length > len(binary):
-            raise ValueError('ELF data section outside executable')
-        data[index] = base, offset, length
-        if flags & SHF_STRINGS and entry in (0, 1):
-            yield from pooled_strings(binary[offset:offset + length])
-    for kind, _, _, offset, length, entry in sections:
-        if kind != SHT_SYMTAB:
+        data_sections.add(index)
+        if section.flags & SHF_STRINGS and section.entry_size in (0, 1):
+            yield from pooled_strings(binary[section.offset:section.offset + section.size])
+    for table in sections:
+        if table.kind != elf_data.SHT_SYMTAB:
             continue
-        if entry != SYMBOL.size or not length or length % entry or offset < 64 or offset + length > len(binary):
-            raise ValueError('Invalid ELF symbol table')
-        for info, index, address, size in SYMBOL.iter_unpack(binary[offset:offset + length]):
-            if count <= index < 0xff00:
-                raise ValueError('Invalid ELF symbol section')
-            if info & 15 != STT_OBJECT or index not in data or not size:
-                continue
-            base, start, extent = data[index]
-            if address < base or address + size > base + extent:
-                raise ValueError('ELF object outside data section')
-            pos = start + address - base
-            if binary[pos + size - 1] == 0:
-                yield binary[pos:pos + size - 1].removesuffix(b'\0')
+        for start, end in elf_data.symbol_ranges(binary, sections, table, object_sections=data_sections):
+            if binary[end - 1] == 0:
+                yield binary[start:end - 1].removesuffix(b'\0')
 
 
 def executable_strings(path):
