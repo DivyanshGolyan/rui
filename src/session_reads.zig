@@ -775,25 +775,13 @@ fn scanItem(job: Work, task: *Task, reads: client.SessionReads, captures: *View.
     row.tight = rendered.tight;
     row.joins_group = rendered.joins_group;
     row.message_key = messageKeyOf(item);
-    if (imageParts(item, job.request.tiles, capture.length, fold != .closed)) |parts| try collectImages(job, task, reads, parts, &row);
+    if (feed_scan.keeps(capture.length)) try storeImages(job, task, reads, &row.images);
     try capture.finish();
     if (capture.discardedDiagrams()) |batch| batch.discardRow(key);
     row.length = capture.length;
     row.excluded_key = capture.excluded_key;
     if (!feed_scan.keeps(row.length)) return null;
     return row;
-}
-
-fn imageParts(item: *const activity_facts.Item, tiles: bool, length: u64, open: bool) ?content_value.Value.Parts {
-    if (!tiles or !feed_scan.keeps(length)) return null;
-    const content = switch (item.value) {
-        .received => |message| if (open or message.origin != .peer) message.content else return null,
-        .admission, .user => |message| message.content,
-        .tool_result => |result| if (open) result.content else return null,
-        else => return null,
-    };
-    if (content != .value or content.value != .parts) return null;
-    return content.value.parts;
 }
 
 fn messageContent(item: *const activity_facts.Item) content_value.Available {
@@ -846,30 +834,25 @@ fn messageKeyOf(item: *const activity_facts.Item) ?[36]u8 {
     };
 }
 
-fn collectImages(job: Work, task: *Task, reads: client.SessionReads, parts: content_value.Value.Parts, row: *RenderedRow) !void {
-    var images: RowImages = .{};
-    listImages(reads, parts, job.env.files.parts, &images) catch |err| return row.images.failed(.list, err);
-    row.images = images;
+fn storeImages(job: Work, task: *Task, reads: client.SessionReads, images: *RowImages) !void {
     const store = job.env.images orelse return;
     for (images.slice()) |image| {
         if (store.has(task.io, image.reference.digest)) continue;
-        storeImage(task.io, job.env.init.gpa, store, reads, image) catch |err| try row.images.failed(.content, err);
+        storeImage(task.io, job.env.init.gpa, store, reads, image) catch |err| try images.failed(.content, err);
     }
 }
 
-fn listImages(reads: client.SessionReads, parts: content_value.Value.Parts, scratch: std.Io.File, images: *RowImages) !void {
-    const list = switch (try value_reads.readList(reads, parts, scratch)) {
-        .list => |list| list,
-        .failure => return error.PartListUnavailable,
-    };
+fn listImages(list: *const protocol_reply.PartList) !RowImages {
+    var images: RowImages = .{};
     var iterator: protocol_reply.PartIterator = undefined;
     try list.iterator(&iterator);
     while (try iterator.next()) |part| {
         switch (part.kind) {
             .text => {},
-            .image => |image| images.add(.{ .owner = parts.owner, .ordinal = part.ordinal, .reference = part.reference, .media = image.media }),
+            .image => |image| images.add(.{ .owner = list.value.owner, .ordinal = part.ordinal, .reference = part.reference, .media = image.media }),
         }
     }
+    return images;
 }
 
 fn storeImage(io: std.Io, gpa: std.mem.Allocator, store: draft_image_store.Store, reads: client.SessionReads, image: RowImage) !void {
@@ -1047,6 +1030,10 @@ const RowCapture = struct {
 
     pub fn imageMode(self: *@This(), mode: @import("part_text.zig").ImageMode) void {
         self.row.image_mode = mode;
+    }
+
+    pub fn imageTiles(self: *@This(), list: *const protocol_reply.PartList) !void {
+        self.row.images = listImages(list) catch |err| return self.row.images.failed(.list, err);
     }
 
     pub fn userMessage(self: *@This(), active: bool) !void {
@@ -1774,7 +1761,7 @@ const FakeHost = struct {
             if (self.parts) |parts| {
                 if (self.interrupt) |interrupt| {
                     const stop = switch (interrupt.stage) {
-                        .list => request.is("/v1/public-parts") and parts.lists == 1,
+                        .list => request.is("/v1/public-parts"),
                         .first => request.is("/v1/public-part-content") and std.mem.indexOf(u8, request.body, "\"part\":\"1\"") != null,
                         .second => request.is("/v1/public-part-content") and std.mem.indexOf(u8, request.body, "\"part\":\"2\"") != null,
                     };
@@ -2493,7 +2480,7 @@ test "session_reads cancelling image collection discards the row and a fresh sca
     }
 }
 
-test "session_reads with tiles on fills a sent message's image rows and stores each shown image by digest" {
+test "session_reads with tiles on lists a peer Message once per open and stores each shown image by digest" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -2508,16 +2495,19 @@ test "session_reads with tiles on fills a sent message's image rows and stores e
     var host: FakeHost = .{ .history = 0, .tail = &tail, .end = 1, .parts = &parts_host };
     var job: Job = .{ .env = .{ .session = "k7m2qx", .images = store, .init = imageInit(io) }, .request = .{ .tiles = true, .read = pageOf(opening_page, 1) } };
     try host.read(&job);
+    try std.testing.expectEqual(0, parts_host.lists);
     try std.testing.expectEqual(0, parts_host.part_reads);
     try std.testing.expectEqual(0, job.result.rows[0].images.count);
+    const key = job.result.rows[0].key;
     job.result = .{};
-    var tools: feed_window.Tools = .{};
-    defer tools.deinit();
-    try tools.set(.{ .position = 1 }, .{ .open = true });
-    job.request.expansions = tools.read();
+    job.request.read = .{ .tool = .{ .tool = .{ .key = key, .open = true } } };
     try host.read(&job);
 
     try std.testing.expectEqual(@as(usize, 1), job.result.row_count);
+    try std.testing.expectEqual(1, parts_host.lists);
+    try std.testing.expect(std.mem.indexOf(u8, host.shown, ImageMessage.caption) != null);
+    try std.testing.expect(std.mem.indexOf(u8, host.shown, TerminalText.tiles_on) != null);
+    try std.testing.expect(std.mem.indexOf(u8, host.shown, "[Image ") == null);
     const images = job.result.rows[0].images;
     try std.testing.expectEqual(@as(u32, 2), images.total);
     try std.testing.expectEqual(@as(u8, 2), images.count);
@@ -2535,6 +2525,54 @@ test "session_reads with tiles on fills a sent message's image rows and stores e
     const second = try store.read(gpa, io, imageDigestOf(ImageMessage.second));
     defer gpa.free(second);
     try std.testing.expectEqualStrings(ImageMessage.second, second);
+
+    job.result = .{};
+    job.request.read.tool.tool.open = false;
+    try host.read(&job);
+    try std.testing.expectEqual(0, job.result.rows[0].images.count);
+    try std.testing.expectEqual(1, parts_host.lists);
+    try std.testing.expectEqual(3, parts_host.part_reads);
+    job.result = .{};
+    job.request.read.tool.tool.open = true;
+    try host.read(&job);
+    try std.testing.expectEqual(2, parts_host.lists);
+    try std.testing.expectEqual(4, parts_host.part_reads);
+    try std.testing.expectEqual(2, job.result.rows[0].images.count);
+
+    parts_host.refuse_list = true;
+    job.result = .{};
+    try std.testing.expectError(error.HostInvocationFailed, host.read(&job));
+    try std.testing.expectEqual(0, job.result.row_count);
+}
+
+test "session_reads a sent Message downloads only its first eight images and counts the rest" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var home_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const home_length = try tmp.dir.realPath(io, &home_buffer);
+    const store = try draft_image_store.Store.open(io, home_buffer[0..home_length]);
+    defer store.remove(io) catch {};
+    const texts = [_][]const u8{ "0", "1", "2", "3", "4", "5", "6", "7", "8" };
+    var parts: [texts.len]content_value.Part = undefined;
+    for (&parts, texts, 0..) |*part, bytes, ordinal| part.* = imagePartOf(@intCast(ordinal), bytes);
+    var user = FakeHost.message(1).admission;
+    user.state = .applied;
+    user.turn = 1;
+    user.content = .{ .value = value_reads.PartsHost.value };
+    user.content.value.parts.owner = .{ .message = 1 };
+    var parts_host: value_reads.PartsHost = .{ .parts = &parts, .texts = &texts, .served_owner = .{ .message = 1 } };
+    var host: FakeHost = .{ .history = 0, .tail = &.{.{ .value = .{ .user = user } }}, .end = 1, .parts = &parts_host };
+    var job: Job = .{ .env = .{ .images = store, .init = imageInit(io) }, .request = .{ .tiles = true, .read = pageOf(opening_page, 1) } };
+    try host.read(&job);
+
+    try std.testing.expectEqual(1, job.result.row_count);
+    try std.testing.expectEqual(1, parts_host.lists);
+    try std.testing.expectEqual(8, parts_host.part_reads);
+    try std.testing.expectEqual(9, job.result.rows[0].images.total);
+    try std.testing.expectEqual(8, job.result.rows[0].images.count);
+    for (texts[0..8]) |bytes| try std.testing.expect(store.has(io, imageDigestOf(bytes)));
+    try std.testing.expect(!store.has(io, imageDigestOf(texts[8])));
 }
 
 test "late image support rereads only the labelled message and leaves bytes alone until then" {
@@ -2564,11 +2602,15 @@ test "late image support rereads only the labelled message and leaves bytes alon
     try std.testing.expect(!store.has(io, imageDigestOf(ImageMessage.second)));
     const original = job.result.rows[0];
     try std.testing.expect(original.residentImages().mode == .labelled);
+    try std.testing.expect(std.mem.indexOf(u8, host.shown, "[Image 1]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, host.shown, "[Image 2]") != null);
+    try std.testing.expectEqual(1, parts_host.lists);
     job.request = .{ .tiles = true, .read = .{ .images = .{ .key = original.key, .inserted = 0 } } };
     job.result = .{};
     try host.read(&job);
     try std.testing.expectEqual(0, job.result.rows[0].images.count);
     try std.testing.expectEqual(1, parts_host.part_reads);
+    try std.testing.expectEqual(1, parts_host.lists);
     try std.testing.expect(std.mem.indexOf(u8, host.shown, TerminalText.tiles_on) == null);
     job.request.expansions = tools.read();
     job.result = .{};
@@ -2577,6 +2619,7 @@ test "late image support rereads only the labelled message and leaves bytes alon
     const refreshed = job.result.rows[0];
     try std.testing.expectEqual(original.key, refreshed.key);
     try std.testing.expectEqual(2, refreshed.images.count);
+    try std.testing.expectEqual(2, parts_host.lists);
     try std.testing.expect(refreshed.residentImages().mode == .tiled);
     const cache = try std.testing.allocator.create(Env.Pieces);
     defer std.testing.allocator.destroy(cache);
@@ -2756,6 +2799,7 @@ test "session_reads with tiles on fills an opened tool result's image rows with 
     var host: FakeHost = .{ .history = 0, .tail = &tail, .end = 1, .parts = &parts_host };
     var job: Job = .{ .env = .{ .session = "k7m2qx", .images = store, .init = imageInit(io) }, .request = .{ .tiles = true, .read = .{ .tool = .{ .tool = .{ .key = .{ .position = 1, .ordinal = 1 }, .open = true } } } } };
     try host.read(&job);
+    try std.testing.expectEqual(1, parts_host.lists);
 
     try std.testing.expectEqual(@as(usize, 1), job.result.row_count);
     const images = job.result.rows[0].images;
@@ -2793,6 +2837,7 @@ test "session_reads with tiles on leaves a closed tool result's images out of th
     var host: FakeHost = .{ .history = 0, .tail = &tail, .end = 1, .parts = &parts_host };
     var job: Job = .{ .env = .{ .session = "k7m2qx", .images = store, .init = imageInit(io) }, .request = .{ .tiles = true, .read = pageOf(opening_page, 1) } };
     try host.read(&job);
+    try std.testing.expectEqual(0, parts_host.lists);
 
     try std.testing.expectEqual(@as(usize, 1), job.result.row_count);
     try std.testing.expectEqual(@as(u32, 0), job.result.rows[0].images.total);
@@ -2815,6 +2860,7 @@ test "session_reads with tiles off keeps an opened tool result's image text and 
     var host: FakeHost = .{ .history = 0, .tail = &tail, .end = 1, .parts = &parts_host };
     var job: Job = .{ .env = .{ .session = "k7m2qx", .images = store, .init = imageInit(io) }, .request = .{ .tiles = false, .read = .{ .tool = .{ .tool = .{ .key = .{ .position = 1, .ordinal = 1 }, .open = true } } } } };
     try host.read(&job);
+    try std.testing.expectEqual(1, parts_host.lists);
 
     try std.testing.expectEqual(@as(usize, 1), job.result.row_count);
     try std.testing.expectEqual(@as(u32, 0), job.result.rows[0].images.total);
@@ -2851,6 +2897,8 @@ test "session_reads a failed image content read leaves that image absent and the
     const row = job.result.rows[0];
     try std.testing.expectEqual(@as(u8, 2), row.images.count);
     try std.testing.expect(row.length != 0);
+    try std.testing.expectEqual(1, parts_host.lists);
+    try std.testing.expect(std.mem.indexOf(u8, host.shown, ImageMessage.caption) != null);
     try std.testing.expect(row.images.failure == .content);
     try std.testing.expect(store.has(io, imageDigestOf(ImageMessage.first)));
     try std.testing.expect(!store.has(io, imageDigestOf(ImageMessage.second)));

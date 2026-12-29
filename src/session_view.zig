@@ -1607,7 +1607,9 @@ const Format = struct {
 
 fn imageStrip(display: *const value_reads.Display, sink: anytype) !void {
     if (comptime std.meta.hasMethod(@TypeOf(sink), "imageMode")) sink.imageMode(display.images);
-    if (display.images == .tiled) try sink.feed(Text.tiles_on);
+    const list = display.tiledParts() orelse return;
+    if (comptime std.meta.hasMethod(@TypeOf(sink), "imageTiles")) try sink.imageTiles(list);
+    try sink.feed(Text.tiles_on);
 }
 
 fn messageWith(reads: client.SessionReads, scratch: std.Io.File, item: protocol.ActivityItem, value: protocol.ActivityItem.Message, labels: Labels, tiles: bool, shown_as: Shown, sink: anytype, format: Format) !void {
