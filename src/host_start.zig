@@ -1387,15 +1387,6 @@ pub noinline fn report(io: std.Io, sentence_for: ?Attempt, failure: *const start
     std.Io.File.stderr().writeStreamingAll(io, sentence) catch {};
 }
 
-pub fn prepare(init: std.process.Init, settings: *hs.Settings, failure: *start_report.Failure) !hs.Prepared {
-    var cwd: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    if (settings.store == .mysql and settings.interface.dir.anchored)
-        try anchorPlacement(init, settings, cwd[0..try std.Io.Dir.cwd().realPath(init.io, &cwd)], failure);
-    hs.anchor(settings, cwd[0..try std.Io.Dir.cwd().realPath(init.io, &cwd)]) catch return invalid(failure, "store.sqlite.dir", "Host directory exceeds the path byte bound");
-    try finishIntake(init, settings, .explicit, failure);
-    return sealAdmission(init, settings, failure);
-}
-
 fn sealAdmission(init: std.process.Init, settings: *hs.Settings, failure: *start_report.Failure) !hs.Prepared {
     if (settings.store == .mysql) resolve(init, &settings.store.mysql.url) catch |err| return resolutionFailure(failure, "store.mysql.url", settings.store.mysql.url.source, err);
     for (settings.tools.mcp.names[0..settings.tools.mcp.len], settings.tools.mcp.values[0..settings.tools.mcp.len]) |*name, *server| {
@@ -1633,18 +1624,6 @@ fn resolve(init: std.process.Init, secret: anytype) !void {
     }
 }
 
-pub noinline fn selectStore(init: std.process.Init, settings: *hs.Settings, selected: []const u8, from_document: bool, failure: *start_report.Failure) !void {
-    _ = from_document;
-    var canonical: [protocol.max_store_bytes]u8 = undefined;
-    const value = platform.canonicalStoreDestination(init.io, selected, &canonical) catch |err| switch (err) {
-        error.StorePathTooLong, error.NameTooLong => return invalid(failure, "store.sqlite.dir", "canonical path exceeds the Store byte bound"),
-        else => return err,
-    };
-    if (settings.store == .mysql) {
-        if (settings.interface.dir.anchored) try assign(settings, init.gpa, "interface.dir", value, failure);
-    } else try assign(settings, init.gpa, "store.sqlite.dir", value, failure);
-}
-
 pub fn shutdownPolicy(settings: *const hs.Settings) ShutdownPolicy {
     return settings.interface.lifetime.value;
 }
@@ -1725,37 +1704,46 @@ test "Host start resolves environment private file and saved credential sources"
     const init = initForTest(&arena, &environment);
     const settings = try gpa.create(hs.Settings);
     defer gpa.destroy(settings);
-    settings.* = .{};
-    defer settings.deinit();
     var failure: start_report.Failure = undefined;
-    try hs.apply(settings, gpa, "{\"providers\":{}}", .file, checks, &failure);
-    try assign(settings, gpa, "providers.openai.key", "env:HOST_START_TEST_\xff", &failure);
-    _ = try prepare(init, settings, &failure);
-    try std.testing.expectEqualStrings("env-key", settings.providers.entries.openai.?.key.value());
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    var private = try tmp.dir.createDirPathOpen(std.testing.io, "private", .{ .permissions = .fromMode(0o700) });
-    defer private.close(std.testing.io);
     var root: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    // APFS: rejects malformed UTF-8 filenames.
-    const path = try std.fmt.allocPrint(arena.allocator(), "{s}/private/openai.key", .{root[0..try tmp.dir.realPath(std.testing.io, &root)]});
+    const dir = try testHostDir(&tmp, &root);
+    const path = try std.fmt.allocPrint(arena.allocator(), "{s}/openai.key", .{dir});
     try api_key.install(path, "file-key");
-    try assign(settings, arena.allocator(), "providers.openai.key", "null", &failure);
     try environment.put(credential_location.variable(.openai), path);
     try environment.put("RUI_CODEX_CREDENTIAL_FILE", "/tmp/./codex-\xff.json");
     try environment.put("RUI_CHATGPT_CREDENTIAL_FILE", "/tmp/./chatgpt-\xff.json");
-    try assign(settings, arena.allocator(), "providers.codex", "{}", &failure);
-    try assign(settings, arena.allocator(), "providers.chatgpt", "{}", &failure);
-    _ = try prepare(init, settings, &failure);
-    try std.testing.expectEqualStrings("file-key", settings.providers.entries.openai.?.key.value());
-    try std.testing.expectEqualStrings(path, settings.providers.entries.openai.?.key.source.file.slice());
-    try std.testing.expectEqualStrings("/tmp/./codex-\xff.json", settings.providers.entries.codex.?.credential_file.?.slice());
-    try std.testing.expectEqualStrings("/tmp/./chatgpt-\xff.json", settings.providers.entries.chatgpt.?.credential_file.?.slice());
-    try private.setFilePermissions(std.testing.io, "openai.key", .fromMode(0o644), .{});
-    try assign(settings, arena.allocator(), "providers.openai.key", "null", &failure);
-    try std.testing.expectError(error.InsecureCredentialFile, prepare(init, settings, &failure));
-    try assign(settings, arena.allocator(), "providers.openai.key", try std.fmt.allocPrint(arena.allocator(), "file:{s}", .{path}), &failure);
-    try std.testing.expectError(error.SettingsInvalid, prepare(init, settings, &failure));
+    const saved = try parseForTest(arena.allocator(), &.{ "--set", "providers.openai={}", "--set", "providers.codex={}", "--set", "providers.chatgpt={}" });
+    {
+        settings.* = .{};
+        defer settings.deinit();
+        const parsed = try parseForTest(arena.allocator(), &.{ "--set", "providers.openai.key=env:HOST_START_TEST_\xff" });
+        try intake(init, &parsed, dir, settings, &failure, .foreground);
+        _ = try admitSelected(init, dir, settings, &failure);
+        try std.testing.expectEqualStrings("env-key", settings.providers.entries.openai.?.key.value());
+    }
+    {
+        settings.* = .{};
+        defer settings.deinit();
+        try intake(init, &saved, dir, settings, &failure, .foreground);
+        _ = try admitSelected(init, dir, settings, &failure);
+        try std.testing.expectEqualStrings("file-key", settings.providers.entries.openai.?.key.value());
+        try std.testing.expectEqualStrings(path, settings.providers.entries.openai.?.key.source.file.slice());
+        try std.testing.expectEqualStrings("/tmp/./codex-\xff.json", settings.providers.entries.codex.?.credential_file.?.slice());
+        try std.testing.expectEqualStrings("/tmp/./chatgpt-\xff.json", settings.providers.entries.chatgpt.?.credential_file.?.slice());
+    }
+    try tmp.dir.setFilePermissions(init.io, "host-dir/openai.key", .fromMode(0o644), .{});
+    {
+        settings.* = .{};
+        defer settings.deinit();
+        try std.testing.expectError(error.InsecureCredentialFile, intake(init, &saved, dir, settings, &failure, .foreground));
+    }
+    settings.* = .{};
+    defer settings.deinit();
+    const file = try std.fmt.allocPrint(arena.allocator(), "providers.openai.key=file:{s}", .{path});
+    const explicit = try parseForTest(arena.allocator(), &.{ "--set", file });
+    try std.testing.expectError(error.SettingsInvalid, intake(init, &explicit, dir, settings, &failure, .foreground));
     try std.testing.expect(std.mem.startsWith(u8, failure.message.slice(), "providers.openai.key:"));
 }
 
@@ -1781,7 +1769,9 @@ test "Host start canonical Store leaf accepts a long raw alias" {
     settings.* = .{};
     defer settings.deinit();
     var failure: start_report.Failure = undefined;
-    try selectStore(init, settings, alias, false, &failure);
+    const parsed = try parseForTest(arena.allocator(), &.{ "--set", "providers={}" });
+    try intake(init, &parsed, alias, settings, &failure, .foreground);
+    _ = try admitSelected(init, alias, settings, &failure);
     try std.testing.expectEqualStrings(canonical, settings.store.sqlite.dir.slice());
     try savedEdit(init, alias, "execution.paused", "true", &failure);
     var shown: std.Io.Writer.Allocating = .init(gpa);
@@ -2283,14 +2273,13 @@ test "Host start explicit providers replace automatic defaults and MySQL keeps i
     }
     settings.* = .{};
     defer settings.deinit();
+    try environment.put("MYSQL_TEST_URL", "mysql://user:password@127.0.0.1:9/database");
     const parsed = try parseForTest(arena.allocator(), &.{ "--store", dir, "--set", "store.mysql.url=env:MYSQL_TEST_URL" });
-    try fillAt(init, &parsed, dir, settings, &failure);
+    try intake(init, &parsed, dir, settings, &failure, .foreground);
+    _ = try admitSelected(init, dir, settings, &failure);
     try std.testing.expectEqual(start_report.Store.mysql, storeKind(settings));
-    try anchorPlacement(init, settings, dir, &failure);
     var runtime: [platform.max_interface_directory_bytes]u8 = undefined;
     try std.testing.expectEqualStrings(try platform.interfaceFor(dir, &runtime), settings.interface.dir.slice());
-    try selectStore(init, settings, dir, false, &failure);
-    try std.testing.expectEqual(start_report.Store.mysql, storeKind(settings));
 }
 
 test "named settings edits preserve order and raw fields, and conflict only on the addressed entry" {
@@ -3411,10 +3400,6 @@ const HostLaunchResult = @import("host_launch.zig").Result;
 extern "c" fn rui_launch_detached_reported(executable: [*:0]const u8, argv: [*:null]const ?[*:0]const u8, argc: usize, settings_read: c_int, startup_read: *c_int, report_read: *c_int, launched_pid: *c_int, launched_started: *c_ulonglong) c_int;
 pub const Progress = struct { context: *anyopaque, report: *const fn (*anyopaque, []const u8) void };
 pub const Spawn = struct { dir: []const u8, settings_file: ?[]const u8 = null, assignments: []const []const u8 = &.{}, frozen: ?[]const u8 = null };
-
-pub fn restartSources(allocator: std.mem.Allocator, sources: Spawn) !Spawn {
-    return .{ .dir = sources.dir, .settings_file = sources.settings_file, .assignments = try allocator.dupe([]const u8, sources.assignments) };
-}
 
 pub const Ops = struct {
     context: ?*anyopaque = null,
@@ -4792,50 +4777,6 @@ test "Host restart handoff distinguishes a fixed capacity request from invalid e
         errdefer std.debug.print("restart refusal: {s}\n", .{failure.message.slice()});
         try std.testing.expectEqual(.settings_invalid, failure.code);
         try std.testing.expect(std.mem.indexOf(u8, failure.message.slice(), case.diagnostic) != null);
-    }
-}
-
-test "Host restart sources preserve current release provider semantics" {
-    const gpa = std.testing.allocator;
-    var environment: std.process.Environ.Map = .init(gpa);
-    defer environment.deinit();
-    try environment.put("HOME", "/nonexistent-upgrade-provider-test-home");
-    var arena: std.heap.ArenaAllocator = .init(gpa);
-    defer arena.deinit();
-    const init: std.process.Init = .{ .minimal = .{ .args = .{ .vector = &.{} }, .environ = .empty }, .arena = &arena, .gpa = gpa, .io = std.testing.io, .environ_map = &environment, .preopens = .empty };
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var host = try tmp.dir.createDirPathOpen(init.io, "host", .{ .permissions = .fromMode(0o700) });
-    defer host.close(init.io);
-    var root: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const dir = root[0..try host.realPath(init.io, &root)];
-    const without = try std.fmt.allocPrint(arena.allocator(), "{s}/without.json", .{dir});
-    try host.writeFile(init.io, .{ .sub_path = "without.json", .data = "{\"execution\":{\"backgroundAfterMs\":2}}" });
-    for ([_][]const u8{"without.json"}) |name| try host.setFilePermissions(init.io, name, .fromMode(0o600), .{});
-    const Served = struct { codex: bool = false, openai: bool = false, chatgpt: bool = false };
-    const Case = struct { argv: []const []const u8, served: Served };
-    for ([_]Case{
-        .{ .argv = &.{ "rui", "host", "serve", "--store", dir }, .served = .{ .codex = true } },
-        .{ .argv = &.{ "rui", "host", "serve", "--store", dir, "--settings", without }, .served = .{ .codex = true } },
-        .{ .argv = &.{ "rui", "host", "serve", "--store", dir, "--set", "providers.chatgpt={}" }, .served = .{ .chatgpt = true } },
-    }) |case| {
-        const running = try @import("serve_grammar.zig").runningSources(arena.allocator(), case.argv);
-        const request = try restartSources(arena.allocator(), .{ .dir = dir, .settings_file = running.settings_file, .assignments = running.assignments });
-        var args: std.ArrayList([]const u8) = .empty;
-        defer args.deinit(gpa);
-        try args.appendSlice(gpa, &.{ "--store", request.dir });
-        if (request.settings_file) |file| try args.appendSlice(gpa, &.{ "--settings", file });
-        for (request.assignments) |value| try args.appendSlice(gpa, &.{ "--set", value });
-        var problem: cli_args.Refusal = undefined;
-        const parsed = try cli_args.Command.host_serve.definition().parse(args.items, arena.allocator(), &problem);
-        const settings = try gpa.create(@import("host_settings.zig").Settings);
-        defer gpa.destroy(settings);
-        settings.* = .{};
-        defer settings.deinit();
-        var failure: @import("start_report.zig").Failure = undefined;
-        try fillAt(init, &parsed, dir, settings, &failure);
-        const entries = settings.providers.entries;
-        try std.testing.expectEqual(case.served, Served{ .codex = entries.codex != null, .openai = entries.openai != null, .chatgpt = entries.chatgpt != null });
     }
 }
 
