@@ -201,6 +201,28 @@ class AttemptTest(unittest.TestCase):
                 self.jobs(51, [trigger, ADMISSION])
                 self.assertEqual(self.invoke("screens"), expected)
 
+    def test_same_second_screens_retry_only_the_current_admission_with_a_copied_plan(self):
+        self.routes["issues/5/timeline"] = [[{"event": "ready_for_review", "created_at": START}]]
+        original = dict(plan(5), run_id=51, run_attempt=1, head_sha=HEAD, started_at=START, completed_at=AFTER)
+        failed = dict(ADMISSION, run_id=51, run_attempt=1, head_sha=HEAD)
+        self.jobs(51, [original, failed])
+
+        self.run51["run_attempt"] = 2
+        copied = dict(original, id=11, run_attempt=2)
+        current = dict(failed, id=17, run_attempt=2)
+        self.jobs(51, [current, copied], attempt=2)
+        self.assertEqual(self.invoke("screens"), ["actions/jobs/17/rerun"])
+
+        path = f"{RUNS}/51/attempts/2/jobs"
+        self.routes[path] = inventory("jobs", [current])
+        self.assertEqual(self.invoke("screens"), [])
+        self.routes[path][0]["total_count"] += 1
+        self.assertEqual(self.invoke("screens", error="incomplete"), [])
+
+        self.run51["conclusion"] = "success"
+        self.jobs(51, [dict(current, conclusion="success"), copied], attempt=2)
+        self.assertEqual(self.invoke("screens"), [])
+
     def test_ready_time_limits_screens_and_failed_peers_block_body_edits(self):
         self.routes["issues/5/timeline"] = [[{"event": "ready_for_review", "created_at": AFTER}]]
         self.assertEqual(self.invoke("screens"), [])
