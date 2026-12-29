@@ -7288,10 +7288,17 @@ test "Host launch uses the ready Store identity for a remembered connection befo
         try std.testing.expectEqualStrings("remembered-model", binding.model.slice());
         try std.testing.expectEqual(@as(usize, if (running) 0 else 1), fixture.launches);
     }
-    var different: LaunchFixture = .{ .scenario = .already_ready, .store_identity = other };
-    try prepareOverview(init, .{}, entry, .{ .host = different.ops() });
-    try std.testing.expect(entry.needsSignIn());
-    try std.testing.expect(entry.launch.?.outcome == .ready);
+    for ([_]bool{ false, true }) |openai| {
+        var different: LaunchFixture = .{ .scenario = .already_ready, .store_identity = other, .openai = openai };
+        try prepareOverview(init, .{}, entry, .{ .host = different.ops() });
+        try std.testing.expect(entry.launch.?.outcome == .ready);
+        try std.testing.expectEqual(!openai, entry.needsSignIn());
+        if (openai) {
+            const binding = entry.binding orelse return error.TestExpectedBinding;
+            try std.testing.expectEqualStrings("openai", binding.provider.slice());
+            try std.testing.expectEqualStrings("", binding.model.slice());
+        }
+    }
 
     var former: provider_selection.Readinesses = .initFill(.configured);
     former.set(@import("connection.zig").Name.parse("removed").?, .configured);

@@ -3410,6 +3410,14 @@ const Rig = struct {
     attention: TerminalApp.Attention = undefined,
     last_focus: ?vxfw.Widget = null,
 
+    fn readChatRoutes(self: *Rig, routes: protocol.Connections) !void {
+        const overview = self.overview;
+        var read = overview.ops.host(overview);
+        read.observation.ready.facts.served = @import("connection_limits.zig").servedNames(routes.slice());
+        read.connections = .{ .facts = routes, .now = test_now_s };
+        try std.testing.expect(try overview.takeHostRead(read, null) == null);
+    }
+
     fn codexReady(_: std.process.Init, _: []const u8) preferences.Readinesses {
         var local: preferences.Readinesses = .initFill(.missing);
         local.set(view.pn(.codex), .configured);
@@ -8175,10 +8183,7 @@ fn confirmedSettingsChat(home: []const u8, cancellation: *client.Cancellation, p
     const rig = try Rig.open(.{ .store = home, .workspace = "/work", .home = home, .directory = home, .default = .of(selectors.provider orelse provider, selectors.model orelse "saved"), .selectors = selectors }, fake_operations, cancellation);
     errdefer rig.close();
     const facts = protocol.connectionsOfRoutes(.{ .codex = .endpoint, .openai = .unserved, .chatgpt = .unserved });
-    var read = fake_operations.host(rig.overview);
-    read.observation.ready.facts.served = @import("connection_limits.zig").servedNames(facts.slice());
-    read.connections = .{ .facts = facts, .now = test_now_s };
-    _ = try rig.overview.takeHostRead(read, null);
+    try rig.readChatRoutes(facts);
     try rig.overview.rememberConfirmed(.{ .revision = saved.revision(), .accepted = .{
         .store = try .from(home),
         .choice = .{ .connection = view.pn(.codex), .model = try .from("remembered"), .effort = .high },
@@ -8205,10 +8210,7 @@ test "New chat facts select the second served connection in launch and Settings"
     }.ready;
     const routes = protocol.connectionsOfRoutes(.{ .codex = .chatgpt_device, .openai = .key_file, .chatgpt = .unserved });
     try std.testing.expectEqualStrings("openai", routes.items[1].name.slice());
-    var read = fake_operations.host(overview);
-    read.observation.ready.facts.served = @import("connection_limits.zig").servedNames(routes.slice());
-    read.connections = .{ .facts = routes, .now = test_now_s };
-    _ = try overview.takeHostRead(read, null);
+    try rig.readChatRoutes(routes);
     const launch: new_session_selection.Snapshot = .{ .intent = .{}, .defaults = .{} };
     const local = overview.localConnections();
     const choice = try launch.choose(null, .resolved, .init(local, &routes));
@@ -8226,14 +8228,6 @@ test "New chat facts select the second served connection in launch and Settings"
     try std.testing.expect(overview.state.nextStart().?.needsModel());
 }
 
-fn readChatRoutes(overview: *Self, codex: provider_route.Route, openai: provider_route.Route) !void {
-    const routes = protocol.connectionsOfRoutes(.{ .codex = codex, .openai = openai, .chatgpt = .unserved });
-    var read = fake_operations.host(overview);
-    read.observation.ready.facts.served = @import("connection_limits.zig").servedNames(routes.slice());
-    read.connections = .{ .facts = routes, .now = test_now_s };
-    _ = try overview.takeHostRead(read, null);
-}
-
 test "New chat facts reconsider the only usable connection when the Host adds or replaces a route" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -8245,10 +8239,10 @@ test "New chat facts reconsider the only usable connection when the Host adds or
         const rig = try Rig.open(.{ .store = home, .workspace = "/work", .home = home, .directory = home }, fake_operations, &cancellation);
         defer rig.close();
         const overview = rig.overview;
-        try readChatRoutes(overview, .chatgpt_device, .unserved);
+        try rig.readChatRoutes(protocol.connectionsOfRoutes(.{ .codex = .chatgpt_device, .openai = .unserved, .chatgpt = .unserved }));
         try std.testing.expectEqualStrings("codex", overview.state.nextStart().?.provider.slice());
         _ = try rig.press("\rkeep this");
-        try readChatRoutes(overview, if (replace) .unserved else .chatgpt_device, .endpoint);
+        try rig.readChatRoutes(protocol.connectionsOfRoutes(.{ .codex = if (replace) .unserved else .chatgpt_device, .openai = .endpoint, .chatgpt = .unserved }));
         const frontend = overview.app_session.?.frontend.?;
         try std.testing.expectEqualStrings("keep this", frontend.input.composition().bytes);
         try std.testing.expectEqualStrings("codex", frontend.draftCreation().?.route.connection.slice());
@@ -8285,7 +8279,7 @@ test "New chat facts keep a remembered recommendation only for its Store" {
         defer rig.close();
         const overview = rig.overview;
         try std.testing.expectEqualStrings(model, overview.state.nextStart().?.model.slice());
-        try readChatRoutes(overview, .endpoint, .unserved);
+        try rig.readChatRoutes(protocol.connectionsOfRoutes(.{ .codex = .endpoint, .openai = .unserved, .chatgpt = .unserved }));
         const next = overview.state.nextStart() orelse return error.TestExpectedBinding;
         try std.testing.expectEqualStrings("codex", next.provider.slice());
         try std.testing.expectEqualStrings(if (same) model else "", next.model.slice());
@@ -8294,7 +8288,7 @@ test "New chat facts keep a remembered recommendation only for its Store" {
                 .store = try .from(store),
                 .choice = .{ .connection = view.pn(.codex), .model = try .from(model), .effort = .high },
             } });
-            try readChatRoutes(overview, .endpoint, .endpoint);
+            try rig.readChatRoutes(protocol.connectionsOfRoutes(.{ .codex = .endpoint, .openai = .endpoint, .chatgpt = .unserved }));
             try std.testing.expectEqualStrings(model, overview.state.nextStart().?.model.slice());
         }
     }
@@ -8320,10 +8314,7 @@ test "New chat facts redraw open Settings when a delayed Host identifies an endp
     page.select(.model);
     try std.testing.expect(page.modelTarget() != null);
     const routes = protocol.connectionsOfRoutes(.{ .codex = .endpoint, .openai = .unserved, .chatgpt = .unserved });
-    var read = fake_operations.host(overview);
-    read.observation.ready.facts.served = @import("connection_limits.zig").servedNames(routes.slice());
-    read.connections = .{ .facts = routes, .now = test_now_s };
-    _ = try overview.takeHostRead(read, null);
+    try rig.readChatRoutes(routes);
     ctx.redraw = false;
     try page.widget().handleEvent(&ctx, .tick);
     try std.testing.expect(ctx.redraw);
