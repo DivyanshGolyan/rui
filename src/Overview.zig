@@ -267,6 +267,7 @@ const Answer = union(enum) {
     reply: Reply,
     menu: struct { value: model_picker.Menu },
     model_refresh: client.ModelRefreshReply,
+    defaults: preferences.Values,
     mcp: []const u8,
     saved_connections: ?SavedConnections,
     connection_detail: AppSettings.DetailRead,
@@ -2435,7 +2436,7 @@ fn runJob(self: *Self, context: client.ReadContext) !void {
         },
         .defaults => |edit| {
             const readiness: preferences.Readinesses = .initFill(.configured);
-            _ = try preferences.update(self.options.home, edit.edit, &readiness);
+            self.answer = .{ .defaults = try preferences.update(self.options.home, edit.edit, &readiness) };
         },
         .restart => self.answer = .{ .restarted = try self.ops.restart(self, requests) },
         .mcp => |command| self.answer = .{ .mcp = try @import("mcp_client.zig").request(self.init.io, self.init.gpa, self.options.store, command) },
@@ -2612,7 +2613,8 @@ fn deliver(self: *Self, outcome: anyerror!void) !?Next {
         },
         .defaults => |change| {
             const save = view.DefaultsWrite.of(outcome, self.state.hasLeft());
-            const next = if (save.saved) try self.event(.{ .defaults_saved = self.savedDefault(change.edit) }) else null;
+            const published = if (save.written) answer.defaults else null;
+            const next = if (save.saved) try self.event(.{ .defaults_saved = self.savedDefault(change.edit, published) }) else null;
             std.debug.assert(next == null);
             const ended = try self.event(.{ .defaults_written = save.written });
             std.debug.assert(ended == null);
@@ -2622,11 +2624,11 @@ fn deliver(self: *Self, outcome: anyerror!void) !?Next {
     return null;
 }
 
-fn savedDefault(self: *const Self, edit: preferences.Edit) ?view.Default {
-    if (!edit.movesStart() or !self.options.selectors.needsPreferences() or self.options.home.len == 0) return null;
-    const defaults = preferences.load(self.options.home) catch return null;
-    const served = self.state.served();
-    const binding = new_session_selection.afterDefaultsSaved(self.options.selectors, defaults, self.state.nextBinding().provider, if (served) |*names| names.slice() else null) orelse return null;
+fn savedDefault(self: *const Self, edit: preferences.Edit, published: ?preferences.Values) ?view.Default {
+    if (!edit.changesChatDefaults()) return null;
+    const defaults = published orelse preferences.load(self.options.home) catch return null;
+    const served = if (self.connections_seen) |*seen| &seen.facts else null;
+    const binding = new_session_selection.afterDefaultsSaved(self.options.selectors, defaults, self.state.nextBinding().provider, served) orelse return null;
     return view.Default.of(binding.provider.slice(), binding.model.slice());
 }
 
@@ -8054,6 +8056,56 @@ test "App settings typed saves own their strings and settle through the Overview
         try std.testing.expectEqual(@as(?protocol.PermissionMode, mode), page.stored.values.permission_mode);
         try std.testing.expectEqual(@as(?AppSettings.Row, null), page.requests.saving);
         try std.testing.expectEqualStrings("gpt-5.5", overview.state.default.?.model.slice());
+    }
+}
+
+test "Settings publishes the next New chat without changing an open draft" {
+    const Case = struct {
+        edit: preferences.Edit,
+        draft: bool = false,
+        pin: ?[]const u8 = null,
+        later_save: bool = false,
+        model: []const u8,
+        effort: ?model_capability.ReasoningEffort,
+    };
+    const low: preferences.Edit = .{ .reasoning_effort = .{ .set = .low } };
+    for ([_]Case{
+        .{ .edit = .{ .notifications = false }, .model = "remembered", .effort = .high },
+        .{ .edit = low, .draft = true, .model = "remembered", .effort = .high },
+        .{ .edit = low, .model = "saved", .effort = .low },
+        .{ .edit = .{ .reasoning_effort = .clear }, .model = "saved", .effort = null },
+        .{ .edit = low, .pin = "explicit", .model = "explicit", .effort = .low },
+        .{ .edit = .{ .model = .{ .set = "published" } }, .later_save = true, .model = "published", .effort = .medium },
+    }) |case| {
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        try tmp.dir.setPermissions(std.testing.io, .fromMode(0o700));
+        var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const home = path[0..try tmp.dir.realPath(std.testing.io, &path)];
+        const saved = try preferences.update(home, .{ .provider = .{ .set = "codex" }, .model = .{ .set = "saved" }, .reasoning_effort = .{ .set = .medium } }, &.initFill(.configured));
+        var cancellation: client.Cancellation = .{};
+        const rig = try Rig.open(.{ .store = home, .workspace = "/work", .home = home, .directory = home, .provider = "codex", .model = case.pin orelse "saved", .selectors = .{ .model = case.pin } }, fake_operations, &cancellation);
+        defer rig.close();
+        const overview = rig.overview;
+        try overview.rememberConfirmed(.{ .revision = saved.revision(), .accepted = .{
+            .store = try .from(home),
+            .choice = .{ .connection = view.pn(.codex), .model = try .from("remembered"), .effort = .high },
+        } });
+        if (case.draft) _ = try rig.press("\rkeep this");
+        try overview.saveDefaults(case.edit);
+        if (case.later_save) {
+            try overview.dispatch(.all);
+            try rig.answered();
+            try pin(home, "codex", "later");
+        }
+        _ = try rig.settle();
+        try std.testing.expectEqual(AppSettings.SaveState.saved, overview.defaultsSave());
+        if (!case.draft) _ = try rig.press("\r");
+        const frontend = overview.app_session.?.frontend.?;
+        const creation = frontend.draftCreation().?;
+        try std.testing.expectEqualStrings(if (case.draft) "keep this" else "", frontend.input.composition().bytes);
+        try std.testing.expectEqualStrings(case.model, creation.route.model.slice());
+        try std.testing.expectEqual(case.effort, creation.route.effort orelse creation.preferences.reasoning_effort);
     }
 }
 
