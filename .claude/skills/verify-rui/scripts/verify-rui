@@ -1659,7 +1659,7 @@ def draft_shown(frame, text, render=None):
         return False
     if not last and view.box.row(y) == PLACEHOLDER and (prefix or not frame.get("placeholder", True)):
         return False
-    if not view.box.matches_text(y, last):
+    if not view.box.matches_text(view.cells, y, last):
         return False
     if not view.box.boxed:
         return x - view.box.column == cell_width(screen_text(last))
@@ -1743,7 +1743,9 @@ def wait_submission(run, reader, session, text, before, mark, deadline):
         raise FrameFailure(f"request {key}: expected a saved Message for {session} with text {text!r}")
     message = completed_message(run, key, session, deadline)
     content = message.get("input", {})
-    if (content.get("type") != "text" or content.get("bytes") != str(len(text.encode()))
+    expected = text.encode()
+    if (content.get("type") != "text" or content.get("bytes") != str(len(expected))
+            or content.get("sha256") != hashlib.sha256(expected).hexdigest()
             or message.get("result", {}).get("status") != "completed"):
         raise FrameFailure(f"request {key}: unexpected input or result: {message!r}")
     provider = provider_requests(run)[before.provider_count:]

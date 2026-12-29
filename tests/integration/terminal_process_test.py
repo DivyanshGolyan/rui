@@ -363,12 +363,6 @@ class TerminalProcessTest(unittest.TestCase):
                         self.assertFalse(current.draft("wrong", caret))
                         if text:
                             self.assertFalse(current.draft("", 0))
-        clipped = capture([], "kept", 4)
-        self.assertTrue(clipped.draft("kept", 4))
-        label = " ↑ 3 more lines "
-        top = "╭" + label.center(28, "─") + "╮"
-        clipped.completed = clipped.completed.replace(composer_drawing(30)[0], top)
-        self.assertFalse(clipped.draft("kept", 4))
         literal = capture([], PLACEHOLDER, 0)
         self.assertTrue(literal.draft(PLACEHOLDER, 0))
         self.assertFalse(literal.draft("", 0), "typed text that reads like the placeholder is not an empty editor")
@@ -385,6 +379,23 @@ class TerminalProcessTest(unittest.TestCase):
         outside = capture([], "kept", 4)
         outside.view.cursor.y = 3
         self.assertFalse(outside.draft("kept", 4), "the cursor on the bottom rule is not in the composer")
+
+    def test_draft_checks_distinguish_hidden_rows_from_the_chat_title(self):
+        from terminal_screen import composer_drawing, composer_empty
+
+        capture = ScreenCapture(60, 4)
+        self.addCleanup(capture.free)
+        label = " ↑ 3 more lines "
+        centered = label.center(58, "─")
+        beside_marker = ("─" + label).ljust(27, "─") + " ↓ ".ljust(31, "─")
+        title = label.rjust(57, "─") + "─"
+        for rule, complete in ((centered, False), (beside_marker, False), (title, True)):
+            rows = composer_drawing(60)
+            rows[0] = "╭" + rule + "╮"
+            screen = "\r\n".join(rows)
+            capture.feed(f"\x1b[?2026h\x1b[H{screen}\x1b[2;3H\x1b[?2026l".encode())
+            self.assertEqual(capture.draft("", 0), complete, rule)
+            self.assertEqual(composer_empty(capture.completed, 1), complete, rule)
 
     def test_committed_graphemes_set_the_draft_edges_and_caret(self):
         for prefix, column in (("", 2), ("👩‍🚀" * 20 + "│", 43)):

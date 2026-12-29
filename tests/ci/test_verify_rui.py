@@ -641,15 +641,19 @@ class SubmissionTest(RecordedRun):
         self.draw(4, "↑ 3 more lines", text)
         (self.term / "exit.json").write_text("{}")
         self.assertEqual(self.wait(0, "--draft", text)["gen"], 4)
+        (self.term / "term.json").write_text(json.dumps({"session": "approve"}))
+        miss = self.wait(1, "--submission", text, '["old"]', "1", success=False)
+        self.assertIn("complete draft", miss.stderr)
 
     def test_opening_notice_blocks_only_the_status_position(self):
         text = "Opening…"
         self.draw(1, "", text, status=text)
-        self.draw(2, "", text)
-        self.draw(3, text, "hello")
+        self.draw(2, "", text, status="Opening...")
+        self.draw(3, "", text)
+        self.draw(4, text, "hello")
         (self.term / "exit.json").write_text("{}")
-        self.assertEqual(self.wait(0, "--draft", text)["gen"], 2)
-        self.assertEqual(self.wait(2, "--draft", "hello")["gen"], 3)
+        self.assertEqual(self.wait(0, "--draft", text)["gen"], 3)
+        self.assertEqual(self.wait(3, "--draft", "hello")["gen"], 4)
 
     def test_draft_distinguishes_placeholder_literal_and_padding_at_the_caret(self):
         self.draw(1, "", PLACEHOLDER, caret=0)

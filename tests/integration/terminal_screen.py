@@ -150,7 +150,16 @@ class ComposerBox(collections.namedtuple("ComposerBox", "top bottom column rows 
     def row(self, y):
         return self.rows[y - self.top - 1] if self.top < y < self.bottom else None
 
-    def matches_text(self, y, text):
+    def hidden_rows(self, cells):
+        if not self.boxed:
+            return False
+        rule = cells[self.top][max(0, self.column - BOX_TEXT_INSET):]
+        label = re.search(r" (?:[↑^] [0-9]+ [·-] )?[↑↓^v] [0-9]+ more lines? ", "".join(rule))
+        return label is not None and label.start() in (BOX_TEXT_INSET, (len(rule) - len(label[0])) // 2)
+
+    def matches_text(self, cells, y, text):
+        if self.hidden_rows(cells):
+            return False
         line = self.row(y)
         return line == composer_row_text(text) if text else line in ("", PLACEHOLDER)
 
@@ -234,9 +243,15 @@ def composer_text(screen):
 
 
 def active_composer(screen, x, y, cells=None):
-    box = composer_box(screen, cells)
-    if "Opening…" not in screen and box is not None and box.row(y) is not None and x >= box.column:
-        return box
+    lines = cells if cells is not None else screen_rows(screen)
+    box = composer_box(screen, lines)
+    if box is None or box.row(y) is None or x < box.column:
+        return None
+    for row in lines[box.bottom:box.bottom + 2]:
+        footer = "".join(row[_pane_edges(row)[1]:])
+        if {"Opening…", "Opening..."}.intersection(footer.split()):
+            return None
+    return box
 
 
 def composer_ready(screen, x, y):
@@ -244,8 +259,10 @@ def composer_ready(screen, x, y):
 
 
 def composer_empty(screen, y):
-    box = composer_box(screen)
-    return box is not None and box.row(y) is not None and (not any(box.rows) or box.rows == (PLACEHOLDER,))
+    cells = screen_rows(screen)
+    box = composer_box(screen, cells)
+    return (box is not None and box.row(y) is not None and not box.hidden_rows(cells)
+            and (not any(box.rows) or box.rows == (PLACEHOLDER,)))
 
 
 def chat_footer_row(screen):
@@ -840,14 +857,15 @@ class ScreenCapture:
         if self.synchronized or self.generation == 0:
             return False
         cursor = self.screen.cursor
-        cells = None
         if getattr(self, "frame", None):
             cells = [[cell.data for cell in row] for row in self.frame.cells]
             for row in cells:
                 while row and row[-1] == " ":
                     row.pop()
+        else:
+            cells = screen_rows(self.completed)
         box = active_composer(self.completed, cursor.x, cursor.y, cells)
-        if box is None or not box.matches_text(cursor.y, text) or cursor.x - box.column != caret or (not text and caret):
+        if box is None or not box.matches_text(cells, cursor.y, text) or cursor.x - box.column != caret or (not text and caret):
             return False
         if text or box.row(cursor.y) != PLACEHOLDER:
             return True
