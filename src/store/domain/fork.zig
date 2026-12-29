@@ -802,9 +802,8 @@ pub const Page = struct {
                 const receipts = &t.input.scratch.receipts;
                 for (receipts.ids[0..receipts.count], receipts.texts[0..receipts.count]) |id, *bytes| {
                     const text = action_receipt.format(id, bytes);
-                    const value: content_domain.Import = .ofBytes(text, false);
-                    const content_id = try content_domain.insertRow(r, &value);
-                    r.writeContent(content_id, text);
+                    var value: content_domain.Import = .ofBytes(text, false);
+                    const content_id = try content_domain.singleChunk(r, &value, text);
                     r.write(write_receipt, .{ .session = t.found.?.session, .action_id = id, .content_id = content_id });
                     t.receipt_after = id;
                 }
