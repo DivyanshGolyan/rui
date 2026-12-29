@@ -55,6 +55,8 @@ def native(name):
     return Check("test", name)
 
 
+RETRY_CLICK = native("Ctrl-R and click submit the displayed Session retry offer and preserve the next draft")
+
 MUTATIONS = (
     Mutation("conversation-cursor", "forward Activity reads remain exclusive at the feed cursor", "3928",
              "src/session_reads.zig", "cursor.position = from.position;",
@@ -63,7 +65,11 @@ MUTATIONS = (
     Mutation("retry-drawn-offer", "a gesture submits the Host offer from the displayed frame", "session-retry",
              "src/SessionFrontend.zig", "try self.beginSubmission(.{ .session_retry = offer })",
              "try self.beginSubmission(.{ .session_retry = self.live.work.actions.retry_offer orelse offer })",
-             native("Ctrl-R and click submit the displayed Session retry offer")),
+             RETRY_CLICK),
+    Mutation("stale-retry-during-approval", "a waiting Action blocks a retry click from an earlier frame", "approval-one-owner",
+             "src/SessionFrontend.zig", "return !self.app_consent.asking() and self.sendFacts().allowed();",
+             "return self.sendFacts().allowed();",
+             RETRY_CLICK),
     Mutation("loan-cursor-owner", "releasing submission cannot erase next draft or caret", "1566667d",
              "src/SessionInput.zig",
              "self.editors[submitted.bank] = self.empty(submitted.bank);",

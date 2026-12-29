@@ -12402,7 +12402,8 @@ fn retryCellForTest(self: *Self) !struct { row: i16, col: i16 } {
 }
 
 test "Ctrl-R and click submit the displayed Session retry offer and preserve the next draft" {
-    for ([_]u16{ 28, 140 }) |width| for ([_]bool{ false, true }) |click| {
+    const Gesture = enum { ctrl_r, click, stale_click };
+    for ([_]u16{ 28, 140 }) |width| for (std.enums.values(Gesture)) |gesture| {
         const held = try HeldFrontend.create();
         defer held.destroy();
         held.size = .{ .width = width, .height = 30 };
@@ -12414,14 +12415,27 @@ test "Ctrl-R and click submit the displayed Session retry offer and preserve the
         const before = self.input.snapshot();
         _ = try held.draw();
         self.live.work.actions.retry_offer = 92;
-        if (click) {
-            const at = try self.retryCellForTest();
-            var ctx = held.context();
-            for ([_]vaxis.Mouse.Type{ .press, .release }) |event| {
-                try self.app_content.widget().handleEvent(&ctx, .{ .mouse = .{ .row = at.row, .col = at.col, .button = .left, .mods = .{}, .type = event } });
-            }
-        } else try held.keys("\x12");
-        try std.testing.expectEqualDeep(Submission.Intent{ .session_retry = 91 }, self.submission.core.intent orelse return error.MissingRetry);
+        var ctx = held.context();
+        switch (gesture) {
+            .ctrl_r => try held.keys("\x12"),
+            .stale_click => {
+                const handler = self.app_content.handler.?;
+                const offer = self.app_content.drawnRetryOffer() orelse return error.RetryKeyNotDrawn;
+                const file = try held.adopt(3);
+                defer file.close(std.testing.io);
+                try std.testing.expect(self.submission.facts().view == null);
+                try handler.on_retry.?(handler.userdata, &ctx, offer);
+                try std.testing.expect(self.submission.facts().view == null and self.submission.task.thread == null);
+                try std.testing.expectEqual(@as(?u64, 0xa), self.app_consent.actionId());
+            },
+            .click => {
+                const at = try self.retryCellForTest();
+                for ([_]vaxis.Mouse.Type{ .press, .release }) |event| {
+                    try self.app_content.widget().handleEvent(&ctx, .{ .mouse = .{ .row = at.row, .col = at.col, .button = .left, .mods = .{}, .type = event } });
+                }
+            },
+        }
+        if (gesture != .stale_click) try std.testing.expectEqualDeep(Submission.Intent{ .session_retry = 91 }, self.submission.core.intent orelse return error.MissingRetry);
         try std.testing.expectEqualDeep(before, self.input.snapshot());
         try std.testing.expect(self.submission.facts().message_key == null);
     };
