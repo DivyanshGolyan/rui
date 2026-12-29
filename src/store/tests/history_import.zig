@@ -1154,7 +1154,7 @@ test "an existing rui.fork history import resumes after reopen and stays outside
             var item = try importedMessage(&tmp, "legacy-item", step.key(&key), session.slice(), "resumed");
             defer item.removeTemporaryContent(std.testing.io) catch unreachable;
             try std.testing.expect((try storage.appendImportedMessage(&item, null, step, .{})) == .accepted);
-            try std.testing.expectEqual(history_import.SealAnswer.sealed, try storage.sealHistoryImport(resumed.import_id, 1, .{}));
+            try std.testing.expect((try storage.sealHistoryImport(resumed.import_id, 1, .{})) == .sealed);
             const sealed = try begun(try storage.beginHistoryImport(session.slice(), legacy, 1, .{}));
             try std.testing.expect(sealed.sealed);
             try std.testing.expectEqual(1, sealed.next_ordinal);
