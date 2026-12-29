@@ -1242,10 +1242,12 @@ pub fn Watched(comptime Visitor: type) type {
         }
 
         fn observe(w: *@This(), result: anytype) @TypeOf(result) {
-            return result catch |err| {
-                w.failed = true;
-                return err;
-            };
+            return result catch |err| w.refuse(err);
+        }
+
+        fn refuse(w: *@This(), err: anytype) @TypeOf(err) {
+            w.failed = true;
+            return err;
         }
     };
 }
@@ -1348,7 +1350,7 @@ const FullOutput = struct {
     }
 
     fn fullRow(self: *FullOutput, row: *const session_report.FullRow) !void {
-        try self.watched.observe(self.watched.visitor.fullRow(row, self));
+        return self.watched.visitor.fullRow(row, self);
     }
 
     pub fn stream(self: *FullOutput, value: session_report.Text, _: anytype) !void {
@@ -1438,7 +1440,7 @@ const Headers = struct {
     opened: usize = 0,
 
     fn open(headers: *Headers, list: usize) !void {
-        while (headers.opened <= list) : (headers.opened += 1) try headers.output.watched.call("fullOpen", .{headers.lists[headers.opened]});
+        while (headers.opened <= list) : (headers.opened += 1) try headers.output.watched.visitor.fullOpen(headers.lists[headers.opened]);
     }
 };
 
@@ -1501,7 +1503,20 @@ fn Chunk(comptime L: type) type {
     }
     return struct {
         const Row = L.S.Row;
-        const Failure = error{CorruptStore} || ErrorOf(L.values) || CheckError(L) || ErrorOf(FullOutput.fullRow) || ErrorOf(Headers.open);
+        const ReadError = error{CorruptStore} || ErrorOf(L.values) || CheckError(L);
+        const VisitorError = ErrorOf(FullOutput.fullRow) || ErrorOf(Headers.open);
+        const Error = ReadError || VisitorError;
+        const Failure = union(enum) {
+            read: ReadError,
+            visitor: VisitorError,
+
+            fn report(self: Failure, output: *FullOutput) Error {
+                return switch (self) {
+                    .read => |err| err,
+                    .visitor => |err| output.watched.refuse(err),
+                };
+            }
+        };
 
         headers: *Headers,
         list: usize,
@@ -1519,36 +1534,34 @@ fn Chunk(comptime L: type) type {
             const ready = chunk.ready orelse chunk.status.previousFinished();
             chunk.ready = ready;
             if (!ready) return false;
-            const next = L.S.next(chunk.after, row) orelse {
-                chunk.failure = error.CorruptStore;
-                chunk.status.failed = true;
-                return false;
-            };
+            const next = L.S.next(chunk.after, row) orelse return chunk.stop(.{ .read = error.CorruptStore });
             if (chunk.rows == L.S.take) {
                 chunk.status.more = true;
                 return false;
             }
             chunk.rows += 1;
             chunk.after = next;
-            chunk.take(row) catch |err| {
-                chunk.failure = err;
-                chunk.status.failed = true;
-                return false;
-            };
+            if (@hasDecl(L, "check")) L.check(chunk.state, row) catch |err| return chunk.stop(.{ .read = err });
+            if (L.kept_rows == 0) {
+                if (chunk.emit(row)) |fault| return chunk.stop(fault);
+            } else {
+                chunk.kept[chunk.count] = row.*;
+                chunk.count += 1;
+            }
             return true;
         }
 
-        fn take(chunk: *@This(), row: *const Row) Failure!void {
-            if (@hasDecl(L, "check")) try L.check(chunk.state, row);
-            if (L.kept_rows == 0) return chunk.emit(row);
-            chunk.kept[chunk.count] = row.*;
-            chunk.count += 1;
+        fn stop(chunk: *@This(), fault: Failure) bool {
+            chunk.failure = fault;
+            chunk.status.failed = true;
+            return false;
         }
 
-        fn emit(chunk: *@This(), row: *const Row) Failure!void {
-            try chunk.headers.open(chunk.list);
-            const values = try L.values(row, chunk.state);
-            try chunk.headers.output.fullRow(&values);
+        fn emit(chunk: *@This(), row: *const Row) ?Failure {
+            chunk.headers.open(chunk.list) catch |err| return .{ .visitor = err };
+            const values = L.values(row, chunk.state) catch |err| return .{ .read = err };
+            chunk.headers.output.fullRow(&values) catch |err| return .{ .visitor = err };
+            return null;
         }
     };
 }
@@ -1574,7 +1587,7 @@ fn RunState(comptime Ls: anytype) type {
 
 fn RunError(comptime Ls: anytype) type {
     var set = EdgeReadAccess.Error;
-    for (Ls) |L| set = set || @TypeOf(L.failed) || Chunk(L).Failure || CheckFirstError(L);
+    for (Ls) |L| set = set || @TypeOf(L.failed) || Chunk(L).Error || CheckFirstError(L);
     return set;
 }
 
@@ -1631,12 +1644,15 @@ pub fn FullRun(comptime Ls: anytype) type {
                 } else {
                     if (@hasDecl(L, "checkFirst") and !list.begun) try L.checkFirst(&list.first_read);
                     list.begun = true;
+                    const output = self.headers.output;
+                    if (list.status.queued) if (list.chunk.failure) |fault| return fault.report(output);
+                    try output.watched.observe(self.headers.open(i));
                     if (list.status.queued) {
-                        if (list.chunk.failure) |err| return err;
-                        try self.headers.open(i);
-                        for (list.chunk.kept[0..list.chunk.count]) |*row| try list.chunk.emit(row);
+                        for (list.chunk.kept[0..list.chunk.count]) |*row| {
+                            if (list.chunk.emit(row)) |fault| return fault.report(output);
+                        }
                         list.after = list.chunk.after;
-                    } else try self.headers.open(i);
+                    }
                     if (list.status.more) {
                         blocked = true;
                         self.current = i;
@@ -1658,9 +1674,9 @@ pub fn FullRun(comptime Ls: anytype) type {
             const index = failed orelse return err;
             inline for (Ls, 0..) |L, i| if (i >= self.current and i <= index) {
                 const list = &self.lists[i];
-                if (i == index) return list.chunk.failure orelse L.failed;
-                if (@hasDecl(L, "checkFirst") and !list.begun) L.checkFirst(&list.first_read) catch |check| return check;
-                if (list.chunk.failure) |row| return row;
+                if (@hasDecl(L, "checkFirst") and i < index and !list.begun) L.checkFirst(&list.first_read) catch |check| return check;
+                if (list.chunk.failure) |fault| return fault.report(self.headers.output);
+                if (i == index) return L.failed;
             };
             unreachable;
         }
@@ -1773,7 +1789,7 @@ const RevisionTail = struct {
     contents: session_report.RevisionContents,
 
     fn visit(tail: *const RevisionTail, output: *FullOutput) !void {
-        try output.fullRow(&.{ .revision_contents = tail.contents });
+        try output.watched.observe(output.fullRow(&.{ .revision_contents = tail.contents }));
     }
 
     fn streams(tail: *const RevisionTail) bool {
@@ -1837,7 +1853,7 @@ const RevisionChunk = struct {
             try revisionContent(field, try ownerOf(row.output_schema_owner orelse return error.CorruptStore, output_schema_here), output_schema_here)
         else
             null;
-        try chunk.output.fullRow(&.{ .revision = try chunk.settings(row) });
+        try chunk.output.watched.observe(chunk.output.fullRow(&.{ .revision = try chunk.settings(row) }));
         return .{ .contents = .{ .instructions = instructions, .output_schema = output_schema } };
     }
 
