@@ -11,9 +11,7 @@ const capacity = 4096;
 const Batch = struct {
     records: [capacity]Record = undefined,
     len: usize = 0,
-    sampled_attempt: u64 = 0,
-    sampled_start: u64 = 0,
-    sample: memory.HostSample = .{},
+    sample: ?struct { client_index: usize, host: memory.HostSample } = null,
     roster: memory.Roster = .{},
 };
 
@@ -49,43 +47,45 @@ pub fn requestMemory(started: u64) bool {
     return last_request.cmpxchgStrong(last, started, .monotonic, .monotonic) == null;
 }
 
-pub fn recordMemory(started: u64, id: u64, sample: ?memory.HostSample) void {
-    if (!sampling.load(.acquire) or started < since.load(.acquire)) return;
-    if (busy.swap(true, .acquire)) {
-        _ = memory_losses.fetchAdd(1, .monotonic);
-        return;
-    }
-    defer busy.store(false, .release);
-    if (!enabled() or !sampling.load(.acquire) or started < since.load(.acquire)) return;
-    if (pending.sampled_attempt != 0) _ = memory_losses.fetchAdd(1, .monotonic);
-    pending.sampled_start = started;
-    pending.sampled_attempt = id;
-    pending.sample = sample orelse .{};
-}
-
 pub fn begin() u64 {
     return if (active.load(.acquire)) now() else 0;
 }
 
 pub fn end(started: u64, phase: Phase, attempt: u64) void {
-    if (started == 0 or !active.load(.acquire)) return;
-    enqueue(phase, attempt, started, now() -| started);
+    if (started == 0) return;
+    span(started, phase, attempt, now() -| started);
 }
 
-pub fn recordAttempt(started: u64, elapsed: u64, id: u64, host: ?@import("profile_header.zig").Timing) void {
-    span(started, .client_attempt, id, elapsed);
-    const timing = host orelse return span(started, .host_unavailable, id, 0);
-    span(started, .host_queue, id, timing.queue_ns);
-    span(started, .host_handler, id, timing.handler_ns);
-    span(started, .host_store, id, timing.store_ns);
+const Measurement = struct { phase: Phase, ns: u64 };
+
+pub fn span(start_ns: u64, phase: Phase, attempt: u64, ns: u64) void {
+    enqueue(start_ns, attempt, &.{.{ .phase = phase, .ns = ns }}, null);
+}
+
+const CompletedAttempt = struct {
+    start: u64,
+    elapsed: u64,
+    id: u64,
+    timing: ?@import("profile_header.zig").Timing,
+    requested_sample: ?memory.HostSample = null,
+};
+
+pub fn recordAttempt(attempt: CompletedAttempt) void {
+    const client: Measurement = .{ .phase = .client_attempt, .ns = attempt.elapsed };
+    enqueue(attempt.start, attempt.id, if (attempt.timing) |timing| &.{
+        client,
+        .{ .phase = .host_queue, .ns = timing.queue_ns },
+        .{ .phase = .host_handler, .ns = timing.handler_ns },
+        .{ .phase = .host_store, .ns = timing.store_ns },
+    } else &.{ client, .{ .phase = .host_unavailable, .ns = 0 } }, attempt.requested_sample);
 }
 
 test "profile attempt keeps supplied client spans and emits either Host measurements or a gap" {
     testStart();
     defer testStop();
     const started = begin();
-    recordAttempt(started + 50, 40, 12, .{ .queue_ns = 10, .handler_ns = 20, .store_ns = 15 });
-    recordAttempt(started, 100, 13, null);
+    recordAttempt(.{ .start = started + 50, .elapsed = 40, .id = 12, .timing = .{ .queue_ns = 10, .handler_ns = 20, .store_ns = 15 } });
+    recordAttempt(.{ .start = started, .elapsed = 100, .id = 13, .timing = null });
     var batch: Batch = .{};
     try std.testing.expectEqual(0, take(&batch));
     try std.testing.expectEqual(6, batch.len);
@@ -99,43 +99,44 @@ test "profile attempt keeps supplied client spans and emits either Host measurem
     }
 }
 
-fn enqueue(phase: Phase, attempt: u64, started: u64, ns: u64) void {
+fn enqueue(started: u64, attempt: u64, measurements: []const Measurement, requested_sample: ?memory.HostSample) void {
+    if (started == 0 or !enabled()) return;
     const ms = Io.Clock.real.now(Io.Threaded.global_single_threaded.io()).toMilliseconds();
-    if (busy.swap(true, .acquire)) {
-        _ = lost.fetchAdd(1, .monotonic);
+    const acquired = !busy.swap(true, .acquire);
+    defer if (acquired) busy.store(false, .release);
+    if (!enabled() or started < since.load(.acquire)) return;
+    const sample = if (sampling.load(.acquire)) requested_sample else null;
+    if (!acquired or measurements.len > capacity - pending.len) {
+        drop(measurements.len);
+        if (sample != null) _ = memory_losses.fetchAdd(1, .monotonic);
         return;
     }
-    defer busy.store(false, .release);
-    if (!active.load(.acquire)) return;
-    if (started < since.load(.acquire)) return;
-    if (pending.len == capacity) {
-        _ = lost.fetchAdd(1, .monotonic);
-        return;
+    if (sample) |host| {
+        if (pending.sample != null) _ = memory_losses.fetchAdd(1, .monotonic);
+        pending.sample = .{ .client_index = pending.len, .host = host };
     }
-    pending.records[pending.len] = .{
-        .unix_ms = ms,
-        .start_ns = switch (phase) {
-            .host_handler, .host_queue, .host_store, .host_unavailable => 0,
-            else => started,
-        },
-        .duration_ns = ns,
-        .attempt = attempt,
-        .participant = participant,
-        .phase = phase,
-    };
-    pending.len += 1;
+    for (measurements) |measurement| {
+        pending.records[pending.len] = .{
+            .unix_ms = ms,
+            .start_ns = switch (measurement.phase) {
+                .host_handler, .host_queue, .host_store, .host_unavailable => 0,
+                else => started,
+            },
+            .duration_ns = measurement.ns,
+            .attempt = attempt,
+            .participant = participant,
+            .phase = measurement.phase,
+        };
+        pending.len += 1;
+    }
 }
 
 fn take(batch: *Batch) u64 {
     while (busy.swap(true, .acquire)) std.atomic.spinLoopHint();
     defer busy.store(false, .release);
-    batch.sampled_start = pending.sampled_start;
-    pending.sampled_start = 0;
-    batch.sampled_attempt = pending.sampled_attempt;
     batch.sample = pending.sample;
+    pending.sample = null;
     batch.roster = if (roster_available.load(.acquire)) pending.roster else .{};
-    pending.sampled_attempt = 0;
-    pending.sample = .{};
     batch.len = pending.len;
     @memcpy(batch.records[0..batch.len], pending.records[0..pending.len]);
     pending.len = 0;
@@ -144,6 +145,7 @@ fn take(batch: *Batch) u64 {
 
 pub fn testStart() void {
     pending.len = 0;
+    pending.sample = null;
     lost.store(0, .monotonic);
     active.store(true, .release);
 }
@@ -151,6 +153,7 @@ pub fn testStart() void {
 pub fn testStop() void {
     active.store(false, .release);
     pending.len = 0;
+    pending.sample = null;
 }
 
 pub fn testRecord(phase: Phase) ?Record {
@@ -191,16 +194,16 @@ test "profile bounded producer reports lost measurements and ignores disabled sp
     try testing.expectEqual(0, batch.len);
 }
 
-pub fn span(start_ns: u64, phase: Phase, attempt: u64, ns: u64) void {
-    if (start_ns != 0 and enabled()) enqueue(phase, attempt, start_ns, ns);
-}
-
 pub fn enabled() bool {
     return active.load(.acquire);
 }
 
 pub fn drop(count: u64) void {
-    if (enabled()) _ = lost.fetchAdd(count, .monotonic);
+    if (!enabled()) return;
+    var current = lost.load(.monotonic);
+    while (true) {
+        current = lost.cmpxchgWeak(current, current +| count, .monotonic, .monotonic) orelse return;
+    }
 }
 
 pub const Mode = enum { off, timings, timings_memory };
@@ -463,7 +466,7 @@ fn flush(io: Io, path: []const u8, generation: u64, batch: *Batch) bool {
     const gaps = unresolved.load(.acquire) +| take(batch);
     if (sampling.load(.acquire)) flushMemory(io, path, generation, batch) catch |err| {
         if (err == error.ProfileChanged) sampling.store(false, .release);
-        if (err != error.ProfileChanged and err != error.ProfileBatchDropped and (batch.len > 0 or batch.sampled_attempt != 0)) _ = memory_losses.fetchAdd(1, .monotonic);
+        if (err != error.ProfileChanged and err != error.ProfileBatchDropped and batch.len > 0) _ = memory_losses.fetchAdd(1, .monotonic);
     };
     if (batch.len == 0 and gaps == 0) return false;
     storage.append(io, path, generation, batch.records[0..batch.len], gaps) catch |err| {
@@ -482,31 +485,28 @@ fn flushMemory(io: Io, path: []const u8, generation: u64, batch: *const Batch) !
     defer if (saved) {
         _ = memory_losses.fetchSub(losses, .monotonic);
     };
-    if (batch.len == 0 and batch.sampled_attempt == 0) {
+    if (batch.len == 0) {
         if (losses != 0) try storage.appendMemory(io, path, generation, &.{}, losses);
         saved = true;
         return;
     }
-    var phase: Phase = .client_attempt;
-    var started: u64 = batch.sampled_start;
-    for (batch.records[0..batch.len]) |r| {
+    const sampled = if (batch.sample) |s| &batch.records[s.client_index] else null;
+    var trigger = sampled orelse &batch.records[0];
+    for (batch.records[0..batch.len]) |*r| {
         if (r.start_ns == 0) continue;
-        if (started == 0 or r.phase == .input_route or r.phase == .switch_published or r.phase == .switch_published_input_rejected) {
-            phase = r.phase;
-            started = r.start_ns;
-        }
+        if (trigger.start_ns == 0 or r.phase == .input_route or r.phase == .switch_published or r.phase == .switch_published_input_rejected) trigger = r;
     }
     var heap: memory.Heap = .{};
     const terminal = memory.Reading.capture(&heap);
     const record: memory.Record = .{
         .unix_ms = Io.Clock.real.now(io).toMilliseconds(),
-        .participant = participant,
-        .phase = phase,
-        .trigger_ns = started,
+        .participant = trigger.participant,
+        .phase = trigger.phase,
+        .trigger_ns = trigger.start_ns,
         .events = batch.len,
         .terminal = terminal,
-        .attempt = batch.sampled_attempt,
-        .host = batch.sample,
+        .attempt = if (sampled) |r| r.attempt else 0,
+        .host = if (batch.sample) |s| s.host else .{},
         .terminal_heap = heap,
         .roster = batch.roster,
     };
@@ -542,6 +542,81 @@ fn poll(io: Io, path: []const u8, generation: *u64, batch: *Batch, recording: Re
         };
     }
     active.store(state.enabled and !stopping.load(.acquire), .release);
+}
+
+test "profile admits the requested sample and all attempt timings together at the capacity boundary" {
+    const t = std.testing;
+    if (!@import("os").supported) return error.SkipZigTest;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    var name: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try filePath(buf[0..try tmp.dir.realPath(t.io, &buf)], &name);
+    const initial = try storage.testConfigure(t.io, path, .memory);
+    testStart();
+    defer testStop();
+    try refreshSampling(t.io, path, initial.generation);
+    defer sampling.store(false, .release);
+    var batch: Batch = .{};
+    const Attempt = @import("client.zig").Attempt;
+    const first: Attempt = .{ .start = begin(), .id = 11, .timing = .{ .queue_ns = 1, .handler_ns = 2, .store_ns = 1 }, .memory = true, .sample = .{ .lifetime = 17 } };
+    for ([_]bool{ false, true }) |measured| {
+        const count: usize = if (measured) 4 else 2;
+        const attempt: Attempt = .{
+            .start = first.start + 10,
+            .id = 22,
+            .timing = if (measured) first.timing else null,
+            .memory = true,
+            .sample = if (measured) .{ .lifetime = 18 } else null,
+        };
+        for (0..5) |remaining| {
+            const generation = (try storage.testConfigure(t.io, path, .clear)).generation;
+            first.finish();
+            for (4..capacity - remaining) |_| span(first.start, .paint, 0, 1);
+            attempt.finish();
+            try t.expect(!flush(t.io, path, generation, &batch));
+            const fits = count <= remaining;
+            const timings = try storage.status(t.io, path);
+            try t.expectEqual(capacity - remaining + (if (fits) count else 0), timings.records);
+            try t.expectEqual(if (fits) 0 else count, timings.dropped);
+            try t.expectEqual(if (fits and !measured) storage.Host.mixed else .observed, timings.host);
+            const samples = try storage.memory(t.io, path, t.allocator, 1);
+            defer t.allocator.free(samples.records);
+            try t.expectEqual(1, samples.status.dropped);
+            try t.expectEqual(1, samples.records.len);
+            const row = samples.records[0];
+            try t.expectEqual(timings.records, row.events);
+            try t.expectEqual(Phase.client_attempt, row.phase);
+            const kept = if (fits) attempt else first;
+            try t.expectEqual(kept.start, row.trigger_ns);
+            try t.expectEqual(kept.id, row.attempt);
+            try t.expectEqual((kept.sample orelse memory.HostSample{}).lifetime, row.host.lifetime);
+        }
+    }
+}
+
+test "profile timing losses saturate and drain once across SDK reports and rejected attempts" {
+    const t = std.testing;
+    testStart();
+    defer testStop();
+    const max = std.math.maxInt(u64);
+    var batch: Batch = .{};
+    for ([_][3]u64{ .{ max, 1, max }, .{ 1, max, max }, .{ 2, 3, 5 } }) |pair| {
+        drop(pair[0]);
+        drop(pair[1]);
+        try t.expectEqual(pair[2], take(&batch));
+        try t.expectEqual(0, take(&batch));
+    }
+    const attempt: @import("client.zig").Attempt = .{ .start = begin(), .id = 22 };
+    for ([_]u64{ 3, max - 1 }) |gaps| {
+        drop(gaps);
+        busy.store(true, .release);
+        attempt.finish();
+        busy.store(false, .release);
+        try t.expectEqual(gaps +| 2, take(&batch));
+        try t.expectEqual(0, batch.len);
+        try t.expectEqual(0, take(&batch));
+    }
 }
 
 test "profile counts incoming gaps and failed records exactly once through recovery" {
@@ -881,8 +956,13 @@ test "memory profile coalesces Host requests and separates terminal bytes from t
         try t.expect(requestMemory(ts));
         try t.expect(!requestMemory(ts + 1));
         publishRoster(.{ .count = 17, .capacity = 32, .rows = 12, .row_capacity = 128 });
-        recordMemory(ts, 42, sample);
-        recordAttempt(ts, 200, 42, .{ .handler_ns = 12, .store_ns = 5, .queue_ns = 1 });
+        recordAttempt(.{
+            .start = ts,
+            .elapsed = 200,
+            .id = 42,
+            .timing = .{ .handler_ns = 12, .store_ns = 5, .queue_ns = 1 },
+            .requested_sample = sample,
+        });
         end(ts, .switch_published, 0);
     }
     var bytes: Io.Writer.Allocating = .init(t.allocator);

@@ -975,11 +975,16 @@ fn ingestTiming(line: []const u8) bool {
     if (started == 0 or retry > started or duration > std.math.maxInt(u64) - started) return false;
     if (count == 7 and fields[6] > fields[5]) return false;
     if (retry != 0) profile.span(retry, .client_retry, attempt, started - retry);
-    profile.recordAttempt(started, duration, attempt, if (count == 7) .{
-        .queue_ns = fields[4],
-        .handler_ns = fields[5],
-        .store_ns = fields[6],
-    } else null);
+    profile.recordAttempt(.{
+        .start = started,
+        .elapsed = duration,
+        .id = attempt,
+        .timing = if (count == 7) .{
+            .queue_ns = fields[4],
+            .handler_ns = fields[5],
+            .store_ns = fields[6],
+        } else null,
+    });
     return true;
 }
 
