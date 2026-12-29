@@ -336,38 +336,31 @@ pub const Host = struct {
     limited: connection_names.NameSet = .{},
 };
 
-pub const StopOutcome = union(enum) {
-    stopped,
-
+pub const MutationOutcome = union(enum) {
+    completed,
+    accepted: []const u8,
     failed: []const u8,
-
+    not_sent: []const u8,
     unconfirmed: []const u8,
 };
 
 pub const PinRequest = struct { reference: Reference, pinned: bool };
-pub const PinResult = struct { request: PinRequest, outcome: union(enum) { accepted, failed: []const u8, unconfirmed: []const u8 } };
+pub const PinResult = struct { request: PinRequest, outcome: MutationOutcome };
 
 pub const ArchiveRequest = struct {
     reference: Reference,
     archived: bool = true,
 };
 
-pub const ArchiveResult = struct {
-    request: ArchiveRequest,
-    outcome: union(enum) {
-        requested: enum { pending, completed },
-        failed: []const u8,
-        unconfirmed: []const u8,
-    },
-};
+pub const ArchiveResult = struct { request: ArchiveRequest, outcome: MutationOutcome };
 
 pub const StopResult = struct {
     reference: Reference,
-    outcome: StopOutcome,
+    outcome: MutationOutcome,
 };
 
 pub const ActionStop = struct { reference: Reference, action: u64 };
-pub const ActionStopResult = struct { request: ActionStop, outcome: StopOutcome };
+pub const ActionStopResult = struct { request: ActionStop, outcome: MutationOutcome };
 
 pub const Mutation = enum { stop, stop_action, pin, archive };
 
@@ -1485,7 +1478,18 @@ const StopBaseline = struct {
 };
 
 pub const RequestKind = enum { stop, stop_action, archive, unarchive, pin, unpin, send, configure };
-pub const RequestStatus = enum { pending, done, failed, unknown };
+pub const RequestStatus = enum {
+    pending,
+    accepted,
+    done,
+    failed,
+    not_sent,
+    unknown,
+
+    fn held(self: RequestStatus) bool {
+        return self == .pending or self == .unknown or self == .not_sent;
+    }
+};
 
 pub const Request = struct {
     bulk: bool = false,
@@ -1504,6 +1508,51 @@ pub const Request = struct {
     configure_store: Bounded(@import("store_path.zig").max_bytes) = .{},
     configure_remember: ?configure_outcome.Remember = null,
     configure_default_effort: configure_outcome.EffortEdit = .keep,
+
+    fn writeMutation(self: *const Request, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        const ref = &self.session.?;
+        const text = self.text.slice();
+        const operation = switch (self.kind) {
+            .archive => "Archive",
+            .unarchive => "Restore",
+            .pin => "Pin",
+            .unpin => "Unpin",
+            .stop, .stop_action => "Stop",
+            .configure, .send => unreachable,
+        };
+        var buffer: ["tool  in ".len + 20 + @sizeOf(Reference)]u8 = undefined;
+        const target = if (self.kind == .stop_action) std.fmt.bufPrint(&buffer, "tool {d} in {s}", .{ self.action, ref }) catch unreachable else ref;
+        switch (self.status) {
+            .pending => try writer.print("rui: {s} for {s} was not sent.\n", .{ operation, target }),
+            .failed => {
+                const verb = switch (self.kind) {
+                    .unarchive => "restore",
+                    .stop_action => "stop",
+                    else => @tagName(self.kind),
+                };
+                try writer.print("rui: Could not {s} {s}: {s}\n", .{ verb, target, text });
+            },
+            .done => switch (self.kind) {
+                .stop => try writer.print("rui: Stopped {s}.\n", .{ref}),
+                .stop_action => try writer.print("rui: Tool {d} in {s} had already finished.\n", .{ self.action, ref }),
+                .archive, .unarchive => try writer.print("rui: {s} request completed for {s}.\n", .{ operation, ref }),
+                .pin, .unpin => try writer.print("rui: {s} request accepted for {s}.\n", .{ operation, ref }),
+                .configure, .send => unreachable,
+            },
+            .accepted, .not_sent, .unknown => {
+                const verdict = switch (self.status) {
+                    .accepted => if (self.kind == .stop_action) "was accepted" else "was accepted and is pending",
+                    .not_sent => "was not sent",
+                    .unknown => "is unconfirmed",
+                    else => unreachable,
+                };
+                try writer.print("rui: {s} for {s} {s}. Check with rui request inspect {s}\n", .{ operation, target, verdict, text });
+                if (self.status == .accepted) return;
+                if (self.kind == .stop or self.kind == .archive) try writer.writeAll("Resending can stop newer work. ");
+                try writer.print("To resend, run rui request recover {s}\n", .{text});
+            },
+        }
+    }
 };
 
 pub const RememberChatFailure = enum {
@@ -2694,7 +2743,7 @@ pub const State = struct {
     }
 
     pub fn holdsRequests(self: *const State) bool {
-        for (self.requests[0..self.request_count]) |*held| if (held.status == .unknown or held.status == .pending) return true;
+        for (self.requests[0..self.request_count]) |*held| if (held.status.held()) return true;
         return self.multi.busy();
     }
 
@@ -2760,14 +2809,14 @@ pub const State = struct {
 
     fn openStop(self: *const State, ref: Reference) ?*const Request {
         for (self.requests[0..self.request_count]) |*held| {
-            if (held.kind == .stop and std.mem.eql(u8, &held.session.?, &ref) and (held.status == .pending or held.status == .unknown)) return held;
+            if (held.kind == .stop and std.mem.eql(u8, &held.session.?, &ref) and held.status.held()) return held;
         }
         return null;
     }
 
     fn stopOverlays(self: *const State, ref: Reference) bool {
         const held = self.openStop(ref) orelse return false;
-        return held.stop_overlay;
+        return held.status != .not_sent and held.stop_overlay;
     }
 
     fn pendingAt(self: *const State, kind: @FieldType(Request, "kind"), ref: ?Reference) ?usize {
@@ -2796,8 +2845,8 @@ pub const State = struct {
     }
 
     fn answer(self: *State, at: usize, status: @FieldType(Request, "status"), text: []const u8) void {
-        if (self.requests[at].bulk) self.multi.finish(status == .done);
-        if (status != .unknown and !self.left) {
+        if (self.requests[at].bulk) self.multi.finish(status == .done or status == .accepted);
+        if (!status.held() and !self.left) {
             std.mem.copyForwards(Request, self.requests[at .. self.request_count - 1], self.requests[at + 1 .. self.request_count]);
             self.request_count -= 1;
             return;
@@ -2806,6 +2855,44 @@ pub const State = struct {
         held.status = status;
         const end = utf8_validation.scalarStart(text, @min(text.len, held.text.bytes.len));
         held.text.set(text[0..end]) catch unreachable;
+    }
+
+    fn reportHold(self: *State, held: *const Request) void {
+        const operation = switch (held.kind) {
+            .stop_action => "tool stop",
+            .unarchive => "restore",
+            else => @tagName(held.kind),
+        };
+        const status = switch (held.status) {
+            .pending => "pending",
+            .not_sent => "not sent",
+            .unknown => "unconfirmed",
+            else => unreachable,
+        };
+        self.say(.attention, "{s} {s} {s} · details on exit", .{ &held.session.?, operation, status });
+    }
+
+    fn answerMutation(self: *State, at: usize, outcome: MutationOutcome) void {
+        const held = &self.requests[at];
+        switch (outcome) {
+            .completed => self.answer(at, .done, ""),
+            .accepted => |handle| self.answer(at, .accepted, handle),
+            .failed => |code| {
+                const ref = &held.session.?;
+                switch (held.kind) {
+                    .pin, .unpin => self.say(.attention, "{s} not {s}: {s}", .{ ref, if (held.kind == .pin) "pinned" else "unpinned", code }),
+                    .archive, .unarchive => self.say(.attention, "{s} not {s}: {s}", .{ ref, if (held.kind == .archive) "archived" else "restored", code }),
+                    .stop => self.say(.attention, "{s} not stopped: {s}", .{ ref, code }),
+                    .stop_action => self.say(.attention, "{s} tool not stopped: {s}", .{ ref, code }),
+                    .configure, .send => unreachable,
+                }
+                self.answer(at, .failed, code);
+            },
+            .not_sent, .unconfirmed => |handle| {
+                self.answer(at, if (outcome == .not_sent) .not_sent else .unknown, handle);
+                self.reportHold(held);
+            },
+        }
     }
 
     fn observe(self: *State, gpa: Allocator, read: Observed) error{OutOfMemory}!void {
@@ -3398,69 +3485,20 @@ fn stepEvent(gpa: Allocator, state: *State, event: Event) error{OutOfMemory}!Eff
             }
         },
         .pin => |result| {
-            const kind: @FieldType(Request, "kind") = if (result.request.pinned) .pin else .unpin;
-            const at = state.pendingAt(kind, result.request.reference).?;
-            const ref = result.request.reference;
-            switch (result.outcome) {
-                .accepted => state.answer(at, .done, ""),
-                .failed => |code| {
-                    state.answer(at, .failed, code);
-                    state.say(.attention, "{s} not {s}: {s}", .{ &ref, if (result.request.pinned) "pinned" else "unpinned", code });
-                },
-                .unconfirmed => |handle| {
-                    state.answer(at, .unknown, handle);
-                    state.say(.attention, "{s} pin unsure; recover {s}.", .{ &ref, handle });
-                },
-            }
+            const kind: RequestKind = if (result.request.pinned) .pin else .unpin;
+            state.answerMutation(state.pendingAt(kind, result.request.reference).?, result.outcome);
             state.listSoon(&effects);
         },
         .archive => |result| {
-            const kind: @FieldType(Request, "kind") = if (result.request.archived) .archive else .unarchive;
-            const at = state.pendingAt(kind, result.request.reference).?;
-            const ref = result.request.reference;
-            switch (result.outcome) {
-                .requested => state.answer(at, .done, ""),
-                .failed => |code| {
-                    state.answer(at, .failed, code);
-                    state.say(.attention, "{s} not {s}: {s}", .{ &ref, if (result.request.archived) "archived" else "restored", code });
-                },
-                .unconfirmed => |handle| {
-                    state.answer(at, .unknown, handle);
-                    state.say(.attention, "{s} {s} unsure; recover {s}.", .{ &ref, if (result.request.archived) "archive" else "restore", handle });
-                },
-            }
+            const kind: RequestKind = if (result.request.archived) .archive else .unarchive;
+            state.answerMutation(state.pendingAt(kind, result.request.reference).?, result.outcome);
             state.listSoon(&effects);
         },
         .stop => |result| {
-            const at = state.pendingAt(.stop, result.reference).?;
-            switch (result.outcome) {
-                .stopped => state.answer(at, .done, ""),
-                .failed => |code| {
-                    state.answer(at, .failed, code);
-                    state.say(.attention, "{s} not stopped: {s}", .{ &result.reference, code });
-                },
-                .unconfirmed => |handle| {
-                    state.answer(at, .unknown, handle);
-                    state.say(.attention, "{s} stop unsure; details on exit", .{&result.reference});
-                },
-            }
+            state.answerMutation(state.pendingAt(.stop, result.reference).?, result.outcome);
             state.listSoon(&effects);
         },
-        .stop_action => |result| {
-            const at = state.pendingAction(result.request).?;
-            const ref = &result.request.reference;
-            switch (result.outcome) {
-                .stopped => state.answer(at, .done, ""),
-                .failed => |code| {
-                    state.answer(at, .failed, code);
-                    state.say(.attention, "{s} tool not stopped: {s}", .{ ref, code });
-                },
-                .unconfirmed => |handle| {
-                    state.answer(at, .unknown, handle);
-                    state.say(.attention, "{s} tool stop unsure; details on exit", .{ref});
-                },
-            }
-        },
+        .stop_action => |result| state.answerMutation(state.pendingAction(result.request).?, result.outcome),
         .leave => {
             state.left = true;
             state.models.apply(.release);
@@ -3631,30 +3669,7 @@ pub fn writeDeparture(state: *const State, _: ?ReasoningEffort, writer: *std.Io.
     for (state.requests[0..state.request_count]) |*request| {
         const text = request.text.slice();
         switch (request.kind) {
-            .archive, .unarchive => switch (request.status) {
-                .pending => try writer.print("rui: {s} request for {s} did not run.\n", .{ if (request.kind == .archive) "Archive" else "Restore", &request.session.? }),
-                .failed => try writer.print("rui: Could not {s} {s}: {s}\n", .{ if (request.kind == .archive) "archive" else "restore", &request.session.?, text }),
-                .unknown => try writer.print("rui: Not sure {s} {s}. Check with: rui request recover {s}\n", .{ &request.session.?, if (request.kind == .archive) "archived" else "restored", text }),
-                .done => try writer.print("rui: {s} request accepted for {s}.\n", .{ if (request.kind == .archive) "Archive" else "Restore", &request.session.? }),
-            },
-            .pin, .unpin => switch (request.status) {
-                .pending => try writer.print("rui: {s} request for {s} did not run.\n", .{ if (request.kind == .pin) "Pin" else "Unpin", &request.session.? }),
-                .failed => try writer.print("rui: Could not {s} {s}: {s}\n", .{ if (request.kind == .pin) "pin" else "unpin", &request.session.?, text }),
-                .unknown => try writer.print("rui: Not sure {s} {s}. Check with: rui request recover {s}\n", .{ &request.session.?, if (request.kind == .pin) "pinned" else "unpinned", text }),
-                .done => try writer.print("rui: {s} request accepted for {s}.\n", .{ if (request.kind == .pin) "Pin" else "Unpin", &request.session.? }),
-            },
-            .stop => switch (request.status) {
-                .pending => try writer.print("rui: {s} was not stopped.\n", .{&request.session.?}),
-                .failed => try writer.print("rui: Could not stop {s}: {s}\n", .{ &request.session.?, text }),
-                .unknown => try writer.print("rui: Not sure {s} stopped. Check with: rui request recover {s}\n", .{ &request.session.?, text }),
-                .done => try writer.print("rui: Stopped {s}.\n", .{&request.session.?}),
-            },
-            .stop_action => switch (request.status) {
-                .pending => try writer.print("rui: Tool {d} in {s} was not stopped.\n", .{ request.action, &request.session.? }),
-                .failed => try writer.print("rui: Could not stop tool {d} in {s}: {s}\n", .{ request.action, &request.session.?, text }),
-                .unknown => try writer.print("rui: Not sure tool {d} in {s} stopped. Check with: rui request recover {s}\n", .{ request.action, &request.session.?, text }),
-                .done => try writer.print("rui: Stopped tool {d} in {s}.\n", .{ request.action, &request.session.? }),
-            },
+            .archive, .unarchive, .pin, .unpin, .stop, .stop_action => try request.writeMutation(writer),
             .send => try submission.writeGuide(request.sent, writer),
             .configure => switch (request.status) {
                 .pending => try writer.print("rui: Configure for {s} did not finish.\n", .{&request.session.?}),
@@ -3666,6 +3681,7 @@ pub fn writeDeparture(state: *const State, _: ?ReasoningEffort, writer: *std.Io.
                     try writer.print(configure_departure_suffix, .{ request.configure_intent.slice(), text, text });
                 },
                 .done, .failed => {},
+                .not_sent, .accepted => unreachable,
             },
         }
     }
@@ -4947,8 +4963,7 @@ fn stopKey(state: *State, exact: ?StopTarget, effects: *Effects) void {
 }
 
 fn refuseStop(state: *State, ref: Reference, kind: Kind) void {
-    if (state.openStop(ref)) |held| if (held.status == .unknown)
-        return state.say(.attention, "{s} stop unsure; details on exit", .{&ref});
+    if (state.openStop(ref)) |held| if (held.status != .pending) return state.reportHold(held);
     if (rules.get(kind).word) |word_| return state.say(.quiet, "{s} is already {s}.", .{ &ref, word_ });
     if (kind == .stopping) return state.say(.quiet, "{s}: {s}", .{ &ref, work_line.stopping.words });
     state.say(.quiet, "{s} cannot be stopped now.", .{&ref});
@@ -5220,20 +5235,11 @@ fn endCarry(gpa: Allocator, state: *State) void {
     state.carry = .{};
 }
 
-const OrganizationHold = struct {
-    reference: Reference,
-    status: RequestStatus,
-
-    fn report(self: OrganizationHold, state: *State) void {
-        state.say(.attention, "{s} organization request {s}; details on exit.", .{ &self.reference, if (self.status == .pending) "pending" else "unsure" });
-    }
-};
-
-fn organizationHold(state: *const State, reference: Reference) ?OrganizationHold {
-    for (state.requests[0..state.request_count]) |held| {
+fn organizationHold(state: *const State, reference: Reference) ?*const Request {
+    for (state.requests[0..state.request_count]) |*held| {
         if (held.kind != .archive and held.kind != .unarchive and held.kind != .pin and held.kind != .unpin) continue;
-        if (held.status != .pending and held.status != .unknown) continue;
-        if (std.mem.eql(u8, &held.session.?, &reference)) return .{ .reference = reference, .status = held.status };
+        if (!held.status.held()) continue;
+        if (std.mem.eql(u8, &held.session.?, &reference)) return held;
     }
     return null;
 }
@@ -5242,14 +5248,14 @@ const ArchiveBlock = union(enum) {
     changed,
     upgrade,
     busy,
-    held: OrganizationHold,
+    held: *const Request,
 
     fn report(self: ArchiveBlock, state: *State) void {
         switch (self) {
             .changed => state.say(.attention, "Chat no longer available for this action.", .{}),
             .upgrade => state.say(.attention, upgrade_recovery, .{}),
             .busy => state.say(.attention, "Busy; try again shortly.", .{}),
-            .held => |held| held.report(state),
+            .held => |held| state.reportHold(held),
         }
     }
 };
@@ -5264,7 +5270,7 @@ fn archiveBlock(state: *const State, ref: Reference, source: ArchiveState, archi
 
 fn pinIntent(state: *State, request: PinRequest, effects: *Effects) void {
     if (!admitHostRequest(state)) return;
-    if (organizationHold(state, request.reference)) |held| return held.report(state);
+    if (organizationHold(state, request.reference)) |held| return state.reportHold(held);
     if (state.request(if (request.pinned) .pin else .unpin, request.reference)) {
         effects.add(.{ .pin = request });
         effects.intent_admission = .admitted;
@@ -7934,7 +7940,7 @@ test "OVM-4 stop gestures follow the work state" {
         try std.testing.expect(std.mem.indexOf(u8, text, "ctrl+x yes") == null);
         try expectEffects(&.{}, try press(&state, .stop));
         try expectNotice(&state, "k7m2qx: Stopping");
-        try expectEffects(&.{.{ .list = .{ .since = testToken(1), .archive = .active } }}, try step(&state, .{ .stop = .{ .reference = "k7m2qx".*, .outcome = .stopped } }));
+        try expectEffects(&.{.{ .list = .{ .since = testToken(1), .archive = .active } }}, try step(&state, .{ .stop = .{ .reference = "k7m2qx".*, .outcome = .completed } }));
     };
 }
 
@@ -8481,7 +8487,7 @@ fn stopCase2() !void {
         var bytes: [32]u8 = undefined;
         const handle = try std.fmt.bufPrint(&bytes, "stop-handle-{d}", .{n});
         var notice: [128]u8 = undefined;
-        const recover = try std.fmt.bufPrint(&notice, "! {s} stop unsure; details on exit", .{ref});
+        const recover = try std.fmt.bufPrint(&notice, "! {s} stop unconfirmed · details on exit", .{ref});
         try expectEffects(&.{.{ .stop = ref.* }}, try press(&state, .stop));
         try expectOnlyListing(try step(&state, .{ .stop = .{ .reference = ref.*, .outcome = .{ .unconfirmed = handle } } }));
         try expectNotice(&state, recover);
@@ -8490,7 +8496,8 @@ fn stopCase2() !void {
         try expectEffects(&.{}, try press(&state, .stop));
         try expectEffects(&.{}, try press(&state, .stop));
         try expectNotice(&state, recover);
-        try expected.writer.print("rui: Not sure {s} stopped. Check with: rui request recover {s}\n", .{ ref, handle });
+        try expected.writer.print("rui: Stop for {s} is unconfirmed. Check with rui request inspect {s}\n" ++
+            "Resending can stop newer work. To resend, run rui request recover {s}\n", .{ ref, handle, handle });
     }
     try expectEffects(&.{}, try press(&state, .next));
     const last = state.cursor.selected.session;
@@ -11426,14 +11433,15 @@ test "archive failure and unconfirmed requests stay visible and surface recovera
     try std.testing.expectEqual(@as(usize, 1), state.rows.items.len);
     effects = try step(&state, archive);
     _ = try step(&state, .{ .archive = .{ .request = .{ .reference = row.reference }, .outcome = .{ .unconfirmed = "saved-handle" } } });
-    try std.testing.expect(std.mem.indexOf(u8, state.notice.?.text(), "recover saved-handle") != null);
+    try expectNotice(&state, "! aaaaaa archive unconfirmed · details on exit");
     try std.testing.expectEqual(@as(usize, 1), state.rows.items.len);
     effects = try step(&state, archive);
     for (effects.slice()) |effect| try std.testing.expect(effect != .archive);
     var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer output.deinit();
     try writeDeparture(&state, null, &output.writer);
-    try std.testing.expect(std.mem.indexOf(u8, output.written(), "rui request recover saved-handle") != null);
+    try std.testing.expectEqualStrings("rui: Archive for aaaaaa is unconfirmed. Check with rui request inspect saved-handle\n" ++
+        "Resending can stop newer work. To resend, run rui request recover saved-handle\n", output.written());
 }
 
 test "archive tab switches keep the roster traversal and its pages" {
@@ -11494,50 +11502,32 @@ test "conversation archive uses exact unlisted Session at once and shares guards
 
 test "upgrade holds settle accepted archive restore and stop completions without readmission" {
     const ref = "aaaaaa".*;
-    const outcomes = [_]@FieldType(ArchiveResult, "outcome"){
-        .{ .requested = .pending }, .{ .requested = .completed }, .{ .failed = "archive_pending" }, .{ .unconfirmed = "saved-handle" },
+    const cases = [_]struct { outcome: MutationOutcome, status: RequestStatus }{
+        .{ .outcome = .{ .accepted = "saved-handle" }, .status = .accepted },
+        .{ .outcome = .completed, .status = .done },
+        .{ .outcome = .{ .failed = "refused" }, .status = .failed },
+        .{ .outcome = .{ .unconfirmed = "saved-handle" }, .status = .unknown },
+        .{ .outcome = .{ .not_sent = "saved-handle" }, .status = .not_sent },
     };
     for ([_]bool{ false, true }) |blocked| for ([_]bool{ false, true }) |left| {
-        for ([_]bool{ false, true }) |archived| {
-            for (outcomes) |outcome| {
-                var state = try testState();
-                defer testRelease(&state);
-                try std.testing.expect(state.request(if (archived) .archive else .unarchive, ref));
-                state.left = left;
-                state.upgrade.after = if (blocked) .blocked else .reobserving;
-                try expectEffects(&.{}, try step(&state, .{ .archive = .{ .request = .{ .reference = ref, .archived = archived }, .outcome = outcome } }));
-                const retained = left or outcome == .unconfirmed;
-                try std.testing.expectEqual(@as(usize, if (retained) 1 else 0), state.request_count);
-                if (retained) {
-                    const expected: @FieldType(Request, "status") = switch (outcome) {
-                        .requested => .done,
-                        .failed => .failed,
-                        .unconfirmed => .unknown,
-                    };
-                    try std.testing.expectEqual(expected, state.requests[0].status);
-                    if (outcome == .unconfirmed) try std.testing.expectEqualStrings("saved-handle", state.requests[0].text.slice());
-                }
-            }
-        }
-        for ([_]StopOutcome{ .stopped, .{ .failed = "stop_failed" }, .{ .unconfirmed = "saved-handle" } }) |outcome| {
+        for ([_]RequestKind{ .archive, .unarchive, .stop }) |kind| for (cases) |case| {
             var state = try testState();
             defer testRelease(&state);
-            try std.testing.expect(state.request(.stop, ref));
+            try std.testing.expect(state.request(kind, ref));
             state.left = left;
             state.upgrade.after = if (blocked) .blocked else .reobserving;
-            try expectEffects(&.{}, try step(&state, .{ .stop = .{ .reference = ref, .outcome = outcome } }));
-            const retained = left or outcome == .unconfirmed;
-            try std.testing.expectEqual(@as(usize, if (retained) 1 else 0), state.request_count);
+            try expectEffects(&.{}, try step(&state, if (kind == .stop)
+                .{ .stop = .{ .reference = ref, .outcome = case.outcome } }
+            else
+                .{ .archive = .{ .request = .{ .reference = ref, .archived = kind == .archive }, .outcome = case.outcome } }));
+            const retained = left or case.outcome == .unconfirmed or case.outcome == .not_sent;
+            try std.testing.expectEqual(@as(usize, @intFromBool(retained)), state.request_count);
             if (retained) {
-                const expected: @FieldType(Request, "status") = switch (outcome) {
-                    .stopped => .done,
-                    .failed => .failed,
-                    .unconfirmed => .unknown,
-                };
-                try std.testing.expectEqual(expected, state.requests[0].status);
-                if (outcome == .unconfirmed) try std.testing.expectEqualStrings("saved-handle", state.requests[0].text.slice());
+                try std.testing.expectEqual(case.status, state.requests[0].status);
+                if (case.outcome == .unconfirmed or case.outcome == .not_sent or case.outcome == .accepted)
+                    try std.testing.expectEqualStrings("saved-handle", state.requests[0].text.slice());
             }
-        }
+        };
     };
 }
 
@@ -11996,7 +11986,7 @@ test "a busy Session archives at once, asking nothing, and never hides before se
     defer std.testing.allocator.free(asked);
     try std.testing.expect(std.mem.indexOf(u8, asked, "Stop and archive") == null);
     try std.testing.expectEqual(ArchiveState.active, state.find(row.reference).?.archive_state);
-    _ = try step(&state, .{ .archive = .{ .request = .{ .reference = row.reference }, .outcome = .{ .requested = .pending } } });
+    _ = try step(&state, .{ .archive = .{ .request = .{ .reference = row.reference }, .outcome = .{ .accepted = "archive-handle" } } });
     try std.testing.expectEqual(@as(usize, 1), state.rows.items.len);
     row.archive_state = .archiving;
     row.state = .{ .stopping = ago(0) };
@@ -12048,7 +12038,7 @@ fn stopCase4() !void {
 }
 
 test "archive admission reports only a new ledger request across every surface capacity duplicate and Host guard" {
-    const Held = enum { none, pending, unknown };
+    const Held = enum { none, pending, unknown, not_sent };
     const Hold = enum { active, checking, reobserving, blocked };
     const ref = "archiv".*;
     for ([_]bool{ false, true }) |full| for (std.enums.values(Held)) |held| for (std.enums.values(Hold)) |hold| for ([_]ArchiveState{ .active, .archiving, .archived }) |archive| {
@@ -12072,7 +12062,7 @@ test "archive admission reports only a new ledger request across every surface c
             } else _ = try respond(&state, .full, testToken(1), &.{session(&ref, .{ .working = ago(1) }, .{ .archive_state = archive })});
             if (held != .none) {
                 try std.testing.expect(state.request(if (case.restore) .archive else .unarchive, ref));
-                if (held == .unknown) state.answer(0, .unknown, "01234567-89ab-4cde-8012-0123456789ab");
+                if (held != .pending) state.answer(0, if (held == .unknown) .unknown else .not_sent, "01234567-89ab-4cde-8012-0123456789ab");
             }
             if (full) while (state.request_count < max_requests) {
                 try std.testing.expect(state.request(.stop, "other0".*));
@@ -12106,7 +12096,14 @@ test "archive admission reports only a new ledger request across every surface c
             } else if (!case.restore and archive != .active) {
                 try std.testing.expect(state.notice == null);
             } else if (held != .none) {
-                try std.testing.expect(std.mem.indexOf(u8, state.notice.?.text(), if (held == .pending) "request pending" else "request unsure") != null);
+                const status = switch (held) {
+                    .pending => "pending",
+                    .unknown => "unconfirmed",
+                    .not_sent => "not sent",
+                    .none => unreachable,
+                };
+                var buffer: [96]u8 = undefined;
+                try expectNotice(&state, try std.fmt.bufPrint(&buffer, "! archiv {s} {s} · details on exit", .{ if (case.restore) "archive" else "restore", status }));
             } else if (full) {
                 try say_text.expect("! Busy; try again shortly.", state.notice.?.said());
             }
@@ -14675,17 +14672,18 @@ test "a tool stop is sent once per tool while it is out, and its answer settles 
     try expectEffects(&.{}, effects);
     try std.testing.expectEqual(IntentAdmission.refused, effects.intent_admission);
     try expectEffects(&.{.{ .stop_action = .{ .reference = ref, .action = 9 } }}, try step(&state, ask(9)));
-    _ = try step(&state, .{ .stop_action = .{ .request = .{ .reference = ref, .action = 7 }, .outcome = .stopped } });
+    _ = try step(&state, .{ .stop_action = .{ .request = .{ .reference = ref, .action = 7 }, .outcome = .completed } });
     _ = try step(&state, .{ .stop_action = .{ .request = .{ .reference = ref, .action = 9 }, .outcome = .{ .failed = "action_finished" } } });
     try say_text.expect("! k7m2qx tool not stopped: action_finished", state.notice.?.said());
     try std.testing.expectEqual(@as(usize, 0), state.request_count);
     _ = try step(&state, ask(7));
     _ = try step(&state, .{ .stop_action = .{ .request = .{ .reference = ref, .action = 7 }, .outcome = .{ .unconfirmed = "stop-handle" } } });
-    try say_text.expect("! k7m2qx tool stop unsure; details on exit", state.notice.?.said());
+    try say_text.expect("! k7m2qx tool stop unconfirmed · details on exit", state.notice.?.said());
     var departure: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer departure.deinit();
     try writeDeparture(&state, null, &departure.writer);
-    try std.testing.expectEqualStrings("rui: Not sure tool 7 in k7m2qx stopped. Check with: rui request recover stop-handle\n", departure.written());
+    try std.testing.expectEqualStrings("rui: Stop for tool 7 in k7m2qx is unconfirmed. Check with rui request inspect stop-handle\n" ++
+        "To resend, run rui request recover stop-handle\n", departure.written());
 }
 
 test "request status is the newest request of the kind made for the Session" {
@@ -14723,20 +14721,15 @@ test "request status is the newest request of the kind made for the Session" {
         }
         if (case.left) _ = try step(&state, .leave);
         for (case.made) |made| {
-            const outcome: ?@FieldType(ArchiveResult, "outcome") = switch (made.outcome) {
-                .none => null,
-                .completed => .{ .requested = .completed },
-                .failed => .{ .failed = "archive_pending" },
+            const outcome: MutationOutcome = switch (made.outcome) {
+                .none => continue,
+                .completed => .completed,
+                .failed => .{ .failed = "refused" },
                 .unconfirmed => .{ .unconfirmed = "saved-handle" },
             };
-            const settled = outcome orelse continue;
             _ = try step(&state, switch (made.kind) {
-                .stop => .{ .stop = .{ .reference = made.session, .outcome = switch (made.outcome) {
-                    .completed => .stopped,
-                    .failed => .{ .failed = "stop_failed" },
-                    else => .{ .unconfirmed = "saved-handle" },
-                } } },
-                else => .{ .archive = .{ .request = .{ .reference = made.session, .archived = made.kind == .archive }, .outcome = settled } },
+                .stop => .{ .stop = .{ .reference = made.session, .outcome = outcome } },
+                else => .{ .archive = .{ .request = .{ .reference = made.session, .archived = made.kind == .archive }, .outcome = outcome } },
             });
         }
         for (kinds, case.expected) |kind, expected| {
@@ -15217,7 +15210,19 @@ test "a later Turn's finish the open chat read first is still a done record when
     try expectRecords(&.{.{ .reference = ref, .name = "Lane", .status = .done }}, sentRecords(&state, &records));
 }
 
-test "a stop asked for but not yet answered says on departure that the chat was not stopped" {
+test "a stop that never reached the Host keeps its capture without showing work as stopping" {
+    const ref = "k7m2qx".*;
+    var state = try opened(&.{session(&ref, .{ .working = ago(10) }, .{})});
+    defer testRelease(&state);
+    state.cursor.selected = .{ .session = ref };
+    try expectEffects(&.{.{ .stop = ref }}, try press(&state, .stop));
+    _ = try step(&state, .{ .stop = .{ .reference = ref, .outcome = .{ .not_sent = "saved-stop" } } });
+    try std.testing.expectEqual(Kind.working, classOf(&state, state.find(ref).?).kind);
+    try expectEffects(&.{}, try press(&state, .stop));
+    try expectNotice(&state, "! k7m2qx stop not sent · details on exit");
+}
+
+test "a stop left in the queue on departure was not sent and has no handle" {
     const ref = "k7m2qx".*;
     var state = try opened(&.{session(&ref, .{ .working = ago(10) }, .{})});
     defer testRelease(&state);
@@ -15226,7 +15231,7 @@ test "a stop asked for but not yet answered says on departure that the chat was 
     var departure: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer departure.deinit();
     try writeDeparture(&state, null, &departure.writer);
-    try std.testing.expectEqualStrings("rui: k7m2qx was not stopped.\n", departure.written());
+    try std.testing.expectEqualStrings("rui: Stop for k7m2qx was not sent.\n", departure.written());
 }
 
 test "a click on the list's needs-you edge opens the next chat that needs the person" {
@@ -15393,11 +15398,11 @@ fn expectFoldedRequests(state: *State, action: Action, expected: []const Referen
         };
         if (action == .bulk_stop) {
             try expectEffects(&.{.{ .stop = ref }}, issued);
-            effects = try step(state, .{ .stop = .{ .reference = ref, .outcome = .stopped } });
+            effects = try step(state, .{ .stop = .{ .reference = ref, .outcome = .completed } });
         } else {
             const request: ArchiveRequest = .{ .reference = ref };
             try expectEffects(&.{.{ .archive = request }}, issued);
-            effects = try step(state, .{ .archive = .{ .request = request, .outcome = .{ .requested = .completed } } });
+            effects = try step(state, .{ .archive = .{ .request = request, .outcome = .completed } });
         }
     }
     try std.testing.expect(!hasEffect(effects, .stop) and !hasEffect(effects, .archive));
@@ -15901,7 +15906,7 @@ test "multi-select mixed pin skips pinned rows and a rejected request keeps only
         if (effect == .pin) break effect.pin;
     } else return error.MissingPin;
     try std.testing.expect(second.pinned and !std.meta.eql(second.reference, rows[0].reference));
-    _ = try step(&state, .{ .pin = .{ .request = second, .outcome = .accepted } });
+    _ = try step(&state, .{ .pin = .{ .request = second, .outcome = .completed } });
     try std.testing.expect(state.marked(first.reference) and !state.marked(second.reference) and !state.marked(rows[0].reference));
     try std.testing.expect(state.noticeShown() != null);
 }
@@ -15953,7 +15958,7 @@ test "archive scope follows marked roots and folded visual ancestry across keys 
                 try std.testing.expectEqual(path[0], request.reference);
                 path = path[1..];
             }
-            effects = try step(&state, .{ .archive = .{ .request = request, .outcome = .{ .requested = .completed } } });
+            effects = try step(&state, .{ .archive = .{ .request = request, .outcome = .completed } });
         }
         try std.testing.expect(!want_pin and path.len == 0);
         try std.testing.expectEqual(via == .unmarked, state.marked(pin.reference));
@@ -16048,7 +16053,7 @@ test "archive drag failure retries only its original branch without consuming a 
             if (effect == .archive) break effect.archive;
         } else return error.MissingArchive;
         try std.testing.expectEqual(ref, request.reference);
-        retry = try step(&state, .{ .archive = .{ .request = request, .outcome = .{ .requested = .completed } } });
+        retry = try step(&state, .{ .archive = .{ .request = request, .outcome = .completed } });
     }
     for (retry.slice()) |effect| try std.testing.expect(effect != .archive);
     try std.testing.expect(state.marked(marked.reference));
@@ -16106,18 +16111,18 @@ test "multi-select folded archive includes unloaded descendants and excludes sep
     try std.testing.expect(state.marked(rows[1].reference));
     const unpin = (try press(&state, .bulk_pin)).slice()[0].pin;
     try std.testing.expect(!unpin.pinned and std.meta.eql(unpin.reference, rows[1].reference));
-    const unpinned = try step(&state, .{ .pin = .{ .request = unpin, .outcome = .accepted } });
+    const unpinned = try step(&state, .{ .pin = .{ .request = unpin, .outcome = .completed } });
     for (unpinned.slice()) |effect| try std.testing.expect(effect != .pin);
     _ = try press(&state, .toggle_row);
     const child = (try press(&state, .bulk_archive)).slice()[0].archive;
     try std.testing.expectEqual(rows[total - 1].reference, child.reference);
     _ = try press(&state, .expand_tree);
-    const reply = try step(&state, .{ .archive = .{ .request = child, .outcome = .{ .requested = .completed } } });
+    const reply = try step(&state, .{ .archive = .{ .request = child, .outcome = .completed } });
     const parent = for (reply.slice()) |effect| {
         if (effect == .archive) break effect.archive;
     } else return error.MissingArchive;
     try std.testing.expectEqual(rows[0].reference, parent.reference);
-    const last = try step(&state, .{ .archive = .{ .request = parent, .outcome = .{ .requested = .completed } } });
+    const last = try step(&state, .{ .archive = .{ .request = parent, .outcome = .completed } });
     for (last.slice()) |effect| try std.testing.expect(effect != .archive);
     try std.testing.expect(!state.hasMarks());
 }
@@ -16153,10 +16158,26 @@ test "multi-select retries only the failed path even after a stale range click a
             if (effect == .archive) break effect.archive;
         } else return error.MissingArchive;
         try std.testing.expectEqual(ref, request.reference);
-        effects = try step(&state, .{ .archive = .{ .request = request, .outcome = .{ .requested = .completed } } });
+        effects = try step(&state, .{ .archive = .{ .request = request, .outcome = .completed } });
     }
     for (effects.slice()) |effect| try std.testing.expect(effect != .archive);
     try std.testing.expect(!state.hasMarks());
+}
+
+test "multi-select removes an accepted stop from the selection even if it is still pending on exit" {
+    const ref = "k7m2qx".*;
+    var state = try opened(&.{session(&ref, .{ .working = ago(1) }, .{})});
+    defer testRelease(&state);
+    state.cursor.selected = .{ .session = ref };
+    _ = try press(&state, .toggle_row);
+    try expectEffects(&.{.{ .stop = ref }}, try press(&state, .bulk_stop));
+    _ = try step(&state, .leave);
+    _ = try step(&state, .{ .stop = .{ .reference = ref, .outcome = .{ .accepted = "saved-stop" } } });
+    try std.testing.expect(!state.hasMarks());
+    var bytes: [max_departure_bytes]u8 = undefined;
+    var out = std.Io.Writer.fixed(&bytes);
+    try writeDeparture(&state, null, &out);
+    try std.testing.expectEqualStrings("rui: Stop for k7m2qx was accepted and is pending. Check with rui request inspect saved-stop\n", out.buffered());
 }
 
 test "multi-select stop on expanded parent targets just that chat and preserves later selection" {
@@ -16169,7 +16190,7 @@ test "multi-select stop on expanded parent targets just that chat and preserves 
     try expectEffects(&.{.{ .stop = root.reference }}, try press(&state, .bulk_stop));
     _ = try press(&state, .clear);
     _ = try press(&state, .toggle_row);
-    const reply = try step(&state, .{ .stop = .{ .reference = root.reference, .outcome = .stopped } });
+    const reply = try step(&state, .{ .stop = .{ .reference = root.reference, .outcome = .completed } });
     for (reply.slice()) |effect| try std.testing.expect(effect != .stop);
     try std.testing.expect(state.marked(root.reference));
     _ = try press(&state, .collapse_tree);
@@ -16195,7 +16216,7 @@ test "multi-select retry after expanding no longer includes hidden targets" {
     _ = try press(&state, .expand_tree);
     const second = (try press(&state, .bulk_archive)).slice()[0].archive;
     try std.testing.expectEqual(root.reference, second.reference);
-    const reply = try step(&state, .{ .archive = .{ .request = second, .outcome = .{ .requested = .completed } } });
+    const reply = try step(&state, .{ .archive = .{ .request = second, .outcome = .completed } });
     for (reply.slice()) |effect| try std.testing.expect(effect != .archive);
 }
 
@@ -16227,7 +16248,7 @@ test "multi-select all pinned shows Unpin and compact controls retain distinct h
     }
     const pin = (try press(&state, .bulk_pin)).slice()[0].pin;
     try std.testing.expect(!pin.pinned and std.meta.eql(pin.reference, root.reference));
-    const reply = try step(&state, .{ .pin = .{ .request = pin, .outcome = .accepted } });
+    const reply = try step(&state, .{ .pin = .{ .request = pin, .outcome = .completed } });
     for (reply.slice()) |effect| try std.testing.expect(effect != .pin);
 }
 
@@ -16249,13 +16270,13 @@ test "multi-select retry excludes newly pinned failed leaves and newly pinned br
         _ = try refresh(&state, .changed, testToken(2), &.{pinned});
         const retry = (try press(&state, .bulk_archive)).slice()[0].archive;
         try std.testing.expectEqual(if (pin_parent) root.reference else child.reference, retry.reference);
-        var reply = try step(&state, .{ .archive = .{ .request = retry, .outcome = .{ .requested = .completed } } });
+        var reply = try step(&state, .{ .archive = .{ .request = retry, .outcome = .completed } });
         if (!pin_parent) {
             const last = for (reply.slice()) |effect| {
                 if (effect == .archive) break effect.archive;
             } else return error.MissingArchive;
             try std.testing.expectEqual(root.reference, last.reference);
-            reply = try step(&state, .{ .archive = .{ .request = last, .outcome = .{ .requested = .completed } } });
+            reply = try step(&state, .{ .archive = .{ .request = last, .outcome = .completed } });
         }
         for (reply.slice()) |effect| try std.testing.expect(effect != .archive);
         try std.testing.expect(!state.hasMarks());
@@ -16276,9 +16297,9 @@ test "multi-select upgrade preserves unsent requests for departure and resumes a
         }
         const first = (try press(&state, action)).slice()[0];
         const reply: Event = switch (first) {
-            .archive => |request| .{ .archive = .{ .request = request, .outcome = .{ .requested = .completed } } },
-            .pin => |request| .{ .pin = .{ .request = request, .outcome = .accepted } },
-            .stop => |ref| .{ .stop = .{ .reference = ref, .outcome = .stopped } },
+            .archive => |request| .{ .archive = .{ .request = request, .outcome = .completed } },
+            .pin => |request| .{ .pin = .{ .request = request, .outcome = .completed } },
+            .stop => |ref| .{ .stop = .{ .reference = ref, .outcome = .completed } },
             else => return error.MissingAction,
         };
         _ = try step(&state, .start_upgrade);

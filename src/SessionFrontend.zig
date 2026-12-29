@@ -951,8 +951,8 @@ fn infoSaveState(self: *Self) ChatInfo.SaveState {
 pub fn archiveAnswered(self: *Self, result: overview_view.ArchiveResult) void {
     if (self.panel.saveEffect() != .archive or !std.mem.eql(u8, self.session, &result.request.reference)) return;
     self.toPanel(.{ .save = .{ .archive_answered = switch (result.outcome) {
-        .requested => .requested,
-        .failed, .unconfirmed => .failed,
+        .completed, .accepted => .requested,
+        .failed, .unconfirmed, .not_sent => .failed,
     } } });
 }
 
@@ -8874,7 +8874,8 @@ test "conversation slash archive and restore share one pending or unknown ledger
             var bytes: [1024]u8 = undefined;
             var out = std.Io.Writer.fixed(&bytes);
             try overview_view.writeDeparture(&overview.state, null, &out);
-            try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "saved-archive-handle") != null);
+            try std.testing.expectEqualStrings("rui: Restore for k7m2qx is unconfirmed. Check with rui request inspect saved-archive-handle\n" ++
+                "To resend, run rui request recover saved-archive-handle\n", out.buffered());
         }
     }
 }
@@ -12738,7 +12739,7 @@ test "chat info captures keys before a waiting permission card without deciding 
 }
 
 test "chat info Archive delegates once and settles only its exact Session answer" {
-    for (0..3) |ending| {
+    for (0..4) |ending| {
         const held = try HeldFrontend.createWithDrafts("k7m2qx", null);
         defer held.destroy();
         var overview: ArchiveOverview = .{ .state = undefined };
@@ -12754,8 +12755,9 @@ test "chat info Archive delegates once and settles only its exact Session answer
         try std.testing.expectEqual(@as(usize, 1), overview.archives);
         try std.testing.expectEqual(@as(?usize, 8), held.self.app_info.rows.saving);
         const result: overview_view.ArchiveResult = .{ .request = .{ .reference = "k7m2qx".* }, .outcome = switch (ending) {
-            0 => .{ .requested = .pending },
+            0 => .{ .accepted = "archive-handle" },
             1 => .{ .failed = "refused" },
+            2 => .{ .not_sent = "saved-handle" },
             else => .{ .unconfirmed = "saved-handle" },
         } };
         var other = result;
@@ -12827,7 +12829,7 @@ test "chat info archive admission refuses full and unresolved ledgers without tr
             try std.testing.expectEqual(@as(?usize, 8), held.self.app_info.rows.saving);
         }
         try held.keys("\x1b");
-        const result: overview_view.ArchiveResult = .{ .request = .{ .reference = "k7m2qx".* }, .outcome = .{ .requested = .completed } };
+        const result: overview_view.ArchiveResult = .{ .request = .{ .reference = "k7m2qx".* }, .outcome = .completed };
         var other = result;
         other.request.reference = "zzzzzz".*;
         held.self.archiveAnswered(other);
@@ -14764,7 +14766,8 @@ test "conversation slash pin and unpin share organization admission without mode
         var buffer: [1024]u8 = undefined;
         var writer = std.Io.Writer.fixed(&buffer);
         try overview_view.writeDeparture(&overview.state, null, &writer);
-        try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "rui request recover saved-pin-handle") != null);
+        try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "Check with rui request inspect saved-pin-handle\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "To resend, run rui request recover saved-pin-handle\n") != null);
     };
 }
 
