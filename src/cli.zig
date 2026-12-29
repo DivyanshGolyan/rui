@@ -2448,7 +2448,6 @@ fn newSession(init: std.process.Init, args: []const []const u8) !void {
     const refused = if (summary) |*launch| if (launch.* == .failed and launch.failed.reason() != null) launch.* else null else null;
     if (refused == null) if (entry.launch) |*launch| try reportHostLaunch(init.io, launch, true, false, 0);
     const selectors: new_session_selection.Intent = .{ .store = options.store, .provider = options.provider, .model = options.model };
-    const sign_in = entry.binding == null;
     return openOverview(init, .{
         .store = entry.store.slice(),
         .workspace = entry.workspace_buffer[0..entry.workspace_len],
@@ -2456,7 +2455,7 @@ fn newSession(init: std.process.Init, args: []const []const u8) !void {
         .directory = undefined,
         .provider = if (entry.binding) |*binding| binding.provider.slice() else null,
         .model = if (entry.binding) |*binding| binding.model.slice() else null,
-        .sign_in = sign_in,
+        .sign_in = entry.needsSignIn(),
         .login_at = entry.login_at,
         .selectors = selectors,
         .launch = refused,
@@ -2690,6 +2689,10 @@ const OverviewEntry = struct {
     binding: ?new_session_selection.Binding,
     launch: ?HostLaunchResult = null,
     login_at: ?u64,
+
+    fn needsSignIn(self: *const OverviewEntry) bool {
+        return self.binding == null and (self.launch == null or self.launch.?.outcome == .ready);
+    }
 };
 
 const OverviewLaunch = struct {
@@ -2719,15 +2722,21 @@ fn prepareOverview(init: std.process.Init, options: NewSessionOptions, entry: *O
     try preflightNewSession(init.io, destination.path, destination.saved);
     const readiness = overviewProviderReady(init, destination.path);
     const paths = platform.resolveClientPaths(init.io, destination.path) catch null;
-    const initial = try snapshot.choose(if (paths) |*selected| selected.store_identity.slice() else null, .resolved, &readiness);
+    const initial = try snapshot.beforeHost(if (paths) |*selected| .{
+        .kind = selected.kind,
+        .identity = selected.store_identity.slice(),
+    } else null, &readiness);
     entry.login_at = null;
     entry.launch = null;
-    entry.binding = initial.binding();
+    entry.binding = null;
     try entry.store.set(destination.path);
-    if (entry.binding == null) {
-        _ = try host_start.inspectConnection(init, destination.path);
-        const unknown_mysql_id = if (paths) |*selected| selected.kind == .mysql and selected.store_identity.len == 0 else false;
-        if (!unknown_mysql_id or !snapshot.mayChooseMysqlChat(&readiness)) return;
+    switch (initial) {
+        .sign_in => {
+            _ = try host_start.inspectConnection(init, destination.path);
+            return;
+        },
+        .discover => {},
+        .selected => |binding| entry.binding = binding,
     }
     entry.launch = .failed(.setup, error.HostLaunchFailed);
     startSelectedOverviewHost(init, home, destination.path, ops, &entry.launch.?);
@@ -5957,7 +5966,7 @@ fn closeDescriptor(fd: std.posix.fd_t) void {
 }
 
 const LaunchFixture = struct {
-    const Scenario = enum { success, os_error, refusal, timeout, missing_key, already_ready, incompatible, closed, full, identity, competitor, competitor_pending, competitor_absent, competitor_died, access, interrupted, migration_success, migration_timeout, migration_both, migration_eof, migration_final };
+    const Scenario = enum { success, os_error, refusal, settings_refusal, timeout, missing_key, already_ready, incompatible, closed, full, identity, competitor, competitor_pending, competitor_absent, competitor_died, access, interrupted, migration_success, migration_timeout, migration_both, migration_eof, migration_final };
     scenario: Scenario,
     launches: usize = 0,
     observations: usize = 0,
@@ -6047,6 +6056,7 @@ const LaunchFixture = struct {
             if (self.delay_refusal) return -@as(isize, @backingInt(std.posix.E.AGAIN));
             if (self.report_reads != 1) return 0;
             const failure: ?start_report.Failure = switch (self.scenario) {
+                .settings_refusal => .init(.settings_invalid, "invalid test setting"),
                 .competitor, .competitor_pending, .competitor_absent, .competitor_died => .init(.store_locked, "another Host owns this Store"),
                 else => null,
             };
@@ -7154,15 +7164,16 @@ test "Host launch uses the ready Store identity for a remembered connection befo
     const directory = try preferences.update(home, .{ .store = .{ .set = store } }, &.initFill(.configured));
     var idle: LaunchFixture = .{ .scenario = .success, .store_identity = identity };
     try prepareOverview(init, .{}, entry, .{ .host = idle.ops() });
-    try std.testing.expect(entry.binding == null and entry.launch == null);
+    try std.testing.expect(entry.needsSignIn() and entry.launch == null);
     try std.testing.expectEqual(0, idle.launches);
 
-    try std.testing.expect(try preferences.rememberChat(home, directory.defaults_revision, .{
+    const remembered: preferences.LastChat = .{
         .store = try .from(identity),
         .connection = provider_route.nameOf(.openai),
         .model = try .from("remembered-model"),
         .effort = .high,
-    }, .keep));
+    };
+    try std.testing.expect(try preferences.rememberChat(home, directory.defaults_revision, remembered, .keep));
     for ([_]bool{ true, false }) |running| {
         var fixture: LaunchFixture = .{ .scenario = if (running) .already_ready else .success, .store_identity = identity };
         try prepareOverview(init, .{}, entry, .{ .host = fixture.ops() });
@@ -7173,8 +7184,36 @@ test "Host launch uses the ready Store identity for a remembered connection befo
     }
     var different: LaunchFixture = .{ .scenario = .already_ready, .store_identity = other };
     try prepareOverview(init, .{}, entry, .{ .host = different.ops() });
-    try std.testing.expect(entry.binding == null);
-    if (entry.launch) |*launch| try std.testing.expect(launch.outcome == .ready);
+    try std.testing.expect(entry.needsSignIn());
+    try std.testing.expect(entry.launch.?.outcome == .ready);
+
+    var former: provider_selection.Readinesses = .initFill(.configured);
+    former.set(@import("connection.zig").Name.parse("removed").?, .configured);
+    const removed = try preferences.update(home, .{ .provider = .{ .set = "removed" } }, &former);
+    try std.testing.expectError(error.UnsupportedSelectionProvider, prepareOverview(init, .{}, entry, .{ .host = idle.ops() }));
+    try std.testing.expectEqual(0, idle.launches);
+    try std.testing.expect(try preferences.rememberChat(home, removed.defaults_revision, remembered, .keep));
+    try std.testing.expectError(error.UnsupportedSelectionProvider, prepareOverview(init, .{ .provider = "removed" }, entry, .{ .host = idle.ops() }));
+    try std.testing.expectEqual(0, idle.launches);
+
+    var mismatch: LaunchFixture = .{ .scenario = .success, .store_identity = other };
+    try std.testing.expectError(error.UnsupportedSelectionProvider, prepareOverview(init, .{}, entry, .{ .host = mismatch.ops() }));
+    try std.testing.expectEqual(1, mismatch.launches);
+    var matching: LaunchFixture = .{ .scenario = .success, .store_identity = identity };
+    try prepareOverview(init, .{}, entry, .{ .host = matching.ops() });
+    try std.testing.expect(entry.launch.?.outcome == .ready);
+    const resumed = existingOverviewBinding(init, store, .{ .store = store }, &entry.launch.?.outcome.ready.facts).?;
+    for ([_]new_session_selection.Binding{ entry.binding.?, resumed }) |binding| {
+        try std.testing.expectEqualStrings("openai", binding.provider.slice());
+        try std.testing.expectEqualStrings("remembered-model", binding.model.slice());
+    }
+
+    var failed: LaunchFixture = .{ .scenario = .settings_refusal };
+    try prepareOverview(init, .{}, entry, .{ .host = failed.ops() });
+    try std.testing.expect(entry.binding == null and !entry.needsSignIn());
+    const refusal = entry.launch.?.summary().failed;
+    try std.testing.expectEqual(start_report.StartError.settings_invalid, refusal.refusal.?.code);
+    try std.testing.expect(refusal.reason() != null);
 
     const defaults = try preferences.update(home, .{ .store = .{ .set = store }, .provider = .{ .set = "openai" }, .model = .{ .set = "saved-model" } }, &.initFill(.configured));
     try std.testing.expect(try preferences.rememberChat(home, defaults.defaults_revision, .{

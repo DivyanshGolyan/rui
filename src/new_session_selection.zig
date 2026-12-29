@@ -51,7 +51,15 @@ pub const Snapshot = struct {
         };
     }
 
-    pub fn mayChooseMysqlChat(self: *const Snapshot, readiness: *const provider_selection.Readinesses) bool {
+    pub fn beforeHost(self: *const Snapshot, placement: ?Placement, readiness: *const provider_selection.Readinesses) !BeforeHost {
+        if (placement) |store| {
+            if (store.kind == .mysql and store.identity.len == 0 and self.mayChooseMysqlChat(readiness)) return .discover;
+        }
+        const choice = try self.choose(if (placement) |store| store.identity else null, .resolved, readiness);
+        return if (choice.binding()) |binding| .{ .selected = binding } else .sign_in;
+    }
+
+    fn mayChooseMysqlChat(self: *const Snapshot, readiness: *const provider_selection.Readinesses) bool {
         const chat = self.defaults.last_chat orelse return false;
         return self.intent.provider == null and @import("store_id.zig").valid(chat.store.slice()) and readiness.get(chat.connection).usable();
     }
@@ -141,6 +149,13 @@ pub const Binding = struct {
     provider: protocol.Bounded(16) = .{},
     model: protocol.Bounded(protocol.max_model_bytes) = .{},
 };
+
+pub const Placement = struct {
+    kind: @import("store_target.zig").Kind,
+    identity: []const u8,
+};
+
+pub const BeforeHost = union(enum) { sign_in, discover, selected: Binding };
 
 pub const Fallback = enum { resolved, unprompted };
 
