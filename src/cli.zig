@@ -2723,16 +2723,21 @@ fn prepareOverview(init: std.process.Init, options: NewSessionOptions, entry: *O
     entry.login_at = null;
     entry.launch = null;
     entry.binding = initial.binding();
+    try entry.store.set(destination.path);
     if (entry.binding == null) {
         _ = try host_start.inspectConnection(init, destination.path);
-        return entry.store.set(destination.path);
+        const unknown_mysql_id = if (paths) |*selected| selected.kind == .mysql and selected.store_identity.len == 0 else false;
+        if (!unknown_mysql_id or !snapshot.mayChooseMysqlChat(&readiness)) return;
     }
-    try entry.store.set(destination.path);
     entry.launch = .failed(.setup, error.HostLaunchFailed);
     startSelectedOverviewHost(init, home, destination.path, ops, &entry.launch.?);
     if (entry.launch.?.outcome == .ready) {
         const ready = &entry.launch.?.outcome.ready;
         const choice = try snapshot.choose(ready.facts.store.slice(), .resolved, &readiness);
+        if (choice.binding() == null) {
+            entry.binding = null;
+            return;
+        }
         const served = &ready.facts.capabilities.connections;
         if (!snapshot.serves(choice, served)) {
             const selector = ready.selector;
@@ -7141,6 +7146,36 @@ test "Host launch uses the ready Store identity for a remembered connection befo
     var failure: start_report.Failure = undefined;
     try host_start.savedEdit(init, store, "store.mysql.url", "env:UNRESOLVED_LOGIN", &failure);
     const identity = "0123456789abcdef0123456789abcdef";
+    const entry = try init.gpa.create(OverviewEntry);
+    defer init.gpa.destroy(entry);
+    const other = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const second = try host_start.editSavedConnection(init, store, @import("connection.zig").Name.parse("anthropic").?, .{ .anthropic = "synthetic-key" }, &failure);
+    try std.testing.expect(second == .committed);
+    const directory = try preferences.update(home, .{ .store = .{ .set = store } }, &.initFill(.configured));
+    var idle: LaunchFixture = .{ .scenario = .success, .store_identity = identity };
+    try prepareOverview(init, .{}, entry, .{ .host = idle.ops() });
+    try std.testing.expect(entry.binding == null and entry.launch == null);
+    try std.testing.expectEqual(0, idle.launches);
+
+    try std.testing.expect(try preferences.rememberChat(home, directory.defaults_revision, .{
+        .store = try .from(identity),
+        .connection = provider_route.nameOf(.openai),
+        .model = try .from("remembered-model"),
+        .effort = .high,
+    }, .keep));
+    for ([_]bool{ true, false }) |running| {
+        var fixture: LaunchFixture = .{ .scenario = if (running) .already_ready else .success, .store_identity = identity };
+        try prepareOverview(init, .{}, entry, .{ .host = fixture.ops() });
+        const binding = entry.binding orelse return error.TestExpectedBinding;
+        try std.testing.expectEqualStrings("openai", binding.provider.slice());
+        try std.testing.expectEqualStrings("remembered-model", binding.model.slice());
+        try std.testing.expectEqual(@as(usize, if (running) 0 else 1), fixture.launches);
+    }
+    var different: LaunchFixture = .{ .scenario = .already_ready, .store_identity = other };
+    try prepareOverview(init, .{}, entry, .{ .host = different.ops() });
+    try std.testing.expect(entry.binding == null);
+    if (entry.launch) |*launch| try std.testing.expect(launch.outcome == .ready);
+
     const defaults = try preferences.update(home, .{ .store = .{ .set = store }, .provider = .{ .set = "openai" }, .model = .{ .set = "saved-model" } }, &.initFill(.configured));
     try std.testing.expect(try preferences.rememberChat(home, defaults.defaults_revision, .{
         .store = try .from(identity),
@@ -7148,10 +7183,8 @@ test "Host launch uses the ready Store identity for a remembered connection befo
         .model = try .from("remembered-model"),
         .effort = .high,
     }, .keep));
-    const entry = try init.gpa.create(OverviewEntry);
-    defer init.gpa.destroy(entry);
     for ([_]bool{ true, false }) |same| {
-        var fixture: LaunchFixture = .{ .scenario = .already_ready, .openai = !same, .store_identity = if (same) identity else "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" };
+        var fixture: LaunchFixture = .{ .scenario = .already_ready, .openai = !same, .store_identity = if (same) identity else other };
         try prepareOverview(init, .{}, entry, .{ .host = fixture.ops() });
         try std.testing.expect(entry.launch.?.outcome == .ready);
         const attached = existingOverviewBinding(init, store, .{ .store = store }, &entry.launch.?.outcome.ready.facts).?;

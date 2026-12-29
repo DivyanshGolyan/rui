@@ -51,6 +51,11 @@ pub const Snapshot = struct {
         };
     }
 
+    pub fn mayChooseMysqlChat(self: *const Snapshot, readiness: *const provider_selection.Readinesses) bool {
+        const chat = self.defaults.last_chat orelse return false;
+        return self.intent.provider == null and @import("store_id.zig").valid(chat.store.slice()) and readiness.get(chat.connection).usable();
+    }
+
     pub fn choose(self: *const Snapshot, store_identity: ?[]const u8, fallback: Fallback, readiness: *const provider_selection.Readinesses) !Choice {
         if (store_identity) |store| if (self.rememberedBinding(store)) |remembered| return .{ .remembered = remembered };
         if (fallback == .resolved) return .{ .resolved = try self.resolve(readiness) };
