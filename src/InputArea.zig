@@ -13,7 +13,7 @@ const status_lines = @import("slash_commands.zig").short_result_lines;
 pub const Panel = union(enum) { inline_panel: vxfw.Widget, full: vxfw.Widget, instead: vxfw.Widget };
 
 composer: Composer,
-permission: ?*PermissionCard = null,
+card: ?*PermissionCard = null,
 panel: ?Panel = null,
 facts: vxfw.Widget = empty.widget(),
 status: ?vxfw.Widget = empty.widget(),
@@ -30,10 +30,11 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const size = ctx.max.size();
     if (size.width == 0 or size.height == 0) return vxfw.Surface.init(ctx.cell_arena, self.widget(), .{});
     const layout = @import("draft_layout.zig");
-    const permission = if (self.panel) |panel| switch (panel) {
-        .inline_panel => self.permission,
+    const asking = if (self.card) |card| card.consent.asking() else false;
+    const permission = if (!asking) null else if (self.panel) |panel| switch (panel) {
+        .inline_panel => self.card,
         .full, .instead => null,
-    } else self.permission;
+    } else self.card;
     const at: Span = self.column orelse .{ .x = 0, .width = size.width };
     const edge = Composer.edged(at.width, layout.min_rule_height);
     const status_room = if (edge) size.height -| layout.min_rule_height else layout.fixedBottom(size.height, status_lines).status_rows;
@@ -164,9 +165,9 @@ test "InputArea permission hides and restores the draft and its caret after deci
     const Consent = @import("ActionConsent.zig");
     const Owner = struct {
         decision: ?@import("session_consent.zig").Decision = null,
-        fn decide(raw: *anyopaque, _: *vxfw.EventContext, decision: @import("session_consent.zig").Decision) !void {
+        fn decide(raw: *anyopaque, _: *vxfw.EventContext, outcome: @import("session_consent.zig").Outcome) !void {
             const self: *@This() = @ptrCast(@alignCast(raw));
-            self.decision = decision;
+            self.decision = outcome.decision;
         }
     };
     var owner: Owner = .{};
@@ -174,14 +175,13 @@ test "InputArea permission hides and restores the draft and its caret after deci
     var editor: @import("DraftEditor.zig") = .initText(&bytes, &bytes, 9);
     var consent: Consent = .{};
     const command: vxfw.Text = .{ .text = "$ zig build test-store" };
-    var card: PermissionCard = .{ .consent = &consent, .body = command.widget(), .userdata = &owner, .on_decision = Owner.decide };
-    var input: Self = .{ .composer = .{ .editor = &editor } };
+    var card: PermissionCard = .{ .consent = &consent, .body = command.widget(), .userdata = &owner, .on_outcome = Owner.decide };
+    var input: Self = .{ .composer = .{ .editor = &editor }, .card = &card };
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 40, .height = 7 }, .cell_size = .{} };
     const before = try input.widget().draw(ctx);
-    consent.apply(.{ .adopt = 37 });
-    input.permission = &card;
+    consent.apply(.{ .adopt = .{ .action = 37, .complete = true } });
     var events: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
     for ([_]vxfw.Size{ .{ .width = 40, .height = 7 }, .{ .width = 1, .height = 1 }, .{ .width = 40, .height = 7 } }) |size| {
         const shown = try input.widget().draw(ctx.withConstraints(.{}, .{ .width = size.width, .height = size.height }));
@@ -193,7 +193,6 @@ test "InputArea permission hides and restores the draft and its caret after deci
     }
     try card.take(&events, .enter, false);
     try std.testing.expectEqual(@as(u64, 37), owner.decision.?.action);
-    input.permission = null;
     const after = try input.widget().draw(ctx);
     try std.testing.expectEqualDeep(before.children[0].surface.buffer, after.children[0].surface.buffer);
     try std.testing.expectEqualDeep(before.children[0].surface.cursor, after.children[0].surface.cursor);
@@ -236,20 +235,20 @@ test "InputArea sets its box and footer on the feed column and leaves the cells 
 
 test "InputArea approval has one document title above a choice in the composer's box at 140 and 46 columns" {
     const Owner = struct {
-        fn decide(_: *anyopaque, _: *vxfw.EventContext, _: @import("session_consent.zig").Decision) !void {}
+        fn decide(_: *anyopaque, _: *vxfw.EventContext, _: @import("session_consent.zig").Outcome) !void {}
     };
     var owner: u8 = 0;
     var bytes = "kept draft".*;
     var editor: @import("DraftEditor.zig") = .initText(&bytes, &bytes, 4);
     var consent: @import("ActionConsent.zig") = .{};
     const document: vxfw.Text = .{ .text = "● Record thirty progress steps\n$ set -eu\n│ printf 'step 01'" };
-    var card: PermissionCard = .{ .consent = &consent, .body = document.widget(), .userdata = &owner, .on_decision = Owner.decide };
+    var card: PermissionCard = .{ .consent = &consent, .body = document.widget(), .userdata = &owner, .on_outcome = Owner.decide };
     card.present(.{}, true);
-    var input: Self = .{ .composer = .{ .editor = &editor }, .permission = &card };
+    var input: Self = .{ .composer = .{ .editor = &editor }, .card = &card };
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     for ([_]u16{ 140, 46 }) |width| {
-        consent.apply(.{ .adopt = width });
+        consent.apply(.{ .adopt = .{ .action = width, .complete = true } });
         const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 12 }, .cell_size = .{} };
         const shown = try input.widget().draw(ctx);
         var screen: vaxis.Screen = try .init(arena.allocator(), .{ .rows = shown.size.height, .cols = width, .x_pixel = 0, .y_pixel = 0 });
@@ -355,15 +354,15 @@ test "InputArea a modal footer replaces status and sits on the box's bottom edge
 
 test "InputArea footer lands on the box's bottom edge with or without a card, and status rows fit the room left" {
     const Owner = struct {
-        fn decide(_: *anyopaque, _: *vxfw.EventContext, _: @import("session_consent.zig").Decision) !void {}
+        fn decide(_: *anyopaque, _: *vxfw.EventContext, _: @import("session_consent.zig").Outcome) !void {}
     };
     var owner: u8 = 0;
     var bytes = "kept".*;
     var editor: @import("DraftEditor.zig") = .initText(&bytes, &bytes, 4);
     var consent: @import("ActionConsent.zig") = .{};
-    consent.apply(.{ .adopt = 40 });
+    consent.apply(.{ .adopt = .{ .action = 40, .complete = true } });
     const body: vxfw.Text = .{ .text = "$ zig build test-store" };
-    var card: PermissionCard = .{ .consent = &consent, .body = body.widget(), .userdata = &owner, .on_decision = Owner.decide };
+    var card: PermissionCard = .{ .consent = &consent, .body = body.widget(), .userdata = &owner, .on_outcome = Owner.decide };
     const facts: vxfw.RichText = .{ .text = &.{.{ .text = "facts" }}, .softwrap = false, .width_basis = .parent };
     var status: vxfw.RichText = .{ .text = &.{.{ .text = "" }}, .softwrap = false, .width_basis = .parent };
     var input: Self = .{ .composer = .{ .editor = &editor }, .facts = facts.widget(), .status = status.widget() };
@@ -375,7 +374,7 @@ test "InputArea footer lands on the box's bottom edge with or without a card, an
     defer arena.deinit();
     for ([_]u16{ 1, 2, 3, 5, 10, 30 }) |height| for ([_]bool{ false, true }) |carded| for (statuses, 0..) |text, lines| {
         errdefer std.debug.print("height={d} carded={} lines={d}\n", .{ height, carded, lines });
-        input.permission = if (carded) &card else null;
+        input.card = if (carded) &card else null;
         status.text = &.{.{ .text = text }};
         const drawn = try input.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 40, .height = height }, .cell_size = .{} });
         const on_edge = height >= 3;

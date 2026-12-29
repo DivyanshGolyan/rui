@@ -1,6 +1,5 @@
 const std = @import("std");
 const submission = @import("submission_state.zig");
-const ConsentPolicy = @import("session_consent.zig");
 const Text = @import("TerminalText.zig");
 const protocol = @import("protocol.zig");
 const Say = @import("marks.zig").Say;
@@ -125,26 +124,17 @@ pub fn presentation(opening: bool, waiting: bool, held: ?Held) Presentation {
     return result;
 }
 
-pub const Action = struct {
-    preview: bool,
-    visible: bool,
-    reason: bool,
-};
+pub const preview_limit: Say = .attention("Action exceeds in-app preview. Approval disabled.");
 
-pub fn decision(action: Action) Say {
-    if (action.preview) return .attention("Action exceeds in-app preview. Approval disabled.");
-    return .attention(if (action.visible) "Action needs a decision; esc returns to the choice." else "Action needs a decision; esc returns to it.");
+pub fn decision(visible: bool) Say {
+    return .attention(if (visible) "Action needs a decision; esc returns to the choice." else "Action needs a decision; esc returns to it.");
 }
-
-pub const reason_not_ready: Say = .attention("Not ready; nothing denied · " ++ ConsentPolicy.deny_words);
 
 pub const Refusal = @import("session_keys.zig").Facts.Send.Refusal;
 
 pub const Busy = struct {
     refusal: ?Refusal,
     held: ?Held,
-    action: ?Action,
-    letter: bool,
 };
 
 pub const host_not_ready: Say = .attention("Host not ready.");
@@ -163,10 +153,6 @@ pub fn busy(facts: Busy) Say {
         .preparing => return .attention("Action needs a decision."),
         .submitting => {},
     };
-    if (facts.action) |action| {
-        if (!action.reason) return decision(action);
-        return if (facts.letter) .attention("Use ←→ and enter to choose; a message denies the call.") else reason_not_ready;
-    }
     if (facts.held) |held| if (held.kind == .decision) return .attention("Decision pending. Keep editing; ctrl+r retries that decision.");
     return .attention("Input still pending. Keep editing; ctrl+r retries the original.");
 }
@@ -246,29 +232,9 @@ fn expectAttention(words: []const u8, said: Say) !void {
     try std.testing.expect(said.tone == .attention);
 }
 
-test "Enter in the draft says the most pressing reason it sent nothing" {
-    const reason: Action = .{ .preview = false, .visible = true, .reason = true };
-    const rejected: Held = .{ .kind = .message, .state = .rejected };
-    const pending: Held = .{ .kind = .decision, .state = .unconfirmed };
-    const cases = [_]struct { Busy, []const u8 }{
-        .{ .{ .refusal = .command, .held = rejected, .action = reason, .letter = false }, "Command still running." },
-        .{ .{ .refusal = .rejected, .held = rejected, .action = reason, .letter = false }, "Original rejected. Keep editing; /discard releases it." },
-        .{ .{ .refusal = .preparing, .held = pending, .action = reason, .letter = false }, "Action needs a decision." },
-        .{ .{ .refusal = null, .held = pending, .action = reason, .letter = false }, reason_not_ready.words },
-        .{ .{ .refusal = null, .held = null, .action = reason, .letter = true }, "Use ←→ and enter to choose; a message denies the call." },
-        .{ .{ .refusal = null, .held = null, .action = .{ .preview = false, .visible = false, .reason = false }, .letter = true }, "Action needs a decision; esc returns to it." },
-        .{ .{ .refusal = null, .held = pending, .action = null, .letter = true }, "Decision pending. Keep editing; ctrl+r retries that decision." },
-        .{ .{ .refusal = .submitting, .held = .{ .kind = .message, .state = .unconfirmed }, .action = null, .letter = false }, "Input still pending. Keep editing; ctrl+r retries the original." },
-    };
-    for (cases) |case| try expectAttention(case[1], busy(case[0]));
-    try std.testing.expect(reason_not_ready.tone == .attention);
-    try std.testing.expect(std.mem.indexOf(u8, reason_not_ready.words, ConsentPolicy.deny_words) != null);
-}
-
-test "every way Enter is refused names its own reason, whatever original or Action is held" {
+test "every way Enter is refused names its own reason, whatever original is held" {
     const Send = @import("session_keys.zig").Facts.Send;
     const helds = [_]?Held{ null, .{ .kind = .message, .state = .unconfirmed }, .{ .kind = .decision, .state = .unconfirmed }, .{ .kind = .message, .state = .rejected } };
-    const actions = [_]?Action{ null, .{ .preview = false, .visible = true, .reason = true }, .{ .preview = true, .visible = false, .reason = false } };
     var bits: u8 = 0;
     while (true) : (bits += 1) {
         const send: Send = .{ .command_active = bits & 1 != 0, .upgrade = bits & 2 != 0, .saving = bits & 4 != 0, .rejected = bits & 8 != 0, .host_held = bits & 16 != 0, .opening = bits & 32 != 0, .preparing = bits & 64 != 0, .submitting = bits & 128 != 0 };
@@ -290,23 +256,16 @@ test "every way Enter is refused names its own reason, whatever original or Acti
             "Action needs a decision."
         else
             null;
-        if (expected) |words| for (helds) |held| for (actions) |action| for ([_]bool{ false, true }) |letter| {
-            try expectAttention(words, busy(.{ .refusal = send.refusal(), .held = held, .action = action, .letter = letter }));
+        if (expected) |words| for (helds) |held| {
+            try expectAttention(words, busy(.{ .refusal = send.refusal(), .held = held }));
         };
         if (send.refusal() == .submitting) {
-            try expectAttention("Input still pending. Keep editing; ctrl+r retries the original.", busy(.{ .refusal = .submitting, .held = null, .action = null, .letter = false }));
-            try expectAttention("Decision pending. Keep editing; ctrl+r retries that decision.", busy(.{ .refusal = .submitting, .held = helds[2], .action = null, .letter = false }));
+            try expectAttention("Input still pending. Keep editing; ctrl+r retries the original.", busy(.{ .refusal = .submitting, .held = null }));
+            try expectAttention("Decision pending. Keep editing; ctrl+r retries that decision.", busy(.{ .refusal = .submitting, .held = helds[2] }));
         }
         if (bits == std.math.maxInt(u8)) break;
     }
     for ([_]Say{ host_not_ready, opening_not_ready, saving_not_ready }) |said| try std.testing.expect(said.sign().len + said.words.len <= 46);
-}
-
-test "a waiting Action that is a preview says it is decided in the shell, whether or not it is on screen" {
-    for ([_]bool{ false, true }) |visible| {
-        try expectAttention("Action exceeds in-app preview. Approval disabled.", decision(.{ .preview = true, .visible = visible, .reason = false }));
-    }
-    try expectAttention("Action needs a decision; esc returns to the choice.", decision(.{ .preview = false, .visible = true, .reason = false }));
 }
 
 test "Esc leaves the settled view with an empty draft unless the held original is not yet saved" {

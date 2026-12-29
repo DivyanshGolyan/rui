@@ -5021,15 +5021,14 @@ test "Host recovery availability is independent of admission pause for the whole
         defer ctx.cmds.deinit(std.testing.allocator);
         const child = overview.root.session.?;
         try child.handleEvent(&ctx, .tick);
-        try std.testing.expectEqual(@as(?u64, 0xa), frontend.app_consent.request);
+        try std.testing.expectEqual(@as(?u64, 0xa), frontend.app_consent.actionId());
         HostRecovery.availability = availability;
         overview.queue(.{ .host = null });
         try rig.lend();
         const reachable = availability == .ready or availability == .paused;
         try std.testing.expectEqual(!reachable, hostHeld(overview));
         try child.handleEvent(&ctx, .tick);
-        try std.testing.expectEqual(if (reachable) @as(?u64, 0xa) else null, frontend.app_consent.request);
-        try std.testing.expectEqual(reachable, frontend.app_input.permission != null);
+        try std.testing.expectEqual(if (reachable) @as(?u64, 0xa) else null, frontend.app_consent.actionId());
         try std.testing.expectEqual(@as(u64, 1), frontend.queue.queued.count);
         try std.testing.expectEqual(@as(u64, 1), frontend.live.work.state.bash.running);
         try std.testing.expectEqual(reachable, frontend.reader.thread != null);
@@ -5050,7 +5049,6 @@ test "Host recovery availability is independent of admission pause for the whole
         frontend.inspection.busy = false;
         _ = frontend.pending.takeCommand();
         frontend.app_consent.apply(.withdraw);
-        frontend.app_input.permission = null;
         rig.screen.withdrawAction();
         frontend.live.work.first_action = null;
         try app_events.send(&ctx, "another Message\r", overview.root.widget(), child);
@@ -10462,7 +10460,7 @@ test "Overview reader wake settles only the open Session and preserves sidebar f
     try current.reader.start(std.testing.io, &current.job, EmptySessionOwner.answer);
     try EmptySessionOwner.wait(&current.reader);
     try appReaderWake(overview, &ctx);
-    try std.testing.expectEqual(@as(?u64, 17), current.app_consent.request);
+    try std.testing.expectEqual(@as(?u64, 17), current.app_consent.actionId());
     try std.testing.expect(current.app_consent.drawn == null);
     try std.testing.expectEqualStrings("Retained draft", current.input.composition().bytes);
     try std.testing.expectEqual(@as(usize, 4), current.input.composition().cursor);

@@ -119,10 +119,10 @@ test "MCP ask approval binds both choices to the saved configuration Action and 
         const card = pending.?;
         try std.testing.expectEqualStrings("\n● Configure an MCP server\n  Tool: configure_mcp_server\n  Arguments:\n  │ " ++ reload ++ "\n", card.text());
         var consent: @import("ActionConsent.zig") = .{};
-        consent.apply(.{ .adopt = card.action });
+        consent.apply(.{ .adopt = .{ .action = card.action, .complete = true } });
         try std.testing.expect(consent.draw());
         if (expected == .deny) try std.testing.expectEqual(null, consent.handle(.right, false));
-        const decision = consent.handle(.enter, false).?;
+        const decision = consent.handle(.enter, false).?.decision;
         try std.testing.expectEqual(expected, decision.choice);
         var answer: protocol.PermissionDecisionCommand = .{ .session = session, .action_id = decision.action, .decision = decision.choice };
         try answer.key.set("decision");

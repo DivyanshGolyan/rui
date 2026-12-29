@@ -95,8 +95,8 @@ const ConsentProbe = struct {
         const self: *ConsentProbe = @ptrCast(@alignCast(raw));
         switch (input) {
             .init => {
-                self.consent.apply(.{ .adopt = 17 });
-                self.card = .{ .consent = &self.consent, .body = self.text.widget(), .userdata = self, .on_decision = decided };
+                self.consent.apply(.{ .adopt = .{ .action = 17, .complete = true } });
+                self.card = .{ .consent = &self.consent, .body = self.text.widget(), .userdata = self, .on_outcome = decided };
             },
             .tick => try self.card.widget().handleEvent(ctx, input),
             else => {},
@@ -109,14 +109,14 @@ const ConsentProbe = struct {
             .key_press => |pressed| if (@import("keypress.zig").isEnter(pressed)) .enter else .other,
             else => return,
         };
-        if (self.replace_request) self.consent.apply(.{ .adopt = 29 });
+        if (self.replace_request) self.consent.apply(.{ .adopt = .{ .action = 29, .complete = true } });
         try self.card.take(ctx, choice, delivery.pasted);
         ctx.quit = true;
     }
 
-    fn decided(raw: *anyopaque, _: *vxfw.EventContext, decision: @import("session_consent.zig").Decision) !void {
+    fn decided(raw: *anyopaque, _: *vxfw.EventContext, outcome: @import("session_consent.zig").Outcome) !void {
         const self: *ConsentProbe = @ptrCast(@alignCast(raw));
-        self.decision = decision;
+        self.decision = outcome.decision;
     }
 
     fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {

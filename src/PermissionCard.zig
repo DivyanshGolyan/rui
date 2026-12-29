@@ -13,7 +13,7 @@ const Self = @This();
 consent: *Consent,
 body: vxfw.Widget,
 userdata: *anyopaque,
-on_decision: *const fn (*anyopaque, *vxfw.EventContext, Policy.Decision) anyerror!void,
+on_outcome: *const fn (*anyopaque, *vxfw.EventContext, Policy.Outcome) anyerror!void,
 look: Look = .{},
 choice_row: ?u16 = null,
 choice_column: u16 = 0,
@@ -84,9 +84,9 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
 
 pub fn take(self: *Self, ctx: *vxfw.EventContext, input: Consent.Input, pasted: bool) !void {
     const before = self.consent.highlight;
-    if (self.consent.handle(input, pasted)) |decision| {
+    if (self.consent.handle(input, pasted)) |outcome| {
         ctx.redraw = true;
-        try self.on_decision(self.userdata, ctx, decision);
+        try self.on_outcome(self.userdata, ctx, outcome);
     } else if (self.consent.highlight != before) ctx.redraw = true;
 }
 
@@ -151,29 +151,29 @@ pub fn drawInput(self: *Self, ctx: vxfw.DrawContext, composer: ?vxfw.Widget) std
 test "PermissionCard decides the drawn request at tiny sizes and ignores pasted keys" {
     const Owner = struct {
         decision: ?Policy.Decision = null,
-        fn decide(raw: *anyopaque, _: *vxfw.EventContext, decision: Policy.Decision) !void {
+        fn decide(raw: *anyopaque, _: *vxfw.EventContext, outcome: Policy.Outcome) !void {
             const self: *@This() = @ptrCast(@alignCast(raw));
-            self.decision = decision;
+            self.decision = outcome.decision;
         }
     };
     var owner: Owner = .{};
     var consent: Consent = .{};
     const body: vxfw.Text = .{ .text = "$ zig build test\nsecond line\nthird line" };
-    var card: Self = .{ .consent = &consent, .body = body.widget(), .userdata = &owner, .on_decision = Owner.decide };
+    var card: Self = .{ .consent = &consent, .body = body.widget(), .userdata = &owner, .on_outcome = Owner.decide };
     card.present(.{}, true);
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     var events: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty, .redraw = false };
     const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 40, .height = 5 }, .cell_size = .{} };
-    consent.apply(.{ .adopt = 41 });
+    consent.apply(.{ .adopt = .{ .action = 41, .complete = true } });
     _ = try card.widget().draw(ctx);
-    consent.apply(.{ .adopt = 52 });
+    consent.apply(.{ .adopt = .{ .action = 52, .complete = true } });
     try card.take(&events, .enter, false);
     try std.testing.expectEqual(null, owner.decision);
     for ([_]vxfw.Size{ .{ .width = 0, .height = 1 }, .{ .width = 1, .height = 0 }, .{ .width = 1, .height = 1 }, .{ .width = 40, .height = 5 } }) |size| {
         const surface = try card.widget().draw(ctx.withConstraints(.{}, .{ .width = size.width, .height = size.height }));
         try std.testing.expect(surface.size.width <= size.width and surface.size.height <= size.height);
-        try std.testing.expectEqual(@as(?u64, 52), consent.request);
+        try std.testing.expectEqual(@as(?u64, 52), consent.actionId());
     }
     _ = try card.widget().draw(ctx);
     events.consume_event = false;
@@ -188,7 +188,7 @@ test "PermissionCard decides the drawn request at tiny sizes and ignores pasted 
     try card.take(&events, .enter, false);
     try std.testing.expectEqual(Policy.Decision{ .action = 52, .choice = .deny }, owner.decision.?);
     owner.decision = null;
-    consent.apply(.{ .adopt = 63 });
+    consent.apply(.{ .adopt = .{ .action = 63, .complete = true } });
     const shown = try card.widget().draw(ctx);
     try std.testing.expectEqualStrings("╭", shown.readCell(0, 2).char.grapheme);
     try std.testing.expectEqualStrings("│", shown.readCell(0, 3).char.grapheme);
@@ -210,12 +210,12 @@ test "PermissionCard decides the drawn request at tiny sizes and ignores pasted 
     try std.testing.expectEqual(null, owner.decision);
     deny.type = .press;
     try card.widget().handleEvent(&events, .{ .mouse = deny });
-    consent.apply(.{ .adopt = 74 });
+    consent.apply(.{ .adopt = .{ .action = 74, .complete = true } });
     _ = try card.widget().draw(ctx);
     deny.type = .release;
     try card.widget().handleEvent(&events, .{ .mouse = deny });
     try std.testing.expectEqual(null, owner.decision);
-    consent.apply(.{ .adopt = 63 });
+    consent.apply(.{ .adopt = .{ .action = 63, .complete = true } });
     _ = try card.widget().draw(ctx);
     deny.type = .press;
     try card.widget().handleEvent(&events, .{ .mouse = deny });
@@ -227,24 +227,24 @@ test "PermissionCard decides the drawn request at tiny sizes and ignores pasted 
 test "PermissionCard takes no choice from a key handed inside a paste, across request replacement" {
     const Owner = struct {
         decision: ?Policy.Decision = null,
-        fn decide(raw: *anyopaque, _: *vxfw.EventContext, decision: Policy.Decision) !void {
+        fn decide(raw: *anyopaque, _: *vxfw.EventContext, outcome: Policy.Outcome) !void {
             const self: *@This() = @ptrCast(@alignCast(raw));
-            self.decision = decision;
+            self.decision = outcome.decision;
         }
     };
     var owner: Owner = .{};
     var consent: Consent = .{};
     const text: vxfw.Text = .{ .text = "Kept draft" };
-    var card: Self = .{ .consent = &consent, .body = text.widget(), .userdata = &owner, .on_decision = Owner.decide };
+    var card: Self = .{ .consent = &consent, .body = text.widget(), .userdata = &owner, .on_outcome = Owner.decide };
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     var events: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
     const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 40, .height = 5 }, .cell_size = .{} };
-    consent.apply(.{ .adopt = 17 });
+    consent.apply(.{ .adopt = .{ .action = 17, .complete = true } });
     _ = try card.widget().draw(ctx);
     try card.take(&events, .enter, true);
     consent.apply(.withdraw);
-    consent.apply(.{ .adopt = 29 });
+    consent.apply(.{ .adopt = .{ .action = 29, .complete = true } });
     _ = try card.widget().draw(ctx);
     try card.take(&events, .enter, true);
     try std.testing.expectEqual(null, owner.decision);
@@ -255,20 +255,20 @@ test "PermissionCard takes no choice from a key handed inside a paste, across re
 test "PermissionCard hover is quieter than the choice selection and changes neither consent nor focus" {
     const Owner = struct {
         decision: ?Policy.Decision = null,
-        fn decide(raw: *anyopaque, _: *vxfw.EventContext, decision: Policy.Decision) !void {
+        fn decide(raw: *anyopaque, _: *vxfw.EventContext, outcome: Policy.Outcome) !void {
             const self: *@This() = @ptrCast(@alignCast(raw));
-            self.decision = decision;
+            self.decision = outcome.decision;
         }
     };
     var owner: Owner = .{};
     var consent: Consent = .{};
     const text: vxfw.Text = .{ .text = "Run tests" };
-    var card: Self = .{ .consent = &consent, .body = text.widget(), .userdata = &owner, .on_decision = Owner.decide };
+    var card: Self = .{ .consent = &consent, .body = text.widget(), .userdata = &owner, .on_outcome = Owner.decide };
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     var events: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
     const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 40, .height = 5 }, .cell_size = .{} };
-    consent.apply(.{ .adopt = 41 });
+    consent.apply(.{ .adopt = .{ .action = 41, .complete = true } });
     _ = try card.widget().draw(ctx);
     for ([_]Policy.Choice{ .deny, .allow_once }) |choice| {
         card.present(.{ .depth = .none }, true);
@@ -349,7 +349,7 @@ test "SUI-236 a permission card draws its box with its caps' styles and signals 
         extern "c" fn unsetenv(name: [*:0]const u8) c_int;
     };
     const Owner = struct {
-        fn decide(_: *anyopaque, _: *vxfw.EventContext, _: Policy.Decision) !void {}
+        fn decide(_: *anyopaque, _: *vxfw.EventContext, _: Policy.Outcome) !void {}
     };
     var fds: [2]std.posix.fd_t = undefined;
     if (std.c.pipe(&fds) != 0) return error.TestPipeFailed;
@@ -368,12 +368,12 @@ test "SUI-236 a permission card draws its box with its caps' styles and signals 
         defer arena.deinit();
         var consent: Consent = .{};
         const body: vxfw.Text = .{ .text = "$ zig build test" };
-        var card: Self = .{ .consent = &consent, .body = body.widget(), .userdata = &owner, .on_decision = Owner.decide };
+        var card: Self = .{ .consent = &consent, .body = body.widget(), .userdata = &owner, .on_outcome = Owner.decide };
         card.present(caps, keyboard);
         var events: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty, .redraw = false };
         const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 40, .height = 5 }, .cell_size = .{} };
 
-        consent.apply(.{ .adopt = 41 });
+        consent.apply(.{ .adopt = .{ .action = 41, .complete = true } });
         const shown = try card.widget().draw(ctx);
         try expectBox(shown, caps, keyboard);
         if (!keyboard) try expectSui235Colour(depth, shown.readCell(0, 2).style.fg, .{ 75, 83, 117 });
@@ -389,10 +389,10 @@ test "SUI-236 a permission card draws its box with its caps' styles and signals 
         try card.widget().handleEvent(&events, .tick);
         try std.testing.expectEqual(@as(usize, 0), try readySignals(fds[0]));
 
-        consent.apply(.{ .adopt = 42 });
+        consent.apply(.{ .adopt = .{ .action = 42, .complete = true } });
         _ = try card.widget().draw(ctx);
         card.withdraw();
-        try std.testing.expectEqual(@as(?u64, null), consent.request);
+        try std.testing.expectEqual(@as(?u64, null), consent.actionId());
         const withdrawn = try card.widget().draw(ctx);
         try expectBox(withdrawn, caps, keyboard);
         try card.widget().handleEvent(&events, .tick);
