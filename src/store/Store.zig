@@ -1694,11 +1694,11 @@ pub const Store = struct {
         defer mapped.unmap();
         mapped.value.* = .{ .request = request, .out = out };
         var read: reads_domain.ActivityRead = .{ .input = .{ .search = mapped.value } };
+        defer self.bindToRef(request.session.slice()).noteContentRead(mapped.value.read_bytes);
         try self.readActivity(&read);
     }
 
     pub fn openActivityBody(self: *Store, request: *const activity_read.ReadActivityContent) !reads_domain.ActivityBody {
-        if (request.position == 0 or request.position > std.math.maxInt(i64) or request.ordinal > std.math.maxInt(i64)) return error.ContentNotFound;
         var read: reads_domain.ActivityRead = .{ .input = .{ .body = .{ .request = request } } };
         try self.readActivity(&read);
         return read.input.body.result;
@@ -1706,8 +1706,7 @@ pub const Store = struct {
 
     pub fn readActivity(self: *Store, read: *reads_domain.ActivityRead) !void {
         defer read.deinit();
-        if (read.input == .search) try read.input.search.request.validate();
-        defer if (read.input == .search) self.bindToRef(read.input.search.request.session.slice()).noteContentRead(read.input.search.read_bytes);
+        try read.validate();
         var job: LaneRead = .{ .query = .{ .activity = read } };
         try self.readSnapshot(&job);
     }

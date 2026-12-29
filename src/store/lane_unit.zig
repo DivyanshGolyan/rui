@@ -994,8 +994,8 @@ pub const Unit = struct {
                     job.t = .{ .io = u.lane.host.io, .request = input.request, .page = input.page, .previews = input.previews, .scratch = &input.workspace.scratch, .item_reads = &input.workspace.items };
                     u.running(job.run.beginUnit(u.lane, &job.t, .{}));
                 },
-                inline .entry, .search => |input, tag| {
-                    if (tag == .search) try input.request.validate();
+                inline .entry, .search => |input| {
+                    try input.read.validate();
                     assert(u.lane.host.bindToRef(input.request.session.slice()) == u.lane);
                     u.startRead(.transcript_read, &input.job);
                 },

@@ -1543,6 +1543,16 @@ pub const ActivityRead = struct {
     phase: enum { start, session, cursor, fetch, rows, item, fields, parts, window, complete, preview, missing } = .start,
     end: u64 = std.math.maxInt(i64),
 
+    pub fn validate(t: *const ActivityRead) !void {
+        switch (t.input) {
+            .search => |search| try search.request.validate(),
+            inline .entry, .body => |input| {
+                const request = input.request;
+                if (request.position == 0 or request.position > std.math.maxInt(i64) or request.ordinal > std.math.maxInt(i64)) return error.ContentNotFound;
+            },
+        }
+    }
+
     pub fn deinit(t: *ActivityRead) void {
         t.scan.deinit();
         if (t.details) |details| std.heap.page_allocator.destroy(details);
@@ -1576,10 +1586,36 @@ pub const ActivityRead = struct {
             r.read(activity_sequence_guard, .{ .session = session }, &t.guard);
             return .rows;
         }
-        const s = switch (t.input) {
-            .search => |s| s,
-            inline .body, .entry => |input| return t.exact(scratch, r, input.request),
-        };
+        if (t.input != .search) {
+            switch (t.phase) {
+                .session => {
+                    if (t.input == .entry and t.input.entry.birth == null) return error.SessionNotFound;
+                    if (t.guard != null) return error.CorruptStore;
+                    const address = if (t.input == .entry) t.input.entry.request else t.input.body.request;
+                    try t.startItem(scratch, session, .{ .position = address.position, .ordinal = address.ordinal, .field = address.field });
+                    t.phase = .item;
+                },
+                .item => {},
+                .preview => {
+                    try t.input.entry.view.full.verify();
+                    return .done;
+                },
+                .complete => {
+                    attachActionDetails((&t.item)[0..1], t.details.?.results.slice());
+                    return .done;
+                },
+                else => unreachable,
+            }
+            if (try t.items.advance(r, &t.scan)) return .rows;
+            const next = try t.projectExact(r);
+            switch (next) {
+                .raw => t.phase = .preview,
+                .rows => t.phase = .complete,
+                .done => {},
+            }
+            return next;
+        }
+        const s = t.input.search;
         const request = s.request;
         const out = s.out;
         const lower: u64 = while (true) switch (t.phase) {
@@ -1677,39 +1713,14 @@ pub const ActivityRead = struct {
         return .rows;
     }
 
-    fn exact(t: *ActivityRead, scratch: *ActivityItemReads, r: anytype, request: *const activity_read.ReadActivityContent) !Step {
-        switch (t.phase) {
-            .session => {
-                if (t.input == .entry and t.input.entry.birth == null) return error.SessionNotFound;
-                if (t.guard != null) return error.CorruptStore;
-                try t.startItem(scratch, request.session.slice(), .{ .position = request.position, .ordinal = request.ordinal, .field = request.field });
-                t.phase = .item;
-            },
-            .item => {},
-            .preview => {
-                try t.input.entry.view.full.verify();
-                return .done;
-            },
-            .complete => {
-                attachActionDetails((&t.item)[0..1], t.details.?.results.slice());
-                return .done;
-            },
-            else => unreachable,
-        }
-        if (try t.items.advance(r, &t.scan)) return .rows;
+    fn projectExact(t: *ActivityRead, r: anytype) !Step {
         switch (t.input) {
-            .body => |*body| body.result = try projectedBody(request, &t.item, t.items.reads[0].projected()),
+            .body => |*body| body.result = try projectedBody(body.request, &t.item, t.items.reads[0].projected()),
             .entry => |entry| switch (entry.view) {
-                .full => |preview| if (try preview.queue(&t.items.reads[0], r)) {
-                    t.phase = .preview;
-                    return .raw;
-                },
+                .full => |preview| if (try preview.queue(&t.items.reads[0], r)) return .raw,
                 .diagnostic => {
                     t.details = try t.items.queueDetails(r, (&t.item)[0..1]);
-                    if (t.details != null) {
-                        t.phase = .complete;
-                        return .rows;
-                    }
+                    if (t.details != null) return .rows;
                 },
             },
             .search => unreachable,
