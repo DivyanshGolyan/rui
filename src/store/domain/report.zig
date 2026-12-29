@@ -1238,7 +1238,11 @@ pub fn Watched(comptime Visitor: type) type {
         }
 
         pub fn call(w: *@This(), comptime method: []const u8, args: anytype) Result(method) {
-            return @call(.auto, @field(Child, method), .{w.visitor} ++ args) catch |err| {
+            return w.observe(@call(.auto, @field(Child, method), .{w.visitor} ++ args));
+        }
+
+        fn observe(w: *@This(), result: anytype) @TypeOf(result) {
+            return result catch |err| {
                 w.failed = true;
                 return err;
             };
@@ -1249,55 +1253,38 @@ pub fn Watched(comptime Visitor: type) type {
 const page_memory = if (@import("builtin").is_test) std.testing.allocator else std.heap.page_allocator;
 
 pub const FullPages = struct {
-    const TextAt = struct { offset: usize, value: session_report.Text };
-
-    watched: Watched(*ReportReply),
+    output: FullOutput,
     after: full_revisions.Args,
     run: usize = 0,
     more: bool = false,
-    fragments: std.ArrayList(u8) = .empty,
-    texts: std.ArrayList(TextAt) = .empty,
-    next: usize = 0,
-    offset: usize = 0,
-    buffer: [content_domain.verified_window_bytes]u8 = undefined,
-    windows: ?content_domain.Windows = null,
 
     pub fn init(session: []const u8, reply: *ReportReply) FullPages {
-        return .{ .watched = .{ .visitor = reply }, .after = .{ .session = session } };
+        return .{ .output = .{ .watched = .{ .visitor = reply } }, .after = .{ .session = session } };
     }
 
     pub fn deinit(self: *FullPages) void {
-        self.watched.visitor.capture.deferred = null;
-        self.fragments.deinit(page_memory);
-        self.texts.deinit(page_memory);
+        self.output.deinit();
     }
 
-    fn fullRow(self: *FullPages, row: *const session_report.FullRow) !void {
-        errdefer self.watched.failed = true;
-        try self.watched.visitor.fullRow(row, self);
-    }
-
-    pub fn stream(self: *FullPages, value: session_report.Text, _: anytype) !void {
-        if (value.length == 0) return;
-        try self.texts.append(page_memory, .{ .offset = self.fragments.items.len, .value = value });
-        self.watched.visitor.capture.deferred = &self.fragments;
+    pub fn visitorFailed(self: *const FullPages) bool {
+        return self.output.watched.failed;
     }
 
     pub fn start(self: *FullPages, a: *EdgeReadAccess) !void {
-        try self.watched.call("fullOpen", .{session_report.FullList.session_revisions});
+        try self.output.watched.call("fullOpen", .{session_report.FullList.session_revisions});
         self.queue(a);
     }
 
     fn queue(self: *FullPages, a: *EdgeReadAccess) void {
         if (self.run == 0) {
             const chunk = a.lane.reportScratch(RevisionChunk);
-            chunk.* = .{ .pages = self, .after = self.after };
+            chunk.* = .{ .output = &self.output, .after = self.after };
             a.readEach(full_revisions, self.after, full_revisions.limit, chunk);
             return;
         }
         inline for (full_runs, 1..) |lists, index| if (self.run == index) {
             const run = a.lane.reportScratch(FullRun(lists));
-            if (!self.more) run.init(self);
+            if (!self.more) run.init(self.after.session, &self.output);
             run.queue(a);
             return;
         };
@@ -1309,7 +1296,7 @@ pub const FullPages = struct {
             const chunk = a.lane.reportScratch(RevisionChunk);
             if (chunk.failure) |err| return err;
             answer catch |err| return if (store_access.statementRefused(err)) error.SessionReadFailed else err;
-            if (chunk.tail) |*tail| try tail.visit(self);
+            if (chunk.tail) |*tail| try tail.visit(&self.output);
             self.after = chunk.after;
             self.more = chunk.more;
             return;
@@ -1323,25 +1310,17 @@ pub const FullPages = struct {
     }
 
     pub fn receive(self: *FullPages, a: *EdgeReadAccess, raw: anytype, answer: EdgeReadAccess.Error!void) !bool {
-        if (self.windows == null) {
-            try self.finishPage(a, answer);
-            self.watched.visitor.capture.deferred = null;
-        }
-        const reading = self.advanceText(raw, answer) catch |err| {
+        if (self.output.windows == null) try self.finishPage(a, answer);
+        const reading = self.output.advanceText(raw, answer) catch |err| {
             if (!store_access.statementRefused(err)) return err;
             inline for (full_runs, 1..) |lists, index| if (self.run == index) return lists[lists.len - 1].failed;
             return error.SessionReadFailed;
         };
         if (reading) return false;
-        try self.appendTo(self.fragments.items.len);
-        self.fragments.clearRetainingCapacity();
-        self.texts.clearRetainingCapacity();
-        self.next = 0;
-        self.offset = 0;
         if (!self.more) {
             if (self.run == full_runs.len) {
-                try self.watched.call("fullEnd", .{});
-                try self.watched.call("tail", .{});
+                try self.output.watched.call("fullEnd", .{});
+                try self.output.watched.call("tail", .{});
                 return true;
             }
             self.run += 1;
@@ -1349,15 +1328,43 @@ pub const FullPages = struct {
         self.queue(a);
         return false;
     }
+};
 
-    fn advanceText(self: *FullPages, raw: anytype, answer: EdgeReadAccess.Error!void) !bool {
+const FullOutput = struct {
+    const TextAt = struct { offset: usize, value: session_report.Text };
+
+    watched: Watched(*ReportReply),
+    fragments: std.ArrayList(u8) = .empty,
+    texts: std.ArrayList(TextAt) = .empty,
+    next: usize = 0,
+    offset: usize = 0,
+    buffer: [content_domain.verified_window_bytes]u8 = undefined,
+    windows: ?content_domain.Windows = null,
+
+    fn deinit(self: *FullOutput) void {
+        self.watched.visitor.capture.deferred = null;
+        self.fragments.deinit(page_memory);
+        self.texts.deinit(page_memory);
+    }
+
+    fn fullRow(self: *FullOutput, row: *const session_report.FullRow) !void {
+        try self.watched.observe(self.watched.visitor.fullRow(row, self));
+    }
+
+    pub fn stream(self: *FullOutput, value: session_report.Text, _: anytype) !void {
+        if (value.length == 0) return;
+        try self.texts.append(page_memory, .{ .offset = self.fragments.items.len, .value = value });
+        self.watched.visitor.capture.deferred = &self.fragments;
+    }
+
+    fn advanceText(self: *FullOutput, raw: anytype, answer: EdgeReadAccess.Error!void) !bool {
         if (self.windows) |*windows| {
             try answer;
             const bytes = try windows.window();
             try self.watched.call("writeTextWindow", .{bytes});
             if (try windows.next(raw)) return true;
             self.windows = null;
-        }
+        } else self.watched.visitor.capture.deferred = null;
         if (self.next < self.texts.items.len) {
             const text = self.texts.items[self.next];
             try self.appendTo(text.offset);
@@ -1366,12 +1373,16 @@ pub const FullPages = struct {
             if (!try self.windows.?.next(raw)) unreachable;
             return true;
         }
+        try self.appendTo(self.fragments.items.len);
+        self.fragments.clearRetainingCapacity();
+        self.texts.clearRetainingCapacity();
+        self.next = 0;
+        self.offset = 0;
         return false;
     }
 
-    fn appendTo(self: *FullPages, limit: usize) !void {
-        errdefer self.watched.failed = true;
-        try self.watched.visitor.capture.append(self.fragments.items[self.offset..limit]);
+    fn appendTo(self: *FullOutput, limit: usize) !void {
+        try self.watched.observe(self.watched.visitor.capture.append(self.fragments.items[self.offset..limit]));
         self.offset = limit;
     }
 };
@@ -1379,10 +1390,10 @@ pub const FullPages = struct {
 pub fn readFull(a: *EdgeReadAccess, session_ref: []const u8, watched: *Watched(*ReportReply)) !void {
     var pages = FullPages.init(session_ref, watched.visitor);
     defer pages.deinit();
-    defer watched.failed = pages.watched.failed;
+    defer watched.failed = pages.visitorFailed();
     try pages.start(a);
     while (true) {
-        const answer = if (pages.windows == null) a.run() else {};
+        const answer = if (pages.output.windows == null) a.run() else {};
         if (try pages.receive(a, a, answer)) return;
     }
 }
@@ -1422,12 +1433,12 @@ const ListStatus = struct {
 };
 
 const Headers = struct {
-    pages: *FullPages,
+    output: *FullOutput,
     lists: []const session_report.FullList,
     opened: usize = 0,
 
     fn open(headers: *Headers, list: usize) !void {
-        while (headers.opened <= list) : (headers.opened += 1) try headers.pages.watched.call("fullOpen", .{headers.lists[headers.opened]});
+        while (headers.opened <= list) : (headers.opened += 1) try headers.output.watched.call("fullOpen", .{headers.lists[headers.opened]});
     }
 };
 
@@ -1490,7 +1501,7 @@ fn Chunk(comptime L: type) type {
     }
     return struct {
         const Row = L.S.Row;
-        const Failure = error{CorruptStore} || ErrorOf(L.values) || CheckError(L) || ErrorOf(FullPages.fullRow) || ErrorOf(Headers.open);
+        const Failure = error{CorruptStore} || ErrorOf(L.values) || CheckError(L) || ErrorOf(FullOutput.fullRow) || ErrorOf(Headers.open);
 
         headers: *Headers,
         list: usize,
@@ -1537,7 +1548,7 @@ fn Chunk(comptime L: type) type {
         fn emit(chunk: *@This(), row: *const Row) Failure!void {
             try chunk.headers.open(chunk.list);
             const values = try L.values(row, chunk.state);
-            try chunk.headers.pages.fullRow(&values);
+            try chunk.headers.output.fullRow(&values);
         }
     };
 }
@@ -1580,10 +1591,10 @@ pub fn FullRun(comptime Ls: anytype) type {
         lists: RunState(Ls),
         current: usize = 0,
 
-        pub fn init(self: *@This(), pages: *FullPages) void {
-            self.* = .{ .headers = .{ .pages = pages, .lists = &tags }, .lists = undefined };
+        pub fn init(self: *@This(), session: []const u8, output: *FullOutput) void {
+            self.* = .{ .headers = .{ .output = output, .lists = &tags }, .lists = undefined };
             inline for (0..Ls.len) |i| self.lists[i] = .{
-                .after = .{ .session = pages.after.session },
+                .after = .{ .session = session },
                 .status = .{ .previous = if (i == 0) null else &self.lists[i - 1].status },
             };
         }
@@ -1761,8 +1772,8 @@ fn revisionContent(field: content_domain.Field, owner: ContentOwner, here: Conte
 const RevisionTail = struct {
     contents: session_report.RevisionContents,
 
-    fn visit(tail: *const RevisionTail, pages: *FullPages) !void {
-        try pages.fullRow(&.{ .revision_contents = tail.contents });
+    fn visit(tail: *const RevisionTail, output: *FullOutput) !void {
+        try output.fullRow(&.{ .revision_contents = tail.contents });
     }
 
     fn streams(tail: *const RevisionTail) bool {
@@ -1776,7 +1787,7 @@ const RevisionTail = struct {
 };
 
 const RevisionChunk = struct {
-    pages: *FullPages,
+    output: *FullOutput,
     after: full_revisions.Args,
     rows: u16 = 0,
     more: bool = false,
@@ -1788,7 +1799,7 @@ const RevisionChunk = struct {
     app_tools: [app_tools.max_records][]const u8 = undefined,
     label: ?Bounded(tool_presentation.max_label_bytes) = null,
 
-    const Failure = error{CorruptStore} || ErrorOf(FullPages.fullRow);
+    const Failure = error{CorruptStore} || ErrorOf(FullOutput.fullRow);
 
     pub fn visit(chunk: *@This(), row: *const RevisionRow) bool {
         const next = full_revisions.next(chunk.after, row) orelse {
@@ -1806,7 +1817,7 @@ const RevisionChunk = struct {
         chunk.rows += 1;
         chunk.after = next;
         if (!tail.streams()) {
-            tail.visit(chunk.pages) catch |err| {
+            tail.visit(chunk.output) catch |err| {
                 chunk.failure = err;
                 return false;
             };
@@ -1826,7 +1837,7 @@ const RevisionChunk = struct {
             try revisionContent(field, try ownerOf(row.output_schema_owner orelse return error.CorruptStore, output_schema_here), output_schema_here)
         else
             null;
-        try chunk.pages.fullRow(&.{ .revision = try chunk.settings(row) });
+        try chunk.output.fullRow(&.{ .revision = try chunk.settings(row) });
         return .{ .contents = .{ .instructions = instructions, .output_schema = output_schema } };
     }
 

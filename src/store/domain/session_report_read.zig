@@ -708,7 +708,7 @@ pub const CurrentPage = struct {
                 try self.stream.call("end", .{});
                 if (loan.full) |*pages| {
                     self.stage = .full;
-                    defer self.stream.failed = pages.watched.failed;
+                    defer self.stream.failed = pages.visitorFailed();
                     try pages.start(a);
                     return false;
                 }
@@ -717,7 +717,7 @@ pub const CurrentPage = struct {
             },
             .full => {
                 const pages = &loan.full.?;
-                defer self.stream.failed = pages.watched.failed;
+                defer self.stream.failed = pages.visitorFailed();
                 return pages.receive(a, loan, answer);
             },
         }

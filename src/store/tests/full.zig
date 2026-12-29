@@ -309,7 +309,7 @@ test "Full history answers a list's first check before a later list's failed ste
                 var pages = report_domain.FullPages.init(session.slice(), &reply);
                 defer pages.deinit();
                 const group = a.lane.reportScratch(report_domain.FullRun(.{ report_domain.Conversation, FailingList }));
-                group.init(&pages);
+                group.init(session.slice(), &pages.output);
                 group.queue(&a);
                 try std.testing.expectError(if (check) error.CorruptStore else error.TurnReadFailed, group.receive(&a, a.run()));
             }
