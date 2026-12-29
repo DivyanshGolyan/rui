@@ -2125,9 +2125,11 @@ def main(selected="all"):
             terminal_step(master, "/setup", "gpt-6-luna", composer=True)
             chat_info_frame(master)
             assert not credential.exists(), "local chat commands created credentials"
-            terminal_step(master, "/setup --model gpt-6-luna", "Saved defaults for future Sessions", composer=True)
-            saved_default(master, "/setup --model gpt-5.5", "Model: gpt-5.5")
             interactive_saved = preferences_home / ".config/rui/preferences"
+            for model in ("gpt-6-luna", "gpt-5.5"):
+                terminal_step(master, f"/setup --model {model}", "Saved defaults for future Sessions", composer=True)
+                assert saved_fields(interactive_saved, "connection", "model") == ("codex", model)
+            terminal_step(master, "/setup", "Model: gpt-5.5", composer=True)
             saved_default(master, "/setup --clear-model", "Model: not selected")
             assert saved_fields(interactive_saved, "connection", "model") == ("codex", "")
             cleared_preferences = interactive_saved.read_bytes()
