@@ -110,7 +110,9 @@ export function serveAppTools(link: ServeLink, lane: string, tools: readonly App
 	const deliveries = new Map<string, Promise<void>>();
 	let claims = 0;
 
+	const isLatchedStoreFailure = (error: unknown) => error instanceof RuiStoreFailedError && link.stopped?.reason === error;
 	const fail = (error: unknown) => {
+		if (isLatchedStoreFailure(error) && failures.includes(error)) return;
 		failures.push(error);
 		stop.abort(error);
 	};
@@ -167,7 +169,7 @@ export function serveAppTools(link: ServeLink, lane: string, tools: readonly App
 				runningCalls.delete(call.handle);
 				controller.abort(new Error("the call ended"));
 			}, (error) => {
-				if (!running.aborted || (error instanceof RuiStoreFailedError && link.stopped?.reason === error)) fail(error);
+				if (!running.aborted || isLatchedStoreFailure(error)) fail(error);
 			});
 			runningCalls.set(call.handle, { session: call.session, controller, status });
 			if (changedDuringClaim) status.kick();
@@ -219,7 +221,7 @@ export function serveAppTools(link: ServeLink, lane: string, tools: readonly App
 						version: WIRE_VERSION, kind: "app_call_claim", store, lane, line: under, claim, served,
 					} satisfies Schemas["AppCallClaimRequest"]), undefined, undefined, signal)).toString("utf8"));
 				} catch (error) {
-					if (signal.aborted) return;
+					if (signal.aborted && !isLatchedStoreFailure(error)) return;
 					if (error instanceof RuiStoreFailedError) throw error;
 					if (error instanceof RuiRequestError) {
 						if (error.type === "invocation_error" && error.code === "line_closed") return lineClosed();
