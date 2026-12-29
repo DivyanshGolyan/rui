@@ -1,13 +1,7 @@
 set -e
 test "$PLAN_RESULT" = success
-case "$COMPILE_ONLY" in
-  true) RAN=skipped ;;
-  false) RAN=success ;;
-  *) echo 'Missing or invalid compile-only selection' >&2; exit 1 ;;
-esac
 case "$DRAFT_RUN:${CHANGE_KIND-normal}" in
   true:normal|true:documentation|false:documentation)
-    test "$COMPILE_ONLY" = false
     test "$POLICY_RESULT" = skipped
     test "$TARGETS" = '[]'
     test "$COMPILE_TARGETS" = '[]'
@@ -23,7 +17,6 @@ case "$DRAFT_RUN:${CHANGE_KIND-normal}" in
 esac
 case "$PR_JOB" in
   true)
-    test "$COMPILE_ONLY" = false
     test "$PR_RESULT" = success
     test "$SPLIT" = false
     test "$TYPECHECK" = false
@@ -34,7 +27,7 @@ case "$PR_JOB" in
   false) test "$PR_RESULT" = skipped ;;
   *) echo 'Missing or invalid PR job selection' >&2; exit 1 ;;
 esac
-test "$POLICY_RESULT" = "$RAN"
+test "$POLICY_RESULT" = success
 if [ "$SPLIT" = true ]; then test "$UNIT_RESULT" = success; else test "$UNIT_RESULT" = skipped; fi
 case "$TYPECHECK" in
   true) test "$TYPECHECK_RESULT" = success ;;
@@ -47,7 +40,7 @@ else
   test "$BUILD_RESULT" = skipped
 fi
 if [ -n "$TARGETS" ] && [ "$TARGETS" != '[]' ]; then
-  test "$NATIVE_RESULT" = "$RAN"
+  test "$NATIVE_RESULT" = success
 else
   test "$NATIVE_RESULT" = skipped
 fi

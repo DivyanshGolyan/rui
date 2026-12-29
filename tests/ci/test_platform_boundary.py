@@ -159,23 +159,6 @@ class PlatformBoundaryTest(unittest.TestCase):
         self.assertEqual(python_sites('import subprocess\ntext = "ps"\n# /proc/123\n'), 0)
         self.assertEqual(python_sites('import fcntl\nx.flock(fd, 1)\n'), 0)
 
-    def test_upgrade_lifecycle_paths_select_mac(self):
-        paths = ["build.zig", "docs/contracts/store.md", "docs/host.md",
-                 "src/HostLifecycle.zig", "src/cli.zig", "src/client.zig",
-                 "src/host_coordinator.zig", "src/host_restart_all.zig", "src/host_start.zig",
-                 "src/serve_grammar.zig", "src/upgrade.zig", "src/upgrade_process.zig",
-                 "tests/ci/host_settings_locality.py", "tests/ci/prepush.py",
-                 "tests/ci/test_host_settings_locality.py", "tests/ci/test_prepush.py",
-                 "tests/ci/test_previous_release_upgrade.py", "tests/ci/test_upgrade_fixture.py",
-                 "tests/integration/host_launch_integration.py",
-                 "tests/integration/previous_release_upgrade.py", "tests/integration/upgrade_integration.py"]
-        self.assertTrue(select(paths, "review", AVAILABLE)["mac_required"])
-        self.assertTrue(select(["src/cli.zig"], "review", AVAILABLE)["mac_required"])
-        for path in ("src/HostLifecycle.zig", "src/host_coordinator.zig",
-                     "src/host_restart_all.zig", "src/host_start.zig", "src/host_identity.zig", "src/upgrade.zig",
-                     "src/upgrade_process.zig"):
-            self.assertTrue(select([path], "review", AVAILABLE)["mac_required"], path)
-
     def test_python_scan_ignores_comments_strings_and_attributes(self):
         self.assertEqual(python_sites('if sys.platform == "darwin":\n    pass\n'), 1)
         self.assertEqual(python_sites('name = platform.system()\nos.uname()\n'), 2)
@@ -395,20 +378,11 @@ class PlatformBoundaryTest(unittest.TestCase):
                      "build.zig", "build.zig.zon", ".github/actions/setup/action.yml", "tests/ci/qualification.py"):
             self.assertFalse(mac_path(path), path)
 
-    def test_selection_requires_mac_for_review_of_mac_specific_paths(self):
-        self.assertTrue(select(["src/os/socket.zig"], "review", AVAILABLE)["mac_required"])
-        self.assertTrue(select(["README.md", "src/host_launch.c"], "review", AVAILABLE)["mac_required"])
-        self.assertTrue(select(["tests/integration/terminal_restoration_cases.py"], "review", AVAILABLE)["mac_required"])
-        self.assertFalse(select(["src/turn_policy.zig"], "review", AVAILABLE)["mac_required"])
-        self.assertTrue(select(["tests/integration/terminal_leader.py"], "review", AVAILABLE)["mac_required"])
-        self.assertFalse(select(["src/os/socket.zig"], "development", AVAILABLE)["mac_required"])
-
     def test_ci_producer_darwin_policy_requires_native_in_promotion_not_on_prs(self):
         from ci_plan import plan
         from docs_only import ChangeKind
 
         selected = select(["tests/ci/build_artifact.py"], "review", AVAILABLE)
-        self.assertTrue(selected["mac_required"])
         self.assertTrue({"check-full", "admission-debug-integration", "test-full"}
                         <= set(selected["native_targets"]))
         ready = plan(selected, event_name="pull_request", draft=False,
@@ -423,13 +397,11 @@ class PlatformBoundaryTest(unittest.TestCase):
                      promotion=False, change_kind=ChangeKind.NORMAL).outputs
         self.assertFalse(draft["native"])
         self.assertEqual(draft["native_targets"], [])
-        self.assertFalse(select(["tests/ci/build_artifact.py"], "development", AVAILABLE)["mac_required"])
 
     def test_client_process_observation_keeps_native_mac_upgrade_in_promotion(self):
         from ci_plan import plan
         from docs_only import ChangeKind
         selection = select(["src/client.zig"], "review", AVAILABLE)
-        self.assertTrue(selection["mac_required"])
         ready = plan(selection, event_name="pull_request", draft=False,
                      promotion=False, change_kind=ChangeKind.NORMAL)
         self.assertFalse(ready.outputs["native"])

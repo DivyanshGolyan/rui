@@ -19,13 +19,11 @@ class Plan:
 
 
 def plan(selection: dict, *, event_name: str, draft: bool, promotion: bool,
-         change_kind: ChangeKind, compile_only: bool = False, linux_targets=_UNSET, native_targets=_UNSET,
+         change_kind: ChangeKind, linux_targets=_UNSET, native_targets=_UNSET,
          full_selection: bool = False, carried=()) -> Plan:
-    if promotion and compile_only:
-        raise ValueError('A promotion runs its suites; a compile-only build runs none')
     p = dict(selection)
     kind = change_kind if event_name == 'pull_request' else ChangeKind.NORMAL
-    if any(p[key] for key in ('targets', 'native_targets', 'native_required', 'mac_required', 'upgrade_required',
+    if any(p[key] for key in ('targets', 'native_targets', 'native_required',
                               'server_targets', 'cache_execution_checks', 'typecheck_macos', 'linux_memory_checks',
                               'manual_checks')) or p.get('unit_compile_required', False):
         kind = ChangeKind.NORMAL
@@ -36,7 +34,7 @@ def plan(selection: dict, *, event_name: str, draft: bool, promotion: bool,
         p['policy_skips'] = []
     ready_pr = event_name == 'pull_request' and not draft_run
     compile_instead = p.get('compile_instead', []) if ready_pr else []
-    focused_diagnostic = event_name == 'workflow_dispatch' and not (full_selection or promotion or compile_only)
+    focused_diagnostic = event_name == 'workflow_dispatch' and not (full_selection or promotion)
     quarantine = ('promotion' if promotion
                   else 'admission' if p['retry'] else 'off')
     if draft_run or kind == ChangeKind.DOCUMENTATION:
@@ -48,15 +46,6 @@ def plan(selection: dict, *, event_name: str, draft: bool, promotion: bool,
         p['linux_memory_checks'] = False
         p['retry'] = False
         quarantine = 'off' if draft_run else quarantine
-    elif compile_only:
-        p['targets'] = ['check', 'test-logic']
-        p['native_targets'] = []
-        p['server_targets'] = []
-        p['cache_execution_checks'] = False
-        p['typecheck_macos'] = True
-        p['linux_memory_checks'] = False
-        p['retry'] = False
-        quarantine = 'off'
     elif promotion:
         core = set(PROMOTION_CORE_TARGETS)
         p['targets'] = sorted(normalize(set(p['targets']) | core) | PROMOTION_EXTRA_TARGETS)
@@ -84,7 +73,7 @@ def plan(selection: dict, *, event_name: str, draft: bool, promotion: bool,
     for field, targets in (('targets', linux_targets), ('native_targets', native_targets)):
         if targets is _UNSET:
             continue
-        if event_name != 'workflow_dispatch' or promotion or compile_only:
+        if event_name != 'workflow_dispatch' or promotion:
             raise ValueError('Diagnostic targets require a manual acceptance run')
         if (not isinstance(targets, list) or not targets
                 or any(not isinstance(target, str) or not re.fullmatch(r'[a-z][a-z0-9-]*', target)
@@ -141,6 +130,5 @@ def plan(selection: dict, *, event_name: str, draft: bool, promotion: bool,
         typecheck_macos=p['typecheck_macos'],
         policy_skips=p['policy_skips'],
         loadgen=p.get('loadgen', False),
-        compile_only=compile_only,
     )
     return Plan(outputs, p)
