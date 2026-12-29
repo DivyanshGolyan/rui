@@ -249,7 +249,6 @@ const RefreshReport = struct {
 
 pub const ModelRefreshingSlot = struct {
     claim_ticket: ?store_module.Ticket = null,
-    claim_saving: bool = false,
     owner: struct {
         token: execution.CustodyToken,
         binding: store_module.AttemptBinding,
