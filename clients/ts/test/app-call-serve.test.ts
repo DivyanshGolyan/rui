@@ -278,6 +278,42 @@ test("a line that ended before serve saw it open is reopened", async () => {
 
 const firstCall = { handle: "h1", session: "abc123", action: "1", name: "alpha" };
 
+for (const code of ["line_closed", "InvalidToolName"]) {
+	test(`a claim refusal before the socket closes ${code === "line_closed" ? "reopens the line" : "stops an invalid declaration"} (${code})`, async (t) => {
+		const refusal = new RuiRequestError("invocation_error", code);
+		const host = scripted({
+			calls: [firstCall],
+			claim: ({ line }) => line === "7" ? Promise.reject(refusal) : undefined,
+		});
+		const tools = code === "line_closed" ? [alpha] : [alpha, { ...beta, name: "bad.name" }];
+		const server = serveAppTools(host.link, firstCall.session, tools);
+		t.after(() => server.close());
+		let failure: unknown;
+		const done = server.done.catch((error: unknown) => { failure = error; });
+		await settle();
+		host.hello(7);
+		await until(() => failure !== undefined || host.opens() === 2);
+		if (code === "InvalidToolName") {
+			assert.equal(failure, refusal);
+			assert.equal(host.opens(), 1);
+			assert.equal(host.requests.length, 1);
+			assert.ok(host.isClosed());
+			return;
+		}
+		assert.ifError(failure);
+		host.hello(8);
+		await settle();
+		const claims = host.requests.filter((request) => request.kind === "app_call_claim");
+		assert.deepEqual(claims.map(({ line, claim }) => [line, claim]), [["7", "1"], ["8", "2"], ["8", "3"]]);
+		const results = host.requests.filter((request) => request.kind === "app_call_result");
+		assert.deepEqual(results.map((request) => request.value), ["alpha got hi"]);
+		server.close();
+		await done;
+		assert.ifError(failure);
+		assert.ok(host.isClosed());
+	});
+}
+
 test("a pre-aborted server opens no line and starts no tool", async (t) => {
 	const host = scripted({ calls: [firstCall] });
 	const server = serveAppTools(host.link, firstCall.session, [alpha], { signal: AbortSignal.abort() });

@@ -127,6 +127,7 @@ export function serveAppTools(link: ServeLink, lane: string, tools: readonly App
 
 	const serveLine = async () => {
 		const departed = new AbortController();
+		const lineClosed = () => departed.abort(new Error("the app's line closed"));
 		const signal = AbortSignal.any([stopping, departed.signal]);
 		const runningCalls = new Map<string, { session: string; controller: AbortController; status: ReturnType<typeof singleFlight> }>();
 		let token: string | undefined;
@@ -220,7 +221,10 @@ export function serveAppTools(link: ServeLink, lane: string, tools: readonly App
 				} catch (error) {
 					if (signal.aborted) return;
 					if (error instanceof RuiStoreFailedError) throw error;
-					if (error instanceof RuiRequestError && !transientRefusal(error)) throw error;
+					if (error instanceof RuiRequestError) {
+						if (error.type === "invocation_error" && error.code === "line_closed") return lineClosed();
+						if (!transientRefusal(error)) throw error;
+					}
 					await pause(wait, signal);
 					wait = Math.min(wait * 2, MAX_RETRY_MS);
 					continue;
@@ -250,9 +254,7 @@ export function serveAppTools(link: ServeLink, lane: string, tools: readonly App
 					}
 					if (line) claimer.kick();
 				},
-				closed() {
-					departed.abort(new Error("the app's line closed"));
-				},
+				closed: lineClosed,
 			}, stopping);
 		} catch {
 			departed.abort();
