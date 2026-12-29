@@ -131,6 +131,17 @@ test "an event stream delivers the subscription acknowledgement and tool change 
     }
 }
 
+test "a tool change with a result drops the HTTP subscription stream" {
+    const mixed = "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\",\"result\":{}," ++
+        "\"params\":{\"_meta\":{\"io.modelcontextprotocol/subscriptionId\":1}}}\n\n";
+    const chunk = std.fmt.comptimePrint("{x}\r\n{s}\r\n", .{ mixed.len, mixed });
+    try expectEvents("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n" ++ held ++ chunk, &.{
+        .{ .acknowledged = .{ .subscription = 1, .tools = true } },
+        .{ .tools_changed = null },
+        .dropped,
+    });
+}
+
 test "only a 200 response with the full event stream media type can acknowledge a subscription" {
     const ended = held ++ "0\r\n\r\n";
     try expectEvents("HTTP/1.1 200 OK\r\n" ++ ended, &.{.dropped});

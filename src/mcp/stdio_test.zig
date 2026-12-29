@@ -144,6 +144,18 @@ test "MCP stdio multiplexes calls and subscription notifications by their wire I
     try testing.expect(!connection.hasTickets());
 }
 
+test "a tool change with an error retires the stdio connection" {
+    const connection = try begin(probe_script ++
+        \\IFS= read -r listen || exit 13
+        \\printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/tools/list_changed","error":{"code":-1,"message":"failed"},"params":{"_meta":{"io.modelcontextprotocol/subscriptionId":2}}}'
+    , null, 1);
+    defer connection.deinit();
+    try ready(connection);
+    const subscription = try connection.queue(.subscribe_tools);
+    try expectLoss(connection, subscription, .possibly_sent, .invalid_frame);
+    try testing.expectEqualDeep(Connection.State{ .closed = .invalid_frame }, connection.state());
+}
+
 fn waitReaped(connection: *Connection, now_ms: u64) !void {
     const watchdog = std.Io.Clock.awake.now(testing.io).addDuration(.fromSeconds(10));
     while (!connection.isReaped()) {
