@@ -2699,13 +2699,12 @@ exec /bin/sh {shlex.quote(str(original))} "$@"
 class PolicySelfCheckTableTest(unittest.TestCase):
     def test_source_edits_keep_both_live_plan_checks_and_skip_other_prepush_tests(self):
         import policy_suite
-        import test_prepush
 
-        tests = unittest.TestLoader().loadTestsFromModule(test_prepush)
         for path in ("src/find_tools_tests.zig", "src/read_transcript.zig", "src/unnamed_probe.zig"):
-            with self.subTest(path=path), patch.object(unittest.TestLoader, "discover", return_value=tests):
+            with self.subTest(path=path):
                 skips = select([path], "review", AVAILABLE)["policy_skips"]
-                self.assertEqual({test.id() for test in policy_suite.suite(skips)}, {
+                selected = {test.id() for test in policy_suite.suite(skips) if test.id().startswith("test_prepush.")}
+                self.assertEqual(selected, {
                     "test_prepush.LivePlanTest.test_full_runs_a_live_need_only_through_its_own_root_and_skips_every_other",
                     "test_prepush.LivePlanTest.test_the_live_mysql_step_never_runs_a_whole_suite",
                 })
