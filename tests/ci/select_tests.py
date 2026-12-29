@@ -488,22 +488,22 @@ RULES = (
      ("codex-credential-integration", "codex-h2-integration", "transport-h2-integration"),
      "Platform boundary: the managed transport and credential store it serves on each OS"),
     (("src/descriptor*", "src/os/descriptor_limit.zig", "src/server*.zig", "src/platform.zig", "src/runtime_directory.zig", "src/cli.zig",
-            "tests/integration/descriptor*", "tests/integration/host_launch*", "src/product_defaults.zig",
-            "tests/integration/product_defaults.py"),
+      "tests/integration/descriptor*", "tests/integration/host_launch*", "src/product_defaults.zig",
+      "tests/integration/product_defaults.py"),
      ("test", "host-launch-integration", "descriptor-capacity-integration", "codex-h2-integration", "transport-h2-integration"),
      ("test", "host-launch-integration", "descriptor-capacity-integration", "codex-h2-integration", "transport-h2-integration"),
      "Startup capacity: every refusal boundary, managed transport and its companion oracle"),
     (("src/model_instructions.txt", "src/model_instructions/*.txt"),
      ("transport-h2-integration", "codex-h2-integration", "current-facts-integration",
-            "server-delivery-integration"),
+      "server-delivery-integration"),
      ("transport-h2-integration", "codex-h2-integration", "current-facts-integration",
-            "server-delivery-integration"),
+      "server-delivery-integration"),
      "Shared model context prose: fixture consumers"),
     (("src/server*.zig", "src/cli.zig", "src/cli_args.zig", *CLI_GRAMMAR, "src/client.zig", "src/caller_*.zig", "src/cli_value.zig",
-            "src/slash_commands.zig", "src/protocol_reply.zig", "src/ResponseTiming.zig", "src/preferences.zig", "src/preference_document.zig",
-            "src/defaults_report.zig",
-            "src/provider_selection.zig", "src/client_defaults.zig", "src/configure_input.zig", "src/new_session_selection.zig",
-            "src/preference_values.zig", "src/product_defaults.zig", "tests/integration/product_defaults.py"),
+      "src/slash_commands.zig", "src/protocol_reply.zig", "src/ResponseTiming.zig", "src/preferences.zig", "src/preference_document.zig",
+      "src/defaults_report.zig",
+      "src/provider_selection.zig", "src/client_defaults.zig", "src/configure_input.zig", "src/new_session_selection.zig",
+      "src/preference_values.zig", "src/product_defaults.zig", "tests/integration/product_defaults.py"),
      ("admission-debug-integration",), ("admission-debug-integration",),
      "Admission, capture and CLI selection: the complete Debug recovery matrix"),
     (("src/store.zig", "src/store/*", "!src/store/wire/*"), ("dispatch-debug-integration",), ("dispatch-debug-integration",),
@@ -525,7 +525,7 @@ RULES = (
      ("check-full", "admission-debug-integration", "test-full"),
      "Build, dependency or bootstrap inputs"),
     (("build.zig", "build.zig.zon", "install.sh", "src/fetch_dependencies.sh", "src/build_transport*.sh", ".agents/setup",
-            ".github/actions/setup/action.yml"),
+      ".github/actions/setup/action.yml"),
      ("transport-h2-integration", "codex-h2-integration"),
      ("transport-h2-integration", "codex-h2-integration"), "Transport build and managed TLS/H2 bootstrap"),
     (("release/publish.sh",), ("host-status-integration",), ("host-status-integration",),
@@ -557,7 +557,7 @@ LIVE_RULES = (
      "The settings-document Host opens a live MySQL Store on Linux; macOS skips the live server",
      frozenset({"settings-integration", "check", "check-full"})),
     (("src/store/wire/mysql.zig", "src/store/wire/mysql_connection.zig", "src/store/wire/tls.zig", "tests/integration/mysql_wire*",
-            "tests/integration/mysql_server.py", "build.zig"),
+      "tests/integration/mysql_server.py", "build.zig"),
      ("test-logic", "mysql-wire-integration"), ("test-logic",),
      "MySQL wire client: replayed exchanges and a real MySQL 8.4 server (Docker, Linux only)",
      frozenset({"mysql-wire-integration"})),
@@ -718,8 +718,8 @@ POLICY = (
     Policy((*RELEASE_INPUTS, *HOST_FIXTURE_INPUTS, "src/platform.zig", "src/store_path.zig",
             "tests/integration/installer_integration.py"), ci=("test_installer_boundary",)),
     Policy(HOST_FIXTURE_INPUTS, ci=(
-        "test_case_deadline", "test_policy_suite", "test_prepush", "test_prepush_red",
-        "test_stop_at_first_failure")),
+        "test_case_deadline", "test_policy_suite", "test_prepush.PrepushTest", "test_prepush.LivePlanTest",
+        "test_prepush_red", "test_stop_at_first_failure")),
     Policy((*HOST_FIXTURE_INPUTS, "tests/integration/check.sh", "src/unit_test_partition.zig"), ci=(
         "test_store_shards.LauncherTest", "test_unit_reach")),
     Policy((*HOST_FIXTURE_INPUTS, ".agents/*", "tests/integration/requirements.txt"), ci=(
@@ -761,15 +761,14 @@ POLICY = (
         "test_store_engine_boundary", "test_store_conformance")),
     Policy(("tests/ci/caller_errors.py", "tests/ci/import_architecture.py"), local=(
         "test_store_engine_boundary",)),
-    Policy(STORE_FORMAT_SOURCES, local=(
+    Policy(STORE_FORMAT_SOURCES, ci=("test_store_engine_boundary",), local=(
         "test_store_engine_boundary.FormatWriteTest.test_format_writers_match_the_shrink_only_ratchet",)),
     Policy(SRC_ZIG, local=(
         "test_provider_locality", "test_content_owner", "test_key_reads", "test_display_locality",
         "test_store_engine_boundary.BaselineReferenceTest.test_baseline_references_match_the_shrink_only_ratchet",
         "test_host_start_locality", "test_harness_contracts.TemporaryDirectoryTest")),
     Policy(("src/*.zig", "build.zig", "build/*.zig", "tests/ci/build_files.py", "tests/ci/select_tests.py"), local=(
-        "test_prepush.PrepushTest.test_full_runs_a_live_need_only_through_its_own_root_and_skips_every_other",
-        "test_selection.GraphSelectionTest")),
+        "test_prepush.LivePlanTest", "test_selection.GraphSelectionTest")),
     Policy(("tests/ci/*.py",), local=(
         "test_selection.SelectionTest.test_ci_test_methods_cannot_silently_replace_another_check",)),
     Policy(("tests/ci/*.py", "tests/integration/*.py", ".claude/skills/verify-rui/scripts/verify-rui"), local=(
@@ -798,10 +797,7 @@ POLICY = (
 
 
 def policy_inputs(unit):
-    return tuple(path for rule in POLICY
-                 if unit in rule.ci or any(name == unit or name.startswith(unit + ".") or unit.startswith(name + ".")
-                                           for name in rule.local)
-                 for path in rule.inputs)
+    return tuple(path for rule in POLICY if unit in rule.ci or unit in rule.local for path in rule.inputs)
 
 
 POLICY_SELF_CHECKS = {unit: policy_inputs(unit) for rule in POLICY for unit in rule.ci}

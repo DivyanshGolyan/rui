@@ -38,7 +38,8 @@ AVAILABLE = set(build_files.steps())
 FIXTURE_TREE_UNITS = frozenset({
     "caller_errors.TrustedPending", "deep_modules_allowance", "docs_only", "flake_sources.FlakeSourcesTest",
     "pr_shape", "selection.AssertedTextSelectionTest", "selection.BinarySourceSelectionTest", "admission",
-    "agent_hooks", "release.PlanTest", "case_deadline", "prepush", "prepush_red", "unit_reach",
+    "agent_hooks", "release.PlanTest", "case_deadline", "prepush.PrepushTest", "prepush.LivePlanTest",
+    "prepush_red", "unit_reach",
     "control_fixture", "stop_at_first_failure", "verify_rui",
 })
 ALWAYS_RUN_CLASSES = (
@@ -1370,8 +1371,8 @@ class SelectionTest(unittest.TestCase):
         store = "store_engine_boundary"
         for paths, run in (
                 (["src/unnamed_probe.zig", "tests/integration/unnamed_probe.py", "docs/unnamed_probe.md"],
-                 {"client_locality", "prepush", store}),
-                (["src/store/unnamed_probe.zig"], {"client_locality", "prepush", store}),
+                 {"client_locality", "prepush.LivePlanTest", store}),
+                (["src/store/unnamed_probe.zig"], {"client_locality", "prepush.LivePlanTest", store}),
                 (["src/ui/unnamed_probe.sql"], {store}),
                 (["src/ui/unnamed_probe.txt"], set()),
                 (["docs/unnamed_probe.md"], set()),
