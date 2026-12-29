@@ -9,8 +9,12 @@ export function record(value: unknown): Record<string, unknown> {
 	return value as Record<string, unknown>;
 }
 
+export function isDecimal(value: unknown): value is string {
+	return typeof value === "string" && /^(0|[1-9][0-9]{0,19})$/u.test(value) &&
+		(value.length < 20 || value <= "18446744073709551615");
+}
+
 export function decimal(value: unknown): string {
-	if (typeof value !== "string" || !/^(0|[1-9][0-9]{0,19})$/u.test(value) ||
-		(value.length === 20 && value > "18446744073709551615")) invalid();
+	if (!isDecimal(value)) invalid();
 	return value;
 }

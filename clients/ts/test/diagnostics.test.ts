@@ -1,5 +1,3 @@
-import { DECODER_CAUSES, DECODER_REASONS } from "../src/turn-endings.ts";
-import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { RuiRequestError, Session, type DiagnosticSelector } from "../src/index.ts";
@@ -17,10 +15,10 @@ const evidence = { primary: answer, renewal: { ...answer, cause: { kind: "creden
 const row = { owner: "model", id: operation, occurrence: "1", observed_at: "1700000000", retry_due_ms: null, claimed: true, settled: true, evidence, decoder_reason: null };
 const page = { version: WIRE_VERSION, type: "diagnostics", rows: [row], next: null };
 
-function sessionFor(value: unknown) {
+function sessionFor(value: unknown, occurrence = "1") {
 	return new Session({ exchange: async (path, build) => {
 		assert.equal(path, "/v1/diagnostics");
-		assert.deepEqual(JSON.parse(build("/store")), { version: WIRE_VERSION, kind: "diagnostics", store: "/store", session: "k7m2qx", owner: "model", id: operation, occurrence: "1" });
+		assert.deepEqual(JSON.parse(build("/store")), { version: WIRE_VERSION, kind: "diagnostics", store: "/store", session: "k7m2qx", owner: "model", id: operation, occurrence });
 		return Buffer.from(JSON.stringify(value));
 	} }, "k7m2qx");
 }
@@ -30,75 +28,67 @@ test("diagnostics preserve decimal identity and distinct exchange effects and st
 	assert.deepEqual(await session.diagnostics(selector), page);
 });
 
-test("diagnostics preserve why a saved connection prevented a model request", async () => {
-	for (const detail of ["incompatible_connection", "model_not_allowed"]) {
-		const primary = { ...answer, cause: { kind: "codec", detail, http: null }, effect: "excluded" };
-		const failed = { ...row, claimed: false, evidence: { ...evidence, primary, renewal: null } };
-		const expected = { ...page, rows: [failed] };
-		assert.deepEqual(await sessionFor(expected).diagnostics(selector), expected);
-	}
-});
-
-const rejected = {
-	...row, claimed: false, decoder_reason: "IncompleteProviderOutput",
-	evidence: { ...evidence, renewal: null, primary: { ...answer, cause: { kind: "provider", detail: "malformed_output", http: null }, status: "200" } },
+const annotated = {
+	...row, occurrence: "5", decoder_reason: "IncompleteProviderOutput",
+	evidence: { ...evidence, primary: { ...answer, cause: { kind: "tool", detail: "sandbox", http: null }, status: "200", effect: "excluded" } },
 };
 
-test("diagnostics validate every generated decoder cause", async () => {
-	assert.equal(DECODER_CAUSES.UnsupportedNormalizedLayout, "malformed_output");
-	assert.equal(DECODER_CAUSES.UnsupportedOutputSchema, "unsupported_output");
-	for (const decoder_reason of DECODER_REASONS) {
-		const primary = rejected.evidence.primary;
-		for (const detail of ["malformed_output", "unsupported_output"]) {
-			const candidate = { ...rejected, decoder_reason, evidence: { ...rejected.evidence, primary: { ...primary, cause: { ...primary.cause, detail } } } };
-			const result = sessionFor({ ...page, rows: [candidate] }).diagnostics(selector);
-			if (detail === DECODER_CAUSES[decoder_reason]) assert.deepEqual((await result).rows, [candidate]);
-			else await assert.rejects(result, RuiRequestError);
-		}
-	}
+test("diagnostics pass through wire facts without inferring how the Host classified them", async () => {
+	const expected = { ...page, rows: [annotated] };
+	assert.deepEqual(await sessionFor(expected, "5").diagnostics({ ...selector, attempt: "5" }), expected);
 });
 
-test("only a final model reply with matching evidence can carry a decoder reason", async () => {
-	const result = await sessionFor({ ...page, rows: [{ ...rejected, raw: "sentinel" }] }).diagnostics(selector);
-	assert.deepEqual(result.rows, [rejected]);
-	for (const patch of [
-		{ decoder_reason: "secret" }, { decoder_reason: "UnsupportedItemType" }, { claimed: true }, { evidence: null },
-		{ retry_due_ms: "5" }, { evidence }, { evidence: { ...rejected.evidence, primary: { ...rejected.evidence.primary, status: "500" } } },
-	]) await assert.rejects(sessionFor({ ...page, rows: [{ ...rejected, ...patch }] }).diagnostics(selector), RuiRequestError);
-});
-
-test("diagnostics reject a wrong subject, contradictory delivery and arbitrary cause text", async () => {
+test("diagnostics reject malformed required data and wrong lookup subjects", async () => {
 	for (const invalid of [
-		{ ...row, id: "42" },
-		{ ...row, observed_at: "9223372036854775808" },
-		{ ...row, retry_due_ms: "9223372036854775808" },
-		{ ...row, evidence: { ...evidence, primary: { ...answer, effect: "excluded" } } },
-		{ ...row, evidence: { ...evidence, primary: { ...answer, cause: { kind: "credential", detail: "sentinel", http: null } } } },
-	]) await assert.rejects(sessionFor({ ...page, rows: [invalid] }).diagnostics(selector), RuiRequestError);
+		{ ...row, id: "42" }, { ...row, observed_at: "18446744073709551616" }, { ...row, claimed: null },
+		{ ...row, decoder_reason: undefined }, { ...row, evidence: { ...evidence, primary: null } },
+	]) await assert.rejects(sessionFor({ ...page, rows: [invalid] }).diagnostics(selector), { code: "invalid_response" });
 });
 
-test("Activity keeps only safe local terminal evidence for the matching operation", async () => {
-	const timer = { action_id: "9", ordinal: "1", settings_revision: "2" };
-	const ending = { operation, session: "k7m2qx", ending: "failed", chatgpt: true, timer_source: timer, diagnostic: row };
-	async function read(value: unknown) {
-		const items = [{ value, at: "1", position: "1", ordinal: "0" }];
-		const work = { actions: { stop: false, interrupt: null, decide: null } };
-		const session = new Session({ exchange: async () => Buffer.from(JSON.stringify({ delta: "full", items, work, more: false })) }, "k7m2qx");
-		for await (const entry of session.listActivity()) return entry;
-		throw new Error("Missing entry");
+const timer = { action_id: "9", ordinal: "1", settings_revision: "2" };
+const ending = { operation, session: "k7m2qx", ending: "failed", chatgpt: true, timer_source: timer, diagnostic: row };
+
+async function activity(...values: unknown[]) {
+	const items = values.map((value, index) => ({ value, at: "1", position: String(index + 1), ordinal: "0" }));
+	const work = { actions: { stop: false, interrupt: null, decide: null } };
+	const session = new Session({ exchange: async () => Buffer.from(JSON.stringify({ delta: "full", items, work, more: false })) }, "k7m2qx");
+	const entries = [];
+	for await (const entry of session.listActivity()) entries.push(entry);
+	return entries;
+}
+
+test("diagnostic details allow 32 UTF-8 bytes on explicit reads and in Activity", async () => {
+	function withDetail(detail: string) {
+		const primary = { ...answer, cause: { kind: "tool", detail, http: null } };
+		return { ...row, evidence: { ...evidence, primary } };
 	}
-	const entry = await read({ turn_ended: { ...ending, timer_source: { ...timer, extra: "sentinel" }, diagnostic: { ...row, raw: "sentinel" } } });
-	assert.equal(entry.kind, "turn_ended");
-	assert.deepEqual(entry.diagnostic, row);
-	assert.deepEqual(entry.timerSource, timer);
-	const failed = await read({ turn_ended: { ...ending, diagnostic: rejected } });
-	assert.equal(failed.kind, "turn_ended");
-	assert.deepEqual(failed.diagnostic, rejected);
-	await assert.rejects(read({ turn_ended: { ...ending, diagnostic: { ...rejected, decoder_reason: "sentinel" } } }), RuiRequestError);
-	for (const patch of [{ session: "d8mv7p" }, { operation: "3" }, { ending: "done" }, { timer_source: { ...timer, ordinal: "0" } }, { diagnostic: { ...row, settled: false } }]) {
-		await assert.rejects(read({ turn_ended: { ...ending, ...patch } }), RuiRequestError);
+	const limit = "é".repeat(16);
+	const accepted = withDetail(limit);
+	const oversized = withDetail(limit + "x");
+	const expected = { ...page, rows: [accepted] };
+	assert.deepEqual(await sessionFor(expected).diagnostics(selector), expected);
+	await assert.rejects(sessionFor({ ...page, rows: [oversized] }).diagnostics(selector), { code: "invalid_response" });
+	const entries = await activity({ tool_result: { diagnostic: accepted } }, { tool_result: { diagnostic: oversized } });
+	assert.deepEqual(entries.map(entry => "diagnostic" in entry && entry.diagnostic), [accepted, null]);
+});
+
+test("Activity keeps later entries when an optional diagnostic is malformed", async () => {
+	const entries = await activity(
+		{ tool_result: { diagnostic: { ...annotated, owner: "attempted" } } },
+		{ turn_ended: { ...ending, diagnostic: { ...row, decoder_reason: "sentinel" } } },
+		{ tool_result: { diagnostic: { ...row, evidence: false } } },
+		{ turn_ended: { ...ending, timer_source: { ...timer, extra: "sentinel" }, diagnostic: { ...annotated, raw: "sentinel" } } },
+	);
+	assert.deepEqual(entries.map(entry => "diagnostic" in entry && entry.diagnostic), [{ ...annotated, owner: "attempted" }, null, null, annotated]);
+	const last = entries.at(-1);
+	assert.equal(last?.kind, "turn_ended");
+	assert.deepEqual(last.timerSource, timer);
+});
+
+test("Activity rejects malformed Turn fields independently of diagnostics", async () => {
+	for (const patch of [{ session: "d8mv7p" }, { chatgpt: null }, { timer_source: { ...timer, ordinal: "0" } }]) {
+		await assert.rejects(activity({ turn_ended: { ...ending, diagnostic: null, ...patch } }), { code: "invalid_response" });
 	}
-	await assert.rejects(read({ tool_result: { diagnostic: row } }), RuiRequestError);
 });
 
 test("diagnostic lists are Session scoped and forward cancellation", async () => {
@@ -110,19 +100,20 @@ test("diagnostic lists are Session scoped and forward cancellation", async () =>
 		return Buffer.from(JSON.stringify(page));
 	} }, "k7m2qx");
 	assert.deepEqual(await session.diagnostics({ kind: "list" }, { signal }), page);
-	await assert.rejects(session.diagnostics({ kind: "list", cursor: "foreign" }, { signal }), TypeError);
 });
 
-test("diagnostic continuation rejects repeated pages and Session replacement", async () => {
-	const prefix = createHash("sha256").update("/store").digest("hex").slice(0, 32) + ".k7m2qx.";
-	const cursor = prefix + "1.model.7.1";
-	for (const next of [cursor, prefix + "1.model.6.1", prefix + "2.model.8.1"]) {
-		const session = new Session({ exchange: async (_path, build) => {
+test("diagnostic lists forward opaque cursors up to 128 UTF-8 bytes in both directions", async () => {
+	const cursor = "é".repeat(64);
+	const next = "ø".repeat(64);
+	function listing(token: string) {
+		return new Session({ exchange: async (_path, build) => {
 			assert.equal(JSON.parse(build("/store")).cursor, cursor);
-			return Buffer.from(JSON.stringify({ ...page, rows: [], next }));
+			return Buffer.from(JSON.stringify({ ...page, next: token }));
 		} }, "k7m2qx");
-		await assert.rejects(session.diagnostics({ kind: "list", cursor }), RuiRequestError);
 	}
+	assert.equal((await listing(next).diagnostics({ kind: "list", cursor })).next, next);
+	await assert.rejects(listing(next).diagnostics({ kind: "list", cursor: cursor + "x" }), TypeError);
+	await assert.rejects(listing(next + "x").diagnostics({ kind: "list", cursor }), { code: "invalid_response" });
 });
 
 test("diagnostics refuse untrusted errors without losing Store fences or busy responses", async t => {
@@ -167,15 +158,5 @@ test("diagnostics refuse untrusted errors without losing Store fences or busy re
 			assert.ok(!error.message.includes("private-sentinel"));
 			return true;
 		});
-	}
-});
-
-test("a final model attempt cannot claim another exchange or schedule another retry", async () => {
-	for (const value of [{ ...row, occurrence: "4" }, { ...row, occurrence: "4", claimed: false, retry_due_ms: "2" }]) {
-		const session = new Session({ exchange: async (_path, build) => {
-			build("/store");
-			return Buffer.from(JSON.stringify({ ...page, rows: [value] }));
-		} }, "k7m2qx");
-		await assert.rejects(session.diagnostics(), RuiRequestError);
 	}
 });
