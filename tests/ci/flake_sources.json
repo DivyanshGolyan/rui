@@ -224,7 +224,7 @@
   "tests/integration/dispatch_integration.py": {
     "fixed_sleep": {
       "main": [
-        8,
+        6,
         "settle sleeps before asserting no further provider request or result"
       ]
     },

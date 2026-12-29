@@ -32,22 +32,61 @@ from model_fixture import (
 from model_fixture import dispose_dispatch, stop_endpoint
 
 
-def seed_future_retries(store, sessions):
-    database = sqlite3.connect(store / "rui.sqlite3")
-    try:
-        database.execute("PRAGMA foreign_keys=OFF")
-        inserted = database.executemany(
-            "INSERT INTO model_call(operation_id,turn_id,session_ref,settings_revision,input_cutoff,"
-            "admission_position,attempt_ordinal,retry_due_at_ms,retry_scheduled_at,output_reservation,tool_set_id,context_window) "
-            "SELECT ?,?,s.session_ref,s.revision,1,1,1,9223372036854775807,1,0,"
-            "coalesce(head.loaded_tool_set_id,head.tool_set_id),? FROM session s JOIN session_revision head "
-            "ON head.session_ref=s.session_ref AND head.revision=s.revision WHERE s.session_ref=?",
-            [(index, index, DEFAULTS.unlisted_context_window, session) for index, session in enumerate(sessions, 1)],
+def start_retry_message(state, store, name, text=None):
+    key = f"{name}-message"
+    receipt = command(
+        "session", "start", "--store", store, "--workspace", fixture_workspace(),
+        "--connection", "codex", "--model", "gpt-6-sol", "--tools", "bash",
+        "--record", state / f"{key}.json", "--key", key, input=text or name,
+    )
+    assert receipt["answer"]["status"] == "accepted", receipt
+    return receipt["context"]["session"]
+
+
+def future_retries(store, sessions, attempt):
+    calls = {}
+    for row in command("session", "list", "--store", store, "--all")["sessions"]:
+        session = row["reference"]
+        work = row["work"]
+        retry = work["state"]
+        if session not in sessions or retry["kind"] != "retrying" or retry["attempt"] != str(attempt):
+            continue
+        assert work["turn"] and work["operation"], work
+        assert retry["cause"] == "provider_temporary_http_503", retry
+        due = int(retry["due_at_ms"])
+        assert due > int(time.time() * 1000), retry
+        calls[session] = (work["turn"], work["operation"], due)
+    return calls
+
+
+def seed_future_retries(state, store, names, processes, endpoints, *, final_retry=False):
+    attempt, waits = (3, "1,1,600000") if final_retry else (1, "600000,600000,600000")
+    failures = len(names) * attempt
+    endpoint = SuccessEndpoint([ResponseSpec(b"try later", {}, 503) for _ in range(failures)])
+    endpoints.append(endpoint)
+    endpoint.start()
+    host = start_host(store, f"http://127.0.0.1:{endpoint.server_port}/responses",
+                      "--test-retry-waits-ms", waits, call_ceiling=2)
+    processes.append(host)
+    sessions = {start_retry_message(state, store, name) for name in names}
+    assert len(sessions) == len(names), sessions
+    wait_for(lambda: len(endpoint.requests), "retryable provider failures", ready=lambda count: count == failures)
+    calls = wait_for(lambda: future_retries(store, sessions, attempt), "committed retry deadlines",
+                     ready=lambda pending: pending.keys() == sessions)
+    stop_host_cleanly(host)
+    processes.remove(host)
+    stop_endpoint(endpoint, endpoints)
+    return calls
+
+
+def make_retries_due(store, calls):
+    with sqlite3.connect(store / "rui.sqlite3") as database:
+        changed = database.executemany(
+            "UPDATE model_call SET retry_due_at_ms=1 WHERE session_ref=? AND turn_id=? "
+            "AND operation_id=? AND retry_due_at_ms=? AND resolution_code IS NULL",
+            [(session, *binding) for session, binding in calls.items()],
         )
-        assert inserted.rowcount == len(sessions), inserted.rowcount
-        database.commit()
-    finally:
-        database.close()
+        assert changed.rowcount == len(calls), changed.rowcount
 
 
 def report_retry_rows(store, endpoint, host, processes):
@@ -59,7 +98,7 @@ def report_retry_rows(store, endpoint, host, processes):
         for row in database.execute(
             "SELECT o.operation_id,o.session_ref,o.attempt_ordinal,o.retry_due_at_ms,o.resolution_code,o.attempt_at,"
             "t.operation_id=o.operation_id AS current,t.outcome_code FROM model_call o LEFT JOIN turn t ON t.turn_id=o.turn_id "
-            "WHERE o.resolution_code IS NULL AND (o.retry_due_at_ms IS NULL OR o.retry_due_at_ms<9000000000000000000)"
+            "WHERE o.resolution_code IS NULL"
         ):
             print(f"retry row: {row}", file=sys.stderr)
     finally:
@@ -4307,12 +4346,13 @@ def main(mode="all", correlation_case="all"):
         processes.remove(stale_host)
         stop_endpoint(stale_endpoint, endpoints)
 
+        backlog_initial_release = threading.Event()
         backlog_stall_release = threading.Event()
         backlog_retry_release = threading.Event()
-        releases.extend((backlog_retry_release.set, backlog_stall_release.set))
+        releases.extend((backlog_initial_release.set, backlog_retry_release.set, backlog_stall_release.set))
         backlog_endpoint = SuccessEndpoint(
             [
-                ResponseSpec(b"initial temporary failure", {}, 503),
+                (ResponseSpec(b"initial temporary failure", {}, 503), backlog_initial_release),
                 (ResponseSpec(b"stalled live request", {}, 422), backlog_stall_release),
                 (ResponseSpec(b"selected retry", {}, 422), backlog_retry_release),
             ]
@@ -4320,23 +4360,16 @@ def main(mode="all", correlation_case="all"):
         endpoints.append(backlog_endpoint)
         backlog_endpoint.start()
         backlog_store = state / "retry-age-backlog-store"
+        backlog_history = seed_future_retries(
+            state, backlog_store, [f"backlog-history-{i}" for i in range(100)], processes, endpoints,
+        )
         backlog_host = start_host(backlog_store, None)
         processes.append(backlog_host)
-        backlog_session = configure(state, backlog_store, "backlog-config", None, "gpt-6-sol")
-        message(
-            state,
-            backlog_store,
-            "backlog-message",
-            backlog_session,
-            "due-behind-future-history",
-        )
-        time.sleep(0.2)
+        start_retry_message(state, backlog_store, "backlog", "due-behind-future-history")
+        assert observe(backlog_store, "backlog-message")["state"] == "queued"
         assert backlog_endpoint.requests == []
-        backlog_history = [configure(state, backlog_store, f"backlog-history-{index}", None, "gpt-6-sol")
-                           for index in range(1, 101)]
-        stop_host(backlog_host)
+        stop_host_cleanly(backlog_host)
         processes.remove(backlog_host)
-        seed_future_retries(backlog_store, backlog_history)
         backlog_host = start_host(
             backlog_store,
             f"http://127.0.0.1:{backlog_endpoint.server_port}/responses",
@@ -4346,21 +4379,12 @@ def main(mode="all", correlation_case="all"):
         )
         processes.append(backlog_host)
         wait_for(lambda: len(backlog_endpoint.requests) == 1, "future-backlog initial Attempt")
-        backlog_stall_session = configure(
-            state,
-            backlog_store,
-            "backlog-stall-config",
-            None,
-            "gpt-6-sol",
-        )
-        message(
-            state,
-            backlog_store,
-            "backlog-stall-message",
-            backlog_stall_session,
-            "occupy-one-slot",
-        )
+        start_retry_message(state, backlog_store, "backlog-stall", "occupy-one-slot")
         wait_for(lambda: len(backlog_endpoint.requests) >= 2, "stalled live backlog request")
+        reopened = future_retries(backlog_store, backlog_history, 1)
+        assert len(reopened) == 100 and reopened == backlog_history, reopened
+        failure_released_at = time.monotonic()
+        backlog_initial_release.set()
         try:
             wait_for(
                 lambda: len(backlog_endpoint.requests) >= 3,
@@ -4370,10 +4394,8 @@ def main(mode="all", correlation_case="all"):
         except host_process.WaitTimeout:
             report_retry_rows(backlog_store, backlog_endpoint, backlog_host, processes)
             raise
-        discovery_upper_bound = (
-            backlog_endpoint.request_times[2] - backlog_endpoint.request_times[0] - 2.0
-        )
-        assert discovery_upper_bound < 2.0, discovery_upper_bound
+        discovery_upper_bound = backlog_endpoint.request_times[2] - failure_released_at - 2.0
+        assert 0 <= discovery_upper_bound < 2.0, discovery_upper_bound
         selected_request = json.loads(backlog_endpoint.requests[2])
         selected_user_text = next(
             content["text"]
@@ -4383,128 +4405,53 @@ def main(mode="all", correlation_case="all"):
             if content.get("type") == "input_text"
         )
         assert selected_user_text == "due-behind-future-history", selected_user_text
+        assert backlog_endpoint.requests[0] == backlog_endpoint.requests[2]
+        assert observe(backlog_store, "backlog-message")["binding"]["attempt"] == "2"
+        assert future_retries(backlog_store, backlog_history, 1) == backlog_history
+        assert len(backlog_endpoint.requests) == 3, len(backlog_endpoint.requests)
         backlog_retry_release.set()
         backlog_stall_release.set()
         stop_host(backlog_host)
         processes.remove(backlog_host)
         stop_endpoint(backlog_endpoint, endpoints)
 
+        recovery_store = state / "exhausted-control-store"
+        recovery_history = seed_future_retries(
+            state, recovery_store, [f"recovery-history-{i}" for i in range(100)] + ["recovery-sentinel"],
+            processes, endpoints, final_retry=True,
+        )
+        recovery_due = seed_future_retries(state, recovery_store, ["recovery-due"], processes, endpoints)
+        make_retries_due(recovery_store, recovery_history)
+        interrupted = FailureEndpoint()
+        interrupted.h2_max_concurrent_streams = len(recovery_history)
+        endpoints.append(interrupted)
+        releases.append(interrupted.release.set)
+        interrupted.start()
+        recovery_host = start_host(
+            recovery_store, f"http://127.0.0.1:{interrupted.server_port}/disconnect",
+            call_ceiling=len(recovery_history),
+        )
+        processes.append(recovery_host)
+        wait_for(lambda: len(interrupted.requests), "all final Attempts in flight",
+                 ready=lambda count: count == len(recovery_history))
+        assert future_retries(recovery_store, recovery_due, 1) == recovery_due
+        recovery_new_session = start_retry_message(state, recovery_store, "recovery-new")
+        assert observe(recovery_store, "recovery-new-message")["state"] == "queued"
+        crash_host(recovery_host, state, "exhausted-attempts")
+        processes.remove(recovery_host)
+        interrupted.release.set()
+        stop_endpoint(interrupted, endpoints)
+        make_retries_due(recovery_store, recovery_due)
+
         recovery_retry_release = threading.Event()
         recovery_new_release = threading.Event()
         releases.extend((recovery_retry_release.set, recovery_new_release.set))
-        recovery_endpoint = SuccessEndpoint(
-            [
-                ResponseSpec(b"retry later", {}, 503),
-                ResponseSpec(b"sentinel retry later", {}, 503),
-                (ResponseSpec(b"retried", {}, 422), recovery_retry_release),
-                (ResponseSpec(b"new work", {}, 422), recovery_new_release),
-            ]
-        )
+        recovery_endpoint = SuccessEndpoint([], responses_by_input={
+            "recovery-due": (ResponseSpec(b"retried", {}, 422), recovery_retry_release),
+            "recovery-new": (ResponseSpec(b"new work", {}, 422), recovery_new_release),
+        })
         endpoints.append(recovery_endpoint)
         recovery_endpoint.start()
-        recovery_store = state / "exhausted-control-store"
-        recovery_host = start_host(recovery_store, None)
-        processes.append(recovery_host)
-        recovery_history = [configure(state, recovery_store, f"recovery-history-{index}", None, "gpt-6-sol")
-                            for index in range(1, 101)]
-        stop_host(recovery_host)
-        processes.remove(recovery_host)
-        seed_future_retries(recovery_store, recovery_history)
-        recovery_host = start_host(
-            recovery_store,
-            f"http://127.0.0.1:{recovery_endpoint.server_port}/responses",
-            "--test-call-ceiling", "2",
-            "--test-retry-waits-ms",
-            "60000,60000,60000",
-        )
-        processes.append(recovery_host)
-        recovery_sessions = {}
-        for name in ("due", "sentinel"):
-            recovery_sessions[name] = configure(
-                state,
-                recovery_store,
-                f"recovery-{name}-config",
-                None,
-                "gpt-6-sol",
-            )
-            message(
-                state,
-                recovery_store,
-                f"recovery-{name}-message",
-                recovery_sessions[name],
-                f"recovery-{name}",
-            )
-        wait_for(lambda: len(recovery_endpoint.requests) == 2, "recovery setup Attempts")
-        wait_for(
-            lambda: command(
-                "session", "inspect",
-                "--store",
-                recovery_store,
-                "--session",
-                recovery_sessions["sentinel"],
-            )["execution"]["custody_occupied"]
-            == "0",
-            "recovery setup cleanup",
-        )
-        stop_host(recovery_host)
-        processes.remove(recovery_host)
-        recovery_host = start_host(recovery_store, None)
-        processes.append(recovery_host)
-        for session in recovery_history:
-            message(state, recovery_store, f"recovery-input-{session}", session, "recovery history")
-        recovery_new_session = configure(
-            state,
-            recovery_store,
-            "recovery-new-config",
-            None,
-            "gpt-6-sol",
-        )
-        message(
-            state,
-            recovery_store,
-            "recovery-new-message",
-            recovery_new_session,
-            "recovery-new",
-        )
-        time.sleep(0.2)
-        assert len(recovery_endpoint.requests) == 2
-        stop_host_cleanly(recovery_host)
-        processes.remove(recovery_host)
-        database = sqlite3.connect(recovery_store / "rui.sqlite3")
-        try:
-            database.execute("PRAGMA foreign_keys=OFF")
-            due_operation = database.execute(
-                "SELECT operation_id FROM model_call WHERE session_ref=?", (recovery_sessions["due"],)
-            ).fetchone()[0]
-            sentinel_operation = database.execute(
-                "SELECT operation_id FROM model_call WHERE session_ref=?", (recovery_sessions["sentinel"],)
-            ).fetchone()[0]
-            database.execute(
-                "UPDATE model_call SET attempt_ordinal=4,retry_due_at_ms=NULL,attempt_at=1,retry_scheduled_at=NULL "
-                "WHERE operation_id<=100 OR operation_id=?",
-                (sentinel_operation,),
-            )
-            database.execute(
-                "UPDATE model_call SET retry_due_at_ms=1 WHERE operation_id=?",
-                (due_operation,),
-            )
-            turns = database.execute(
-                "INSERT INTO turn(turn_id,session_ref,first_admission_id,input_cutoff,operation_id) "
-                "SELECT c.operation_id+10000,c.session_ref,a.admission_id,a.admission_id,c.operation_id "
-                "FROM model_call c JOIN admission a ON a.session_ref=c.session_ref WHERE c.operation_id<=100"
-            )
-            assert turns.rowcount == len(recovery_history), turns.rowcount
-            database.execute(
-                "UPDATE admission SET turn_id=t.turn_id FROM turn t "
-                "WHERE admission.admission_id=t.first_admission_id AND t.operation_id<=100"
-            )
-            database.execute(
-                "UPDATE model_call SET turn_id=t.turn_id,input_cutoff=t.input_cutoff FROM turn t "
-                "WHERE model_call.operation_id=t.operation_id AND t.operation_id<=100"
-            )
-            database.commit()
-        finally:
-            database.close()
         recovery_gate = ReleaseGate(state / "exhausted-recovery-gate")
         releases.append(recovery_gate.release)
         recovery_host = start_host(
@@ -4541,11 +4488,10 @@ def main(mode="all", correlation_case="all"):
             "--store",
             recovery_store,
             "--session",
-            recovery_sessions["sentinel"],
+            unresolved_sentinel["target"],
         )
         assert inspection["execution"]["dispatch_fenced"] is False, inspection
         try:
-            wait_for(lambda: len(recovery_endpoint.requests) >= 3, "recovery retry launch")
             new_admitted = wait_for(
                 lambda: (
                     value
@@ -4556,7 +4502,7 @@ def main(mode="all", correlation_case="all"):
                 "new admission during exhausted recovery",
             )
             assert new_admitted["binding"]["attempt"] == "1", new_admitted
-            wait_for(lambda: len(recovery_endpoint.requests) >= 4, "recovery new launch")
+            wait_for(lambda: len(recovery_endpoint.requests) >= 2, "recovery retry and new launch")
             for key, attempt in (("recovery-due-message", "2"), ("recovery-new-message", "1")):
                 held = observe(recovery_store, key)
                 assert held["binding"]["attempt"] == attempt, held
@@ -4603,6 +4549,13 @@ def main(mode="all", correlation_case="all"):
         else:
             print("exhausted recovery ordinary inspections: latency unavailable; "
                   "recovery settled before the first nonterminal observation")
+
+        def exhausted_sessions():
+            rows = command("session", "list", "--store", recovery_store, "--all")["sessions"]
+            return {row["reference"] for row in rows if row["work"]["state"].get("code") == "retry_exhausted"}
+
+        wait_for(exhausted_sessions, "every interrupted final Attempt settled", deadline=recovery_deadline,
+                 ready=lambda exhausted: exhausted == recovery_history.keys())
         for key in ("recovery-due-message", "recovery-new-message"):
             wait_for(
                 lambda: observe(recovery_store, key).get("result", {}).get("code")
@@ -4616,15 +4569,9 @@ def main(mode="all", correlation_case="all"):
             )["execution"]["custody_occupied"] == "0",
             "recovery custody drainage",
         )
+        assert len(recovery_endpoint.requests) == 2, len(recovery_endpoint.requests)
         stop_host(recovery_host)
         processes.remove(recovery_host)
-        database = sqlite3.connect(recovery_store / "rui.sqlite3")
-        try:
-            assert database.execute(
-                "SELECT count(*) FROM model_call WHERE resolution_code IS NULL AND retry_due_at_ms IS NULL AND attempt_ordinal=4"
-            ).fetchone()[0] == 0
-        finally:
-            database.close()
         stop_endpoint(recovery_endpoint, endpoints)
 
         exhaustion_release = threading.Event()
