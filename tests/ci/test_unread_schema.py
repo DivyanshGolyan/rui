@@ -1,6 +1,10 @@
+import subprocess
+import sys
+import tempfile
 import unittest
+from pathlib import Path
 
-from unread_schema import errors, findings, inventory, objects
+from unread_schema import errors, findings, inventory, linked_strings, main, objects, pooled_strings
 
 DDL = '''CREATE TABLE turn(
  turn_id INTEGER PRIMARY KEY,
@@ -15,6 +19,21 @@ CREATE INDEX turn_spare ON turn(spare);
 '''
 SHIPPED = ('SELECT code FROM turn WHERE turn_id=?1', 'UPDATE turn SET spare=CASE WHEN ?1 THEN ?2 ELSE spare END,updated_at=?1',
            'INSERT INTO log(line) VALUES(?1)', 'DELETE FROM log WHERE line=?1')
+
+
+def linked(*objects, strings=(), overrun=0):
+    source = ['.section .records,"a",%progbits']
+    for i, data in enumerate(objects):
+        source += [f'.type record{i},%object', f'record{i}: .byte {",".join(map(str, data))}',
+                   f'.size record{i},.-record{i}+{overrun}']
+    if strings:
+        source += ['.section .pool,"aMS",%progbits,1', *(f'.asciz "{text}"' for text in strings)]
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / 'fixture'
+        flags = ['-s'] if strings else []
+        subprocess.run(['cc', '-nostdlib', '-Wl,-e,0', *flags, '-x', 'assembler', '-o', path, '-'],
+                       input='\n'.join(source) + '\n', text=True, check=True)
+        return path.read_bytes()
 
 
 class UnreadSchemaTest(unittest.TestCase):
@@ -63,7 +82,18 @@ class UnreadSchemaTest(unittest.TestCase):
     def test_only_statements_the_shipped_binary_holds_count(self):
         tests = b''.join(b'rui-growth\x1f' + text + b'\x1c' + sql + b'\x1c\0' for text, sql in (
             (b'a', b'SELECT 1'), (b'b', b'SELECT 2'), (b'', b'x STRICT'), (b'', b'y ENGINE=InnoDB')))
-        self.assertEqual(inventory(b'SELECT 1\0SELECT 3\0', tests), ('x STRICT', 'y ENGINE=InnoDB', ['SELECT 1'], ['SELECT 3']))
+        self.assertEqual(inventory(pooled_strings(b'SELECT 1\0SELECT 3\0'), pooled_strings(tests)),
+                         ('x STRICT', 'y ENGINE=InnoDB', ['SELECT 1'], ['SELECT 3']))
+        original = b'SELECT code FROM turn'
+        tests += b'rui-growth\x1f' + original + b'\x1cSELECT 1\x1c\0'
+        self.assertEqual(inventory([original, b'SELECT 1'], pooled_strings(tests))[2:], (['SELECT 1'], []))
+        nested = b'SELECT 0 UNION SELECT 1'
+        self.assertEqual(inventory([nested], pooled_strings(tests))[2:], ([], [nested.decode()]))
+
+    def test_unsupported_elf_cannot_supply_fixture_reads(self):
+        for prefix in (b'broken', b'\x7fELF\x01\x01', b'\x7fELF\x02\x02', b'\x7fELF\x02\x01'):
+            with self.subTest(prefix), self.assertRaises(ValueError):
+                list(linked_strings(prefix + bytes(58) + b'SELECT 1\0'))
 
     def test_a_statement_only_the_release_holds_counts_when_sqlite_can_read_it(self):
         untested = 'SELECT spare FROM turn WHERE spare=?1', 'SELECT line,missing FROM log'
@@ -94,6 +124,56 @@ class UnreadSchemaTest(unittest.TestCase):
     def test_mysql_objects(self):
         found = objects(DDL + 'CREATE INDEX turn_updated_at ON turn(updated_at);')
         self.assertEqual({name for name in found if name.startswith(('index', 'log'))}, {'index turn_spare', 'log.line'})
+
+
+@unittest.skipUnless(sys.platform == 'linux', 'requires a Linux ELF linker')
+class LinkedInventoryTest(unittest.TestCase):
+    def test_only_whole_linked_statements_supply_or_subtract_a_read(self):
+        query = 'SELECT spare FROM turn WHERE spare=?1'
+        raw = query.encode() + b'\0'
+        shared = b'SELECT line FROM log\0'
+        marked = [sql.encode() + b'\0\0' for sql in SHIPPED]
+        tests = linked(b'rui-growth\x1f\x1c' + DDL.encode() + b'\x1c\0', b'rui-growth\x1f\x1cy ENGINE=InnoDB\x1c\0',
+                       *(b'rui-growth\x1ft\x1c' + sql.encode() + b'\x1c\0' for sql in SHIPPED), shared,
+                       b'const source = ' + raw)
+        for label, rui, unit, expected in (
+            ('adjacent data', linked(*marked, shared, b'INSERT INTO log VALUES(', raw), tests, [query]),
+            ('test gap', linked(*marked, shared, raw), tests + b'\0' + raw, [query]),
+            ('source and gap only', linked(*marked, shared, b'const source = ' + raw) + b'\0' + raw, tests, []),
+        ):
+            with self.subTest(label):
+                ddl, _, shipped, untested = inventory(linked_strings(rui), linked_strings(unit))
+                self.assertEqual(shipped, sorted(SHIPPED))
+                self.assertEqual(untested, expected)
+                unread = findings(ddl, shipped, untested=untested)
+                self.assertEqual(set(unread), {'table log'} if expected else {'table log', 'turn.spare', 'index turn_spare'})
+
+    def test_stripped_string_pool_preserves_statement_boundaries(self):
+        tests = linked(b'rui-growth\x1fa\x1cSELECT 1\x1c\0', b'rui-growth\x1f\x1cx STRICT\x1c\0', b'rui-growth\x1f\x1cy\x1c\0')
+        rui = linked(strings=('SELECT 1', 'SELECT 2', 'source SELECT 3')) + b'\0SELECT 4\0'
+        self.assertEqual(inventory(linked_strings(rui), linked_strings(tests)), ('x STRICT', 'y', ['SELECT 1'], ['SELECT 2']))
+        with tempfile.TemporaryDirectory() as directory:
+            actor, unit = Path(directory) / 'rui', Path(directory) / 'store'
+            actor.write_bytes(linked(b'SELECT 1\0', strings=('SELECT 2',)))
+            unit.write_bytes(tests)
+            self.assertIn('No marked Store statements', main(actor, unit))
+
+    def test_bad_object_metadata_stops_the_scan(self):
+        rui = linked(b'SELECT 1\0', overrun=1)
+        with self.assertRaisesRegex(ValueError, 'Invalid ELF section table'):
+            list(linked_strings(rui[:64]))
+        with self.assertRaisesRegex(ValueError, 'ELF object outside data section'):
+            list(linked_strings(rui))
+
+        image = linked(b'SELECT 1\0')
+        table = int.from_bytes(image[40:48], 'little')
+        count = int.from_bytes(image[60:62], 'little')
+        symtab = next(at for at in range(table, table + 64 * count, 64) if image[at + 4:at + 8] == b'\x02\0\0\0')
+        for field, offset in (('offset', 24), ('length', 32), ('entry size', 56)):
+            broken = bytearray(image)
+            broken[symtab + offset:symtab + offset + 8] = bytes(8)
+            with self.subTest(field), self.assertRaisesRegex(ValueError, 'Invalid ELF symbol table'):
+                list(linked_strings(broken))
 
 
 if __name__ == '__main__':
