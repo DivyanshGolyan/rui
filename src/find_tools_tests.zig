@@ -65,7 +65,7 @@ test "find_tools loads saved name and description matches once in one revision a
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;
-            try testing.testingStore(case, &storage, &tmp, std.testing.io);
+            try testing.testingStoreLanes(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
             var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
             defer arena.deinit();
@@ -106,11 +106,22 @@ test "find_tools loads saved name and description matches once in one revision a
             try view.settings(&settings);
             try std.testing.expectEqual(@as(u64, 3), settings.tool_count);
             view.close();
-            const found = [_]store.TestingCall{.{ .item_id = "found", .name = "read_transcript", .encoded_call_id = "found", .decoded_call_id = "found", .encoded_arguments = "{}", .decoded_arguments = "{}" }};
+            const lanes: u8 = @intCast(storage.lanes().len);
+            const peer_home = (storage.bindToRef(session.slice()).index + 1) % lanes;
+            const peer = try testing.configureTestSessionHomedOn(&storage, peer_home, lanes, "find-peer");
+            try testing.submitTestMessage(&storage, &tmp, "peer-input", "peer-input", peer.slice(), "a peer message");
+            const arguments = try std.json.Stringify.valueAlloc(alloc, .{ .id = peer.slice() }, .{});
+            const quoted = try std.json.Stringify.valueAlloc(alloc, arguments, .{});
+            const found = [_]store.TestingCall{.{ .item_id = "found", .name = "read_transcript", .encoded_call_id = "found", .decoded_call_id = "found", .encoded_arguments = quoted[1 .. quoted.len - 1], .decoded_arguments = arguments }};
             try store.settleCallsForTesting(&storage, &tmp, next, "find-found", &found);
-            const read = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
+            const read = try @import("server_execution.zig").testing_parts.runCoreAction(&storage, session.slice());
             try std.testing.expect(read.tool == .read_transcript);
-            try @import("read_transcript.zig").run(&storage, alloc, &read, .{});
+            try std.testing.expectEqual(next.operation_id, read.binding.parent_operation_id);
+            const saved = try alloc.create(@import("action_read.zig").Read);
+            try storage.readAction(&.{ .session = session, .action_id = read.binding.action_id }, saved);
+            try std.testing.expect(saved.status == .resolved);
+            try std.testing.expectEqualStrings("succeeded", saved.status.resolved.resolution.code.slice());
+            try std.testing.expect(std.mem.indexOf(u8, saved.status.resolved.window.text.slice(), "a peer message") != null);
             try std.testing.expect(!storage.isFenced());
         }
     }.run);

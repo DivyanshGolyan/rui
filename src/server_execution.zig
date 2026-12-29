@@ -669,6 +669,18 @@ pub const testing_parts = if (@import("builtin").is_test) struct {
     pub fn dispatchOf(host: *Fixture) Run {
         return .{ .shared = sharedOf(host), .settings = settingsOf(host), .execution = undefined, .slots = .{ .pool = undefined } };
     }
+
+    pub fn runCoreAction(storage: *store_module.Store, caller: []const u8) !store_module.CoreActionInput {
+        var host: Fixture = .{ .io = std.testing.io, .allocator = std.testing.allocator, .lease = undefined, .store = storage };
+        defer host.model_lists.deinit();
+        var parts: TestParts = undefined;
+        parts.attach(&host, undefined);
+        parts.lifecycle.dispatch_wake = try DispatchWake.init();
+        defer parts.lifecycle.dispatch_wake.deinit();
+        var owner: execution_owner.Execution = undefined;
+        var run = startRun(&host, &owner, &.{});
+        return runCoreCallFor(&run, caller);
+    }
 } else struct {};
 
 fn testAttempt(shared: Shared, custody: *execution.CustodyPool, token: execution.CustodyToken, binding: store_module.ActionAttemptBinding) action_attempt.Attempt {
@@ -9299,24 +9311,37 @@ const LaunchHost = struct {
 };
 
 fn runCoreCall(run: *Run) !void {
-    var home: Home = .{ .link = .{ .unit = .{ .lane = run.shared.store.bind() } }, .scratch = undefined };
-    defer home.clearCore();
-    const unit = &home.link.unit;
+    _ = try runCoreCallFor(run, null);
+}
+
+fn runCoreCallFor(run: *Run, caller: ?[]const u8) !store_module.CoreActionInput {
+    const storage = run.shared.store;
     var native: NativeTurn = .{ .run = run, .reactor = null, .workspace = undefined, .measurement = undefined, .attempts = undefined };
-    unit.attach(run.shared.lifecycle.dispatchSender());
-    defer {
-        unit.stop();
-        unit.detach();
+    const homes = try heap_unfilled.allocUnfilled(run.shared.allocator, Home, storage.lanes().len);
+    for (homes, storage.lanes()) |*home, *lane| {
+        home.init(lane, undefined);
+        home.link.unit.attach(run.shared.lifecycle.dispatchSender());
     }
-    try LaunchHost.survey(unit);
-    if (unit.lane.ready.actionsReady(.core) == 0) return error.MissingCoreCall;
-    try std.testing.expect(try unit.submit(.{ .pick_core = .fromFree(1, true) }));
-    while (!unit.idle() or unit.lane.ready.parked != null) {
-        if (!unit.idle()) {
-            while (!unit.advance()) unit.awaitForTesting();
-            try home.finish(&native, false);
-        } else if (!unit.receive(false)) try std.testing.expect(try home.start(&native, null));
+    defer drainHomes(&native, homes);
+    const lane = if (caller) |id| storage.bindToRef(id) else storage.bind();
+    const home = &homes[lane.index];
+    const work = (try store_module.testing.pickHomeTool(&home.link.unit)) orelse return error.MissingCoreCall;
+    if (work != .action) return error.UnexpectedCoreWork;
+    if (caller) |id| try std.testing.expectEqualStrings(id, work.action.session.slice());
+    try home.picked(&native, work);
+    while (!home.link.unit.idle() or lane.ready.parked != null) {
+        for (homes) |*active| {
+            const unit = &active.link.unit;
+            if (unit.idle() and !unit.receive(false)) continue;
+            while (!unit.idle()) {
+                while (!unit.advance()) unit.awaitForTesting();
+                try active.finish(&native, false);
+            }
+            break;
+        } else try std.testing.expect(try home.start(&native, null));
     }
+    try std.testing.expect(home.core_call == null);
+    return work.action;
 }
 
 fn admitLive(run: *Run, workspace: *Workspace, lane: u8, kind: execution_turn.Kind) !void {
