@@ -16,6 +16,56 @@ class SeedFixtureTest(unittest.TestCase):
     def setUp(self):
         self.helper = runpy.run_path(str(SCRIPT))
 
+    def test_seed_requires_the_expected_message_to_complete(self):
+        wait = self.helper['wait_request']
+        for outcome in ('completed', 'failed', 'cancelled', 'rejected'):
+            with self.subTest(outcome=outcome):
+                states = iter(('queued', 'processing', 'waiting_for_permission', outcome))
+                run = types.SimpleNamespace(store='store')
+                def inspect(*args, **kwargs):
+                    state = next(states)
+                    message = {'kind': 'message', 'target': 'k7m2qx', 'state': state}
+                    return types.SimpleNamespace(returncode=0, stdout=json.dumps({
+                        'key': 'key', 'observation': message, 'other': 'completed'}))
+                run.rui_cmd = inspect
+                with contextlib.redirect_stderr(io.StringIO()) as errors:
+                    if outcome == 'completed':
+                        wait(run, 'key', 'k7m2qx')
+                    else:
+                        with self.assertRaises(SystemExit):
+                            wait(run, 'key', 'k7m2qx')
+                        self.assertIn('key', errors.getvalue())
+                        self.assertIn(outcome, errors.getvalue())
+                self.assertEqual(list(states), [])
+
+    def test_frame_allows_terminal_failures_but_not_a_different_message(self):
+        frame = self.helper['frame_request']
+        result = types.SimpleNamespace(returncode=0, stderr='request: key', stdout=json.dumps({
+            'context': {'key': 'key', 'session': 'k7m2qx'}}))
+        for key, kind, session, state in [('key', 'message', 'k7m2qx', state) for state in ('failed', 'cancelled', 'rejected')] + [
+                ('wrong', 'message', 'k7m2qx', 'completed'), ('key', 'configure', 'k7m2qx', 'completed'),
+                ('key', 'message', 'a6hzpf', 'completed')]:
+            with self.subTest(key=key, kind=kind, session=session, state=state):
+                observed = {'kind': kind, 'target': session, 'state': state}
+                reply = types.SimpleNamespace(returncode=0, stdout=json.dumps({'key': key, 'observation': observed}))
+                run = types.SimpleNamespace(store='store', rui_cmd=lambda *a, **kw: reply)
+                if state == 'completed':
+                    with self.assertRaises(self.helper['FrameFailure']):
+                        frame(run, result, 'answered', 'k7m2qx')
+                else:
+                    frame(run, result, 'answered', 'k7m2qx')
+
+    def test_pending_does_not_inspect_and_stop_cannot_accept_early_settlement(self):
+        frame = self.helper['frame_request']
+        result = types.SimpleNamespace(returncode=0, stderr='request: key', stdout=json.dumps({
+            'context': {'key': 'key', 'session': 'k7m2qx'}}))
+        run = types.SimpleNamespace(store='store')
+        frame(run, result, 'pending', 'k7m2qx')
+        run.rui_cmd = lambda *a, **kw: types.SimpleNamespace(returncode=0, stdout=json.dumps({
+            'key': 'key', 'observation': {'kind': 'message', 'target': 'k7m2qx', 'state': 'completed'}}))
+        with self.assertRaisesRegex(self.helper['FrameFailure'], 'before.*stop'):
+            frame(run, result, 'stop', 'k7m2qx')
+
     def test_ordered_cast_spaces_settlements_and_retains_allocated_labels(self):
         seed = self.helper['seed_cast']
         for ordered in (False, True):
@@ -344,7 +394,7 @@ class SeedFixtureTest(unittest.TestCase):
                         return types.SimpleNamespace(returncode=1 if case == 'recover-error' else 0, stderr='failed', stdout='')
                     observed = {'target': 'other' if case == 'wrong-target' else 'session1',
                                 'kind': 'message', 'state': 'completed'}
-                    return types.SimpleNamespace(returncode=0, stderr='', stdout=json.dumps({'observation': observed}))
+                    return types.SimpleNamespace(returncode=0, stderr='', stdout=json.dumps({'key': handle, 'observation': observed}))
                 run.rui_cmd = command
                 def suspension(_run, value):
                     self.assertFalse(value)
@@ -398,7 +448,7 @@ class SeedFixtureTest(unittest.TestCase):
                     self.assertIn(str(record_path), [str(arg) for arg in args])
                     return types.SimpleNamespace(returncode=0, stderr='', stdout='')
                 return types.SimpleNamespace(returncode=0, stderr='', stdout=json.dumps({
-                    'observation': {'target': 'session1', 'kind': 'message', 'state': 'completed'}}))
+                    'key': handle, 'observation': {'target': 'session1', 'kind': 'message', 'state': 'completed'}}))
             run.rui_cmd = command
             def suspension(_run, value):
                 self.assertFalse(value)

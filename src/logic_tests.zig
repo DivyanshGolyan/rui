@@ -540,6 +540,7 @@ test {
     _ = @import("tile_layout.zig");
     _ = @import("TerminalEditor.zig");
     _ = @import("DraftEditor.zig");
+    _ = @import("verify_render.zig");
     _ = @import("keypress.zig");
     _ = @import("tools.zig");
     _ = @import("core_tools.zig");

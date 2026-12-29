@@ -296,6 +296,28 @@ class TerminalProcessTest(unittest.TestCase):
                      " " * 39 + "│ a tree guide one column early", " " * 40 + "+ plain text"):
             self.assertEqual(split_pane_row(text), ("", "", text))
 
+    def test_terminal_columns_agree_at_card_and_ordinary_dividers(self):
+        from terminal_screen import cell_width, split_pane_row
+
+        capture = ScreenCapture(80, 4)
+        self.addCleanup(capture.free)
+        for glyph, width in (("\u0301", 0), ("\u0301x", 1)):
+            capture.feed(f"\x1b[?2027h\x1b[?2026h\x1b[H{glyph}\x1b[?2026l".encode())
+            self.assertEqual(capture.frame.cursor.x, width)
+            self.assertEqual(cell_width(glyph), width)
+            self.assertEqual(split_pane_row(glyph), ("", "", glyph))
+        for glyph, width in (("a", 1), ("界", 2), ("e\u0301", 1), ("界\u0301", 2), ("👩‍🚀", 2), ("👍🏽", 2)):
+            for start, column, divider in (("x", 40, "│"), ("│", 39, "│ ")):
+                with self.subTest(glyph=glyph, column=column):
+                    left = start + " " * (column - width - 1) + glyph
+                    row = left + divider + "chat"
+                    capture.feed(f"\x1b[?2027h\x1b[?2026h\x1b[H{row}\x1b[?2026l".encode())
+                    self.assertEqual(capture.frame.cells[0][column].data, "│")
+                    self.assertEqual(capture.frame.cursor.x, 45)
+                    self.assertEqual(cell_width(left), column)
+                    self.assertEqual(cell_width(row), 45)
+                    self.assertEqual(split_pane_row(row), (left, divider, "chat"))
+
     def test_conversation_text_preserves_content_across_panes(self):
         from human_cli_fixture import conversation_text
 
@@ -357,6 +379,35 @@ class TerminalProcessTest(unittest.TestCase):
         outside = capture([], "kept", 4)
         outside.view.cursor.y = 3
         self.assertFalse(outside.draft("kept", 4), "the cursor on the bottom rule is not in the composer")
+
+    def test_draft_checks_distinguish_hidden_rows_from_the_chat_title(self):
+        from terminal_screen import composer_drawing, composer_empty
+
+        capture = ScreenCapture(60, 4)
+        self.addCleanup(capture.free)
+        label = " ↑ 3 more lines "
+        centered = label.center(58, "─")
+        beside_marker = ("─" + label).ljust(27, "─") + " ↓ ".ljust(31, "─")
+        title = label.rjust(57, "─") + "─"
+        for rule, complete in ((centered, False), (beside_marker, False), (title, True)):
+            rows = composer_drawing(60)
+            rows[0] = "╭" + rule + "╮"
+            screen = "\r\n".join(rows)
+            capture.feed(f"\x1b[?2026h\x1b[H{screen}\x1b[2;3H\x1b[?2026l".encode())
+            self.assertEqual(capture.draft("", 0), complete, rule)
+            self.assertEqual(composer_empty(capture.completed, 1), complete, rule)
+
+    def test_committed_graphemes_set_the_draft_edges_and_caret(self):
+        for prefix, column in (("", 2), ("👩‍🚀" * 20 + "│", 43)):
+            for glyph in ("🚀", "👩‍🚀", "👍🏽"):
+                with self.subTest(prefix=prefix, glyph=glyph):
+                    capture = ScreenCapture(90, 4)
+                    self.addCleanup(capture.free)
+                    rows = ["╭" + "─" * 28 + "╮", "│ " + glyph + " " * 25 + "│", "╰" + "─" * 28 + "╯"]
+                    screen = "\r\n".join(prefix + row for row in rows)
+                    for shift in (-1, 1, 0):
+                        capture.feed(f"\x1b[?2027h\x1b[?2026h\x1b[H{screen}\x1b[2;{column + 3 + shift}H\x1b[?2026l".encode())
+                        self.assertEqual(capture.draft(glyph, 2), shift == 0)
 
     def test_empty_composer_accepts_placeholder_in_the_focused_pane(self):
         from terminal_screen import composer_drawing, composer_empty

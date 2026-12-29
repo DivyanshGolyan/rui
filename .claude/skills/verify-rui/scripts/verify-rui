@@ -32,8 +32,8 @@ import threading
 import time
 import tempfile
 import types
-import unicodedata
 import zlib
+from collections import deque
 from dataclasses import dataclass
 from typing import NamedTuple
 from urllib.parse import quote
@@ -43,9 +43,10 @@ SCRATCH_PARENT = pathlib.Path("/private/tmp" if sys.platform == "darwin" else "/
 HERE = pathlib.Path(__file__).resolve()
 if len(HERE.parents) > 4 and (HERE.parents[4] / "tests/integration/terminal_screen.py").is_file():
     sys.path.insert(0, str(HERE.parents[4] / "tests/integration"))
-    from terminal_screen import (DIVIDER_GLYPHS, DIVIDER_PATTERN, RULE_GLYPHS, RULE_PATTERN, Frame, box_rule, composer_box,
-                                 composer_ready as composer_takes_typing, footer_text, overview_selected, split_pane_row,
-                                 PANE_COLUMN, CELL_PIXELS)
+    from terminal_screen import (CELL_PIXELS, DIVIDER_GLYPHS, DIVIDER_PATTERN, PANE_COLUMN, PLACEHOLDER, RULE_GLYPHS,
+                                 RULE_PATTERN, BOX_TEXT_INSET, ComposerBox, Frame, active_composer, box_rule, cell_spans, cell_width,
+                                 composer_box, composer_row_text, footer_text, overview_selected, screen_rows, screen_text,
+                                 split_pane_row)
 REPO_URL = "https://github.com/DivyanshGolyan/rui.git"
 FRAME_MODEL = "gpt-6.1-sol"
 
@@ -313,7 +314,10 @@ def cmd_build(args):
     bin_dir = build / "bin"
     if bin_dir.exists():
         shutil.rmtree(bin_dir)
-    shutil.copytree(source / "zig-out/bin", bin_dir, symlinks=False)
+    shutil.copytree(source / "zig-out/bin", bin_dir, symlinks=False, ignore=shutil.ignore_patterns("rui-verify-render"))
+    renderer = build / "screen/bin/rui-verify-render"
+    if not args.no_screen and renderer.is_file():
+        shutil.copy2(renderer, bin_dir)
     files = {p.name: sha256(p) for p in sorted(bin_dir.iterdir())}
     record = {"sha": sha, "tree": tree, "release_tag": tag, "source": str(source), "binary": str(bin_dir / "rui"),
               "screen_library": str(screen_library) if screen_library else None,
@@ -460,11 +464,17 @@ See the [retry policy notes](https://example.com/docs/retry-policy) for the reas
 """
     if "long answer" in text:
         return "\n\n".join(f"Step {i}. " + "The Host keeps each Session in its Store and wakes it only when a model reply or a tool result arrives, so an idle Session costs no CPU. " * 2 for i in range(1, 15))
+    return submission_answer(text, n, answers)
+
+
+def submission_answer(text, n, answers):
     if answers == "echo":
         return f"Fixture answer {n}: received {json.dumps(text, ensure_ascii=False)}"
     if "Seed" in text or "opened" in text:
-        return "Ready. The project has a README and an empty `src` folder."
-    return "The deadline check now runs before the backoff sleep, and the test suite passes (214 tests). I did not touch `fetch.zig`."
+        return f"Ready. The project has a README and an empty `src` folder at revision {n}."
+    return ("The deadline check now runs before the backoff sleep, and the test suite passes "
+            f"(214 tests in run {n}). I did not touch `fetch.zig`.")
+
 
 def fixture_bash_stdout(result):
     output = result.get("output", "")
@@ -799,7 +809,11 @@ def tap_main(args):
     offset = {"out": 0, "in": 0}
 
     def commit(screen, x, y):
-        record = {"t_ns": now_ns(), "gen": capture.generation, "cursor": [x, y], "out_offset": offset["out"], "screen": screen}
+        record = {"t_ns": now_ns(), "gen": capture.generation, "cursor": [x, y], "visible": capture.frame.visible,
+                  "out_offset": offset["out"], "screen": screen}
+        record["spans"] = cell_spans(capture.frame.cells)
+        if PLACEHOLDER in screen:
+            record["placeholder"] = capture.draft("", 0)
         frames.write(json.dumps(record, ensure_ascii=False) + "\n")
         frames.flush()
         atomic_write(term / "committed.txt", f"gen={capture.generation} cursor={x},{y}\n{screen}\n")
@@ -1148,10 +1162,9 @@ def cmd_new(args):
                              input=f"verify-rui opened {session}")
         if result.returncode != 0:
             die(f"start {session} failed: {result.stderr}")
-        meta["sessions"][session] = json.loads(result.stdout)["answer"]["session"]
-        handle = re.search(r"request: (\S+)", result.stderr)
-        if handle:
-            wait_request(run, handle.group(1))
+        context = json.loads(result.stdout)["context"]
+        meta["sessions"][session] = context["session"]
+        wait_request(run, context["key"], context["session"])
     (root / "run.json").write_text(json.dumps(meta, indent=1) + "\n")
     run.meta = meta
     if model := getattr(args, "default_model", None):
@@ -1159,14 +1172,18 @@ def cmd_new(args):
                                  "--model", model, "--reasoning-effort", "low")
         if configured.returncode != 0:
             die(f"configure fixture defaults failed: {configured.stderr}")
-    for index in range(args.seed):
+    if args.seed:
+        seed_history(run, run.sid("demo"), args.seed)
+    print(root)
+
+
+def seed_history(run, session, count):
+    for index in range(count):
         text = f"Seed history message {index + 1}: " + "lorem ipsum dolor sit amet " * 12
-        result = run.rui_cmd("session", "send", "--store", run.store, "--session", run.sid("demo"), input=text)
+        result = run.rui_cmd("session", "send", "--store", run.store, "--session", session, input=text)
         if result.returncode != 0:
             die(f"seed send failed: {result.stderr}")
-        handle = re.search(r"request: (\S+)", result.stderr)
-        wait_request(run, handle.group(1))
-    print(root)
+        wait_request(run, json.loads(result.stdout)["context"]["key"], session)
 
 
 def macos_version():
@@ -1175,14 +1192,57 @@ def macos_version():
     return subprocess.run(["sw_vers", "-productVersion"], capture_output=True, text=True).stdout.strip()
 
 
-def wait_request(run, handle, timeout=30):
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        result = run.rui_cmd("request", "inspect", "--store", run.store, "--key", handle, log=False)
-        if result.returncode == 0 and '"completed"' in result.stdout:
-            return json.loads(result.stdout)
-        time.sleep(0.2)
-    die(f"request {handle} did not complete")
+def remaining(deadline):
+    seconds = deadline - time.monotonic()
+    if seconds <= 0:
+        raise FrameFailure("verification deadline expired")
+    return min(seconds, 30)
+
+
+def wait_evidence(observe, description, deadline, *, ready=bool, interval=0.1):
+    from host_process import WaitTimeout, wait_for
+    try:
+        return wait_for(observe, description, deadline=deadline, interval=interval, ready=ready, clock=time)
+    except (WaitTimeout, subprocess.TimeoutExpired) as error:
+        raise FrameFailure(f"timeout: {error}") from error
+
+
+def wait_message(run, key, session, deadline, *, until=None):
+    from model_fixture import TERMINAL_MESSAGE_STATES
+
+    def observe():
+        result = run.rui_cmd("request", "inspect", "--store", run.store, "--key", key,
+                             timeout=remaining(deadline), log=False)
+        if result.returncode:
+            return {"error": result.stderr.strip()}
+        reply = json.loads(result.stdout)
+        message = reply["observation"]
+        if reply.get("key") != key:
+            raise FrameFailure(f"request {key}: inspect returned a different key: {reply!r}")
+        if message.get("status") == "absent":
+            return {}
+        if message.get("kind") != "message" or message.get("target") != session:
+            raise FrameFailure(f"request {key}: expected a Message for {session}, got {reply!r}")
+        return message
+
+    def ready(message):
+        return message.get("state") in TERMINAL_MESSAGE_STATES or (until is not None and until(message))
+
+    return wait_evidence(observe, f"request {key} for {session} to settle", deadline, ready=ready)
+
+
+def completed_message(run, key, session, deadline):
+    message = wait_message(run, key, session, deadline)
+    if message["state"] != "completed":
+        raise FrameFailure(f"request {key} for {session} ended {message['state']}")
+    return message
+
+
+def wait_request(run, key, session, timeout=30):
+    try:
+        return completed_message(run, key, session, time.monotonic() + timeout)
+    except FrameFailure as error:
+        die(str(error))
 
 
 def cmd_doctor(args):
@@ -1195,6 +1255,9 @@ def cmd_doctor(args):
     build = load_build(run.meta["sha"])
     check("binary matches pinned build", run.rui.exists() and sha256(run.rui) == build["files_sha256"]["rui"] == run.meta["binary_sha256"],
           f"{run.rui} sha256={sha256(run.rui) if run.rui.exists() else 'missing'}")
+    renderer = run.rui.with_name("rui-verify-render")
+    if renderer.name in build["files_sha256"]:
+        check("renderer matches pinned build", renderer.is_file() and sha256(renderer) == build["files_sha256"][renderer.name])
     head = subprocess.run(["git", "-C", run.meta["source"], "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
     check("source is pinned SHA", head == build.get("head", build.get("sha", run.meta["sha"])), f"{run.meta['source']} HEAD={head}")
     if args.expect_sha:
@@ -1483,12 +1546,86 @@ def cmd_signal(args):
     print(json.dumps(entry))
 
 
-def frames(run, name):
-    return read_jsonl(run.term_dir(name) / "frames.jsonl")
+class FrameReader:
+    def __init__(self, term):
+        self.term = term
+        self.path = term / "frames.jsonl"
+        self.offset = 0
+        self.partial = bytearray()
+        self.last = None
+
+    def frames(self, *, report_invalid=None):
+        if not self.path.exists():
+            return
+        with self.path.open("rb") as stream:
+            end = os.fstat(stream.fileno()).st_size
+            stream.seek(self.offset)
+            while self.offset < end:
+                line = stream.readline(end - self.offset)
+                self.offset += len(line)
+                if not line.endswith(b"\n"):
+                    self.partial.extend(line)
+                    return
+                if self.partial:
+                    self.partial.extend(line)
+                    line, self.partial = self.partial, bytearray()
+                if not line.strip():
+                    continue
+                try:
+                    self.last = json.loads(line)
+                except ValueError as error:
+                    message = f"invalid record in {self.path} at byte {self.offset - len(line)}: {error}"
+                    if report_invalid is None:
+                        raise FrameFailure(message) from error
+                    report_invalid(message)
+                    continue
+                yield self.last
+
+    def latest(self, *, report_invalid=None):
+        for _ in self.frames(report_invalid=report_invalid):
+            pass
+        return self.last
+
+    def wait(self, matches, description, deadline, *, allow_exit=False):
+        def observe():
+            exited = not allow_exit and (self.term / "exit.json").exists()
+            for frame in self.frames():
+                if matches(frame):
+                    return frame
+            if exited:
+                raise FrameFailure(f"terminal exited before {description}: {self.term / 'exit.json'}")
+
+        return wait_evidence(observe, description, deadline, interval=0.05)
 
 
-def composer_ready(screen, cursor):
-    return composer_takes_typing(screen, *cursor)
+class ChatView(NamedTuple):
+    box: "ComposerBox"
+    cells: list
+
+    @property
+    def left(self):
+        return max(0, self.box.column - BOX_TEXT_INSET) if self.box.boxed else self.box.column
+
+    @property
+    def width(self):
+        return len(self.cells[self.box.top]) - self.left
+
+    @property
+    def feed(self):
+        return tuple("".join(row[self.left:]).rstrip() for row in self.cells[:self.box.top])
+
+    @property
+    def scrolled(self):
+        rule = "".join(self.cells[self.box.top][self.left:])
+        return any(m.start() == (self.width - len(m[0])) // 2 for m in re.finditer(r" ↓(?: [0-9]+ new)? ", rule))
+
+
+def recorded_composer(frame):
+    if frame and frame.get("visible", True):
+        cells = screen_rows(frame["screen"], frame.get("spans"))
+        box = active_composer(frame["screen"], *frame["cursor"], cells)
+        if box is not None:
+            return ChatView(box, cells)
 
 
 def composer_row(screen, cursor):
@@ -1496,29 +1633,196 @@ def composer_row(screen, cursor):
     return None if box is None else box.row(cursor[1])
 
 
+def drawing(run, text, deadline, answer=None):
+    renderer = run.rui.with_name("rui-verify-render")
+    if not renderer.is_file():
+        return None
+
+    @functools.lru_cache(maxsize=1)
+    def render(width, height):
+        query = {"size": {"width": width, "height": height}, "text": text, "answer": answer}
+        result = subprocess.run([renderer], input=json.dumps(query, ensure_ascii=False), text=True,
+                                capture_output=True, timeout=remaining(deadline))
+        if result.returncode:
+            raise FrameFailure(f"render at {width}x{height}: {result.stderr.strip()}")
+        return json.loads(result.stdout)
+
+    return render
+
+
+def draft_shown(frame, text, render=None):
+    view = recorded_composer(frame)
+    x, y = frame["cursor"]
+    if view is None or y != view.box.bottom - 1:
+        return False
+    rows = render(view.width, len(view.cells)) if render else text.split("\n")
+    if not rows or len(rows) != len(view.box.rows):
+        return False
+    *prefix, last = rows
+    if tuple(map(composer_row_text, prefix)) != view.box.rows[:-1]:
+        return False
+    if not last and view.box.row(y) == PLACEHOLDER and (prefix or not frame.get("placeholder", True)):
+        return False
+    if not view.box.matches_text(view.cells, y, last):
+        return False
+    if not view.box.boxed:
+        return x - view.box.column == cell_width(screen_text(last))
+    line = view.cells[y]
+    return x < len(line) and bool(line[x]) and screen_text("".join(line[view.box.column:x])) == screen_text(last)
+
+
+def provider_requests(run):
+    return [row for row in read_jsonl(run.evidence / "provider.jsonl") if "kind" in row]
+
+
+def request_keys(run, timeout=30):
+    result = frame_command(run.rui_cmd("request", "list", timeout=timeout, log=False), "list requests")
+    return frozenset(json.loads(result.stdout))
+
+
+class SubmissionStart(NamedTuple):
+    keys: frozenset
+    provider_count: int
+
+    @classmethod
+    def take(cls, run):
+        return cls(request_keys(run), len(provider_requests(run)))
+
+
+def chat_text(text):
+    rows = "\n".join(row.strip() for row in text.split("\n")).strip()
+    return re.sub(r"(?<!\n)\n(?!\n)", " ", screen_text(rows))
+
+
+def reply_frame(run, reader, after, text, answer, received, deadline):
+    render = drawing(run, text, deadline, answer)
+
+    def matches(frame):
+        if frame["gen"] <= after or frame["t_ns"] <= received:
+            return False
+        view = recorded_composer(frame)
+        if view is None or view.scrolled:
+            return False
+        if render:
+            turn = render(view.width, len(view.cells))
+            if not turn["prompt"] or not turn["reply"]:
+                return False
+            prompt = screen_text("\n".join(turn["prompt"])).strip("\n")
+            reply = screen_text("\n".join(turn["reply"])).strip("\n")
+            feed = "\n".join(view.feed).strip("\n")
+        else:
+            prompt = chat_text(text)
+            reply = chat_text(answer.replace("`", ""))
+            feed = chat_text("\n".join(view.feed))
+        if not prompt or not reply or not feed.endswith("\n\n" + reply):
+            return False
+        history = feed[:-len(reply)].rstrip("\n")
+        return history == prompt or history.endswith("\n\n" + prompt)
+
+    if reader.last and matches(reader.last):
+        return reader.last
+    return reader.wait(matches, f"reply to {text!r} after gen {after}", deadline)
+
+
+def content_digest(data):
+    domain = b"rui/content/v1"
+    return hashlib.sha256(len(domain).to_bytes(8, "big") + domain + data).hexdigest()
+
+
+def captured_message(run, key, session):
+    path = run.home / ".config/rui/requests" / f"{key}.json"
+    capture = json.loads(path.read_text())
+    if (capture.get("key") == key and capture.get("kind") == "message"
+            and capture.get("session") == session and capture.get("store") == str(run.store)):
+        return capture
+
+
+def wait_submission(run, reader, session, text, before, mark, deadline):
+    from model_fixture import instructions_session, request_system_prompt
+
+    def new_key():
+        keys = request_keys(run, remaining(deadline)) - before.keys
+        if len(keys) > 1:
+            raise FrameFailure(f"multiple new request keys: {sorted(keys)}")
+        return next(iter(keys), None)
+
+    key = wait_evidence(new_key, f"new Message for {session}", deadline)
+    capture = captured_message(run, key, session)
+    if not capture or capture.get("text") != {"state": "value", "value": text}:
+        raise FrameFailure(f"request {key}: expected a saved Message for {session} with text {text!r}")
+    message = completed_message(run, key, session, deadline)
+    content = message.get("input", {})
+    expected = text.encode()
+    if (content.get("type") != "text" or content.get("bytes") != str(len(expected))
+            or content.get("sha256") != content_digest(expected)
+            or message.get("result", {}).get("status") != "completed"):
+        raise FrameFailure(f"request {key}: unexpected input or result: {message!r}")
+    provider = provider_requests(run)[before.provider_count:]
+    if len(provider) != 1 or provider[0]["user_text"] != text:
+        raise FrameFailure(f"request {key}: expected one provider request for {text!r}, got {provider!r}")
+    request = provider[0]
+    entered = next((chunk["t_ns"] for chunk in read_jsonl(reader.term / "input.jsonl")
+                    if chunk["t_ns"] > mark["t_ns"] and b"\r" in bytes.fromhex(chunk["hex"])), mark["t_ns"])
+    if request["t_ns"] <= entered:
+        raise FrameFailure(f"request {key}: receipt {request['n']} does not follow the marked frame and Enter")
+    body = run.evidence / "provider" / f"request-{request['n']:04d}.json"
+    if instructions_session(request_system_prompt(json.loads(body.read_text()))) != session:
+        raise FrameFailure(f"request {key}: provider request {request['n']} belongs to another Session")
+    answer = submission_answer(text, request["n"], run.meta.get("answers", "echo"))
+    saved = frame_command(run.rui_cmd("request", "read-result", "--store", run.store, "--key", key,
+                                      timeout=remaining(deadline)), f"read result for {key}")
+    if saved.stdout != answer:
+        raise FrameFailure(f"request {key}: saved result differs from fixture answer {request['n']}")
+    frame = reply_frame(run, reader, mark["gen"], text, answer, request["t_ns"], deadline)
+    if new_key() != key or provider_requests(run)[before.provider_count:] != provider:
+        raise FrameFailure(f"request {key}: capture or provider requests changed while waiting for the reply")
+    return frame, {"gen": frame["gen"], "provider": [(request["n"], text)], "captures": [{"key": key, "capture": capture}],
+                   "input": message["input"], "result": message["state"], "answered": True}
+
+
 def cmd_wait(args):
     run = Run(args.run)
     require_screen(load_build(run.meta["sha"]))
     deadline = time.monotonic() + args.timeout
-    after = args.after
-    if after is None:
-        after = -1
-    while time.monotonic() < deadline:
-        for frame in frames(run, args.name):
-            if frame["gen"] <= after:
-                continue
-            if args.marker in frame["screen"] and (not args.composer or composer_ready(frame["screen"], frame["cursor"])) \
-                    and (args.absent is None or args.absent not in frame["screen"]):
-                print(json.dumps({"gen": frame["gen"], "t_ns": frame["t_ns"], "cursor": frame["cursor"]}))
-                print(frame["screen"])
-                return
-        exit_path = run.term_dir(args.name) / "exit.json"
-        if exit_path.exists() and not args.allow_exit:
-            die(f"terminal exited before marker {args.marker!r}: {exit_path}", 1)
-        time.sleep(0.05)
-    last = frames(run, args.name)
-    print(last[-1]["screen"] if last else "(no committed frame)")
-    die(f"timeout waiting for {args.marker!r} after gen {after}", 1)
+    reader = FrameReader(run.term_dir(args.name))
+    after = args.after if args.after is not None else -1
+    marker = screen_text(args.marker)
+    absent = screen_text(args.absent) if args.absent is not None else None
+    render = drawing(run, args.draft, deadline) if args.draft is not None else None
+
+    def matches(frame):
+        return (frame["gen"] > after and marker in frame["screen"]
+                and (args.draft is None or draft_shown(frame, args.draft, render))
+                and (not args.composer or recorded_composer(frame) is not None)
+                and (absent is None or absent not in frame["screen"]))
+
+    facts = {}
+    try:
+        if args.submission:
+            if after < 0 or args.absent is not None or args.allow_exit:
+                die("--submission requires --after and cannot combine with --absent or --allow-exit")
+            text, keys, count = args.submission
+            keys, count = json.loads(keys), int(count)
+            if not isinstance(keys, list) or not all(isinstance(k, str) for k in keys) or count < 0:
+                die("--submission expects a JSON array of request keys and a nonnegative provider count")
+            session = run.sid(term_record(run, args.name)["session"])
+            draft = reader.wait(lambda f: f["gen"] >= after, f"draft at gen {after}", deadline)
+            if draft["gen"] != after or not draft_shown(draft, text, drawing(run, text, deadline)):
+                raise FrameFailure(f"expected the complete draft {text!r} at gen {after}")
+            before = SubmissionStart(frozenset(keys), count)
+            frame, facts = wait_submission(run, reader, session, text, before, draft, deadline)
+        else:
+            wanted = f"draft {args.draft!r}" if args.draft is not None else f"marker {args.marker!r}"
+            frame = reader.wait(matches, f"{wanted} after gen {after}", deadline, allow_exit=args.allow_exit)
+    except (FrameFailure, ValueError, OSError, subprocess.TimeoutExpired) as error:
+        try:
+            reader.latest(report_invalid=functools.partial(print, file=sys.stderr))
+        except OSError as read_error:
+            print(read_error, file=sys.stderr)
+        print(reader.last["screen"] if reader.last else "(no committed frame)")
+        die(str(error), 1)
+    print(json.dumps({"gen": frame["gen"], "t_ns": frame["t_ns"], "cursor": frame["cursor"], **facts}))
+    print(frame["screen"])
 
 
 def cmd_screen(args):
@@ -1565,7 +1869,10 @@ def session_export_name(label):
 
 
 def cmd_evidence(args):
-    export_evidence(Run(args.run))
+    try:
+        export_evidence(Run(args.run))
+    except FrameFailure as error:
+        die(str(error), 1)
 
 
 def export_evidence(run):
@@ -1622,13 +1929,13 @@ def export_evidence(run):
                              "inspect": inspect.stdout[:4000]})
     except Exception as error:
         captures.append({"error": repr(error)})
-    provider = [r for r in read_jsonl(run.evidence / "provider.jsonl") if "kind" in r]
+    provider = provider_requests(run)
     injections = read_jsonl(run.evidence / "injections.jsonl")
     terms = {}
     for term in sorted((run.evidence / "terms").glob("*")) if (run.evidence / "terms").exists() else []:
         inputs = read_jsonl(term / "input.jsonl")
         terms[term.name] = {"input_chunks": len(inputs), "input_bytes": sum(i["n"] for i in inputs),
-                            "frames": len(read_jsonl(term / "frames.jsonl")),
+                            "frames": sum(1 for _ in FrameReader(term).frames()),
                             "exit": json.loads((term / "exit.json").read_text()) if (term / "exit.json").exists() else None}
     timeline = []
     for i in injections:
@@ -1670,51 +1977,37 @@ def cmd_journey(args):
             raise RuntimeError(f"{argv}: {completed.stderr.strip()}\n{completed.stdout[-2000:]}")
         return completed
 
-    before_requests = len([r for r in read_jsonl(run.evidence / "provider.jsonl") if "kind" in r])
-    before_captures = run.rui_cmd("request", "list").stdout
     try:
-        helper("term", str(run.root), name, "--surface", args.surface, "--session", "demo", "--size", args.size)
-        opened = helper("wait", str(run.root), name, "--composer", "--timeout", "20")
-        gen = json.loads(opened.stdout.splitlines()[0])["gen"]
+        session = run.sid("demo")
+        before = SubmissionStart.take(run)
+        helper("term", str(run.root), name, "--surface", args.surface, "--session", session, "--size", args.size)
+        reader = FrameReader(run.term_dir(name))
+        opened = reader.wait(recorded_composer, "composer", time.monotonic() + 20)
+        gen = opened["gen"]
         step("open: composer ready", True, gen=gen)
         helper("screen", str(run.root), name, "--label", "01-opened")
         initial_input = read_jsonl(run.term_dir(name) / "input.jsonl")
         step("no input received before first injection", not initial_input or not [i for i in initial_input if not i["text"].startswith("\x1b[")],
              received=[i["text"] for i in initial_input])
         helper("send", str(run.root), name, "--text", text)
-        drafted = helper("wait", str(run.root), name, "--marker", text, "--composer", "--after", str(gen), "--timeout", "10")
-        frame = json.loads(drafted.stdout.splitlines()[0])
-        screen = "\n".join(drafted.stdout.splitlines()[1:])
-        draft_line, box = composer_row(screen, frame["cursor"]), composer_box(screen)
-        step("draft cells show exactly the typed text at the caret row",
-             draft_line == text and frame["cursor"][0] - box.column == len(text), line=draft_line, cursor=frame["cursor"])
+        deadline = time.monotonic() + 10
+        render = drawing(run, text, deadline)
+        frame = reader.wait(lambda f: f["gen"] > gen and draft_shown(f, text, render), f"draft {text!r}", deadline)
+        step("draft cells show the typed text with the caret at the end", True, gen=frame["gen"],
+             line=recorded_composer(frame).box.row(frame["cursor"][1]), cursor=frame["cursor"])
         helper("screen", str(run.root), name, "--label", "02-draft")
         helper("send", str(run.root), name, "--keys", "Enter")
-        answered = helper("wait", str(run.root), name, "--marker", "Fixture answer", "--composer", "--after", str(frame["gen"]), "--timeout", "20")
-        answer_gen = json.loads(answered.stdout.splitlines()[0])["gen"]
-        step("answer shown and composer ready", True, gen=answer_gen)
+        answer, facts = wait_submission(run, reader, session, text, before, frame, time.monotonic() + 20)
+        step("answer shown and composer ready", True, gen=answer["gen"], frame_ns=answer["t_ns"])
         helper("screen", str(run.root), name, "--label", "03-answered")
-        time.sleep(1.0)
-        provider = [r for r in read_jsonl(run.evidence / "provider.jsonl") if "kind" in r][before_requests:]
-        step("exactly one provider request, carrying the exact text", len(provider) == 1 and provider[0]["user_text"] == text,
-             requests=[(r["n"], r["user_text"]) for r in provider])
+        step("exactly one provider request, carrying the exact text", True, requests=facts["provider"])
         received = "".join(i["text"] for i in read_jsonl(run.term_dir(name) / "input.jsonl"))
         step("received input bytes equal the injected text plus one CR", received.endswith(text + "\r") and received.count("\r") == 1,
              received=received)
-        after_captures = run.rui_cmd("request", "list").stdout
-        new_keys = sorted(set(json.loads(after_captures or "[]")) - set(json.loads(before_captures or "[]")))
-        observed = None
-        if len(new_keys) == 1:
-            inspected = run.rui_cmd("request", "inspect", "--store", run.store, "--key", new_keys[0])
-            observed = json.loads(inspected.stdout).get("observation", {}) if inspected.returncode == 0 else None
-        capture_path = run.home / ".config/rui/requests" / f"{new_keys[0]}.json" if len(new_keys) == 1 else None
-        captured = json.loads(capture_path.read_text()) if capture_path and capture_path.exists() else {}
-        step("exactly one new capture key; its saved text is the exact draft and its request completed",
-             observed is not None and captured.get("text", {}).get("value") == text and captured.get("session") == "demo"
-             and observed.get("input", {}).get("bytes") == str(len(text.encode()))
-             and observed.get("kind") == "message" and observed.get("result", {}).get("status") == "completed",
-             new_keys=new_keys, captured_text=captured.get("text"), input=observed and observed.get("input"),
-             result=observed and observed.get("result", {}).get("status"))
+        capture = facts["captures"][0]
+        step("exactly one new capture key; its saved text is the exact draft and its request completed", True,
+             session=session, new_keys=[capture["key"]], captured_text=capture["capture"]["text"],
+             input=facts["input"], result=facts["result"])
         helper("send", str(run.root), name, "--keys", EXIT_KEY)
         deadline = time.monotonic() + 10
         exit_path = run.term_dir(name) / "exit.json"
@@ -1762,6 +2055,10 @@ def cmd_replay(args):
     print(json.dumps({"replayed_chunks": len(chunks), "term": args.name}))
 
 
+def open_terminal(app, script):
+    subprocess.run(["open", "-a", app, str(script)], check=True)
+
+
 def cmd_gui(args):
     run = Run(args.run)
     record = term_record(run, args.name)
@@ -1772,7 +2069,7 @@ def cmd_gui(args):
         args.name, shutil.which("tmux"), shlex.quote(str(run.sock)), shlex.quote(record["tmux_target"])))
     script.chmod(0o700)
     if args.open:
-        subprocess.run(["open", "-a", args.app, str(script)], check=True)
+        open_terminal(args.app, script)
     append_jsonl(run.evidence / "injections.jsonl", {"t_ns": now_ns(), "wall": wall(), "term": args.name, "via": "gui-open",
                                                      "app": args.app, "script": str(script), "opened": args.open})
     print(f"attach script: {script}")
@@ -1786,10 +2083,10 @@ PHYSICAL_STEPS = [
     ("type", "Click once inside the Rui window, then TYPE exactly:  hello physical\n(do not press Enter yet)", "type", 60),
     ("enter", "Press  Enter  once.", "submit", 40),
     ("pgup", "Press  Page Up  twice  (laptop: fn + Up arrow).", "pgup", 40),
-    ("wheel-up", "Over the Rui window, scroll the mouse wheel or trackpad UP a few notches.", "wheel_up", 40),
+    ("esc", "Press Esc to return to the latest message.", "esc", 40),
+    ("wheel-up", "Over the chat, scroll the mouse wheel or trackpad UP a few notches.", "wheel_up", 40),
     ("wheel-down", "Scroll DOWN until you are back at the bottom (the input box is live).", "wheel_down", 40),
     ("arrows", "Press  Up arrow  three times, then  Down arrow  three times.", "arrows", 40),
-    ("esc", "Press  Page Up  once, then  Esc.", "esc", 40),
     ("consent", "TYPE:  consent check   then press  Enter.", "consent_shown", 60),
     ("read", "Press  Page Down  until this coach says the choices are enabled.", "consent_read", 60),
     ("allow", "TYPE  a  then press  Enter  (allow once).", "allow", 60),
@@ -1798,7 +2095,7 @@ PHYSICAL_STEPS = [
 ]
 TMUX_STEPS = [
     ("tmux-type", "In the NEW tmux window: click inside it, TYPE  hello tmux  and press  Enter.", "tmux_submit", 90),
-    ("tmux-wheel", "Over the tmux window, scroll the wheel UP a few notches, then scroll DOWN until the input box is live.", "tmux_wheel", 60),
+    ("tmux-wheel", "Over the tmux chat, scroll UP until ↓ appears on the box, then scroll DOWN until it disappears.", "tmux_wheel", 60),
     ("tmux-info", "Click the chat footer's right end to open chat info.", "tmux_info", 40),
     ("tmux-exit", "Press  Esc, then  Control-C.", "tmux_exit", 40),
 ]
@@ -1806,108 +2103,120 @@ UP = (b"\x1b[A", b"\x1bOA")
 DOWN = (b"\x1b[B", b"\x1bOB")
 
 
-class Grader:
-    def __init__(self, run, term):
-        self.run, self.term = run, term
-        self.mark()
+SCROLL_REPORT = re.compile(rb"\x1b\[(?:<(\d{1,3});[1-9]\d*;[1-9]\d*M|M([\x20-\xff])[\x21-\xff]{2}|(5(?:;2)?~))")
 
-    def mark(self):
-        self.inputs_at = len(read_jsonl(self.run.term_dir(self.term) / "input.jsonl"))
-        self.frames_at = len(frames(self.run, self.term))
-        self.provider_at = len([r for r in read_jsonl(self.run.evidence / "provider.jsonl") if "kind" in r])
-        self.keys_at = set(json.loads(self.run.rui_cmd("request", "list", log=False).stdout or "[]"))
-        self.t0 = now_ns()
+
+def scroll_times(chunks, data):
+    events = {"page": [], "up": [], "down": []}
+    end = 0
+    it = iter(chunks)
+    for match in SCROLL_REPORT.finditer(data):
+        while end < match.end():
+            chunk = next(it)
+            end += len(chunk["hex"]) // 2
+        sgr, legacy, page = match.groups()
+        if page:
+            events["page"].append(chunk["t_ns"])
+        else:
+            button = (int(sgr) if sgr else legacy[0] - 32) & ~0x1c
+            if button in (64, 65):
+                events["up" if button == 64 else "down"].append(chunk["t_ns"])
+    return events
+
+
+def moved(before, frame, times, scrolled):
+    if not before or frame["gen"] <= before["gen"] or not any(before["t_ns"] < t < frame["t_ns"] for t in times):
+        return False
+    start, end = recorded_composer(before), recorded_composer(frame)
+    return (start is not None and end is not None and start.scrolled != scrolled and end.scrolled == scrolled
+            and start.width == end.width and len(start.feed) == len(end.feed) and start.feed != end.feed)
+
+
+class Grader:
+    def __init__(self, run, reader, session, deadline):
+        self.run, self.reader = run, reader
+        self.session, self.deadline = session, deadline
+        self.inputs_at = len(read_jsonl(reader.term / "input.jsonl"))
+        self.start = reader.latest()
+        self.first = None
+        self.before = SubmissionStart.take(run)
 
     def received(self):
-        chunks = read_jsonl(self.run.term_dir(self.term) / "input.jsonl")[self.inputs_at:]
+        chunks = read_jsonl(self.reader.term / "input.jsonl")[self.inputs_at:]
         return chunks, b"".join(bytes.fromhex(c["hex"]) for c in chunks)
 
-    def new_frames(self):
-        return frames(self.run, self.term)[self.frames_at:]
+    def observed(self, matches):
+        for frame in self.reader.frames():
+            if self.first is None and matches(frame):
+                self.first = frame
+        return self.first["gen"] if self.first is not None else None
 
     def provider(self):
-        return [r for r in read_jsonl(self.run.evidence / "provider.jsonl") if "kind" in r][self.provider_at:]
-
-    def latest(self):
-        return (frames(self.run, self.term) or [None])[-1]
-
-    def live(self, frame):
-        return frame and not frame["screen"].startswith("Browsing") and composer_ready(frame["screen"], frame["cursor"])
+        return provider_requests(self.run)[self.before.provider_count:]
 
     def progress_lines(self):
         path = self.run.project / "progress.log"
         return len(path.read_text().splitlines()) if path.exists() else 0
 
-    def new_captures(self):
-        keys = set(json.loads(self.run.rui_cmd("request", "list", log=False).stdout or "[]")) - self.keys_at
-        out = []
-        for key in sorted(keys):
-            path = self.run.home / ".config/rui/requests" / f"{key}.json"
-            out.append({"key": key, "capture": json.loads(path.read_text()) if path.exists() else None})
-        return out
-
     def type(self):
         chunks, data = self.received()
         typed = [c for c in chunks if not c["text"].startswith("\x1b")]
-        shown = any(composer_row(f["screen"], f["cursor"]) == "hello physical" for f in self.new_frames())
+        render = drawing(self.run, "hello physical", self.deadline)
+        shown = self.observed(lambda f: draft_shown(f, "hello physical", render)) is not None
         return (b"hello physical" in data and shown and len(typed) >= 5 and b"\x1b[200~" not in data,
                 {"typed_chunks": len(typed), "paste_marker": b"\x1b[200~" in data, "draft_shown": shown,
                  "non_key_bytes": [c["text"] for c in chunks if c["text"].startswith("\x1b")]})
 
-    def submit(self, text="hello physical", marker="Fixture answer"):
-        _, data = self.received()
-        provider = self.provider()
-        captures = self.new_captures()
-        answered = any(marker in f["screen"] for f in self.new_frames())
-        ok = (data.count(b"\r") == 1 and len(provider) == 1 and provider[0]["user_text"] == text and len(captures) == 1
-              and (captures[0]["capture"] or {}).get("text", {}).get("value") == text and answered)
-        return ok, {"cr_received": data.count(b"\r"), "provider": [(p["n"], p["user_text"]) for p in provider],
-                    "captures": captures, "answered": answered}
+    def submit(self, text="hello physical"):
+        count = self.received()[1].count(b"\r")
+        if count != 1:
+            return False, {"cr_received": count}
+        try:
+            _, facts = wait_submission(self.run, self.reader, self.session, text, self.before, self.start or {"gen": -1, "t_ns": 0}, self.deadline)
+        except (FrameFailure, ValueError, OSError, subprocess.TimeoutExpired) as error:
+            return False, {"cr_received": count, "error": str(error)}
+        count = self.received()[1].count(b"\r")
+        return count == 1, {"cr_received": count, **facts}
 
     def pgup(self):
-        _, data = self.received()
-        browsing = any(f["screen"].startswith("Browsing") for f in self.new_frames())
-        count = data.count(b"\x1b[5~") + data.count(b"\x1b[5;2~")
-        return count >= 2 and browsing, {"pgup_sequences": count, "browsing_frame": browsing, "bytes": data.hex()}
+        pages = scroll_times(*self.received())["page"]
+        gen = self.observed(lambda f: moved(self.start, f, pages, True))
+        return len(pages) >= 2 and gen is not None, {"pgup_sequences": len(pages), "history_gen": gen}
 
     def wheel_up(self):
-        _, data = self.received()
-        ups = sum(data.count(seq) for seq in UP)
-        mouse = data.count(b"\x1b[<") + data.count(b"\x1b[M")
-        moved = any(f["screen"].startswith("Browsing") for f in self.new_frames())
-        return (ups + mouse) >= 1 and moved, {"arrow_up_sequences": ups, "mouse_reports": mouse, "scrolled": moved,
-                                              "bytes": data.hex()[:400]}
+        ups = scroll_times(*self.received())["up"]
+        gen = self.observed(lambda f: moved(self.start, f, ups, True))
+        return gen is not None, {"wheel_up": len(ups), "history_gen": gen}
 
     def wheel_down(self):
-        _, data = self.received()
-        downs = sum(data.count(seq) for seq in DOWN)
-        last = self.latest()
-        return downs >= 1 and bool(self.live(last)), {"arrow_down_sequences": downs, "live": bool(self.live(last))}
+        downs = scroll_times(*self.received())["down"]
+        gen = self.observed(lambda f: moved(self.start, f, downs, False))
+        return gen is not None, {"wheel_down": len(downs), "live_gen": gen}
 
     def arrows(self):
         _, data = self.received()
         ups, downs = sum(data.count(s) for s in UP), sum(data.count(s) for s in DOWN)
-        last = self.latest()
-        return ups >= 3 and downs >= 3 and bool(self.live(last)), {"up": ups, "down": downs, "live": bool(self.live(last))}
+        view = recorded_composer(self.reader.latest())
+        live = view is not None and not view.scrolled
+        return ups >= 3 and downs >= 3 and live, {"up": ups, "down": downs, "live": live}
 
     def esc(self):
-        chunks, data = self.received()
-        lone_esc = any(c["hex"] == "1b" for c in chunks)
-        browsed = any(f["screen"].startswith("Browsing") for f in self.new_frames())
-        last = self.latest()
-        return lone_esc and browsed and bool(self.live(last)), {"lone_esc": lone_esc, "browsed": browsed, "live": bool(self.live(last))}
+        chunks, _ = self.received()
+        escape = [c["t_ns"] for c in chunks if c["hex"] == "1b"]
+        gen = self.observed(lambda f: moved(self.start, f, escape, False))
+        return gen is not None, {"lone_esc": bool(escape), "live_gen": gen}
 
     def consent_shown(self):
-        shown = [f for f in self.new_frames() if "Run Bash" in f["screen"]]
+        shown = self.observed(lambda f: "Run Bash" in f["screen"])
         provider = self.provider()
-        return bool(shown) and any(p["kind"] == "consent-call" for p in provider), {
-            "prompt_frame_gen": shown[0]["gen"] if shown else None, "provider": [(p["n"], p["kind"]) for p in provider]}
+        return shown is not None and any(p["kind"] == "consent-call" for p in provider), {
+            "prompt_frame_gen": shown, "provider": [(p["n"], p["kind"]) for p in provider]}
 
     def consent_read(self):
         _, data = self.received()
-        enabled = [f for f in self.new_frames() if "wc -l progress.log" in f["screen"] and "a + Enter" in f["screen"]]
-        return data.count(b"\x1b[6~") >= 1 and bool(enabled), {"pgdn_sequences": data.count(b"\x1b[6~"),
-                                                               "enabled_frame_gen": enabled[0]["gen"] if enabled else None}
+        enabled = self.observed(lambda f: "wc -l progress.log" in f["screen"] and "a + Enter" in f["screen"])
+        return data.count(b"\x1b[6~") >= 1 and enabled is not None, {
+            "pgdn_sequences": data.count(b"\x1b[6~"), "enabled_frame_gen": enabled}
 
     def allow(self):
         _, data = self.received()
@@ -1925,7 +2234,7 @@ class Grader:
             "progress_lines": lines, "proposed": proposed, "tool_result_delivered": summary}
 
     def ctrl_c(self):
-        exit_path = self.run.term_dir(self.term) / "exit.json"
+        exit_path = self.reader.term / "exit.json"
         exited = json.loads(exit_path.read_text()) if exit_path.exists() else None
         _, data = self.received()
         ok = exited is not None and b"\x03" in data and exited["target_rc"] == "0" and exited["termios_restored"] \
@@ -1937,17 +2246,22 @@ class Grader:
         return self.submit("hello tmux")
 
     def tmux_wheel(self):
-        _, data = self.received()
-        ups = sum(data.count(seq) for seq in UP)
-        moved = any(f["screen"].startswith("Browsing") for f in self.new_frames())
-        last = self.latest()
-        return ups >= 1 and moved and bool(self.live(last)), {
-            "arrow_up_sequences": ups, "scrolled": moved, "back_live": bool(self.live(last)), "bytes": data.hex()[:400]}
+        times = scroll_times(*self.received())
+        live = None
+        for frame in self.reader.frames():
+            if self.first is None:
+                if moved(self.start, frame, times["up"], True):
+                    self.first = frame
+            elif moved(self.first, frame, times["down"], False) and recorded_composer(frame).feed == recorded_composer(self.start).feed:
+                live = frame["gen"]
+                break
+        return live is not None, {"wheel_up": len(times["up"]), "wheel_down": len(times["down"]),
+                                  "history_gen": self.first and self.first["gen"], "live_gen": live}
 
     def tmux_info(self):
-        page = [f for f in self.new_frames() if "Permissions" in f["screen"] and "Copy last answer" in f["screen"]]
-        return bool(page) and not self.provider(), {"info_frame_gen": page[0]["gen"] if page else None,
-                                                    "provider_requests": len(self.provider())}
+        page = self.observed(lambda f: "Permissions" in f["screen"] and "Copy last answer" in f["screen"])
+        provider = self.provider()
+        return page is not None and not provider, {"info_frame_gen": page, "provider_requests": len(provider)}
 
     def tmux_exit(self):
         return self.ctrl_c()
@@ -1974,20 +2288,27 @@ def cmd_coach_view(args):
 
 REHEARSAL_INPUT = {
     "type": [b"hello physical"], "enter": [b"\r"], "pgup": [b"\x1b[5~", b"\x1b[5~"],
-    "wheel-up": [b"\x1b[A"] * 3, "wheel-down": [b"\x1b[B"] * 3, "arrows": [b"\x1b[A"] * 3 + [b"\x1b[B"] * 3,
-    "esc": [b"\x1b[5~", b"\x1b"], "consent": [b"consent check", b"\r"], "read": [b"\x1b[6~"] * 4,
+    "wheel-up": [b"\x1b[<64;60;10M"], "wheel-down": [b"\x1b[<65;60;10M"],
+    "arrows": [b"\x1b[A"] * 3 + [b"\x1b[B"] * 3,
+    "esc": [b"\x1b"], "consent": [b"consent check", b"\r"], "read": [b"\x1b[6~"] * 4,
     "allow": [b"a", b"\r"], "deny": [b"consent check", b"\r", b"WAIT:Run Bash"] + [b"\x1b[6~"] * 4 + [b"d", b"\r"],
-    "ctrl-c": [b"\x03"], "tmux-type": [b"hello tmux", b"\r"], "tmux-wheel": [b"\x1b[A"] * 3 + [b"\x1b[B"] * 3,
+    "ctrl-c": [b"\x03"], "tmux-type": [b"hello tmux", b"\r"],
     "tmux-info": [], "tmux-exit": [b"\x1b", b"\x03"],
 }
 
 
 def rehearse_inject(run, term, step, via):
-    for payload in REHEARSAL_INPUT[step]:
+    steps = ("wheel-up", "wheel-down") if step == "tmux-wheel" else (step,)
+    for payload in itertools.chain.from_iterable(REHEARSAL_INPUT[key] for key in steps):
         if payload.startswith(b"WAIT:"):
             marker = payload[5:].decode()
             deadline = time.monotonic() + 20
-            while time.monotonic() < deadline and not any(marker in f["screen"] for f in frames(run, term)[-3:]):
+            reader = FrameReader(run.term_dir(term))
+            recent = deque(maxlen=3)
+            while time.monotonic() < deadline:
+                recent.extend(reader.frames())
+                if any(marker in f["screen"] for f in recent):
+                    break
                 time.sleep(0.1)
             continue
         pieces = [bytes([b]) for b in payload] if not payload.startswith(b"\x1b") and len(payload) > 1 else [payload]
@@ -2011,7 +2332,7 @@ def verify_child(*args, **kwargs):
     return subprocess.run([sys.executable, str(HERE), *args], capture_output=True, **kwargs)
 
 
-def cmd_physical(args, *, verify=verify_child, physical_steps=None):
+def cmd_physical(args, *, verify=verify_child, physical_steps=None, launch=open_terminal):
     if physical_steps is None:
         physical_steps = PHYSICAL_STEPS
     created = verify("new", args.sha, "--seed", "4", "--label", "physical-rehearsal" if args.rehearse else "physical", text=True)
@@ -2032,7 +2353,8 @@ def cmd_physical(args, *, verify=verify_child, physical_steps=None):
                "run": str(run.root), "app": args.app, "started": wall(), "steps": []}
     python = sys.executable
 
-    def open_gui_tap(name, argv, columns_rows="100x30"):
+    def open_gui_tap(name, session):
+        argv = session_argv(run, session)
         term = run.term_dir(name)
         term.mkdir(parents=True)
         env_file = term / "env.json"
@@ -2042,18 +2364,19 @@ def cmd_physical(args, *, verify=verify_child, physical_steps=None):
             name, shlex.quote(python), shlex.quote(str(HERE)), shlex.quote(str(term)), shlex.quote(str(run.root)),
             shlex.quote(str(run.project)), shlex.quote(str(env_file)), shlex.join(argv)))
         script.chmod(0o700)
-        atomic_write(term / "term.json", json.dumps({"name": name, "surface": "gui", "app": args.app, "argv": argv, "script": str(script)}, indent=1))
-        subprocess.run(["open", "-a", args.app, str(script)], check=True)
+        record = {"name": name, "surface": "gui", "session": session, "app": args.app, "argv": argv, "script": str(script)}
+        atomic_write(term / "term.json", json.dumps(record, indent=1))
+        launch(args.app, script)
         wait_meta(term, timeout=30)
         meta = json.loads((term / "meta.json").read_text())
         run.own("tap", meta["tap_pid"], term=name)
         append_jsonl(run.evidence / "injections.jsonl", {"t_ns": now_ns(), "wall": wall(), "term": name, "via": "gui-open", "app": args.app})
 
-    def run_steps(term, steps, via):
-        grader = Grader(run, term)
+    def run_steps(term, session, steps, via):
+        reader = FrameReader(run.term_dir(term))
         for index, (step_id, instruction, grade, timeout) in enumerate(steps, 1):
-            grader.mark()
             started, deadline = now_ns(), time.monotonic() + timeout
+            grader = Grader(run, reader, session, deadline)
             coach_write(run, [f"verify-rui physical session — {mode}", f"step {index}/{len(steps)}  [{step_id}]", "",
                               instruction, "", f"(waiting up to {timeout}s; this window only shows instructions)"])
             print(f"[{step_id}] {instruction.splitlines()[0]}", flush=True)
@@ -2062,10 +2385,10 @@ def cmd_physical(args, *, verify=verify_child, physical_steps=None):
             done, facts = False, {}
             while time.monotonic() < deadline:
                 done, facts = getattr(grader, grade)()
-                if done:
+                if done or "error" in facts:
                     break
                 time.sleep(0.25)
-            if done and grade in ("submit", "tmux_submit", "allow", "deny"):
+            if done and grade in ("allow", "deny"):
                 time.sleep(1.0)
                 done, facts = getattr(grader, grade)()
             chunks, _ = grader.received()
@@ -2084,16 +2407,17 @@ def cmd_physical(args, *, verify=verify_child, physical_steps=None):
                 time.sleep(2)
 
     try:
+        approve = run.sid("approve")
         if args.rehearse:
-            verify("term", str(run.root), "phys", "--surface", "pty", "--session", "approve", "--size", "100x30", check=True)
+            verify("term", str(run.root), "phys", "--surface", "pty", "--session", approve, "--size", "100x30", check=True)
         else:
-            open_gui_tap("phys", [str(run.rui), "session", "resume", "--store", str(run.store), "--", "approve"])
+            open_gui_tap("phys", approve)
             coach_script = run.scratch / "coach.command"
             coach_script.write_text("#!/bin/sh\nprintf '\\033]0;verify-rui COACH (read only)\\007'\nexec %s %s _coach-view %s\n" % (
                 shlex.quote(python), shlex.quote(str(HERE)), shlex.quote(str(run.root))))
             coach_script.chmod(0o700)
             coach_write(run, ["verify-rui physical session", "", "Starting… the Rui window is the other new window."])
-            subprocess.run(["open", "-a", args.app, str(coach_script)], check=True)
+            launch(args.app, coach_script)
             deadline = time.monotonic() + 20
             while not (physical / "coach-view.pid").exists() and time.monotonic() < deadline:
                 time.sleep(0.1)
@@ -2114,14 +2438,17 @@ def cmd_physical(args, *, verify=verify_child, physical_steps=None):
                                                "terminal_replies_received": [c["text"] for c in received]}})
             print(json.dumps(results["steps"][-1], ensure_ascii=False))
         else:
-            run_steps("phys", physical_steps, "fifo")
+            if any(step in ("pgup", "wheel-up") for step, *_ in physical_steps):
+                seed_history(run, approve, 4)
+            run_steps("phys", approve, physical_steps, "fifo")
         if not args.smoke and not args.no_tmux:
+            demo = run.sid("demo")
             verify("term", str(run.root), "phys-tmux", "--surface", "tmux-attached" if args.rehearse else "tmux-detached",
-                   "--session", "demo", "--size", "100x30", check=True)
+                   "--session", demo, "--size", "100x30", check=True)
             if not args.rehearse:
                 verify("gui", str(run.root), "phys-tmux", "--open", "--app", args.app, check=True)
             verify("wait", str(run.root), "phys-tmux", "--composer", "--timeout", "30", check=True)
-            run_steps("phys-tmux", TMUX_STEPS, "client")
+            run_steps("phys-tmux", demo, TMUX_STEPS, "client")
     finally:
         missing = [s["step"] for s in results["steps"] if s["result"] != "PASS"]
         expected = 1 if args.smoke else len(physical_steps) + (0 if args.no_tmux else len(TMUX_STEPS))
@@ -2768,31 +3095,19 @@ def frame_bash_running(report):
     return state.get("kind") == "bash" and int(state.get("running", "0")) > 0
 
 
-def frame_request(run, result, settle="answered", sid=None):
+def frame_request(run, result, settle, sid):
     frame_command(result, "Session message")
-    match = re.search(r"request: (\S+)", result.stderr)
-    if not match:
-        raise FrameFailure("Session message returned no request handle")
-    key = match.group(1)
+    key = json.loads(result.stdout)["context"]["key"]
     if settle == "pending":
         return
     deadline = time.monotonic() + 40
-    while time.monotonic() < deadline:
-        if settle == "stop":
-            inspection = run.rui_cmd("session", "inspect", "--store", run.store, "--session", sid, log=False)
-            if inspection.returncode == 0 and frame_bash_running(json.loads(inspection.stdout)):
-                frame_command(run.rui_cmd("session", "stop", "--store", run.store, "--session", sid), "stop Session")
-                settle = "answered"
-        inspection = run.rui_cmd("request", "inspect", "--store", run.store, "--key", key, log=False)
-        if inspection.returncode == 0:
-            data = json.loads(inspection.stdout)
-            status = data.get("observation", {}).get("state")
-            if status in ("completed", "failed", "cancelled", "rejected"):
-                if settle == "stop":
-                    raise FrameFailure("Session settled before its Bash call could be stopped")
-                return data
-        time.sleep(0.1)
-    raise FrameFailure(f"request {key} did not settle ({settle})")
+    if settle == "stop":
+        message = wait_message(run, key, sid, deadline, until=frame_bash_running)
+        if not frame_bash_running(message):
+            raise FrameFailure(f"request {key} settled before its Bash call could be stopped")
+        frame_command(run.rui_cmd("session", "stop", "--store", run.store, "--session", sid,
+                                  timeout=remaining(deadline)), "stop Session")
+    return wait_message(run, key, sid, deadline)
 
 
 def creator_birth(run, entry):
@@ -3163,11 +3478,6 @@ class FrameTerminal:
         self.process.output.check()
 
 
-def frame_cell_width(text):
-    return sum(0 if unicodedata.combining(char) else
-               2 if unicodedata.east_asian_width(char) in ("W", "F") else 1 for char in text)
-
-
 def frame_split_row(line, column=None):
     if column is not None:
         return split_pane_row(line, column)
@@ -3177,13 +3487,13 @@ def frame_split_row(line, column=None):
             left = line[:index]
             if (left and any(set(left) <= {glyph} for glyph in RULE_GLYPHS)) or (right and any(set(right) <= {glyph} for glyph in RULE_GLYPHS)) \
                     or box_rule(right):
-                return split_pane_row(line, frame_cell_width(left))
+                return split_pane_row(line, cell_width(left))
         elif char in "┼┤+":
             left, right = line[:index], line[index + 1:]
-            if char == "+" and not right and frame_cell_width(left) != PANE_COLUMN:
+            if char == "+" and not right and cell_width(left) != PANE_COLUMN:
                 continue
             if left and any(set(left) <= {glyph} for glyph in RULE_GLYPHS):
-                return split_pane_row(line, frame_cell_width(left))
+                return split_pane_row(line, cell_width(left))
     return "", "", line
 
 
@@ -3191,7 +3501,7 @@ def frame_divider_column(lines):
     for line in lines:
         left, divider, _ = frame_split_row(line)
         if divider:
-            return frame_cell_width(left)
+            return cell_width(left)
     return None
 
 
@@ -3247,8 +3557,7 @@ def frame_host_suspension(run, suspend, *, settle_message=False):
             label = run._shot_open_label
             if label not in clock.cast_times:
                 raise FrameFailure(f"suspended shot requires a seeded Session: {label}")
-            listing = frame_command(run.rui_cmd("request", "list", log=False), "list prior requests")
-            run._shot_suspended = {"before": set(json.loads(listing.stdout)), "session": run.sid(label),
+            run._shot_suspended = {"before": request_keys(run), "session": run.sid(label),
                                    "at": clock.cast_times[label]}
         hosts = [record for record in run.owned() if record["kind"] == "host"
                  and (current := process_start(record["pid"])) is not None
@@ -3279,19 +3588,15 @@ def frame_resume_settled_shot(run):
         deadline = time.monotonic() + 10
         handle = None
         while time.monotonic() < deadline:
-            listing = frame_command(run.rui_cmd("request", "list", log=False), "list suspended requests")
             candidates = []
-            for key in set(json.loads(listing.stdout)) - shot["before"]:
+            for key in request_keys(run, remaining(deadline)) - shot["before"]:
                 if not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", key):
                     raise FrameFailure("invalid generated request handle")
-                path = run.home / ".config/rui/requests" / (key + ".json")
                 try:
-                    record = json.loads(path.read_text())
+                    if captured_message(run, key, shot["session"]):
+                        candidates.append(key)
                 except (OSError, ValueError):
                     continue
-                if (record.get("key") == key and record.get("kind") == "message"
-                        and record.get("session") == shot["session"] and record.get("store") == str(run.store)):
-                    candidates.append(key)
             if len(candidates) > 1:
                 raise FrameFailure("multiple original suspended Session requests")
             if candidates:
@@ -3305,17 +3610,7 @@ def frame_resume_settled_shot(run):
         record_path = run.home / ".config/rui/requests" / (handle + ".json")
         result = run.rui_cmd("request", "recover", "--store", run.store, "--record", record_path, "--kind", "message")
         frame_command(result, "recover original suspended request")
-        deadline = time.monotonic() + 40
-        while time.monotonic() < deadline:
-            result = run.rui_cmd("request", "inspect", "--store", run.store, "--key", handle, log=False)
-            if result.returncode == 0:
-                observed = json.loads(result.stdout).get("observation", {})
-                if observed.get("target") != shot["session"] or observed.get("kind") != "message":
-                    raise FrameFailure("recovered request binding differs from suspended Session")
-                if observed.get("state") in ("completed", "failed", "cancelled", "rejected"):
-                    return
-            time.sleep(0.1)
-        raise FrameFailure("original suspended request did not settle")
+        wait_message(run, handle, shot["session"], time.monotonic() + 40)
     finally:
         try:
             frame_host_suspension(run, False)
@@ -5142,8 +5437,13 @@ def main(argv=None):
     p = sub.add_parser("signal", help="send INT or TERM to the Rui process of a terminal (verified ownership)")
     p.add_argument("run"); p.add_argument("name"); p.add_argument("signal", choices=["INT", "TERM", "HUP"])
     p.set_defaults(func=cmd_signal)
-    p = sub.add_parser("wait", help="wait for a committed frame containing MARKER")
-    p.add_argument("run"); p.add_argument("name"); p.add_argument("--marker", default="")
+    p = sub.add_parser("wait", help="wait for a committed frame")
+    p.add_argument("run"); p.add_argument("name")
+    group = p.add_mutually_exclusive_group()
+    group.add_argument("--marker", default="")
+    group.add_argument("--draft", metavar="TEXT", help="require the visible draft with a live caret at its end")
+    group.add_argument("--submission", nargs=3, metavar=("TEXT", "KEYS_JSON", "PROVIDER_COUNT"),
+                       help="verify this draft's new Message, provider request and displayed reply after --after GEN")
     p.add_argument("--absent"); p.add_argument("--composer", action="store_true"); p.add_argument("--after", type=int)
     p.add_argument("--timeout", type=float, default=15); p.add_argument("--allow-exit", action="store_true")
     p.set_defaults(func=cmd_wait)

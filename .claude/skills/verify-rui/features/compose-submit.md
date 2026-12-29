@@ -6,7 +6,8 @@ The frame states and the journey below own each sub-feature.
 
 ## How to get to it (user POV)
 
-- Run `rui session resume --store STORE -- demo` (or bare `rui` in a project), type, press Enter.
+- Run `rui session resume --store "$STORE" -- "$SESSION_ID"` with the six-character ID from `rui session list --store "$STORE" --all`. Type a message and press Enter.
+- For a verification run, get the ID with `SESSION_ID=$(jq -er '.sessions.demo' "$RUN/run.json")`. The helper resolves `--session demo` for you.
 - Retry an uncertain submission with Ctrl-R, which reuses the same key.
 
 ## Driving it with verify-rui
@@ -25,18 +26,54 @@ Run `$V frames FULLSHA --only send-optimistic-night,send-failed-night,send-optim
 
 Inspect text and HTML/PNG in both themes and sizes: the optimistic original sits in the feed with a normal message band, and the failure note and retry action attach to that same original. These are L1 protocol-path captures, not physical keyboard proof. The failure state is an unconfirmed admission from transport inactivity, not a provider-answer failure or a Host rejection.
 
-Preconditions:
+Run `$V doctor "$RUN"` first. Continue only after PASS.
 
-- `doctor` reports PASS.
-- Note the provider request count first: `jq -s 'map(select(.kind))|length' "$RUN/evidence/provider.jsonl"`.
+For the scripted proof, run `$V journey "$RUN" j1 --surface tmux-detached` (or `pty` or `tmux-attached`). Read the verdict and steps in `evidence/journey-j1.json`.
 
-- **Scripted proof.** Run `$V journey "$RUN" j1 --surface tmux-detached` (or `pty` / `tmux-attached`). It prints a PASS/ISSUES verdict and writes `evidence/journey-j1.json`.
-- **Open.** Run `$V term "$RUN" c1 --surface pty` and `$V wait "$RUN" c1 --composer`. Record the frame's gen as G0.
-- **Draft.** Run `$V send "$RUN" c1 --text 'Investigate the failing test'` and `$V wait "$RUN" c1 --marker 'Investigate the failing test' --composer --after G0`.
-- **Paste.** Run `$V send "$RUN" c1 --hex 1b5b3230307e6c696e65310a6c696e65321b5b3230317e` (`ESC[200~line1\nline2ESC[201~`). Nothing is sent.
-- **Submit.** Run `$V send "$RUN" c1 --keys Enter` and `$V wait "$RUN" c1 --marker 'Fixture answer' --composer --after G1`.
-- **Capture.** Run `$V rui "$RUN" request list` and diff it against the earlier list. Run `request inspect --store STORE --key KEY` on the new key. `input.sha256` is Rui's domain-separated digest, not a plain sha256.
-- **Proof.** Run `$V screen "$RUN" c1 --label submitted` and `$V evidence "$RUN"`.
+### Submit a multiline draft by hand
+
+Start a separate terminal for this PTY case (L1 FIFO). Save the request keys and provider count after any scripted journey. Use Bash with `jq` and stop on any failed command.
+
+```bash
+set -eo pipefail
+$V term "$RUN" c1 --surface pty --session demo
+G0=$($V wait "$RUN" c1 --composer | sed -n '1p' | jq -er .gen)
+$V screen "$RUN" c1 --label 01-open
+KEYS=$($V rui "$RUN" request list)
+LOG="$RUN/evidence/provider.jsonl"
+COUNT=$(jq -s 'map(select(.kind)) | length' "$LOG")
+
+DRAFT='Investigate the failing test'
+TEXT=$(printf '%sline1\nline2' "$DRAFT")
+$V send "$RUN" c1 --text "$DRAFT"
+G1=$($V wait "$RUN" c1 --after "$G0" --draft "$DRAFT" | sed -n '1p' | jq -er .gen)
+$V screen "$RUN" c1 --label 02-draft
+
+$V send "$RUN" c1 --hex 1b5b3230307e6c696e65310a6c696e65321b5b3230317e
+G2=$($V wait "$RUN" c1 --after "$G1" --draft "$TEXT" | sed -n '1p' | jq -er .gen)
+$V screen "$RUN" c1 --label 03-paste
+$V rui "$RUN" request list | jq -e --argjson before "$KEYS" 'sort == ($before | sort)'
+test "$(jq -s 'map(select(.kind)) | length' "$LOG")" = "$COUNT"
+```
+
+`--draft` compares the visible rows with the editor drawing at the recorded pane width. Soft wraps, indentation and explicit blank lines count. On earlier rows, trailing spaces blend into padding. The final caret must follow every visible cell, including trailing spaces. In a terminal using Unicode grapheme mode, `🚀`, `👩‍🚀` and `👍🏽` each advance two cells.
+
+New recordings also distinguish the empty prompt from the same words typed out with the caret moved home. Drafts and markers accept canonically equivalent accents. The saved input and provider request must still match the original bytes.
+
+Check that the composer at `G2` shows `Investigate the failing testline1` and `line2` on separate lines. Both counts must still match. Submit once and save the response generation and frame.
+
+```bash
+$V send "$RUN" c1 --keys Enter
+$V wait "$RUN" c1 --after "$G2" --submission "$TEXT" "$KEYS" "$COUNT" --timeout 20 | tee "$RUN/evidence/c1-reply.txt"
+$V screen "$RUN" c1 --label 04-submitted
+$V evidence "$RUN"
+```
+
+`--submission` requires one new key for the allocated Session, the exact saved input, and one provider request carrying that text and Session ID. It checks `request inspect` for completion and `request read-result` for the expected answer. The provider receipt must follow `G2` and the recorded Enter. A later committed frame must show the submitted paragraphs followed immediately by that reply, with the composer back at the latest message. A matching turn in scrolled history cannot pass.
+
+The screen fixture uses Rui’s renderer for both Messages. For example, when you submit ``Fix `main.py` ``, look for `Fix main.py` in the chat and the original backticks in both saved inputs. Older pins without the fixture support simple unwrapped drafts and plain prompts only. Old text-only recordings lack the cell boundaries needed to prove the width of a joined emoji without libghostty-vt.
+
+Use an ordinary prompt that fits on screen with its answer. In echo mode the reply quotes the input after `Fixture answer N`. In realistic mode the prose includes the run or revision number. Both use the provider receipt's `n`, so the same prompt can be submitted repeatedly. Use `frames` for the rich and long examples.
 
 ### Input matrix
 
