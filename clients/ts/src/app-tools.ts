@@ -204,7 +204,8 @@ export function serveAppTools(link: ServeLink, lane: string, tools: readonly App
 		const claimAll = async () => {
 			let pendingClaim: string | undefined;
 			for (let wait = REOPEN_MS; token !== undefined && !signal.aborted;) {
-				if (pendingClaim === undefined) changedDuringClaim = false;
+				const retrying = pendingClaim !== undefined;
+				if (!retrying) changedDuringClaim = false;
 				const claim = (pendingClaim ??= String(++claims));
 				const under = token;
 				let reply: Schemas["AppCallClaimReply"];
@@ -220,7 +221,11 @@ export function serveAppTools(link: ServeLink, lane: string, tools: readonly App
 				}
 				pendingClaim = undefined;
 				wait = REOPEN_MS;
-				if (reply.call === null || signal.aborted || token !== under) return;
+				if (signal.aborted || token !== under) return;
+				if (reply.call === null) {
+					if (retrying) continue;
+					return;
+				}
 				void answer(reply.call).catch(fail);
 			}
 		};

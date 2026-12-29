@@ -1291,28 +1291,44 @@ pub fn messageAfterLaunch(a: anytype, binding: ActionAttemptBinding, cutoff: u64
     return if (result) |row| row.present else false;
 }
 
-const resolve_action = rsql.Write(.{
-    .sql = "UPDATE action_operation SET resolution_code=?2,resolution_content_id=?3,acceptance_position=?4,sender_handle=NULL,resolved_at=@now " ++
-        "WHERE action_id=?1 AND parent_operation_id=?5 AND session_ref=@session(?6) AND " ++ action_attempted_sql ++ " AND resolution_code IS NULL",
-    .Args = struct { action_id: u64, code: ActionResolutionCode, content_id: u64, position: u64, parent_operation_id: u64, session: rsql.SessionHead },
-    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.StaleActionAttemptBinding } },
-});
+fn ResolveAction(comptime otherwise: anyerror) type {
+    return rsql.Write(.{
+        .sql = "UPDATE action_operation SET resolution_code=?2,resolution_content_id=?3,acceptance_position=?4," ++
+            "sender_handle=CASE WHEN app_wait_ms IS NOT NULL THEN sender_handle END,resolved_at=@now " ++
+            "WHERE action_id=?1 AND parent_operation_id=?5 AND session_ref=@session(?6) AND " ++ action_attempted_sql ++ " AND resolution_code IS NULL",
+        .Args = struct { action_id: u64, code: ActionResolutionCode, content_id: u64, position: u64, parent_operation_id: u64, session: rsql.SessionHead },
+        .expect = .{ .exact = .{ .rows = 1, .otherwise = otherwise } },
+    });
+}
 
-pub fn resolveAttempt(r: anytype, binding: ActionAttemptBinding, session: rsql.SessionHead, code: ActionResolutionCode, content_id: u64, sized: history_totals.Sized, background: bool, observed: ?Evidence) !void {
+pub const AttemptResolution = struct {
+    code: ActionResolutionCode,
+    content_id: u64,
+    sized: history_totals.Sized,
+    evidence: ?Evidence,
+    state: sourced_input.Final.State,
+    completion: turn_domain.stopped_turn.Result = null,
+};
+
+pub fn resolveAttempt(r: anytype, final_input: *sourced_input.Final, binding: ActionAttemptBinding, session: rsql.SessionHead, result: AttemptResolution, comptime otherwise: anyerror) !void {
     const positions = try r.positions(session);
     const position = try positions.take(1);
-    if (!background) positions.added(.{ .result = sized });
-    r.write(resolve_action, .{
+    const background = result.state.background;
+    if (!background) positions.added(.{ .result = result.sized });
+    r.write(ResolveAction(otherwise), .{
         .action_id = binding.action_id,
-        .code = code,
-        .content_id = content_id,
+        .code = result.code,
+        .content_id = result.content_id,
         .position = position,
         .parent_operation_id = binding.parent_operation_id,
         .session = session,
     });
-    if (failureEvidence(code, observed)) |evidence| queueAction(r, session, binding.action_id, evidence);
+    if (failureEvidence(result.code, result.evidence)) |evidence| queueAction(r, session, binding.action_id, evidence);
     positions.event(.{ .call_answered = .{ .operation = binding.parent_operation_id, .background = background, .attempted = true } });
     if (!background) tool_fulfillment.placeGroup(r, positions, binding.parent_operation_id, position);
+    try final_input.admit(r, &positions.head, binding.action_id, result.content_id, result.sized, result.state);
+    try turn_domain.queueStopCompletion(r, result.completion, binding.turn_id);
+    try turn_domain.queueContinuation(r, binding.turn_id, session);
 }
 
 pub const SettleAttempt = struct {
@@ -1409,11 +1425,14 @@ pub const SettleAttempt = struct {
             .round => return .round,
             .saved => |saved| saved,
         };
-        const content_id = saved.content_id;
-        try resolveAttempt(r, binding, found.session, t.code, content_id, saved.sized(), found.background, if (t.kept) t.input.evidence else null);
-        try t.final_input.admit(r, &found.session, binding.action_id, content_id, saved.sized(), .{ .background = found.background, .stopped = found.stopped });
-        try turn_domain.queueStopCompletion(r, t.completion, binding.turn_id);
-        try turn_domain.queueContinuation(r, binding.turn_id, found.session);
+        try resolveAttempt(r, &t.final_input, binding, found.session, .{
+            .code = t.code,
+            .content_id = saved.content_id,
+            .sized = saved.sized(),
+            .evidence = if (t.kept) t.input.evidence else null,
+            .state = .{ .background = found.background, .stopped = found.stopped },
+            .completion = t.completion,
+        }, error.StaleActionAttemptBinding);
         return .saved;
     }
 
@@ -1459,13 +1478,6 @@ pub const held_facts = rsql.Read(.{
     .cardinality = .optional,
 });
 
-const resolve_uncertain = rsql.Write(.{
-    .sql = "UPDATE action_operation SET resolution_code=?5,resolution_content_id=?2,acceptance_position=?3,resolved_at=@now " ++
-        "WHERE action_id=?1 AND session_ref=@session(?4) AND resolution_code IS NULL AND " ++ action_attempted_sql,
-    .Args = struct { action_id: u64, content_id: u64, position: u64, session: rsql.SessionHead, code: ActionResolutionCode },
-    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.ActionSelectionChanged } },
-});
-
 const offer_again = rsql.Write(.{
     .sql = "UPDATE action_operation SET attempt_ordinal=0,attempt_at=NULL,attempt_timeout_ms=NULL,sender_handle=NULL " ++
         "WHERE action_id=?1 AND session_ref=@session(?2) AND resolution_code IS NULL AND " ++ action_attempted_sql,
@@ -1509,18 +1521,20 @@ fn attemptRunnerSql() []const u8 {
 
 const stopped_text = attempt_settlement.direct_stop_text;
 
-fn endHeld(r: anytype, final_input: *sourced_input.Final, action_id: u64, found: *const held_facts.Row, completion: turn_domain.stopped_turn.Result, content_id: u64, sized: history_totals.Sized, otherwise: ActionResolutionCode) !void {
-    const turn_id = found.turn_id.get();
-    const positions = try r.positions(found.session);
-    const position = try positions.take(1);
-    if (!found.background) positions.added(.{ .result = sized });
-    r.write(resolve_uncertain, .{ .action_id = action_id, .content_id = content_id, .position = position, .session = found.session, .code = if (found.direct_stop) .cancelled else otherwise });
-    queueAction(r, found.session, action_id, facts_writer.interrupted);
-    positions.event(.{ .call_answered = .{ .operation = found.parent_operation_id.get(), .background = found.background, .attempted = true } });
-    if (!found.background) tool_fulfillment.placeGroup(r, positions, found.parent_operation_id.get(), position);
-    try final_input.admit(r, &found.session, action_id, content_id, sized, .{ .background = found.background, .stopped = found.stopped });
-    try turn_domain.queueStopCompletion(r, completion, turn_id);
-    try turn_domain.queueContinuation(r, turn_id, found.session);
+fn interruptAttempt(r: anytype, final_input: *sourced_input.Final, action_id: u64, found: *const held_facts.Row, completion: turn_domain.stopped_turn.Result, content_id: u64, sized: history_totals.Sized, otherwise: ActionResolutionCode) !void {
+    try resolveAttempt(r, final_input, .{
+        .session = found.session.ref,
+        .action_id = action_id,
+        .parent_operation_id = found.parent_operation_id.get(),
+        .turn_id = found.turn_id.get(),
+    }, found.session, .{
+        .code = if (found.direct_stop) .cancelled else otherwise,
+        .content_id = content_id,
+        .sized = sized,
+        .evidence = facts_writer.interrupted,
+        .state = .{ .background = found.background, .stopped = found.stopped },
+        .completion = completion,
+    }, error.ActionSelectionChanged);
 }
 
 pub const AppExpiry = struct {
@@ -1528,10 +1542,14 @@ pub const AppExpiry = struct {
     text_bytes: ExpiryBuffer = undefined,
     text: []const u8 = &.{},
 
+    pub fn due(until: u64, now_ms: u64) bool {
+        return now_ms >= until;
+    }
+
     fn beginIfDue(e: *AppExpiry, r: anytype, id: u64, held: *const held_facts.Row, completion: *turn_domain.stopped_turn.Result) !bool {
         if (held.runner != .app) return false;
         const until = held.wait_until orelse return error.CorruptStore;
-        if (try r.milliseconds() < until) return false;
+        if (!due(until, try r.milliseconds())) return false;
         e.beginHeld(r, id, held.turn_id.get(), held.wait_ms orelse return error.CorruptStore, held.direct_stop, completion);
         return true;
     }
@@ -1558,7 +1576,7 @@ pub const AppExpiry = struct {
 
     pub fn finishHeld(e: *AppExpiry, r: anytype, final: *sourced_input.Final, id: u64, held: *const held_facts.Row, completion: turn_domain.stopped_turn.Result) !void {
         const content_id = try e.save(r);
-        try endHeld(r, final, id, held, completion, content_id, e.value.sized(), .indeterminate);
+        try interruptAttempt(r, final, id, held, completion, content_id, e.value.sized(), .indeterminate);
         app_call.endWait(r, id, held.session);
         if (r.faults().before_commit) return error.InjectedCommitFailure;
     }
@@ -1720,7 +1738,7 @@ pub const RecoverUncertain = struct {
                     .closed => app_call.cut_off_text,
                 };
                 const content_id = try content_domain.singleChunk(r, &t.content, text);
-                try endHeld(r, &t.final_input, action_id, found, t.completion, content_id, t.content.sized(), if (t.cut == .restart_limit) .failed else .indeterminate);
+                try interruptAttempt(r, &t.final_input, action_id, found, t.completion, content_id, t.content.sized(), if (t.cut == .restart_limit) .failed else .indeterminate);
                 return .commit;
             },
         }

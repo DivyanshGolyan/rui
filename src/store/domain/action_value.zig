@@ -33,7 +33,7 @@ const sender = rsql.Read(.{
 
 const facts = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT action.action_id," ++ rsql.session_head_columns ++ ",action.background_position IS NOT NULL AS background,action.resolution_code IS NOT NULL AS resolved," ++
+    .sql = "SELECT action.action_id," ++ rsql.session_head_columns ++ ",action.background_position IS NOT NULL AS background,action.resolution_code IS NOT NULL AS resolved,action.app_wait_until AS wait_until," ++
         rules.render(action.actionStopped("action", "operation")) ++ " AS stopped," ++
         "coalesce((SELECT max(v.ordinal) FROM action_value v WHERE v.action_id=action.action_id),0) AS last_ordinal," ++
         "(SELECT count(*) FROM action_value v JOIN admission m ON m.admission_id=v.admission_id WHERE v.action_id=action.action_id AND m.turn_id IS NULL) AS pending " ++
@@ -41,7 +41,7 @@ const facts = rsql.Read(.{
         "JOIN session s ON s.session_ref=action.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
         "WHERE action.sender_handle=?1 AND action.session_ref=?2 AND action.attempt_ordinal=1 LIMIT 1",
     .Args = struct { handle: []const u8, session: []const u8 },
-    .Row = struct { action_id: rsql.Positive, session: rsql.SessionHead, background: bool, resolved: bool, stopped: bool, last_ordinal: u64, pending: u64 },
+    .Row = struct { action_id: rsql.Positive, session: rsql.SessionHead, background: bool, resolved: bool, wait_until: ?u64, stopped: bool, last_ordinal: u64, pending: u64 },
     .cardinality = .optional,
 });
 const insert = rsql.Write(.{
@@ -132,6 +132,9 @@ pub const Publish = struct {
         const found = if (t.facts) |*row| row else return .{ .done = .{ .refused = .unknown_handle } };
         if (found.stopped) return .{ .done = .{ .refused = .stopped } };
         if (found.resolved) return .{ .done = .{ .refused = .resolved } };
+        if (found.wait_until) |until| {
+            if (action.AppExpiry.due(until, try r.milliseconds())) return .{ .done = .{ .refused = .resolved } };
+        }
         if (t.input.bytes.len > max_value_bytes) return .{ .done = .{ .refused = .too_large } };
         if (found.background and found.pending >= max_pending) return .{ .done = .{ .refused = .backlog_full } };
         const ordinal = found.last_ordinal + 1;
