@@ -1342,7 +1342,10 @@ fn usageOf(name: Provider) ?[]const u8 {
     return if (provider_route.builtInOf(name)) |built_in| built_in.facts().usage else null;
 }
 
+const LaunchBinding = @import("new_session_selection.zig").Binding;
+
 pub const Default = struct {
+    source: LaunchBinding.Source = .resolved,
     provider: Provider,
     model: Bounded(model_capability.max_model_bytes),
 
@@ -1353,13 +1356,12 @@ pub const Default = struct {
     }
 
     pub fn confirmed(chat: configure_outcome.Confirmed) Default {
-        return .{ .provider = chat.accepted.choice.connection, .model = chat.accepted.choice.model };
+        return .{ .source = .confirmed, .provider = chat.accepted.choice.connection, .model = chat.accepted.choice.model };
     }
 
-    pub fn followsDefault(self: *const Default, saved: *const @import("preference_document.zig").Values, previous: ?Default) bool {
-        if (saved.last_chat) |chat| if (self.provider.eql(chat.connection) and self.model.eql(chat.model.slice())) return false;
-        const prior = previous orelse return false;
-        return self.eql(&prior);
+    pub fn fromBinding(choice: ?LaunchBinding) ?Default {
+        const binding = choice orelse return null;
+        return .{ .source = binding.source, .provider = connection.Name.parse(binding.provider.slice()) orelse return null, .model = binding.model };
     }
 
     pub fn needsModel(self: Default) bool {
@@ -1386,11 +1388,6 @@ pub const LaunchIntent = enum {
     named,
     explicit_session,
     restoring,
-};
-
-pub const Binding = struct {
-    provider: ?[]const u8 = null,
-    model: ?[]const u8 = null,
 };
 
 pub const Size = struct { width: u16 = 0, height: u16 = 0 };
@@ -2557,9 +2554,10 @@ pub const State = struct {
         gpa.destroy(expanded);
     }
 
-    pub fn nextBinding(self: *const State) Binding {
-        return .{ .provider = if (self.default) |*binding| binding.provider.slice() else null, .model = if (self.default) |*binding| binding.model.slice() else null };
+    pub fn followsDefaults(self: *const State) bool {
+        return self.default == null or self.default.?.source == .resolved;
     }
+
     pub fn nextStart(self: *const State) ?Default {
         return self.default;
     }

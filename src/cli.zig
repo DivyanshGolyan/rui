@@ -2465,8 +2465,7 @@ fn newSession(init: std.process.Init, args: []const []const u8) !void {
         .workspace = entry.workspace_buffer[0..entry.workspace_len],
         .home = entry.home,
         .directory = undefined,
-        .provider = if (entry.binding) |*binding| binding.provider.slice() else null,
-        .model = if (entry.binding) |*binding| binding.model.slice() else null,
+        .default = .fromBinding(entry.binding),
         .sign_in = entry.needsSignIn(),
         .login_at = entry.login_at,
         .selectors = selectors,
@@ -2760,11 +2759,10 @@ fn prepareOverview(init: std.process.Init, options: NewSessionOptions, entry: *O
     }
     if (entry.launch.?.outcome == .ready) {
         const ready = &entry.launch.?.outcome.ready;
-        const choice = try snapshot.choose(ready.facts.store.slice(), .resolved, .init(readiness, &ready.facts.capabilities.connections));
-        entry.binding = choice.binding();
+        entry.binding = try snapshot.choose(ready.facts.store.slice(), .resolved, .init(readiness, &ready.facts.capabilities.connections));
         if (entry.binding == null) return;
         const served = &ready.facts.capabilities.connections;
-        if (!snapshot.serves(choice, served)) {
+        if (!snapshot.serves(entry.binding, served)) {
             const selector = ready.selector;
             return launchFailure(&entry.launch.?, .provider_unserved, error.HostModelUnavailable, selector.slice());
         }
@@ -3624,8 +3622,7 @@ fn existingOverviewBinding(init: std.process.Init, destination: []const u8, sele
         .defaults = if (selectors.needsPreferences()) preferences.load(init.environ_map.get("HOME") orelse return null) catch return null else .{},
     };
     const readiness = overviewProviderReady(init, destination);
-    const choice = snapshot.choose(facts.store.slice(), .unprompted, .init(readiness, &facts.capabilities.connections)) catch return null;
-    return choice.binding();
+    return snapshot.choose(facts.store.slice(), .unprompted, .init(readiness, &facts.capabilities.connections)) catch return null;
 }
 
 fn openExistingOverview(init: std.process.Init, destination: []const u8, open: ?overview_view.Reference, selectors: new_session_selection.Intent, restoration: ?*const @import("relaunch_handoff.zig").Payload) !void {
@@ -3646,8 +3643,7 @@ fn openExistingOverview(init: std.process.Init, destination: []const u8, open: ?
         .workspace = workspace,
         .home = home orelse "",
         .directory = undefined,
-        .provider = if (binding) |*value| value.provider.slice() else null,
-        .model = if (binding) |*value| value.model.slice() else null,
+        .default = .fromBinding(binding),
         .open = open,
         .selectors = selectors,
         .restoration = restoration,

@@ -109,7 +109,6 @@ pub const Request = struct {
     saved: Saved = .{},
     provider: ?[]const u8 = null,
     model: ?[]const u8 = null,
-    fallback: ?[]const u8 = null,
     unprompted: bool = false,
 };
 
@@ -125,8 +124,7 @@ pub const Selection = union(enum) {
 
 pub fn resolve(request: Request) !Selection {
     const saved = request.saved;
-    const preferred = if (saved.provider.len != 0) saved.provider else request.fallback;
-    const named = request.provider orelse preferred;
+    const named = request.provider orelse if (saved.provider.len != 0) saved.provider else null;
     const parsed = if (named) |text| connection.Name.parse(text) orelse return error.UnsupportedSelectionProvider else request.facts.automatic(request.unprompted) orelse return .chooser;
     const entry = request.facts.lookup(parsed) orelse if (request.unprompted and request.provider != null) Local.of(parsed, .missing) else return error.UnsupportedSelectionProvider;
     const sign_in = entry.access == .sign_in;
