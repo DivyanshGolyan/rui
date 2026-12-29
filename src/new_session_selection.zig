@@ -53,10 +53,11 @@ pub const Snapshot = struct {
 
     pub fn choose(self: *const Snapshot, store_identity: ?[]const u8, fallback: Fallback, readiness: *const provider_selection.Readinesses) !Choice {
         if (store_identity) |store| if (self.rememberedBinding(store)) |remembered| return .{ .remembered = remembered };
-        return .{ .resolved = switch (fallback) {
-            .resolved => try self.resolve(readiness),
-            .unprompted => try self.resolveUnprompted(readiness),
-        } };
+        if (fallback == .resolved) return .{ .resolved = try self.resolve(readiness) };
+        if (self.intent.provider == null and self.defaults.provider.len == 0) {
+            if (try self.resolve(readiness)) |single| return .{ .resolved = single };
+        }
+        return .{ .resolved = try self.resolveUnprompted(readiness) };
     }
 
     pub fn serves(self: *const Snapshot, choice: Choice, served: *const protocol.Connections) bool {
@@ -85,10 +86,12 @@ pub const Snapshot = struct {
         return startup;
     }
 
-    pub fn resolveUnprompted(self: *const Snapshot, usable: *const provider_selection.Readinesses) !Binding {
-        if (self.intent.provider) |name| if (provider_selection.passesThrough(name, usable)) return self.resolveUnknown(name);
+    pub fn resolveUnprompted(self: *const Snapshot, readiness: *const provider_selection.Readinesses) !Binding {
+        if (self.intent.provider) |name| if (provider_selection.passesThrough(name, readiness)) return self.resolveUnknown(name);
+        var usable = readiness.*;
+        for (usable.names()) |name| usable.set(name, .configured);
         const provider = self.intent.provider orelse if (self.defaults.provider.len == 0) @as([]const u8, product_defaults.provider) else null;
-        return (try self.resolveWith(provider, usable)).?;
+        return (try self.resolveWith(provider, &usable)).?;
     }
 
     fn resolveUnknown(self: *const Snapshot, name: []const u8) !Binding {
@@ -281,6 +284,11 @@ test "CM-58 new Session binding takes a usable served name, and an unprompted ca
     for (std.enums.values(provider_selection.Readiness)) |state| {
         var readiness: provider_selection.Readinesses = .initFill(.missing);
         readiness.set(alpha, state);
+        const bare: Snapshot = .{ .intent = .{}, .defaults = .{} };
+        const attached = try bare.choose(null, .unprompted, &readiness);
+        try std.testing.expectEqualStrings(if (state.usable()) "alpha" else product_defaults.provider, attached.binding().?.provider.slice());
+        try std.testing.expectEqualStrings(product_defaults.provider, (try bare.resolveUnprompted(&readiness)).provider.slice());
+
         const explicit: Snapshot = .{ .intent = .{ .provider = "alpha" }, .defaults = .{} };
         const bound = try explicit.resolve(&readiness);
         if (state.usable()) try std.testing.expectEqualStrings("alpha", bound.?.provider.slice()) else try std.testing.expectEqual(@as(?Binding, null), bound);
