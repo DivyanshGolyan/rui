@@ -1,6 +1,9 @@
+import json
 import unittest
+from unittest.mock import patch
 
 import screens_recheck
+from pr_run import Attempt
 
 
 HEAD = "a" * 40
@@ -8,7 +11,8 @@ REPO = "owner/repo"
 
 
 def pr(**changes):
-    result = {"state": "open", "draft": False,
+    result = {"number": 42, "state": "open", "draft": False, "base": {"repo": {"full_name": REPO}},
+              "created_at": "2026-11-24T08:15:50Z", "closed_at": None,
               "head": {"sha": HEAD, "ref": "feature", "repo": {"full_name": REPO}}}
     result.update(changes)
     return result
@@ -16,7 +20,8 @@ def pr(**changes):
 
 def run(number, status="completed", branch="feature", event="pull_request", sha=HEAD):
     return {"id": number, "run_number": number, "run_attempt": 1, "status": status, "created_at": "2026-11-24T08:15:51Z",
-            "event": event, "head_sha": sha, "head_branch": branch,
+            "name": "Selected checks", "event": event, "head_sha": sha, "head_branch": branch,
+            "repository": {"full_name": REPO},
             "head_repository": {"full_name": REPO}, "path": ".github/workflows/check.yml",
             "pull_requests": [{"number": 42}]}
 
@@ -31,25 +36,36 @@ class FakeGitHub:
         self.posts = []
         self.timeline = []
 
+    def gh(self, *args):
+        if "--paginate" in args:
+            return json.dumps([self("GET", args[-1])])
+        return json.dumps(self(*args[-2:]))
+
     def __call__(self, method, path):
         if method == "POST":
             self.posts.append(path)
             return None
         if "/timeline?" in path:
             return self.timeline
+        if "/pulls?" in path:
+            return [self.pull]
         if "/pulls/" in path:
             return self.pull
         if "/workflows/" in path:
-            return {"workflow_runs": self.runs}
+            return {"workflow_runs": self.runs, "total_count": len(self.runs)}
         if "/jobs?" in path:
             run_id = int(path.split("/runs/")[1].split("/")[0])
-            return {"jobs": self.jobs.get(run_id, [])}
+            jobs = self.jobs.get(run_id, [])
+            return {"jobs": jobs, "total_count": len(jobs)}
+        if "/runs/" in path:
+            return next(row for row in self.runs if row["id"] == int(path.rsplit("/", 1)[1]))
         raise AssertionError(path)
 
 
 class ScreensRecheckTest(unittest.TestCase):
     def execute(self, api, sleep=lambda _: None, clock=lambda: 0):
-        return screens_recheck.recheck(api, REPO, 42, HEAD, sleep=sleep, clock=clock)
+        with patch("conflict_alert.gh", api.gh), patch("report_issue.gh", api.gh):
+            return screens_recheck.recheck(REPO, 42, HEAD, sleep=sleep, clock=clock)
 
     def test_scr_11_publication_rechecks_only_the_current_admission(self):
         cases = (self.case_pure_snapshot_decisions,
@@ -69,15 +85,15 @@ class ScreensRecheckTest(unittest.TestCase):
                 case()
 
     def case_pure_snapshot_decisions(self):
-        plan = {"name": "plan", "steps": [{"name": "PR admission trigger 42 ready"}]}
+        plan = {"id": 12, "name": "plan", "steps": [{"name": "PR admission trigger 42 ready"}]}
         for status, conclusion, expired, expected in (("queued", None, False, "stop"),
                                                        ("in_progress", None, False, "wait"),
                                                        ("in_progress", None, True, "stop"),
                                                        ("completed", "success", False, "stop"),
                                                        ("completed", "failure", False, "rerun")):
             with self.subTest(status=status, conclusion=conclusion, expired=expired):
-                actual, _ = screens_recheck.decide(pr(), REPO, 42, HEAD, run(1),
-                                                   [plan, job(11, status, conclusion)], [], expired)
+                attempt = Attempt(run(1), [plan, job(11, status, conclusion)])
+                actual, _ = screens_recheck.decide(pr(), REPO, HEAD, attempt, [], expired)
                 self.assertEqual(actual, expected)
 
     def case_latest_run_is_the_only_candidate(self):
@@ -107,7 +123,9 @@ class ScreensRecheckTest(unittest.TestCase):
             self.assertEqual(api.posts, [])
 
     def case_other_heads_branches_and_dispatches_never_choose_retry(self):
-        api = FakeGitHub([run(1), run(2, branch="other"), run(3, event="workflow_dispatch"), run(4, sha="b" * 40)], {1: [job(11)]})
+        runs = [run(1), run(2, branch="other"), run(3, event="workflow_dispatch"), run(4, sha="b" * 40),
+                dict(run(5), path=".github/workflows/other.yml")]
+        api = FakeGitHub(runs, {1: [job(11)]})
         self.execute(api)
         self.assertEqual(api.posts, [f"repos/{REPO}/actions/jobs/11/rerun"])
         api = FakeGitHub([run(1)], {1: [job(11)]}, pr(head={"sha": "b" * 40, "ref": "feature", "repo": {"full_name": REPO}}))
@@ -156,7 +174,7 @@ class ScreensRecheckTest(unittest.TestCase):
         self.execute(api)
         self.assertEqual(api.posts, [])
 
-        api = FakeGitHub([run(1)], {1: [{"name": "plan", "conclusion": "skipped"}, job(11)]})
+        api = FakeGitHub([run(1)], {1: [{"id": 12, "name": "plan", "conclusion": "skipped"}, job(11)]})
         self.assertIn("draft run skipped planning", self.execute(api))
         self.assertEqual(api.posts, [])
 
@@ -165,7 +183,7 @@ class ScreensRecheckTest(unittest.TestCase):
                                  ("PR admission trigger 42 draft", 0), (None, 0)):
             with self.subTest(marker=marker):
                 current = run(1)
-                plan = {"name": "plan", "steps": ([{"name": marker}] if marker else [])}
+                plan = {"id": 12, "name": "plan", "steps": ([{"name": marker}] if marker else [])}
                 api = FakeGitHub([current], {1: [plan, job(11)]})
                 api.timeline = [{"event": "ready_for_review", "created_at": current["created_at"]}]
                 self.execute(api)
@@ -179,7 +197,7 @@ class ScreensRecheckTest(unittest.TestCase):
             with self.subTest(association=association, marker=marker):
                 current = run(1)
                 current["pull_requests"] = [{"number": number} for number in association]
-                plan = {"name": "plan", "steps": ([{"name": marker}] if marker else [])}
+                plan = {"id": 12, "name": "plan", "steps": ([{"name": marker}] if marker else [])}
                 api = FakeGitHub([current], {1: [plan, job(11)]})
                 self.execute(api)
                 self.assertEqual(len(api.posts), expected)
