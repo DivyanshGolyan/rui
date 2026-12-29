@@ -85,11 +85,9 @@ pub const Answer = mutation_answer.Error!mutation_answer.Answer;
 
 pub fn of(original: Original, answer: Answer) Outcome {
     const settled = answer catch return .{ .unconfirmed = original };
-    return switch (settled.result) {
-        .accepted => |admission| .{ .accepted = if (admission.configure.choice) |choice| .{ .store = original.store, .choice = choice } else null },
-        .rejected => .rejected,
-        .conflict => .{ .unconfirmed = original },
-    };
+    const receipt = settled.acceptedReceipt() orelse return .rejected;
+    const choice = receipt.configure.choice orelse return .{ .accepted = null };
+    return .{ .accepted = .{ .store = original.store, .choice = choice } };
 }
 
 pub fn verdict(admission: ?bool) []const u8 {
