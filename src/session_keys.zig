@@ -2,8 +2,6 @@ const std = @import("std");
 const ConsentPolicy = @import("session_consent.zig");
 const ActionConsent = @import("ActionConsent.zig");
 const session_chrome = @import("session_chrome.zig");
-const Say = @import("marks.zig").Say;
-const say_text = @import("testing/say_text.zig");
 const background_list = @import("background_list.zig");
 const image_tiles = @import("image_tiles.zig");
 const slash_menu = @import("slash_menu.zig");
@@ -38,48 +36,6 @@ test "chat info leaves Session-wide actions with the conversation owner" {
             else => null,
         };
         try std.testing.expectEqual(expected, panelAction(action));
-    }
-}
-
-pub const AtChoice = union(enum) {
-    nothing,
-    say: Say,
-    perform: Action,
-    pick: ConsentPolicy.Choice,
-    confirm,
-    draft,
-};
-
-pub const Selection = union(enum) { none, action: Action, left, right, enter, text, refused };
-
-pub fn atChoice(selected: Selection, command_holds: bool) AtChoice {
-    return switch (selected) {
-        .none => .nothing,
-        .action => |action| switch (action) {
-            .recover => .{ .say = .attention("Action needs a decision; nothing to retry.") },
-            .new_chat => .nothing,
-            else => .{ .perform = action },
-        },
-        .left => .{ .pick = .allow_once },
-        .right => .{ .pick = .deny },
-        .enter => .confirm,
-        .text => if (command_holds) .{ .say = .attention("Command still running. Input ignored.") } else .draft,
-        .refused => .{ .say = .attention("Key combination not recognized; nothing authorized.") },
-    };
-}
-
-test "at the choice only the arrows and Enter act; typing moves to the draft unless a command holds the choice" {
-    try std.testing.expectEqual(AtChoice{ .pick = .allow_once }, atChoice(.left, false));
-    try std.testing.expectEqual(AtChoice{ .pick = .deny }, atChoice(.right, false));
-    try std.testing.expectEqual(AtChoice.confirm, atChoice(.enter, true));
-    try std.testing.expectEqual(AtChoice.draft, atChoice(.text, false));
-    try say_text.expect("! Command still running. Input ignored.", atChoice(.text, true).say);
-    try say_text.expect("! Key combination not recognized; nothing authorized.", atChoice(.refused, false).say);
-    try say_text.expect("! Action needs a decision; nothing to retry.", atChoice(.{ .action = .recover }, false).say);
-    try std.testing.expectEqual(AtChoice.nothing, atChoice(.none, false));
-    try std.testing.expectEqual(AtChoice.nothing, atChoice(.{ .action = .new_chat }, false));
-    for ([_]Action{ .stop, .detach, .close, .page_up }) |action| {
-        try std.testing.expectEqual(AtChoice{ .perform = action }, atChoice(.{ .action = action }, false));
     }
 }
 
@@ -473,7 +429,7 @@ test "Up, Down and Escape are decided once for every route: browse, keep their m
         var focus_owner: @import("app_input.zig").State = .{ .field = .input };
         var footer_state: session_chrome.Footer = .{};
         var consent: ActionConsent = .{};
-        consent.apply(.{ .adopt = 17 });
+        consent.apply(.{ .adopt = .{ .action = 17, .complete = true } });
         consent.row = if (route == .consent_draft) .draft else .selector;
         const take = step(.{ .footer = &footer_state, .focus = &focus_owner, .consent = if (route == .consent_draft) &consent else null }, facts, named);
         const want_take: std.meta.Tag(Take) = switch (route) {
@@ -664,7 +620,7 @@ test "every key Root hands the Session means one thing in each Session state" {
         var footer_state: session_chrome.Footer = .{};
         const focus = focus_owner.field;
         var consent: ActionConsent = .{};
-        consent.apply(.{ .adopt = 17 });
+        consent.apply(.{ .adopt = .{ .action = 17, .complete = true } });
         if (setup == .draft_row) consent.row = .draft;
         const before = consent.row;
         const waits = setup == .selector or setup == .draft_row;
@@ -794,7 +750,7 @@ test "drawn slash Tab acceptance preserves modal consent paste and footer focus 
         var focus_owner: @import("app_input.zig").State = .{ .field = case.focus };
         var footer_state: session_chrome.Footer = .{};
         var consent: ActionConsent = .{};
-        consent.apply(.{ .adopt = 17 });
+        consent.apply(.{ .adopt = .{ .action = 17, .complete = true } });
         consent.row = case.consent orelse .selector;
         try std.testing.expectEqualDeep(case.expected, step(.{ .footer = &footer_state, .focus = &focus_owner, .consent = if (case.consent != null) &consent else null }, .{
             .info_open = case.info,
@@ -824,7 +780,7 @@ test "a palette pick takes only a live row and never activates the keyboard owne
         var focus: @import("app_input.zig").State = .{ .field = .feed };
         var footer_state: session_chrome.Footer = .{};
         var consent: ActionConsent = .{};
-        consent.apply(.{ .adopt = 17 });
+        consent.apply(.{ .adopt = .{ .action = 17, .complete = true } });
         const state: State = .{ .footer = &footer_state, .focus = &focus, .consent = if (case.asking) &consent else null };
         try std.testing.expectEqual(case.expected, step(state, case.facts, .{ .key = .pick }));
     }
@@ -870,7 +826,7 @@ test "the draft's image tiles take keys only on the plain draft and the permissi
             var focus_owner: @import("app_input.zig").State = .{ .field = if (setup == .footer_focused) .model else .input };
             var footer_state: session_chrome.Footer = .{};
             var consent: ActionConsent = .{};
-            consent.apply(.{ .adopt = 17 });
+            consent.apply(.{ .adopt = .{ .action = 17, .complete = true } });
             if (setup == .draft_row) consent.row = .draft;
             const waits = setup == .selector_row or setup == .draft_row;
             return step(.{ .footer = &footer_state, .focus = &focus_owner, .consent = if (waits) &consent else null }, facts_for, input_for);

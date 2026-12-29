@@ -3,7 +3,7 @@ const policy = @import("session_consent.zig");
 const Self = @This();
 
 prepared: ?u64 = null,
-request: ?u64 = null,
+request: ?Request = null,
 drawn: ?u64 = null,
 highlight: policy.Choice = .allow_once,
 pressed: ?policy.Decision = null,
@@ -46,7 +46,8 @@ pub fn route(self: *Self, key: RowKey) Route {
     return step.route;
 }
 
-pub const Event = union(enum) { prepared: ?u64, held, adopt: u64, withdraw };
+pub const Request = struct { action: u64, complete: bool };
+pub const Event = union(enum) { prepared: ?u64, held, adopt: Request, withdraw };
 
 pub fn apply(self: *Self, event: Event) void {
     switch (event) {
@@ -58,10 +59,10 @@ pub fn apply(self: *Self, event: Event) void {
             self.prepared = null;
             return;
         },
-        .adopt => |action| {
+        .adopt => |request| {
             self.prepared = null;
-            if (self.request == action) return;
-            self.request = action;
+            if (self.request) |current| if (std.meta.eql(current, request)) return;
+            self.request = request;
         },
         .withdraw => self.request = null,
     }
@@ -75,7 +76,7 @@ pub const Observed = struct { held: bool, awaited: ?u64 };
 pub fn observe(self: *Self, facts: Observed) bool {
     if (facts.held) self.apply(.held);
     const request = self.request orelse return false;
-    if (!facts.held and facts.awaited == request) return false;
+    if (!facts.held and facts.awaited == request.action) return false;
     self.apply(.withdraw);
     return true;
 }
@@ -84,12 +85,17 @@ pub fn focus(self: *const Self) policy.Row {
     return self.row;
 }
 
+pub fn actionId(self: *const Self) ?u64 {
+    return if (self.request) |request| request.action else null;
+}
+
 pub fn asking(self: *const Self) bool {
     return self.request != null;
 }
 
-pub fn preparing(self: *const Self) bool {
-    return self.prepared != null;
+pub fn previewLimited(self: *const Self) bool {
+    const request = self.request orelse return false;
+    return !request.complete;
 }
 
 pub fn ready(self: *const Self) ?u64 {
@@ -97,25 +103,26 @@ pub fn ready(self: *const Self) ?u64 {
 }
 
 pub fn draw(self: *Self) bool {
-    const changed = self.drawn != self.request;
-    self.drawn = self.request;
+    const action = self.actionId();
+    const changed = self.drawn != action;
+    self.drawn = action;
     return changed and self.drawn != null;
 }
 
-pub fn handle(self: *Self, input: Input, pasting: bool) ?policy.Decision {
+pub fn handle(self: *Self, input: Input, pasting: bool) ?policy.Outcome {
     const pressed = self.pressed;
     self.pressed = null;
     if (pasting or self.row != .selector) return null;
     const request = self.request orelse return null;
-    if (self.drawn != request) return null;
+    if (self.drawn != request.action) return null;
     const choice: policy.Choice = switch (input) {
         .press => |choice| {
-            if (choice) |value| self.pressed = .{ .action = request, .choice = value };
+            if (choice) |value| self.pressed = .{ .action = request.action, .choice = value };
             return null;
         },
         .release => |choice| release: {
             const held = pressed orelse return null;
-            if (held.action != request or choice != held.choice) return null;
+            if (held.action != request.action or choice != held.choice) return null;
             break :release held.choice;
         },
         .left => {
@@ -129,56 +136,56 @@ pub fn handle(self: *Self, input: Input, pasting: bool) ?policy.Decision {
         .enter => self.highlight,
         .other, .cancel => return null,
     };
-    const decision: policy.Decision = .{ .action = self.drawn.?, .choice = choice };
+    if (choice == .allow_once and self.previewLimited()) return .preview_limit;
     self.apply(.withdraw);
-    return decision;
+    return .{ .decision = .{ .action = request.action, .choice = choice } };
 }
 
 test "Action consent decides only the request the card drew" {
     var consent: Self = .{};
-    consent.apply(.{ .adopt = 41 });
+    consent.apply(.{ .adopt = .{ .action = 41, .complete = true } });
     try std.testing.expectEqual(null, consent.handle(.enter, false));
     try std.testing.expect(consent.draw());
     try std.testing.expect(!consent.draw());
-    consent.apply(.{ .adopt = 52 });
+    consent.apply(.{ .adopt = .{ .action = 52, .complete = true } });
     try std.testing.expectEqual(null, consent.handle(.enter, false));
     try std.testing.expectEqual(null, consent.handle(.{ .press = .deny }, false));
     try std.testing.expectEqual(null, consent.handle(.{ .release = .deny }, false));
     try std.testing.expect(consent.draw());
-    try std.testing.expectEqual(policy.Decision{ .action = 52, .choice = .allow_once }, consent.handle(.enter, false).?);
+    try std.testing.expectEqual(policy.Decision{ .action = 52, .choice = .allow_once }, consent.handle(.enter, false).?.decision);
     try std.testing.expectEqual(null, consent.handle(.enter, false));
 }
 
 test "Action consent ignores typing and defaults each request to Allow once" {
     var consent: Self = .{};
-    consent.apply(.{ .adopt = 17 });
+    consent.apply(.{ .adopt = .{ .action = 17, .complete = true } });
     _ = consent.draw();
     try std.testing.expectEqual(null, consent.handle(.right, false));
-    consent.apply(.{ .adopt = 17 });
+    consent.apply(.{ .adopt = .{ .action = 17, .complete = true } });
     try std.testing.expectEqual(null, consent.handle(.other, false));
-    try std.testing.expectEqual(policy.Decision{ .action = 17, .choice = .deny }, consent.handle(.enter, false).?);
-    consent.apply(.{ .adopt = 29 });
+    try std.testing.expectEqual(policy.Decision{ .action = 17, .choice = .deny }, consent.handle(.enter, false).?.decision);
+    consent.apply(.{ .adopt = .{ .action = 29, .complete = true } });
     _ = consent.draw();
     _ = consent.handle(.right, false);
     _ = consent.handle(.left, false);
-    try std.testing.expectEqual(policy.Decision{ .action = 29, .choice = .allow_once }, consent.handle(.enter, false).?);
-    consent.apply(.{ .adopt = 31 });
+    try std.testing.expectEqual(policy.Decision{ .action = 29, .choice = .allow_once }, consent.handle(.enter, false).?.decision);
+    consent.apply(.{ .adopt = .{ .action = 31, .complete = true } });
     _ = consent.draw();
     try std.testing.expectEqual(policy.Choice.allow_once, consent.highlight);
     try std.testing.expectEqual(null, consent.handle(.{ .press = .deny }, false));
-    try std.testing.expectEqual(policy.Decision{ .action = 31, .choice = .deny }, consent.handle(.{ .release = .deny }, false).?);
+    try std.testing.expectEqual(policy.Decision{ .action = 31, .choice = .deny }, consent.handle(.{ .release = .deny }, false).?.decision);
 }
 
 test "Action consent marked paste never chooses even across request replacement" {
     var consent: Self = .{};
-    consent.apply(.{ .adopt = 17 });
+    consent.apply(.{ .adopt = .{ .action = 17, .complete = true } });
     _ = consent.draw();
     consent.apply(.withdraw);
-    consent.apply(.{ .adopt = 29 });
+    consent.apply(.{ .adopt = .{ .action = 29, .complete = true } });
     _ = consent.draw();
     for ([_]Input{ .left, .right, .enter, .{ .press = .deny }, .{ .release = .deny }, .other }) |input|
         try std.testing.expectEqual(null, consent.handle(input, true));
-    try std.testing.expectEqual(policy.Decision{ .action = 29, .choice = .allow_once }, consent.handle(.enter, false).?);
+    try std.testing.expectEqual(policy.Decision{ .action = 29, .choice = .allow_once }, consent.handle(.enter, false).?.decision);
 }
 
 test "SUI-202 the consent row moves by one table over every key, kept draft and reset" {
@@ -198,7 +205,7 @@ test "SUI-202 the consent row moves by one table over every key, kept draft and 
         for ([_]policy.Row{ .selector, .draft }) |row| for (cases) |case| {
             errdefer std.debug.print("row={s}, key={s}, kept draft={s}\n", .{ @tagName(row), @tagName(case.key), draft });
             var consent: Self = .{};
-            consent.apply(.{ .adopt = 17 });
+            consent.apply(.{ .adopt = .{ .action = 17, .complete = true } });
             consent.row = row;
             const expected = if (row == .selector) case.choice else case.draft;
             const step = rowStep(row, case.key);
@@ -206,7 +213,7 @@ test "SUI-202 the consent row moves by one table over every key, kept draft and 
             try std.testing.expectEqual(expected.route, step.route);
             try std.testing.expectEqual(expected.route, consent.route(case.key));
             try std.testing.expectEqual(expected.row, consent.row);
-            consent.apply(.{ .adopt = 29 });
+            consent.apply(.{ .adopt = .{ .action = 29, .complete = true } });
             try std.testing.expectEqual(policy.Row.selector, consent.row);
         };
     }
@@ -219,7 +226,7 @@ test "SUI-202 adopt and withdraw reset the card through one table" {
         for ([_]Step{ .adopt_new, .adopt_same, .withdraw }) |step| {
             errdefer std.debug.print("start={s}, step={s}\n", .{ @tagName(start), @tagName(step) });
             var consent: Self = .{};
-            consent.apply(.{ .adopt = 17 });
+            consent.apply(.{ .adopt = .{ .action = 17, .complete = true } });
             _ = consent.draw();
             switch (start) {
                 .plain => {},
@@ -228,19 +235,19 @@ test "SUI-202 adopt and withdraw reset the card through one table" {
                 .draft => _ = consent.route(.printable),
             }
             switch (step) {
-                .adopt_new => consent.apply(.{ .adopt = 29 }),
-                .adopt_same => consent.apply(.{ .adopt = 17 }),
+                .adopt_new => consent.apply(.{ .adopt = .{ .action = 29, .complete = true } }),
+                .adopt_same => consent.apply(.{ .adopt = .{ .action = 17, .complete = true } }),
                 .withdraw => consent.apply(.withdraw),
             }
             if (step == .adopt_same) {
-                try std.testing.expectEqual(@as(?u64, 17), consent.request);
+                try std.testing.expectEqual(@as(?u64, 17), consent.actionId());
                 try std.testing.expectEqual(@as(?u64, 17), consent.drawn);
                 try std.testing.expectEqual(if (start == .moved_right) policy.Choice.deny else policy.Choice.allow_once, consent.highlight);
                 try std.testing.expectEqual(start == .pressed, consent.pressed != null);
                 try std.testing.expectEqual(if (start == .draft) policy.Row.draft else policy.Row.selector, consent.row);
                 continue;
             }
-            try std.testing.expectEqual(if (step == .adopt_new) @as(?u64, 29) else null, consent.request);
+            try std.testing.expectEqual(if (step == .adopt_new) @as(?u64, 29) else null, consent.actionId());
             try std.testing.expectEqual(@as(?u64, null), consent.drawn);
             try std.testing.expectEqual(policy.Choice.allow_once, consent.highlight);
             try std.testing.expectEqual(@as(?policy.Decision, null), consent.pressed);
@@ -248,7 +255,7 @@ test "SUI-202 adopt and withdraw reset the card through one table" {
             if (step == .adopt_new) {
                 try std.testing.expect(consent.draw());
                 try std.testing.expectEqual(null, consent.handle(.{ .release = .deny }, false));
-                try std.testing.expectEqual(policy.Decision{ .action = 29, .choice = .allow_once }, consent.handle(.enter, false).?);
+                try std.testing.expectEqual(policy.Decision{ .action = 29, .choice = .allow_once }, consent.handle(.enter, false).?.decision);
             } else {
                 try std.testing.expect(!consent.draw());
                 try std.testing.expectEqual(null, consent.handle(.enter, false));
@@ -272,21 +279,20 @@ test "a prepared action waits for the card, a hold drops it, and showing it leav
     for (cases, 0..) |case, row| {
         errdefer std.debug.print("row {d}\n", .{row});
         var consent: Self = .{};
-        consent.apply(.{ .adopt = 17 });
+        consent.apply(.{ .adopt = .{ .action = 17, .complete = true } });
         _ = consent.draw();
         _ = consent.handle(.right, false);
         for (case.steps) |step| consent.apply(switch (step) {
             .prepared => .{ .prepared = 29 },
             .prepared_none => .{ .prepared = null },
             .held => .held,
-            .adopt_it => .{ .adopt = 29 },
-            .adopt_other => .{ .adopt = 41 },
+            .adopt_it => .{ .adopt = .{ .action = 29, .complete = true } },
+            .adopt_other => .{ .adopt = .{ .action = 41, .complete = true } },
             .withdraw => .withdraw,
         });
         try std.testing.expectEqual(case.ready, consent.ready());
-        try std.testing.expectEqual(case.request, consent.request);
+        try std.testing.expectEqual(case.request, consent.actionId());
         try std.testing.expectEqual(case.request != null, consent.asking());
-        try std.testing.expectEqual(case.ready != null, consent.preparing());
         try std.testing.expectEqual(case.highlight, consent.highlight);
     }
 }
@@ -304,10 +310,10 @@ test "a read withdraws the card while the chat is held or once the Session no lo
     for (cases, 0..) |case, row| {
         errdefer std.debug.print("row {d}\n", .{row});
         var consent: Self = .{};
-        if (case.request) |action| consent.apply(.{ .adopt = action });
+        if (case.request) |action| consent.apply(.{ .adopt = .{ .action = action, .complete = true } });
         consent.apply(.{ .prepared = 29 });
         try std.testing.expectEqual(case.withdrew, consent.observe(.{ .held = case.held, .awaited = case.awaited }));
-        try std.testing.expectEqual(if (case.withdrew) null else case.request, consent.request);
+        try std.testing.expectEqual(if (case.withdrew) null else case.request, consent.actionId());
         try std.testing.expectEqual(case.ready, consent.ready());
     }
 }

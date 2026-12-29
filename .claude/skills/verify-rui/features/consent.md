@@ -2,7 +2,7 @@
 
 ## Sub-features
 
-Key, decision and paste rules are unit-tested in [session_keys.zig](../../../../src/session_keys.zig), [session_consent.zig](../../../../src/session_consent.zig) and [SessionFrontend.zig](../../../../src/SessionFrontend.zig).
+Key, decision and paste rules are unit-tested in [session_keys.zig](../../../../src/session_keys.zig), [ActionConsent.zig](../../../../src/ActionConsent.zig) and [SessionFrontend.zig](../../../../src/SessionFrontend.zig).
 
 ## How to get to it (user POV)
 
@@ -36,4 +36,4 @@ A still of Approval does not prove that a call ran; compare the file and provide
 
 The physical-input coach still asks for letter choices (`d` + Enter); see [Hardware input](./hardware-input.md) for that limit.
 
-Source: [approval keys](../../../../src/session_keys.zig), [choice and reason rules](../../../../src/session_consent.zig), [reading and delivered choice](../../../../src/SessionScreen.zig).
+Source: [approval keys](../../../../src/session_keys.zig), [choice and preview rules](../../../../src/ActionConsent.zig), [Action loading](../../../../src/SessionScreen.zig).

@@ -2561,15 +2561,7 @@ test "read_image and GitHub watch approvals display the exact arguments without 
     }
 }
 
-test "MCP approval uses the saved description and renders exact arguments with Allow once and Deny" {
-    const Screen = @import("SessionScreen.zig");
-    const Consent = @import("session_consent.zig");
-    var environ = try std.testing.environ.createMap(std.testing.allocator);
-    defer environ.deinit();
-    const screen = try std.testing.allocator.create(Screen);
-    defer std.testing.allocator.destroy(screen);
-    try screen.init(std.testing.io, &environ, false);
-    defer screen.deinit();
+test "MCP approval uses the saved description and renders exact arguments" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const scratch = try tmp.dir.createFile(std.testing.io, "arguments", .{ .read = true });
@@ -2609,16 +2601,6 @@ test "MCP approval uses the saved description and renders exact arguments with A
         try std.testing.expect(std.mem.indexOf(u8, visible, "\n  Tool: fetch_page\n  Server: docs\n  Arguments:\n  │ ") != null);
         try std.testing.expect(std.mem.indexOf(u8, visible, case.arguments) != null);
         try std.testing.expect(std.mem.indexOf(u8, visible, "\n  $ ") == null);
-        screen.releaseAction();
-        screen.consent = null;
-        try screen.adopt(std.testing.io, action, 7, true);
-        try std.testing.expect(screen.consent.?.presentation == .complete);
-        var pending = screen.consent.?;
-        var projection = Consent.project(pending, .{ .action_page = true }, false);
-        try std.testing.expect(Consent.offered(pending, projection.approval).? == .allow_once);
-        pending.highlight = .deny;
-        projection = Consent.project(pending, .{ .action_page = true }, false);
-        try std.testing.expect(Consent.offered(pending, projection.approval).? == .deny);
     }
 }
 
@@ -2647,16 +2629,8 @@ test "only a Bash Action names a command for its row, whatever another tool's ar
     try std.testing.expectEqual(null, try bashCommand(std.testing.io, scratch, &bash, &wide));
 }
 
-test "MCP approval marks argument lines escapes controls and refuses a viewport preview" {
-    const Screen = @import("SessionScreen.zig");
-    const Consent = @import("session_consent.zig");
+test "MCP approval marks argument lines and escapes controls beyond a viewport" {
     const Viewport = @import("ConversationViewport.zig");
-    var environ = try std.testing.environ.createMap(std.testing.allocator);
-    defer environ.deinit();
-    const screen = try std.testing.allocator.create(Screen);
-    defer std.testing.allocator.destroy(screen);
-    try screen.init(std.testing.io, &environ, false);
-    defer screen.deinit();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const scratch = try tmp.dir.createFile(std.testing.io, "arguments", .{ .read = true });
@@ -2692,11 +2666,6 @@ test "MCP approval marks argument lines escapes controls and refuses a viewport 
     try std.testing.expect(std.mem.indexOf(u8, shown, "‮") == null);
     try std.testing.expect(std.mem.indexOf(u8, shown, "\n  │ \"rui_call_description\"") != null);
     try std.testing.expect(sink.offset > Viewport.capacity);
-    try screen.adopt(std.testing.io, action, 9, true);
-    try std.testing.expect(screen.consent.?.presentation == .preview);
-    const projection = Consent.project(screen.consent, .{ .action_page = true }, false);
-    try std.testing.expect(projection.approval == .preview);
-    try std.testing.expect(Consent.offered(screen.consent, projection.approval) == null);
 }
 
 test "SUI-176 every row that starts with a glyph tags it, and only a row that asks the person or shows command text is quoted" {
