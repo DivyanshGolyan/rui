@@ -6642,8 +6642,6 @@ test "cleanup publication follows complete execution retirement" {
 fn initBashSettlement(fixture: *PendingOverflowFixture) !void {
     fixture.* = .{ .tmp = undefined, .storage = undefined, .root = undefined, .root_length = undefined, .lease = undefined, .host = undefined, .run = undefined, .work = undefined, .retention = undefined };
     try fixture.init();
-    errdefer fixture.deinit();
-    fixture.run.shared.lifecycle.dispatch_wake = try DispatchWake.init();
 }
 
 fn launchBashForSettlement(fixture: *PendingOverflowFixture, line: []const u8) !store_module.AttemptBinding {
@@ -6718,12 +6716,18 @@ test "Bash shutdown preserves a retired command and both spills on either side o
         const mapped = try pages.Mapped(PendingOverflowFixture).map();
         defer mapped.unmap();
         const fixture = mapped.value;
+        var wake: [2]std.posix.fd_t = undefined;
+        try std.testing.expectEqual(0, std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &wake));
+        defer for (wake) |fd| {
+            _ = std.c.close(fd);
+        };
+        for (wake) |fd| try std.testing.expect(@import("os").socket.configure(fd, false));
         try initBashSettlement(fixture);
-        defer fixture.run.shared.lifecycle.dispatch_wake.deinit();
         defer fixture.deinit();
         const run = &fixture.run;
         const db = &fixture.storage;
         const work = fixture.work.value;
+        run.shared.lifecycle.* = .initServing(io, &fixture.lease, false, wake, db.launchGate());
         _ = try launchBashForSettlement(fixture, if (at == .running) "kill -STOP $$" else line);
         const active = &run.slots.at(0).bash;
         const child = active.execution;
@@ -6792,7 +6796,6 @@ test "Bash leaves continuation to normal admission and releases both spills unle
         defer mapped.unmap();
         const fixture = mapped.value;
         try initBashSettlement(fixture);
-        defer fixture.run.shared.lifecycle.dispatch_wake.deinit();
         defer fixture.deinit();
         const tmp = &fixture.tmp;
         const storage = &fixture.storage;
