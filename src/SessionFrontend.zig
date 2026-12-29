@@ -7495,9 +7495,16 @@ test "the Action preview limit blocks Allow once but leaves Deny available" {
         while (offset < viewport.capacity) : (offset += block.len) try file.writePositionalAll(std.testing.io, block, offset);
         try file.writePositionalAll(std.testing.io, "x", viewport.capacity);
         try held.prepareAction(file);
+        const warning = "Action exceeds in-app preview. Approval disabled.";
+        try held.keys("\x12");
+        try std.testing.expect(try rowWith(held, warning) != null);
+        try std.testing.expect(held.self.submission.facts().view == null and held.self.submission.task.thread == null);
+        try std.testing.expectEqual(@as(?u64, 0xa), held.self.app_consent.actionId());
+        try held.keys("\x1b[D");
+        try std.testing.expect(try rowWith(held, warning) == null);
         if (click) try held.click("Allow once") else try held.keys("\r");
         try std.testing.expect(held.self.submission.facts().view == null);
-        try std.testing.expect(try rowWith(held, "Action exceeds in-app preview. Approval disabled.") != null);
+        try std.testing.expect(try rowWith(held, warning) != null);
         if (click) try held.click("Deny") else try held.keys("\x1b[C\r");
         try std.testing.expectEqualDeep(Submission.Intent{ .decision = .{ .action = 0xa, .choice = .deny } }, held.self.submission.core.intent.?);
     }
