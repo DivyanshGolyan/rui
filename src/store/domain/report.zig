@@ -1238,10 +1238,16 @@ pub fn Watched(comptime Visitor: type) type {
         }
 
         pub fn call(w: *@This(), comptime method: []const u8, args: anytype) Result(method) {
-            return @call(.auto, @field(Child, method), .{w.visitor} ++ args) catch |err| {
-                w.failed = true;
-                return err;
-            };
+            return w.observe(@call(.auto, @field(Child, method), .{w.visitor} ++ args));
+        }
+
+        fn observe(w: *@This(), result: anytype) @TypeOf(result) {
+            return result catch |err| w.refuse(err);
+        }
+
+        fn refuse(w: *@This(), err: anytype) @TypeOf(err) {
+            w.failed = true;
+            return err;
         }
     };
 }
@@ -1249,23 +1255,87 @@ pub fn Watched(comptime Visitor: type) type {
 const page_memory = if (@import("builtin").is_test) std.testing.allocator else std.heap.page_allocator;
 
 pub const FullPages = struct {
-    const Watcher = *Watched(*FullPages);
-    const lists = blk: {
-        var types: []const type = &.{};
-        for (full_runs) |run| for (run) |L| {
-            types = types ++ .{L};
+    output: FullOutput,
+    after: full_revisions.Args,
+    run: usize = 0,
+    more: bool = false,
+
+    pub fn init(session: []const u8, reply: *ReportReply) FullPages {
+        return .{ .output = .{ .watched = .{ .visitor = reply } }, .after = .{ .session = session } };
+    }
+
+    pub fn deinit(self: *FullPages) void {
+        self.output.deinit();
+    }
+
+    pub fn visitorFailed(self: *const FullPages) bool {
+        return self.output.watched.failed;
+    }
+
+    pub fn start(self: *FullPages, a: *EdgeReadAccess) !void {
+        try self.output.watched.call("fullOpen", .{session_report.FullList.session_revisions});
+        self.queue(a);
+    }
+
+    fn queue(self: *FullPages, a: *EdgeReadAccess) void {
+        if (self.run == 0) {
+            const chunk = a.lane.reportScratch(RevisionChunk);
+            chunk.* = .{ .output = &self.output, .after = self.after };
+            a.readEach(full_revisions, self.after, full_revisions.limit, chunk);
+            return;
+        }
+        inline for (full_runs, 1..) |lists, index| if (self.run == index) {
+            const run = a.lane.reportScratch(FullRun(lists));
+            if (!self.more) run.init(self.after.session, &self.output);
+            run.queue(a);
+            return;
         };
-        break :blk types;
-    };
+        unreachable;
+    }
+
+    fn finishPage(self: *FullPages, a: *EdgeReadAccess, answer: EdgeReadAccess.Error!void) !void {
+        if (self.run == 0) {
+            const chunk = a.lane.reportScratch(RevisionChunk);
+            if (chunk.failure) |err| return err;
+            answer catch |err| return if (store_access.statementRefused(err)) error.SessionReadFailed else err;
+            if (chunk.tail) |*tail| try tail.visit(&self.output);
+            self.after = chunk.after;
+            self.more = chunk.more;
+            return;
+        }
+        inline for (full_runs, 1..) |lists, index| if (self.run == index) {
+            const run = a.lane.reportScratch(FullRun(lists));
+            self.more = try run.receive(a, answer);
+            return;
+        };
+        unreachable;
+    }
+
+    pub fn receive(self: *FullPages, a: *EdgeReadAccess, raw: anytype, answer: EdgeReadAccess.Error!void) !bool {
+        if (self.output.windows == null) try self.finishPage(a, answer);
+        const reading = self.output.advanceText(raw, answer) catch |err| {
+            if (!store_access.statementRefused(err)) return err;
+            inline for (full_runs, 1..) |lists, index| if (self.run == index) return lists[lists.len - 1].failed;
+            return error.SessionReadFailed;
+        };
+        if (reading) return false;
+        if (!self.more) {
+            if (self.run == full_runs.len) {
+                try self.output.watched.call("fullEnd", .{});
+                try self.output.watched.call("tail", .{});
+                return true;
+            }
+            self.run += 1;
+        }
+        self.queue(a);
+        return false;
+    }
+};
+
+const FullOutput = struct {
     const TextAt = struct { offset: usize, value: session_report.Text };
 
-    reply: *ReportReply,
-    watched: Watched(*FullPages) = undefined,
-    headers: Headers(Watcher) = undefined,
-    session: []const u8,
-    list: session_report.FullList = .session_revisions,
-    after: full_revisions.Args = undefined,
-    more: bool = false,
+    watched: Watched(*ReportReply),
     fragments: std.ArrayList(u8) = .empty,
     texts: std.ArrayList(TextAt) = .empty,
     next: usize = 0,
@@ -1273,181 +1343,61 @@ pub const FullPages = struct {
     buffer: [content_domain.verified_window_bytes]u8 = undefined,
     windows: ?content_domain.Windows = null,
 
-    pub fn deinit(self: *FullPages) void {
-        self.reply.capture.deferred = null;
+    fn deinit(self: *FullOutput) void {
+        self.watched.visitor.capture.deferred = null;
         self.fragments.deinit(page_memory);
         self.texts.deinit(page_memory);
     }
 
-    pub fn fullOpen(self: *FullPages, list: session_report.FullList) !void {
-        try self.reply.fullOpen(list);
+    fn fullRow(self: *FullOutput, row: *const session_report.FullRow) !void {
+        return self.watched.visitor.fullRow(row, self);
     }
 
-    pub fn fullRow(self: *FullPages, row: *const session_report.FullRow, _: *FullText) !void {
-        try self.reply.fullRow(row, self);
-    }
-
-    pub fn stream(self: *FullPages, value: session_report.Text, _: anytype) !void {
+    pub fn stream(self: *FullOutput, value: session_report.Text, _: anytype) !void {
         if (value.length == 0) return;
         try self.texts.append(page_memory, .{ .offset = self.fragments.items.len, .value = value });
-        self.reply.capture.deferred = &self.fragments;
+        self.watched.visitor.capture.deferred = &self.fragments;
     }
 
-    pub fn start(self: *FullPages, a: *EdgeReadAccess) !void {
-        self.watched = .{ .visitor = self };
-        self.after = .{ .session = self.session };
-        try self.watched.call("fullOpen", .{self.list});
-        self.queue(a);
-    }
-
-    fn queue(self: *FullPages, a: *EdgeReadAccess) void {
-        if (self.list == .session_revisions) {
-            const chunk = a.lane.reportScratch(RevisionChunk(Watcher));
-            chunk.* = .{ .a = a, .watched = &self.watched, .after = self.after };
-            a.readEach(full_revisions, self.after, full_revisions.limit, chunk);
-            return;
-        }
-        inline for (lists) |L| if (self.list == L.list) {
-            const run = a.lane.reportScratch(ListRun(L, Watcher));
-            if (!self.more) {
-                self.headers = .{ .watched = &self.watched, .lists = &.{L.list} };
-                run.* = .{ .after = .{ .session = self.session }, .status = .{ .previous = null } };
-                if (@hasDecl(L, "First")) L.queueFirst(a, self.session, &run.first_read);
-            }
-            run.status = .{ .previous = null, .queued = true };
-            run.chunk = .{ .a = a, .watched = &self.watched, .headers = &self.headers, .list = 0, .first = &run.first, .state = &run.state, .status = &run.status, .after = run.after };
-            a.readEach(L.S, run.after, L.S.limit, &run.chunk);
-            return;
-        };
-        unreachable;
-    }
-
-    fn finishPage(self: *FullPages, a: *EdgeReadAccess) !void {
-        if (self.list == .session_revisions) {
-            const chunk = a.lane.reportScratch(RevisionChunk(Watcher));
-            if (chunk.failure) |err| return err;
-            if (chunk.tail) |*tail| try tail.visit(a, &self.watched);
-            self.after = chunk.after;
-            self.more = chunk.more;
-            return;
-        }
-        inline for (lists) |L| if (self.list == L.list) {
-            const run = a.lane.reportScratch(ListRun(L, Watcher));
-            if (@hasDecl(L, "First") and !self.more) try L.checkFirst(&run.first_read);
-            if (run.chunk.failure) |err| return err;
-            try self.headers.open(0);
-            for (run.chunk.kept[0..run.chunk.count]) |*row| try run.chunk.emit(row);
-            run.after = run.chunk.after;
-            self.more = run.status.more;
-            return;
-        };
-        unreachable;
-    }
-
-    pub fn failure(self: *FullPages) anyerror {
-        inline for (lists) |L| if (self.list == L.list) return L.failed;
-        return error.SessionReadFailed;
-    }
-
-    pub fn receive(self: *FullPages, access: anytype) !bool {
-        const capture = self.reply.capture;
+    fn advanceText(self: *FullOutput, raw: anytype, answer: EdgeReadAccess.Error!void) !bool {
         if (self.windows) |*windows| {
+            try answer;
             const bytes = try windows.window();
-            try self.watched.call("window", .{bytes});
-            if (try windows.next(access)) return false;
+            try self.watched.call("writeTextWindow", .{bytes});
+            if (try windows.next(raw)) return true;
             self.windows = null;
-        } else {
-            try self.finishPage(&access.reader);
-            capture.deferred = null;
-        }
+        } else self.watched.visitor.capture.deferred = null;
         if (self.next < self.texts.items.len) {
             const text = self.texts.items[self.next];
-            try self.watched.call("appendTo", .{text.offset});
+            try self.appendTo(text.offset);
             self.next += 1;
             self.windows = .{ .content_id = text.value.id, .reference = .{ .length = text.value.length, .digest = text.value.digest }, .buffer = &self.buffer };
-            if (!try self.windows.?.next(access)) unreachable;
-            return false;
+            if (!try self.windows.?.next(raw)) unreachable;
+            return true;
         }
-        try self.watched.call("appendTo", .{self.fragments.items.len});
+        try self.appendTo(self.fragments.items.len);
         self.fragments.clearRetainingCapacity();
         self.texts.clearRetainingCapacity();
         self.next = 0;
         self.offset = 0;
-        if (!self.more) {
-            if (self.list == .tool_results) {
-                try self.watched.call("end", .{});
-                return true;
-            }
-            self.list = @fromBackingInt(@backingInt(self.list) + 1);
-        }
-        self.queue(&access.reader);
         return false;
     }
 
-    pub fn appendTo(self: *FullPages, limit: usize) !void {
-        try self.reply.capture.append(self.fragments.items[self.offset..limit]);
+    fn appendTo(self: *FullOutput, limit: usize) !void {
+        try self.watched.observe(self.watched.visitor.capture.append(self.fragments.items[self.offset..limit]));
         self.offset = limit;
     }
-
-    pub fn window(self: *FullPages, bytes: []const u8) !void {
-        try self.reply.writeTextWindow(bytes);
-    }
-
-    pub fn end(self: *FullPages) !void {
-        try self.reply.fullEnd();
-        try self.reply.tail();
-    }
 };
 
-pub fn readFull(a: *EdgeReadAccess, session_ref: []const u8, watched: anytype) !void {
-    try watched.call("fullOpen", .{session_report.FullList.session_revisions});
-    try readRevisions(a, session_ref, watched);
-    inline for (full_runs) |run| try readRun(a, run, session_ref, watched);
-    try watched.call("fullEnd", .{});
-}
-
-pub const FullText = struct {
-    a: *EdgeReadAccess,
-    failed: bool = false,
-
-    pub fn stream(text: *FullText, value: session_report.Text, sink: anytype) !void {
-        var forward: Forward(@TypeOf(sink)) = .{ .sink = sink };
-        content_domain.streamVerified(text.a, value.id, .{ .length = value.length, .digest = value.digest }, &forward) catch |err| {
-            if (!forward.failed) text.failed = true;
-            return err;
-        };
+pub fn readFull(a: *EdgeReadAccess, session_ref: []const u8, watched: *Watched(*ReportReply)) !void {
+    var pages = FullPages.init(session_ref, watched.visitor);
+    defer pages.deinit();
+    defer watched.failed = pages.visitorFailed();
+    try pages.start(a);
+    while (true) {
+        const answer = if (pages.output.windows == null) a.run() else {};
+        if (try pages.receive(a, a, answer)) return;
     }
-
-    fn Forward(comptime Sink: type) type {
-        return struct {
-            sink: Sink,
-            failed: bool = false,
-
-            pub fn write(forward: *@This(), bytes: []const u8) !void {
-                forward.sink.write(bytes) catch |err| {
-                    forward.failed = true;
-                    return err;
-                };
-            }
-        };
-    }
-};
-
-fn visitRow(a: *EdgeReadAccess, watched: anytype, values: *const session_report.FullRow) RowError(@TypeOf(watched))!void {
-    var text: FullText = .{ .a = a };
-    watched.visitor.fullRow(values, &text) catch |err| {
-        if (!text.failed) watched.failed = true;
-        return err;
-    };
-}
-
-fn RowError(comptime Watcher: type) type {
-    const Visitor = @FieldType(@typeInfo(Watcher).pointer.child, "visitor");
-    return @typeInfo(@TypeOf(@as(Visitor, undefined).fullRow(@as(*const session_report.FullRow, undefined), @as(*FullText, undefined)))).error_union.error_set;
-}
-
-fn OpenError(comptime Watcher: type) type {
-    return @typeInfo(@typeInfo(Watcher).pointer.child.Result("fullOpen")).error_union.error_set;
 }
 
 pub const full_runs = .{ .{Messages}, .{ Conversation, Turns, Operations }, .{Calls}, .{Actions}, .{ Decisions, Stops, Interruptions, Results } };
@@ -1471,13 +1421,12 @@ const ListStatus = struct {
     done: bool = false,
     queued: bool = false,
     more: bool = false,
-    kept: bool = false,
     failed: bool = false,
     empty: bool = false,
 
     fn finished(list: *const ListStatus) bool {
         if (list.done) return true;
-        return (list.queued or list.empty) and list.previousFinished() and !list.more and !list.kept and !list.failed;
+        return (list.queued or list.empty) and list.previousFinished() and !list.more and !list.failed;
     }
 
     fn previousFinished(list: *const ListStatus) bool {
@@ -1485,17 +1434,15 @@ const ListStatus = struct {
     }
 };
 
-fn Headers(comptime Watcher: type) type {
-    return struct {
-        watched: Watcher,
-        lists: []const session_report.FullList,
-        opened: usize = 0,
+const Headers = struct {
+    output: *FullOutput,
+    lists: []const session_report.FullList,
+    opened: usize = 0,
 
-        fn open(headers: *@This(), list: usize) OpenError(Watcher)!void {
-            while (headers.opened <= list) : (headers.opened += 1) try headers.watched.call("fullOpen", .{headers.lists[headers.opened]});
-        }
-    };
-}
+    fn open(headers: *Headers, list: usize) !void {
+        while (headers.opened <= list) : (headers.opened += 1) try headers.output.watched.visitor.fullOpen(headers.lists[headers.opened]);
+    }
+};
 
 fn checkList(comptime L: type) void {
     if (comptime listError(L)) |message| @compileError(message);
@@ -1548,7 +1495,7 @@ fn CheckFirstError(comptime L: type) type {
     return if (@hasDecl(L, "checkFirst")) ErrorOf(L.checkFirst) else error{};
 }
 
-fn Chunk(comptime L: type, comptime Watcher: type) type {
+fn Chunk(comptime L: type) type {
     comptime {
         checkList(L);
         if (!@hasDecl(L.S, "page_walk")) @compileError("a Full list's statement is an rsql.Page: " ++ @typeName(L));
@@ -1556,13 +1503,23 @@ fn Chunk(comptime L: type, comptime Watcher: type) type {
     }
     return struct {
         const Row = L.S.Row;
-        const Failure = error{CorruptStore} || ErrorOf(L.values) || CheckError(L) || RowError(Watcher) || OpenError(Watcher);
+        const ReadError = error{CorruptStore} || ErrorOf(L.values) || CheckError(L);
+        const VisitorError = ErrorOf(FullOutput.fullRow) || ErrorOf(Headers.open);
+        const Error = ReadError || VisitorError;
+        const Failure = union(enum) {
+            read: ReadError,
+            visitor: VisitorError,
 
-        a: *EdgeReadAccess,
-        watched: Watcher,
-        headers: *Headers(Watcher),
+            fn report(self: Failure, output: *FullOutput) Error {
+                return switch (self) {
+                    .read => |err| err,
+                    .visitor => |err| output.watched.refuse(err),
+                };
+            }
+        };
+
+        headers: *Headers,
         list: usize,
-        first: *bool,
         state: *ListState(L),
         status: *ListStatus,
         after: L.S.Args,
@@ -1577,149 +1534,153 @@ fn Chunk(comptime L: type, comptime Watcher: type) type {
             const ready = chunk.ready orelse chunk.status.previousFinished();
             chunk.ready = ready;
             if (!ready) return false;
-            const next = L.S.next(chunk.after, row) orelse {
-                chunk.failure = error.CorruptStore;
-                chunk.status.failed = true;
-                return false;
-            };
+            const next = L.S.next(chunk.after, row) orelse return chunk.stop(.{ .read = error.CorruptStore });
             if (chunk.rows == L.S.take) {
                 chunk.status.more = true;
                 return false;
             }
             chunk.rows += 1;
             chunk.after = next;
-            chunk.take(row) catch |err| {
-                chunk.failure = err;
-                chunk.status.failed = true;
-                return false;
-            };
+            if (@hasDecl(L, "check")) L.check(chunk.state, row) catch |err| return chunk.stop(.{ .read = err });
+            if (L.kept_rows == 0) {
+                if (chunk.emit(row)) |fault| return chunk.stop(fault);
+            } else {
+                chunk.kept[chunk.count] = row.*;
+                chunk.count += 1;
+            }
             return true;
         }
 
-        fn take(chunk: *@This(), row: *const Row) Failure!void {
-            if (@hasDecl(L, "check")) try L.check(chunk.state, row);
-            if (L.kept_rows == 0) return chunk.emit(row);
-            chunk.kept[chunk.count] = row.*;
-            chunk.count += 1;
-            chunk.status.kept = true;
+        fn stop(chunk: *@This(), fault: Failure) bool {
+            chunk.failure = fault;
+            chunk.status.failed = true;
+            return false;
         }
 
-        fn emit(chunk: *@This(), row: *const Row) Failure!void {
-            try chunk.headers.open(chunk.list);
-            chunk.first.* = false;
-            const values = try L.values(chunk.a, row, chunk.state);
-            try visitRow(chunk.a, chunk.watched, &values);
+        fn emit(chunk: *@This(), row: *const Row) ?Failure {
+            chunk.headers.open(chunk.list) catch |err| return .{ .visitor = err };
+            const values = L.values(row, chunk.state) catch |err| return .{ .read = err };
+            chunk.headers.output.fullRow(&values) catch |err| return .{ .visitor = err };
+            return null;
         }
     };
 }
 
-fn ListRun(comptime L: type, comptime Watcher: type) type {
+fn ListRun(comptime L: type) type {
     return struct {
         state: ListState(L) = .{},
-        first: bool = true,
         after: L.S.Args,
         status: ListStatus,
-        chunk: Chunk(L, Watcher) = undefined,
+        chunk: Chunk(L) = undefined,
         first_read: ListFirst(L) = undefined,
         first_queued: bool = false,
         begun: bool = false,
     };
 }
 
-fn RunState(comptime Ls: anytype, comptime Watcher: type) type {
+fn RunState(comptime Ls: anytype) type {
     var types: [Ls.len]type = undefined;
-    for (Ls, 0..) |L, i| types[i] = ListRun(L, Watcher);
+    for (Ls, 0..) |L, i| types[i] = ListRun(L);
     const list = types;
     return @Tuple(&list);
 }
 
-fn RunError(comptime Ls: anytype, comptime Watcher: type) type {
-    var set = ErrorOf(EdgeReadAccess.run);
-    for (Ls) |L| set = set || @TypeOf(L.failed) || Chunk(L, Watcher).Failure || CheckFirstError(L);
+fn RunError(comptime Ls: anytype) type {
+    var set = EdgeReadAccess.Error;
+    for (Ls) |L| set = set || @TypeOf(L.failed) || Chunk(L).Error || CheckFirstError(L);
     return set;
 }
 
-pub noinline fn readRun(a: *EdgeReadAccess, comptime Ls: anytype, session_ref: []const u8, watched: anytype) !void {
+pub fn FullRun(comptime Ls: anytype) type {
     comptime for (0..Ls.len - 1) |i| std.debug.assert(Ls[i].kept_rows == 0);
-    const Watcher = @TypeOf(watched);
     const tags = comptime blk: {
         var list: [Ls.len]session_report.FullList = undefined;
         for (Ls, 0..) |L, i| list[i] = L.list;
         const result = list;
         break :blk result;
     };
-    var headers: Headers(Watcher) = .{ .watched = watched, .lists = &tags };
-    const lists = a.lane.reportScratch(RunState(Ls, Watcher));
-    inline for (0..Ls.len) |i| lists[i] = .{
-        .after = .{ .session = session_ref },
-        .status = .{ .previous = if (i == 0) null else &lists.*[i - 1].status },
-    };
-    var current: usize = 0;
-    while (current < Ls.len) {
-        var ahead = false;
-        inline for (0..Ls.len) |i| if (i == current) {
-            ahead = lists.*[i].first;
-        };
-        inline for (Ls, 0..) |L, i| if (i >= current) {
-            const list = &lists.*[i];
-            list.status.queued = false;
-            if (!list.status.empty and (i == current or ahead)) {
-                list.status.queued = true;
-                list.status.more = false;
-                list.status.kept = false;
-                list.status.failed = false;
-                if (@hasDecl(L, "First") and !list.begun and !list.first_queued) {
-                    L.queueFirst(a, session_ref, &list.first_read);
-                    list.first_queued = true;
-                }
-                list.chunk = .{ .a = a, .watched = watched, .headers = &headers, .list = i, .first = &list.first, .state = &list.state, .status = &list.status, .after = list.after };
-                a.readEach(L.S, list.after, L.S.limit, &list.chunk);
-            }
-        };
-        a.run() catch |err| return runFailure(a, Ls, Watcher, lists, current, err);
-        var blocked = false;
-        inline for (Ls, 0..) |L, i| if (i >= current) {
-            const list = &lists.*[i];
-            if (!list.status.queued and !list.status.empty) {
-                blocked = true;
-            } else if (blocked or !list.status.previousFinished()) {
-                blocked = true;
-                if (list.status.queued and list.chunk.ready == null) list.status.empty = true;
-            } else {
-                if (@hasDecl(L, "checkFirst") and !list.begun) try L.checkFirst(&list.first_read);
-                list.begun = true;
-                if (list.status.queued) {
-                    if (list.chunk.failure) |err| return err;
-                    try headers.open(i);
-                    for (list.chunk.kept[0..list.chunk.count]) |*row| try list.chunk.emit(row);
-                    list.after = list.chunk.after;
-                } else try headers.open(i);
-                if (list.status.more) {
-                    blocked = true;
-                    current = i;
-                } else {
-                    list.status.done = true;
-                    current = i + 1;
-                }
-            }
-        };
-    }
-}
+    return struct {
+        headers: Headers,
+        lists: RunState(Ls),
+        current: usize = 0,
 
-fn runFailure(a: *const EdgeReadAccess, comptime Ls: anytype, comptime Watcher: type, lists: *RunState(Ls, Watcher), current: usize, err: RunError(Ls, Watcher)) RunError(Ls, Watcher) {
-    if (!store_access.statementRefused(err)) return err;
-    var failed: ?usize = null;
-    inline for (Ls, 0..) |L, i| if (failed == null and i >= current and lists[i].status.queued) {
-        if (a.failedOn(L.S) or failedOnFirst(a, L)) failed = i;
+        pub fn init(self: *@This(), session: []const u8, output: *FullOutput) void {
+            self.* = .{ .headers = .{ .output = output, .lists = &tags }, .lists = undefined };
+            inline for (0..Ls.len) |i| self.lists[i] = .{
+                .after = .{ .session = session },
+                .status = .{ .previous = if (i == 0) null else &self.lists[i - 1].status },
+            };
+        }
+
+        pub fn queue(self: *@This(), a: *EdgeReadAccess) void {
+            var ahead = false;
+            inline for (Ls, 0..) |L, i| if (i >= self.current) {
+                const list = &self.lists[i];
+                if (i == self.current) ahead = !list.begun;
+                list.status.queued = !list.status.empty and (i == self.current or ahead);
+                if (list.status.queued) {
+                    list.status.more = false;
+                    list.status.failed = false;
+                    if (@hasDecl(L, "First") and !list.begun and !list.first_queued) {
+                        L.queueFirst(a, list.after.session, &list.first_read);
+                        list.first_queued = true;
+                    }
+                    list.chunk = .{ .headers = &self.headers, .list = i, .state = &list.state, .status = &list.status, .after = list.after };
+                    a.readEach(L.S, list.after, L.S.limit, &list.chunk);
+                }
+            };
+        }
+
+        pub fn receive(self: *@This(), a: *const EdgeReadAccess, answer: EdgeReadAccess.Error!void) !bool {
+            answer catch |err| return self.failure(a, err);
+            var blocked = false;
+            inline for (Ls, 0..) |L, i| if (i >= self.current) {
+                const list = &self.lists[i];
+                if (!list.status.queued and !list.status.empty) {
+                    blocked = true;
+                } else if (blocked or !list.status.previousFinished()) {
+                    blocked = true;
+                    if (list.status.queued and list.chunk.ready == null) list.status.empty = true;
+                } else {
+                    if (@hasDecl(L, "checkFirst") and !list.begun) try L.checkFirst(&list.first_read);
+                    list.begun = true;
+                    const output = self.headers.output;
+                    if (list.status.queued) if (list.chunk.failure) |fault| return fault.report(output);
+                    try output.watched.observe(self.headers.open(i));
+                    if (list.status.queued) {
+                        for (list.chunk.kept[0..list.chunk.count]) |*row| {
+                            if (list.chunk.emit(row)) |fault| return fault.report(output);
+                        }
+                        list.after = list.chunk.after;
+                    }
+                    if (list.status.more) {
+                        blocked = true;
+                        self.current = i;
+                    } else {
+                        list.status.done = true;
+                        self.current = i + 1;
+                    }
+                }
+            };
+            return self.current < Ls.len;
+        }
+
+        fn failure(self: *const @This(), a: *const EdgeReadAccess, err: EdgeReadAccess.Error) RunError(Ls) {
+            if (!store_access.statementRefused(err)) return err;
+            var failed: ?usize = null;
+            inline for (Ls, 0..) |L, i| if (failed == null and i >= self.current and self.lists[i].status.queued) {
+                if (a.failedOn(L.S) or failedOnFirst(a, L)) failed = i;
+            };
+            const index = failed orelse return err;
+            inline for (Ls, 0..) |L, i| if (i >= self.current and i <= index) {
+                const list = &self.lists[i];
+                if (@hasDecl(L, "checkFirst") and i < index and !list.begun) L.checkFirst(&list.first_read) catch |check| return check;
+                if (list.chunk.failure) |fault| return fault.report(self.headers.output);
+                if (i == index) return L.failed;
+            };
+            unreachable;
+        }
     };
-    const index = failed orelse return err;
-    inline for (Ls, 0..) |L, i| if (i >= current and i <= index) {
-        const list = &lists[i];
-        if (i == index) return list.chunk.failure orelse L.failed;
-        if (@hasDecl(L, "checkFirst") and !list.begun) L.checkFirst(&list.first_read) catch |check| return check;
-        if (list.chunk.failure) |row| return row;
-    };
-    unreachable;
 }
 
 fn failedOnFirst(a: *const EdgeReadAccess, comptime L: type) bool {
@@ -1741,15 +1702,6 @@ fn outcomeContent(row: anytype) error{CorruptStore}!?content_value.Available {
     const field = try content_domain.Field.maybe(row, "outcome") orelse return null;
     return try content_parts.publicAvailable(field, null);
 }
-
-fn readEarlier(a: *EdgeReadAccess, earlier: []const session_report.Text) !void {
-    if (a.lane.unit != null) return;
-    for (earlier) |value| try content_domain.streamVerified(a, value.id, .{ .length = value.length, .digest = value.digest }, Discard{});
-}
-
-const Discard = struct {
-    pub fn write(_: Discard, _: []const u8) error{}!void {}
-};
 
 pub const ContentOwner = struct {
     revision: u64,
@@ -1797,7 +1749,7 @@ pub const full_revisions = rsql.Page(.{
     .arms = &.{.{
         .on = .{ .primary_key = "session_revision" },
         .alias = "r",
-        .columns = "(SELECT max(revision) FROM session_revision WHERE session_ref=?1) AS newest,r.command_key,r.workspace,r.provider,r.model," ++
+        .columns = "(SELECT max(revision) FROM session_revision WHERE session_ref=?1) AS newest,r.command_key,(SELECT workspace FROM session WHERE session_ref=?1) AS workspace,r.provider,r.model," ++
             "r.compaction_trigger,r.output_reservation,r.reasoning_effort,r.label," ++ tool_set.namesSql("r.tool_set_id") ++ " AS tools," ++ tool_set.namesSql(tool_set.offeredSetSql("r")) ++ " AS loaded_tools," ++
             tool_set.namesSql("r.app_tool_set_id") ++ " AS app_tools,r.permission_mode," ++
             content_domain.Field.columns("instructions", "r.instructions_content_id") ++ "," ++ content_domain.Field.columns("output_schema", "r.output_schema_content_id") ++ "," ++
@@ -1836,8 +1788,8 @@ fn revisionContent(field: content_domain.Field, owner: ContentOwner, here: Conte
 const RevisionTail = struct {
     contents: session_report.RevisionContents,
 
-    fn visit(tail: *const RevisionTail, a: *EdgeReadAccess, watched: anytype) !void {
-        try visitRow(a, watched, &.{ .revision_contents = tail.contents });
+    fn visit(tail: *const RevisionTail, output: *FullOutput) !void {
+        try output.watched.observe(output.fullRow(&.{ .revision_contents = tail.contents }));
     }
 
     fn streams(tail: *const RevisionTail) bool {
@@ -1850,103 +1802,85 @@ const RevisionTail = struct {
     }
 };
 
-fn RevisionChunk(comptime Watcher: type) type {
-    return struct {
-        a: *EdgeReadAccess,
-        watched: Watcher,
-        after: full_revisions.Args,
-        rows: u16 = 0,
-        more: bool = false,
-        tail: ?RevisionTail = null,
-        failure: ?Failure = null,
-        decoded: RevisionRow = undefined,
-        tools: [tool_defs.max_tools][]const u8 = undefined,
-        loaded_tools: [tool_defs.max_tools][]const u8 = undefined,
-        app_tools: [app_tools.max_records][]const u8 = undefined,
-        label: ?Bounded(tool_presentation.max_label_bytes) = null,
+const RevisionChunk = struct {
+    output: *FullOutput,
+    after: full_revisions.Args,
+    rows: u16 = 0,
+    more: bool = false,
+    tail: ?RevisionTail = null,
+    failure: ?Failure = null,
+    decoded: RevisionRow = undefined,
+    tools: [tool_defs.max_tools][]const u8 = undefined,
+    loaded_tools: [tool_defs.max_tools][]const u8 = undefined,
+    app_tools: [app_tools.max_records][]const u8 = undefined,
+    label: ?Bounded(tool_presentation.max_label_bytes) = null,
 
-        const Failure = error{CorruptStore} || RowError(Watcher);
+    const Failure = error{CorruptStore} || ErrorOf(FullOutput.fullRow);
 
-        pub fn visit(chunk: *@This(), row: *const RevisionRow) bool {
-            const next = full_revisions.next(chunk.after, row) orelse {
-                chunk.failure = error.CorruptStore;
-                return false;
-            };
-            if (chunk.rows == full_revisions.take) {
-                chunk.more = true;
-                return false;
-            }
-            const tail = chunk.take(row) catch |err| {
+    pub fn visit(chunk: *@This(), row: *const RevisionRow) bool {
+        const next = full_revisions.next(chunk.after, row) orelse {
+            chunk.failure = error.CorruptStore;
+            return false;
+        };
+        if (chunk.rows == full_revisions.take) {
+            chunk.more = true;
+            return false;
+        }
+        const tail = chunk.take(row) catch |err| {
+            chunk.failure = err;
+            return false;
+        };
+        chunk.rows += 1;
+        chunk.after = next;
+        if (!tail.streams()) {
+            tail.visit(chunk.output) catch |err| {
                 chunk.failure = err;
                 return false;
             };
-            chunk.rows += 1;
-            chunk.after = next;
-            if (!tail.streams()) {
-                tail.visit(chunk.a, chunk.watched) catch |err| {
-                    chunk.failure = err;
-                    return false;
-                };
-                return true;
-            }
-            chunk.tail = tail;
-            chunk.more = row.revision.get() < row.newest.get();
-            return false;
+            return true;
         }
-
-        fn take(chunk: *@This(), row: *const RevisionRow) Failure!RevisionTail {
-            const revision = row.revision.get();
-            const instructions_here: ContentOwner = .{ .revision = revision, .field = .instructions };
-            const output_schema_here: ContentOwner = .{ .revision = revision, .field = .output_schema };
-            const instructions = try revisionContent(try content_domain.Field.of(row, "instructions"), try ownerOf(row.instructions_owner, instructions_here), instructions_here);
-            const output_schema: ?session_report.RevisionContent = if (try content_domain.Field.maybe(row, "output_schema")) |field|
-                try revisionContent(field, try ownerOf(row.output_schema_owner orelse return error.CorruptStore, output_schema_here), output_schema_here)
-            else
-                null;
-            try visitRow(chunk.a, chunk.watched, &.{ .revision = try chunk.settings(row) });
-            return .{ .contents = .{ .instructions = instructions, .output_schema = output_schema } };
-        }
-
-        fn ownerOf(slot: u64, here: ContentOwner) error{CorruptStore}!ContentOwner {
-            if (slot > here.slot()) return error.CorruptStore;
-            return .ofSlot(slot);
-        }
-
-        fn settings(chunk: *@This(), row: *const RevisionRow) error{CorruptStore}!session_report.Revision {
-            chunk.label = saved_label.labelWords(row.label);
-            return .{
-                .revision = row.revision.get(),
-                .command_key = row.command_key.slice(),
-                .workspace = row.workspace.slice(),
-                .provider = row.provider,
-                .model = row.model.slice(),
-                .compaction_trigger = optional(row.compaction_trigger),
-                .output_reservation = row.output_reservation,
-                .reasoning_effort = row.reasoning_effort,
-                .label = if (chunk.label) |*label| label.slice() else null,
-                .tools = try sortedToolNames(if (row.tools) |*names| names.slice() else null, &chunk.tools),
-                .loaded_tools = try sortedToolNames(if (row.loaded_tools) |*names| names.slice() else null, &chunk.loaded_tools),
-                .app_tools = try sortedToolNames(if (row.app_tools) |*names| names.slice() else null, &chunk.app_tools),
-                .permission_mode = try configuration_domain.permissionMode(row.permission_mode),
-            };
-        }
-    };
-}
-
-noinline fn readRevisions(a: *EdgeReadAccess, session_ref: []const u8, watched: anytype) !void {
-    var after: full_revisions.Args = .{ .session = session_ref };
-    const chunk = a.lane.reportScratch(RevisionChunk(@TypeOf(watched)));
-    while (true) {
-        chunk.* = .{ .a = a, .watched = watched, .after = after };
-        a.readEach(full_revisions, after, full_revisions.limit, chunk);
-        const ran = store_access.runAs(a, error.SessionReadFailed);
-        if (chunk.failure) |err| return err;
-        try ran;
-        if (chunk.tail) |*tail| try tail.visit(a, watched);
-        if (!chunk.more) return;
-        after = chunk.after;
+        chunk.tail = tail;
+        chunk.more = row.revision.get() < row.newest.get();
+        return false;
     }
-}
+
+    fn take(chunk: *@This(), row: *const RevisionRow) Failure!RevisionTail {
+        const revision = row.revision.get();
+        const instructions_here: ContentOwner = .{ .revision = revision, .field = .instructions };
+        const output_schema_here: ContentOwner = .{ .revision = revision, .field = .output_schema };
+        const instructions = try revisionContent(try content_domain.Field.of(row, "instructions"), try ownerOf(row.instructions_owner, instructions_here), instructions_here);
+        const output_schema: ?session_report.RevisionContent = if (try content_domain.Field.maybe(row, "output_schema")) |field|
+            try revisionContent(field, try ownerOf(row.output_schema_owner orelse return error.CorruptStore, output_schema_here), output_schema_here)
+        else
+            null;
+        try chunk.output.watched.observe(chunk.output.fullRow(&.{ .revision = try chunk.settings(row) }));
+        return .{ .contents = .{ .instructions = instructions, .output_schema = output_schema } };
+    }
+
+    fn ownerOf(slot: u64, here: ContentOwner) error{CorruptStore}!ContentOwner {
+        if (slot > here.slot()) return error.CorruptStore;
+        return .ofSlot(slot);
+    }
+
+    fn settings(chunk: *@This(), row: *const RevisionRow) error{CorruptStore}!session_report.Revision {
+        chunk.label = saved_label.labelWords(row.label);
+        return .{
+            .revision = row.revision.get(),
+            .command_key = row.command_key.slice(),
+            .workspace = row.workspace.slice(),
+            .provider = row.provider,
+            .model = row.model.slice(),
+            .compaction_trigger = optional(row.compaction_trigger),
+            .output_reservation = row.output_reservation,
+            .reasoning_effort = row.reasoning_effort,
+            .label = if (chunk.label) |*label| label.slice() else null,
+            .tools = try sortedToolNames(if (row.tools) |*names| names.slice() else null, &chunk.tools),
+            .loaded_tools = try sortedToolNames(if (row.loaded_tools) |*names| names.slice() else null, &chunk.loaded_tools),
+            .app_tools = try sortedToolNames(if (row.app_tools) |*names| names.slice() else null, &chunk.app_tools),
+            .permission_mode = try configuration_domain.permissionMode(row.permission_mode),
+        };
+    }
+};
 
 pub const full_messages = rsql.Page(.{
     .arms = &.{.{
@@ -1954,9 +1888,7 @@ pub const full_messages = rsql.Page(.{
         .alias = "m",
         .columns = "m.admission_id,m.session_ref,m.command_key,m.content_id," ++ content_domain.Field.columns("input", "m.content_id") ++ "," ++
             "m.turn_id,t.operation_id,o.attempt_ordinal,t.outcome_code,t.outcome_content_id," ++ content_domain.Field.columns("outcome", "t.outcome_content_id") ++ "," ++
-            "CASE WHEN m.turn_id IS NULL THEN (SELECT stopped.command_key FROM command stopped " ++
-            "WHERE stopped.session_ref=m.session_ref AND stopped.admission_cutoff>=m.admission_id " ++
-            "ORDER BY stopped.admission_cutoff,stopped.stop_position LIMIT 1) END AS excluding_stop",
+            "CASE WHEN m.turn_id IS NULL THEN (" ++ stopAfterSql("command_key", "m.session_ref", "m.admission_id") ++ ") END AS excluding_stop",
         .joins = content_domain.Field.join("input", "m.content_id") ++
             "LEFT JOIN turn t ON t.turn_id=m.turn_id LEFT JOIN model_call o ON o.operation_id=t.operation_id " ++
             content_domain.Field.join("outcome", "t.outcome_content_id"),
@@ -2016,7 +1948,7 @@ pub const Messages = struct {
         state.admission = row.admission_id.get();
     }
 
-    pub fn values(a: *EdgeReadAccess, row: *const S.Row, _: *ListState(@This())) !session_report.FullRow {
+    pub fn values(row: *const S.Row, _: *ListState(@This())) !session_report.FullRow {
         const projection = try command_domain.projectMessage(row, if (row.excluding_stop) |*stop| stop.slice() else null);
         const content = try stored(try content_domain.Field.of(row, "input"), .{ .message = projection.admission_id });
         return .{ .message = .{
@@ -2028,10 +1960,7 @@ pub const Messages = struct {
                     .turn = applied.binding.turn_id,
                     .outcome = if (row.outcome_code) |*code| .{
                         .code = code.slice(),
-                        .content = outcomeContent(row) catch |err| {
-                            if (content == .text) try readEarlier(a, &.{content.text});
-                            return err;
-                        },
+                        .content = try outcomeContent(row),
                     } else null,
                 } },
                 .pending => .pending,
@@ -2099,7 +2028,7 @@ pub const Conversation = struct {
         if (!missing.catalogs_consistent or !missing.assistants_consistent) return error.CorruptStore;
     }
 
-    pub fn values(_: *EdgeReadAccess, row: *const S.Row, _: *ListState(@This())) error{CorruptStore}!session_report.FullRow {
+    pub fn values(row: *const S.Row, _: *ListState(@This())) error{CorruptStore}!session_report.FullRow {
         if (row.entry_kind < 1 or row.entry_kind > 5 or !row.consistent) return error.CorruptStore;
         return .{
             .conversation = .{
@@ -2146,7 +2075,7 @@ const Turns = struct {
     pub const list = session_report.FullList.turns;
     pub const kept_rows = 0;
 
-    pub fn values(_: *EdgeReadAccess, row: *const S.Row, _: *ListState(@This())) error{CorruptStore}!session_report.FullRow {
+    pub fn values(row: *const S.Row, _: *ListState(@This())) error{CorruptStore}!session_report.FullRow {
         if (row.input_cutoff < row.first_admission_id.get()) return error.CorruptStore;
         try checkOutcome(&row.outcome_code, row.outcome_ref);
         return .{ .turn = .{
@@ -2199,7 +2128,7 @@ const Operations = struct {
         try checkOutcome(&row.resolution_code, row.resolution_ref);
     }
 
-    pub fn values(_: *EdgeReadAccess, row: *const S.Row, state: *State) error{CorruptStore}!session_report.FullRow {
+    pub fn values(row: *const S.Row, state: *State) error{CorruptStore}!session_report.FullRow {
         return .{ .operation = .{
             .operation = row.operation_id.get(),
             .turn = row.turn_id.get(),
@@ -2264,7 +2193,7 @@ const Calls = struct {
     pub const list = session_report.FullList.tool_calls;
     pub const kept_rows = 8;
 
-    pub fn values(a: *EdgeReadAccess, row: *const S.Row, _: *ListState(@This())) !session_report.FullRow {
+    pub fn values(row: *const S.Row, _: *ListState(@This())) !session_report.FullRow {
         const name = try availableText(try content_domain.Field.of(row, "name"));
         const call_id = try availableText(try content_domain.Field.of(row, "call_id"));
         const arguments = try availableText(try content_domain.Field.of(row, "arguments"));
@@ -2277,13 +2206,7 @@ const Calls = struct {
             .name = name,
             .call_id = call_id,
             .arguments = arguments,
-            .rejection_result = if (content_domain.Field.maybe(row, "rejection")) |field| if (field) |found| try availableText(found) else null else |err| {
-                for ([_]session_report.AvailableText{ name, call_id, arguments }) |earlier| switch (earlier) {
-                    .text => |value| try readEarlier(a, &.{value}),
-                    .unavailable => {},
-                };
-                return err;
-            },
+            .rejection_result = if (try content_domain.Field.maybe(row, "rejection")) |field| try availableText(field) else null,
         } };
     }
 };
@@ -2320,7 +2243,7 @@ const Actions = struct {
     pub const list = session_report.FullList.actions;
     pub const kept_rows = 4;
 
-    pub fn values(_: *EdgeReadAccess, row: *const S.Row, _: *ListState(@This())) error{CorruptStore}!session_report.FullRow {
+    pub fn values(row: *const S.Row, _: *ListState(@This())) error{CorruptStore}!session_report.FullRow {
         return .{
             .action = .{
                 .action = row.action_id.get(),
@@ -2365,7 +2288,7 @@ const Decisions = struct {
         if (row.action_id == null or (try @import("command.zig").Reply.read(row.reply)).decision == null) return error.CorruptStore;
     }
 
-    pub fn values(_: *EdgeReadAccess, row: *const S.Row, state: *State) error{}!session_report.FullRow {
+    pub fn values(row: *const S.Row, state: *State) error{}!session_report.FullRow {
         return .{ .decision = .{
             .command_key = row.command_key.slice(),
             .action = idText(&state.action, row.action_id.?),
@@ -2400,7 +2323,7 @@ const Stops = struct {
     pub const list = session_report.FullList.session_stops;
     pub const kept_rows = 0;
 
-    pub fn values(_: *EdgeReadAccess, row: *const S.Row, _: *ListState(@This())) error{}!session_report.FullRow {
+    pub fn values(row: *const S.Row, _: *ListState(@This())) error{}!session_report.FullRow {
         return .{ .stop = .{
             .command_key = row.command_key.slice(),
             .accepted = row.accepted,
@@ -2440,7 +2363,7 @@ const Interruptions = struct {
         if (row.turn_id == null or row.operation_id == null) return error.CorruptStore;
     }
 
-    pub fn values(_: *EdgeReadAccess, row: *const S.Row, state: *State) error{}!session_report.FullRow {
+    pub fn values(row: *const S.Row, state: *State) error{}!session_report.FullRow {
         return .{ .interruption = .{
             .command_key = row.command_key.slice(),
             .accepted = row.accepted,
@@ -2508,7 +2431,7 @@ const Results = struct {
     pub const list = session_report.FullList.tool_results;
     pub const kept_rows = 12;
 
-    pub fn values(_: *EdgeReadAccess, row: *const S.Row, _: *ListState(@This())) error{CorruptStore}!session_report.FullRow {
+    pub fn values(row: *const S.Row, _: *ListState(@This())) error{CorruptStore}!session_report.FullRow {
         return .{ .result = .{
             .operation = row.operation_id.get(),
             .call_ordinal = row.call_ordinal,

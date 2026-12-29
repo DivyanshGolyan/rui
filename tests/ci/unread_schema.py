@@ -1,16 +1,16 @@
+import mmap
 import re
 import sqlite3
 import sys
 from collections import defaultdict
-from pathlib import Path
+
+import elf_data
 
 STRICT = 'backs a foreign key of the strict schema, which only tests create'
 PAYLOAD = "MySQL's rendering of @payload reads it, src/store/rsql.zig"
 ALLOWED = {
     'action_operation.tool_kind': STRICT,
-    'index content_part_by_part': STRICT,
     'index session_obligation_parent': STRICT,
-    'index session_revision_refused_operation': STRICT,
     'store.epoch': 'the MySQL writer fence reads it in raw SQL, src/store/engine/mysql_open.zig and Mysql.zig',
     'store_lane.commit_seq': 'MySQL settles a lost COMMIT from it in raw SQL, src/store/engine/mysql_open.zig',
     'content.head': PAYLOAD,
@@ -19,13 +19,63 @@ ALLOWED = {
 STAMPS = {'created_at', 'updated_at'}
 FIX = 'Drop it from src/store/catalog.zig in a new format step, or read it in a shipped statement.'
 
+ET_EXEC, ET_DYN = 2, 3
+EM_X86_64, EM_AARCH64 = 62, 183
+SHF_ALLOC, SHF_EXECINSTR, SHF_STRINGS = 2, 4, 32
+STATEMENT = re.compile(rb'(?:DELETE|INSERT|REPLACE|SELECT|UPDATE|WITH) [^\x00\x1c]*')
+MARKER = re.compile(rb'rui-growth\x1f([^\x00\x1c]*)\x1c([^\x00\x1c]+)\x1c')
+
+
+def pooled_strings(data):
+    return (match[1] for match in re.finditer(rb'(?:^|\0)([^\0]+)(?=\0)', data))
+
+
+def linked_strings(binary):
+    identity = elf_data.identity(binary)
+    if identity is None or identity.version != 1:
+        raise ValueError('Expected a little-endian ELF64 executable')
+    if identity.kind not in (ET_EXEC, ET_DYN) or identity.machine not in (EM_X86_64, EM_AARCH64):
+        raise ValueError('Expected an x86_64 or aarch64 ELF executable')
+    sections = elf_data.sections(binary)
+    data_sections = set()
+    for index, section in enumerate(sections):
+        if section.kind != elf_data.SHT_PROGBITS or not section.flags & SHF_ALLOC or section.flags & SHF_EXECINSTR:
+            continue
+        data_sections.add(index)
+        if section.flags & SHF_STRINGS and section.entry_size in (0, 1):
+            yield from pooled_strings(binary[section.offset:section.offset + section.size])
+    for table in sections:
+        if table.kind != elf_data.SHT_SYMTAB:
+            continue
+        for start, end in elf_data.symbol_ranges(binary, sections, table, object_sections=data_sections):
+            if binary[end - 1] == 0:
+                yield binary[start:end - 1].removesuffix(b'\0')
+
+
+def executable_strings(path):
+    with open(path, 'rb') as file, mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as binary:
+        yield from linked_strings(binary)
+
+
+def statements(records):
+    queries, marked = set(), set()
+    for text in records:
+        if STATEMENT.fullmatch(text):
+            queries.add(text)
+        elif marker := MARKER.fullmatch(text):
+            marked.add(marker.groups())
+    return queries, marked
+
 
 def inventory(rui, tests):
-    marked = re.findall(rb'rui-growth\x1f([^\x00\x1c]*)\x1c([^\x00\x1c]+)\x1c', tests)
-    released, tested = (set(re.findall(rb'(?:DELETE|INSERT|REPLACE|SELECT|UPDATE|WITH) [^\x00\x1c]*', binary)) for binary in (rui, tests))
-    held = b'\0'.join(released) + b'\0'
-    shipped = sorted({sql.decode() for text, sql in marked if text and sql + b'\0' in held})
-    mysql, sqlite = sorted({sql.decode() for text, sql in marked if not text}, key=lambda ddl: ' STRICT' in ddl)
+    released, _ = statements(rui)
+    tested, marked = statements(tests)
+    tested.update(field for pair in marked for field in pair)
+    shipped = sorted({sql.decode() for text, sql in marked if text and sql in released})
+    schemas = {sql.decode() for text, sql in marked if not text}
+    if len(schemas) != 2:
+        raise ValueError('Expected SQLite and MySQL schema markers in the Store test executable')
+    mysql, sqlite = sorted(schemas, key=lambda ddl: ' STRICT' in ddl)
     return sqlite, mysql, shipped, sorted(sql.decode(errors='replace') for sql in released - tested)
 
 
@@ -99,8 +149,9 @@ def errors(unread, unread_by_shipped, allowed):
 
 
 def main(rui, tests):
-    rui, tests = Path(rui).read_bytes(), Path(tests).read_bytes()
-    ddl, mysql_ddl, shipped, untested = inventory(rui, tests)
+    ddl, mysql_ddl, shipped, untested = inventory(executable_strings(rui), executable_strings(tests))
+    if not shipped:
+        return 'No marked Store statements found in the executable. Check its linked SQL objects or string pool.'
     mysql_only = objects(mysql_ddl) - objects(ddl)
     elsewhere = {re.split(r'[ .]', name)[-1] for name in mysql_only}
     unchecked = {name: f'MySQL-only {name} is outside this SQLite check; list it in ALLOWED with what reads it'

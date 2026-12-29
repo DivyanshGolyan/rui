@@ -64,22 +64,99 @@ const issue =
 ;
 const open = issue ++ "[],\"state\":\"open\"}";
 const assigned = issue ++ "[{\"login\":\"alice\"}],\"state\":\"open\"}";
+const replaced = issue ++ "[{\"login\":\"bob\"}],\"state\":\"open\"}";
 const closed = issue ++ "[],\"state\":\"closed\"}";
+const renamed_issue =
+    \\{"number":7,"html_url":"https://github.com/a/b/issues/7","title":"new","body":null,"state":"open","assignees":
+;
+const reassigned = renamed_issue ++ "[{\"login\":\"alice\"},{\"login\":\"carol\"}]}";
 
-test "GitHub social direct issue assignment transitions and closure are distinct from repository children" {
+fn issueRows(a: Allocator, target: @import("github_target.zig").Target, body: Text, previous: ?[]const Observation) ![]const Observation {
+    const direct = target.subject == .issue;
+    const path = if (direct) api ++ "/issues/7" else api ++ "/issues?state=all&sort=created&direction=desc&per_page=100&page=1";
+    const page = if (direct) body else try std.fmt.allocPrint(a, "[{s}]", .{body});
+    return observe(a, Client{ .pages = &.{.{ .path = path, .body = page }} }, target, "issues", previous);
+}
+
+test "GitHub social issue watches deliver each changed action once and give closure precedence" {
+    const sample = @import("github_sample.zig");
     var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer storage.deinit();
     const a = storage.allocator();
-    const target = try parse(web ++ "/issues/7");
-    const path = api ++ "/issues/7";
-    const initial = try observe(a, resource(path, open), target, "issues", null);
-    const added = try observe(a, resource(path, assigned), target, "issues", initial);
-    try equal("assigned", added[0].on_change);
-    const removed = try observe(a, resource(path, open), target, "issues", added);
-    try equal("unassigned", removed[0].on_change);
-    const ended = try observe(a, resource(path, closed), target, "issues", removed);
-    try expect(ended[0].terminal);
-    try equal("closed", ended[0].on_change);
+    const reordered = renamed_issue ++ "[{\"login\":\"carol\"},{\"login\":\"alice\"}]}";
+    const steps = [_]struct { body: Text, actions: []const Text }{
+        .{ .body = open, .actions = &.{} },
+        .{ .body = assigned, .actions = &.{"assigned"} },
+        .{ .body = open, .actions = &.{"unassigned"} },
+        .{ .body = assigned, .actions = &.{"assigned"} },
+        .{ .body = replaced, .actions = &.{ "assigned", "unassigned" } },
+        .{ .body = reassigned, .actions = &.{ "assigned", "unassigned", "edited" } },
+        .{ .body = reordered, .actions = &.{} },
+        .{ .body = reordered, .actions = &.{} },
+        .{ .body = replaced, .actions = &.{ "assigned", "unassigned", "edited" } },
+        .{ .body = renamed_issue ++ "[{\"login\":\"alice\"},{\"login\":\"bob\"}]}", .actions = &.{ "assigned", "edited" } },
+        .{ .body = closed, .actions = &.{"closed"} },
+    };
+    const args = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"only\":[\"issues\"]}", .{});
+    for ([_]Text{ web ++ "/issues/7", web }) |url| {
+        const target = try parse(url);
+        const sub = (try @import("github_selector.zig").parse(a, args, target.kind())).ok;
+        var previous: ?[]const Observation = null;
+        for (steps) |step| {
+            const current = try issueRows(a, target, step.body, previous);
+            const changes = try sample.compare(a, sub, previous, current);
+            try std.testing.expectEqual(step.actions.len, changes.deliveries.items.len);
+            try expect(changes.active == (step.actions.len != 0));
+            for (changes.deliveries.items, step.actions) |delivery, action| {
+                try equal(action, delivery.payload.object.get("action").?.string);
+                const ends = target.subject == .issue and std.mem.eql(u8, action, "closed");
+                try expect(if (ends) delivery.end == .target_terminal else delivery.end == null);
+            }
+            previous = current;
+        }
+    }
+}
+
+test "GitHub social issue selectors see simultaneous changes up to the first end" {
+    const sample = @import("github_sample.zig");
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
+    const removal =
+        \\{"only":[{"event":"issues","match":{"action":"unassigned"}}]}
+    ;
+    const edit =
+        \\{"only":[{"event":"issues","match":{"action":"edited","issue":{"title":"new"}}}]}
+    ;
+    const stop =
+        \\{"only":[{"event":"issues","match":{"action":"edited"}}],
+        \\ "exclude":[{"event":"issues","match":{"action":"unassigned"}}],
+        \\ "until":[{"event":"issues","match":{"action":"unassigned"}}]}
+    ;
+    const cases = [_]struct { args: Text, action: Text, ends: bool }{
+        .{ .args = removal, .action = "unassigned", .ends = false },
+        .{ .args = edit, .action = "edited", .ends = false },
+        .{ .args = stop, .action = "unassigned", .ends = true },
+    };
+    for ([_]Text{ web ++ "/issues/7", web }) |url| {
+        const target = try parse(url);
+        const before = try issueRows(a, target, replaced, null);
+        const after = try issueRows(a, target, reassigned, before);
+        for (cases) |case| {
+            const args = try std.json.parseFromSliceLeaky(std.json.Value, a, case.args, .{});
+            const sub = (try @import("github_selector.zig").parse(a, args, target.kind())).ok;
+            const deliveries = (try sample.compare(a, sub, before, after)).deliveries.items;
+            try std.testing.expectEqual(1, deliveries.len);
+            try equal(case.action, deliveries[0].payload.object.get("action").?.string);
+            try expect(if (case.ends) deliveries[0].end == .until_matched else deliveries[0].end == null);
+        }
+    }
+}
+
+test "GitHub social repository issues skip pull requests without ending on a closed child" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
     const mixed = "[{\"pull_request\":{},\"number\":9,\"state\":\"open\",\"html_url\":\"https://github.com/a/b/pull/9\",\"title\":\"other\",\"body\":null,\"assignees\":[]}," ++ closed ++ "]";
     const list = api ++ "/issues?state=all&sort=created&direction=desc&per_page=100&page=1";
     const children = try observe(a, resource(list, mixed), try parse(web), "issues", null);

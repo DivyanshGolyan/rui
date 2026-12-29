@@ -177,22 +177,23 @@ test "a call whose name content is gone is never selected, and settles and recov
                 try std.testing.expect((try storage.admitNextActionAttempt(.{ .free_credit = .one, .mcp_open = true }, 300_000, .{})) == null);
                 try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT attempt_ordinal FROM action_operation WHERE action_id=?1", .{action_id}));
             },
-            .stopped => {
-                const selected = (try nextAny(&storage)).?;
-                const binding = (try storage.admitActionAttempt(selected, 300_000, .{})).?.permit.binding;
+            .stopped, .recovered => {
+                const binding = if (runner == .bash)
+                    (try storage.admitNextActionAttempt(.fromFree(1, true), 300_000, .{})).?.permit.binding
+                else
+                    (try storage.admitActionAttempt((try nextAny(&storage)).?, 300_000, .{})).?.permit.binding;
+                try std.testing.expectEqual(action_id, binding.action_id);
                 try loseCallName(&storage, action_id);
-                var stop = try tests.completeSessionStop("content-gone-stop", session.slice());
-                try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
-                try std.testing.expectEqual(action_domain.ActionSettlement.Outcome.session_stop, (try storage.settleActionAttempt(binding, .succeeded, "The tool finished.", .{})).outcome);
-                try expectResolution(&storage, action_id, "cancelled", "Action was stopped.");
-            },
-            .recovered => {
-                const selected = (try nextAny(&storage)).?;
-                _ = (try storage.admitActionAttempt(selected, 300_000, .{})).?;
-                try loseCallName(&storage, action_id);
-                try std.testing.expect(try storage.recoverOneUncertainAction(action_domain.ActiveOperationFilter.empty()));
-                try std.testing.expect(!try storage.recoverOneUncertainAction(action_domain.ActiveOperationFilter.empty()));
-                try expectResolution(&storage, action_id, "indeterminate", unknown_tool_indeterminate);
+                if (state == .stopped) {
+                    var stop = try tests.completeSessionStop("content-gone-stop", session.slice());
+                    try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
+                    try std.testing.expectEqual(action_domain.ActionSettlement.Outcome.session_stop, (try storage.settleActionAttempt(binding, .succeeded, "The tool finished.", .{})).outcome);
+                    try expectResolution(&storage, action_id, "cancelled", "Action was stopped.");
+                } else {
+                    try std.testing.expect(try storage.recoverOneUncertainAction(action_domain.ActiveOperationFilter.empty()));
+                    try std.testing.expect(!try storage.recoverOneUncertainAction(action_domain.ActiveOperationFilter.empty()));
+                    try expectResolution(&storage, action_id, "indeterminate", unknown_tool_indeterminate);
+                }
             },
         }
         try std.testing.expectEqual(@as(?action_domain.ReadyAction, null), try nextAny(&storage));

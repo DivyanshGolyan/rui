@@ -901,6 +901,20 @@ pub const Execution = struct {
         return .{ .bytes = count };
     }
 
+    pub fn defersBackground(self: *const Execution, now: std.Io.Clock.Timestamp) bool {
+        if (self.lifecycle.view().phase == .gone) return true;
+        if (self.lifecycle.checkingExit(now)) return true;
+        if (!self.awaitsEvents()) return false;
+        return (self.peekLeader() catch return false) != null;
+    }
+
+    fn peekLeader(self: *const Execution) error{BashObserveFailed}!?Term {
+        var observation: BashObservation = undefined;
+        const result = rui_bash_observe(self.leader.?, &observation);
+        if (result < 0) return error.BashObserveFailed;
+        return if (result == 0) null else decodeObservation(observation);
+    }
+
     fn observeLeader(self: *Execution, scratch: Scratch, now: std.Io.Clock.Timestamp, source: ObservationSource) !bool {
         if (!self.lifecycle.view().awaits_leader) return false;
         const term: Term = switch (source) {
@@ -913,11 +927,7 @@ pub const Execution = struct {
                 {
                     return error.InjectedBashObserveFailure;
                 }
-                var observation: BashObservation = undefined;
-                const result = rui_bash_observe(self.leader.?, &observation);
-                if (result < 0) return error.BashObserveFailed;
-                if (result == 0) return false;
-                break :live decodeObservation(observation);
+                break :live try self.peekLeader() orelse return false;
             },
         };
         self.sendSignal(self.lifecycle.apply(.{ .leader = .{ .term = term, .at = now, .check_group = source == .live } }).signal);

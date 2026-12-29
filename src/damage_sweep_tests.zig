@@ -859,8 +859,7 @@ fn exchange(w: *World, step: anytype) !Exchange {
     const arena = w.arena;
     var request = step.request;
     var offer = try SessionEnvironments.Offer.init(gpa, 0);
-    var offered = false;
-    defer if (!offered) offer.deinit(gpa);
+    defer offer.deinit(gpa);
     var message_file: ?std.Io.File = null;
     defer if (message_file) |file| file.close(io);
     if (request == .message) {
@@ -869,7 +868,6 @@ fn exchange(w: *World, step: anytype) !Exchange {
         try file.writeStreamingAll(io, text);
         message_file = file;
         request.message.text = .{ .state = .value, .file = file, .length = text.len, .digest = protocol.contentDigest(text) };
-        offered = true;
     }
     switch (request) {
         inline else => |*payload| if (@typeInfo(@TypeOf(payload.*)) == .@"struct" and @hasField(@TypeOf(payload.*), "store")) try payload.store.set(w.root),
@@ -879,7 +877,7 @@ fn exchange(w: *World, step: anytype) !Exchange {
     var reply: server_reply.Reply = undefined;
     reply.init(io, gpa, null);
     defer reply.deinit();
-    try replies.prepare(&reply, .{ .socket = -1, .drop = .none, .instance = null, .needs_instance = false, .number = 1, .accepted_at_ns = 0, .request = &request, .environment = if (request == .message) &offer else null, .parts = null, .retained_scratch = &retained });
+    try server_replies.testing_parts.prepare(&replies, &reply, .{ .socket = -1, .drop = .none, .instance = null, .needs_instance = false, .number = 1, .accepted_at_ns = 0, .request = &request, .environment = if (request == .message) &offer else null, .parts = null, .retained_scratch = &retained });
     const wire = server_reply.sentWire(io, gpa, &reply) catch |err| {
         if (w.storage.isFenced()) w.host.lifecycle.fenceDispatch("public content", err);
         return .{ .outcome = .{ .status = 1, .code = @errorName(err) } };

@@ -1,0 +1,28 @@
+{
+  "instance": "11111111111111111111111111111111",
+  "asked": [
+    {"server": "beta", "generation": "3"},
+    {"server": "alpha", "generation": "3"},
+    {"server": "gamma", "generation": "3"}
+  ],
+  "first": [
+    {"server": "alpha", "state": "idle", "last": "listed", "finished": "3", "tools": "7", "left_out": "3", "listen": "off"},
+    {"server": "beta", "state": "listing", "last": "listed", "finished": "2", "tools": "8", "left_out": "1", "listen": "off"},
+    {"server": "gamma", "state": "waiting", "last": "failed", "finished": "3", "tools": "11", "left_out": "2", "listen": "off"}
+  ],
+  "later": [
+    {"server": "alpha", "state": "idle", "last": "listed", "finished": "4", "tools": "42", "left_out": "0", "listen": "off"},
+    {"server": "beta", "state": "idle", "last": "listed", "finished": "3", "tools": "2", "left_out": "0", "listen": "off"},
+    {"server": "gamma", "state": "idle", "last": "listed", "finished": "4", "tools": "5", "left_out": "0", "listen": "off"}
+  ],
+  "complete": [
+    {"server": "beta", "outcome": "listed", "tools": 2, "left_out": 0},
+    {"server": "alpha", "outcome": "listed", "tools": 7, "left_out": 3},
+    {"server": "gamma", "outcome": "failed", "tools": 11, "left_out": 2}
+  ],
+  "partial": [
+    {"server": "beta", "outcome": "unresolved"},
+    {"server": "alpha", "outcome": "listed", "tools": 7, "left_out": 3},
+    {"server": "gamma", "outcome": "failed", "tools": 11, "left_out": 2}
+  ]
+}

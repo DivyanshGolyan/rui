@@ -187,7 +187,7 @@ type Machine struct {
 	hdr      Header
 	profile  *Profile
 	agents   []agent
-	owed     map[string]int
+	owed     map[promptKey]int
 	inflight map[string]*reply
 	replies  int
 	open     int
@@ -216,7 +216,7 @@ func NewMachine(plan *Plan, profile *Profile) *Machine {
 		hdr:      plan.Header,
 		profile:  profile,
 		agents:   make([]agent, len(plan.Agents)),
-		owed:     map[string]int{},
+		owed:     map[promptKey]int{},
 		inflight: map[string]*reply{},
 		open:     len(plan.Agents),
 		joined:   len(plan.Agents),

@@ -1,8 +1,6 @@
 const std = @import("std");
 const search = @import("session_search.zig");
 const reply = @import("session_search_reply.zig");
-const storage = @import("store.zig");
-const delivery = @import("tool_delivery.zig");
 
 const limit_range = std.fmt.comptimePrint("1 to {d}", .{search.max_hits});
 pub const max_argument_bytes = 4096;
@@ -71,26 +69,6 @@ pub fn answer(arena: std.mem.Allocator, page: *const search.Page, searched: anyt
     return .{ .succeeded = true, .text = try render(arena, page) };
 }
 
-pub fn run(store: *storage.Store, arena: std.mem.Allocator, input: *const storage.CoreActionInput, faults: storage.Faults) !void {
-    const raw = if (input.arguments.reference.length > max_argument_bytes) null else blk: {
-        const bytes = try arena.alloc(u8, @intCast(input.arguments.reference.length));
-        try store.readCoreArguments(input, bytes);
-        break :blk bytes;
-    };
-    const request = switch (try parse(arena, raw)) {
-        .request => |request| request,
-        .rejected => |message| return fail(store, input, message, faults),
-    };
-    const page = try arena.create(search.Page);
-    const found = try answer(arena, page, store.searchSessions(&request, page));
-    if (!found.succeeded) return fail(store, input, found.text, faults);
-    _ = try delivery.deliver(store, .{ .core = input.binding }, .succeeded, .{ .text = found.text }, faults);
-}
-
-fn fail(store: *storage.Store, input: *const storage.CoreActionInput, message: []const u8, faults: storage.Faults) !void {
-    _ = try delivery.deliver(store, .{ .core = input.binding }, .failed, .{ .text = message }, faults);
-}
-
 test "search_sessions accepts a start or continuation and refuses malformed tool arguments" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
@@ -108,42 +86,45 @@ test "search_sessions accepts a start or continuation and refuses malformed tool
     }
 }
 
-test "search_sessions delivers the Store capability as a successful Action" {
-    try storage.testing.forEachEngine(struct {
-        fn verify(engine: *storage.testing.Case) !void {
-            var tmp = std.testing.tmpDir(.{});
-            defer tmp.cleanup();
-            var database: storage.Store = undefined;
-            try storage.testing.testingStore(engine, &database, &tmp, std.testing.io);
-            defer database.close() catch unreachable;
-            var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-            defer arena.deinit();
-            var workspace: [@import("protocol.zig").max_workspace_bytes]u8 = undefined;
-            var cmd = try storage.testing.completeConfiguration("search-capability", "", try storage.testing.canonicalCwd(std.testing.io, &workspace), "model-a");
-            cmd.configuration.tools = try .of(&.{"search_sessions"});
-            const caller = (try database.configure(&cmd, .{})).accepted.session;
-            try storage.testing.submitTestMessage(&database, &tmp, "find", "find", caller.slice(), "Look in past sessions");
-            const model = (try database.admitNextModelAttempt(.{})).?.permit.binding;
-            try storage.settleCallsForTesting(&database, &tmp, model, "search-call", &.{.{
-                .item_id = "search",
-                .name = "search_sessions",
-                .encoded_call_id = "call",
-                .decoded_call_id = "call",
-                .encoded_arguments = "{\\\"query\\\":\\\"nonexistent\\\"}",
-                .decoded_arguments = "{\"query\":\"nonexistent\"}",
-            }});
-            while (try database.catchUpCorpus()) {}
-            const action = (try database.nextCoreWork(.{ .free_credit = .one, .mcp_open = false })).?.action;
-            try std.testing.expect(action.tool == .search_sessions);
-            try run(&database, arena.allocator(), &action, .{});
-            const result = try arena.allocator().create(@import("action_read.zig").Read);
-            try database.readAction(&.{ .session = caller, .action_id = action.binding.action_id }, result);
-            try std.testing.expect(result.status == .resolved);
-            const final = result.status.resolved;
-            try std.testing.expectEqualStrings("succeeded", final.resolution.code.slice());
-            const page = (try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), final.window.text.slice(), .{})).object;
-            try std.testing.expectEqualStrings(if (engine.engine == .mysql) "unsupported" else "ready", page.get("status").?.string);
-            try std.testing.expect(page.get("hits").?.array.items.len == 0 and page.get("next").? == .null);
-        }
-    }.verify);
-}
+pub const testing = if (@import("builtin").is_test) struct {
+    const storage = @import("store.zig");
+
+    pub fn checkDelivery(comptime runCoreAction: fn (*storage.Store, []const u8) anyerror!storage.CoreActionInput) !void {
+        try storage.testing.forEachEngine(struct {
+            fn verify(engine: *storage.testing.Case) !void {
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var database: storage.Store = undefined;
+                try storage.testing.testingStore(engine, &database, &tmp, std.testing.io);
+                defer database.close() catch unreachable;
+                var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+                defer arena.deinit();
+                var workspace: [@import("protocol.zig").max_workspace_bytes]u8 = undefined;
+                var cmd = try storage.testing.completeConfiguration("search-capability", "", try storage.testing.canonicalCwd(std.testing.io, &workspace), "model-a");
+                cmd.configuration.tools = try .of(&.{"search_sessions"});
+                const caller = (try database.configure(&cmd, .{})).accepted.session;
+                try storage.testing.submitTestMessage(&database, &tmp, "find", "find", caller.slice(), "Look in past sessions");
+                const model = (try database.admitNextModelAttempt(.{})).?.permit.binding;
+                try storage.settleCallsForTesting(&database, &tmp, model, "search-call", &.{.{
+                    .item_id = "search",
+                    .name = "search_sessions",
+                    .encoded_call_id = "call",
+                    .decoded_call_id = "call",
+                    .encoded_arguments = "{\\\"query\\\":\\\"nonexistent\\\"}",
+                    .decoded_arguments = "{\"query\":\"nonexistent\"}",
+                }});
+                while (try database.catchUpCorpus()) {}
+                const action = try runCoreAction(&database, caller.slice());
+                try std.testing.expect(action.tool == .search_sessions);
+                const result = try arena.allocator().create(@import("action_read.zig").Read);
+                try database.readAction(&.{ .session = caller, .action_id = action.binding.action_id }, result);
+                try std.testing.expect(result.status == .resolved);
+                const final = result.status.resolved;
+                try std.testing.expectEqualStrings("succeeded", final.resolution.code.slice());
+                const page = (try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), final.window.text.slice(), .{})).object;
+                try std.testing.expectEqualStrings(if (engine.engine == .mysql) "unsupported" else "ready", page.get("status").?.string);
+                try std.testing.expect(page.get("hits").?.array.items.len == 0 and page.get("next").? == .null);
+            }
+        }.verify);
+    }
+} else struct {};

@@ -373,7 +373,7 @@ test "SH-179 a statement binding a value to a column the column refuses fails be
     try std.testing.expectError(error.ColumnRuleRefused, admit(Update, &update));
 
     const Owe = rsql.Write(.{
-        .sql = "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,source_id,position) SELECT 1,child.session_ref,?1,'ending',1,?2 FROM session child " ++
+        .sql = "INSERT INTO session_inbox(target_ref,source_ref,kind,source_id,position) SELECT child.session_ref,?1,'ending',1,?2 FROM session child " ++
             "WHERE child.parent_ref=?1 AND NOT EXISTS(SELECT 1 FROM session_inbox owed WHERE owed.kind='ending' AND owed.target_ref=child.session_ref)",
         .Args = struct { parent: []const u8, position: u64 },
         .expect = .{ .counted = .{ .otherwise = error.CorruptStore } },
@@ -507,6 +507,35 @@ test "SH-184 store check's statements run on MySQL and count the rows that break
             }
         }
     }
+    try std.testing.expect(try mysql_testing.takes("DELETE FROM content_part"));
+    try std.testing.expect(try mysql_testing.takes("INSERT INTO content(content_id,digest,byte_length,private,head) VALUES(1,REPEAT('a',32),0,0,NULL),(2,REPEAT('b',32),3,0,'abc'),(3,REPEAT('c',32),131073,0,REPEAT('d',131072))"));
+    try std.testing.expect(try mysql_testing.takes("INSERT INTO content_chunk(content_id,chunk_index,bytes) VALUES(3,1,'d')"));
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "UPDATE content SET head='ab' WHERE content_id=2", "content.head_length" },
+        .{ "UPDATE content SET head=NULL WHERE content_id=2", "content.head_length" },
+        .{ "DELETE FROM content_chunk", "content.chunk_count" },
+        .{ "UPDATE content_chunk SET bytes='dd'", "content_chunk.length" },
+        .{ "UPDATE content_chunk SET chunk_index=0", "content_chunk.length" },
+        .{ "UPDATE content_chunk SET chunk_index=2", "content_chunk.length" },
+        .{ "UPDATE content_chunk SET chunk_index=9223372036854775807", "content_chunk.length" },
+        .{ "UPDATE content SET byte_length=9223372036854775807 WHERE content_id=3", "content.chunk_count" },
+        .{ "UPDATE content SET byte_length=-9223372036854775808 WHERE content_id=3", "content_chunk.length" },
+    }) |case| {
+        const sql = for (all) |check| {
+            if (std.mem.eql(u8, check.name, case[1])) break check.sql;
+        } else return error.MissingCheck;
+        for ([_]u8{ 0, 1 }) |count| {
+            errdefer std.debug.print("{s}: {s} did not count {d}\n", .{ case[0], case[1], count });
+            if (count == 1) try std.testing.expect(try mysql_testing.takes(case[0]));
+            try std.testing.expect(try mysql_testing.takes(try std.fmt.allocPrint(arena, "SELECT IF(({s})={d},1,(SELECT 1 UNION SELECT 2))", .{ sql, count })));
+            if (count == 0) try std.testing.expect(try mysql_testing.takes("BEGIN"));
+        }
+        for (all) |check| if (std.mem.startsWith(u8, check.name, "content")) {
+            errdefer std.debug.print("{s} fails after {s}\n", .{ check.name, case[0] });
+            try std.testing.expect(try mysql_testing.takes(check.sql));
+        };
+        try std.testing.expect(try mysql_testing.takes("ROLLBACK"));
+    }
 }
 
 const Cell = evaluator.Value;
@@ -616,6 +645,92 @@ test "Store check counts missing Message payloads, payloads on retries, and retr
     try std.testing.expectEqual(@as(u32, 1), try countOf(db, all, "admission.failed_turn"));
 }
 
+fn insertRow(database: *c.sqlite3, arena: std.mem.Allocator, name: []const u8, cells: []const Override) !void {
+    const table = tableNamed(name);
+    var every: std.ArrayList(Override) = .empty;
+    for (table.columns) |column| {
+        if (column.engines.on(.sqlite) and column.nullable) try every.append(arena, .{ .column = column.name, .cell = .null });
+    }
+    for (cells) |cell| {
+        for (every.items) |*each| {
+            if (std.mem.eql(u8, each.column, cell.column)) each.cell = cell.cell;
+        }
+        if (!columnNamed(table, cell.column).nullable) try every.append(arena, cell);
+    }
+    try insertCells(database, arena, table, every.items);
+}
+
+fn int(comptime column: []const u8, number: i64) Override {
+    return .{ .column = column, .cell = .{ .int = number } };
+}
+
+test "Store check counts each kind of damage to the facts a chat opens and continues from" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var raw: ?*c.sqlite3 = null;
+    defer _ = c.sqlite3_close(raw);
+    const db = try plainDatabase(&raw);
+    const all = comptime store_check.checks(.sqlite);
+    const chat: Override = .{ .column = "session_ref", .cell = .{ .text = "aaaaaa" } };
+    try insertRow(db, arena, "store", &.{int("slot", 1)});
+    try insertRow(db, arena, "session", &.{ chat, int("revision", 1) });
+    try insertRow(db, arena, "session_revision", &.{ chat, int("revision", 1) });
+    try insertRow(db, arena, "session_state", &.{ chat, int("open_turn_id", 1), int("open_operation_id", 10), int("next_position", 3) });
+    try insertRow(db, arena, "turn", &.{ chat, int("turn_id", 1), int("operation_id", 10), int("first_admission_id", 1) });
+    try insertRow(db, arena, "turn", &.{ chat, int("turn_id", 2), int("operation_id", 11), int("first_admission_id", 1), int("outcome_at", 5) });
+    try insertRow(db, arena, "model_call", &.{ chat, int("operation_id", 10), int("turn_id", 1) });
+    try insertRow(db, arena, "model_call", &.{ chat, int("operation_id", 11), int("turn_id", 2), .{ .column = "resolution_code", .cell = .{ .text = "completed" } } });
+    try insertRow(db, arena, "admission", &.{ chat, int("admission_id", 1), int("turn_id", 1), int("source_kind", 1), int("content_id", 1) });
+    try insertRow(db, arena, "conversation_entry", &.{ chat, int("session_position", 1), int("entry_kind", 1), int("turn_id", 1), int("source_admission_id", 1), int("source_kind", 1), int("content_id", 1) });
+    try insertRow(db, arena, "conversation_entry", &.{ chat, int("session_position", 2), int("entry_kind", 3), int("turn_id", 1), int("source_operation_id", 10), int("source_item_ordinal", 0) });
+    try insertRow(db, arena, "model_output_item", &.{ chat, int("operation_id", 10), int("item_ordinal", 0), int("session_position", 2) });
+    try insertRow(db, arena, "model_output_page", &.{ int("operation_id", 10), int("item_ordinal", 0) });
+    try insertRow(db, arena, "tool_set", &.{ int("tool_set_id", 1), int("member_count", 1) });
+    try insertRow(db, arena, "tool_set_member", &.{int("tool_set_id", 1)});
+    try insertRow(db, arena, "command", &.{ chat, int("accepted", 1), int("kind", 3) });
+    try insertRow(db, arena, "action_operation", &.{ chat, int("attempt_ordinal", 1), int("authorized", 1) });
+    try insertRow(db, arena, "session_mail", &.{int("delivered", 1)});
+    try insertRow(db, arena, "pending_child_result", &.{int("delivered", 1)});
+    try insertRow(db, arena, "provider_model_fact", &.{int("context_window", 200000)});
+    try sqlite.exec(db, "UPDATE admission SET turn_id=NULL; UPDATE model_call SET purpose=1 WHERE operation_id=10");
+    try std.testing.expectEqual(@as(u32, 0), try countOf(db, all, "turn.first_message"));
+    try sqlite.exec(db, "UPDATE admission SET turn_id=1; UPDATE model_call SET purpose=0");
+    for ([_]struct { [:0]const u8, []const u8 }{
+        .{ "DELETE FROM store", "session.store_row" },
+        .{ "DELETE FROM session_state", "session.state" },
+        .{ "UPDATE session SET revision=2", "session.current_revision" },
+        .{ "UPDATE session_state SET open_turn_id=NULL", "session_state.open_turn" },
+        .{ "UPDATE session_state SET open_turn_id=2", "session_state.open_turn" },
+        .{ "UPDATE session_state SET open_operation_id=NULL", "session_state.open_call" },
+        .{ "UPDATE session_state SET open_operation_id=11", "session_state.open_call" },
+        .{ "UPDATE session_state SET next_position=2", "session_state.history_end" },
+        .{ "UPDATE turn SET operation_id=99 WHERE turn_id=2", "turn.call" },
+        .{ "UPDATE turn SET first_admission_id=99 WHERE turn_id=2", "turn.first_message" },
+        .{ "UPDATE admission SET turn_id=2", "turn.first_message" },
+        .{ "UPDATE admission SET turn_id=NULL", "turn.first_message" },
+        .{ "DELETE FROM turn WHERE turn_id=2", "model_call.turn" },
+        .{ "UPDATE model_output_item SET session_position=9", "conversation_entry.item" },
+        .{ "UPDATE admission SET content_id=9", "conversation_entry.message" },
+        .{ "UPDATE admission SET source_kind=NULL,source_action_id=1", "admission.retry" },
+        .{ "DELETE FROM model_output_item", "model_output_page.item" },
+        .{ "DELETE FROM tool_set_member", "tool_set.members" },
+        .{ "UPDATE command SET accepted=0", "command.stopper" },
+        .{ "UPDATE command SET kind=6", "command.stopper" },
+        .{ "UPDATE action_operation SET authorized=0", "action_operation.attempt" },
+        .{ "UPDATE session_mail SET delivered=0", "session_mail.delivered_once" },
+        .{ "UPDATE pending_child_result SET delivered=0", "pending_child_result.delivered_once" },
+        .{ "UPDATE provider_model_fact SET context_window=-1", "provider_model_fact.context_window_bound" },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        try std.testing.expectEqual(@as(u32, 0), try countOf(db, all, case[1]));
+        try sqlite.exec(db, "BEGIN");
+        try sqlite.exec(db, case[0]);
+        try std.testing.expectEqual(@as(u32, 1), try countOf(db, all, case[1]));
+        try sqlite.exec(db, "ROLLBACK");
+    }
+}
+
 test "SH-184 store check holds exactly one statement per rule and reference the schema holds" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -647,6 +762,7 @@ test "SH-184 store check holds exactly one statement per rule and reference the 
                 try std.testing.expect(names.contains(try referenceName(arena, table, key)));
             }
         }
+        if (dialect == .mysql) expected += store_check.mysql_content_checks.len;
         try std.testing.expectEqual(expected, all.len);
         for (all) |check| try std.testing.expect(std.mem.startsWith(u8, check.sql, "SELECT COUNT(*) FROM "));
     }

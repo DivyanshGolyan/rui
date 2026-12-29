@@ -174,6 +174,71 @@ test "failure facts seek through action edges, missing owners and stale session 
     }.run);
 }
 
+test "restart honors a queued Stop and skips a model active during discovery" {
+    const shared = @import("../tests.zig");
+    try store_testing.forEachEngine(struct {
+        fn contains(context: *const anyopaque, operation_id: u64) bool {
+            const expected: *const u64 = @ptrCast(@alignCast(context));
+            return operation_id == expected.*;
+        }
+
+        fn run(case: *store_testing.Case) !void {
+            const Unit = @import("../lane_unit.zig").Unit;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            var attempts: [2]store_core.AttemptBinding = undefined;
+            inline for (.{ "stopped", "active" }, &attempts) |name, *attempt| {
+                const session = try configureTestSession(&storage, name ++ "-config");
+                try submitTestMessage(&storage, &tmp, name, name, session.slice(), "retry");
+                attempt.* = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                for (1..retry_policy.maximum_attempts) |_| attempt.* = (try shared.admitRetryForTesting(&storage)).?.permit.binding;
+                try std.testing.expectEqualStrings(session.slice(), &attempt.session);
+            }
+            const stopped, const active = attempts;
+            {
+                var wake = try @import("../../DispatchWake.zig").init();
+                defer wake.deinit();
+                var unit: Unit = .{ .lane = storage.bind() };
+                unit.attach(wake.sender());
+                defer unit.detach();
+                defer unit.stop();
+                var stop: store_testing.LaneStop = .{};
+                try stop.enqueue(unit.lane, &stopped.session);
+                const running: ActiveOperationFilter = .{ .context = &active.operation_id, .containsFn = contains, .maximum_exclusions = 1 };
+                while (unit.discovering()) {
+                    try std.testing.expect(try unit.submit(.{ .recover = .{ .actions = .empty(), .models = running } }));
+                    unit.settleForTesting();
+                    _ = try unit.completion().recovery;
+                }
+                const recheck: Unit.Request = .{ .recover = .{ .actions = .empty(), .models = .empty() } };
+                try std.testing.expect(!try unit.submit(recheck));
+                try std.testing.expect(unit.receive(false));
+                unit.settleForTesting();
+                try stop.job.loan.wait(std.testing.io);
+                try std.testing.expect(stop.job.reply == .accepted);
+                try std.testing.expectEqual(stopped.operation_id, stop.job.reply.accepted.interrupted_operation_id.?);
+                try std.testing.expect(try unit.submit(recheck));
+                unit.settleForTesting();
+                try std.testing.expect(!try unit.completion().recovery);
+                try std.testing.expect(!try unit.submit(recheck));
+            }
+            try shared.expectActivityOutcome(&storage, &stopped.session, stopped, .stopped, "cancelled");
+            const pending = (try store_testing.observeCommandForTesting(&storage, "active")).kind.message.?.queue.?;
+            try std.testing.expect(pending.state == .processing);
+            try std.testing.expectEqualDeep(active, pending.state.processing);
+
+            try store_testing.recoverOnRestart(&storage);
+            const exhausted = (try store_testing.observeCommandForTesting(&storage, "active")).kind.message.?.queue.?;
+            try std.testing.expect(exhausted.state == .failed);
+            try std.testing.expectEqualStrings("retry_exhausted", exhausted.state.failed.code.slice());
+            try shared.expectActivityOutcome(&storage, &active.session, active, .provider_unavailable, "retry_exhausted");
+        }
+    }.run);
+}
+
 test "failure facts mark only displaced model attempts and close without a fifth attempt" {
     const api = @import("../../diagnostic_read.zig");
     const shared = @import("../tests.zig");

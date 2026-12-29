@@ -242,18 +242,11 @@ pub fn step(self: *Running, now_ms: u64, trigger: Trigger) Step {
     const cause: Cause = if (trigger == .stop) .stop else if (now_ms >= self.deadline_ms) .timeout else .arrival;
     switch (self.channel) {
         .http => |*http| {
-            if (cause == .timeout) {
-                const prefix = http.current.interrupted(error.Timeout) catch http.answerPrefix();
-                if (prefix) |evidence| return self.interrupted(evidence, cause);
-            }
-            if (cause != .arrival) return self.deliveryLoss(cause, http.requestSent(), error.ConnectionLost);
             const may_send = trigger == .write or self.task != null;
-            if (!may_send and !http.launched()) return .waiting;
-            const answer = http.advance() catch |err| return if (err == error.AnswerTooLarge)
-                self.finishReply(http.answerPrefix(), .oversized)
-            else
-                self.deliveryLoss(.arrival, http.requestSent(), err);
-            const evidence = answer orelse return .waiting;
+            if (cause == .arrival and !may_send and !http.launched()) return .waiting;
+            const next = if (cause == .arrival) http.advance() else http.takeReceived();
+            const answer = next catch |err| return self.httpFailure(cause, err);
+            const evidence = answer orelse return if (cause == .arrival) .waiting else self.httpFailure(cause, error.ConnectionLost);
             if (evidence.interruption != null) return self.interrupted(evidence, cause);
             return self.finishReply(evidence, .complete);
         },
@@ -296,9 +289,29 @@ pub fn poll(self: *Running, now_ms: u64) ?result_text.Ended {
     return if (written == .ended) written.ended.answer else null;
 }
 
+fn httpFailure(self: *Running, cause: Cause, err: Call.Error) Step {
+    const http = &self.channel.http;
+    if (err == error.AnswerTooLarge) {
+        const prefix = http.answerPrefix();
+        if (cause == .arrival or self.definiteCall(prefix)) return self.finishReply(prefix, .oversized);
+    }
+    if (cause == .timeout) {
+        const prefix = http.current.interrupted(error.Timeout) catch http.answerPrefix();
+        if (prefix) |evidence| return self.interrupted(evidence, cause);
+    }
+    return self.deliveryLoss(cause, http.requestSent(), err);
+}
+
+fn definiteCall(self: *const Running, answer: reply.Answer) bool {
+    return self.task == null and reply.judgeCall(answer) != .indeterminate;
+}
+
 fn interrupted(self: *Running, answer: reply.Answer, cause: Cause) Step {
-    if (self.task != null and !reply.accessDenied(answer.status))
-        return self.deliveryLoss(cause, self.channel.http.requestSent(), answer.interruption orelse error.AnswerTooLarge);
+    const keep = switch (cause) {
+        .stop => self.definiteCall(answer),
+        .arrival, .timeout => self.task == null or reply.accessDenied(answer.status),
+    };
+    if (!keep) return self.deliveryLoss(cause, self.channel.http.requestSent(), answer.interruption orelse error.AnswerTooLarge);
     return self.finishReply(answer, if (answer.interruption != null) .truncated else .oversized);
 }
 
@@ -537,6 +550,106 @@ fn waitForSend(running: *Running, script: *Script) !void {
     try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(10)), &sent, Sent.check);
 }
 
+fn waitForSibling(driver: *Running, target: *Running, open_body_bytes: ?usize) !void {
+    const Collect = struct {
+        driver: *Running,
+        target: *Running,
+        open_body_bytes: ?usize,
+
+        fn check(self: @This()) !bool {
+            try std.testing.expectEqual(null, self.driver.poll(1));
+            const request = &self.target.channel.http.current;
+            if (self.open_body_bytes) |size| return request.received > size;
+            return request.exchange.stream.end() != null;
+        }
+    };
+    const collect: Collect = .{ .driver = driver, .target = target, .open_body_bytes = open_body_bytes };
+    try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(10)), collect, Collect.check);
+}
+
+test "Running preserves a sibling's received HTTP reply across stop and deadline without completing partial replies" {
+    const gpa = std.testing.allocator;
+    const transport = try testTransport();
+    defer freeTransport(transport);
+    var peer: Script = .{ .reply = "", .hold_reply = true };
+    try peer.start();
+    defer peer.stop();
+    var driver: Running = undefined;
+    try driver.start(gpa, testInput(transport, peer.port), 0);
+    defer driver.deinit();
+    try waitForSend(&driver, &peer);
+
+    const success = "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"kept\"}]}}";
+    const events = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 999\r\n\r\n";
+    const progress = "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progressToken\":7,\"progress\":1}}\n\n";
+    const final = progress ++ "data: " ++ success ++ "\n\n";
+    const progress_only = std.fmt.comptimePrint("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {d}\r\n\r\n{s}", .{ progress.len, progress });
+    const partial = "{\"jsonrpc\":";
+    const short = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 999\r\n\r\n" ++ partial;
+    const cut = "HTTP/1.1 502 Bad Gateway\r\nContent-Type: application/json\r\nContent-Length: 99\r\n\r\n";
+    const large = "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"resultType\":\"complete\",\"isError\":";
+    const text = ",\"content\":[{\"type\":\"text\",\"text\":\"";
+    const Case = struct {
+        response: []const u8,
+        open_bytes: ?usize = null,
+        code: result_text.Code,
+        retained: ?result_text.Ending = null,
+
+        fn oversized(comptime prefix: []const u8, code: result_text.Code) @This() {
+            const padding: [window_bytes + 1 - prefix.len]u8 = @splat('x');
+            const body = prefix ++ padding;
+            return .{
+                .response = Script.jsonReply(body),
+                .code = code,
+                .retained = .{ .oversized = .{ .id = 7, .extent = .cut, .bytes = body[0..window_bytes] } },
+            };
+        }
+    };
+    for ([_]Case{
+        .{ .response = Script.jsonReply(success), .code = .succeeded },
+        .{ .response = Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":7,\"error\":{\"code\":-32000,\"message\":\"broken\"}}"), .code = .failed },
+        .{ .response = events ++ final, .open_bytes = final.len, .code = .succeeded },
+        .{ .response = events ++ progress, .open_bytes = progress.len, .code = .indeterminate },
+        .{ .response = progress_only, .code = .indeterminate },
+        .{ .response = short, .open_bytes = partial.len, .code = .indeterminate },
+        .{ .response = short, .code = .indeterminate },
+        .{ .response = cut ++ success, .code = .succeeded, .retained = .{ .truncated = .{ .id = 7, .status = 502, .extent = .cut, .interruption = error.ConnectionLost, .bytes = success } } },
+        Case.oversized(large ++ "false" ++ text, .succeeded),
+        Case.oversized(large ++ "true" ++ text, .failed),
+        Case.oversized("{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"", .indeterminate),
+    }) |case| for ([_]Cause{ .arrival, .stop, .timeout }) |cause| {
+        if (cause == .arrival and case.retained == null) continue;
+        var script: Script = .{ .reply = "", .gate_request = 1 };
+        try script.start();
+        defer script.stop();
+        var target: Running = undefined;
+        try target.start(gpa, testInput(transport, script.port), 0);
+        defer target.deinit();
+        try waitForSend(&target, &script);
+        try std.testing.expect(if (case.open_bytes == null) script.releaseGated(case.response) else script.sendGated(case.response));
+        try waitForSibling(&driver, &target, case.open_bytes);
+        const now = if (cause == .timeout) target.deadlineMs() else 1;
+        const ended = target.step(now, if (cause == .stop) .stop else .observe).ended;
+        if (case.code == .indeterminate and cause == .stop) {
+            try std.testing.expectEqualDeep(Ended{ .stopped = true }, ended);
+        } else {
+            try std.testing.expect(ended == .answer);
+            const ending = ended.answer.ended;
+            try std.testing.expectEqual(case.code, result_text.classify(ending));
+            if (case.code == .indeterminate and cause == .timeout) {
+                try std.testing.expect(ending == .truncated);
+                if (case.retained) |expected| try std.testing.expectEqualStrings(expected.oversized.bytes, ending.truncated.bytes);
+            } else if (case.retained) |expected| {
+                try std.testing.expectEqualDeep(expected, ending);
+            } else if (case.code == .failed) {
+                try std.testing.expectEqualStrings("broken", ending.outcome.server_error.message);
+            } else try std.testing.expectEqualStrings("[{\"type\":\"text\",\"text\":\"kept\"}]", ending.outcome.result.content);
+        }
+        try std.testing.expectEqual(.waiting, target.step(now, .observe));
+        try std.testing.expectEqual(1, script.requests.load(.acquire));
+    };
+}
+
 const PollCase = enum { unsent, sent, stop, sibling };
 
 fn pollFailure(case: PollCase) !void {
@@ -559,17 +672,8 @@ fn pollFailure(case: PollCase) !void {
     defer running.deinit();
     if (case != .unsent) try waitForSend(&running, &peer);
     if (case == .sibling) {
-        const Collect = struct {
-            running: *Running,
-            sibling: *Running,
-            fn check(self: *@This()) !bool {
-                try std.testing.expectEqual(null, self.running.poll(1));
-                return self.sibling.channel.http.current.exchange.collected;
-            }
-        };
-        var collect: Collect = .{ .running = &running, .sibling = &sibling };
         try std.testing.expect(other.releaseGated(Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"content\":[]}}")));
-        try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(10)), &collect, Collect.check);
+        try waitForSibling(&running, &sibling, null);
     }
     engine.fail_poll = true;
     if (case == .sibling) {

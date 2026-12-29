@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
-import { once } from "node:events";
+import { channel } from "node:diagnostics_channel";
+import { getEventListeners, once } from "node:events";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
-import { createServer, type Server } from "node:http";
-import type { Socket } from "node:net";
+import { createServer } from "node:http";
+import { Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setImmediate as turn } from "node:timers/promises";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 
 import { RuiRequestError } from "../src/errors.ts";
 import { Line, LineProtocolError, type LineFrame, type LineHandler } from "../src/line.ts";
@@ -22,25 +23,18 @@ function frame(payload: object | string): Buffer {
 	return out;
 }
 
-async function scriptedHost(t: { after(fn: () => void): void }, script: (socket: Socket) => void, refuse?: { status: number; body: string }) {
+const PARTIAL = "HTTP/1.1 503 Busy\r\nContent-Length: 100\r\n\r\npartial";
+const UPGRADE = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: rui-line/1\r\nConnection: Upgrade\r\n\r\n";
+
+async function listen(t: TestContext) {
 	const directory = realpathSync(mkdtempSync(join(tmpdir(), "rui-ts-line-")));
 	const socketPath = join(directory, "rui.sock");
-	const received: Buffer[] = [];
-	const server: Server = createServer((_request, response) => {
-		response.writeHead(refuse?.status ?? 404, { "content-type": "application/json", "content-length": String(Buffer.byteLength(refuse?.body ?? "{}")) });
-		response.end(refuse?.body ?? "{}");
-	});
+	const server = createServer();
 	server.on("upgrade", (request, socket) => {
 		assert.equal(request.url, "/v1/line");
 		assert.equal(request.headers.upgrade, "rui-line/1");
 		assert.equal(request.headers["x-rui-host-instance"], INSTANCE);
-		if (refuse) {
-			socket.end(`HTTP/1.1 ${refuse.status} Refused\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(refuse.body)}\r\nConnection: close\r\n\r\n${refuse.body}`);
-			return;
-		}
-		socket.on("data", (chunk: Buffer) => received.push(chunk));
-		socket.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: rui-line/1\r\nConnection: Upgrade\r\n\r\n");
-		script(socket as Socket);
+		t.after(() => { socket.destroy(); });
 	});
 	server.listen(socketPath);
 	await once(server, "listening");
@@ -49,7 +43,42 @@ async function scriptedHost(t: { after(fn: () => void): void }, script: (socket:
 		server.closeAllConnections();
 		rmSync(directory, { recursive: true, force: true });
 	});
+	return { socketPath, server };
+}
+
+async function scriptedHost(t: TestContext, script: (socket: Socket) => void) {
+	const { socketPath, server } = await listen(t);
+	const received: Buffer[] = [];
+	server.on("upgrade", (_request, socket) => {
+		assert.ok(socket instanceof Socket);
+		socket.on("data", (chunk: Buffer) => received.push(chunk));
+		socket.write(UPGRADE);
+		script(socket);
+	});
 	return { socketPath, received };
+}
+
+async function pendingLine(t: TestContext, reply?: string) {
+	const { socketPath, server } = await listen(t);
+	const connections = channel("net.client.socket");
+	let client: Socket | undefined;
+	function observe(message: unknown) {
+		if (message && typeof message === "object" && "socket" in message && message.socket instanceof Socket) client = message.socket;
+	}
+	connections.subscribe(observe);
+	t.after(() => { connections.unsubscribe(observe); });
+	const controller = new AbortController();
+	const upgrade = once(server, "upgrade");
+	const opening = Line.open({ socketPath, instance: INSTANCE, handler: recorder().handler, signal: controller.signal });
+	const [, peer] = await upgrade;
+	assert.ok(client && peer instanceof Socket);
+	peer.resume();
+	if (reply) {
+		const received = once(client, "data");
+		peer.write(reply);
+		await received;
+	}
+	return { opening, controller, client, peer };
 }
 
 function recorder() {
@@ -123,9 +152,64 @@ for (const [name, bytes] of [
 	});
 }
 
-test("a refused upgrade rejects with the Host's refusal code", { timeout: 5000 }, async (t) => {
-	const host = await scriptedHost(t, () => {}, { status: 503, body: JSON.stringify({ version: "24", type: "host_unavailable", code: "host_stopping" }) });
-	await assert.rejects(Line.open({ socketPath: host.socketPath, instance: INSTANCE, handler: recorder().handler }), (error: unknown) => error instanceof RuiRequestError && error.code === "host_stopping");
+for (const status of [503, 200]) {
+	test(`HTTP ${status} without an upgrade rejects with the Host's refusal code`, { timeout: 5000 }, async (t) => {
+		const { opening, controller, peer } = await pendingLine(t);
+		const ended = once(peer, "end");
+		const body = JSON.stringify({ version: "24", type: "host_unavailable", code: "host_stopping" });
+		peer.write(`HTTP/1.1 ${status} Refused\r\nContent-Length: ${Buffer.byteLength(body)}\r\nConnection: close\r\n\r\n${body}`);
+		await assert.rejects(opening, (error: unknown) => error instanceof RuiRequestError && error.code === "host_stopping");
+		await ended;
+		assert.deepEqual(getEventListeners(controller.signal, "abort"), []);
+	});
+}
+
+for (const reply of ["", PARTIAL]) {
+	test(`the HTTP idle timeout closes a stalled ${reply ? "refusal body" : "Line handshake"}`, { timeout: 5000 }, async (t) => {
+		const { opening, controller, client, peer } = await pendingLine(t, reply);
+		const ended = once(peer, "end");
+		const rejected = assert.rejects(opening, ConnectionError);
+		assert.equal(client.timeout, 60_000);
+		client.emit("timeout");
+		await rejected;
+		await ended;
+		assert.deepEqual(getEventListeners(controller.signal, "abort"), []);
+	});
+}
+
+test("aborting a partial refusal closes the socket and preserves the reason", { timeout: 5000 }, async (t) => {
+	const { opening, controller, peer } = await pendingLine(t, PARTIAL);
+	const ended = once(peer, "end");
+	controller.abort(new Error("watch withdrawn"));
+	await assert.rejects(opening, (error: unknown) => error === controller.signal.reason);
+	await ended;
+	assert.deepEqual(getEventListeners(controller.signal, "abort"), []);
+});
+
+test("a refusal over 64 MiB closes the socket and fails as a connection error", { timeout: 5000 }, async (t) => {
+	const { opening, controller, peer } = await pendingLine(t);
+	const ended = once(peer, "end");
+	const chunk = Buffer.alloc(1024 * 1024);
+	peer.write(`HTTP/1.1 503 Busy\r\nContent-Length: ${64 * chunk.length + 1}\r\n\r\n`);
+	for (let index = 0; index < 64; index++) peer.write(chunk);
+	peer.write("!");
+	await assert.rejects(opening, ConnectionError);
+	await ended;
+	assert.deepEqual(getEventListeners(controller.signal, "abort"), []);
+});
+
+test("an upgraded Line outlives HTTP inactivity and cancellation", { timeout: 5000 }, async (t) => {
+	const { opening, controller, client, peer } = await pendingLine(t);
+	peer.write(UPGRADE);
+	const line = await opening;
+	t.after(() => line.close());
+	assert.equal(client.timeout ?? 0, 0);
+	assert.deepEqual(getEventListeners(controller.signal, "abort"), []);
+	client.emit("timeout");
+	controller.abort();
+	const watch = once(peer, "data");
+	line.watchAll();
+	assert.deepEqual((await watch)[0], frame({ type: "watch", sessions: "all" }));
 });
 
 test("an absent Host socket rejects as a connection error", { timeout: 5000 }, async () => {

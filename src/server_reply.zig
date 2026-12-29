@@ -17,7 +17,7 @@ pub const Answer = union(enum) {
     none,
     rendered: struct { status: u16, bytes: []const u8 },
     report: struct { status: u16, content_type: []const u8, value: store_module.SessionReport },
-    content: struct { location: store_module.ContentLocation, start: u64, stream: bool, public: bool },
+    content: struct { location: store_module.ContentLocation, start: u64, stream: bool },
 
     pub const Sizing = enum { reserved, growing };
 
@@ -165,7 +165,7 @@ pub const Reply = struct {
             .content => |value| {
                 std.debug.assert(self.body == .none);
                 self.body = .{ .content = .{} };
-                try self.setContent(value.location, value.start, value.stream, value.public);
+                try self.setContent(value.location, value.start, value.stream);
             },
         }
     }
@@ -225,14 +225,13 @@ pub const Reply = struct {
         self.renew();
     }
 
-    fn setContent(self: *Reply, location: store_module.ContentLocation, from: u64, stream: bool, public: bool) !void {
+    fn setContent(self: *Reply, location: store_module.ContentLocation, from: u64, stream: bool) !void {
         self.body.content.reader.openReply(location, stream);
         self.offset = from;
         const length = if (stream) location.reference.length - from else @min(location.reference.length - from, protocol.content_window_bytes);
         self.end = from + length;
         try self.fill();
-        if (public) return self.publicContentHeader(length, location.reference.length, self.end);
-        try self.prepareHeader(200, "text/plain; charset=utf-8", length);
+        try self.publicContentHeader(length, location.reference.length, self.end);
     }
 
     fn publicContentHeader(self: *Reply, length: u64, total: u64, next_offset: u64) !void {

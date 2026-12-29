@@ -185,7 +185,7 @@ fn approvalTrace(case: *testing.Case, start: *const old_store.Start, pending: u6
         try testing.expectApproval(original.value.approval_requested, forwarded.value.approval_requested);
         try equal(at, forwarded.at);
     }
-    try testing.exec(&db, "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,source_id,position,frame_content_id) SELECT 900,target_ref,'v948er',kind,9999,900,frame_content_id FROM session_inbox WHERE kind='approval' ORDER BY inbox_id LIMIT 1", .{});
+    try testing.exec(&db, "INSERT INTO session_inbox(target_ref,source_ref,kind,source_id,position,frame_content_id) SELECT target_ref,'v948er',kind,9999,900,frame_content_id FROM session_inbox WHERE kind='approval' ORDER BY target_ref,position LIMIT 1", .{});
     try equal(1, try count(&db, "SELECT count(*) FROM session_inbox WHERE source_ref='v948er'", .{}));
 }
 

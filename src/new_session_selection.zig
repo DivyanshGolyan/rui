@@ -51,12 +51,26 @@ pub const Snapshot = struct {
         };
     }
 
+    pub fn beforeHost(self: *const Snapshot, placement: ?Placement, readiness: *const provider_selection.Readinesses) !BeforeHost {
+        if (placement) |store| {
+            if (store.kind == .mysql and store.identity.len == 0 and self.mayChooseMysqlChat(readiness)) return .discover;
+        }
+        const choice = try self.choose(if (placement) |store| store.identity else null, .resolved, readiness);
+        return if (choice.binding()) |binding| .{ .selected = binding } else .sign_in;
+    }
+
+    fn mayChooseMysqlChat(self: *const Snapshot, readiness: *const provider_selection.Readinesses) bool {
+        const chat = self.defaults.last_chat orelse return false;
+        return self.intent.provider == null and @import("store_id.zig").valid(chat.store.slice()) and readiness.get(chat.connection).usable();
+    }
+
     pub fn choose(self: *const Snapshot, store_identity: ?[]const u8, fallback: Fallback, readiness: *const provider_selection.Readinesses) !Choice {
         if (store_identity) |store| if (self.rememberedBinding(store)) |remembered| return .{ .remembered = remembered };
-        return .{ .resolved = switch (fallback) {
-            .resolved => try self.resolve(readiness),
-            .unprompted => try self.resolveUnprompted(readiness),
-        } };
+        if (fallback == .resolved) return .{ .resolved = try self.resolve(readiness) };
+        if (self.intent.provider == null and self.defaults.provider.len == 0) {
+            if (try self.resolve(readiness)) |single| return .{ .resolved = single };
+        }
+        return .{ .resolved = try self.resolveUnprompted(readiness) };
     }
 
     pub fn serves(self: *const Snapshot, choice: Choice, served: *const protocol.Connections) bool {
@@ -85,10 +99,12 @@ pub const Snapshot = struct {
         return startup;
     }
 
-    pub fn resolveUnprompted(self: *const Snapshot, usable: *const provider_selection.Readinesses) !Binding {
-        if (self.intent.provider) |name| if (provider_selection.passesThrough(name, usable)) return self.resolveUnknown(name);
+    pub fn resolveUnprompted(self: *const Snapshot, readiness: *const provider_selection.Readinesses) !Binding {
+        if (self.intent.provider) |name| if (provider_selection.passesThrough(name, readiness)) return self.resolveUnknown(name);
+        var usable = readiness.*;
+        for (usable.names()) |name| usable.set(name, .configured);
         const provider = self.intent.provider orelse if (self.defaults.provider.len == 0) @as([]const u8, product_defaults.provider) else null;
-        return (try self.resolveWith(provider, usable)).?;
+        return (try self.resolveWith(provider, &usable)).?;
     }
 
     fn resolveUnknown(self: *const Snapshot, name: []const u8) !Binding {
@@ -120,19 +136,29 @@ pub const Snapshot = struct {
     }
 };
 
-pub fn afterDefaultsSaved(intent: Intent, defaults: preferences.Values, fallback: ?[]const u8, served: ?[]const connection.Name) ?Binding {
-    if (!intent.needsPreferences()) return null;
+pub fn afterDefaultsSaved(intent: Intent, defaults: preferences.Values, fallback: ?[]const u8, served: ?*const protocol.Connections) ?Binding {
     var snapshot: Snapshot = .{ .intent = intent, .defaults = defaults };
     snapshot.intent.provider = intent.provider orelse if (defaults.provider.len != 0) defaults.provider.slice() else fallback;
     var usable: provider_selection.Readinesses = if (served == null) .initFill(.configured) else .{};
-    if (served) |names| for (names) |name| usable.set(name, .configured);
-    return snapshot.resolve(&usable) catch null;
+    if (served) |facts| {
+        const names = @import("connection_limits.zig").servedNames(facts.slice());
+        for (names.slice()) |name| usable.set(name, .configured);
+    }
+    const choice = snapshot.choose(null, .resolved, &usable) catch return null;
+    return snapshot.launched(choice, served orelse &.{});
 }
 
 pub const Binding = struct {
     provider: protocol.Bounded(16) = .{},
     model: protocol.Bounded(protocol.max_model_bytes) = .{},
 };
+
+pub const Placement = struct {
+    kind: @import("store_target.zig").Kind,
+    identity: []const u8,
+};
+
+pub const BeforeHost = union(enum) { sign_in, discover, selected: Binding };
 
 pub const Fallback = enum { resolved, unprompted };
 
@@ -281,6 +307,11 @@ test "CM-58 new Session binding takes a usable served name, and an unprompted ca
     for (std.enums.values(provider_selection.Readiness)) |state| {
         var readiness: provider_selection.Readinesses = .initFill(.missing);
         readiness.set(alpha, state);
+        const bare: Snapshot = .{ .intent = .{}, .defaults = .{} };
+        const attached = try bare.choose(null, .unprompted, &readiness);
+        try std.testing.expectEqualStrings(if (state.usable()) "alpha" else product_defaults.provider, attached.binding().?.provider.slice());
+        try std.testing.expectEqualStrings(product_defaults.provider, (try bare.resolveUnprompted(&readiness)).provider.slice());
+
         const explicit: Snapshot = .{ .intent = .{ .provider = "alpha" }, .defaults = .{} };
         const bound = try explicit.resolve(&readiness);
         if (state.usable()) try std.testing.expectEqualStrings("alpha", bound.?.provider.slice()) else try std.testing.expectEqual(@as(?Binding, null), bound);
@@ -386,20 +417,22 @@ test "startup model uses an explicit pin, a matching saved pin, or a recommendat
 }
 
 test "saved defaults leave a new chat on the intent's names, then the saved ones, then the fallback, among served connections" {
-    const openai = connection.Name.parse("openai").?;
-    const codex = connection.Name.parse("codex").?;
+    const openai = protocol.connectionsOfRoutes(.{ .openai = .key_file, .codex = .unserved, .chatgpt = .unserved });
+    const codex = protocol.connectionsOfRoutes(.{ .openai = .unserved, .codex = .chatgpt_device, .chatgpt = .unserved });
     var saved: preferences.Values = .{};
     try saved.provider.set("openai");
     try saved.model.set("saved-model");
-    const Case = struct { intent: Intent, defaults: preferences.Values, fallback: ?[]const u8, served: ?[]const connection.Name, provider: ?[]const u8 };
+    const Case = struct { intent: Intent, defaults: preferences.Values, fallback: ?[]const u8, served: ?*const protocol.Connections, provider: ?[]const u8, model: []const u8 = "" };
     const cases = [_]Case{
-        .{ .intent = .{ .store = "/s", .provider = "codex", .model = "m" }, .defaults = saved, .fallback = null, .served = null, .provider = null },
-        .{ .intent = .{}, .defaults = saved, .fallback = "codex", .served = null, .provider = "openai" },
-        .{ .intent = .{}, .defaults = saved, .fallback = "codex", .served = &.{openai}, .provider = "openai" },
-        .{ .intent = .{}, .defaults = saved, .fallback = null, .served = &.{codex}, .provider = null },
-        .{ .intent = .{ .provider = "codex" }, .defaults = saved, .fallback = null, .served = &.{codex}, .provider = "codex" },
-        .{ .intent = .{}, .defaults = .{}, .fallback = "codex", .served = &.{codex}, .provider = "codex" },
-        .{ .intent = .{}, .defaults = .{}, .fallback = null, .served = &.{codex}, .provider = "codex" },
+        .{ .intent = .{ .store = "/s", .provider = "codex", .model = "m" }, .defaults = saved, .fallback = null, .served = null, .provider = "codex", .model = "m" },
+        .{ .intent = .{}, .defaults = saved, .fallback = "codex", .served = null, .provider = "openai", .model = "saved-model" },
+        .{ .intent = .{}, .defaults = saved, .fallback = "codex", .served = &openai, .provider = "openai", .model = "saved-model" },
+        .{ .intent = .{}, .defaults = saved, .fallback = null, .served = &codex, .provider = null },
+        .{ .intent = .{ .provider = "codex" }, .defaults = saved, .fallback = null, .served = &codex, .provider = "codex", .model = product_defaults.recommended_model },
+        .{ .intent = .{}, .defaults = .{}, .fallback = "codex", .served = &codex, .provider = "codex", .model = product_defaults.recommended_model },
+        .{ .intent = .{}, .defaults = .{}, .fallback = null, .served = &codex, .provider = "codex", .model = product_defaults.recommended_model },
+        .{ .intent = .{}, .defaults = .{}, .fallback = "openai", .served = &openai, .provider = "openai" },
+        .{ .intent = .{ .model = "pinned" }, .defaults = saved, .fallback = "codex", .served = &openai, .provider = "openai", .model = "pinned" },
     };
     for (cases, 0..) |case, row| {
         errdefer std.debug.print("row {d}\n", .{row});
@@ -407,6 +440,7 @@ test "saved defaults leave a new chat on the intent's names, then the saved ones
         if (case.provider) |name| {
             const got = binding orelse return error.TestExpectedBinding;
             try std.testing.expectEqualStrings(name, got.provider.slice());
+            try std.testing.expectEqualStrings(case.model, got.model.slice());
         } else try std.testing.expectEqual(@as(?Binding, null), binding);
     }
 }

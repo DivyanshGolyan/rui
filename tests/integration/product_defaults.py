@@ -82,6 +82,11 @@ def compaction_trigger(provider, model, *, catalog_provider=DEFAULT_CATALOG_PROV
     return min(provider_trigger, model_trigger, step_trigger)
 
 
+def codex_wait_configuration(workspace) -> dict:
+    return {"workspace": str(workspace), "connection": "codex", "model": "gpt-6-sol", "tools": ["bash"],
+            "permissionMode": "ask", "effort": "medium"}
+
+
 def start_effort(model, saved=None, *, catalog_provider=DEFAULT_CATALOG_PROVIDER):
     row = catalog_for(catalog_provider).get(model)
     for effort in (saved, DEFAULTS.reasoning_effort):

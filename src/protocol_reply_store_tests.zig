@@ -224,8 +224,7 @@ const PromotedAction = struct {
     }
 
     fn attempt(self: PromotedAction, storage: *store.Store) !store.ActionAttemptBinding {
-        const selected = (try storage.nextAction(.bash, .fromFree(2, true))).?;
-        const binding = (try storage.admitActionAttempt(selected, 30_000, .{})).?.permit.binding;
+        const binding = (try storage.admitNextActionAttempt(.fromFree(2, true), 30_000, .{})).?.permit.binding;
         try std.testing.expectEqual(self.action, binding.action_id);
         return binding;
     }
@@ -387,8 +386,8 @@ test "client decoders retain promoted old Turn approval before and after continu
             try decision.key.set("decide-old-turn");
             try std.testing.expect(storage.decidePermission(&decision, .{}) == .accepted);
             if (choice == .allow) {
-                const selected = (try storage.nextAction(.bash, .fromFree(2, true))).?;
-                const binding = (try storage.admitActionAttempt(selected, 30_000, .{})).?.permit.binding;
+                const binding = (try storage.admitNextActionAttempt(.fromFree(2, true), 30_000, .{})).?.permit.binding;
+                try std.testing.expectEqual(action, binding.action_id);
                 _ = try storage.settleActionAttempt(binding, .succeeded, "Approved after Turn ended", .{});
             }
         }

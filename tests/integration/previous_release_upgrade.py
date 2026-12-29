@@ -18,6 +18,9 @@ import tarfile
 import tempfile
 import time
 
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "ci"))
+
+from case_deadline import kill_group
 import model_fixture as fixture
 import host_process
 import os_semantics
@@ -133,8 +136,7 @@ def plain_start(binary, store, seed, root):
             return seed.poll() is not None
         wait_for(old_host_stopped, "previous-release Host to stop", timeout=20, interval=0.005)
     finally:
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(candidate.pid, signal.SIGKILL)
+        kill_group(candidate.pid)
         candidate.wait(timeout=5)
     print(f"Killed the plain host start process group after the previous Host stopped; log {log}", flush=True)
 

@@ -242,7 +242,7 @@ pub const Input = union(enum) {
     colors,
     other,
     back_to_list,
-    focus_sidebar,
+    focus_sidebar: enum { enter, point },
     focus_search,
     session_closed,
     focus_chat,
@@ -302,7 +302,7 @@ pub const Effects = struct {
         back,
         reset,
     };
-    pub const Focus = enum { main, list, current_chat, settings, sign_in };
+    pub const Focus = enum { main, list, pointed_list, current_chat, settings, sign_in };
     pub const Delivery = struct { under: Layer.Covered, pasted: bool, list_origin: bool = true };
     pub const Route = union(enum) {
         pass,
@@ -416,9 +416,14 @@ fn transition(state: *State, facts: Facts, input: Input) Effects {
         .back_to_list, .focus_sidebar, .focus_search => {
             if (state.layer != .main) return .{};
             if (input != .focus_search and !facts.session_open) return .{};
-            if (input == .focus_sidebar and !facts.wide) return .{};
+            const focus: Effects.Focus = switch (input) {
+                .back_to_list => .current_chat,
+                .focus_search => .list,
+                .focus_sidebar => |intent| if (!facts.wide) return .{} else if (intent == .point) .pointed_list else .list,
+                else => unreachable,
+            };
             state.area = .list;
-            return .{ .focus = if (input == .back_to_list) .current_chat else .list, .redraw = true };
+            return .{ .focus = focus, .redraw = true };
         },
         .session_closed => {
             state.area = .list;
@@ -551,7 +556,7 @@ fn transition(state: *State, facts: Facts, input: Input) Effects {
                 else => hit,
             };
             if (target) |destination| {
-                const focus = focusFor(destination, .{ .redraw = true });
+                const focus = focusFor(destination, .{ .focus = .pointed_list, .redraw = true });
                 state.area = focus.area;
                 return focus.effects;
             }
@@ -588,15 +593,10 @@ const Focused = struct { area: Area, effects: Effects };
 
 fn focusFor(target: Target, base: Effects) Focused {
     var effects = base;
+    effects.focus = base.focus orelse .list;
     switch (target) {
-        .list => {
-            effects.focus = .list;
-            return .{ .area = .list, .effects = effects };
-        },
-        .settings_row => {
-            effects.focus = .list;
-            return .{ .area = .settings_row, .effects = effects };
-        },
+        .list => return .{ .area = .list, .effects = effects },
+        .settings_row => return .{ .area = .settings_row, .effects = effects },
         .feed, .input, .model, .effort => {
             effects.field = switch (target) {
                 .feed => .feed,
@@ -608,10 +608,7 @@ fn focusFor(target: Target, base: Effects) Focused {
             effects.focus = .main;
             return .{ .area = .main, .effects = effects };
         },
-        else => {
-            effects.focus = .list;
-            return .{ .area = .{ .button = target }, .effects = effects };
-        },
+        else => return .{ .area = .{ .button = target }, .effects = effects },
     }
 }
 
@@ -770,7 +767,7 @@ pub fn sui4RootRouting() !void {
         try std.testing.expectEqual(main_pane, backgroundPane(state, session, true));
         const tag = std.meta.activeTag(state.layer);
         if (effects.focus) |focus| try std.testing.expect(switch (focus) {
-            .main, .list, .current_chat => tag == .main,
+            .main, .list, .pointed_list, .current_chat => tag == .main,
             .settings => state.settingsOpen(),
             .sign_in => tag == .sign_in,
         });
@@ -1099,7 +1096,7 @@ test "App input list focus routes every list event to its semantic owner and mou
     const facts: Facts = .{ .session_open = true, .wide = true };
     const list = step(&state, facts, .{ .mouse = .list_click });
     try std.testing.expect(state.listFocused());
-    try std.testing.expectEqual(@as(?Effects.Focus, .list), list.focus);
+    try std.testing.expectEqual(@as(?Effects.Focus, .pointed_list), list.focus);
     const chat = step(&state, facts, .{ .mouse = .chat_click });
     try std.testing.expect(!state.listFocused());
     try std.testing.expectEqual(@as(?Effects.Focus, .main), chat.focus);

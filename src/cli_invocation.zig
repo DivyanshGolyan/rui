@@ -153,11 +153,17 @@ pub const Refused = union(enum) {
 
 pub const host_check_connection_argument = "--host-check-connection";
 
+pub const SqliteHeader = struct { application_id: u32, user_version: i32 };
+
 pub const Route = union(enum) {
     host_coordinator,
     host_check_connection,
     publish_install: []const []const u8,
-    installation: enum { path, state, facts },
+    installation: union(enum) {
+        path,
+        state,
+        facts: ?SqliteHeader,
+    },
     upgrade: Upgrade,
     profile: Profile,
     root_help,
@@ -316,7 +322,14 @@ pub fn next(facts: Facts, allocator: std.mem.Allocator) Route {
     if (args.len >= 2 and std.mem.eql(u8, args[1], "--publish-install")) return .{ .publish_install = args[2..] };
     if (args.len == 2 and std.mem.eql(u8, args[1], "--installation-path")) return .{ .installation = .path };
     if (args.len == 2 and std.mem.eql(u8, args[1], "--installation-path-state")) return .{ .installation = .state };
-    if (args.len == 2 and std.mem.eql(u8, args[1], "--installation-facts")) return .{ .installation = .facts };
+    if ((args.len == 2 or args.len == 3) and std.mem.eql(u8, args[1], "--installation-facts")) {
+        if (args.len == 2) return .{ .installation = .{ .facts = null } };
+        const fields = @import("hex_value.zig").decodeLowerExact(8, args[2]) catch return .{ .new_session = args[1..] };
+        return .{ .installation = .{ .facts = .{
+            .application_id = std.mem.readInt(u32, fields[0..4], .big),
+            .user_version = std.mem.readInt(i32, fields[4..8], .big),
+        } } };
+    }
     if (args.len < 2 or std.mem.startsWith(u8, args[1], "--")) return .{ .new_session = args[1..] };
     const resource = std.meta.stringToEnum(cli_args.Resource, args[1]) orelse return .{ .new_session = args[1..] };
     if (args.len == 2 or (args.len == 3 and (std.mem.eql(u8, args[2], "--help") or std.mem.eql(u8, args[2], "-h")))) return .{ .resource_help = resource };

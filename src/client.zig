@@ -490,7 +490,7 @@ pub const Requests = struct {
         try protocol.writeShape(&body.writer, protocol.mcp_manage.request, .{ paths.store_identity.slice(), command });
         var read = try openRead(self, &paths, protocol.mcp_manage.path, body.written(), null);
         defer read.close(self.io);
-        return readReportBody(self.measured(&read.attempt), read.fd, gpa, toolsRefusal, null);
+        return readReportBody(self.measured(&read.attempt), read.fd, gpa, ToolsRefusal{}, null);
     }
 
     pub fn reloadTools(self: Requests, gpa: std.mem.Allocator, store_path: []const u8, server: ?[]const u8) !ToolsAsked {
@@ -504,7 +504,7 @@ pub const Requests = struct {
         }
         var read = try openRead(self, &paths, "/v1/control/tools-reload", body.slice(), null);
         defer read.close(self.io);
-        const reply = try readReportBody(self.measured(&read.attempt), read.fd, gpa, toolsRefusal, null);
+        const reply = try readReportBody(self.measured(&read.attempt), read.fd, gpa, ToolsRefusal{ .reload_server = server }, null);
         defer gpa.free(reply);
         return parseToolsAsked(gpa, reply);
     }
@@ -516,7 +516,7 @@ pub const Requests = struct {
         try body.appendShape(protocol.tools_status_request, .{paths.store_identity.slice()});
         var read = try openRead(self, &paths, "/v1/tools-status", body.slice(), deadline);
         defer read.close(self.io);
-        const reply = try readReportBody(self.measured(&read.attempt), read.fd, gpa, toolsRefusal, deadline);
+        const reply = try readReportBody(self.measured(&read.attempt), read.fd, gpa, ToolsRefusal{}, deadline);
         defer gpa.free(reply);
         return parseToolsStatus(gpa, reply);
     }
@@ -1070,8 +1070,10 @@ fn observeHostForUpgradeAt(allocator: std.mem.Allocator, io: std.Io, paths: *con
     };
 }
 
+const upgrade_process = @import("upgrade_process.zig");
+
 pub const ForeignHostReader = struct {
-    status: *const fn (allocator: std.mem.Allocator, io: std.Io, executable: []const u8, directory: []const u8, until: i128) anyerror!StatusFacts = readForeignHostStatus,
+    status: *const fn (allocator: std.mem.Allocator, io: std.Io, executable: []const u8, directory: []const u8, until: i128, context: upgrade_process.Context) anyerror!StatusFacts = readForeignHostStatus,
     generation: *const fn (pid: c_int) anyerror!u64 = @import("host_identity.zig").generation,
 };
 
@@ -1084,23 +1086,18 @@ fn readForeignHost(allocator: std.mem.Allocator, io: std.Io, pid: c_int, directo
     var wiping: @import("secret_value.zig").WipingAllocator = .{ .backing = allocator };
     var snapshot = try identity.snapshot(wiping.allocator(), pid);
     defer snapshot.deinit(wiping.allocator());
-    const facts = try reader.status(allocator, io, snapshot.executable, directory, until);
+    const facts = try reader.status(allocator, io, snapshot.executable, directory, until, .{});
     try (upgrade_discovery.Process{ .pid = pid, .started = snapshot.started }).confirm(pid, reader.generation(pid) catch null);
     return facts;
 }
 
-pub fn readForeignHostStatus(allocator: std.mem.Allocator, io: std.Io, executable: []const u8, directory: []const u8, until: i128) !StatusFacts {
+pub fn readForeignHostStatus(allocator: std.mem.Allocator, io: std.Io, executable: []const u8, directory: []const u8, until: i128, context: upgrade_process.Context) !StatusFacts {
     if (until <= std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds) return error.TransferInactive;
-    const processes = try std.process.run(allocator, io, .{
-        .argv = &.{ executable, "host", "status", "--store", directory },
-        .stdout_limit = .limited(foreign_status_limit),
-        .stderr_limit = .limited(4096),
-        .timeout = .{ .deadline = .{ .raw = .{ .nanoseconds = @intCast(until) }, .clock = .awake } },
-    });
-    defer allocator.free(processes.stdout);
-    defer allocator.free(processes.stderr);
-    if (!processes.term.success()) return error.ForeignHostStatusFailed;
-    return (try parseUpgradeStatus(allocator, processes.stdout)) orelse error.InvalidForeignHostStatus;
+    const deadline: std.Io.Clock.Timestamp = .{ .raw = .{ .nanoseconds = @intCast(until) }, .clock = .awake };
+    const result = try upgrade_process.runUntilIn(allocator, io, &.{ executable, "host", "status", "--store", directory }, null, foreign_status_limit, deadline, context);
+    defer upgrade_process.dispose(allocator, result);
+    if (!result.term.success()) return error.ForeignHostStatusFailed;
+    return (try parseUpgradeStatus(allocator, result.stdout)) orelse error.InvalidForeignHostStatus;
 }
 
 const foreign_status_limit = 64 * 1024;
@@ -1160,8 +1157,8 @@ pub fn observeUpgradePeer(allocator: std.mem.Allocator, io: std.Io, directory: [
     return identity.snapshot(allocator, try identity.peer(fd));
 }
 
-pub fn parseUpgradeStatus(allocator: std.mem.Allocator, bytes: []const u8) !?StatusFacts {
-    if (bytes.len > 64 * 1024) return null;
+fn parseUpgradeStatus(allocator: std.mem.Allocator, bytes: []const u8) !?StatusFacts {
+    if (bytes.len > foreign_status_limit) return null;
     const Envelope = struct {
         type: []const u8,
         status: []const u8,
@@ -1608,7 +1605,7 @@ test "SH-99 upgrade Host observation reads the current wire in one exchange and 
         var directory_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
         var directory_len: usize = 0;
 
-        fn status(allocator: std.mem.Allocator, io: std.Io, executable: []const u8, directory: []const u8, until: i128) anyerror!StatusFacts {
+        fn status(allocator: std.mem.Allocator, io: std.Io, executable: []const u8, directory: []const u8, until: i128, _: upgrade_process.Context) anyerror!StatusFacts {
             _ = allocator;
             _ = io;
             _ = executable;
@@ -2056,17 +2053,6 @@ pub fn captureModelInterruption(io: std.Io, input: ModelInterruptionInput, targe
     try opening.open(io, input.store, input.session, target);
     if (input.turn_id == 0 or input.operation_id == 0) return error.InvalidTarget;
     return writeModelInterruptionCapture(io, &opening.paths, input, opening.location);
-}
-
-pub fn inspectSession(
-    io: std.Io,
-    store_path: []const u8,
-    session: []const u8,
-    profile: protocol.ReportProfile,
-    destination: std.Io.File,
-    reply_buffer: *ReplyBuffer,
-) !protocol_reply.ReportReply {
-    return (Requests{ .io = io }).inspectSession(.{ .selected = store_path }, session, profile, destination, reply_buffer);
 }
 
 pub fn listSessions(
@@ -4081,7 +4067,7 @@ fn parseToolsStatus(gpa: std.mem.Allocator, reply: []const u8) !ToolsStatus {
     return out;
 }
 
-fn readReportBody(requests: Requests, fd: std.posix.fd_t, gpa: std.mem.Allocator, comptime refusal: anytype, until: ?i128) ![]u8 {
+fn readReportBody(requests: Requests, fd: std.posix.fd_t, gpa: std.mem.Allocator, refusal: anytype, until: ?i128) ![]u8 {
     const Sink = struct {
         bytes: std.ArrayList(u8) = .empty,
         gpa: std.mem.Allocator,
@@ -4094,28 +4080,31 @@ fn readReportBody(requests: Requests, fd: std.posix.fd_t, gpa: std.mem.Allocator
     var buffer: ReplyBuffer = .{};
     return switch (try readReportResponse(requests, fd, &sink, &buffer, until)) {
         .report => try sink.bytes.toOwnedSlice(gpa),
-        .command => |reply| return refusal(reply),
+        .command => |reply| return refusal.classify(reply),
     };
 }
 
-fn toolsRefusal(reply: protocol_reply.CommandReply) error{ UnknownMcpServer, HostStopped, HostBusy, CanonicalStoreFailure, InvalidResponse } {
-    protocol_reply.checkCanonicalFailure(reply) catch |err| return err;
-    const Refusal = struct { type: []const u8 = "", code: []const u8 = "" };
-    var storage: [protocol.max_control_error_response_bytes * 2]u8 = undefined;
-    var arena = std.heap.FixedBufferAllocator.init(&storage);
-    const refusal = std.json.parseFromSliceLeaky(Refusal, arena.allocator(), reply.body, .{ .ignore_unknown_fields = true }) catch return error.InvalidResponse;
-    if (host_away.unavailable(reply.status, reply.body)) |unavailable| return switch (unavailable) {
-        .busy => error.HostBusy,
-        .fenced => error.HostStopped,
-    };
-    if (std.mem.eql(u8, refusal.code, "unknown_mcp_server")) return error.UnknownMcpServer;
-    return error.InvalidResponse;
-}
+const ToolsRefusal = struct {
+    reload_server: ?[]const u8 = null,
 
-fn modelListRefusal(reply: protocol_reply.CommandReply) error{InvalidResponse} {
-    _ = reply;
-    return error.InvalidResponse;
-}
+    fn classify(self: ToolsRefusal, reply: protocol_reply.CommandReply) error{ UnknownMcpServer, HostStopped, HostBusy, CanonicalStoreFailure, InvalidResponse } {
+        if (host_away.unavailable(reply.status, reply.body)) |unavailable| return switch (unavailable) {
+            .busy => error.HostBusy,
+            .fenced => error.HostStopped,
+        };
+        const failure = protocol_reply.decodeReadFailure(reply, false) catch |err| return err;
+        if (failure.err() == error.CanonicalStoreFailure) return error.CanonicalStoreFailure;
+        if (self.reload_server != null and failure.status == 400 and
+            failure.diagnostic.type.eql("invocation_error") and failure.diagnostic.code.eql("unknown_mcp_server")) return error.UnknownMcpServer;
+        return error.InvalidResponse;
+    }
+};
+
+const modelListRefusal = struct {
+    fn classify(_: @This(), _: protocol_reply.CommandReply) error{InvalidResponse} {
+        return error.InvalidResponse;
+    }
+}{};
 
 fn readModelListResponse(requests: Requests, fd: std.posix.fd_t, gpa: std.mem.Allocator) ![]u8 {
     return readReportBody(requests, fd, gpa, modelListRefusal, null);
@@ -4441,23 +4430,41 @@ test "WIR-5 foreign Host status decodes through its own executable" {
             try file.writeStreamingAll(std.testing.io, body);
         }
     };
-    try Script.write(tmp.dir, "ready", "#!/bin/sh\nif [ \"$1\" != host ] || [ \"$2\" != status ] || [ \"$3\" != --store ] || [ \"$4\" != /host ]; then exit 3; fi\nprintf '%s\\n' '" ++ released ++ "'\n");
-    try Script.write(tmp.dir, "refused", "#!/bin/sh\nexit 1\n");
-    try Script.write(tmp.dir, "garbled", "#!/bin/sh\nprintf 'not json\\n'\n");
+    const command =
+        \\[ "$#" = 4 ] && [ "$1" = host ] && [ "$2" = status ] && [ "$3" = --store ] && [ "$4" = /host ] || exit 3
+        \\
+    ++ std.fmt.comptimePrint("printf '%s%{d}s' '{s}' ''\n", .{ 64 * 1024 - released.len, released });
     const ready = try std.fmt.allocPrint(allocator, "{s}/ready", .{root});
     defer allocator.free(ready);
-    const read = try readForeignHostStatus(allocator, io, ready, "/host", until);
-    try std.testing.expectEqualStrings("/host", read.store.slice());
+    var environment: std.process.Environ.Map = .init(allocator);
+    defer environment.deinit();
+    try environment.put("RUI_STATUS_TEST", "captured");
+    const captured: upgrade_process.Context = .{ .environ_map = &environment, .cwd = .{ .path = "/" } };
+    const inherited = "#!/bin/sh\n" ++ command;
+    const replacement = "#!/bin/sh\n[ \"$RUI_STATUS_TEST\" = captured ] && [ \"$(pwd)\" = / ] || exit 4\n" ++ command;
+    inline for (.{ inherited, replacement }, .{ upgrade_process.Context{}, captured }) |script, context| {
+        try Script.write(tmp.dir, "ready", script);
+        const read = try readForeignHostStatus(allocator, io, ready, "/host", until, context);
+        try std.testing.expectEqualStrings("/host", read.store.slice());
+        try std.testing.expectEqual(facts.instance, read.instance);
+        try std.testing.expectEqual(facts.settings_digest, read.settings_digest);
+        try Script.write(tmp.dir, "ready", script ++ "printf ' '\n");
+        try std.testing.expectError(error.StreamTooLong, readForeignHostStatus(allocator, io, ready, "/host", until, context));
+        try Script.write(tmp.dir, "ready", script ++ "printf '%4097s' '' >&2\n");
+        try std.testing.expectError(error.StreamTooLong, readForeignHostStatus(allocator, io, ready, "/host", until, context));
+    }
+    try Script.write(tmp.dir, "refused", "#!/bin/sh\nexit 1\n");
+    try Script.write(tmp.dir, "garbled", "#!/bin/sh\nprintf 'not json\\n'\n");
     const refused = try std.fmt.allocPrint(allocator, "{s}/refused", .{root});
     defer allocator.free(refused);
-    try std.testing.expectError(error.ForeignHostStatusFailed, readForeignHostStatus(allocator, io, refused, "/host", until));
+    try std.testing.expectError(error.ForeignHostStatusFailed, readForeignHostStatus(allocator, io, refused, "/host", until, .{}));
     const garbled = try std.fmt.allocPrint(allocator, "{s}/garbled", .{root});
     defer allocator.free(garbled);
-    try std.testing.expectError(error.InvalidForeignHostStatus, readForeignHostStatus(allocator, io, garbled, "/host", until));
+    try std.testing.expectError(error.InvalidForeignHostStatus, readForeignHostStatus(allocator, io, garbled, "/host", until, .{}));
     const missing = try std.fmt.allocPrint(allocator, "{s}/missing", .{root});
     defer allocator.free(missing);
-    try std.testing.expectError(error.FileNotFound, readForeignHostStatus(allocator, io, missing, "/host", until));
-    try std.testing.expectError(error.TransferInactive, readForeignHostStatus(allocator, io, ready, "/host", std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds - 1));
+    try std.testing.expectError(error.FileNotFound, readForeignHostStatus(allocator, io, missing, "/host", until, .{}));
+    try std.testing.expectError(error.TransferInactive, readForeignHostStatus(allocator, io, ready, "/host", std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds - 1, .{}));
 }
 
 fn socketPair() ![2]std.posix.fd_t {
@@ -8030,18 +8037,61 @@ test "tools reload and status replies parse into typed rows with the Host instan
     try std.testing.expectError(error.InvalidResponse, parseToolsStatus(allocator, "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"tools_status\",\"instance\":\"" ++ instance ++ "\",\"servers\":[{\"server\":\"docs\",\"state\":\"paused\",\"last\":\"failed\",\"finished\":\"3\",\"tools\":\"12\",\"left_out\":\"2\"}]}"));
 }
 
-test "tools refusals propagate a canonical Store failure only for a valid invocation envelope" {
-    const body = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"invocation_error\",\"code\":\"canonical_store_failure\"}";
-    try std.testing.expectEqual(error.CanonicalStoreFailure, toolsRefusal(.{ .status = 500, .body = body }));
-    try std.testing.expectEqual(error.InvalidResponse, toolsRefusal(.{ .status = 503, .body = body }));
+test "tools refusals can name an unknown server only on a named reload" {
+    const wire = @import("testing/fake_host.zig");
+    const Host = struct {
+        pub fn answer(_: @This(), fd: std.posix.fd_t) !void {
+            var buffer: [8192]u8 = undefined;
+            _ = try wire.readRequest(fd, &buffer) orelse return;
+            wire.respond(fd, "400 Bad Request", "application/json", "", "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"invocation_error\",\"code\":\"unknown_mcp_server\"}");
+        }
+    };
+    try wire.withHost(Host{}, struct {
+        pub fn run(_: Host, _: std.Io.Dir, store: []const u8) !void {
+            const client: Requests = .{ .io = std.testing.io };
+            const gpa = std.testing.allocator;
+            const deadline = std.Io.Clock.Timestamp.fromNow(client.io, .{ .raw = .fromSeconds(10), .clock = .awake });
+            try std.testing.expectError(error.UnknownMcpServer, client.reloadTools(gpa, store, "docs"));
+            try std.testing.expectError(error.InvalidResponse, client.toolsStatus(gpa, store, deadline.raw.nanoseconds));
+            try std.testing.expectError(error.InvalidResponse, client.reloadTools(gpa, store, null));
+            try std.testing.expectError(error.InvalidResponse, client.manageMcp(gpa, store, "{\"operation\":\"list\"}"));
+        }
+    });
 }
 
-test "tools refusals distinguish an unknown server, a fenced Host, a busy Host and malformed replies" {
-    try std.testing.expectEqual(error.UnknownMcpServer, toolsRefusal(.{ .status = 400, .body = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"invocation_error\",\"code\":\"unknown_mcp_server\"}" }));
-    try std.testing.expectEqual(error.HostStopped, toolsRefusal(.{ .status = 503, .body = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"host_unavailable\",\"code\":\"dispatch_fenced\"}" }));
-    try std.testing.expectEqual(error.HostBusy, toolsRefusal(.{ .status = 503, .body = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"busy\",\"code\":\"ordinary_capacity_exhausted\"}" }));
-    try std.testing.expectEqual(error.InvalidResponse, toolsRefusal(.{ .status = 400, .body = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"invocation_error\",\"code\":\"dispatch_fenced\"}" }));
-    try std.testing.expectEqual(error.InvalidResponse, toolsRefusal(.{ .status = 503, .body = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"invocation_error\",\"code\":\"WrongWireVersion\"}" }));
+test "tools refusals propagate a canonical Store failure only for a valid invocation envelope" {
+    const refusal: ToolsRefusal = .{};
+    const failure = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"invocation_error\",\"code\":\"canonical_store_failure\"";
+    try std.testing.expectEqual(error.CanonicalStoreFailure, refusal.classify(.{ .status = 500, .body = failure ++ "}" }));
+    try std.testing.expectEqual(error.InvalidResponse, refusal.classify(.{ .status = 503, .body = failure ++ "}" }));
+    try std.testing.expectEqual(error.InvalidResponse, refusal.classify(.{ .status = 500, .body = failure ++ ",\"answer\":{}}" }));
+}
+
+test "tools refusals on a named reload identify an unknown server only for a current HTTP 400 invocation error" {
+    const refusal: ToolsRefusal = .{ .reload_server = "docs" };
+    const version = "{\"version\":\"" ++ protocol.wire_version ++ "\",";
+    const unknown = "\"type\":\"invocation_error\",\"code\":\"unknown_mcp_server\"";
+    const body = version ++ unknown ++ "}";
+    try std.testing.expectEqual(error.UnknownMcpServer, refusal.classify(.{ .status = 400, .body = body }));
+    for ([_][]const u8{
+        "{\"code\":\"unknown_mcp_server\"}",
+        "{" ++ unknown ++ "}",
+        version ++ "\"code\":\"unknown_mcp_server\"}",
+        "{\"version\":\"" ++ protocol.other_wire_version ++ "\"," ++ unknown ++ "}",
+        version ++ "\"type\":\"busy\",\"code\":\"unknown_mcp_server\"}",
+        version ++ unknown ++ ",\"answer\":{}}",
+        version ++ unknown ++ ",\"observation\":null}",
+    }) |malformed| try std.testing.expectEqual(error.InvalidResponse, refusal.classify(.{ .status = 400, .body = malformed }));
+    try std.testing.expectEqual(error.InvalidResponse, refusal.classify(.{ .status = 503, .body = body }));
+}
+
+test "tools refusals distinguish a fenced Host, a busy Host and malformed replies" {
+    const refusal: ToolsRefusal = .{};
+    try std.testing.expectEqual(error.HostStopped, refusal.classify(.{ .status = 503, .body = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"host_unavailable\",\"code\":\"dispatch_fenced\"}" }));
+    try std.testing.expectEqual(error.HostBusy, refusal.classify(.{ .status = 503, .body = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"busy\",\"code\":\"ordinary_capacity_exhausted\"}" }));
+    try std.testing.expectEqual(error.InvalidResponse, refusal.classify(.{ .status = 503, .body = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"busy\",\"code\":\"ordinary_capacity_exhausted\",\"extra\":1}" }));
+    try std.testing.expectEqual(error.InvalidResponse, refusal.classify(.{ .status = 400, .body = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"invocation_error\",\"code\":\"dispatch_fenced\"}" }));
+    try std.testing.expectEqual(error.InvalidResponse, refusal.classify(.{ .status = 503, .body = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"invocation_error\",\"code\":\"WrongWireVersion\"}" }));
 }
 
 test "MCP tool list landing: empty, pending, landed, missing, never and restarted asks reach one outcome each" {

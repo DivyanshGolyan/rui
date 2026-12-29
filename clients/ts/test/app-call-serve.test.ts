@@ -203,6 +203,32 @@ test("a claim whose reply is lost is sent again under the same number, so the ca
 	await server.done;
 });
 
+for (const waiting of [false, true]) {
+	test(`an empty claim retry checks once without another Line event (${waiting ? "next call" : "idle"})`, async (t) => {
+		let lost = false;
+		const host = scripted({
+			calls: waiting ? [{ handle: "next", session: "abc123", action: "5", name: "alpha" }] : [],
+			claim: ({ claim }) => {
+				if (claim !== "1") return undefined;
+				if (lost) return Promise.resolve(Buffer.from('{"call":null}'));
+				lost = true;
+				return Promise.reject(new Error("connection reset"));
+			},
+		});
+		const server = serveAppTools(host.link, "abc123", [alpha]);
+		t.after(() => server.close());
+		await settle();
+		host.hello();
+		await until(() => host.requests.length >= 2);
+		const claims = host.requests.filter((request) => request.path === "/v1/app-call-claim");
+		assert.deepEqual(claims.map((request) => request.claim), waiting ? ["1", "1", "2", "3"] : ["1", "1", "2"]);
+		const results = host.requests.filter((request) => request.path === "/v1/app-call-result");
+		assert.deepEqual(results.map((request) => request.handle), waiting ? ["next"] : []);
+		server.close();
+		await server.done;
+	});
+}
+
 test("a call claimed under a line that closed before the reply is not run, and the next line claims under its own token", async () => {
 	let release: (() => void) | undefined;
 	let first = true;

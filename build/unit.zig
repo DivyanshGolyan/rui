@@ -57,7 +57,7 @@ pub const compositions = [_]Composition{
     .{ .gate = "test-http", .items = &.{.http}, .parts = &.{.all} },
     .{ .gate = "mysql-wire-integration", .items = &.{.mysql}, .parts = &.{.all} },
     .{ .gate = "check", .items = &.{ .native_pair, .http }, .parts = &.{.all} },
-    .{ .gate = "check-full", .items = &.{ .native_pair, .http }, .parts = &.{ .all, .execution } },
+    .{ .gate = "check-full", .items = &.{ .native_pair, .http, .signal_probe }, .parts = &.{ .all, .execution } },
 };
 
 pub fn root(id: UnitRoot.Id) UnitRoot {

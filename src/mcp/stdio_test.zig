@@ -19,11 +19,11 @@ const discover_response =
     \\printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"resultType":"complete","supportedVersions":["2026-07-28"],"capabilities":{},"ttlMs":0,"cacheScope":"private"}}'
     \\
 ;
-const probe_script = read_probe ++ discover_response;
+pub const probe_script = read_probe ++ discover_response;
 
 const caller: message.Caller = .{ .session_id = "child", .parent_session_id = null, .root_session_id = "root", .turn_id = "turn" };
 
-fn begin(script: [:0]const u8, cwd: ?[*:0]const u8, generation: u64) !*Connection {
+pub fn begin(script: [:0]const u8, cwd: ?[*:0]const u8, generation: u64) !*Connection {
     const argv = [_:null]?[*:0]const u8{ "sh", "-c", script.ptr };
     return Connection.start(testing.allocator, .{
         .generation = generation,
@@ -44,7 +44,7 @@ fn waitForPipe(connection: *Connection) !void {
     }
 }
 
-fn ready(connection: *Connection) !void {
+pub fn ready(connection: *Connection) !void {
     while (true) {
         connection.step(0);
         switch (connection.state()) {
@@ -89,7 +89,7 @@ fn dispatch(connection: *Connection, ticket: Connection.Ticket) !void {
     };
 }
 
-fn expectReply(connection: *Connection, ticket: Connection.Ticket, expected: []const u8) !void {
+pub fn expectReply(connection: *Connection, ticket: Connection.Ticket, expected: []const u8) !void {
     var completion = try take(connection, ticket);
     try testing.expect(completion == .reply);
     defer completion.reply.deinit();
@@ -142,6 +142,18 @@ test "MCP stdio multiplexes calls and subscription notifications by their wire I
     try expectReply(connection, first, "{\"first\":true}");
     try expectLoss(connection, subscription, .possibly_sent, .server_cancelled);
     try testing.expect(!connection.hasTickets());
+}
+
+test "a tool change with an error retires the stdio connection" {
+    const connection = try begin(probe_script ++
+        \\IFS= read -r listen || exit 13
+        \\printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/tools/list_changed","error":{"code":-1,"message":"failed"},"params":{"_meta":{"io.modelcontextprotocol/subscriptionId":2}}}'
+    , null, 1);
+    defer connection.deinit();
+    try ready(connection);
+    const subscription = try connection.queue(.subscribe_tools);
+    try expectLoss(connection, subscription, .possibly_sent, .invalid_frame);
+    try testing.expectEqualDeep(Connection.State{ .closed = .invalid_frame }, connection.state());
 }
 
 fn waitReaped(connection: *Connection, now_ms: u64) !void {

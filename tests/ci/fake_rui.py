@@ -1,5 +1,10 @@
 from pathlib import Path
+import re
 import sqlite3
+
+
+SCHEMA = Path(__file__).resolve().parents[2] / "src/store/schema.zig"
+APPLICATION_ID = int(re.search(r"pub const application_id: u32 = (0x[0-9a-f]+);", SCHEMA.read_text())[1], 0)
 
 
 def script(version_line, wire, answer):
@@ -18,10 +23,10 @@ case "$*" in
     --installation-path|--installation-path-state)
         [ -z "${{TEST_PATH_FAULT-}}" ] || exit 1
         exec "$RUI_TEST_PUBLISH_HELPER" "$@" ;;
-    --installation-facts)
+    --installation-facts|--installation-facts" "*)
         [ -z "${{TEST_UNKNOWN_FACTS-}}" ] || exit 1
         if [ -n "${{TEST_FACTS-}}" ]; then printf '%s\\n' "$TEST_FACTS"; exit 0; fi
-        printf '{{"schema_version":{wire},"minimum_schema_version":%s}}\\n' "${{TEST_MINIMUM_SCHEMA-{wire}}}" ;;
+        exec "$RUI_TEST_PUBLISH_HELPER" "$@" ;;
     --version) echo '{version_line}' ;;
     "defaults inspect")
         [ -z "${{TEST_REPORT_FAULT-}}" ] || exit 1
@@ -38,12 +43,13 @@ esac
 '''
 
 
-def saved_work(home, schema, *, unwritten=False):
+def saved_work(home, schema, *, application_id=APPLICATION_ID, unwritten=False):
     path = Path(home) / ".local/share/rui/store/rui.sqlite3"
     path.parent.mkdir(parents=True, exist_ok=True)
     database = sqlite3.connect(path)
     if unwritten:
         database.execute("PRAGMA journal_mode=WAL")
+    database.execute(f"PRAGMA application_id={application_id}")
     database.execute(f"PRAGMA user_version={schema}")
     database.commit()
     if unwritten:

@@ -258,16 +258,6 @@ def held_scenario(name, metric, open_host):
     return Scenario(name, metric, read)
 
 
-@contextlib.contextmanager
-def restored_process_state():
-    argv, affinity = sys.argv, os.sched_getaffinity(0)
-    try:
-        yield
-    finally:
-        sys.argv = argv
-        os.sched_setaffinity(0, affinity)
-
-
 def mixed(binary, root, index):
     shortfall = fixture_shortfall(raise_descriptor_limit())
     if shortfall:
@@ -340,8 +330,7 @@ def measure(binary: Path) -> Readings:
         (root / "openai.key").chmod(0o600)
         for index, scenario in enumerate(SCENARIOS):
             try:
-                with restored_process_state():
-                    rows[scenario.name] = scenario.read(binary, root, index)
+                rows[scenario.name] = scenario.read(binary, root, index)
             except (Exception, SystemExit) as error:
                 rows[scenario.name] = reason(error)
         ramps = ramp_runs(binary, root)

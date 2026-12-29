@@ -450,7 +450,6 @@ test "a negative id, the only one in its table, does not stop the Store opening"
     try testingStore(&storage, &tmp, std.testing.io);
     const session = try store_testing.configureTestSession(&storage, "negative-ids");
     try store_testing.handDelete(&storage, "INSERT INTO birth_reservation(sender_ref,sender_birth,target_ref,birth_id,command_key,input_digest,source,request_id) VALUES(?1,1,'v948er',-1,'negative-child',?2,'attached_agent',700)", .{ session.slice(), store_testing.Blob{ .bytes = &@as([32]u8, @splat(0)) } });
-    try store_testing.handDelete(&storage, "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,source_id,position) VALUES(-1,?1,'zzzzzz','ending',1,1)", .{session.slice()});
     try storage.close();
     try testingStore(&storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;

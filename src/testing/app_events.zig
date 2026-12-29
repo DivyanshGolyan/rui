@@ -45,13 +45,30 @@ pub fn send(ctx: *vxfw.EventContext, bytes: []const u8, root: vxfw.Widget, focus
     var events: Events = .init(bytes);
     while (!ctx.quit) {
         const event = events.next() orelse return;
-        ctx.consume_event = false;
-        ctx.phase = .capturing;
-        try root.captureEvent(ctx, event);
-        if (ctx.consume_event) continue;
-        ctx.phase = .at_target;
-        try focused.handleEvent(ctx, event);
+        try deliver(ctx, event, root, focused);
     }
+}
+
+pub fn deliver(ctx: *vxfw.EventContext, event: vxfw.Event, root: vxfw.Widget, focused: vxfw.Widget) !void {
+    ctx.consume_event = false;
+    ctx.batch_paste = false;
+    if (event == .tick) {
+        ctx.phase = .at_target;
+        return root.handleEvent(ctx, event);
+    }
+    ctx.phase = .capturing;
+    try root.captureEvent(ctx, event);
+    if (ctx.consume_event) return;
+    const root_focused = root.eql(focused);
+    if (!root_focused) {
+        try focused.captureEvent(ctx, event);
+        if (ctx.consume_event) return;
+    }
+    ctx.phase = .at_target;
+    try focused.handleEvent(ctx, event);
+    if (ctx.consume_event or root_focused) return;
+    ctx.phase = .bubbling;
+    try root.handleEvent(ctx, event);
 }
 
 pub fn mouse(ctx: *vxfw.EventContext, frame: vxfw.Surface, report: vaxis.Mouse) !void {

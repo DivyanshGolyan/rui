@@ -27,14 +27,19 @@ pub const Scanner = struct {
     answers_len: usize = 0,
     stopping: bool = false,
 
-    pub fn ask(self: *Scanner, token: u32, check: bash.GroupCheck) bool {
+    pub fn ask(self: *Scanner, tokens: []const u32, checks: []const bash.GroupCheck) usize {
+        std.debug.assert(tokens.len == checks.len);
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        if (self.asked_len + self.scanning + self.answers_len == capacity) return false;
-        self.asked[self.asked_len] = .{ .token = token, .check = check };
-        self.asked_len += 1;
+        if (self.stopping) return 0;
+        const count = @min(checks.len, capacity - self.asked_len - self.scanning - self.answers_len);
+        if (count == 0) return 0;
+        for (self.asked[self.asked_len..][0..count], tokens[0..count], checks[0..count]) |*asked, token, check| {
+            asked.* = .{ .token = token, .check = check };
+        }
+        self.asked_len += count;
         self.condition.signal(self.io);
-        return true;
+        return count;
     }
 
     pub fn take(self: *Scanner, into: *[capacity]Answer) []Answer {
@@ -92,7 +97,7 @@ pub const Scanner = struct {
     }
 };
 
-test "a scanner answers a lone exited leader as alone and a group with a live member as not" {
+test "Bash scanner answers one batch with each exact group and token" {
     const Process = struct {
         extern "c" fn pause() c_int;
         extern "c" fn setpgid(pid: c_int, pgid: c_int) c_int;
@@ -148,25 +153,25 @@ test "a scanner answers a lone exited leader as alone and a group with a live me
     var scanner: Scanner = .{ .io = std.testing.io, .wake = event.sender() };
     const thread = try std.Thread.spawn(.{}, Scanner.run, .{&scanner});
     defer scanner.stop(thread);
-    try std.testing.expect(scanner.ask(7, .{ .pgid = lone, .leader = lone }));
-    try std.testing.expect(scanner.ask(9, .{ .pgid = held, .leader = held }));
+    const tokens = [_]u32{ 7, 9 };
+    const checks = [_]bash.GroupCheck{ .{ .pgid = lone, .leader = lone }, .{ .pgid = held, .leader = held } };
+    try std.testing.expectEqual(tokens.len, scanner.ask(&tokens, &checks));
 
+    var wait = event.waitUntil(DispatchWake.afterMs(10_000));
+    try std.testing.expect(try wait.poll());
     var into: [capacity]Answer = undefined;
-    var seen: [2]?bool = .{ null, null };
-    while (seen[0] == null or seen[1] == null) {
-        var wait = event.waitUntil(DispatchWake.afterMs(10_000));
-        try std.testing.expect(try wait.poll());
-        event.reset();
-        for (scanner.take(&into)) |answer| seen[@intFromBool(answer.token == 9)] = answer.alone;
+    const answers = scanner.take(&into);
+    try std.testing.expectEqual(tokens.len, answers.len);
+    for (answers, tokens, checks, [_]bool{ true, false }) |answer, token, check, alone| {
+        try std.testing.expectEqual(Answer{ .token = token, .check = check, .alone = alone }, answer);
     }
-    try std.testing.expectEqual(@as(?bool, true), seen[0]);
-    try std.testing.expectEqual(@as(?bool, false), seen[1]);
 }
 
-test "a full scanner refuses another check" {
+test "Bash scanner stops accepting checks after shutdown" {
     var event = try DispatchWake.init();
     defer event.deinit();
     var scanner: Scanner = .{ .io = std.testing.io, .wake = event.sender() };
-    for (0..capacity) |index| try std.testing.expect(scanner.ask(@intCast(index), .{ .pgid = 1, .leader = 1 }));
-    try std.testing.expect(!scanner.ask(capacity, .{ .pgid = 1, .leader = 1 }));
+    const thread = try std.Thread.spawn(.{}, Scanner.run, .{&scanner});
+    scanner.stop(thread);
+    try std.testing.expectEqual(0, scanner.ask(&.{7}, &.{.{ .pgid = 1, .leader = 1 }}));
 }

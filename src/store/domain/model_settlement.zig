@@ -462,6 +462,7 @@ pub const SettleFailure = struct {
     };
     pub const Result = void;
     pub const Ordinary = store_core.Ordinary.attempt_binding || error{FloorPreparationRequired};
+
     pub const Guards = store_core.Ordinary.attempt_binding;
     pub const Declined = error{};
 
@@ -471,6 +472,11 @@ pub const SettleFailure = struct {
     facts: attempt_facts.Result = undefined,
     content: FailureContent = .{ .diagnostic = null },
     reads: union { floor: *history_floor_domain.FloorSearch, context: context_changed.Result } = undefined,
+
+    pub fn needsFloor(result: anyerror!void) bool {
+        return if (result) |_| false else |err| err == error.FloorPreparationRequired;
+    }
+
     fn settling(t: *const SettleFailure) failure_settlement.Settling {
         return .of(t.input.disposition.*, t.refused_revision, t.input.binding.attempt_ordinal);
     }
@@ -788,7 +794,7 @@ fn SettleFacts(comptime offered: bool) type {
             "r.revision AS frozen_revision,coalesce(offered.detail,'{}') AS tool_detail," ++
             history_import.importOpenSql("s") ++ " AS importing," ++
             "coalesce(head.permission_mode,0) AS permission_mode,s.revision," ++
-            (if (offered) "head.workspace," ++
+            (if (offered) "s.workspace," ++
                 action_domain.messageCutoffSql("s.session_ref") ++ " AS message_cutoff," ++
                 rules.render(action_domain.turnStopped(rules.of("s.session_ref", .{}), rules.of("o.turn_id", .{}))) ++ " AS stopped," else "'' AS workspace,0 AS message_cutoff,0 AS stopped,") ++
             "coalesce((SELECT max(e.entry_ordinal) FROM conversation_entry e WHERE e.session_ref=o.session_ref),0) AS entry_base," ++
@@ -2648,7 +2654,7 @@ test "only the answer item carries the answer, as the empty content or its own t
 
 test "a failure close fills the context exactly when its turn ends with the context full" {
     var seen: std.enums.EnumSet(failure_class.Class) = .empty;
-    const codes = [_][]const u8{ "provider_policy", "provider_quota", "provider_plan", "provider_model_unavailable", "provider_sign_in_required", "provider_api_key_rejected", "ResourceExceeded", "provider_http_500", "provider_transport_permanent", "retry_exhausted", "cancelled", "local_failure" };
+    const codes = [_][]const u8{ "provider_policy", "provider_quota", "provider_plan", "provider_model_unavailable", "provider_sign_in_required", "provider_api_key_rejected", "ResourceExceeded", "provider_http_500", "provider_transport_permanent", "retry_exhausted", "cancelled", "malformed_provider_output", "unsupported_provider_output", "local_failure" };
     for (codes) |code| {
         seen.insert(failure_class.of(code));
         const close: failure_settlement.Close = .{ .failed = code };

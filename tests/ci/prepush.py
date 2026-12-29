@@ -6,10 +6,11 @@ committed diff against --base; deleted paths still select their owning checks.
 File tools and tests read the working tree; unstaged and untracked-only edits
 do not select checks. GitHub CI owns review-phase acceptance.
 
-Default and --quick run the same cheap feedback. Their one Zig build is
-`zig build deep-modules`, for an edit to an input of that lint, skipped without zig or
-a local copy of each pinned package; PR CI compiles the rest, so a red CI check they would re-run as a Zig build is skipped. --full is an opt-in diagnostic
-that adds the CI policy suite, the core-boundary and generation builds, development builds, cross-compilation, all-unit compilation and
+Default and --quick run the same cheap feedback. Their Zig builds are
+`zig build deep-modules`, for an edit to an input of that lint, and the core-boundary
+tests, for an edit to a file they check, each skipped without zig or a local copy of
+each pinned package; PR CI compiles the rest, so a red CI check they would re-run as a Zig build is skipped. --full is an opt-in diagnostic
+that adds the CI policy suite, the generation build, development builds, cross-compilation, all-unit compilation and
 reachable live MySQL checks. UID-global Upgrade stays hosted.
 Generation runs only for the emitter's input closure or generated wire inputs.
 The hook reuses a passing receipt for the same tree and merge base. A push whose
@@ -554,12 +555,12 @@ def missing_packages(environ):
             if not (local / digest).is_dir() and not (cache / "p" / f"{digest}.tar.gz").is_file()]
 
 
-def deep_modules_check(zig_path, missing):
+def zig_build_check(zig_path, missing, *arguments):
     if not zig_path:
         return Skipped("zig is not on PATH: PR CI runs it")
     if missing:
         return Skipped(f"no local copy of {', '.join(missing)} (`bash src/fetch_dependencies.sh` fetches): PR CI runs it")
-    return ["zig", "build", "deep-modules", "--summary", "line"]
+    return ["zig", "build", *arguments, "--summary", "line"]
 
 
 def harness_bench_check():
@@ -584,7 +585,7 @@ def checks(paths, available, base, mode="default", mysql=False, reach=None, whic
             "zig is not on PATH: PR CI runs it on build.zig, build, src and tests/ci/deep_modules")
     deep_modules = any(deep_modules_input(path) for path in paths)
     if deep_modules:
-        yield "deep-modules", deep_modules_check(zig_path, missing_packages(environ))
+        yield "deep-modules", zig_build_check(zig_path, missing_packages(environ), "deep-modules")
     if TRUSTED_MAIN in paths or any(inventory_path(path) for path in paths):
         yield "caller errors", [sys.executable, "-B", "tests/ci/caller_errors.py"]
     if any(path.endswith(".zig")
@@ -608,12 +609,13 @@ def checks(paths, available, base, mode="default", mysql=False, reach=None, whic
     if any(matches(path, SCRIPT_COLUMN_INPUTS) for path in paths):
         yield "script columns", [sys.executable, "-B", "tests/ci/script_columns.py"]
     generation = {"openapi.json", *GENERATED[1:], "clients/ts/scripts/generate-settings.mjs"}
-    if mode == "full" and any(path.startswith("src/") for path in paths):
+    if any(path.startswith("src/") for path in paths):
         graph = tree_graph()
-        generation |= graph.closure(graph.production, ["src/openapi_main.zig"])
-        if graph.cores.intersection(paths):
-            yield "core boundary", ["zig", "build", "-j1", "test-logic-only",
-                                    "-Dtest-filter=functional cores stay within the core boundary"]
+        if graph.boundary.intersection(paths):
+            yield "core boundary", zig_build_check(zig_path, missing_packages(environ), "-j1", "test-logic-only",
+                                                   "-Dtest-filter=within the core boundary")
+        if mode == "full":
+            generation |= graph.closure(graph.production, ["src/openapi_main.zig"])
     if mode == "full" and generation.intersection(paths):
         yield "generated files", [sys.executable, "-B", "tests/ci/prepush.py", "--regenerate"]
     euid = os.geteuid() if euid is None else euid

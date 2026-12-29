@@ -533,7 +533,7 @@ pub const Window = struct {
     refresh_checked: ?Checked = null,
     tools: Tools = .{},
     errors: std.AutoHashMapUnmanaged(Key, View.ErrorCopy) = .empty,
-    projected: std.AutoHashMapUnmanaged(Key, union(enum) { single, collapsed: StepRange, member }) = .empty,
+    projected: std.AutoHashMapUnmanaged(Key, union(enum) { step, collapsed: StepRange }) = .empty,
     open_ranges: std.ArrayList(StepRange) = .empty,
     reopen_above: ?StepRange = null,
     reopen_below: ?StepRange = null,
@@ -790,11 +790,13 @@ pub const Window = struct {
     }
 
     pub fn stepsAt(self: *const Window, key: Key) Steps {
-        return switch (self.projected.get(key) orelse return .ordinary) {
-            .single => .single,
-            .collapsed => |range| .{ .collapsed = range },
-            .member => .{ .member = self.open_ranges.items[self.openRangeIndex(key.item())] },
-        };
+        const projected = self.projected.get(key) orelse return .ordinary;
+        if (projected == .collapsed) return .{ .collapsed = projected.collapsed };
+        const index = self.openRangeIndex(key.item());
+        if (index == self.open_ranges.items.len) return .single;
+        const range = self.open_ranges.items[index];
+        if (key.item().order(.from(range.first)) == .lt) return .single;
+        return .{ .member = range };
     }
 
     fn through(self: *const Window, key: Key) Key {
@@ -837,9 +839,10 @@ pub const Window = struct {
     pub fn extendGroup(self: *Window, entry: Entry, backward: bool, anchor: *Feed) Error!Extension {
         const incoming = entry.steps.closed(entry.key, entry.at) orelse return .separate;
         if ((backward or self.count != 0) and self.reopenRange(incoming, backward)) return .expand;
-        if (self.count == 0 or entry.pieces != 1) return .separate;
+        if (self.count == 0) return .separate;
         const i = if (backward) 0 else self.count - 1;
         const edge = self.entries[i];
+        if (edge.key.item().order(entry.key.item()) == .eq) return .separate;
         const existing = self.stepsAt(edge.key);
         const old = if (existing == .member) existing.member else existing.closed(edge.key, edge.at) orelse return .separate;
         const combined = if (backward) Steps.join(incoming, old) else Steps.join(old, incoming);
@@ -847,7 +850,11 @@ pub const Window = struct {
             self.extendMembers(old, combined);
             return .expand;
         }
-        if (edge.pieces != 1) return .separate;
+        if (existing == .single and (edge.pieces > 1 or entry.pieces > 1)) {
+            try self.rememberGroup(combined);
+            self.revision +%= 1;
+            return .expand;
+        }
         const summary = Entry.summary(combined);
         try self.splice(i, 1, &.{summary});
         if (anchor.anchor == .at and anchor.anchor.at.key.order(edge.key) == .eq) anchor.apply(.{ .pin = .{ .key = summary.key } });
@@ -2382,9 +2389,8 @@ pub const Window = struct {
             const p = plan(entry.text);
             switch (entry.steps) {
                 .ordinary => {},
-                .single => self.projected.putAssumeCapacity(entry.key, .single),
+                .single, .member => self.projected.putAssumeCapacity(entry.key, .step),
                 .collapsed => |range| self.projected.putAssumeCapacity(entry.key, .{ .collapsed = range }),
-                .member => self.projected.putAssumeCapacity(entry.key, .member),
             }
             if (entry.key.piece == 0) if (entry.error_copy) |copy| self.errors.putAssumeCapacity(entry.key, copy);
             self.entries[first + i] = .{ .key = entry.key, .inserted = self.revision, .method = entry.text.method, .offset = offset, .length = p.length, .tight = entry.tight, .ended_turn = entry.ended_turn, .message_key = entry.message_key, .has_source = entry.has_source, .at = entry.at, .joins_group = entry.joins_group, .images = entry.images, .pieces = entry.pieces, .tail = p.tail };
@@ -4666,6 +4672,42 @@ test "feed_window both boundary items keep their group across piece eviction" {
         try window.prepend(&.{start});
         try testing.expectEqual(position == range.first.position, window.moreMembers(true) == null);
         if (position == range.first.position) try testing.expectEqual(range.count, window.roleOf(0).first.group.count);
+    }
+}
+
+test "feed_window a split tool stays visible and counts once when adjacent steps arrive from either side" {
+    for ([_]bool{ false, true }) |backward| {
+        var window: Window = .{};
+        defer window.deinit();
+        const first: Entry = .{ .key = .{ .position = 2, .ordinal = 1 }, .text = .{ .bytes = "first\n" }, .at = 11, .joins_group = true, .steps = .single };
+        const second: Entry = .{ .key = .{ .position = 4, .ordinal = 1 }, .text = .{ .bytes = "second\n" }, .at = 21, .joins_group = true, .steps = .single };
+        var head = if (backward) second else first;
+        head.pieces = 2;
+        var tail = head;
+        tail.key.piece = 1;
+        tail.text = .{ .bytes = "detail\nlast line\n" };
+        var anchor: Feed = .{};
+        try window.append(&.{head});
+        try testing.expectEqual(.separate, try window.extendGroup(tail, false, &anchor));
+        try window.append(&.{tail});
+        anchor.apply(.{ .pin = .{ .key = tail.key, .line = 1 } });
+        if (!backward) window.trim(1, 0);
+        const pin = anchor.anchor;
+        const adjacent = if (backward) first else second;
+        try testing.expectEqual(.separate, try window.extendGroup(testEntry(3, "message\n"), backward, &anchor));
+        try testing.expectEqual(.expand, try window.extendGroup(adjacent, backward, &anchor));
+        try testing.expectEqualDeep(pin, anchor.anchor);
+        const range = window.moreMembers(backward).?;
+        try testing.expectEqual(StepRange{ .first = first.key.address(), .last = second.key.address(), .first_at = 11, .last_at = 21, .count = 2 }, range);
+        try testing.expect(window.groupOpen(tail.key));
+        if (backward) try testing.expect(window.groupOpen(head.key));
+        try window.collapse(range, &anchor);
+        try testing.expectEqual(first.key, anchor.anchor.at.key);
+        const third: Entry = .{ .key = .{ .position = 6, .ordinal = 1 }, .text = .{ .bytes = "third\n" }, .at = 31, .joins_group = true, .steps = .single };
+        try testing.expectEqual(.joined, try window.extendGroup(third, false, &anchor));
+        try testing.expectEqual(1, window.count);
+        const heading = window.foldFor(0, .{ .width = 40, .method = .unicode }, .{});
+        try testing.expectEqualStrings("✓ 3 steps · 20s", std.mem.trimEnd(u8, heading.first.?.doc.text(), "\n"));
     }
 }
 

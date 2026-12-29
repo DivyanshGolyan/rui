@@ -68,13 +68,14 @@ pub const HandToServer = struct {
     }
     pub const begin: ?rounds.At = .facts;
     pub const Input = struct { binding: action.ActionAttemptBinding, handle: Handle };
-    pub const Result = void;
+    pub const Result = u64;
     pub const Ordinary = store_core.Ordinary.action_attempt || error{SupersededByControl};
     pub const Guards = Ordinary || error{ActionSelectionChanged};
     pub const Declined = error{};
 
     input: Input,
     facts: hand_facts.Result = undefined,
+    handed_at: u64 = undefined,
     receipt: content.Import = undefined,
     receipt_bytes: action_receipt.Bytes = undefined,
     text: []const u8 = &.{},
@@ -93,12 +94,15 @@ pub const HandToServer = struct {
         if (found.stopped) return error.SupersededByControl;
         const handle = t.input.handle;
         const task = stored_json.encode(Stored{ .v = stored_json.version, .server = handle.server, .id = handle.task_id, .ttl_ms = handle.ttl_ms, .poll_ms = handle.poll_interval_ms }, try r.declarationArena().create([max_stored_bytes]u8));
+        t.handed_at = try r.second();
         r.write(insert, .{ .action_id = binding.action_id, .task = task, .session = found.session });
         if (!found.background) _ = try action_control.background(r, .{ .action_id = binding.action_id, .operation_id = binding.parent_operation_id, .turn_id = binding.turn_id, .session = found.session }, &t.receipt, t.text);
         return .commit;
     }
 
-    pub fn committed(_: *const HandToServer) void {}
+    pub fn committed(t: *const HandToServer) Result {
+        return t.handed_at;
+    }
 };
 
 pub const Open = struct {

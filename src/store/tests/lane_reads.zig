@@ -103,6 +103,34 @@ fn startServerTask(storage: *Store, tmp: *std.testing.TmpDir, home: u8, comptime
     return (try storage.admitActionAttempt((try storage.nextCoreWork(capacity)).?.mcp, 1000, .{})).?.permit.binding;
 }
 
+test "only a handed-off MCP task keeps readable input after reopening clears senders" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            var input: action_domain.ActionExecutionInput = undefined;
+            const held, const local = blk: {
+                try openLanes(case, &storage, &tmp, &mcp_tool_set);
+                defer storage.close() catch unreachable;
+                const held = try startServerTask(&storage, &tmp, 0, "held");
+                const local = try startServerTask(&storage, &tmp, 0, "local");
+                _ = try storage.handActionToServer(held, .{ .server = "docs", .task_id = "task", .ttl_ms = null, .poll_interval_ms = null }, .{});
+                try storage.readActionExecutionInput(.mcp, held, &input);
+                try std.testing.expectEqual(32, input.sender_handle.slice().len);
+                break :blk .{ held, local };
+            };
+            try openLanes(case, &storage, &tmp, &mcp_tool_set);
+            defer storage.close() catch unreachable;
+            try storage.readActionExecutionInput(.mcp, held, &input);
+            try std.testing.expectEqualStrings("", input.sender_handle.slice());
+            try std.testing.expectEqualStrings("fetch_page", input.runner.mcp.name.slice());
+            try std.testing.expectEqualStrings("docs", input.runner.mcp.server.slice());
+            try std.testing.expectError(error.StaleActionAttemptBinding, storage.readActionExecutionInput(.mcp, local, &input));
+        }
+    }.run);
+}
+
 test "opening skips missing Session state when restoring server tasks" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
@@ -113,7 +141,7 @@ test "opening skips missing Session state when restoring server tasks" {
             const missing = try startServerTask(&storage, &tmp, 0, "missing");
             const healthy = try startServerTask(&storage, &tmp, 0, "healthy");
             for ([_]action_domain.ActionAttemptBinding{ missing, healthy }) |binding| {
-                try storage.handActionToServer(binding, .{ .server = "docs", .task_id = &binding.session, .ttl_ms = null, .poll_interval_ms = null }, .{});
+                _ = try storage.handActionToServer(binding, .{ .server = "docs", .task_id = &binding.session, .ttl_ms = null, .poll_interval_ms = null }, .{});
             }
             try store_testing.handDelete(&storage, "DELETE FROM session_state WHERE session_ref=?1", .{&missing.session});
             try storage.close();
@@ -182,7 +210,7 @@ test "readServerTasks returns a task handed on lane 1 inside an open group and a
             {
                 const deferral = storage.queue().groupForTesting();
                 defer deferral.end();
-                try storage.handActionToServer(held, handle, .{});
+                _ = try storage.handActionToServer(held, handle, .{});
                 try expectOneServerTask(&storage, held, "lane-read-task-1");
                 try storage.settle();
             }
@@ -452,12 +480,23 @@ test "concurrent client imports take separate ids, one per source, and share one
         }
 
         fn run(case: *store_testing.Case) !void {
-            if (case.engine != .mysql) return;
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;
             try openLanes(case, &storage, &tmp, &tool_defs.built_in_tool_set);
             defer storage.close() catch unreachable;
+            const host = storage.hostTools().set_id;
+            const names = [_][]const u8{ "read_file", "rename_file", "save_file", "touch_file", "write_file" };
+            var records: [names.len]tool_defs.Record = undefined;
+            var digests: [names.len][32]u8 = undefined;
+            for (&records, &digests, names) |*record, *digest, name| {
+                record.* = .{ .name = name, .owner = .imported };
+                digest.* = tool_defs.recordDigest(record);
+            }
+            const pair_set: tool_defs.HostToolSet = .{ .records = records[0..2], .digests = digests[0..2] };
+            const existing = try @import("../opening.zig").saveImportedToolSet(&storage, &pair_set);
+            try std.testing.expectEqual(host, storage.hostTools().set_id);
+
             const last: u8 = @intCast(storage.lanes().len - 1);
             var homed: [2][2]Session = undefined;
             for (&homed, [_][]const u8{ "apart", "shared" }) |*pair, prefix| for (pair, [_]u8{ 0, last }, 0..) |*session, home, index| {
@@ -494,13 +533,9 @@ test "concurrent client imports take separate ids, one per source, and share one
                 } else try std.testing.expect(second.begun.import_id != first.import_id);
             }
 
-            const record: tool_defs.Record = .{ .name = "read_file", .owner = .imported };
-            const sets = [_]tool_defs.HostToolSet{
-                .{ .records = &.{record}, .digests = &.{tool_defs.recordDigest(&record)} },
-                .{ .records = &.{}, .digests = &.{} },
-            };
-            for (&sets) |*offered| {
-                for (&requests) |*request| try request.importWrite(.import_tools, "", offered, .{});
+            for ([_]usize{ 1, 0, pair_set.records.len, names.len }) |count| {
+                const offered: tool_defs.HostToolSet = .{ .records = records[0..count], .digests = digests[0..count] };
+                for (&requests) |*request| try request.importWrite(.import_tools, "", &offered, .{});
                 var ids: [2]?u64 = @splat(null);
                 while (ids[0] == null or ids[1] == null) for (&requests, &ids) |*request, *id| {
                     if (id.* != null) continue;
@@ -513,7 +548,56 @@ test "concurrent client imports take separate ids, one per source, and share one
                     }
                 };
                 try std.testing.expectEqual(ids[0].?, ids[1].?);
+                if (count == pair_set.records.len) try std.testing.expectEqual(existing, ids[0].?);
+                try requests[0].importWrite(.import_tools, "", &offered, .{});
+                try std.testing.expectEqual(ids[0].?, (try finish(&requests[0], units)).import_tools);
+                try shared_fixtures.expectToolSetNames(&storage, ids[0].?, names[0..count]);
+                try std.testing.expectEqual(host, storage.hostTools().set_id);
+                try std.testing.expectEqual(host, try store_testing.queryU64(&storage, "SELECT host_tool_set_id FROM store WHERE slot=1", .{}));
             }
+        }
+    }.run);
+}
+
+test "a refused final MCP catalog write keeps the previous Host tool set" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try openLanes(case, &storage, &tmp, &tool_defs.built_in_tool_set);
+            defer storage.close() catch unreachable;
+            const host = storage.hostTools().set_id;
+            const sets = try store_testing.queryU64(&storage, "SELECT count(*) FROM tool_set", .{});
+            switch (case.engine) {
+                .sqlite => try store_testing.sqliteExec(storage.sqliteDatabase(), "CREATE TRIGGER refuse_catalog BEFORE UPDATE OF host_tool_set_id ON store BEGIN SELECT raise(ABORT,'catalog refused'); END", .{}),
+                .mysql => try @import("../mysql_testing.zig").rawExec(&storage, "CREATE TRIGGER refuse_catalog BEFORE UPDATE ON store FOR EACH ROW SIGNAL SQLSTATE '45000'"),
+            }
+            const Unit = @import("../lane_unit.zig").Unit;
+            var wake = try @import("../../DispatchWake.zig").init();
+            defer wake.deinit();
+            const unit = try std.testing.allocator.create(Unit);
+            defer std.testing.allocator.destroy(unit);
+            unit.init(storage.bind());
+            unit.attach(wake.sender());
+            defer {
+                unit.stop();
+                unit.detach();
+            }
+            var catalog = try Unit.Catalog.init(mcp_tool_set);
+            while (true) {
+                try std.testing.expect(try unit.submit(.{ .mcp_catalog = &catalog }));
+                unit.settleForTesting();
+                const done = unit.completion().mcp_catalog catch |err| {
+                    try std.testing.expectEqual(if (case.engine == .sqlite) error.ValueRefused else error.StatementFailed, err);
+                    break;
+                };
+                try std.testing.expect(!done);
+            }
+            try std.testing.expectEqual(host, storage.hostTools().set_id);
+            try std.testing.expectEqual(host, try store_testing.queryU64(&storage, "SELECT host_tool_set_id FROM store WHERE slot=1", .{}));
+            try std.testing.expectEqual(sets, try store_testing.queryU64(&storage, "SELECT count(*) FROM tool_set", .{}));
+            try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM tool_record WHERE name='fetch_page'", .{}));
         }
     }.run);
 }

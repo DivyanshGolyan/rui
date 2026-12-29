@@ -21,7 +21,9 @@ class OpenPrTest(unittest.TestCase):
         directory = self.enterContext(tempfile.TemporaryDirectory())
         self.enterContext(chdir(directory))
         git("init", "-q", "-b", branch)
-        git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-qm", "base")
+        git("config", "user.name", "Test")
+        git("config", "user.email", "test@example.invalid")
+        git("commit", "--allow-empty", "-qm", "base")
         git("update-ref", f"refs/remotes/origin/{branch}", "HEAD")
         return git("rev-parse", "HEAD")
 
@@ -413,7 +415,7 @@ class OpenPrTest(unittest.TestCase):
                             posted.append(dict(fields)["body"])
                         return []
 
-                    def land(repo, pull):
+                    def land(api, repo, pull):
                         landed.append(pull["number"])
                         if ready_error:
                             raise subprocess.CalledProcessError(1, "gh", stderr="not mergeable")
@@ -492,7 +494,7 @@ class OpenPrTest(unittest.TestCase):
                 args = argparse.Namespace(**{"head": second, "base": base, "reviewer": "Example", "findings": findings,
                                              "fixed": False, "answered": None, "no_race": False, "without": None,
                                              **fields})
-                return open_pr.post_review(api, "example/rui", pr, args, land=lambda repo, pull: "Ready.")
+                return open_pr.post_review(api, "example/rui", pr, args, land=lambda api, repo, pull: "Ready.")
 
             code, message = post()
             self.assertEqual(code, 0)
@@ -515,16 +517,18 @@ class OpenPrTest(unittest.TestCase):
         for draft, base, calls in ((False, "main", []), (True, "parent", ready)):
             with self.subTest(draft=draft, base=base):
                 ran = []
-                message = open_pr.land_clean("o/r", {"number": 9, "draft": draft, "base": {"ref": base}},
-                                             run=lambda *args: ran.append(args) or "", refuse=lambda pr, repo: None)
+                pr = {"number": 9, "draft": draft, "base": {"ref": base}, "body": GOAL}
+                message = open_pr.land_clean(lambda method, path: [], "o/r", pr, run=lambda *args: ran.append(args))
                 self.assertEqual(ran, calls)
                 self.assertIn("parent" if base != "main" else "current head", message)
-        ran = []
-        message = open_pr.land_clean("o/r", {"number": 9, "draft": True, "base": {"ref": "main"}},
-                                     run=lambda *args: ran.append(args) or "",
-                                     refuse=lambda pr, repo: "PR #9 would fail admission on its body: no Goal.")
-        self.assertEqual(ran, [])
+
+    def test_moving_a_file_out_of_src_still_requires_a_sketch_after_review(self):
+        self.pushed_checkout()
+        draft = {"number": 9, "draft": True, "base": {"ref": "parent"}, "body": GOAL}
+        files = [{"filename": "tests/helper.zig", "previous_filename": "src/helper.zig"}]
+        message = open_pr.land_clean(lambda method, path: files, "o/r", draft, run=self.fail)
         self.assertIn("would fail admission", message)
+        self.assertIn("nonempty fenced sketch", message)
 
     def test_ready_takes_the_proxys_rest_route_only_when_it_refuses_graphql(self):
         self.pushed_checkout()
@@ -559,13 +563,22 @@ class OpenPrTest(unittest.TestCase):
         self.assertIn("local changes", message)
 
     def test_ready_judges_the_body_against_the_prs_own_base(self):
-        asked = []
+        self.pushed_checkout()
+        Path("src").mkdir()
+        Path("src/helper.zig").write_text("pub fn helper() void {}\n")
+        git("add", "src/helper.zig")
+        git("commit", "-qm", "add helper")
+        git("update-ref", "refs/remotes/origin/parent", "HEAD")
+        Path("tests").mkdir()
+        git("mv", "src/helper.zig", "tests/helper.zig")
+        git("commit", "-qm", "move helper")
+        git("update-ref", "refs/remotes/origin/main", "HEAD")
         pr = {"number": 9, "base": {"ref": "parent"}, "body": "no goal here"}
-        reason = open_pr.body_refusal(pr, "example/rui", changes=lambda base: asked.append(base) or (["docs/a.md"], []))
-        self.assertEqual(asked, ["origin/parent"])
-        self.assertIn("PR #9 would fail admission on its body", reason)
-        pr["body"] = "No issue: a docs-only change for the test"
-        self.assertIsNone(open_pr.body_refusal(pr, "example/rui", changes=lambda base: (["docs/a.md"], [])))
+        self.assertIn("PR #9 would fail admission on its body", open_pr.body_refusal(pr, "example/rui"))
+        pr["body"] = GOAL
+        self.assertIn("nonempty fenced sketch", open_pr.body_refusal(pr, "example/rui"))
+        pr["base"]["ref"] = "main"
+        self.assertIsNone(open_pr.body_refusal(pr, "example/rui"))
 
     def test_a_ui_pr_turns_ready_only_when_it_names_its_screens(self):
         body = "No issue: fix main's red tests after the watch tool arrived\n\n## Summary\n\n```\nx\n```\n"
@@ -578,7 +591,7 @@ class OpenPrTest(unittest.TestCase):
 
     def test_open_refuses_a_branch_that_has_moved_past_the_pushed_commit(self):
         self.pushed_checkout()
-        git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-qm", "next")
+        git("commit", "--allow-empty", "-qm", "next")
         self.assertIn("Push the branch first", open_pr.open_refusal("fix-x", git("rev-parse", "HEAD")))
 
     def test_ready_only_after_the_last_planned_push(self):

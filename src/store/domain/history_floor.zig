@@ -288,8 +288,14 @@ pub const Preparation = struct {
         self.* = .{ .search = .{ .operation = operation } };
     }
 
-    pub fn completedFloor(self: *const Preparation) *const Prepared {
-        return &self.prepared.?;
+    pub fn restart(self: *Preparation) void {
+        const operation = self.search.operation;
+        self.deinit();
+        self.init(operation);
+    }
+
+    pub fn completedFloor(self: *const Preparation) ?*const Prepared {
+        return if (self.prepared) |*prepared| prepared else null;
     }
 
     pub fn deinit(self: *Preparation) void {

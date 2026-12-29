@@ -193,6 +193,23 @@ pub fn view(self: *const Self) View {
     };
 }
 
+pub fn checkingExit(self: *const Self, now: Timestamp) bool {
+    return self.process == .grace and groupCheck(self.process) != .none and !deadline.reached(now, self.process.grace.kill_at);
+}
+
+test "only the outstanding exit check inside grace defers a receipt for an unconfirmed group" {
+    const now = std.Io.Timestamp.fromNanoseconds(0).withClock(.awake);
+    var command = start(now, 60_000);
+    try std.testing.expect(!command.checkingExit(now));
+    _ = command.apply(.{ .leader = .{ .term = .{ .exited = 0 }, .at = now, .check_group = true } });
+    try std.testing.expect(command.checkingExit(now));
+    _ = command.apply(.group_check_asked);
+    try std.testing.expect(command.checkingExit(now));
+    try std.testing.expect(!command.checkingExit(deadline.after(now, termination_grace_ms)));
+    _ = command.apply(.{ .group_checked = .{ .alone = false, .at = now } });
+    try std.testing.expect(!command.checkingExit(now));
+}
+
 pub fn cutoff(self: *const Self, now: Timestamp) ?Cutoff {
     const expired = switch (self.process) {
         .reaping => |value| groupCheck(self.process) == .none and deadline.reached(now, value.cleanup_deadline),

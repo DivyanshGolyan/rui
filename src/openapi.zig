@@ -703,35 +703,21 @@ const ToolNames = struct {
 
 fn observationSchema(d: *Document) anyerror!Value {
     const o = protocol.command_observation_reply;
-    var kinds: [std.meta.tags(protocol.CommandKind).len + 3]Value = undefined;
+    var kinds: [std.meta.tags(protocol.CommandKind).len + 2]Value = undefined;
     kinds[0] = try d.shapeSchema(o.absent);
-    kinds[kinds.len - 2] = try d.shapeSchema(tuple(o.statusHead(.configure, .accepted)) ++ o.revision_with_choice ++ o.tail);
     kinds[kinds.len - 1] = try d.shapeSchema(o.not_modified);
     inline for (comptime std.meta.tags(protocol.CommandKind), 1..) |kind, index| {
-        if (comptime kind == .message) {
-            const observation = command_spec.spec(kind).Observation;
-            const accepted = observation.accepted(protocol).values;
-            const rejected = observation.rejected(protocol).values;
-            var variants: [accepted.len + rejected.len]Value = undefined;
-            inline for (accepted, 0..) |body, at| {
-                variants[at] = try d.shapeSchema(tuple(o.statusHead(kind, .accepted)) ++ body ++ o.tail);
-            }
-            inline for (rejected, accepted.len..) |body, at| {
-                variants[at] = try d.shapeSchema(tuple(o.statusHead(kind, .rejected)) ++ o.code ++ body ++ o.tail);
-            }
-            kinds[index] = try d.anyOf(&variants);
-            continue;
+        const observation = command_spec.spec(kind).Observation;
+        const accepted = observation.accepted(protocol).values;
+        const rejected = observation.rejected(protocol).values;
+        var variants: [accepted.len + rejected.len]Value = undefined;
+        inline for (accepted, 0..) |body, at| {
+            variants[at] = try d.shapeSchema(tuple(o.statusHead(kind, .accepted)) ++ body ++ o.tail);
         }
-        const bodies = if (comptime kind == .configure)
-            .{ .{}, o.revision }
-        else
-            command_spec.spec(kind).Observation.shapes(protocol).values;
-        var variants: [2 * bodies.len]Value = undefined;
-        inline for (bodies, 0..) |body, at| {
-            variants[2 * at] = try d.shapeSchema(tuple(o.head(kind)) ++ body ++ o.tail);
-            variants[2 * at + 1] = try d.shapeSchema(tuple(o.head(kind)) ++ o.code ++ body ++ o.tail);
+        inline for (rejected, accepted.len..) |body, at| {
+            variants[at] = try d.shapeSchema(tuple(o.statusHead(kind, .rejected)) ++ o.code ++ body ++ o.tail);
         }
-        kinds[index] = try d.merge(&variants);
+        kinds[index] = try d.anyOf(&variants);
     }
     return d.anyOf(&kinds);
 }
@@ -843,33 +829,6 @@ pub const Document = struct {
         }
         if (distinct.items.len == 1) return distinct.items[0];
         return d.object(.{ .anyOf = try d.array(distinct.items) });
-    }
-
-    fn merge(d: *Document, variants: []const Value) !Value {
-        var properties: ObjectMap = .empty;
-        var alternatives: std.StringArrayHashMapUnmanaged(std.ArrayList(Value)) = .empty;
-        var counts: std.StringArrayHashMapUnmanaged(usize) = .empty;
-        for (variants) |each| {
-            const props = each.object.get("properties").?.object;
-            for (props.keys(), props.values()) |name, schema| {
-                const slot = try alternatives.getOrPut(d.arena, name);
-                if (!slot.found_existing) slot.value_ptr.* = .empty;
-                try slot.value_ptr.append(d.arena, schema);
-                const count = try counts.getOrPut(d.arena, name);
-                count.value_ptr.* = if (count.found_existing) count.value_ptr.* + 1 else 1;
-            }
-        }
-        var required: std.json.Array = .init(d.arena);
-        for (alternatives.keys(), alternatives.values()) |name, schemas| {
-            try properties.put(d.arena, name, try d.anyOf(schemas.items));
-            if (counts.get(name).? == variants.len) try required.append(.{ .string = name });
-        }
-        return d.object(.{
-            .type = Value{ .string = "object" },
-            .properties = Value{ .object = properties },
-            .required = Value{ .array = required },
-            .additionalProperties = Value{ .bool = false },
-        });
     }
 
     fn typeRef(d: *Document, comptime T: type) !Value {
@@ -1671,12 +1630,7 @@ pub fn renderTurnEndings(gpa: std.mem.Allocator) ![]u8 {
     for (std.meta.tags(@import("output_rejection.zig").Reason)) |reason| {
         try out.writer.print("\t\"{s}\",\n", .{@tagName(reason)});
     }
-    try out.writer.writeAll("] as const;\n\nexport const DECODER_CAUSES = {\n");
-    const rejection = @import("output_rejection.zig");
-    for (std.meta.tags(rejection.Reason)) |reason| {
-        try out.writer.print("\t\"{s}\": \"{s}\",\n", .{ @tagName(reason), @tagName(rejection.classify(reason).cause.provider) });
-    }
-    try out.writer.writeAll("} as const;\n");
+    try out.writer.writeAll("] as const;\n");
     return out.toOwnedSlice();
 }
 
@@ -2622,6 +2576,44 @@ fn rejectWorkState(document: *Document, schema: Value, state: Value) !void {
     errdefer std.debug.print("unexpected work state: {s}\n", .{text});
     try std.testing.expect(std.meta.isError(std.json.parseFromSliceLeaky(protocol_reply.JsonWorkState, document.arena, text, .{})));
     try std.testing.expect(!conforms(document.schemas, schema, state));
+}
+
+test "Command observation schema and decoder require the payload for each outcome" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var document: Document = .init(arena.allocator());
+    _ = try document.build();
+    const schema = document.schemas.get("ObserveCommandReply").?;
+    const examples = protocol_reply.testing_observations;
+    inline for (examples.cases) |case| {
+        const head = examples.prefix ++ "\"kind\":\"" ++ case[0] ++ "\",\"status\":";
+        try checkObservation(&document, schema, head ++ "\"accepted\"" ++ case[1] ++ "}}", true);
+        try checkObservation(&document, schema, head ++ "\"rejected\",\"code\":\"unknown_session\"" ++ case[2] ++ "}}", true);
+        try checkObservation(&document, schema, head ++ "\"accepted\"}}", false);
+        try checkObservation(&document, schema, head ++ "\"rejected\"" ++ case[2] ++ "}}", false);
+        if (case[2].len != 0) try checkObservation(&document, schema, head ++ "\"rejected\",\"code\":\"unknown_session\"}}", false);
+        try checkObservation(&document, schema, head ++ "\"absent\"}}", false);
+    }
+    const pin = examples.prefix ++ "\"kind\":\"session_pin\",\"status\":";
+    inline for (.{ "7", "null", "\"false\"" }) |value| {
+        try checkObservation(&document, schema, pin ++ "\"accepted\",\"pinned\":" ++ value ++ "}}", false);
+    }
+    try checkObservation(&document, schema, pin ++ "\"rejected\",\"code\":\"unknown_session\",\"pinned\":false}}", false);
+    try checkObservation(&document, schema, pin ++ "\"accepted\",\"code\":\"skills_reloaded\",\"pinned\":false}}", false);
+    try checkObservation(&document, schema, examples.prefix ++ "\"kind\":\"action_stop\",\"status\":\"accepted\",\"action_target\":{\"action\":\"29\"}}}", false);
+    const reload = examples.prefix ++ "\"kind\":\"configure\",\"status\":\"accepted\",\"code\":\"skills_reloaded\",\"revision\":\"3\",\"created\":";
+    try checkObservation(&document, schema, reload ++ "false}}", true);
+    try checkObservation(&document, schema, reload ++ "true}}", false);
+}
+
+fn checkObservation(document: *Document, schema: Value, text: []const u8, valid: bool) !void {
+    errdefer std.debug.print("command observation: {s}\n", .{text});
+    const parsed = protocol_reply.CommandObservation.parse(.{ .status = 200, .body = text }, "k");
+    if (valid) {
+        _ = try parsed;
+    } else try std.testing.expectError(error.InvalidObservation, parsed);
+    const json = try std.json.parseFromSliceLeaky(Value, document.arena, text, .{});
+    try std.testing.expectEqual(valid, conforms(document.schemas, schema, json));
 }
 
 test "Message observation schema requires Host state and bounds recovery" {

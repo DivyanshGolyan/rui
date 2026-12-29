@@ -25,6 +25,17 @@ pub const Reason = blk: {
 
 pub const Failure = struct { code: []const u8, cause: @import("diagnostic.zig").Cause };
 
+pub fn failure(comptime output: @import("failure_class.zig").Output) Failure {
+    return .{
+        .code = @tagName(output),
+        .cause = switch (comptime output.class()) {
+            .malformed_output => .{ .provider = .malformed_output },
+            .unsupported_output => .{ .provider = .unsupported_output },
+            else => unreachable,
+        },
+    };
+}
+
 pub fn classify(reason: Reason) Failure {
     return switch (reason) {
         .UnsupportedProviderOutput,
@@ -42,9 +53,9 @@ pub fn classify(reason: Reason) Failure {
         .UnsupportedContentBlock,
         .UnsupportedResponseStatus,
         .UnsupportedEventType,
-        => .{ .code = "unsupported_provider_output", .cause = .{ .provider = .unsupported_output } },
-        .UnsupportedOutputSchema => .{ .code = "unsupported_output_schema", .cause = .{ .provider = .unsupported_output } },
-        else => .{ .code = "malformed_provider_output", .cause = .{ .provider = .malformed_output } },
+        => failure(.unsupported_provider_output),
+        .UnsupportedOutputSchema => failure(.unsupported_output_schema),
+        else => failure(.malformed_provider_output),
     };
 }
 

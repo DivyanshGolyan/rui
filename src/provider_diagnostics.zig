@@ -11,6 +11,16 @@ pub fn transport(cause: http.Cause) diagnostic.Cause {
     } };
 }
 
+pub fn policyCause(cause: http.Cause) policy.Cause {
+    return switch (cause) {
+        inline else => |tag| @field(policy.Cause, @tagName(tag)),
+    };
+}
+
+comptime {
+    for (@import("std").meta.fieldNames(policy.Cause)) |name| _ = @field(http.Cause, name);
+}
+
 pub fn answered(status: u16) diagnostic.Fact {
     if (status < 100 or status > 599) return .{ .effect = .answered };
     return .{ .cause = .{ .http = status }, .effect = .answered };

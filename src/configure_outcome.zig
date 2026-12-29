@@ -85,11 +85,9 @@ pub const Answer = mutation_answer.Error!mutation_answer.Answer;
 
 pub fn of(original: Original, answer: Answer) Outcome {
     const settled = answer catch return .{ .unconfirmed = original };
-    return switch (settled.result) {
-        .accepted => |admission| .{ .accepted = if (admission.configure.choice) |choice| .{ .store = original.store, .choice = choice } else null },
-        .rejected => .rejected,
-        .conflict => .{ .unconfirmed = original },
-    };
+    const receipt = settled.acceptedReceipt() orelse return .rejected;
+    const choice = receipt.configure.choice orelse return .{ .accepted = null };
+    return .{ .accepted = .{ .store = original.store, .choice = choice } };
 }
 
 pub fn verdict(admission: ?bool) []const u8 {
@@ -236,7 +234,7 @@ test "a configure reply settles its outcome" {
         .{ .answer = configured.accepted(choice), .outcome = .accepted_choice },
         .{ .answer = configured.accepted(null), .outcome = .accepted_plain },
         .{ .answer = configured.answer(.{ .rejected = try .from("model_unavailable") }), .outcome = .rejected },
-        .{ .answer = configured.answer(.conflict), .outcome = .unconfirmed },
+        .{ .answer = configured.answer(.conflict), .outcome = .rejected },
         .{ .answer = error.CanonicalStoreFailure, .outcome = .unconfirmed },
         .{ .answer = error.HostInvocationFailed, .outcome = .unconfirmed },
         .{ .answer = error.InvalidResponse, .outcome = .unconfirmed },

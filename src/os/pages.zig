@@ -17,10 +17,22 @@ pub fn mapZeroed(comptime T: type, count: usize) ![]T {
 }
 
 pub threadlocal var maps_for_testing: usize = 0;
+pub threadlocal var unmap_for_testing: ?struct {
+    address: usize,
+    len: usize,
+    calls: union(enum) { none, once, repeated } = .none,
+} = null;
 
 pub fn unmapZeroed(items: anytype) void {
     if (items.len == 0) return;
-    std.posix.munmap(@alignCast(std.mem.sliceAsBytes(items)));
+    const bytes: []const u8 = std.mem.sliceAsBytes(items);
+    const done = std.posix.munmap(@alignCast(bytes));
+    if (@import("builtin").is_test) {
+        if (unmap_for_testing) |*watch| {
+            if (watch.address != @intFromPtr(bytes.ptr) or watch.len != bytes.len) return;
+            watch.calls = if (watch.calls == .none) .{ .once = done } else .repeated;
+        }
+    }
 }
 
 pub fn Mapped(comptime T: type) type {

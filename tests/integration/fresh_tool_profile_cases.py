@@ -432,9 +432,7 @@ class ChildReplies(dict):
         if text == "restricted parent":
             self.parent_requests += 1
             if self.parent_requests == 1:
-                model = self.model
-                spec = {"model": model, "connection": self.connection, "effort": start_effort(model),
-                        "compactAt": compaction_trigger("codex", model), "permissionMode": "ask"}
+                spec = {"model": self.model, "connection": self.connection, "permissionMode": "ask"}
                 calls = []
                 for name, tools in (("narrowed child", ["skill"]), ("forbidden child", ["bash"])):
                     arguments = {"task": name, "attached": True, "spec": {**spec, "tools": tools}}
@@ -461,7 +459,16 @@ def attached_child(world, engine):
         saved = profile(w, child, ["skill"], ["skill"], "ask")
         parent_saved = w.inspect(parent)["session"]
         assert saved["workspace"] == parent_saved["workspace"] and saved["connection"] == parent_saved["connection"], saved
-        first_request(w, child, ["skill"])
+        first = first_request(w, child, ["skill"])
+        assert first["model"] == saved["model"] == replies.model, first
+        assert first["reasoning"] == {"effort": start_effort(replies.model)}, first
+        assert saved["compaction_trigger"] == str(compaction_trigger(replies.connection, replies.model)), saved
+        plan_model = "gpt-6.1-sol"
+        w.run("session", "configure", "--session", child, "--model", plan_model)
+        switched = profile(w, child, ["skill"], ["skill"], "ask")
+        assert switched["model"] == plan_model, switched
+        assert switched["compaction_trigger"] == str(compaction_trigger(replies.connection, plan_model)), switched
+        assert switched["compaction_trigger"] != saved["compaction_trigger"], switched
         requests = requests_for(w, parent)
         assert all(declarations(request) == {"skill", "start_agent"} for request in requests), requests
         outputs = {item["call_id"]: item["output"] for request in requests for item in request["input"]

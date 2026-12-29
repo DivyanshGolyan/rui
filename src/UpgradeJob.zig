@@ -217,6 +217,11 @@ pub fn hasWindowGuidance(self: *const Self) bool {
     return upgrade_run.windowGuidance(self.facts(), self.cleanup.any(), if (self.checked) |checked| checked.path.state == .selected else true);
 }
 
+pub fn leavesHost(self: *const Self) bool {
+    const result = &(self.result orelse return false);
+    return result.hosts.summary(result.store).leavesOwn();
+}
+
 fn writeReport(self: *const Self, writer: *std.Io.Writer) !void {
     std.debug.assert(!self.life.started() or self.life.finished());
     if (self.checked) |*checked| try upgrade.writeCheck(writer, checked);
@@ -659,7 +664,7 @@ test "relaunch uses only an installed receipt selection and keeps every guidance
     }
 }
 
-test "window guidance ignores only other Store warnings after selected Host readiness" {
+test "window guidance ignores only other Store warnings after selected Host readiness, and only its own Host holds the window" {
     const Installation = @import("Installation.zig");
     const host_report = @import("host_restart_report.zig");
     const HostLifecycle = @import("HostLifecycle.zig");
@@ -703,6 +708,7 @@ test "window guidance ignores only other Store warnings after selected Host read
             .local_or_unknown => true,
         };
         try std.testing.expectEqual(expect_guidance, job.hasWindowGuidance());
+        try std.testing.expectEqual(row.guidance, job.leavesHost());
     };
 }
 
@@ -713,9 +719,8 @@ test "a failed release check never offers a relaunch" {
     try std.testing.expectEqualDeep(upgrade_status.Ended{ .failed = .download }, job.ending());
 }
 
-test "a failed release check keeps its diagnostic without blocking a later clean relaunch" {
+test "an earlier failed run keeps its diagnostic without holding a later clean relaunch" {
     const gpa = std.testing.allocator;
-    const session_upgrade = @import("session_upgrade.zig");
     for ([_]Operation{ .check, .install }) |operation| for ([_]bool{ false, true }) |cleanup| for ([_]bool{ false, true }) |prior| {
         var kept: @import("upgrade_kept.zig") = .{ .guidance = prior };
         defer kept.deinit(gpa);
@@ -739,7 +744,8 @@ test "a failed release check keeps its diagnostic without blocking a later clean
         endForTest(&retry);
         try kept.keep(gpa, &retry, .unicode);
         try std.testing.expectEqualStrings("/synthetic/installed", kept.build.?);
-        try std.testing.expectEqual(operation == .check and !cleanup and !prior, session_upgrade.relaunch(retry.outcome, kept.guidance));
+        try std.testing.expectEqual(operation == .install or cleanup or prior, kept.guidance);
+        try std.testing.expect(!kept.leaves_host);
     };
 }
 

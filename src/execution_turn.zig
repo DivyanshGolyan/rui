@@ -55,7 +55,7 @@ test "a sweep for abandoned attempts repeats at once until it finds none, then o
 }
 
 pub const HomeTurns = struct {
-    pub const Class = enum { client, completion, preparation, recovery, survey, message_read, continuation_read, admission, core, mcp, task_discovery, relist, local, catalog, promotion, expiry, cutoff };
+    pub const Class = enum { client, completion, failure_floor, preparation, recovery, survey, message_read, continuation_read, admission, core, mcp, task_discovery, relist, local, catalog, promotion, expiry, cutoff };
     const classes = std.enums.values(Class);
     first: usize = 0,
     preference: [4]Kind = initial_preference,

@@ -34,7 +34,7 @@ pub fn loginKeeps(saved: *const Values, publication: Publication) ?Published {
 
 pub fn publish(saved: *const Values, applied: Values, edit: Edit, publication: Publication) Plan {
     var values = applied;
-    const changes_defaults = document.changesChatDefaults(edit);
+    const changes_defaults = edit.changesChatDefaults();
     switch (publication) {
         .edit => if (changes_defaults) {
             values.defaults_revision +%= 1;

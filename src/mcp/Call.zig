@@ -82,7 +82,15 @@ pub fn answerPrefix(self: *const Call) reply.Answer {
 }
 
 pub fn advance(self: *Call) Error!?reply.Answer {
-    return switch (try self.current.advance()) {
+    return self.answerOf(try self.current.advance());
+}
+
+pub fn takeReceived(self: *Call) Error!?reply.Answer {
+    return self.answerOf(try self.current.takeReceived());
+}
+
+fn answerOf(self: *const Call, outcome: Request.Outcome) ?reply.Answer {
+    return switch (outcome) {
         .waiting => null,
         .interrupted => |answer| answer,
         .failed, .answered => self.current.answerEvidence(.complete),

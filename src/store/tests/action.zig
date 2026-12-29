@@ -340,7 +340,7 @@ test "an attempted Action skips earlier stops and reports the earliest selecting
                 if (count == 1) first = units;
                 errdefer std.debug.print("{d} stops used {d} reads, first used {d}\n", .{ count, units, first });
                 try std.testing.expect(units > 0 and units <= first + 16);
-                try store_testing.exec(&storage, "INSERT INTO action_stop(stop_key,source_action_id,target_action_id) VALUES('direct',?1,?2)", .{ fixed.action_id, action.action_id });
+                try store_testing.exec(&storage, "INSERT INTO action_stop(source_action_id,target_action_id) VALUES(?1,?2)", .{ fixed.action_id, action.action_id });
                 var direct: store_testing.ReadWork = .{};
                 try direct.begin(case, &storage);
                 defer direct.cancel();
@@ -348,7 +348,7 @@ test "an attempted Action skips earlier stops and reports the earliest selecting
                 const direct_units = try direct.finish();
                 if (count == 1) first_direct = direct_units;
                 try std.testing.expect(direct_units > 0 and direct_units <= first_direct + 16);
-                try store_testing.exec(&storage, "DELETE FROM action_stop WHERE stop_key='direct'", .{});
+                try store_testing.exec(&storage, "DELETE FROM action_stop WHERE source_action_id=?1", .{fixed.action_id});
                 for ([_][]const u8{ "turn", "cutoff" }, 0..) |earliest, order| {
                     const turn_first = order == 0;
                     try store_testing.exec(&storage, select, .{ "turn", @as(u64, if (turn_first) 1001001 else 1001002), 1, action.action_id - @intFromBool(turn_first), session.slice() });
@@ -1116,6 +1116,7 @@ test "a ready call whose arguments a database team deleted fails, not run, for e
             const selected = (try storage.nextCoreWork(capacity)).?.unavailable_arguments;
             try std.testing.expectEqual(action, selected.action_id);
             try std.testing.expectEqual(runner, selected.runner);
+            if (runner == .bash) try std.testing.expect(try storage.admitActionAttempt(selected, 1234, .{}) == null);
             if (runner != .core) try std.testing.expect(try storage.nextAction(runner, capacity) == null);
             try std.testing.expect(try storage.admitNextActionAttempt(capacity, 1234, .{}) == null);
             try storage.resolveAction(selected, .spawn_failed, action_domain.unavailable_arguments_text, .{});
@@ -1192,8 +1193,10 @@ test "runner action seam covers selection admission input settlement stop and re
                     const selected = (try storage.nextAction(runner, .{ .free_credit = .one, .mcp_open = true })).?;
                     if (runner == .bash) try std.testing.expectEqual(selection_rounds + 1, storage.testing_content_work.rounds);
                     var wrong = selected;
-                    wrong.runner = if (runner == .bash) .mcp else .bash;
+                    wrong.runner = if (runner == .mcp) .read_image else .mcp;
                     try std.testing.expect((try storage.admitActionAttempt(wrong, 1234, .{})) == null);
+                    if (runner == .bash) try std.testing.expect(try storage.admitActionAttempt(selected, 1234, .{}) == null);
+                    wrong.runner = if (runner == .bash) .mcp else .bash;
                     try storage.resolveAction(wrong, .spawn_failed, "Wrong runner must not resolve.", .{});
                     try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND attempt_ordinal=0 AND resolution_code IS NULL", .{selected.action_id}));
                     try std.testing.expectEqual(runner, selected.runner);
@@ -1853,7 +1856,8 @@ test "native promotion preserves old Turn approval discovery without launching b
                     if (choice == .allow) {
                         const selected = (try storage.nextAction(.bash, .fromFree(2, true))).?;
                         try std.testing.expectEqual(action, selected.action_id);
-                        const binding = (try storage.admitActionAttempt(selected, 30_000, .{})).?.permit.binding;
+                        const binding = (try storage.admitNextActionAttempt(.fromFree(2, true), 30_000, .{})).?.permit.binding;
+                        try std.testing.expectEqual(action, binding.action_id);
                         _ = try storage.settleActionAttempt(binding, .succeeded, "Approved after Turn ended", .{});
                     }
                 }
@@ -2544,7 +2548,9 @@ test "background stop receipt excludes person peer and previously admitted final
                     const child = (try storage.configure(&configure, .{})).accepted.session;
                     const peer_send = if (source == .peer) try shared_fixtures.proposeMessageAgent(&storage, &tmp, parent.slice(), child.slice(), "Pending peer input") else null;
                     const promoted = try NativePromotion.promoted(&storage, &tmp, child.slice());
-                    const binding = (try storage.admitActionAttempt(.{ .session = child.slice()[0..@import("../../session_id.zig").bytes].*, .action_id = promoted, .runner = .bash, .background = true }, 30_000, .{})).?.permit.binding;
+                    const binding = (try storage.admitNextActionAttempt(.fromFree(2, true), 30_000, .{})).?.permit.binding;
+                    try std.testing.expectEqual(promoted, binding.action_id);
+                    try std.testing.expectEqualStrings(child.slice(), &binding.session);
                     if (idle) {
                         const continuation = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
                         try NativePromotion.finishModel(&storage, &tmp, continuation);
@@ -2736,7 +2742,7 @@ test "interrupt regression: person and peer Messages decline approval alongside 
                 try allow.key.set("allow-running");
                 allow.session = target;
                 try std.testing.expect(storage.decidePermission(&allow, .{}) == .accepted);
-                const running = (try storage.admitActionAttempt(.{ .session = model.session, .action_id = running_id, .runner = .bash }, 30_000, .{})).?.permit.binding;
+                const running = (try storage.admitNextActionAttempt(.fromFree(2, true), 30_000, .{})).?.permit.binding;
                 try std.testing.expectEqual(running_id, running.action_id);
                 var watch: MessageCutoff = undefined;
                 try storage.withActionLaunchHandoff(running, null, null, &watch, struct {
@@ -3620,13 +3626,24 @@ test "direct and deferred Bash admissions preserve the same input and never rela
                 try std.testing.expectEqualStrings(session.slice(), input.session.slice());
                 try std.testing.expectEqual(@as(usize, 32), input.sender_handle.slice().len);
                 try std.testing.expectEqual(@as(u64, 5678), input.timeout_ms);
+                try std.testing.expectEqual(model.session, input.binding.session);
                 try std.testing.expectEqual(admission.permit.binding.session, admission.watch.?.session);
+                try std.testing.expectEqual(try store_testing.queryU64(&storage, "SELECT admission_id FROM admission WHERE command_key='message'", .{}), admission.watch.?.cutoff);
+                try std.testing.expectEqualDeep(input.arguments, input.runner.bash.arguments.reference);
+                const attempted = "SELECT a.action_id FROM action_operation a JOIN model_output_item i ON i.operation_id=a.parent_operation_id AND i.call_ordinal=a.call_ordinal " ++
+                    "WHERE a.parent_operation_id=?1 AND a.call_ordinal=?2 AND a.attempt_ordinal=1 AND a.attempt_at IS NOT NULL AND a.attempt_timeout_ms=?3 " ++
+                    "AND a.sender_handle=?4 AND i.arguments_content_id=?5 AND a.resolution_code IS NULL";
+                const first_id = try store_testing.queryU64(&storage, attempted, .{ model.operation_id, 0, input.timeout_ms, input.sender_handle.slice(), input.runner.bash.arguments.content_id });
+                try std.testing.expectEqual(first_id, input.binding.action_id);
                 var cwd: [protocol.max_workspace_bytes]u8 = undefined;
                 try std.testing.expectEqualStrings(try canonicalCwd(std.testing.io, &cwd), input.runner.bash.workspace.slice());
                 try expectContent(&storage, input.arguments, shared_fixtures.launch_arguments);
                 if (path == .pair) {
-                    _ = (try storage.admitNextBash(available, 1234, .{}, &input)).?;
+                    const second = (try storage.admitNextBash(available, 1234, .{}, &input)).?;
+                    try std.testing.expectEqualDeep(second.permit.binding, input.binding);
                     try std.testing.expectEqual(@as(u64, 1234), input.timeout_ms);
+                    const second_id = try store_testing.queryU64(&storage, attempted, .{ model.operation_id, 1, input.timeout_ms, input.sender_handle.slice(), input.runner.bash.arguments.content_id });
+                    try std.testing.expectEqual(second_id, input.binding.action_id);
                     continue;
                 }
                 try std.testing.expect(try storage.nextAction(.bash, available) == null);

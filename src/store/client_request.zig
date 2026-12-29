@@ -30,7 +30,7 @@ const Job = union(enum) {
 
     action_publish: *core.Mutation(values.Publish),
     app_claim: *core.Mutation(calls.ClaimNext),
-    app_cutoff: *core.Mutation(action.RecoverUncertain),
+    app_cutoff: *core.LaneCutoff,
     app_settle: *core.Mutation(action.SettleAttempt),
     start,
     read: *core.LaneRead,
@@ -153,13 +153,10 @@ pub fn collect(self: *Self) !Result {
                 break :claimed try self.submitAction(.app_claim, next, &session, job.faults);
             },
         },
-        .app_cutoff => |job| switch (job.reply) {
-            .done => |answer| if (!answer and job.input.page.advance())
-                try self.submitAction(.app_cutoff, job.input, "", job.faults)
-            else
-                .{ .app_cutoff = answer },
+        .app_cutoff => |job| if (job.reply) |reply| switch (reply) {
+            .done => |changed| .{ .app_cutoff = changed },
             .routed => |session| try self.submitAction(.app_cutoff, job.input, &session, job.faults),
-        },
+        } else try self.submitAction(.app_cutoff, job.input, "", job.faults),
         .preflight => |read| .{ .preflight = if (read.answer() == .fresh) read.row.workspace.slice() else null },
         .report => |page| .{ .report = if (page.failed) |*selection| selection.binding() else null },
         .read => |read| switch (read.query) {
@@ -240,10 +237,7 @@ fn claim(self: *Self, input: calls.ClaimNext.Input, faults: core.Faults) !void {
 }
 
 fn cutOff(self: *Self, open: app.OpenLine) !void {
-    const page = if (self.job == .app_cutoff) self.job.app_cutoff.input.page else try self.arena().create(action.RecoveryPage);
-    page.* = .{};
-    const input: action.RecoverUncertain.Input = .{ .page = page, .active = .empty(), .scope = .{ .closed = .{ .instance = app.Claimant.instanceRange(self.store.instance), .open = open } } };
-    _ = try self.submitAction(.app_cutoff, input, "", .{});
+    _ = try self.submitAction(.app_cutoff, core.LaneCutoff.Input{ .open = open }, "", .{});
 }
 
 fn heldCall(self: *Self, handle: *const [app.handle_bytes]u8) !void {
@@ -362,7 +356,8 @@ pub fn write(self: *Self, comptime kind: Operation, command: anytype, input: any
     job.* = .{ .faults = faults, .input = switch (kind) {
         .session_stop => .ofStop(command, try alloc.create(commands.CancellationBatch)),
         .session_archive => .{ .command = command, .scratch = try alloc.create(commands.CancellationBatch) },
-        .action_background, .action_stop => .{ .source = .{ .command = command }, .scratch = try alloc.create(@typeInfo(@FieldType(@FieldType(T, "input"), "scratch")).pointer.child) },
+        .action_background => .{ .source = .{ .command = command }, .scratch = try alloc.create(@typeInfo(@FieldType(@FieldType(T, "input"), "scratch")).pointer.child) },
+        .action_stop => .{ .source = .{ .command = command } },
         .session_pin, .session_retry, .model_interruption => .{ .command = command },
         .permission_decision => .{ .command = command, .target = null, .denial_reason = null },
         .configure => .{
@@ -427,14 +422,15 @@ fn beginCatalog(self: *Self, offered: *const @import("../tool_record.zig").HostT
     try @import("opening.zig").validateImportedToolSet(offered);
     const digest = try self.arena().create([32]u8);
     digest.* = tools.toolSetDigest(offered);
-    return .{ .offered = offered, .digest = digest, .start = null, .point = false };
+    return .{ .offered = offered, .digest = digest, .point = false };
 }
 
 fn finishCatalog(self: *Self, job: *core.Mutation(tools.SaveHostToolSet)) !Result {
-    if (job.reply) |id| return .{ .import_tools = id };
     var next = job.input;
-    const count = next.offered.records.len;
-    next.start = if (next.start) |at| if (at >= count) return error.CorruptStore else @min(count, at + tools.records_per_transaction) else 0;
+    switch (job.reply) {
+        .saved => |id| return .{ .import_tools = id },
+        .more => |start| next.start = start,
+    }
     job.* = .{ .input = next, .faults = .{} };
     try self.post(.{ .import_tools = job }, "", "");
     return .redirected;

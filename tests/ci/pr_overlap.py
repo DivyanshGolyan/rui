@@ -40,11 +40,15 @@ def used_names(patch, names):
     return {name for name in names if re.search(rf"\b{re.escape(name)}\b", added)}
 
 
+def file_paths(files):
+    return {name for file in files for name in (file["filename"], file.get("previous_filename")) if name}
+
+
 def pr_files(api, repo, number):
     files = list(pages(api, f"repos/{repo}/pulls/{number}/files?"))
     if len(files) >= 3000:
         raise ValueError(f"PR #{number} has at least 3000 files; GitHub's file list may be incomplete")
-    return files, {name for file in files for name in (file["filename"], file.get("previous_filename")) if name}
+    return files, file_paths(files)
 
 
 def overlaps(api, repo, branch, paths, removed=frozenset()):

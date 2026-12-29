@@ -4,7 +4,7 @@ const utf8_validation = @import("utf8_validation.zig");
 pub fn failure(err: anyerror, full: bool) ?[]const u8 {
     return switch (err) {
         error.SessionNotFound => "id names an unknown Session",
-        error.EntryNotFound, error.ContentNotFound => "full names no public entry",
+        error.ContentNotFound => "full names no public entry",
         error.InvalidCursor => if (full) "full names no public entry" else "before must name a public entry or position in this Session",
         error.InvalidEntryText => "full entry is not valid UTF-8 text",
         error.InvalidOffset => "offset must be within the entry and on a UTF-8 character boundary",
@@ -18,7 +18,6 @@ test "a failed read names the call's mistake and leaves every other failure to t
     const cursor = "before must name a public entry or position in this Session";
     const cases = [_]Case{
         .{ .err = error.SessionNotFound, .full = false, .reason = "id names an unknown Session" },
-        .{ .err = error.EntryNotFound, .full = true, .reason = "full names no public entry" },
         .{ .err = error.ContentNotFound, .full = true, .reason = "full names no public entry" },
         .{ .err = error.InvalidCursor, .full = true, .reason = "full names no public entry" },
         .{ .err = error.InvalidCursor, .full = false, .reason = cursor },
@@ -34,27 +33,6 @@ test "a failed read names the call's mistake and leaves every other failure to t
         const reason = failure(case.err, case.full);
         if (case.reason) |expected| try std.testing.expectEqualStrings(expected, reason.?) else try std.testing.expectEqual(@as(?[]const u8, null), reason);
     }
-}
-
-pub fn entryOrder(position: u64, ordinal: u64, wanted_position: u64, wanted_ordinal: u64) std.math.Order {
-    return switch (std.math.order(position, wanted_position)) {
-        .eq => std.math.order(ordinal, wanted_ordinal),
-        else => |order| order,
-    };
-}
-
-test "an entry read forward sits before, at or past the wanted position and ordinal" {
-    const Case = struct { position: u64, ordinal: u64, order: std.math.Order };
-    const cases = [_]Case{
-        .{ .position = 4, .ordinal = 9, .order = .lt },
-        .{ .position = 5, .ordinal = 0, .order = .lt },
-        .{ .position = 5, .ordinal = 1, .order = .lt },
-        .{ .position = 5, .ordinal = 2, .order = .eq },
-        .{ .position = 5, .ordinal = 3, .order = .gt },
-        .{ .position = 6, .ordinal = 0, .order = .gt },
-        .{ .position = 6, .ordinal = 2, .order = .gt },
-    };
-    for (cases) |case| try std.testing.expectEqual(case.order, entryOrder(case.position, case.ordinal, 5, 2));
 }
 
 pub const Joined = struct {

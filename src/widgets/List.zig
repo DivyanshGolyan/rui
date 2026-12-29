@@ -121,7 +121,10 @@ pub fn List(comptime Target: type) type {
         wheel: ?struct { row: i16, down: bool } = null,
         edges: ?Edges = null,
         on_press: ?Press = null,
-        modifiedTargetFn: ?*const fn (Target, vaxis.Mouse) ?Target = null,
+        modifier: ?struct {
+            userdata: *const anyopaque,
+            targetFn: *const fn (*const anyopaque, Target, vaxis.Mouse) ?Target,
+        } = null,
         on_pointer: ?Pointer = null,
         base_style: vaxis.Style = .{},
         kept: bool = false,
@@ -204,8 +207,8 @@ pub fn List(comptime Target: type) type {
         }
 
         fn primaryTarget(self: *const Self, span: Span, mouse: vaxis.Mouse) ?Target {
-            if (self.modifiedTargetFn) |modify| {
-                if (span.target) |target| if (modify(target, mouse)) |modified| return modified;
+            if (self.modifier) |modifier| {
+                if (span.target) |target| if (modifier.targetFn(modifier.userdata, target, mouse)) |modified| return modified;
             }
             return targetIn(span, mouse.col);
         }

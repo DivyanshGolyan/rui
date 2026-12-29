@@ -531,9 +531,23 @@ def stdin_start_contract():
                 ("session", "read-content", "--session", session, "--position", "1", "--ordinal", "1"),
                 ("action", "inspect", "--session", session, "--action", "1")):
             failed(invoke(*arguments, "--store", store), "host_not_serving", status=6)
-        failed(invoke("session", "send", "--store", store, "--session", session, input=b"offline"), "host_not_serving", status=6)
-        socket.unlink()
-        failed(invoke("session", "send", "--store", store, "--session", session, input=b"offline"), "host_not_serving", status=6)
+
+        def failed_inspection(code, status, *, selected=store):
+            for profile in ("current", "full"):
+                failed(invoke("session", "inspect", "--store", selected, "--session", session,
+                    "--profile", profile), code, status)
+
+        failed_inspection("store_unavailable", 6, selected=state / "absent")
+        for stale_socket in (True, False):
+            if not stale_socket:
+                socket.unlink()
+            failed(invoke("session", "send", "--store", store, "--session", session, input=b"offline"), "host_not_serving", status=6)
+            failed_inspection("host_not_serving", 6)
+            with (store / "host.lock").open("rb") as lock:
+                assert os_semantics.try_lock(lock), "the crashed Host still holds the Store lock"
+                failed_inspection("host_stopping", 5)
+        (store / "host.lock").unlink()
+        failed_inspection("host_not_serving", 6)
         offline_record = state / "offline-start.json"
         failed(invoke("session", "start", "--store", store, "--record", offline_record, "--key", "offline-start",
             input=b"admit once after reconnect"), "host_not_serving", status=6)

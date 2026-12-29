@@ -114,6 +114,7 @@ pub const PrefixSeal = historical_domain.PrefixSeal;
 pub const PublicParts = @import("store/domain/public_parts.zig");
 pub const schema_version = store_schema.schema_version;
 pub const minimum_schema_version = store_schema.migration_baseline;
+pub const sqliteHeaderOpening = store_schema.sqliteHeaderOpening;
 pub const SessionReport = report_domain.SessionReport;
 pub const SessionReportCapture = report_domain.SessionReportCapture;
 pub const SessionListPages = @import("store/domain/session_list_read.zig").Scratch;

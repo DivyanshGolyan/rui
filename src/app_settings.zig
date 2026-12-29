@@ -437,7 +437,7 @@ fn bindWidth(self: *Self, columns: usize) void {
     const startup_choice = self.startupModelOpen();
     const facts: Upgrade = if (self.backend) |backend| backend.upgrade_facts(backend.context) else .{};
     const caps = if (self.backend) |b| b.caps(b.context) else Caps{};
-    const window: upgrade_status.Window = .{ .running = self.version, .relaunch_held = facts.relaunch_held, .columns = columns, .unicode = caps.unicode, .width = caps.width };
+    const window: upgrade_status.Window = .{ .running = self.version, .relaunch_held = facts.relaunch_held != null, .columns = columns, .unicode = caps.unicode, .width = caps.width };
     for (std.enums.values(Row)) |row| self.fields[@backingInt(row)] = .{
         .label = switch (row) {
             .model => "Model",
@@ -470,7 +470,7 @@ fn bindWidth(self: *Self, columns: usize) void {
     });
     self.panel.present(.{
         .title = if (startup_choice) self.model_choice.pickProvider().slice() else "Rui",
-        .status = if (!startup_choice and facts.relaunch_held) upgrade_status.recovery_notice else null,
+        .status = if (startup_choice) null else if (facts.relaunch_held) |held| held.words() else null,
         .top_rule = false,
         .unicode = caps.unicode,
         .fields = &self.fields,

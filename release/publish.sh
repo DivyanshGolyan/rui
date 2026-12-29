@@ -122,23 +122,33 @@ _rui_wal_clear() {
     [ -f "$1" ] && [ -r "$1" ] && [ ! -s "$1" ]
 }
 
-_rui_saved_format() {
+_rui_observe_store() {
+    _rui_compat=none
     [ -n "$1" ] && [ -f "$1/rui.sqlite3" ] || return 0
-    _rui_fallback=${2:-unknown}
+    _rui_compat=unknown
+    _rui_bin=$2
     _rui_wal=$1/rui.sqlite3-wal
-    if [ ! -s "$1/rui.sqlite3" ] || ! _rui_wal_clear "$_rui_wal"; then
-        printf '%s' "$_rui_fallback"
-        return 0
-    fi
+    [ -s "$1/rui.sqlite3" ] && _rui_wal_clear "$_rui_wal" || return 0
     set -f
-    set -- $(od -v -An -tu1 -N64 "$1/rui.sqlite3" 2>/dev/null)
+    set -- $(od -v -An -tx1 -N100 "$1/rui.sqlite3" 2>/dev/null)
     set +f
-    if ! _rui_wal_clear "$_rui_wal" || [ $# != 64 ] || [ "$1 $2 $3 $4 $5 $6" != "83 81 76 105 116 101" ]; then
-        printf unknown
-        return 0
-    fi
-    _rui_n=$(( (${61} << 24) + (${62} << 16) + (${63} << 8) + ${64} ))
-    if [ "$_rui_n" = 0 ]; then printf '%s' "$_rui_fallback"; else printf '%s' "$_rui_n"; fi
+    _rui_wal_clear "$_rui_wal" && [ $# = 100 ] || return 0
+    [ "$1$2$3$4$5$6$7$8$9${10}${11}${12}${13}${14}${15}${16}" = 53514c69746520666f726d6174203300 ] || return 0
+    _rui_id=${69}${70}${71}${72}
+    _rui_version=${61}${62}${63}${64}
+    _rui_facts=$("$_rui_bin" --installation-facts "$_rui_id$_rui_version" </dev/null 2>/dev/null) || return 0
+    _rui_minimum=$(printf '%s' "$_rui_facts" | sed -n 's/.*"minimum_schema_version":\([0-9][0-9]*\).*/\1/p')
+    _rui_target_format=$(printf '%s' "$_rui_facts" | sed -n 's/.*"schema_version":\([0-9][0-9]*\).*/\1/p')
+    _rui_saved=$(printf '%s' "$_rui_facts" | sed -n 's/.*"saved_version":\([0-9][0-9]*\).*/\1/p')
+    case $_rui_saved:$_rui_minimum:$_rui_target_format in
+        *[!0-9:]*|:*|*:|*::*) return 0 ;;
+    esac
+    [ "$_rui_minimum" -le "$_rui_target_format" ] || return 0
+    case $_rui_facts in
+        *'"opening":"current"'*) _rui_compat=unchanged ;;
+        *'"opening":"migrate"'*) _rui_compat=migration ;;
+        *'"opening":"refused"'*) _rui_compat=unsupported ;;
+    esac
 }
 
 _rui_show() {
@@ -159,21 +169,7 @@ _rui_observe() {
     else
         _rui_kind=update
     fi
-    _rui_facts=$("$1/bin/rui" --installation-facts </dev/null 2>/dev/null) || _rui_facts=
-    _rui_minimum=$(printf '%s' "$_rui_facts" | sed -n 's/.*"minimum_schema_version":\([0-9][0-9]*\).*/\1/p')
-    _rui_target_format=$(printf '%s' "$_rui_facts" | sed -n 's/.*"schema_version":\([0-9][0-9]*\).*/\1/p')
-    _rui_compat=unknown
-    _rui_store=$(_rui_selected "$1/bin/rui")
-    _rui_saved=$(_rui_saved_format "$_rui_store" unknown)
-    case $_rui_saved:$_rui_minimum:$_rui_target_format in
-        *[!0-9:]*|:*|*:|*::*) ;;
-        *)
-            if [ "$_rui_minimum" -gt "$_rui_target_format" ]; then _rui_compat=unknown
-            elif [ "$_rui_saved" = "$_rui_target_format" ]; then _rui_compat=unchanged
-            elif [ "$_rui_saved" -ge "$_rui_minimum" ] && [ "$_rui_saved" -lt "$_rui_target_format" ]; then _rui_compat=migration
-            else _rui_compat=unsupported
-            fi ;;
-    esac
+    _rui_observe_store "$(_rui_selected "$1/bin/rui")" "$1/bin/rui"
 }
 
 _rui_render() {
@@ -195,9 +191,7 @@ _rui_render() {
         unsupported)
             printf 'Your defaults-selected Store uses format %s; this build supports SQLite formats %s through %s. Installing did not change the Store. Use a compatible build or follow the Store recovery guidance.\n' "$_rui_saved" "$_rui_minimum" "$_rui_target_format" ;;
         unknown)
-            if [ -n "$_rui_saved" ]; then
-                printf 'Could not establish compatibility for the defaults-selected Store. Host startup performs the authoritative check; installing did not migrate or reset saved work. MySQL schema changes remain operator-owned.\n'
-            fi ;;
+            printf 'Could not establish compatibility for the defaults-selected Store. Host startup performs the authoritative check; installing did not migrate or reset saved work. MySQL schema changes remain operator-owned.\n' ;;
     esac
     if [ "$_rui_kind" = first ]; then
         printf 'Next: run rui in your project directory. It signs you in first (setup steps: https://github.com/DivyanshGolyan/rui#start-a-conversation).\n'

@@ -7,8 +7,8 @@ const RowInset = @import("widgets/RowInset.zig");
 const widget_style = @import("widget_style.zig");
 
 const targets = [_]Target{
-    .{ .mark = .{ .reference = "k7m2qx".*, .range = false } },
-    .{ .mark = .{ .reference = "rhvzwc".*, .range = true } },
+    .{ .mark = .{ .reference = "k7m2qx".* } },
+    .{ .mark = .{ .reference = "rhvzwc".*, .range = &.{ .refs = &.{ "k7m2qx".*, "rhvzwc".* }, .anchor = "k7m2qx".* } } },
     .{ .restore = "k7m2qx".* },
     .{ .bulk = .archive },
     .{ .bulk = .pin },

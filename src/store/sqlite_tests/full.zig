@@ -487,8 +487,8 @@ test "Full history reads a payload's declared bytes: a short one fails, a longer
     }
 }
 
-test "Full history answers a later row's failure before a kept row's content, where main read the content first" {
-    for ([_]bool{ false, true }) |later_fails| {
+test "Full history checks Message positions and outcome metadata before reading kept text" {
+    for (std.enums.values(enum { text, position, outcome })) |fault| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         var storage: Store = undefined;
@@ -498,40 +498,41 @@ test "Full history answers a later row's failure before a kept row's content, wh
         try submitTestMessage(&storage, &tmp, "double-fault-0", "double-fault-0", session.slice(), "first");
         try submitTestMessage(&storage, &tmp, "double-fault-1", "double-fault-1", session.slice(), "second");
         try submitTestMessage(&storage, &tmp, "double-fault-2", "double-fault-2", session.slice(), "third");
+        if (fault == .outcome) {
+            const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            try store_testing.settleAnswerTestTurn(&storage, &tmp, binding, "double-fault-answer", &.{.{ .encoded = "answer", .decoded = "answer" }});
+            try store_testing.sqlite_only.exec(&storage, "UPDATE content SET private=1 WHERE content_id=(SELECT outcome_content_id FROM turn WHERE turn_id=?1)", .{binding.turn_id});
+        }
         try store_testing.failReadsExcept(&storage, "content", "content_id,slot,digest,byte_length,private,form");
-        if (later_fails) {
+        if (fault == .position) {
             try store_testing.sqlite_only.exec(&storage, "UPDATE admission SET admission_position=(SELECT m.admission_position FROM admission m WHERE m.command_key='double-fault-0') " ++
                 "WHERE command_key='double-fault-2'; " ++
                 "UPDATE admission SET admission_position=admission_position+10 WHERE command_key='double-fault-1'", .{});
-            try std.testing.expectError(error.CorruptStore, testingFullHistory(&storage, &tmp, session.slice(), null));
-        } else try std.testing.expectError(error.ContentReadFailed, testingFullHistory(&storage, &tmp, session.slice(), null));
+        }
+        try std.testing.expectError(if (fault == .text) error.ContentReadFailed else error.CorruptStore, testingFullHistory(&storage, &tmp, session.slice(), null));
     }
 }
 
 test "Full history's step faults keep main's names, and its content and stop reads take their list's" {
-    inline for (.{
-        .{ "command", error.MessageReadFailed, false },
-        .{ "content", error.SessionReadFailed, false },
-    }) |case| {
+    for (std.enums.values(enum { stop, content })) |fault| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         var storage: Store = undefined;
         try testingStore(&storage, &tmp, std.testing.io);
         defer storage.close() catch unreachable;
-        const session = try configureTestSessionAsk(&storage, "history-faults-config");
-        try submitTestMessage(&storage, &tmp, "history-faults-message", "history-faults-message", session.slice(), "queued");
-        var decision: protocol.PermissionDecisionCommand = .{ .action_id = 999999, .decision = .deny };
-        try decision.key.set("history-faults-decision");
-        try decision.session.set(session.slice());
-        try std.testing.expect(storage.decidePermission(&decision, .{}) == .rejected);
-        var interruption: protocol.ModelInterruptionCommand = .{ .turn_id = 0, .operation_id = 1 };
-        try interruption.key.set("history-faults-interruption");
-        try interruption.session.set(session.slice());
-        try std.testing.expect(storage.interruptModel(&interruption, .{}) == .rejected);
-        try store_testing.failReadsOf(&storage, case[0]);
-        if (case[2]) {
-            try std.testing.expectError(case[1], testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1024 * 1024, .full));
-        } else try std.testing.expectError(case[1], testingFullHistory(&storage, &tmp, session.slice(), null));
+        const session = try tests.TestingWorkShape.stopped.make(&storage, &tmp, "history-faults");
+        switch (fault) {
+            .stop => {
+                try store_testing.allowFailingStatements(&storage);
+                try sqlite.exec(storage.sqliteDatabase(), "ALTER TABLE command RENAME COLUMN command_key TO stored_key; " ++
+                    "ALTER TABLE command ADD COLUMN command_key ANY AS (CASE WHEN stop_position IS NULL THEN stored_key ELSE rui_disk_failure() END)");
+                try std.testing.expectError(error.MessageReadFailed, testingFullHistory(&storage, &tmp, session.slice(), null));
+            },
+            .content => {
+                try store_testing.failReadsOf(&storage, "content");
+                try std.testing.expectError(error.SessionReadFailed, testingFullHistory(&storage, &tmp, session.slice(), null));
+            },
+        }
     }
 }
 
