@@ -602,12 +602,13 @@ fn rowMarkerWithInput(comptime Args: type, comptime input: []const u8, comptime 
     }
     const relation = "JSON_TABLE(CONVERT(" ++ input ++ " USING utf8mb4),'$[*]' COLUMNS(" ++ columns ++ "))";
     // MySQL: reads a one-row relation as constants, so bounds from it take an index range, only under LIMIT 1.
-    const limit = if (Args.max == 1) " LIMIT 1" else "";
+    const one_row = Args.max == 1 and input[0] == arg_a[0];
+    const limit = if (one_row) " LIMIT 1" else "";
     return .{
         .name = "rows",
         .arity = 1,
         .sqlite = "(SELECT " ++ sqlite ++ " FROM json_each(" ++ input ++ "))",
-        .mysql = if (binary or Args.max == 1) "(SELECT " ++ mysql ++ " FROM " ++ relation ++ " j" ++ limit ++ ")" else relation,
+        .mysql = if (binary or one_row) "(SELECT " ++ mysql ++ " FROM " ++ relation ++ " j" ++ limit ++ ")" else relation,
     };
 }
 
