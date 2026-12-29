@@ -1175,8 +1175,8 @@ pub const Unit = struct {
         action: struct { binding: action.ActionAttemptBinding, result: anyerror!action.ActionSettlement },
     };
 
-    fn leftDamaged(u: *Unit, binding: LaunchBinding, result: anyerror!void) anyerror!void {
-        result catch |err| {
+    fn failureAnswer(u: *Unit, comptime T: type, binding: LaunchBinding, result: anyerror!T) anyerror!T {
+        return result catch |err| {
             const cause = core.unsavedFailure(err);
             if (cause == error.SessionDamaged) u.lane.dropDamaged(binding.session(), err, "model failure save");
             return cause;
@@ -1238,7 +1238,7 @@ pub const Unit = struct {
             const terminal: *Terminal = @fieldParentPtr("node", u.failures.popFirst().?);
             defer Terminal.destroy(&terminal.node);
             return .{ .failure = .{ .binding = terminal.binding(), .result = switch (u.work) {
-                .failure => |*f| u.leftDamaged(terminal.binding(), f.run.provenAnswer(u.lost())),
+                .failure => |*f| u.failureAnswer(void, terminal.binding(), f.run.provenAnswer(u.lost())),
                 .action => if (u.retained.members()[0].action.answer.?) |_| {} else |err| err,
                 else => unreachable,
             } } };
@@ -1275,7 +1275,7 @@ pub const Unit = struct {
             .failure_floor => |*job| blk: {
                 job.run.provenAnswer(u.lost()) catch |err| {
                     const binding = u.retireFloor(null).?;
-                    break :blk .{ .failure = .{ .binding = binding, .result = u.leftDamaged(binding, err) } };
+                    break :blk .{ .failure = .{ .binding = binding, .result = u.failureAnswer(void, binding, err) } };
                 };
                 u.floors.append(u.floors.popFirst().?);
                 break :blk .{ .preparation = {} };
@@ -1649,7 +1649,7 @@ pub const Unit = struct {
     fn claimResult(u: *Unit) Result {
         const terminal: *Terminal = @fieldParentPtr("node", u.failures.first.?);
         const claim = terminal.input.refresh;
-        const claimed: anyerror!bool = u.work.claim.run.provenAnswer(u.lost()) catch |err| if (u.leftDamaged(terminal.binding(), err)) unreachable else |cause| cause;
+        const claimed = u.failureAnswer(bool, terminal.binding(), u.work.claim.run.provenAnswer(u.lost()));
         const declined = if (claimed) |saved| !saved else |_| false;
         if (declined) {
             terminal.input = .{ .model = .{ .binding = claim.binding, .failure = claim.failure, .disposition = claim.disposition, .faults = claim.faults } };
