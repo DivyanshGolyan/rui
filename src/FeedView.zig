@@ -523,10 +523,7 @@ fn bandOnScreen(band: []const ?viewport.Position, offset: usize, top: u16, heigh
 
 fn drawnTiles(self: *Self, measured: []const Diagram, ctx: vxfw.DrawContext, surface: *vxfw.Surface) std.mem.Allocator.Error!void {
     self.beginTileLayout();
-    if (self.size.width == 0 or self.size.height == 0) {
-        if (self.props.diagrams) |diagrams| if (diagrams.frame == null) diagrams.reconcile(&.{});
-        return;
-    }
+    if (self.size.width == 0 or self.size.height == 0) return;
     const tile_presentation = self.presentation();
     const rows = try ctx.arena.alloc(?viewport.Position, self.size.height);
     @memset(rows, null);
@@ -685,9 +682,6 @@ fn nearbyDiagram(entries: []const Feed.Entry, visible: Feed.Visible, height: u32
 }
 
 fn drawnDiagrams(self: *Self, diagrams: *diagram_feed.Diagrams, measured: []const Diagram, ctx: vxfw.DrawContext, surface: *vxfw.Surface, rows: []const ?viewport.Position, tiles: *std.ArrayList(vxfw.SubSurface)) !void {
-    var requests: [diagram_feed.capacity]diagram_feed.Request = undefined;
-    var count: usize = 0;
-    defer if (diagrams.frame == null) diagrams.reconcile(requests[0..count]);
     const demand = diagrams.beginFrame(null);
     const cell = self.cell_size;
     const entries = self.window.heightsWith(self.layout(), self.presentation());
@@ -729,14 +723,9 @@ fn drawnDiagrams(self: *Self, diagrams: *diagram_feed.Diagrams, measured: []cons
             demand.nearby(diagram.request);
             continue;
         }
-        const request = diagram.request;
-        demand.add(request);
+        demand.add(diagram.request);
         const digest = diagram.digest;
-        if (diagram.preview == null) {
-            requests[count] = request;
-            count += 1;
-            if (demand.showSource(digest)) continue;
-        }
+        if (diagram.preview == null and demand.showSource(digest)) continue;
         const column = head.box.text;
         const top = first_row + from - hidden;
         const paper = if (head.sent) style.of(self.props.caps, .{ .background = .user_message }) else self.look.style;
@@ -5344,35 +5333,48 @@ test "FeedView semantic selection orders pinned headings and the exposed body on
     };
 }
 
+const DiagramPreview = struct {
+    ready: ?[32]u8 = null,
+    image: vaxis.Image = .init(77, 120, 40),
+
+    fn diagrams(self: *@This()) diagram_feed.Diagrams {
+        return .{ .context = self, .start = start, .cancel = cancel, .profile = .{ .renderer = "test", .backend = "direct", .options = "default", .fonts = "test", .metrics = "test" } };
+    }
+
+    fn start(_: *anyopaque, _: diagram_feed.Diagrams.Ticket, _: diagram_feed.Request) void {
+        unreachable;
+    }
+
+    fn cancel(_: *anyopaque, _: diagram_feed.Diagrams.Ticket) void {
+        unreachable;
+    }
+
+    fn at(raw: *anyopaque, digest: [32]u8) ?vaxis.Image {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        return if (std.mem.eql(u8, &(self.ready orelse return null), &digest)) self.image else null;
+    }
+};
+
+fn visibleDiagram(demand: *const diagram_feed.Demand) !diagram_feed.Request {
+    try std.testing.expectEqual(1, demand.visible);
+    try std.testing.expectEqual(1, demand.requests().len);
+    return demand.requests()[0];
+}
+
 test "Mermaid fallback, visible demand, fitted placement, viewer clicks and stale edits" {
     try testMermaid(null);
 }
 
 pub fn testMermaid(comptime pele: ?type) !void {
     const Probe = struct {
-        pending: ?diagram_feed.Request = null,
-        ready: ?[32]u8 = null,
-        image: vaxis.Image = vaxis.Image.init(77, 120, 40),
-
         fn capture(raw: *anyopaque, body: []const u8) void {
             const batch: *diagram_feed.Batch = @ptrCast(@alignCast(raw));
             batch.add(.{ .position = 1 }, 1, body);
         }
-        fn cancel(raw: *anyopaque, _: diagram_feed.Diagrams.Ticket) void {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            self.pending = null;
-        }
-        fn start(raw: *anyopaque, _: diagram_feed.Diagrams.Ticket, request: diagram_feed.Request) void {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            self.pending = request;
-        }
-        fn at(raw: *anyopaque, digest: [32]u8) ?vaxis.Image {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            return if (std.mem.eql(u8, &(self.ready orelse return null), &digest)) self.image else null;
-        }
     };
-    var probe: Probe = .{};
-    var diagrams: diagram_feed.Diagrams = .{ .context = &probe, .start = Probe.start, .cancel = Probe.cancel, .profile = .{ .renderer = "test", .backend = "direct", .options = "default", .fonts = "test", .metrics = "test" } };
+    var probe: DiagramPreview = .{};
+    var diagrams = probe.diagrams();
+    const demand = &diagrams.demand;
     const a = std.testing.allocator;
     var output = std.Io.Writer.Allocating.init(a);
     defer output.deinit();
@@ -5391,13 +5393,13 @@ pub fn testMermaid(comptime pele: ?type) !void {
     var anchor: Feed = .{};
     var clicks: TileClicks = .{};
     var view: Self = .{ .window = window, .anchor = &anchor, .handler = clicks.handler() };
-    view.present(.{ .caps = .{ .images = true }, .diagrams = &diagrams, .thumbnails = .{ .userdata = &probe, .at = Probe.at } });
+    view.present(.{ .caps = .{ .images = true }, .diagrams = &diagrams, .thumbnails = .{ .userdata = &probe, .at = DiagramPreview.at } });
     var arena: std.heap.ArenaAllocator = .init(a);
     defer arena.deinit();
     const cell: vxfw.Size = .{ .width = 10, .height = 20 };
     const fallback = try testFrameCell(&view, arena.allocator(), 80, 4, cell);
     try std.testing.expectEqual(0, fallback.children.len);
-    const request = probe.pending orelse return error.MissingDemand;
+    const request = try visibleDiagram(demand);
     try std.testing.expectEqualStrings(source, request.source);
     try std.testing.expectEqual(2560, request.pixels.height);
     if (pele) |library| {
@@ -5421,8 +5423,6 @@ pub fn testMermaid(comptime pele: ?type) !void {
     anchor.anchor = .{ .at = .{ .key = key, .line = 2 } };
     const last_pending = try testFrameCell(&view, arena.allocator(), 80, 2, cell);
     try std.testing.expectEqualStrings("a", testCell(last_pending, 1, 0));
-    try std.testing.expect(diagrams.settle(diagrams.running.?, .ready));
-    probe.pending = null;
     probe.ready = request.digest(diagrams.profile);
     const ready_image = probe.image;
     probe.image = .init(77, 120, 360);
@@ -5462,7 +5462,7 @@ pub fn testMermaid(comptime pele: ?type) !void {
     try std.testing.expectEqual(1, clicks.count);
     try std.testing.expectEqual(probe.ready.?[0], clicks.first);
     const lower = try testFrameCell(&view, arena.allocator(), 80, 2, cell);
-    try std.testing.expect(probe.pending == null);
+    try std.testing.expectEqualDeep(request, try visibleDiagram(demand));
     try std.testing.expectEqual(1, lower.children.len);
     const bottom = lower.children[0];
     try std.testing.expectEqual(0, bottom.origin.row);
@@ -5496,12 +5496,15 @@ pub fn testMermaid(comptime pele: ?type) !void {
     try std.testing.expectEqual(20, upper_image.options.clip_region.?.height.?);
     try std.testing.expect(view.tileAt(.{ .row = 0, .col = upper_tile.origin.col }) == null);
     try std.testing.expectEqual(probe.ready.?, view.tileAt(.{ .row = 1, .col = upper_tile.origin.col }).?.digest);
-    try std.testing.expect(probe.pending == null);
+    try std.testing.expectEqualDeep(request, try visibleDiagram(demand));
     {
         probe.ready = null;
         anchor.anchor = .{ .at = .{ .key = key, .line = 3 } };
         const waiting = try testFrameCell(&view, arena.allocator(), 80, 1, cell);
         try std.testing.expectEqualStrings("a", testCell(waiting, 0, 0));
+        try std.testing.expectEqual(0, demand.visible);
+        try std.testing.expectEqual(1, demand.requests().len);
+        try std.testing.expectEqualDeep(request, demand.requests()[0]);
         probe.ready = request.digest(diagrams.profile);
         probe.image = .init(78, 120, 360);
         const anchored = try testFrameCell(&view, arena.allocator(), 80, 1, cell);
@@ -5530,7 +5533,7 @@ pub fn testMermaid(comptime pele: ?type) !void {
         try std.testing.expectEqual(80, slice.surface.buffer[0].image.?.options.clip_region.?.height.?);
         try std.testing.expectEqual(probe.ready.?, view.tileAt(.{ .row = 3, .col = slice.origin.col }).?.digest);
         try std.testing.expect(view.tileAt(.{ .row = 3, .col = slice.origin.col - 1 }) == null);
-        try std.testing.expect(probe.pending == null);
+        try std.testing.expectEqualDeep(request, try visibleDiagram(demand));
         probe.image = .init(79, 20, 20);
         anchor.follow();
         const small = try testFrameCell(&view, arena.allocator(), 80, 4, cell);
@@ -5540,26 +5543,21 @@ pub fn testMermaid(comptime pele: ?type) !void {
     anchor.follow();
     const narrow = try testFrameCell(&view, arena.allocator(), viewport.feedColumn(20, 0).width, 4, cell);
     try std.testing.expectEqual(0, narrow.children.len);
-    try std.testing.expectEqual(narrow.size.width * cell.width, probe.pending.?.pixels.width);
+    try std.testing.expectEqual(narrow.size.width * cell.width, (try visibleDiagram(demand)).pixels.width);
     _ = try testFrameCell(&view, arena.allocator(), 80, 4, .{});
-    try std.testing.expect(probe.pending == null);
-    try std.testing.expect(!diagrams.settle(diagrams.running.?, .retry));
+    try std.testing.expectEqual(0, demand.requests().len);
     _ = try testFrameCell(&view, arena.allocator(), 10, 3, cell);
-    const wrapped = probe.pending.?;
+    const wrapped = try visibleDiagram(demand);
     try std.testing.expectEqual(request.pixels.height, wrapped.pixels.height);
-    const ticket = diagrams.running.?;
-    const demand = diagrams.beginFrame(0);
     for (0..2) |_| {
         view.scroll(-1);
         _ = try testFrameCell(&view, arena.allocator(), 10, 3, cell);
-        try std.testing.expectEqual(wrapped.digest(diagrams.profile), demand.requests()[0].digest(diagrams.profile));
-        try std.testing.expectEqualDeep(ticket, diagrams.running.?);
-        try std.testing.expect(!diagrams.cancelled);
+        try std.testing.expectEqualDeep(wrapped, try visibleDiagram(demand));
     }
     _ = try testFrameCell(&view, arena.allocator(), 80, 4, .{});
     try window.replace(key, .{ .bytes = "before\nchanged\nchanged\nafter\n" });
     _ = try testFrameCell(&view, arena.allocator(), 80, 4, cell);
-    try std.testing.expect(probe.pending == null);
+    try std.testing.expectEqual(0, demand.requests().len);
 }
 
 test "Mermaid demand spans one screen either side and an invalid result restores only its own source" {
@@ -5569,14 +5567,18 @@ test "Mermaid demand spans one screen either side and an invalid result restores
             return null;
         }
         fn start(_: *anyopaque, _: diagram_feed.Diagrams.Ticket, _: diagram_feed.Request) void {}
-        fn cancel(_: *anyopaque, _: diagram_feed.Diagrams.Ticket) void {}
     };
     const window = try testWindow();
     defer t.allocator.destroy(window);
     const key: resident.Key = .{ .position = 1 };
     const text = "far up\nnear up\n2\n3\n4\ninvalid\nvisible\n7\n8\n9\n10\n11\nnear down\nfar down\n";
     try window.append(&.{.{ .key = key, .text = .{ .bytes = text } }});
-    var diagrams: diagram_feed.Diagrams = .{ .context = window, .start = Probe.start, .cancel = Probe.cancel, .profile = .{ .renderer = "test", .backend = "test", .options = "", .fonts = "", .metrics = "" } };
+    const attachments: @import("composer_thumbnails.zig") = .{};
+    var runtime: @import("DiagramRuntime.zig") = .{ .io = t.io, .terminal = undefined, .attachments = &attachments };
+    defer runtime.deinit();
+    var diagrams: diagram_feed.Diagrams = undefined;
+    runtime.attach(&diagrams);
+    diagrams.start = Probe.start;
     const batch = diagrams.beginRead();
     for ([_]usize{ 0, 1, 5, 6, 12, 13 }, [_][]const u8{ "far up\n", "near up\n", "invalid\n", "visible\n", "near down\n", "far down\n" }) |line, body| batch.add(key, line, body);
     diagrams.install(window, key);
@@ -5590,9 +5592,14 @@ test "Mermaid demand spans one screen either side and an invalid result restores
     try t.expectEqual(0, loading.children.len);
     try t.expectEqual(0, view.tileImages().len);
     try t.expectEqual(2, diagrams.demand.visible);
-    try t.expectEqual(4, diagrams.demand.count);
-    for (diagrams.demand.requests()[2..]) |item| try t.expect(std.mem.startsWith(u8, item.source, "near"));
+    const requests = diagrams.demand.requests();
+    try t.expectEqual(4, requests.len);
+    try t.expectEqualStrings("invalid\n", requests[0].source);
+    try t.expectEqualStrings("visible\n", requests[1].source);
+    try t.expectEqualStrings("near up\n", requests[2].source);
+    try t.expectEqualStrings("near down\n", requests[3].source);
     try t.expectEqualStrings("7", testCell(loading, 2, 0));
+    _ = diagrams.finishFrame(null, view.props.caps, false);
     try t.expect(!diagrams.settle(diagrams.running.?, .invalid));
     const rejected = try testFrameCell(&view, arena.allocator(), 60, 4, cell);
     try t.expectEqualStrings("i", testCell(rejected, 0, 0));
@@ -5603,15 +5610,6 @@ test "Mermaid demand spans one screen either side and an invalid result restores
 
 test "Mermaid placement respects leading and interior message text, caps, wraps and partial scrolling" {
     const t = std.testing;
-    const Probe = struct {
-        image: ?vaxis.Image = null,
-        fn at(raw: *anyopaque, _: [32]u8) ?vaxis.Image {
-            const probe: *@This() = @ptrCast(@alignCast(raw));
-            return probe.image;
-        }
-        fn start(_: *anyopaque, _: diagram_feed.Diagrams.Ticket, _: diagram_feed.Request) void {}
-        fn cancel(_: *anyopaque, _: diagram_feed.Diagrams.Ticket) void {}
-    };
     const source = "graph TD\nAlpha --> Beta\n";
     const cell: vxfw.Size = .{ .width = 10, .height = 20 };
     for ([_]bool{ true, false }) |sent| for ([_]bool{ false, true }) |interior| for ([_]u16{ 40, 12 }) |width| {
@@ -5628,18 +5626,18 @@ test "Mermaid placement respects leading and interior message text, caps, wraps 
         defer t.allocator.destroy(window);
         const key: resident.Key = .{ .position = 1 };
         try window.append(&.{.{ .key = key, .text = resident.Text.fromDocument(&document) }});
-        var probe: Probe = .{};
-        var diagrams: diagram_feed.Diagrams = .{ .context = &probe, .start = Probe.start, .cancel = Probe.cancel, .profile = .{ .renderer = "test", .backend = "test", .options = "", .fonts = "", .metrics = "" } };
+        var probe: DiagramPreview = .{};
+        var diagrams = probe.diagrams();
         diagrams.beginRead().add(key, @intFromBool(interior), source);
         diagrams.install(window, key);
         var anchor: Feed = .{};
         var view: Self = .{ .window = window, .anchor = &anchor };
-        view.present(.{ .caps = .{ .images = true, .width = .unicode, .depth = .direct }, .diagrams = &diagrams, .thumbnails = .{ .userdata = &probe, .at = Probe.at } });
+        view.present(.{ .caps = .{ .images = true, .width = .unicode, .depth = .direct }, .diagrams = &diagrams, .thumbnails = .{ .userdata = &probe, .at = DiagramPreview.at } });
         var arena = std.heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();
         const alloc = arena.allocator();
-        const demand = diagrams.beginFrame(0);
         const fallback = try testFrameCell(&view, alloc, width, 10, .{});
+        try t.expectEqual(0, diagrams.demand.requests().len);
         const waiting = try testFrameCell(&view, alloc, width, 10, cell);
         try t.expectEqual(0, fallback.children.len);
         const band = viewport.box(width, if (sent) 14 else null).text;
@@ -5652,10 +5650,10 @@ test "Mermaid placement respects leading and interior message text, caps, wraps 
             try t.expect(std.mem.trim(u8, testCell(waiting, r, col), " ").len == 0);
         };
         if (width == 40) try t.expectEqual(2, height) else try t.expect(height > 2);
-        const request = demand.requests()[0];
+        const request = try visibleDiagram(&diagrams.demand);
         try t.expectEqual(band.width * cell.width, request.pixels.width);
         try t.expectEqual(cell.height, request.inline_cell_height.?);
-        try t.expect(diagrams.settle(diagrams.running.?, .ready));
+        probe.ready = request.digest(diagrams.profile);
         probe.image = .init(77, request.pixels.width, height * cell.height);
         const frame = try testFrameCell(&view, alloc, width, 10, cell);
         try t.expectEqual(1, frame.children.len);
