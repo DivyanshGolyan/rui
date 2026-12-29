@@ -13,26 +13,40 @@ pub const facts = rsql.Read(.{
         "AND e.session_position<c.admission_position AND (e.entry_kind IN (1,4,5) OR (e.entry_kind=2 AND e.source_revision IS NOT NULL)) " ++
         "ORDER BY e.session_position LIMIT 1),c.admission_position) " ++
         "FROM conversation_entry m JOIN model_call c ON c.session_ref=m.session_ref AND c.admission_position>m.session_position " ++
-        "WHERE m.session_ref=h.session_ref AND m.session_position=?2 AND m.entry_kind=1 ORDER BY c.admission_position LIMIT 1) AS opening_start " ++
+        "WHERE m.session_ref=h.session_ref AND m.session_position=?2 AND m.entry_kind=1 ORDER BY c.admission_position LIMIT 1) AS opening_start," ++
+        "CASE WHEN ?2 IS NULL THEN h.open_turn_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM command s WHERE s.selected_turn_id=h.open_turn_id) " ++
+        "ELSE EXISTS(SELECT 1 FROM conversation_entry m WHERE m.session_ref=h.session_ref AND m.session_position=?2 AND m.turn_id=" ++
+        "(SELECT p.turn_id FROM model_call p @index(model_call_admission) WHERE p.session_ref=h.session_ref AND p.admission_position<?2 " ++
+        "ORDER BY p.admission_position DESC LIMIT 1)) END AS splits_turn " ++
         "FROM session_state h WHERE h.session_ref=?1",
     .Args = struct { session: []const u8, message: ?u64 },
-    .Row = struct { history_end: u64, open_call: ?u64, unfulfilled_call: ?u64, opening_start: ?u64 },
+    .Row = struct { history_end: u64, open_call: ?u64, unfulfilled_call: ?u64, opening_start: ?u64, splits_turn: bool },
     .cardinality = .optional,
 });
 
 pub const Point = struct {
     position: u64,
-    running: bool,
+    unfinished: Unfinished,
 
-    pub fn closing(point_at: Point) u64 {
-        return if (point_at.running) point_at.position + 2 else point_at.position;
+    pub const Unfinished = enum(u8) { none, turn, call };
+
+    pub fn closing(cut: Point) u64 {
+        return switch (cut.unfinished) {
+            .none => cut.position,
+            .turn => cut.position + 1,
+            .call => cut.position + 2,
+        };
     }
 };
 
 pub fn point(found: @typeInfo(facts.Result).optional.child, message: ?u64) ?Point {
-    if (message != null) return .{ .position = found.opening_start orelse return null, .running = false };
-    if (found.open_call orelse found.unfulfilled_call) |call| return .{ .position = call, .running = true };
-    return .{ .position = found.history_end, .running = false };
+    if (message == null) {
+        if (found.open_call orelse found.unfulfilled_call) |call| return .{ .position = call, .unfinished = .call };
+    }
+    return .{
+        .position = if (message != null) found.opening_start orelse return null else found.history_end,
+        .unfinished = if (found.splits_turn) .turn else .none,
+    };
 }
 
 test "a fork cuts before the opening that projected the named message, else after what the running call was sent" {

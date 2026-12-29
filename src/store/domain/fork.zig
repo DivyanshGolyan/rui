@@ -49,16 +49,20 @@ const Origin = struct {
     point: fork_cut.Point,
 
     fn format(source: []const u8, birth_id: u64, point: fork_cut.Point, fork: []const u8, buffer: *[source_id_bytes]u8) []const u8 {
-        return std.fmt.bufPrint(buffer, "{s}/{d}/{d}/{d}/{s}", .{ source, point.position, @intFromBool(point.running), birth_id, fork }) catch unreachable;
+        return std.fmt.bufPrint(buffer, "{s}/{d}/{d}/{d}/{s}", .{ source, point.position, @backingInt(point.unfinished), birth_id, fork }) catch unreachable;
     }
 
     fn parse(text: []const u8) !Origin {
         var parts = std.mem.splitScalar(u8, text, '/');
         const source = parts.next() orelse return error.CorruptStore;
         const cut = std.fmt.parseInt(u64, parts.next() orelse return error.CorruptStore, 10) catch return error.CorruptStore;
-        const running = parts.next() orelse return error.CorruptStore;
+        const unfinished = std.fmt.parseInt(u8, parts.next() orelse return error.CorruptStore, 10) catch return error.CorruptStore;
         const birth_id = std.fmt.parseInt(u64, parts.next() orelse return error.CorruptStore, 10) catch return error.CorruptStore;
-        return .{ .source = Ref.from(source) catch return error.CorruptStore, .birth_id = birth_id, .point = .{ .position = cut, .running = std.mem.eql(u8, running, "1") } };
+        return .{
+            .source = Ref.from(source) catch return error.CorruptStore,
+            .birth_id = birth_id,
+            .point = .{ .position = cut, .unfinished = std.enums.fromInt(fork_cut.Point.Unfinished, unfinished) orelse return error.CorruptStore },
+        };
     }
 };
 
@@ -343,7 +347,7 @@ pub const Open = struct {
         r.writeCount(open_model_choices, args, source.model_choices);
         r.writeCount(open_revision_commands, args, source.revisions);
         r.writeCount(open_revisions, args, source.revisions);
-        if (t.point.running) {
+        if (t.point.unfinished != .none) {
             r.write(open_stop, .{
                 .session = head,
                 .key = std.fmt.bufPrint(&t.stop_key, "rui.core/fork/{s}/stop", .{fork}) catch unreachable,
@@ -628,7 +632,8 @@ const copy_stops = copy(copying("command", "c", commandValues("stop_base", "ft.t
 
 const renew_stop_selection = rsql.Write(.{
     .sql = "UPDATE command @index(command_stop_position) SET selected_turn_id=coalesce(command.selected_turn_id," ++
-        "(SELECT m.turn_id FROM model_call m WHERE m.interrupted_by_command_key=command.command_key AND m.session_ref=batch.session))," ++
+        "(SELECT m.turn_id FROM model_call m WHERE m.interrupted_by_command_key=command.command_key AND m.session_ref=batch.session)," ++
+        "(SELECT t.turn_id FROM turn t WHERE t.session_ref=batch.session AND t.outcome_position=batch.closing AND command.stop_position>=batch.cut))," ++
         "admission_cutoff=(SELECT coalesce(max(earlier.admission_id),0) FROM admission earlier " ++
         "WHERE earlier.session_ref=batch.session AND earlier.admission_position<command.stop_position)," ++
         "action_cutoff=(SELECT coalesce(max(acted.action_id),0) FROM action_operation acted JOIN model_output_item i " ++
@@ -778,11 +783,11 @@ pub const Page = struct {
                     .source = origin.source,
                     .window_start = from,
                     .window_end = to,
-                    .calls_end = to + @intFromBool(origin.point.running and to == origin.point.position),
+                    .calls_end = to + @intFromBool(origin.point.unfinished == .call and to == origin.point.position),
                     .first_turn = 0,
                     .last_turn = 0,
                     .cut = origin.point.position,
-                    .running = origin.point.running,
+                    .running = origin.point.unfinished == .call,
                     .closing = origin.point.closing(),
                     .prefix = prefix: {
                         var buffer: [prefix_bytes]u8 = undefined;

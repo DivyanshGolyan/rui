@@ -624,3 +624,36 @@ test "a fork refuses a gone source before the first page, between pages and befo
         }
     }.run);
 }
+
+test "a fork before steering stops the unfinished Turn and keeps its answered call" {
+    try store_testing.forEachEngine(struct {
+        fn run(engine: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(engine, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const source = try fixtures.configureTestSessionWithMode(&storage, "steer-stop-config", "bypass");
+            try store_testing.submitTestMessage(&storage, &tmp, "start", "start", source.slice(), "start");
+            const first = try admit(&storage, source.slice());
+            try store_testing.submitTestMessage(&storage, &tmp, "steer", "steer", source.slice(), "steer");
+            try settleText(&storage, &tmp, first);
+            const waiting = try forkWhole(&storage, source.slice(), null, 1);
+            const continuation = try admit(&storage, source.slice());
+            try std.testing.expectEqual(first.turn_id, continuation.turn_id);
+            try settleText(&storage, &tmp, continuation);
+            const message = try personMessage(&storage, source.slice(), 1);
+            const before = try forkWhole(&storage, source.slice(), message, window_positions);
+            for ([_]change_ring.Id{ waiting, before }) |fork| {
+                var request: protocol.ActivityPage = .{ .kinds = .initMany(&.{ .model_call, .stop, .turn_ended }) };
+                try request.session.set(&fork);
+                const page = try @import("Store.zig").activityPageForTesting(&storage, request);
+                try std.testing.expectEqual(3, page.count);
+                try std.testing.expectEqualStrings("answer", page.items[0].value.model_call.status.slice());
+                const ended = page.items[2].value.turn_ended;
+                try std.testing.expectEqual(ended.turn, page.items[1].value.stop.turn.?);
+                try std.testing.expectEqual(.stopped, ended.ending);
+            }
+        }
+    }.run);
+}
