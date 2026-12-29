@@ -27,8 +27,13 @@ pub fn serving(argv: []const []const u8) bool {
     return argv.len >= 3 and std.mem.eql(u8, argv[1], "host") and std.mem.eql(u8, argv[2], "serve");
 }
 
-pub fn launchPaused(parsed: *const grammar.Parsed) ?bool {
-    return std.mem.eql(u8, parsed.get("paused") orelse return null, "true");
+pub fn launchAssignments(allocator: std.mem.Allocator, parsed: *const grammar.Parsed) ![][]const u8 {
+    const given = parsed.all("set");
+    const paused = parsed.get("paused");
+    const assignments = try allocator.alloc([]const u8, given.len + @as(usize, @intFromBool(paused != null)));
+    @memcpy(assignments[0..given.len], given);
+    if (paused) |value_text| assignments[given.len] = host_settings.pauseAssignment(std.mem.eql(u8, value_text, "true"));
+    return assignments;
 }
 
 pub fn runningSources(arena: std.mem.Allocator, argv: []const []const u8) !RunningSources {
@@ -44,25 +49,18 @@ pub fn runningSources(arena: std.mem.Allocator, argv: []const []const u8) !Runni
         if (std.mem.eql(u8, option.name, settings_handoff.input_option)) continue;
         if (option.hidden and parsed.hasNamed(option.name)) restartable = false;
     }
-    const given = parsed.all("set");
-    const paused = launchPaused(&parsed);
-    const assignments = try arena.alloc([]const u8, given.len + @as(usize, @intFromBool(paused != null)));
+    const assignments = try launchAssignments(arena, &parsed);
     var kept: usize = 0;
-    for (given) |assignment| {
+    for (assignments) |assignment| {
         if (!host_settings.knows(assignment[0 .. std.mem.indexOfScalar(u8, assignment, '=') orelse assignment.len])) continue;
         assignments[kept] = assignment;
         kept += 1;
-    }
-    if (paused) |held| {
-        assignments[kept] = host_settings.pauseAssignment(held);
-        kept += 1;
-        if (kept >= parsed.repeats.len) restartable = false;
     }
     return .{
         .dir = parsed.get("store"),
         .settings_file = parsed.get("settings"),
         .assignments = assignments[0..kept],
-        .restartable = restartable,
+        .restartable = restartable and kept < parsed.repeats.len,
     };
 }
 
@@ -109,7 +107,7 @@ pub const definition: grammar.Definition = .{
     .resource = .host,
     .name = "serve",
     .description = "Run a foreground Host. Apply saved Host settings, then --settings FILE|- and repeated --set PATH=VALUE in order. Provider credentials belong to this Host, not its peer callers.",
-    .details = "--paused true holds new Turns from launch. Use false to allow them. Overrides saved and supplied settings. A conflicting --set is refused.\n",
+    .details = "--paused true holds new Turns from launch. Use false to allow them. On launch and managed restart, --paused applies last, after saved settings, --settings and every --set.\n",
     .options = settings_options ++ &[_]Option{grammar.choice("paused", enum { true, false })} ++ serve_test ++ if (@import("build_options").test_pauses) &[_]Option{ hiddenNumber("test-pause-fd", 0, std.math.maxInt(c_int)), hiddenValue("test-github-api-origin") } else &[_]Option{},
 };
 
