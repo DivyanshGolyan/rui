@@ -61,17 +61,17 @@ def snapshot(repo, number, head):
     return pr, attempt, events
 
 
-def recheck(repo, number, head, *, sleep=time.sleep, clock=time.monotonic):
+def recheck(repo, number, head, *, read=snapshot, api=github, sleep=time.sleep, clock=time.monotonic):
     deadline = clock() + WAIT_SECONDS
     while True:
-        pr, attempt, events = snapshot(repo, number, head)
+        pr, attempt, events = read(repo, number, head)
         action, value = decide(pr, repo, head, attempt, events, clock() >= deadline)
         if action == "stop":
             return value
         if action == "wait":
             sleep(POLL_SECONDS)
             continue
-        fresh_pr, fresh, fresh_events = snapshot(repo, number, head)
+        fresh_pr, fresh, fresh_events = read(repo, number, head)
         run = attempt.run
         if (fresh is None or fresh_pr["head"]["ref"] != pr["head"]["ref"]
                 or (fresh.run["id"], fresh.run["run_attempt"]) != (run["id"], run["run_attempt"])):
@@ -79,7 +79,7 @@ def recheck(repo, number, head, *, sleep=time.sleep, clock=time.monotonic):
         fresh_action, fresh_value = decide(fresh_pr, repo, head, fresh, fresh_events, clock() >= deadline)
         if (fresh_action, fresh_value) != ("rerun", value):
             continue
-        github("POST", f"repos/{repo}/actions/jobs/{value}/rerun")
+        api("POST", f"repos/{repo}/actions/jobs/{value}/rerun")
         name = next(job["name"] for job in fresh.jobs if job.get("id") == value)
         return f"Rerun {name} in run {run['id']}"
 

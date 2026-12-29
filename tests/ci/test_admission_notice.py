@@ -173,12 +173,45 @@ class AttemptTest(unittest.TestCase):
         self.assertEqual(self.invoke("rerun"), [])
         self.assertEqual(self.invoke("screens"), [])
 
+    def test_screens_only_retry_the_latest_run_for_the_published_pr(self):
+        self.runs(self.run51, run(62, 5, status="in_progress", conclusion=None))
+        self.jobs(62, [dict(ADMISSION, id=17, status="queued", conclusion=None)])
+        self.assertEqual(self.invoke("screens"), [])
+        self.runs(run(62, 5), self.run51)
+        self.jobs(62, [job(17, "admission", "failure")])
+        self.assertEqual(self.invoke("screens"), ["actions/jobs/17/rerun"])
+        self.jobs(62, [job(17, "admission", "success")])
+        self.assertEqual(self.invoke("screens"), [])
+
+    def test_screens_need_a_direct_link_or_the_published_pr_ready_trigger(self):
+        self.routes["pulls"] = [[pull(5)]]
+        for links, trigger, expected in (([5], plan(), [SCREEN_RETRY]), ([], plan(), []),
+                                         ([6], plan(), []), ([5, 6], plan(), []),
+                                         ([], plan(5), [SCREEN_RETRY]), ([5], plan(6), [])):
+            with self.subTest(links=links, trigger=trigger):
+                self.runs(run(51, *links))
+                self.jobs(51, [trigger, ADMISSION])
+                self.assertEqual(self.invoke("screens"), expected)
+
+    def test_same_second_screen_retry_requires_the_ready_trigger(self):
+        self.routes["issues/5/timeline"] = [[{"event": "ready_for_review", "created_at": START}]]
+        draft = job(1, "plan", "success", "PR admission trigger 5 draft")
+        for trigger, expected in ((plan(5), [SCREEN_RETRY]), (draft, []), (plan(), [])):
+            with self.subTest(trigger=trigger):
+                self.jobs(51, [trigger, ADMISSION])
+                self.assertEqual(self.invoke("screens"), expected)
+
     def test_ready_time_limits_screens_and_failed_peers_block_body_edits(self):
         self.routes["issues/5/timeline"] = [[{"event": "ready_for_review", "created_at": AFTER}]]
         self.assertEqual(self.invoke("screens"), [])
         self.assertEqual(self.invoke("rerun"), [RETRY])
+        self.jobs(51, [ADMISSION])
+        self.assertEqual(self.invoke("screens"), [])
 
         self.routes["issues/5/timeline"] = [[]]
+        self.jobs(51, [job(1, "plan", "skipped"), ADMISSION])
+        self.assertEqual(self.invoke("screens"), [])
+        self.assertIn("draft run skipped planning", self.output)
         self.jobs(51, [plan(5), ADMISSION, CHECK])
         self.assertEqual(self.invoke("screens"), [SCREEN_RETRY])
         self.assertEqual(self.invoke("rerun"), [])
@@ -188,11 +221,13 @@ class AttemptTest(unittest.TestCase):
         self.jobs(199, [plan(6), ADMISSION])
         self.assertEqual(self.invoke("rerun"), [RETRY])
 
-    def test_an_unassociated_run_on_another_branch_cannot_hide_the_edited_run(self):
-        self.runs(self.run51, run(62, head_branch="old"))
+    def test_other_branches_heads_dispatches_and_workflows_cannot_hide_the_pr_run(self):
+        self.runs(self.run51, run(62, head_branch="old"), run(63, 5, head_sha="b" * 40),
+                  run(64, 5, event="workflow_dispatch"), run(65, 5, path=".github/workflows/other.yml"))
         self.jobs(62, [plan(6), ADMISSION])
         self.routes["pulls"] = [[pull(5)]]
         self.assertEqual(self.invoke("rerun"), [RETRY])
+        self.assertEqual(self.invoke("screens"), [SCREEN_RETRY])
 
     def test_neither_retry_uses_a_superseded_attempt(self):
         self.routes[f"{RUNS}/51"] = [run(51, 5, run_attempt=2)]
@@ -363,6 +398,7 @@ class AttemptTest(unittest.TestCase):
                     self.jobs(51, [ADMISSION])
                     self.assertEqual(self.invoke("comment"), [])
                     self.assertEqual(self.invoke("rerun"), [])
+                    self.assertEqual(self.invoke("screens"), [])
                     self.jobs(51, [ADMISSION, INFRA])
                     self.assertEqual(self.invoke("retry"), [RETRY] if pr["draft"] else [])
 
