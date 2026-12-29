@@ -515,6 +515,23 @@ fn refusalWord(code: Authority, kind: Authority) ?[]const u8 {
 
 const empty_error: codec_abi.ErrorBody = .{ .context_overflow = false, .refusal = null, .resets_at = null, .report = .{ .code = null, .message = null } };
 
+fn classifyWord(body: *codec_abi.ErrorBody, word: []const u8) void {
+    if (std.mem.eql(u8, word, "context_length_exceeded")) {
+        body.context_overflow = true;
+    } else {
+        body.refusal = refusalOf(word);
+    }
+}
+
+pub fn streamFailure(body: codec_abi.ErrorBody) Verdict {
+    return .{ .failed = .{
+        .reason = if (body.context_overflow) .context_overflow else .reported_provider_failure,
+        .refusal = body.refusal,
+        .resets_at = body.resets_at,
+        .report = body.report,
+    } };
+}
+
 pub fn classify(scratch: *ClassifyScratch, body: []const u8, out: *codec_abi.ErrorBody) void {
     out.* = empty_error;
     scratch.init();
@@ -617,13 +634,9 @@ pub const ClassifyScratch = struct {
             else => .unreadable,
         };
         const kind_authority: Authority = if (kind.count == 1 and kind.is_string) .{ .text = self.kind[0..self.kind_length] } else .absent;
-        if (refusalWord(code_authority, kind_authority)) |text| {
-            if (std.mem.eql(u8, text, "context_length_exceeded")) {
-                found.context_overflow = true;
-            } else if (refusalOf(text)) |refusal| {
-                found.refusal = refusal;
-                if (self.failure.get(.resets_at).count == 1) found.resets_at = self.resets_at;
-            }
+        if (refusalWord(code_authority, kind_authority)) |word| {
+            classifyWord(found, word);
+            if (found.refusal != null and self.failure.get(.resets_at).count == 1) found.resets_at = self.resets_at;
         }
         const named = code.count == 1 and code.is_string and code.range.length != 0;
         found.report.code = report(if (named) code.range else if (kind.count == 1) kind.string() else null);
@@ -1872,15 +1885,11 @@ fn streamError(scratch: *const InterpretScratch, data: []const u8, reported: ?*c
     const code_authority: Authority = if (try fields.code.get()) |value| textAuthority(data, value, &code_text) else .absent;
     const kind_authority: Authority = if (fields.type) |kind| if (kind.get() catch null) |value| textAuthority(data, value, &kind_text) else .absent else .absent;
     if (refusalWord(code_authority, kind_authority)) |word| {
-        if (std.mem.eql(u8, word, "context_length_exceeded")) {
-            body.context_overflow = true;
-        } else {
-            body.refusal = refusalOf(word);
-            const reset = if (nested) |members| members.getPtrConst(.resets_at) else scratch.outer.getPtrConst(.resets_at);
-            if (reset.count == 1 and reset.shape == .number) body.resets_at = reset.integer;
-        }
+        classifyWord(&body, word);
+        const reset = if (nested) |members| members.getPtrConst(.resets_at) else scratch.outer.getPtrConst(.resets_at);
+        if (!body.context_overflow and reset.count == 1 and reset.shape == .number) body.resets_at = reset.integer;
     }
-    return .{ .failed = body.streamFailure() };
+    return streamFailure(body);
 }
 
 fn textAuthority(data: []const u8, member: *const Named, text: *json.Text) Authority {

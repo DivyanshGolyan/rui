@@ -252,15 +252,6 @@ pub const ErrorBody = struct {
     refusal: ?Refusal,
     resets_at: ?u64,
     report: ReportRanges,
-
-    pub fn streamFailure(self: ErrorBody) Failed {
-        return .{
-            .reason = if (self.context_overflow) .context_overflow else .reported_provider_failure,
-            .refusal = self.refusal,
-            .resets_at = self.resets_at,
-            .report = self.report,
-        };
-    }
 };
 
 pub const Operation = enum(u8) { assistant_response = 0, compaction = 1 };
