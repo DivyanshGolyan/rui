@@ -559,7 +559,7 @@ test "profile admits the requested sample and all attempt timings together at th
     defer sampling.store(false, .release);
     var batch: Batch = .{};
     const Attempt = @import("client.zig").Attempt;
-    const first: Attempt = .{ .start = begin(), .id = 11, .timing = .{ .queue_ns = 1, .handler_ns = 2, .store_ns = 1 } };
+    const first: Attempt = .{ .start = begin(), .id = 11, .timing = .{ .queue_ns = 1, .handler_ns = 2, .store_ns = 1 }, .memory = true, .sample = .{ .lifetime = 17 } };
     for ([_]bool{ false, true }) |measured| {
         const count: usize = if (measured) 4 else 2;
         const attempt: Attempt = .{
@@ -582,14 +582,15 @@ test "profile admits the requested sample and all attempt timings together at th
             try t.expectEqual(if (fits and !measured) storage.Host.mixed else .observed, timings.host);
             const samples = try storage.memory(t.io, path, t.allocator, 1);
             defer t.allocator.free(samples.records);
-            try t.expectEqual(@intFromBool(!fits), samples.status.dropped);
+            try t.expectEqual(1, samples.status.dropped);
             try t.expectEqual(1, samples.records.len);
             const row = samples.records[0];
             try t.expectEqual(timings.records, row.events);
             try t.expectEqual(Phase.client_attempt, row.phase);
-            try t.expectEqual(if (fits) attempt.start else first.start, row.trigger_ns);
-            try t.expectEqual(if (fits) attempt.id else 0, row.attempt);
-            try t.expectEqual(@as(u64, if (fits and measured) 18 else 0), row.host.lifetime);
+            const kept = if (fits) attempt else first;
+            try t.expectEqual(kept.start, row.trigger_ns);
+            try t.expectEqual(kept.id, row.attempt);
+            try t.expectEqual((kept.sample orelse memory.HostSample{}).lifetime, row.host.lifetime);
         }
     }
 }
