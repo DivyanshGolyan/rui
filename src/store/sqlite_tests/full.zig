@@ -487,8 +487,8 @@ test "Full history reads a payload's declared bytes: a short one fails, a longer
     }
 }
 
-test "Full history answers a later row's failure before a kept row's content, where main read the content first" {
-    for ([_]bool{ false, true }) |later_fails| {
+test "Full history checks Message positions and outcome metadata before reading kept text" {
+    for (std.enums.values(enum { text, position, outcome })) |fault| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         var storage: Store = undefined;
@@ -498,13 +498,18 @@ test "Full history answers a later row's failure before a kept row's content, wh
         try submitTestMessage(&storage, &tmp, "double-fault-0", "double-fault-0", session.slice(), "first");
         try submitTestMessage(&storage, &tmp, "double-fault-1", "double-fault-1", session.slice(), "second");
         try submitTestMessage(&storage, &tmp, "double-fault-2", "double-fault-2", session.slice(), "third");
+        if (fault == .outcome) {
+            const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            try store_testing.settleAnswerTestTurn(&storage, &tmp, binding, "double-fault-answer", &.{.{ .encoded = "answer", .decoded = "answer" }});
+            try store_testing.sqlite_only.exec(&storage, "UPDATE content SET private=1 WHERE content_id=(SELECT outcome_content_id FROM turn WHERE turn_id=?1)", .{binding.turn_id});
+        }
         try store_testing.failReadsExcept(&storage, "content", "content_id,slot,digest,byte_length,private,form");
-        if (later_fails) {
+        if (fault == .position) {
             try store_testing.sqlite_only.exec(&storage, "UPDATE admission SET admission_position=(SELECT m.admission_position FROM admission m WHERE m.command_key='double-fault-0') " ++
                 "WHERE command_key='double-fault-2'; " ++
                 "UPDATE admission SET admission_position=admission_position+10 WHERE command_key='double-fault-1'", .{});
-            try std.testing.expectError(error.CorruptStore, testingFullHistory(&storage, &tmp, session.slice(), null));
-        } else try std.testing.expectError(error.ContentReadFailed, testingFullHistory(&storage, &tmp, session.slice(), null));
+        }
+        try std.testing.expectError(if (fault == .text) error.ContentReadFailed else error.CorruptStore, testingFullHistory(&storage, &tmp, session.slice(), null));
     }
 }
 

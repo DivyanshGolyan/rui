@@ -83,7 +83,7 @@ pub fn readSessionReport(a: *EdgeReadAccess, session_ref: []const u8, profile: c
 
 pub fn readSessionReportWithPressure(a: *EdgeReadAccess, session_ref: []const u8, profile: cli_value.ReportProfile, watched: anytype, pressure: *Pressure) !void {
     if (!try readHeadWithPressure(a, session_ref, profile, watched, pressure)) return;
-    if (profile == .full) try report_domain.readFull(a, session_ref, watched);
+    if (profile == .full) return report_domain.readFull(a, session_ref, watched);
     try watched.call("tail", .{});
 }
 
@@ -651,8 +651,8 @@ pub const CurrentPage = struct {
             configuration_domain.readSaved(a, self.session, &self.current, &self.found);
             return false;
         }
-        loan.receiveAnswer() catch |err| {
-            if (store_access.statementRefused(err) and self.stage == .full) return loan.full.?.failure();
+        const answer = loan.receiveAnswer();
+        if (self.stage != .full) answer catch |err| {
             if (store_access.statementRefused(err) and self.failed != null) return error.OperationReadFailed;
             if (store_access.statementRefused(err) and self.stage != .settings) if (store_access.failedName(a, current_failures)) |name| {
                 if (name != error.StatementFailed) return name;
@@ -718,7 +718,7 @@ pub const CurrentPage = struct {
             .full => {
                 const pages = &loan.full.?;
                 defer self.stream.failed = pages.watched.failed;
-                return pages.receive(loan);
+                return pages.receive(a, loan, answer);
             },
         }
         return false;

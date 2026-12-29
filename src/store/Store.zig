@@ -3697,7 +3697,7 @@ pub const LaneLoan = struct {
                 _ = command_domain.queuePermissionTarget(&pre.reader, decision.input.command, &decision.input.target);
             } else if (caller.kind == .report) {
                 const report: *session_report_read.CurrentPage = @fieldParentPtr("loan", caller);
-                if (report.full) |reply| pre.full = .{ .session = report.session, .reply = reply };
+                if (report.full) |reply| pre.full = .init(report.session, reply);
                 _ = report.advance(&pre.reader, pre, .start) catch |err| {
                     pre.entry.answering();
                     return pre.finish(.{ .done = err }).done;
