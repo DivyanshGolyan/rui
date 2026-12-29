@@ -2063,7 +2063,7 @@ fn signedIn(raw: *anyopaque, ctx: *vxfw.EventContext, activation: SignIn.Activat
     const settings = self.root.input.settingsOpen();
     try self.appNext(ctx, try self.event(.{ .signed_in = .{
         .at_s = self.realMs() / 1000,
-        .binding = if (settings) null else view.Default.fromBinding(activation.binding),
+        .binding = if (settings) null else Options.chatDefault(activation.binding),
         .default_failed = activation.default_failed,
     } }));
     try self.root.signedIn(ctx);
@@ -2635,7 +2635,7 @@ fn applySavedDefault(self: *Self, published: ?preferences.Values) !void {
 fn resolveNewChat(self: *Self, defaults: preferences.Values, served: ?*const protocol.Connections) !void {
     const snapshot: new_session_selection.Snapshot = .{ .intent = self.options.selectors, .defaults = defaults };
     const binding = snapshot.choose(null, .new_chat, .init(self.localConnections(), served)) catch null;
-    try self.setNextDefault(.fromBinding(binding));
+    try self.setNextDefault(Options.chatDefault(binding));
 }
 
 fn setNextDefault(self: *Self, binding: ?view.Default) !void {
@@ -8275,7 +8275,7 @@ test "New chat facts keep a remembered recommendation only for its Store" {
         var local: preferences.Readinesses = .initFill(.missing);
         local.set(view.pn(.codex), .configured);
         const choice = try launch.choose(store, .resolved, .init(local, null));
-        const rig = try Rig.open(.{ .store = store, .workspace = "/work", .home = home, .directory = home, .default = .fromBinding(choice) }, fake_operations, &cancellation);
+        const rig = try Rig.open(.{ .store = store, .workspace = "/work", .home = home, .directory = home, .default = Options.chatDefault(choice) }, fake_operations, &cancellation);
         defer rig.close();
         const overview = rig.overview;
         try std.testing.expectEqualStrings(model, overview.state.nextStart().?.model.slice());

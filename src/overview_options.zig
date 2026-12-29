@@ -18,6 +18,15 @@ open: ?view.Reference = null,
 restoration: ?*const handoff.Payload = null,
 launch: ?HostLaunch = null,
 
+pub fn chatDefault(choice: ?new_session_selection.Binding) ?view.Default {
+    const binding = choice orelse return null;
+    return .{
+        .provider = view.Provider.parse(binding.provider.slice()) orelse return null,
+        .model = binding.model,
+        .is_confirmed = binding.source == .confirmed,
+    };
+}
+
 pub fn launchIntent(options: Self) view.LaunchIntent {
     if (options.open != null) return .explicit_session;
     if (options.restoration != null) return .restoring;

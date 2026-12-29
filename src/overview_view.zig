@@ -1342,10 +1342,8 @@ fn usageOf(name: Provider) ?[]const u8 {
     return if (provider_route.builtInOf(name)) |built_in| built_in.facts().usage else null;
 }
 
-const LaunchBinding = @import("new_session_selection.zig").Binding;
-
 pub const Default = struct {
-    source: LaunchBinding.Source = .resolved,
+    is_confirmed: bool = false,
     provider: Provider,
     model: Bounded(model_capability.max_model_bytes),
 
@@ -1356,12 +1354,7 @@ pub const Default = struct {
     }
 
     pub fn confirmed(chat: configure_outcome.Confirmed) Default {
-        return .{ .source = .confirmed, .provider = chat.accepted.choice.connection, .model = chat.accepted.choice.model };
-    }
-
-    pub fn fromBinding(choice: ?LaunchBinding) ?Default {
-        const binding = choice orelse return null;
-        return .{ .source = binding.source, .provider = connection.Name.parse(binding.provider.slice()) orelse return null, .model = binding.model };
+        return .{ .is_confirmed = true, .provider = chat.accepted.choice.connection, .model = chat.accepted.choice.model };
     }
 
     pub fn needsModel(self: Default) bool {
@@ -2555,7 +2548,7 @@ pub const State = struct {
     }
 
     pub fn followsDefaults(self: *const State) bool {
-        return self.default == null or self.default.?.source == .resolved;
+        return self.default == null or !self.default.?.is_confirmed;
     }
 
     pub fn nextStart(self: *const State) ?Default {
