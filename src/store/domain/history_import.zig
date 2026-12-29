@@ -197,10 +197,12 @@ pub const Begin = struct {
 };
 
 pub const SealAnswer = union(enum) {
-    sealed,
+    sealed: Count,
     import_not_found,
-    count_mismatch: struct { landed: u64 },
+    count_mismatch: Count,
     item_unfinished,
+
+    const Count = struct { landed: u64 };
 };
 
 const seal_facts = rsql.Read(.{
@@ -263,7 +265,7 @@ pub const Seal = struct {
         }
         const found = if (ran == null) t.input.facts else t.current orelse return .{ .done = .import_not_found };
         if (!std.mem.eql(u8, &found.session.ref, &t.input.facts.session.ref)) return error.CorruptStore;
-        if (found.sealed) return .{ .done = .sealed };
+        if (found.sealed) return .{ .done = t.committed() };
         if (found.next_ordinal != t.input.items) return .{ .done = .{ .count_mismatch = .{ .landed = found.next_ordinal } } };
         if (found.item_unfinished) return .{ .done = .item_unfinished };
         r.write(seal, .{ .import_id = t.input.import_id, .session = found.session, .items = t.input.items });
@@ -274,7 +276,8 @@ pub const Seal = struct {
         return .import_not_found;
     }
 
-    pub fn committed(_: *const Seal) SealAnswer {
-        return .sealed;
+    pub fn committed(t: *const Seal) SealAnswer {
+        const found = t.current orelse t.input.facts;
+        return .{ .sealed = .{ .landed = found.next_ordinal } };
     }
 };

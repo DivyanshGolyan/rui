@@ -1,11 +1,10 @@
 const std = @import("std");
 const Rejection = @import("configuration_admission.zig").Rejection;
-const import_hold = @import("import_hold.zig");
 
 pub const PresetRejection = enum { unknown_preset, preset_on_update };
 
 pub const Facts = struct {
-    import: import_hold.Hold,
+    import_refused: bool,
     preset: ?PresetRejection,
     require_model: bool,
     serves_provider: bool,
@@ -13,18 +12,13 @@ pub const Facts = struct {
 };
 
 pub const Gate = union(enum) {
-    importing_unsaved,
     refuse: Rejection,
     reload,
     validate,
 };
 
 pub fn of(facts: Facts) Gate {
-    switch (facts.import) {
-        .unsaved => return .importing_unsaved,
-        .refused => return .{ .refuse = .session_importing },
-        .admitted => {},
-    }
+    if (facts.import_refused) return .{ .refuse = .session_importing };
     if (facts.preset) |code| return .{ .refuse = switch (code) {
         .unknown_preset => .unknown_preset,
         .preset_on_update => .preset_on_update,
@@ -34,9 +28,9 @@ pub fn of(facts: Facts) Gate {
     return .validate;
 }
 
-test "a fresh Configure is held for importing first, answered unsaved when it is the import's own step, then refused for its preset, then for a model it cannot serve, and only then reloads skills or validates" {
+test "a fresh Configure is refused for importing first, then for its preset, then for a model it cannot serve, and only then reloads skills or validates" {
     const Row = struct {
-        import: import_hold.Hold = .admitted,
+        import_refused: bool = false,
         preset: ?PresetRejection = null,
         require_model: bool = false,
         serves_provider: bool = true,
@@ -53,12 +47,10 @@ test "a fresh Configure is held for importing first, answered unsaved when it is
         .{ .require_model = true, .serves_provider = false, .reload_skills = true, .want = .{ .refuse = .model_capability_unavailable } },
         .{ .preset = .unknown_preset, .want = .{ .refuse = .unknown_preset } },
         .{ .preset = .preset_on_update, .require_model = true, .serves_provider = false, .reload_skills = true, .want = .{ .refuse = .preset_on_update } },
-        .{ .import = .refused, .want = .{ .refuse = .session_importing } },
-        .{ .import = .refused, .preset = .unknown_preset, .require_model = true, .serves_provider = false, .reload_skills = true, .want = .{ .refuse = .session_importing } },
-        .{ .import = .unsaved, .want = .importing_unsaved },
-        .{ .import = .unsaved, .preset = .unknown_preset, .require_model = true, .serves_provider = false, .want = .importing_unsaved },
+        .{ .import_refused = true, .want = .{ .refuse = .session_importing } },
+        .{ .import_refused = true, .preset = .unknown_preset, .require_model = true, .serves_provider = false, .reload_skills = true, .want = .{ .refuse = .session_importing } },
     }) |row| try std.testing.expectEqual(row.want, of(.{
-        .import = row.import,
+        .import_refused = row.import_refused,
         .preset = row.preset,
         .require_model = row.require_model,
         .serves_provider = row.serves_provider,
