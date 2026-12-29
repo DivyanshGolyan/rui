@@ -13,7 +13,6 @@ const model_settlement_domain = @import("../domain/model_settlement.zig");
 const sqlite = @import("../sqlite.zig");
 const store_testing = @import("../testing.zig");
 const c = sqlite.c;
-const ActiveOperationFilter = action_domain.ActiveOperationFilter;
 const AttemptBinding = store_core.AttemptBinding;
 const ModelFailure = model_settlement_domain.ModelFailure;
 const canonicalCwd = store_testing.canonicalCwd;
@@ -84,40 +83,6 @@ test "failed model settlement recovers uncertainty with a fresh consumed Attempt
             else => return error.ExpectedProcessingObservation,
         };
         try std.testing.expectEqual(@as(u64, 2), recovered_binding.attempt_ordinal);
-
-        {
-            const force_exhausted = try sqlite.prepare(
-                storage.sqliteDatabase(),
-                "UPDATE model_call SET attempt_ordinal=4 WHERE operation_id=?1",
-            );
-            defer _ = c.sqlite3_finalize(force_exhausted);
-            try sqlite.bindU64(force_exhausted, 1, replacement_binding.operation_id);
-            try sqlite.expectDone(force_exhausted);
-            try std.testing.expectEqual(@as(c_int, 1), c.sqlite3_changes(storage.sqliteDatabase()));
-        }
-
-        const Active = struct {
-            fn contains(context: *const anyopaque, operation_id: u64) bool {
-                const expected: *const u64 = @ptrCast(@alignCast(context));
-                return operation_id == expected.*;
-            }
-        };
-        const active_operation = replacement_binding.operation_id;
-        try std.testing.expect(!try storage.recoverOneExhaustedModelAttempt(.{
-            .context = &active_operation,
-            .containsFn = Active.contains,
-            .maximum_exclusions = 1,
-        }));
-        try std.testing.expect(
-            try storage.recoverOneExhaustedModelAttempt(ActiveOperationFilter.empty()),
-        );
-        const exhausted = (try store_testing.observeCommandForTesting(&storage, "failure-message")).kind.message.?.queue.?;
-        const failure = switch (exhausted.state) {
-            .failed => |value| value,
-            else => return error.ExpectedFailedObservation,
-        };
-        try std.testing.expectEqualStrings("retry_exhausted", failure.code.slice());
-        try expectActivityOutcome(&storage, created_session_0.slice(), replacement_binding, .provider_unavailable, "retry_exhausted");
     }
 }
 

@@ -697,6 +697,7 @@ pub fn deliverChildEndingBound(storage: *Store, turn_id: u64, captured: ?*const 
 
 const MessageCapture = @import("domain/skills.zig").MessageCapture;
 const testing_live = @import("testing_live.zig");
+pub const recoverOnRestart = testing_live.recoverOnRestart;
 
 pub fn sendMessage(storage: *Store, binding: action_domain.ActionAttemptBinding, target: []const u8, captured: ?*const MessageCapture) !bool {
     const sent = try storage.sendAgentMessage(binding, target, .{});

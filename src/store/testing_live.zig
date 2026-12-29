@@ -385,6 +385,16 @@ const Driver = struct {
     }
 };
 
+pub fn recoverOnRestart(storage: *Store) !void {
+    const driver = try Driver.open(std.testing.allocator, storage);
+    defer driver.close();
+    for (storage.lanes()) |*lane| {
+        while (try driver.run(lane, .{ .recover = .{ .actions = .empty(), .models = .empty() } })) |result| {
+            _ = try result.recovery;
+        }
+    }
+}
+
 pub fn dispatchWork(allocator: std.mem.Allocator, storage: *Store, paused: bool, capacity: action_domain.Capacity) !DispatchWork {
     const driver = try Driver.open(allocator, storage);
     defer driver.close();

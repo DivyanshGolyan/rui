@@ -1660,7 +1660,7 @@ test "MCP retained response follows the actual delivery outcome" {
                 try storage.close();
                 try testing.testingStoreWith(&.{ .engine = .sqlite }, storage, &tmp, std.testing.io, .{ .host_tool_set = &tool_set });
             }
-            try std.testing.expect(try storage.recoverOneUncertainAction(.empty()));
+            try testing.recoverOnRestart(storage);
             try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code='indeterminate'", .{selected.action_id}));
         }
     }

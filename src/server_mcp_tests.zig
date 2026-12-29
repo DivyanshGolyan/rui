@@ -327,8 +327,8 @@ fn run(case: Case) !void {
         try std.testing.expectEqual(second.turn_id, next.turn_id);
     }
     if (case == .shutdown or case == .concurrent) {
-        try expectHere(@src(), try storage.recoverOneUncertainAction(.empty()));
-        try expectHere(@src(), !try storage.recoverOneUncertainAction(.empty()));
+        try store.testing.recoverOnRestart(storage);
+        try std.testing.expectEqual(1, try store.testing.sqlite_only.queryU64(storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND attempt_ordinal=1 AND resolution_code='indeterminate'", .{action_binding.action_id}));
         try expectHere(@src(), (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })) == null);
     }
     if (case == .timeout or case == .stop or case == .shutdown or case == .concurrent) {
@@ -355,8 +355,7 @@ fn run(case: Case) !void {
         try storage.close();
         try store.testingStoreWith(&.{ .engine = .sqlite }, storage, &tmp, std.testing.io, .{ .host_tool_set = &host_tool_set });
         storage_open = true;
-        try std.testing.expect(try storage.recoverOneUncertainAction(.empty()));
-        try std.testing.expect(!try storage.recoverOneUncertainAction(.empty()));
+        try store.testing.recoverOnRestart(storage);
         try std.testing.expectEqual(@as(u64, 1), try store.testing.sqlite_only.queryU64(storage, "SELECT count(*) FROM action_operation WHERE resolution_code='indeterminate'", .{}));
         return;
     }
@@ -416,6 +415,7 @@ fn run(case: Case) !void {
         try std.testing.expect(host.lifecycle.launchAllowed());
         try std.testing.expect(!storage.isFenced());
         const sql = store.testing.sqlite_only;
+        if (case == .image_exhausted) try store.testing.recoverOnRestart(storage);
         const code = if (case == .image_exhausted) "storage_failed" else "succeeded";
         try std.testing.expectEqual(@as(u64, 1), try sql.queryU64(storage, "SELECT count(*) FROM action_operation WHERE resolution_code=?1", .{code}));
         if (case == .image) {
@@ -426,7 +426,6 @@ fn run(case: Case) !void {
             const text = @import("result_fault.zig").storage_failed_text;
             try std.testing.expectEqualStrings("The Host's scratch storage filled while saving this result.", text);
             try std.testing.expectEqual(@as(u64, 1), try sql.queryU64(storage, "SELECT count(*) FROM action_operation a JOIN content c ON c.content_id=a.resolution_content_id WHERE a.action_id=?1 AND a.resolution_code='storage_failed' AND c.form=0 AND c.byte_length=?2 AND c.digest=?3", .{ action_binding.action_id, text.len, store.testing.Blob{ .bytes = &protocol.contentDigest(text) } }));
-            try std.testing.expect(!(try storage.recoverOneUncertainAction(.empty())));
         }
         if (case == .image_bad) {
             try std.testing.expectEqual(@as(u64, 1), try sql.queryU64(storage, "SELECT count(*) FROM action_operation a JOIN content c ON c.content_id=a.resolution_content_id WHERE c.form=0", .{}));
@@ -752,7 +751,7 @@ fn runTaskOn(case: TaskCase, engine: store.testing.Engine) !void {
                 try storage.close();
                 try store.testingStoreWith(&.{ .engine = engine }, storage, &tmp, std.testing.io, options);
                 storage_open = true;
-                try expectHere(@src(), !try storage.recoverOneUncertainAction(.empty()));
+                try store.testing.recoverOnRestart(storage);
                 recovered[0] = try .testingHttp(&mcp_client, "docs", target, "rotated", 4_000);
                 drive.run.servers = .{ .servers = &recovered };
             }
