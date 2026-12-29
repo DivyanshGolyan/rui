@@ -700,6 +700,7 @@ const advance = rsql.Write(.{
 
 pub const Page = struct {
     pub const path: transition.Path = .edge;
+    pub const pass: transition.Pass = .wide;
     pub const rounds = transition.rounds(.{ .facts = .{.always}, .counts = .{.always}, .receipts = .{.paged}, .fault = .{.branch} });
     pub const round_budget = 3;
     pub const commit: transition.Commit = .transaction;
@@ -1066,6 +1067,7 @@ const seal_session = rsql.Write(.{
 
 pub const Seal = struct {
     pub const path: transition.Path = .edge;
+    pub const pass: transition.Pass = .wide;
     pub const rounds = transition.rounds(.{ .facts = .{.always}, .counts = .{.always}, .history = .{.always}, .refusals = .{.paged}, .derived = .{.always}, .fault = .{.branch} });
     pub const round_budget = 5;
     pub const commit: transition.Commit = .transaction;
