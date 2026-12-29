@@ -5049,7 +5049,7 @@ test "Host recovery availability is independent of admission pause for the whole
         frontend.inspection.busy = false;
         _ = frontend.pending.takeCommand();
         frontend.app_consent.apply(.withdraw);
-        rig.screen.withdrawAction();
+        _ = try rig.screen.show(.withdraw_action);
         frontend.live.work.first_action = null;
         try app_events.send(&ctx, "another Message\r", overview.root.widget(), child);
         try std.testing.expectEqual(reachable, frontend.submission.core.intent != null);

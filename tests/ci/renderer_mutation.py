@@ -126,8 +126,8 @@ MUTATIONS = (
              "src/SessionFrontend.zig", ".card_waits = self.app_consent.asking(),", ".card_waits = false,",
              native("a waiting Action blocks Ctrl-R and /recover for an unconfirmed original")),
     Mutation("unread-action-decision", "a partial preview cannot be approved", "4d5cf8ba",
-             "src/ActionConsent.zig", "if (choice == .allow_once and !request.complete) return .preview_limit;",
-             "if (false and choice == .allow_once and !request.complete) return .preview_limit;",
+             "src/ActionConsent.zig", "if (choice == .allow_once and self.previewLimited()) return .preview_limit;",
+             "if (false and choice == .allow_once and self.previewLimited()) return .preview_limit;",
              native("the Action preview limit blocks Allow once but leaves Deny available")),
 )
 

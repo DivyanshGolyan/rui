@@ -1,7 +1,6 @@
 const std = @import("std");
 
 pub const Kind = enum { feed, inspection, details, action };
-pub const FileView = enum { inspection, details };
 
 pub const Facts = struct { shown: bool, view: Kind, asking: bool, focused: bool, pasting: bool };
 

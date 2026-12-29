@@ -93,6 +93,11 @@ pub fn asking(self: *const Self) bool {
     return self.request != null;
 }
 
+pub fn previewLimited(self: *const Self) bool {
+    const request = self.request orelse return false;
+    return !request.complete;
+}
+
 pub fn preparing(self: *const Self) bool {
     return self.prepared != null;
 }
@@ -135,7 +140,7 @@ pub fn handle(self: *Self, input: Input, pasting: bool) ?policy.Outcome {
         .enter => self.highlight,
         .other, .cancel => return null,
     };
-    if (choice == .allow_once and !request.complete) return .preview_limit;
+    if (choice == .allow_once and self.previewLimited()) return .preview_limit;
     self.apply(.withdraw);
     return .{ .decision = .{ .action = request.action, .choice = choice } };
 }

@@ -970,7 +970,7 @@ fn showSubmissionFailure(self: *Self) !void {
     var output = file.writerStreaming(self.init.io, &buffer);
     try reads.writeSubmission(self.submission.facts().view, if (self.heldFailure()) |failure| failure.page else null, &output.interface);
     try output.flush();
-    try self.screen.showFile(self.init.io, file, .details);
+    _ = try self.screen.show(.{ .details = .{ .file = .{ .io = self.init.io, .file = file } } });
 }
 
 const Click = union(enum) {
@@ -1189,7 +1189,7 @@ fn appCopyError(raw: *anyopaque, ctx: *vxfw.EventContext, copy: View.ErrorCopy) 
     try copy.write(&writer);
     self.app_content.copyText(ctx, writer.buffered()) catch {
         self.dropOpenRequest();
-        try self.screen.showDetails(writer.buffered());
+        _ = try self.screen.show(.{ .details = .{ .text = writer.buffered() } });
         try self.app_hooks.root.focusInput(ctx);
         return appNotice(raw, ctx, "Copy unavailable. Select the error details.");
     };
@@ -1352,7 +1352,7 @@ fn appConsentOutcome(raw: *anyopaque, ctx: *vxfw.EventContext, outcome: ConsentP
         .preview_limit => return self.showNotice(session_notice.preview_limit),
         .decision => |chosen| chosen,
     };
-    self.screen.showFeed();
+    _ = try self.screen.show(.feed);
     if (self.hostHeld()) return;
     _ = try self.beginSubmission(.{ .decision = decision });
     ctx.redraw = true;
@@ -1888,13 +1888,13 @@ fn updateReaderPresentation(self: *Self, ctx: *vxfw.EventContext, prefetch: feed
     if (updated.changed) ctx.redraw = true;
     const held = self.upgradeHeld() or self.hostHeld();
     if (self.app_consent.observe(.{ .held = held, .awaited = self.live.work.awaited() })) {
-        self.screen.withdrawAction();
+        _ = try self.screen.show(.withdraw_action);
         if (self.permissionFocus()) |widget_to_focus| try ctx.requestFocus(widget_to_focus);
         ctx.redraw = true;
     }
     if (self.reader.thread == null) if (self.app_consent.ready()) |request| {
         _ = self.blurDraft();
-        const complete = try self.screen.showAction(self.init.io, self.files.action);
+        const complete = try self.screen.show(.{ .action = .{ .io = self.init.io, .file = self.files.action } });
         self.app_consent.apply(.{ .adopt = .{ .action = request, .complete = complete } });
         self.app_hooks.root.input().invalidateClipboardDestination();
         if (self.permissionFocus()) |widget_to_focus| try ctx.requestFocus(widget_to_focus);
@@ -3975,7 +3975,7 @@ fn recover(self: *Self, key: ?[]const u8) !void {
         .retry_offered = offer != null,
     })) {
         .nothing => {},
-        .needs_decision => self.notice.update(.{ .post = if (self.app_consent.request.?.complete) session_notice.decision(self.screen.view == .action) else session_notice.preview_limit }),
+        .needs_decision => self.notice.update(.{ .post = if (self.app_consent.previewLimited()) session_notice.preview_limit else session_notice.decision(self.screen.view == .action) }),
         .recover => _ = try self.submission.send(.{ .recover = key }),
         .refresh => self.refreshAcceptedMessage(),
         .retry => try self.retrySession(offer.?),
@@ -4516,9 +4516,7 @@ fn feedStateAt(self: *Self, now_ns: @FieldType(FeedPolicy.State, "now_ns")) Feed
 }
 
 fn showLatestPage(self: *Self) !void {
-    if (self.app_consent.asking()) {
-        _ = try self.screen.showAction(self.init.io, self.files.action);
-    } else self.screen.showFeed();
+    _ = try self.screen.show(if (self.app_consent.asking()) .{ .action = .{ .io = self.init.io, .file = self.files.action } } else .feed);
 }
 
 fn jumpToEnd(self: *Self) !void {
@@ -5627,7 +5625,7 @@ test "Activity reveal leaves other pages but waits for a held permission" {
     try std.testing.expectEqual(@as(?u64, 0xa), held.self.app_consent.actionId());
     try std.testing.expectEqual(.deny, held.self.app_consent.highlight);
     held.self.app_consent.apply(.withdraw);
-    held.screen.withdrawAction();
+    _ = try held.screen.show(.withdraw_action);
     try std.testing.expectEqual(Landing.waiting, landing(&held.self, null));
     try std.testing.expect(std.mem.indexOf(u8, try held.shown(), "Allow once") == null);
     try std.testing.expectEqualDeep(key, (try held.self.nextRead(.allow_margin)).?.reveal);
@@ -6191,7 +6189,7 @@ fn showInspection(self: *Self) !void {
         self.notice.update(.{ .post = slash_commands_shared.no_output });
         return;
     }
-    try self.screen.showFile(self.init.io, self.files.inspection, .inspection);
+    _ = try self.screen.show(.{ .inspection = .{ .io = self.init.io, .file = self.files.inspection } });
     if (self.inspection.kind() == .requests) self.saved_requests = self.job.result.requests;
     self.notice.update(.withdraw);
 }
@@ -7720,7 +7718,7 @@ test "the /requests page lists its rows over an empty draft, Enter takes a row a
     const page = try held.tmp.dir.createFile(std.testing.io, "page", .{ .read = true });
     defer page.close(std.testing.io);
     try page.writePositionalAll(std.testing.io, "Rui: Local recovery handles (not Host work status):\n", 0);
-    try held.screen.showFile(std.testing.io, page, .inspection);
+    _ = try held.screen.show(.{ .inspection = .{ .io = std.testing.io, .file = page } });
     self.inspection.update(.{ .chose = .requests });
     try held.settle();
     const image = try Input.Image.validate(@embedFile("codecs/fixtures/image-input/pixel.png"));
@@ -7801,7 +7799,7 @@ test "a pending decision, or a Message that carries one, has no /recover row, an
         const page = try held.tmp.dir.createFile(std.testing.io, "page", .{ .read = true });
         defer page.close(std.testing.io);
         try page.writePositionalAll(std.testing.io, "Rui: Local recovery handles (not Host work status):\n", 0);
-        try held.screen.showFile(std.testing.io, page, .inspection);
+        _ = try held.screen.show(.{ .inspection = .{ .io = std.testing.io, .file = page } });
         self.inspection.update(.{ .chose = .requests });
         try held.settle();
         const drawn = held.self.menu.shown.?;
@@ -12467,7 +12465,7 @@ test "Ctrl-R after the retry hint leaves the Session or root frame only recovers
                 const file = try held.tmp.dir.createFile(std.testing.io, "page", .{ .read = true });
                 defer file.close(std.testing.io);
                 try file.writeStreamingAll(std.testing.io, "Inspected page\n");
-                try held.screen.showFile(std.testing.io, file, .inspection);
+                _ = try held.screen.show(.{ .inspection = .{ .io = std.testing.io, .file = file } });
             },
             .settings => try held.root.openSettings(&ctx),
             .sign_in => {
@@ -13395,7 +13393,7 @@ test "repair details own their page identity and one Escape returns without inhe
         for (std.enums.values(Entry)) |entry| {
             errdefer std.debug.print("repair close prior={s} draft={s} entry={s}\n", .{ @tagName(prior), draft, @tagName(entry) });
             if (prior == .requests_page) {
-                try self.screen.showFile(std.testing.io, requests, .inspection);
+                _ = try self.screen.show(.{ .inspection = .{ .io = std.testing.io, .file = requests } });
                 _ = try held.draw();
                 if (draft.len == 0) try std.testing.expect(self.requestList() != null);
             }
@@ -15269,7 +15267,7 @@ test "navigation retains the return route but never replays a drawn permission a
         _ = try held.shownThroughRoot();
         try std.testing.expect(held.root.committed == .transient_chat);
         held.self.app_consent.apply(.withdraw);
-        held.screen.withdrawAction();
+        _ = try held.screen.show(.withdraw_action);
         var vx: vaxis.Vaxis = undefined;
         vx.screen_last = try .init(std.testing.allocator, 75, 26);
         defer vx.screen_last.deinit(std.testing.allocator);
@@ -15314,7 +15312,7 @@ test "navigation reveals a permission before a historical hit without exposing t
     try std.testing.expect(held.self.app_consent.observe(.{ .held = false, .awaited = null }));
     try std.testing.expect(held.self.app_consent.handle(.{ .release = .allow_once }, false) == null);
     try std.testing.expect(held.self.app_consent.handle(.enter, false) == null);
-    held.screen.withdrawAction();
+    _ = try held.screen.show(.withdraw_action);
     const reading = try held.shownThroughRoot();
     try std.testing.expect(std.mem.indexOf(u8, reading, "Unrelated tail") == null);
     try std.testing.expectEqual(Landing.waiting, landing(&held.self, visit.activity()));
@@ -15860,7 +15858,7 @@ test "error copy refusal owns its details page and one Escape restores the draft
             try file.writePositionalAll(std.testing.io, "Previous page\n", 0);
             self.saved_requests.offer(.{ .nanoseconds = 1 }, "09:00", "22222222-89ab-4cde-8012-0123456789ab");
             self.inspection.update(.{ .chose = if (prior == .requests) .requests else .command });
-            try held.screen.showFile(std.testing.io, file, .inspection);
+            _ = try held.screen.show(.{ .inspection = .{ .io = std.testing.io, .file = file } });
             _ = try held.draw();
             if (prior == .requests and draft.len == 0) try std.testing.expect(self.menu.shown != null);
             try held.self.showLatestPage();

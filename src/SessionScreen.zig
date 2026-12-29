@@ -8,7 +8,6 @@ const Self = @This();
 
 const screen_view = @import("screen_view.zig");
 pub const ViewKind = screen_view.Kind;
-pub const FileView = screen_view.FileView;
 
 vx: vaxis.Vaxis = undefined,
 memory: Memory = .{},
@@ -83,17 +82,43 @@ pub fn prepare(self: *Self) !void {
     try self.browsing.prepare();
 }
 
-pub fn showFeed(self: *Self) void {
-    self.view = .feed;
+const FileSource = struct { io: std.Io, file: std.Io.File };
+const Source = union(enum) { file: FileSource, text: []const u8 };
+
+pub const Page = union(enum) {
+    feed,
+    withdraw_action,
+    action: FileSource,
+    inspection: FileSource,
+    details: Source,
+
+    fn kind(page: Page, current: ViewKind) ViewKind {
+        return switch (page) {
+            .feed => .feed,
+            .withdraw_action => if (current == .action) .feed else current,
+            .action => .action,
+            .inspection => .inspection,
+            .details => .details,
+        };
+    }
+
+    fn source(page: Page) ?Source {
+        return switch (page) {
+            .feed, .withdraw_action => null,
+            .action, .inspection => |file| .{ .file = file },
+            .details => |details| details,
+        };
+    }
+};
+
+pub fn show(self: *Self, page: Page) !bool {
+    const view = page.kind(self.view);
+    const whole = if (page.source()) |source| try self.load(source, view) else true;
+    self.view = view;
+    return whole;
 }
 
-pub fn withdrawAction(self: *Self) void {
-    if (self.view == .action) self.showFeed();
-}
-
-const Source = union(enum) { file: struct { io: std.Io, file: std.Io.File }, text: []const u8 };
-
-fn open(self: *Self, source: Source, view: ViewKind) !bool {
+fn load(self: *Self, source: Source, view: ViewKind) !bool {
     const document = &self.browsing;
     document.clear();
     document.quotes = false;
@@ -108,7 +133,6 @@ fn open(self: *Self, source: Source, view: ViewKind) !bool {
     try document.prepare();
     document.quotes = view == .action;
     document.top = .{};
-    self.view = view;
     return whole;
 }
 
@@ -123,21 +147,6 @@ fn appendFile(document: *Document, io: std.Io, file: std.Io.File) !bool {
         offset += wanted;
     }
     return offset == length;
-}
-
-pub fn showDetails(self: *Self, text: []const u8) !void {
-    _ = try self.open(.{ .text = text }, .details);
-}
-
-pub fn showFile(self: *Self, io: std.Io, file: std.Io.File, view: FileView) !void {
-    _ = try self.open(.{ .file = .{ .io = io, .file = file } }, switch (view) {
-        .inspection => .inspection,
-        .details => .details,
-    });
-}
-
-pub fn showAction(self: *Self, io: std.Io, file: std.Io.File) !bool {
-    return self.open(.{ .file = .{ .io = io, .file = file } }, .action);
 }
 
 pub fn measured(self: *Self, size: vaxis.vxfw.Size) void {
@@ -220,7 +229,7 @@ test "SessionScreen loans start at the latest empty feed without a prior preview
         try std.testing.expect(!screen.shownPage().selectable(0));
         try std.testing.expect(screen.shownPage().top == null and !screen.shownPage().quotes);
         try std.testing.expect(!screen.vx.caps.no_color);
-        screen.showFeed();
+        _ = try screen.show(.feed);
         try screen.browsing.append("x");
         try screen.prepare();
         try std.testing.expectEqualStrings("x", screen.shownPage().text());
@@ -235,10 +244,10 @@ test "SessionScreen loans start at the latest empty feed without a prior preview
         screen.anchor.apply(.{ .pin = .{ .key = key } });
         try file.setLength(io, 0);
         try file.writePositionalAll(io, text, 0);
-        try std.testing.expect(try screen.showAction(io, file));
+        try std.testing.expect(try screen.show(.{ .action = .{ .io = io, .file = file } }));
         try std.testing.expect(screen.view == .action and screen.shownPage().quotes);
         try std.testing.expectEqualStrings(text, screen.shownPage().text());
-        if (loan == .first) try screen.showFile(io, file, .inspection);
+        if (loan == .first) _ = try screen.show(.{ .inspection = .{ .io = io, .file = file } });
         screen.measured(.{ .width = 20, .height = 2 });
         try screen.browsing.append("\x1b[91m\x1b[");
     }
@@ -284,7 +293,7 @@ test "SessionScreen feed scrolling includes tail and latest only changes the vie
     const held = screen.anchor.anchor;
     screen.feed.at_end = false;
     screen.view = .inspection;
-    screen.showFeed();
+    _ = try screen.show(.feed);
     try std.testing.expectEqual(ViewKind.feed, screen.view);
     try std.testing.expectEqualDeep(held, screen.anchor.anchor);
     try std.testing.expect(!screen.anchor.following());
@@ -321,7 +330,7 @@ test "SUI-177 an Action is complete when its shown text fits, however many leade
             offset += line.len;
         }
         try std.testing.expect(offset > Viewport.capacity);
-        try std.testing.expectEqual(case.complete, try screen.showAction(std.testing.io, file));
+        try std.testing.expectEqual(case.complete, try screen.show(.{ .action = .{ .io = std.testing.io, .file = file } }));
     }
 }
 
@@ -339,7 +348,7 @@ test "SessionScreen records the measured frame size on the feed and an inspectio
     screen.measured(.{ .width = 20, .height = 4 });
     try std.testing.expectEqual(@as(u16, 20), screen.textLayout().width);
     try std.testing.expectEqual(@as(u16, 4), screen.height);
-    try screen.showFile(std.testing.io, file, .inspection);
+    _ = try screen.show(.{ .inspection = .{ .io = std.testing.io, .file = file } });
     screen.measured(.{ .width = 12, .height = 3 });
     try std.testing.expectEqual(@as(u16, 12), screen.textLayout().width);
     try std.testing.expectEqual(@as(u16, 3), screen.height);
