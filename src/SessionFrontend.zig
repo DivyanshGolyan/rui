@@ -1348,12 +1348,16 @@ fn appDragScroll(raw: *anyopaque, ctx: *vxfw.EventContext, up: bool) !void {
 
 fn appConsentOutcome(raw: *anyopaque, ctx: *vxfw.EventContext, outcome: ConsentPolicy.Outcome) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
+    if (self.hostHeld()) {
+        self.app_card.withdraw();
+        _ = try self.screen.show(.withdraw_action);
+        return;
+    }
     const decision = switch (outcome) {
         .preview_limit => return self.showNotice(session_notice.preview_limit),
         .decision => |chosen| chosen,
     };
     _ = try self.screen.show(.feed);
-    if (self.hostHeld()) return;
     _ = try self.beginSubmission(.{ .decision = decision });
     ctx.redraw = true;
     if (landing(self, null) == .ready) try self.app_hooks.root.focusInput(ctx);
@@ -6523,6 +6527,18 @@ const HeldFrontend = struct {
         return file;
     }
 
+    fn adoptOversized(held: *HeldFrontend) !std.Io.File {
+        const file = try held.tmp.dir.createFile(std.testing.io, "action", .{ .read = true });
+        errdefer file.close(std.testing.io);
+        const lines: [256][16]u8 = @splat("preview line   \n".*);
+        const block = std.mem.asBytes(&lines);
+        var offset: usize = 0;
+        while (offset < viewport.capacity) : (offset += block.len) try file.writePositionalAll(std.testing.io, block, offset);
+        try file.writePositionalAll(std.testing.io, "x", viewport.capacity);
+        try held.prepareAction(file);
+        return file;
+    }
+
     fn prepareAction(held: *HeldFrontend, file: std.Io.File) !void {
         held.self.files.action = file;
         held.self.app_consent.apply(.{ .prepared = 0xa });
@@ -7470,31 +7486,30 @@ test "a waiting Action blocks Ctrl-R and /recover for an unconfirmed original" {
 }
 
 test "losing the Host just before Enter drops the Action without submitting it" {
-    const held = try HeldFrontend.create();
-    defer held.destroy();
-    var host: HostLink = .{};
-    host.link(held);
-    const file = try held.adopt(3);
-    defer file.close(std.testing.io);
-    host.stopped = true;
-    try held.keys("\r");
-    try std.testing.expect(held.self.submission.facts().view == null);
-    try std.testing.expect(try rowWith(held, "Allow once") == null);
-    try std.testing.expect(try rowWith(held, "row 000") == null);
+    for ([_]bool{ false, true }) |oversized| {
+        const held = try HeldFrontend.create();
+        defer held.destroy();
+        var host: HostLink = .{};
+        host.link(held);
+        const file = if (oversized) try held.adoptOversized() else try held.adopt(3);
+        defer file.close(std.testing.io);
+        const text = if (oversized) "preview line" else "row 000";
+        try std.testing.expect(try rowWith(held, "Allow once") != null);
+        try std.testing.expect(try rowWith(held, text) != null);
+        host.stopped = true;
+        try held.keys("\r");
+        try std.testing.expect(held.self.submission.facts().view == null and held.self.submission.task.thread == null);
+        try std.testing.expect(try rowWith(held, "Allow once") == null);
+        try std.testing.expect(try rowWith(held, text) == null);
+    }
 }
 
 test "the Action preview limit blocks Allow once but leaves Deny available" {
     for ([_]bool{ false, true }) |click| {
         const held = try HeldFrontend.create();
         defer held.destroy();
-        const file = try held.tmp.dir.createFile(std.testing.io, "action", .{ .read = true });
+        const file = try held.adoptOversized();
         defer file.close(std.testing.io);
-        const lines: [256][16]u8 = @splat("preview line   \n".*);
-        const block = std.mem.asBytes(&lines);
-        var offset: usize = 0;
-        while (offset < viewport.capacity) : (offset += block.len) try file.writePositionalAll(std.testing.io, block, offset);
-        try file.writePositionalAll(std.testing.io, "x", viewport.capacity);
-        try held.prepareAction(file);
         const warning = "Action exceeds in-app preview. Approval disabled.";
         try held.keys("\x12");
         try std.testing.expect(try rowWith(held, warning) != null);
