@@ -452,7 +452,9 @@ try {
 }
 ```
 
-Watch `server.done` as soon as you start serving. If a waiting call has the same name but a different definition,
+Watch `server.done` as soon as you start serving. A permanent claim refusal, such as an invalid tool name,
+rejects `done` with the Host error. The client retries lost replies and transient refusals with the same claim number.
+If a waiting call has the same name but a different definition,
 `done` rejects with the tool name and that server stops. This aborts its other running calls.
 The mismatched call stays available to a matching server until `waitMs` expires.
 Object key order in `inputSchema` does not matter. Array order, the description and the effective policy must match.

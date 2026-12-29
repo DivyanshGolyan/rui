@@ -3046,6 +3046,39 @@ test "scoped lookups claim the supported offer on the requested lane" {
     }.run);
 }
 
+test "SH-193 a later matching call wins before a same-name mismatch is reported and left available" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            var buffer: [128]u8 = undefined;
+            const root = try createRoot(&storage, "claim-order", two_app_tools, &buffer);
+            const operation = try admitMessage(&storage, &tmp, "claim-order-message", root);
+            try settleCallsForTesting(&storage, &tmp, operation, "claim-order-calls", &.{
+                .{ .item_id = "earlier", .name = "ask", .encoded_call_id = "earlier", .decoded_call_id = "earlier", .encoded_arguments = "{}", .decoded_arguments = "{}" },
+                .{ .item_id = "later", .name = "other", .encoded_call_id = "later", .decoded_call_id = "later", .encoded_arguments = "{}", .decoded_arguments = "{}" },
+            });
+            const served = [_]app_tools.Served{
+                .of(&.{ .name = "ask", .owner = .app, .description = "Ask differently.", .input_schema = "{\"type\":\"object\"}" }),
+                .of(&.{ .name = "other", .owner = .app, .description = "Other.", .input_schema = "{\"type\":\"object\"}" }),
+            };
+            const server = storage.appClaimant(1);
+            const later = try storage.claimAppCall(root, &served, &server.handle(1), 0, .{});
+            try std.testing.expect(later == .claimed);
+            try std.testing.expectEqualStrings("other", later.claimed.name.slice());
+            const next = try storage.claimAppCall(root, &served, &server.handle(2), 0, .{});
+            try std.testing.expect(next == .mismatch);
+            try std.testing.expectEqualStrings("ask", next.mismatch.slice());
+            const earlier = (try storage.claimAppCall(root, &.{servedAsk()}, &storage.appClaimant(2).handle(1), 0, .{})).claimed;
+            try std.testing.expectEqualStrings("ask", earlier.name.slice());
+            try std.testing.expect(earlier.binding.action_id < later.claimed.binding.action_id);
+        }
+    }.run);
+}
+
 test "SH-193 the first claim of an offered app call wins, only for its record, and only its claimant's answer settles it" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
@@ -3062,9 +3095,7 @@ test "SH-193 the first claim of an offered app call wins, only for its record, a
             clock.now = appTime(909_999);
             const first = (app_call_domain.Claimant{ .instance = hostId(1), .line = 1 }).handle(1);
             const second = (app_call_domain.Claimant{ .instance = hostId(1), .line = 2 }).handle(1);
-            const other = app_tools.Served.of(&.{ .name = "ask", .owner = .app, .description = "Ask differently.", .input_schema = "{\"type\":\"object\"}" });
-            try std.testing.expectEqualStrings("ask", (try storage.claimAppCall(call.root, &.{other}, &first, now, .{})).mismatch.slice());
-            const claimed = (try storage.claimAppCall(call.root, &.{ other, servedAsk() }, &first, now, .{})).claimed;
+            const claimed = (try storage.claimAppCall(call.root, &.{servedAsk()}, &first, now, .{})).claimed;
             const binding = claimed.binding;
             try std.testing.expectEqual(call.action_id, binding.action_id);
             try std.testing.expectEqualStrings("ask", claimed.name.slice());

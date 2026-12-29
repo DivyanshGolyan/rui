@@ -186,18 +186,24 @@ test("a held call aborts and sends no answer once its Action resolves elsewhere 
 	await server.done;
 });
 
-test("a claim whose reply is lost is sent again under the same number, so the call it took is answered", async () => {
-	let failures = 1;
+const busy = new RuiRequestError("busy", "ordinary_capacity_exhausted");
+const scratch = new RuiRequestError("observation_error", "ReportScratchExhausted");
+
+test("a lost claim and transient refusals retry under one number until the call is answered", async () => {
+	const failures = [new Error("connection reset"), busy, scratch];
 	const host = scripted({
 		calls: [{ handle: "h1", session: "abc123", action: "4", name: "alpha" }],
-		claim: () => (failures-- > 0 ? Promise.reject(new Error("connection reset")) : undefined),
+		claim() {
+			const error = failures.shift();
+			if (error) return Promise.reject(error);
+		},
 	});
 	const server = serveAppTools(host.link, "abc123", [alpha]);
 	await settle();
 	host.hello();
 	await until(() => host.requests.some((request) => request.path === "/v1/app-call-result"));
 	const claims = host.requests.filter((request) => request.path === "/v1/app-call-claim").map((request) => request.claim);
-	assert.deepEqual(claims, ["1", "1", "2"]);
+	assert.deepEqual(claims, ["1", "1", "1", "1", "2"]);
 	assert.ok(host.requests.some((request) => request.path === "/v1/app-call-result" && request.handle === "h1"));
 	server.close();
 	await server.done;
@@ -543,8 +549,6 @@ for (const stage of ["arguments", "tool result"]) {
 	}
 }
 
-const busy = new RuiRequestError("busy", "ordinary_capacity_exhausted");
-const scratch = new RuiRequestError("observation_error", "ReportScratchExhausted");
 const unavailable = new RuiUnavailableError("lost read");
 for (const { name, errors, fatal } of [
 	{ name: "busy", errors: [busy, busy], fatal: false },

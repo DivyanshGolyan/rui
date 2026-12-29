@@ -1298,8 +1298,8 @@ pub const app_tools = struct {
 
         pub const max_count = 64;
 
-        pub fn of(record: *const Record) Served {
-            return .{ .name = Bounded(max_name_bytes).from(record.name) catch unreachable, .digest = recordDigest(record) };
+        pub fn of(member: *const Record) Served {
+            return .{ .name = Bounded(max_name_bytes).from(member.name) catch unreachable, .digest = recordDigest(member) };
         }
     };
 

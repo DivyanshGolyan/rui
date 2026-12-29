@@ -46,7 +46,7 @@ export interface ServeOptions {
 	signal?: AbortSignal;
 }
 
-/** A running `serve`. `done` waits for submitted answers and rejects if a waiting call has a different definition, a status check fails or delivery fails. */
+/** A running `serve`. `done` waits for submitted answers and rejects if the Host refuses a claim permanently, a waiting call has a different definition, a status check fails or delivery fails. */
 export interface AppToolServer {
 	readonly done: Promise<void>;
 	close(): void;
@@ -63,11 +63,15 @@ async function pause(ms: number, signal: AbortSignal): Promise<void> {
 	}
 }
 
+function transientRefusal(error: RuiRequestError): boolean {
+	return error.type === "busy" || error.type === "host_unavailable" ||
+		(error.type === "observation_error" && error.code === "ReportScratchExhausted") ||
+		(error.type === "invocation_error" && error.code === "ScratchCapacityExhausted");
+}
+
 function retryStatusRead(error: unknown, attempt: number): boolean {
 	if (error instanceof RuiStoreFailedError) return false;
-	if (error instanceof RuiRequestError) {
-		return error.type === "busy" || (error.type === "observation_error" && error.code === "ReportScratchExhausted");
-	}
+	if (error instanceof RuiRequestError) return transientRefusal(error);
 	return error instanceof RuiUnavailableError || attempt === 0;
 }
 
@@ -213,8 +217,10 @@ export function serveAppTools(link: ServeLink, lane: string, tools: readonly App
 					reply = JSON.parse((await link.exchange("/v1/app-call-claim", (store) => JSON.stringify({
 						version: WIRE_VERSION, kind: "app_call_claim", store, lane, line: under, claim, served,
 					} satisfies Schemas["AppCallClaimRequest"]), undefined, undefined, signal)).toString("utf8"));
-				} catch {
+				} catch (error) {
 					if (signal.aborted) return;
+					if (error instanceof RuiStoreFailedError) throw error;
+					if (error instanceof RuiRequestError && !transientRefusal(error)) throw error;
 					await pause(wait, signal);
 					wait = Math.min(wait * 2, MAX_RETRY_MS);
 					continue;

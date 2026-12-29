@@ -122,6 +122,25 @@ test("serve names a mismatched tool and leaves the waiting call for the matching
 	}
 });
 
+test("an invalid served name rejects done after one claim", { skip, timeout: 15_000 }, async (t) => {
+	const root = tempRoot(t);
+	const provider = await ScriptedProvider.start();
+	const lookup = appTool({ name: "lookup", description: "Find a record.", inputSchema: { type: "object" }, run: () => "found" });
+	let rui: Rui | undefined;
+	try {
+		rui = await connect(provider, root);
+		const session = await rui.sessions.create({
+			workspace: root, connection: "openai", model: SCRIPTED_MODEL, tools: [], appTools: [lookup],
+		}, { idempotencyKey: "invalid-served-name" });
+		const exchange = t.mock.method(rui, "exchange");
+		const server = rui.tools.serve(session.id, [lookup, { ...lookup, name: "bad.name" }], { signal: t.signal });
+		await assert.rejects(server.done, { name: "RuiRequestError", code: "InvalidToolName" });
+		assert.equal(exchange.mock.calls.filter(({ arguments: [path] }) => path === "/v1/app-call-claim").length, 1);
+	} finally {
+		try { await rui?.close(); } finally { await provider.close(); }
+	}
+});
+
 test("APC-2 a safe call the app drops is offered again under the same call and answered by the next app", { skip, timeout: 60_000 }, async (t) => {
 	const root = tempRoot(t);
 	const provider = await ScriptedProvider.start();
