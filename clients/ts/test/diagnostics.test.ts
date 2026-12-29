@@ -125,7 +125,7 @@ test("diagnostic continuation rejects repeated pages and Session replacement", a
 	}
 });
 
-test("diagnostics refuse untrusted errors without losing Store fences or busy responses", async t => {
+test("diagnostics preserve Host refusals and reject malformed envelopes", async t => {
 	const directory = realpathSync(mkdtempSync(join(tmpdir(), "rui-diag-")));
 	const socketPath = join(directory, "rui.sock");
 	let status = 409;
@@ -143,30 +143,32 @@ test("diagnostics refuse untrusted errors without losing Store fences or busy re
 		rmSync(directory, { recursive: true, force: true });
 	});
 	const session = new Session({ exchange: (path, build, _env, limits) => post({ path, socketPath, body: build("/store"), ...(limits && { limits }) }) }, "k7m2qx");
-	const missing = { version: WIRE_VERSION, type: "activity_unavailable", code: "DiagnosticsUnavailable" };
-	for (const [http, value, code] of [
-		[409, missing, missing.code],
-		[409, { ...missing, version: "old" }, "invalid_response"],
-		[409, { ...missing, code: "private-sentinel" }, "invalid_response"],
-		[409, { answer: { status: "failed", code: "private-sentinel" } }, "invalid_response"],
-		[409, { ...missing, answer: {} }, "invalid_response"],
-		[503, missing, "invalid_response"],
-		[500, { ...missing, type: "observation_error", code: "SessionDamaged" }, "SessionDamaged"],
-		[409, { ...missing, type: "observation_error", code: "SessionDamaged" }, "invalid_response"],
-		[503, { ...missing, type: "busy", code: "line_capacity_exhausted" }, "line_capacity_exhausted"],
-		[507, { ...missing, type: "observation_error", code: "ReportScratchExhausted" }, "ReportScratchExhausted"],
-		[500, { ...missing, type: "invocation_error", code: "canonical_store_failure" }, "canonical_store_failure"],
-		[503, { ...missing, type: "host_unavailable", code: "dispatch_fenced" }, "dispatch_fenced"],
+	for (const [http, type, code, fence] of [
+		[503, "host_unavailable", "multi_lane_dispatch_unavailable", false],
+		[500, "observation_error", "NewReadError", false],
+		[500, "invocation_error", "canonical_store_failure", true],
+		[503, "host_unavailable", "dispatch_fenced", true],
 	] as const) {
 		status = http;
-		response = JSON.stringify(value);
+		response = JSON.stringify({ version: WIRE_VERSION, type, code });
 		await assert.rejects(session.diagnostics(), (error: unknown) => {
 			assert.ok(error instanceof RuiRequestError);
 			assert.equal(error.code, code);
-			assert.equal(error instanceof HostFenceReply, code === "canonical_store_failure" || code === "dispatch_fenced");
-			assert.ok(!error.message.includes("private-sentinel"));
+			assert.equal(error.type, type);
+			assert.equal(error.status, http);
+			assert.equal(error instanceof HostFenceReply, fence);
 			return true;
 		});
+	}
+	status = 409;
+	const refusal = { version: WIRE_VERSION, type: "activity_unavailable", code: "DiagnosticsUnavailable" };
+	for (const patch of [
+		{ version: "old" }, { type: "" }, { code: "" }, { code: 1 }, { type: "x".repeat(33) },
+		{ code: "é".repeat(49) }, { code: "\ud800" }, { answer: {} }, { observation: null },
+		{ code: "canonical_store_failure" }, { code: "host_instance_changed" }, { type: "result_unavailable" },
+	]) {
+		response = JSON.stringify({ ...refusal, ...patch });
+		await assert.rejects(session.diagnostics(), { code: "invalid_response" });
 	}
 });
 

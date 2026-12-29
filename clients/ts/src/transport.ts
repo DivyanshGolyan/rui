@@ -48,9 +48,9 @@ export class ConnectionError extends Error {
 export class HostFenceReply extends RuiRequestError {
 	readonly kind: "store" | "dispatch";
 
-	constructor(kind: HostFenceReply["kind"]) {
-		if (kind === "store") super("invocation_error", "canonical_store_failure");
-		else super("host_unavailable", "dispatch_fenced");
+	constructor(kind: HostFenceReply["kind"], status: number) {
+		if (kind === "store") super("invocation_error", "canonical_store_failure", undefined, undefined, status);
+		else super("host_unavailable", "dispatch_fenced", undefined, undefined, status);
 		this.kind = kind;
 	}
 }
@@ -127,23 +127,9 @@ export function readHttpReply(
 	return cleanup;
 }
 
-const diagnosticRefusals = new Set([
-	"409/activity_unavailable/DiagnosticsUnavailable",
-	"409/invocation_error/host_instance_changed",
-	"409/invocation_error/wrong_store_identity",
-	"500/invocation_error/canonical_store_failure",
-	"503/host_unavailable/dispatch_fenced",
-	"507/invocation_error/ScratchCapacityExhausted",
-	"507/observation_error/ReportScratchExhausted",
-	"500/observation_error/report_scratch_cleanup_failed",
-	"500/observation_error/SessionDamaged",
-	"503/busy/ordinary_capacity_exhausted",
-	"503/busy/control_capacity_exhausted",
-	"503/busy/discovery_capacity_exhausted",
-	"503/busy/line_capacity_exhausted",
-	"503/busy/host_stopping",
-	"503/busy/OutOfMemory",
-]);
+function diagnosticField(value: unknown, maxBytes: number): boolean {
+	return typeof value === "string" && value.length > 0 && Buffer.byteLength(value) <= maxBytes && !/[\uD800-\uDFFF]/u.test(value);
+}
 
 function refusal(status: number | undefined, reply: Buffer, diagnostics = false): Error {
 	const text = reply.toString("utf8");
@@ -152,19 +138,20 @@ function refusal(status: number | undefined, reply: Buffer, diagnostics = false)
 		parsed = JSON.parse(text);
 	} catch {
 	}
-	if (diagnostics && (!parsed || typeof parsed !== "object" || !isUtf8(reply) || parsed.version !== WIRE_VERSION ||
-		"answer" in parsed || "observation" in parsed || !hasUniqueFenceFields(text) ||
-		typeof parsed.type !== "string" || typeof parsed.code !== "string" ||
-		!diagnosticRefusals.has(`${status}/${parsed.type}/${parsed.code}`))) {
+	const store = status === 500 && parsed?.type === "invocation_error" && parsed.code === "canonical_store_failure";
+	const dispatch = status === 503 && parsed?.type === "host_unavailable" && parsed.code === "dispatch_fenced";
+	const current = (diagnostics || store || dispatch) && parsed?.version === WIRE_VERSION && isUtf8(reply) && hasUniqueFenceFields(text);
+	if (diagnostics && (!parsed || !current || status === undefined || "answer" in parsed || "observation" in parsed ||
+		!diagnosticField(parsed.type, 32) || !diagnosticField(parsed.code, 96) || parsed.type === "result_unavailable" ||
+		(parsed.code === "canonical_store_failure" && !store) ||
+		(parsed.code === "host_instance_changed" && parsed.type !== "invocation_error"))) {
 		return new RuiRequestError("invocation_error", "invalid_response");
 	}
+	if ((store || dispatch) && current) {
+		return new HostFenceReply(store ? "store" : "dispatch", status);
+	}
 	if (parsed && typeof parsed.code === "string" && typeof parsed.type === "string") {
-		if (parsed.version === WIRE_VERSION) {
-			const store = status === 500 && parsed.type === "invocation_error" && parsed.code === "canonical_store_failure";
-			const dispatch = status === 503 && parsed.type === "host_unavailable" && parsed.code === "dispatch_fenced";
-			if ((store || dispatch) && isUtf8(reply) && hasUniqueFenceFields(text)) return new HostFenceReply(store ? "store" : "dispatch");
-		}
-		return new RuiRequestError(parsed.type, parsed.code);
+		return new RuiRequestError(parsed.type, parsed.code, undefined, undefined, status);
 	}
 	if (parsed?.answer && typeof parsed.answer.code === "string" && typeof parsed.answer.status === "string") {
 		return new RuiRequestError(parsed.answer.status, parsed.answer.code);
