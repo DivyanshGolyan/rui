@@ -80,6 +80,7 @@ fn signOutScope(target: SignOutTarget) []const u8 {
 }
 
 pub const ConnectionUpdate = union(enum) {
+    routes_changed,
     mcp: anyerror![]const u8,
     saved: ?host_settings.SavedConnections,
     detail: struct { request: DetailRequest, result: DetailRead },
@@ -250,11 +251,6 @@ fn signIn(self: *Self, ctx: *vxfw.EventContext, entry: @import("sign_in.zig").En
 
 pub fn addNamed(self: *Self, choice: @import("sign_in.zig").Named) void {
     self.editorAction(.{ .add = choice });
-}
-
-pub fn routesChanged(self: *Self) void {
-    self.readValues();
-    self.fetched.changed = true;
 }
 
 pub fn credentialsChanged(self: *Self) void {
@@ -733,6 +729,10 @@ fn sameSavedConnections(a: *const host_settings.SavedConnections, b: *const host
 
 pub fn updateConnections(self: *Self, update: ConnectionUpdate) void {
     const changed = switch (update) {
+        .routes_changed => changed: {
+            self.readValues();
+            break :changed true;
+        },
         .mcp => |reply| return self.mcp.receive(reply),
         .saved => |saved| self.showSavedConnections(saved),
         .detail => |detail| changed: {

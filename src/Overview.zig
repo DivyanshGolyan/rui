@@ -2802,9 +2802,11 @@ fn leaveFinished(self: *Self, left: Left, settled: ?SessionFrontend.Departure, o
 
 fn takeHostRead(self: *Self, read: HostRead, asked: ?host_link.Ticket) !?Next {
     self.host.apply(.{ .read = read.observation });
-    const changed = if (read.connections) |*latest| self.connections_seen == null or !self.connections_seen.?.sameRoutes(latest) else false;
+    const routes_changed = if (read.connections) |*latest| self.connections_seen == null or !self.connections_seen.?.sameRoutes(latest) else false;
     self.connections_seen = read.connections;
-    if (changed and self.options.home.len != 0 and (self.state.followsDefaults() or self.root.input.settingsOpen())) self.root.settings_page.routesChanged();
+    if (routes_changed and self.options.home.len != 0 and (self.state.followsDefaults() or self.root.input.settingsOpen())) {
+        self.root.updateConnections(.routes_changed);
+    }
     if (read.memory) |memory| _ = try self.event(.{ .memory = memory });
     if (try self.event(.{ .host = read.observation.facts() })) |next| return next;
     const ticket = asked orelse return null;
