@@ -3308,7 +3308,8 @@ pub fn decodeReadFailure(reply: CommandReply, result_read: bool) !ReadFailure {
     scanner.ensureTotalStackCapacity(protocol.max_response_bytes) catch unreachable;
     const wire = std.json.parseFromTokenSourceLeaky(Wire, fixed.allocator(), &scanner, .{ .ignore_unknown_fields = true }) catch return error.InvalidResponse;
     if (wire.observation.value != null or wire.answer.value != null) return error.InvalidResponse;
-    const failure: ReadFailure = .{ .status = reply.status, .diagnostic = .{ .type = .from(@tagName(wire.type.value)) catch return error.InvalidResponse, .code = wire.code.value } };
+    const kind = @FieldType(InvocationDiagnostic, "type").from(@tagName(wire.type.value)) catch return error.InvalidResponse;
+    const failure: ReadFailure = .{ .status = reply.status, .diagnostic = .{ .type = kind, .code = wire.code.value } };
     try validateInvocationDiagnostic(reply.status, wire.version.slice(), failure.diagnostic);
     if (wire.type.value == .result_unavailable and (!result_read or reply.status != 409 or
         (!wire.code.eql("result_not_found") and !wire.code.eql("result_not_ready") and !wire.code.eql("result_failed") and !wire.code.eql("result_deleted")))) return error.InvalidResponse;
