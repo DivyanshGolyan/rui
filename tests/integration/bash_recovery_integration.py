@@ -44,6 +44,8 @@ def prove_failed_recovery_setup(state):
         with case:
             raise RuntimeError("Bash submission accepted a directory as a request record")
     except AssertionError as error:
+        if getattr(error, "__notes__", None):
+            raise
         assert str(record) in str(error), error
     finally:
         if destination is not None:

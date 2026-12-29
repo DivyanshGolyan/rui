@@ -109,6 +109,8 @@ def prove_failed_admission(root):
     try:
         host, _ = admit(state, state / "store", url, "refused")
     except AssertionError as error:
+        if getattr(error, "__notes__", None):
+            raise
         assert str(record) in str(error), error
         assert not host_process.host_waits(), "refused approval left a live Host"
         assert endpoint.thread.is_alive(), "admission retired its caller's endpoint"
