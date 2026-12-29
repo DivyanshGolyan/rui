@@ -465,6 +465,9 @@ fn run(case: Case) !void {
     defer allocator.free(report);
     try expectHere(@src(), std.mem.indexOf(u8, report, expected) != null);
     if (case == .stop or case == .stop_unsent) {
+        var read: @import("action_read.zig").Read = undefined;
+        try storage.readAction(&.{ .session = try .from(session.slice()), .action_id = action_binding.action_id }, &read);
+        try std.testing.expectEqualStrings(expected, read.status.resolved.window.text.slice());
         const indeterminate_count = try store.testing.sqlite_only.queryU64(storage, "SELECT count(*) FROM action_operation WHERE resolution_code='indeterminate'", .{});
         try std.testing.expectEqual(@as(u64, if (case == .stop) 1 else 0), indeterminate_count);
         const cancelled_count = try store.testing.sqlite_only.queryU64(storage, "SELECT count(*) FROM action_operation WHERE resolution_code='cancelled'", .{});
