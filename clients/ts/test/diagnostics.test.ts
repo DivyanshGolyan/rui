@@ -57,6 +57,21 @@ async function activity(...values: unknown[]) {
 	return entries;
 }
 
+test("diagnostic details allow 32 UTF-8 bytes on explicit reads and in Activity", async () => {
+	function withDetail(detail: string) {
+		const primary = { ...answer, cause: { kind: "tool", detail, http: null } };
+		return { ...row, evidence: { ...evidence, primary } };
+	}
+	const limit = "é".repeat(16);
+	const accepted = withDetail(limit);
+	const oversized = withDetail(limit + "x");
+	const expected = { ...page, rows: [accepted] };
+	assert.deepEqual(await sessionFor(expected).diagnostics(selector), expected);
+	await assert.rejects(sessionFor({ ...page, rows: [oversized] }).diagnostics(selector), { code: "invalid_response" });
+	const entries = await activity({ tool_result: { diagnostic: accepted } }, { tool_result: { diagnostic: oversized } });
+	assert.deepEqual(entries.map(entry => "diagnostic" in entry && entry.diagnostic), [accepted, null]);
+});
+
 test("Activity keeps later entries when an optional diagnostic is malformed", async () => {
 	const entries = await activity(
 		{ tool_result: { diagnostic: { ...annotated, owner: "attempted" } } },
@@ -87,13 +102,18 @@ test("diagnostic lists are Session scoped and forward cancellation", async () =>
 	assert.deepEqual(await session.diagnostics({ kind: "list" }, { signal }), page);
 });
 
-test("diagnostic lists return and forward opaque Host cursors", async () => {
-	const cursor = "next page";
-	const session = new Session({ exchange: async (_path, build) => {
-		assert.equal(JSON.parse(build("/store")).cursor, cursor);
-		return Buffer.from(JSON.stringify({ ...page, next: "another page" }));
-	} }, "k7m2qx");
-	assert.equal((await session.diagnostics({ kind: "list", cursor })).next, "another page");
+test("diagnostic lists forward opaque cursors up to 128 UTF-8 bytes in both directions", async () => {
+	const cursor = "é".repeat(64);
+	const next = "ø".repeat(64);
+	function listing(token: string) {
+		return new Session({ exchange: async (_path, build) => {
+			assert.equal(JSON.parse(build("/store")).cursor, cursor);
+			return Buffer.from(JSON.stringify({ ...page, next: token }));
+		} }, "k7m2qx");
+	}
+	assert.equal((await listing(next).diagnostics({ kind: "list", cursor })).next, next);
+	await assert.rejects(listing(next).diagnostics({ kind: "list", cursor: cursor + "x" }), TypeError);
+	await assert.rejects(listing(next + "x").diagnostics({ kind: "list", cursor }), { code: "invalid_response" });
 });
 
 test("diagnostics refuse untrusted errors without losing Store fences or busy responses", async t => {
