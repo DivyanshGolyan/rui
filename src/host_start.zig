@@ -1103,12 +1103,16 @@ pub fn inspectConnections(init: std.process.Init, dir: []const u8, readiness: *p
     const parsed = try cli_args.Command.host_serve.definition().parse(&.{}, init.arena.allocator(), &problem);
     var failure: start_report.Failure = undefined;
     try fillAt(init, &parsed, dir, settings, &failure);
-    for (@import("provider_route.zig").built_in_names) |name| {
+    inline for (std.enums.values(protocol.Provider)) |provider| {
+        const name = @import("provider_route.zig").nameOf(provider);
         if (settings.retired_connections.contains(name.slice())) readiness.set(name, .missing);
+        if (@field(settings.providers.entries, @tagName(provider))) |entry| {
+            if (entry.unauthenticated.value) readiness.setConnection(name, readiness.get(name), false);
+        }
     }
     for (settings.connections.entries) |*entry| {
         const served = &entry.value;
-        readiness.set(served.name, connectionReadiness(init, served));
+        readiness.setConnection(served.name, connectionReadiness(init, served), served.access() == .sign_in);
     }
 }
 

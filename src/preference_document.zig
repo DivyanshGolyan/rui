@@ -274,12 +274,12 @@ pub fn apply(saved: Values, edit: Edit, store: ?[]const u8, readiness: *const Re
         .keep => {},
         .clear => values.model = .{},
         .set => |model| {
-            const choice = provider_selection.resolve(model_capability.capabilities(readiness).slice(), null, model, if (values.provider.len != 0) values.provider.slice() else null, null) catch |err| switch (err) {
+            const choice = provider_selection.resolve(.{ .saved = .{ .provider = values.provider.slice() }, .local = readiness, .model = model }) catch |err| switch (err) {
                 error.UnsupportedSelectionProvider => return error.UnsupportedPreferenceProvider,
                 error.UnsupportedSelectionModel => return error.UnsupportedPreferenceModel,
             };
             if (choice == .chooser) return error.PreferenceProviderRequired;
-            values.provider.set(choice.selected.provider) catch unreachable;
+            values.provider.set(choice.selected.provider.slice()) catch unreachable;
             values.model.set(model) catch unreachable;
         },
     }

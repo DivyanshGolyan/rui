@@ -427,7 +427,7 @@ fn setup(init: std.process.Init, parsed: *const cli_args.Parsed, reader: SetupRe
         .openai_key = overlay.key_source,
         .reader = reader,
         .names = signInNames(),
-        .defaults = .{ .permission_mode = product_defaults.permission_mode, .recommended_model = product_defaults.recommended_model },
+        .defaults = .{ .permission_mode = product_defaults.permission_mode },
     };
     if (reader == .command_line and edit.store != .keep) notice: {
         var bytes: [4 * std.Io.Dir.max_path_bytes + 256]u8 = undefined;
@@ -2754,7 +2754,7 @@ fn prepareOverview(init: std.process.Init, options: NewSessionOptions, entry: *O
     startSelectedOverviewHost(init, home, destination.path, ops, &entry.launch.?);
     if (entry.launch.?.outcome == .ready) {
         const ready = &entry.launch.?.outcome.ready;
-        const choice = try snapshot.choose(ready.facts.store.slice(), .resolved, &readiness);
+        const choice = try snapshot.choose(ready.facts.store.slice(), .resolved, &readiness, &ready.facts.capabilities.connections);
         if (choice.binding() == null) {
             entry.binding = null;
             return;
@@ -2764,7 +2764,7 @@ fn prepareOverview(init: std.process.Init, options: NewSessionOptions, entry: *O
             const selector = ready.selector;
             return launchFailure(&entry.launch.?, .provider_unserved, error.HostModelUnavailable, selector.slice());
         }
-        entry.binding = snapshot.launched(choice, served);
+        entry.binding = choice.binding();
         var canonical: [protocol.max_store_bytes]u8 = undefined;
         const selection = platform.resolveClientSelection(destination.path);
         try entry.store.set(if (selection == .mysql) destination.path else try platform.canonicalStoreDestination(init.io, destination.path, &canonical));
@@ -3306,7 +3306,8 @@ fn configure(init: std.process.Init, requester: client.Requests, parsed: *const 
         };
         if (creation.binding) {
             const readiness = overviewProviderReady(init, input.store);
-            binding = try snapshot.resolveUnprompted(&readiness);
+            const status: protocol_reply.HostStatus = if (intent.model == null or intent.provider == null) client.hostStatus(io, .{ .selected = input.store }, null) else .unavailable;
+            binding = try snapshot.headless(&readiness, if (status == .ready) &status.ready.capabilities.connections else null);
             input.bind(binding.provider.slice(), binding.model.slice());
         }
         input.applySavedCreation(creation.savedEffort(snapshot.defaults.reasoning_effort), snapshot.defaults.permission_mode);
@@ -3616,8 +3617,8 @@ fn existingOverviewBinding(init: std.process.Init, destination: []const u8, sele
         .defaults = if (selectors.needsPreferences()) preferences.load(init.environ_map.get("HOME") orelse return null) catch return null else .{},
     };
     const readiness = overviewProviderReady(init, destination);
-    const choice = snapshot.choose(facts.store.slice(), .unprompted, &readiness) catch return null;
-    return snapshot.launched(choice, &facts.capabilities.connections);
+    const choice = snapshot.choose(facts.store.slice(), .unprompted, &readiness, &facts.capabilities.connections) catch return null;
+    return choice.binding();
 }
 
 fn openExistingOverview(init: std.process.Init, destination: []const u8, open: ?overview_view.Reference, selectors: new_session_selection.Intent, restoration: ?*const @import("relaunch_handoff.zig").Payload) !void {
@@ -7158,7 +7159,7 @@ test "Host launch chosen usable bindings attach before startup document admissio
         fixture = .{ .scenario = if (ready) .already_ready else .success, .chatgpt = true };
         try prepareOverview(init, .{ .store = store, .provider = if (saved_selector) null else @tagName(provider) }, entry, .{ .host = fixture.ops() });
         try std.testing.expectEqualStrings(@tagName(provider), entry.binding.?.provider.slice());
-        const expected: []const u8 = if (saved_selector) "saved-model" else if (provider == .openai and (ready or !invalid)) "" else product_defaults.recommended_model;
+        const expected: []const u8 = if (saved_selector) "saved-model" else if (provider == .openai) "" else product_defaults.recommended_model;
         try std.testing.expectEqualStrings(expected, entry.binding.?.model.slice());
         try std.testing.expectEqual(ready or !invalid, entry.launch.?.outcome == .ready);
         if (entry.launch.?.outcome == .ready) {

@@ -24,7 +24,7 @@ import unicodedata
 
 import host_process
 from host_process import assert_caller_error, canonical_fixture_root, dispose_all, preserve_failure_metadata, retain_failure_state, screen_fixture_root, stop_process
-from product_defaults import CATALOG, DEFAULTS, compaction_trigger, text_only_model
+from product_defaults import CATALOG, DEFAULTS, compaction_trigger, start_effort, text_only_model
 
 
 TIMED_ROW = re.compile(r"^(.*?) +(\d\d:\d\d)$")
@@ -1587,7 +1587,8 @@ def main(selected="all"):
         missing_setup = defaults(preferences_home)
         assert (missing_setup["store"], missing_setup["store_source"]) == (str(store.resolve()), "saved"), missing_setup
         assert missing_setup["local_credentials"]["codex"] == "missing" and missing_setup["next_session"] == {
-            "status": "selected", "connection": "codex", "model": "gpt-6-luna", "local_credential": "missing"}, missing_setup
+            "status": "selected", "connection": "codex", "model": "gpt-6-luna",
+            "reasoning_effort": start_effort("gpt-6-luna"), "local_credential": "missing"}, missing_setup
         assert missing_setup["host"]["status"] == "ready", missing_setup
         assert host_process.capability_routes(missing_setup["host"]["capabilities"])["codex"] != "chatgpt_device", missing_setup
         linked_home = state / "linked-home"
@@ -1687,8 +1688,17 @@ def main(selected="all"):
         assert saved_fields(saved, "connection", "model") == ("retired", "old-model")
         defaults(preferences_home, "--store", store)
         assert saved_fields(saved, "connection", "model") == ("retired", "old-model")
-        defaults(preferences_home, "--connection", "codex")
+        unpinned = defaults(preferences_home, "--connection", "codex")
         assert saved_fields(saved, "connection", "model") == ("codex", "")
+        assert unpinned["next_session"] == {
+            "status": "choose_model", "connection": "codex", "local_credential": "configured"}, unpinned
+        for command in ("start", "configure"):
+            record = state / f"{command}-without-model.json"
+            refused = invoke(preferences_home, "session", command, "--key", command, "--record", record,
+                             input="hello" if command == "start" else None, expect=2)
+            assert not refused.stdout and not record.exists(), refused
+            assert "[connection_model_required]" in refused.stderr, refused
+            assert "--model MODEL" in refused.stderr and "rui defaults configure" in refused.stderr, refused
         saved.write_text(f"version=1\nstore={store.resolve()}\nprovider=retired\nmodel=old-model\n")
         defaults(preferences_home, "--connection", "codex", "--model", "gpt-6-luna")
         saved.write_text(f"version=1\nstore={store.resolve()}\nprovider=codex\nmodel=old-model\n")
@@ -1699,7 +1709,8 @@ def main(selected="all"):
         saved.rename(saved.parent / "preferences.backup")
         sole = defaults(preferences_home)
         assert sole["connection"] is None and sole["next_session"] == {
-            "status": "selected", "connection": "codex", "model": "gpt-6.1-sol", "local_credential": "configured"}, sole
+            "status": "selected", "connection": "codex", "model": "gpt-6.1-sol",
+            "reasoning_effort": start_effort("gpt-6.1-sol"), "local_credential": "configured"}, sole
         (saved.parent / "preferences.backup").rename(saved)
         credential.unlink()
         saved.chmod(0o644)

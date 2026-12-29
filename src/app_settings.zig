@@ -2,6 +2,7 @@ const connection_display = @import("connection_display.zig");
 const std = @import("std");
 const glyphs = @import("widgets/glyphs.zig");
 const Caps = @import("terminal.zig").Caps;
+const provider_selection = @import("provider_selection.zig");
 const provider_route = @import("provider_route.zig");
 const setting_words = @import("setting_words.zig");
 const connection = @import("connection.zig");
@@ -253,7 +254,6 @@ pub fn addNamed(self: *Self, choice: @import("sign_in.zig").Named) void {
 
 pub fn signedIn(self: *Self) void {
     self.readValues();
-    _ = self.readConnections();
     self.refreshStep(.{ .opened = self.clock() });
 }
 
@@ -382,38 +382,42 @@ fn readValues(self: *Self) void {
         return;
     };
     self.stored.failed = false;
+    _ = self.readConnections();
     if (was_failed) self.failures.set(.model, null);
 }
 
-fn provider(self: *const Self) ?connection.Name {
-    return connection.Name.parse(if (self.stored.values.provider.len == 0) defaults.provider else self.stored.values.provider.slice());
-}
+const Selected = @FieldType(provider_selection.Selection, "selected");
 
-fn model(self: *const Self) []const u8 {
-    return if (self.stored.values.model.len == 0) defaults.recommended_model else self.stored.values.model.slice();
+fn selection(self: *const Self) ?Selected {
+    const result = provider_selection.resolve(.{
+        .served = if (self.fetched.facts) |*snapshot| &snapshot.facts else null,
+        .saved = .{
+            .provider = self.stored.values.provider.slice(),
+            .model = self.stored.values.model.slice(),
+            .reasoning_effort = self.stored.values.reasoning_effort,
+        },
+    }) catch return null;
+    return if (result == .selected) result.selected else null;
 }
 
 pub fn modelTarget(self: *const Self) ?picker.Target {
     if (self.stored.failed) return null;
-    return .init(self.provider(), self.model());
-}
-
-fn choiceEffort(self: *const Self) ?catalog.ReasoningEffort {
-    return self.stored.values.reasoning_effort;
+    const selected = self.selection() orelse return null;
+    return .init(selected.provider, selected.model orelse return null);
 }
 
 fn permissionMode(self: *const Self) protocol.PermissionMode {
     return self.stored.values.permission_mode orelse std.meta.stringToEnum(protocol.PermissionMode, defaults.permission_mode).?;
 }
 
-fn value(self: *const Self, row: Row) []const u8 {
+fn value(self: *const Self, row: Row, selected: ?Selected) []const u8 {
     if (row == .keys or row == .memory or row == .connections or row == .mcp) return "";
     if (row == .version) return self.version;
     if (row == .profiling) return self.profile_text;
     if (self.stored.failed) return "unavailable";
     return switch (row) {
-        .model => self.model(),
-        .effort => setting_words.effort(self.choiceEffort()),
+        .model => if (selected) |choice| choice.model orelse "Choose a model" else "Choose a connection",
+        .effort => setting_words.effort(if (selected) |choice| choice.effort else self.stored.values.reasoning_effort),
         .permissions => setting_words.permission(self.permissionMode()),
         .notifications => "",
         .version, .memory, .profiling, .keys, .connections, .mcp => unreachable,
@@ -438,6 +442,7 @@ fn bindWidth(self: *Self, columns: usize) void {
     const facts: Upgrade = if (self.backend) |backend| backend.upgrade_facts(backend.context) else .{};
     const caps = if (self.backend) |b| b.caps(b.context) else Caps{};
     const window: upgrade_status.Window = .{ .running = self.version, .relaunch_held = facts.relaunch_held != null, .columns = columns, .unicode = caps.unicode, .width = caps.width };
+    const selected = self.selection();
     for (std.enums.values(Row)) |row| self.fields[@backingInt(row)] = .{
         .label = switch (row) {
             .model => "Model",
@@ -451,7 +456,7 @@ fn bindWidth(self: *Self, columns: usize) void {
             .profiling => if (self.failures.get(.profiling) != null) "Profiling error" else "Profiling",
             .keys => "Keys",
         },
-        .value = self.value(row),
+        .value = self.value(row, selected),
         .toggle = if (row == .notifications and !self.stored.failed) self.stored.values.notifications else null,
         .tail = self.tail(row, facts, window),
         .selectable = row != .memory,
@@ -535,14 +540,17 @@ fn activate(raw: *anyopaque, ctx: *vxfw.EventContext, index: usize) !void {
     }
     switch (row) {
         .model => {
-            const saved_provider = self.provider() orelse {
+            const selected = self.selection();
+            const served = if (self.fetched.facts) |*snapshot| snapshot.facts.slice() else &.{};
+            const model = if (selected) |choice| choice.model orelse "" else "";
+            const provider = if (selected) |choice| choice.provider else if (served.len != 0) served[0].name else {
                 self.failures.set(.model, " · sign-in unavailable");
                 return;
             };
             if (backend.models) |models|
-                self.model_choice.openSource(.{ .context = backend.context, .read = models }, saved_provider, self.model())
+                self.model_choice.openSource(.{ .context = backend.context, .read = models }, provider, model)
             else
-                self.model_choice.open(null, saved_provider, self.model());
+                self.model_choice.open(null, provider, model);
             if (!self.model_choice.isActive()) self.failures.set(.model, " · models unavailable");
         },
         .effort => self.showEfforts(),
@@ -559,7 +567,10 @@ fn activate(raw: *anyopaque, ctx: *vxfw.EventContext, index: usize) !void {
 fn showEfforts(self: *Self) void {
     const backend = self.backend orelse return;
     const models: ModelChoice.Snapshot = if (backend.models) |read| read(backend.context) else .{};
-    if (self.effort_choices.replace(.of(self.choiceEffort(), self.model(), models.effortRead(self.provider(), self.model()), null)) or !self.panel.choosing()) {
+    const selected = self.selection();
+    const provider = if (selected) |choice| choice.provider else null;
+    const model = if (selected) |choice| choice.model orelse "" else "";
+    if (self.effort_choices.replace(.of(self.stored.values.reasoning_effort, model, models.effortRead(provider, model), null)) or !self.panel.choosing()) {
         self.panel.openChoice(self.effort_choices.slice(), self.effort_choices.current);
     }
 }
@@ -1594,16 +1605,16 @@ test "App settings choices submit typed edits and show saved values after the ba
     try fixture.values.provider.set("codex");
     try page.widget().handleEvent(&ctx, .tick);
     try std.testing.expectEqual(@as(?Row, .model), page.requests.saving);
-    try std.testing.expectEqualStrings(defaults.recommended_model, page.model());
+    try std.testing.expectEqualStrings(defaults.recommended_model, page.selection().?.model.?);
     fixture.save_status = .saved;
     try page.widget().handleEvent(&ctx, .tick);
-    try std.testing.expectEqualStrings(chosen_model, page.model());
+    try std.testing.expectEqualStrings(chosen_model, page.selection().?.model.?);
     try std.testing.expectEqual(@as(?[]const u8, null), page.failures.get(.model));
 
     page.select(.effort);
     try press(&page, &ctx, vaxis.Key.enter);
     try std.testing.expectEqualStrings("model default", page.effort_choices.slice()[0]);
-    for (page.effort_choices.slice()[1..]) |text| try std.testing.expect(capability.admitsReasoningEffort(capability.default_facts, null, page.model(), std.meta.stringToEnum(catalog.ReasoningEffort, text).?));
+    for (page.effort_choices.slice()[1..]) |text| try std.testing.expect(capability.admitsReasoningEffort(capability.default_facts, null, page.selection().?.model.?, std.meta.stringToEnum(catalog.ReasoningEffort, text).?));
     try std.testing.expect(page.effort_choices.slice().len > 1);
     const chosen_effort = page.effort_choices.pick(1).choose.?;
     page.panel.cursor.point(1);
@@ -1851,7 +1862,7 @@ test "startup model choice survives a pending Settings save until a model edit s
         _ = try page.widget().draw(draw_ctx);
         if (row == .model and answer == .saved) {
             try std.testing.expectEqualStrings("Settings", page.edgeLabels().title);
-            try std.testing.expectEqualStrings("local-offered", page.model());
+            try std.testing.expectEqualStrings("local-offered", page.selection().?.model.?);
             try std.testing.expectEqual(@as(?connection.Name, null), fixture.startup_provider);
         } else {
             try std.testing.expectEqualStrings("Choose model", page.edgeLabels().title);
@@ -1933,7 +1944,7 @@ test "Settings Version distinguishes the running client from a different install
     };
     for (cases) |case| {
         fixture.status = .{ .ended = .{ .how = case[0], .outcome = case[1] } };
-        try std.testing.expectEqualStrings("0.190.10000", page.value(.version));
+        try std.testing.expectEqualStrings("0.190.10000", page.value(.version, null));
         page.bind();
         try std.testing.expectEqualStrings(case[2], page.fields[@backingInt(Row.version)].tail.?);
     }
@@ -1968,7 +1979,6 @@ test "Settings Version distinguishes both releases in a narrow panel" {
 
 test "App settings page text and ground at 99x20 and 46x20" {
     var fixture: Fixture = .{};
-    fixture.values.reasoning_effort = .low;
     const release_version = "0.60.0";
     var page: Self = .{ .backend = fixture.backend(), .version = release_version };
     try page.refresh();
@@ -2007,7 +2017,8 @@ test "App settings model and effort choices reflect saved values without assumin
     var page: Self = .{ .backend = fixture.backend() };
     try page.refresh();
     page.bind();
-    try std.testing.expectEqualStrings("model default", page.fields[@backingInt(Row.effort)].value);
+    try std.testing.expectEqualStrings("Choose a model", page.fields[@backingInt(Row.model)].value);
+    try std.testing.expectEqual(null, page.modelTarget());
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
@@ -2262,7 +2273,7 @@ test "App settings Profiling applies explicit choices locally without saving cha
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
     try page.show();
     page.select(.profiling);
-    try std.testing.expect(std.mem.startsWith(u8, page.value(.profiling), "Off ·"));
+    try std.testing.expect(std.mem.startsWith(u8, page.value(.profiling, null), "Off ·"));
     var changes: profile.Changes = .{};
     try profile.setMode(std.testing.io, home, .timings_memory, &changes);
     const modes = [_]profile.Mode{ .timings_memory, .timings, .off, .timings, .timings_memory };
@@ -2273,7 +2284,7 @@ test "App settings Profiling applies explicit choices locally without saving cha
         try std.testing.expectEqualStrings("Off", choice.list.labels[0]);
         try std.testing.expectEqualStrings("Timings", choice.list.labels[1]);
         try std.testing.expectEqualStrings("Timings + memory", choice.list.labels[2]);
-        try std.testing.expect(std.mem.startsWith(u8, page.value(.profiling), choice.list.labels[choice.selected]));
+        try std.testing.expect(std.mem.startsWith(u8, page.value(.profiling, null), choice.list.labels[choice.selected]));
         try press(&page, &ctx, if (@backingInt(after) > @backingInt(before)) vaxis.Key.down else vaxis.Key.up);
         try press(&page, &ctx, vaxis.Key.enter);
         try std.testing.expect(!page.hasChoice());
@@ -2283,7 +2294,7 @@ test "App settings Profiling applies explicit choices locally without saving cha
             .timings => "Timings (",
             .timings_memory => "Timings + memory (",
         };
-        try std.testing.expect(std.mem.startsWith(u8, page.value(.profiling), prefix));
+        try std.testing.expect(std.mem.startsWith(u8, page.value(.profiling, null), prefix));
         try std.testing.expectEqual(0, fixture.save_calls);
     }
 }
