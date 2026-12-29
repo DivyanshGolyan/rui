@@ -1165,7 +1165,7 @@ pub fn openAiForm(init: ?std.process.Init, dir: []const u8) !OpenAiForm {
     settings.* = .{};
     defer settings.deinit();
     var failure: start_report.Failure = undefined;
-    const intent = try readSources(host, .{ .dir = dir }, settings, &failure);
+    const intent = try readSources(host, .{ .dir = dir }, settings, &failure, .{});
     for (settings.connections.entries) |*entry| {
         const connection = &entry.value;
         if (!connection.name.eql(openai_name)) continue;
@@ -1298,7 +1298,7 @@ fn automaticNamed(automatic: []const protocol.Provider, name: []const u8) bool {
 }
 
 pub fn fillAt(init: std.process.Init, parsed: *const cli_args.Parsed, dir: []const u8, settings: *hs.Settings, failure: *start_report.Failure) !void {
-    const intent = try readSources(init, .{ .dir = dir, .settings_file = parsed.get("settings"), .assignments = parsed.all("set") }, settings, failure);
+    const intent = try readParsedSources(init, parsed, dir, settings, failure, .foreground);
     try finishSources(init, settings, intent, failure);
 }
 
@@ -1656,12 +1656,16 @@ pub fn storeKind(settings: *const hs.Settings) start_report.Store {
 pub const Admission = enum { foreground, detached };
 
 pub fn intake(init: std.process.Init, parsed: *const cli_args.Parsed, dir: []const u8, settings: *hs.Settings, failure: *start_report.Failure, admission: Admission) !void {
-    const request: Spawn = .{ .dir = dir, .settings_file = parsed.get("settings"), .assignments = parsed.all("set") };
-    const intent = switch (admission) {
-        .foreground => try readSources(init, request, settings, failure),
-        .detached => try readStart(init, request, settings, failure),
-    };
+    const intent = try readParsedSources(init, parsed, dir, settings, failure, admission);
     try finishIntake(init, settings, intent, failure);
+}
+
+fn readParsedSources(init: std.process.Init, parsed: *const cli_args.Parsed, dir: []const u8, settings: *hs.Settings, failure: *start_report.Failure, admission: Admission) !ProviderIntent {
+    const request: Spawn = .{ .dir = dir, .settings_file = parsed.get("settings"), .assignments = parsed.all("set") };
+    return switch (admission) {
+        .foreground => readSources(init, request, settings, failure, .{ .paused = @import("serve_grammar.zig").launchPaused(parsed) }),
+        .detached => readStart(init, request, settings, failure),
+    };
 }
 
 fn finishIntake(init: std.process.Init, settings: *hs.Settings, intent: ProviderIntent, failure: *start_report.Failure) !void {
@@ -1877,6 +1881,42 @@ test "Host start private file origin refuses literal secrets and assignments ove
     try std.testing.expect(settings.providers.entries.codex != null);
     try private.setFilePermissions(init.io, "host.json", .fromMode(0o644), .{});
     try std.testing.expectError(error.SettingsInvalid, readDocument(init, path, settings, &failure));
+}
+
+test "Host serve pause overrides saved settings and refuses conflicting assignments" {
+    const gpa = std.testing.allocator;
+    var environment: std.process.Environ.Map = .init(gpa);
+    defer environment.deinit();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const init = initForTest(&arena, &environment);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = try testHostDir(&tmp, &root);
+    var failure: start_report.Failure = undefined;
+    try savedEdit(init, dir, "execution.paused", "true", &failure);
+    const settings = try gpa.create(hs.Settings);
+    defer gpa.destroy(settings);
+    const cases = [_]struct { assignment: []const u8, conflict: bool }{
+        .{ .assignment = "execution={\"backgroundAfterMs\":3}", .conflict = false },
+        .{ .assignment = "execution.paused=false", .conflict = false },
+        .{ .assignment = "execution.paused=true", .conflict = true },
+        .{ .assignment = "execution={\"paused\":true}", .conflict = true },
+    };
+    for (cases) |case| {
+        const parsed = try parseForTest(arena.allocator(), &.{ "--set", case.assignment, "--paused", "false" });
+        settings.* = .{};
+        defer settings.deinit();
+        const result = fillAt(init, &parsed, dir, settings, &failure);
+        if (case.conflict) {
+            try std.testing.expectError(error.SettingsInvalid, result);
+            try std.testing.expect(std.mem.indexOf(u8, failure.message.slice(), "--paused") != null);
+        } else {
+            try result;
+            try std.testing.expect(!settings.execution.paused.value);
+        }
+    }
 }
 
 test "Host start pipe file and assignment admissions retain source values" {
@@ -3497,14 +3537,15 @@ pub fn launchReady(result: *HostLaunchResult, ready: @import("protocol_reply.zig
 pub const ProviderIntent = settings_handoff.ProviderIntent;
 
 const ReadOptions = struct {
+    paused: ?bool = null,
     capture: ?*?[]u8 = null,
     assignments: hs.AssignmentOrigin = .current,
 };
 
-pub fn readSources(init: std.process.Init, request: Spawn, settings: *hs.Settings, failure: *start_report.Failure) !ProviderIntent {
+fn readSources(init: std.process.Init, request: Spawn, settings: *hs.Settings, failure: *start_report.Failure, options: ReadOptions) !ProviderIntent {
     var canonical: [protocol.max_store_bytes]u8 = undefined;
     const directory = try platform.canonicalStoreDestination(init.io, request.dir, &canonical);
-    return readSourcesAt(init, directory, request, settings, failure, .{});
+    return readSourcesAt(init, directory, request, settings, failure, options);
 }
 
 fn readSourcesAt(init: std.process.Init, directory: []const u8, request: Spawn, settings: *hs.Settings, failure: *start_report.Failure, options: ReadOptions) !ProviderIntent {
@@ -3516,12 +3557,16 @@ fn readSourcesAt(init: std.process.Init, directory: []const u8, request: Spawn, 
     if (request.settings_file) |file| {
         if (try readDocumentAt(init, file, settings, failure)) intent = .explicit;
     }
+    if (options.paused) |held| settings.execution.paused.value = held;
     for (request.assignments) |assignment| {
         const equals = std.mem.indexOfScalar(u8, assignment, '=') orelse return invalid(failure, "settings", "--set requires PATH=VALUE");
         const path = assignment[0..equals];
         const selects_providers = std.mem.eql(u8, path, "providers") or std.mem.startsWith(u8, path, "providers.");
         if (selects_providers and intent == .automatic) try assign(settings, init.gpa, "providers", "{}", failure);
         try applyInput(options.assignments, init, settings, path, assignment[equals + 1 ..], failure);
+        if (options.paused) |held| {
+            if (settings.execution.paused.value != held) return invalid(failure, "execution.paused", "--set conflicts with --paused. Use one value for both");
+        }
         if (selects_providers) intent = .explicit;
     }
     try hs.checkRetiredConnections(settings, failure);
@@ -4299,7 +4344,7 @@ test "Host start source provider intent distinguishes omission empty and exact s
             },
         }
         var failure: start_report.Failure = undefined;
-        const intent = try readSources(init, request, settings, &failure);
+        const intent = try readSources(init, request, settings, &failure, .{});
         try std.testing.expectEqual(case.intent, intent);
         try std.testing.expectEqual(case.before, [3]bool{ settings.providers.entries.openai != null, settings.providers.entries.codex != null, settings.providers.entries.chatgpt != null });
         try finishSources(init, settings, intent, &failure);
@@ -4338,7 +4383,7 @@ test "Host start source layers preserve explicit provider intent and assignment 
         try host.writeFile(init.io, .{ .sub_path = "document.json", .data = case.document });
         try host.setFilePermissions(init.io, "document.json", .fromMode(0o600), .{});
         var failure: start_report.Failure = undefined;
-        const intent = try readSources(init, .{ .dir = dir, .settings_file = try std.fs.path.join(arena.allocator(), &.{ dir, "document.json" }), .assignments = case.assignments }, settings, &failure);
+        const intent = try readSources(init, .{ .dir = dir, .settings_file = try std.fs.path.join(arena.allocator(), &.{ dir, "document.json" }), .assignments = case.assignments }, settings, &failure, .{});
         try std.testing.expectEqual(ProviderIntent.explicit, intent);
         try std.testing.expectEqual(case.providers, [3]bool{ settings.providers.entries.openai != null, settings.providers.entries.codex != null, settings.providers.entries.chatgpt != null });
     }

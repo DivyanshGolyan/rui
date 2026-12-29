@@ -135,7 +135,7 @@ After each child exits, the client waits up to 1 s for stdout to drain so it can
 This includes replacements that exit before readiness. Calling `close()` during that wait keeps the original deadline.
 The client emits `exit` once per child. The `restarting` flag reports its plan at that point. An exit listener can still cancel the restart with `rui.close()`.
 If the Host exits on its own, the client restarts it, waiting 0.5 s and doubling up to 30 s.
-The next Host starts with the last `rui.pause()` or `rui.resume()` requested by this client, even if the reply was lost.
+On automatic restart, the client passes `--paused true` for `rui.pause()` or `--paused false` for `rui.resume()` to `rui host serve`. The last request wins even if its reply was lost.
 A request made during the restart delay also sets how the replacement starts. After launch, a new request reaches that Host when it is ready.
 A fresh `Rui.connect()` uses the supplied and saved settings again.
 The client retries other interrupted calls once the new Host is ready. It never retries MCP operations that change Host state.

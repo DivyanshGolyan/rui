@@ -600,7 +600,7 @@ async function start(launch: Launch, closing?: AbortSignal, spawned?: (child: Ch
 	let child;
 	try {
 		const args = ["host", "serve", "--settings", "-"];
-		if (launch.paused !== undefined) args.push("--set", `execution.paused=${launch.paused}`);
+		if (launch.paused !== undefined) args.push("--paused", String(launch.paused));
 		child = spawn(launch.binary, args, {
 			env: launch.env,
 			stdio: ["pipe", "pipe", "inherit"],

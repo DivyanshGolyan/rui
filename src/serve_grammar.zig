@@ -27,6 +27,10 @@ pub fn serving(argv: []const []const u8) bool {
     return argv.len >= 3 and std.mem.eql(u8, argv[1], "host") and std.mem.eql(u8, argv[2], "serve");
 }
 
+pub fn launchPaused(parsed: *const grammar.Parsed) ?bool {
+    return std.mem.eql(u8, parsed.get("paused") orelse return null, "true");
+}
+
 pub fn runningSources(arena: std.mem.Allocator, argv: []const []const u8) !RunningSources {
     if (!serving(argv)) return error.HostPeerNotServing;
     var problem: grammar.Refusal = undefined;
@@ -41,12 +45,18 @@ pub fn runningSources(arena: std.mem.Allocator, argv: []const []const u8) !Runni
         if (option.hidden and parsed.hasNamed(option.name)) restartable = false;
     }
     const given = parsed.all("set");
-    const assignments = try arena.alloc([]const u8, given.len);
+    const paused = launchPaused(&parsed);
+    const assignments = try arena.alloc([]const u8, given.len + @as(usize, @intFromBool(paused != null)));
     var kept: usize = 0;
     for (given) |assignment| {
         if (!host_settings.knows(assignment[0 .. std.mem.indexOfScalar(u8, assignment, '=') orelse assignment.len])) continue;
         assignments[kept] = assignment;
         kept += 1;
+    }
+    if (paused) |held| {
+        assignments[kept] = host_settings.pauseAssignment(held);
+        kept += 1;
+        if (kept >= parsed.repeats.len) restartable = false;
     }
     return .{
         .dir = parsed.get("store"),
@@ -99,7 +109,8 @@ pub const definition: grammar.Definition = .{
     .resource = .host,
     .name = "serve",
     .description = "Run a foreground Host. Apply saved Host settings, then --settings FILE|- and repeated --set PATH=VALUE in order. Provider credentials belong to this Host, not its peer callers.",
-    .options = settings_options ++ serve_test ++ if (@import("build_options").test_pauses) &[_]Option{ hiddenNumber("test-pause-fd", 0, std.math.maxInt(c_int)), hiddenValue("test-github-api-origin") } else &[_]Option{},
+    .details = "--paused true holds new Turns from launch. Use false to allow them. Overrides saved and supplied settings. A conflicting --set is refused.\n",
+    .options = settings_options ++ &[_]Option{grammar.choice("paused", enum { true, false })} ++ serve_test ++ if (@import("build_options").test_pauses) &[_]Option{ hiddenNumber("test-pause-fd", 0, std.math.maxInt(c_int)), hiddenValue("test-github-api-origin") } else &[_]Option{},
 };
 
 comptime {
@@ -107,11 +118,11 @@ comptime {
     var visible: usize = 0;
     for (definition.options) |option| {
         if (option.hidden) continue;
-        if (!std.mem.eql(u8, option.name, "store") and !std.mem.eql(u8, option.name, "settings") and !std.mem.eql(u8, option.name, "set")) @compileError("unexpected visible Host serve option");
         visible += 1;
     }
-    if (visible != 3) @compileError("Host serve must expose exactly store, settings, set");
-    for ([_][]const u8{ "store", "settings", "set" }) |name| {
+    const public = [_][]const u8{ "store", "settings", "set", "paused" };
+    if (visible != public.len) @compileError("unexpected public Host serve option");
+    for (public) |name| {
         var count: usize = 0;
         for (definition.options) |option| {
             if (!option.hidden and std.mem.eql(u8, name, option.name)) count += 1;
@@ -134,6 +145,8 @@ test "running Host sources have one syntax owner" {
         .{ .argv = &.{ "rui", "host", "serve", "--settings", "/document", "--set", "providers={}", "--set", "execution.paused=false" }, .settings = "/document", .assignments = &.{ "providers={}", "execution.paused=false" } },
         .{ .argv = &.{ "rui", "host", "serve", "--store", "/host", "--settings", "/document-\xff", "--set", "execution=@/values-\xff", "--" ++ settings_handoff.input_option, "5" }, .dir = "/host", .settings = "/document-\xff", .assignments = &.{"execution=@/values-\xff"} },
         .{ .argv = &.{ "rui", "host", "serve", "--set", "execution.activeCapacity=2", "--set", "execution.paused=true" }, .assignments = &.{"execution.paused=true"} },
+        .{ .argv = &.{ "rui", "host", "serve", "--paused", "true", "--set", "providers={}" }, .assignments = &.{ "providers={}", "execution.paused=true" } },
+        .{ .argv = &.{ "rui", "host", "serve", "--paused", "false" }, .assignments = &.{"execution.paused=false"} },
         .{ .argv = &.{ "rui", "host", "serve", "--settings", "-" }, .settings = "-" },
         .{ .argv = &.{ "rui", "host", "serve", "--settings", "relative.json" }, .settings = "relative.json" },
         .{ .argv = &.{ "rui", "host", "serve", "--store", "/host", "--fault", "injected" }, .dir = "/host", .restartable = false },

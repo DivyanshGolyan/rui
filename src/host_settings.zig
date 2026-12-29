@@ -395,6 +395,10 @@ pub const Interface = struct {
     pub const Lifetime = enum { detached, stdin };
     pub const doc = .{ .dir = "Private interface directory. Default: the Host directory; MySQL requires an explicit directory.", .lifetime = "detached: until stopped; stdin: also stop when stdin closes.", .line_capacity = "How many live lines the interface holds open at once. Background lines leave the last quarter for interactive clients." };
 };
+pub fn pauseAssignment(paused: bool) []const u8 {
+    return if (paused) "execution.paused=true" else "execution.paused=false";
+}
+
 pub const Execution = struct {
     background_after_ms: Count(u64, 1, std.math.maxInt(i64), default_background_after_ms) = .{},
     paused: Flag = .{},
