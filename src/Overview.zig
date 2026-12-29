@@ -2112,14 +2112,15 @@ fn settingsBackend(self: *Self) AppSettings.Backend {
         }
         fn read(raw: *anyopaque) !@import("settings_read.zig").Stored {
             const overview = owner(raw);
-            return .{ .values = try preferences.load(overview.options.home), .local = overview.localConnections() };
+            const defaults = try preferences.load(overview.options.home);
+            const local = overview.localConnections();
+            if (overview.connections_seen != null and overview.state.followsDefaults()) try overview.resolveNewChat(defaults, local);
+            return .{ .values = defaults, .local = local };
         }
         fn pickStartupModel(raw: *anyopaque, ctx: *vxfw.EventContext, provider: view.Provider, id: []const u8) !void {
             const overview = owner(raw);
             const model = try protocol.Bounded(protocol.max_model_bytes).from(id);
-            const next = try overview.event(.{ .startup_model_picked = .{ .provider = provider, .model = model } });
-            try overview.root.showMain(ctx);
-            try overview.appNext(ctx, next);
+            try overview.appNext(ctx, try overview.event(.{ .startup_model_picked = .{ .provider = provider, .model = model } }));
         }
         fn save(raw: *anyopaque, edit: preferences.Edit) !void {
             return owner(raw).saveDefaults(edit);
@@ -2629,25 +2630,19 @@ fn deliver(self: *Self, outcome: anyerror!void) !?Next {
 
 fn applySavedDefault(self: *Self, published: ?preferences.Values) !void {
     const defaults = published orelse preferences.load(self.options.home) catch return;
-    try self.resolveNewChat(defaults, if (self.connections_seen) |*seen| &seen.facts else null);
+    try self.resolveNewChat(defaults, self.localConnections());
 }
 
-fn resolveNewChat(self: *Self, defaults: preferences.Values, served: ?*const protocol.Connections) !void {
+fn resolveNewChat(self: *Self, defaults: preferences.Values, local: provider_selection.Readinesses) !void {
     const snapshot: new_session_selection.Snapshot = .{ .intent = self.options.selectors, .defaults = defaults };
-    const binding = snapshot.choose(null, .new_chat, .init(self.localConnections(), served)) catch null;
+    const served = if (self.connections_seen) |*seen| &seen.facts else null;
+    const binding = snapshot.choose(null, .new_chat, .init(local, served)) catch null;
     try self.setNextDefault(Options.chatDefault(binding));
 }
 
 fn setNextDefault(self: *Self, binding: ?view.Default) !void {
     const next = try self.event(.{ .defaults_saved = binding });
     std.debug.assert(next == null);
-}
-
-fn refreshNewChat(self: *Self, latest: *const AppSettings.ConnectionsSnapshot) !void {
-    if (self.options.home.len == 0 or !self.state.followsDefaults()) return;
-    if (self.connections_seen) |*seen| if (seen.sameRoutes(latest)) return;
-    const defaults = preferences.load(self.options.home) catch return;
-    try self.resolveNewChat(defaults, &latest.facts);
 }
 
 fn listModels(self: *Self, requests: client.Requests, gpa: std.mem.Allocator, model_job: ModelWork) !ModelBody {
@@ -2807,8 +2802,9 @@ fn leaveFinished(self: *Self, left: Left, settled: ?SessionFrontend.Departure, o
 
 fn takeHostRead(self: *Self, read: HostRead, asked: ?host_link.Ticket) !?Next {
     self.host.apply(.{ .read = read.observation });
-    if (read.connections) |*latest| try self.refreshNewChat(latest);
+    const changed = if (read.connections) |*latest| self.connections_seen == null or !self.connections_seen.?.sameRoutes(latest) else false;
     self.connections_seen = read.connections;
+    if (changed and self.options.home.len != 0 and (self.state.followsDefaults() or self.root.input.settingsOpen())) self.root.settings_page.routesChanged();
     if (read.memory) |memory| _ = try self.event(.{ .memory = memory });
     if (try self.event(.{ .host = read.observation.facts() })) |next| return next;
     const ticket = asked orelse return null;

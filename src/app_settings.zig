@@ -252,7 +252,12 @@ pub fn addNamed(self: *Self, choice: @import("sign_in.zig").Named) void {
     self.editorAction(.{ .add = choice });
 }
 
-pub fn signedIn(self: *Self) void {
+pub fn routesChanged(self: *Self) void {
+    self.readValues();
+    self.fetched.changed = true;
+}
+
+pub fn credentialsChanged(self: *Self) void {
     self.readValues();
     self.refreshStep(.{ .opened = self.clock() });
 }
@@ -396,7 +401,13 @@ fn selection(self: *const Self) ?Selected {
             .reasoning_effort = self.stored.values.reasoning_effort,
         },
     }) catch return null;
-    return if (result == .selected) result.selected else null;
+    if (result == .chooser or !self.serves(result.selected.provider)) return null;
+    return result.selected;
+}
+
+fn serves(self: *const Self, provider: connection.Name) bool {
+    const snapshot = if (self.fetched.facts) |*current| current else return true;
+    return snapshot.facts.route(provider.slice()) != .unserved;
 }
 
 pub fn modelTarget(self: *const Self) ?picker.Target {
@@ -597,12 +608,18 @@ fn pick(raw: *anyopaque, ctx: *vxfw.EventContext, field: usize, choice: usize) !
 
 fn pickModel(raw: *anyopaque, ctx: *vxfw.EventContext, id: []const u8) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
+    const provider = self.model_choice.pickProvider();
+    _ = self.readConnections();
+    if (!self.serves(provider.*)) {
+        self.failures.set(.model, " · connection no longer served");
+        return ctx.consumeAndRedraw();
+    }
     if (self.model_choice.pickedForStartup()) {
         const backend = self.backend.?;
-        return backend.pick_startup_model.?(backend.context, ctx, self.model_choice.pickProvider().*, id);
+        return backend.pick_startup_model.?(backend.context, ctx, provider.*, id);
     }
     try self.save(ctx, .model, .{
-        .provider = .{ .set = self.model_choice.pickProvider().slice() },
+        .provider = .{ .set = provider.slice() },
         .model = .{ .set = id },
     });
 }
@@ -630,6 +647,7 @@ fn readNotes(self: *const Self, facts: []const protocol.ConnectionFact, into: *[
 }
 
 fn askRestart(self: *Self) void {
+    self.readValues();
     const backend = self.backend orelse return;
     const restart = backend.restart_host orelse return;
     restart(backend.context);
@@ -1026,7 +1044,7 @@ fn connectionSignedOut(self: *Self, target: SignOutTarget, result: anyerror!chat
     if (!self.local_sign_out.apply(.{ .completed = .{ .target = target, .status = status } })) return false;
     self.connection_notice = LocalSignOut.note(target, status);
     switch (status) {
-        .cleared, .absent, .unconfirmed => self.refreshStep(.{ .opened = self.clock() }),
+        .cleared, .absent, .unconfirmed => self.credentialsChanged(),
         .failed, .unlocated => {},
     }
     return true;
@@ -1211,7 +1229,7 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
         if (self.shown.open == .mcp) self.mcp.refreshDue(ctx, self.clock());
         if (self.fetched.changed) {
             self.fetched.changed = false;
-            if (self.shown.connectionsOpen()) ctx.redraw = true;
+            ctx.redraw = true;
         }
         const was_saving = self.requests.saving != null;
         try self.poll();
@@ -1762,11 +1780,12 @@ test "App settings completion uses the backend outcome and reports read failures
     }
 }
 
-test "App settings refuses a removed connection before saving a model even before the next tick" {
+test "App settings refuses a removed connection on model save before the next tick" {
     var fixture: Fixture = .{ .snapshot = .{
         .facts = protocol.connectionsOfRoutes(.{ .codex = .chatgpt_device, .openai = .unserved, .chatgpt = .unserved }),
         .now = 1,
     } };
+    try fixture.values.provider.set("codex");
     var page: Self = .{ .backend = fixture.backend() };
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
@@ -1778,6 +1797,7 @@ test "App settings refuses a removed connection before saving a model even befor
     try press(&page, &ctx, vaxis.Key.enter);
     try std.testing.expect(fixture.last_edit == null);
     const text = try pageText(&page, ctx.alloc, 100, 20);
+    try std.testing.expect(std.mem.indexOf(u8, text, "Choose a connection") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "connection no longer served") != null);
 }
 

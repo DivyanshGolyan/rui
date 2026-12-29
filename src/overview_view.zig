@@ -3610,11 +3610,9 @@ fn stepEvent(gpa: Allocator, state: *State, event: Event) error{OutOfMemory}!Eff
         .model_refresh => |result| {
             state.models.apply(.{ .refreshed = .{ .work = result.work, .at_ns = result.at_ns, .reply = result.reply, .host = state.read_instance, .left = state.left } });
         },
-        .startup_model_picked => |picked| {
-            if (state.default) |binding| if (binding.needsModel() and binding.provider.eql(picked.provider) and !picked.needsModel()) {
-                state.started(.engaged);
-                if (admitHostRequest(state)) compose(state, picked, &effects);
-            };
+        .startup_model_picked => |picked| if (!picked.needsModel()) {
+            state.started(.engaged);
+            if (admitHostRequest(state)) compose(state, picked, &effects);
         },
         .remember_chat_failed => |failure| {
             if (state.left) {
@@ -11912,7 +11910,7 @@ test "startup offers its pending Model choice only before a default or named lau
     };
 }
 
-test "startup model applies only to its pending connection and opens the composer" {
+test "startup model opens the chosen draft independently of the next default" {
     for ([_]LaunchIntent{ .defaults, .named }) |intent| {
         var state = try opened(&.{});
         defer testRelease(&state);
@@ -11920,12 +11918,13 @@ test "startup model applies only to its pending connection and opens the compose
         state.default = .{ .provider = provider, .model = .{} };
         try expectEffects(&.{.{ .choose_startup_model = provider }}, try step(&state, .{ .launch_start = intent }));
         const model = try Bounded(model_capability.max_model_bytes).from("loopback-model");
-        try expectEffects(&.{}, try step(&state, .{ .startup_model_picked = .{ .provider = pn(.openai), .model = model } }));
+        const next = Default.of("openai", "for-later");
+        try expectEffects(&.{}, try step(&state, .{ .defaults_saved = next }));
         try expectEffects(&.{}, try step(&state, .{ .startup_model_picked = .{ .provider = provider, .model = .{} } }));
         const choice: Default = .{ .provider = provider, .model = model };
         try expectEffects(&.{.{ .compose = choice }}, try step(&state, .{ .startup_model_picked = choice }));
         try std.testing.expectEqual(@as(usize, 0), state.request_count);
-        try std.testing.expect(state.default.?.needsModel());
+        try std.testing.expect(state.default.?.eql(&next.?));
     }
 }
 

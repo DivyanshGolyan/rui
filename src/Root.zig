@@ -338,7 +338,7 @@ pub fn addNamedConnection(self: *Self, ctx: *vxfw.EventContext, choice: @import(
 
 pub fn signedIn(self: *Self, ctx: *vxfw.EventContext) !void {
     if (self.input.settingsOpen()) {
-        self.settings_page.signedIn();
+        self.settings_page.credentialsChanged();
         return self.closeSignIn(ctx);
     }
     self.recordFrame(.none);
