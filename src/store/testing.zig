@@ -1004,7 +1004,7 @@ pub fn withoutForeignKeys(storage: *Store, comptime sql: [:0]const u8, args: any
 }
 
 pub fn expectChecks(storage: *Store) !void {
-    if (storage.kind() != .sqlite) return;
+    if (storage.kind() == .mysql) return mysql_testing.expectChecks(storage);
     var breaking: usize = 0;
     for (comptime store_check.checks(.sqlite)) |check| {
         const statement = try sqlite.prepare(storage.sqliteDatabase(), check.sql);

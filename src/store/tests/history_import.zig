@@ -996,6 +996,20 @@ fn theRequestAfterAnImportedHeadStartsAtItsSummary(case: *store_testing.Case) !v
     try settleSummary(&storage, &tmp, head, "import-request-summary", "earlier: the first turn", importedItem(s, id, 5));
     try std.testing.expectEqual(history_import.SealAnswer.sealed, try storage.sealHistoryImport(id, 6, .{}));
 
+    const forking = @import("../forking.zig");
+    for ([_]u32{ 1, @import("../domain/fork.zig").window_positions }) |window| {
+        const fork = (try forking.openFork(&storage, std.testing.io, s, null, .{})).opened;
+        while (try forking.forkPage(&storage, std.testing.io, &fork, window, .{}) == .more) {}
+        try std.testing.expectEqual(.sealed, try forking.sealFork(&storage, &fork, .{}));
+        try store_testing.expectChecks(&storage);
+        try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage,
+            "SELECT count(*) FROM turn t JOIN model_call o ON o.turn_id=t.turn_id AND o.purpose=1 " ++
+                "JOIN admission a ON a.admission_id=t.first_admission_id AND a.session_ref=t.session_ref " ++
+                "WHERE t.session_ref=?1 AND a.turn_id<>t.turn_id",
+            .{@as([]const u8, &fork)},
+        ));
+    }
+
     try store_testing.submitTestMessage(&storage, &tmp, "import-request-live", "import-request-live", s, "and now?");
     const next = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
     var rendered: [8192]u8 = undefined;
@@ -1015,7 +1029,7 @@ fn theRequestAfterAnImportedHeadStartsAtItsSummary(case: *store_testing.Case) !v
     try std.testing.expect(!storage.isFenced());
 }
 
-test "the request after an imported head reads the history that head left, with the Session's instructions and tools still declared" {
+test "a fork preserves the admission shared with an imported head and the original request keeps its instructions and tools" {
     try store_testing.forEachEngine(theRequestAfterAnImportedHeadStartsAtItsSummary);
 }
 

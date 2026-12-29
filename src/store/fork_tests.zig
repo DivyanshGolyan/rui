@@ -442,9 +442,16 @@ test "a fork finishes after a reopened Store, repeated steps and a failed commit
             try std.testing.expectEqual(@as(u64, 0), try rowsOf(&storage, &fork));
             try std.testing.expectEqual(Paged.more, try forking.forkPage(&storage, std.testing.io, &fork, 3, .{}));
 
+            try store_testing.expectChecks(&storage);
             try storage.close();
             try store_testing.testingStore(engine, &storage, &tmp, std.testing.io);
-            while (try forking.forkPage(&storage, std.testing.io, &fork, 3, .{}) == .more) {}
+            try store_testing.expectChecks(&storage);
+            while (true) {
+                const page = try forking.forkPage(&storage, std.testing.io, &fork, 1, .{});
+                try store_testing.expectChecks(&storage);
+                if (page == .complete) break;
+                try std.testing.expectEqual(Paged.more, page);
+            }
             const copied = try rowsOf(&storage, &fork);
             try std.testing.expectEqual(Paged.complete, try forking.forkPage(&storage, std.testing.io, &fork, 3, .{}));
             try std.testing.expectEqual(copied, try rowsOf(&storage, &fork));
@@ -612,8 +619,14 @@ test "a fork refuses a gone source before the first page, between pages and befo
             const first_message = try personMessage(&storage, source.slice(), 0);
             try std.testing.expectEqual(Paged.more, try forking.forkPage(&storage, std.testing.io, &forks[1], @intCast(first_message), .{}));
             try std.testing.expect(try rowsOf(&storage, &forks[1]) > 0);
+            try store_testing.expectChecks(&storage);
             try std.testing.expectEqual(Paged.complete, try forking.forkPage(&storage, std.testing.io, &forks[2], window_positions, .{}));
+            try store_testing.expectChecks(&storage);
             try deleteSession(&storage, source.slice());
+            try store_testing.expectChecks(&storage);
+            try storage.close();
+            try store_testing.testingStore(engine, &storage, &tmp, std.testing.io);
+            try store_testing.expectChecks(&storage);
             const progress = "SELECT import_next_ordinal FROM session WHERE session_ref=?1 AND import_sealed_at IS NULL";
             for (&forks) |*fork| {
                 const cursor = try store_testing.queryU64(&storage, progress, .{@as([]const u8, fork)});
@@ -621,6 +634,59 @@ test "a fork refuses a gone source before the first page, between pages and befo
                 try std.testing.expectEqual(Sealed.gone, try forking.sealFork(&storage, fork, .{}));
                 try std.testing.expectEqual(cursor, try store_testing.queryU64(&storage, progress, .{@as([]const u8, fork)}));
             }
+        }
+    }.run);
+}
+
+test "a fork during proactive compaction keeps its first admission without queuing the pending messages" {
+    try store_testing.forEachEngine(struct {
+        fn run(engine: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(engine, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const source = try store_testing.configureTestSession(&storage, "compact-config");
+            const session = source.slice();
+            try store_testing.submitTestMessage(&storage, &tmp, "original", "original", session, "original");
+            try storage.settleModelAttemptFailure(try admit(&storage, session), .{ .uncorrelated = "network" }, .ordinary, .{});
+            var patch: @import("../wire_request.zig").ConfigureCommand = .{};
+            try patch.key.set("pressure");
+            try patch.session.set(session);
+            patch.configuration.compaction_trigger.state = .value;
+            try patch.configuration.compaction_trigger.value.set("1");
+            try std.testing.expect(try storage.configure(&patch, .{}) == .accepted);
+            try store_testing.submitTestMessage(&storage, &tmp, "pending", "pending", session, "pending first");
+            try store_testing.submitTestMessage(&storage, &tmp, "later", "later", session, "pending second");
+            const compact = try admit(&storage, session);
+            try std.testing.expectEqual(.compaction, try storage.modelOperationKind(compact));
+            try std.testing.expectEqual(@as(u64, 2), (try storage.inspectSessionForTesting(session)).pending_messages);
+            try store_testing.expectChecks(&storage);
+
+            const fork = (try forking.openFork(&storage, std.testing.io, session, null, .{})).opened;
+            try std.testing.expectEqual(Paged.complete, try forking.forkPage(&storage, std.testing.io, &fork, window_positions, .{}));
+            const target: []const u8 = &fork;
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage,
+                "SELECT count(*) FROM turn t JOIN admission a ON a.admission_id=t.first_admission_id AND a.session_ref=t.session_ref " ++
+                    "JOIN model_call o ON o.operation_id=t.operation_id AND o.turn_id=t.turn_id " ++
+                    "WHERE t.session_ref=?1 AND o.purpose=1 AND o.resolution_code='interrupted' AND a.content_id=(SELECT content_id FROM admission WHERE command_key='pending')",
+                .{target},
+            ));
+            try store_testing.expectChecks(&storage);
+            try std.testing.expectEqual(Sealed.sealed, try forking.sealFork(&storage, target, .{}));
+            try std.testing.expectEqual(@as(u64, 2), (try storage.inspectSessionForTesting(session)).pending_messages);
+            try std.testing.expectEqual(@as(u64, 0), (try storage.inspectSessionForTesting(target)).pending_messages);
+            try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{target}));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM conversation_entry WHERE session_ref=?1 AND entry_kind=1", .{target}));
+            try deleteSession(&storage, session);
+            try store_testing.expectChecks(&storage);
+            try storage.close();
+            try store_testing.testingStore(engine, &storage, &tmp, std.testing.io);
+            try store_testing.expectChecks(&storage);
+            try std.testing.expect(try storage.admitNextModelAttempt(.{}) == null);
+            var buffer: [4096]u8 = undefined;
+            const next = try nextRequest(&storage, &tmp, target, "next", &.{"new input"}, &buffer);
+            try std.testing.expect(std.mem.indexOf(u8, next.request, "pending") == null);
         }
     }.run);
 }

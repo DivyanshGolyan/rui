@@ -317,6 +317,17 @@ fn execFixture(storage: *Store, comptime sql: []const u8, args: anytype, comptim
     for (storage.lanes()) |*lane| engineOf(lane).mysql.state.changes +|= changes;
 }
 
+pub fn expectChecks(storage: *Store) !void {
+    mutex.lockUncancelable(std.testing.io);
+    defer mutex.unlock(std.testing.io);
+    try use(storage);
+    for (comptime @import("store_check.zig").checks(.mysql)) |check| {
+        errdefer std.debug.print("MySQL Store check {s}\n", .{check.name});
+        try root.query(check.sql);
+        try std.testing.expectEqual(@as(u64, 0), try readU64(&root));
+    }
+}
+
 pub fn queryU64(storage: *Store, comptime sql: []const u8, args: anytype) !u64 {
     return queryValue(u64, storage, sql, args);
 }
