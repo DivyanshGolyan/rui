@@ -543,9 +543,7 @@ fn exchange(client: *http.Client, target: http.Endpoint, planned: *const Request
             if (receiver.failed or stream.end().?.cause != .complete or receiver.response.status == 0) return error.RequestFailed;
             return @intCast(stream.responseLength());
         }
-        const left = deadline.durationFromNow(io).raw.toMilliseconds();
-        if (left <= 0) return error.Timeout;
-        try client.wait(@intCast(@min(left, 100)));
+        try client.waitForProgress(deadline, cancel.load(.acquire), .down);
     }
 }
 
@@ -683,6 +681,27 @@ test "PRW-8 gh discovery and exact account token use a scrubbed noninteractive e
     stopped.store(false, .release);
     const expired: Deadline = .fromNow(io, .{ .raw = .fromMilliseconds(0), .clock = .awake });
     try std.testing.expectError(error.Timeout, token(a, io, &env, "alice", expired, &stopped, executable));
+}
+
+fn checkPartialResponse(event: http.testing.PartialResponse.Event, expected: anyerror) !void {
+    var partial: http.testing.PartialResponse = undefined;
+    try partial.start(event, 200);
+    defer partial.stop();
+    const url = partial.peer.url();
+    const origin = url[0 .. url.len - "/v1/responses".len];
+    const secret: Secret = .{ .bytes = @constCast("synthetic") };
+    const result = getForTest(std.testing.allocator, partial.io, &secret, .identity, null, partial.deadline, &partial.cancel, origin);
+    try partial.expectWaitAfterHead(if (event == .shorten) 19 else null);
+    try std.testing.expectError(expected, result);
+}
+
+test "GitHub cancels a partial response before another wait" {
+    try checkPartialResponse(.cancel, error.Cancelled);
+}
+
+test "GitHub checks the deadline after a partial response" {
+    try checkPartialResponse(.deadline, error.Timeout);
+    try checkPartialResponse(.shorten, error.Timeout);
 }
 
 test "PRW-32 cancelled request never opens a connection" {

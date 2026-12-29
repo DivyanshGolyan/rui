@@ -496,14 +496,16 @@ pub const Reactor = struct {
     fn waitForFetch(self: *Reactor, kind: ListingSlot, deadline: std.Io.Clock.Timestamp, cancel: *const std.atomic.Value(bool), accepted_at_head: bool) !*const ListingFetch {
         while (true) {
             if (cancel.load(.acquire)) return error.Cancelled;
-            const remaining = deadline.durationFromNow(self.io).raw.toMilliseconds();
-            if (remaining <= 0) return error.ListingTransportFailed;
+            if (deadline.durationFromNow(self.io).raw.toMilliseconds() <= 0) return error.ListingTransportFailed;
             self.client.drive(self) catch return error.ListingTransportFailed;
             const completion = try self.nextCompletion(false);
             std.debug.assert(completion == null);
             if (self.finishedListing(kind)) |fetch| return fetch;
             if (accepted_at_head) if (self.listings.get(kind)) |fetch| if (fetch.stream.status()) |status| if (status / 100 == 2) return fetch;
-            self.client.wait(@intCast(@min(remaining, 100))) catch return error.ListingTransportFailed;
+            self.client.waitForProgress(deadline, cancel.load(.acquire), .down) catch |err| switch (err) {
+                error.Cancelled => return error.Cancelled,
+                error.Timeout, error.PollFailed => return error.ListingTransportFailed,
+            };
         }
     }
 
@@ -1302,6 +1304,60 @@ pub fn builtInEndpoints(fields: anytype) Endpoints {
         }
     }
     return endpoints;
+}
+
+fn checkPartialFetch(event: http.testing.PartialResponse.Event, kind: enum { listing, probe }, status: u16, expected: ?anyerror) !void {
+    var partial: http.testing.PartialResponse = undefined;
+    try partial.start(event, status);
+    defer partial.stop();
+    var used: std.atomic.Value(u64) = .init(0);
+    var credentials: Credentials = .{ .allocator = std.testing.allocator, .io = partial.io };
+    defer credentials.deinit();
+    const slot = ListingSlot.ofConnection(0);
+    var urls: ListingArray(?[]const u8) = .initFill(null);
+    urls.set(slot, partial.peer.url());
+    var reactor: Reactor = undefined;
+    try reactor.initForTesting(std.testing.allocator, partial.io, .{
+        .credentials = &credentials,
+        .endpoints = .{},
+        .capacity = 0,
+        .inactivity_seconds = 10,
+        .scratch_path = "",
+        .budget = .{ .used = &used, .limit = 0 },
+        .listing_urls = urls,
+    });
+    defer reactor.deinit();
+    var response: [64]u8 = undefined;
+    var fetch: ListingFetch = undefined;
+    switch (kind) {
+        .listing => try reactor.startListing(slot, &fetch, &.{}, &response),
+        .probe => try reactor.startProbe(slot, &fetch, &.{}, "{}", &response),
+    }
+    defer reactor.endListing(slot);
+    const result = switch (kind) {
+        .listing => reactor.waitForListing(slot, partial.deadline, &partial.cancel),
+        .probe => reactor.waitForProbe(slot, partial.deadline, &partial.cancel),
+    };
+    try partial.expectWaitAfterHead(if (event == .shorten) 19 else null);
+    if (expected) |err| return std.testing.expectError(err, result);
+    try std.testing.expectEqual(status, (try result).stream.status().?);
+}
+
+test "a listing cancels a partial response before another wait" {
+    try checkPartialFetch(.cancel, .listing, 200, error.Cancelled);
+}
+
+test "a probe checks the deadline after a partial response to a refused request" {
+    try checkPartialFetch(.deadline, .probe, 401, error.ListingTransportFailed);
+}
+
+test "a listing charges time spent reading a partial response to the next wait" {
+    try checkPartialFetch(.shorten, .listing, 200, error.ListingTransportFailed);
+}
+
+test "a successful probe accepts a partial response before cancellation or expiry" {
+    try checkPartialFetch(.cancel, .probe, 200, null);
+    try checkPartialFetch(.deadline, .probe, 200, null);
 }
 
 test "catalog endpoint setup failure leaves HTTP provider and listing usable" {
