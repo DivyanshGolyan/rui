@@ -1714,7 +1714,7 @@ test "Host start resolves environment private file and saved credential sources"
     try environment.put(credential_location.variable(.openai), path);
     try environment.put("RUI_CODEX_CREDENTIAL_FILE", "/tmp/./codex-\xff.json");
     try environment.put("RUI_CHATGPT_CREDENTIAL_FILE", "/tmp/./chatgpt-\xff.json");
-    const saved = try parseForTest(arena.allocator(), &.{ "--set", "providers.openai={}", "--set", "providers.codex={}", "--set", "providers.chatgpt={}" });
+    const saved_providers = try parseForTest(arena.allocator(), &.{ "--set", "providers.openai={}", "--set", "providers.codex={}", "--set", "providers.chatgpt={}" });
     {
         settings.* = .{};
         defer settings.deinit();
@@ -1726,7 +1726,7 @@ test "Host start resolves environment private file and saved credential sources"
     {
         settings.* = .{};
         defer settings.deinit();
-        try intake(init, &saved, dir, settings, &failure, .foreground);
+        try intake(init, &saved_providers, dir, settings, &failure, .foreground);
         _ = try admitSelected(init, dir, settings, &failure);
         try std.testing.expectEqualStrings("file-key", settings.providers.entries.openai.?.key.value());
         try std.testing.expectEqualStrings(path, settings.providers.entries.openai.?.key.source.file.slice());
@@ -1737,7 +1737,7 @@ test "Host start resolves environment private file and saved credential sources"
     {
         settings.* = .{};
         defer settings.deinit();
-        try std.testing.expectError(error.InsecureCredentialFile, intake(init, &saved, dir, settings, &failure, .foreground));
+        try std.testing.expectError(error.InsecureCredentialFile, intake(init, &saved_providers, dir, settings, &failure, .foreground));
     }
     settings.* = .{};
     defer settings.deinit();
