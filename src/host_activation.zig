@@ -37,7 +37,6 @@ pub const TargetStep = enum { resolving, checking };
 pub const EffectTag = enum {
     resolve_target,
     confirm_current,
-    reconstruct_sources,
     check_target,
     reobserve,
     snapshot,
@@ -210,16 +209,12 @@ pub const Facts = struct {
     eligibility: union(enum) {
         absent,
         unsupported: Unsupported,
-        managed: struct {
-            order: std.math.Order,
-            environment_parses: bool,
-        },
+        managed: std.math.Order,
     },
     census: enum { same, replaced } = .same,
     target_failed: ?TargetStep = null,
     same_executable: ?bool = null,
     current: ?union(enum) { unreadable, changed, same: Same } = null,
-    sources: ?bool = null,
     check: ?Check = null,
     before_stop: ?Reading = null,
     snapshot: ?Reading = null,
@@ -228,24 +223,6 @@ pub const Facts = struct {
     start: ?Start = null,
     proof: ?Outcome = null,
 };
-
-pub fn environmentParses(environment: []const []const u8) bool {
-    for (environment) |entry| if (std.mem.indexOfScalar(u8, entry, '=') == null) return false;
-    return true;
-}
-
-test "a Host's environment parses only when every entry names a value" {
-    const Row = struct { environment: []const []const u8, parses: bool };
-    for ([_]Row{
-        .{ .environment = &.{}, .parses = true },
-        .{ .environment = &.{"HOME=/home/a"}, .parses = true },
-        .{ .environment = &.{ "EMPTY=", "=value", "A=b=c" }, .parses = true },
-        .{ .environment = &.{"HOME"}, .parses = false },
-        .{ .environment = &.{""}, .parses = false },
-        .{ .environment = &.{ "HOME=/home/a", "BROKEN" }, .parses = false },
-        .{ .environment = &.{ "BROKEN", "HOME=/home/a" }, .parses = false },
-    }) |row| try std.testing.expectEqual(row.parses, environmentParses(row.environment));
-}
 
 pub const Run = struct {
     succeeded: bool,
@@ -283,7 +260,6 @@ pub const Start = union(enum) {
 pub const Effect = union(EffectTag) {
     resolve_target,
     confirm_current,
-    reconstruct_sources,
     check_target,
     reobserve,
     snapshot,
@@ -295,15 +271,14 @@ pub const Effect = union(EffectTag) {
 };
 
 pub fn next(facts: Facts, cancelled: bool) Effect {
-    const managed = switch (facts.eligibility) {
+    const order = switch (facts.eligibility) {
         .absent => return .{ .done = .not_needed },
         .unsupported => |reason| return .{ .done = .{ .unsupported = reason } },
         .managed => |value| value,
     };
     if (facts.census == .replaced) return .{ .done = .replacement_observed };
     if (cancelled and facts.same_executable == null) return .{ .done = .cancelled };
-    if (managed.order == .gt) return .{ .done = .superseded };
-    if (!managed.environment_parses) return .{ .done = .{ .unsupported = .of(.configuration_unavailable) } };
+    if (order == .gt) return .{ .done = .superseded };
     if (facts.target_failed) |step| return .{ .done = .{ .target_unusable = step } };
     const same = facts.same_executable orelse return .resolve_target;
     var running: ?Same = null;
@@ -312,7 +287,6 @@ pub fn next(facts: Facts, cancelled: bool) Effect {
         .changed => return .{ .done = .replacement_observed },
         .same => |value| if (value.settings == null) return .{ .done = .{ .already_ready = .{ .instance = value.running.instance, .pid = value.running.pid, .settings_matched = false } } } else value,
     };
-    if (!(facts.sources orelse return .reconstruct_sources)) return .{ .done = .{ .unsupported = .of(.configuration_unavailable) } };
     const checked: settings_handoff.Digest = switch (facts.check orelse return .check_target) {
         .cancelled => return .{ .done = .cancelled },
         .unavailable => return .{ .done = .{ .target_unusable = .checking } },
@@ -707,7 +681,6 @@ const sh60 = struct {
         .{ .outcome = .cancelled, .category = .failed, .guides = true, .safe = true },
         .{ .outcome = .{ .faulted = .{ .effect = .resolve_target, .cause = fault_cause } }, .category = .failed, .guides = true, .safe = true },
         .{ .outcome = .{ .faulted = .{ .effect = .confirm_current, .cause = fault_cause } }, .category = .failed, .guides = true, .safe = true },
-        .{ .outcome = .{ .faulted = .{ .effect = .reconstruct_sources, .cause = fault_cause } }, .category = .failed, .guides = true, .safe = true },
         .{ .outcome = .{ .faulted = .{ .effect = .check_target, .cause = fault_cause } }, .category = .failed, .guides = true, .safe = true },
         .{ .outcome = .{ .faulted = .{ .effect = .reobserve, .cause = fault_cause } }, .category = .failed, .guides = true, .safe = true },
         .{ .outcome = .{ .faulted = .{ .effect = .snapshot, .cause = fault_cause } }, .category = .failed, .guides = true, .safe = true },
@@ -902,7 +875,6 @@ test "SH-49 a running Host is offered for restart only when every observation ho
 }
 
 const fixture = struct {
-    const Managed = @FieldType(@FieldType(Facts, "eligibility"), "managed");
     const Current = Child(@FieldType(Facts, "current"));
     const Check = Child(@FieldType(Facts, "check"));
     const Stop = Child(@FieldType(Facts, "stop"));
@@ -930,9 +902,8 @@ const fixture = struct {
 
     fn checked() Facts {
         return .{
-            .eligibility = .{ .managed = .{ .order = .lt, .environment_parses = true } },
+            .eligibility = .{ .managed = .lt },
             .same_executable = false,
-            .sources = true,
             .check = .{ .ok = digest },
             .before_stop = .same,
             .snapshot = .same,
@@ -942,14 +913,10 @@ const fixture = struct {
 
 test "SH-24 a stop is asked for only after every check before it holds" {
     const Eligibility_ = @FieldType(Facts, "eligibility");
-    var eligibilities: [1 + std.enums.values(Limitation).len + 6]Eligibility_ = undefined;
+    var eligibilities: [1 + std.enums.values(Limitation).len + std.enums.values(std.math.Order).len]Eligibility_ = undefined;
     eligibilities[0] = .absent;
     for (std.enums.values(Limitation), 1..) |reason, index| eligibilities[index] = .{ .unsupported = .because(reason, @tagName(reason)) };
-    var index: usize = 1 + std.enums.values(Limitation).len;
-    for ([_]std.math.Order{ .lt, .eq, .gt }) |order| for ([_]bool{ false, true }) |parses| {
-        eligibilities[index] = .{ .managed = .{ .order = order, .environment_parses = parses } };
-        index += 1;
-    };
+    for (std.enums.values(std.math.Order), 1 + std.enums.values(Limitation).len..) |order, index| eligibilities[index] = .{ .managed = order };
     const digests = [_]settings_handoff.Digest{ @splat('a'), @splat('b') };
     const checks = [_]?fixture.Check{ null, .cancelled, .unavailable, .{ .refused = fixture.refusal }, .untyped, .bad_frame, .{ .ok = digests[0] }, .{ .ok = digests[1] } };
     const currents = [_]?fixture.Current{
@@ -964,19 +931,18 @@ test "SH-24 a stop is asked for only after every check before it holds" {
     var count: usize = 0;
     const target_failures = [_]?TargetStep{ null, .resolving, .checking };
     for (eligibilities) |eligible| for ([_]@FieldType(Facts, "census"){ .same, .replaced }) |census| for ([_]bool{ false, true }) |cancelled|
-        for (target_failures) |target_failed| for (fixture.flags) |same_executable| for (currents) |current| for (fixture.flags) |sources|
+        for (target_failures) |target_failed| for (fixture.flags) |same_executable| for (currents) |current|
             for (checks) |check| for (fixture.readings) |before_stop| for (fixture.readings) |snapshot| {
-                const facts: Facts = .{ .eligibility = eligible, .census = census, .target_failed = target_failed, .same_executable = same_executable, .current = current, .sources = sources, .check = check, .before_stop = before_stop, .snapshot = snapshot };
+                const facts: Facts = .{ .eligibility = eligible, .census = census, .target_failed = target_failed, .same_executable = same_executable, .current = current, .check = check, .before_stop = before_stop, .snapshot = snapshot };
                 const expected: Effect = expected: {
-                    const managed = switch (eligible) {
+                    const order = switch (eligible) {
                         .absent => break :expected .{ .done = .not_needed },
                         .unsupported => |reason| break :expected .{ .done = .{ .unsupported = reason } },
                         .managed => |value| value,
                     };
                     if (census == .replaced) break :expected .{ .done = .replacement_observed };
                     if (cancelled and same_executable == null) break :expected .{ .done = .cancelled };
-                    if (managed.order == .gt) break :expected .{ .done = .superseded };
-                    if (!managed.environment_parses) break :expected .{ .done = .{ .unsupported = .of(.configuration_unavailable) } };
+                    if (order == .gt) break :expected .{ .done = .superseded };
                     if (target_failed) |step| break :expected .{ .done = .{ .target_unusable = step } };
                     const same = same_executable orelse break :expected .resolve_target;
                     var running_same: ?@FieldType(fixture.Current, "same") = null;
@@ -985,7 +951,6 @@ test "SH-24 a stop is asked for only after every check before it holds" {
                         .changed => break :expected .{ .done = .replacement_observed },
                         .same => |value| if (value.settings == null) break :expected .{ .done = .{ .already_ready = .{ .instance = value.running.instance, .pid = value.running.pid, .settings_matched = false } } } else value,
                     };
-                    if (!(sources orelse break :expected .reconstruct_sources)) break :expected .{ .done = .{ .unsupported = .of(.configuration_unavailable) } };
                     const checked_digest: settings_handoff.Digest = switch (check orelse break :expected .check_target) {
                         .cancelled => break :expected .{ .done = .cancelled },
                         .unavailable => break :expected .{ .done = .{ .target_unusable = .checking } },
@@ -1021,8 +986,8 @@ test "SH-24 a stop is asked for only after every check before it holds" {
                 } else null;
                 const unchanged = running_settings != null and checked_settings != null and std.mem.eql(u8, &running_settings.?, &checked_settings.?);
                 const restarts = same_executable == false or (same_executable == true and running_settings != null and !unchanged);
-                const holds = eligible == .managed and eligible.managed.order != .gt and eligible.managed.environment_parses and census == .same and
-                    target_failed == null and restarts and sources == true and check != null and check.? == .ok and
+                const holds = eligible == .managed and eligible.managed != .gt and census == .same and
+                    target_failed == null and restarts and check != null and check.? == .ok and
                     before_stop == .same and snapshot == .same;
                 try std.testing.expectEqual(holds, actual == .stop);
                 if (actual == .done) switch (actual.done) {
@@ -1034,7 +999,7 @@ test "SH-24 a stop is asked for only after every check before it holds" {
                 stops += @intFromBool(holds);
                 count += 1;
             };
-    try std.testing.expectEqual(eligibilities.len * 2 * 2 * target_failures.len * 3 * currents.len * 3 * checks.len * 4 * 4, count);
+    try std.testing.expectEqual(eligibilities.len * 2 * 2 * target_failures.len * 3 * currents.len * checks.len * 4 * 4, count);
     try std.testing.expectEqual(2 * 2 * (currents.len * 2 + 2), stops);
 }
 

@@ -548,7 +548,6 @@ const ActivationDriver = struct {
     cancellation: ?*const client.Cancellation,
     progress: ?Progress,
     executable: []const u8 = undefined,
-    request: host_start.Spawn = undefined,
     checked: ?process.Result = null,
     current: client.HostControlObservation = undefined,
 
@@ -579,12 +578,8 @@ const ActivationDriver = struct {
                 else
                     .{ .same = .{ .running = .{ .instance = value.facts.instance, .pid = value.pid }, .settings = value.facts.settings_digest } })
             else |err| if (err == error.OutOfMemory) return err else .unreadable,
-            .reconstruct_sources => facts.sources = if (host_start.restartSources(self.arena.allocator(), plan.sources.request)) |value| sources: {
-                self.request = value;
-                break :sources true;
-            } else |err| if (err == error.OutOfMemory) return err else false,
             .check_target => {
-                const check_argv = try arguments(self.arena.allocator(), self.executable, self.request, .check);
+                const check_argv = try arguments(self.arena.allocator(), self.executable, plan.sources.request, .check);
                 const result = process.runIn(self.private, self.init.io, check_argv, self.cancellation, settings_handoff.max_bytes, .fromSeconds(300), self.context) catch |err| {
                     if (err == error.OutOfMemory) return err;
                     facts.check = if (err == error.Cancelled) .cancelled else .unavailable;
@@ -593,7 +588,7 @@ const ActivationDriver = struct {
                 self.checked = result;
                 facts.check = .of(try childRun(self.private, result));
             },
-            .reobserve => facts.before_stop = if (client.observeHostForUpgrade(self.private, self.init.io, self.request.dir, null)) |value| reobserved: {
+            .reobserve => facts.before_stop = if (client.observeHostForUpgrade(self.private, self.init.io, plan.sources.request.dir, null)) |value| reobserved: {
                 self.current = value;
                 break :reobserved if (self.current.isSameHost(plan.observed)) .same else .changed;
             } else |err| if (err == error.OutOfMemory) return err else .unreadable,
@@ -614,7 +609,7 @@ const ActivationDriver = struct {
             .start => {
                 Progress.send(self.progress, .starting);
                 try process.waitForTestGate(self.allocator, self.init.io, self.init.environ_map.get("RUI_TEST_UPGRADE_BEFORE_START_GATE"), null, .fromSeconds(300));
-                const start_argv = try arguments(self.arena.allocator(), self.executable, self.request, .start);
+                const start_argv = try arguments(self.arena.allocator(), self.executable, plan.sources.request, .start);
                 var start_context = self.context;
                 start_context.input = self.checked.?.stdout;
                 const started = try process.runIn(self.private, self.init.io, start_argv, null, 8192, .fromSeconds(300), start_context);
@@ -635,10 +630,7 @@ pub fn activate(init: std.process.Init, allocator: std.mem.Allocator, observatio
         .eligibility = switch (observation.*) {
             .absent => .absent,
             .unsupported => |reason| .{ .unsupported = reason },
-            .managed => |*plan| .{ .managed = .{
-                .order = plan.version.order(version),
-                .environment_parses = activation.environmentParses(plan.snapshot.environment),
-            } },
+            .managed => |*plan| .{ .managed = plan.version.order(version) },
         },
         .census = census,
     };
@@ -707,9 +699,8 @@ test "replacement verification retries an unavailable peer but faults on snapsho
         .progress = null,
     };
     const outcome = runActivation(.{
-        .eligibility = .{ .managed = .{ .order = .lt, .environment_parses = true } },
+        .eligibility = .{ .managed = .lt },
         .same_executable = false,
-        .sources = true,
         .check = .{ .ok = @splat(0) },
         .before_stop = .same,
         .snapshot = .same,
@@ -725,12 +716,12 @@ test "replacement verification retries an unavailable peer but faults on snapsho
 
 test "SH-136 lifecycle preserves the effect and cause of every unexpected failure" {
     const effects = [_]std.meta.Tag(activation.Effect){
-        .resolve_target, .confirm_current, .reconstruct_sources, .check_target,
-        .reobserve,      .snapshot,        .stop,                .await_retirement,
-        .start,          .verify,
+        .resolve_target,   .confirm_current, .check_target,
+        .reobserve,        .snapshot,        .stop,
+        .await_retirement, .start,           .verify,
     };
     const stages = [_]?activation.Stage{
-        null, null, null, null, null, null, .stopping, .awaiting_retirement, .starting, .verifying,
+        null, null, null, null, null, .stopping, .awaiting_retirement, .starting, .verifying,
     };
     const Driver = struct {
         fail: ?std.meta.Tag(activation.Effect),
@@ -751,7 +742,6 @@ test "SH-136 lifecycle preserves the effect and cause of every unexpected failur
                     .running = .{ .instance = @splat(1), .pid = 1 },
                     .settings = @splat(1),
                 } },
-                .reconstruct_sources => facts.sources = true,
                 .check_target => facts.check = .{ .ok = @splat(2) },
                 .reobserve => facts.before_stop = .same,
                 .snapshot => facts.snapshot = .same,
@@ -763,10 +753,7 @@ test "SH-136 lifecycle preserves the effect and cause of every unexpected failur
             }
         }
     };
-    const initial: activation.Facts = .{ .eligibility = .{ .managed = .{
-        .order = .lt,
-        .environment_parses = true,
-    } } };
+    const initial: activation.Facts = .{ .eligibility = .{ .managed = .lt } };
     for (effects, stages, 0..) |effect, stage, index| {
         var driver: Driver = .{ .fail = effect };
         const result = runActivation(initial, &driver);
@@ -827,6 +814,7 @@ test "all credential location variables must be restartable paths" {
 }
 
 test "upgrade restartable environment refuses inherited unsafe variables" {
+    try std.testing.expect(!restartableEnvironment(&.{ "HOME=/home/fixture", "BROKEN" }));
     try std.testing.expect(!restartableEnvironment(&.{"LD_PRELOAD=/custom"}));
     try std.testing.expect(!restartableEnvironment(&.{"SSL_CERT_FILE=relative.pem"}));
     try std.testing.expect(restartableEnvironment(&.{ "HOME=/home/fixture", "PRIVATE=secret\xff" }));

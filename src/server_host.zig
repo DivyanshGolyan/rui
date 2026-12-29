@@ -100,7 +100,6 @@ pub const Hooks = struct {
         bash_seal,
         bash_cleanup,
         bash_fault_gated,
-        lane_scratch_map,
         report_unlink,
     };
 
