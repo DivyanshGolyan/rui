@@ -388,11 +388,19 @@ esac
         drifted = self.commit(48, steps=["CREATE TABLE a(y)"])
         self.main(drifted)
         self.published("v0.48.0", shipped)
-        with self.assertRaisesRegex(SystemExit, "changes the migration steps from \\[47\\] that v0.48.0 shipped"):
+        with self.assertRaisesRegex(SystemExit, r"changes the migration steps from \[47\] below the format that v0\.48\.0 shipped"):
             self.plan(drifted)
         appended = self.commit(49, steps=["CREATE TABLE a(x)", "ALTER TABLE a RENAME x TO y"])
         self.main(appended)
         self.assertEqual(self.plan(appended), "0.49.0")
+
+    def test_refuses_a_new_migration_step_below_the_released_format(self):
+        shipped = self.commit(52)
+        backfilled = self.commit(52, steps=["SELECT 1"])
+        self.main(backfilled)
+        self.published("v0.52.0", shipped)
+        with self.assertRaisesRegex(SystemExit, r"migration steps from \[51\].*v0\.52\.0"):
+            self.plan(backfilled)
 
     def test_pending_draft_cannot_mask_drift_from_last_public_schema(self):
         shipped = self.commit(48, steps=["CREATE TABLE a(x)"])
