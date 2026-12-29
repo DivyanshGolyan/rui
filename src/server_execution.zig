@@ -2073,7 +2073,7 @@ const Home = struct {
                     .release => {},
                 }
                 home.abandonRound(slot);
-                lane.finishAttempt(binding, null);
+                unit.revokeAttempt(binding);
                 _ = releaseSlot(run, native.workspace, slot, .superseded);
                 return;
             },
@@ -10187,13 +10187,18 @@ test "pending compound overflow advances round robin while another completion se
 
 test "pending compound overflow cancellation fence and shutdown release partial floor owners" {
     const Mode = enum { damaged, stop_cursor, stop_ready, fence, shutdown, reading, reconnect };
-    for (std.enums.values(Mode)) |mode| {
-        errdefer std.debug.print("overflow cancellation {t}\n", .{mode});
+    for ([_]bool{ false, true }) |mysql| for (std.enums.values(Mode)) |mode| {
+        switch (mode) {
+            .stop_cursor, .stop_ready => {},
+            .reconnect => if (!mysql) continue,
+            else => if (mysql) continue,
+        }
+        errdefer std.debug.print("overflow cancellation {t}, mysql={}\n", .{ mode, mysql });
         const mapped = try pages.Mapped(PendingOverflowFixture).map();
         defer mapped.unmap();
         const fixture = mapped.value;
         fixture.* = .{ .tmp = undefined, .storage = undefined, .root = undefined, .root_length = undefined, .lease = undefined, .host = undefined, .run = undefined, .work = undefined, .retention = undefined };
-        fixture.initForBurst(mode == .reconnect) catch |err| switch (err) {
+        fixture.initForBurst(mysql) catch |err| switch (err) {
             error.SkipZigTest => continue,
             else => return err,
         };
@@ -10240,8 +10245,26 @@ test "pending compound overflow cancellation fence and shutdown release partial 
                     try fixture.expectReleased();
                 },
                 .stop_cursor, .stop_ready => {
+                    const posix = @import("posix");
+                    const Observation = @import("TestObservation.zig");
+                    var descriptors: [2]c_int = undefined;
+                    try std.testing.expectEqual(@as(c_int, 0), posix.pipe(&descriptors));
+                    defer _ = posix.close(descriptors[0]);
+                    for (descriptors) |fd| try std.testing.expectEqual(@as(c_int, 0), posix.fcntl(fd, posix.F_SETFL, @as(c_int, posix.O_NONBLOCK)));
+                    const backing = posix.tmpfile() orelse return error.TestUnexpectedResult;
+                    defer _ = posix.fclose(backing);
+                    try std.testing.expectEqual(@as(c_int, 0), posix.ftruncate(posix.fileno(backing), Observation.state_bytes));
+                    const probes = fixture.run.shared.probes;
+                    probes.observation = try Observation.init(descriptors[1], posix.dup(posix.fileno(backing)), .interrupt, 37);
+                    probes.hooks.phase_trace = true;
+                    defer {
+                        probes.closeObservation();
+                        probes.observation = null;
+                        probes.hooks.phase_trace = false;
+                    }
                     var stop: store_module.testing.LaneStop = .{};
                     try stop.enqueue(unit.lane, fixture.sessions[0].slice());
+                    const original = stop.command.key;
                     try std.testing.expect(try home.startClass(&native, .client));
                     try PendingOverflowFixture.advance(home, &native);
                     unit.lane.awaitAnswers();
@@ -10251,6 +10274,15 @@ test "pending compound overflow cancellation fence and shutdown release partial 
                     try PendingOverflowFixture.advance(home, &native);
                     try std.testing.expect(!unit.lane.authorized(owner.binding));
                     try fixture.expectReleased();
+                    try std.testing.expectEqual(@as(u64, 2), probes.observation.?.shared.state.load(.acquire));
+                    var bytes: [Observation.record_bytes]u8 = undefined;
+                    const length = posix.read(descriptors[0], &bytes, bytes.len);
+                    try std.testing.expect(length > 0);
+                    const frame = bytes[0..@intCast(length)];
+                    try std.testing.expect(std.mem.indexOf(u8, frame, "effect_stop_requested") != null);
+                    const key = std.mem.indexOf(u8, frame, original.slice()) orelse return error.MissingStopKey;
+                    try std.testing.expect(key >= 2);
+                    try std.testing.expectEqual(original.len, std.mem.readInt(u16, frame[key - 2 ..][0..2], .little));
                 },
                 .fence => {
                     _ = fixture.host.lifecycle.advance(.fenced);
@@ -10267,7 +10299,7 @@ test "pending compound overflow cancellation fence and shutdown release partial 
         try std.testing.expectEqual(changes, fixture.run.slots.status().revision);
         try fixture.expectReleased();
         try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&fixture.storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND last_failure_code IS NULL", .{owner.binding.operation_id}));
-    }
+    };
 }
 
 test "pending compound overflow discards a stale floor and commits once against the current prefix" {

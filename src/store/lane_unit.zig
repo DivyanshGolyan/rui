@@ -523,6 +523,10 @@ pub const Unit = struct {
         return Terminal.find(&u.failures, binding) != null or Terminal.find(&u.floors, binding) != null;
     }
 
+    pub fn revokeAttempt(u: *Unit, binding: LaunchBinding) void {
+        if (u.retireFloor(binding) == null) u.lane.finishAttempt(binding, null);
+    }
+
     pub fn retireFloor(u: *Unit, target: ?LaunchBinding) ?LaunchBinding {
         assert(u.idle());
         const terminal: *Terminal = if (target) |wanted|
@@ -1226,13 +1230,6 @@ pub const Unit = struct {
         return saved;
     }
 
-    fn standingResult(u: *Unit, job: *const Job(Standing)) Result {
-        const checked: Result = .{ .standing = .{ .check = job.t.check, .result = job.run.answer, .control = job.t.control() } };
-        if ((job.run.answer catch return checked) != .retired) return checked;
-        const binding = u.retireFloor(job.t.check.binding) orelse return checked;
-        return .{ .failure = .{ .binding = binding, .result = error.SupersededByControl } };
-    }
-
     fn localResult(u: *Unit) Result {
         assert(u.idle() and u.retained.members().len <= 1);
         if (u.saving_failure) {
@@ -1292,7 +1289,7 @@ pub const Unit = struct {
                 .wait => |wait| .{ .app_wait = if (s.result) wait.due else |err| err },
                 else => .{ .survey = s.result },
             },
-            .standing => |*s| u.standingResult(s),
+            .standing => |*s| .{ .standing = .{ .check = s.t.check, .result = s.run.answer, .control = s.t.control() } },
             .promote => |*p| .{ .promote = p.run.provenAnswer(u.lost()) },
             .mail, .proof, .preflight, .mutation, .activity_page, .read => .client,
             .model, .action => u.retained.members()[0].result(),
