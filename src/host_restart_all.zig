@@ -28,9 +28,7 @@ pub const Target = struct {
             .source => |path| {
                 const binary = try std.fmt.allocPrint(allocator, "{s}/bin/rui", .{path});
                 defer allocator.free(binary);
-                const reported = try process.output(allocator, init_process.io, &.{ binary, "--version" }, cancellation, 512);
-                defer allocator.free(reported);
-                const version = HostLifecycle.releaseVersion(reported) orelse return error.IneligibleInstallation;
+                const version = (try Installation.executableVersion(allocator, init_process.io, binary, cancellation)) orelse return error.IneligibleInstallation;
                 return .{ .build = path, .version = version };
             },
             else => return error.IneligibleInstallation,
