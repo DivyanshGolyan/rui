@@ -181,15 +181,6 @@ fn prepareCall(results: tool_result.Results, active: *Active, arena: std.mem.All
     try active.running.?.prepare(results.allocator, arena, input, nowMs(results.io));
 }
 
-fn stopResolution(sent: bool) action_attempt.Resolution {
-    const text = @import("mcp_action_text.zig");
-    return .{ .text = .{
-        .code = if (sent) .indeterminate else .cancelled,
-        .text = if (sent) text.stop_unknown else text.stop_not_sent,
-        .evidence = .{ .primary = .{ .cause = .interrupted, .effect = if (sent) .possible else .excluded } },
-    } };
-}
-
 pub const Pace = struct {
     busy: bool,
     wait_ms: u64,
@@ -286,7 +277,7 @@ pub const Home = struct {
                 const started = active.open(results.io) catch |err| {
                     if (err != error.SupersededByControl) return err;
                     h.current = h.calls.entries.swapRemove(i);
-                    try h.deliver(u, parts, active.attempt.binding, stopResolution(false));
+                    try h.deliver(u, parts, active.attempt.binding, server_mcp_result.stopResolution(false));
                     return true;
                 };
                 if (!started) continue;
@@ -325,7 +316,7 @@ pub const Home = struct {
             }
             h.current = active;
             if (active.attempt.stage == .admitted) {
-                try h.deliver(u, parts, binding, stopResolution(false));
+                try h.deliver(u, parts, binding, server_mcp_result.stopResolution(false));
             } else {
                 try h.end(u, parts, results, active.running.?.step(nowMs(results.io), .stop).ended);
             }
@@ -338,7 +329,7 @@ pub const Home = struct {
         const active = h.current.?;
         const binding = active.attempt.binding;
         const answer = switch (ended) {
-            .stopped => |sent| return h.deliver(u, parts, binding, stopResolution(sent)),
+            .stopped => |sent| return h.deliver(u, parts, binding, server_mcp_result.stopResolution(sent)),
             .answer => |a| a,
         };
         if (runningTask(answer)) |task| {
@@ -409,7 +400,7 @@ pub const Home = struct {
                 const active = h.current.?;
                 const binding = active.attempt.binding;
                 _ = answer catch |err| switch (err) {
-                    error.SupersededByControl => return h.deliver(u, parts, binding, stopResolution(false)),
+                    error.SupersededByControl => return h.deliver(u, parts, binding, server_mcp_result.stopResolution(false)),
                     else => return err,
                 };
                 try h.calls.entries.ensureUnusedCapacity(results.allocator, 1);
@@ -425,7 +416,7 @@ pub const Home = struct {
                 const handed_at = answer catch |err| {
                     if (err != error.SupersededByControl or draining) return err;
                     h.calls.tasks.cancel(results, h.hand.?);
-                    return h.deliver(u, parts, h.current.?.attempt.binding, stopResolution(true));
+                    return h.deliver(u, parts, h.current.?.attempt.binding, server_mcp_result.stopResolution(true));
                 };
                 if (!parts.custody.claimTerminalDelivery(h.current.?.attempt.token)) return error.DuplicateTerminalDelivery;
                 if (!draining) try h.calls.tasks.handedOff(results, handed_at, h.hand.?);

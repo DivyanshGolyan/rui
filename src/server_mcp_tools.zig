@@ -52,11 +52,7 @@ pub const Worker = struct {
         return .{ .manager = input.manager, .list = input.list, .arguments = arguments, .arena = arena };
     }
 
-    pub const stopped: action_attempt.Resolution = .{ .text = .{
-        .code = .cancelled,
-        .text = @import("mcp_action_text.zig").stop_not_sent,
-        .evidence = .{ .primary = .{ .cause = .interrupted, .effect = .excluded } },
-    } };
+    pub const stopped = @import("server_mcp_result.zig").stopResolution(false);
 
     pub fn launch(self: *Worker, io: std.Io, ticket: store.Ticket) !?action_attempt.Resolution {
         switch (self.attempt.launchDurable(.effect, .now(io, .awake), ticket, self, start)) {
@@ -160,7 +156,7 @@ test "MCP server actions list without approval, require ask for changes and reco
         var custody: execution.CustodyPool = .initialize(&records);
         var lifecycle: host.Lifecycle = .init(io, undefined, false, null, storage.launchGate());
         var probes: host.Probes = .{};
-        const parts: action_attempt.Parts = .{ .store = &storage, .lifecycle = &lifecycle, .probes = &probes, .custody = &custody, .background_after_ms = null };
+        const parts: action_attempt.Parts = .{ .store = &storage, .lifecycle = &lifecycle, .probes = &probes, .custody = &custody, .background_after_ms = 30_000 };
         const results: @import("tool_result.zig").Results = .{ .allocator = allocator, .io = io, .retention = undefined };
         var arena: std.heap.ArenaAllocator = .init(allocator);
         defer arena.deinit();
@@ -193,6 +189,7 @@ test "MCP server actions list without approval, require ask for changes and reco
                 unit.attach(lifecycle.dispatchSender());
                 defer unit.detach();
                 defer home.shutdown(parts, results);
+                errdefer _ = lifecycle.advance(.stopping);
                 defer unit.stop();
                 if (scenario == .unavailable) {
                     try home.manage(parts, results, unit, null, &input, arguments);
@@ -224,6 +221,7 @@ test "MCP server actions list without approval, require ask for changes and reco
                 try poll.waitUntil(io, poll.after(io, .fromSeconds(10)), &drive, Driver.step);
                 try std.testing.expect(home.contains(input.binding.action_id));
                 try std.testing.expectEqual(1, custody.occupied());
+                try std.testing.expect(custody.nextBackgroundDue(poll.after(io, .fromSeconds(31))) == null);
                 if (interrupted) {
                     _ = lifecycle.advance(.stopping);
                 } else {
@@ -250,4 +248,90 @@ test "MCP server actions list without approval, require ask for changes and reco
             try std.testing.expectEqualStrings(if (interrupted) "The Host stopped during an MCP server operation. It was not repeated. Check the server status before retrying." else reply, read.status.resolved.window.text.slice());
         }
     }
+}
+
+fn pendingManagement(ending: enum { shutdown, cancel }) !void {
+    const testing = store.testing;
+    const execution = @import("execution.zig");
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: store.Store = undefined;
+    try testing.testingSqliteStore(&storage, &tmp, io);
+    defer storage.close() catch unreachable;
+    var root_buffer: [@import("protocol.zig").max_workspace_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(io, &root_buffer)];
+    inline for (.{ "first", "second" }) |key| {
+        var config = try testing.completeConfiguration(key, "", root, "model-a");
+        config.configuration.tools = try .of(&.{"list_mcp_servers"});
+        const session = (try storage.configure(&config, .{})).accepted.session;
+        try testing.submitTestMessage(&storage, &tmp, key ++ "-input", key ++ "-message", session.slice(), "List servers.");
+        const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+        try store.settleCallsForTesting(&storage, &tmp, model, key ++ "-calls", &.{
+            .{ .item_id = "list", .name = "list_mcp_servers", .encoded_call_id = "list", .decoded_call_id = "list", .encoded_arguments = "{}", .decoded_arguments = "{}" },
+        });
+    }
+    var records: [2]execution.CustodyRecord = @splat(.{});
+    var custody: execution.CustodyPool = .initialize(&records);
+    var lifecycle: host.Lifecycle = .init(io, undefined, false, null, storage.launchGate());
+    var probes: host.Probes = .{};
+    const parts: action_attempt.Parts = .{ .store = &storage, .lifecycle = &lifecycle, .probes = &probes, .custody = &custody, .background_after_ms = 30_000 };
+    var accounting: std.testing.FailingAllocator = .init(allocator, .{});
+    const results: @import("tool_result.zig").Results = .{ .allocator = accounting.allocator(), .io = io, .retention = undefined };
+    var bindings: [records.len]store.ActionAttemptBinding = undefined;
+    var home: @import("server_hosted_actions.zig").Local = .{};
+    {
+        const unit = try allocator.create(store.LaneUnit);
+        defer allocator.destroy(unit);
+        unit.init(&storage.lanes()[0]);
+        unit.attach(lifecycle.dispatchSender());
+        defer unit.detach();
+        defer {
+            unit.stop();
+            _ = lifecycle.advance(.stopping);
+            home.shutdown(parts, results);
+        }
+        var manager: Manager = undefined;
+        for (&bindings) |*binding| {
+            const input = (try testing.pickHomeTool(unit)).?.action;
+            binding.* = input.binding;
+            try home.manage(parts, results, unit, &manager, &input, "{}");
+            unit.settleForTesting();
+            const completed = unit.completion();
+            try home.finish(unit, &completed, parts, results, &.{}, false);
+            try std.testing.expect(home.contains(binding.action_id));
+        }
+        try std.testing.expectEqual(bindings.len, custody.occupied());
+        switch (ending) {
+            .shutdown => try std.testing.expect(accounting.allocated_bytes - accounting.freed_bytes < 32 * 1024),
+            .cancel => {
+                for (bindings) |binding| try std.testing.expectEqual(.settling, try home.revoke(parts, results, binding, true));
+                for (bindings) |_| {
+                    try std.testing.expect(try home.start(unit, parts, results, .now(io, .awake)));
+                    unit.settleForTesting();
+                    const completed = unit.completion();
+                    try home.finish(unit, &completed, parts, results, &.{}, false);
+                }
+                try std.testing.expect(!home.any());
+            },
+        }
+    }
+    try std.testing.expectEqual(0, custody.occupied());
+    try std.testing.expectEqual(accounting.allocated_bytes, accounting.freed_bytes);
+    if (ending == .cancel) for (bindings) |binding| {
+        var read: @import("action_read.zig").Read = undefined;
+        try storage.readAction(&.{ .session = try .from(&binding.session), .action_id = binding.action_id }, &read);
+        try std.testing.expectEqualStrings("cancelled", read.status.resolved.resolution.code.slice());
+        try std.testing.expectEqualStrings("Cancelled by Session stop. Failed, not run: the MCP request was not sent.", read.status.resolved.window.text.slice());
+        try testing.expectActionEvidence(&storage, &binding.session, binding.action_id, .attempted, .{ .primary = .{ .cause = .interrupted, .effect = .excluded } });
+    };
+}
+
+test "pending management calls share less than one argument buffer and release custody on shutdown" {
+    try pendingManagement(.shutdown);
+}
+
+test "pending management calls cancelled before launch report that no request was sent" {
+    try pendingManagement(.cancel);
 }
