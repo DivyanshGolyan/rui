@@ -2471,14 +2471,7 @@ fn sh110_each_store_entry_point_takes_its_round(case: *store_testing.Case) !void
     var storage: Store = undefined;
     try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
-    const MailClock = struct {
-        fn now(userdata: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
-            if (clock == .real) return .{ .nanoseconds = 1_800_000_000 * std.time.ns_per_s };
-            return std.testing.io.vtable.now(userdata, clock);
-        }
-    };
-    var vtable = std.testing.io.vtable.*;
-    vtable.now = MailClock.now;
+    const vtable = store_testing.comparisonClock();
     storage.io.vtable = &vtable;
     defer storage.io = std.testing.io;
     var meter: RoundMeter = .{ .storage = &storage };
@@ -4263,6 +4256,47 @@ test "SH-110 mail upgrade rehearses plain, compound and compacted Turns on the c
                 try std.testing.expect(shared_fixtures.keepsPassBudget(point, measured.shape));
                 if (case.engine == .mysql) try std.testing.expectEqual(measured.shape.expected(), measured.shape.queries);
             }
+        }
+    }.run);
+}
+
+test "the logical digest distinguishes Stores that differ only in saved Session detail" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try configureTestSession(&storage, "digest");
+            const before = try store_testing.logicalDigest(&storage);
+            try store_testing.writeHeadForTesting(&storage, session.slice(), @import("../session_state.zig").detail.tree_text);
+            const after = try store_testing.logicalDigest(&storage);
+            try std.testing.expect(!std.mem.eql(u8, &before, &after));
+        }
+    }.run);
+}
+
+test "the logical digest compares saved tool owners and member order across JSON renderings" {
+    try store_testing.forEachEngine(struct {
+        fn withDetail(storage: *Store, detail: []const u8) ![32]u8 {
+            try store_testing.exec(storage, "UPDATE tool_set SET detail=?1", .{detail});
+            return store_testing.logicalDigest(storage);
+        }
+
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const saved = try withDetail(&storage, "{\"rui\":[\"bash\",\"timer\"],\"provider\":[]}");
+            const rendered = try withDetail(&storage, "{ \"provider\": [], \"rui\": [\"bash\", \"timer\"] }");
+            try std.testing.expectEqual(saved, rendered);
+            const moved = try withDetail(&storage, "{\"rui\":[\"bash\"],\"provider\":[\"timer\"]}");
+            try std.testing.expect(!std.mem.eql(u8, &saved, &moved));
+            const reversed = try withDetail(&storage, "{\"rui\":[\"timer\",\"bash\"],\"provider\":[]}");
+            try std.testing.expect(!std.mem.eql(u8, &saved, &reversed));
         }
     }.run);
 }
