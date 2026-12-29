@@ -4623,13 +4623,12 @@ noinline fn interpretCompletion(run: *Run, workspace: *Workspace, slot: *Executi
     const answered: AnsweredAttempt = .init(owner, &active.transfer);
     const models = active.transfer.modelHeaders();
     const codec = active.transfer.codec();
-    var response = active.transfer.takeResponse();
+    var response: ?provider.SealedResponse = active.transfer.takeResponse();
     active.transfer.deinit();
-    var response_owned = true;
-    defer if (response_owned) response.deinit();
-    const rejected: failed_responses.Source = .{ .file = response.file, .length = response.length, .transfer = .complete };
-    if (model_adapter.outputSchemaRejection(structured_output, response.length)) |rejection| {
-        rejectOutputSchema(run, rejected, &answered, rejection, http_status);
+    defer retireAnsweredResponse(&response);
+    const source: failed_responses.Source = .{ .file = response.?.file, .length = response.?.length, .transfer = .complete };
+    if (model_adapter.outputSchemaRejection(structured_output, source.length)) |rejection| {
+        rejectOutputSchema(run, source, &answered, rejection, http_status);
         return .{ .model = .none, .next = .cleanup };
     }
 
@@ -4652,27 +4651,27 @@ noinline fn interpretCompletion(run: *Run, workspace: *Workspace, slot: *Executi
             .writes = run.shared.probes.fails(.response_metadata),
         },
         &retained_metadata,
-    ) catch |err| return scratchUnavailable(run, &answered, rejected, http_status, retained_metadata, err, .metadata);
+    ) catch |err| return scratchUnavailable(run, &answered, source, http_status, retained_metadata, err, .metadata);
     defer if (pending.* == null) scratch.endMetadata();
     var data_name_buffer: [96]u8 = undefined;
     const data_name = named_scratch.NumericName.response.format(&data_name_buffer, owner.binding.operation_id, owner.binding.attempt_ordinal) catch unreachable;
     var retained_data: ?named_scratch.Owner = null;
     scratch.startEventData(run.shared.io, run.shared.lease.paths.scratch.slice(), data_name, metadata_budget, &retained_data) catch |err|
-        return scratchUnavailable(run, &answered, rejected, http_status, retained_data, err, .data);
+        return scratchUnavailable(run, &answered, source, http_status, retained_data, err, .data);
     defer if (pending.* == null) scratch.endEventData();
     run.shared.probes.traceOperation("validation_started", owner.binding);
     const operation = owner.decoded;
-    output_decode.interpret(&workspace.interpret, codec, run.shared.io, response.file, response.length, &scratch.metadata, &scratch.event_data, operation, .{
+    output_decode.interpret(&workspace.interpret, codec, run.shared.io, source.file, source.length, &scratch.metadata, &scratch.event_data, operation, .{
         .openai = models.openai.slice(),
         .alternate = models.alternate.slice(),
     }, &workspace.provider_failure, &workspace.interpretation);
     const accepted = switch (workspace.interpretation) {
         .accepted => |*value| value,
         .rejected => {
-            response_owned = false;
+            defer response = null;
             return .{
                 .model = modelOutcome(workspace.interpretation.rejected.code),
-                .next = .{ .rejected = .{ .response = response, .request_id = answered.request_id } },
+                .next = .{ .rejected = .{ .response = response.?, .request_id = answered.request_id } },
             };
         },
     };
@@ -4697,7 +4696,7 @@ noinline fn interpretCompletion(run: *Run, workspace: *Workspace, slot: *Executi
             .request_id = answered.request_id,
         },
         .http_status = http_status,
-        .response = response,
+        .response = response.?,
         .metadata = scratch.metadata,
         .event_data = scratch.event_data,
         .cache = &scratch.files,
@@ -4706,7 +4705,7 @@ noinline fn interpretCompletion(run: *Run, workspace: *Workspace, slot: *Executi
         .trace = SettlementTrace.init(run.shared.probes, owner.binding),
     };
     scratch.files = .{};
-    response_owned = false;
+    response = null;
     return null;
 }
 
