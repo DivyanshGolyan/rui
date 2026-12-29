@@ -11921,6 +11921,9 @@ test "Session reader wake requests the next history page while draw is gated" {
     const held = fixture.held;
     const self = &held.self;
 
+    const pieces = try held.tmp.dir.createFile(io, "pieces", .{ .read = true });
+    defer pieces.close(io);
+    self.files.pieces = pieces;
     var tmp = try @import("socket_fixture.zig").Directory.init();
     defer tmp.cleanup();
     self.store = tmp.root[0..tmp.root_len];
@@ -12110,7 +12113,9 @@ test "SUI-126 SessionFrontend tool row Enter opens saved output in place, closes
     defer scratch.close(io);
     const inspection = try held.tmp.dir.createFile(io, "inspection", .{ .read = true });
     defer inspection.close(io);
-    self.files = .{ .scratch = scratch, .action = inspection, .inspection = inspection, .details = inspection, .actions = .{ inspection, inspection }, .parts = inspection };
+    const pieces = try held.tmp.dir.createFile(io, "pieces", .{ .read = true });
+    defer pieces.close(io);
+    self.files = .{ .scratch = scratch, .action = inspection, .inspection = inspection, .details = inspection, .actions = .{ inspection, inspection }, .parts = inspection, .pieces = pieces };
     self.store = root;
     self.session = "k7m2qx";
     self.line.read = .{ .revision = 1, .end = 2 };
@@ -12508,7 +12513,9 @@ test "SessionFrontend huge person source keeps the following short answer bottom
     defer scratch.close(io);
     const inspection = try held.tmp.dir.createFile(io, "person-answer-page", .{ .read = true });
     defer inspection.close(io);
-    self.files = .{ .scratch = scratch, .inspection = inspection, .action = inspection, .details = inspection, .actions = .{ inspection, inspection }, .parts = inspection };
+    const pieces = try held.tmp.dir.createFile(io, "pieces", .{ .read = true });
+    defer pieces.close(io);
+    self.files = .{ .scratch = scratch, .inspection = inspection, .action = inspection, .details = inspection, .actions = .{ inspection, inspection }, .parts = inspection, .pieces = pieces };
     self.store = root;
     self.session = "k7m2qx";
     self.line.read = .{ .revision = 1, .end = 2 };
