@@ -524,6 +524,11 @@ test("closing Rui rejects a parked watch and leaves its signal alone", { skip, t
 	}
 });
 
+function waitForUnreferencedHostExit(t: TestContext, rui: Rui) {
+	const alive = setInterval(() => {}, 100);
+	return once(rui, "exit", { signal: t.signal }).finally(() => clearInterval(alive));
+}
+
 test("pause holds queued work from the start of a replacement Host", { skip }, async t => {
 	const root = realpathSync(mkdtempSync(join(tmpdir(), "rui-ts-pause-")));
 	const rui = await connect(join(root, "store"), {
@@ -536,7 +541,7 @@ test("pause holds queued work from the start of a replacement Host", { skip }, a
 	await rui.pause();
 	const session = await rui.sessions.create({ workspace: root, connection: "openai", model: "model-a" }, { idempotencyKey: "create" });
 	await session.send("queued", { idempotencyKey: "send" });
-	const exited = once(rui, "exit");
+	const exited = waitForUnreferencedHostExit(t, rui);
 	process.kill(rui.pid!, "SIGKILL");
 	await exited;
 	const status = await session.status();
@@ -553,7 +558,7 @@ test("resume overrides a paused launch setting on automatic restart", { skip }, 
 	assert.equal(rui.hostInfo?.paused, true);
 	await rui.resume();
 	assert.equal((await hostInfo(rui)).paused, false);
-	const exited = once(rui, "exit");
+	const exited = waitForUnreferencedHostExit(t, rui);
 	process.kill(rui.pid!, "SIGKILL");
 	await exited;
 	await rui.sessions.list();
@@ -584,7 +589,7 @@ test("a pause without a reply takes effect before the replacement is ready", { s
 test("the last request during restart determines how the new Host opens", { skip }, async t => {
 	const rui = await connect(newStore());
 	t.after(() => rui.close());
-	const exited = once(rui, "exit");
+	const exited = waitForUnreferencedHostExit(t, rui);
 	const resuming = rui.resume();
 	process.kill(rui.pid!, "SIGKILL");
 	await exited;
@@ -602,7 +607,7 @@ test("resume after a replacement spawns reaches that Host and the next one", { s
 	process.kill(rui.pid!, "SIGKILL");
 	await Promise.all([rui.sessions.list(), spawned.then(() => rui.resume())]);
 	assert.equal((await hostInfo(rui)).paused, false);
-	const exited = once(rui, "exit");
+	const exited = waitForUnreferencedHostExit(t, rui);
 	process.kill(rui.pid!, "SIGKILL");
 	await exited;
 	await rui.sessions.list();
