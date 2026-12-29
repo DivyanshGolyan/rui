@@ -98,10 +98,6 @@ pub fn previewLimited(self: *const Self) bool {
     return !request.complete;
 }
 
-pub fn preparing(self: *const Self) bool {
-    return self.prepared != null;
-}
-
 pub fn ready(self: *const Self) ?u64 {
     return self.prepared;
 }
@@ -297,7 +293,6 @@ test "a prepared action waits for the card, a hold drops it, and showing it leav
         try std.testing.expectEqual(case.ready, consent.ready());
         try std.testing.expectEqual(case.request, consent.actionId());
         try std.testing.expectEqual(case.request != null, consent.asking());
-        try std.testing.expectEqual(case.ready != null, consent.preparing());
         try std.testing.expectEqual(case.highlight, consent.highlight);
     }
 }

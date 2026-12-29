@@ -1083,7 +1083,7 @@ fn sendFacts(self: *const Self) session_keys.Facts.Send {
         .rejected = held != null and held.?.state == .rejected,
         .host_held = self.hostHeld(),
         .opening = self.reading.opening.owing() or !self.firstReady(),
-        .preparing = self.app_consent.preparing() or (self.reader.thread != null and self.job.request.read == .permission),
+        .preparing = self.app_consent.ready() != null or (self.reader.thread != null and self.job.request.read == .permission),
         .submitting = self.submission.facts().view != null or self.submission.facts().message_settled,
     };
 }
@@ -1264,7 +1264,7 @@ fn follow(self: *Self, ctx: *vxfw.EventContext, peer: ?[session_id.bytes]u8) !vo
 }
 
 fn leaveFacts(self: *const Self) departure.Presence.Facts {
-    const action = self.app_consent.asking() or self.live.work.awaited() != null or self.app_consent.preparing();
+    const action = self.app_consent.asking() or self.live.work.awaited() != null or self.app_consent.ready() != null;
     return .{
         .held = if (self.submission.facts().view) |submission| submission.state else null,
         .published = !self.firstPending() and self.submission.facts().published,
@@ -3765,7 +3765,7 @@ fn tickFacts(self: *Self) reader_policy.Tick {
         .host_held = self.hostHeld(),
         .edit_queued = self.pending.edit() != null,
         .command_queued = !self.pending.admitsCommand(),
-        .consent_preparing = self.app_consent.preparing(),
+        .consent_preparing = self.app_consent.ready() != null,
     };
 }
 
@@ -4324,7 +4324,7 @@ fn showRecalled(self: *Self) !void {
 fn settledView(self: *const Self) bool {
     const screen = self.screen;
     return screen.view == .feed and screen.anchor.following() and !self.app_consent.asking() and self.live.work.awaited() == null and
-        !self.app_consent.preparing() and !self.commandActive();
+        self.app_consent.ready() == null and !self.commandActive();
 }
 
 const ReadSchedule = chat_core.Schedule(reads.Target, feed_window.Key, Input.Step);
@@ -8666,7 +8666,7 @@ test "an Upgrade's hold shows no permission card and sends no decision, shown or
         }
         held.upgrade = heldUpgrade(hold, .{ .reobserving, .blocked });
         if (ticked) try held.settle();
-        if (ticked) try std.testing.expect(!self.app_consent.asking() and !self.app_consent.preparing());
+        if (ticked) try std.testing.expect(!self.app_consent.asking() and self.app_consent.ready() == null);
         try stepKeys(held, "\r");
         try std.testing.expect(self.submission.facts().view == null and self.submission.task.thread == null);
         try held.settle();
