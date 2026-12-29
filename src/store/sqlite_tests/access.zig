@@ -121,8 +121,8 @@ fn takeEveryIdentityForTesting(storage: *Store) ![std.enums.values(store_core.Id
         "SELECT max(admission_id) FROM admission",
         "SELECT max(tool_record_id) FROM tool_record",
         "SELECT max(tool_set_id) FROM tool_set",
-        "SELECT max(inbox_id) FROM session_inbox",
         "SELECT max(outbox_id) FROM session_mail",
+        "SELECT max(import_id) FROM session",
     };
     var taken: [maxima.len]u64 = undefined;
     const entry = try store_core.enterFixture(storage.testingLane(), .none);
@@ -154,6 +154,8 @@ test "a rolled-back transaction's identities are handed out again, a committed o
         var stop = try completeSessionStop("identity-stop", parent.slice());
         try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
 
+        const imported = try configureTestSession(&storage, "identity-import");
+        _ = (try storage.beginHistoryImport(imported.slice(), .{ .system = "pi-durable", .version = "1.6.0", .id = "identity" }, 1, .{})).begun;
         const rolled_back = try takeEveryIdentityForTesting(&storage);
         try std.testing.expectEqual(rolled_back, try takeEveryIdentityForTesting(&storage));
         break :blk .{ .parent = parent, .identities = rolled_back };
@@ -175,6 +177,8 @@ test "a rolled-back transaction's identities are handed out again, a committed o
     try store_testing.attach(&storage, second_session.slice(), leaf.slice());
     var stop = try completeSessionStop("identity-later-stop", second_session.slice());
     try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
+    const imported = try configureTestSession(&storage, "identity-import-later");
+    _ = (try storage.beginHistoryImport(imported.slice(), .{ .system = "pi-durable", .version = "1.6.0", .id = "identity-later" }, 1, .{})).begun;
     const after = try takeEveryIdentityForTesting(&storage);
     for (before.identities, after) |given_back, next| try std.testing.expect(next > given_back);
 }

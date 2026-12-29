@@ -2581,6 +2581,23 @@ export interface components {
                 /** @constant */
                 status: "absent";
             };
+        } | ({
+            version: components["schemas"]["WireVersion"];
+            /** @constant */
+            type: "command_observation";
+            key: string;
+            /** @constant */
+            delta: "full";
+            since: string | null;
+            observation: {
+                /** @constant */
+                status: "accepted";
+                /** @constant */
+                kind: "configure";
+                target: string;
+                revision: components["schemas"]["Decimal"];
+                created: boolean;
+            };
         } | {
             version: components["schemas"]["WireVersion"];
             /** @constant */
@@ -2590,37 +2607,52 @@ export interface components {
             delta: "full";
             since: string | null;
             observation: {
-                /** @enum {string} */
-                status: "absent" | "accepted" | "rejected";
                 /** @constant */
-                kind: "configure";
-                target: string;
-            } | {
-                /** @enum {string} */
-                status: "absent" | "accepted" | "rejected";
-                /** @constant */
-                kind: "configure";
-                target: string;
-                code: string;
-            } | {
-                /** @enum {string} */
-                status: "absent" | "accepted" | "rejected";
+                status: "accepted";
                 /** @constant */
                 kind: "configure";
                 target: string;
                 revision: components["schemas"]["Decimal"];
-                created: boolean;
-            } | {
-                /** @enum {string} */
-                status: "absent" | "accepted" | "rejected";
                 /** @constant */
-                kind: "configure";
-                target: string;
-                code: string;
-                revision: components["schemas"]["Decimal"];
-                created: boolean;
+                created: false;
+                choice: components["schemas"]["ChatChoice"];
             };
-        } | ({
+        } | {
+            version: components["schemas"]["WireVersion"];
+            /** @constant */
+            type: "command_observation";
+            key: string;
+            /** @constant */
+            delta: "full";
+            since: string | null;
+            observation: {
+                /** @constant */
+                status: "accepted";
+                /** @constant */
+                kind: "configure";
+                target: string;
+                code: string;
+                revision: components["schemas"]["Decimal"];
+                /** @constant */
+                created: false;
+            };
+        } | {
+            version: components["schemas"]["WireVersion"];
+            /** @constant */
+            type: "command_observation";
+            key: string;
+            /** @constant */
+            delta: "full";
+            since: string | null;
+            observation: {
+                /** @constant */
+                status: "rejected";
+                /** @constant */
+                kind: "configure";
+                target: string;
+                code: string;
+            };
+        }) | ({
             version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "command_observation";
@@ -3056,373 +3088,7 @@ export interface components {
                 /** @constant */
                 state: "rejected";
             };
-        }) | {
-            version: components["schemas"]["WireVersion"];
-            /** @constant */
-            type: "command_observation";
-            key: string;
-            /** @constant */
-            delta: "full";
-            since: string | null;
-            observation: {
-                /** @enum {string} */
-                status: "absent" | "accepted" | "rejected";
-                /** @constant */
-                kind: "session_stop";
-                target: string;
-            } | {
-                /** @enum {string} */
-                status: "absent" | "accepted" | "rejected";
-                /** @constant */
-                kind: "session_stop";
-                target: string;
-                code: string;
-            } | {
-                /** @enum {string} */
-                status: "absent" | "accepted" | "rejected";
-                /** @constant */
-                kind: "session_stop";
-                target: string;
-                selection: {
-                    turn: components["schemas"]["Decimal"] | null;
-                    admission_cutoff: components["schemas"]["Decimal"];
-                };
-                completion: {
-                    /** @enum {string} */
-                    status: "pending" | "completed";
-                };
-            } | {
-                /** @enum {string} */
-                status: "absent" | "accepted" | "rejected";
-                /** @constant */
-                kind: "session_stop";
-                target: string;
-                code: string;
-                selection: {
-                    turn: components["schemas"]["Decimal"] | null;
-                    admission_cutoff: components["schemas"]["Decimal"];
-                };
-                completion: {
-                    /** @enum {string} */
-                    status: "pending" | "completed";
-                };
-            };
-        } | {
-            version: components["schemas"]["WireVersion"];
-            /** @constant */
-            type: "command_observation";
-            key: string;
-            /** @constant */
-            delta: "full";
-            since: string | null;
-            observation: {
-                /** @enum {string} */
-                status: "absent" | "accepted" | "rejected";
-                /** @constant */
-                kind: "session_archive";
-                target: string;
-            } | {
-                /** @enum {string} */
-                status: "absent" | "accepted" | "rejected";
-                /** @constant */
-                kind: "session_archive";
-                target: string;
-                code: string;
-            } | {
-                /** @enum {string} */
-                status: "absent" | "accepted" | "rejected";
-                /** @constant */
-                kind: "session_archive";
-                target: string;
-                archived: boolean;
-                completion: {
-                    /** @enum {string} */
-                    status: "pending" | "completed";
-                };
-            } | {
-                /** @enum {string} */
-                status: "absent" | "accepted" | "rejected";
-                /** @constant */
-                kind: "session_archive";
-                target: string;
-                code: string;
-                archived: boolean;
-                completion: {
-                    /** @enum {string} */
-                    status: "pending" | "completed";
-                };
-            };
-        } | {
-            version: components["schemas"]["WireVersion"];
-            /** @constant */
-            type: "command_observation";
-            key: string;
-            /** @constant */
-            delta: "full";
-            since: string | null;
-            observation: {
-                /** @enum {string} */
-                status: "absent" | "accepted" | "rejected";
-                /** @constant */
-                kind: "model_interruption";
-                target: string;
-            } | {
-                /** @enum {string} */
-                status: "absent" | "accepted" | "rejected";
-                /** @constant */
-                kind: "model_interruption";
-                target: string;
-                code: string;
-            } | {
-                /** @enum {string} */
-                status: "absent" | "accepted" | "rejected";
-                /** @constant */
-                kind: "model_interruption";
-                target: string;
-                interruption_target: {
-                    session: string;
-                    turn: components["schemas"]["Decimal"];
-                    operation: components["schemas"]["Decimal"];
-                };
-            } | {
-                /** @enum {string} */
-                status: "absent" | "accepted" | "rejected";
-                /** @constant */
-                kind: "model_interruption";
-                target: string;
-                code: string;
-                interruption_target: {
-                    session: string;
-                    turn: components["schemas"]["Decimal"];
-                    operation: components["schemas"]["Decimal"];
-                };
-            };
-        } | {
-            version: components["schemas"]["WireVersion"];
-            /** @constant */
-            type: "command_observation";
-            key: string;
-            /** @constant */
-            delta: "full";
-            since: string | null;
-            observation: {
-                /** @enum {string} */
-                status: "absent" | "accepted" | "rejected";
-                /** @constant */
-                kind: "permission_decision";
-                target: string;
-            } | {
-                /** @enum {string} */
-                status: "absent" | "accepted" | "rejected";
-                /** @constant */
-                kind: "permission_decision";
-                target: string;
-                code: string;
-            } | {
-                /** @enum {string} */
-                status: "absent" | "accepted" | "rejected";
-                /** @constant */
-                kind: "permission_decision";
-                target: string;
-                permission_target: {
-                    action: components["schemas"]["Decimal"];
-                    /** @enum {string} */
-                    decision: "allow_once" | "deny";
-                };
-            } | {
-                /** @enum {string} */
-                status: "absent" | "accepted" | "rejected";
-                /** @constant */
-                kind: "permission_decision";
-                target: string;
-                code: string;
-                permission_target: {
-                    action: components["schemas"]["Decimal"];
-                    /** @enum {string} */
-                    decision: "allow_once" | "deny";
-                };
-            };
-        } | {
-            version: components["schemas"]["WireVersion"];
-            /** @constant */
-            type: "command_observation";
-            key: string;
-            /** @constant */
-            delta: "full";
-            since: string | null;
-            observation: {
-                /** @enum {string} */
-                status: "absent" | "accepted" | "rejected";
-                /** @constant */
-                kind: "session_pin";
-                target: string;
-            } | {
-                /** @enum {string} */
-                status: "absent" | "accepted" | "rejected";
-                /** @constant */
-                kind: "session_pin";
-                target: string;
-                code: string;
-            } | {
-                /** @enum {string} */
-                status: "absent" | "accepted" | "rejected";
-                /** @constant */
-                kind: "session_pin";
-                target: string;
-                pinned: boolean;
-            } | {
-                /** @enum {string} */
-                status: "absent" | "accepted" | "rejected";
-                /** @constant */
-                kind: "session_pin";
-                target: string;
-                code: string;
-                pinned: boolean;
-            };
-        } | {
-            version: components["schemas"]["WireVersion"];
-            /** @constant */
-            type: "command_observation";
-            key: string;
-            /** @constant */
-            delta: "full";
-            since: string | null;
-            observation: {
-                /** @enum {string} */
-                status: "absent" | "accepted" | "rejected";
-                /** @constant */
-                kind: "action_background";
-                target: string;
-                action_target: {
-                    action: components["schemas"]["Decimal"];
-                };
-            } | {
-                /** @enum {string} */
-                status: "absent" | "accepted" | "rejected";
-                /** @constant */
-                kind: "action_background";
-                target: string;
-                code: string;
-                action_target: {
-                    action: components["schemas"]["Decimal"];
-                };
-            } | {
-                /** @enum {string} */
-                status: "absent" | "accepted" | "rejected";
-                /** @constant */
-                kind: "action_background";
-                target: string;
-                action_target: {
-                    action: components["schemas"]["Decimal"];
-                };
-                action_selection: {
-                    /** @enum {string} */
-                    kind: "background" | "final";
-                    position: components["schemas"]["Decimal"];
-                };
-            } | {
-                /** @enum {string} */
-                status: "absent" | "accepted" | "rejected";
-                /** @constant */
-                kind: "action_background";
-                target: string;
-                code: string;
-                action_target: {
-                    action: components["schemas"]["Decimal"];
-                };
-                action_selection: {
-                    /** @enum {string} */
-                    kind: "background" | "final";
-                    position: components["schemas"]["Decimal"];
-                };
-            };
-        } | {
-            version: components["schemas"]["WireVersion"];
-            /** @constant */
-            type: "command_observation";
-            key: string;
-            /** @constant */
-            delta: "full";
-            since: string | null;
-            observation: {
-                /** @enum {string} */
-                status: "absent" | "accepted" | "rejected";
-                /** @constant */
-                kind: "action_stop";
-                target: string;
-                action_target: {
-                    action: components["schemas"]["Decimal"];
-                };
-            } | {
-                /** @enum {string} */
-                status: "absent" | "accepted" | "rejected";
-                /** @constant */
-                kind: "action_stop";
-                target: string;
-                code: string;
-                action_target: {
-                    action: components["schemas"]["Decimal"];
-                };
-            } | {
-                /** @enum {string} */
-                status: "absent" | "accepted" | "rejected";
-                /** @constant */
-                kind: "action_stop";
-                target: string;
-                action_target: {
-                    action: components["schemas"]["Decimal"];
-                };
-                resolution_position: components["schemas"]["Decimal"] | null;
-            } | {
-                /** @enum {string} */
-                status: "absent" | "accepted" | "rejected";
-                /** @constant */
-                kind: "action_stop";
-                target: string;
-                code: string;
-                action_target: {
-                    action: components["schemas"]["Decimal"];
-                };
-                resolution_position: components["schemas"]["Decimal"] | null;
-            };
-        } | {
-            version: components["schemas"]["WireVersion"];
-            /** @constant */
-            type: "command_observation";
-            key: string;
-            /** @constant */
-            delta: "full";
-            since: string | null;
-            observation: {
-                /** @enum {string} */
-                status: "absent" | "accepted" | "rejected";
-                /** @constant */
-                kind: "session_retry";
-                target: string;
-            } | {
-                /** @enum {string} */
-                status: "absent" | "accepted" | "rejected";
-                /** @constant */
-                kind: "session_retry";
-                target: string;
-                code: string;
-            } | {
-                /** @enum {string} */
-                status: "absent" | "accepted" | "rejected";
-                /** @constant */
-                kind: "session_retry";
-                target: string;
-                retry_offer: components["schemas"]["Decimal"];
-            } | {
-                /** @enum {string} */
-                status: "absent" | "accepted" | "rejected";
-                /** @constant */
-                kind: "session_retry";
-                target: string;
-                code: string;
-                retry_offer: components["schemas"]["Decimal"];
-            };
-        } | {
+        }) | ({
             version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "command_observation";
@@ -3434,14 +3100,296 @@ export interface components {
                 /** @constant */
                 status: "accepted";
                 /** @constant */
-                kind: "configure";
+                kind: "session_stop";
                 target: string;
-                revision: components["schemas"]["Decimal"];
-                /** @constant */
-                created: false;
-                choice: components["schemas"]["ChatChoice"];
+                selection: {
+                    turn: components["schemas"]["Decimal"] | null;
+                    admission_cutoff: components["schemas"]["Decimal"];
+                };
+                completion: {
+                    /** @enum {string} */
+                    status: "pending" | "completed";
+                };
             };
         } | {
+            version: components["schemas"]["WireVersion"];
+            /** @constant */
+            type: "command_observation";
+            key: string;
+            /** @constant */
+            delta: "full";
+            since: string | null;
+            observation: {
+                /** @constant */
+                status: "rejected";
+                /** @constant */
+                kind: "session_stop";
+                target: string;
+                code: string;
+            };
+        }) | ({
+            version: components["schemas"]["WireVersion"];
+            /** @constant */
+            type: "command_observation";
+            key: string;
+            /** @constant */
+            delta: "full";
+            since: string | null;
+            observation: {
+                /** @constant */
+                status: "accepted";
+                /** @constant */
+                kind: "session_archive";
+                target: string;
+                archived: boolean;
+                completion: {
+                    /** @enum {string} */
+                    status: "pending" | "completed";
+                };
+            };
+        } | {
+            version: components["schemas"]["WireVersion"];
+            /** @constant */
+            type: "command_observation";
+            key: string;
+            /** @constant */
+            delta: "full";
+            since: string | null;
+            observation: {
+                /** @constant */
+                status: "rejected";
+                /** @constant */
+                kind: "session_archive";
+                target: string;
+                code: string;
+            };
+        }) | ({
+            version: components["schemas"]["WireVersion"];
+            /** @constant */
+            type: "command_observation";
+            key: string;
+            /** @constant */
+            delta: "full";
+            since: string | null;
+            observation: {
+                /** @constant */
+                status: "accepted";
+                /** @constant */
+                kind: "model_interruption";
+                target: string;
+                interruption_target: {
+                    session: string;
+                    turn: components["schemas"]["Decimal"];
+                    operation: components["schemas"]["Decimal"];
+                };
+            };
+        } | {
+            version: components["schemas"]["WireVersion"];
+            /** @constant */
+            type: "command_observation";
+            key: string;
+            /** @constant */
+            delta: "full";
+            since: string | null;
+            observation: {
+                /** @constant */
+                status: "rejected";
+                /** @constant */
+                kind: "model_interruption";
+                target: string;
+                code: string;
+                interruption_target: {
+                    session: string;
+                    turn: components["schemas"]["Decimal"];
+                    operation: components["schemas"]["Decimal"];
+                };
+            };
+        }) | ({
+            version: components["schemas"]["WireVersion"];
+            /** @constant */
+            type: "command_observation";
+            key: string;
+            /** @constant */
+            delta: "full";
+            since: string | null;
+            observation: {
+                /** @constant */
+                status: "accepted";
+                /** @constant */
+                kind: "permission_decision";
+                target: string;
+                permission_target: {
+                    action: components["schemas"]["Decimal"];
+                    /** @enum {string} */
+                    decision: "allow_once" | "deny";
+                };
+            };
+        } | {
+            version: components["schemas"]["WireVersion"];
+            /** @constant */
+            type: "command_observation";
+            key: string;
+            /** @constant */
+            delta: "full";
+            since: string | null;
+            observation: {
+                /** @constant */
+                status: "rejected";
+                /** @constant */
+                kind: "permission_decision";
+                target: string;
+                code: string;
+                permission_target: {
+                    action: components["schemas"]["Decimal"];
+                    /** @enum {string} */
+                    decision: "allow_once" | "deny";
+                };
+            };
+        }) | ({
+            version: components["schemas"]["WireVersion"];
+            /** @constant */
+            type: "command_observation";
+            key: string;
+            /** @constant */
+            delta: "full";
+            since: string | null;
+            observation: {
+                /** @constant */
+                status: "accepted";
+                /** @constant */
+                kind: "session_pin";
+                target: string;
+                pinned: boolean;
+            };
+        } | {
+            version: components["schemas"]["WireVersion"];
+            /** @constant */
+            type: "command_observation";
+            key: string;
+            /** @constant */
+            delta: "full";
+            since: string | null;
+            observation: {
+                /** @constant */
+                status: "rejected";
+                /** @constant */
+                kind: "session_pin";
+                target: string;
+                code: string;
+            };
+        }) | ({
+            version: components["schemas"]["WireVersion"];
+            /** @constant */
+            type: "command_observation";
+            key: string;
+            /** @constant */
+            delta: "full";
+            since: string | null;
+            observation: {
+                /** @constant */
+                status: "accepted";
+                /** @constant */
+                kind: "action_background";
+                target: string;
+                action_target: {
+                    action: components["schemas"]["Decimal"];
+                };
+                action_selection: {
+                    /** @enum {string} */
+                    kind: "background" | "final";
+                    position: components["schemas"]["Decimal"];
+                };
+            };
+        } | {
+            version: components["schemas"]["WireVersion"];
+            /** @constant */
+            type: "command_observation";
+            key: string;
+            /** @constant */
+            delta: "full";
+            since: string | null;
+            observation: {
+                /** @constant */
+                status: "rejected";
+                /** @constant */
+                kind: "action_background";
+                target: string;
+                code: string;
+                action_target: {
+                    action: components["schemas"]["Decimal"];
+                };
+            };
+        }) | ({
+            version: components["schemas"]["WireVersion"];
+            /** @constant */
+            type: "command_observation";
+            key: string;
+            /** @constant */
+            delta: "full";
+            since: string | null;
+            observation: {
+                /** @constant */
+                status: "accepted";
+                /** @constant */
+                kind: "action_stop";
+                target: string;
+                action_target: {
+                    action: components["schemas"]["Decimal"];
+                };
+                resolution_position: components["schemas"]["Decimal"] | null;
+            };
+        } | {
+            version: components["schemas"]["WireVersion"];
+            /** @constant */
+            type: "command_observation";
+            key: string;
+            /** @constant */
+            delta: "full";
+            since: string | null;
+            observation: {
+                /** @constant */
+                status: "rejected";
+                /** @constant */
+                kind: "action_stop";
+                target: string;
+                code: string;
+                action_target: {
+                    action: components["schemas"]["Decimal"];
+                };
+            };
+        }) | ({
+            version: components["schemas"]["WireVersion"];
+            /** @constant */
+            type: "command_observation";
+            key: string;
+            /** @constant */
+            delta: "full";
+            since: string | null;
+            observation: {
+                /** @constant */
+                status: "accepted";
+                /** @constant */
+                kind: "session_retry";
+                target: string;
+                retry_offer: components["schemas"]["Decimal"];
+            };
+        } | {
+            version: components["schemas"]["WireVersion"];
+            /** @constant */
+            type: "command_observation";
+            key: string;
+            /** @constant */
+            delta: "full";
+            since: string | null;
+            observation: {
+                /** @constant */
+                status: "rejected";
+                /** @constant */
+                kind: "session_retry";
+                target: string;
+                code: string;
+            };
+        }) | {
             version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "command_observation";

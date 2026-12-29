@@ -13,6 +13,7 @@ export type Step =
 	| { kind: "hold"; status: number; body: string; receipt?: string; partial?: boolean }
 	| { kind: "fence"; when: "before_ready" | "after_ready" | "with_ready" | "across_ready" }
 	| { kind: "dispatch_fenced"; storeFailed: boolean }
+	| { kind: "drop_probe" }
 	| { kind: "legacy_ready"; store: string }
 	| { kind: "echo" }
 	| { kind: "exit" }
@@ -163,6 +164,11 @@ process.stdin.on("data", chunk => {
       const length = Number(/content-length: (\d+)/i.exec(input.slice(0, end))[1]);
       if (Buffer.byteLength(input.slice(end + 4)) < length) return;
       if (input.startsWith("POST /v1/host-info ")) {
+        if (steps[0]?.kind === "drop_probe") {
+          process.once("SIGUSR2", fenceAndExit);
+          process.once("SIGTERM", () => exit(9));
+          return socket.destroy();
+        }
         if (steps[0]?.kind === "dispatch_fenced") {
           return respond(socket, 503, ${JSON.stringify(dispatched)}, steps[0].storeFailed ? fenceAndExit : () => exit(1));
         }

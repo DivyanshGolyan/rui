@@ -58,28 +58,49 @@ test "a quota reset is read from a saved record and never fences" {
             var storage: Store = undefined;
             try store_testing.testingStore(store_case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            for ([_]struct { code: []const u8, diagnostic: ?[]const u8, resets_at: ?u64 }{
+            const cases = [_]struct { code: []const u8, diagnostic: ?[]const u8, resets_at: ?u64 }{
                 .{ .code = "provider_quota", .diagnostic = "{\"refusal\":\"quota\",\"resets_at\":null}", .resets_at = null },
+                .{ .code = "provider_quota", .diagnostic = "{\"refusal\":\"quota\",\"resets_at\":1800000123}", .resets_at = 1_800_000_123 },
+                .{ .code = "provider_quota", .diagnostic = "{\"refusal\":\"quota\",\"resets_at\":0}", .resets_at = null },
+                .{ .code = "provider_quota", .diagnostic = "{\"refusal\":\"quota\",\"resets_at\":18446744073709551615}", .resets_at = null },
                 .{ .code = "provider_plan", .diagnostic = "{\"refusal\":\"plan\",\"resets_at\":42}", .resets_at = 42 },
                 .{ .code = "provider_quota", .diagnostic = null, .resets_at = null },
                 .{ .code = "provider_quota", .diagnostic = "{\"refusal\":\"quota\",\"resets_at\":4x}", .resets_at = null },
                 .{ .code = "provider_quota", .diagnostic = "{\"refusal\":\"plan\",\"resets_at\":42}", .resets_at = null },
                 .{ .code = "provider_http_403", .diagnostic = "{\"refusal\":\"quota\",\"resets_at\":42}", .resets_at = null },
-            }, 0..) |case, index| {
+            };
+            var sessions: [cases.len]Session = undefined;
+            for (cases, &sessions, 0..) |case, *session, index| {
                 var key_buffer: [32]u8 = undefined;
                 const key = try std.fmt.bufPrint(&key_buffer, "quota-{d}", .{index});
                 var message_buffer: [32]u8 = undefined;
                 const message = try std.fmt.bufPrint(&message_buffer, "quota-message-{d}", .{index});
-                const session = try configureTestSession(&storage, key);
+                session.* = try configureTestSession(&storage, key);
                 try submitTestMessage(&storage, &tmp, message, message, session.slice(), "q");
                 const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
                 const failure: ModelFailure = if (case.diagnostic) |detail| .{ .rejected = .{ .code = case.code, .diagnostic = detail, .request_id = .{}, .report = .empty } } else .{ .uncorrelated = case.code };
                 try storage.settleModelAttemptFailure(binding, failure, .ordinary, .{});
-                var request: protocol.ActivityPage = .{};
-                try request.session.set(session.slice());
-                const failed = (try store_core.activityPageForTesting(&storage, request)).work.work.state.failed;
+                _ = try shared_fixtures.expectOneWork(&storage, &tmp, session.slice(), "failed");
+            }
+            try std.testing.expect(!storage.isFenced());
+            try storage.close();
+            try store_testing.testingStore(store_case, &storage, &tmp, std.testing.io);
+            for (cases, sessions) |case, session| {
+                var row = try shared_fixtures.testingListRow(&storage, &tmp, session.slice());
+                defer row.deinit();
+                const reset = row.get(&.{ "work", "state", "resets_at" });
+                try std.testing.expectEqual(case.resets_at, if (reset == .null) null else try std.fmt.parseInt(u64, reset.string, 10));
+                const failed = (try store_core.activityPageForTesting(&storage, .{ .session = session })).work.work.state.failed;
                 try std.testing.expectEqualStrings(case.code, failed.code.slice());
                 try std.testing.expectEqual(case.resets_at, failed.resets_at);
+                if (case.diagnostic) |diagnostic| {
+                    const bytes = try shared_fixtures.testingSessionReportWithProfile(&storage, &tmp, session.slice(), 64 * 1024, .full);
+                    defer std.testing.allocator.free(bytes);
+                    var report = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, bytes, .{});
+                    defer report.deinit();
+                    const operation = report.value.object.get("full").?.object.get("model_operations").?.array.items[0].object;
+                    try std.testing.expectEqualStrings(diagnostic, operation.get("resolution").?.object.get("content").?.object.get("text").?.string);
+                }
             }
             try std.testing.expect(!storage.isFenced());
         }
@@ -146,13 +167,15 @@ test "tool continuation selection leaves a ready Turn with queued input to messa
     }.run);
 }
 
-test "continuations are admitted in the order surveys found them ready, and by Store key when found together or after a rebuild" {
+test "continuations keep arrival order across a current dispatch pass or a refresh, with Store keys breaking ties" {
     try store_testing.forEachEngine(struct {
+        const Survey = enum { none, stale, ordinary };
+
         fn run(case: *store_testing.Case) !void {
-            for ([_]bool{ true, false }) |survey_between| try admitInOrder(case, survey_between);
+            for (std.enums.values(Survey)) |between| try admitInOrder(case, between);
         }
 
-        fn admitInOrder(case: *store_testing.Case, survey_between: bool) !void {
+        fn admitInOrder(case: *store_testing.Case, between: Survey) !void {
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;
@@ -168,8 +191,8 @@ test "continuations are admitted in the order surveys found them ready, and by S
             try std.testing.expect(lower.operation_id < higher.operation_id);
 
             try settleCallsForTesting(&storage, &tmp, higher, "higher-output", &calls);
-            if (survey_between) {
-                storage.testingLane().ready.through = 0;
+            if (between != .none) {
+                if (between == .stale) storage.testingLane().ready.through = 0;
                 _ = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
             }
             try settleCallsForTesting(&storage, &tmp, lower, "lower-output", &calls);
@@ -181,7 +204,7 @@ test "continuations are admitted in the order surveys found them ready, and by S
             const order = [2]u64{ first.turn_id, second.turn_id };
             const by_key = [2]u64{ lower.turn_id, higher.turn_id };
             const by_arrival = [2]u64{ higher.turn_id, lower.turn_id };
-            if (!survey_between) return std.testing.expectEqual(by_key, order);
+            if (between == .none) return std.testing.expectEqual(by_key, order);
             try std.testing.expectEqual(by_arrival, order);
         }
     }.run);
@@ -935,7 +958,7 @@ test "the plain reads and the readiness rule answer what the readiness statement
                 .{ .item_id = "first", .name = "bash", .encoded_call_id = "first", .decoded_call_id = "first", .encoded_arguments = "{\\\"description\\\":\\\"First\\\",\\\"cmd\\\":\\\"one\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"description\":\"First\",\"cmd\":\"one\",\"timeout_ms\":null}" },
                 .{ .item_id = "held", .name = "bash", .encoded_call_id = "held", .decoded_call_id = "held", .encoded_arguments = "{\\\"description\\\":\\\"Held\\\",\\\"cmd\\\":\\\"two\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"description\":\"Held\",\"cmd\":\"two\",\"timeout_ms\":null}" },
             });
-            _ = (try storage.admitActionAttempt((try storage.nextAction(.bash, capacity)).?, 300_000, .{})).?;
+            _ = (try storage.admitNextActionAttempt(capacity, 300_000, .{})).?;
 
             const lanes = try configured(&storage, "lanes", &.{ "bash", "fetch_page", "read_image", "read_transcript", "stop_action" });
             try settleCallsForTesting(&storage, &tmp, try running(&storage, &tmp, lanes, "lanes-start"), "lanes-calls", &.{
@@ -1207,6 +1230,47 @@ test "picked tool continuation waits only for surviving input after the stop cut
                 try std.testing.expect(units > 0 and units <= first + 32);
                 try std.testing.expectEqual(turn.turn_id, continued.turn_id.?.get());
                 try std.testing.expectEqual(@as(u64, 0), continued.selected);
+            }
+        }
+    }.run);
+}
+
+test "picked continuation work stays within the requested Session among open Turns" {
+    const scoped = @import("scoped_lookups.zig");
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var miss: scoped.Work = .{};
+            var hit: scoped.Work = .{};
+            for (scoped.sizes) |size| {
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var storage: Store = undefined;
+                try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+                defer storage.close() catch unreachable;
+                var sessions: [3]Session = undefined;
+                var turns: [3]AttemptBinding = undefined;
+                try ModelOracle.seed(&storage, &tmp, &sessions, &turns);
+                const rejected = [_]TestingCall{.{ .item_id = "item", .name = "unknown", .encoded_call_id = "call", .decoded_call_id = "call", .encoded_arguments = "{}", .decoded_arguments = "{}" }};
+                for (turns, [_][]const u8{ "earlier", "waiting", "picked" }) |turn, key| {
+                    try settleCallsForTesting(&storage, &tmp, turn, key, &rejected);
+                }
+                try ModelOracle.submit(&storage, &tmp, sessions[1], "more", 1);
+                if (case.engine == .mysql) try store_testing.HistoryStats.analyzed.apply(&storage);
+                const prefixes = [_]u8{ turns[0].session[0], turns[1].session[0], turns[2].session[0] };
+                const peer_base = (std.mem.findNone(u8, "1234", &prefixes).? + 1) * 100000;
+                try store_testing.withoutForeignKeys(&storage, "INSERT INTO turn(turn_id,session_ref,first_admission_id,input_cutoff,operation_id) " ++ projection_sequence ++
+                    "SELECT i+?2,i+?2,i+?2,i+?2,i+?2 FROM seq", .{ size, peer_base });
+
+                var work: store_testing.ReadWork = .{};
+                try work.begin(case, &storage);
+                defer work.cancel();
+                try std.testing.expect((try agreedSelection(&storage, .tool_continuation, &turns[1].session)) == null);
+                try miss.check(try work.finish());
+                try work.begin(case, &storage);
+                const picked = (try agreedSelection(&storage, .tool_continuation, &turns[2].session)).?;
+                try hit.check(try work.finish());
+                try std.testing.expectEqual(turns[2].session, picked.session.ref);
+                try std.testing.expectEqual(turns[2].turn_id, picked.turn_id.?.get());
             }
         }
     }.run);
@@ -2920,8 +2984,8 @@ const projection_sequence = "WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT
 fn seedProjectionRows(storage: *Store, session: []const u8, turn: u64, first: u64, count: u64) !void {
     try store_testing.withoutForeignKeys(storage, "INSERT INTO admission(admission_id,session_ref,command_key,turn_id,content_id,admission_position,admitted_at,source_kind) " ++ projection_sequence ++
         "SELECT ?2+i-1,?3,?2+i,?4,instructions_content_id,100+i,1,1 FROM seq JOIN session_revision s ON s.session_ref=?3 AND s.revision=1", .{ count, first, session, turn });
-    try store_testing.withoutForeignKeys(storage, "INSERT INTO session_revision(session_ref,revision,command_key,workspace,provider,codec,model,instructions_content_id,instructions_updated,tool_set_id,permission_mode,compaction_trigger) " ++ projection_sequence ++
-        "SELECT session_ref,i+1,?2+i,workspace,provider,codec,model,instructions_content_id,1,tool_set_id,permission_mode,compaction_trigger FROM seq JOIN session_revision r ON r.session_ref=?3 AND r.revision=1", .{ count, first, session });
+    try store_testing.withoutForeignKeys(storage, "INSERT INTO session_revision(session_ref,revision,command_key,provider,codec,model,instructions_content_id,instructions_updated,tool_set_id,permission_mode,compaction_trigger) " ++ projection_sequence ++
+        "SELECT session_ref,i+1,?2+i,provider,codec,model,instructions_content_id,1,tool_set_id,permission_mode,compaction_trigger FROM seq JOIN session_revision r ON r.session_ref=?3 AND r.revision=1", .{ count, first, session });
     try store_testing.exec(storage, "INSERT INTO context_capture(session_ref,sequence,kind,directory,directory_digest,content_id) " ++ projection_sequence ++
         "SELECT ?2,i,'agents_md','/repo',zeroblob(32),instructions_content_id FROM seq JOIN session_revision s ON s.session_ref=?2 AND s.revision=1", .{ count, session });
 }

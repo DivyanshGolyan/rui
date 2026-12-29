@@ -47,11 +47,11 @@ pub fn refusal(phase: Phase) state_marks.Say {
     };
 }
 
-pub fn relaunch(outcome: Outcome, has_guidance: bool) bool {
+pub fn relaunch(outcome: Outcome, held: ?upgrade_status.Held) bool {
     return switch (outcome) {
         .unchanged => false,
         .incompatible => true,
-        .compatible => !has_guidance,
+        .compatible => held == null,
     };
 }
 
@@ -75,7 +75,7 @@ pub const Upgrade = struct {
     release: upgrade_status.Release = .{},
     run: ?upgrade_status.Run = null,
     after: After = .open,
-    relaunch_held: bool = false,
+    relaunch_held: ?upgrade_status.Held = null,
 
     pub fn going(self: Upgrade) bool {
         return if (self.run) |run| run.going() else false;
@@ -200,10 +200,10 @@ test "an unchanged run reads the listing again, and a conversation's failure blo
     try std.testing.expectEqual(Phase.blocked, upgrade.phase(true));
 }
 
-test "an incompatible outcome always relaunches and a compatible one only without guidance" {
+test "an incompatible outcome always relaunches and a compatible one only when nothing holds the window" {
     for (std.enums.values(Outcome)) |outcome| {
-        for ([_]bool{ false, true }) |guidance| {
-            try std.testing.expectEqual(outcome == .incompatible or (outcome == .compatible and !guidance), relaunch(outcome, guidance));
+        for ([_]?upgrade_status.Held{ null, .host, .request }) |held| {
+            try std.testing.expectEqual(outcome == .incompatible or (outcome == .compatible and held == null), relaunch(outcome, held));
         }
     }
 }

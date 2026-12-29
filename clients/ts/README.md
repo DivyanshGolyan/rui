@@ -111,7 +111,16 @@ MySQL TCP connections require TLS and verify the certificate chain and host by d
 
 If a managed cluster cannot present a matching certificate, `?ssl-mode=encrypted-only` still requires TLS but skips both certificate chain and host verification. An active attacker can impersonate the database and read credentials and Store data. Use this mode only if you trust the network path. Rui never retries in plaintext. Choose at most one query option. Unix socket URLs accept neither.
 The MySQL database must already contain the DDL from `rui store schema --engine mysql`.
-The client waits for its own child's readiness instance and verifies that exact instance over the socket before adopting a Host; an existing Host in a caller-supplied interface directory is never substituted.
+
+The client waits for both the settings write and its own child's readiness receipt. It verifies that exact instance over the socket before adopting a Host.
+An existing Host in a caller-supplied interface directory is never substituted.
+Only a missing socket (`ENOENT`) makes the client poll again. An inaccessible path fails startup immediately.
+If the Host drops or refuses the readiness connection, the client waits up to 15 s for the child to exit and report a refusal.
+If the child exits during this wait, the startup attempt fails with `RuiUnavailableError` and keeps the socket error as its `cause`.
+If this was a replacement, waiting calls fail and the client schedules another restart.
+If the child stays alive, the client sends `SIGKILL`, reports the socket error, and stops restarting.
+A failed settings write gives the child up to 1 s to exit before `SIGKILL`. The attempt's `RuiUnavailableError` retains the write error as its `cause`.
+In each case the client drains stdout after exit. A structured Host refusal takes precedence.
 Readiness discovers the Host's canonical Store identity, which the client uses on subsequent requests; MySQL uses its stable opaque id, never the URL.
 MySQL readiness also reports `innodb_doublewrite`, including `OFF`.
 Shell commands the agent runs execute as your user; Rui is not a sandbox.
@@ -125,7 +134,9 @@ The client removes only its own temporary directory and leaves a caller-supplied
 After each child exits, the client waits up to 1 s for stdout to drain so it can check for a final Store fence.
 This includes replacements that exit before readiness. Calling `close()` during that wait keeps the original deadline.
 The client emits `exit` once per child. The `restarting` flag reports its plan at that point. An exit listener can still cancel the restart with `rui.close()`.
-If the Host exits on its own, the client restarts it, waiting 0.5 s and doubling up to 30 s, and retries interrupted calls once the new Host is ready, except for MCP operations that change Host state.
+If the Host exits on its own, the client restarts it, waiting 0.5 s and doubling up to 30 s.
+The client retries interrupted calls once the new Host is ready. It never retries MCP operations that change Host state.
+If `rui.importHistory` loses an item reply, it asks the Host for the next ordinal before reading another item. It resends the item once if the Host still expects its ordinal. Otherwise it continues at the ordinal the Host returns.
 Automatic restarts retry `store_locked` and `mysql_unreachable`.
 If the Store fails, the client remembers the first fence even during close. See `RuiStoreFailedError` below.
 For other failed attempts, waiting calls receive `RuiUnavailableError` with the startup error as its cause, even if an exit listener closes the client.
@@ -296,7 +307,9 @@ scan.scanned === scan.consumed + skipped.customKind + skipped.displayOnly
 
 Compare `scan.scanned` with an independent count of entries visible to that conversation in the same source snapshot. A fork includes its inherited prefix. A resume scans the whole view again. A sealed import with the same versions returns `scan: null`, while a completed empty scan reports two zeros. `readConversation` reports `null` until its items are exhausted.
 
-Each folded tool result counts as a consumed entry. `sent` counts items sent this run and `landed` counts items across runs. Check `skipped.reasoning`, `call`, `foreignImage` and `contextEdits` separately for missing parts or edits. `droppedReasoning` covers only the Host's drops from this run's sends.
+Each folded tool result counts as a consumed entry. Check `skipped.reasoning`, `call`, `foreignImage` and `contextEdits` separately for missing parts or edits.
+
+For both `rui.importHistory` and pi-durable imports, `sent` counts each ordinal sent this run once, even after a resend. `landed` counts items across runs. `droppedReasoning` counts only reasoning bags the Host reported dropping in item replies received this run. When the Host confirms a commit by ordinal after a lost reply, its drop count for that item stays unknown. A zero does not rule out drops in those items.
 
 Check `failed` and `sealed` as well. The balance cannot detect omissions by storage or changed content at previously landed ordinals. A seal checks item count. Neither check establishes lossless transfer or justifies deleting the source.
 

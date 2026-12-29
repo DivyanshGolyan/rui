@@ -1142,12 +1142,8 @@ pub const Store = struct {
     pub const MessagePreflight = enum { replay, session_gone, fresh };
 
     pub fn messagePreflight(self: *Store, key: []const u8, session: []const u8, workspace: *Bounded(workspace_path.max_bytes)) !MessagePreflight {
-        return self.preflightMessage(.direct, key, session, workspace);
-    }
-
-    pub fn preflightMessage(self: *Store, dispatch: MessageDispatch, key: []const u8, session: []const u8, workspace: *Bounded(workspace_path.max_bytes)) !MessagePreflight {
         var settled: PreflightRead = .{ .key = key, .session = session, .row = .{ .workspace = workspace } };
-        try self.bindToRef(session).post(&settled.loan, session, dispatch);
+        try self.bindToRef(session).post(&settled.loan, session, .direct);
         return settled.answer();
     }
 
@@ -1386,21 +1382,6 @@ pub const Store = struct {
     ) !MessageReply {
         if (!@import("builtin").is_test) @compileError("test-only compound Message fixture");
         return self.submitMessagePartsCapturedSkills(command, loan, null, initial_skills, captured_skill, .{});
-    }
-
-    pub fn submitHostMessage(
-        self: *Store,
-        dispatch: MessageDispatch,
-        command: *const content_custody.MessageCommand,
-        loan: ?@import("../InputCapture.zig").Loan,
-        committed: ?MessageCommitted,
-        initial: ?*const skills_domain.Initial,
-        captured: ?*const skills_domain.MessageCapture,
-        receipt: ?*command_reply.CreationConfiguration,
-        faults: Faults,
-    ) MessageRefusal!MessageReply {
-        var saving = if (loan) |parts| content_parts.Saving.init(.{ .captured = parts }) catch return .infrastructure_failure else null;
-        return self.submitMessageQueued(dispatch, command, committed, initial, captured, if (saving) |*value| value else null, receipt, faults);
     }
 
     fn submitMessageQueued(
@@ -1690,24 +1671,25 @@ pub const Store = struct {
     }
 
     pub fn searchActivity(self: *Store, request: *const activity_read.ActivitySearch, out: *activity_facts.Search) !void {
-        try request.validate();
         const mapped = try @import("../os/pages.zig").Mapped(reads_domain.ActivitySearchState).map();
         defer mapped.unmap();
         mapped.value.* = .{ .request = request, .out = out };
         var read: reads_domain.ActivityRead = .{ .input = .{ .search = mapped.value } };
-        defer read.deinit();
-        var job: LaneRead = .{ .query = .{ .activity = &read } };
         defer self.bindToRef(request.session.slice()).noteContentRead(mapped.value.read_bytes);
-        try self.readPublic(&job, request.session.slice(), .snapshot);
+        try self.readActivity(&read);
     }
 
     pub fn openActivityBody(self: *Store, request: *const activity_read.ReadActivityContent) !reads_domain.ActivityBody {
-        if (request.position == 0 or request.position > std.math.maxInt(i64) or request.ordinal > std.math.maxInt(i64)) return error.ContentNotFound;
         var read: reads_domain.ActivityRead = .{ .input = .{ .body = .{ .request = request } } };
-        defer read.deinit();
-        var job: LaneRead = .{ .query = .{ .activity = &read } };
-        try self.readPublic(&job, request.session.slice(), .snapshot);
+        try self.readActivity(&read);
         return read.input.body.result;
+    }
+
+    pub fn readActivity(self: *Store, read: *reads_domain.ActivityRead) !void {
+        defer read.deinit();
+        try read.validate();
+        var job: LaneRead = .{ .query = .{ .activity = read } };
+        try self.readSnapshot(&job);
     }
 
     pub fn openActivityContent(self: *Store, request: *const activity_read.ReadActivityContent) !ContentLocation {
@@ -2329,12 +2311,12 @@ pub const Store = struct {
         }
     };
 
-    pub fn handActionToServer(self: *Store, binding: ActionAttemptBinding, handle: action_task_domain.Handle, faults: Faults) !void {
+    pub fn handActionToServer(self: *Store, binding: ActionAttemptBinding, handle: action_task_domain.Handle, faults: Faults) !action_task_domain.HandToServer.Result {
         if (!action_task_domain.validHandle(handle)) return error.InvalidActionTask;
         return self.queue().write(handActionToServerHeld, self.bindTo(&binding.session), .{ binding, handle, faults });
     }
 
-    fn handActionToServerHeld(lane: *Lane, binding: ActionAttemptBinding, handle: action_task_domain.Handle, faults: Faults) !void {
+    fn handActionToServerHeld(lane: *Lane, binding: ActionAttemptBinding, handle: action_task_domain.Handle, faults: Faults) !action_task_domain.HandToServer.Result {
         return transition.apply(lane, action_task_domain.HandToServer, .{ .binding = binding, .handle = handle }, faults);
     }
 
@@ -2610,9 +2592,8 @@ pub const Store = struct {
     }
 
     fn stopActionHeld(lane: *Lane, source: @import("domain/action_stop.zig").Source, faults: Faults) !@import("domain/action_stop.zig").Stop.Result {
-        defer lane.releaseScratch();
         const Stop = @import("domain/action_stop.zig").Stop;
-        const result = try transition.apply(lane, Stop, .{ .source = source, .scratch = lane.reportScratch(Stop.Scratch) }, faults);
+        const result = try transition.apply(lane, Stop, .{ .source = source }, faults);
         const selected = switch (result) {
             .model => |outcome| outcome == .selected or outcome == .pending,
             .command => |reply| reply == .accepted,
@@ -2673,20 +2654,7 @@ pub const Store = struct {
         var job = input;
         job.page = &page;
         while (true) {
-            const result = transition.apply(lane, T, job, .{}) catch |err| {
-                const chosen = page.chosen orelse return err;
-                if (err != error.SessionDamaged) return err;
-                lane.dropDamaged(chosen.session, err, @typeName(T));
-                if (!page.skips(chosen.session)) return err;
-                continue;
-            };
-            switch (result) {
-                .routed => |away| {
-                    if (page.chosen == null or !lane.host.leavesOut(&away)) return result;
-                    page.passChosen();
-                },
-                .done => |recovered| if (recovered or !page.advance()) return result,
-            }
+            if (try lane.finishRecoveryPage(T, &page, transition.apply(lane, T, job, .{}), .direct)) |result| return result;
         }
     }
 
@@ -2944,9 +2912,8 @@ pub const Store = struct {
         defer work.deinit();
         while (true) {
             while (!try self.advanceHistoryFloorFor(&binding.session, work)) {}
-            if (try self.settleModelAttemptFailurePrepared(binding, failure, disposition, faults, &work.prepared.?)) return;
-            work.deinit();
-            work.init(binding.operation_id);
+            if (try self.settleModelAttemptFailurePrepared(binding, failure, disposition, faults, work.completedFloor())) return;
+            work.restart();
         }
     }
 
@@ -2955,7 +2922,7 @@ pub const Store = struct {
         return self.queue().run(advanceHistoryFloorHeld, self.bind(), .{work});
     }
 
-    pub fn advanceHistoryFloorFor(self: *Store, session: *const change_ring.Id, work: *@import("domain/history_floor.zig").Preparation) !bool {
+    fn advanceHistoryFloorFor(self: *Store, session: *const change_ring.Id, work: *@import("domain/history_floor.zig").Preparation) !bool {
         return self.queue().run(advanceHistoryFloorHeld, self.bindTo(session), .{work});
     }
 
@@ -2997,10 +2964,9 @@ pub const Store = struct {
         const entry = try enter(lane, .settleModelAttemptFailurePrepared, .fromControl(faults.control_trace));
         defer entry.release();
         var settlement: model_settlement_domain.SettleFailure = .{ .input = .{ .entry = &entry, .floor = lane.reportScratch(@import("domain/history_floor.zig").FloorSearch), .prepared = prepared, .io = self.io, .binding = binding, .failure = &failure, .disposition = &disposition } };
-        entry.finishRequest(model_settlement_domain.SettleFailure.Ordinary, faults, "model failure save", transition.run(&entry, model_settlement_domain.SettleFailure, &settlement, faults)) catch |err| {
-            if (err == error.FloorPreparationRequired) return false;
-            return err;
-        };
+        const result = entry.finishRequest(model_settlement_domain.SettleFailure.Ordinary, faults, "model failure save", transition.run(&entry, model_settlement_domain.SettleFailure, &settlement, faults));
+        if (model_settlement_domain.SettleFailure.needsFloor(result)) return false;
+        try result;
         return true;
     }
 
@@ -3366,6 +3332,15 @@ fn mergeReloaded(current: std.EnumArray(Identity, u64), read: std.EnumArray(Iden
 
 pub const LaneMessage = Mutation(command_domain.SubmitMessage);
 
+pub const LaneCutoff = struct {
+    pub const Input = struct { open: app_call_domain.OpenLine, after: u64 = 0 };
+
+    loan: LaneLoan = .{ .kind = action_domain.RecoverUncertain.client_operation },
+    input: Input,
+    faults: Faults,
+    reply: ?transition.Routed(bool) = undefined,
+};
+
 pub const LaneRead = struct {
     pub const SavedContent = @import("domain/saved_content.zig");
     pub fn deinit(job: *LaneRead) void {
@@ -3698,7 +3673,7 @@ pub const LaneLoan = struct {
                 _ = command_domain.queuePermissionTarget(&pre.reader, decision.input.command, &decision.input.target);
             } else if (caller.kind == .report) {
                 const report: *session_report_read.CurrentPage = @fieldParentPtr("loan", caller);
-                if (report.full) |reply| pre.full = .{ .session = report.session, .reply = reply };
+                if (report.full) |reply| pre.full = .init(report.session, reply);
                 _ = report.advance(&pre.reader, pre, .start) catch |err| {
                     pre.entry.answering();
                     return pre.finish(.{ .done = err }).done;
@@ -4545,6 +4520,13 @@ pub const Lane = struct {
 
     const batch: Queue.Batch = .{ .offline = offline, .yielded = if (@import("builtin").is_test) yieldedForTesting else {}, .start = startBatch, .finish = finishBatch, .allow_inline_commit = allowInlineCommit, .request = requestBatch, .wait = waitBatch };
 
+    pub fn reuseSurvey(lane: *Lane) bool {
+        const fresh = if (@import("builtin").is_test) lane.currentForTesting() else lane.current();
+        if (!fresh) return false;
+        lane.ready.arrive();
+        return true;
+    }
+
     pub fn beginSurvey(lane: *Lane, reader: anytype, paused: bool, capacity: action_domain.Capacity) readiness_domain.Ready.Queued {
         lane.survey = .{ .asked = if (paused) .paused else .running, .capacity = capacity };
         return Store.catchUpReady(lane, reader, false, null);
@@ -4680,6 +4662,28 @@ pub const Lane = struct {
         if (!sessionDamaged(Ordinary.none, cause)) return false;
         lane.dropDamaged(session, cause, operation);
         return lane.ready.leftOut().contains(session);
+    }
+
+    pub fn finishRecoveryPage(lane: *Lane, comptime T: type, page: *action_domain.RecoveryPage, proven: anyerror!T.Result, access: enum { direct, scheduled }) !?T.Result {
+        const result = proven catch |err| damaged: {
+            if (err != error.SessionDamaged) return err;
+            const chosen = page.chosen orelse return err;
+            if (!lane.homes(&chosen.session)) break :damaged T.Result{ .routed = chosen.session };
+            if (!lane.leaveOutDamaged(chosen.session, err, @typeName(T))) return err;
+            page.passChosen();
+            return null;
+        };
+        switch (result) {
+            .routed => |session| {
+                if (access == .direct and lane.host.leavesOut(&session)) {
+                    page.passChosen();
+                    return null;
+                }
+                page.after = page.chosen.?.id - 1;
+            },
+            .done => |changed| if (!changed and page.advance()) return null,
+        }
+        return result;
     }
 
     pub const PickKind = enum {
@@ -5992,7 +5996,7 @@ pub fn activityPageForTesting(self: *Store, request: activity_read.ActivityPage)
     return page;
 }
 
-pub const Identity = enum { turn_id, operation_id, action_id, content_id, birth_id, command_seq, admission_id, tool_record_id, tool_set_id, inbox_id, outbox_id };
+pub const Identity = enum { turn_id, operation_id, action_id, content_id, birth_id, command_seq, admission_id, tool_record_id, tool_set_id, outbox_id, import_id };
 comptime {
     const values = std.enums.values(Identity);
     if (values.len != store_schema.issued_identities.len) @compileError("Identity and the store row's marks differ: a new identity is a Store format step");

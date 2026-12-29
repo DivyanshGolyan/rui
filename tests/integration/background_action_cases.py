@@ -529,6 +529,7 @@ def prove_client_action_stop(state, *, deadline=None):
             assert recovered["answer"]["resolution_position"] is None, recovered
             final = wait_for(lambda: (value if (value := command("action", "read", "--store", store, "--session", session, "--action", action))["state"] == "resolved" else None), "stopped Resolution")
             assert final["final"]["code"] == "cancelled", final
+            assert final["final"]["window"]["text"] == "Action was stopped.", final
             after = command("action", "stop", "--store", store, "--session", session, "--action", action,
                             "--key", "after", "--record", case / "after.json")
             assert after["answer"]["resolution_position"] == final["final"]["position"], after

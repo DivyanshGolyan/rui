@@ -370,17 +370,30 @@ const Driver = struct {
     fn run(d: Driver, lane: *Lane, request: Unit.Request) !?Unit.Result {
         const unit = &d.seats[lane.index].unit;
         if (!try unit.submit(request)) return null;
+        return settle(unit);
+    }
+
+    fn settle(unit: *Unit) Unit.Result {
         unit.settleUngroupedForTesting();
         return unit.completion();
     }
 
     fn survey(d: Driver, paused: bool, capacity: action_domain.Capacity) !void {
-        for (d.storage.lanes()) |*lane| {
-            if (lane.currentForTesting()) continue;
-            try (try d.run(lane, .{ .survey = .{ .paused = paused, .capacity = capacity } })).?.survey;
+        for (d.seats) |*seat| {
+            if (try seat.unit.survey(paused, capacity)) try settle(&seat.unit).survey;
         }
     }
 };
+
+pub fn recoverOnRestart(storage: *Store) !void {
+    const driver = try Driver.open(std.testing.allocator, storage);
+    defer driver.close();
+    for (storage.lanes()) |*lane| {
+        while (try driver.run(lane, .{ .recover = .{ .actions = .empty(), .models = .empty() } })) |result| {
+            _ = try result.recovery;
+        }
+    }
+}
 
 pub fn dispatchWork(allocator: std.mem.Allocator, storage: *Store, paused: bool, capacity: action_domain.Capacity) !DispatchWork {
     const driver = try Driver.open(allocator, storage);

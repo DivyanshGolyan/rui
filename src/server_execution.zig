@@ -8,7 +8,7 @@ const heap_unfilled = @import("heap_unfilled.zig");
 const listing_slot = @import("listing_slot.zig");
 const tool_result = @import("tool_result.zig");
 const server_mcp = @import("server_mcp.zig");
-const HostedActions = @import("server_hosted_actions.zig").HostedActions;
+const WatchConfig = @import("server_github_pr_watch.zig").Config;
 const server_mcp_relist = @import("server_mcp_relist.zig");
 const server_mcp_settings = @import("server_mcp_settings.zig");
 const tool_record = @import("tool_record.zig");
@@ -159,7 +159,7 @@ const ProviderSlot = Slots.ProviderSlot;
 const ModelPreparingSlot = Slots.ModelPreparingSlot;
 const ModelAuthenticatingSlot = Slots.ModelAuthenticatingSlot;
 const ModelRefreshingSlot = Slots.ModelRefreshingSlot;
-const PendingFailure = Slots.PendingFailure;
+const HistoryFloor = store_module.HistoryFloorPreparation;
 pub const ExecutionSlot = Slots.ExecutionSlot;
 const Release = Slots.Release;
 
@@ -669,6 +669,18 @@ pub const testing_parts = if (@import("builtin").is_test) struct {
     pub fn dispatchOf(host: *Fixture) Run {
         return .{ .shared = sharedOf(host), .settings = settingsOf(host), .execution = undefined, .slots = .{ .pool = undefined } };
     }
+
+    pub fn runCoreAction(storage: *store_module.Store, caller: []const u8) !store_module.CoreActionInput {
+        var host: Fixture = .{ .io = std.testing.io, .allocator = std.testing.allocator, .lease = undefined, .store = storage };
+        defer host.model_lists.deinit();
+        var parts: TestParts = undefined;
+        parts.attach(&host, undefined);
+        parts.lifecycle.dispatch_wake = try DispatchWake.init();
+        defer parts.lifecycle.dispatch_wake.deinit();
+        var owner: execution_owner.Execution = undefined;
+        var run = startRun(&host, &owner, &.{});
+        return runCoreCallFor(&run, caller);
+    }
 } else struct {};
 
 fn testAttempt(shared: Shared, custody: *execution.CustodyPool, token: execution.CustodyToken, binding: store_module.ActionAttemptBinding) action_attempt.Attempt {
@@ -1074,14 +1086,12 @@ fn withTransport(run: *Run, workspace: *Workspace, reactor: ?*provider.Reactor, 
         run.shared.allocator.destroy(run.bash_groups.?);
         run.bash_groups = null;
     };
-    var hosted: HostedActions = .init(run.shared.github_environment, run.shared.probes.githubFixtureOrigin());
     const attempts: action_attempt.Parts = run.execution.attempts(run.shared.store, run.shared.probes, run.settings.background_after_ms);
     defer shutdownExecution(run, workspace);
-    defer hosted.shutdown(toolResults(run));
 
     var measurement: lifecycle_measurement.Measurement = .{};
     defer traceStop(run, &measurement);
-    var native = NativeTurn.init(run, workspace, reactor, &measurement, &hosted, attempts);
+    var native = NativeTurn.init(run, workspace, reactor, &measurement, attempts);
     serveHomes(&native, run.shared.store.lanes(), null) catch |err| run.shared.lifecycle.fenceDispatch("execution lanes", err);
 }
 
@@ -1094,7 +1104,7 @@ test {
 const SettlementLoan = union(enum) {
     stopping: *ExecutionSlot,
     model: ?SettleEntry,
-    action: struct { slot: usize, result: *tool_result.Result, instructions: agents_md.Unshown },
+    action: BashCompletion,
 
     fn finish(loan: *SettlementLoan, native: *NativeTurn, delivery: store_module.LaneUnit.Group.Delivery, draining: bool) !void {
         const run = native.run;
@@ -1121,15 +1131,10 @@ const SettlementLoan = union(enum) {
                     _ = releaseSlot(run, native.workspace, slot, .superseded);
                     return;
                 }
-                const slot = run.slots.at(loan.action.slot);
+                const slot = loan.action.slot;
                 std.debug.assert(std.meta.eql(a.binding, slot.bash.attempt.binding));
-                defer loan.action.instructions.deinit();
-                defer loan.action.result.destroy();
-                const settled = a.result;
-                loan.action.result.settleRetention(if (settled) |resolved| resolved.kept else |_| false);
-                run.shared.probes.traceAction("bash_result_returned", a.binding);
-                closeBashDelivery(run, slot);
-                _ = try settled;
+                loan.action.finish(run, a.result);
+                _ = try a.result;
                 if (comptime test_pause.enabled) {
                     if (actionHeld(run, .action_result_committed, a.binding)) slot.bash.gate = .holding_result;
                 }
@@ -1490,12 +1495,11 @@ const CoreCall = struct {
         const arena = call.memory.allocator();
         const transcript = call.transcript.?;
         if (try transcript.acceptRound(arena, try completed)) |request| return call.submitTranscript(run, unit, request);
-        if (try transcript.nextWindow()) |win| {
+        if (transcript.nextWindow()) |win| {
             const target = run.shared.store.bindToRef(transcript.request.session.slice());
             try call.submitTranscript(run, unit, win.request(run.shared.store, target, &call.reader));
             return;
         }
-        if (try transcript.afterWindows(arena)) |request| return call.submitTranscript(run, unit, request);
         call.remote = null;
         return call.resolve(run, unit, true, try transcript.finish(arena));
     }
@@ -1550,7 +1554,13 @@ const Home = struct {
         }
         if (try home.link.unit.startFailure(home.othersReady())) return true;
         if (home.link.unit.reconcile()) return true;
-        if (!native.run.shared.lifecycle.acceptsPreparation()) return try home.complete(native) or home.link.unit.receive(home.othersReady());
+        if (!native.run.shared.lifecycle.acceptsPreparation()) {
+            if (home.link.unit.retireFloor(null)) |binding| {
+                releaseFailure(native.run, binding);
+                return true;
+            }
+            return try home.complete(native) or home.link.unit.receive(home.othersReady());
+        }
         if (home.link.mcp.picked()) {
             if (try home.link.mcp.start(&home.link.unit, native.attempts, toolResults(native.run))) return true;
             return home.link.unit.receive(home.othersReady());
@@ -1579,6 +1589,7 @@ const Home = struct {
             },
             .client => return unit.receive(home.othersReady()),
             .completion => return home.complete(native),
+            .failure_floor => return unit.prepareFailure(),
             .preparation => return home.prepare(native),
             .task_discovery => return home.link.mcp.discover(unit),
             .mcp => return home.link.mcp.start(unit, native.attempts, toolResults(native.run)),
@@ -1586,7 +1597,7 @@ const Home = struct {
             .core => return !unit.discovering() and unit.lane.current() and try home.pickCore(native),
             .local => return home.link.local.start(unit, native.attempts, toolResults(native.run), native.now()),
             .recovery => return unit.submit(.{ .recover = .{ .actions = native.activeActions(), .models = native.activeOperations(), .hold_models = native.run.shared.probes.releaseRetryRecovery() } }),
-            .survey => return !unit.lane.current() and try unit.submit(.{ .survey = .{ .paused = native.turnsPaused(), .capacity = native.dispatchCapacity() } }),
+            .survey => return unit.survey(native.turnsPaused(), native.dispatchCapacity()),
             .message_read => return unit.submit(.{ .prepare = &home.messages }),
             .continuation_read => return unit.submit(.{ .prepare = &home.continuations }),
             .admission => unreachable,
@@ -1693,7 +1704,7 @@ const Home = struct {
                 return home.link.mcp.admit(native.attempts, toolResults(run), run.settings.mcp_servers, call);
             },
             inline .read_image, .github_pr_watch, .timer => |call, kind| {
-                return home.link.local.admit(kind, native.attempts, toolResults(run), call, &home.link.unit, native.hosted);
+                return home.link.local.admit(kind, native.attempts, toolResults(run), call, &home.link.unit, &native.watch_config);
             },
         }
     }
@@ -1800,11 +1811,17 @@ const Home = struct {
         std.debug.assert(run.slots.indexOf(slot) == item.slot);
         const unit = &home.link.unit;
         const loan = home.nextLoan();
-        if (slot.* == .bash) {
-            _ = home.link.ready.popFirst();
-            return home.settleBash(native, slot, loan);
-        }
         _ = home.link.ready.popFirst();
+        if (slot.* == .bash) {
+            loan.* = .{ .action = undefined };
+            const output = try loan.action.prepare(run, slot) orelse return true;
+            if (!loan.action.claim(run)) return error.DuplicateTerminalDelivery;
+            unit.settleAction(output, home.othersReady()) catch |err| {
+                loan.action.finish(run, err);
+                return err;
+            };
+            return true;
+        }
         const completion = slot.provider.completion.?;
         std.debug.assert(completion.transfer == &slot.provider.transfer);
         const binding = slot.provider.owner.binding;
@@ -1826,37 +1843,6 @@ const Home = struct {
             run.release(slot);
         }
         try home.link.unit.settleModel(output, home.othersReady());
-        return true;
-    }
-
-    fn settleBash(home: *Home, native: *NativeTurn, slot: *ExecutionSlot, loan: *SettlementLoan) !bool {
-        const run = native.run;
-        const active = &slot.bash;
-        const binding = active.attempt.binding;
-        run.shared.probes.traceAction("bash_retired", binding);
-        const result = toolResults(run).create(binding.action_id, tool_record.Runner.bash.resultProfile(true)) catch |err| {
-            _ = failBash(run, slot, "Bash result allocation", err);
-            return err;
-        };
-        var parked = false;
-        defer if (!parked) result.destroy();
-        const saved = materializeBashResult(run, slot, result) orelse return true;
-        loan.* = .{ .action = .{ .slot = active.attempt.token.index, .result = result, .instructions = .init(run.shared.allocator) } };
-        defer if (!parked) loan.action.instructions.deinit();
-        const reached = reachedAgentsMd(run, &loan.action.instructions, &active.execution.named);
-        errdefer {
-            result.settleRetention(false);
-            closeBashDelivery(run, slot);
-        }
-        if (!run.slots.claimTerminalDelivery(active.attempt.token)) return error.DuplicateTerminalDelivery;
-        try home.link.unit.settleAction(.{
-            .binding = binding,
-            .code = saved.code,
-            .faults = run.shared.probes.storeFaults(.action_result),
-            .reached = reached,
-            .result = .{ .value = saved.value, .evidence = bashResultEvidence(saved.code) },
-        }, home.othersReady());
-        parked = true;
         return true;
     }
 
@@ -1938,7 +1924,6 @@ const Home = struct {
         if (claimed) {
             if (launchTicket(run, &answer.binding.session, "credential refresh claim", false)) |ticket| {
                 active.claim_ticket = ticket;
-                active.claim_saving = false;
                 return;
             }
         }
@@ -2023,7 +2008,7 @@ const Home = struct {
         const completed = unit.completion();
         switch (answerOwner(.{ .draining = draining, .core_call = home.core_call != null, .local_pending = home.link.local.pending != null })) {
             .dropped_core => return home.clearCore(),
-            .local => return home.link.local.finish(unit, &completed, native.attempts, toolResults(run), native.hosted, draining),
+            .local => return home.link.local.finish(unit, &completed, native.attempts, toolResults(run), &native.watch_config, draining),
             .home => {},
         }
         switch (completed) {
@@ -2069,7 +2054,7 @@ const Home = struct {
                     .release => {},
                 }
                 home.abandonRound(slot);
-                lane.finishAttempt(binding, null);
+                unit.revokeAttempt(binding);
                 _ = releaseSlot(run, native.workspace, slot, .superseded);
                 return;
             },
@@ -2374,7 +2359,7 @@ const NativeTurn = struct {
     reactor: ?*provider.Reactor,
     workspace: *Workspace,
     measurement: *lifecycle_measurement.Measurement,
-    hosted: *HostedActions,
+    watch_config: WatchConfig = .{},
     attempts: action_attempt.Parts,
     catalog: CatalogWork = .{},
     crossings: store_module.LaneUnit.Crossings = .{},
@@ -2462,8 +2447,15 @@ const NativeTurn = struct {
         native.measurement.waited(started, native.now());
     }
 
-    fn init(run: *Run, workspace: *Workspace, reactor: ?*provider.Reactor, measurement: *lifecycle_measurement.Measurement, hosted: *HostedActions, attempts: action_attempt.Parts) NativeTurn {
-        return .{ .run = run, .workspace = workspace, .reactor = reactor, .measurement = measurement, .hosted = hosted, .attempts = attempts };
+    fn init(run: *Run, workspace: *Workspace, reactor: ?*provider.Reactor, measurement: *lifecycle_measurement.Measurement, attempts: action_attempt.Parts) NativeTurn {
+        return .{
+            .run = run,
+            .workspace = workspace,
+            .reactor = reactor,
+            .measurement = measurement,
+            .watch_config = .init(run.shared.github_environment, run.shared.probes.githubFixtureOrigin()),
+            .attempts = attempts,
+        };
     }
 
     pub fn now(self: *NativeTurn) std.Io.Clock.Timestamp {
@@ -2516,7 +2508,7 @@ const NativeTurn = struct {
 
     pub fn workInFlight(self: *const NativeTurn) bool {
         for (self.run.homes) |link| if (link.local.any() or link.mcp.busy()) return true;
-        return self.run.slots.status().occupied != 0 or self.hosted.any();
+        return self.run.slots.status().occupied != 0;
     }
 
     fn activeOperations(self: *const NativeTurn) store_module.ActiveOperationFilter {
@@ -2758,7 +2750,10 @@ const CatalogWork = struct {
     }
 
     fn save(self: *CatalogWork, unit: *store_module.LaneUnit, work: *ListingWork, fetch: *const provider.ListingFetch) !void {
-        const body = try fetch.answer(work.response.?, true);
+        const response = work.response.?;
+        work.response = null;
+        defer pages.unmapZeroed(response);
+        const body = try fetch.answer(response, true);
         if (fetch.stream.status().? == 304) {
             self.advance(.validating);
             _ = try unit.submit(.catalog_source);
@@ -2803,17 +2798,6 @@ fn checkCatalogGeneration(work: *ListingWork, current: ?store_module.ModelCatalo
     const generation = work.generation orelse return error.UnexpectedNotModified;
     const saved = current orelse return error.UnexpectedNotModified;
     if (saved.generation != generation or catalogValidator(work.url.?, &saved) == null) return error.UnexpectedNotModified;
-}
-
-noinline fn saveCatalogAnswer(store: *store_module.Store, work: *ListingWork, status: u16, body: []const u8) !void {
-    if (status == 304) return checkCatalogGeneration(work, try store.readModelCatalogSource());
-    std.debug.assert(status == 200);
-    var arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
-    defer arena.deinit();
-    const entries = try models_dev.parse(arena.allocator(), body);
-    pages.unmapZeroed(work.response.?);
-    work.response = null;
-    try store.saveModelFacts(entries, if (work.fetch.etag) |*etag| etag.slice() else null, &catalogOrigin(work.url.?));
 }
 
 fn endListing(run: *Run, reactor: *provider.Reactor, kind: listing_slot.ListingSlot, work: *ListingWork) void {
@@ -3087,7 +3071,7 @@ fn activeActionContains(context: *const anyopaque, action_id: u64) bool {
     for (active.run.homes) |link| {
         if (link.local.contains(action_id) or link.mcp.contains(action_id)) return true;
     }
-    return active.hosted.contains(action_id) or active.run.slots.find(.{ .action = action_id }) != null;
+    return active.run.slots.find(.{ .action = action_id }) != null;
 }
 
 fn bashScratch(run: *Run) bash.Scratch {
@@ -3123,7 +3107,7 @@ fn advanceBash(run: *Run, workspace: *Workspace, now: std.Io.Clock.Timestamp) bo
             made_progress = serviceBashGathering(run, slot, workspace, &checks) or made_progress;
         }
     }
-    return checks.answer(run) or made_progress;
+    return checks.submit(run, workspace) or made_progress;
 }
 
 fn serviceDueBash(run: *Run, workspace: *Workspace, now: std.Io.Clock.Timestamp, checks: *BashGroupChecks) bool {
@@ -3159,38 +3143,42 @@ fn takeBashGroupAnswers(run: *Run) bool {
 }
 
 fn serviceBashGathering(run: *Run, slot: *ExecutionSlot, workspace: *Workspace, checks: *BashGroupChecks) bool {
-    var made_progress = serviceBash(run, slot, workspace);
+    const made_progress = serviceBash(run, slot, workspace);
     if (slot.* != .bash) return made_progress;
     const check = slot.bash.execution.owedGroupCheck() orelse return made_progress;
-    if (run.bash_groups) |scanner| if (scanner.ask(@intCast(run.slots.indexOf(slot)), check)) {
-        run.slots.changeBash(slot, bash.Execution.askedGroupCheck, .{});
-        return made_progress;
-    };
-    if (checks.len == checks.checks.len) made_progress = checks.answer(run) or made_progress;
-    checks.add(slot, check);
-    return made_progress;
+    checks.add(@intCast(run.slots.indexOf(slot)), check);
+    return (checks.len == checks.checks.len and checks.submit(run, workspace)) or made_progress;
 }
 
 const BashGroupChecks = struct {
     checks: [bash.group_check_batch]bash.GroupCheck = undefined,
-    owners: [bash.group_check_batch]*ExecutionSlot = undefined,
+    tokens: [bash.group_check_batch]u32 = undefined,
     len: usize = 0,
 
-    fn add(self: *BashGroupChecks, slot: *ExecutionSlot, check: bash.GroupCheck) void {
+    fn add(self: *BashGroupChecks, token: u32, check: bash.GroupCheck) void {
         self.checks[self.len] = check;
-        self.owners[self.len] = slot;
+        self.tokens[self.len] = token;
         self.len += 1;
     }
 
-    fn answer(self: *BashGroupChecks, run: *Run) bool {
+    fn submit(self: *BashGroupChecks, run: *Run, workspace: *Workspace) bool {
         defer self.len = 0;
         if (self.len == 0) return false;
+        const checks = self.checks[0..self.len];
+        const tokens = self.tokens[0..self.len];
+        const accepted = if (run.bash_groups) |scanner| scanner.ask(tokens, checks) else 0;
+        for (tokens[0..accepted]) |token| run.slots.changeBash(run.slots.at(token), bash.Execution.askedGroupCheck, .{});
+        if (accepted == self.len) return false;
+
         var alone: [bash.group_check_batch]bool = undefined;
-        bash.groupsAlone(self.checks[0..self.len], alone[0..self.len]);
+        const remaining = alone[0 .. self.len - accepted];
+        bash.groupsAlone(checks[accepted..], remaining);
         const answered = std.Io.Clock.Timestamp.now(run.shared.io, .awake);
         var made_progress = false;
-        for (self.owners[0..self.len], alone[0..self.len]) |owner, is_alone| {
-            made_progress = run.slots.changeBash(owner, bash.Execution.answerGroupCheck, .{ is_alone, answered }) or made_progress;
+        for (tokens[accepted..], remaining) |token, is_alone| {
+            const slot = run.slots.at(token);
+            made_progress = run.slots.changeBash(slot, bash.Execution.answerGroupCheck, .{ is_alone, answered }) or made_progress;
+            if (is_alone) made_progress = serviceBash(run, slot, workspace) or made_progress;
         }
         return made_progress;
     }
@@ -3618,35 +3606,71 @@ fn startBash(context: anytype) !void {
     context.created.* = try context.plan.spawn(context.refused, context.pad);
 }
 
-noinline fn completeBash(run: *Run, slot: *ExecutionSlot) void {
-    const active = &slot.bash;
-    const binding = active.attempt.binding;
-    run.shared.probes.traceAction("bash_retired", binding);
-    const profile = tool_record.Runner.bash.resultProfile(true);
-    const result = toolResults(run).create(binding.action_id, profile) catch |err| {
-        _ = failBash(run, slot, "Bash result allocation", err);
-        return;
-    };
-    defer result.destroy();
-    const materialized = materializeBashResult(run, slot, result) orelse return;
-    const code = materialized.code;
-    const value = materialized.value;
-    var instructions = agents_md.Unshown.init(run.shared.allocator);
-    defer instructions.deinit();
-    const reached = if (reachedAgentsMd(run, &instructions, &active.execution.named) != null)
-        instructions.collect(run.shared.store, active.execution.session.slice()) catch &.{}
-    else
-        &.{};
-    run.shared.probes.holdAt(.{ .action_result = binding });
-    if (comptime test_pause.enabled) reachAction(run, .action_result_ready, binding);
-    const resolution: action_attempt.Resolution = .{ .result = .{ .code = code, .value = value, .retained = result, .agents_md = reached, .evidence = bashResultEvidence(code) } };
-    const delivered = active.attempt.settle(resolution);
-    run.shared.probes.traceAction("bash_result_returned", binding);
-    switch (delivered) {
-        .delivered, .session_stop => if (comptime test_pause.enabled) reachAction(run, .action_result_committed, binding),
-        .lost, .fenced => {},
+const BashCompletion = struct {
+    slot: *ExecutionSlot,
+    result: *tool_result.Result,
+    instructions: agents_md.Unshown,
+
+    noinline fn prepare(self: *BashCompletion, run: *Run, slot: *ExecutionSlot) !?store_module.Store.ActionSettleItem {
+        const active = &slot.bash;
+        const binding = active.attempt.binding;
+        run.shared.probes.traceAction("bash_retired", binding);
+        const result = toolResults(run).create(binding.action_id, tool_record.Runner.bash.resultProfile(true)) catch |err| {
+            _ = failBash(run, slot, "Bash result allocation", err);
+            return err;
+        };
+        const code = active.execution.writeResult(bashScratch(run), run.shared.retention, result) catch |err| {
+            defer result.destroy();
+            _ = failBash(run, slot, "Bash outcome materialization", err);
+            return null;
+        };
+        const value = switch (result.finish()) {
+            .value => |value| value,
+            .failed => |failure| {
+                defer result.destroy();
+                _ = active.attempt.fence("Bash result finalization", failure.failure);
+                closeBashDelivery(run, slot);
+                return null;
+            },
+        };
+        self.* = .{ .slot = slot, .result = result, .instructions = .init(run.shared.allocator) };
+        return .{
+            .binding = binding,
+            .code = code,
+            .faults = run.shared.probes.storeFaults(.action_result),
+            .reached = reachedAgentsMd(run, &self.instructions, &active.execution.named),
+            .result = .{ .value = value, .evidence = bashResultEvidence(code) },
+        };
     }
-    closeBashDelivery(run, slot);
+
+    fn claim(self: *BashCompletion, run: *Run) bool {
+        if (run.slots.claimTerminalDelivery(self.slot.bash.attempt.token)) return true;
+        self.finish(run, error.DuplicateTerminalDelivery);
+        return false;
+    }
+
+    fn finish(self: *BashCompletion, run: *Run, settled: anyerror!store_module.ActionSettlement) void {
+        defer self.instructions.deinit();
+        defer self.result.destroy();
+        self.result.settleRetention(if (settled) |answer| answer.kept else |_| false);
+        run.shared.probes.traceAction("bash_result_returned", self.slot.bash.attempt.binding);
+        closeBashDelivery(run, self.slot);
+    }
+};
+
+noinline fn completeBash(run: *Run, slot: *ExecutionSlot) void {
+    var completion: BashCompletion = undefined;
+    var item = (completion.prepare(run, slot) catch return) orelse return;
+    if (item.reached != null) {
+        item.result.agents_md = completion.instructions.collect(run.shared.store, slot.bash.execution.session.slice()) catch &.{};
+    }
+    run.shared.probes.holdAt(.{ .action_result = item.binding });
+    if (comptime test_pause.enabled) reachAction(run, .action_result_ready, item.binding);
+    if (!completion.claim(run)) return;
+    const settled = run.shared.store.settleActionAttemptResult(item.binding, item.code, item.result, item.faults);
+    completion.finish(run, settled);
+    _ = settled catch |err| return run.storeFailure(bash_labels.result, err);
+    if (comptime test_pause.enabled) reachAction(run, .action_result_committed, item.binding);
 }
 
 fn reachedAgentsMd(run: *Run, instructions: *agents_md.Unshown, named: *const bash_paths.Named) ?*store_module.ReachedAgentsMd {
@@ -3657,28 +3681,8 @@ fn reachedAgentsMd(run: *Run, instructions: *agents_md.Unshown, named: *const ba
     return instructions.prepare(io, places, agents_md.bashLimits(io)) catch null;
 }
 
-const MaterializedBashResult = struct {
-    code: store_module.ActionResolutionCode,
-    value: @import("tool_result.zig").Value,
-};
-
-noinline fn materializeBashResult(run: *Run, slot: *ExecutionSlot, result: *@import("tool_result.zig").Result) ?MaterializedBashResult {
-    const code = slot.bash.execution.writeResult(bashScratch(run), run.shared.retention, result) catch |err| {
-        _ = failBash(run, slot, "Bash outcome materialization", err);
-        return null;
-    };
-    return switch (result.finish()) {
-        .value => |value| .{ .code = code, .value = value },
-        .failed => |failure| {
-            _ = slot.bash.attempt.settle(.{ .fence = .{ .phase = "Bash result finalization", .fault = failure.failure } });
-            closeBashDelivery(run, slot);
-            return null;
-        },
-    };
-}
-
 fn failBash(run: *Run, slot: *ExecutionSlot, phase: []const u8, err: anyerror) bool {
-    _ = slot.bash.attempt.settle(.{ .fence = .{ .phase = phase, .fault = .{ .capture = err } } });
+    _ = slot.bash.attempt.fence(phase, .{ .capture = err });
     if (slot.bash.delivery != .open) return false;
     closeBashDelivery(run, slot);
     return true;
@@ -3763,7 +3767,7 @@ fn settleActionFailure(run: *Run, slot: *ExecutionSlot, failure: BashBeforeLaunc
         } }) catch |err| run.storeFailure("Bash failure delivery", err);
         return;
     }
-    _ = slot.bash_preparing.attempt.settle(.{ .text = .{ .code = code, .text = result, .evidence = bashBeforeLaunch(failure) } });
+    _ = slot.bash_preparing.attempt.settleText(.{ .code = code, .text = result, .evidence = bashBeforeLaunch(failure) });
 }
 
 fn bashBeforeLaunch(failure: BashBeforeLaunch) @import("diagnostic.zig").Evidence {
@@ -4097,7 +4101,7 @@ fn advanceCredentialWork(run: *Run, reactor: *provider.Reactor, worker: *AuthWor
     var refreshing = run.slots.each(.model_refreshing);
     while (refreshing.next()) |slot| {
         const active = &slot.model_refreshing;
-        if (active.claim_saving) continue;
+        if (active.claim_ticket == null) continue;
         queue.offerRefresh(.{ .slot = slot, .active = active }, .{ .requested = active.requested, .cancelled = active.cancelled });
     }
     for (&listings.values, listing_slot.ListingSlot.all) |*work, kind| queue.offerListing(kind, work.auth);
@@ -4112,14 +4116,14 @@ fn advanceCredentialWork(run: *Run, reactor: *provider.Reactor, worker: *AuthWor
             claim.active.requested = true;
         },
         .request_refresh => |claim| {
-            if (claim.active.claim_ticket) |ticket| switch (parkedLaunch(run, ticket, "credential refresh claim", null)) {
+            switch (parkedLaunch(run, claim.active.claim_ticket.?, "credential refresh claim", null)) {
                 .wait => return false,
                 .discard => {
                     run.release(claim.slot);
                     return true;
                 },
                 .launch => {},
-            };
+            }
             if (!worker.admit(.{ .job = .{ .refresh = claim.active.refresh } })) return false;
             claim.active.requested = true;
         },
@@ -4184,7 +4188,11 @@ fn advanceRefresh(run: *Run, reactor: *provider.Reactor, claim: RefreshClaim) bo
                 .ready => unreachable,
             }),
         } };
-        settleFailure(run, active.owner.token, active.owner.binding, rejected, if (result == .refreshed and result.refreshed.changed) .refreshed else .ordinary);
+        settleFailure(run, active.owner.token, active.owner.binding, rejected, switch (result) {
+            .refreshed => |refreshed| if (refreshed.changed) .refreshed else .ordinary,
+            .failed => |failure| if (providers.leaseUnreachable(failure.err)) failureClass(run.settings.limits, .temporary, null, null) else .ordinary,
+            .ready => unreachable,
+        });
     }
     run.release(claim.slot);
     return true;
@@ -4220,39 +4228,21 @@ fn beginForcedRefresh(run: *Run, slot: *ExecutionSlot, answered: *const Answered
         claim.renewal = null;
         claim.dropped +|= 1;
     }
-    const queued = run.homes.len != 0;
-    if (queued) {
-        if (!store_module.validAuthClaim(claim)) return false;
-        run.homeOf(&owner.binding.session).unit.queueFailure(run.shared.allocator, .{ .refresh = .{
-            .binding = owner.binding,
-            .evidence = claim,
-            .failure = unclaimed,
-            .disposition = disposition,
-            .faults = run.shared.probes.storeFaults(.model_failure),
-        } }) catch |err| {
-            run.storeFailure("credential refresh claim", err);
-            return false;
-        };
-    } else {
-        const claimed = run.shared.store.claimModelAuthRefreshObserved(owner.binding, claim) catch |err| {
-            run.callUnsaved(&owner.binding.session, "credential refresh claim", err);
-            slot.provider.transfer.deinit();
-            retireAnsweredResponse(response);
-            run.release(slot);
-            return true;
-        };
-        if (!claimed) return false;
-    }
+    if (!store_module.validAuthClaim(claim)) return false;
+    run.homeOf(&owner.binding.session).unit.queueFailure(run.shared.allocator, .{ .refresh = .{
+        .binding = owner.binding,
+        .evidence = claim,
+        .failure = unclaimed,
+        .disposition = disposition,
+        .faults = run.shared.probes.storeFaults(.model_failure),
+    } }) catch |err| {
+        run.storeFailure("credential refresh claim", err);
+        return false;
+    };
     const name = if (slot.provider.transfer.routedTurn()) |key| key.provider else null;
     slot.provider.transfer.deinit();
     retireAnsweredResponse(response);
-    const ticket = if (queued) null else launchTicket(run, &owner.binding.session, "credential refresh claim", false) orelse {
-        run.release(slot);
-        return true;
-    };
     run.slots.moveSlot(run.shared.lifecycle, slot, .model_refreshing, .{
-        .claim_ticket = ticket,
-        .claim_saving = queued,
         .owner = .{ .token = owner.token, .binding = owner.binding, .watch = owner.watch },
         .name = name,
         .refresh = refresh,
@@ -4281,8 +4271,11 @@ fn advanceAuthentication(run: *Run, reactor: *provider.Reactor, claim: Authentic
         .launch => launchPreparedRequest(run, reactor, slot, owner, request, result.?.ready),
         .abandon, .settle_authentication_failure => {
             request.deinit(run.shared.io, run.scratch_budget.?);
-            if (decision == .settle_authentication_failure)
-                settleUnansweredFailure(run, owner.token, owner.binding, providers.leaseFailureCode(result.?.failed.err), result.?.failed.evidence, .ordinary);
+            if (decision == .settle_authentication_failure) {
+                const failed = result.?.failed;
+                const kind: execution.FailureKind = if (providers.leaseUnreachable(failed.err)) .temporary else .permanent;
+                settleUnansweredFailure(run, owner.token, owner.binding, providers.leaseFailureCode(failed.err), failed.evidence, failureClass(run.settings.limits, kind, null, null));
+            }
             run.release(slot);
         },
         else => unreachable,
@@ -4357,7 +4350,7 @@ fn launchPreparedRequest(
         .credential = headers.takeCredential(),
         .routing = .{ .turn_id = binding.turn_id, .owner = served.credential.routingOwner(lease) },
         .faults = run.shared.probes.transferFaults(),
-        .response_workspace_bytes = if (owner.purpose == .compaction) @sizeOf(PendingFailure) else 0,
+        .response_workspace_bytes = if (owner.purpose == .compaction) @sizeOf(HistoryFloor) else 0,
     }, &retained_response) catch |err| {
         request.deinit(run.shared.io, run.scratch_budget.?);
         if (retained_response) |retained| {
@@ -4403,7 +4396,7 @@ fn advanceDurableLaunches(run: *Run, reactor: ?*provider.Reactor) bool {
     if (comptime test_pause.enabled) moved = releaseHeldResults(run);
     var walk = run.slots.each(.launching);
     while (walk.next()) |slot| {
-        if (run.homes.len != 0 and !run.shared.store.bindTo(&slot.provider.owner.binding.session).available()) continue;
+        if (!run.shared.store.bindTo(&slot.provider.owner.binding.session).available()) continue;
         const ticket = slot.provider.awaiting_sync.?;
         switch (gatedLaunch(run, slot, parkedLaunch(run, ticket, "dispatch handoff", null))) {
             .wait => {},
@@ -4420,23 +4413,16 @@ fn advanceDurableLaunches(run: *Run, reactor: ?*provider.Reactor) bool {
 
 fn submitRequest(run: *Run, reactor: *provider.Reactor, slot: *ExecutionSlot, ticket: store_module.Ticket) !void {
     const lifecycle = run.shared.lifecycle;
-    const independent_home = run.homes.len != 0;
-    if (independent_home) try lifecycle.tryLaunch();
-    defer if (independent_home) lifecycle.endLaunch();
+    try lifecycle.tryLaunch();
+    defer lifecycle.endLaunch();
     const owner = &slot.provider.owner;
     try run.shared.store.withDispatchHandoff(owner.binding, owner.watch, ticket, .{ .run = run, .reactor = reactor, .slot = slot }, struct {
         fn handoff(context: anytype) !void {
-            if (context.run.homes.len != 0) return context.reactor.submit(&context.slot.provider.transfer, context, consume);
-            try context.run.shared.lifecycle.withEffectLaunch(context, launch);
+            try context.reactor.submit(&context.slot.provider.transfer, context, consume);
         }
 
         fn consume(context: anytype) !void {
             try context.run.slots.authorizeLaunch(context.slot, .now(context.run.shared.io, .awake));
-        }
-
-        fn launch(context: anytype) !void {
-            try consume(context);
-            context.reactor.launch(&context.slot.provider.transfer);
         }
     }.handoff);
 }
@@ -4646,16 +4632,10 @@ fn settleAnswered(
         .{ .correlated = .{ .code = code, .request_id = answered.request_id, .report = report } };
     const observed = record.withEvidence(evidence);
     if (plan.refresh_first and beginForcedRefresh(run, slot, &answered, report, active.rejection.refresh_once, answered_response, evidence, observed, disposition)) return .moved_on;
-    if (beginOverflowFailure(run, owner, observed, disposition, &answered_response.*.?)) |pending| {
-        if (!pending) return .retire;
-        const response = answered_response.*.?;
-        answered_response.* = null;
-        active.transfer.deinit();
-        run.slots.moveSlot(run.shared.lifecycle, slot, .model_failure_preparing, .{ .owner = owner, .response = response });
-        return .moved_on;
-    }
-    settleFailure(run, owner.token, owner.binding, observed, disposition);
-    return .retire;
+    active.transfer.deinit();
+    settleResponseFailure(run, slot, owner, observed, disposition, &answered_response.*.?);
+    answered_response.* = null;
+    return .moved_on;
 }
 
 fn unansweredReport(connection_name: ?[]const u8, words: []const u8) failure_report.Report {
@@ -4719,8 +4699,6 @@ noinline fn completeRejectedTransfer(run: *Run, workspace: *Workspace, slot: *Ex
     const owner = slot.provider.owner;
     const answered: AnsweredAttempt = .{ .owner = owner, .request_id = rejected.request_id };
     const response = &rejected.response;
-    var response_owned = true;
-    defer if (response_owned) response.deinit();
     const rejection = &workspace.interpretation.rejected;
     run.shared.probes.traceOperation("validation_failed", owner.binding);
     stderr.print("rui: provider output rejected for operation {d}: {s}\n", .{ owner.binding.operation_id, @errorName(rejection.reason) });
@@ -4730,16 +4708,7 @@ noinline fn completeRejectedTransfer(run: *Run, workspace: *Workspace, slot: *Ex
     const disposition = failureClass(run.settings.limits, rejection.kind, null, null);
     const cause = if (workspace.provider_failure.refusal) |refusal| provider_facts.refusalCause(refusal) else output_decode.failureCause(rejection.reason);
     const record = answered.rejection(rejection.code, diagnostic, workspace.provider_failure.report).withEvidence(answered.outputEvidence(cause, http_status, capture));
-    if (beginOverflowFailure(run, owner, record, disposition, response)) |pending| {
-        if (pending) {
-            response_owned = false;
-            run.slots.moveSlot(run.shared.lifecycle, slot, .model_failure_preparing, .{ .owner = owner, .response = response.* });
-            return;
-        }
-    } else settleFailure(run, owner.token, owner.binding, record, disposition);
-    response.deinit();
-    response_owned = false;
-    run.release(slot);
+    settleResponseFailure(run, slot, owner, record, disposition, response);
 }
 
 const Interpreted = union(enum) {
@@ -5040,8 +5009,9 @@ noinline fn rejectContradictoryOutput(
     const rejection: output_decode.Rejection = .{ .stage = .response, .byte_offset = rejected.length };
     var detail: [512]u8 = undefined;
     const diagnostic = rejection.format(err, &detail);
-    const capture = retainFailedResponse(run, rejected, answered.retention("contradictory_provider_output", diagnostic, http_status));
-    saveImmediateFailure(run, answered.owner.binding, answered.rejection("contradictory_provider_output", diagnostic, .empty).withEvidence(answered.outputEvidence(.{ .provider = .malformed_output }, http_status, capture)), .ordinary);
+    const failure = @import("output_rejection.zig").failure(.contradictory_provider_output);
+    const capture = retainFailedResponse(run, rejected, answered.retention(failure.code, diagnostic, http_status));
+    saveImmediateFailure(run, answered.owner.binding, answered.rejection(failure.code, diagnostic, .empty).withEvidence(answered.outputEvidence(failure.cause, http_status, capture)), .ordinary);
 }
 
 fn advanceRetainedCleanup(
@@ -5239,83 +5209,53 @@ fn settleFailure(
     saveImmediateFailure(run, binding, failure, disposition);
 }
 
-const FailureSave = enum { finished, prepare_floor };
+fn settleResponseFailure(
+    run: *Run,
+    slot: *ExecutionSlot,
+    owner: AttemptOwner,
+    failure: store_module.ModelFailure,
+    disposition: store_module.ModelFailureClass,
+    response: *provider.SealedResponse,
+) void {
+    if (run.slots.claimTerminalDelivery(owner.token)) {
+        const floor = if (owner.purpose == .compaction and disposition == .context_overflow) response.state(HistoryFloor) else null;
+        const queued = saveFailure(run, owner.binding, failure, disposition, floor);
+        if (queued and floor != null) {
+            run.slots.moveSlot(run.shared.lifecycle, slot, .model_failure_preparing, .{ .owner = owner, .response = response.* });
+            return;
+        }
+    }
+    response.deinit();
+    run.release(slot);
+}
+
+fn saveImmediateFailure(run: *Run, binding: store_module.AttemptBinding, failure: store_module.ModelFailure, disposition: store_module.ModelFailureClass) void {
+    _ = saveFailure(run, binding, failure, disposition, null);
+}
 
 fn saveFailure(
     run: *Run,
     binding: store_module.AttemptBinding,
     failure: store_module.ModelFailure,
     disposition: store_module.ModelFailureClass,
-    floor: ?*const store_module.HistoryFloorPreparation,
-) FailureSave {
-    const settled = run.shared.store.settleModelAttemptFailurePrepared(
-        binding,
-        failure,
-        disposition,
-        run.shared.probes.storeFaults(.model_failure),
-        if (floor) |f| f.completedFloor() else null,
-    ) catch |err| {
-        run.callUnsaved(&binding.session, "model failure save", err);
-        return .finished;
+    floor: ?*HistoryFloor,
+) bool {
+    const faults = run.shared.probes.storeFaults(.model_failure);
+    if (run.homes.len == 0) {
+        run.shared.store.settleModelAttemptFailure(binding, failure, disposition, faults) catch |err| run.callUnsaved(&binding.session, "model failure save", err);
+        return false;
+    }
+    const unit = &run.homeOf(&binding.session).unit;
+    unit.queueFailure(run.shared.allocator, .{ .model = .{
+        .binding = binding,
+        .failure = failure,
+        .disposition = disposition,
+        .faults = faults,
+        .floor = floor,
+    } }) catch |err| {
+        run.storeFailure("model failure delivery", err);
+        return false;
     };
-    if (!settled) return .prepare_floor;
-    return .finished;
-}
-
-fn saveImmediateFailure(run: *Run, binding: store_module.AttemptBinding, failure: store_module.ModelFailure, disposition: store_module.ModelFailureClass) void {
-    if (run.homes.len != 0) {
-        const unit = &run.homeOf(&binding.session).unit;
-        unit.queueFailure(run.shared.allocator, .{ .model = .{
-            .binding = binding,
-            .failure = failure,
-            .disposition = disposition,
-            .faults = run.shared.probes.storeFaults(.model_failure),
-        } }) catch |err| run.storeFailure("model failure delivery", err);
-        return;
-    }
-    if (saveFailure(run, binding, failure, disposition, null) == .prepare_floor)
-        run.shared.lifecycle.fenceDispatch("model failure preparation", error.MissingOverflowPreparation);
-}
-
-fn beginOverflowFailure(
-    run: *Run,
-    owner: AttemptOwner,
-    failure: store_module.ModelFailure,
-    disposition: store_module.ModelFailureClass,
-    response: *provider.SealedResponse,
-) ?bool {
-    if (run.homes.len != 0 or owner.purpose != .compaction or disposition != .context_overflow) return null;
-    if (!run.slots.claimTerminalDelivery(owner.token)) return false;
-    if (saveFailure(run, owner.binding, failure, disposition, null) == .finished) return false;
-    response.state(PendingFailure).init(owner.binding.operation_id, failure);
-    return true;
-}
-
-fn advancePendingFailure(run: *Run) bool {
-    const slot = run.slots.nextFailure() orelse return false;
-    const active = &slot.model_failure_preparing;
-    const owner = active.owner;
-    const pending = active.response.state(PendingFailure);
-    if (!run.shared.lifecycle.launchAllowed()) {
-        active.deinit();
-        run.release(slot);
-        return true;
-    }
-    if (!pending.floor.ready) {
-        _ = run.shared.store.advanceHistoryFloorFor(&owner.binding.session, &pending.floor) catch |err| {
-            run.callUnsaved(&owner.binding.session, "overflow floor preparation", err);
-            active.deinit();
-            run.release(slot);
-        };
-        return true;
-    }
-    if (saveFailure(run, owner.binding, pending.value(), .context_overflow, &pending.floor) == .finished) {
-        active.deinit();
-        run.release(slot);
-    } else {
-        pending.floor.deinit();
-        pending.floor.init(owner.binding.operation_id);
-    }
     return true;
 }
 
@@ -5482,118 +5422,112 @@ test "definite signed-out listing and usage authentication drops only that conne
     }
 }
 
-fn expectSavedEvidence(storage: *store_module.Store, session: []const u8, binding: store_module.AttemptBinding, expected: ?diagnostics.Evidence) !void {
+fn savedModelDiagnostic(storage: *store_module.Store, session: []const u8, binding: store_module.AttemptBinding) !?@import("diagnostic_read.zig").Row {
     const api = @import("diagnostic_read.zig");
     var request: api.Request = .{ .selector = .{ .one = .{ .model = .{ .operation = binding.operation_id, .attempt = binding.attempt_ordinal } } } };
     try request.session.set(session);
     var page: api.Page = undefined;
     try storage.readDiagnostics(&request, &page);
-    if (expected) |value| {
-        try std.testing.expectEqual(1, page.count);
-        try std.testing.expect(page.rows[0].settled);
-        try std.testing.expectEqualDeep(value, page.rows[0].evidence.?);
-    } else try std.testing.expectEqual(0, page.count);
+    if (page.count == 0) return null;
+    try std.testing.expectEqual(1, page.count);
+    return page.rows[0];
 }
 
-test "definite signed-out model authentication and refresh clear usage even after cancellation" {
+fn expectSavedEvidence(storage: *store_module.Store, session: []const u8, binding: store_module.AttemptBinding, expected: ?diagnostics.Evidence) !void {
+    const row = try savedModelDiagnostic(storage, session, binding);
+    if (expected) |value| {
+        try std.testing.expect(row != null and row.?.settled);
+        try std.testing.expectEqualDeep(value, row.?.evidence.?);
+    } else try std.testing.expect(row == null);
+}
+
+test "definite signed-out model authentication clears usage even after cancellation" {
     const io = std.testing.io;
     const names = [_]connection.Name{ connection.Name.parse("work").?, connection.Name.parse("home").? };
-    for ([_]bool{ false, true }) |refreshing| {
-        for ([_]bool{ false, true }) |cancelled| {
-            for ([_]anyerror{ error.AccessDenied, error.SignedOut }) |err| {
-                var tmp = std.testing.tmpDir(.{});
-                defer tmp.cleanup();
-                var storage: store_module.Store = undefined;
-                try store_module.testingStoreWith(&.{ .engine = .sqlite }, &storage, &tmp, io, .{});
-                defer storage.close() catch unreachable;
-                const session = try store_module.testing.configureTestSession(&storage, "signed-out-config");
-                try store_module.testingSubmitMessage(&storage, &tmp, "signed-out-message", "signed-out-message", session.slice(), "hello");
-                var admitted = (try storage.admitNextModelAttempt(.{})).?;
-                var host: Fixture = .{ .io = io, .allocator = std.testing.allocator, .lease = undefined, .store = &storage };
-                var parts: TestParts = undefined;
-                parts.attach(&host, undefined);
-                var records: [1]execution.CustodyRecord = @splat(.{});
-                var execution_state: execution_owner.Execution = undefined;
-                execution_state.init(&records, null, &parts.lifecycle, &host.scratch_used, null);
-                const phase: diagnostics.Fact = .{ .cause = .{ .credential = if (err == error.SignedOut) .login_required else .read }, .effect = .excluded };
-                const observation: diagnostics.Evidence = if (refreshing) .{ .renewal = phase } else .{ .primary = phase, .capture = .inapplicable };
-                var worker: AuthWorker = .{ .io = io };
-                auth.testing.stage(&worker, .{ .failed = .{ .err = err, .evidence = observation } });
-                var run: Run = .{
-                    .shared = testing_parts.sharedOf(&host),
-                    .settings = testing_parts.settingsOf(&host),
-                    .execution = &execution_state,
-                    .slots = .{ .pool = &execution_state.custody },
-                    .auth_worker = &worker,
-                    .scratch_budget = .{ .used = &host.scratch_used, .limit = 1 },
-                };
-                run.credentials = .{ .allocator = std.testing.allocator, .io = io };
-                defer run.credentials.deinit();
-                var states: turn_states_module.PerConnection = undefined;
-                try states.init(&names, &host.usage, 1);
-                defer states.deinit();
-                var reactor: provider.Reactor = undefined;
-                try reactor.initForTesting(std.testing.allocator, io, .{
-                    .endpoints = .{},
-                    .capacity = 1,
-                    .inactivity_seconds = 1,
-                    .observation = .{ .turn_state = states.sink() },
-                    .scratch_path = "/unused",
-                    .budget = run.scratch_budget.?,
-                    .credentials = &run.credentials,
-                });
-                defer reactor.deinit();
-                const epoch = reactor.bindOwner(names[0], @splat(1));
-                const sibling = reactor.bindOwner(names[1], @splat(1));
-                var scratch: [usage_fetch.parse_scratch_bytes]u8 = undefined;
-                const body = "{\"rate_limit\":{\"primary_window\":{\"used_percent\":25,\"limit_window_seconds\":18000}}}";
-                recordUsage(&run, names[0], epoch, .of("ada@example.com"), body, &scratch);
-                recordUsage(&run, names[1], sibling, .of("bob@example.com"), body, &scratch);
-                const before = host.usage.fact(names[0]);
-                const sibling_before = host.usage.fact(names[1]);
-                const token = execution_state.custody.reserve().?;
-                const binding = try execution_state.custody.attach(token, &admitted.permit);
-                var entries: [1]Slots.Entry = undefined;
-                run.slots.table = Slots.testSlots(&entries, &.{if (refreshing) .{ .model_refreshing = .{
-                    .owner = .{ .token = token, .binding = binding },
-                    .refresh = .{ .source = .{ .path = "/unused", .wire = .codex_device, .refresh = .synthetic }, .generation = 1 },
-                    .evidence = .{ .primary = provider_facts.answered(401), .capture = .empty },
-                    .request_id = .{},
-                    .name = names[0],
-                    .requested = true,
-                    .cancelled = cancelled,
-                } } else .{ .model_authenticating = .{
-                    .owner = .{ .token = token, .binding = binding },
-                    .requested = true,
-                    .cancelled = cancelled,
-                } }});
-                var request: provider.PreparedRequest = undefined;
-                if (!refreshing) request = .{
-                    .file = try tmp.dir.createFile(io, "request", .{ .read = true }),
-                    .length = 0,
-                    .charged = 0,
-                    .structured_output = false,
-                    .provider = names[0],
-                    .codec = .@"openai-responses/1",
-                    .headers = .{ .count = 0 },
-                };
-                var listings: listing_slot.ListingArray(ListingWork) = .initFill(.{ .fetch = undefined, .credential = null, .response = null });
-                try std.testing.expect(advanceCredentialWork(&run, &reactor, &worker, .{ .fixed = &request }, &listings));
-                const expected: ConnectionUsage.Fact = if (err == error.SignedOut) .{} else before;
-                try std.testing.expectEqualDeep(expected, host.usage.fact(names[0]));
-                recordUsage(&run, names[0], epoch, .of("ada@example.com"), body, &scratch);
-                if (err == error.SignedOut) try std.testing.expectEqualDeep(expected, host.usage.fact(names[0]));
-                try std.testing.expectEqualDeep(sibling_before, host.usage.fact(names[1]));
-                try execution_state.custody.checkFree(token);
-                try std.testing.expect(host.lifecycle.launchAllowed());
-                try expectSavedEvidence(&storage, session.slice(), binding, if (cancelled) null else if (refreshing)
-                    .{ .primary = provider_facts.answered(401), .capture = .empty, .renewal = phase }
-                else
-                    .{ .primary = phase, .capture = .inapplicable });
-                if (!cancelled) {
-                    const code = if (err == error.SignedOut) "provider_sign_in_required" else "provider_authentication_backend_failed";
-                    try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND resolution_code=?2", .{ binding.operation_id, code }));
-                }
+    for ([_]bool{ false, true }) |cancelled| {
+        for ([_]anyerror{ error.AccessDenied, error.SignedOut, error.RefreshUnreachable }) |err| {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: store_module.Store = undefined;
+            try store_module.testingStoreWith(&.{ .engine = .sqlite }, &storage, &tmp, io, .{});
+            defer storage.close() catch unreachable;
+            const session = try store_module.testing.configureTestSession(&storage, "signed-out-config");
+            try store_module.testingSubmitMessage(&storage, &tmp, "signed-out-message", "signed-out-message", session.slice(), "hello");
+            var admitted = (try storage.admitNextModelAttempt(.{})).?;
+            var host: Fixture = .{ .io = io, .allocator = std.testing.allocator, .lease = undefined, .store = &storage };
+            var parts: TestParts = undefined;
+            parts.attach(&host, undefined);
+            var records: [1]execution.CustodyRecord = @splat(.{});
+            var execution_state: execution_owner.Execution = undefined;
+            execution_state.init(&records, null, &parts.lifecycle, &host.scratch_used, null);
+            const phase: diagnostics.Fact = .{ .cause = .{ .credential = if (err == error.SignedOut) .login_required else .read }, .effect = .excluded };
+            const observation: diagnostics.Evidence = .{ .primary = phase, .capture = .inapplicable };
+            var worker: AuthWorker = .{ .io = io };
+            auth.testing.stage(&worker, .{ .failed = .{ .err = err, .evidence = observation } });
+            var run: Run = .{
+                .shared = testing_parts.sharedOf(&host),
+                .settings = testing_parts.settingsOf(&host),
+                .execution = &execution_state,
+                .slots = .{ .pool = &execution_state.custody },
+                .auth_worker = &worker,
+                .scratch_budget = .{ .used = &host.scratch_used, .limit = 1 },
+            };
+            run.credentials = .{ .allocator = std.testing.allocator, .io = io };
+            defer run.credentials.deinit();
+            var states: turn_states_module.PerConnection = undefined;
+            try states.init(&names, &host.usage, 1);
+            defer states.deinit();
+            var reactor: provider.Reactor = undefined;
+            try reactor.initForTesting(std.testing.allocator, io, .{
+                .endpoints = .{},
+                .capacity = 1,
+                .inactivity_seconds = 1,
+                .observation = .{ .turn_state = states.sink() },
+                .scratch_path = "/unused",
+                .budget = run.scratch_budget.?,
+                .credentials = &run.credentials,
+            });
+            defer reactor.deinit();
+            const epoch = reactor.bindOwner(names[0], @splat(1));
+            const sibling = reactor.bindOwner(names[1], @splat(1));
+            var scratch: [usage_fetch.parse_scratch_bytes]u8 = undefined;
+            const body = "{\"rate_limit\":{\"primary_window\":{\"used_percent\":25,\"limit_window_seconds\":18000}}}";
+            recordUsage(&run, names[0], epoch, .of("ada@example.com"), body, &scratch);
+            recordUsage(&run, names[1], sibling, .of("bob@example.com"), body, &scratch);
+            const before = host.usage.fact(names[0]);
+            const sibling_before = host.usage.fact(names[1]);
+            const token = execution_state.custody.reserve().?;
+            const binding = try execution_state.custody.attach(token, &admitted.permit);
+            var entries: [1]Slots.Entry = undefined;
+            run.slots.table = Slots.testSlots(&entries, &.{.{ .model_authenticating = .{
+                .owner = .{ .token = token, .binding = binding },
+                .requested = true,
+                .cancelled = cancelled,
+            } }});
+            var request: provider.PreparedRequest = .{
+                .file = try tmp.dir.createFile(io, "request", .{ .read = true }),
+                .length = 0,
+                .charged = 0,
+                .structured_output = false,
+                .provider = names[0],
+                .codec = .@"openai-responses/1",
+                .headers = .{ .count = 0 },
+            };
+            var listings: listing_slot.ListingArray(ListingWork) = .initFill(.{ .fetch = undefined, .credential = null, .response = null });
+            try std.testing.expect(advanceCredentialWork(&run, &reactor, &worker, .{ .fixed = &request }, &listings));
+            const expected: ConnectionUsage.Fact = if (err == error.SignedOut) .{} else before;
+            try std.testing.expectEqualDeep(expected, host.usage.fact(names[0]));
+            recordUsage(&run, names[0], epoch, .of("ada@example.com"), body, &scratch);
+            if (err == error.SignedOut) try std.testing.expectEqualDeep(expected, host.usage.fact(names[0]));
+            try std.testing.expectEqualDeep(sibling_before, host.usage.fact(names[1]));
+            try execution_state.custody.checkFree(token);
+            try std.testing.expect(host.lifecycle.launchAllowed());
+            try expectSavedEvidence(&storage, session.slice(), binding, if (cancelled) null else observation);
+            if (!cancelled and err == error.RefreshUnreachable) {
+                try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND resolution_code IS NULL AND retry_due_at_ms IS NOT NULL AND last_failure_code='provider_transport_failure'", .{binding.operation_id}));
+            } else if (!cancelled) {
+                const code = if (err == error.SignedOut) "provider_sign_in_required" else "provider_authentication_backend_failed";
+                try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND resolution_code=?2", .{ binding.operation_id, code }));
             }
         }
     }
@@ -5739,7 +5673,7 @@ test "a leased model list waits behind every model slot, and its lease always go
     try std.testing.expect(host.model_lists.live.get(chatgpt).? == .catalog_fallback);
 }
 
-test "credential work frees a cancelled claim once the worker is idle and routes each refresh claim by its request" {
+test "credential work frees a cancelled claim once the worker is idle" {
     const io = std.Io.Threaded.global_single_threaded.io();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -5761,11 +5695,10 @@ test "credential work frees a cancelled claim once the worker is idle and routes
     var slot_entries: [1]Slots.Entry = undefined;
     run.slots.table = Slots.testSlots(&slot_entries, &.{});
     const slot = run.slots.at(0);
-    var permits: [3]store_module.DispatchPermit = @splat(.{ .binding = .{ .session = "abcdef".*, .turn_id = 7, .operation_id = 19, .attempt_ordinal = 3 } });
-    const refresh: providers.Credential.Refresh = .{ .source = .{ .path = "/credential", .wire = .codex_device, .refresh = .synthetic }, .generation = 5 };
+    var permit: store_module.DispatchPermit = .{ .binding = .{ .session = "abcdef".*, .turn_id = 7, .operation_id = 19, .attempt_ordinal = 3 } };
 
     const token = execution_state.custody.reserve().?;
-    const binding = try execution_state.custody.attach(token, &permits[0]);
+    const binding = try execution_state.custody.attach(token, &permit);
     const output = try tmp.dir.createFile(io, "request", .{});
     try output.writeStreamingAll(io, "body");
     output.close(io);
@@ -5791,25 +5724,6 @@ test "credential work frees a cancelled claim once the worker is idle and routes
     try std.testing.expect(advanceCredentialWork(&run, &reactor, &worker, .{ .fixed = &request }, &listings));
     try std.testing.expect(slot.* == .free and auth.testing.idle(&worker));
     try std.testing.expectEqual(@as(u64, 0), host.scratch_used.load(.acquire));
-    try std.testing.expectEqual(@as(usize, 0), execution_state.custody.occupied());
-
-    const refreshing = execution_state.custody.reserve().?;
-    const refreshing_binding = try execution_state.custody.attach(refreshing, &permits[1]);
-    run.slots.table.set(slot, .{ .model_refreshing = .{ .owner = .{ .token = refreshing, .binding = refreshing_binding }, .refresh = refresh, .request_id = .{} } });
-    try std.testing.expect(advanceCredentialWork(&run, &reactor, &worker, .{ .fixed = &request }, &listings));
-    try std.testing.expect(slot.model_refreshing.requested);
-    try std.testing.expectEqualDeep(refresh, auth.testing.requested(&worker).refresh);
-    slot.model_refreshing.cancelled = true;
-    auth.testing.stage(&worker, .{ .refreshed = .{ .changed = true } });
-    try std.testing.expect(advanceCredentialWork(&run, &reactor, &worker, .{ .fixed = &request }, &listings));
-    try std.testing.expect(slot.* == .free and auth.testing.idle(&worker));
-    try std.testing.expectEqual(@as(usize, 0), execution_state.custody.occupied());
-
-    const abandoned = execution_state.custody.reserve().?;
-    const abandoned_binding = try execution_state.custody.attach(abandoned, &permits[2]);
-    run.slots.table.set(slot, .{ .model_refreshing = .{ .owner = .{ .token = abandoned, .binding = abandoned_binding }, .refresh = refresh, .request_id = .{}, .cancelled = true } });
-    try std.testing.expect(advanceCredentialWork(&run, &reactor, &worker, .{ .fixed = &request }, &listings));
-    try std.testing.expect(slot.* == .free and auth.testing.idle(&worker));
     try std.testing.expectEqual(@as(usize, 0), execution_state.custody.occupied());
 }
 
@@ -6137,7 +6051,51 @@ test "HTTP error capture retires before execution custody" {
 }
 
 test "forced refresh captures retire before custody publication across Store claims" {
-    const Case = enum { superseded, replaced, unreadable_store, declined, changed, unchanged, accepted, issuer_unavailable };
+    try exerciseForcedRefresh(.sqlite);
+}
+
+test "forced refresh captures retire before custody publication across MySQL Store claims" {
+    try exerciseForcedRefresh(.mysql);
+}
+
+fn exerciseForcedRefresh(engine: store_module.testing.Engine) !void {
+    const Case = struct {
+        kind: enum { superseded, replaced, unreadable_store, shutdown, abandoned, declined, changed, unchanged, signed_out, issuer_unavailable, issuer_unreachable, access_denied },
+        cancelled: bool = false,
+        empty: bool = false,
+
+        fn workerReply(self: @This()) ?@FieldType(AuthWorker, "state") {
+            const read: diagnostics.Fact = .{ .cause = .{ .credential = .read }, .effect = .excluded };
+            return switch (self.kind) {
+                .superseded, .replaced, .unreadable_store, .shutdown, .abandoned, .declined => null,
+                .changed, .unchanged => .{ .refreshed = .{ .changed = self.kind == .changed } },
+                .signed_out => .{ .failed = .{ .err = error.SignedOut, .evidence = .{ .renewal = .{ .cause = .{ .credential = .login_required }, .effect = .excluded } } } },
+                .access_denied => .{ .failed = .{ .err = error.AccessDenied, .evidence = .{ .renewal = read } } },
+                .issuer_unavailable => .{ .failed = .{ .err = error.RefreshRejected, .evidence = .{ .renewal = provider_facts.answered(503) } } },
+                .issuer_unreachable => .{ .failed = .{ .err = error.RefreshUnreachable, .evidence = .{ .renewal = if (self.empty) read else .{ .cause = .{ .transport = .connection }, .effect = .excluded } } } },
+            };
+        }
+    };
+    const cases = [_]Case{
+        .{ .kind = .superseded },
+        .{ .kind = .replaced },
+        .{ .kind = .unreadable_store },
+        .{ .kind = .shutdown },
+        .{ .kind = .abandoned },
+        .{ .kind = .declined },
+        .{ .kind = .changed },
+        .{ .kind = .changed, .cancelled = true },
+        .{ .kind = .unchanged },
+        .{ .kind = .signed_out },
+        .{ .kind = .issuer_unavailable },
+        .{ .kind = .issuer_unreachable },
+        .{ .kind = .signed_out, .empty = true },
+        .{ .kind = .access_denied, .empty = true },
+        .{ .kind = .issuer_unreachable, .empty = true },
+        .{ .kind = .signed_out, .empty = true, .cancelled = true },
+        .{ .kind = .access_denied, .empty = true, .cancelled = true },
+        .{ .kind = .issuer_unreachable, .empty = true, .cancelled = true },
+    };
     const Scene = struct {
         tmp: std.testing.TmpDir,
         storage: store_module.Store,
@@ -6147,13 +6105,10 @@ test "forced refresh captures retire before custody publication across Store cla
         host_parts: TestParts,
         execution: execution_owner.Execution,
         run: Run,
-        slot_entries: [1]Slots.Entry,
         reactor: provider.Reactor,
         workspace: Workspace,
-        links: [store_module.compiled_lanes]LaneLink,
     };
     const Boundary = struct {
-        var slot: *ExecutionSlot = undefined;
         var custody: *execution.CustodyPool = undefined;
         var token: execution.CustodyToken = undefined;
         var binding: store_module.AttemptBinding = undefined;
@@ -6162,7 +6117,6 @@ test "forced refresh captures retire before custody publication across Store cla
         var response_charge: u64 = 0;
         var closes: usize = 0;
         var observing: bool = false;
-        var retirement_observed: bool = false;
 
         fn close(userdata: ?*anyopaque, files: []const std.Io.File) void {
             if (observing) {
@@ -6175,38 +6129,103 @@ test "forced refresh captures retire before custody publication across Store cla
             }
             std.testing.io.vtable.fileClose(userdata, files);
         }
+    };
+    const RefreshSchedule = struct {
+        case: Case,
+        admitted: store_module.AttemptAdmission,
+        refresh: providers.Credential.Refresh,
+        deadline: u64,
+        requested: bool = false,
+        stop: store_module.testing.LaneStop = .{},
 
-        fn now(userdata: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
-            if (observing and slot.* == .free) {
-                std.debug.assert(closes == 1);
-                std.debug.assert(std.c.fcntl(response_fd, std.c.F.GETFD) < 0);
-                std.debug.assert(used.load(.acquire) == 17);
-                custody.checkFree(token) catch unreachable;
-                retirement_observed = true;
+        pub fn beforeSweep(self: *@This(), native: *NativeTurn, homes: []Home) !?[]Home {
+            if (native.nowNs() >= self.deadline) return error.HostScheduleTimeout;
+            const run = native.run;
+            const slot = run.slots.at(0);
+            const worker = run.auth_worker.?;
+            const binding = self.admitted.permit.binding;
+            const active = homes[homes.len - 1 ..];
+            const home = &active[0];
+            const lane = home.link.unit.lane;
+            if (slot.* == .provider) {
+                try std.testing.expect(try lane.beginAdmission(1));
+                lane.selectSession(binding.session);
+                lane.endAdmission();
+                lane.authorize(store_module.Store.watchedFrom(lane, self.admitted).?);
+                home.link.ready.append(&slot.provider.completed.node);
+                try std.testing.expect(try home.startClass(native, .completion));
+                try std.testing.expectEqual(1, Boundary.closes);
+                try std.testing.expect(std.c.fcntl(Boundary.response_fd, std.c.F.GETFD) < 0);
+                try std.testing.expectEqual(17, Boundary.used.load(.acquire));
+                try std.testing.expect(slot.* == .model_refreshing and slot.model_refreshing.claim_ticket == null);
+                try std.testing.expect(run.awaitingFailure(.{ .model = binding }));
+                try std.testing.expect(!advanceCredentialWork(run, native.reactor.?, worker, .{ .lanes = native.workspace }, &native.workspace.listings));
+                try std.testing.expect(auth.testing.idle(worker));
+                try run.execution.custody.checkAttached(Boundary.token, .{ .model = binding });
+                if (self.case.kind == .shutdown) {
+                    _ = run.shared.lifecycle.advance(.ending);
+                    return null;
+                }
+                if (self.case.kind == .abandoned) {
+                    auth.testing.stage(worker, .in_use);
+                    try self.stop.enqueue(lane, &binding.session);
+                }
             }
-            return std.testing.io.vtable.now(userdata, clock);
+            if (slot.* == .free) {
+                try std.testing.expect(!lane.authorized(binding));
+                try std.testing.expect(!run.awaitingFailure(.{ .model = binding }));
+                return null;
+            }
+            if (auth.testing.idle(worker)) return active;
+            if (self.case.kind == .abandoned) {
+                try std.testing.expect(!slot.model_refreshing.requested);
+                if (slot.model_refreshing.cancelled) {
+                    try std.testing.expect(!lane.authorized(binding));
+                    try run.execution.custody.checkAttached(Boundary.token, .{ .model = binding });
+                    auth.testing.stage(worker, .idle);
+                }
+                return active;
+            }
+            if (self.case.cancelled and self.requested) {
+                if (!slot.model_refreshing.cancelled) return active;
+                try std.testing.expect(!lane.authorized(binding));
+                try run.execution.custody.checkAttached(Boundary.token, .{ .model = binding });
+            } else {
+                try std.testing.expect(!self.requested);
+                self.requested = true;
+                try std.testing.expectEqualDeep(self.refresh, auth.testing.requested(worker).refresh);
+                try std.testing.expect(lane.authorized(binding));
+                try std.testing.expect(run.shared.store.durable(slot.model_refreshing.claim_ticket.?));
+                try std.testing.expectEqualDeep(provider_facts.answered(401), slot.model_refreshing.evidence.primary);
+                try run.execution.custody.checkAttached(Boundary.token, .{ .model = binding });
+                try std.testing.expectEqual(1, run.execution.custody.occupied());
+                try std.testing.expectEqual(1, try store_module.testing.queryU64(run.shared.store, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND auth_refresh_claimed=1 AND last_failure_code IS NULL AND resolution_code IS NULL", .{binding.operation_id}));
+                if (self.case.cancelled) {
+                    try self.stop.enqueue(lane, &binding.session);
+                    return active;
+                }
+            }
+            native.workspace.provider_failure.report = .ofMessage("later failure");
+            auth.testing.stage(worker, self.case.workerReply() orelse return error.UnexpectedRefreshRequest);
+            return active;
         }
     };
     var vtable = std.testing.io.vtable.*;
     vtable.fileClose = Boundary.close;
-    vtable.now = Boundary.now;
     const io: std.Io = .{ .userdata = std.testing.io.userdata, .vtable = &vtable };
-    const Dispatch = enum { direct, sqlite_lane, mysql_lanes };
-    for (std.enums.values(Dispatch)) |dispatch| for (std.enums.values(Case)) |kind| {
-        const lanes = dispatch != .direct;
-        if (lanes and kind == .unreadable_store) continue;
-        if (dispatch == .mysql_lanes and store_module.compiled_lanes < 2) continue;
-        errdefer std.debug.print("failed refresh case {s} {s}\n", .{ @tagName(kind), @tagName(dispatch) });
-        const claimed = kind == .changed or kind == .unchanged or kind == .accepted or kind == .issuer_unavailable;
+    for (cases) |case| {
+        const kind = case.kind;
+        const reply = case.workerReply();
         const mapped = try pages.Mapped(Scene).map();
         defer mapped.unmap();
         const fixture = mapped.value;
         fixture.tmp = std.testing.tmpDir(.{});
         defer fixture.tmp.cleanup();
-        if (dispatch == .mysql_lanes) {
-            store_module.testing.openLiveMysqlLanes(&fixture.storage, &fixture.tmp) catch |err| return if (err != error.SkipZigTest) err;
+        if (engine == .mysql) {
+            try store_module.testing.openLiveMysqlLanes(&fixture.storage, &fixture.tmp);
         } else try store_module.testingStoreWith(&.{ .engine = .sqlite }, &fixture.storage, &fixture.tmp, std.testing.io, .{});
         defer fixture.storage.close() catch unreachable;
+        errdefer std.debug.print("failed refresh case {any} {s}\n", .{ case, @tagName(engine) });
         const root = fixture.root[0..try fixture.tmp.dir.realPath(std.testing.io, &fixture.root)];
         const lane_count: u8 = @intCast(fixture.storage.lanes().len);
         const home = lane_count - 1;
@@ -6221,28 +6240,42 @@ test "forced refresh captures retire before custody publication across Store cla
             .store = &fixture.storage,
         };
         fixture.host_parts.attach(&fixture.host, undefined);
-        fixture.execution.init(&fixture.records, null, &fixture.host_parts.lifecycle, &fixture.host.scratch_used, null);
-        fixture.run = .{ .shared = testing_parts.sharedOf(&fixture.host), .settings = testing_parts.settingsOf(&fixture.host), .execution = &fixture.execution, .slots = .{ .pool = &fixture.execution.custody } };
-        fixture.host_parts.probes.hooks = .{ .phase_trace = true };
-        fixture.host.scratch_used.store(17, .release);
         const budget = ScratchBudget{ .used = &fixture.host.scratch_used, .limit = 4 * 1024 * 1024 };
-        const token = fixture.execution.custody.reserve().?;
-        const binding = try fixture.execution.custody.attach(token, &admitted.permit);
-        fixture.run.slots.table = Slots.testSlots(&fixture.slot_entries, &.{.{ .provider = .{
+        var retention = output_retention.Queue.initialize(io, root, budget, &.{});
+        fixture.host.retention = &retention;
+        fixture.run = testing_parts.startRun(&fixture.host, &fixture.execution, &fixture.records);
+        fixture.run.lane_count = lane_count;
+        fixture.run.scratch_budget = budget;
+        fixture.host.lifecycle.dispatch_wake = try DispatchWake.init();
+        defer fixture.host.lifecycle.dispatch_wake.deinit();
+        fixture.workspace.lane_files = @splat(.{});
+        defer fixture.workspace.closeLanes(io);
+        fixture.workspace.listings = .initFill(.{ .fetch = undefined, .credential = null, .response = null });
+        fixture.workspace.auth_worker = .{ .io = io };
+        fixture.run.auth_worker = &fixture.workspace.auth_worker;
+        fixture.host.scratch_used.store(17, .release);
+        _ = try fixture.run.slots.reserve();
+        defer fixture.run.slots.deinit();
+        _ = try fixture.run.slots.grow();
+        const token = fixture.run.slots.take().?;
+        const slot = try fixture.run.slots.attachSlot(token, &admitted.permit);
+        const binding = slot.model_preparing.binding;
+        const refresh: providers.Credential.Refresh = .{
+            .source = .{ .path = root, .wire = .codex_device, .refresh = .synthetic },
+            .generation = 7,
+        };
+        fixture.run.slots.moveSlot(fixture.host.lifecycle, slot, .provider, .{
             .owner = .{ .token = token, .binding = binding, .purpose = .assistant_response },
-            .rejection = .{ .refresh_once = .{
-                .source = .{ .path = root, .wire = .codex_device },
-                .generation = 7,
-            } },
-        } }});
-        const slot = fixture.run.slots.at(0);
+            .rejection = .{ .refresh_once = refresh },
+        });
         const proactive: diagnostics.Fact = .{ .cause = .unknown, .effect = .committed };
-        slot.provider.owner.renewal = proactive;
+        if (!case.empty) slot.provider.owner.renewal = proactive;
         fixture.run.credentials = .{ .allocator = std.testing.allocator, .io = io };
         defer fixture.run.credentials.deinit();
         const selected = provider_route.nameOf(.codex);
+        const sibling = connection.Name.parse("home").?;
         var states: turn_states_module.PerConnection = undefined;
-        try states.init(&.{selected}, &fixture.host.usage, 1);
+        try states.init(&.{ selected, sibling }, &fixture.host.usage, 1);
         defer states.deinit();
         try fixture.reactor.init(std.testing.allocator, io, .{
             .observation = .{ .turn_state = states.sink() },
@@ -6267,36 +6300,34 @@ test "forced refresh captures retire before custody publication across Store cla
             .codec = .@"openai-responses/1",
             .headers = .{ .count = 0 },
         }, binding, .{
-            .response_workspace_bytes = @sizeOf(PendingFailure),
+            .response_workspace_bytes = @sizeOf(HistoryFloor),
             .routing = .{ .turn_id = binding.turn_id, .owner = @splat(1) },
         }, &retained);
         const epoch = slot.provider.transfer.routedTurn().?.epoch;
-        fixture.host.usage.nameAccount(selected, epoch, "ada@example.com");
-        fixture.host.usage.record(.{ .headers = .{
-            .binding = binding,
-            .provider = selected,
-            .epoch = epoch,
-            .status = 200,
-            .observed_at = 1,
-            .seen = 1,
-            .primary = .{ .used = .{ .value = 25 }, .minutes = .{ .value = 300 } },
-        } });
+        const sibling_epoch = fixture.reactor.bindOwner(sibling, @splat(1));
+        var scratch: [usage_fetch.parse_scratch_bytes]u8 = undefined;
+        const usage_body = "{\"rate_limit\":{\"primary_window\":{\"used_percent\":25,\"limit_window_seconds\":18000}}}";
+        recordUsage(&fixture.run, selected, epoch, .of("ada@example.com"), usage_body, &scratch);
+        recordUsage(&fixture.run, sibling, sibling_epoch, .of("bob@example.com"), usage_body, &scratch);
+        const before = fixture.host.usage.fact(selected);
+        const sibling_before = fixture.host.usage.fact(sibling);
+        try std.testing.expect(before.reading != null and sibling_before.reading != null);
         defer if (slot.* == .provider) {
             slot.provider.transfer.deinit();
             fixture.run.release(slot);
         };
-        const body = "{\"error\":{\"code\":\"invalid_api_key\",\"message\":\"" ++ &@as([failure_report.max_part_bytes + 1]u8, @splat('x')) ++ "\"}}";
+        const body: []const u8 = if (case.empty) "" else "{\"error\":{\"code\":\"invalid_api_key\",\"message\":\"" ++ &@as([failure_report.max_part_bytes + 1]u8, @splat('x')) ++ "\"}}";
         try std.testing.expectEqual(http.Verdict.accept, fixture.reactor.observe(&slot.provider.transfer.stream, .{ .head = .{
             .kind = .final,
             .status = 401,
             .fields = &.{.{ .name = "x-request-id", .value = "refused-request" }},
         } }));
         const response = &slot.provider.transfer.response;
-        try std.testing.expectEqual(@as(usize, @sizeOf(PendingFailure)), response.workspace.len);
+        try std.testing.expectEqual(@as(usize, @sizeOf(HistoryFloor)), response.workspace.len);
         try std.testing.expectEqual(http.Verdict.accept, fixture.reactor.observe(&slot.provider.transfer.stream, .{ .body = body.len }));
         try response.file.writePositionalAll(io, body, 0);
         try response.seal(io, false, body.len);
-        try std.testing.expectEqual(@as(u64, @max(@sizeOf(PendingFailure), body.len)), response.charged);
+        try std.testing.expectEqual(@as(u64, @max(@sizeOf(HistoryFloor), body.len)), response.charged);
         try std.testing.expectEqual(@as(u64, 19) + response.charged, fixture.host.scratch_used.load(.acquire));
         switch (kind) {
             .superseded => {
@@ -6308,9 +6339,8 @@ test "forced refresh captures retire before custody publication across Store cla
             .replaced => try store_module.testing.handDelete(&fixture.storage, "UPDATE model_call SET attempt_ordinal=2 WHERE session_ref=?1", .{session.slice()}),
             .unreadable_store => try store_module.testingFailReadsOf(&fixture.storage, "model_call"),
             .declined => try std.testing.expect(try fixture.storage.claimModelAuthRefresh(binding)),
-            .changed, .unchanged, .accepted, .issuer_unavailable => {},
+            .shutdown, .abandoned, .changed, .unchanged, .signed_out, .issuer_unavailable, .issuer_unreachable, .access_denied => {},
         }
-        Boundary.slot = slot;
         Boundary.custody = &fixture.execution.custody;
         Boundary.token = token;
         Boundary.binding = binding;
@@ -6318,7 +6348,6 @@ test "forced refresh captures retire before custody publication across Store cla
         Boundary.response_fd = response.file.handle;
         Boundary.response_charge = response.charged;
         Boundary.closes = 0;
-        Boundary.retirement_observed = false;
         Boundary.observing = true;
         defer Boundary.observing = false;
         const completion: provider.Completion = .{
@@ -6329,109 +6358,86 @@ test "forced refresh captures retire before custody publication across Store cla
         };
         _ = classifyArrival(&fixture.run, &fixture.workspace, &slot.provider, completion);
         fixture.workspace.provider_failure.report = .ofMessage("unrelated arrival");
-        var wake = try DispatchWake.init();
-        defer wake.deinit();
-        var links: [store_module.compiled_lanes]*LaneLink = undefined;
-        for (fixture.storage.lanes(), fixture.links[0..lane_count], links[0..lane_count]) |*lane, *owned, *link| {
-            owned.* = .{ .unit = .{ .lane = lane } };
-            link.* = owned;
-        }
-        const homed = &fixture.links[home].unit;
-        var registration: store_module.Store.DispatchRegistration = undefined;
-        const Attached = struct {
-            fn detach(run: *Run, held: *store_module.Store.DispatchRegistration) void {
-                if (run.homes.len == 0) return;
-                for (run.homes) |link| {
-                    link.unit.stop();
-                    link.unit.detach();
-                }
-                run.shared.store.detachDispatch(held);
-                run.homes = &.{};
-            }
-            fn save(unit: *store_module.LaneUnit) !void {
-                try std.testing.expect(try unit.startFailure(false));
-                while (!unit.advance()) unit.awaitForTesting();
-            }
+        slot.provider.completion = completion;
+        slot.provider.completed = .{ .slot = token.index };
+        var schedule: RefreshSchedule = .{
+            .case = case,
+            .admitted = admitted,
+            .refresh = refresh,
+            .deadline = server_host.nowNs(io) + 15 * std.time.ns_per_s,
         };
-        if (lanes) {
-            fixture.storage.attachDispatch(&registration, fixture.storage.lanes(), wake.sender());
-            for (links[0..lane_count]) |link| link.unit.attach(wake.sender());
-            fixture.run.homes = links[0..lane_count];
-            const lane = homed.lane;
-            try lane.inbox.protected.put(std.heap.page_allocator, .{ .session = binding.session }, null);
-            lane.authorize(store_module.Store.watchedFrom(lane, admitted).?);
+        var measurement: lifecycle_measurement.Measurement = .{};
+        var native = NativeTurn.init(&fixture.run, &fixture.workspace, &fixture.reactor, &measurement, fixture.execution.attempts(&fixture.storage, fixture.host.probes, null));
+        {
+            var registration: store_module.Store.DispatchRegistration = undefined;
+            fixture.storage.attachDispatch(&registration, fixture.storage.lanes(), fixture.host.lifecycle.dispatchSender());
+            defer fixture.storage.detachDispatch(&registration);
+            const served = serveHomes(&native, fixture.storage.lanes(), &schedule);
+            if (kind == .unreadable_store) try std.testing.expectError(error.OperationReadFailed, served) else try served;
+            if (kind == .shutdown) shutdownExecution(&fixture.run, &fixture.workspace);
         }
-        defer Attached.detach(&fixture.run, &registration);
-        var pending: ?SettleEntry = null;
-        completeTransfer(&fixture.run, &fixture.workspace, slot, completion, &pending);
         Boundary.observing = false;
-        try std.testing.expectEqual(@as(usize, 1), Boundary.closes);
-        try std.testing.expect(std.c.fcntl(Boundary.response_fd, std.c.F.GETFD) < 0);
-        try std.testing.expectEqual(@as(u64, 17), fixture.host.scratch_used.load(.acquire));
-        try std.testing.expectEqual(!claimed and !lanes, Boundary.retirement_observed);
-        if (lanes) {
-            try std.testing.expect(slot.* == .model_refreshing and slot.model_refreshing.claim_saving);
-            for (links[0..lane_count], 0..) |link, index| try std.testing.expectEqual(index == home, link.unit.failures.first != null);
-            try Attached.save(homed);
-            try Home.finishClaim(&fixture.run, homed.completion().claim);
-            try std.testing.expectEqual(claimed or kind == .declined, homed.lane.authorized(binding));
-            if (kind == .declined) {
-                try Attached.save(homed);
-                try Home.finishFailure(&fixture.run, homed.completion().failure);
-            }
-            try std.testing.expectEqual(claimed, homed.lane.authorized(binding));
-            if (claimed) try std.testing.expect(!slot.model_refreshing.claim_saving) else Attached.detach(&fixture.run, &registration);
-        }
-        try std.testing.expectEqual(kind != .unreadable_store, fixture.host.lifecycle.launchAllowed());
+        try std.testing.expectEqual(1, Boundary.closes);
+        try std.testing.expectEqual(17, fixture.host.scratch_used.load(.acquire));
+        try std.testing.expectEqual(reply != null, schedule.requested);
+        try std.testing.expect(auth.testing.idle(&fixture.workspace.auth_worker));
+        try std.testing.expectEqual(kind == .unreadable_store, fixture.storage.isFenced());
+        try std.testing.expectEqual(kind == .unreadable_store, fixture.host.lifecycle.stopping());
+        try std.testing.expectEqual(kind != .unreadable_store and kind != .shutdown, fixture.host.lifecycle.launchAllowed());
         try std.testing.expectEqual(kind == .replaced, fixture.storage.leavesOut(&binding.session));
-        if (claimed) {
-            try std.testing.expect(slot.* == .model_refreshing);
-            try std.testing.expectEqualDeep(provider_facts.answered(401), slot.model_refreshing.evidence.primary);
-            try fixture.execution.custody.checkAttached(token, .{ .model = binding });
-            try std.testing.expectEqual(@as(usize, 1), fixture.execution.custody.occupied());
-            try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&fixture.storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND auth_refresh_claimed=1 AND last_failure_code IS NULL AND resolution_code IS NULL", .{binding.operation_id}));
-            const renewal: diagnostics.Fact = if (kind == .issuer_unavailable)
-                provider_facts.answered(503)
-            else
-                .{ .cause = .{ .credential = .login_required }, .effect = .excluded };
-            var worker: AuthWorker = .{ .io = io };
-            auth.testing.stage(&worker, if (kind == .changed or kind == .unchanged)
-                .{ .refreshed = .{ .changed = kind == .changed } }
-            else
-                .{ .failed = .{
-                    .err = if (kind == .issuer_unavailable) error.RefreshRejected else error.SignedOut,
-                    .evidence = .{ .renewal = renewal },
-                } });
-            fixture.workspace.provider_failure.report = .ofMessage("later failure");
-            fixture.run.auth_worker = &worker;
-            try std.testing.expect(advanceRefresh(&fixture.run, &fixture.reactor, .{ .slot = slot, .active = &slot.model_refreshing }));
-            if (lanes) {
-                for (links[0..lane_count], 0..) |link, index| try std.testing.expectEqual(index == home, link.unit.failures.first != null);
-                try Attached.save(homed);
-                try Home.finishFailure(&fixture.run, homed.completion().failure);
-                try std.testing.expect(!homed.lane.authorized(binding));
-                Attached.detach(&fixture.run, &registration);
-            }
-            if (kind == .accepted) try std.testing.expectEqualDeep(ConnectionUsage.Fact{}, fixture.host.usage.fact(selected));
+        const expected: ConnectionUsage.Fact = if (kind == .signed_out) .{} else before;
+        try std.testing.expectEqualDeep(expected, fixture.host.usage.fact(selected));
+        if (kind == .signed_out) {
+            recordUsage(&fixture.run, selected, epoch, .of("ada@example.com"), usage_body, &scratch);
+            try std.testing.expectEqualDeep(expected, fixture.host.usage.fact(selected));
+        }
+        try std.testing.expectEqualDeep(sibling_before, fixture.host.usage.fact(sibling));
+        if (reply != null and !case.cancelled) {
             if (kind == .changed) {
                 try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&fixture.storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND resolution_code IS NULL AND retry_due_at_ms IS NOT NULL AND last_failure_code='provider_http_401'", .{binding.operation_id}));
-            } else {
+            } else if (kind == .issuer_unreachable) {
+                try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&fixture.storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND resolution_code IS NULL AND retry_due_at_ms IS NOT NULL AND auth_refresh_claimed=1 AND last_failure_code='provider_transport_failure'", .{binding.operation_id}));
+            } else if (!case.empty) {
                 try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&fixture.storage, "SELECT count(*) FROM model_call m JOIN turn t ON t.turn_id=m.turn_id WHERE m.operation_id=?1 AND m.request_id='refused-request' AND t.outcome_report=?2", .{ binding.operation_id, "{\"v\":1,\"code\":\"invalid_api_key\",\"message\":\"" ++ &@as([failure_report.max_part_bytes]u8, @splat('x')) ++ "\",\"message_cut\":true}" }));
             }
-            if (kind == .accepted or kind == .issuer_unavailable) try expectSavedEvidence(&fixture.storage, session.slice(), binding, .{ .primary = provider_facts.answered(401), .capture = .disabled, .renewal = renewal, .dropped = 1 });
+            if (case.empty and kind != .issuer_unreachable) {
+                const code = if (kind == .signed_out) "provider_sign_in_required" else "provider_authentication_backend_failed";
+                try std.testing.expectEqual(1, try store_module.testing.queryU64(&fixture.storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND resolution_code=?2", .{ binding.operation_id, code }));
+            }
+            if (reply.? == .failed) try expectSavedEvidence(&fixture.storage, session.slice(), binding, .{
+                .primary = provider_facts.answered(401),
+                .capture = if (case.empty) .empty else .disabled,
+                .renewal = reply.?.failed.evidence.renewal,
+                .dropped = @intFromBool(!case.empty),
+            });
         } else {
-            try std.testing.expect(slot.* == .free);
+            if (kind == .abandoned or case.cancelled or kind == .shutdown) {
+                const row = (try savedModelDiagnostic(&fixture.storage, session.slice(), binding)).?;
+                try std.testing.expect(row.claimed and !row.settled);
+                try std.testing.expectEqualDeep(diagnostics.Evidence{
+                    .primary = provider_facts.answered(401),
+                    .capture = if (case.empty) .empty else .disabled,
+                    .dropped = @intFromBool(!case.empty),
+                }, row.evidence.?);
+            }
+            if (kind == .abandoned or case.cancelled) {
+                try schedule.stop.job.loan.wait(io);
+                try std.testing.expect(schedule.stop.job.reply == .accepted);
+                try std.testing.expectEqual(1, try store_module.testing.queryU64(&fixture.storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND auth_refresh_claimed=1 AND last_failure_code IS NULL AND interrupted_by_command_key=?2", .{ binding.operation_id, schedule.stop.command.key.slice() }));
+            }
+            if (kind == .shutdown) try std.testing.expectEqual(1, try store_module.testing.queryU64(&fixture.storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND auth_refresh_claimed=1 AND last_failure_code IS NULL AND resolution_code IS NULL", .{binding.operation_id}));
             if (kind == .declined) try expectSavedEvidence(&fixture.storage, session.slice(), binding, .{ .primary = provider_facts.answered(401), .capture = .disabled, .renewal = proactive });
             if (kind == .replaced) try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&fixture.storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND auth_refresh_claimed=0 AND last_failure_code IS NULL AND resolution_code IS NULL", .{binding.operation_id}));
             if (kind == .superseded) try expectSavedEvidence(&fixture.storage, session.slice(), binding, null);
             if (kind == .declined) try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&fixture.storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND auth_refresh_claimed=1 AND last_failure_code IS NULL AND resolution_code='provider_http_401'", .{binding.operation_id}));
             if (kind == .superseded) try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&fixture.storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND auth_refresh_claimed=0 AND last_failure_code IS NULL AND interrupted_by_command_key='refresh-custody-stop'", .{binding.operation_id}));
         }
+        try std.testing.expect(slot.* == .free);
         try fixture.execution.custody.checkFree(token);
         try std.testing.expectEqual(@as(usize, 0), fixture.execution.custody.occupied());
         const reused = fixture.execution.custody.reserve().?;
         try fixture.execution.custody.releaseUnused(reused);
-    };
+    }
 }
 
 test "cleanup publication follows complete execution retirement" {
@@ -6632,7 +6638,150 @@ test "cleanup publication follows complete execution retirement" {
     try std.testing.expectEqual(@as(u64, 0), used.load(.acquire));
 }
 
-test "Bash leaves continuation to normal admission and releases both spills on lost custody or fenced settlement" {
+fn initBashSettlement(fixture: *PendingOverflowFixture) !void {
+    fixture.* = .{ .tmp = undefined, .storage = undefined, .root = undefined, .root_length = undefined, .lease = undefined, .host = undefined, .run = undefined, .work = undefined, .retention = undefined };
+    try fixture.init();
+}
+
+fn launchBashForSettlement(fixture: *PendingOverflowFixture, line: []const u8) !store_module.AttemptBinding {
+    const storage = &fixture.storage;
+    const tmp = &fixture.tmp;
+    const root = fixture.path();
+    var command = try store_module.testingCompleteConfiguration("bash-spill-config", "", root, "model-a");
+    command.configuration.tools = try .of(&.{"bash"});
+    command.configuration.permission_mode.state = .value;
+    try command.configuration.permission_mode.value.set("bypass");
+    const configured = try storage.configure(&command, .{});
+    try std.testing.expect(configured == .accepted);
+    const session = configured.accepted.session;
+    try store_module.testingSubmitMessage(storage, tmp, "bash-spill-message", "bash-spill-message", session.slice(), "run");
+    const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+    const arguments = try std.json.Stringify.valueAlloc(std.testing.allocator, .{ .description = "Run command", .cmd = line, .timeout_ms = 10_000 }, .{});
+    defer std.testing.allocator.free(arguments);
+    const encoded = try std.json.Stringify.valueAlloc(std.testing.allocator, arguments, .{});
+    defer std.testing.allocator.free(encoded);
+    try store_module.settleCallsForTesting(storage, tmp, model, "bash-spill-calls", &.{.{
+        .item_id = "item-1",
+        .name = "bash",
+        .encoded_call_id = "call-1",
+        .decoded_call_id = "call-1",
+        .encoded_arguments = encoded[1 .. encoded.len - 1],
+        .decoded_arguments = arguments,
+    }});
+
+    const run = &fixture.run;
+    const work = fixture.work.value;
+    try fixture.lease.paths.store_identity.set(root);
+    run.bash_scan = .fixed((&test_places)[0..1]);
+    const admission = storage.admitNextBash(.fromFree(1, true), 10_000, .{}, &work.bash_lanes.at(0).input);
+    const parts = fixture.execution.attempts(storage, run.shared.probes, 30_000);
+    const attempt = (try action_attempt.attachSettled(parts, run.slots.take().?, bash_labels, admission)).?;
+    queueBashAttempt(run, 0, attempt);
+    const slot = run.slots.at(attempt.token.index);
+    while (slot.* == .bash_preparing) try std.testing.expect(advanceBashPreparation(run, work));
+    try std.testing.expect(slot.* == .bash);
+    return model;
+}
+
+test "Bash shutdown preserves a retired command and both spills on either side of settlement submission" {
+    const StopAt = enum {
+        running,
+        submitted,
+        queued,
+
+        fn queuedForDelivery(native: *NativeTurn) bool {
+            _ = advanceBash(native.run, native.workspace, native.now());
+            return native.run.slots.at(0).bash.completed != null;
+        }
+
+        pub fn beforeSweep(at: @This(), native: *NativeTurn, homes: []Home) !?[]Home {
+            const io = native.run.shared.io;
+            if (at != .running) {
+                try test_poll.waitUntil(io, test_poll.after(io, .fromSeconds(10)), native, queuedForDelivery);
+                const child = native.run.slots.at(0).bash.execution;
+                try child.checkRetired();
+                try std.testing.expectEqual(.succeeded, child.resultCode(bashScratch(native.run)));
+                if (at == .submitted) try std.testing.expect(try homes[0].complete(native));
+            }
+            _ = native.run.shared.lifecycle.advance(.ending);
+            return null;
+        }
+    };
+    const io = std.testing.io;
+    const testing = store_module.testing;
+    const line = "printf 'OUT%023997d' 0; printf 'ERR%023997d' 0 >&2";
+    for (std.enums.values(StopAt)) |at| {
+        errdefer std.debug.print("Bash shutdown while {t}\n", .{at});
+        const mapped = try pages.Mapped(PendingOverflowFixture).map();
+        defer mapped.unmap();
+        const fixture = mapped.value;
+        var wake: [2]std.posix.fd_t = undefined;
+        try std.testing.expectEqual(0, std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &wake));
+        defer for (wake) |fd| {
+            _ = std.c.close(fd);
+        };
+        for (wake) |fd| try std.testing.expect(@import("os").socket.configure(fd, false));
+        try initBashSettlement(fixture);
+        defer fixture.deinit();
+        const run = &fixture.run;
+        const db = &fixture.storage;
+        const work = fixture.work.value;
+        run.shared.lifecycle.* = .initServing(io, &fixture.lease, false, wake, db.launchGate());
+        _ = try launchBashForSettlement(fixture, if (at == .running) "kill -STOP $$" else line);
+        const active = &run.slots.at(0).bash;
+        const child = active.execution;
+        const names = [_]protocol.Bounded(96){ child.stdout_capture.name, child.stderr_capture.name };
+        const binding = active.attempt.binding;
+        try std.testing.expect(db.backgroundAction(.{ .live_action = .{ .session = binding.session, .action_id = binding.action_id } }, .{}) == .accepted);
+        var measurement: lifecycle_measurement.Measurement = .{};
+        var native = NativeTurn.init(run, work, null, &measurement, active.attempt.parts);
+        try serveHomes(&native, db.lanes(), at);
+        shutdownExecution(run, work);
+        try std.testing.expect(!run.shared.lifecycle.stopping());
+        try std.testing.expectEqual(0, fixture.execution.custody.occupied());
+        try std.testing.expectEqual(0, run.slots.status().occupied);
+        try std.testing.expectEqual(if (at == .running) @as(usize, 0) else 2, fixture.retention.occupied());
+        if (at != .running) for (names, [_][]const u8{ "OUT", "ERR" }) |name, prefix| {
+            const file = try fixture.tmp.dir.openFile(io, name.slice(), .{});
+            defer file.close(io);
+            try std.testing.expectEqual(24_000, try file.length(io));
+            var bytes: [3]u8 = undefined;
+            try std.testing.expectEqual(bytes.len, try file.readPositionalAll(io, &bytes, 0));
+            try std.testing.expectEqualStrings(prefix, &bytes);
+        };
+        fixture.retention.cleanupAll();
+        try std.testing.expectEqual(0, fixture.retention.occupied());
+        for (names) |name| try std.testing.expectError(error.FileNotFound, fixture.tmp.dir.statFile(io, name.slice(), .{}));
+        try fixture.expectReleased();
+        try db.close();
+        try store_module.testingStoreWith(&.{ .engine = .sqlite }, db, &fixture.tmp, io, .{});
+        try std.testing.expectEqual(1, try testing.queryU64(db, "SELECT count(*) FROM admission WHERE source_action_id=?1", .{binding.action_id}));
+        try std.testing.expectEqual(1, try testing.queryU64(db, "SELECT attempt_ordinal FROM action_operation WHERE action_id=?1", .{binding.action_id}));
+        try std.testing.expectEqual(1, try testing.queryU64(db, "SELECT count(*) FROM admission m JOIN action_operation a ON a.action_id=m.source_action_id WHERE a.action_id=?1 AND m.content_id=a.resolution_content_id", .{binding.action_id}));
+        const read = @import("action_read.zig");
+        var request: read.Request = .{ .action_id = binding.action_id };
+        try request.session.set(&binding.session);
+        var saved: read.Read = undefined;
+        var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer output.deinit();
+        while (true) {
+            try db.readAction(&request, &saved);
+            try std.testing.expect(saved.status == .resolved);
+            const answer = &saved.status.resolved;
+            try std.testing.expectEqualStrings(if (at == .running) "infrastructure_shutdown" else "succeeded", answer.resolution.code.slice());
+            try output.writer.writeAll(answer.window.text.slice());
+            if (!answer.window.more) break;
+            request.offset = answer.window.next;
+        }
+        if (at != .running) {
+            try std.testing.expect(std.mem.startsWith(u8, output.written(), "Bash succeeded. Exit code: 0."));
+            for ([_][]const u8{ "stdout:\nOUT", "stderr:\nERR", names[0].slice(), names[1].slice() }) |part|
+                try std.testing.expect(std.mem.indexOf(u8, output.written(), part) != null);
+        }
+    }
+}
+
+test "Bash leaves continuation to normal admission and releases both spills unless the Store keeps the result" {
     const Completion = struct {
         state: *Run,
         slot: *ExecutionSlot,
@@ -6640,102 +6789,25 @@ test "Bash leaves continuation to normal admission and releases both spills on l
             completeBash(self.state, self.slot);
         }
     };
-    for ([_]enum { delivered, lost, fenced }{ .delivered, .lost, .fenced }) |outcome| {
-        var tmp = std.testing.tmpDir(.{});
-        defer tmp.cleanup();
-        var storage: store_module.Store = undefined;
-        try store_module.testingStoreWith(&.{ .engine = .sqlite }, &storage, &tmp, std.testing.io, .{});
-        defer storage.close() catch unreachable;
-        var root_buffer: [protocol.max_store_bytes]u8 = undefined;
-        const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
-        var command = try store_module.testingCompleteConfiguration("bash-spill-config", "", root, "model-a");
-        command.configuration.tools = try .of(&.{"bash"});
-        command.configuration.permission_mode.state = .value;
-        try command.configuration.permission_mode.value.set("bypass");
-        const configured = try storage.configure(&command, .{});
-        try std.testing.expect(configured == .accepted);
-        const session = configured.accepted.session;
-        try store_module.testingSubmitMessage(&storage, &tmp, "bash-spill-message", "bash-spill-message", session.slice(), "run");
-        const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-        const arguments = "{\"description\":\"Write both streams\",\"cmd\":\"printf '%024000d' 0; printf '%024000d' 0 >&2\",\"timeout_ms\":10000}";
-        const encoded = try std.json.Stringify.valueAlloc(std.testing.allocator, arguments, .{});
-        defer std.testing.allocator.free(encoded);
-        try store_module.settleCallsForTesting(&storage, &tmp, model, "bash-spill-calls", &.{.{
-            .item_id = "item-1",
-            .name = "bash",
-            .encoded_call_id = "call-1",
-            .decoded_call_id = "call-1",
-            .encoded_arguments = encoded[1 .. encoded.len - 1],
-            .decoded_arguments = arguments,
-        }});
-        var input: store_module.ActionExecutionInput = undefined;
-        var admission = (try storage.admitNextBash(.{ .free_credit = .one, .mcp_open = true }, 10_000, .{}, &input)).?;
-        var records: [2]execution.CustodyRecord = @splat(.{});
-        var lease: platform.StoreLease = undefined;
-        lease.paths = .{};
-        try lease.paths.scratch.set(root);
-        var host = Fixture{ .io = std.testing.io, .allocator = std.testing.allocator, .lease = &lease, .store = &storage };
-        var host_parts: TestParts = undefined;
-        host_parts.attach(&host, &lease);
-        var execution_state: execution_owner.Execution = undefined;
-        var run: Run = testing_parts.startRun(&host, &execution_state, &records);
-        var entries: [2]output_retention.Entry = @splat(.{});
-        var retention = output_retention.Queue.initialize(std.testing.io, root, .{ .used = &host.scratch_used, .limit = 1024 * 1024 }, &entries);
-        defer retention.cleanupAll();
-        run.shared.retention = &retention;
-        run.bash_scan = .fixed((&test_places)[0..1]);
-        const token = execution_state.custody.reserve().?;
-        var slot_entries: [2]Slots.Entry = undefined;
-        run.slots.table = Slots.testSlots(&slot_entries, &.{.{ .bash_preparing = .{ .attempt = try testBashAttempt(testing_parts.sharedOf(&host), &execution_state.custody, token, &admission.permit) } }});
+    const Outcome = enum { delivered, stopped, lost, fenced };
+    for (std.enums.values(Outcome)) |outcome| {
+        const mapped = try pages.Mapped(PendingOverflowFixture).map();
+        defer mapped.unmap();
+        const fixture = mapped.value;
+        try initBashSettlement(fixture);
+        defer fixture.deinit();
+        const tmp = &fixture.tmp;
+        const storage = &fixture.storage;
+        const host = &fixture.host;
+        const run = &fixture.run;
+        const retention = &fixture.retention;
+        const model = try launchBashForSettlement(fixture, "printf '%024000d' 0; printf '%024000d' 0 >&2");
         const slot = run.slots.at(0);
-        const binding = slot.bash_preparing.attempt.binding;
-        const arguments_location = try storage.openContent(storage.bindToRef(input.session.slice()), input.arguments);
-        const scratch = bashScratch(&run);
-        const work = try pages.Mapped(struct { preparation: bash.Preparation, prepared: bash.Prepared }).map();
-        defer work.unmap();
-        const preparation = &work.value.preparation;
-        if (preparation.start(scratch, std.testing.allocator, arguments_location, &.{}, &input, root, default_bash_path, binding.action_id, .{})) |initial| {
-            var failure = initial;
-            try failure.cleanup.cleanup(scratch);
-            return failure.cause;
-        }
-        var preparation_owned = true;
-        defer if (preparation_owned) {
-            var cleanup = preparation.cancel();
-            cleanup.cleanup(scratch) catch unreachable;
-        };
-        var window: [bash.copy_window_bytes]u8 = undefined;
-        const prepared = &work.value.prepared;
-        while (true) {
-            var progress = preparation.advance(prepared, &window);
-            switch (progress) {
-                .pending => {},
-                .prepared => {
-                    preparation_owned = false;
-                    break;
-                },
-                .failed => |*failure| {
-                    preparation_owned = false;
-                    try failure.cleanup.cleanup(scratch);
-                    return failure.cause;
-                },
-            }
-        }
-        defer prepared.cleanup() catch unreachable;
-        var refused: bash.ArgumentSizes = .{};
-        const bash_execution = try std.testing.allocator.create(bash.Execution);
-        bash_execution.* = prepared.launch(bash.default_facts, null, &refused, &test_places, &.unopened) catch |err| {
-            std.testing.allocator.destroy(bash_execution);
-            return err;
-        };
-        run.slots.moveSlot(run.shared.lifecycle, slot, .bash, .{ .attempt = slot.bash_preparing.attempt, .execution = bash_execution });
-        const service = .{ .execution = bash_execution, .scratch = scratch, .window = &window };
-        defer if (slot.* == .bash) {
-            bash_execution.requestInfrastructureShutdown(.now(std.testing.io, .awake));
-            test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(5)), service, bash_service.retired) catch unreachable;
-            bash_execution.reclaim(scratch, &retention, std.testing.allocator) catch unreachable;
-            std.testing.allocator.destroy(bash_execution);
-        };
+        const binding = slot.bash.attempt.binding;
+        const token = slot.bash.attempt.token;
+        const bash_execution = slot.bash.execution;
+        const scratch = bashScratch(run);
+        const service = .{ .execution = bash_execution, .scratch = scratch, .window = &fixture.work.value.bash_window };
         try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(10)), service, bash_service.retired);
         try bash_execution.checkRetired();
         try std.testing.expectEqual(store_module.ActionResolutionCode.succeeded, bash_execution.resultCode(scratch));
@@ -6751,14 +6823,14 @@ test "Bash leaves continuation to normal admission and releases both spills on l
         }
         try std.testing.expectEqual(@as(u64, 48_000), host.scratch_used.load(.acquire));
         if (outcome == .lost) {
-            try std.testing.expectEqual(action_attempt.Delivered.delivered, slot.bash.attempt.settle(.{ .text = .{ .code = .succeeded, .text = "prior result" } }));
+            try std.testing.expectEqual(action_attempt.Delivered.delivered, slot.bash.attempt.settleText(.{ .code = .succeeded, .text = "prior result" }));
         } else if (outcome == .fenced) host.probes.arm(.result_before_commit);
 
         var owner = test_pause.PauseController.init(std.testing.io, std.heap.c_allocator);
         defer owner.deinit();
         try owner.arm(.{ .point = .action_result_ready });
         host.probes.attachPauseOwner(&owner);
-        var completion: Completion = .{ .state = &run, .slot = slot };
+        var completion: Completion = .{ .state = run, .slot = slot };
         const thread = try std.Thread.spawn(.{}, Completion.run, .{&completion});
         var joined = false;
         defer {
@@ -6777,15 +6849,19 @@ test "Bash leaves continuation to normal admission and releases both spills on l
             }
             try std.testing.expect(reserved);
         }
+        if (outcome == .stopped) {
+            const stop = try store_module.testingCompleteSessionStop("stop-before-save", &binding.session);
+            try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
+        }
         try owner.release(arrival.id, .proceed);
         thread.join();
         joined = true;
         host.probes.attachPauseOwner(null);
         try std.testing.expect(slot.* == .bash and slot.bash.delivery == .closed);
-        try execution_state.custody.checkDetached(token, .{ .action = binding });
+        try fixture.execution.custody.checkDetached(token, .{ .action = binding });
         try std.testing.expectEqual(outcome != .fenced, host.lifecycle.launchAllowed());
         if (outcome == .delivered) {
-            try std.testing.expectEqual(@as(usize, 1), execution_state.custody.occupied());
+            try std.testing.expectEqual(@as(usize, 1), fixture.execution.custody.occupied());
             const continuation = (try storage.admitModelAttempt(.tool_continuation, .{})) orelse return error.ExpectedContinuation;
             try std.testing.expectEqual(model.turn_id, continuation.permit.binding.turn_id);
             try std.testing.expectEqual(@as(usize, 2), retention.occupied());
@@ -6795,17 +6871,18 @@ test "Bash leaves continuation to normal admission and releases both spills on l
         try std.testing.expectEqual(@as(u64, 0), host.scratch_used.load(.acquire));
         try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(std.testing.io, stdout_name.slice(), .{}));
         try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(std.testing.io, stderr_name.slice(), .{}));
-        try std.testing.expect(reclaimBash(&run, slot, .now(std.testing.io, .awake)));
+        try std.testing.expect(reclaimBash(run, slot, .now(std.testing.io, .awake)));
         try std.testing.expect(slot.* == .free);
-        try std.testing.expectEqual(@as(usize, 0), execution_state.custody.occupied());
+        try std.testing.expectEqual(@as(usize, 0), fixture.execution.custody.occupied());
         try storage.close();
-        try store_module.testingStoreWith(&.{ .engine = .sqlite }, &storage, &tmp, std.testing.io, .{});
-        const resolved = try store_module.testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code='succeeded'", .{binding.action_id});
+        try store_module.testingStoreWith(&.{ .engine = .sqlite }, storage, tmp, std.testing.io, .{});
+        const expected: []const u8 = if (outcome == .stopped) "cancelled" else "succeeded";
+        const resolved = try store_module.testing.queryU64(storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code=?2", .{ binding.action_id, expected });
         try std.testing.expectEqual(@as(u64, if (outcome == .fenced) 0 else 1), resolved);
-        const unresolved = try store_module.testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code IS NULL", .{binding.action_id});
+        const unresolved = try store_module.testing.queryU64(storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code IS NULL", .{binding.action_id});
         try std.testing.expectEqual(@as(u64, if (outcome == .fenced) 1 else 0), unresolved);
         if (outcome == .lost) {
-            const report = try store_module.testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1024 * 1024, .full);
+            const report = try store_module.testingSessionReportWithProfile(storage, tmp, &model.session, 1024 * 1024, .full);
             defer std.testing.allocator.free(report);
             try std.testing.expect(std.mem.indexOf(u8, report, "prior result") != null);
         }
@@ -7187,7 +7264,7 @@ test "a failed model admission releases its reservation and fences the Store and
         unit.detach();
     }
     try LaunchHost.recoverAndSurvey(unit);
-    var native: NativeTurn = .{ .run = &fixture.run, .workspace = fixture.work.value, .reactor = null, .hosted = undefined, .measurement = undefined, .attempts = undefined };
+    var native: NativeTurn = .{ .run = &fixture.run, .workspace = fixture.work.value, .reactor = null, .measurement = undefined, .attempts = undefined };
     fixture.parts.probes.hooks = .{ .failures = .initOne(.attempt_before_commit) };
     try std.testing.expect(try home.startAdmission(&native, .message, null));
     while (!unit.advance()) unit.awaitForTesting();
@@ -8374,51 +8451,155 @@ test "Host fences discard prepared Bash without settling and retain failed clean
     }
 }
 
-fn mappedResponse(bytes: []const u8) ![]u8 {
-    const response = try pages.mapZeroed(u8, bytes.len);
-    @memcpy(response, bytes);
-    return response;
-}
+test "catalog refresh releases the response while saving and validates only the requested generation" {
+    const Reply = struct {
+        status: u16,
+        body: []const u8 = "",
+        etag: []const u8 = "\"ignored\"",
 
-test "catalog answer slims saves and a 304 keeps its generation and facts" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var root_buffer: [protocol.max_store_bytes]u8 = undefined;
-    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
-    var path_buffer: [platform.max_database_path_bytes]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buffer, "{s}/catalog.sqlite3", .{root});
-    var storage: store_module.Store = undefined;
-    try store_module.opening.open(&storage, std.testing.io, path, root);
-    defer storage.close() catch unreachable;
-    const fixture = "{\"openai\":{\"models\":{\"catalog-test\":{\"limit\":{\"context\":123}}}}}";
-    var work: ListingWork = .{ .url = "https://catalog.example/first", .fetch = .{ .stream = .idle, .finished = true }, .credential = null, .response = try mappedResponse(fixture) };
-    defer if (work.response) |bytes| pages.unmapZeroed(bytes);
-    work.fetch.etag = .{};
-    try work.fetch.etag.?.set("\"saved\"");
-    try saveCatalogAnswer(&storage, &work, 200, work.response.?);
-    try std.testing.expect(work.response == null);
-    try std.testing.expectEqual(@as(?u32, 123), (try storage.modelFact(.{ .provider = "openai", .id = "catalog-test" })).?.context_window);
-    const first = (try storage.readModelCatalogSource()).?;
-    try std.testing.expectEqualStrings("\"saved\"", catalogValidator(work.url.?, &first).?);
-    try std.testing.expect(catalogValidator("https://catalog.example/another", &first) == null);
-    var missing = first;
-    missing.etag = .{};
-    try std.testing.expect(catalogValidator(work.url.?, &missing) == null);
-    missing.etag = null;
-    try std.testing.expect(catalogValidator(work.url.?, &missing) == null);
-    try std.testing.expectError(error.UnexpectedNotModified, saveCatalogAnswer(&storage, &work, 304, ""));
-    work.generation = first.generation + 1;
-    try std.testing.expectError(error.UnexpectedNotModified, saveCatalogAnswer(&storage, &work, 304, ""));
-    work.generation = first.generation;
-    try saveCatalogAnswer(&storage, &work, 304, "not JSON, deliberately unread");
+        fn send(peer: *http.testing.Peer, stream: *http.testing.Peer.Stream) void {
+            const reply: *const @This() = @ptrCast(@alignCast(peer.options.context.?));
+            peer.respondHeaders(stream, reply.status, reply.body, &.{.{ .name = "etag", .value = reply.etag }});
+        }
+    };
+    const Refresh = struct {
+        native: *NativeTurn,
+        home: *Home,
+        peer: *http.testing.Peer,
+
+        fn request(self: @This(), validator: []const u8, response: Reply) !void {
+            const native = self.native;
+            const lists = native.run.shared.model_lists;
+            try std.testing.expect(lists.request(.{ .manual = null }).wake);
+            native.noteLifecycleOpportunity();
+            const unit = &self.home.link.unit;
+            unit.attach(native.run.shared.lifecycle.dispatchSender());
+            defer {
+                unit.stop();
+                unit.detach();
+            }
+            try std.testing.expect(try self.home.startClass(native, .catalog));
+            try LaunchHost.finish(unit);
+            try self.home.finish(native, false);
+            var reply = response;
+            self.peer.options.context = &reply;
+            defer self.peer.options.context = null;
+            try waitForAnswers(self.peer, native.reactor.?, 1);
+            _ = try native.collectCompletions();
+            try std.testing.expectEqualStrings(validator, self.peer.streams.getLast().if_none_match.items);
+            try std.testing.expectEqual(.pending, (try lists.capture(std.testing.allocator, .status)).catalog_status);
+        }
+
+        fn publish(self: @This(), expected: model_list.CatalogStatus) !void {
+            const native = self.native;
+            const lists = native.run.shared.model_lists;
+            const response = native.workspace.listings.getPtr(.catalog).response.?;
+            pages.unmap_for_testing = .{ .address = @intFromPtr(response.ptr), .len = response.len };
+            defer pages.unmap_for_testing = null;
+            const unit = &self.home.link.unit;
+            unit.attach(native.run.shared.lifecycle.dispatchSender());
+            defer {
+                unit.stop();
+                unit.detach();
+            }
+            try std.testing.expect(try self.home.startClass(native, .catalog));
+            const before_settlement = pages.unmap_for_testing.?.calls;
+            const status = (try lists.capture(std.testing.allocator, .status)).catalog_status;
+            var result: anyerror!void = {};
+            if (unit.idle()) {
+                try std.testing.expectEqual(.failed, status);
+            } else {
+                unit.settleForTesting();
+                result = self.home.finish(native, false);
+                try std.testing.expectEqual(.pending, status);
+            }
+            try std.testing.expectEqual(.once, std.meta.activeTag(before_settlement));
+            try std.testing.expectEqual(.once, std.meta.activeTag(pages.unmap_for_testing.?.calls));
+            try std.testing.expectEqual(expected, (try lists.capture(std.testing.allocator, .status)).catalog_status);
+            try std.testing.expect(!native.reactor.?.listingPending());
+            return result;
+        }
+    };
+    const mapped = try pages.Mapped(PendingOverflowFixture).map();
+    defer mapped.unmap();
+    const fixture = mapped.value;
+    try fixture.init();
+    defer fixture.deinit();
+    const storage = &fixture.storage;
+    const run = &fixture.run;
+    const peer = try http.testing.Peer.start(std.testing.allocator, .{ .on_request = Reply.send });
+    defer peer.stop();
+    var urls: listing_slot.ListingArray(?[]const u8) = .initFill(null);
+    urls.set(.catalog, peer.url());
+    const work = fixture.work.value.listings.getPtr(.catalog);
+    work.url = peer.url();
+    run.credentials = .{ .allocator = std.testing.allocator, .io = std.testing.io };
+    defer run.credentials.deinit();
+    var reactor: provider.Reactor = undefined;
+    try reactor.initForTesting(std.testing.allocator, std.testing.io, .{ .credentials = &run.credentials, .endpoints = .{}, .listing_urls = urls, .capacity = 1, .inactivity_seconds = 5, .scratch_path = fixture.path(), .budget = fixture.budget() });
+    defer reactor.deinit();
+    var measurement: lifecycle_measurement.Measurement = .{};
+    var native = NativeTurn.init(run, fixture.work.value, &reactor, &measurement, fixture.execution.attempts(storage, run.shared.probes, 30_000));
+    errdefer native.catalog.close(&native);
+    var home: Home = undefined;
+    home.init(storage.bind(), &fixture.work.value.lane0);
+    const refresh: Refresh = .{ .native = &native, .home = &home, .peer = peer };
+    const model: @import("model_catalog.zig").Entry = .{ .provider = "openai", .id = "catalog-test", .context_window = 456, .efforts = .{} };
+    const origin = catalogOrigin(peer.url());
+    const replacement: Reply = .{ .status = 200, .etag = "\"next\"", .body =
+        \\{"openai":{"models":{"catalog-test":{"limit":{"context":123}}}}}
+    };
+    try storage.saveModelFacts(&.{model}, "\"old\"", &origin);
+    const original = (try storage.readModelCatalogSource()).?;
+    try refresh.request("\"old\"", replacement);
+    try refresh.publish(.validated);
+    const saved = (try storage.readModelCatalogSource()).?;
+    try std.testing.expectEqual(original.generation + 1, saved.generation);
+    try std.testing.expectEqualStrings("\"next\"", saved.etag.?.slice());
+    try std.testing.expectEqualStrings(&origin, saved.origin.?.slice());
+    try std.testing.expectEqual(@as(?u32, 123), (try storage.modelFact(model.key())).?.context_window);
+
+    try refresh.request("\"next\"", .{ .status = 304 });
+    try refresh.publish(.validated);
     const unchanged = (try storage.readModelCatalogSource()).?;
-    try std.testing.expectEqual(first.generation, unchanged.generation);
-    try std.testing.expectEqual(first.fetched_at, unchanged.fetched_at);
-    try std.testing.expectEqualStrings("\"saved\"", unchanged.etag.?.slice());
-    try std.testing.expectEqual(@as(?u32, 123), (try storage.modelFact(.{ .provider = "openai", .id = "catalog-test" })).?.context_window);
-    work.response = try mappedResponse("not JSON");
-    try std.testing.expectError(error.InvalidCatalog, saveCatalogAnswer(&storage, &work, 200, work.response.?));
-    try std.testing.expectEqual(first.generation, (try storage.readModelCatalogSource()).?.generation);
+    try std.testing.expectEqual(saved.generation, unchanged.generation);
+    try std.testing.expectEqual(saved.fetched_at, unchanged.fetched_at);
+    try std.testing.expectEqualStrings("\"next\"", unchanged.etag.?.slice());
+    try std.testing.expectEqual(@as(?u32, 123), (try storage.modelFact(model.key())).?.context_window);
+
+    for ([_]Reply{ .{ .status = 200, .body = "not JSON" }, .{ .status = 503 } }) |rejected| {
+        try refresh.request("\"next\"", rejected);
+        try refresh.publish(.failed);
+        try std.testing.expectEqual(saved.generation, (try storage.readModelCatalogSource()).?.generation);
+        try std.testing.expectEqual(@as(?u32, 123), (try storage.modelFact(model.key())).?.context_window);
+    }
+
+    const Unusable = struct { etag: ?[]const u8, origin: [64]u8 };
+    for ([_]Unusable{
+        .{ .etag = "\"other\"", .origin = catalogOrigin("https://catalog.example/another") },
+        .{ .etag = "", .origin = origin },
+        .{ .etag = null, .origin = origin },
+    }) |source| {
+        try storage.saveModelFacts(&.{model}, source.etag, &source.origin);
+        try refresh.request("", .{ .status = 304 });
+        try refresh.publish(.failed);
+    }
+
+    try storage.saveModelFacts(&.{}, "\"current\"", &origin);
+    try refresh.request("\"current\"", .{ .status = 304 });
+    try storage.saveModelFacts(&.{model}, "\"current\"", &origin);
+    const newer = (try storage.readModelCatalogSource()).?;
+    try refresh.publish(.failed);
+    try std.testing.expectEqual(newer.generation, (try storage.readModelCatalogSource()).?.generation);
+    try std.testing.expectEqual(@as(?u32, 456), (try storage.modelFact(model.key())).?.context_window);
+
+    try refresh.request("\"current\"", replacement);
+    store_module.testing.failCommits(storage, true);
+    defer store_module.testing.failCommits(storage, false);
+    try std.testing.expectError(error.StoreFenced, refresh.publish(.failed));
+    try std.testing.expect(storage.isFenced());
+    try std.testing.expectEqual(newer.generation, try store_module.testing.queryU64(storage, "SELECT catalog_generation FROM store", .{}));
+    try std.testing.expectEqual(456, try store_module.testing.queryU64(storage, "SELECT context_window FROM provider_model_fact WHERE provider=?1 AND model_id=?2", .{ model.provider, model.id }));
 }
 
 const ReloadScript = struct {
@@ -9006,18 +9187,23 @@ test "recovery separates live Actions from model operations and sees backend rem
     var run: Run = .{ .shared = undefined, .settings = undefined, .execution = undefined, .slots = .{ .pool = &custody } };
     run.slots.table = Slots.testSlots(&entries, &.{.{ .provider = .{ .owner = .{ .token = custody.reserve().?, .binding = .{ .session = "abcdef".*, .turn_id = 1, .operation_id = 2, .attempt_ordinal = 1 } } } }});
     var active: server_mcp.Active = .{ .attempt = .{ .parts = undefined, .token = custody.reserve().?, .labels = undefined, .background_after_ms = null, .binding = .{ .session = "abcdef".*, .turn_id = 3, .parent_operation_id = 4, .action_id = 5 } } };
-    var hosted: HostedActions = .{};
-    defer hosted.mcp.entries.deinit(std.testing.allocator);
-    var turn: NativeTurn = .{ .run = &run, .reactor = null, .workspace = undefined, .measurement = undefined, .hosted = &hosted, .attempts = undefined };
+    var link: LaneLink = .{ .unit = undefined };
+    run.homes = &.{&link};
+    defer link.mcp.calls.entries.deinit(std.testing.allocator);
+    var turn: NativeTurn = .{ .run = &run, .reactor = null, .workspace = undefined, .measurement = undefined, .attempts = undefined };
     const actions = turn.activeActions();
     const models = turn.activeOperations();
     try std.testing.expectEqual(records.len, actions.maximum_exclusions);
     try std.testing.expectEqual(entries.len, models.maximum_exclusions);
-    try hosted.mcp.entries.append(std.testing.allocator, &active);
+    try std.testing.expect(turn.workInFlight());
+    try link.mcp.calls.entries.append(std.testing.allocator, &active);
     try std.testing.expect(actions.contains(5) and !models.contains(5));
     try std.testing.expect(models.contains(2) and !actions.contains(2));
-    _ = hosted.mcp.entries.pop();
+    run.slots.table.set(run.slots.at(0), .free);
+    try std.testing.expect(turn.workInFlight());
+    _ = link.mcp.calls.entries.pop();
     try std.testing.expect(!actions.contains(5));
+    try std.testing.expect(!turn.workInFlight());
 }
 
 const PendingOverflowFixture = struct {
@@ -9089,10 +9275,11 @@ const PendingOverflowFixture = struct {
     }
 
     fn admit(self: *PendingOverflowFixture, index: usize, key: []const u8, compound: bool) !AttemptOwner {
-        return self.admitOn(0, index, key, compound);
+        return self.admitOn(0, index, key, if (compound) .middle else .none);
     }
 
-    fn admitOn(self: *PendingOverflowFixture, lane: u8, index: usize, key: []const u8, compound: bool) !AttemptOwner {
+    fn admitOn(self: *PendingOverflowFixture, lane: u8, index: usize, key: []const u8, parts: enum { none, middle, last }) !AttemptOwner {
+        const compound = parts != .none;
         const session = if (self.storage.kind() == .mysql)
             try store_module.testing.configureTestSessionHomedOn(&self.storage, lane, store_module.compiled_lanes, key)
         else
@@ -9105,7 +9292,7 @@ const PendingOverflowFixture = struct {
             defer std.testing.allocator.free(large);
             @memset(large, 'x');
             try store_module.testing.submitTestMessageParts(&self.storage, &self.tmp, try std.fmt.bufPrint(&name, "{s}-middle", .{key}), session.slice(), &.{ .{ .bytes = large }, .{ .bytes = @embedFile("codecs/fixtures/image-input/pixel.png"), .kind = .{ .image = .{} } } });
-            try store_module.testingSubmitMessage(&self.storage, &self.tmp, try std.fmt.bufPrint(&name, "{s}-last", .{key}), try std.fmt.bufPrint(&name, "{s}-last", .{key}), session.slice(), "last");
+            if (parts == .middle) try store_module.testingSubmitMessage(&self.storage, &self.tmp, try std.fmt.bufPrint(&name, "{s}-last", .{key}), try std.fmt.bufPrint(&name, "{s}-last", .{key}), session.slice(), "last");
         }
         var admission = (try self.storage.admitNextModelAttempt(.{})).?;
         if (compound) {
@@ -9131,9 +9318,52 @@ const PendingOverflowFixture = struct {
         fixture.run.slots.moveSlot(fixture.run.shared.lifecycle, fixture.run.slots.at(index), .provider, .{ .owner = owner, .transfer = transfer });
     }
 
-    fn stage(self: *PendingOverflowFixture, index: usize, owner: AttemptOwner) !void {
+    fn attach(self: *PendingOverflowFixture, links: *[1]*LaneLink) ![]Home {
+        const homes = try heap_unfilled.allocUnfilled(std.testing.allocator, Home, 1);
+        self.work.value.lane0.idle();
+        homes[0].init(&self.storage.lanes()[0], &self.work.value.lane0);
+        errdefer heap_unfilled.freeUnfilled(std.testing.allocator, Home, homes);
+        const unit = &homes[0].link.unit;
+        unit.attach(self.run.shared.lifecycle.dispatchSender());
+        errdefer {
+            unit.stop();
+            unit.detach();
+        }
+        try authorizePreparing(&self.run, unit);
+        links[0] = &homes[0].link;
+        self.run.homes = links;
+        return homes;
+    }
+
+    fn turn(self: *PendingOverflowFixture, reactor: ?*provider.Reactor) NativeTurn {
+        return .init(&self.run, self.work.value, reactor, undefined, self.execution.attempts(&self.storage, self.run.shared.probes, 30_000));
+    }
+
+    fn advance(home: *Home, native: *NativeTurn) !void {
+        const unit = &home.link.unit;
+        if (unit.idle()) try std.testing.expect(try home.start(native, null));
+        while (!unit.idle()) {
+            unit.awaitForTesting();
+            var sweep: independent.Sweep = .{};
+            try home.advanceUnit(native, &sweep);
+        }
+    }
+
+    fn answer(slot: *ExecutionSlot, status: u16, home: *Home) void {
+        const active = &slot.provider;
+        active.completion = .{
+            .transfer = &active.transfer,
+            .outcome = .{ .transport_finished = .{ .disposition = if (status == 200) .success else .permanent_http, .http_status = status } },
+            .fact = provider_facts.answered(status),
+            .queued_after = 0,
+        };
+        active.completed = .{ .slot = active.owner.token.index };
+        home.link.ready.append(&active.completed.node);
+    }
+
+    fn stage(self: *PendingOverflowFixture, owner: AttemptOwner) !*HistoryFloor {
         var retained: ?named_scratch.Owner = null;
-        var capture = try provider.ResponseCapture.init(std.testing.io, self.path(), self.budget(), owner.binding, false, false, &retained, @sizeOf(PendingFailure));
+        var capture = try provider.ResponseCapture.init(std.testing.io, self.path(), self.budget(), owner.binding, false, false, &retained, @sizeOf(HistoryFloor));
         errdefer capture.deinit(std.testing.io, self.budget());
         try capture.seal(std.testing.io, false, 0);
         var response: provider.SealedResponse = .{ .io = std.testing.io, .file = capture.file, .length = capture.length, .charged = capture.charged, .budget = self.budget(), .workspace = capture.workspace };
@@ -9141,10 +9371,11 @@ const PendingOverflowFixture = struct {
         try request_id.set("original-overflow-request");
         var diagnostic: [37]u8 = @splat('d');
         const failure: store_module.ModelFailure = .{ .rejected = .{ .code = "provider_context_overflow", .request_id = request_id, .diagnostic = &diagnostic, .report = .ofMessage("original report") } };
-        try std.testing.expectEqual(@as(?bool, true), beginOverflowFailure(&self.run, owner, failure, .context_overflow, &response));
+        const slot = self.run.slots.at(owner.token.index);
+        const work = response.state(HistoryFloor);
+        settleResponseFailure(&self.run, slot, owner, failure, .context_overflow, &response);
         @memset(&diagnostic, 'z');
-        self.run.slots.moveSlot(self.run.shared.lifecycle, self.run.slots.at(index), .model_failure_preparing, .{ .owner = owner, .response = response });
-        try std.testing.expectEqualStrings("ddddddddddddddddddddddddddddddddddddd", self.run.slots.at(index).model_failure_preparing.response.state(PendingFailure).diagnostic.slice());
+        return work;
     }
 
     fn expectReleased(self: *PendingOverflowFixture) !void {
@@ -9160,6 +9391,8 @@ const LaunchHost = struct {
     owners: [3]Home = undefined,
     homes: [3]*LaneLink = undefined,
     messages: [2]Message = undefined,
+
+    const message_keys = [_][]const u8{ "first-home", "second-home", "third-home" };
 
     const Message = struct {
         command: wire_request.MessageCommand,
@@ -9195,18 +9428,28 @@ const LaunchHost = struct {
     };
 
     fn init(self: *LaunchHost, lanes: u8, with_bash: bool) !void {
+        try self.initSessions(lanes, lanes, with_bash);
+    }
+
+    fn initSessions(self: *LaunchHost, lanes: u8, sessions: u8, with_bash: bool) !void {
         const fixture = &self.fixture;
         fixture.* = .{ .tmp = undefined, .storage = undefined, .root = undefined, .root_length = undefined, .lease = undefined, .host = undefined, .run = undefined, .work = undefined, .retention = undefined };
         if (store_module.compiled_lanes < lanes) return error.SkipZigTest;
-        fixture.tmp = std.testing.tmpDir(.{});
-        errdefer fixture.tmp.cleanup();
-        try store_module.testing.hostSchedule.open(&fixture.storage, &fixture.tmp);
-        errdefer store_module.testing.hostSchedule.close(&fixture.storage);
-        try fixture.initParts();
-        errdefer fixture.deinitParts();
-        for (0..lanes) |i| {
-            const key = ([_][]const u8{ "first-home", "second-home", "third-home" })[i];
-            const session = try store_module.testing.configureTestSessionHomedOn(&fixture.storage, @intCast(i), store_module.compiled_lanes, key);
+        if (lanes == 1) {
+            try fixture.init();
+        } else {
+            fixture.tmp = std.testing.tmpDir(.{});
+            errdefer fixture.tmp.cleanup();
+            try store_module.testing.hostSchedule.open(&fixture.storage, &fixture.tmp);
+            errdefer store_module.testing.hostSchedule.close(&fixture.storage);
+            try fixture.initParts();
+        }
+        fixture.run.credentials = .{ .allocator = std.testing.allocator, .io = std.testing.io };
+        errdefer self.deinit();
+        fixture.host.lifecycle.store_gate = fixture.storage.launchGate();
+        for (0..sessions) |i| {
+            const key = message_keys[i];
+            const session = try store_module.testing.configureTestSessionHomedOn(&fixture.storage, @intCast(i % lanes), @intCast(fixture.storage.lanes().len), key);
             fixture.sessions[i] = session;
             if (with_bash) {
                 if (i == 0) try store_module.testing.hostSchedule.queueBash(&fixture.storage, &fixture.tmp, session.slice(), "old-bash");
@@ -9221,12 +9464,18 @@ const LaunchHost = struct {
         fixture.run.lane_count = lanes;
     }
 
-    fn deinit(self: *LaunchHost) void {
+    fn detach(self: *LaunchHost) void {
         for (self.fixture.run.homes) |home| {
             home.unit.stop();
             home.unit.detach();
         }
         self.fixture.run.homes = &.{};
+    }
+
+    fn deinit(self: *LaunchHost) void {
+        self.detach();
+        defer self.fixture.run.credentials.deinit();
+        if (self.fixture.storage.kind() == .sqlite) return self.fixture.deinit();
         self.fixture.deinitParts();
         store_module.testing.hostSchedule.close(&self.fixture.storage);
         self.fixture.tmp.cleanup();
@@ -9253,7 +9502,9 @@ const LaunchHost = struct {
     }
 
     fn model(self: *LaunchHost, index: usize) !AttemptOwner {
-        const unit = &self.homes[index].unit;
+        const lane = self.fixture.storage.bindToRef(self.fixture.sessions[index].slice());
+        const home = &self.owners[lane.index];
+        const unit = &home.link.unit;
         try survey(unit);
         var prep: store_module.ModelAdmissionPreparation = .{};
         defer prep.deinit();
@@ -9262,35 +9513,116 @@ const LaunchHost = struct {
         const result = unit.completion().admission;
         try std.testing.expectEqual(1, try result.result);
         var saved = result.saved[0];
-        const slots = &self.fixture.run.slots;
-        const token = slots.take().?;
-        const slot = try slots.attachSlot(token, &saved.permit);
-        const binding = slot.model_preparing.binding;
+        const run = &self.fixture.run;
+        const token = run.slots.take().?;
+        beginAdmittedAttempt(run, token, &saved, &home.scratch.model_preparation, .prepare);
+        const binding = run.slots.at(token.index).model_preparing.binding;
         try std.testing.expectEqualStrings(self.fixture.sessions[index].slice(), &binding.session);
         try std.testing.expect(unit.lane.authorized(binding));
         return .{ .token = token, .binding = binding, .purpose = .assistant_response, .watch = saved.watch };
     }
+
+    fn initReactor(self: *LaunchHost, reactor: *provider.Reactor, formats: provider.Formats) !void {
+        const fixture = &self.fixture;
+        var endpoints: provider.Endpoints = .{};
+        try endpoints.set(provider_route.nameOf(.codex), formats);
+        try reactor.initForTesting(std.testing.allocator, std.testing.io, .{
+            .credentials = &fixture.run.credentials,
+            .endpoints = endpoints,
+            .capacity = fixture.run.slots.capacity(),
+            .inactivity_seconds = 5,
+            .scratch_path = fixture.path(),
+            .budget = fixture.budget(),
+        });
+    }
+
+    fn park(self: *LaunchHost, reactor: *provider.Reactor, index: usize) !*ExecutionSlot {
+        const owner = try self.model(index);
+        try self.fixture.parkTransfer(reactor, owner);
+        const ticket = try self.fixture.storage.durableTicketFor(&owner.binding.session, false);
+        const slots = &self.fixture.run.slots;
+        const slot = slots.at(owner.token.index);
+        slots.setLaunchTicket(slot, ticket);
+        return slot;
+    }
 };
 
+test "read_transcript core runner reads other Session outlines before full windows unknown id and self" {
+    try read_transcript.testing.checkWindows(testing_parts.runCoreAction);
+}
+
+test "read_transcript of a damaged Session fails that call only and leaves the Host running" {
+    try read_transcript.testing.checkDamage(testing_parts.runCoreAction);
+}
+
+test "EXR-66 read_transcript renders parts entries" {
+    try read_transcript.testing.checkParts(testing_parts.runCoreAction);
+}
+
+test "read_transcript opens public calls and no-content rows and identifies nonzero result ordinals" {
+    try read_transcript.testing.checkPublicCalls(testing_parts.runCoreAction);
+}
+
+test "searchActivity finds start_agent call names and stored JSON arguments not call IDs" {
+    try read_transcript.testing.checkSearch(testing_parts.runCoreAction);
+}
+
+test "read_transcript diagnostic reads only the addressed failure in the caller's Store page" {
+    try read_transcript.testing.checkDiagnostic(testing_parts.runCoreAction);
+}
+
+test "find_tools loads saved name and description matches once in one revision and settles newly loaded tools" {
+    try @import("find_tools_tests.zig").checkNewlyLoadedTool(testing_parts.runCoreAction);
+}
+
+test "search_sessions delivers the Store capability as a successful Action" {
+    try search_sessions.testing.checkDelivery(testing_parts.runCoreAction);
+}
+
+test "stop_action settles owned Actions once and suppresses background input" {
+    try stop_tool.testing.checkOwnedActions(testing_parts.runCoreAction);
+}
+
+test "stop_action refuses another Session's Action" {
+    try stop_tool.testing.checkForeignAction(testing_parts.runCoreAction);
+}
+
+test "stop_action returns a verified typed Resolution reference without fencing" {
+    try stop_tool.testing.checkTypedResolution(testing_parts.runCoreAction);
+}
+
 fn runCoreCall(run: *Run) !void {
-    var home: Home = .{ .link = .{ .unit = .{ .lane = run.shared.store.bind() } }, .scratch = undefined };
-    defer home.clearCore();
-    const unit = &home.link.unit;
-    var native: NativeTurn = .{ .run = run, .reactor = null, .workspace = undefined, .measurement = undefined, .hosted = undefined, .attempts = undefined };
-    unit.attach(run.shared.lifecycle.dispatchSender());
-    defer {
-        unit.stop();
-        unit.detach();
+    _ = try runCoreCallFor(run, null);
+}
+
+fn runCoreCallFor(run: *Run, caller: ?[]const u8) !store_module.CoreActionInput {
+    const storage = run.shared.store;
+    var native: NativeTurn = .{ .run = run, .reactor = null, .workspace = undefined, .measurement = undefined, .attempts = undefined };
+    const homes = try heap_unfilled.allocUnfilled(run.shared.allocator, Home, storage.lanes().len);
+    for (homes, storage.lanes()) |*home, *lane| {
+        home.init(lane, undefined);
+        home.link.unit.attach(run.shared.lifecycle.dispatchSender());
     }
-    try LaunchHost.survey(unit);
-    if (unit.lane.ready.actionsReady(.core) == 0) return error.MissingCoreCall;
-    try std.testing.expect(try unit.submit(.{ .pick_core = .fromFree(1, true) }));
-    while (!unit.idle() or unit.lane.ready.parked != null) {
-        if (!unit.idle()) {
-            while (!unit.advance()) unit.awaitForTesting();
-            try home.finish(&native, false);
-        } else if (!unit.receive(false)) try std.testing.expect(try home.start(&native, null));
+    defer drainHomes(&native, homes);
+    const lane = if (caller) |id| storage.bindToRef(id) else storage.bind();
+    const home = &homes[lane.index];
+    const work = (try store_module.testing.pickHomeTool(&home.link.unit)) orelse return error.MissingCoreCall;
+    if (work != .action) return error.UnexpectedCoreWork;
+    if (caller) |id| try std.testing.expectEqualStrings(id, work.action.session.slice());
+    try home.picked(&native, work);
+    while (!home.link.unit.idle() or lane.ready.parked != null) {
+        for (homes) |*active| {
+            const unit = &active.link.unit;
+            if (unit.idle() and !unit.receive(false)) continue;
+            while (!unit.idle()) {
+                while (!unit.advance()) unit.awaitForTesting();
+                try active.finish(&native, false);
+            }
+            break;
+        } else try std.testing.expect(try home.start(&native, null));
     }
+    try std.testing.expect(home.core_call == null);
+    return work.action;
 }
 
 fn admitLive(run: *Run, workspace: *Workspace, lane: u8, kind: execution_turn.Kind) !void {
@@ -9302,13 +9634,24 @@ fn admitLive(run: *Run, workspace: *Workspace, lane: u8, kind: execution_turn.Ki
         unit.detach();
     }
     try LaunchHost.recoverAndSurvey(unit);
-    var native: NativeTurn = .{ .run = run, .workspace = workspace, .reactor = null, .hosted = undefined, .measurement = undefined, .attempts = undefined };
+    var native: NativeTurn = .{ .run = run, .workspace = workspace, .reactor = null, .measurement = undefined, .attempts = undefined };
     const preparation = if (kind == .tool_continuation) &home.continuations else &home.messages;
     while (oldestLaneModel(run, lane) == null) {
         if (!unit.lane.current()) try LaunchHost.survey(unit);
         try std.testing.expect(if (preparation.next() == .idle) try home.startAdmission(&native, kind, null) else try unit.submit(.{ .prepare = preparation }));
         try LaunchHost.finish(unit);
         try home.finish(&native, false);
+    }
+}
+
+fn authorizePreparing(run: *Run, unit: *store_module.LaneUnit) !void {
+    var walk = run.slots.each(.model_preparing);
+    while (walk.next()) |slot| {
+        const binding = slot.model_preparing.binding;
+        try std.testing.expect(try unit.lane.beginAdmission(1));
+        unit.lane.selectSession(binding.session);
+        unit.lane.endAdmission();
+        unit.lane.authorize(.{ .permit = .{ .binding = binding }, .watch = slot.model_preparing.watch });
     }
 }
 
@@ -9320,20 +9663,8 @@ fn reconcileControlsLive(run: *Run, workspace: *Workspace) !void {
         unit.stop();
         unit.detach();
     }
-    inline for (.{ .model_preparing, .model_failure_preparing }) |kind| {
-        var walk = run.slots.each(kind);
-        while (walk.next()) |slot| {
-            const binding, const watch = if (kind == .model_preparing)
-                .{ slot.model_preparing.binding, slot.model_preparing.watch }
-            else
-                .{ slot.model_failure_preparing.owner.binding, slot.model_failure_preparing.owner.watch };
-            try std.testing.expect(try unit.lane.beginAdmission(1));
-            unit.lane.selectSession(binding.session);
-            unit.lane.endAdmission();
-            unit.lane.authorize(.{ .permit = .{ .binding = binding }, .watch = watch });
-        }
-    }
-    var native: NativeTurn = .{ .run = run, .workspace = workspace, .reactor = null, .hosted = undefined, .measurement = undefined, .attempts = undefined };
+    try authorizePreparing(run, unit);
+    var native: NativeTurn = .{ .run = run, .workspace = workspace, .reactor = null, .measurement = undefined, .attempts = undefined };
     while (unit.reconcile()) {
         try LaunchHost.finish(unit);
         try home.finish(&native, false);
@@ -9365,7 +9696,7 @@ test "a home with only future retries reserves no admission credit until one is 
         unit.detach();
     }
     try LaunchHost.recoverAndSurvey(unit);
-    var native: NativeTurn = .{ .run = &fixture.run, .workspace = fixture.work.value, .reactor = null, .hosted = undefined, .measurement = undefined, .attempts = undefined };
+    var native: NativeTurn = .{ .run = &fixture.run, .workspace = fixture.work.value, .reactor = null, .measurement = undefined, .attempts = undefined };
     try std.testing.expect(unit.lane.current() and unit.lane.ready.set.retryWaiting());
     const now = native.unixMilliseconds().?;
     home.tokens = .{ .open = std.math.maxInt(usize) };
@@ -9377,6 +9708,42 @@ test "a home with only future retries reserves no admission credit until one is 
     _ = unit.completion();
 }
 
+test "a current dispatch pass keeps older continuations ahead of new lower operation ids" {
+    for ([_]bool{ false, true }) |grouped| {
+        const mapped = try pages.Mapped(PendingOverflowFixture).map();
+        defer mapped.unmap();
+        const fixture = mapped.value;
+        fixture.* = .{ .tmp = undefined, .storage = undefined, .root = undefined, .root_length = undefined, .lease = undefined, .host = undefined, .run = undefined, .work = undefined, .retention = undefined };
+        fixture.initForBurst(grouped) catch |err| switch (err) {
+            error.SkipZigTest => continue,
+            else => return err,
+        };
+        defer fixture.deinit();
+        const lane = &fixture.storage.lanes()[0];
+        var home: Home = .{ .link = .{ .unit = .{ .lane = lane } }, .scratch = &fixture.work.value.lane0 };
+        const unit = &home.link.unit;
+        unit.attach(fixture.run.shared.lifecycle.dispatchSender());
+        defer {
+            unit.stop();
+            unit.detach();
+        }
+        try LaunchHost.recoverAndSurvey(unit);
+        const ready = &lane.ready.set;
+        const gpa = std.testing.allocator;
+        try ready.apply(gpa, "before".*, .{ .provider = 0, .continuation = 90 });
+        var native: NativeTurn = .{ .run = &fixture.run, .workspace = fixture.work.value, .reactor = null, .measurement = undefined, .attempts = undefined };
+        try std.testing.expect(lane.current());
+        try std.testing.expect(!try home.startClass(&native, .survey));
+        try ready.apply(gpa, "after1".*, .{ .provider = 0, .continuation = 20 });
+        try ready.apply(gpa, "after2".*, .{ .provider = 0, .continuation = 10 });
+        try ready.apply(gpa, "before".*, .{ .provider = 0, .continuation = 90 });
+        var picks: [3]@import("ready_set.zig").Pick = undefined;
+        const selected = ready.oldestModels(.continuation, .full, &picks);
+        try std.testing.expectEqual(3, selected.len);
+        for (selected, [_]u64{ 90, 10, 20 }) |pick, key| try std.testing.expectEqual(key, pick.key);
+    }
+}
+
 test "launch arbitration leaves two deferred models linked while a third home launches" {
     const mapped = try pages.Mapped(LaunchHost).map();
     defer mapped.unmap();
@@ -9385,18 +9752,11 @@ test "launch arbitration leaves two deferred models linked while a third home la
     defer host.deinit();
     const fixture = &host.fixture;
     const run = &fixture.run;
-    var credentials: provider.Credentials = .{ .allocator = std.testing.allocator, .io = std.testing.io };
-    defer credentials.deinit();
     var reactor: provider.Reactor = undefined;
-    try reactor.initForTesting(std.testing.allocator, std.testing.io, .{ .credentials = &credentials, .endpoints = provider.builtInEndpoints(.{ .codex = "http://127.0.0.1:1/responses", .openai = null, .chatgpt = null }), .capacity = 3, .inactivity_seconds = 1, .scratch_path = fixture.path(), .budget = fixture.budget() });
+    try host.initReactor(&reactor, .testingResponses("http://127.0.0.1:1/responses"));
     defer reactor.deinit();
     defer shutdownExecution(run, fixture.work.value);
-    for (0..3) |index| {
-        const owner = try host.model(index);
-        try fixture.parkTransfer(&reactor, owner);
-        const ticket = try fixture.storage.durableTicketFor(&owner.binding.session, false);
-        run.slots.setLaunchTicket(run.slots.at(owner.token.index), ticket);
-    }
+    for (0..3) |index| _ = try host.park(&reactor, index);
     for (&host.messages, 0..) |*message, i| try message.enqueue(fixture, &host.homes[i].unit, fixture.sessions[i].slice(), if (i == 0) "new-first" else "new-second");
     try std.testing.expect(advanceDurableLaunches(run, &reactor));
     try std.testing.expectEqual(2, run.slots.table.count(.launching));
@@ -9466,7 +9826,7 @@ test "launch arbitration checks supersession before retrying parked Bash and pro
                     prepared.faults.spawn = true;
                     try std.testing.expect(!advanceBashPreparation(run, fixture.work.value));
                     try std.testing.expect(unit.failures.first == null);
-                    var native = NativeTurn.init(run, fixture.work.value, null, undefined, undefined, attempt.parts);
+                    var native = NativeTurn.init(run, fixture.work.value, null, undefined, attempt.parts);
                     const home = &host.owners[0];
                     try std.testing.expect(try home.start(&native, native.unixMilliseconds()));
                     try LaunchHost.finish(unit);
@@ -9534,11 +9894,7 @@ const Schedule = struct {
         const run = self.native.run;
         var launching = run.slots.each(.launching);
         const slot = launching.next() orelse return false;
-        try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(5)), .{ .store = run.shared.store, .ticket = slot.provider.awaiting_sync.? }, struct {
-            fn settled(context: anytype) !bool {
-                return context.store.ticketState(context.ticket) != .pending;
-            }
-        }.settled);
+        try waitForLaunchTicket(run.shared.store, slot.provider.awaiting_sync.?);
         return self.native.advanceDurableLaunches();
     }
 
@@ -9638,8 +9994,7 @@ fn interruptedRun(path: ModelPath, arrival: Arrival, after: usize) !bool {
         try storage.settleModelAttemptFailure(binding, .{ .uncorrelated = "temporary" }, .{ .retryable = .{ .waits_ms = .{ 60_000, 60_000, 60_000 } } }, .{});
     }
     var measurement: lifecycle_measurement.Measurement = .{};
-    var hosted: HostedActions = .{};
-    var native = NativeTurn.init(run, fixture.work.value, &reactor, &measurement, &hosted, fixture.execution.attempts(storage, run.shared.probes, 30_000));
+    var native = NativeTurn.init(run, fixture.work.value, &reactor, &measurement, fixture.execution.attempts(storage, run.shared.probes, 30_000));
     const homes = try heap_unfilled.allocUnfilled(run.shared.allocator, Home, 1);
     const home = &homes[0];
     home.init(&storage.lanes()[0], &fixture.work.value.lane0);
@@ -9692,182 +10047,307 @@ fn interruptedRun(path: ModelPath, arrival: Arrival, after: usize) !bool {
     return reached;
 }
 
+fn waitForLaunchTicket(store: *store_module.Store, ticket: store_module.Ticket) !void {
+    try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(5)), .{ .store = store, .ticket = ticket }, struct {
+        fn settled(context: anytype) !bool {
+            return context.store.ticketState(context.ticket) != .pending;
+        }
+    }.settled);
+}
+
+fn expectNoModelRequest(reactor: *provider.Reactor, peer: *http.testing.Peer) !void {
+    try reactor.client.drive(reactor);
+    try peer.pump();
+    try std.testing.expectEqual(0, peer.seen.requests);
+    try std.testing.expect(!reactor.hasConnections());
+}
+
 test "prepared requests require the saved family before authentication or dispatch" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
     for ([_]bool{ true, false }) |leased| {
         for ([_]bool{ false, true }) |supported| {
-            const mapped = try pages.Mapped(PendingOverflowFixture).map();
+            const mapped = try pages.Mapped(LaunchHost).map();
             defer mapped.unmap();
-            const fixture = mapped.value;
-            fixture.* = .{ .tmp = undefined, .storage = undefined, .root = undefined, .root_length = undefined, .lease = undefined, .host = undefined, .run = undefined, .work = undefined, .retention = undefined };
-            try fixture.init();
-            defer fixture.deinit();
-            const owner = try fixture.admit(0, "saved-family", false);
+            const host = mapped.value;
+            try host.init(1, false);
+            defer host.deinit();
+            const fixture = &host.fixture;
             const run = &fixture.run;
-            const slot = run.slots.at(0);
+            const home = &host.owners[0];
+            const unit = &home.link.unit;
+            const owner = try host.model(0);
+            const slot = run.slots.at(owner.token.index);
             const peer = try http.testing.Peer.start(gpa, .{});
             defer peer.stop();
             const name = provider_route.nameOf(.codex);
-            const formats: provider.Formats = if (supported) .testingResponses(peer.url()) else .one(.{ .url = peer.url(), .codec = .@"anthropic-messages/1" });
             var served: providers.Providers = .{};
-            try served.table.set(name, .{ .formats = formats, .credential = if (leased) .{ .chatgpt_device = .{ .path = "/unused", .refresh = .synthetic } } else .none });
+            try served.table.set(name, .{ .formats = .testingResponses(peer.url()), .credential = if (leased) .{ .chatgpt_device = .{ .path = "/unused", .refresh = .synthetic } } else .none });
             run.settings.providers = &served;
+            run.settings.limits.request_preparation_byte_allowance = 64;
+            run.settings.limits.request_preparation_item_allowance = 4;
             var worker: AuthWorker = .{ .io = io };
             run.auth_worker = &worker;
             run.scratch_budget = fixture.budget();
-            run.credentials = .{ .allocator = gpa, .io = io };
-            defer run.credentials.deinit();
-            var endpoints: provider.Endpoints = .{};
-            try endpoints.set(name, formats);
             var reactor: provider.Reactor = undefined;
-            try reactor.initForTesting(gpa, io, .{ .credentials = &run.credentials, .endpoints = endpoints, .capacity = 1, .inactivity_seconds = 5, .scratch_path = fixture.path(), .budget = fixture.budget() });
+            var measurement: lifecycle_measurement.Measurement = .{};
+            var native = NativeTurn.init(run, fixture.work.value, &reactor, &measurement, fixture.execution.attempts(&fixture.storage, run.shared.probes, run.settings.background_after_ms));
+            native.workspace.listings = .initFill(.{ .fetch = undefined, .credential = null, .response = null });
+            const formats: provider.Formats = if (supported) .testingResponses(peer.url()) else .one(.{ .url = peer.url(), .codec = .@"anthropic-messages/1" });
+            try host.initReactor(&reactor, formats);
             defer reactor.deinit();
-            var preparation: model_adapter.Preparation = undefined;
-            var retained: ?named_scratch.Owner = null;
-            preparation.page.open(owner.binding);
-            try preparation.init(io, fixture.path(), fixture.budget(), protocol.servedBuiltIns(.endpoint), null, .{}, &retained);
-            defer if (preparation.state.active) preparation.cancel();
-            defer if (slot.* == .model_authenticating) {
-                preparation.request.deinit(io, fixture.budget());
-                run.release(slot);
-            } else if (slot.* == .provider) {
-                slot.provider.transfer.deinit();
-                run.release(slot);
-            };
-            var listings: listing_slot.ListingArray(ListingWork) = .initFill(.{ .fetch = undefined, .credential = null, .response = null });
+            errdefer shutdownExecution(run, fixture.work.value);
+            try std.testing.expect(try home.prepare(&native));
+            served.table.findMut(name).?.formats = formats;
             var scratch_written = false;
             var advances: usize = 0;
             while (slot.* == .model_preparing) : (advances += 1) {
                 try std.testing.expect(advances < 4096);
-                try std.testing.expect(advanceOfflineModelPreparation(run, &reactor, 0, &preparation, .{ .fixed = &preparation.request }, &listings, 64, 4));
+                try std.testing.expect(try home.prepare(&native));
+                if (!unit.idle()) {
+                    try LaunchHost.finish(unit);
+                    try home.finish(&native, false);
+                }
                 scratch_written = scratch_written or fixture.host.scratch_used.load(.acquire) != 0;
             }
             try std.testing.expect(scratch_written);
-            try std.testing.expect(retained == null);
             if (supported and leased) {
                 try std.testing.expect(worker.state == .requested);
                 try std.testing.expect(slot.* == .model_authenticating);
             } else try std.testing.expect(worker.state == .idle);
             if (supported and !leased) {
                 try std.testing.expect(slot.* == .provider);
-                try test_poll.waitUntil(io, test_poll.after(io, .fromSeconds(5)), .{ .peer = peer, .reactor = &reactor }, struct {
-                    fn sent(context: anytype) !bool {
-                        try context.reactor.client.drive(context.reactor);
-                        try context.peer.pump();
-                        return context.peer.seen.requests == 1;
-                    }
-                }.sent);
-            } else {
-                try reactor.client.drive(&reactor);
-                try peer.pump();
-                try std.testing.expectEqual(0, peer.seen.requests);
-            }
+                if (slot.provider.awaiting_sync) |ticket| {
+                    try waitForLaunchTicket(&fixture.storage, ticket);
+                    try std.testing.expect(native.advanceDurableLaunches());
+                }
+                try waitForAnswers(peer, &reactor, 1);
+                try std.testing.expectEqual(1, peer.seen.requests);
+            } else try expectNoModelRequest(&reactor, peer);
             if (!supported) {
+                try std.testing.expect(try unit.startFailure(false));
+                try LaunchHost.finish(unit);
+                try home.finish(&native, false);
                 try fixture.expectReleased();
                 try std.testing.expect(fixture.host.lifecycle.launchAllowed());
+                host.detach();
                 var observed: store_module.Observed = undefined;
-                try fixture.storage.observeCommand("saved-family-first", null, &observed);
+                try fixture.storage.observeCommand(LaunchHost.message_keys[0], null, &observed);
                 const failed = observed.full.observation.kind.message.?.queue.?.state.failed;
                 try std.testing.expectEqualStrings("incompatible_saved_connection", failed.code.slice());
             }
+            shutdownExecution(run, fixture.work.value);
+            try fixture.expectReleased();
         }
     }
 }
 
 test "a Session stopped while its claimed call waits at the handoff never launches" {
     if (!test_pause.enabled) return error.SkipZigTest;
-    const mapped = try pages.Mapped(PendingOverflowFixture).map();
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const mapped = try pages.Mapped(LaunchHost).map();
     defer mapped.unmap();
-    const fixture = mapped.value;
-    fixture.* = .{ .tmp = undefined, .storage = undefined, .root = undefined, .root_length = undefined, .lease = undefined, .host = undefined, .run = undefined, .work = undefined, .retention = undefined };
-    try fixture.init();
-    defer fixture.deinit();
-    const owner = try fixture.admit(0, "stopped-at-handoff", false);
-    var credentials: provider.Credentials = .{ .allocator = std.testing.allocator, .io = std.testing.io };
-    defer credentials.deinit();
-    var reactor: provider.Reactor = undefined;
-    try reactor.initForTesting(std.testing.allocator, std.testing.io, .{ .credentials = &credentials, .endpoints = provider.builtInEndpoints(.{ .codex = "http://127.0.0.1:1/responses", .openai = null, .chatgpt = null }), .capacity = 1, .inactivity_seconds = 1, .scratch_path = fixture.path(), .budget = fixture.budget() });
-    defer reactor.deinit();
-    defer shutdownExecution(&fixture.run, fixture.work.value);
-    var home: Home = .{ .link = .{ .unit = .{ .lane = fixture.storage.bind() } }, .scratch = &fixture.work.value.lane0 };
+    const host = mapped.value;
+    try host.init(1, false);
+    defer host.deinit();
+    const fixture = &host.fixture;
+    const run = &fixture.run;
+    const home = &host.owners[0];
     const unit = &home.link.unit;
-    try std.testing.expect(try unit.lane.beginAdmission(1));
-    unit.lane.selectSession(owner.binding.session);
-    unit.lane.endAdmission();
-    unit.lane.authorize(.{ .permit = .{ .binding = owner.binding }, .watch = owner.watch });
-    try fixture.parkTransfer(&reactor, owner);
-    const slot = fixture.run.slots.at(0);
-    fixture.run.slots.setLaunchTicket(slot, launchTicket(&fixture.run, &owner.binding.session, "test", false).?);
-    slot.provider.gate = .holding_handoff;
-    var stop: protocol.SessionStopCommand = .{};
-    try stop.key.set("stop-at-handoff");
-    try stop.session.set(fixture.sessions[0].slice());
-    try std.testing.expect(fixture.storage.stopSession(&stop, .{}) == .accepted);
-    unit.attach(fixture.run.shared.lifecycle.dispatchSender());
-    defer {
-        unit.stop();
-        unit.detach();
-    }
-    var native: NativeTurn = .{ .run = &fixture.run, .workspace = fixture.work.value, .reactor = null, .hosted = undefined, .measurement = undefined, .attempts = undefined };
+    const peer = try http.testing.Peer.start(gpa, .{});
+    defer peer.stop();
+    var reactor: provider.Reactor = undefined;
+    try host.initReactor(&reactor, .testingResponses(peer.url()));
+    defer reactor.deinit();
+    defer shutdownExecution(run, fixture.work.value);
+    var measurement: lifecycle_measurement.Measurement = .{};
+    var native = NativeTurn.init(run, fixture.work.value, &reactor, &measurement, fixture.execution.attempts(&fixture.storage, run.shared.probes, run.settings.background_after_ms));
+    var pause = test_pause.PauseController.init(io, gpa);
+    defer pause.deinit();
+    try pause.arm(.{ .point = .model_before_handoff });
+    run.shared.probes.attachPauseOwner(&pause);
+    defer run.shared.probes.attachPauseOwner(null);
+    const slot = try host.park(&reactor, 0);
+    try waitForLaunchTicket(&fixture.storage, slot.provider.awaiting_sync.?);
+    try std.testing.expect(!native.advanceDurableLaunches());
+    const arrival = try pause.wait(.{ .point = .model_before_handoff });
+    var stop: store_module.testing.LaneStop = .{};
+    try stop.enqueue(unit.lane, fixture.sessions[0].slice());
+    try std.testing.expect(unit.receive(false));
+    try LaunchHost.finish(unit);
+    try stop.job.loan.wait(io);
+    try std.testing.expect(stop.job.reply == .accepted);
     while (unit.reconcile()) {
         try LaunchHost.finish(unit);
         try home.finish(&native, false);
     }
-    try std.testing.expect(advanceDurableLaunches(&fixture.run, &reactor));
-    try std.testing.expectEqual(@as(usize, 0), fixture.run.slots.status().occupied);
+    try std.testing.expect(unit.lane.pendingLaunch(fixture.sessions[0].slice()) == null);
+    try pause.release(arrival.id, .proceed);
+    try std.testing.expect(native.advanceDurableLaunches());
+    try expectNoModelRequest(&reactor, peer);
+    try fixture.expectReleased();
+    try std.testing.expect(run.shared.lifecycle.launchAllowed());
+}
+
+test "model handoff waits for mutations and busy launch locks and respects reactor shutdown" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    for ([_]bool{ false, true }) |stopped| {
+        const mapped = try pages.Mapped(LaunchHost).map();
+        defer mapped.unmap();
+        const host = mapped.value;
+        try host.init(1, false);
+        defer host.deinit();
+        const fixture = &host.fixture;
+        const run = &fixture.run;
+        const home = &host.owners[0];
+        const unit = &home.link.unit;
+        const session = fixture.sessions[0].slice();
+        const peer = try http.testing.Peer.start(gpa, .{});
+        defer peer.stop();
+        var reactor: provider.Reactor = undefined;
+        try host.initReactor(&reactor, .testingResponses(peer.url()));
+        defer reactor.deinit();
+        errdefer shutdownExecution(run, fixture.work.value);
+        var measurement: lifecycle_measurement.Measurement = .{};
+        var native = NativeTurn.init(run, fixture.work.value, &reactor, &measurement, fixture.execution.attempts(&fixture.storage, run.shared.probes, run.settings.background_after_ms));
+        const owner = try host.model(0);
+        try fixture.parkTransfer(&reactor, owner);
+        const slot = run.slots.at(owner.token.index);
+        const ticket = try fixture.storage.durableTicketFor(&owner.binding.session, false);
+        try waitForLaunchTicket(&fixture.storage, ticket);
+        try std.testing.expect(fixture.storage.ticketState(ticket) == .durable);
+        var pin: protocol.SessionPinCommand = .{ .pinned = true };
+        try pin.key.set("pin-before-launch");
+        try pin.session.set(session);
+        var request: store_module.ClientRequest = .{ .store = &fixture.storage, .fixture = true, .memory = .init(gpa), .wake = store_module.LaneUnit.dispatchWake(run.shared.lifecycle.dispatchSender()) };
+        defer request.deinit();
+        try request.write(.session_pin, &pin, .{}, .{});
+        const moved = handOffRequest(run, &reactor, slot, ticket);
+        try std.testing.expect(unit.receive(false));
+        try LaunchHost.finish(unit);
+        try request.waiting.?.wait(io);
+        try std.testing.expect((try request.collect()).session_pin == .accepted);
+        try std.testing.expect(!moved);
+        try std.testing.expectEqualDeep(ticket, slot.provider.awaiting_sync.?);
+        while (unit.reconcile()) {
+            try LaunchHost.finish(unit);
+            try home.finish(&native, false);
+        }
+        {
+            const gate = fixture.storage.launchGate();
+            gate.lock(io);
+            defer gate.unlock(io);
+            run.shared.lifecycle.resetDispatchWake();
+            try std.testing.expect(!native.advanceDurableLaunches());
+            try std.testing.expect(run.shared.lifecycle.dispatchWakeIsSet());
+        }
+        {
+            reactor.mutex.lockUncancelable(io);
+            defer reactor.mutex.unlock(io);
+            run.shared.lifecycle.resetDispatchWake();
+            try std.testing.expect(!native.advanceDurableLaunches());
+            try std.testing.expect(run.shared.lifecycle.dispatchWakeIsSet());
+        }
+        try std.testing.expectEqualDeep(ticket, slot.provider.awaiting_sync.?);
+        try std.testing.expectEqualDeep(execution.CustodyBinding.of(owner.binding), unit.lane.pendingLaunch(session).?);
+        try fixture.execution.custody.checkAttached(owner.token, .{ .model = owner.binding });
+        try expectNoModelRequest(&reactor, peer);
+        if (stopped) reactor.stop();
+        try std.testing.expect(native.advanceDurableLaunches());
+        try std.testing.expect(!native.advanceDurableLaunches());
+        if (stopped) {
+            try expectNoModelRequest(&reactor, peer);
+            try std.testing.expect(unit.lane.pendingLaunch(session) != null);
+            try fixture.expectReleased();
+        } else {
+            try waitForAnswers(peer, &reactor, 1);
+            try std.testing.expectEqual(1, peer.seen.requests);
+            try std.testing.expect(unit.lane.pendingLaunch(session) == null);
+            try std.testing.expectError(error.DispatchPermitConsumed, run.slots.authorizeLaunch(slot, native.now()));
+        }
+        try std.testing.expect(run.shared.lifecycle.launchAllowed());
+        shutdownExecution(run, fixture.work.value);
+        try fixture.expectReleased();
+    }
 }
 
 test "durable launches visit only the calls waiting for a sync" {
-    const mapped = try pages.Mapped(PendingOverflowFixture).map();
+    const mapped = try pages.Mapped(LaunchHost).map();
     defer mapped.unmap();
-    const fixture = mapped.value;
-    fixture.* = .{ .tmp = undefined, .storage = undefined, .root = undefined, .root_length = undefined, .lease = undefined, .host = undefined, .run = undefined, .work = undefined, .retention = undefined };
-    try fixture.init();
-    defer fixture.deinit();
-    const owners = [_]AttemptOwner{ try fixture.admit(0, "walk-launched", false), try fixture.admit(1, "walk-parked", false) };
-    var credentials: provider.Credentials = .{ .allocator = std.testing.allocator, .io = std.testing.io };
-    defer credentials.deinit();
+    const host = mapped.value;
+    try host.initSessions(1, 2, false);
+    defer host.deinit();
+    const fixture = &host.fixture;
+    const run = &fixture.run;
+    const peer = try http.testing.Peer.start(std.testing.allocator, .{});
+    defer peer.stop();
     var reactor: provider.Reactor = undefined;
-    try reactor.initForTesting(std.testing.allocator, std.testing.io, .{ .credentials = &credentials, .endpoints = provider.builtInEndpoints(.{ .codex = "http://127.0.0.1:1/responses", .openai = null, .chatgpt = null }), .capacity = 2, .inactivity_seconds = 1, .scratch_path = fixture.path(), .budget = fixture.budget() });
+    try host.initReactor(&reactor, .testingResponses(peer.url()));
     defer reactor.deinit();
-    defer shutdownExecution(&fixture.run, fixture.work.value);
-    for (owners) |owner| try fixture.parkTransfer(&reactor, owner);
-    const parked = fixture.run.slots.at(1);
-    const ticket = launchTicket(&fixture.run, &owners[1].binding.session, "test", false).?;
-    try std.testing.expectEqual(store_module.TicketState.durable, fixture.storage.ticketStateWithTiming(ticket, null));
-    fixture.run.slots.setLaunchTicket(parked, ticket);
-    try std.testing.expectEqual(@as(usize, 1), fixture.run.slots.table.count(.launching));
-    try std.testing.expectEqual(@as(usize, 1), fixture.run.slots.table.count(.provider));
-    try std.testing.expect(advanceDurableLaunches(&fixture.run, &reactor));
-    try std.testing.expectEqual(@as(usize, 0), fixture.run.slots.table.count(.launching));
-    var walk = fixture.run.slots.each(.provider);
-    try std.testing.expectEqual(fixture.run.slots.at(0), walk.next().?);
+    errdefer shutdownExecution(run, fixture.work.value);
+    const first = try host.park(&reactor, 0);
+    try waitForLaunchTicket(&fixture.storage, first.provider.awaiting_sync.?);
+    try std.testing.expect(advanceDurableLaunches(run, &reactor));
+    try waitForAnswers(peer, &reactor, 1);
+    try std.testing.expectEqual(1, peer.seen.requests);
+    const parked = try host.park(&reactor, 1);
+    try waitForLaunchTicket(&fixture.storage, parked.provider.awaiting_sync.?);
+    try std.testing.expectEqual(1, run.slots.table.count(.launching));
+    try std.testing.expectEqual(1, run.slots.table.count(.provider));
+    try std.testing.expect(advanceDurableLaunches(run, &reactor));
+    try std.testing.expectEqual(0, run.slots.table.count(.launching));
+    var walk = run.slots.each(.provider);
+    try std.testing.expectEqual(first, walk.next().?);
     try std.testing.expectEqual(parked, walk.next().?);
     try std.testing.expect(walk.next() == null);
-    try std.testing.expect(!advanceDurableLaunches(&fixture.run, &reactor));
+    try std.testing.expect(!advanceDurableLaunches(run, &reactor));
+    try waitForAnswers(peer, &reactor, 2);
+    try std.testing.expectEqual(2, peer.seen.requests);
+    shutdownExecution(run, fixture.work.value);
+    try fixture.expectReleased();
 }
 
-test "a quiet command with no pipe event is stopped once supplied time reaches its deadline, earliest first" {
-    const Sleeper = struct {
-        extern "c" fn pause() c_int;
+const TestBashChild = struct {
+    extern "c" fn pause() c_int;
+    extern fn rui_bash_exit_watch(pid: c_int) c_int;
 
-        fn start() !std.process.Child.Id {
-            const child = std.c.fork();
-            if (child < 0) return error.TestForkFailed;
-            if (child == 0) {
-                _ = std.c.setpgid(0, 0);
-                while (true) _ = pause();
-            }
-            _ = std.c.setpgid(child, child);
-            return child;
+    fn start() !std.process.Child.Id {
+        const child = std.c.fork();
+        if (child < 0) return error.TestForkFailed;
+        if (child == 0) {
+            _ = std.c.setpgid(0, 0);
+            while (true) _ = pause();
         }
+        _ = std.c.setpgid(child, child);
+        return child;
+    }
 
-        fn stop(child: std.process.Child.Id) void {
-            _ = std.c.kill(child, std.posix.SIG.KILL);
-            _ = std.c.waitpid(child, null, 0);
-        }
-    };
+    fn attach(run: *Run, index: usize, command: *bash.Execution) void {
+        const slot = run.slots.at(index);
+        run.slots.moveSlot(run.shared.lifecycle, slot, .bash_preparing, .{ .attempt = .{
+            .parts = undefined,
+            .token = .{ .index = @intCast(index), .generation = 1 },
+            .labels = undefined,
+            .background_after_ms = null,
+            .binding = .{ .session = "abcdef".*, .turn_id = 1, .parent_operation_id = 1, .action_id = index },
+        } });
+        run.slots.startBash(run.shared.lifecycle, slot, command, run.bash_ready);
+    }
+
+    fn detach(run: *Run, index: usize) void {
+        const slot = run.slots.at(index);
+        if (slot.* == .bash) run.slots.moveSlot(run.shared.lifecycle, slot, .free, {});
+    }
+
+    fn stop(child: std.process.Child.Id) void {
+        _ = std.c.kill(child, std.posix.SIG.KILL);
+        _ = std.c.waitpid(child, null, 0);
+    }
+};
+
+test "ready Bash exits that exceed scanner room settle their remaining checks synchronously" {
     const mapped = try pages.Mapped(PendingOverflowFixture).map();
     defer mapped.unmap();
     const fixture = mapped.value;
@@ -9875,6 +10355,75 @@ test "a quiet command with no pipe event is stopped once supplied time reaches i
     try fixture.init();
     defer fixture.deinit();
     const run = &fixture.run;
+    var home: LaneLink = .{ .unit = .{ .lane = &fixture.storage.lanes()[0] } };
+    run.homes = &.{&home};
+    defer run.homes = &.{};
+    const ready = try bash.ReadySet.open();
+    defer ready.close();
+    run.bash_ready = ready;
+    defer run.bash_ready = null;
+    const started: std.Io.Clock.Timestamp = .now(std.testing.io, .awake);
+    var commands: [3]bash.Execution = undefined;
+    var count: usize = 0;
+    defer for (commands[0..count], 0..) |command, index| {
+        TestBashChild.detach(run, index);
+        if (command.leader) |pid| TestBashChild.stop(pid);
+        if (command.exit_watch) |watch| _ = std.c.close(watch);
+    };
+    for (&commands, 0..) |*command, index| {
+        const pid = try TestBashChild.start();
+        const watch = TestBashChild.rui_bash_exit_watch(pid);
+        command.* = Slots.testExecution(pid, started, 30_000, if (watch < 0) null else watch);
+        count += 1;
+        try std.testing.expect(watch >= 0);
+        TestBashChild.attach(run, index, command);
+        try std.testing.expect(!run.slots.finishingBash(index, started));
+        try std.testing.expectEqual(0, std.c.kill(pid, std.posix.SIG.KILL));
+        var entry = [_]std.posix.pollfd{.{ .fd = watch, .events = std.posix.POLL.IN, .revents = 0 }};
+        try std.testing.expectEqual(1, try std.posix.poll(&entry, 10_000));
+        try std.testing.expect(run.slots.finishingBash(index, started));
+    }
+
+    var event = try DispatchWake.init();
+    defer event.deinit();
+    var scanner: bash_group_scan.Scanner = .{ .io = std.testing.io, .wake = event.sender() };
+    run.bash_groups = &scanner;
+    defer run.bash_groups = null;
+    const occupied = bash_group_scan.capacity - 2;
+    const tokens: [occupied]u32 = @splat(0);
+    const checks: [occupied]bash.GroupCheck = @splat(.{ .pgid = 1, .leader = 1 });
+    try std.testing.expectEqual(occupied, scanner.ask(&tokens, &checks));
+    try std.testing.expect(advanceBash(run, fixture.work.value, started));
+    try std.testing.expectEqual(0, scanner.ask(tokens[0..1], checks[0..1]));
+    for (commands[0..2]) |command| try std.testing.expectEqual(.asked, command.lifecycle.view().group_check);
+    try std.testing.expect(run.slots.finishingBash(2, started));
+    try std.testing.expect(commands[2].retired());
+    const completed = &run.slots.at(2).bash.completed.?;
+    try std.testing.expect(home.ready.popFirst() == &completed.node);
+    try std.testing.expect(home.ready.first == null);
+
+    const thread = try std.Thread.spawn(.{}, bash_group_scan.Scanner.run, .{&scanner});
+    defer scanner.stop(thread);
+    var wait = event.waitUntil(DispatchWake.afterMs(10_000));
+    try std.testing.expect(try wait.poll());
+    _ = takeBashGroupAnswers(run);
+    for (commands[0..2]) |command| {
+        try std.testing.expectEqual(.reaping, command.lifecycle.view().phase);
+        try std.testing.expectEqual(.none, command.lifecycle.view().group_check);
+    }
+}
+
+test "a quiet command with no pipe event is stopped once supplied time reaches its deadline, earliest first" {
+    const mapped = try pages.Mapped(PendingOverflowFixture).map();
+    defer mapped.unmap();
+    const fixture = mapped.value;
+    fixture.* = .{ .tmp = undefined, .storage = undefined, .root = undefined, .root_length = undefined, .lease = undefined, .host = undefined, .run = undefined, .work = undefined, .retention = undefined };
+    try fixture.init();
+    defer fixture.deinit();
+    const run = &fixture.run;
+    var home: LaneLink = .{ .unit = .{ .lane = &fixture.storage.lanes()[0] } };
+    run.homes = &.{&home};
+    defer run.homes = &.{};
     run.bash_ready = try bash.ReadySet.open();
     defer {
         run.bash_ready.?.close();
@@ -9884,19 +10433,18 @@ test "a quiet command with no pipe event is stopped once supplied time reaches i
     const live = std.Io.Clock.Timestamp.now(std.testing.io, .awake);
     if (live.raw.nanoseconds < age.nanoseconds) return error.SkipZigTest;
     const started = live.subDuration(.{ .raw = age, .clock = .awake });
-    const later = try Sleeper.start();
-    defer Sleeper.stop(later);
-    const sooner = try Sleeper.start();
-    defer Sleeper.stop(sooner);
-    var commands = [_]bash.Execution{ Slots.testExecution(later, started, 20, (try bash.ReadySet.open()).handle), Slots.testExecution(sooner, started, 10, (try bash.ReadySet.open()).handle) };
-    defer for (commands) |command| if (command.exit_watch) |idle| {
-        _ = std.c.close(idle);
+    var commands: [2]bash.Execution = undefined;
+    var count: usize = 0;
+    defer for (commands[0..count], 0..) |command, index| {
+        TestBashChild.detach(run, index);
+        if (command.leader) |pid| TestBashChild.stop(pid);
+        if (command.exit_watch) |idle| _ = std.c.close(idle);
     };
-    defer for (0..commands.len) |index| run.slots.table.set(run.slots.at(index), .free);
-    for (&commands, 0..) |*command, index| {
-        const slot = run.slots.at(index);
-        run.slots.table.set(slot, .{ .bash_preparing = .{ .attempt = .{ .parts = undefined, .token = .{ .index = @intCast(index), .generation = 1 }, .labels = undefined, .background_after_ms = null, .binding = .{ .session = "abcdef".*, .turn_id = 1, .parent_operation_id = 1, .action_id = index } } } });
-        run.slots.startBash(run.shared.lifecycle, slot, command, run.bash_ready);
+    for (&commands, [_]u64{ 20, 10 }, 0..) |*command, timeout_ms, index| {
+        command.* = Slots.testExecution(try TestBashChild.start(), started, timeout_ms, null);
+        count += 1;
+        command.exit_watch = (try bash.ReadySet.open()).handle;
+        TestBashChild.attach(run, index, command);
     }
     const later_deadline = commands[0].lifecycle.view().deadline.?;
     const sooner_deadline = commands[1].lifecycle.view().deadline.?;
@@ -9912,7 +10460,8 @@ test "a quiet command with no pipe event is stopped once supplied time reaches i
     try std.testing.expectEqual(run.slots.at(1), run.slots.table.first(.bash).?);
     try std.testing.expectEqual(run.slots.at(0), run.slots.table.first(.bash_quiet).?);
     try std.testing.expectEqual(commands[0].deadlineNs(), run.slots.quiet_deadline_ns);
-    run.slots.table.set(run.slots.at(1), .free);
+    home.ready = .{};
+    TestBashChild.detach(run, 1);
 
     try std.testing.expect(!advanceBash(run, fixture.work.value, later_deadline.subDuration(tick)));
     try std.testing.expectEqual(.running, commands[0].lifecycle.view().phase);
@@ -9973,14 +10522,12 @@ test "a settlement that a Stop superseded on the lane leaves the Host serving" {
     run.homes = &links;
     try link.unit.settleModel(settleItemOf(run, work, &loan.model.?), false);
     while (!link.unit.idle()) if (!link.unit.advance()) link.unit.awaitForTesting();
-    var native = NativeTurn.init(run, work, null, undefined, undefined, undefined);
+    var native = NativeTurn.init(run, work, null, undefined, undefined);
     try loan.finish(&native, link.unit.nextDelivery().?, false);
     try fixture.expectReleased();
 }
 
 test "pending compound overflow advances round robin while another completion settles" {
-    var phase: []const u8 = "stage pending failures";
-    errdefer std.debug.print("pending fairness phase {s}\n", .{phase});
     const mapped = try pages.Mapped(PendingOverflowFixture).map();
     defer mapped.unmap();
     const fixture = mapped.value;
@@ -9988,44 +10535,45 @@ test "pending compound overflow advances round robin while another completion se
     try fixture.init();
     defer fixture.deinit();
     const first = try fixture.admit(0, "pending-first", true);
-    try fixture.stage(0, first);
     const second = try fixture.admit(1, "pending-second", true);
-    try fixture.stage(1, second);
-    const work = fixture.work.value;
-    try std.testing.expect(advancePendingFailure(&fixture.run));
-    try std.testing.expect(fixture.run.slots.at(0).model_failure_preparing.response.state(PendingFailure).floor.facts != null);
-    try std.testing.expect(fixture.run.slots.at(1).model_failure_preparing.response.state(PendingFailure).floor.facts == null);
-    try std.testing.expect(advancePendingFailure(&fixture.run));
-    try std.testing.expect(fixture.run.slots.at(1).model_failure_preparing.response.state(PendingFailure).floor.facts != null);
     const normal = try fixture.admit(2, "pending-normal", false);
     var credentials: provider.Credentials = .{ .allocator = std.testing.allocator, .io = std.testing.io };
     defer credentials.deinit();
     var reactor: provider.Reactor = undefined;
     try reactor.initForTesting(std.testing.allocator, std.testing.io, .{ .credentials = &credentials, .endpoints = provider.builtInEndpoints(.{ .codex = "http://127.0.0.1:1/responses", .openai = null, .chatgpt = null }), .capacity = 1, .inactivity_seconds = 1, .scratch_path = fixture.path(), .budget = fixture.budget() });
     defer reactor.deinit();
-    const item = "{\"type\":\"message\",\"id\":\"normal-answer\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"normal completed\"}]}";
-    const body = "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":" ++ item ++ "}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"normal-response\",\"status\":\"completed\",\"output\":[" ++ item ++ "]}}\n\n";
-    var retained: ?named_scratch.Owner = null;
-    const request_file = try fixture.tmp.dir.createFile(std.testing.io, "normal-request", .{ .read = true });
-    const request: provider.PreparedRequest = .{ .file = request_file, .length = 0, .charged = 0, .structured_output = false, .provider = provider_route.nameOf(.codex), .codec = .@"openai-responses/2", .headers = .{ .count = 0 } };
-    var transfer: provider.Transfer = undefined;
-    try transfer.start(&reactor, &request, normal.binding, .{ .response_workspace_bytes = body.len }, &retained);
-    fixture.run.slots.moveSlot(fixture.run.shared.lifecycle, fixture.run.slots.at(2), .provider, .{ .owner = normal, .transfer = transfer });
-    try fixture.run.slots.at(2).provider.transfer.response.file.writePositionalAll(std.testing.io, body, 0);
-    try std.testing.expectEqual(http.Verdict.accept, reactor.observe(&fixture.run.slots.at(2).provider.transfer.stream, .{ .body = body.len }));
-    try fixture.run.slots.at(2).provider.transfer.response.seal(std.testing.io, false, body.len);
-    completeTransferNow(&fixture.run, work, fixture.run.slots.at(2), .{ .transfer = &fixture.run.slots.at(2).provider.transfer, .outcome = .{ .transport_finished = .{ .disposition = .success, .http_status = 200 } }, .fact = provider_facts.answered(200), .queued_after = 0 });
-    try std.testing.expect(fixture.run.slots.at(2).* == .free);
-    phase = "normal completion committed its authoritative final output";
-    try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&fixture.storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND resolution_code='answer' AND output_item_count=1", .{normal.binding.operation_id}));
-    try std.testing.expectEqual(@as(usize, 2), fixture.execution.custody.occupied());
-    var steps: usize = 0;
-    while (fixture.execution.custody.occupied() != 0) : (steps += 1) {
-        try std.testing.expect(steps < 512);
-        try std.testing.expect(advancePendingFailure(&fixture.run));
+    defer shutdownExecution(&fixture.run, fixture.work.value);
+    var native = fixture.turn(&reactor);
+    var links: [1]*LaneLink = undefined;
+    {
+        const homes = try fixture.attach(&links);
+        defer drainHomes(&native, homes);
+        const home = &homes[0];
+        const one = try fixture.stage(first);
+        const two = try fixture.stage(second);
+        const body = settleBody("normal completed", "normal-answer");
+        try prepareSettleRequest(fixture, &reactor, 2, normal, "", body.len);
+        const slot = fixture.run.slots.at(2);
+        try slot.provider.transfer.response.file.writePositionalAll(std.testing.io, body, 0);
+        try std.testing.expectEqual(http.Verdict.accept, reactor.observe(&slot.provider.transfer.stream, .{ .body = body.len }));
+        try slot.provider.transfer.response.seal(std.testing.io, false, body.len);
+        for (0..512) |_| {
+            try PendingOverflowFixture.advance(home, &native);
+            try std.testing.expect(!one.ready and !two.ready);
+            if (one.facts != null and two.facts != null) break;
+        } else return error.NoFloorProgress;
+        PendingOverflowFixture.answer(slot, 200, home);
+        for (0..512) |_| {
+            try PendingOverflowFixture.advance(home, &native);
+            if (slot.* == .free) break;
+        } else return error.NoCompletionProgress;
+        try std.testing.expectEqual(@as(usize, 2), fixture.execution.custody.occupied());
+        for (0..512) |_| {
+            try PendingOverflowFixture.advance(home, &native);
+            if (fixture.execution.custody.occupied() == 0) break;
+        } else return error.NoFloorProgress;
     }
-    try std.testing.expect(steps > 4);
-    phase = "retained original failure committed";
+    try store_module.testing.hostSchedule.expectAnswer(&fixture.storage, normal.binding.operation_id, "normal completed");
     for ([_]AttemptOwner{ first, second }) |owner| {
         try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&fixture.storage, "SELECT count(*) FROM model_call o JOIN content c ON c.content_id=o.resolution_content_id WHERE o.operation_id=?1 AND resolution_code='context_overflow' AND last_failure_code='provider_context_overflow' AND request_id='original-overflow-request' AND c.digest=?2", .{ owner.binding.operation_id, store_module.testing.Blob{ .bytes = &protocol.contentDigest("ddddddddddddddddddddddddddddddddddddd") } }));
     }
@@ -10034,41 +10582,112 @@ test "pending compound overflow advances round robin while another completion se
 }
 
 test "pending compound overflow cancellation fence and shutdown release partial floor owners" {
-    for ([_]enum { damaged, stop_cursor, stop_ready, fence, shutdown }{ .damaged, .stop_cursor, .stop_ready, .fence, .shutdown }) |mode| {
+    const Mode = enum { damaged, stop_cursor, stop_ready, fence, shutdown, reading, reconnect };
+    for ([_]bool{ false, true }) |mysql| for (std.enums.values(Mode)) |mode| {
+        switch (mode) {
+            .stop_cursor, .stop_ready => {},
+            .reconnect => if (!mysql) continue,
+            else => if (mysql) continue,
+        }
+        errdefer std.debug.print("overflow cancellation {t}, mysql={}\n", .{ mode, mysql });
         const mapped = try pages.Mapped(PendingOverflowFixture).map();
         defer mapped.unmap();
         const fixture = mapped.value;
         fixture.* = .{ .tmp = undefined, .storage = undefined, .root = undefined, .root_length = undefined, .lease = undefined, .host = undefined, .run = undefined, .work = undefined, .retention = undefined };
-        try fixture.init();
+        fixture.initForBurst(mysql) catch |err| switch (err) {
+            error.SkipZigTest => continue,
+            else => return err,
+        };
         defer fixture.deinit();
         const owner = try fixture.admit(0, "pending-control", true);
-        try fixture.stage(0, owner);
-        const pending = fixture.run.slots.at(0).model_failure_preparing.response.state(PendingFailure);
-        var steps: usize = 0;
-        while (if (mode == .stop_ready) !pending.floor.ready else mode != .damaged and pending.floor.cursor == null) : (steps += 1) {
-            try std.testing.expect(steps < 256);
-            try std.testing.expect(advancePendingFailure(&fixture.run));
-        }
-        try std.testing.expect(fixture.host.scratch_used.load(.acquire) >= @sizeOf(PendingFailure));
-        switch (mode) {
-            .damaged => {
-                try store_module.testing.handDelete(&fixture.storage, "DELETE FROM session_revision WHERE session_ref=?1", .{fixture.sessions[0].slice()});
-                try std.testing.expect(advancePendingFailure(&fixture.run));
-                try std.testing.expect(fixture.host.lifecycle.launchAllowed());
-                try std.testing.expect(fixture.storage.leavesOut(&owner.binding.session));
-            },
-            .stop_cursor, .stop_ready => {
-                var stop: protocol.SessionStopCommand = .{};
-                try stop.key.set("pending-stop");
-                try stop.session.set(fixture.sessions[0].slice());
-                try std.testing.expect(fixture.storage.stopSession(&stop, .{}) == .accepted);
-                try reconcileControlsLive(&fixture.run, fixture.work.value);
-            },
-            .fence => {
-                _ = fixture.host.lifecycle.advance(.fenced);
-                try std.testing.expect(advancePendingFailure(&fixture.run));
-            },
-            .shutdown => shutdownExecution(&fixture.run, fixture.work.value),
+        var native = fixture.turn(null);
+        var links: [1]*LaneLink = undefined;
+        {
+            const homes = try fixture.attach(&links);
+            defer drainHomes(&native, homes);
+            const home = &homes[0];
+            const unit = &home.link.unit;
+            const work = try fixture.stage(owner);
+            try PendingOverflowFixture.advance(home, &native);
+            try std.testing.expect(unit.lane.authorized(owner.binding));
+            for (0..512) |_| {
+                try PendingOverflowFixture.advance(home, &native);
+                if (if (mode == .stop_ready) work.ready else work.cursor != null) break;
+            } else return error.NoFloorProgress;
+            try std.testing.expect(fixture.host.scratch_used.load(.acquire) >= @sizeOf(HistoryFloor));
+            switch (mode) {
+                .reconnect => {
+                    const state = store_module.testing.engineOf(unit.lane).mysql.state;
+                    const before = state.testing_shape.reconnects;
+                    state.testing_drop = .next_pass;
+                    try std.testing.expect(try home.startClass(&native, .failure_floor));
+                    try PendingOverflowFixture.advance(home, &native);
+                    try std.testing.expectEqual(before + 1, state.testing_shape.reconnects);
+                    try std.testing.expect(work.cursor == null and work.facts == null);
+                    try std.testing.expect(unit.lane.authorized(owner.binding));
+                    for (0..512) |_| {
+                        try PendingOverflowFixture.advance(home, &native);
+                        if (work.ready) break;
+                    } else return error.NoFloorProgress;
+                },
+                .damaged => {
+                    try store_module.testing.handDelete(&fixture.storage, "DELETE FROM content_part WHERE content_id IN (SELECT content_id FROM admission WHERE session_ref=?1)", .{fixture.sessions[0].slice()});
+                    for (0..512) |_| {
+                        try PendingOverflowFixture.advance(home, &native);
+                        if (fixture.execution.custody.occupied() == 0) break;
+                    } else return error.NoFloorProgress;
+                    try std.testing.expect(fixture.host.lifecycle.launchAllowed());
+                    try std.testing.expect(fixture.storage.leavesOut(&owner.binding.session));
+                    try fixture.expectReleased();
+                },
+                .stop_cursor, .stop_ready => {
+                    const posix = @import("posix");
+                    const Observation = @import("TestObservation.zig");
+                    var descriptors: [2]c_int = undefined;
+                    try std.testing.expectEqual(@as(c_int, 0), posix.pipe(&descriptors));
+                    defer _ = posix.close(descriptors[0]);
+                    for (descriptors) |fd| try std.testing.expectEqual(@as(c_int, 0), posix.fcntl(fd, posix.F_SETFL, @as(c_int, posix.O_NONBLOCK)));
+                    const backing = posix.tmpfile() orelse return error.TestUnexpectedResult;
+                    defer _ = posix.fclose(backing);
+                    try std.testing.expectEqual(@as(c_int, 0), posix.ftruncate(posix.fileno(backing), Observation.state_bytes));
+                    const probes = fixture.run.shared.probes;
+                    probes.observation = try Observation.init(descriptors[1], posix.dup(posix.fileno(backing)), .interrupt, 37);
+                    probes.hooks.phase_trace = true;
+                    defer {
+                        probes.closeObservation();
+                        probes.observation = null;
+                        probes.hooks.phase_trace = false;
+                    }
+                    var stop: store_module.testing.LaneStop = .{};
+                    try stop.enqueue(unit.lane, fixture.sessions[0].slice());
+                    const original = stop.command.key;
+                    try std.testing.expect(try home.startClass(&native, .client));
+                    try PendingOverflowFixture.advance(home, &native);
+                    unit.lane.awaitAnswers();
+                    try std.testing.expect(stop.job.loan.returned());
+                    try stop.job.loan.result;
+                    try std.testing.expect(stop.job.reply == .accepted);
+                    try PendingOverflowFixture.advance(home, &native);
+                    try std.testing.expect(!unit.lane.authorized(owner.binding));
+                    try fixture.expectReleased();
+                    try std.testing.expectEqual(@as(u64, 2), probes.observation.?.shared.state.load(.acquire));
+                    var bytes: [Observation.record_bytes]u8 = undefined;
+                    const length = posix.read(descriptors[0], &bytes, bytes.len);
+                    try std.testing.expect(length > 0);
+                    const frame = bytes[0..@intCast(length)];
+                    try std.testing.expect(std.mem.indexOf(u8, frame, "effect_stop_requested") != null);
+                    const key = std.mem.indexOf(u8, frame, original.slice()) orelse return error.MissingStopKey;
+                    try std.testing.expect(key >= 2);
+                    try std.testing.expectEqual(original.len, std.mem.readInt(u16, frame[key - 2 ..][0..2], .little));
+                },
+                .fence => {
+                    _ = fixture.host.lifecycle.advance(.fenced);
+                    try PendingOverflowFixture.advance(home, &native);
+                    try fixture.expectReleased();
+                },
+                .reading => try std.testing.expect(try home.startClass(&native, .failure_floor)),
+                .shutdown => {},
+            }
         }
         try fixture.expectReleased();
         const changes = fixture.run.slots.status().revision;
@@ -10076,36 +10695,60 @@ test "pending compound overflow cancellation fence and shutdown release partial 
         try std.testing.expectEqual(changes, fixture.run.slots.status().revision);
         try fixture.expectReleased();
         try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&fixture.storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND last_failure_code IS NULL", .{owner.binding.operation_id}));
-    }
+    };
 }
 
-test "pending compound overflow sent through immediate failure fences without a history scan" {
+test "pending compound overflow discards a stale floor and commits once against the current prefix" {
     const mapped = try pages.Mapped(PendingOverflowFixture).map();
     defer mapped.unmap();
     const fixture = mapped.value;
     fixture.* = .{ .tmp = undefined, .storage = undefined, .root = undefined, .root_length = undefined, .lease = undefined, .host = undefined, .run = undefined, .work = undefined, .retention = undefined };
     try fixture.init();
     defer fixture.deinit();
-    const owner = try fixture.admit(0, "pending-immediate", true);
-    saveImmediateFailure(&fixture.run, owner.binding, .{ .uncorrelated = "provider_context_overflow" }, .context_overflow);
-    try std.testing.expect(!fixture.host.lifecycle.launchAllowed());
-    try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&fixture.storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND resolution_code IS NULL AND last_failure_code IS NULL AND history_level IS NULL", .{owner.binding.operation_id}));
-    try std.testing.expectEqual(@as(u64, 0), fixture.host.scratch_used.load(.acquire));
-    try std.testing.expect(!fixture.storage.isFenced());
+    const owner = try fixture.admit(0, "pending-stale", true);
+    var native = fixture.turn(null);
+    var links: [1]*LaneLink = undefined;
+    {
+        const homes = try fixture.attach(&links);
+        defer drainHomes(&native, homes);
+        const home = &homes[0];
+        const work = try fixture.stage(owner);
+        for (0..512) |_| {
+            try PendingOverflowFixture.advance(home, &native);
+            if (work.ready) break;
+        } else return error.NoFloorProgress;
+        try std.testing.expect(work.prepared.?.room != null);
+        try store_module.testing.exec(&fixture.storage, "UPDATE model_call SET context_window=2000000 WHERE operation_id=?1", .{owner.binding.operation_id});
+        try std.testing.expect(try home.startClass(&native, .failure_floor));
+        try PendingOverflowFixture.advance(home, &native);
+        try std.testing.expect(home.link.unit.lane.authorized(owner.binding));
+        try std.testing.expectEqual(@as(usize, 1), fixture.execution.custody.occupied());
+        for (0..512) |_| {
+            try PendingOverflowFixture.advance(home, &native);
+            if (fixture.execution.custody.occupied() == 0) break;
+        } else return error.NoFloorProgress;
+    }
+    try std.testing.expect(try store_module.testing.turnEndedForTesting(&fixture.storage, owner.binding.turn_id, "ResourceExceeded"));
+    try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&fixture.storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND resolution_code='context_overflow' AND request_id='original-overflow-request'", .{owner.binding.operation_id}));
+    try fixture.expectReleased();
+    try std.testing.expect(fixture.host.lifecycle.launchAllowed());
 }
 
 test "pending compound overflow from HTTP and SSE retains original failure through response ownership transfer" {
     const Transport = enum { http, sse };
-    for ([_]Transport{ .http, .sse }) |transport| {
+    for ([_]bool{ false, true }) |mysql| for ([_]Transport{ .http, .sse }) |transport| {
         var phase: []const u8 = "prepare real transfer";
         errdefer std.debug.print("pending {s} overflow phase {s}\n", .{ @tagName(transport), phase });
         const mapped = try pages.Mapped(PendingOverflowFixture).map();
         defer mapped.unmap();
         const fixture = mapped.value;
         fixture.* = .{ .tmp = undefined, .storage = undefined, .root = undefined, .root_length = undefined, .lease = undefined, .host = undefined, .run = undefined, .work = undefined, .retention = undefined };
-        try fixture.init();
+        fixture.initForBurst(mysql) catch |err| switch (err) {
+            error.SkipZigTest => continue,
+            else => return err,
+        };
         defer fixture.deinit();
-        const owner = try fixture.admit(0, if (transport == .http) "pending-http" else "pending-sse", true);
+        const owner = try fixture.admitOn(0, 0, if (transport == .http) "pending-http" else "pending-sse", .last);
         var credentials: provider.Credentials = .{ .allocator = std.testing.allocator, .io = std.testing.io };
         defer credentials.deinit();
         var reactor: provider.Reactor = undefined;
@@ -10124,79 +10767,61 @@ test "pending compound overflow from HTTP and SSE retains original failure throu
             "{\"error\":{\"code\":\"context_length_exceeded\",\"message\":\"original HTTP report\"}}"
         else
             "data: {\"type\":\"error\",\"code\":\"context_length_exceeded\",\"message\":\"original SSE report\"}\n\n";
-        const report: []const u8 = if (transport == .http) "context_length_exceeded: original HTTP report" else "context_length_exceeded: original SSE report";
         const correlation: []const u8 = if (transport == .http) "original-http-request" else "original-sse-request";
         const status: u16 = if (transport == .http) 400 else 200;
-        var retained: ?named_scratch.Owner = null;
-        const request_file = try fixture.tmp.dir.createFile(std.testing.io, "pending-overflow-request", .{ .read = true });
-        const request: provider.PreparedRequest = .{ .file = request_file, .length = 0, .charged = 0, .structured_output = false, .provider = provider_route.nameOf(.codex), .codec = .@"openai-responses/2", .headers = .{ .count = 0 } };
-        var transfer: provider.Transfer = undefined;
-        try transfer.start(&reactor, &request, owner.binding, .{ .response_workspace_bytes = @sizeOf(PendingFailure) }, &retained);
         const slot = fixture.run.slots.at(0);
-        fixture.run.slots.moveSlot(fixture.run.shared.lifecycle, slot, .provider, .{ .owner = owner, .transfer = transfer });
-        try std.testing.expectEqual(http.Verdict.accept, reactor.observe(&slot.provider.transfer.stream, .{ .head = .{
-            .kind = .final,
-            .status = status,
-            .fields = &.{.{ .name = "x-request-id", .value = correlation }},
-        } }));
-        try std.testing.expectEqual(http.Verdict.accept, reactor.observe(&slot.provider.transfer.stream, .{ .body = body.len }));
-        try slot.provider.transfer.response.file.writePositionalAll(std.testing.io, body, 0);
-        try slot.provider.transfer.response.seal(std.testing.io, false, body.len);
-        const response_fd = slot.provider.transfer.response.file.handle;
-        try std.testing.expect(std.c.fcntl(response_fd, std.c.F.GETFD) >= 0);
-        phase = "decode provider failure and hand response to pending owner";
-        completeTransferNow(&fixture.run, fixture.work.value, slot, .{
-            .transfer = &slot.provider.transfer,
-            .outcome = .{ .transport_finished = .{ .disposition = if (transport == .http) .permanent_http else .success, .http_status = status } },
-            .fact = provider_facts.answered(status),
-            .queued_after = 0,
-        });
-        try std.testing.expect(slot.* == .model_failure_preparing);
-        try std.testing.expectEqual(response_fd, slot.model_failure_preparing.response.file.handle);
-        try std.testing.expect(std.c.fcntl(response_fd, std.c.F.GETFD) >= 0);
-        try fixture.execution.custody.checkAttached(owner.token, .{ .model = owner.binding });
-        try Slots.checkSlotCustodyAgreement(fixture.run.slots.table.entries(), &fixture.execution.custody, null);
-        const pending = slot.model_failure_preparing.response.state(PendingFailure);
-        const expected_kind: std.meta.Tag(store_module.ModelFailure) = if (transport == .http) .correlated else .rejected;
-        try std.testing.expectEqual(expected_kind, pending.kind);
-        const restored = pending.value().evidence();
-        try std.testing.expectEqual(diagnostics.Effect.answered, restored.primary.effect);
-        try std.testing.expectEqual(diagnostics.Capture.disabled, restored.capture);
-        if (transport == .http) {
-            try std.testing.expectEqualDeep(provider_facts.answered(status), restored.primary);
-        } else try std.testing.expectEqual(status, restored.primary.status.?);
-        try std.testing.expectEqualStrings("provider_context_overflow", pending.code.slice());
-        try std.testing.expectEqualStrings(correlation, pending.request_id.slice());
-        try expectPendingReport(report, &pending.report);
+        var links: [1]*LaneLink = undefined;
+        var native = fixture.turn(&reactor);
         var diagnostic: protocol.Bounded(512) = .{};
-        if (transport == .sse) {
-            try std.testing.expectEqual(error.ContextOverflow, fixture.work.value.interpretation.rejected.reason);
-            var expected_buffer: [512]u8 = undefined;
-            try diagnostic.set(fixture.work.value.interpretation.rejected.format(&expected_buffer));
+        var response_fd: std.posix.fd_t = undefined;
+        {
+            const homes = try fixture.attach(&links);
+            defer drainHomes(&native, homes);
+            const home = &homes[0];
+            try prepareSettleRequest(fixture, &reactor, 0, owner, "", @sizeOf(HistoryFloor));
+            try std.testing.expectEqual(http.Verdict.accept, reactor.observe(&slot.provider.transfer.stream, .{ .head = .{
+                .kind = .final,
+                .status = status,
+                .fields = &.{.{ .name = "x-request-id", .value = correlation }},
+            } }));
+            try std.testing.expectEqual(http.Verdict.accept, reactor.observe(&slot.provider.transfer.stream, .{ .body = body.len }));
+            try slot.provider.transfer.response.file.writePositionalAll(std.testing.io, body, 0);
+            try slot.provider.transfer.response.seal(std.testing.io, false, body.len);
+            response_fd = slot.provider.transfer.response.file.handle;
+            phase = "decode provider failure on an attached Home";
+            PendingOverflowFixture.answer(slot, status, home);
+            try std.testing.expect(try home.complete(&native));
+            if (transport == .sse) {
+                try std.testing.expectEqual(error.ContextOverflow, fixture.work.value.interpretation.rejected.reason);
+                var expected_buffer: [512]u8 = undefined;
+                try diagnostic.set(fixture.work.value.interpretation.rejected.format(&expected_buffer));
+            }
+            fixture.work.value.provider_failure.clear();
+            fixture.work.value.provider_failure.report = .ofMessage("later unrelated provider report");
+            if (transport == .sse) fixture.work.value.interpretation.rejected.code = "later_unrelated_rejection";
+            phase = "settle the provider rejection in the scheduled Store lane";
+            var steps: usize = 0;
+            while (slot.* != .free) : (steps += 1) {
+                try std.testing.expect(steps < 512);
+                try std.testing.expect(std.c.fcntl(response_fd, std.c.F.GETFD) >= 0);
+                try std.testing.expectEqual(@as(u64, @sizeOf(HistoryFloor)), fixture.host.scratch_used.load(.acquire));
+                try std.testing.expect(home.link.unit.lane.authorized(owner.binding));
+                try std.testing.expect(native.activeOperations().contains(owner.binding.operation_id));
+                try fixture.execution.custody.checkAttached(owner.token, .{ .model = owner.binding });
+                try Slots.checkSlotCustodyAgreement(fixture.run.slots.table.entries(), &fixture.execution.custody, null);
+                try PendingOverflowFixture.advance(home, &native);
+            }
+            try std.testing.expect(steps > 1);
+            try std.testing.expect(!native.activeOperations().contains(owner.binding.operation_id));
         }
-        try std.testing.expectEqualStrings(diagnostic.slice(), pending.diagnostic.slice());
-        try std.testing.expectEqual(@as(u64, @sizeOf(PendingFailure)), fixture.host.scratch_used.load(.acquire));
-        try std.testing.expectEqual(@as(usize, 1), fixture.execution.custody.occupied());
-        fixture.work.value.provider_failure.clear();
-        fixture.work.value.provider_failure.report = .ofMessage("later unrelated provider report");
-        if (transport == .sse) fixture.work.value.interpretation.rejected.code = "later_unrelated_rejection";
-        phase = "finish bounded floor walk with retained original failure";
-        var steps: usize = 0;
-        while (slot.* == .model_failure_preparing) : (steps += 1) {
-            try std.testing.expect(steps < 512);
-            try std.testing.expect(std.c.fcntl(response_fd, std.c.F.GETFD) >= 0);
-            try fixture.execution.custody.checkAttached(owner.token, .{ .model = owner.binding });
-            const saved = slot.model_failure_preparing.response.state(PendingFailure);
-            try std.testing.expectEqual(expected_kind, saved.kind);
-            try std.testing.expectEqualStrings("provider_context_overflow", saved.code.slice());
-            try std.testing.expectEqualStrings(correlation, saved.request_id.slice());
-            try expectPendingReport(report, &saved.report);
-            try std.testing.expectEqualStrings(diagnostic.slice(), saved.diagnostic.slice());
-            try std.testing.expect(advancePendingFailure(&fixture.run));
-        }
-        try std.testing.expect(steps > 1);
-        try expectSavedEvidence(&fixture.storage, fixture.sessions[0].slice(), owner.binding, restored);
+        try expectSavedEvidence(&fixture.storage, fixture.sessions[0].slice(), owner.binding, .{
+            .primary = if (transport == .http) provider_facts.answered(status) else .{ .cause = .{ .provider = .unknown }, .effect = .answered, .status = status },
+            .capture = .disabled,
+        });
         try std.testing.expect(std.c.fcntl(response_fd, std.c.F.GETFD) < 0);
+        const report: []const u8 = if (transport == .http) "context_length_exceeded: original HTTP report" else "context_length_exceeded: original SSE report";
+        const saved = try store_module.testing.queryText(failure_report.json.max_bytes, &fixture.storage, "SELECT outcome_report FROM turn WHERE turn_id=?1", .{owner.binding.turn_id});
+        try expectPendingReport(report, &(failure_report.json.decode(saved.slice()) orelse return error.MissingFailureReport));
         if (transport == .http) {
             try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&fixture.storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND resolution_code='context_overflow' AND last_failure_code='provider_context_overflow' AND request_id=?2 AND resolution_content_id IS NULL", .{ owner.binding.operation_id, correlation }));
         } else {
@@ -10204,7 +10829,7 @@ test "pending compound overflow from HTTP and SSE retains original failure throu
         }
         try fixture.expectReleased();
         try std.testing.expect(fixture.host.lifecycle.launchAllowed());
-    }
+    };
 }
 
 test "EXR-92 a Host started before its MCP server serves holds the server's new tool after a pushed list change" {
@@ -10356,7 +10981,7 @@ fn driveCompletions(fixture: *PendingOverflowFixture, grouped: bool) ![17]Attemp
     var owners: [17]AttemptOwner = undefined;
     for (owners[0..if (grouped) @as(usize, 17) else 2], 0..) |*owner, i| {
         var buffer: [48]u8 = undefined;
-        owner.* = try fixture.admitOn(@intFromBool(i == 16), i, try std.fmt.bufPrint(&buffer, "settle-{d}", .{i}), false);
+        owner.* = try fixture.admitOn(@intFromBool(i == 16), i, try std.fmt.bufPrint(&buffer, "settle-{d}", .{i}), .none);
     }
     const peer = try http.testing.Peer.start(std.testing.allocator, .{
         .context = &bodies,
@@ -10396,7 +11021,7 @@ fn driveCompletions(fixture: *PendingOverflowFixture, grouped: bool) ![17]Attemp
         fixture.run.homes = links[0..homes.len];
         fixture.run.lane_count = @intCast(homes.len);
         fixture.host.probes.arm(.lane_scratch_map);
-        var native: NativeTurn = .{ .run = &fixture.run, .workspace = work, .reactor = &reactor, .hosted = undefined, .measurement = undefined, .attempts = undefined };
+        var native: NativeTurn = .{ .run = &fixture.run, .workspace = work, .reactor = &reactor, .measurement = undefined, .attempts = undefined };
         defer {
             drainHomes(&native, homes);
             fixture.run.homes = &.{};
@@ -10623,7 +11248,7 @@ test "lane group releases and accounts for a proved model before a replayed Acti
     unit.attach(wake.sender());
     run.homes = &.{&home.link};
     run.lane_count = store_module.compiled_lanes;
-    var native: NativeTurn = .{ .run = run, .workspace = work, .reactor = &reactor, .hosted = undefined, .measurement = undefined, .attempts = undefined };
+    var native: NativeTurn = .{ .run = run, .workspace = work, .reactor = &reactor, .measurement = undefined, .attempts = undefined };
     defer drainHomes(&native, homes);
     const Delay = @TypeOf(unit.closing.delay);
     Delay.watch(@TypeOf(unit.closing));
@@ -10760,7 +11385,7 @@ test "lane group saves unseen Bash instructions and keeps spills according to it
             unit.detach();
             fixture.run.homes = &.{};
         }
-        var native: NativeTurn = .{ .run = &fixture.run, .workspace = fixture.work.value, .reactor = null, .hosted = undefined, .measurement = undefined, .attempts = undefined };
+        var native: NativeTurn = .{ .run = &fixture.run, .workspace = fixture.work.value, .reactor = null, .measurement = undefined, .attempts = undefined };
         const Delay = @TypeOf(unit.closing.delay);
         Delay.watch(@TypeOf(unit.closing));
         defer _ = Delay.stop();
@@ -10940,7 +11565,14 @@ const HostSchedule = struct {
             var retained: ?named_scratch.Owner = null;
             var offer = try SessionEnvironments.Offer.init(allocator, 0);
             defer offer.deinit(allocator);
-            try self.service.prepare(&reply, .{ .socket = -1, .drop = .none, .instance = null, .needs_instance = false, .number = 1, .accepted_at_ns = 0, .request = &self.request, .environment = &offer, .parts = null, .retained_scratch = &retained });
+            self.service.serveStore();
+            var client = replies.Client.init(&self.service, store_module.LaneUnit.dispatchWake(self.wake));
+            defer client.deinit();
+            while (true) {
+                try client.prepare(&self.service, &reply, .{ .socket = -1, .drop = .none, .instance = null, .needs_instance = false, .number = 1, .accepted_at_ns = 0, .request = &self.request, .environment = &offer, .parts = null, .retained_scratch = &retained });
+                if (!client.pending()) break;
+                client.request.waiting.?.done.waitUncancelable(io);
+            }
             const wire = try reply_wire.sentWire(io, allocator, &reply);
             defer allocator.free(wire);
             try std.testing.expect(std.mem.startsWith(u8, wire, "HTTP/1.1 200 "));
@@ -11296,8 +11928,7 @@ const HostSchedule = struct {
         try reactor.initForTesting(allocator, io, .{ .credentials = &run.credentials, .endpoints = provider.builtInEndpoints(.{ .codex = self.peer.url(), .openai = null, .chatgpt = null }), .capacity = capacity, .inactivity_seconds = 5, .scratch_path = root, .budget = budget });
         defer reactor.deinit();
         var measurement: lifecycle_measurement.Measurement = .{};
-        var hosted: HostedActions = .{};
-        var native: NativeTurn = .{ .run = &run, .workspace = workspace, .reactor = &reactor, .measurement = &measurement, .hosted = &hosted, .attempts = owner.attempts(&storage, host.probes, null) };
+        var native: NativeTurn = .{ .run = &run, .workspace = workspace, .reactor = &reactor, .measurement = &measurement, .attempts = owner.attempts(&storage, host.probes, null) };
         {
             defer shutdownExecution(&run, workspace);
             defer if (self.thread) |thread| thread.join();
@@ -11413,7 +12044,7 @@ fn mysqlCoreContinuation(loss: TranscriptLoss) !void {
 fn coreContinuation(loss: TranscriptLoss, engine: *const store_module.testing.Case) !void {
     const testing = store_module.testing;
     const io = std.testing.io;
-    const Case = struct { name: []const u8, args: []const u8 = "", peer: enum { none, intact, damaged } = .none, expected: []const u8 = "succeeded", mysql: ?[]const u8 = null };
+    const Case = struct { name: []const u8, args: []const u8 = "", peer: enum { none, intact, damaged, search } = .none, expected: []const u8 = "succeeded", mysql: ?[]const u8 = null };
     for ([_]Case{
         .{ .name = "skill", .args = "{\"operation\":\"invoke\",\"name\":\"demo\"}" },
         .{ .name = "skill", .args = "{\"operation\":\"reload\"}" },
@@ -11429,9 +12060,10 @@ fn coreContinuation(loss: TranscriptLoss, engine: *const store_module.testing.Ca
         .{ .name = "read_transcript", .args = "{}" },
         .{ .name = "read_transcript", .args = "{\"query\":\"work\"}" },
         .{ .name = "read_transcript", .peer = .intact },
+        .{ .name = "read_transcript", .peer = .search },
         .{ .name = "read_transcript", .peer = .damaged, .expected = "failed" },
     }) |case| {
-        if (loss != .normal and case.peer != .intact) continue;
+        if (loss != .normal and case.peer != .intact and case.peer != .search) continue;
         errdefer std.debug.print("failed tool {s} {s}\n", .{ case.name, case.args });
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
@@ -11473,6 +12105,12 @@ fn coreContinuation(loss: TranscriptLoss, engine: *const store_module.testing.Ca
             try testing.submitTestMessageParts(&storage, &tmp, "peer-task", peer.slice(), &.{
                 .{ .bytes = "first" }, .{ .bytes = @embedFile("codecs/fixtures/image-input/pixel.png"), .kind = .{ .image = .{} } }, .{ .bytes = "last" },
             });
+            if (storage.lanes().len > 1) {
+                const borrower = &homes[1];
+                borrower.* = .{ .link = .{ .unit = .{ .lane = storage.bindToRef(peer.slice()) } }, .scratch = undefined };
+                target = &borrower.link.unit;
+            }
+            if (case.peer == .search) break :blk try std.fmt.allocPrint(memory.allocator(), "{{\"id\":\"{s}\",\"query\":\"last\"}}", .{peer.slice()});
             const page = try memory.allocator().create(protocol.ActivityFacts);
             try storage.activityPage(&.{ .session = peer, .direction = .backward }, page);
             const display = "first\n[image 1: PNG 1x1, 70 B]\nlast";
@@ -11480,11 +12118,6 @@ fn coreContinuation(loss: TranscriptLoss, engine: *const store_module.testing.Ca
                 try testing.zeroContent(&storage, "SELECT part_content_id FROM content_part WHERE ordinal=2");
                 expected_text = try read_transcript.refusal(memory.allocator(), @import("transcript_read.zig").failure(error.SessionDamaged, true).?);
             } else expected_text = try std.fmt.allocPrint(memory.allocator(), "Entry {d}.0 admission, bytes 0 to {d} of {d}:\n{s}", .{ page.items[0].position, display.len, display.len, display });
-            if (storage.lanes().len > 1) {
-                const borrower = &homes[1];
-                borrower.* = .{ .link = .{ .unit = .{ .lane = storage.bindToRef(peer.slice()) } }, .scratch = undefined };
-                target = &borrower.link.unit;
-            }
             break :blk try std.fmt.allocPrint(memory.allocator(), "{{\"id\":\"{s}\",\"full\":\"{d}.0\"}}", .{ peer.slice(), page.items[0].position });
         } else case.args;
         const encoded = try std.json.Stringify.valueAlloc(std.testing.allocator, args, .{});
@@ -11505,7 +12138,7 @@ fn coreContinuation(loss: TranscriptLoss, engine: *const store_module.testing.Ca
         host.lifecycle.dispatch_wake = try DispatchWake.init();
         defer host.lifecycle.dispatch_wake.deinit();
         var dispatch: Run = testing_parts.dispatchOf(&host);
-        var native: NativeTurn = .{ .run = &dispatch, .reactor = null, .workspace = undefined, .measurement = undefined, .hosted = undefined, .attempts = undefined };
+        var native: NativeTurn = .{ .run = &dispatch, .reactor = null, .workspace = undefined, .measurement = undefined, .attempts = undefined };
         const home = &homes[0];
         home.* = .{ .link = .{ .unit = .{ .lane = caller } }, .scratch = undefined };
         defer if (!drained) home.clearCore();
@@ -11588,11 +12221,16 @@ fn coreContinuation(loss: TranscriptLoss, engine: *const store_module.testing.Ca
         }
         const expected = if (engine.engine == .mysql) case.mysql orelse case.expected else case.expected;
         try std.testing.expectEqual(1, try testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE resolution_code=?1 AND parent_operation_id=?2", .{ expected, model.operation_id }));
-        if (std.mem.eql(u8, case.name, "search_sessions") and std.mem.eql(u8, expected, "succeeded")) {
+        if ((case.peer == .search or std.mem.eql(u8, case.name, "search_sessions")) and std.mem.eql(u8, expected, "succeeded")) {
             const result = try memory.allocator().create(action_page.Read);
             const action_id = try testing.queryU64(&storage, "SELECT action_id FROM action_operation WHERE parent_operation_id=?1", .{model.operation_id});
             try storage.readAction(&.{ .session = session, .action_id = action_id }, result);
-            const page = (try std.json.parseFromSliceLeaky(std.json.Value, memory.allocator(), result.status.resolved.window.text.slice(), .{})).object;
+            const text = result.status.resolved.window.text.slice();
+            if (case.peer == .search) {
+                try std.testing.expect(std.mem.endsWith(u8, text, " 3 parts, 1 images: \"first\"\npart 2: \"last\"\nStart of the Session.\n"));
+                continue;
+            }
+            const page = (try std.json.parseFromSliceLeaky(std.json.Value, memory.allocator(), text, .{})).object;
             const searched = engine.engine == .sqlite;
             try std.testing.expectEqualStrings(if (searched) "ready" else "unsupported", page.get("status").?.string);
             try std.testing.expectEqual(searched, page.get("hits").?.array.items.len != 0);
@@ -11675,7 +12313,7 @@ fn exerciseAgentTool(engine: *const store_module.testing.Case, case: AgentCase) 
     var parts: TestParts = undefined;
     parts.attach(&host, undefined);
     var dispatch: Run = testing_parts.dispatchOf(&host);
-    var native: NativeTurn = .{ .run = &dispatch, .reactor = null, .workspace = undefined, .measurement = undefined, .hosted = undefined, .attempts = undefined };
+    var native: NativeTurn = .{ .run = &dispatch, .reactor = null, .workspace = undefined, .measurement = undefined, .attempts = undefined };
     const homes = try std.testing.allocator.alloc(Home, count);
     var drained = false;
     defer if (!drained) std.testing.allocator.free(homes);

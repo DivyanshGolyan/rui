@@ -97,6 +97,11 @@ def migration_steps(source):
     return {}
 
 
+def edited_shipped_steps(candidate, shipped, released):
+    return sorted(start for start in candidate.keys() | shipped.keys()
+                  if start < released and candidate.get(start) != shipped.get(start))
+
+
 def step_texts(source, position):
     texts, depth, entry = [], 0, []
     while True:

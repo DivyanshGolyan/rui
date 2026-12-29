@@ -245,11 +245,13 @@ pub const ReportRange = struct {
     length: u64,
 };
 
+pub const ReportRanges = struct { code: ?ReportRange, message: ?ReportRange };
+
 pub const ErrorBody = struct {
     context_overflow: bool,
     refusal: ?Refusal,
     resets_at: ?u64,
-    report: struct { code: ?ReportRange, message: ?ReportRange },
+    report: ReportRanges,
 };
 
 pub const Operation = enum(u8) { assistant_response = 0, compaction = 1 };
@@ -436,7 +438,7 @@ pub const Failed = struct {
     resets_at: ?u64 = null,
     reason: Reason,
     refusal: ?Refusal,
-    report: struct { code: ?ReportRange, message: ?ReportRange },
+    report: ReportRanges,
 };
 
 pub const Event = struct {

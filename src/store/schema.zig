@@ -323,13 +323,13 @@ const zero_marks = blk: {
 
 pub const marks_at_rows = blk: {
     var values: []const u8 = "";
-    for (issued_identities, 0..) |issued, index| values = values ++ (if (index == 0) "" else ",") ++ "(SELECT coalesce(max(" ++ issued.column ++ "),0) FROM " ++ issued.table ++ ") AS " ++ issued.mark();
+    for (issued_identities, 0..) |issued, index| values = values ++ (if (index == 0) "" else ",") ++ "(SELECT coalesce(max(" ++ issued.column ++ "),0) FROM " ++ issued.table ++ " WHERE " ++ issued.column ++ ">0) AS " ++ issued.mark();
     break :blk values;
 };
 
 const upsert_lane_zero = blk: {
     var assignments: []const u8 = "commit_seq=0";
-    for (issued_identities) |issued| assignments = assignments ++ "," ++ issued.mark() ++ "=fresh." ++ issued.mark();
+    for (issued_identities) |issued| assignments = assignments ++ "," ++ issued.mark() ++ "=GREATEST(store_lane." ++ issued.mark() ++ ",fresh." ++ issued.mark() ++ ")";
     break :blk "INSERT INTO store_lane(" ++ lane_columns ++ ") SELECT * FROM (SELECT 0 AS lane,0 AS commit_seq," ++ marks_at_rows ++ ") AS fresh ON DUPLICATE KEY UPDATE " ++ assignments ++ ";";
 };
 
@@ -680,7 +680,8 @@ pub fn catalogSql(comptime database: []const u8) [:0]const u8 {
         const text = "SELECT CONCAT('t '," ++ binary("TABLE_NAME") ++ ",' '," ++ binary("ENGINE") ++ ",' '," ++ binary("TABLE_COLLATION") ++ ") FROM " ++ in ++
             "TABLES WHERE TABLE_SCHEMA=" ++ database ++ " AND TABLE_TYPE='BASE TABLE'" ++
             " UNION ALL SELECT CONCAT('c '," ++ binary("TABLE_NAME") ++ ",' '," ++ binary("COLUMN_NAME") ++ ",' '," ++ binary("COLUMN_TYPE") ++ ",' '," ++ binary("IS_NULLABLE") ++
-            ",' '," ++ binary("COALESCE(COLLATION_NAME,'-')") ++ ",IF(EXTRA IN ('STORED GENERATED','VIRTUAL GENERATED'),' generated','')) FROM " ++ in ++
+            ",' '," ++ binary("COALESCE(COLLATION_NAME,'-')") ++ ",IF(EXTRA IN ('STORED GENERATED','VIRTUAL GENERATED'),' generated','')," ++
+            "IF(COLUMN_DEFAULT IS NULL,'',CONCAT(' default '," ++ binary("COLUMN_DEFAULT") ++ "))) FROM " ++ in ++
             "COLUMNS WHERE TABLE_SCHEMA=" ++ database ++
             " UNION ALL SELECT CONCAT('i '," ++ binary("TABLE_NAME") ++ ",IF(MAX(NON_UNIQUE)=0,' u ',' n '),GROUP_CONCAT(" ++ binary("COALESCE(COLUMN_NAME,'*')") ++
             ",IF(SUB_PART IS NULL,'',CONCAT('(',SUB_PART,')')),CASE COLLATION WHEN 'A' THEN '' WHEN 'D' THEN ' desc' ELSE ' unordered' END," ++
@@ -775,7 +776,8 @@ fn catalogLines(comptime every: []const Table, comptime all_indexes: []const Ind
             var checks: usize = table.checks.len;
             for (table.columns) |column| {
                 const found = mysqlColumnType(all, all_indexes, table, column).type;
-                lines = lines ++ .{"c " ++ table.name ++ " " ++ column.name ++ " " ++ catalogType(found.name) ++ (if (column.nullable) " YES " else " NO ") ++ catalogCollation(found.name)};
+                lines = lines ++ .{"c " ++ table.name ++ " " ++ column.name ++ " " ++ catalogType(found.name) ++ (if (column.nullable) " YES " else " NO ") ++ catalogCollation(found.name) ++
+                    (if (column.default) |value| " default " ++ value else "")};
                 if (columnCheck(column) != null) checks += 1;
             }
             if (checks != 0 and form == .strict) lines = lines ++ .{std.fmt.comptimePrint("k {s} {d}", .{ table.name, checks })};
@@ -1147,10 +1149,24 @@ pub const MigrationNotice = struct {
     pub const Event = union(enum) { begin: u32, end };
 };
 
+fn requireSqliteIdentity(id: u32) error{WrongStoreIdentity}!void {
+    if (id != application_id) return error.WrongStoreIdentity;
+}
+
+fn sqliteOpening(found: u32) schema_catalog.Opening {
+    return schema_catalog.opening(found, migration_baseline, schema_version);
+}
+
+pub fn sqliteHeaderOpening(id: u32, found: i32) ?schema_catalog.Opening {
+    requireSqliteIdentity(id) catch return null;
+    if (found <= 0) return null;
+    return sqliteOpening(@intCast(found));
+}
+
 pub fn openExisting(io: std.Io, database: *c.sqlite3, selector: []const u8, identity_mismatch: ?*IdentityMismatch, notice: ?MigrationNotice) !void {
-    if (try sqlite.pragmaInt(database, "PRAGMA application_id") != application_id) return error.WrongStoreIdentity;
+    try requireSqliteIdentity(try sqlite.pragmaInt(database, "PRAGMA application_id"));
     const found = try sqlite.pragmaInt(database, "PRAGMA user_version");
-    const first_step = switch (schema_catalog.opening(found, migration_baseline, schema_version)) {
+    const first_step = switch (sqliteOpening(found)) {
         .current => return validateCurrent(database, selector, identity_mismatch),
         .refused => return error.WrongStoreVersion,
         .migrate => |step| step,
@@ -1628,7 +1644,7 @@ test "a catalog line names each table, column, index, foreign key and CHECK coun
         "t turn InnoDB utf8mb4_unicode_ci",
         "c turn turn_id bigint NO -",
         "c turn code varbinary(8) NO -",
-        "c turn live tinyint NO -",
+        "c turn live tinyint NO - default 0",
         "k turn 1",
         "f turn code content label",
         "i turn u turn_id BTREE YES",
@@ -1655,6 +1671,7 @@ const references_without_lookup = [_]struct { table: []const u8, keys: []const [
     .{ .table = "action_value", .keys = &.{"content_id"} },
     .{ .table = "admission", .keys = &.{ "content_id", "sender_session_ref" } },
     .{ .table = "command", .keys = &.{ "primary_content_id", "secondary_content_id" } },
+    .{ .table = "content_part", .keys = &.{"part_content_id"} },
     .{ .table = "context_capture", .keys = &.{"content_id"} },
     .{ .table = "conversation_entry", .keys = &.{ "catalog_content_id", "content_id", "source_admission_id,source_kind", "turn_id" } },
     .{ .table = "model_call", .keys = &.{ "resolution_content_id", "session_ref,settings_revision", "tool_set_id" } },
@@ -1663,7 +1680,7 @@ const references_without_lookup = [_]struct { table: []const u8, keys: []const [
     .{ .table = "session", .keys = &.{ "app_tool_set_id", "instructions_content_id", "loaded_tool_set_id", "output_schema_content_id", "pin_command_key", "tool_set_id" } },
     .{ .table = "session_inbox", .keys = &.{"frame_content_id"} },
     .{ .table = "session_mail", .keys = &.{"content_id"} },
-    .{ .table = "session_revision", .keys = &.{ "app_tool_set_id", "compaction_instructions_content_id", "instructions_content_id", "loaded_tool_set_id", "metadata_content_id", "output_schema_content_id", "session_ref,effort_source_revision", "tool_set_id" } },
+    .{ .table = "session_revision", .keys = &.{ "app_tool_set_id", "compaction_instructions_content_id", "instructions_content_id", "loaded_tool_set_id", "metadata_content_id", "output_schema_content_id", "refused_operation_id,session_ref", "session_ref,effort_source_revision", "tool_set_id" } },
     .{ .table = "store", .keys = &.{"host_tool_set_id"} },
     .{ .table = "tool_record", .keys = &.{ "description_content_id", "input_schema_content_id" } },
     .{ .table = "turn", .keys = &.{ "first_admission_id", "outcome_content_id" } },
@@ -1712,7 +1729,8 @@ const rebuilt_tables = [_]struct { name: []const u8, step: u32 }{
     .{ .name = "model_output_item", .step = 182 },
     .{ .name = "action_operation", .step = 193 },
     .{ .name = "command", .step = 190 },
-    .{ .name = "session_inbox", .step = 176 },
+    .{ .name = "session_inbox", .step = 197 },
+    .{ .name = "action_stop", .step = 197 },
     .{ .name = "session_child", .step = 176 },
     .{ .name = "store", .step = 168 },
     .{ .name = "session_state", .step = 192 },
@@ -2585,6 +2603,9 @@ fn withoutDroppedColumns(allocator: std.mem.Allocator, statement: []const u8, en
             } else if (charsetAfter(later, engine, table, line)) |options| {
                 try kept.appendSlice(allocator, mysql_table_suffix);
                 try kept.appendSlice(allocator, options);
+            } else if (primaryKeyAfter(later, engine, table, line)) |key| {
+                try kept.appendSlice(allocator, key);
+                if (std.mem.endsWith(u8, line, ",")) try kept.append(allocator, ',');
             } else try kept.appendSlice(allocator, line);
             first = false;
         } else if (std.mem.indexOf(u8, line, ", created_at ")) |tail| {
@@ -2620,6 +2641,23 @@ fn modifiedAfter(allocator: std.mem.Allocator, later: []const Migration, engine:
         }
     };
     return if (definition) |modified| try allocator.dupe(u8, modified) else null;
+}
+
+fn primaryKeyAfter(later: []const Migration, engine: Engine, table: []const u8, line: []const u8) ?[]const u8 {
+    if (!std.mem.startsWith(u8, line, " PRIMARY KEY(")) return null;
+    var key: ?[]const u8 = null;
+    for (later) |step| for (switch (engine) {
+        .sqlite => step.sqlite,
+        .mysql => step.mysql,
+    }) |statement| {
+        const prefix = "ALTER TABLE ";
+        const altered = statement[std.mem.indexOf(u8, statement, prefix) orelse continue ..];
+        if (!std.mem.startsWith(u8, altered[prefix.len..], table) or
+            altered.len <= prefix.len + table.len or altered[prefix.len + table.len] != ' ') continue;
+        const added = altered[std.mem.indexOf(u8, altered, "ADD PRIMARY KEY(") orelse continue ..];
+        key = added["ADD".len .. 1 + (std.mem.indexOfScalar(u8, added, ')') orelse continue)];
+    };
+    return key;
 }
 
 const mysql_table_suffix = ") ENGINE=InnoDB ";

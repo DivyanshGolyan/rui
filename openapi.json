@@ -11612,46 +11612,41 @@
             "additionalProperties": false
           },
           {
-            "type": "object",
-            "properties": {
-              "version": {
-                "$ref": "#/components/schemas/WireVersion"
-              },
-              "type": {
-                "const": "command_observation"
-              },
-              "key": {
-                "type": "string",
-                "maxLength": 128,
-                "x-rui-max-bytes": 128
-              },
-              "delta": {
-                "const": "full"
-              },
-              "since": {
-                "anyOf": [
-                  {
-                    "type": "string",
-                    "maxLength": 60,
-                    "x-rui-max-bytes": 60
+            "anyOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "version": {
+                    "$ref": "#/components/schemas/WireVersion"
                   },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "observation": {
-                "anyOf": [
-                  {
+                  "type": {
+                    "const": "command_observation"
+                  },
+                  "key": {
+                    "type": "string",
+                    "maxLength": 128,
+                    "x-rui-max-bytes": 128
+                  },
+                  "delta": {
+                    "const": "full"
+                  },
+                  "since": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "maxLength": 60,
+                        "x-rui-max-bytes": 60
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "observation": {
                     "type": "object",
                     "properties": {
                       "status": {
-                        "type": "string",
-                        "enum": [
-                          "absent",
-                          "accepted",
-                          "rejected"
-                        ]
+                        "const": "accepted"
                       },
                       "kind": {
                         "const": "configure"
@@ -11660,25 +11655,218 @@
                         "type": "string",
                         "maxLength": 128,
                         "x-rui-max-bytes": 128
+                      },
+                      "revision": {
+                        "$ref": "#/components/schemas/Decimal"
+                      },
+                      "created": {
+                        "type": "boolean"
                       }
                     },
                     "required": [
                       "status",
                       "kind",
-                      "target"
+                      "target",
+                      "revision",
+                      "created"
                     ],
                     "additionalProperties": false
+                  }
+                },
+                "required": [
+                  "version",
+                  "type",
+                  "key",
+                  "delta",
+                  "since",
+                  "observation"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "version": {
+                    "$ref": "#/components/schemas/WireVersion"
                   },
-                  {
+                  "type": {
+                    "const": "command_observation"
+                  },
+                  "key": {
+                    "type": "string",
+                    "maxLength": 128,
+                    "x-rui-max-bytes": 128
+                  },
+                  "delta": {
+                    "const": "full"
+                  },
+                  "since": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "maxLength": 60,
+                        "x-rui-max-bytes": 60
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "observation": {
                     "type": "object",
                     "properties": {
                       "status": {
+                        "const": "accepted"
+                      },
+                      "kind": {
+                        "const": "configure"
+                      },
+                      "target": {
                         "type": "string",
-                        "enum": [
-                          "absent",
-                          "accepted",
-                          "rejected"
-                        ]
+                        "maxLength": 128,
+                        "x-rui-max-bytes": 128
+                      },
+                      "revision": {
+                        "$ref": "#/components/schemas/Decimal"
+                      },
+                      "created": {
+                        "const": false
+                      },
+                      "choice": {
+                        "$ref": "#/components/schemas/ChatChoice"
+                      }
+                    },
+                    "required": [
+                      "status",
+                      "kind",
+                      "target",
+                      "revision",
+                      "created",
+                      "choice"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "required": [
+                  "version",
+                  "type",
+                  "key",
+                  "delta",
+                  "since",
+                  "observation"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "version": {
+                    "$ref": "#/components/schemas/WireVersion"
+                  },
+                  "type": {
+                    "const": "command_observation"
+                  },
+                  "key": {
+                    "type": "string",
+                    "maxLength": 128,
+                    "x-rui-max-bytes": 128
+                  },
+                  "delta": {
+                    "const": "full"
+                  },
+                  "since": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "maxLength": 60,
+                        "x-rui-max-bytes": 60
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "observation": {
+                    "type": "object",
+                    "properties": {
+                      "status": {
+                        "const": "accepted"
+                      },
+                      "kind": {
+                        "const": "configure"
+                      },
+                      "target": {
+                        "type": "string",
+                        "maxLength": 128,
+                        "x-rui-max-bytes": 128
+                      },
+                      "code": {
+                        "type": "string",
+                        "maxLength": 96,
+                        "x-rui-max-bytes": 96
+                      },
+                      "revision": {
+                        "$ref": "#/components/schemas/Decimal"
+                      },
+                      "created": {
+                        "const": false
+                      }
+                    },
+                    "required": [
+                      "status",
+                      "kind",
+                      "target",
+                      "code",
+                      "revision",
+                      "created"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "required": [
+                  "version",
+                  "type",
+                  "key",
+                  "delta",
+                  "since",
+                  "observation"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "version": {
+                    "$ref": "#/components/schemas/WireVersion"
+                  },
+                  "type": {
+                    "const": "command_observation"
+                  },
+                  "key": {
+                    "type": "string",
+                    "maxLength": 128,
+                    "x-rui-max-bytes": 128
+                  },
+                  "delta": {
+                    "const": "full"
+                  },
+                  "since": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "maxLength": 60,
+                        "x-rui-max-bytes": 60
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "observation": {
+                    "type": "object",
+                    "properties": {
+                      "status": {
+                        "const": "rejected"
                       },
                       "kind": {
                         "const": "configure"
@@ -11701,95 +11889,19 @@
                       "code"
                     ],
                     "additionalProperties": false
-                  },
-                  {
-                    "type": "object",
-                    "properties": {
-                      "status": {
-                        "type": "string",
-                        "enum": [
-                          "absent",
-                          "accepted",
-                          "rejected"
-                        ]
-                      },
-                      "kind": {
-                        "const": "configure"
-                      },
-                      "target": {
-                        "type": "string",
-                        "maxLength": 128,
-                        "x-rui-max-bytes": 128
-                      },
-                      "revision": {
-                        "$ref": "#/components/schemas/Decimal"
-                      },
-                      "created": {
-                        "type": "boolean"
-                      }
-                    },
-                    "required": [
-                      "status",
-                      "kind",
-                      "target",
-                      "revision",
-                      "created"
-                    ],
-                    "additionalProperties": false
-                  },
-                  {
-                    "type": "object",
-                    "properties": {
-                      "status": {
-                        "type": "string",
-                        "enum": [
-                          "absent",
-                          "accepted",
-                          "rejected"
-                        ]
-                      },
-                      "kind": {
-                        "const": "configure"
-                      },
-                      "target": {
-                        "type": "string",
-                        "maxLength": 128,
-                        "x-rui-max-bytes": 128
-                      },
-                      "code": {
-                        "type": "string",
-                        "maxLength": 96,
-                        "x-rui-max-bytes": 96
-                      },
-                      "revision": {
-                        "$ref": "#/components/schemas/Decimal"
-                      },
-                      "created": {
-                        "type": "boolean"
-                      }
-                    },
-                    "required": [
-                      "status",
-                      "kind",
-                      "target",
-                      "code",
-                      "revision",
-                      "created"
-                    ],
-                    "additionalProperties": false
                   }
-                ]
+                },
+                "required": [
+                  "version",
+                  "type",
+                  "key",
+                  "delta",
+                  "since",
+                  "observation"
+                ],
+                "additionalProperties": false
               }
-            },
-            "required": [
-              "version",
-              "type",
-              "key",
-              "delta",
-              "since",
-              "observation"
-            ],
-            "additionalProperties": false
+            ]
           },
           {
             "anyOf": [
@@ -13565,1786 +13677,1318 @@
             ]
           },
           {
-            "type": "object",
-            "properties": {
-              "version": {
-                "$ref": "#/components/schemas/WireVersion"
-              },
-              "type": {
-                "const": "command_observation"
-              },
-              "key": {
-                "type": "string",
-                "maxLength": 128,
-                "x-rui-max-bytes": 128
-              },
-              "delta": {
-                "const": "full"
-              },
-              "since": {
-                "anyOf": [
-                  {
-                    "type": "string",
-                    "maxLength": 60,
-                    "x-rui-max-bytes": 60
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "observation": {
-                "anyOf": [
-                  {
-                    "type": "object",
-                    "properties": {
-                      "status": {
-                        "type": "string",
-                        "enum": [
-                          "absent",
-                          "accepted",
-                          "rejected"
-                        ]
-                      },
-                      "kind": {
-                        "const": "session_stop"
-                      },
-                      "target": {
-                        "type": "string",
-                        "maxLength": 128,
-                        "x-rui-max-bytes": 128
-                      }
-                    },
-                    "required": [
-                      "status",
-                      "kind",
-                      "target"
-                    ],
-                    "additionalProperties": false
-                  },
-                  {
-                    "type": "object",
-                    "properties": {
-                      "status": {
-                        "type": "string",
-                        "enum": [
-                          "absent",
-                          "accepted",
-                          "rejected"
-                        ]
-                      },
-                      "kind": {
-                        "const": "session_stop"
-                      },
-                      "target": {
-                        "type": "string",
-                        "maxLength": 128,
-                        "x-rui-max-bytes": 128
-                      },
-                      "code": {
-                        "type": "string",
-                        "maxLength": 96,
-                        "x-rui-max-bytes": 96
-                      }
-                    },
-                    "required": [
-                      "status",
-                      "kind",
-                      "target",
-                      "code"
-                    ],
-                    "additionalProperties": false
-                  },
-                  {
-                    "type": "object",
-                    "properties": {
-                      "status": {
-                        "type": "string",
-                        "enum": [
-                          "absent",
-                          "accepted",
-                          "rejected"
-                        ]
-                      },
-                      "kind": {
-                        "const": "session_stop"
-                      },
-                      "target": {
-                        "type": "string",
-                        "maxLength": 128,
-                        "x-rui-max-bytes": 128
-                      },
-                      "selection": {
-                        "type": "object",
-                        "properties": {
-                          "turn": {
-                            "anyOf": [
-                              {
-                                "$ref": "#/components/schemas/Decimal"
-                              },
-                              {
-                                "type": "null"
-                              }
-                            ]
-                          },
-                          "admission_cutoff": {
-                            "$ref": "#/components/schemas/Decimal"
-                          }
-                        },
-                        "required": [
-                          "turn",
-                          "admission_cutoff"
-                        ],
-                        "additionalProperties": false
-                      },
-                      "completion": {
-                        "type": "object",
-                        "properties": {
-                          "status": {
-                            "type": "string",
-                            "enum": [
-                              "pending",
-                              "completed"
-                            ]
-                          }
-                        },
-                        "required": [
-                          "status"
-                        ],
-                        "additionalProperties": false
-                      }
-                    },
-                    "required": [
-                      "status",
-                      "kind",
-                      "target",
-                      "selection",
-                      "completion"
-                    ],
-                    "additionalProperties": false
-                  },
-                  {
-                    "type": "object",
-                    "properties": {
-                      "status": {
-                        "type": "string",
-                        "enum": [
-                          "absent",
-                          "accepted",
-                          "rejected"
-                        ]
-                      },
-                      "kind": {
-                        "const": "session_stop"
-                      },
-                      "target": {
-                        "type": "string",
-                        "maxLength": 128,
-                        "x-rui-max-bytes": 128
-                      },
-                      "code": {
-                        "type": "string",
-                        "maxLength": 96,
-                        "x-rui-max-bytes": 96
-                      },
-                      "selection": {
-                        "type": "object",
-                        "properties": {
-                          "turn": {
-                            "anyOf": [
-                              {
-                                "$ref": "#/components/schemas/Decimal"
-                              },
-                              {
-                                "type": "null"
-                              }
-                            ]
-                          },
-                          "admission_cutoff": {
-                            "$ref": "#/components/schemas/Decimal"
-                          }
-                        },
-                        "required": [
-                          "turn",
-                          "admission_cutoff"
-                        ],
-                        "additionalProperties": false
-                      },
-                      "completion": {
-                        "type": "object",
-                        "properties": {
-                          "status": {
-                            "type": "string",
-                            "enum": [
-                              "pending",
-                              "completed"
-                            ]
-                          }
-                        },
-                        "required": [
-                          "status"
-                        ],
-                        "additionalProperties": false
-                      }
-                    },
-                    "required": [
-                      "status",
-                      "kind",
-                      "target",
-                      "code",
-                      "selection",
-                      "completion"
-                    ],
-                    "additionalProperties": false
-                  }
-                ]
-              }
-            },
-            "required": [
-              "version",
-              "type",
-              "key",
-              "delta",
-              "since",
-              "observation"
-            ],
-            "additionalProperties": false
-          },
-          {
-            "type": "object",
-            "properties": {
-              "version": {
-                "$ref": "#/components/schemas/WireVersion"
-              },
-              "type": {
-                "const": "command_observation"
-              },
-              "key": {
-                "type": "string",
-                "maxLength": 128,
-                "x-rui-max-bytes": 128
-              },
-              "delta": {
-                "const": "full"
-              },
-              "since": {
-                "anyOf": [
-                  {
-                    "type": "string",
-                    "maxLength": 60,
-                    "x-rui-max-bytes": 60
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "observation": {
-                "anyOf": [
-                  {
-                    "type": "object",
-                    "properties": {
-                      "status": {
-                        "type": "string",
-                        "enum": [
-                          "absent",
-                          "accepted",
-                          "rejected"
-                        ]
-                      },
-                      "kind": {
-                        "const": "session_archive"
-                      },
-                      "target": {
-                        "type": "string",
-                        "maxLength": 128,
-                        "x-rui-max-bytes": 128
-                      }
-                    },
-                    "required": [
-                      "status",
-                      "kind",
-                      "target"
-                    ],
-                    "additionalProperties": false
-                  },
-                  {
-                    "type": "object",
-                    "properties": {
-                      "status": {
-                        "type": "string",
-                        "enum": [
-                          "absent",
-                          "accepted",
-                          "rejected"
-                        ]
-                      },
-                      "kind": {
-                        "const": "session_archive"
-                      },
-                      "target": {
-                        "type": "string",
-                        "maxLength": 128,
-                        "x-rui-max-bytes": 128
-                      },
-                      "code": {
-                        "type": "string",
-                        "maxLength": 96,
-                        "x-rui-max-bytes": 96
-                      }
-                    },
-                    "required": [
-                      "status",
-                      "kind",
-                      "target",
-                      "code"
-                    ],
-                    "additionalProperties": false
-                  },
-                  {
-                    "type": "object",
-                    "properties": {
-                      "status": {
-                        "type": "string",
-                        "enum": [
-                          "absent",
-                          "accepted",
-                          "rejected"
-                        ]
-                      },
-                      "kind": {
-                        "const": "session_archive"
-                      },
-                      "target": {
-                        "type": "string",
-                        "maxLength": 128,
-                        "x-rui-max-bytes": 128
-                      },
-                      "archived": {
-                        "type": "boolean"
-                      },
-                      "completion": {
-                        "type": "object",
-                        "properties": {
-                          "status": {
-                            "type": "string",
-                            "enum": [
-                              "pending",
-                              "completed"
-                            ]
-                          }
-                        },
-                        "required": [
-                          "status"
-                        ],
-                        "additionalProperties": false
-                      }
-                    },
-                    "required": [
-                      "status",
-                      "kind",
-                      "target",
-                      "archived",
-                      "completion"
-                    ],
-                    "additionalProperties": false
-                  },
-                  {
-                    "type": "object",
-                    "properties": {
-                      "status": {
-                        "type": "string",
-                        "enum": [
-                          "absent",
-                          "accepted",
-                          "rejected"
-                        ]
-                      },
-                      "kind": {
-                        "const": "session_archive"
-                      },
-                      "target": {
-                        "type": "string",
-                        "maxLength": 128,
-                        "x-rui-max-bytes": 128
-                      },
-                      "code": {
-                        "type": "string",
-                        "maxLength": 96,
-                        "x-rui-max-bytes": 96
-                      },
-                      "archived": {
-                        "type": "boolean"
-                      },
-                      "completion": {
-                        "type": "object",
-                        "properties": {
-                          "status": {
-                            "type": "string",
-                            "enum": [
-                              "pending",
-                              "completed"
-                            ]
-                          }
-                        },
-                        "required": [
-                          "status"
-                        ],
-                        "additionalProperties": false
-                      }
-                    },
-                    "required": [
-                      "status",
-                      "kind",
-                      "target",
-                      "code",
-                      "archived",
-                      "completion"
-                    ],
-                    "additionalProperties": false
-                  }
-                ]
-              }
-            },
-            "required": [
-              "version",
-              "type",
-              "key",
-              "delta",
-              "since",
-              "observation"
-            ],
-            "additionalProperties": false
-          },
-          {
-            "type": "object",
-            "properties": {
-              "version": {
-                "$ref": "#/components/schemas/WireVersion"
-              },
-              "type": {
-                "const": "command_observation"
-              },
-              "key": {
-                "type": "string",
-                "maxLength": 128,
-                "x-rui-max-bytes": 128
-              },
-              "delta": {
-                "const": "full"
-              },
-              "since": {
-                "anyOf": [
-                  {
-                    "type": "string",
-                    "maxLength": 60,
-                    "x-rui-max-bytes": 60
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "observation": {
-                "anyOf": [
-                  {
-                    "type": "object",
-                    "properties": {
-                      "status": {
-                        "type": "string",
-                        "enum": [
-                          "absent",
-                          "accepted",
-                          "rejected"
-                        ]
-                      },
-                      "kind": {
-                        "const": "model_interruption"
-                      },
-                      "target": {
-                        "type": "string",
-                        "maxLength": 128,
-                        "x-rui-max-bytes": 128
-                      }
-                    },
-                    "required": [
-                      "status",
-                      "kind",
-                      "target"
-                    ],
-                    "additionalProperties": false
-                  },
-                  {
-                    "type": "object",
-                    "properties": {
-                      "status": {
-                        "type": "string",
-                        "enum": [
-                          "absent",
-                          "accepted",
-                          "rejected"
-                        ]
-                      },
-                      "kind": {
-                        "const": "model_interruption"
-                      },
-                      "target": {
-                        "type": "string",
-                        "maxLength": 128,
-                        "x-rui-max-bytes": 128
-                      },
-                      "code": {
-                        "type": "string",
-                        "maxLength": 96,
-                        "x-rui-max-bytes": 96
-                      }
-                    },
-                    "required": [
-                      "status",
-                      "kind",
-                      "target",
-                      "code"
-                    ],
-                    "additionalProperties": false
-                  },
-                  {
-                    "type": "object",
-                    "properties": {
-                      "status": {
-                        "type": "string",
-                        "enum": [
-                          "absent",
-                          "accepted",
-                          "rejected"
-                        ]
-                      },
-                      "kind": {
-                        "const": "model_interruption"
-                      },
-                      "target": {
-                        "type": "string",
-                        "maxLength": 128,
-                        "x-rui-max-bytes": 128
-                      },
-                      "interruption_target": {
-                        "type": "object",
-                        "properties": {
-                          "session": {
-                            "type": "string",
-                            "maxLength": 128,
-                            "x-rui-max-bytes": 128
-                          },
-                          "turn": {
-                            "$ref": "#/components/schemas/Decimal"
-                          },
-                          "operation": {
-                            "$ref": "#/components/schemas/Decimal"
-                          }
-                        },
-                        "required": [
-                          "session",
-                          "turn",
-                          "operation"
-                        ],
-                        "additionalProperties": false
-                      }
-                    },
-                    "required": [
-                      "status",
-                      "kind",
-                      "target",
-                      "interruption_target"
-                    ],
-                    "additionalProperties": false
-                  },
-                  {
-                    "type": "object",
-                    "properties": {
-                      "status": {
-                        "type": "string",
-                        "enum": [
-                          "absent",
-                          "accepted",
-                          "rejected"
-                        ]
-                      },
-                      "kind": {
-                        "const": "model_interruption"
-                      },
-                      "target": {
-                        "type": "string",
-                        "maxLength": 128,
-                        "x-rui-max-bytes": 128
-                      },
-                      "code": {
-                        "type": "string",
-                        "maxLength": 96,
-                        "x-rui-max-bytes": 96
-                      },
-                      "interruption_target": {
-                        "type": "object",
-                        "properties": {
-                          "session": {
-                            "type": "string",
-                            "maxLength": 128,
-                            "x-rui-max-bytes": 128
-                          },
-                          "turn": {
-                            "$ref": "#/components/schemas/Decimal"
-                          },
-                          "operation": {
-                            "$ref": "#/components/schemas/Decimal"
-                          }
-                        },
-                        "required": [
-                          "session",
-                          "turn",
-                          "operation"
-                        ],
-                        "additionalProperties": false
-                      }
-                    },
-                    "required": [
-                      "status",
-                      "kind",
-                      "target",
-                      "code",
-                      "interruption_target"
-                    ],
-                    "additionalProperties": false
-                  }
-                ]
-              }
-            },
-            "required": [
-              "version",
-              "type",
-              "key",
-              "delta",
-              "since",
-              "observation"
-            ],
-            "additionalProperties": false
-          },
-          {
-            "type": "object",
-            "properties": {
-              "version": {
-                "$ref": "#/components/schemas/WireVersion"
-              },
-              "type": {
-                "const": "command_observation"
-              },
-              "key": {
-                "type": "string",
-                "maxLength": 128,
-                "x-rui-max-bytes": 128
-              },
-              "delta": {
-                "const": "full"
-              },
-              "since": {
-                "anyOf": [
-                  {
-                    "type": "string",
-                    "maxLength": 60,
-                    "x-rui-max-bytes": 60
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "observation": {
-                "anyOf": [
-                  {
-                    "type": "object",
-                    "properties": {
-                      "status": {
-                        "type": "string",
-                        "enum": [
-                          "absent",
-                          "accepted",
-                          "rejected"
-                        ]
-                      },
-                      "kind": {
-                        "const": "permission_decision"
-                      },
-                      "target": {
-                        "type": "string",
-                        "maxLength": 128,
-                        "x-rui-max-bytes": 128
-                      }
-                    },
-                    "required": [
-                      "status",
-                      "kind",
-                      "target"
-                    ],
-                    "additionalProperties": false
-                  },
-                  {
-                    "type": "object",
-                    "properties": {
-                      "status": {
-                        "type": "string",
-                        "enum": [
-                          "absent",
-                          "accepted",
-                          "rejected"
-                        ]
-                      },
-                      "kind": {
-                        "const": "permission_decision"
-                      },
-                      "target": {
-                        "type": "string",
-                        "maxLength": 128,
-                        "x-rui-max-bytes": 128
-                      },
-                      "code": {
-                        "type": "string",
-                        "maxLength": 96,
-                        "x-rui-max-bytes": 96
-                      }
-                    },
-                    "required": [
-                      "status",
-                      "kind",
-                      "target",
-                      "code"
-                    ],
-                    "additionalProperties": false
-                  },
-                  {
-                    "type": "object",
-                    "properties": {
-                      "status": {
-                        "type": "string",
-                        "enum": [
-                          "absent",
-                          "accepted",
-                          "rejected"
-                        ]
-                      },
-                      "kind": {
-                        "const": "permission_decision"
-                      },
-                      "target": {
-                        "type": "string",
-                        "maxLength": 128,
-                        "x-rui-max-bytes": 128
-                      },
-                      "permission_target": {
-                        "type": "object",
-                        "properties": {
-                          "action": {
-                            "$ref": "#/components/schemas/Decimal"
-                          },
-                          "decision": {
-                            "type": "string",
-                            "enum": [
-                              "allow_once",
-                              "deny"
-                            ]
-                          }
-                        },
-                        "required": [
-                          "action",
-                          "decision"
-                        ],
-                        "additionalProperties": false
-                      }
-                    },
-                    "required": [
-                      "status",
-                      "kind",
-                      "target",
-                      "permission_target"
-                    ],
-                    "additionalProperties": false
-                  },
-                  {
-                    "type": "object",
-                    "properties": {
-                      "status": {
-                        "type": "string",
-                        "enum": [
-                          "absent",
-                          "accepted",
-                          "rejected"
-                        ]
-                      },
-                      "kind": {
-                        "const": "permission_decision"
-                      },
-                      "target": {
-                        "type": "string",
-                        "maxLength": 128,
-                        "x-rui-max-bytes": 128
-                      },
-                      "code": {
-                        "type": "string",
-                        "maxLength": 96,
-                        "x-rui-max-bytes": 96
-                      },
-                      "permission_target": {
-                        "type": "object",
-                        "properties": {
-                          "action": {
-                            "$ref": "#/components/schemas/Decimal"
-                          },
-                          "decision": {
-                            "type": "string",
-                            "enum": [
-                              "allow_once",
-                              "deny"
-                            ]
-                          }
-                        },
-                        "required": [
-                          "action",
-                          "decision"
-                        ],
-                        "additionalProperties": false
-                      }
-                    },
-                    "required": [
-                      "status",
-                      "kind",
-                      "target",
-                      "code",
-                      "permission_target"
-                    ],
-                    "additionalProperties": false
-                  }
-                ]
-              }
-            },
-            "required": [
-              "version",
-              "type",
-              "key",
-              "delta",
-              "since",
-              "observation"
-            ],
-            "additionalProperties": false
-          },
-          {
-            "type": "object",
-            "properties": {
-              "version": {
-                "$ref": "#/components/schemas/WireVersion"
-              },
-              "type": {
-                "const": "command_observation"
-              },
-              "key": {
-                "type": "string",
-                "maxLength": 128,
-                "x-rui-max-bytes": 128
-              },
-              "delta": {
-                "const": "full"
-              },
-              "since": {
-                "anyOf": [
-                  {
-                    "type": "string",
-                    "maxLength": 60,
-                    "x-rui-max-bytes": 60
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "observation": {
-                "anyOf": [
-                  {
-                    "type": "object",
-                    "properties": {
-                      "status": {
-                        "type": "string",
-                        "enum": [
-                          "absent",
-                          "accepted",
-                          "rejected"
-                        ]
-                      },
-                      "kind": {
-                        "const": "session_pin"
-                      },
-                      "target": {
-                        "type": "string",
-                        "maxLength": 128,
-                        "x-rui-max-bytes": 128
-                      }
-                    },
-                    "required": [
-                      "status",
-                      "kind",
-                      "target"
-                    ],
-                    "additionalProperties": false
-                  },
-                  {
-                    "type": "object",
-                    "properties": {
-                      "status": {
-                        "type": "string",
-                        "enum": [
-                          "absent",
-                          "accepted",
-                          "rejected"
-                        ]
-                      },
-                      "kind": {
-                        "const": "session_pin"
-                      },
-                      "target": {
-                        "type": "string",
-                        "maxLength": 128,
-                        "x-rui-max-bytes": 128
-                      },
-                      "code": {
-                        "type": "string",
-                        "maxLength": 96,
-                        "x-rui-max-bytes": 96
-                      }
-                    },
-                    "required": [
-                      "status",
-                      "kind",
-                      "target",
-                      "code"
-                    ],
-                    "additionalProperties": false
-                  },
-                  {
-                    "type": "object",
-                    "properties": {
-                      "status": {
-                        "type": "string",
-                        "enum": [
-                          "absent",
-                          "accepted",
-                          "rejected"
-                        ]
-                      },
-                      "kind": {
-                        "const": "session_pin"
-                      },
-                      "target": {
-                        "type": "string",
-                        "maxLength": 128,
-                        "x-rui-max-bytes": 128
-                      },
-                      "pinned": {
-                        "type": "boolean"
-                      }
-                    },
-                    "required": [
-                      "status",
-                      "kind",
-                      "target",
-                      "pinned"
-                    ],
-                    "additionalProperties": false
-                  },
-                  {
-                    "type": "object",
-                    "properties": {
-                      "status": {
-                        "type": "string",
-                        "enum": [
-                          "absent",
-                          "accepted",
-                          "rejected"
-                        ]
-                      },
-                      "kind": {
-                        "const": "session_pin"
-                      },
-                      "target": {
-                        "type": "string",
-                        "maxLength": 128,
-                        "x-rui-max-bytes": 128
-                      },
-                      "code": {
-                        "type": "string",
-                        "maxLength": 96,
-                        "x-rui-max-bytes": 96
-                      },
-                      "pinned": {
-                        "type": "boolean"
-                      }
-                    },
-                    "required": [
-                      "status",
-                      "kind",
-                      "target",
-                      "code",
-                      "pinned"
-                    ],
-                    "additionalProperties": false
-                  }
-                ]
-              }
-            },
-            "required": [
-              "version",
-              "type",
-              "key",
-              "delta",
-              "since",
-              "observation"
-            ],
-            "additionalProperties": false
-          },
-          {
-            "type": "object",
-            "properties": {
-              "version": {
-                "$ref": "#/components/schemas/WireVersion"
-              },
-              "type": {
-                "const": "command_observation"
-              },
-              "key": {
-                "type": "string",
-                "maxLength": 128,
-                "x-rui-max-bytes": 128
-              },
-              "delta": {
-                "const": "full"
-              },
-              "since": {
-                "anyOf": [
-                  {
-                    "type": "string",
-                    "maxLength": 60,
-                    "x-rui-max-bytes": 60
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "observation": {
-                "anyOf": [
-                  {
-                    "type": "object",
-                    "properties": {
-                      "status": {
-                        "type": "string",
-                        "enum": [
-                          "absent",
-                          "accepted",
-                          "rejected"
-                        ]
-                      },
-                      "kind": {
-                        "const": "action_background"
-                      },
-                      "target": {
-                        "type": "string",
-                        "maxLength": 128,
-                        "x-rui-max-bytes": 128
-                      },
-                      "action_target": {
-                        "type": "object",
-                        "properties": {
-                          "action": {
-                            "$ref": "#/components/schemas/Decimal"
-                          }
-                        },
-                        "required": [
-                          "action"
-                        ],
-                        "additionalProperties": false
-                      }
-                    },
-                    "required": [
-                      "status",
-                      "kind",
-                      "target",
-                      "action_target"
-                    ],
-                    "additionalProperties": false
-                  },
-                  {
-                    "type": "object",
-                    "properties": {
-                      "status": {
-                        "type": "string",
-                        "enum": [
-                          "absent",
-                          "accepted",
-                          "rejected"
-                        ]
-                      },
-                      "kind": {
-                        "const": "action_background"
-                      },
-                      "target": {
-                        "type": "string",
-                        "maxLength": 128,
-                        "x-rui-max-bytes": 128
-                      },
-                      "code": {
-                        "type": "string",
-                        "maxLength": 96,
-                        "x-rui-max-bytes": 96
-                      },
-                      "action_target": {
-                        "type": "object",
-                        "properties": {
-                          "action": {
-                            "$ref": "#/components/schemas/Decimal"
-                          }
-                        },
-                        "required": [
-                          "action"
-                        ],
-                        "additionalProperties": false
-                      }
-                    },
-                    "required": [
-                      "status",
-                      "kind",
-                      "target",
-                      "code",
-                      "action_target"
-                    ],
-                    "additionalProperties": false
-                  },
-                  {
-                    "type": "object",
-                    "properties": {
-                      "status": {
-                        "type": "string",
-                        "enum": [
-                          "absent",
-                          "accepted",
-                          "rejected"
-                        ]
-                      },
-                      "kind": {
-                        "const": "action_background"
-                      },
-                      "target": {
-                        "type": "string",
-                        "maxLength": 128,
-                        "x-rui-max-bytes": 128
-                      },
-                      "action_target": {
-                        "type": "object",
-                        "properties": {
-                          "action": {
-                            "$ref": "#/components/schemas/Decimal"
-                          }
-                        },
-                        "required": [
-                          "action"
-                        ],
-                        "additionalProperties": false
-                      },
-                      "action_selection": {
-                        "type": "object",
-                        "properties": {
-                          "kind": {
-                            "type": "string",
-                            "enum": [
-                              "background",
-                              "final"
-                            ]
-                          },
-                          "position": {
-                            "$ref": "#/components/schemas/Decimal"
-                          }
-                        },
-                        "required": [
-                          "kind",
-                          "position"
-                        ],
-                        "additionalProperties": false
-                      }
-                    },
-                    "required": [
-                      "status",
-                      "kind",
-                      "target",
-                      "action_target",
-                      "action_selection"
-                    ],
-                    "additionalProperties": false
-                  },
-                  {
-                    "type": "object",
-                    "properties": {
-                      "status": {
-                        "type": "string",
-                        "enum": [
-                          "absent",
-                          "accepted",
-                          "rejected"
-                        ]
-                      },
-                      "kind": {
-                        "const": "action_background"
-                      },
-                      "target": {
-                        "type": "string",
-                        "maxLength": 128,
-                        "x-rui-max-bytes": 128
-                      },
-                      "code": {
-                        "type": "string",
-                        "maxLength": 96,
-                        "x-rui-max-bytes": 96
-                      },
-                      "action_target": {
-                        "type": "object",
-                        "properties": {
-                          "action": {
-                            "$ref": "#/components/schemas/Decimal"
-                          }
-                        },
-                        "required": [
-                          "action"
-                        ],
-                        "additionalProperties": false
-                      },
-                      "action_selection": {
-                        "type": "object",
-                        "properties": {
-                          "kind": {
-                            "type": "string",
-                            "enum": [
-                              "background",
-                              "final"
-                            ]
-                          },
-                          "position": {
-                            "$ref": "#/components/schemas/Decimal"
-                          }
-                        },
-                        "required": [
-                          "kind",
-                          "position"
-                        ],
-                        "additionalProperties": false
-                      }
-                    },
-                    "required": [
-                      "status",
-                      "kind",
-                      "target",
-                      "code",
-                      "action_target",
-                      "action_selection"
-                    ],
-                    "additionalProperties": false
-                  }
-                ]
-              }
-            },
-            "required": [
-              "version",
-              "type",
-              "key",
-              "delta",
-              "since",
-              "observation"
-            ],
-            "additionalProperties": false
-          },
-          {
-            "type": "object",
-            "properties": {
-              "version": {
-                "$ref": "#/components/schemas/WireVersion"
-              },
-              "type": {
-                "const": "command_observation"
-              },
-              "key": {
-                "type": "string",
-                "maxLength": 128,
-                "x-rui-max-bytes": 128
-              },
-              "delta": {
-                "const": "full"
-              },
-              "since": {
-                "anyOf": [
-                  {
-                    "type": "string",
-                    "maxLength": 60,
-                    "x-rui-max-bytes": 60
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "observation": {
-                "anyOf": [
-                  {
-                    "type": "object",
-                    "properties": {
-                      "status": {
-                        "type": "string",
-                        "enum": [
-                          "absent",
-                          "accepted",
-                          "rejected"
-                        ]
-                      },
-                      "kind": {
-                        "const": "action_stop"
-                      },
-                      "target": {
-                        "type": "string",
-                        "maxLength": 128,
-                        "x-rui-max-bytes": 128
-                      },
-                      "action_target": {
-                        "type": "object",
-                        "properties": {
-                          "action": {
-                            "$ref": "#/components/schemas/Decimal"
-                          }
-                        },
-                        "required": [
-                          "action"
-                        ],
-                        "additionalProperties": false
-                      }
-                    },
-                    "required": [
-                      "status",
-                      "kind",
-                      "target",
-                      "action_target"
-                    ],
-                    "additionalProperties": false
-                  },
-                  {
-                    "type": "object",
-                    "properties": {
-                      "status": {
-                        "type": "string",
-                        "enum": [
-                          "absent",
-                          "accepted",
-                          "rejected"
-                        ]
-                      },
-                      "kind": {
-                        "const": "action_stop"
-                      },
-                      "target": {
-                        "type": "string",
-                        "maxLength": 128,
-                        "x-rui-max-bytes": 128
-                      },
-                      "code": {
-                        "type": "string",
-                        "maxLength": 96,
-                        "x-rui-max-bytes": 96
-                      },
-                      "action_target": {
-                        "type": "object",
-                        "properties": {
-                          "action": {
-                            "$ref": "#/components/schemas/Decimal"
-                          }
-                        },
-                        "required": [
-                          "action"
-                        ],
-                        "additionalProperties": false
-                      }
-                    },
-                    "required": [
-                      "status",
-                      "kind",
-                      "target",
-                      "code",
-                      "action_target"
-                    ],
-                    "additionalProperties": false
-                  },
-                  {
-                    "type": "object",
-                    "properties": {
-                      "status": {
-                        "type": "string",
-                        "enum": [
-                          "absent",
-                          "accepted",
-                          "rejected"
-                        ]
-                      },
-                      "kind": {
-                        "const": "action_stop"
-                      },
-                      "target": {
-                        "type": "string",
-                        "maxLength": 128,
-                        "x-rui-max-bytes": 128
-                      },
-                      "action_target": {
-                        "type": "object",
-                        "properties": {
-                          "action": {
-                            "$ref": "#/components/schemas/Decimal"
-                          }
-                        },
-                        "required": [
-                          "action"
-                        ],
-                        "additionalProperties": false
-                      },
-                      "resolution_position": {
-                        "anyOf": [
-                          {
-                            "$ref": "#/components/schemas/Decimal"
-                          },
-                          {
-                            "type": "null"
-                          }
-                        ]
-                      }
-                    },
-                    "required": [
-                      "status",
-                      "kind",
-                      "target",
-                      "action_target",
-                      "resolution_position"
-                    ],
-                    "additionalProperties": false
-                  },
-                  {
-                    "type": "object",
-                    "properties": {
-                      "status": {
-                        "type": "string",
-                        "enum": [
-                          "absent",
-                          "accepted",
-                          "rejected"
-                        ]
-                      },
-                      "kind": {
-                        "const": "action_stop"
-                      },
-                      "target": {
-                        "type": "string",
-                        "maxLength": 128,
-                        "x-rui-max-bytes": 128
-                      },
-                      "code": {
-                        "type": "string",
-                        "maxLength": 96,
-                        "x-rui-max-bytes": 96
-                      },
-                      "action_target": {
-                        "type": "object",
-                        "properties": {
-                          "action": {
-                            "$ref": "#/components/schemas/Decimal"
-                          }
-                        },
-                        "required": [
-                          "action"
-                        ],
-                        "additionalProperties": false
-                      },
-                      "resolution_position": {
-                        "anyOf": [
-                          {
-                            "$ref": "#/components/schemas/Decimal"
-                          },
-                          {
-                            "type": "null"
-                          }
-                        ]
-                      }
-                    },
-                    "required": [
-                      "status",
-                      "kind",
-                      "target",
-                      "code",
-                      "action_target",
-                      "resolution_position"
-                    ],
-                    "additionalProperties": false
-                  }
-                ]
-              }
-            },
-            "required": [
-              "version",
-              "type",
-              "key",
-              "delta",
-              "since",
-              "observation"
-            ],
-            "additionalProperties": false
-          },
-          {
-            "type": "object",
-            "properties": {
-              "version": {
-                "$ref": "#/components/schemas/WireVersion"
-              },
-              "type": {
-                "const": "command_observation"
-              },
-              "key": {
-                "type": "string",
-                "maxLength": 128,
-                "x-rui-max-bytes": 128
-              },
-              "delta": {
-                "const": "full"
-              },
-              "since": {
-                "anyOf": [
-                  {
-                    "type": "string",
-                    "maxLength": 60,
-                    "x-rui-max-bytes": 60
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "observation": {
-                "anyOf": [
-                  {
-                    "type": "object",
-                    "properties": {
-                      "status": {
-                        "type": "string",
-                        "enum": [
-                          "absent",
-                          "accepted",
-                          "rejected"
-                        ]
-                      },
-                      "kind": {
-                        "const": "session_retry"
-                      },
-                      "target": {
-                        "type": "string",
-                        "maxLength": 128,
-                        "x-rui-max-bytes": 128
-                      }
-                    },
-                    "required": [
-                      "status",
-                      "kind",
-                      "target"
-                    ],
-                    "additionalProperties": false
-                  },
-                  {
-                    "type": "object",
-                    "properties": {
-                      "status": {
-                        "type": "string",
-                        "enum": [
-                          "absent",
-                          "accepted",
-                          "rejected"
-                        ]
-                      },
-                      "kind": {
-                        "const": "session_retry"
-                      },
-                      "target": {
-                        "type": "string",
-                        "maxLength": 128,
-                        "x-rui-max-bytes": 128
-                      },
-                      "code": {
-                        "type": "string",
-                        "maxLength": 96,
-                        "x-rui-max-bytes": 96
-                      }
-                    },
-                    "required": [
-                      "status",
-                      "kind",
-                      "target",
-                      "code"
-                    ],
-                    "additionalProperties": false
-                  },
-                  {
-                    "type": "object",
-                    "properties": {
-                      "status": {
-                        "type": "string",
-                        "enum": [
-                          "absent",
-                          "accepted",
-                          "rejected"
-                        ]
-                      },
-                      "kind": {
-                        "const": "session_retry"
-                      },
-                      "target": {
-                        "type": "string",
-                        "maxLength": 128,
-                        "x-rui-max-bytes": 128
-                      },
-                      "retry_offer": {
-                        "$ref": "#/components/schemas/Decimal"
-                      }
-                    },
-                    "required": [
-                      "status",
-                      "kind",
-                      "target",
-                      "retry_offer"
-                    ],
-                    "additionalProperties": false
-                  },
-                  {
-                    "type": "object",
-                    "properties": {
-                      "status": {
-                        "type": "string",
-                        "enum": [
-                          "absent",
-                          "accepted",
-                          "rejected"
-                        ]
-                      },
-                      "kind": {
-                        "const": "session_retry"
-                      },
-                      "target": {
-                        "type": "string",
-                        "maxLength": 128,
-                        "x-rui-max-bytes": 128
-                      },
-                      "code": {
-                        "type": "string",
-                        "maxLength": 96,
-                        "x-rui-max-bytes": 96
-                      },
-                      "retry_offer": {
-                        "$ref": "#/components/schemas/Decimal"
-                      }
-                    },
-                    "required": [
-                      "status",
-                      "kind",
-                      "target",
-                      "code",
-                      "retry_offer"
-                    ],
-                    "additionalProperties": false
-                  }
-                ]
-              }
-            },
-            "required": [
-              "version",
-              "type",
-              "key",
-              "delta",
-              "since",
-              "observation"
-            ],
-            "additionalProperties": false
-          },
-          {
-            "type": "object",
-            "properties": {
-              "version": {
-                "$ref": "#/components/schemas/WireVersion"
-              },
-              "type": {
-                "const": "command_observation"
-              },
-              "key": {
-                "type": "string",
-                "maxLength": 128,
-                "x-rui-max-bytes": 128
-              },
-              "delta": {
-                "const": "full"
-              },
-              "since": {
-                "anyOf": [
-                  {
-                    "type": "string",
-                    "maxLength": 60,
-                    "x-rui-max-bytes": 60
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "observation": {
+            "anyOf": [
+              {
                 "type": "object",
                 "properties": {
-                  "status": {
-                    "const": "accepted"
+                  "version": {
+                    "$ref": "#/components/schemas/WireVersion"
                   },
-                  "kind": {
-                    "const": "configure"
+                  "type": {
+                    "const": "command_observation"
                   },
-                  "target": {
+                  "key": {
                     "type": "string",
                     "maxLength": 128,
                     "x-rui-max-bytes": 128
                   },
-                  "revision": {
-                    "$ref": "#/components/schemas/Decimal"
+                  "delta": {
+                    "const": "full"
                   },
-                  "created": {
-                    "const": false
+                  "since": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "maxLength": 60,
+                        "x-rui-max-bytes": 60
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
                   },
-                  "choice": {
-                    "$ref": "#/components/schemas/ChatChoice"
+                  "observation": {
+                    "type": "object",
+                    "properties": {
+                      "status": {
+                        "const": "accepted"
+                      },
+                      "kind": {
+                        "const": "session_stop"
+                      },
+                      "target": {
+                        "type": "string",
+                        "maxLength": 128,
+                        "x-rui-max-bytes": 128
+                      },
+                      "selection": {
+                        "type": "object",
+                        "properties": {
+                          "turn": {
+                            "anyOf": [
+                              {
+                                "$ref": "#/components/schemas/Decimal"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "admission_cutoff": {
+                            "$ref": "#/components/schemas/Decimal"
+                          }
+                        },
+                        "required": [
+                          "turn",
+                          "admission_cutoff"
+                        ],
+                        "additionalProperties": false
+                      },
+                      "completion": {
+                        "type": "object",
+                        "properties": {
+                          "status": {
+                            "type": "string",
+                            "enum": [
+                              "pending",
+                              "completed"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "status"
+                        ],
+                        "additionalProperties": false
+                      }
+                    },
+                    "required": [
+                      "status",
+                      "kind",
+                      "target",
+                      "selection",
+                      "completion"
+                    ],
+                    "additionalProperties": false
                   }
                 },
                 "required": [
-                  "status",
-                  "kind",
-                  "target",
-                  "revision",
-                  "created",
-                  "choice"
+                  "version",
+                  "type",
+                  "key",
+                  "delta",
+                  "since",
+                  "observation"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "version": {
+                    "$ref": "#/components/schemas/WireVersion"
+                  },
+                  "type": {
+                    "const": "command_observation"
+                  },
+                  "key": {
+                    "type": "string",
+                    "maxLength": 128,
+                    "x-rui-max-bytes": 128
+                  },
+                  "delta": {
+                    "const": "full"
+                  },
+                  "since": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "maxLength": 60,
+                        "x-rui-max-bytes": 60
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "observation": {
+                    "type": "object",
+                    "properties": {
+                      "status": {
+                        "const": "rejected"
+                      },
+                      "kind": {
+                        "const": "session_stop"
+                      },
+                      "target": {
+                        "type": "string",
+                        "maxLength": 128,
+                        "x-rui-max-bytes": 128
+                      },
+                      "code": {
+                        "type": "string",
+                        "maxLength": 96,
+                        "x-rui-max-bytes": 96
+                      }
+                    },
+                    "required": [
+                      "status",
+                      "kind",
+                      "target",
+                      "code"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "required": [
+                  "version",
+                  "type",
+                  "key",
+                  "delta",
+                  "since",
+                  "observation"
                 ],
                 "additionalProperties": false
               }
-            },
-            "required": [
-              "version",
-              "type",
-              "key",
-              "delta",
-              "since",
-              "observation"
-            ],
-            "additionalProperties": false
+            ]
+          },
+          {
+            "anyOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "version": {
+                    "$ref": "#/components/schemas/WireVersion"
+                  },
+                  "type": {
+                    "const": "command_observation"
+                  },
+                  "key": {
+                    "type": "string",
+                    "maxLength": 128,
+                    "x-rui-max-bytes": 128
+                  },
+                  "delta": {
+                    "const": "full"
+                  },
+                  "since": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "maxLength": 60,
+                        "x-rui-max-bytes": 60
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "observation": {
+                    "type": "object",
+                    "properties": {
+                      "status": {
+                        "const": "accepted"
+                      },
+                      "kind": {
+                        "const": "session_archive"
+                      },
+                      "target": {
+                        "type": "string",
+                        "maxLength": 128,
+                        "x-rui-max-bytes": 128
+                      },
+                      "archived": {
+                        "type": "boolean"
+                      },
+                      "completion": {
+                        "type": "object",
+                        "properties": {
+                          "status": {
+                            "type": "string",
+                            "enum": [
+                              "pending",
+                              "completed"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "status"
+                        ],
+                        "additionalProperties": false
+                      }
+                    },
+                    "required": [
+                      "status",
+                      "kind",
+                      "target",
+                      "archived",
+                      "completion"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "required": [
+                  "version",
+                  "type",
+                  "key",
+                  "delta",
+                  "since",
+                  "observation"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "version": {
+                    "$ref": "#/components/schemas/WireVersion"
+                  },
+                  "type": {
+                    "const": "command_observation"
+                  },
+                  "key": {
+                    "type": "string",
+                    "maxLength": 128,
+                    "x-rui-max-bytes": 128
+                  },
+                  "delta": {
+                    "const": "full"
+                  },
+                  "since": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "maxLength": 60,
+                        "x-rui-max-bytes": 60
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "observation": {
+                    "type": "object",
+                    "properties": {
+                      "status": {
+                        "const": "rejected"
+                      },
+                      "kind": {
+                        "const": "session_archive"
+                      },
+                      "target": {
+                        "type": "string",
+                        "maxLength": 128,
+                        "x-rui-max-bytes": 128
+                      },
+                      "code": {
+                        "type": "string",
+                        "maxLength": 96,
+                        "x-rui-max-bytes": 96
+                      }
+                    },
+                    "required": [
+                      "status",
+                      "kind",
+                      "target",
+                      "code"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "required": [
+                  "version",
+                  "type",
+                  "key",
+                  "delta",
+                  "since",
+                  "observation"
+                ],
+                "additionalProperties": false
+              }
+            ]
+          },
+          {
+            "anyOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "version": {
+                    "$ref": "#/components/schemas/WireVersion"
+                  },
+                  "type": {
+                    "const": "command_observation"
+                  },
+                  "key": {
+                    "type": "string",
+                    "maxLength": 128,
+                    "x-rui-max-bytes": 128
+                  },
+                  "delta": {
+                    "const": "full"
+                  },
+                  "since": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "maxLength": 60,
+                        "x-rui-max-bytes": 60
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "observation": {
+                    "type": "object",
+                    "properties": {
+                      "status": {
+                        "const": "accepted"
+                      },
+                      "kind": {
+                        "const": "model_interruption"
+                      },
+                      "target": {
+                        "type": "string",
+                        "maxLength": 128,
+                        "x-rui-max-bytes": 128
+                      },
+                      "interruption_target": {
+                        "type": "object",
+                        "properties": {
+                          "session": {
+                            "type": "string",
+                            "maxLength": 128,
+                            "x-rui-max-bytes": 128
+                          },
+                          "turn": {
+                            "$ref": "#/components/schemas/Decimal"
+                          },
+                          "operation": {
+                            "$ref": "#/components/schemas/Decimal"
+                          }
+                        },
+                        "required": [
+                          "session",
+                          "turn",
+                          "operation"
+                        ],
+                        "additionalProperties": false
+                      }
+                    },
+                    "required": [
+                      "status",
+                      "kind",
+                      "target",
+                      "interruption_target"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "required": [
+                  "version",
+                  "type",
+                  "key",
+                  "delta",
+                  "since",
+                  "observation"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "version": {
+                    "$ref": "#/components/schemas/WireVersion"
+                  },
+                  "type": {
+                    "const": "command_observation"
+                  },
+                  "key": {
+                    "type": "string",
+                    "maxLength": 128,
+                    "x-rui-max-bytes": 128
+                  },
+                  "delta": {
+                    "const": "full"
+                  },
+                  "since": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "maxLength": 60,
+                        "x-rui-max-bytes": 60
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "observation": {
+                    "type": "object",
+                    "properties": {
+                      "status": {
+                        "const": "rejected"
+                      },
+                      "kind": {
+                        "const": "model_interruption"
+                      },
+                      "target": {
+                        "type": "string",
+                        "maxLength": 128,
+                        "x-rui-max-bytes": 128
+                      },
+                      "code": {
+                        "type": "string",
+                        "maxLength": 96,
+                        "x-rui-max-bytes": 96
+                      },
+                      "interruption_target": {
+                        "type": "object",
+                        "properties": {
+                          "session": {
+                            "type": "string",
+                            "maxLength": 128,
+                            "x-rui-max-bytes": 128
+                          },
+                          "turn": {
+                            "$ref": "#/components/schemas/Decimal"
+                          },
+                          "operation": {
+                            "$ref": "#/components/schemas/Decimal"
+                          }
+                        },
+                        "required": [
+                          "session",
+                          "turn",
+                          "operation"
+                        ],
+                        "additionalProperties": false
+                      }
+                    },
+                    "required": [
+                      "status",
+                      "kind",
+                      "target",
+                      "code",
+                      "interruption_target"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "required": [
+                  "version",
+                  "type",
+                  "key",
+                  "delta",
+                  "since",
+                  "observation"
+                ],
+                "additionalProperties": false
+              }
+            ]
+          },
+          {
+            "anyOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "version": {
+                    "$ref": "#/components/schemas/WireVersion"
+                  },
+                  "type": {
+                    "const": "command_observation"
+                  },
+                  "key": {
+                    "type": "string",
+                    "maxLength": 128,
+                    "x-rui-max-bytes": 128
+                  },
+                  "delta": {
+                    "const": "full"
+                  },
+                  "since": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "maxLength": 60,
+                        "x-rui-max-bytes": 60
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "observation": {
+                    "type": "object",
+                    "properties": {
+                      "status": {
+                        "const": "accepted"
+                      },
+                      "kind": {
+                        "const": "permission_decision"
+                      },
+                      "target": {
+                        "type": "string",
+                        "maxLength": 128,
+                        "x-rui-max-bytes": 128
+                      },
+                      "permission_target": {
+                        "type": "object",
+                        "properties": {
+                          "action": {
+                            "$ref": "#/components/schemas/Decimal"
+                          },
+                          "decision": {
+                            "type": "string",
+                            "enum": [
+                              "allow_once",
+                              "deny"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "action",
+                          "decision"
+                        ],
+                        "additionalProperties": false
+                      }
+                    },
+                    "required": [
+                      "status",
+                      "kind",
+                      "target",
+                      "permission_target"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "required": [
+                  "version",
+                  "type",
+                  "key",
+                  "delta",
+                  "since",
+                  "observation"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "version": {
+                    "$ref": "#/components/schemas/WireVersion"
+                  },
+                  "type": {
+                    "const": "command_observation"
+                  },
+                  "key": {
+                    "type": "string",
+                    "maxLength": 128,
+                    "x-rui-max-bytes": 128
+                  },
+                  "delta": {
+                    "const": "full"
+                  },
+                  "since": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "maxLength": 60,
+                        "x-rui-max-bytes": 60
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "observation": {
+                    "type": "object",
+                    "properties": {
+                      "status": {
+                        "const": "rejected"
+                      },
+                      "kind": {
+                        "const": "permission_decision"
+                      },
+                      "target": {
+                        "type": "string",
+                        "maxLength": 128,
+                        "x-rui-max-bytes": 128
+                      },
+                      "code": {
+                        "type": "string",
+                        "maxLength": 96,
+                        "x-rui-max-bytes": 96
+                      },
+                      "permission_target": {
+                        "type": "object",
+                        "properties": {
+                          "action": {
+                            "$ref": "#/components/schemas/Decimal"
+                          },
+                          "decision": {
+                            "type": "string",
+                            "enum": [
+                              "allow_once",
+                              "deny"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "action",
+                          "decision"
+                        ],
+                        "additionalProperties": false
+                      }
+                    },
+                    "required": [
+                      "status",
+                      "kind",
+                      "target",
+                      "code",
+                      "permission_target"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "required": [
+                  "version",
+                  "type",
+                  "key",
+                  "delta",
+                  "since",
+                  "observation"
+                ],
+                "additionalProperties": false
+              }
+            ]
+          },
+          {
+            "anyOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "version": {
+                    "$ref": "#/components/schemas/WireVersion"
+                  },
+                  "type": {
+                    "const": "command_observation"
+                  },
+                  "key": {
+                    "type": "string",
+                    "maxLength": 128,
+                    "x-rui-max-bytes": 128
+                  },
+                  "delta": {
+                    "const": "full"
+                  },
+                  "since": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "maxLength": 60,
+                        "x-rui-max-bytes": 60
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "observation": {
+                    "type": "object",
+                    "properties": {
+                      "status": {
+                        "const": "accepted"
+                      },
+                      "kind": {
+                        "const": "session_pin"
+                      },
+                      "target": {
+                        "type": "string",
+                        "maxLength": 128,
+                        "x-rui-max-bytes": 128
+                      },
+                      "pinned": {
+                        "type": "boolean"
+                      }
+                    },
+                    "required": [
+                      "status",
+                      "kind",
+                      "target",
+                      "pinned"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "required": [
+                  "version",
+                  "type",
+                  "key",
+                  "delta",
+                  "since",
+                  "observation"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "version": {
+                    "$ref": "#/components/schemas/WireVersion"
+                  },
+                  "type": {
+                    "const": "command_observation"
+                  },
+                  "key": {
+                    "type": "string",
+                    "maxLength": 128,
+                    "x-rui-max-bytes": 128
+                  },
+                  "delta": {
+                    "const": "full"
+                  },
+                  "since": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "maxLength": 60,
+                        "x-rui-max-bytes": 60
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "observation": {
+                    "type": "object",
+                    "properties": {
+                      "status": {
+                        "const": "rejected"
+                      },
+                      "kind": {
+                        "const": "session_pin"
+                      },
+                      "target": {
+                        "type": "string",
+                        "maxLength": 128,
+                        "x-rui-max-bytes": 128
+                      },
+                      "code": {
+                        "type": "string",
+                        "maxLength": 96,
+                        "x-rui-max-bytes": 96
+                      }
+                    },
+                    "required": [
+                      "status",
+                      "kind",
+                      "target",
+                      "code"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "required": [
+                  "version",
+                  "type",
+                  "key",
+                  "delta",
+                  "since",
+                  "observation"
+                ],
+                "additionalProperties": false
+              }
+            ]
+          },
+          {
+            "anyOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "version": {
+                    "$ref": "#/components/schemas/WireVersion"
+                  },
+                  "type": {
+                    "const": "command_observation"
+                  },
+                  "key": {
+                    "type": "string",
+                    "maxLength": 128,
+                    "x-rui-max-bytes": 128
+                  },
+                  "delta": {
+                    "const": "full"
+                  },
+                  "since": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "maxLength": 60,
+                        "x-rui-max-bytes": 60
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "observation": {
+                    "type": "object",
+                    "properties": {
+                      "status": {
+                        "const": "accepted"
+                      },
+                      "kind": {
+                        "const": "action_background"
+                      },
+                      "target": {
+                        "type": "string",
+                        "maxLength": 128,
+                        "x-rui-max-bytes": 128
+                      },
+                      "action_target": {
+                        "type": "object",
+                        "properties": {
+                          "action": {
+                            "$ref": "#/components/schemas/Decimal"
+                          }
+                        },
+                        "required": [
+                          "action"
+                        ],
+                        "additionalProperties": false
+                      },
+                      "action_selection": {
+                        "type": "object",
+                        "properties": {
+                          "kind": {
+                            "type": "string",
+                            "enum": [
+                              "background",
+                              "final"
+                            ]
+                          },
+                          "position": {
+                            "$ref": "#/components/schemas/Decimal"
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "position"
+                        ],
+                        "additionalProperties": false
+                      }
+                    },
+                    "required": [
+                      "status",
+                      "kind",
+                      "target",
+                      "action_target",
+                      "action_selection"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "required": [
+                  "version",
+                  "type",
+                  "key",
+                  "delta",
+                  "since",
+                  "observation"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "version": {
+                    "$ref": "#/components/schemas/WireVersion"
+                  },
+                  "type": {
+                    "const": "command_observation"
+                  },
+                  "key": {
+                    "type": "string",
+                    "maxLength": 128,
+                    "x-rui-max-bytes": 128
+                  },
+                  "delta": {
+                    "const": "full"
+                  },
+                  "since": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "maxLength": 60,
+                        "x-rui-max-bytes": 60
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "observation": {
+                    "type": "object",
+                    "properties": {
+                      "status": {
+                        "const": "rejected"
+                      },
+                      "kind": {
+                        "const": "action_background"
+                      },
+                      "target": {
+                        "type": "string",
+                        "maxLength": 128,
+                        "x-rui-max-bytes": 128
+                      },
+                      "code": {
+                        "type": "string",
+                        "maxLength": 96,
+                        "x-rui-max-bytes": 96
+                      },
+                      "action_target": {
+                        "type": "object",
+                        "properties": {
+                          "action": {
+                            "$ref": "#/components/schemas/Decimal"
+                          }
+                        },
+                        "required": [
+                          "action"
+                        ],
+                        "additionalProperties": false
+                      }
+                    },
+                    "required": [
+                      "status",
+                      "kind",
+                      "target",
+                      "code",
+                      "action_target"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "required": [
+                  "version",
+                  "type",
+                  "key",
+                  "delta",
+                  "since",
+                  "observation"
+                ],
+                "additionalProperties": false
+              }
+            ]
+          },
+          {
+            "anyOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "version": {
+                    "$ref": "#/components/schemas/WireVersion"
+                  },
+                  "type": {
+                    "const": "command_observation"
+                  },
+                  "key": {
+                    "type": "string",
+                    "maxLength": 128,
+                    "x-rui-max-bytes": 128
+                  },
+                  "delta": {
+                    "const": "full"
+                  },
+                  "since": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "maxLength": 60,
+                        "x-rui-max-bytes": 60
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "observation": {
+                    "type": "object",
+                    "properties": {
+                      "status": {
+                        "const": "accepted"
+                      },
+                      "kind": {
+                        "const": "action_stop"
+                      },
+                      "target": {
+                        "type": "string",
+                        "maxLength": 128,
+                        "x-rui-max-bytes": 128
+                      },
+                      "action_target": {
+                        "type": "object",
+                        "properties": {
+                          "action": {
+                            "$ref": "#/components/schemas/Decimal"
+                          }
+                        },
+                        "required": [
+                          "action"
+                        ],
+                        "additionalProperties": false
+                      },
+                      "resolution_position": {
+                        "anyOf": [
+                          {
+                            "$ref": "#/components/schemas/Decimal"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      }
+                    },
+                    "required": [
+                      "status",
+                      "kind",
+                      "target",
+                      "action_target",
+                      "resolution_position"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "required": [
+                  "version",
+                  "type",
+                  "key",
+                  "delta",
+                  "since",
+                  "observation"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "version": {
+                    "$ref": "#/components/schemas/WireVersion"
+                  },
+                  "type": {
+                    "const": "command_observation"
+                  },
+                  "key": {
+                    "type": "string",
+                    "maxLength": 128,
+                    "x-rui-max-bytes": 128
+                  },
+                  "delta": {
+                    "const": "full"
+                  },
+                  "since": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "maxLength": 60,
+                        "x-rui-max-bytes": 60
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "observation": {
+                    "type": "object",
+                    "properties": {
+                      "status": {
+                        "const": "rejected"
+                      },
+                      "kind": {
+                        "const": "action_stop"
+                      },
+                      "target": {
+                        "type": "string",
+                        "maxLength": 128,
+                        "x-rui-max-bytes": 128
+                      },
+                      "code": {
+                        "type": "string",
+                        "maxLength": 96,
+                        "x-rui-max-bytes": 96
+                      },
+                      "action_target": {
+                        "type": "object",
+                        "properties": {
+                          "action": {
+                            "$ref": "#/components/schemas/Decimal"
+                          }
+                        },
+                        "required": [
+                          "action"
+                        ],
+                        "additionalProperties": false
+                      }
+                    },
+                    "required": [
+                      "status",
+                      "kind",
+                      "target",
+                      "code",
+                      "action_target"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "required": [
+                  "version",
+                  "type",
+                  "key",
+                  "delta",
+                  "since",
+                  "observation"
+                ],
+                "additionalProperties": false
+              }
+            ]
+          },
+          {
+            "anyOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "version": {
+                    "$ref": "#/components/schemas/WireVersion"
+                  },
+                  "type": {
+                    "const": "command_observation"
+                  },
+                  "key": {
+                    "type": "string",
+                    "maxLength": 128,
+                    "x-rui-max-bytes": 128
+                  },
+                  "delta": {
+                    "const": "full"
+                  },
+                  "since": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "maxLength": 60,
+                        "x-rui-max-bytes": 60
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "observation": {
+                    "type": "object",
+                    "properties": {
+                      "status": {
+                        "const": "accepted"
+                      },
+                      "kind": {
+                        "const": "session_retry"
+                      },
+                      "target": {
+                        "type": "string",
+                        "maxLength": 128,
+                        "x-rui-max-bytes": 128
+                      },
+                      "retry_offer": {
+                        "$ref": "#/components/schemas/Decimal"
+                      }
+                    },
+                    "required": [
+                      "status",
+                      "kind",
+                      "target",
+                      "retry_offer"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "required": [
+                  "version",
+                  "type",
+                  "key",
+                  "delta",
+                  "since",
+                  "observation"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "version": {
+                    "$ref": "#/components/schemas/WireVersion"
+                  },
+                  "type": {
+                    "const": "command_observation"
+                  },
+                  "key": {
+                    "type": "string",
+                    "maxLength": 128,
+                    "x-rui-max-bytes": 128
+                  },
+                  "delta": {
+                    "const": "full"
+                  },
+                  "since": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "maxLength": 60,
+                        "x-rui-max-bytes": 60
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "observation": {
+                    "type": "object",
+                    "properties": {
+                      "status": {
+                        "const": "rejected"
+                      },
+                      "kind": {
+                        "const": "session_retry"
+                      },
+                      "target": {
+                        "type": "string",
+                        "maxLength": 128,
+                        "x-rui-max-bytes": 128
+                      },
+                      "code": {
+                        "type": "string",
+                        "maxLength": 96,
+                        "x-rui-max-bytes": 96
+                      }
+                    },
+                    "required": [
+                      "status",
+                      "kind",
+                      "target",
+                      "code"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "required": [
+                  "version",
+                  "type",
+                  "key",
+                  "delta",
+                  "since",
+                  "observation"
+                ],
+                "additionalProperties": false
+              }
+            ]
           },
           {
             "type": "object",

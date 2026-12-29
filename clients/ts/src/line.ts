@@ -1,8 +1,7 @@
-import { addAbortListener } from "node:events";
 import { request } from "node:http";
 import type { Socket } from "node:net";
 
-import { ConnectionError, refusal, WIRE_VERSION } from "./transport.ts";
+import { ConnectionError, readHttpReply, WIRE_VERSION } from "./transport.ts";
 
 export type LineFrame =
 	| { type: "hello"; line: number; instance: string }
@@ -49,23 +48,10 @@ export class Line {
 					"X-Rui-Host-Instance": options.instance,
 				},
 			});
-			const fail = (error: unknown) => {
-				abort?.[Symbol.dispose]();
-				reject(error);
-			};
-			const abort = signal && addAbortListener(signal, () => {
-				fail(signal.reason);
-				outgoing.destroy();
-			});
-			outgoing.on("error", (error) => fail(new ConnectionError(error.message, { cause: error })));
-			outgoing.on("response", (incoming) => {
-				const chunks: Buffer[] = [];
-				incoming.on("data", (chunk: Buffer) => chunks.push(chunk));
-				incoming.on("error", (error) => fail(new ConnectionError(error.message, { cause: error })));
-				incoming.on("end", () => fail(refusal(incoming.statusCode, Buffer.concat(chunks))));
-			});
+			const finishHttp = readHttpReply(outgoing, options, reject);
 			outgoing.on("upgrade", (_incoming, socket, head) => {
-				abort?.[Symbol.dispose]();
+				finishHttp();
+				socket.setTimeout(0);
 				if (signal?.aborted) {
 					socket.destroy();
 					return;

@@ -344,7 +344,8 @@ pub fn quotaResetsAt(code: []const u8, diagnostic: ?[]const u8) ?u64 {
     const bytes = diagnostic orelse return null;
     const quota = transport_policy.Quota.parse(bytes) orelse return null;
     if (!std.mem.eql(u8, quota.failureCode(), code)) return null;
-    return quota.resets_at;
+    const reset = quota.resets_at orelse return null;
+    return if (WorkState.validNumber(reset)) reset else null;
 }
 
 fn bounded(comptime capacity: usize, text: []const u8) error{CorruptStore}!Bounded(capacity) {
@@ -563,8 +564,12 @@ test "a quota failure carries its saved reset time and nothing else does" {
     var turn = endedTurn(.failed, "provider_quota");
     turn.terminal.?.resets_at = quotaResetsAt("provider_quota", "{\"refusal\":\"quota\",\"resets_at\":1792940000}");
     try expectState(.{ .failed = .{ .since = 500, .code = fixed(max_code_bytes, "provider_quota"), .resets_at = 1792940000 } }, .{ .now_ms = 0, .created_at = 1, .latest = turn });
+    try std.testing.expectEqual(@as(?u64, 1), quotaResetsAt("provider_quota", "{\"refusal\":\"quota\",\"resets_at\":1}"));
+    try std.testing.expectEqual(@as(?u64, std.math.maxInt(i64)), quotaResetsAt("provider_plan", "{\"refusal\":\"plan\",\"resets_at\":9223372036854775807}"));
     for ([_][]const u8{
         "{\"refusal\":\"quota\",\"resets_at\":null}",
+        "{\"refusal\":\"quota\",\"resets_at\":0}",
+        "{\"refusal\":\"quota\",\"resets_at\":9223372036854775808}",
         "{\"refusal\":\"plan\",\"resets_at\":1792940000}",
         "{\"refusal\":\"quota\",\"resets_at\":1792940000} ",
         "{\"refusal\":\"quota\",\"resets_at\":01}",

@@ -15,7 +15,7 @@ pub fn createConfigDirectory(io: std.Io, home: []const u8) !void {
 }
 
 fn refuseOtherKind(snapshot: *const credentials.Record, browser: bool) !void {
-    if (snapshot.state != .ready) return;
+    if (!snapshot.state.usable()) return;
     if ((snapshot.client_id.slice().len != 0) != browser) return error.SignInKindMismatch;
 }
 
@@ -90,15 +90,15 @@ pub fn key(init: std.process.Init, bytes: []const u8) !void {
     try api_key.install(path, bytes);
 }
 
-test "a name holds one kind of sign-in: a ready record of the other kind is refused in both orders, any other state is replaced" {
+test "a name holds one kind of sign-in: a usable record of the other kind is refused in both orders, any other state is replaced" {
     var record: credentials.Record = .{ .generation = 1, .account_id = .{}, .id_token = .{}, .access_token = .{}, .refresh_token = .{}, .expires_at = 0, .refreshed_at = 0 };
     for ([_]bool{ false, true }) |is_browser| {
         record.client_id.wipe();
         if (is_browser) try record.client_id.set("client");
-        for ([_]@import("codex_credential_policy.zig").State{ .ready, .refresh_pending, .signed_out }) |state| {
+        for (std.enums.values(@import("codex_credential_policy.zig").State)) |state| {
             record.state = state;
             for ([_]bool{ false, true }) |browser| {
-                const refused = state == .ready and browser != is_browser;
+                const refused = state.usable() and browser != is_browser;
                 if (refused) {
                     try std.testing.expectError(error.SignInKindMismatch, refuseOtherKind(&record, browser));
                 } else try refuseOtherKind(&record, browser);

@@ -267,6 +267,7 @@ const Answer = union(enum) {
     reply: Reply,
     menu: struct { value: model_picker.Menu },
     model_refresh: client.ModelRefreshReply,
+    defaults: preferences.Values,
     mcp: []const u8,
     saved_connections: ?SavedConnections,
     connection_detail: AppSettings.DetailRead,
@@ -1487,12 +1488,12 @@ fn appUpgrade(self: *Self, ctx: *vxfw.EventContext) !void {
 
 fn leaveForUpgrade(self: *Self, ctx: *vxfw.EventContext, outcome: session_upgrade.Outcome) void {
     if (self.kept.build == null) return;
-    const guidance = self.kept.guidance or self.connection_failures.any() or self.pendingDepartureGuidance();
-    if (!session_upgrade.relaunch(outcome, guidance)) {
-        if (outcome == .compatible) self.relaunchNotice(ctx, self.state.relaunchHeld());
+    const held = self.relaunchHold();
+    if (!session_upgrade.relaunch(outcome, held)) {
+        if (outcome == .compatible) self.relaunchNotice(ctx, self.state.relaunchHeld(held.?));
         return self.kept.forget(self.init.gpa);
     }
-    self.prepared_relaunch = self.makeRelaunch(self.app_session, guidance) catch |err| return self.relaunchFailed(ctx, err);
+    self.prepared_relaunch = self.makeRelaunch(self.app_session) catch |err| return self.relaunchFailed(ctx, err);
     ctx.quit = true;
 }
 
@@ -1505,13 +1506,10 @@ fn relaunchNotice(self: *Self, ctx: *vxfw.EventContext, notice: marks.Say) void 
     ctx.redraw = true;
 }
 
-noinline fn pendingDepartureGuidance(self: *const Self) bool {
-    var bytes: [view.max_departure_bytes]u8 = undefined;
-    var text = std.Io.Writer.fixed(&bytes);
-    self.departureText(&text);
-    if (text.buffered().len != 0) return true;
-    if (self.app_session) |left| return if (left.frontend) |frontend| frontend.hasDepartureGuidance() else true;
-    return false;
+fn relaunchHold(self: *const Self) ?upgrade_status.Held {
+    if (self.kept.leaves_host) return .host;
+    const shown = if (self.app_session) |left| left.frontend else null;
+    return if (self.state.holdsRequests() or (shown != null and shown.?.holdsRequest())) .request else null;
 }
 
 fn conversationSettled(self: *const Self) bool {
@@ -1600,7 +1598,7 @@ noinline fn finishDeparture(self: *Self, ended: anyerror!void, answered: anyerro
     if (self.prepared_relaunch) |prepared| {
         self.prepared_relaunch = null;
         var request = prepared;
-        if (guidance or request.fallback == null) {
+        if (guidance) {
             if (request.fallback) |fallback| self.init.gpa.free(fallback.receipt);
             request.fallback = null;
             self.departGuided(ended, answered, saved, kept, sign_in_ended, left, departure, text.buffered()) catch |err|
@@ -1643,7 +1641,7 @@ fn writeConnectionFailures(self: *const Self, writer: *std.Io.Writer) !void {
     try self.connection_failures.write(writer);
 }
 
-fn makeRelaunch(self: *Self, left: ?Left, guided: bool) !Relaunch {
+fn makeRelaunch(self: *Self, left: ?Left) !Relaunch {
     const gpa = self.init.gpa;
     if (left) |held| if (held.frontend) |frontend| {
         try frontend.keepDraft();
@@ -1689,7 +1687,7 @@ fn makeRelaunch(self: *Self, left: ?Left, guided: bool) !Relaunch {
     errdefer gpa.free(bytes);
     const executable = try std.fmt.allocPrint(gpa, "{s}/bin/rui", .{self.kept.build.?});
     errdefer gpa.free(executable);
-    const fallback: ?Relaunch.Fallback = if (guided) null else .{ .receipt = try gpa.dupe(u8, self.kept.relaunchReceipts().fallback), .open = open };
+    const fallback: ?Relaunch.Fallback = if (self.kept.guidance) null else .{ .receipt = try gpa.dupe(u8, self.kept.relaunchReceipts().fallback), .open = open };
     errdefer if (fallback) |value| gpa.free(value.receipt);
     try self.images.handOver();
     return .{ .executable = executable, .handoff = bytes, .fallback = fallback };
@@ -1905,7 +1903,7 @@ fn drawPart(self: *Self, ctx: vxfw.DrawContext, part: AppScreen.Overview.Part) s
         .caps = self.caps,
         .edge = card,
     });
-    self.app_screen.input = if (part == .whole or view.showsActions(&self.state)) self.bottomWidget() else self.app_settings_line.widget();
+    self.app_screen.input = if (part == .whole or view.showsBottom(&self.state)) self.bottomWidget() else self.app_settings_line.widget();
     self.app_header.caps = self.caps;
     self.app_new_session.present(self.caps, card, scene.search_lit, !scene.chat_in_front);
     const header = try ctx.arena.create(vxfw.BoundedColumn);
@@ -2297,6 +2295,7 @@ fn runQueued(self: *Self, effects: view.Effects) EventResult {
             self.walk = .start(request);
             self.queue(.list);
         },
+        .continue_list => self.queue(.list),
         .read_host => |ticket| self.queueHost(ticket),
         .link => |link| self.runLink(link),
         .read_first_lines => |reads| self.queue(.{ .lines = reads }),
@@ -2343,7 +2342,12 @@ fn dispatch(self: *Self, jobs: enum { all, lent }) !void {
     const now = std.Io.Clock.Timestamp.now(self.init.io, .awake).raw.nanoseconds;
     const refresh = self.state.modelRefreshOpportunity(now, !self.commands.empty() or self.worker.thread != null);
     if (self.worker.thread != null) return;
-    const next: Job = self.commands.next(jobs == .lent) orelse if (refresh) |value|
+    const next: Job = while (self.commands.next(jobs == .lent)) |job| {
+        if (job != .list) break job;
+        var effects: view.Effects = .{};
+        if (self.state.admitListBatch(&effects)) break job;
+        _ = try self.runEffects(effects);
+    } else if (refresh) |value|
         .{ .models = .{ .refresh = value } }
     else if (view.lookupModel(&self.state, &self.models_menu, self.modelTarget())) |lookup|
         .{ .models = .{ .resolve = lookup } }
@@ -2432,7 +2436,7 @@ fn runJob(self: *Self, context: client.ReadContext) !void {
         },
         .defaults => |edit| {
             const readiness: preferences.Readinesses = .initFill(.configured);
-            _ = try preferences.update(self.options.home, edit.edit, &readiness);
+            self.answer = .{ .defaults = try preferences.update(self.options.home, edit.edit, &readiness) };
         },
         .restart => self.answer = .{ .restarted = try self.ops.restart(self, requests) },
         .mcp => |command| self.answer = .{ .mcp = try @import("mcp_client.zig").request(self.init.io, self.init.gpa, self.options.store, command) },
@@ -2521,9 +2525,7 @@ fn deliver(self: *Self, outcome: anyerror!void) !?Next {
         .list => {
             outcome catch return self.event(.{ .list = .failed });
             self.walk = answer.list.walk;
-            const page = answer.list.batch.page();
-            if (page.answer == null) self.queue(.list);
-            return self.event(.{ .list = .{ .page = page } });
+            return self.event(.{ .list = .{ .page = answer.list.batch.page() } });
         },
         .archived => |read| {
             outcome catch return self.event(.{ .archived = .{ .read = read, .page = null } });
@@ -2534,13 +2536,13 @@ fn deliver(self: *Self, outcome: anyerror!void) !?Next {
         .lines => |reads| for (reads.slice(), answer.lines[0..reads.len]) |read, *line| {
             if (try self.event(.{ .first_line = line.firstLine(read) })) |next| return next;
         },
-        .stop => |reference| return self.event(.{ .stop = .{ .reference = reference, .outcome = answer.reply.stop() } }),
+        .stop => |reference| return self.event(.{ .stop = .{ .reference = reference, .outcome = answer.reply.result() } }),
         .stop_action => |request| {
-            return self.event(.{ .stop_action = .{ .request = request, .outcome = answer.reply.stop() } });
+            return self.event(.{ .stop_action = .{ .request = request, .outcome = answer.reply.result() } });
         },
-        .pin => |request| return self.event(.{ .pin = answer.reply.pin(request) }),
+        .pin => |request| return self.event(.{ .pin = .{ .request = request, .outcome = answer.reply.result() } }),
         .archive => |request| {
-            const result = answer.reply.archive(request);
+            const result: view.ArchiveResult = .{ .request = request, .outcome = answer.reply.result() };
             if (self.app_session) |attached| if (attached.frontend) |frontend| frontend.archiveAnswered(result);
             return self.event(.{ .archive = result });
         },
@@ -2611,8 +2613,8 @@ fn deliver(self: *Self, outcome: anyerror!void) !?Next {
         },
         .defaults => |change| {
             const save = view.DefaultsWrite.of(outcome, self.state.hasLeft());
-            const next = if (save.saved) try self.event(.{ .defaults_saved = self.savedDefault(change.edit) }) else null;
-            std.debug.assert(next == null);
+            const published = if (save.written) answer.defaults else null;
+            if (save.saved and change.edit.changesChatDefaults()) try self.applySavedDefault(published);
             const ended = try self.event(.{ .defaults_written = save.written });
             std.debug.assert(ended == null);
             if (save.departure) |err| return err;
@@ -2621,12 +2623,12 @@ fn deliver(self: *Self, outcome: anyerror!void) !?Next {
     return null;
 }
 
-fn savedDefault(self: *const Self, edit: preferences.Edit) ?view.Default {
-    if (!edit.movesStart() or !self.options.selectors.needsPreferences() or self.options.home.len == 0) return null;
-    const defaults = preferences.load(self.options.home) catch return null;
-    const served = self.state.served();
-    const binding = new_session_selection.afterDefaultsSaved(self.options.selectors, defaults, self.state.nextBinding().provider, if (served) |*names| names.slice() else null) orelse return null;
-    return view.Default.of(binding.provider.slice(), binding.model.slice());
+fn applySavedDefault(self: *Self, published: ?preferences.Values) !void {
+    const defaults = published orelse preferences.load(self.options.home) catch return;
+    const served = if (self.connections_seen) |*seen| &seen.facts else null;
+    const binding = new_session_selection.afterDefaultsSaved(self.options.selectors, defaults, self.state.nextBinding().provider, served);
+    const next = try self.event(.{ .defaults_saved = if (binding) |chosen| view.Default.of(chosen.provider.slice(), chosen.model.slice()) else null });
+    std.debug.assert(next == null);
 }
 
 fn listModels(self: *Self, requests: client.Requests, gpa: std.mem.Allocator, model_job: ModelWork) !ModelBody {
@@ -2750,8 +2752,8 @@ fn archiveState(raw: *anyopaque) @import("chat_info.zig").SaveState {
     const self: *Self = @ptrCast(@alignCast(raw));
     return switch (view.requestStatus(&self.state, .archive, self.opened) orelse return .idle) {
         .pending => .pending,
-        .done => .saved,
-        .failed, .unknown => .failed,
+        .done, .accepted => .saved,
+        .failed, .unknown, .not_sent => .failed,
     };
 }
 
@@ -3275,7 +3277,7 @@ const fake_operations: Operations = .{
         fn stop(_: *Self, _: client.Requests, input: client.SessionStopInput, reply: *Reply) !void {
             Seen.now.stops += 1;
             Seen.now.stopped = input.session[0..6].*;
-            reply.* = .{ .outcome = .accepted };
+            reply.* = .{ .outcome = .completed };
         }
     }.stop,
     .stop_action = struct {
@@ -3283,7 +3285,7 @@ const fake_operations: Operations = .{
             Seen.now.action_stops += 1;
             Seen.now.stopped = input.session[0..6].*;
             Seen.now.stopped_action = input.action_id;
-            reply.* = .{ .outcome = .accepted };
+            reply.* = .{ .outcome = .completed };
         }
     }.stop,
     .archive = struct {
@@ -3291,7 +3293,7 @@ const fake_operations: Operations = .{
             Seen.now.archives += 1;
             Seen.now.archive_session = input.session[0..6].*;
             Seen.now.archive_requested = input.archived;
-            reply.* = .{ .outcome = .accepted, .archive_pending = input.archived };
+            reply.* = .{ .outcome = if (input.archived) .accepted else .completed, .handle = try .from("archive-handle") };
         }
     }.archive,
     .pin = struct {
@@ -3299,7 +3301,7 @@ const fake_operations: Operations = .{
             Seen.now.pins += 1;
             Seen.now.pin_session = input.session[0..6].*;
             Seen.now.pin_requested = input.pinned;
-            reply.* = .{ .outcome = .accepted };
+            reply.* = .{ .outcome = .completed };
         }
     }.pin,
     .models = struct {
@@ -4094,6 +4096,100 @@ test "a command queued during a walk runs before its next page" {
     try std.testing.expectEqual(pages, view.Lines.count(&overview.state));
 }
 
+test "a Host change ends the old cursor and never shows pages from both Hosts together" {
+    const Script = struct {
+        const max_jobs = 20;
+        const End = enum { failed, last, more, rejected };
+        var ending: End = undefined;
+        var cursors: [max_jobs]u64 = undefined;
+
+        fn host(self: *Self) HostRead {
+            var read = fake_operations.host(self);
+            if (Seen.now.hosts == 2) return .{ .observation = .unavailable };
+            if (Seen.now.hosts > 2) read.observation.ready.facts.instance = @splat(2);
+            return read;
+        }
+
+        fn dial(_: *Self, _: client.Requests, instance: ?*const [16]u8) !Dialed {
+            return .{ .refused = if (instance != null and instance.?[0] == 1) .instance_changed else .no_line_route };
+        }
+
+        fn list(self: *Self, requests: client.Requests, cursor: protocol_reply.SessionListCursor, archive: protocol.SessionArchiveFilter, page: *protocol_reply.SessionListPage) !?protocol_reply.ReadFailure {
+            cursors[Seen.now.lists] = cursor.before;
+            _ = try fake_operations.list(self, requests, cursor, archive, page);
+            if (Seen.now.hosts >= 2) page.since.instance = @splat(2);
+            page.rows[0].read_version = page.since;
+            page.rows[0].label = try .from(if (cursor.before == 0 and Seen.now.hosts == 1) "Original" else "Replacement");
+            switch (cursor.before) {
+                0 => if (Seen.now.hosts == 1) {
+                    page.next = .{ .before = 9 };
+                } else {
+                    try page.rows[0].reference.set("bbbbbb");
+                    page.next = .{ .before = 3 };
+                },
+                9 => {
+                    if (ending == .rejected) try page.rows[0].reference.set("xxxxxx") else page.count = 0;
+                    page.next = .{ .before = 8 };
+                },
+                8 => switch (ending) {
+                    .failed, .rejected => return error.ConnectionRefused,
+                    .last => page.count = 0,
+                    .more => {
+                        page.count = 0;
+                        page.next = .{ .before = 7 };
+                    },
+                },
+                3 => try page.rows[0].reference.set("cccccc"),
+                else => {
+                    try page.rows[0].reference.set("xxxxxx");
+                    page.next = .{ .before = cursor.before - 1 };
+                },
+            }
+            return null;
+        }
+    };
+    for (std.enums.values(Script.End)) |ending| {
+        errdefer std.debug.print("old page {s}\n", .{@tagName(ending)});
+        Script.ending = ending;
+        var ops = fake_operations;
+        ops.host = Script.host;
+        ops.dial = Script.dial;
+        ops.list = Script.list;
+        var cancellation: client.Cancellation = .{};
+        const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, ops, &cancellation);
+        defer rig.close();
+        const overview = rig.overview;
+        _ = try overview.event(.{ .tick = test_now_s * 1000 });
+        for (0..Script.max_jobs) |_| {
+            overview.walk.budget_ns = 0;
+            try overview.dispatch(.all);
+            if (overview.worker.thread == null) break;
+            try rig.answered();
+            if (overview.job == .list) switch (Seen.now.lists) {
+                1 => _ = try overview.event(.{ .link = .lost }),
+                2 => _ = try overview.event(.{ .tick = view.testLinkDue(&overview.state) }),
+                else => {},
+            };
+            _ = try overview.complete();
+            if (overview.job == .host and Seen.now.hosts == 3) _ = try overview.event(.{ .tick = view.testLinkDue(&overview.state) });
+            try std.testing.expect(overview.state.find("xxxxxx".*) == null);
+            if (overview.job == .list) {
+                var shown = try rig.shown(106, 30);
+                defer shown.deinit();
+                const text = try shown.text();
+                errdefer std.debug.print("{s}\n", .{text});
+                const original = std.mem.indexOf(u8, text, "Original") != null;
+                const replacement = std.mem.indexOf(u8, text, "Replacement") != null;
+                try std.testing.expect(original != replacement);
+            }
+        }
+        try std.testing.expectEqualSlices(u64, if (ending == .rejected) &.{ 0, 9, 0, 3 } else &.{ 0, 9, 8, 0, 3 }, Script.cursors[0..Seen.now.lists]);
+        try std.testing.expect(overview.state.find("bbbbbb".*) != null);
+        try std.testing.expect(overview.state.find("cccccc".*) != null);
+        try std.testing.expectEqual(2, view.Lines.count(&overview.state));
+    }
+}
+
 test "a canonical Store failure in a listing ends the overview" {
     var ops = fake_operations;
     ops.list = struct {
@@ -4162,14 +4258,16 @@ test "Ctrl-C ends the overview" {
     try std.testing.expectEqual(@as(?Ending, .overview), try rig.press("\x03"));
 }
 
-test "a stop whose reply was lost names its request on departure while its job still runs" {
-    var ops = fake_operations;
-    ops.stop = struct {
+fn stopOnDeparture(sent: client.Stepped(client.MutationSendError, protocol_reply.MutationReply), buffer: []u8) ![]const u8 {
+    const Host = struct {
+        var result: @TypeOf(sent) = undefined;
         fn stop(_: *Self, _: client.Requests, _: client.SessionStopInput, reply: *Reply) !void {
-            Seen.now.stops += 1;
-            reply.* = .unconfirmed("stop-handle");
+            return reply.record(result, "stop-handle");
         }
-    }.stop;
+    };
+    Host.result = sent;
+    var ops = fake_operations;
+    ops.stop = Host.stop;
     var cancellation: client.Cancellation = .{};
     const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, ops, &cancellation);
     defer rig.close();
@@ -4178,8 +4276,90 @@ test "a stop whose reply was lost names its request on departure while its job s
     try std.testing.expect(try rig.press("\x1b[H\x1b[B\x1b[B\x18\x18") == null);
     try rig.overview.dispatch(.all);
     try std.testing.expectEqual(Job.stop, std.meta.activeTag(rig.overview.job));
+    return finishedGuidance(rig, buffer);
+}
+
+test "a stop whose reply was lost offers a read-only check and warns before a resend" {
     var buffer: [1024]u8 = undefined;
-    try std.testing.expectEqualStrings("rui: Not sure k7m2qx stopped. Check with: rui request recover stop-handle\n", try finishedGuidance(rig, &buffer));
+    const lost = try stopOnDeparture(.{ .failed = .{ .step = .admission_response, .err = error.Cancelled } }, &buffer);
+    try std.testing.expectEqualStrings("rui: Stop for k7m2qx is unconfirmed. Check with rui request inspect stop-handle\n" ++
+        "Resending can stop newer work. To resend, run rui request recover stop-handle\n", lost);
+}
+
+test "a stop joined on departure reports the completion in the receipt" {
+    var buffer: [1024]u8 = undefined;
+    for (std.enums.values(protocol.SessionStopCompletion)) |completion| {
+        const guidance = try stopOnDeparture(.{ .done = .{
+            .status = 200,
+            .context = .{ .kind = .session_stop, .session = try .from("k7m2qx") },
+            .target = .session_stop,
+            .answer = .{ .result = .{ .accepted = .{ .session_stop = .{ .turn = 7, .admission_cutoff = 9, .completion = completion } } }, .replayed = false },
+        } }, &buffer);
+        try std.testing.expectEqualStrings(switch (completion) {
+            .pending => "rui: Stop for k7m2qx was accepted and is pending. Check with rui request inspect stop-handle\n",
+            .completed => "rui: Stopped k7m2qx.\n",
+        }, guidance);
+    }
+}
+
+test "archive joined on departure distinguishes a pending request from a completed archive" {
+    const Host = struct {
+        var completion: protocol.SessionStopCompletion = undefined;
+        fn archive(_: *Self, _: client.Requests, input: client.SessionArchiveInput, reply: *Reply) !void {
+            return reply.record(.{ .done = .{
+                .status = 200,
+                .context = .{ .kind = .session_archive, .session = try .from(input.session) },
+                .target = .{ .session_archive = .{ .archived = input.archived } },
+                .answer = .{ .result = .{ .accepted = .{ .session_archive = .{ .archived = input.archived, .completion = completion } } }, .replayed = false },
+            } }, "archive-handle");
+        }
+    };
+    var ops = fake_operations;
+    ops.archive = Host.archive;
+    for (std.enums.values(protocol.SessionStopCompletion)) |completion| {
+        Host.completion = completion;
+        var cancellation: client.Cancellation = .{};
+        const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, ops, &cancellation);
+        defer rig.close();
+        _ = try rig.overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .working, .input = .{ .archive = .active } } });
+        try rig.overview.dispatch(.all);
+        try std.testing.expectEqual(Job.archive, std.meta.activeTag(rig.overview.job));
+        var buffer: [1024]u8 = undefined;
+        try std.testing.expectEqualStrings(switch (completion) {
+            .pending => "rui: Archive for k7m2qx was accepted and is pending. Check with rui request inspect archive-handle\n",
+            .completed => "rui: Archive request completed for k7m2qx.\n",
+        }, try finishedGuidance(rig, &buffer));
+    }
+}
+
+test "a tool stop joined on departure distinguishes acceptance from an already finished tool" {
+    const Host = struct {
+        var resolution: ?u64 = null;
+        fn stop(_: *Self, _: client.Requests, input: client.ActionStopInput, reply: *Reply) !void {
+            return reply.record(.{ .done = .{
+                .status = 200,
+                .context = .{ .kind = .action_stop, .session = try .from(input.session) },
+                .target = .{ .action_stop = input.action_id },
+                .answer = .{ .result = .{ .accepted = .{ .action_stop = resolution } }, .replayed = false },
+            } }, "tool-handle");
+        }
+    };
+    var ops = fake_operations;
+    ops.stop_action = Host.stop;
+    for ([_]?u64{ null, 23 }) |resolution| {
+        Host.resolution = resolution;
+        var cancellation: client.Cancellation = .{};
+        const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, ops, &cancellation);
+        defer rig.close();
+        _ = try rig.overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .working, .input = .{ .stop_action = 7 } } });
+        try rig.overview.dispatch(.all);
+        try std.testing.expectEqual(Job.stop_action, std.meta.activeTag(rig.overview.job));
+        var buffer: [1024]u8 = undefined;
+        try std.testing.expectEqualStrings(if (resolution == null)
+            "rui: Stop for tool 7 in k7m2qx was accepted. Check with rui request inspect tool-handle\n"
+        else
+            "rui: Tool 7 in k7m2qx had already finished.\n", try finishedGuidance(rig, &buffer));
+    }
 }
 
 fn finishedGuidance(rig: *Rig, buffer: []u8) ![]const u8 {
@@ -4356,7 +4536,7 @@ test "a stop answered under a conversation says so there, and goes before a list
             reply.* = .unconfirmed("stop-handle");
         }
     }.stop;
-    const unsure = "! k7m2qx stop unsure; details on exit";
+    const unsure = "! k7m2qx stop unconfirmed · details on exit";
     var cancellation: client.Cancellation = .{};
     const finished = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, ops, &cancellation);
     defer finished.close();
@@ -5178,8 +5358,7 @@ test "a stop captured and then not sent keeps its handle, here and on departure"
     var ops = fake_operations;
     ops.stop = struct {
         fn stop(_: *Self, _: client.Requests, _: client.SessionStopInput, reply: *Reply) !void {
-            const Sent = client.Stepped(client.MutationSendError, protocol_reply.MutationReply);
-            return reply.record(Sent{ .failed = .{ .step = .connect, .err = error.FileNotFound } }, "stop-handle");
+            return reply.record(.{ .failed = .{ .step = .connect, .err = error.FileNotFound } }, "stop-handle");
         }
     }.stop;
     var cancellation: client.Cancellation = .{};
@@ -5189,9 +5368,10 @@ test "a stop captured and then not sent keeps its handle, here and on departure"
     try std.testing.expect(try rig.settle() == null);
     try std.testing.expect(try rig.press("\x1b[H\x1b[B\x1b[B\x18\x18") == null);
     try std.testing.expect(try rig.settle() == null);
-    try say_text.expect("! k7m2qx stop unsure; details on exit", rig.overview.state.notice.?.said());
+    try say_text.expect("! k7m2qx stop not sent · details on exit", rig.overview.state.notice.?.said());
     var buffer: [1024]u8 = undefined;
-    try std.testing.expectEqualStrings("rui: Not sure k7m2qx stopped. Check with: rui request recover stop-handle\n", try finishedGuidance(rig, &buffer));
+    try std.testing.expectEqualStrings("rui: Stop for k7m2qx was not sent. Check with rui request inspect stop-handle\n" ++
+        "Resending can stop newer work. To resend, run rui request recover stop-handle\n", try finishedGuidance(rig, &buffer));
 }
 
 test "leaving drops a stop still queued instead of sending it" {
@@ -5748,6 +5928,7 @@ test "Overview wheel retires on a tab round trip while the staged roster still c
     try Wheel.expectChat(rig, "m01023");
     _ = try overview.event(.{ .clicked = .{ .target = .archived } });
     _ = try overview.event(.{ .clicked = .{ .target = .sessions } });
+    try std.testing.expect(overview.commands.next(false).? == .list);
     _ = try overview.event(.{ .list = .{ .page = .{ .rows = &.{}, .answer = .{ .delta = .changed, .since = version } } } });
     try Wheel.deliverTick(rig);
     _ = try rig.settle();
@@ -5991,26 +6172,22 @@ fn archivedPrepend(reply: enum { after_draw, before_draw, on_indicator, after_mo
     try std.testing.expectEqual(9, WheelArchive.requests);
 }
 
+fn archivedFirstChat(_: *Self, _: client.Requests, _: session_list.ArchivedWindow, page: *protocol_reply.ArchivedWindowPage) !?protocol_reply.ReadFailure {
+    const identity: content_value.Reference = .{ .length = 7, .digest = @splat(0x5c) };
+    const wire: protocol.ArchivedRow.Fields = .{ .reference = "k7m2qx", .archive_seq = 42, .stopped_at = test_now_s, .label = null, .first = .{ .position = 3, .admission = 9, .admitted_at = 1, .sender = null, .content = .{ .value = .{ .parts = .{ .identity = identity, .owner = .{ .message = 9 } } } } }, .first_prefix = null };
+    var json: [protocol.ArchivedRow.Fields.max_json_bytes]u8 = undefined;
+    var out = std.Io.Writer.fixed(&json);
+    try wire.writeJson(&out);
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    page.* = .{ .since = .{ .instance = @splat(1), .generation = Seen.now.lists + 1 }, .count = 1, .first = 42, .last = 42, .more_above = false, .more_below = false };
+    page.rows[0] = try std.json.parseFromSliceLeaky(protocol_reply.ArchivedRowRead, arena.allocator(), out.buffered(), .{});
+    return null;
+}
+
 test "the Overview tick reports a wheel viewport once even if the list has left the frame" {
-    const Window = struct {
-        fn window(self: *Self, requests: client.Requests, asked: session_list.ArchivedWindow, page: *protocol_reply.ArchivedWindowPage) !?protocol_reply.ReadFailure {
-            _ = self;
-            _ = requests;
-            _ = asked;
-            const identity: content_value.Reference = .{ .length = 7, .digest = @splat(0x5c) };
-            const wire: protocol.ArchivedRow.Fields = .{ .reference = "k7m2qx", .archive_seq = 42, .stopped_at = test_now_s, .label = null, .first = .{ .position = 3, .admission = 9, .admitted_at = 1, .sender = null, .content = .{ .value = .{ .parts = .{ .identity = identity, .owner = .{ .message = 9 } } } } }, .first_prefix = null };
-            var json: [protocol.ArchivedRow.Fields.max_json_bytes]u8 = undefined;
-            var out = std.Io.Writer.fixed(&json);
-            try wire.writeJson(&out);
-            var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-            defer arena.deinit();
-            page.* = .{ .since = .{ .instance = @splat(1), .generation = Seen.now.lists }, .count = 1, .first = 42, .last = 42, .more_above = false, .more_below = false };
-            page.rows[0] = try std.json.parseFromSliceLeaky(protocol_reply.ArchivedRowRead, arena.allocator(), out.buffered(), .{});
-            return null;
-        }
-    };
     var ops = fake_operations;
-    ops.window = Window.window;
+    ops.window = archivedFirstChat;
     var cancellation: client.Cancellation = .{};
     const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, ops, &cancellation);
     defer rig.close();
@@ -6048,20 +6225,9 @@ test "overview Archived window effect runs one job and its reply becomes the win
         var last: session_list.ArchivedCursor = .head;
 
         fn window(self: *Self, requests: client.Requests, asked: session_list.ArchivedWindow, page: *protocol_reply.ArchivedWindowPage) !?protocol_reply.ReadFailure {
-            _ = self;
-            _ = requests;
             calls += 1;
             last = asked.cursor;
-            const identity: content_value.Reference = .{ .length = 7, .digest = @splat(0x5c) };
-            const wire: protocol.ArchivedRow.Fields = .{ .reference = "k7m2qx", .archive_seq = 42, .stopped_at = test_now_s, .label = null, .first = .{ .position = 3, .admission = 9, .admitted_at = 1, .sender = null, .content = .{ .value = .{ .parts = .{ .identity = identity, .owner = .{ .message = 9 } } } } }, .first_prefix = null };
-            var json: [protocol.ArchivedRow.Fields.max_json_bytes]u8 = undefined;
-            var out = std.Io.Writer.fixed(&json);
-            try wire.writeJson(&out);
-            var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-            defer arena.deinit();
-            page.* = .{ .since = .{ .instance = @splat(1), .generation = Seen.now.lists }, .count = 1, .first = 42, .last = 42, .more_above = false, .more_below = false };
-            page.rows[0] = try std.json.parseFromSliceLeaky(protocol_reply.ArchivedRowRead, arena.allocator(), out.buffered(), .{});
-            return null;
+            return archivedFirstChat(self, requests, asked, page);
         }
     };
     var ops = fake_operations;
@@ -6247,7 +6413,7 @@ test "Esc while Upgrade waits for a held archive keeps the cancel: nothing check
         fn archive(_: *Self, requests: client.Requests, _: client.SessionArchiveInput, reply: *Reply) !void {
             entered.store(true, .release);
             try test_poll.waitUntil(requests.io, test_poll.after(requests.io, .fromSeconds(10)), &release, test_poll.isSet);
-            reply.* = .{ .outcome = .accepted };
+            reply.* = .{ .outcome = .completed };
         }
 
         fn completed(overview: *Self) bool {
@@ -7976,6 +8142,102 @@ test "App settings typed saves own their strings and settle through the Overview
     }
 }
 
+fn confirmedSettingsChat(home: []const u8, cancellation: *client.Cancellation, provider: []const u8, selectors: new_session_selection.Intent) !*Rig {
+    var readiness: preferences.Readinesses = .initFill(.configured);
+    readiness.set(ConnectionName.parse(provider).?, .configured);
+    const saved = try preferences.update(home, .{ .provider = .{ .set = provider }, .model = .{ .set = "saved" }, .reasoning_effort = .{ .set = .medium } }, &readiness);
+    const rig = try Rig.open(.{ .store = home, .workspace = "/work", .home = home, .directory = home, .provider = selectors.provider orelse provider, .model = selectors.model orelse "saved", .selectors = selectors }, fake_operations, cancellation);
+    errdefer rig.close();
+    const facts = protocol.connectionsOfRoutes(.{ .codex = .endpoint, .openai = .unserved, .chatgpt = .unserved });
+    var read = fake_operations.host(rig.overview);
+    read.observation.ready.facts.served = @import("connection_limits.zig").servedNames(facts.slice());
+    read.connections = .{ .facts = facts, .now = test_now_s };
+    _ = try rig.overview.takeHostRead(read, null);
+    try rig.overview.rememberConfirmed(.{ .revision = saved.revision(), .accepted = .{
+        .store = try .from(home),
+        .choice = .{ .connection = view.pn(.codex), .model = try .from("remembered"), .effort = .high },
+    } });
+    return rig;
+}
+
+test "Settings publishes the next New chat without changing an open draft" {
+    const Case = struct {
+        edit: preferences.Edit,
+        draft: bool = false,
+        launch: enum { defaults, model, named } = .defaults,
+        later_save: bool = false,
+        model: []const u8,
+        effort: ?model_capability.ReasoningEffort,
+    };
+    const low: preferences.Edit = .{ .reasoning_effort = .{ .set = .low } };
+    for ([_]Case{
+        .{ .edit = .{ .notifications = false }, .model = "remembered", .effort = .high },
+        .{ .edit = low, .draft = true, .model = "remembered", .effort = .high },
+        .{ .edit = low, .model = "saved", .effort = .low },
+        .{ .edit = .{ .reasoning_effort = .clear }, .model = "saved", .effort = null },
+        .{ .edit = low, .launch = .model, .model = "explicit", .effort = .low },
+        .{ .edit = low, .launch = .named, .draft = true, .model = "remembered", .effort = .high },
+        .{ .edit = low, .launch = .named, .model = "explicit", .effort = .low },
+        .{ .edit = .{ .model = .{ .set = "published" } }, .later_save = true, .model = "published", .effort = .medium },
+    }) |case| {
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        try tmp.dir.setPermissions(std.testing.io, .fromMode(0o700));
+        var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const home = path[0..try tmp.dir.realPath(std.testing.io, &path)];
+        var cancellation: client.Cancellation = .{};
+        const rig = try confirmedSettingsChat(home, &cancellation, "codex", switch (case.launch) {
+            .defaults => .{},
+            .model => .{ .model = "explicit" },
+            .named => .{ .store = home, .provider = "codex", .model = "explicit" },
+        });
+        defer rig.close();
+        const overview = rig.overview;
+        if (case.draft) _ = try rig.press("\rkeep this");
+        try overview.saveDefaults(case.edit);
+        if (case.later_save) {
+            try overview.dispatch(.all);
+            try rig.answered();
+            try pin(home, "codex", "later");
+        }
+        _ = try rig.settle();
+        try std.testing.expectEqual(AppSettings.SaveState.saved, overview.defaultsSave());
+        if (!case.draft) _ = try rig.press("\r");
+        const frontend = overview.app_session.?.frontend.?;
+        const creation = frontend.draftCreation().?;
+        try std.testing.expectEqualStrings(if (case.draft) "keep this" else "", frontend.input.composition().bytes);
+        try std.testing.expectEqualStrings("codex", creation.route.connection.slice());
+        try std.testing.expectEqualStrings(case.model, creation.route.model.slice());
+        try std.testing.expectEqual(case.effort, creation.route.effort orelse creation.preferences.reasoning_effort);
+    }
+}
+
+test "Settings publishes the next New chat without a sendable model when the saved connection is unavailable" {
+    for ([_][]const u8{ "openai", "retired" }) |provider| {
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        try tmp.dir.setPermissions(std.testing.io, .fromMode(0o700));
+        var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const home = path[0..try tmp.dir.realPath(std.testing.io, &path)];
+        var cancellation: client.Cancellation = .{};
+        const rig = try confirmedSettingsChat(home, &cancellation, provider, .{});
+        defer rig.close();
+        const overview = rig.overview;
+        try overview.saveDefaults(.{ .reasoning_effort = .{ .set = .low } });
+        _ = try rig.settle();
+        try std.testing.expectEqual(AppSettings.SaveState.saved, overview.defaultsSave());
+        _ = try rig.press("\r");
+        const frontend = overview.app_session.?.frontend.?;
+        const creation = frontend.draftCreation().?;
+        try std.testing.expectEqualStrings("codex", creation.route.connection.slice());
+        try std.testing.expectEqualStrings("", creation.route.model.slice());
+        try std.testing.expectEqual(@as(?model_capability.ReasoningEffort, .low), creation.preferences.reasoning_effort);
+        _ = try rig.press("hold this\r");
+        try std.testing.expectEqualStrings("hold this", frontend.input.composition().bytes);
+        try std.testing.expect(frontend.submission.core.intent == null);
+    }
+}
+
 test "startup model survives unrelated Settings saves before and after choice" {
     const unrelated = [_]preferences.Edit{
         .{ .notifications = false },
@@ -8552,14 +8814,69 @@ test "relaunch departure matrix retains the recovery notice through failed and c
     const installed: upgrade_status.Version = .{ .schema = 191, .patch = 1 };
     try std.testing.expect(state.upgrade.start());
     state.upgrade.stand(.{ .ended = .{ .how = .{ .upgraded = .{ .version = installed, .restarted = true } }, .outcome = .compatible } });
-    _ = state.relaunchHeld();
+    _ = state.relaunchHeld(.host);
     const backend = rig.overview.settingsBackend();
     for ([_]upgrade_status.Ended{ .{ .failed = .download }, .cancelled }) |ending| {
         try std.testing.expect(state.upgrade.start());
         state.upgrade.stand(.{ .ended = .{ .how = ending, .outcome = .unchanged } });
         const shown = backend.upgrade_facts(backend.context);
         try std.testing.expectEqualDeep(ending, shown.run.?.ended.how);
-        try std.testing.expect(shown.relaunch_held);
+        try std.testing.expectEqual(upgrade_status.Held.host, shown.relaunch_held.?);
+    }
+}
+
+test "a held relaunch keeps its whole reason in the list at every width, and an unconfirmed send holds the window" {
+    const rig = try openListed();
+    defer rig.close();
+    const overview = rig.overview;
+    try std.testing.expectEqual(null, overview.relaunchHold());
+    for (std.enums.values(upgrade_status.Held)) |held| {
+        _ = overview.state.relaunchHeld(held);
+        for ([_]u16{ 24, 40, 80, 140 }) |width| {
+            var shown = try rig.shown(width, 24);
+            defer shown.deinit();
+            var rows: [4][]const u8 = undefined;
+            for (&rows, 19..) |*row, at| row.* = std.mem.trim(u8, cardInside(try shown.line(@intCast(at))), " ");
+            const joined = try std.mem.join(shown.arena.allocator(), " ", &rows);
+            try std.testing.expect(std.mem.indexOf(u8, joined, held.words()) != null);
+        }
+    }
+    const key: [36]u8 = "01234567-89ab-4cde-8012-0123456789ab".*;
+    _ = try view.step(&overview.state, .{ .unconfirmed = .{ .reference = overview.state.cursor.selected.session, .recovery = .{ .saved = .{ .original = .{ .kind = .message, .key = key }, .rejected = false } } } });
+    try std.testing.expectEqual(upgrade_status.Held.request, overview.relaunchHold().?);
+    for ([_]u16{ 24, 40 }) |width| {
+        var shown = try rig.shown(width, 24);
+        defer shown.deinit();
+        var joined: std.ArrayList(u8) = .empty;
+        for (19..23) |at| try joined.appendSlice(shown.arena.allocator(), std.mem.trim(u8, cardInside(try shown.line(@intCast(at))), " "));
+        try std.testing.expect(std.mem.endsWith(u8, joined.items, &key));
+    }
+    overview.kept.leaves_host = true;
+    try std.testing.expectEqual(upgrade_status.Held.host, overview.relaunchHold().?);
+    overview.kept.leaves_host = false;
+}
+
+test "a held relaunch stays in the sidebar beside an open chat" {
+    const fixture = try EmptySessionOwner.create();
+    defer fixture.destroy();
+    try std.testing.expect(try fixture.rig.press("\r") == null);
+    const overview = fixture.rig.overview;
+    for (std.enums.values(upgrade_status.Held)) |held| {
+        _ = overview.state.relaunchHeld(held);
+        overview.state.notice = null;
+        var shown = try fixture.rig.shown(140, 24);
+        defer shown.deinit();
+        var words = std.mem.tokenizeAny(u8, held.words(), " ");
+        while (words.next()) |word| try std.testing.expect(std.mem.indexOf(u8, try shown.text(), word) != null);
+        try std.testing.expect(std.mem.indexOf(u8, try shown.text(), "Settings") != null);
+        overview.app_session.?.frontend.?.showNotice(.attention(held.words()));
+        var narrow = try fixture.rig.shown(40, 24);
+        defer narrow.deinit();
+        const instruction = switch (held) {
+            .host => "Exit Rui to see why",
+            .request => "Exit Rui to check your requests",
+        };
+        try std.testing.expect(std.mem.indexOf(u8, try narrow.text(), instruction) != null);
     }
 }
 
@@ -8567,7 +8884,10 @@ test "relaunch departure matrix preserves every screen and all unsent drafts" {
     const gpa = std.testing.allocator;
     for (std.enums.values(session_upgrade.Outcome)) |outcome| {
         for ([_]bool{ false, true }) |conversation| {
-            for ([_]bool{ false, true }) |guidance| {
+            for (std.enums.values(enum { clean, reported, host_left })) |ending_kind| {
+                const host_left = ending_kind == .host_left and outcome == .compatible;
+                const guidance = ending_kind == .reported or host_left;
+                const relaunches = session_upgrade.relaunch(outcome, if (host_left) .host else null);
                 for ([_]bool{ false, true }) |drafted| {
                     var cancellation: client.Cancellation = .{};
                     const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "", .directory = "/requests" }, fake_operations, &cancellation);
@@ -8585,7 +8905,7 @@ test "relaunch departure matrix preserves every screen and all unsent drafts" {
                         .allocator = a,
                         .life = .{ .stage = .{ .finished = .install } },
                         .outcome = outcome,
-                        .failure = if (guidance) error.ConnectionRefused else null,
+                        .failure = if (ending_kind == .reported) error.ConnectionRefused else null,
                         .checked = .{
                             .candidate = .{
                                 .version = .{ .schema = 60, .patch = 0 },
@@ -8606,7 +8926,7 @@ test "relaunch departure matrix preserves every screen and all unsent drafts" {
                             .installation = if (outcome == .unchanged) .{ .unchanged = receipt } else .{ .installed = receipt },
                             .hosts = .{ .version = .{ .schema = 1, .patch = 2 }, .entries = try a.dupe(@import("host_restart_report.zig").Entry, &.{.{ .socket = try a.dupe(u8, ""), .store = try a.dupe(u8, "/store"), .state = .{ .outcome = switch (outcome) {
                                 .unchanged => .not_needed,
-                                .compatible => .{ .ready = .{ .instance = @splat(1), .pid = 42, .settings_matched = true } },
+                                .compatible => if (host_left) .{ .unsupported = .of(.application_owned) } else .{ .ready = .{ .instance = @splat(1), .pid = 42, .settings_matched = true } },
                                 .incompatible => .{ .client_incompatible = 42 },
                             } } }}) },
                             .store = try a.dupe(u8, "/store"),
@@ -8638,7 +8958,7 @@ test "relaunch departure matrix preserves every screen and all unsent drafts" {
                     }
                     var ctx = rig.context();
                     defer ctx.cmds.deinit(gpa);
-                    if (drafted and session_upgrade.relaunch(outcome, guidance)) {
+                    if (drafted and relaunches) {
                         var failing: std.testing.FailingAllocator = .init(gpa, .{ .fail_index = 0 });
                         overview.init.gpa = failing.allocator();
                         overview.leaveForUpgrade(&ctx, outcome);
@@ -8648,12 +8968,10 @@ test "relaunch departure matrix preserves every screen and all unsent drafts" {
                         if (overview.app_session) |held| try std.testing.expectEqualStrings("open α", held.frontend.?.input.snapshot().bytes);
                     }
                     overview.leaveForUpgrade(&ctx, outcome);
-                    try std.testing.expectEqual(session_upgrade.relaunch(outcome, guidance), ctx.quit);
-                    const held = outcome == .compatible and guidance;
-                    try std.testing.expectEqual(held, overview.state.upgradeFacts().relaunch_held);
-                    if (held) try std.testing.expectEqualStrings(upgrade_status.recovery_notice, overview.state.noticeShown().?.text());
+                    try std.testing.expectEqual(relaunches, ctx.quit);
+                    try std.testing.expectEqual(if (host_left) upgrade_status.Held.host else null, overview.state.upgradeFacts().relaunch_held);
                     const request = try overview.finishApp({});
-                    try std.testing.expectEqual(session_upgrade.relaunch(outcome, guidance), request != null);
+                    try std.testing.expectEqual(relaunches, request != null);
                     if (request) |value| {
                         defer value.deinit(gpa);
                         try std.testing.expectEqualStrings("/published/build/bin/rui", value.executable);
@@ -8998,8 +9316,8 @@ test "chat info Archive receives its worker answer after the ordinary ledger ent
         }
         fn archive(_: *Self, _: client.Requests, _: client.SessionArchiveInput, reply: *Reply) !void {
             reply.* = switch (outcome) {
-                .completed => .{ .outcome = .accepted },
-                .pending => .{ .outcome = .accepted, .archive_pending = true },
+                .completed => .{ .outcome = .completed },
+                .pending => .{ .outcome = .accepted, .handle = try .from("archive-handle") },
                 .failed => .refused("archive_refused"),
                 .unknown => .unconfirmed("archive-handle"),
             };
@@ -10256,7 +10574,7 @@ test "historical empty Session upgrade handoff preserves model draft and caret t
     try std.testing.expect(try fixture.rig.press("Unsent café\x1b[D\x1b[D") == null);
     const cursor = fixture.frontend().input.composition().cursor;
     fixture.rig.overview.kept.build = try std.testing.allocator.dupe(u8, "/published/build");
-    const request = try fixture.rig.overview.makeRelaunch(fixture.rig.overview.app_session, false);
+    const request = try fixture.rig.overview.makeRelaunch(fixture.rig.overview.app_session);
     defer request.deinit(std.testing.allocator);
     var parsed = try handoff.decode(std.testing.allocator, request.handoff, fixture.home());
     defer parsed.deinit();
@@ -10343,6 +10661,24 @@ test "a prospective composer resumes after its Overview rereads the listing on u
     }
 }
 
+test "Overview terminal blur commits the open chat's paste before the end marker" {
+    const fixture = try EmptySessionOwner.create();
+    defer fixture.destroy();
+    _ = try fixture.resumeHistoricalEmpty();
+    const root = fixture.rig.overview.root.widget();
+    const chat = fixture.frontend();
+    var ctx = fixture.rig.context();
+    defer ctx.cmds.deinit(std.testing.allocator);
+
+    try app_events.send(&ctx, "abc\x1b[D\x1b[D\x1b[200~e\u{301}", root, chat.widget());
+    try std.testing.expectEqualStrings("abc", chat.input.composition().bytes);
+    try app_events.send(&ctx, "\x1b[O", root, chat.widget());
+    try std.testing.expectEqualStrings("ae\u{301}bc", chat.input.composition().bytes);
+    try std.testing.expect(fixture.rig.overview.root.input.inPaste());
+    try app_events.send(&ctx, "\x1b[I\x1b[201~\x1f!", root, chat.widget());
+    try std.testing.expectEqualStrings("a!bc", chat.input.composition().bytes);
+}
+
 test "upgrade handoff settles a pending paste into a new or existing draft" {
     for ([_]bool{ false, true }) |existing| {
         const fixture = try EmptySessionOwner.create();
@@ -10361,7 +10697,7 @@ test "upgrade handoff settles a pending paste into a new or existing draft" {
         try root.captureEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.multicodepoint, .text = "é\r\nx" } });
         try std.testing.expectEqualStrings(if (existing) "ab" else "", fixture.frontend().input.composition().bytes);
         overview.kept.build = try std.testing.allocator.dupe(u8, "/published/build");
-        const request = try overview.makeRelaunch(overview.app_session, false);
+        const request = try overview.makeRelaunch(overview.app_session);
         defer request.deinit(std.testing.allocator);
         var parsed = try handoff.decode(std.testing.allocator, request.handoff, fixture.home());
         defer parsed.deinit();
@@ -10381,7 +10717,7 @@ test "a prospective composer survives upgrade handoff without a Session ID" {
     const cursor = fixture.frontend().input.composition().cursor;
     const overview = fixture.rig.overview;
     overview.kept.build = try std.testing.allocator.dupe(u8, "/published/build");
-    const request = try overview.makeRelaunch(overview.app_session, false);
+    const request = try overview.makeRelaunch(overview.app_session);
     defer request.deinit(std.testing.allocator);
     var parsed = try handoff.decode(std.testing.allocator, request.handoff, fixture.home());
     defer parsed.deinit();
@@ -12199,7 +12535,7 @@ fn expectMarkedArchive(state: *view.State, refs: [3]view.Reference, expected: [3
         } else return error.UnexpectedArchive;
         try std.testing.expect(request.archived and !archived[index]);
         archived[index] = true;
-        effects = try view.step(state, .{ .archive = .{ .request = request, .outcome = .{ .requested = .completed } } });
+        effects = try view.step(state, .{ .archive = .{ .request = request, .outcome = .completed } });
     }
     try std.testing.expectEqual(expected, archived);
 }

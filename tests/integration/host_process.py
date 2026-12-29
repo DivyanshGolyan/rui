@@ -1395,10 +1395,14 @@ def stop_host_cleanly(process):
     stop_process(process)
 
 
-def stop_process(process, timeout=10, *, seal_observations=True):
+_ACTIVE_EXCEPTION = object()
+
+
+def stop_process(process, timeout=10, *, seal_observations=True, incoming_error=_ACTIVE_EXCEPTION):
     deadline = time.monotonic() + timeout
     errors = []
-    incoming_error = sys.exc_info()[1]
+    if incoming_error is _ACTIVE_EXCEPTION:
+        incoming_error = sys.exc_info()[1]
     snapshot = None
     observations = getattr(process, "rui_observations", None)
     if seal_observations and process.poll() is None and observations is not None:

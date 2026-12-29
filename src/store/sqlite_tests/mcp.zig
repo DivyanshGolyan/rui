@@ -58,6 +58,13 @@ test "MCP Actions follow ask and bypass permission and continue after resolution
         try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_item WHERE call_ordinal=0 AND rejection_code IS NULL AND action_kind=1", .{}));
         try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_item WHERE call_ordinal=1 AND rejection_code='invalid_arguments' AND action_kind IS NULL", .{}));
         try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE tool_kind=1 AND bash_timeout_override_ms IS NULL AND attempt_ordinal=0 AND resolution_code IS NULL", .{}));
+        const approvals = try store_core.activityPageForTesting(&storage, .{ .session = session, .kinds = .initOne(.approval_requested) });
+        if (std.mem.eql(u8, mode, "ask")) {
+            try std.testing.expectEqual(@as(usize, 1), approvals.count);
+            const approval = approvals.items[0].value.approval_requested;
+            try std.testing.expectEqualStrings("fetch_page", approval.tool.?.slice());
+            try std.testing.expectEqualStrings("docs", approval.server.?.slice());
+        } else try std.testing.expectEqual(@as(usize, 0), approvals.count);
         const pending_report = try testingSessionReport(&storage, &tmp, session.slice(), 1024 * 1024);
         defer std.testing.allocator.free(pending_report);
         try std.testing.expect(std.mem.indexOf(u8, pending_report, "\"tool\":\"fetch_page\"") != null);
@@ -487,7 +494,7 @@ test "a call handed to a server task is backgrounded, skipped by recovery and se
         .{ .server = "docs", .task_id = &longest, .ttl_ms = null, .poll_interval_ms = null },
         .{ .server = "", .task_id = "t", .ttl_ms = null, .poll_interval_ms = null },
     }) |invalid| try std.testing.expectError(error.InvalidActionTask, storage.handActionToServer(local, invalid, .{}));
-    try storage.handActionToServer(held, handle, .{});
+    const handed_at = try storage.handActionToServer(held, handle, .{});
     try std.testing.expectError(error.StaleActionAttemptBinding, storage.handActionToServer(held, handle, .{}));
     try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND background_position IS NOT NULL AND resolution_code IS NULL", .{held.action_id}));
 
@@ -503,6 +510,7 @@ test "a call handed to a server task is backgrounded, skipped by recovery and se
     try std.testing.expectEqual(@as(?u64, 1_800_000), open[0].ttl_ms);
     try std.testing.expectEqual(@as(?u64, null), open[0].poll_interval_ms);
     try std.testing.expect(open[0].handed_at > 0);
+    try std.testing.expectEqual(open[0].handed_at, handed_at);
     try std.testing.expectEqual(@as(usize, 0), try storage.readServerTasks(held.action_id, &open));
 
     _ = try storage.settleActionAttempt(open[0].binding, .succeeded, "42 rows", .{});

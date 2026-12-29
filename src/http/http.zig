@@ -11,11 +11,13 @@ const url_value = @import("url");
 
 pub const testing = if (@import("builtin").is_test) struct {
     pub const Peer = @import("testing/Peer.zig");
+    pub const PartialResponse = @import("testing/PartialResponse.zig");
     pub const refusedPort = @import("testing/refused.zig").refusedPort;
 } else struct {};
 
 pub const test_access = if (@import("builtin").is_test) struct {
-    pub threadlocal var before_wait: ?*const fn (*Client) DriveError!void = null;
+    pub threadlocal var on_head: ?*const fn () void = null;
+    pub threadlocal var before_wait: ?*const fn (*Client, u32) DriveError!void = null;
 
     pub fn engineOf(client: *Client) *Engine {
         return engine(client);
@@ -286,6 +288,9 @@ pub const Client = extern struct {
             .observe = struct {
                 fn observe(context: *anyopaque, rec: *Record, event: Event) Verdict {
                     const typed: *R = @ptrCast(@alignCast(context));
+                    if (@import("builtin").is_test and event == .head and event.head.kind == .final) {
+                        if (test_access.on_head) |hook| hook();
+                    }
                     return typed.observe(public(rec), event);
                 }
             }.observe,
@@ -293,8 +298,19 @@ pub const Client = extern struct {
     }
 
     pub fn wait(self: *Client, timeout_ms: u32) DriveError!void {
-        if (@import("builtin").is_test) if (test_access.before_wait) |hook| try hook(self);
+        if (@import("builtin").is_test) if (test_access.before_wait) |hook| try hook(self, timeout_ms);
         return engine(self).wait(timeout_ms);
+    }
+
+    pub fn waitForProgress(self: *Client, deadline: std.Io.Clock.Timestamp, cancelled: bool, rounding: enum { up, down }) (DriveError || error{ Cancelled, Timeout })!void {
+        if (cancelled) return error.Cancelled;
+        const remaining_ns = deadline.durationFromNow(engine(self).clock.io).raw.nanoseconds;
+        const remaining_ms = switch (rounding) {
+            .up => @divCeil(remaining_ns, std.time.ns_per_ms),
+            .down => @divFloor(remaining_ns, std.time.ns_per_ms),
+        };
+        if (remaining_ms <= 0) return error.Timeout;
+        return self.wait(@intCast(@min(remaining_ms, 100)));
     }
 
     pub fn armWait(self: *Client, timeout_ms: u32) Armed {
@@ -338,13 +354,9 @@ pub const Exchange = struct {
     total_timeout_ns: u64,
     cancelled: ?*const fn () bool = null,
 
-    fn checkCancelled(self: *const Exchange) error{Interrupted}!void {
-        if (self.cancelled) |cancelled| if (cancelled()) return error.Interrupted;
-    }
-
-    fn remainingNs(self: *const Exchange, io: std.Io, deadline: std.Io.Clock.Timestamp) error{Interrupted}!u64 {
-        try self.checkCancelled();
-        return @intCast(@max(0, deadline.durationFromNow(io).raw.nanoseconds));
+    fn isCancelled(self: *const Exchange) bool {
+        const cancelled = self.cancelled orelse return false;
+        return cancelled();
     }
 };
 
@@ -358,7 +370,7 @@ pub const ExchangeError = InitError || EndpointError || PrepareError || DriveErr
 
 pub fn exchange(io: std.Io, request: Exchange) ExchangeError!ExchangeOutcome {
     const deadline: std.Io.Clock.Timestamp = .fromNow(io, .{ .clock = .awake, .raw = .fromNanoseconds(request.total_timeout_ns) });
-    try request.checkCancelled();
+    if (request.isCancelled()) return error.Interrupted;
     var client: Client = undefined;
     try client.init(std.heap.page_allocator, io, .{
         .stream_capacity = 1,
@@ -384,17 +396,20 @@ pub fn exchange(io: std.Io, request: Exchange) ExchangeError!ExchangeOutcome {
     }
     client.launch(&stream);
     var receiver: AcceptAll = .{};
-    while (try request.remainingNs(io, deadline) > 0) {
+    while (true) {
+        if (request.isCancelled()) return error.Interrupted;
+        if (deadline.durationFromNow(io).raw.nanoseconds <= 0) break;
         try client.drive(&receiver);
         if (client.nextFinished()) |_| {
             const end = stream.end().?;
             if (end.cause != .complete) return .{ .failed = end };
             return .{ .answered = .{ .status = stream.status().?, .body = request.response[0..@intCast(stream.responseLength())] } };
         }
-        const remaining_ns = try request.remainingNs(io, deadline);
-        if (remaining_ns == 0) break;
-        const remaining_ms = std.math.divCeil(u64, remaining_ns, std.time.ns_per_ms) catch unreachable;
-        try client.wait(@intCast(@min(remaining_ms, 100)));
+        client.waitForProgress(deadline, request.isCancelled(), .up) catch |err| switch (err) {
+            error.Cancelled => return error.Interrupted,
+            error.Timeout => break,
+            error.PollFailed => return error.PollFailed,
+        };
     }
     return .{ .timed_out = .{ .request_sent = stream.requestSent() } };
 }

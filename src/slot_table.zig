@@ -74,14 +74,6 @@ pub fn Table(comptime Slot: type, comptime Shelf: type, comptime shelfOf: fn (*c
             self.relink(index, from, shelfOf(slot));
         }
 
-        pub fn requeue(self: *Self, slot: *Slot) void {
-            const index = self.indexOf(slot);
-            const shelf = shelfOf(slot);
-            std.debug.assert(shelf != .free);
-            self.unlink(index, shelf);
-            self.link(index, shelf);
-        }
-
         pub fn count(self: *const Self, shelf: Shelf) usize {
             return self.lists.get(shelf).count;
         }

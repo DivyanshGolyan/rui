@@ -1,6 +1,7 @@
 const std = @import("std");
 const codec_abi = @import("../codec_abi.zig");
 const json = @import("json.zig");
+const event_scan = @import("event_scan.zig");
 const clock_read = @import("responses_clock.zig");
 const import_transcript = @import("../import_transcript.zig");
 const Codec = @import("../provider_name.zig").Codec;
@@ -512,11 +513,27 @@ fn refusalWord(code: Authority, kind: Authority) ?[]const u8 {
     };
 }
 
+const empty_error: codec_abi.ErrorBody = .{ .context_overflow = false, .refusal = null, .resets_at = null, .report = .{ .code = null, .message = null } };
+
+fn classifyWord(body: *codec_abi.ErrorBody, word: []const u8) void {
+    if (std.mem.eql(u8, word, "context_length_exceeded")) {
+        body.context_overflow = true;
+    } else {
+        body.refusal = refusalOf(word);
+    }
+}
+
+pub fn streamFailure(body: codec_abi.ErrorBody) Verdict {
+    return .{ .failed = .{
+        .reason = if (body.context_overflow) .context_overflow else .reported_provider_failure,
+        .refusal = body.refusal,
+        .resets_at = body.resets_at,
+        .report = body.report,
+    } };
+}
+
 pub fn classify(scratch: *ClassifyScratch, body: []const u8, out: *codec_abi.ErrorBody) void {
-    out.context_overflow = false;
-    out.refusal = null;
-    out.resets_at = null;
-    out.report = .{ .code = null, .message = null };
+    out.* = empty_error;
     scratch.init();
     scratch.reader.read(body, scratch) catch {
         scratch.error_object = false;
@@ -617,13 +634,9 @@ pub const ClassifyScratch = struct {
             else => .unreadable,
         };
         const kind_authority: Authority = if (kind.count == 1 and kind.is_string) .{ .text = self.kind[0..self.kind_length] } else .absent;
-        if (refusalWord(code_authority, kind_authority)) |text| {
-            if (std.mem.eql(u8, text, "context_length_exceeded")) {
-                found.context_overflow = true;
-            } else if (refusalOf(text)) |refusal| {
-                found.refusal = refusal;
-                if (self.failure.get(.resets_at).count == 1) found.resets_at = self.resets_at;
-            }
+        if (refusalWord(code_authority, kind_authority)) |word| {
+            classifyWord(found, word);
+            if (found.refusal != null and self.failure.get(.resets_at).count == 1) found.resets_at = self.resets_at;
         }
         const named = code.count == 1 and code.is_string and code.range.length != 0;
         found.report.code = report(if (named) code.range else if (kind.count == 1) kind.string() else null);
@@ -1554,7 +1567,6 @@ pub const InterpretScratch = struct {
     usage: std.enums.EnumArray(UsageKey, Named),
     details: std.enums.EnumArray(DetailKey, Named),
     judge: Judge,
-    failed: codec_abi.Failed,
 
     fn init(self: *InterpretScratch, version: Version, operation: codec_abi.Operation) void {
         self.type = null;
@@ -1565,7 +1577,6 @@ pub const InterpretScratch = struct {
         }
         self.details_reason.count = 0;
         self.judge.reset(version, operation);
-        self.failed = .{ .reason = .reported_provider_failure, .refusal = null, .report = .{ .code = null, .message = null } };
     }
 
     pub fn key(self: *InterpretScratch, reader: *const json.Reader, depth: u8) void {
@@ -1676,14 +1687,8 @@ pub fn normalize(stream: *Stream, scratch: *InterpretScratch, data: []const u8, 
 
 pub fn interpretEvent(stream: *Stream, scratch: *InterpretScratch, data: []const u8) codec_abi.Event {
     var at: codec_abi.At = .{ .stage = .stream, .output_index = null };
-    const what = verdict(stream, scratch, data, &at) catch |err| return .{ .at = at, .what = .{ .failed = failedOf(scratch, err) } };
+    const what = verdict(stream, scratch, data, &at) catch |err| return .{ .at = at, .what = event_scan.failure(reasonOf(err)) };
     return .{ .at = at, .what = what };
-}
-
-fn failedOf(scratch: *const InterpretScratch, err: Failure) codec_abi.Failed {
-    var failed = scratch.failed;
-    failed.reason = reasonOf(err);
-    return failed;
 }
 
 const Verdict = @FieldType(codec_abi.Event, "what");
@@ -1706,16 +1711,16 @@ fn verdict(stream: *Stream, scratch: *InterpretScratch, data: []const u8, at: *c
         .completed => return completedResponse(stream, scratch, at, .whole),
         .error_event => {
             if (try scratch.outer.getPtrConst(.code).get() == null) {
-                if (try scratch.outer.getPtrConst(.@"error").get()) |nested| try streamError(scratch, data, nested, &scratch.nested, .typed);
+                if (try scratch.outer.getPtrConst(.@"error").get()) |nested| return streamError(scratch, data, nested, &scratch.nested, .typed);
             }
-            try streamError(scratch, data, null, null, .untyped);
+            return streamError(scratch, data, null, null, .untyped);
         },
         .failed => {
             const response = try scratch.outer.getPtrConst(.response).required();
             if (response.shape != .object) return error.UnexpectedJsonDelimiter;
             if (try (try scratch.response.getPtrConst(.status).required()).compared() != .failed) return error.IncompleteProviderOutput;
             const reported = try scratch.response.getPtrConst(.@"error").get() orelse return error.TemporaryProviderFailure;
-            try streamError(scratch, data, reported, &scratch.response_error, .typed);
+            return streamError(scratch, data, reported, &scratch.response_error, .typed);
         },
         .incomplete => return switch (incompleteReason(scratch) orelse .incomplete) {
             .context_length_exceeded => error.ContextOverflow,
@@ -1843,7 +1848,7 @@ fn usageCounts(scratch: *const InterpretScratch) ?codec_abi.Usage {
     return .{ .uncached = input - cached - written, .cache_read = cached, .cache_write = written, .output = output };
 }
 
-fn streamError(scratch: *InterpretScratch, data: []const u8, reported: ?*const Named, nested: ?*const std.enums.EnumArray(ReportKey, Named), typed: enum { typed, untyped }) Failure!noreturn {
+fn streamError(scratch: *const InterpretScratch, data: []const u8, reported: ?*const Named, nested: ?*const std.enums.EnumArray(ReportKey, Named), typed: enum { typed, untyped }) Failure!Verdict {
     if (reported) |value| {
         if (value.shape == .null_value) return error.TemporaryProviderFailure;
         if (value.shape != .object) return error.UnexpectedJsonDelimiter;
@@ -1859,32 +1864,32 @@ fn streamError(scratch: *InterpretScratch, data: []const u8, reported: ?*const N
         .message = scratch.outer.getPtrConst(.message),
         .detail = scratch.outer.getPtrConst(.detail),
     };
-    const failed = &scratch.failed;
+    var body = empty_error;
     var code: ?*const Named = null;
     if (try fields.code.get()) |value| if (value.shape != .null_value) {
         _ = try value.compared();
         if (value.decoded != 0) code = value;
     };
     if (code) |value| {
-        failed.report.code = reportRange(value);
+        body.report.code = reportRange(value);
     } else if (typed == .typed) {
         if (fields.type.?.get() catch null) |kind| if (kind.shape == .string) {
-            failed.report.code = reportRange(kind);
+            body.report.code = reportRange(kind);
         };
     }
     if ((fields.message.get() catch null) orelse (fields.detail.get() catch null)) |message| {
-        if (message.shape == .string) failed.report.message = reportRange(message);
+        if (message.shape == .string) body.report.message = reportRange(message);
     }
     var code_text: json.Text = .{ .length = 0 };
     var kind_text: json.Text = .{ .length = 0 };
     const code_authority: Authority = if (try fields.code.get()) |value| textAuthority(data, value, &code_text) else .absent;
     const kind_authority: Authority = if (fields.type) |kind| if (kind.get() catch null) |value| textAuthority(data, value, &kind_text) else .absent else .absent;
-    const word = refusalWord(code_authority, kind_authority) orelse return error.ReportedProviderFailure;
-    if (std.mem.eql(u8, word, "context_length_exceeded")) return error.ContextOverflow;
-    failed.refusal = refusalOf(word);
-    const reset = if (nested) |members| members.getPtrConst(.resets_at) else scratch.outer.getPtrConst(.resets_at);
-    if (reset.count == 1 and reset.shape == .number) failed.resets_at = reset.integer;
-    return error.ReportedProviderFailure;
+    if (refusalWord(code_authority, kind_authority)) |word| {
+        classifyWord(&body, word);
+        const reset = if (nested) |members| members.getPtrConst(.resets_at) else scratch.outer.getPtrConst(.resets_at);
+        if (!body.context_overflow and reset.count == 1 and reset.shape == .number) body.resets_at = reset.integer;
+    }
+    return streamFailure(body);
 }
 
 fn textAuthority(data: []const u8, member: *const Named, text: *json.Text) Authority {

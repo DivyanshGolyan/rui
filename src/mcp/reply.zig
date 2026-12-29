@@ -76,8 +76,8 @@ pub const Message = union(enum) {
 pub fn readMessage(bytes: []const u8, id: u64) (document.Error || Invalid)!Message {
     try document.check(bytes);
     const object: Object = .whole(bytes);
-    const message = try readEnvelope(object, .wholeMember(object, .@"error"), id);
-    if (message != .notification or !object.get(.method).?.stringIs(progress_method)) return message;
+    const method = (try object.notificationMethod()) orelse return readResponse(object, .wholeMember(object, .@"error"), id);
+    if (!method.stringIs(progress_method)) return .notification;
     return if (progressIn(bytes)) |found| .{ .progress = found } else .notification;
 }
 
@@ -122,14 +122,8 @@ const tools_changed_method = "notifications/tools/list_changed";
 pub fn readNotice(bytes: []const u8, id: u64) (document.Error || Invalid)!listen.Event {
     try document.check(bytes);
     const object: Object = .whole(bytes);
-    const version = object.get(.jsonrpc) orelse return error.NotJsonRpc;
-    if (!version.stringIs("2.0")) return error.NotJsonRpc;
-    if (object.get(.method)) |method| {
-        if (!method.complete or method.kind() != .string) return error.NotJsonRpc;
-        if (object.get(.id) != null) return error.ServerRequest;
-        return notice(bytes, method);
-    }
-    const message = try readEnvelope(object, .wholeMember(object, .@"error"), id);
+    if (try object.notificationMethod()) |method| return notice(bytes, method);
+    const message = try readResponse(object, .wholeMember(object, .@"error"), id);
     return switch (message) {
         .result => |result| if (isComplete(result)) .{ .ended = try subscriptionIn(result) } else .dropped,
         .rpc_error => |failure| .{ .refused = .{ .status = null, .rpc_code = failure.code } },
@@ -163,12 +157,7 @@ pub fn readStdio(bytes: []const u8) (document.Error || Invalid)!StdioMessage {
     try reader.read(checked, &fields);
     if (document.kind(checked) != .object or fields.id_repeated) return error.NotJsonRpc;
     const object = fields.envelope;
-    const version = object.get(.jsonrpc) orelse return error.NotJsonRpc;
-    if (!version.stringIs("2.0")) return error.NotJsonRpc;
-    const id_field = object.get(.id);
-    if (object.get(.method)) |method| {
-        if (id_field != null) return error.ServerRequest;
-        if (method.kind() != .string or object.get(.result) != null or object.get(.@"error") != null) return error.NotJsonRpc;
+    if (try object.notificationMethod()) |method| {
         if (method.stringIs("notifications/cancelled")) {
             const params = (try paramsOf(checked)) orelse return .ignored;
             const id = numericId(document.member(params, "requestId") orelse return .ignored) orelse return .ignored;
@@ -181,12 +170,12 @@ pub fn readStdio(bytes: []const u8) (document.Error || Invalid)!StdioMessage {
             else => .ignored,
         };
     }
-    const raw_id = (id_field orelse return error.NotJsonRpc).bytes;
+    const raw_id = (object.get(.id) orelse return error.NotJsonRpc).bytes;
     const id = numericId(raw_id) orelse return switch (document.kind(raw_id)) {
         .number, .string, .null_value => .ignored,
         else => error.NotJsonRpc,
     };
-    return .{ .response = .{ .id = id, .content = try readEnvelope(object, fields.failure, id) } };
+    return .{ .response = .{ .id = id, .content = try readResponse(object, fields.failure, id) } };
 }
 
 fn numericId(bytes: []const u8) ?u64 {
@@ -315,17 +304,25 @@ const Object = struct {
         if (value == null and !self.closed) return error.InvalidResult;
         return value;
     }
+
+    fn notificationMethod(self: *const Object) Invalid!?Value {
+        const version = self.get(.jsonrpc) orelse return error.NotJsonRpc;
+        if (!version.stringIs("2.0")) return error.NotJsonRpc;
+        const method = self.get(.method) orelse return null;
+        if (!method.complete or method.kind() != .string) return error.NotJsonRpc;
+        if (self.get(.id) != null) return error.ServerRequest;
+        if (self.get(.result) != null or self.get(.@"error") != null) return error.NotJsonRpc;
+        return method;
+    }
 };
 
 fn readEnvelope(object: Object, failure: Object, id: u64) Invalid!Message {
-    const version = object.get(.jsonrpc) orelse return error.NotJsonRpc;
-    if (!version.stringIs("2.0")) return error.NotJsonRpc;
-    const found_id = object.get(.id);
-    if (object.get(.method)) |method| {
-        if (!method.complete or method.kind() != .string) return error.NotJsonRpc;
-        return if (found_id == null) .notification else error.ServerRequest;
-    }
-    const answered = found_id orelse return error.NotJsonRpc;
+    if (try object.notificationMethod() != null) return .notification;
+    return readResponse(object, failure, id);
+}
+
+fn readResponse(object: Object, failure: Object, id: u64) Invalid!Message {
+    const answered = object.get(.id) orelse return error.NotJsonRpc;
     const found = object.get(.result);
     const err = object.get(.@"error");
     if ((found == null) == (err == null)) return error.NotJsonRpc;
@@ -754,6 +751,25 @@ test "a message answers this request, or is a notification" {
     for (refused) |case| try std.testing.expectError(case[1], readMessage(case[0], 4));
 }
 
+test "MCP tool change notifications exclude response fields on HTTP and stdio" {
+    const change =
+        \\{"jsonrpc":"2.0","method":"notifications/tools/list_changed","params":{"_meta":{"io.modelcontextprotocol/subscriptionId":1}}
+    ;
+    const valid = change ++ "}";
+    try std.testing.expectEqualDeep(listen.Event{ .tools_changed = 1 }, try readNotice(valid, 1));
+    try std.testing.expectEqualDeep(StdioMessage{ .tools_changed = 1 }, try readStdio(valid));
+    try std.testing.expectEqual(Message.notification, try readMessage(valid, 1));
+
+    for ([_][]const u8{
+        change ++ ",\"result\":{}}",
+        change ++ ",\"error\":{\"code\":-1,\"message\":\"failed\"}}",
+    }) |mixed| {
+        try std.testing.expectError(error.NotJsonRpc, readStdio(mixed));
+        try std.testing.expectError(error.NotJsonRpc, readNotice(mixed, 1));
+        try std.testing.expectError(error.NotJsonRpc, readMessage(mixed, 1));
+    }
+}
+
 test "EXR-76 a listen stream event reads as its domain event, and a malformed one is refused" {
     const cases = [_]struct { []const u8, listen.Event }{
         .{ "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/subscriptions/acknowledged\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/subscriptionId\":1},\"notifications\":{\"toolsListChanged\":true,\"resourceSubscriptions\":[\"file:///a\"]}}}", .{ .acknowledged = .{ .subscription = 1, .tools = true } } },
@@ -762,7 +778,6 @@ test "EXR-76 a listen stream event reads as its domain event, and a malformed on
         .{ "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/subscriptions/acknowledged\"}", .{ .acknowledged = .{ .subscription = null, .tools = false } } },
         .{ "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/subscriptions/acknowledged\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/subscriptionId\":9},\"notifications\":{\"toolsListChanged\":true}}}", .{ .acknowledged = .{ .subscription = 9, .tools = true } } },
         .{ "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}", .{ .tools_changed = null } },
-        .{ "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/subscriptionId\":1}}}", .{ .tools_changed = 1 } },
         .{ "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/subscriptionId\":9}}}", .{ .tools_changed = 9 } },
         .{ "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progress\":1}}", .ignored },
         .{ "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/resources/updated\",\"params\":\"not read\"}", .ignored },

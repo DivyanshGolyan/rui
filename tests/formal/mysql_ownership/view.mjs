@@ -2,11 +2,13 @@ const phase = {
   down: "Not started", refused: "Refused: Store locked", ready: "Owns the Store",
   writing: "Writes sent, waiting for their OK",
   committing: "COMMIT sent, waiting for its OK", reconnect: "Connection lost",
-  lockWait: "Reconnected, waiting for the old session's lock",
   fenced: "Fenced, exits", closed: "Closed",
 };
 export const title = "Host A: a MySQL transaction across a lost connection";
-export const state = (v) => phase[v.pc.A] ?? v.pc.A;
+export const state = (v) => {
+  if (v.pc.A !== "lockWait") return phase[v.pc.A] ?? v.pc.A;
+  return v.mode.A === "settle" ? "Waiting for the lock to check COMMIT" : "Waiting for the lock with no COMMIT pending";
+};
 export const group = (v) => (v.pc.A === "fenced" || v.pc.A === "refused" ? "stop" : ["reconnect","lockWait"].includes(v.pc.A) ? "recovery" : "normal");
 export const step = (a, f, t) => {
   switch (a) {
@@ -21,7 +23,15 @@ export const step = (a, f, t) => {
     case "HostFenceFailed": return "the fence matches no row";
     case "HostLosesConnection": return "the connection drops";
     case "HostReclaimReads": return t.pc.A === "fenced" ? "epoch changed or a stranger holds the lock" : "new session: epoch and lock holder match";
-    case "HostReclaimsLock": return t.pc.A === "ready" ? (t.gfrom.A === 0 ? "lock taken: COMMIT had landed" : "lock taken: nothing landed, run the drain again") : "lock taken: Store moved on";
+    case "HostReclaimsLock": {
+      const h = f.pc.A === t.pc.A ? "B" : "A";
+      const lock = `Host ${h} takes the lock`;
+      if (t.pc[h] === "fenced") return `${lock} but the Store moved on`;
+      if (t.seq[h] === f.seq[h] + 1) return `${lock} and confirms COMMIT had landed`;
+      if (f.mode[h] === "settle") return `${lock} with no COMMIT recorded and will retry`;
+      if (f.gfrom[h] === 0) return `${lock} with no open transaction`;
+      return `${lock} to retry the unfinished writes`;
+    }
     case "HostLockTimesOut": return "lock wait times out";
     case "HostLosesReclaim": return "the new connection drops";
     case "HostCloses": return "batches done, Host closes";

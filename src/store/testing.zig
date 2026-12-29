@@ -697,6 +697,7 @@ pub fn deliverChildEndingBound(storage: *Store, turn_id: u64, captured: ?*const 
 
 const MessageCapture = @import("domain/skills.zig").MessageCapture;
 const testing_live = @import("testing_live.zig");
+pub const recoverOnRestart = testing_live.recoverOnRestart;
 
 pub fn sendMessage(storage: *Store, binding: action_domain.ActionAttemptBinding, target: []const u8, captured: ?*const MessageCapture) !bool {
     const sent = try storage.sendAgentMessage(binding, target, .{});
@@ -939,9 +940,9 @@ pub fn fixtureRevisions(database: *sqlite.c.sqlite3, comptime model: []const u8,
     const foreign_keys = try sqlite.pragmaInt(database, "PRAGMA foreign_keys");
     try sqlite.exec(database, "PRAGMA foreign_keys=OFF");
     defer sqlite.exec(database, if (foreign_keys == 0) "PRAGMA foreign_keys=OFF" else "PRAGMA foreign_keys=ON") catch @panic("foreign keys stayed off");
-    try sqlite.exec(database, "INSERT INTO session_revision(session_ref,revision,command_key,workspace,provider,codec,model,instructions_content_id," ++
+    try sqlite.exec(database, "INSERT INTO session_revision(session_ref,revision,command_key,provider,codec,model,instructions_content_id," ++
         "instructions_updated,tool_set_id,permission_mode,effort_source_revision) " ++
-        "SELECT s.session_ref,s.revision,'fixture-'||s.session_ref||'-'||s.revision,s.workspace,s.provider,'openai-responses/1','" ++ model ++ "',1," ++
+        "SELECT s.session_ref,s.revision,'fixture-'||s.session_ref||'-'||s.revision,s.provider,'openai-responses/1','" ++ model ++ "',1," ++
         "0," ++ tool_set ++ ",0,s.revision FROM session s WHERE NOT EXISTS(SELECT 1 FROM session_revision r WHERE r.session_ref=s.session_ref AND r.revision=s.revision)");
     try sqlite.exec(database, "INSERT INTO session_state(session_ref,next_position,open_turn_id,open_operation_id,detail) " ++
         "SELECT s.session_ref,COALESCE((SELECT max(e.session_position) FROM conversation_entry e WHERE e.session_ref=s.session_ref),0)+1,NULL,NULL,'{\"v\":3}' FROM session s WHERE NOT EXISTS(SELECT 1 FROM session_state x WHERE x.session_ref=s.session_ref)");
@@ -977,6 +978,13 @@ pub fn zeroContent(storage: *Store, comptime ids: [:0]const u8) !void {
         return mysql_testing.exec(storage, "UPDATE content_chunk SET bytes=zeroblob(length(bytes)) WHERE content_id IN (" ++ ids ++ ")", .{});
     }
     return sqliteExec(storage.sqliteDatabase(), sql, .{});
+}
+
+pub fn deleteActionArguments(storage: *Store, action_id: u64) !void {
+    const content_id = try queryU64(storage, "SELECT t.arguments_content_id FROM model_output_item t " ++
+        "JOIN action_operation a ON a.parent_operation_id=t.operation_id AND a.call_ordinal=t.call_ordinal " ++
+        "WHERE a.action_id=?1", .{action_id});
+    try withoutForeignKeys(storage, "DELETE FROM content WHERE content_id=?1", .{content_id});
 }
 
 pub fn withoutForeignKeys(storage: *Store, comptime sql: [:0]const u8, args: anytype) !void {

@@ -210,7 +210,16 @@ pub const Answer = struct {
         accepted: content_value.Value,
         rejected: InputReference,
     };
+
+    pub fn acceptedReceipt(self: *const Answer) ?*const AcceptedReceipt {
+        return switch (self.result) {
+            .accepted => |*receipt| receipt,
+            .rejected, .conflict => null,
+        };
+    }
 };
+
+const AcceptedReceipt = @FieldType(@FieldType(Answer, "result"), "accepted");
 
 pub const InvocationDiagnostic = struct {
     type: Bounded(32),
@@ -221,7 +230,7 @@ pub const Error = error{ CanonicalStoreFailure, HostInvocationFailed, InvalidRes
 
 pub fn admitted(answer: Error!Answer) ?bool {
     const settled = answer catch return null;
-    return settled.result == .accepted;
+    return settled.acceptedReceipt() != null;
 }
 
 pub fn decode(comptime protocol: type, comptime command_reply: type, allocator: std.mem.Allocator, body: []const u8, status: u16, session: []const u8, target: Target, diagnostic: *?InvocationDiagnostic, resolved_session: *Bounded(max_session_bytes)) Error!Answer {
@@ -413,7 +422,7 @@ fn decide(comptime protocol: type, comptime kind: CommandKind, comptime accepted
         try matchInput(target.message, input.form, input.content.bytes, input.content.digest);
         break :input .{ .rejected = input };
     } else null;
-    const value: @FieldType(@FieldType(Answer, "result"), "accepted") = if (!accepted) undefined else switch (kind) {
+    const value: AcceptedReceipt = if (!accepted) undefined else switch (kind) {
         .configure => blk: {
             try require(partial, ".answer.revision");
             try require(partial, ".answer.created");

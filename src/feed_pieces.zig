@@ -19,7 +19,7 @@ pub const max_pieces = 1024;
 pub const max_marks = 2 * max_pieces;
 const row_marks = 16;
 pub const Mark = struct { at: u64, target: View.Collapsed };
-pub const omitted = "\n\x1b[2;8m┄ More content omitted\x1b[0m\n";
+pub const omitted = head_reset ++ "\n\x1b[2;8m┄ More content omitted\x1b[0m\n";
 
 pub const Drawn = struct {
     key: Key,
@@ -373,13 +373,80 @@ test "feed_pieces cuts a line too long for a row between characters, and stops a
     var pieces: Pieces(TestRow) = .{};
     const drawn: Drawn = .{ .key = .{ .position = 7 }, .fold = .closed, .colour = false, .width_method = .wcwidth, .tiles = false };
     var writer = Pieces(TestRow).Writer.begin(io, file, &pieces, drawn);
+    try writer.feed(Text.body_on);
     const wide: [2000]u8 = @bitCast(@as([1000][2]u8, @splat("é".*)));
     for (0..(max_pieces + 2) * hard_bytes / wide.len) |_| try writer.feed(&wide);
     try writer.finish(.{});
-    try std.testing.expectEqual(max_pieces, pieces.of(drawn).?);
+    try std.testing.expectEqual(1024, pieces.of(drawn).?);
     for (0..max_pieces - 1) |piece| {
         const part = pieces.span(@intCast(piece));
         try std.testing.expect(part.length <= hard_bytes and part.length % 2 == 0);
+    }
+    const last = pieces.span(max_pieces - 1);
+    try std.testing.expect(last.length <= feed_window.row_capacity);
+    var buffer: [feed_window.row_capacity]u8 = undefined;
+    const bytes = buffer[0..try file.readPositionalAll(io, &buffer, last.start)];
+    try std.testing.expectEqual(last.length, bytes.len);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(bytes));
+    var document: viewport.Sized(feed_window.row_capacity, true) = .{};
+    try document.append(bytes);
+    try document.prepare();
+    try std.testing.expect(std.mem.endsWith(u8, document.text(), "\n┄ More content omitted\n"));
+    try std.testing.expect(document.bodyAt(0));
+    const notice = std.mem.indexOf(u8, document.text(), "┄").?;
+    try std.testing.expectEqual(@as(?viewport.Said, null), document.saidAt(notice));
+    for (notice..document.length) |at| try std.testing.expect(!document.bodyAt(at));
+}
+
+test "feed_pieces keeps split UTF-8, styles, hyperlinks and quote boundaries intact across a forced break" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io, "pieces", .{ .read = true });
+    defer file.close(io);
+    const out = try tmp.dir.createFile(io, "row", .{ .read = true });
+    defer out.close(io);
+    var pieces: Pieces(TestRow) = .{};
+    const drawn: Drawn = .{ .key = .{ .position = 7 }, .fold = .closed, .colour = true, .width_method = .unicode, .tiles = false };
+    const fill: [hard_bytes]u8 = @splat('x');
+    const uri = "https://example.test/path";
+    const link = Text.link_open ++ uri ++ Text.link_end ++ "go" ++ Text.link_close;
+    const sample = "é💚\x1b[1m" ++ link ++ "\x1b[0m";
+    for (0..sample.len + 1) |split| {
+        var writer = Pieces(TestRow).Writer.begin(io, file, &pieces, drawn);
+        try writer.feed(Text.body_on);
+        try writer.feed(fill[0 .. hard_bytes - Text.body_on.len - split]);
+        for (sample) |byte| try writer.feed(&.{byte});
+        try writer.feed("tail" ++ Text.body_off ++ "outside");
+        try writer.finish(.{});
+        try std.testing.expectEqual(2, pieces.of(drawn).?);
+        var links: usize = 0;
+        var scalars: usize = 0;
+        for (0..2) |piece| {
+            const row = try pieces.copy(io, file, @intCast(piece), out, 0);
+            var buffer: [feed_window.row_capacity]u8 = undefined;
+            const bytes = buffer[0..try out.readPositionalAll(io, &buffer, 0)];
+            try std.testing.expectEqual(row.length, bytes.len);
+            try std.testing.expect(std.unicode.utf8ValidateSlice(bytes));
+            var document: viewport.Sized(feed_window.row_capacity, true) = .{};
+            try document.append(bytes);
+            try document.prepare();
+            const text = document.text();
+            scalars += std.mem.count(u8, text, "é") + std.mem.count(u8, text, "💚");
+            if (std.mem.indexOf(u8, text, "go")) |at| {
+                try std.testing.expectEqualStrings(uri, document.messageWebLinkAt(at).?);
+                try std.testing.expect(viewport.cellStyle(document.styles[at], true).bold);
+                links += 1;
+            }
+            if (piece == 1) {
+                const tail = std.mem.indexOf(u8, text, "tailoutside").?;
+                try std.testing.expect(document.bodyAt(tail));
+                try std.testing.expect(!document.bodyAt(tail + 4));
+                try std.testing.expect(document.messageWebLinkAt(tail) == null);
+            }
+        }
+        try std.testing.expectEqual(2, scalars);
+        try std.testing.expectEqual(1, links);
     }
 }
 

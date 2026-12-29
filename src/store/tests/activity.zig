@@ -183,7 +183,7 @@ test "Activity reads the same items when a Session's next position is far past i
                 try std.testing.expect(page.count > 0);
             }
             try store_testing.handDelete(&storage, "UPDATE session_state SET next_position=4294967296 WHERE session_ref=?1", .{session.slice()});
-            for ([_]u64{ 1 << 20, 1 << 31 }) |position| try store_testing.handDelete(&storage, "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,source_id,position) VALUES(?2,?1,'d8mv7p','approval',?2,?2)", .{ session.slice(), position });
+            for ([_]u64{ 1 << 20, 1 << 31 }) |position| try store_testing.handDelete(&storage, "INSERT INTO session_inbox(target_ref,source_ref,kind,source_id,position) VALUES(?1,'d8mv7p','approval',?2,?2)", .{ session.slice(), position });
             for (requests, before) |request, page| {
                 const after = try store_core.activityPageForTesting(&storage, request);
                 try std.testing.expectEqualDeep(page.items[0..page.count], after.items[0..after.count]);
@@ -1468,6 +1468,50 @@ test "an answer and a tool call upgraded from format 196 read from their output 
     }.run);
 }
 
+test "stop selections, forwarded rows and import numbers upgraded from format 197 keep answering" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try old_store.openAt(case, &storage, &tmp, std.testing.io, &.{ .format = 197, .sql = .neutral("INSERT INTO action_stop(stop_key,source_action_id,target_action_id) VALUES('a/2',2,1);" ++
+                "UPDATE action_operation SET attempt_ordinal=1,attempt_at=1793781720 WHERE action_id=1;" ++
+                "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,source_id,position) VALUES(9,'rhvzwc','brhkcj','approval',1,2),(3,'rhvzwc','brhkcj','approval',2,3),(4,'rhvzwc','d8mv7p','ending',1,4);" ++
+                "UPDATE session SET import_id=5,import_source_system='pi-durable',import_source_version='1',import_source_id='done',import_transcript_version=1,import_next_ordinal=0,import_sealed_at=1 WHERE session_ref='d8mv7p';" ++
+                "UPDATE session_state SET next_position=5 WHERE session_ref='rhvzwc';") });
+            defer storage.close() catch unreachable;
+            try std.testing.expectEqual(@as(u64, 5), try store_testing.queryU64(&storage, "SELECT import_id_mark FROM store_lane WHERE lane=0", .{}));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_stop WHERE source_action_id=2 AND target_action_id=1", .{}));
+            const stopped = try storage.actionSupersededByStop(.{ .session = "brhkcj".*, .turn_id = 2, .parent_operation_id = 2, .action_id = 1 });
+            try std.testing.expectEqualStrings("rui.core/action-stop", stopped.?.command_key.slice());
+            try std.testing.expectEqual(@as(u64, 3), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_inbox WHERE target_ref='rhvzwc' AND (position=2 AND source_id=1 AND kind='approval' OR position=3 AND source_id=2 AND kind='approval' OR position=4 AND source_id=1 AND kind='ending')", .{}));
+            var request: protocol.ActivityPage = .{ .kinds = .initOne(.approval_requested) };
+            try request.session.set("rhvzwc");
+            const forwarded = try store_core.activityPageForTesting(&storage, request);
+            try std.testing.expectEqual(@as(usize, 2), forwarded.count);
+            for (forwarded.items[0..2], [_]u64{ 1, 2 }, [_]u64{ 2, 3 }) |item, action, position| {
+                try std.testing.expectEqual(action, item.value.approval_requested.action);
+                try std.testing.expectEqual(position, item.position);
+            }
+        }
+    }.run);
+}
+
+test "a Store from format 197 opens and imports although its only import number is damaged" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try old_store.openAt(case, &storage, &tmp, std.testing.io, &.{ .format = 197, .sql = .neutral("UPDATE session SET import_id=-5 WHERE session_ref='d8mv7p';") });
+            defer storage.close() catch unreachable;
+            const session = try store_testing.configureTestSession(&storage, "import-after-damage");
+            const begun = (try storage.beginHistoryImport(session.slice(), .{ .system = "pi-durable", .version = "1.6.0", .id = "next" }, 1, .{})).begun;
+            try std.testing.expectEqual(@as(u64, 1), begun.import_id);
+        }
+    }.run);
+}
+
 fn callLines97() old_store.Start {
     return .{ .format = 97, .sql = .{ .per_engine = .{
         .sqlite = "INSERT INTO content(content_id,digest,byte_length,private,payload) VALUES(100,X'2d872b97bcf4ee4694ca276ffe13d096a379706db977b411cd9a8c0f1fa011c8',13,0,X'6d6573736167655f6167656e74'),(101,X'0d38ecfd3259949a32faa2b7729ae39148750e83cca4a0477d1499c5f439c5b5',15,0,X'726561645f7472616e736372697074'),(102,X'59bdea1dc6d57f7e3449c2e9e2d80fcc83236681969ac401ccec2e5adbb99c9e',10,0,X'66657463685f70616765'),(103,X'19def275b4f6517f179272b70ba3c7bc3fd56069c4f50b04c0b8811d1d9693dd',10,0,X'66696e645f746f6f6c73'),(104,X'504f3efb93f8334c0c667ca164d6be548cc14d583d8f04cd037eb5e8861310ab',6,0,X'63616c6c2d30'),(105,X'6eb3318760b251c70e4da6f829f65508c756e4932ac1fb77c884210f43d3274c',6,0,X'63616c6c2d31'),(106,X'9f183c02ba21bb6312bfb58c5372fc8784e96e4e3904abf11d80e7e05d0ab92b',6,0,X'63616c6c2d32'),(107,X'a65a971eb71791a3de3c80887dbbe37a100a8870d66ab594eab25acc90b2858a',6,0,X'63616c6c2d33'),(108,X'960fb5898e77f51790604f705eacbde5f1a1b90a7539515906d737b62085a751',6,0,X'63616c6c2d34'),(109,X'ae305eb6f9697fbb744602086e4ca27648b6e090cff0db9602922d9dfa20381e',6,0,X'63616c6c2d35');" ++
@@ -2367,6 +2411,18 @@ test "call and forwarded approval rows expose saved identity description and ori
                 const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
                 const mcp = std.mem.eql(u8, tool, "fetch_page");
                 const bash = std.mem.eql(u8, tool, "bash");
+                if (mcp) {
+                    const last_ordinal: u64 = @import("../../tool_name.zig").max_tools - 1;
+                    const frozen_mcp_member = " WHERE tool_set_id=(SELECT tool_set_id FROM model_call WHERE operation_id=?1) " ++
+                        "AND tool_record_id IN (SELECT tool_record_id FROM tool_record WHERE name=?2 AND owner='mcp')";
+                    try store_testing.exec(&storage, "UPDATE tool_set_member SET ordinal=?3" ++ frozen_mcp_member, .{ model.operation_id, tool, last_ordinal });
+                    try std.testing.expectEqual(last_ordinal, try store_testing.queryU64(&storage, "SELECT ordinal FROM tool_set_member" ++ frozen_mcp_member, .{ model.operation_id, tool }));
+                    var update: @TypeOf(configure) = .{};
+                    try update.key.set("inline-remove-mcp");
+                    update.session = child;
+                    update.configuration.tools = try .of(&.{"bash"});
+                    try std.testing.expect(try storage.configure(&update, .{}) == .accepted);
+                }
                 const arguments = if (mcp) "{ \"rui_call_description\": \"Fetch inline\", \"url\": \"https://example.test\" }" else if (bash) "{ \"description\": \"Print inline\", \"cmd\": \"printf inline\", \"timeout_ms\": null }" else "{ \"task\": \"child task\" }";
                 const encoded = try std.json.Stringify.valueAlloc(std.testing.allocator, arguments, .{});
                 defer std.testing.allocator.free(encoded);
@@ -2927,7 +2983,7 @@ test "grouped Activity checks a batch closed by a background Action at its origi
     }.run);
 }
 
-test "grouped Activity rejects a publication pointing to an earlier operation in the same Session" {
+test "Activity rejects a publication pointing to an earlier operation in the same Session" {
     try store_testing.forEachEngine(struct {
         fn run(engine: *store_testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
@@ -2937,24 +2993,33 @@ test "grouped Activity rejects a publication pointing to an earlier operation in
             defer storage.close() catch unreachable;
             const session = try configureTestSession(&storage, "owner-config");
             try submitTestMessage(&storage, &tmp, "owner-input", "input", session.slice(), "propose");
-            const calls = [_]TestingCall{
-                .{ .item_id = "one", .name = "unknown", .encoded_call_id = "one", .decoded_call_id = "one", .encoded_arguments = "", .decoded_arguments = "" },
-                .{ .item_id = "two", .name = "unknown", .encoded_call_id = "two", .decoded_call_id = "two", .encoded_arguments = "", .decoded_arguments = "" },
-                .{ .item_id = "three", .name = "unknown", .encoded_call_id = "three", .decoded_call_id = "three", .encoded_arguments = "", .decoded_arguments = "" },
-            };
+            const ids = [_][]const u8{ "one", "two", "three", "four", "five" };
+            var calls: [ids.len]TestingCall = undefined;
+            for (&calls, ids) |*call, id| call.* = .{ .item_id = id, .name = "unknown", .encoded_call_id = id, .decoded_call_id = id, .encoded_arguments = "", .decoded_arguments = "" };
+            const position = "SELECT session_position FROM conversation_entry WHERE entry_kind=7 AND source_operation_id=?1";
             const first = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
             try settleCallsForTesting(&storage, &tmp, first, "owner-a", calls[0..2]);
             const second = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-            try settleCallsForTesting(&storage, &tmp, second, "owner-b", calls[2..]);
-            const publication = try store_testing.queryU64(&storage, "SELECT max(session_position) FROM conversation_entry WHERE entry_kind=7", .{});
-            var request: protocol.ActivityPage = .{ .end = publication, .kinds = @import("../../activity_read.zig").conversation };
-            try request.session.set(session.slice());
+            try settleCallsForTesting(&storage, &tmp, second, "owner-b", calls[2..3]);
+            const third = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            try settleCallsForTesting(&storage, &tmp, third, "owner-c", calls[3..]);
+            const before = try store_testing.queryU64(&storage, position, .{first.operation_id});
+            const publication = try store_testing.queryU64(&storage, position, .{second.operation_id});
+            const after = try store_testing.queryU64(&storage, position, .{third.operation_id});
+            const conversation = @import("../../activity_read.zig").conversation;
+            const exact: protocol.ReadActivityContent = .{ .session = session, .position = publication, .ordinal = 1 };
             for ([_]bool{ false, true }) |damaged| {
-                if (damaged) try store_testing.exec(&storage, "UPDATE conversation_entry SET source_operation_id=?1 WHERE entry_kind=7 AND session_position=?2", .{ first.operation_id, publication });
-                for ([_]protocol.ActivityPage.View{ .grouped, .expanded }) |view| {
-                    request.view = view;
-                    for ([_]@FieldType(protocol.ActivityPage, "direction"){ .forward, .backward }) |direction| {
-                        request.direction = direction;
+                if (damaged) {
+                    try store_testing.exec(&storage, "UPDATE conversation_entry SET source_operation_id=?1 WHERE entry_kind=7 AND session_position=?2", .{ first.operation_id, publication });
+                    try std.testing.expectError(error.SessionDamaged, storage.openActivityContent(&exact));
+                    try std.testing.expectError(error.SessionDamaged, storage.activityTool(&exact));
+                } else {
+                    _ = try storage.openActivityContent(&exact);
+                    _ = try storage.activityTool(&exact);
+                }
+                for (std.enums.values(protocol.ActivityPage.View)) |view| {
+                    for (std.enums.values(activity_window.Window.Direction)) |direction| {
+                        var request: protocol.ActivityPage = .{ .session = session, .view = view, .direction = direction, .end = publication, .kinds = conversation };
                         for ([_]bool{ false, true }) |at_cursor| {
                             request.position = if (at_cursor) publication else 0;
                             request.ordinal = if (at_cursor) 1 else null;
@@ -2970,6 +3035,38 @@ test "grouped Activity rejects a publication pointing to an earlier operation in
                             }
                         }
                     }
+                }
+            }
+            for (std.enums.values(activity_window.Window.Direction)) |direction| {
+                var filtered: protocol.ActivityPage = .{ .session = session, .kinds = .initOne(.call), .direction = direction };
+                const calls_only = try store_core.activityPageForTesting(&storage, filtered);
+                try std.testing.expectEqual(calls.len, calls_only.count);
+                for (calls_only.items[0..calls_only.count]) |*item| try std.testing.expect(item.value == .call);
+                filtered.position = publication;
+                filtered.ordinal = 1;
+                try std.testing.expectError(error.SessionDamaged, store_core.activityPageForTesting(&storage, filtered));
+
+                const forward = direction == .forward;
+                const previous = if (forward) before else after;
+                const next = if (forward) after else before;
+                const first_ordinal: u64 = if (forward) 1 else 2;
+                const last_ordinal: u64 = if (forward) 2 else 1;
+                _ = try storage.openActivityContent(&.{ .session = session, .position = next, .ordinal = first_ordinal });
+                for (std.enums.values(protocol.ActivityPage.View)) |view| {
+                    var cursor: protocol.ActivityPage = .{ .session = session, .view = view, .direction = direction, .kinds = conversation, .limit = 1, .position = publication };
+                    const skipped = try store_core.activityPageForTesting(&storage, cursor);
+                    try std.testing.expectEqual(1, ActivityRow.count(&skipped));
+                    try std.testing.expectEqual(next, ActivityRow.at(&skipped, 0).boundary(direction).position);
+                    cursor.position = previous;
+                    cursor.ordinal = last_ordinal;
+                    try std.testing.expectError(error.SessionDamaged, store_core.activityPageForTesting(&storage, cursor));
+                    if (view == .grouped) continue;
+                    cursor.ordinal = first_ordinal;
+                    const limited = try store_core.activityPageForTesting(&storage, cursor);
+                    try std.testing.expect(limited.more);
+                    try std.testing.expectEqual(1, limited.count);
+                    try std.testing.expectEqual(previous, limited.items[0].position);
+                    try std.testing.expectEqual(last_ordinal, limited.items[0].ordinal);
                 }
             }
             try std.testing.expect(!storage.isFenced());

@@ -30,9 +30,9 @@ func (m *Machine) Match(parts []Part, bytes int) Evidence {
 
 func (m *Machine) owedPrompt(text string) (string, bool) {
 	for {
-		line, rest, more := strings.Cut(text, "\n")
-		if i, ok := m.owed[line]; ok {
-			if prompt := m.agents[i].prompt; strings.HasPrefix(text, strings.TrimRight(prompt, " \n")) {
+		key, rest, more := cutPromptLine(text)
+		if i, ok := m.owed[key]; ok {
+			if prompt := m.agents[i].prompt; strings.HasPrefix(text, trimPrompt(prompt)) {
 				return prompt, true
 			}
 		}
@@ -43,7 +43,18 @@ func (m *Machine) owedPrompt(text string) (string, bool) {
 	}
 }
 
-func firstLine(s string) string {
-	line, _, _ := strings.Cut(s, "\n")
-	return line
+type promptKey string
+
+func firstLine(text string) promptKey {
+	key, _, _ := cutPromptLine(text)
+	return key
+}
+
+func cutPromptLine(text string) (promptKey, string, bool) {
+	line, rest, more := strings.Cut(text, "\n")
+	return promptKey(trimPrompt(line)), rest, more
+}
+
+func trimPrompt(text string) string {
+	return strings.TrimRight(text, " \n")
 }

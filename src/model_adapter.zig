@@ -5723,6 +5723,7 @@ test "a loaded tools revision adds exactly the newly loaded tool without a cache
 }
 
 test "find_tools declares a found tool on the next request without losing the memo prefix" {
+    const runCoreAction = @import("server_execution.zig").testing_parts.runCoreAction;
     var setup: PreparationTestSetup = undefined;
     try setup.init();
     defer setup.close();
@@ -5747,11 +5748,8 @@ test "find_tools declares a found tool on the next request without losing the me
     try settleItemsForTesting(&setup, binding, "find-codec-call", &.{
         "{\"type\":\"function_call\",\"id\":\"find-item\",\"call_id\":\"find-call\",\"name\":\"find_tools\",\"arguments\":\"{\\\"words\\\":\\\"TRANSCRIPT\\\"}\"}",
     });
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    const find = (try setup.storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
-    const found = try @import("find_tools.zig").read(&setup.storage, arena.allocator(), &find);
-    try @import("find_tools.zig").settle(&setup.storage, &find, &found, null, arena.allocator(), .{});
+    const find = try runCoreAction(&setup.storage, session.slice());
+    try std.testing.expect(find.tool == .find_tools);
     admitted = (try setup.storage.admitNextModelAttempt(.{})).?;
     binding = try admitted.permit.consume();
     try std.testing.expectEqual(covered, try expectMemoRebuildEqual(&setup, binding, &memos, .{}));
@@ -5774,9 +5772,9 @@ test "find_tools declares a found tool on the next request without losing the me
     try settleItemsForTesting(&setup, binding, "find-codec-found", &.{
         "{\"type\":\"function_call\",\"id\":\"read-item\",\"call_id\":\"read-call\",\"name\":\"read_transcript\",\"arguments\":\"{}\"}",
     });
-    const read = (try setup.storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
+    const read = try runCoreAction(&setup.storage, session.slice());
     try std.testing.expect(read.tool == .read_transcript);
-    try @import("read_transcript.zig").run(&setup.storage, arena.allocator(), &read, .{});
+    try std.testing.expectEqual(1, try store.testing.sqlite_only.queryU64(&setup.storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND parent_operation_id=?2 AND resolution_code='succeeded'", .{ read.binding.action_id, binding.operation_id }));
 }
 
 test "read_transcript uses the frozen configured offer and returns one provider tool output" {
@@ -5810,20 +5808,21 @@ test "read_transcript uses the frozen configured offer and returns one provider 
     try settleItemsForTesting(&setup, binding, "read-transcript-call", &.{
         "{\"type\":\"function_call\",\"id\":\"read-item\",\"call_id\":\"read-call\",\"name\":\"read_transcript\",\"arguments\":\"{}\"}",
     });
-    const read = (try setup.storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = false })).?.action;
+    const read = try @import("server_execution.zig").testing_parts.runCoreAction(&setup.storage, session.slice());
     try std.testing.expect(read.tool == .read_transcript);
-    try @import("read_transcript.zig").run(&setup.storage, arena.allocator(), &read, .{});
     admitted = (try setup.storage.admitNextModelAttempt(.{})).?;
     binding = try admitted.permit.consume();
     const next = try prepareMemoForTesting(&setup, binding, null, .{});
     defer std.testing.allocator.free(next.bytes);
     const successor = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), next.bytes, .{});
     try std.testing.expectEqual(@as(usize, 0), successor.object.get("tools").?.array.items.len);
+    const heading = try std.fmt.allocPrint(arena.allocator(), "Session {s}, newest first", .{session.slice()});
     var outputs: usize = 0;
     for (requestHistory(successor)) |item| {
         const kind = item.object.get("type") orelse continue;
         if (!std.mem.eql(u8, kind.string, "function_call_output")) continue;
         try std.testing.expectEqualStrings("read-call", item.object.get("call_id").?.string);
+        try std.testing.expectStringStartsWith(item.object.get("output").?.string, heading);
         outputs += 1;
     }
     try std.testing.expectEqual(@as(usize, 1), outputs);
@@ -5853,34 +5852,30 @@ test "core reader failures retain exact bytes in provider continuation" {
     });
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
-    for (0..2) |_| {
-        const action = (try setup.storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = false })).?.action;
-        switch (action.tool) {
-            .read_transcript => try @import("read_transcript.zig").run(&setup.storage, arena.allocator(), &action, .{}),
-            .stop_action => try @import("stop_action_tool.zig").run(&setup.storage, arena.allocator(), &action, .{}),
-            else => return error.UnexpectedTool,
-        }
-    }
+    for (0..2) |_| _ = try @import("server_execution.zig").testing_parts.runCoreAction(&setup.storage, session.slice());
     admitted = (try setup.storage.admitNextModelAttempt(.{})).?;
     binding = try admitted.permit.consume();
     const next = try prepareMemoForTesting(&setup, binding, null, .{});
     defer std.testing.allocator.free(next.bytes);
     const request = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), next.bytes, .{});
-    var seen: usize = 0;
+    var transcript_seen = false;
+    var stop_seen = false;
     for (requestHistory(request)) |item| {
         const kind = item.object.get("type") orelse continue;
         if (!std.mem.eql(u8, kind.string, "function_call_output")) continue;
         const call_id = item.object.get("call_id").?.string;
-        const expected = if (std.mem.eql(u8, call_id, "transcript-call"))
-            "Rui could not read the transcript: offset is only accepted with full."
-        else if (std.mem.eql(u8, call_id, "stop-call"))
-            "Rui could not stop the Action: expected an object containing only action."
-        else
-            return error.UnexpectedCall;
-        try std.testing.expectEqualStrings(expected, item.object.get("output").?.string);
-        seen += 1;
+        const output = item.object.get("output").?.string;
+        if (std.mem.eql(u8, call_id, "transcript-call")) {
+            try std.testing.expect(!transcript_seen);
+            try std.testing.expectEqualStrings("Rui could not read the transcript: offset is only accepted with full.", output);
+            transcript_seen = true;
+        } else if (std.mem.eql(u8, call_id, "stop-call")) {
+            try std.testing.expect(!stop_seen);
+            try std.testing.expectEqualStrings("Rui could not stop the Action: expected an object containing only action.", output);
+            stop_seen = true;
+        } else return error.UnexpectedCall;
     }
-    try std.testing.expectEqual(@as(usize, 2), seen);
+    try std.testing.expect(transcript_seen and stop_seen);
 }
 
 test "successful reader pages and final stop preserve bytes in provider continuation" {
@@ -5935,16 +5930,12 @@ test "successful reader pages and final stop preserve bytes in provider continua
     try store.settleCallsForTesting(&setup.storage, &setup.tmp, second, "reader-pages-calls", &calls);
     var action_ids: [args.len]u64 = undefined;
     for (args, names, 0..) |arguments, name, index| {
-        const action = (try setup.storage.nextCoreWork(.fromFree(2, true))).?.action;
+        const action = try @import("server_execution.zig").testing_parts.runCoreAction(&setup.storage, session.slice());
+        try std.testing.expectEqualStrings(name, @tagName(action.tool));
         const actual_args = try arena.alloc(u8, @intCast(action.arguments.reference.length));
         try setup.storage.readCoreArguments(&action, actual_args);
         try std.testing.expectEqualStrings(arguments, actual_args);
         action_ids[index] = action.binding.action_id;
-        if (std.mem.eql(u8, name, "read_transcript")) {
-            try @import("read_transcript.zig").run(&setup.storage, arena, &action, .{});
-        } else {
-            try @import("stop_action_tool.zig").run(&setup.storage, arena, &action, .{});
-        }
     }
     var read: @import("action_read.zig").Read = undefined;
     try setup.storage.readAction(&.{ .session = session, .action_id = target }, &read);
@@ -5986,6 +5977,7 @@ test "successful reader pages and final stop preserve bytes in provider continua
 }
 
 test "late completion after stop preserves cancelled bytes in provider continuation" {
+    const runCoreAction = @import("server_execution.zig").testing_parts.runCoreAction;
     var setup: PreparationTestSetup = undefined;
     try setup.init();
     defer setup.close();
@@ -6013,14 +6005,12 @@ test "late completion after stop preserves cancelled bytes in provider continuat
     const quoted = try std.json.Stringify.valueAlloc(arena, args, .{});
     const calls = [_]store.TestingCall{.{ .item_id = "stop-item", .name = "stop_action", .encoded_call_id = "stop-call", .decoded_call_id = "stop-call", .encoded_arguments = quoted[1 .. quoted.len - 1], .decoded_arguments = args }};
     try store.settleCallsForTesting(&setup.storage, &setup.tmp, second, "stop-race-call", &calls);
-    const stop = (try setup.storage.nextCoreWork(.fromFree(2, true))).?.action;
+    const stop = try runCoreAction(&setup.storage, session.slice());
     try std.testing.expect(stop.tool == .stop_action);
-    try @import("stop_action_tool.zig").run(&setup.storage, arena, &stop, .{});
     try std.testing.expect((try setup.storage.actionSupersededByStop(effect)) != null);
     _ = try setup.storage.settleActionAttempt(effect, .succeeded, "late result", .{});
-    const resumed = (try setup.storage.nextCoreWork(.fromFree(2, true))).?.action;
+    const resumed = try runCoreAction(&setup.storage, session.slice());
     try std.testing.expectEqual(stop.binding.action_id, resumed.binding.action_id);
-    try @import("stop_action_tool.zig").run(&setup.storage, arena, &resumed, .{});
     var read: @import("action_read.zig").Read = undefined;
     try setup.storage.readAction(&.{ .session = session, .action_id = target }, &read);
     const final = read.status.resolved.resolution;
@@ -8014,9 +8004,8 @@ test "canonical ordered Action Resolution background final prefixes the same par
         try setup.submit("ordered-background-seed", "ordered-background-seed", session.slice(), "observe");
         const model = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
         try proposeOrderedActionsForTesting(&setup, model, &.{.{ .item_id = "background-shot", .call_id = "background-shot" }});
-        const selected = (try setup.storage.nextAction(.bash, .fromFree(2, true))).?;
-        const action = (try setup.storage.admitActionAttempt(selected, 30_000, .{})).?.permit.binding;
-        var promotion: @import("command_input.zig").ActionBackgroundCommand = .{ .session = session, .action_id = selected.action_id };
+        const action = (try setup.storage.admitNextActionAttempt(.fromFree(2, true), 30_000, .{})).?.permit.binding;
+        var promotion: @import("command_input.zig").ActionBackgroundCommand = .{ .session = session, .action_id = action.action_id };
         try promotion.key.set("ordered-promote");
         try std.testing.expect(setup.storage.backgroundAction(.{ .command = &promotion }, .{}) == .accepted);
         const continuation = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
@@ -8033,7 +8022,7 @@ test "canonical ordered Action Resolution background final prefixes the same par
         try std.testing.expectEqualStrings("user", final.object.get("role").?.string);
         const content = final.object.get("content").?.array.items;
         try std.testing.expectEqual(@as(usize, 3), content.len);
-        const prefix = try std.fmt.allocPrint(std.testing.allocator, "[Rui: background Action {d} reached its final Resolution. The result follows.]\n", .{selected.action_id});
+        const prefix = try std.fmt.allocPrint(std.testing.allocator, "[Rui: background Action {d} reached its final Resolution. The result follows.]\n", .{action.action_id});
         defer std.testing.allocator.free(prefix);
         try std.testing.expectEqualStrings(prefix, content[0].object.get("text").?.string);
         try expectOrderedPartsForTesting(content[1..], &parts);
@@ -8169,9 +8158,8 @@ test "old text request retries unchanged across later image message and final ac
         try proposeOrderedActionsForTesting(&setup, first, &.{ .{ .item_id = "legacy-item", .call_id = "legacy-call" }, .{ .item_id = "background-item", .call_id = "background-call" } });
         const legacy_action = (try setup.storage.admitNextActionAttempt(.{ .free_credit = .one, .mcp_open = true }, 300_000, .{})).?.permit.binding;
         try settleOrderedForTesting(&setup, legacy_action, &.{.{ .bytes = saved_mcp_json }});
-        const selected = (try setup.storage.nextAction(.bash, .fromFree(2, true))).?;
-        const background_binding = (try setup.storage.admitActionAttempt(selected, 30_000, .{})).?.permit.binding;
-        var promotion: @import("command_input.zig").ActionBackgroundCommand = .{ .session = session, .action_id = selected.action_id };
+        const background_binding = (try setup.storage.admitNextActionAttempt(.fromFree(2, true), 30_000, .{})).?.permit.binding;
+        var promotion: @import("command_input.zig").ActionBackgroundCommand = .{ .session = session, .action_id = background_binding.action_id };
         try promotion.key.set("replay-wire-promote");
         try std.testing.expect(setup.storage.backgroundAction(.{ .command = &promotion }, .{}) == .accepted);
         const original = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
@@ -8299,6 +8287,7 @@ test "search_sessions delivers a continuation and an exact transcript address fr
             }, .{});
         }
     };
+    const runCoreAction = @import("server_execution.zig").testing_parts.runCoreAction;
     var setup: PreparationTestSetup = undefined;
     try setup.init();
     defer setup.close();
@@ -8325,9 +8314,8 @@ test "search_sessions delivers a continuation and an exact transcript address fr
     });
     while (try setup.storage.catchUpCorpus()) {}
     for (0..3) |_| {
-        const action = (try setup.storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = false })).?.action;
+        const action = try runCoreAction(&setup.storage, caller.slice());
         try std.testing.expect(action.tool == .search_sessions);
-        try @import("search_sessions_tool.zig").run(&setup.storage, arena, &action, .{});
     }
     admitted = (try setup.storage.admitNextModelAttempt(.{})).?;
     const next = try admitted.permit.consume();
@@ -8352,14 +8340,7 @@ test "search_sessions delivers a continuation and an exact transcript address fr
         try Output.call(arena, "older", "search_sessions", .{ .cursor = page.get("next").?.string }),
         try Output.call(arena, "open", "read_transcript", .{ .id = hit.get("session").?.string, .full = full }),
     });
-    for (0..2) |_| {
-        const action = (try setup.storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = false })).?.action;
-        switch (action.tool) {
-            .search_sessions => try @import("search_sessions_tool.zig").run(&setup.storage, arena, &action, .{}),
-            .read_transcript => try @import("read_transcript.zig").run(&setup.storage, arena, &action, .{}),
-            else => return error.UnexpectedCall,
-        }
-    }
+    for (0..2) |_| _ = try runCoreAction(&setup.storage, caller.slice());
     admitted = (try setup.storage.admitNextModelAttempt(.{})).?;
     const last = try admitted.permit.consume();
     const final_memo = try prepareMemoForTesting(&setup, last, null, .{});

@@ -1,9 +1,10 @@
 from itertools import chain, combinations
 import unittest
 
+import build_files
 from ci_plan import plan
 from docs_only import ChangeKind
-from select_tests import CHECK_COVERS, FIXTURE_COVERS, UNIT_ROOTS, covers, normalize
+from select_tests import CHECK_COVERS, FIXTURE_COVERS, UNIT_ROOTS, covers, normalize, select
 
 
 def powerset(items):
@@ -65,10 +66,26 @@ class CoverageTest(unittest.TestCase):
             self.assertTrue(covers(target, {target}))
             self.assertFalse(covers(target, set()))
 
+    def test_promotion_keeps_selected_unit_roots_and_probes(self):
+        probe = "src/signal_stack_probe.zig"
+        selected = select([probe], "review", set(build_files.steps()))
+        promoted = plan(selected, event_name="workflow_dispatch", draft=False, promotion=True,
+                        change_kind=ChangeKind.NORMAL).outputs
+        inventory = build_files.unit_root_rows(include_probes=True)
+        for key in ("targets", "native_targets"):
+            with self.subTest(key=key):
+                before = {(gate, "all") for gate in selected[key]}
+                required = [row for row in inventory
+                            if not row.get("filtered_only") and before.intersection(row["owners"])]
+                self.assertIn(probe, [row["source"] for row in required])
+                runs = {(gate, "execution" if gate == "check-full" else "all") for gate in promoted[key]}
+                missing = [row["source"] for row in required if runs.isdisjoint(row["owners"])]
+                self.assertEqual(missing, [])
+
     def test_promotion_restores_mysql_after_normalization(self):
         selected = dict(targets=["check", "host-status-integration"],
                         native_targets=["check", "test-native"], native_required=True,
-                        mac_required=True, upgrade_required=False, server_targets=[],
+                        server_targets=[],
                         cache_execution_checks=False, typecheck_macos=False, linux_memory_checks=False,
                         manual_checks=[], retry=True, mysql_suites=["host-status-integration"], policy_skips=[])
         result = plan(selected, event_name="workflow_dispatch", draft=False, promotion=True,

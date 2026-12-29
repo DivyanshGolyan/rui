@@ -1888,6 +1888,14 @@ pub const CommandObservation = struct {
         return null;
     }
 
+    pub fn messageAdmissionState(self: *const CommandObservation) ?@FieldType(protocol.ActivityItem.Message, "state") {
+        if (self.status != .accepted or self.kind != .message) return null;
+        const state = self.state orelse return null;
+        if (state == .rejected) return null;
+        if (self.binding != null) return .applied;
+        return if (state == .cancelled) .excluded else .queued;
+    }
+
     pub fn forMessage(self: CommandObservation, address: *const MessageAddress) !CommandObservation {
         if (!self.key.eql(address.key.slice())) return error.RequestBindingMismatch;
         if (self.status == .absent) return error.RequestNotAdmitted;
@@ -4213,9 +4221,9 @@ test "keyed observation validates interruption binding for both saved outcomes" 
     }
 }
 
-test "keyed observation validates every operation shape and binding" {
-    const prefix = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"command_observation\",\"key\":\"k\",\"delta\":\"full\",\"since\":null,\"observation\":{\"target\":\"k7m2qx\",";
-    inline for (.{
+pub const testing_observations = if (@import("builtin").is_test) struct {
+    pub const prefix = testing_observation_prefix ++ "{\"target\":\"k7m2qx\",";
+    pub const cases = .{
         .{ "configure", ",\"revision\":\"31\",\"created\":true", "" },
         .{ "message", ",\"state\":\"queued\"" ++ testing_observation_input ++ testing_observation_queue ++ testing_observation_work, ",\"state\":\"rejected\"" },
         .{ "session_stop", ",\"selection\":{\"turn\":null,\"admission_cutoff\":\"0\"},\"completion\":{\"status\":\"completed\"}", "" },
@@ -4227,7 +4235,12 @@ test "keyed observation validates every operation shape and binding" {
         .{ "action_background", ",\"action_target\":{\"action\":\"29\"},\"action_selection\":{\"kind\":\"background\",\"position\":\"31\"}", ",\"action_target\":{\"action\":\"29\"}" },
         .{ "action_stop", ",\"action_target\":{\"action\":\"29\"},\"resolution_position\":null", ",\"action_target\":{\"action\":\"29\"}" },
         .{ "action_stop", ",\"action_target\":{\"action\":\"29\"},\"resolution_position\":\"31\"", ",\"action_target\":{\"action\":\"29\"}" },
-    }) |case| {
+    };
+} else void;
+
+test "keyed observation validates every operation shape and binding" {
+    const prefix = testing_observations.prefix;
+    inline for (testing_observations.cases) |case| {
         const accepted = prefix ++ "\"kind\":\"" ++ case[0] ++ "\",\"status\":\"accepted\"" ++ case[1] ++ "}}";
         const observed = try CommandObservation.parse(.{ .status = 200, .body = accepted }, "k");
         try std.testing.expectEqualStrings(case[0], @tagName(observed.kind.?));

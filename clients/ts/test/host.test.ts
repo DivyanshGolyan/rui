@@ -3,8 +3,8 @@ import { ChildProcess, execFileSync, spawn } from "node:child_process";
 import { channel } from "node:diagnostics_channel";
 import { once } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { createServer } from "node:http";
-import { createServer as createSocketServer, type Socket } from "node:net";
+import { ClientRequest, createServer } from "node:http";
+import { createServer as createSocketServer, Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -346,6 +346,91 @@ process.stdin.on("data", chunk => {
 	}
 });
 
+function startupFixture(t: TestContext, program: string, onLaunch?: (child: ChildProcess) => void) {
+	const dir = realpathSync(mkdtempSync(join(tmpdir(), "rui-start-")));
+	const executable = join(dir, "child.cjs");
+	writeFileSync(executable, `#!/usr/bin/env node\n${program}\n`, { mode: 0o700 });
+	const children = observeChildren(t, onLaunch);
+	t.after(() => {
+		for (const child of children) if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+		rmSync(dir, { recursive: true, force: true });
+	});
+	return { dir, executable, children };
+}
+
+const receiptInstance = "a".repeat(32);
+const receiptOnly = `process.stdin.resume(); process.stdout.write("ready instance=${receiptInstance} store=child\\n");`;
+
+test("connect reaps a child whose socket path loops after its receipt", { timeout: 10_000 }, async (t) => {
+	const { dir, executable, children } = startupFixture(t, receiptOnly);
+	symlinkSync("rui.sock", join(dir, "rui.sock"));
+	await assert.rejects(Rui.connect({ providers: {}, interface: { dir } }, { binary: executable }), { code: "ELOOP" });
+	assert.equal(children.length, 1);
+	assert.equal(children[0]?.signalCode, "SIGKILL");
+});
+
+test("connect waits for a missing socket and checks the child's instance when it appears", { timeout: 10_000 }, async (t) => {
+	const { dir, executable } = startupFixture(t, receiptOnly);
+	const path = join(dir, "rui.sock");
+	writeFileSync(path, "");
+	const server = createServer((_request, reply) => reply.end(JSON.stringify({ instance: receiptInstance, store: "fixture" })));
+	const connections = channel("net.client.socket");
+	function removeBeforeConnect(message: unknown) {
+		if (!message || typeof message !== "object" || !("socket" in message) || !(message.socket instanceof Socket)) return;
+		connections.unsubscribe(removeBeforeConnect);
+		rmSync(path);
+		message.socket.once("error", (error: NodeJS.ErrnoException) => {
+			if (error.code === "ENOENT") server.listen(path);
+		});
+	}
+	connections.subscribe(removeBeforeConnect);
+	let rui: Rui | undefined;
+	try {
+		rui = await Rui.connect({ providers: {}, interface: { dir } }, { binary: executable });
+		assert.equal(rui.hostInfo?.instance, receiptInstance);
+	} finally {
+		connections.unsubscribe(removeBeforeConnect);
+		await rui?.close();
+		server.close();
+	}
+});
+
+for (const outcome of ["exit", "refusal", "still running"] as const) {
+	test(`an incomplete settings write preserves the startup cause and erases its bytes (${outcome})`, { timeout: 10_000 }, async (t) => {
+		let writeError: Error | undefined;
+		const program = `
+const fs = require("node:fs");
+const path = require("node:path");
+const refusal = JSON.stringify({ rui_start_error: { code: "settings_invalid", message: "refused" } });
+const stdout = process.stdout;
+process.once("SIGUSR2", () => ${outcome === "refusal" ? "stdout.write(refusal, () => process.exit(3))" : "process.exit(4)"});
+require("node:net").createServer().listen(path.join(__dirname, "hold"), () => fs.closeSync(0));`;
+		const { dir, executable, children } = startupFixture(t, program, (child) => {
+			child.once("spawn", () => child.stdin?.once("error", (cause) => {
+				writeError = cause;
+				if (outcome !== "still running") child.kill("SIGUSR2");
+			}));
+		});
+		const writes = t.mock.method(Socket.prototype, "write");
+		const largerThanPipe = dir + "d".repeat(2 * 1024 * 1024);
+		const failure = await failureOf(Rui.connect({ providers: {}, store: { sqlite: { dir: largerThanPipe } } }, { binary: executable }));
+		const child = children[0];
+		assert.ok(child?.stdin);
+		assert.ok(writeError);
+		const bytes = writes.mock.calls.find((call) => call.this === child.stdin)?.arguments[0];
+		assert.ok(Buffer.isBuffer(bytes) && bytes.every((byte) => byte === 0));
+		if (outcome === "refusal") {
+			assert.ok(failure instanceof RuiStartError);
+			assert.equal(failure.code, "settings_invalid");
+		} else {
+			assert.ok(failure instanceof RuiUnavailableError);
+			assert.equal(failure.cause, writeError);
+		}
+		if (outcome === "still running") assert.equal(child.signalCode, "SIGKILL");
+		else assert.equal(child.exitCode, outcome === "refusal" ? 3 : 4);
+	});
+}
+
 test("without its child's readiness receipt connect never probes an existing socket", { timeout: 10_000 }, async () => {
 	const root = realpathSync(mkdtempSync(join(tmpdir(), "rui-ts-existing-interface-")));
 	const executable = join(root, "refuse.cjs");
@@ -371,11 +456,8 @@ test("without its child's readiness receipt connect never probes an existing soc
 	}
 });
 
-test("a child's receipt must match the socket's instance before adoption", { timeout: 10_000 }, async () => {
-	const root = realpathSync(mkdtempSync(join(tmpdir(), "rui-ts-instance-interface-")));
-	const executable = join(root, "receipt.cjs");
-	const instance = "a".repeat(32);
-	writeFileSync(executable, `#!/usr/bin/env node\nprocess.stdin.resume();\nprocess.stdout.write("ready instance=${instance} store=child\\n");\n`, { mode: 0o700 });
+test("a child's receipt must match the socket's instance before adoption", { timeout: 10_000 }, async (t) => {
+	const { dir: root, executable } = startupFixture(t, receiptOnly);
 	const seen: (string | string[] | undefined)[] = [];
 	const existing = createServer((request, reply) => {
 		seen.push(request.headers["x-rui-host-instance"]);
@@ -388,12 +470,11 @@ test("a child's receipt must match the socket's instance before adoption", { tim
 		await assert.rejects(async () => {
 			adopted = await connect(newStore(), { interface: { dir: root } }, { binary: executable });
 		}, (error: unknown) => error instanceof RuiUnavailableError && /readiness instance/.test(error.message));
-		assert.deepEqual(seen, [instance]);
+		assert.deepEqual(seen, [receiptInstance]);
 	} finally {
 		await adopted?.close();
 		existing.closeAllConnections();
 		await new Promise<void>((resolve, reject) => existing.close((error) => error ? reject(error) : resolve()));
-		rmSync(root, { recursive: true, force: true });
 	}
 });
 
@@ -610,29 +691,176 @@ for (const [code, restarting] of [["store_locked", true], ["settings_invalid", f
 	});
 }
 
-test("a replacement process error preserves the cause and still reports the child's exit", { timeout: 10_000 }, async (t) => {
+for (const source of ["process", "stdin"]) {
+	test(`a replacement ${source} error preserves the cause and still reports the child's exit`, { timeout: 10_000 }, async (t) => {
+		const children = observeChildren(t);
+		const { rui, receipt, close } = await openScripted([], [{ kind: "hold_ready" }]);
+		t.after(close);
+		assert.ok(rui.pid);
+		const first = once(rui, "exit");
+		process.kill(rui.pid, "SIGKILL");
+		await first;
+		const pending = failureOf(info(rui));
+		await receipt("ready", "held", t.signal);
+		const replacement = children[1];
+		assert.ok(replacement?.pid);
+		t.after(() => { if (replacement.exitCode === null && replacement.signalCode === null) replacement.kill("SIGKILL"); });
+		const exits: ExitEvent[] = [];
+		rui.on("exit", (event) => exits.push(event));
+		const cause = new Error("child process operation failed");
+		const emitter = source === "process" ? replacement : replacement.stdin;
+		assert.ok(emitter);
+		emitter.emit("error", cause);
+		const failure = await pending;
+		assert.ok(failure instanceof RuiUnavailableError);
+		assert.ok(failure.cause instanceof RuiUnavailableError);
+		assert.equal(failure.cause.cause, cause);
+		assert.equal(replacement.signalCode, "SIGKILL");
+		assert.deepEqual(exits, [{ code: null, signal: "SIGKILL", restarting: true }]);
+		const closing = rui.close();
+		assert.equal(rui.close(), closing);
+		await closing;
+		assert.equal(exits.length, 1);
+	});
+}
+
+async function droppedReplacementProbe(t: TestContext) {
 	const children = observeChildren(t);
-	const { rui, receipt, close } = await openScripted([], [{ kind: "hold_ready" }]);
+	const { rui, close } = await openScripted([], [{ kind: "drop_probe" }], [{ kind: "echo" }]);
 	t.after(close);
-	assert.ok(rui.pid);
+	t.mock.timers.enable({ apis: ["setTimeout"] });
 	const first = once(rui, "exit");
+	assert.ok(rui.pid);
 	process.kill(rui.pid, "SIGKILL");
 	await first;
-	const pending = failureOf(info(rui));
-	await receipt("ready", "held", t.signal);
+	const requests = channel("http.client.request.start");
+	const dropped = new Promise<Error>((resolve) => {
+		function observe(message: unknown) {
+			if (message && typeof message === "object" && "request" in message && message.request instanceof ClientRequest) {
+				requests.unsubscribe(observe);
+				message.request.once("error", resolve);
+			}
+		}
+		requests.subscribe(observe);
+		t.after(() => { requests.unsubscribe(observe); });
+	});
+	const waiting = failureOf(info(rui));
+	const exited = once(rui, "exit");
+	t.mock.timers.tick(500);
+	const cause = await dropped;
+	await turn();
 	const replacement = children[1];
 	assert.ok(replacement?.pid);
-	t.after(() => { if (replacement.exitCode === null && replacement.signalCode === null) replacement.kill("SIGKILL"); });
-	const exits: ExitEvent[] = [];
-	rui.on("exit", (event) => exits.push(event));
-	const cause = new Error("child process operation failed");
-	replacement.emit("error", cause);
-	const failure = await pending;
+	assert.equal(rui.pid, undefined);
+	return { rui, children, replacement, waiting, exited, cause };
+}
+
+test("a replacement that drops its probe can still report a final Store fence", { timeout: 10_000 }, async (t) => {
+	const { rui, replacement, waiting, exited } = await droppedReplacementProbe(t);
+	t.mock.timers.tick(14_999);
+	await turn();
+	replacement.kill("SIGUSR2");
+	const failure = await waiting;
+	assert.ok(failure instanceof RuiStoreFailedError);
+	assert.ok(failure.cause instanceof RuiStartError);
+	assert.equal(failure.cause.code, "store_fenced");
+	assert.deepEqual(await exited, [{ code: 1, signal: null, restarting: false }]);
+	assert.equal(await failureOf(info(rui)), failure);
+});
+
+test("a replacement that crashes during its probe fails waiting calls and the next Host serves later calls", { timeout: 10_000 }, async (t) => {
+	const { rui, children, replacement, waiting, exited, cause } = await droppedReplacementProbe(t);
+	replacement.kill("SIGTERM");
+	assert.deepEqual(await exited, [{ code: 9, signal: null, restarting: true }]);
+	const failure = await waiting;
 	assert.ok(failure instanceof RuiUnavailableError);
 	assert.ok(failure.cause instanceof RuiUnavailableError);
 	assert.equal(failure.cause.cause, cause);
+	const later = info(rui);
+	t.mock.timers.tick(1_000);
+	assert.equal(JSON.parse((await later).toString()).sentInstance, rui.hostInfo?.instance);
+	assert.equal(children.length, 3);
+	assert.ok(rui.pid);
+	assert.equal(rui.pid, children[2]?.pid);
+});
+
+test("a replacement still alive after a dropped probe is reaped at the shutdown deadline", { timeout: 10_000 }, async (t) => {
+	const { rui, replacement, waiting, exited, cause } = await droppedReplacementProbe(t);
+	t.mock.timers.tick(14_999);
+	await turn();
+	assert.equal(replacement.killed, false);
+	t.mock.timers.tick(1);
+	const failure = await waiting;
+	assert.ok(failure instanceof RuiUnavailableError);
+	assert.equal(failure.cause, cause);
 	assert.equal(replacement.signalCode, "SIGKILL");
-	assert.deepEqual(exits, [{ code: null, signal: "SIGKILL", restarting: true }]);
+	assert.deepEqual(await exited, [{ code: null, signal: "SIGKILL", restarting: false }]);
+	const later = await failureOf(info(rui));
+	assert.ok(later instanceof RuiUnavailableError);
+	assert.equal(later.cause, cause);
+});
+
+function observeSocketAttempts(t: TestContext) {
+	const connections = channel("net.client.socket");
+	const probe = t.mock.fn();
+	connections.subscribe(probe);
+	t.after(() => { connections.unsubscribe(probe); });
+	return probe;
+}
+
+async function holdReplacementWrite(t: TestContext) {
+	const children = observeChildren(t);
+	const { rui, receipt, close } = await openScripted([], [{ kind: "hold_ready" }]);
+	t.after(close);
+	const write = Socket.prototype.write;
+	let pending: { bytes: Buffer; complete: (error: Error) => void } | undefined;
+	t.mock.method(Socket.prototype, "write", function withholdCallback(this: Socket, ...args: Parameters<Socket["write"]>) {
+		if (this !== children[1]?.stdin || !Buffer.isBuffer(args[0])) return write.apply(this, args);
+		const complete = args.at(-1);
+		assert.ok(typeof complete === "function");
+		pending = { bytes: args[0], complete };
+		return write.call(this, pending.bytes);
+	});
+	assert.ok(rui.pid);
+	process.kill(rui.pid, "SIGKILL");
+	await receipt("ready", "held", t.signal);
+	const replacement = children[1];
+	assert.ok(replacement?.stdout);
+	assert.ok(pending);
+	assert.ok(pending.bytes.some((byte) => byte !== 0));
+	return { rui, replacement, stdout: replacement.stdout, ...pending };
+}
+
+test("a replacement receipt cannot outrun a failed settings callback", { timeout: 10_000 }, async (t) => {
+	const { rui, replacement, stdout, bytes, complete } = await holdReplacementWrite(t);
+	const probe = observeSocketAttempts(t);
+	const waiting = failureOf(info(rui));
+	const announced = once(stdout, "data");
+	replacement.kill("SIGUSR1");
+	await announced;
+	await turn();
+	const cause = new Error("settings write failed");
+	complete(cause);
+	const failure = await waiting;
+	assert.ok(failure instanceof RuiUnavailableError);
+	assert.ok(failure.cause instanceof RuiUnavailableError);
+	assert.equal(failure.cause.cause, cause);
+	assert.equal(probe.mock.callCount(), 0, "a receipt alone must not start a probe");
+	assert.equal(replacement.signalCode, "SIGKILL");
+	assert.ok(bytes.every((byte) => byte === 0));
+});
+
+test("closing at replacement exit erases a pending settings write before notification", { timeout: 10_000 }, async (t) => {
+	const { rui, replacement, stdout, bytes } = await holdReplacementWrite(t);
+	const drained = once(stdout, "close");
+	stdout.destroy();
+	await drained;
+	const notifications: boolean[] = [];
+	rui.on("exit", () => notifications.push(bytes.every((byte) => byte === 0)));
+	const closing = new Promise<void>((resolve) => replacement.once("exit", () => resolve(rui.close())));
+	replacement.kill("SIGTERM");
+	await closing;
+	assert.deepEqual(notifications, [true]);
 });
 
 test("close from a launch observer joins the replacement even before spawn returns", { timeout: 10_000 }, async (t) => {
@@ -640,6 +868,7 @@ test("close from a launch observer joins the replacement even before spawn retur
 	t.after(close);
 	const exits: ExitEvent[] = [];
 	rui.on("exit", (exit) => exits.push(exit));
+	const probe = observeSocketAttempts(t);
 	const closed = new Promise<void>((resolve) => {
 		observeChildren(t, (child) => {
 			t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL"); });
@@ -649,6 +878,7 @@ test("close from a launch observer joins the replacement even before spawn retur
 	assert.ok(rui.pid);
 	process.kill(rui.pid, "SIGKILL");
 	await closed;
+	assert.equal(probe.mock.callCount(), 0, "a closing client must not probe the replacement socket");
 	assert.deepEqual(exits, [
 		{ code: null, signal: "SIGKILL", restarting: true },
 		{ code: 0, signal: null, restarting: false },

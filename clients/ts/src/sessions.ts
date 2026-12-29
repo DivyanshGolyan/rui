@@ -517,15 +517,14 @@ const RELOAD_WAIT_MS = 60_000;
 
 export interface ToolReloadOutcome {
 	server: string;
-	/** The latest outcome of the asked list. */
+	/** The first result observed for this request, including a startup list after a Host restart. */
 	outcome: "listed" | "failed";
 	tools: number;
 	/** Number of listed tools omitted from the offered set. */
 	leftOut: number;
 }
 
-type ToolsAsk = Schemas["ToolsReloadReply"]["asked"][number];
-type ToolsStatusRow = Schemas["ToolsStatusReply"]["servers"][number];
+type ToolListing = Schemas["ToolsReloadReply"]["asked"][number] | ToolReloadOutcome;
 
 export async function reloadTools(link: Link, server?: string): Promise<ToolReloadOutcome[]> {
 	const reply = parse<Schemas["ToolsReloadReply"]>(
@@ -537,32 +536,46 @@ export async function reloadTools(link: Link, server?: string): Promise<ToolRelo
 		} satisfies Schemas["ToolsReloadRequest"])),
 	);
 	if (reply.asked.length === 0) return [];
-	const deadline = Date.now() + RELOAD_WAIT_MS;
-	for (;;) {
-		const status = await readToolsStatus(link);
-		const pending = status === undefined ? reply.asked : reply.asked.filter((ask) => !serverLanded(reply.instance, status, ask));
-		if (status !== undefined && pending.length === 0) {
-			return reply.asked.map((ask) => {
-				const row = statusRow(status, ask.server);
-				return { server: ask.server, outcome: toolOutcome(row), tools: Number(row.tools), leftOut: Number(row.left_out) };
-			});
+	const deadline = performance.now() + RELOAD_WAIT_MS;
+	const remainingMs = () => Math.ceil(deadline - performance.now());
+	let listings: ToolListing[] = reply.asked;
+	const timeout = () => {
+		const pending = listings.filter((listing) => "generation" in listing);
+		return new RuiWaitTimeoutError(`MCP tool lists still pending after 60 seconds: ${pending.map((ask) => ask.server).join(", ")}`);
+	};
+	const controller = new AbortController();
+	let timer: NodeJS.Timeout | undefined;
+	const abortAtDeadline = () => {
+		const delay = remainingMs();
+		if (delay > 0) timer = setTimeout(abortAtDeadline, delay);
+		else controller.abort(timeout());
+	};
+	abortAtDeadline();
+	try {
+		while (remainingMs() > 0) {
+			const status = await readToolsStatus(link, controller.signal);
+			if (remainingMs() <= 0) break;
+			if (status !== undefined) {
+				listings = listings.map((listing) => observeListing(listing, reply.instance, status));
+				if (listings.every((listing) => "outcome" in listing)) return listings;
+			}
+			const delay = Math.min(RELOAD_POLL_MS, remainingMs());
+			if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
 		}
-		const remaining = deadline - Date.now();
-		if (remaining <= 0) {
-			throw new RuiWaitTimeoutError(`MCP tool lists still pending after 60 seconds: ${pending.map((ask) => ask.server).join(", ")}`);
-		}
-		await new Promise((resolve) => setTimeout(resolve, Math.min(RELOAD_POLL_MS, remaining)));
+		throw timeout();
+	} finally {
+		clearTimeout(timer);
 	}
 }
 
-export async function readToolsStatus(link: Link): Promise<Schemas["ToolsStatusReply"] | undefined> {
+export async function readToolsStatus(link: Link, signal?: AbortSignal): Promise<Schemas["ToolsStatusReply"] | undefined> {
 	try {
 		return parse<Schemas["ToolsStatusReply"]>(
 			await link.exchange("/v1/tools-status", (store) => JSON.stringify({
 				version: WIRE_VERSION,
 				kind: "tools_status",
 				store,
-			} satisfies Schemas["ToolsStatusRequest"])),
+			} satisfies Schemas["ToolsStatusRequest"]), undefined, undefined, signal),
 		);
 	} catch (error) {
 		if (error instanceof RuiRequestError && error.type === "busy") return undefined;
@@ -570,23 +583,14 @@ export async function readToolsStatus(link: Link): Promise<Schemas["ToolsStatusR
 	}
 }
 
-function serverLanded(reloadInstance: string, status: Schemas["ToolsStatusReply"], ask: ToolsAsk): boolean {
-	const row = statusRow(status, ask.server);
-	const finished = BigInt(row.finished);
-	const landed = status.instance === reloadInstance ? finished >= BigInt(ask.generation) : finished >= 1n;
-	if (landed && row.last === "never") throw invalidToolsReply();
-	return landed;
-}
-
-function statusRow(status: Schemas["ToolsStatusReply"], name: string): ToolsStatusRow {
-	const row = status.servers.find((entry) => entry.server === name);
+function observeListing(listing: ToolListing, reloadInstance: string, status: Schemas["ToolsStatusReply"]): ToolListing {
+	if ("outcome" in listing) return listing;
+	const row = status.servers.find((entry) => entry.server === listing.server);
 	if (row === undefined) throw invalidToolsReply();
-	return row;
-}
-
-function toolOutcome(row: ToolsStatusRow): ToolReloadOutcome["outcome"] {
+	const generation = status.instance === reloadInstance ? BigInt(listing.generation) : 1n;
+	if (BigInt(row.finished) < generation) return listing;
 	if (row.last === "never") throw invalidToolsReply();
-	return row.last;
+	return { server: listing.server, outcome: row.last, tools: Number(row.tools), leftOut: Number(row.left_out) };
 }
 
 function invalidToolsReply(): RuiRequestError {

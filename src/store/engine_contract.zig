@@ -2934,7 +2934,7 @@ fn mcpTurn(case: *store_testing.Case, meter: *RoundMeter, replies: *store_testin
     try meter.stop(.readMcpExecutionInput);
     _ = replies.keep(&input);
     meter.start();
-    try storage.handActionToServer(binding, .{ .server = "docs", .task_id = "budget-task", .ttl_ms = null, .poll_interval_ms = 1000 }, .{});
+    _ = try storage.handActionToServer(binding, .{ .server = "docs", .task_id = "budget-task", .ttl_ms = null, .poll_interval_ms = 1000 }, .{});
     try meter.stop(.handActionToServer);
     var open: [1]@import("domain/action_task.zig").Open = undefined;
     meter.start();
@@ -2982,7 +2982,7 @@ fn mcpTurn(case: *store_testing.Case, meter: *RoundMeter, replies: *store_testin
         .step = .{ .import_id = step.import_id, .ordinal = 2 },
     });
     meter.start();
-    try std.testing.expectEqual(@import("domain/history_import.zig").SealAnswer.sealed, try replies.keep(storage.sealHistoryImport(begun.begun.import_id, 3, .{})));
+    try std.testing.expectEqual(@import("domain/history_import.zig").SealAnswer{ .sealed = .{ .landed = 3 } }, try replies.keep(storage.sealHistoryImport(begun.begun.import_id, 3, .{})));
     try meter.stop(.sealHistoryImport);
     _ = try replies.keep(storage.settleActionAttempt(binding, .succeeded, "done", .{}));
     try std.testing.expect((try replies.keep(storage.nextAction(.mcp, .{ .free_credit = .one, .mcp_open = true }))) == null);

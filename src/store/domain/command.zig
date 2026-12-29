@@ -190,7 +190,7 @@ const choice_read = rsql.Read(.{
 });
 
 const creation_receipt_read = rsql.Read(.{
-    .sql = "SELECT r.provider,r.model,r.reasoning_effort,r.workspace," ++
+    .sql = "SELECT r.provider,r.model,r.reasoning_effort,(SELECT workspace FROM session WHERE session_ref=?1) AS workspace," ++
         "coalesce(" ++ configuration_domain.receiptNamesSql("r.tool_set_id") ++ ",'') AS tools," ++
         "coalesce(" ++ configuration_domain.receiptNamesSql(tool_set.offeredSetSql("r")) ++ ",'') AS loaded_tools," ++
         "r.permission_mode,r.compaction_trigger,configured.member_count AS tools_count,loaded.member_count AS loaded_count," ++
@@ -415,10 +415,13 @@ const Supersession = struct {
                 const held = self.held orelse return;
                 if (held.stopped or held.turn_id.get() != action.turn_id) return;
                 const id = try content_domain.singleChunk(r, &self.content, text);
-                const evidence = @import("../../diagnostic.zig").Evidence{ .primary = .{ .cause = .{ .tool = .superseded }, .effect = .excluded } };
-                try action_domain.resolveAttempt(r, action, session, .cancelled, id, self.content.sized(), held.background, evidence);
-                try turn_domain.queueContinuation(r, action.turn_id, session);
-                try self.final.admit(r, &session, action.action_id, id, self.content.sized(), .{ .background = held.background, .stopped = false });
+                try action_domain.resolveAttempt(r, &self.final, action, session, .{
+                    .code = .cancelled,
+                    .content_id = id,
+                    .sized = self.content.sized(),
+                    .evidence = .{ .primary = .{ .cause = .{ .tool = .superseded }, .effect = .excluded } },
+                    .state = .{ .background = held.background, .stopped = false },
+                }, error.StaleActionAttemptBinding);
             },
         }
     }
@@ -604,6 +607,9 @@ pub const SubmitMessage = struct {
         const command = t.input.command;
         const message = t.reads();
         if (command.configuration != null) try t.creation.checkHost();
+        const importing = if (t.target) |target| target.importing else false;
+        const import = history_import_domain.Step.hold(t.input.import_step, command.key.slice(), importing, t.import_next.fits);
+        if (import == .unsaved) return t.done(t.rejectedReply(.session_importing, false));
         switch (try classify(message_admission.Rejection, &message.saved, .message, command.session.slice(), &message.digest)) {
             .fresh => {},
             .conflict => return t.done(.conflict),
@@ -635,16 +641,11 @@ pub const SubmitMessage = struct {
                 .model_allowed = try t.selection.allowed(t.input.served),
             };
         } else null;
-        const into: message_admission.Into, const importing = if (command.configuration) |*configuration| .{
-            .{ .creation = .{ .serves_provider = t.creation.servesProvider(t.input.served, configuration) } },
-            false,
-        } else .{
-            .{ .existing = .{ .target = target, .skill = skillRefusal(t.input.captured) } },
-            if (t.target) |found| found.importing else false,
-        };
-        const import = history_import_domain.Step.hold(t.input.import_step, command.key.slice(), importing, t.import_next.fits);
-        switch (message_admission.gate(.{ .session = session, .require_model = command.require_model, .import = import, .into = into })) {
-            .importing_unsaved => return t.done(t.rejectedReply(.session_importing, false)),
+        const into: message_admission.Into = if (command.configuration) |*configuration|
+            .{ .creation = .{ .serves_provider = t.creation.servesProvider(t.input.served, configuration) } }
+        else
+            .{ .existing = .{ .target = target, .skill = skillRefusal(t.input.captured) } };
+        switch (message_admission.gate(.{ .session = session, .require_model = command.require_model, .import_refused = import == .refused, .into = into })) {
             .refuse => |refusal| return t.refuse(r, refusal.code, refusal.diagnostic),
             .create => {
                 t.later = .{ .saved = undefined };
@@ -2068,6 +2069,9 @@ pub const Configure = struct {
         const command = t.input.command;
         const reads = t.reads;
         try reads.checkHost();
+        const importing = if (t.target) |target| target.importing else false;
+        const import = history_import_domain.Step.hold(t.input.import_step, command.key.slice(), importing, t.import_next.fits);
+        if (import == .unsaved) return t.done(.{ .rejected = .{ .replayed = false, .code = .session_importing } });
         const saved = &t.state.saved;
         configuration_domain.configureDigest(command, t.input.preset, saved, &t.state.digest);
         switch (try classify(configuration_admission.Rejection, saved, .configure, command.session.slice(), &t.state.digest)) {
@@ -2094,15 +2098,13 @@ pub const Configure = struct {
                 return .{ .round = .missing };
             },
         }
-        const importing = if (t.target) |target| target.importing else false;
         switch (configure_gate.of(.{
-            .import = history_import_domain.Step.hold(t.input.import_step, command.key.slice(), importing, t.import_next.fits),
+            .import_refused = import == .refused,
             .preset = if (t.input.preset) |decision| decision.rejection else null,
             .require_model = command.require_model,
             .serves_provider = reads.servesProvider(t.input.served, &command.configuration),
             .reload_skills = command.reload_skills,
         })) {
-            .importing_unsaved => return t.done(.{ .rejected = .{ .replayed = false, .code = .session_importing } }),
             .refuse => |code| return t.refuse(r, code, null),
             .reload => return t.startReload(r),
             .validate => {

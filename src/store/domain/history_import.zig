@@ -98,13 +98,12 @@ pub const BeginAnswer = union(enum) {
     refused: Refusal,
 };
 
-const ImportSession = struct { session: rsql.SessionHead, has_input: bool, next_import_id: rsql.Positive };
+const ImportSession = struct { session: rsql.SessionHead, has_input: bool };
 const session_facts = SessionFacts();
 fn SessionFacts() type {
     return rsql.Read(.{
         .sql = "SELECT " ++ rsql.session_head_columns ++ "," ++
-            "(EXISTS(SELECT 1 FROM admission a WHERE a.session_ref=s.session_ref) OR " ++ @import("session_obligation.zig").hasChildrenSql() ++ ") AS has_input," ++
-            "(SELECT COALESCE(MAX(import_id),0)+1 FROM session) AS next_import_id " ++
+            "(EXISTS(SELECT 1 FROM admission a WHERE a.session_ref=s.session_ref) OR " ++ @import("session_obligation.zig").hasChildrenSql() ++ ") AS has_input " ++
             "FROM session s LEFT JOIN session_state s_state ON s_state.session_ref=s.session_ref WHERE s.session_ref=?1",
         .Args = struct { session: []const u8 },
         .Row = ImportSession,
@@ -187,7 +186,7 @@ pub const Begin = struct {
         }
         if (t.session_bound != null) return .{ .done = .{ .refused = .session_holds_other_source } };
         if (found.has_input) return .{ .done = .{ .refused = .session_not_fresh } };
-        t.import_id = found.next_import_id.get();
+        t.import_id = try r.identity(.import_id);
         r.write(insert, .{ .import_id = t.import_id, .session = found.session, .system = input.source.system, .version = input.source.version, .id = input.source.id, .transcript_version = input.transcript_version });
         return .commit;
     }
@@ -198,10 +197,12 @@ pub const Begin = struct {
 };
 
 pub const SealAnswer = union(enum) {
-    sealed,
+    sealed: Count,
     import_not_found,
-    count_mismatch: struct { landed: u64 },
+    count_mismatch: Count,
     item_unfinished,
+
+    const Count = struct { landed: u64 };
 };
 
 const seal_facts = rsql.Read(.{
@@ -264,7 +265,7 @@ pub const Seal = struct {
         }
         const found = if (ran == null) t.input.facts else t.current orelse return .{ .done = .import_not_found };
         if (!std.mem.eql(u8, &found.session.ref, &t.input.facts.session.ref)) return error.CorruptStore;
-        if (found.sealed) return .{ .done = .sealed };
+        if (found.sealed) return .{ .done = t.committed() };
         if (found.next_ordinal != t.input.items) return .{ .done = .{ .count_mismatch = .{ .landed = found.next_ordinal } } };
         if (found.item_unfinished) return .{ .done = .item_unfinished };
         r.write(seal, .{ .import_id = t.input.import_id, .session = found.session, .items = t.input.items });
@@ -275,7 +276,8 @@ pub const Seal = struct {
         return .import_not_found;
     }
 
-    pub fn committed(_: *const Seal) SealAnswer {
-        return .sealed;
+    pub fn committed(t: *const Seal) SealAnswer {
+        const found = t.current orelse t.input.facts;
+        return .{ .sealed = .{ .landed = found.next_ordinal } };
     }
 };

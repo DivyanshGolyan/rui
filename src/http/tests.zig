@@ -330,8 +330,13 @@ fn wakesImmediately(armed: http.Client.Armed) !bool {
 }
 
 fn driveThroughIdleDeadline(harness: *Harness) !void {
+    for (harness.peer.connections.items) |connection| if (!connection.closed) try Peer.awaitSocketDelivery(connection.socket);
+    try harness.client.drive(&harness.receiver);
     const waiting = harness.client.armWait(std.math.maxInt(u32));
-    try std.testing.expect(!try wakesImmediately(waiting));
+    if (try wakesImmediately(waiting)) {
+        std.debug.print("idle deadline: the client was not waiting, it still had socket work\n", .{});
+        return error.ClientNotWaiting;
+    }
     const elapsed = @as(u64, waiting.timeout_ms) * ns_per_ms;
     try std.testing.expectEqual(std.time.ns_per_s, elapsed);
     TestClock.advance(elapsed);
@@ -886,26 +891,7 @@ test "an inactive stream ends and is reset" {
     stream.deinit();
 }
 
-const TestClock = struct {
-    var awake_ns: i96 = 0;
-    var vtable: std.Io.VTable = undefined;
-
-    fn start() std.Io {
-        awake_ns = std.Io.Clock.awake.now(std.testing.io).nanoseconds;
-        vtable = std.testing.io.vtable.*;
-        vtable.now = now;
-        return .{ .userdata = std.testing.io.userdata, .vtable = &vtable };
-    }
-
-    fn now(userdata: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
-        if (clock != .awake) return std.testing.io.vtable.now(userdata, clock);
-        return .{ .nanoseconds = awake_ns };
-    }
-
-    fn advance(ns: u64) void {
-        awake_ns += ns;
-    }
-};
+const TestClock = @import("testing/Clock.zig");
 
 fn firstConnectionClosed(peer: *Peer) !bool {
     try peer.pump();
@@ -2029,7 +2015,7 @@ const SettingsWait = struct {
     var peer: *Peer = undefined;
     var expire: bool = undefined;
 
-    fn release(client: *http.Client) http.DriveError!void {
+    fn release(client: *http.Client, _: u32) http.DriveError!void {
         if (!client.hasConnections() or http.test_access.engineOf(client).connections.usable()[0].state != .awaiting_settings) return;
         peer.pump() catch return error.PollFailed;
         if (expire) TestClock.advance(budget);
@@ -2066,6 +2052,25 @@ test "exchange: cancellation while waiting for SETTINGS prevents submission" {
 
 test "exchange: reaching the total deadline while waiting for SETTINGS prevents submission" {
     try SettingsWait.check(.deadline);
+}
+
+test "exchange: a partial response can wait only for the remaining budget rounded up" {
+    const Partial = http.testing.PartialResponse;
+    for (std.enums.values(Partial.Event)) |event| {
+        var partial: Partial = undefined;
+        try partial.start(event, 200);
+        defer partial.stop();
+        var response: [64]u8 = undefined;
+        var request = exchangeRequest(partial.peer.url(), &response);
+        request.total_timeout_ns = Partial.budget_ns;
+        request.cancelled = Partial.cancelled;
+        const outcome = http.exchange(partial.io, request);
+        try partial.expectWaitAfterHead(if (event == .shorten) 20 else null);
+        switch (event) {
+            .cancel => try std.testing.expectError(error.Interrupted, outcome),
+            .deadline, .shorten => try std.testing.expect((try outcome).timed_out.request_sent),
+        }
+    }
 }
 
 test "exchange: an exhausted budget prevents even the initial connection" {

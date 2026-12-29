@@ -306,14 +306,27 @@ pub fn message(self: *const Self) ?struct { text: []const u8, has_image: bool } 
     return .{ .text = self.input.message(ticket) catch unreachable, .has_image = (self.input.messageImages(ticket) catch unreachable).len != 0 };
 }
 
-pub fn holdAccepted(self: *Self, ticket: Input.Ticket, key: [36]u8, store: protocol.Bounded(protocol.max_store_bytes)) void {
-    std.debug.assert(self.core.accepted_loan == null);
-    if (self.core.queue.message == null) self.core.queue.message = .{ .key = key, .before_newest = null };
-    const tracked = &self.core.queue.message.?;
-    std.debug.assert(tracked.phase == .local and std.mem.eql(u8, &tracked.key, &key));
-    tracked.store = store;
-    self.core.accepted_loan = ticket;
-    self.retire();
+const TestReceipt = struct {
+    admission: u64 = 7,
+    store: protocol.Bounded(protocol.max_store_bytes) = .{},
+};
+
+pub fn prepareTestMessage(self: *Self, ticket: Input.Ticket, key: [36]u8, receipt: TestReceipt) !void {
+    try self.stepCore(.{ .begin = .{ .intent = .{ .message = ticket }, .before = null } });
+    try self.stepCore(.{ .reserved = key });
+    const text = try self.input.message(ticket);
+    self.reply = .{
+        .status = 200,
+        .context = .{ .kind = .message, .store = receipt.store },
+        .target = .{ .message = .{ .bytes = text.len, .digest = protocol.contentDigest(text) } },
+        .answer = .{ .replayed = false, .result = .{ .accepted = .{ .message = .{ .admission = receipt.admission } } } },
+    };
+    try self.stepCore(.launched);
+}
+
+pub fn acceptTestMessage(self: *Self, ticket: Input.Ticket, key: [36]u8, receipt: TestReceipt) !void {
+    try self.prepareTestMessage(ticket, key, receipt);
+    try std.testing.expect(self.joined({}) == .accepted);
 }
 
 pub const Verdict = submission_core.Verdict;
@@ -321,17 +334,11 @@ pub const Verdict = submission_core.Verdict;
 pub const Probe = submission_core.Probe;
 
 pub fn verdict(observed: protocol_reply.CommandObservation) Verdict {
-    if (observed.status != .accepted or observed.kind != .message) return .unverified;
-    return switch (observed.state orelse return .unverified) {
+    return switch (observed.messageAdmissionState() orelse return .unverified) {
         .queued => .queued,
-        .cancelled => if (observed.binding == null) .stopped else .taken,
-        .processing, .waiting_for_permission, .completed, .failed => .taken,
-        .rejected => .unverified,
+        .applied => .taken,
+        .excluded => .stopped,
     };
-}
-
-fn retire(self: *Self) void {
-    self.stepCore(.retire) catch unreachable;
 }
 
 pub fn close(self: *Self) void {
@@ -961,11 +968,8 @@ test "accepted native Message keeps its exact input loan until canonical inserti
     var input: Input = undefined;
     input.init();
     const ticket = input.submitText("same text\nsecond line");
-    var self: Self = .{ .io = std.testing.io, .store = "unused", .directory = "unused", .input = &input, .environment = .empty, .core = .{ .destination = .{ .existing = "k7m2qx" }, .intent = .{ .message = ticket }, .key = @splat('A'), .retain_message = true, .progress = .{ .state = .submitting } } };
-    self.core.queue = queue_lifecycle.step(.{}, .{ .begin = .{ .key = @splat('A'), .before = null } }).state;
-    self.reply = .{ .status = 200, .context = .{ .kind = .message }, .target = .{ .message = .{ .bytes = 21, .digest = protocol.contentDigest("same text\nsecond line") } }, .answer = .{ .replayed = false, .result = .{ .accepted = .{ .message = .{ .admission = 37 } } } } };
-    const end = self.joined({});
-    try std.testing.expect(end == .accepted);
+    var self: Self = .{ .io = std.testing.io, .store = "unused", .directory = "unused", .input = &input, .environment = .empty, .core = .{ .destination = .{ .existing = "k7m2qx" }, .retain_message = true } };
+    try self.acceptTestMessage(ticket, @splat('A'), .{ .admission = 37 });
     try std.testing.expect(self.core.intent == null and self.facts().view == null);
     try std.testing.expect(self.facts().message_settled);
     try std.testing.expectEqualStrings("same text\nsecond line", self.message().?.text);
@@ -1001,6 +1005,7 @@ test "SUI-163 the Host's answer for an accepted key settles its loan only throug
         .{ .state = .queued, .bound = false, .verdict = .queued },
         .{ .state = .processing, .bound = true, .verdict = .taken },
         .{ .state = .waiting_for_permission, .bound = true, .verdict = .taken },
+        .{ .state = .waiting_for_permission, .bound = false, .verdict = .queued },
         .{ .state = .completed, .bound = true, .verdict = .taken },
         .{ .state = .failed, .bound = true, .verdict = .taken },
         .{ .state = .cancelled, .bound = true, .verdict = .taken },
@@ -1026,9 +1031,8 @@ test "SUI-163 the Host's answer for an accepted key settles its loan only throug
         input.init();
         defer input.deinit();
         const ticket = input.submitText("original text");
-        var self: Self = .{ .io = std.testing.io, .store = "unused", .directory = "unused", .input = &input, .environment = .empty, .core = .{ .destination = .{ .existing = "k7m2qx" } } };
-        self.core.queue = queue_lifecycle.step(self.core.queue, .{ .begin = .{ .key = key, .before = null } }).state;
-        self.holdAccepted(ticket, key, try .from("/canonical-store"));
+        var self: Self = .{ .io = std.testing.io, .store = "unused", .directory = "unused", .input = &input, .environment = .empty, .core = .{ .destination = .{ .existing = "k7m2qx" }, .retain_message = true } };
+        try self.acceptTestMessage(ticket, key, .{ .store = try .from("/canonical-store") });
         _ = input.append("next draft");
         defer _ = self.send(.dispose) catch unreachable;
         const probe = self.facts().queue.openingProbe().?;
@@ -1044,8 +1048,8 @@ test "SUI-163 the Host's answer for an accepted key settles its loan only throug
     var input: Input = undefined;
     input.init();
     defer input.deinit();
-    var self: Self = .{ .io = std.testing.io, .store = "unused", .directory = "unused", .input = &input, .environment = .empty, .core = .{ .destination = .{ .existing = "k7m2qx" } } };
-    self.holdAccepted(input.submitText("no receipt Store"), key, .{});
+    var self: Self = .{ .io = std.testing.io, .store = "unused", .directory = "unused", .input = &input, .environment = .empty, .core = .{ .destination = .{ .existing = "k7m2qx" }, .retain_message = true } };
+    try self.acceptTestMessage(input.submitText("no receipt Store"), key, .{});
     defer _ = self.send(.dispose) catch unreachable;
     try std.testing.expect(self.facts().queue.openingProbe() == null);
 }

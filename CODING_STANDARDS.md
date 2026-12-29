@@ -54,6 +54,9 @@ Review parity and failure paths as well as the diff.
 - **Consumers.** When the change alters a shared value (a label, status text, column, step list, exit convention or file list), search for the old form. A test or fixture that restates it reads it from its owner instead; a consumer that cannot (a skill, helper script or document) changes in the same change.
 - **Runnable instructions.** A command in a skill, doc or script runs as written on the platforms it names: required inputs are supplied, nothing depends on one machine's paths or permissions, and a step that needs a person (such as a hardware check at the Mac) says so.
 - **Tests.** A change to production logic gets one owner test per promise at the lowest level that observes it, and the replaced legacy tests deleted. A new test that names no invariant, checks internals, waits on time or replays one bug is a finding.
+  Drive the production code that makes the decision under test. A fixture that makes that decision itself is a finding.
+  For example, a test of Host recovery can supply a failed provider reply and advance the clock, but it must not choose the retry or settle the attempt itself.
+  Keep expected results independent. A reference implementation can predict the outcome, but cannot stand in for the code under test.
 - **Design.** Check the change against the approved design, not only the issue derived from it.
   An edit to a contract document that makes it match the change's own code is a finding, and so is a "by design" that cites text the same change added.
 

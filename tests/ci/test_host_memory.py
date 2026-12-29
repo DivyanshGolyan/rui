@@ -16,7 +16,7 @@ import host_memory
 import loop_cost
 from host_memory import (COMPARABLE, FIXTURE_DESCRIPTORS, GATE_AGENTS, MIXED_BUDGET,
                          MIN_RAMP_RUNS, MIXED_ROW, PER_AGENT_BUDGET, RAMP_FROM, RAMP_RUNS, RAMP_TO, RUNS, Ramp, Readings,
-                         SCENARIOS, WAITING_BUDGET, mcp_listing, raise_descriptor_limit, ramp_runs, reason, restored_process_state, summary,
+                         SCENARIOS, WAITING_BUDGET, mcp_listing, raise_descriptor_limit, ramp_runs, reason, summary,
                          verdict)
 
 MACHINE = {"image": "ubuntu24 20261101.1", "cpu": "Example CPU @ 2.10GHz", "kernel": "6.8.0", "glibc": "glibc 2.39"}
@@ -167,7 +167,7 @@ class MixedVerdictTest(unittest.TestCase):
                 (root / "host.stderr").mkdir()
                 with subprocess.Popen([sys.executable, "-c", "pass"], stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
                     with self.assertRaisesRegex(RuntimeError, "preparation failed") as failure:
-                        with loop_cost.serving_host(child, root):
+                        with loop_cost.serving_host(lambda: (child, {}), root):
                             raise RuntimeError("load generator failed: preparation failed " + "x" * size)
                 detail = reason(failure.exception)
                 self.assertLessEqual(len(detail), 300)
@@ -335,19 +335,6 @@ class CleanRampTest(unittest.TestCase):
         for name, soft, hard, refuse, returned, calls in raise_cases:
             with self.subTest(case=name):
                 self.assertEqual(raise_once(soft, hard, refuse), (returned, calls))
-
-
-class RestoredProcessStateTest(unittest.TestCase):
-    def test_ci_96_argv_and_cpus_return_after_a_failed_run(self):
-        argv, affinity = list(sys.argv), os.sched_getaffinity(0)
-        target = {min(affinity)}
-        with self.assertRaises(RuntimeError):
-            with restored_process_state():
-                sys.argv = ["loop_cost", "measured"]
-                os.sched_setaffinity(0, target)
-                raise RuntimeError("measure failed")
-        self.assertEqual(sys.argv, argv)
-        self.assertEqual(os.sched_getaffinity(0), affinity)
 
 
 class MemoryTableTest(unittest.TestCase):

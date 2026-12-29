@@ -7,8 +7,8 @@ import tempfile
 import textwrap
 import unittest
 
-from release_numbers import (BASELINE, STEPS, STEPS_OWNER, check_clause_lint, check_clause_message, exact_stack_base,
-                             format_source,
+from release_numbers import (BASELINE, STEPS, STEPS_OWNER, check_clause_lint, check_clause_message,
+                             edited_shipped_steps, exact_stack_base, format_source,
                              main_base, migration_steps, stack_bases, quoted_check_needles, released_tag, schema_version,
                              touches_mysql_migration)
 
@@ -38,11 +38,6 @@ def baseline_changed_without_bump(candidate_version, reference_version, candidat
 
 def non_literal_steps(steps):
     return sorted(start for start, text in steps.items() if not LITERAL_STEP.fullmatch(STRING.sub('"', text)))
-
-
-def edited_shipped_steps(candidate, shipped, released):
-    return sorted(start for start in set(candidate) | set(shipped)
-                  if start < released and candidate.get(start) != shipped.get(start))
 
 
 def locked_main_steps(edited, released):

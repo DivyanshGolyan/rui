@@ -590,43 +590,30 @@ test "queued Bash looks up Actions from the supplied keys even before ANALYZE" {
     try std.testing.expect(keyed);
 }
 
-test "Bash admission entry points agree on readiness" {
+test "foreground Bash admission requires approval and an open Turn without a stop, resolution or prior attempt" {
     const Case = enum { ready, unauthorized, resolved, attempted, closed, stopped };
     for (std.enums.values(Case)) |case| {
-        var results: [2]bool = undefined;
-        for (&results, 0..) |*result, entry| {
-            var tmp = std.testing.tmpDir(.{});
-            defer tmp.cleanup();
-            var storage: Store = undefined;
-            try testingStoreToolSet(&storage, &tmp, std.testing.io, &mcp_tool_set);
-            defer storage.close() catch unreachable;
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            var configuration = try completeConfiguration("bash-matrix", "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
-            configuration.configuration.tools = try .of(&.{"bash"});
-            configuration.configuration.permission_mode.state = .value;
-            try configuration.configuration.permission_mode.value.set("bypass");
-            const configured = try storage.configure(&configuration, .{});
-            try std.testing.expect(configured == .accepted);
-            const session = configured.accepted.session;
-            try submitTestMessage(&storage, &tmp, "bash-matrix-input", "bash-matrix-input", session.slice(), "propose");
-            const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-            try settleCallsForTesting(&storage, &tmp, model, "bash-matrix-calls", &.{.{ .item_id = "one", .name = "bash", .encoded_call_id = "one", .decoded_call_id = "one", .encoded_arguments = "{\\\"description\\\":\\\"Run\\\",\\\"cmd\\\":\\\"true\\\"}", .decoded_arguments = "{\"description\":\"Run\",\"cmd\":\"true\"}" }});
-            const id = try store_testing.sqlite_only.queryU64(&storage, "SELECT action_id FROM action_operation", .{});
-            switch (case) {
-                .ready => {},
-                .unauthorized => try store_testing.sqlite_only.exec(&storage, "UPDATE action_operation SET authorized=0,decided_at=NULL", .{}),
-                .resolved => try store_testing.sqlite_only.exec(&storage, "UPDATE action_operation SET resolution_code='failed',resolution_content_id=(SELECT min(content_id) FROM content),acceptance_position=1,resolved_at=1", .{}),
-                .attempted => try store_testing.sqlite_only.exec(&storage, "UPDATE action_operation SET attempt_ordinal=1,attempt_at=1,attempt_timeout_ms=1", .{}),
-                .closed => try store_testing.sqlite_only.exec(&storage, "UPDATE turn SET outcome_code='cancelled',outcome_at=1", .{}),
-                .stopped => try store_testing.sqlite_only.exec(&storage, "INSERT INTO command(command_key,kind,target,input_digest,accepted,code,revision,created,command_seq,session_ref,selected_turn_id,admission_cutoff,action_cutoff,stop_position,stopped_at,parent_caused) SELECT 'bash-matrix-'||turn_id,3,session_ref,zeroblob(32),1,'',0,0,1000000+turn_id,session_ref,turn_id,0,0,NULL,1,0 FROM turn", .{}),
-            }
-            result.* = if (entry == 0)
-                (try storage.admitNextActionAttempt(.{ .free_credit = .one, .mcp_open = true }, 300_000, .{})) != null
-            else
-                (try storage.admitActionAttempt(.{ .session = model.session, .action_id = id, .runner = .bash }, 300_000, .{})) != null;
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var storage: Store = undefined;
+        try testingStoreToolSet(&storage, &tmp, std.testing.io, &mcp_tool_set);
+        defer storage.close() catch unreachable;
+        const session = try tests.configureTestSessionWithMode(&storage, "bash-matrix", "bypass");
+        const id = try tests.proposeBash(&storage, &tmp, session.slice(), "{\"description\":\"Run\",\"cmd\":\"true\"}");
+        switch (case) {
+            .ready => {},
+            .unauthorized => try store_testing.sqlite_only.exec(&storage, "UPDATE action_operation SET authorized=0,decided_at=NULL", .{}),
+            .resolved => try store_testing.sqlite_only.exec(&storage, "UPDATE action_operation SET resolution_code='failed',resolution_content_id=(SELECT min(content_id) FROM content),acceptance_position=1,resolved_at=1", .{}),
+            .attempted => try store_testing.sqlite_only.exec(&storage, "UPDATE action_operation SET attempt_ordinal=1,attempt_at=1,attempt_timeout_ms=1", .{}),
+            .closed => try store_testing.sqlite_only.exec(&storage, "UPDATE turn SET outcome_code='cancelled',outcome_at=1", .{}),
+            .stopped => try store_testing.sqlite_only.exec(&storage, "INSERT INTO command(command_key,kind,target,input_digest,accepted,code,revision,created,command_seq,session_ref,selected_turn_id,admission_cutoff,action_cutoff,stop_position,stopped_at,parent_caused) SELECT 'bash-matrix-'||turn_id,3,session_ref,zeroblob(32),1,'',0,0,1000000+turn_id,session_ref,turn_id,0,0,NULL,1,0 FROM turn", .{}),
         }
-        try std.testing.expectEqual(case == .ready, results[0]);
-        try std.testing.expectEqual(results[0], results[1]);
+        var input: ActionExecutionInput = undefined;
+        const admitted = try storage.admitNextBash(.fromFree(1, true), 300_000, .{}, &input);
+        try std.testing.expectEqual(case == .ready, admitted != null);
+        if (admitted) |attempt| try std.testing.expectEqual(id, attempt.permit.binding.action_id);
+        const ordinal = try store_testing.queryU64(&storage, "SELECT attempt_ordinal FROM action_operation WHERE action_id=?1", .{id});
+        try std.testing.expectEqual(@as(u64, @intFromBool(case == .ready or case == .attempted)), ordinal);
     }
 }
 

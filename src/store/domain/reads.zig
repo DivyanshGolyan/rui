@@ -263,7 +263,7 @@ fn activitySources(comptime range: ActivityRange, comptime kinds: []const u8, co
         "SELECT position,ordinal,kind,id FROM setting_changes" ++
             " UNION ALL SELECT session_position,0,CASE WHEN attempt_ordinal>0 THEN 14 END,operation_id FROM model_output_item @index(model_output_kind_history) " ++
             "WHERE session_ref=?1 AND item_kind=4 AND " ++ on(14) ++ " AND " ++ range("session_position", "0") ++
-            " UNION ALL SELECT position,0,CASE kind WHEN 'approval' THEN 12 ELSE 6 END,source_id FROM session_inbox @index(session_inbox_feed) " ++
+            " UNION ALL SELECT position,0,CASE kind WHEN 'approval' THEN 12 ELSE 6 END,source_id FROM session_inbox @mysql_primary(target_ref) " ++
             "WHERE target_ref=?1 AND (kind='approval' AND " ++ on(12) ++ " OR kind='ending' AND " ++ on(6) ++ ") AND " ++ range("position", "0") ++
             " UNION ALL SELECT admission_position,0,15,operation_id FROM model_call @index(model_call_admission) " ++
             "WHERE session_ref=?1 AND resolution_code IS NOT NULL AND " ++ on(15) ++ " AND " ++ range("admission_position", "0") ++ order,
@@ -372,6 +372,8 @@ const publication_source = "FROM conversation_entry e @index(conversation_entry_
     "LEFT JOIN action_operation b @index(action_operation_background) ON b.session_ref=e.session_ref AND b.background_position=e.session_position " ++
     "WHERE e.session_ref=?1 AND e.entry_kind=7 AND e.session_position ";
 
+const publication_time = "coalesce(b.background_at,a.resolved_at,op.resolved_at) ";
+
 const published_calls = "(SELECT CASE WHEN coalesce(b.parent_operation_id,a.parent_operation_id)=op.operation_id " ++
     "OR c.acceptance_position=e.session_position THEN c.call_ordinal+1 END FROM model_output_item c WHERE c.operation_id=op.operation_id " ++
     "AND c.call_ordinal IS NOT NULL ORDER BY c.operation_id DESC,c.call_ordinal DESC LIMIT 1)";
@@ -414,8 +416,7 @@ fn Publications(comptime forward: bool) type {
             "UNION ALL SELECT e.session_position,0,CASE WHEN item.message_content_id IS NOT NULL THEN 0 END,NULL FROM conversation_entry e @index(conversation_entry_activity_assistant) " ++
             "LEFT JOIN model_output_item item ON item.operation_id=e.source_operation_id AND item.item_ordinal=e.source_item_ordinal " ++
             "WHERE e.session_ref=?1 AND e.entry_kind=3 AND e.session_position BETWEEN ?2 AND ?3 " ++
-            "UNION ALL SELECT e.session_position,1," ++ published_calls ++ "," ++
-            "coalesce(b.background_at,a.resolved_at,op.resolved_at) " ++ publication_source ++ "BETWEEN ?2 AND ?3 " ++
+            "UNION ALL SELECT e.session_position,1," ++ published_calls ++ "," ++ publication_time ++ publication_source ++ "BETWEEN ?2 AND ?3 " ++
             "UNION ALL SELECT i.session_position,0,CASE WHEN i.hosted_action IS NOT NULL THEN 1 END,op.resolved_at FROM model_output_item i @index(model_output_kind_history) LEFT JOIN model_call op ON op.operation_id=i.operation_id " ++
             "WHERE i.session_ref=?1 AND i.item_kind=5 AND i.session_position BETWEEN ?2 AND ?3 " ++
             "), events(position,ordinal,steps,at) AS (SELECT admission_position,0,CASE WHEN source_kind IN (" ++ feedSources(false, true) ++ ") THEN 1 ELSE 0 END,admitted_at FROM admission @index(admission_activity) " ++
@@ -426,7 +427,7 @@ fn Publications(comptime forward: bool) type {
             "UNION ALL SELECT position,ordinal,steps,at,NULL,NULL,NULL,NULL FROM events " ++
             "UNION ALL SELECT change_position,0,0,NULL,NULL,NULL,NULL,NULL FROM session_revision @index(session_revision_change) WHERE session_ref=?1 AND " ++ change ++ " AND change_position BETWEEN ?2 AND ?3 " ++
             "UNION ALL SELECT f.position,0,0,NULL,f.source_ref,CASE WHEN f.frame_content_id IS NOT NULL THEN f.source_id END," ++ forwarded_frame ++
-            "FROM session_inbox f @index(session_inbox_feed) " ++ content_domain.Field.join("c", "f.frame_content_id") ++
+            "FROM session_inbox f @mysql_primary(target_ref) " ++ content_domain.Field.join("c", "f.frame_content_id") ++
             "LEFT JOIN turn t ON f.frame_content_id IS NULL AND t.turn_id=f.source_id AND t.session_ref=f.source_ref " ++
             "WHERE f.target_ref=?1 AND f.kind='ending' AND f.position BETWEEN ?2 AND ?3 AND (t.outcome_code IS NULL OR t." ++ ended ++ ")" ++ (if (forward) " ORDER BY 1,2" else " ORDER BY 1 DESC,2 DESC"),
         .Args = PublicationArgs,
@@ -456,7 +457,7 @@ fn Occupied(comptime forward: bool) type {
             Nearest.of("turn @index(turn_outcome_position)", "session_ref", "outcome_position", "session_ref=?1") ++ " AS ended," ++
             Nearest.of("command @index(command_stop_position)", "session_ref", "stop_position", "session_ref=?1") ++ " AS stopped," ++
             Nearest.of("session_revision @index(session_revision_change)", "session_ref", "change_position", "session_ref=?1") ++ " AS changed," ++
-            Nearest.of("session_inbox @index(session_inbox_feed)", "target_ref", "position", "target_ref=?1") ++ " AS forwarded",
+            Nearest.of("session_inbox @mysql_primary(target_ref)", "target_ref", "position", "target_ref=?1") ++ " AS forwarded",
         .Args = PublicationArgs,
         .Row = struct { typed: ?u64, answered: ?u64, called: ?u64, hosted: ?u64, admitted: ?u64, ended: ?u64, stopped: ?u64, changed: ?u64, forwarded: ?u64 },
         .cardinality = .optional,
@@ -705,10 +706,6 @@ fn resolutionActionSql(comptime call: []const u8, comptime action: []const u8) [
     return "CASE WHEN " ++ call ++ ".rejection_content_id IS NULL AND " ++ action ++ ".background_content_id IS NULL THEN " ++ action ++ ".action_id END";
 }
 
-fn timeSql(comptime action: []const u8, comptime operation: []const u8) []const u8 {
-    return "coalesce(" ++ action ++ ".background_at," ++ action ++ ".resolved_at," ++ operation ++ ".resolved_at)";
-}
-
 fn codeSql(comptime call: []const u8, comptime action: []const u8) []const u8 {
     return "coalesce(" ++ call ++ ".rejection_code,CASE WHEN " ++ action ++ ".background_position IS NOT NULL THEN 'background' ELSE " ++ action ++ ".resolution_code END)";
 }
@@ -725,8 +722,7 @@ const public_tool_result = rsql.Read(.{
         "WHERE linked.operation_id=op.operation_id AND linked.item_kind=3 AND CASE WHEN linked.session_ref=op.session_ref AND t.session_ref=op.session_ref " ++
         "AND linked.attempt_ordinal=op.attempt_ordinal AND " ++
         "((linked.rejection_code IS NOT NULL AND a.action_id IS NULL AND (rejection.content_id IS NULL OR rejection.private=0)) OR (linked.rejection_code IS NULL AND a.action_id IS NOT NULL AND a.session_ref=op.session_ref AND (result.content_id IS NULL OR result.private=0))) THEN 0 ELSE 1 END=1) AS consistent,op.operation_id," ++
-        "(SELECT " ++ timeSql("a", "op") ++ " FROM model_output_item c LEFT JOIN action_operation a ON a.parent_operation_id=c.operation_id AND a.call_ordinal=c.call_ordinal " ++
-        "WHERE c.operation_id=op.operation_id AND c.item_kind=3 ORDER BY " ++ rules.render(tool_fulfillment.position("c", "a")) ++ " DESC LIMIT 1) AS at," ++
+        "(SELECT " ++ publication_time ++ publication_source ++ "=?2 AND e.source_operation_id=last.operation_id AND " ++ published_calls ++ ">=?3) AS at," ++
         resolutionActionSql("tool_call", "action") ++ " AS resolution_action " ++
         "FROM last LEFT JOIN model_call op ON op.operation_id=last.operation_id AND op.session_ref=last.session_ref AND " ++ store_schema.resolutionIs("op.resolution_code", .tool_proposals) ++ " " ++
         "LEFT JOIN model_output_item tool_call ON tool_call.operation_id=op.operation_id AND tool_call.call_ordinal+1=?3 " ++
@@ -1147,15 +1143,56 @@ const page_session = rsql.Read(.{
     .cardinality = .optional,
 });
 
+pub const ActivityPreview = struct {
+    stored: ?content_domain.StoredContent = null,
+    fields: [activity_facts.Item.HostedAction.Targets.max_served + 1]?content_domain.StoredContent = @splat(null),
+    bytes: [100]u8 = undefined,
+    reference: ?ContentReference = null,
+    len: usize = 0,
+
+    fn queue(entry: *ActivityPreview, read: *const ItemRead, r: anytype) !bool {
+        entry.* = .{};
+        const item = read.item;
+        if (read.content) |body| entry.stored = .{ .content_id = body.id, .reference = body.value.identity() };
+        if (item.value == .hosted_call) {
+            var field: u8 = 0;
+            var index: usize = 0;
+            while (field < entry.fields.len) : (field += 1) {
+                const piece = read.state.hosted.content(field) orelse continue;
+                entry.fields[index] = .{ .content_id = piece.id, .reference = piece.reference };
+                index += 1;
+            }
+        }
+        const id = switch (item.value) {
+            .call, .tool_result => name: {
+                const call_data = if (item.value == .call) &read.state.call.proposal else &read.state.content.presentation.proposal;
+                if (item.value == .call) entry.fields[1] = entry.stored;
+                entry.reference = call_data.name orelse return false;
+                entry.fields[0] = .{ .content_id = call_data.name_content_id, .reference = entry.reference.? };
+                entry.len = @intCast(@min(entry.reference.?.length, activity_read.CallText.max_tool_bytes));
+                break :name call_data.name_content_id;
+            },
+            else => text: {
+                if (item.body() != .value or item.body().value != .text) return false;
+                const content = read.content orelse return error.CorruptStore;
+                entry.reference = item.body().value.text;
+                entry.len = @intCast(@min(entry.reference.?.length, entry.bytes.len));
+                break :text content.id;
+            },
+        };
+        if (entry.len == 0) return false;
+        try r.readRaw(id, 0, entry.bytes[0..entry.len]);
+        return true;
+    }
+
+    fn verify(entry: *const ActivityPreview) !void {
+        var check: content_domain.DigestCheck = .{};
+        if (!check.absorb(entry.reference.?, 0, entry.bytes[0..entry.len])) return error.CorruptStore;
+    }
+};
+
 pub const ActivityQuery = struct {
     pub const Ordinary = error{ SessionNotFound, InvalidCursor };
-    pub const Preview = struct {
-        stored: ?content_domain.StoredContent = null,
-        fields: [activity_facts.Item.HostedAction.Targets.max_served + 1]?content_domain.StoredContent = @splat(null),
-        bytes: [100]u8 = undefined,
-        reference: ?ContentReference = null,
-        len: usize = 0,
-    };
 
     pub const path: transition.Path = .activity;
     pub const max_statements = 2 * activity_read.ActivityPage.items + CallRows.max_operations + activity_facts.CallActivity.max_entries;
@@ -1207,7 +1244,7 @@ pub const ActivityQuery = struct {
 
         fn include(s: *Scratch, row: *const PublicationRow) !bool {
             if (!try row.visible()) return true;
-            return s.projection.visit(.{ .position = row.position, .ordinal = row.ordinal, .steps = row.steps orelse return error.CorruptStore, .at = row.at });
+            return s.projection.visit(.{ .position = row.position, .ordinal = row.ordinal, .steps = row.steps, .at = row.at });
         }
     };
 
@@ -1218,7 +1255,7 @@ pub const ActivityQuery = struct {
     scratch: *Scratch,
     scan: ReasoningScan.Storage = .{},
     details: ?*Details = null,
-    previews: ?[]Preview = null,
+    previews: ?[]ActivityPreview = null,
     next_preview: usize = 0,
 
     pub fn restart(t: *ActivityQuery) void {
@@ -1279,7 +1316,7 @@ pub const ActivityQuery = struct {
                 const round = s.items.round;
                 const more = try s.items.advance(r, &t.scan);
                 if (round == 2) {
-                    t.details = try t.queueDetails(r);
+                    t.details = try s.items.queueDetails(r, page.items[0..page.count]);
                     if (t.details != null) return .{ .round = .items };
                 }
                 if (more) return .{ .round = .items };
@@ -1288,9 +1325,7 @@ pub const ActivityQuery = struct {
                 return t.preview(r);
             },
             .preview => {
-                const entry = &t.previews.?[t.next_preview - 1];
-                var check: content_domain.DigestCheck = .{};
-                if (!check.absorb(entry.reference.?, 0, entry.bytes[0..entry.len])) return error.CorruptStore;
+                try t.previews.?[t.next_preview - 1].verify();
                 return t.preview(r);
             },
         }
@@ -1422,69 +1457,13 @@ pub const ActivityQuery = struct {
         return .{ .round = .items };
     }
 
-    fn queueDetails(t: *ActivityQuery, r: *Round) !?*Details {
-        const session = t.request.session.slice();
-        if (!session_id.valid(session)) return null;
-        var models: ending_details.Args.Buffer = .{};
-        var actions: action_details.Args.Buffer = .{};
-        const id = session[0..session_id.bytes].*;
-        for (t.scratch.items.reads, 0..) |*read, slot| switch (read.kind) {
-            6 => {
-                const ending = &read.item.value.turn_ended;
-                if (ending.ending.sign() == .failed and std.mem.eql(u8, ending.session.slice(), session))
-                    models.add(.{ .slot = slot, .session = id, .operation_id = ending.operation });
-            },
-            5 => if (read.state.content.read.content.owner) |owner| {
-                if (owner == .action) actions.add(.{ .slot = slot, .session = id, .action_id = owner.action });
-            },
-            else => {},
-        };
-        if (models.count == 0 and actions.count == 0) return null;
-        const details = try std.heap.page_allocator.create(Details);
-        details.* = .{ .models = models, .actions = actions, .endings = .{ .items = t.page.items[0..t.page.count] } };
-        if (models.count != 0) r.readEach(ending_details, details.models.args(), models.count, &details.endings);
-        if (actions.count != 0) r.readEach(action_details, details.actions.args(), actions.count, &details.results);
-        return details;
-    }
-
     fn preview(t: *ActivityQuery, r: *Round) !Next {
         const output = t.previews orelse return .{ .done = {} };
         while (t.next_preview < t.page.count) {
             const i = t.next_preview;
             t.next_preview += 1;
             const entry = &output[i];
-            entry.* = .{};
-            const read = &t.scratch.items.reads[i];
-            const item = read.item;
-            if (read.content) |body| entry.stored = .{ .content_id = body.id, .reference = body.value.identity() };
-            if (item.value == .hosted_call) {
-                var field: u8 = 0;
-                var index: usize = 0;
-                while (field < entry.fields.len) : (field += 1) {
-                    const piece = read.state.hosted.content(field) orelse continue;
-                    entry.fields[index] = .{ .content_id = piece.id, .reference = piece.reference };
-                    index += 1;
-                }
-            }
-            const id = switch (item.value) {
-                .call, .tool_result => name: {
-                    const call_data = if (item.value == .call) &read.state.call.proposal else &read.state.content.presentation.proposal;
-                    if (item.value == .call) entry.fields[1] = entry.stored;
-                    entry.reference = call_data.name orelse continue;
-                    entry.fields[0] = .{ .content_id = call_data.name_content_id, .reference = entry.reference.? };
-                    entry.len = @intCast(@min(entry.reference.?.length, activity_read.CallText.max_tool_bytes));
-                    break :name call_data.name_content_id;
-                },
-                else => text: {
-                    if (item.body() != .value or item.body().value != .text) continue;
-                    const content = read.content orelse return error.CorruptStore;
-                    entry.reference = item.body().value.text;
-                    entry.len = @intCast(@min(entry.reference.?.length, entry.bytes.len));
-                    break :text content.id;
-                },
-            };
-            if (entry.len == 0) continue;
-            try r.readRaw(id, 0, entry.bytes[0..entry.len]);
+            if (!try entry.queue(&t.scratch.items.reads[i], r)) continue;
             return .{ .round = .preview };
         }
         return .{ .done = {} };
@@ -1506,11 +1485,19 @@ pub const ActivityQuery = struct {
 
 pub const activity_search_budget = 8 * 1024 * 1024;
 
-pub const activity_failures = .{ .{ page_session, error.SessionReadFailed }, .{ activity_sequence_guard, error.StatementFailed } } ++ read_failures;
+const session_birth = @import("command.zig").session_birth;
+
+pub const activity_failures = .{ .{ session_birth, error.SessionReadFailed }, .{ page_session, error.SessionReadFailed }, .{ activity_sequence_guard, error.StatementFailed } } ++ read_failures;
 
 pub const ActivitySearchState = struct {
+    pub const Outlines = struct {
+        items: *@FieldType(activity_facts.Page, "items"),
+        previews: *[activity_read.ActivityPage.items]ActivityPreview,
+    };
+
     request: *const activity_read.ActivitySearch,
     out: *activity_facts.Search,
+    outlines: ?Outlines = null,
     session: page_session.Row = undefined,
     workspace: Bounded(workspace_path.max_bytes) = undefined,
     found: store_access.Found = undefined,
@@ -1519,6 +1506,7 @@ pub const ActivitySearchState = struct {
     position: u64 = undefined,
     ordinal: u64 = undefined,
     missing: missing_assistant_entry.Result = null,
+    older_missing: missing_assistant_entry.Result = null,
     budget: usize = activity_search_budget,
     read_bytes: usize = 0,
     buffer: [content_domain.Windows.max_bytes]u8 = undefined,
@@ -1536,63 +1524,97 @@ pub const ActivitySearchState = struct {
 
 pub const ActivityRead = struct {
     pub const Step = enum { rows, raw, done };
+    pub const EntryView = union(enum) { full: *ActivityPreview, diagnostic };
     pub const Input = union(enum) {
         search: *ActivitySearchState,
+        entry: struct { request: *const activity_read.ReadActivityContent, view: EntryView, birth: session_birth.Result = null },
         body: struct { request: *const activity_read.ReadActivityContent, result: ActivityBody = undefined },
     };
     input: Input,
     scan: ReasoningScan.Storage = .{},
     items: Items = undefined,
     item: activity_facts.Item = undefined,
+    details: ?*Details = null,
     guard: activity_sequence_guard.Result = null,
-    phase: enum { start, session, cursor, fetch, rows, item, fields, parts, window, complete, missing } = .start,
+    phase: enum { start, session, cursor, fetch, rows, item, fields, parts, window, complete, preview, missing } = .start,
     end: u64 = std.math.maxInt(i64),
+
+    pub fn validate(t: *const ActivityRead) !void {
+        switch (t.input) {
+            .search => |search| try search.request.validate(),
+            inline .entry, .body => |input| {
+                const request = input.request;
+                if (request.position == 0 or request.position > std.math.maxInt(i64) or request.ordinal > std.math.maxInt(i64)) return error.ContentNotFound;
+            },
+        }
+    }
 
     pub fn deinit(t: *ActivityRead) void {
         t.scan.deinit();
+        if (t.details) |details| std.heap.page_allocator.destroy(details);
     }
 
     pub fn restart(t: *ActivityRead) void {
         t.deinit();
         switch (t.input) {
-            .search => |s| s.* = .{ .request = s.request, .out = s.out },
-            .body => {},
+            .search => |s| s.* = .{ .request = s.request, .out = s.out, .outlines = s.outlines },
+            .body, .entry => {},
         }
         t.* = .{ .input = t.input };
     }
 
     pub fn step(t: *ActivityRead, scratch: *ActivityItemReads, r: anytype) !Step {
         const session = switch (t.input) {
-            .search => |search| search.request.session.slice(),
-            .body => |body| body.request.session.slice(),
+            inline else => |input| input.request.session.slice(),
         };
         if (t.phase == .start) {
             t.phase = .session;
-            if (t.input == .search) {
-                const s = t.input.search;
-                s.out.count = 0;
-                s.out.next = null;
-                s.session.workspace = &s.workspace;
-                r.readInto(page_session, .{ .session = session }, &s.session, &s.found);
+            switch (t.input) {
+                .search => |s| {
+                    s.out.count = 0;
+                    s.out.next = null;
+                    s.session.workspace = &s.workspace;
+                    r.readInto(page_session, .{ .session = session }, &s.session, &s.found);
+                },
+                .entry => |*entry| r.read(session_birth, .{ .session = session }, &entry.birth),
+                .body => {},
             }
             r.read(activity_sequence_guard, .{ .session = session }, &t.guard);
             return .rows;
         }
-        if (t.input == .body) {
-            const request = t.input.body.request;
-            if (t.phase == .session) {
-                if (t.guard != null) return error.CorruptStore;
-                try t.startItem(scratch, session, .{ .position = request.position, .ordinal = request.ordinal, .field = request.field });
-                t.phase = .item;
+        if (t.input != .search) {
+            switch (t.phase) {
+                .session => {
+                    if (t.input == .entry and t.input.entry.birth == null) return error.SessionNotFound;
+                    if (t.guard != null) return error.CorruptStore;
+                    const address = if (t.input == .entry) t.input.entry.request else t.input.body.request;
+                    try t.startItem(scratch, session, .{ .position = address.position, .ordinal = address.ordinal, .field = address.field });
+                    t.phase = .item;
+                },
+                .item => {},
+                .preview => {
+                    try t.input.entry.view.full.verify();
+                    return .done;
+                },
+                .complete => {
+                    attachActionDetails((&t.item)[0..1], t.details.?.results.slice());
+                    return .done;
+                },
+                else => unreachable,
             }
             if (try t.items.advance(r, &t.scan)) return .rows;
-            t.input.body.result = try projectedBody(request, &t.item, t.items.reads[0].projected());
-            return .done;
+            const next = try t.projectExact(r);
+            switch (next) {
+                .raw => t.phase = .preview,
+                .rows => t.phase = .complete,
+                .done => {},
+            }
+            return next;
         }
         const s = t.input.search;
         const request = s.request;
         const out = s.out;
-        while (true) switch (t.phase) {
+        const lower: u64 = while (true) switch (t.phase) {
             .start => unreachable,
             .session => {
                 if (!s.found.get()) return error.SessionNotFound;
@@ -1621,10 +1643,7 @@ pub const ActivityRead = struct {
                     t.phase = .fetch;
                     continue;
                 }
-                if (s.index == s.rows.len) {
-                    t.phase = .missing;
-                    return t.finish(r, 0);
-                }
+                if (s.index == s.rows.len) break 0;
                 const row = s.rows.items[s.index];
                 try t.startItem(scratch, session, .{ .position = row.position.get(), .ordinal = row.ordinal });
                 t.phase = .item;
@@ -1632,11 +1651,7 @@ pub const ActivityRead = struct {
             .item => {
                 if (try t.items.advance(r, &t.scan)) return .rows;
                 switch (t.project(request)) {
-                    .budget => {
-                        out.next = .{ .position = s.position, .ordinal = s.ordinal };
-                        t.phase = .missing;
-                        return t.finish(r, s.position);
-                    },
+                    .budget => break s.position,
                     .parts => t.phase = .parts,
                     .fields => t.phase = .fields,
                 }
@@ -1672,15 +1687,41 @@ pub const ActivityRead = struct {
                 if (try s.windows.nextWithin(r, s.budget)) return .raw;
                 t.phase = .fields;
             },
-            .complete => {
-                if (t.completeItem()) {
-                    t.phase = .missing;
-                    return t.finish(r, s.position);
+            .complete, .preview => {
+                if (t.phase == .preview) {
+                    try s.outlines.?.previews[out.count].verify();
+                } else if (try t.queuePreview(r)) {
+                    t.phase = .preview;
+                    return .raw;
                 }
+                if (t.completeItem()) break s.position;
                 t.phase = .rows;
             },
-            .missing => return if (s.missing != null) error.CorruptStore else .done,
+            .missing => return if (s.missing != null) error.CorruptStore else t.finish(),
         };
+        const upper = if (request.before_position) |before| before - @intFromBool((request.before_ordinal orelse 0) == 0) else t.end;
+        if (!request.kinds.contains(.assistant) or lower > upper) return t.finish();
+        t.phase = .missing;
+        r.read(missing_assistant_entry, .{ .session = session, .lower = lower, .upper = upper }, &s.missing);
+        if (lower > 1 and s.index == s.rows.len) {
+            r.read(missing_assistant_entry, .{ .session = session, .lower = 1, .upper = lower - 1 }, &s.older_missing);
+        }
+        return .rows;
+    }
+
+    fn projectExact(t: *ActivityRead, r: anytype) !Step {
+        switch (t.input) {
+            .body => |*body| body.result = try projectedBody(body.request, &t.item, t.items.reads[0].projected()),
+            .entry => |entry| switch (entry.view) {
+                .full => |preview| if (try preview.queue(&t.items.reads[0], r)) return .raw,
+                .diagnostic => {
+                    t.details = try t.items.queueDetails(r, (&t.item)[0..1]);
+                    if (t.details != null) return .rows;
+                },
+            },
+            .search => unreachable,
+        }
+        return .done;
     }
 
     fn project(t: *ActivityRead, request: *const activity_read.ActivitySearch) enum { fields, parts, budget } {
@@ -1765,6 +1806,14 @@ pub const ActivityRead = struct {
         }
     }
 
+    fn queuePreview(t: *ActivityRead, r: anytype) !bool {
+        const s = t.input.search;
+        const outlines = s.outlines orelse return false;
+        if (s.hit_count == 0) return false;
+        outlines.items[s.out.count] = t.item;
+        return outlines.previews[s.out.count].queue(&t.items.reads[0], r);
+    }
+
     fn completeItem(t: *ActivityRead) bool {
         const s = t.input.search;
         const out = s.out;
@@ -1781,20 +1830,13 @@ pub const ActivityRead = struct {
             @memcpy(item.hits[0..item.count], s.hits[0..item.count]);
             out.count += 1;
         }
-        if (s.budget == 0 or out.count == s.request.limit) {
-            if (s.index < s.rows.len) out.next = .{ .position = s.position, .ordinal = s.ordinal };
-            return true;
-        }
-        return false;
+        return s.budget == 0 or out.count == s.request.limit;
     }
 
-    fn finish(t: *ActivityRead, r: anytype, lower: u64) Step {
+    fn finish(t: *ActivityRead) Step {
         const s = t.input.search;
-        const request = s.request;
-        const upper = if (request.before_position) |before| before - @intFromBool((request.before_ordinal orelse 0) == 0) else t.end;
-        if (!request.kinds.contains(.assistant) or lower > upper) return .done;
-        r.read(missing_assistant_entry, .{ .session = request.session.slice(), .lower = lower, .upper = upper }, &s.missing);
-        return .rows;
+        if (s.index < s.rows.len or s.older_missing != null) s.out.next = .{ .position = s.position, .ordinal = s.ordinal };
+        return .done;
     }
 };
 
@@ -2330,7 +2372,7 @@ const turn_outcome = rsql.Read(.{
         "AND o.resolution_code IS NOT NULL AS consistent,o.resolution_content_id,t.outcome_at," ++
         "EXISTS(SELECT 1 FROM command stop @index(command_stop_turn) WHERE stop.selected_turn_id=t.turn_id) AS stopped " ++
         "FROM turn t LEFT JOIN model_call o ON o.operation_id=t.operation_id " ++
-        "WHERE t.turn_id=?3 AND ((t.session_ref=?1 AND t.outcome_position=?2) OR EXISTS(SELECT 1 FROM session_inbox f @index(session_inbox_feed) WHERE f.target_ref=?1 AND f.position=?2 AND f.kind='ending' AND f.source_id=t.turn_id AND f.source_ref=t.session_ref))",
+        "WHERE t.turn_id=?3 AND ((t.session_ref=?1 AND t.outcome_position=?2) OR EXISTS(SELECT 1 FROM session_inbox f @mysql_primary(target_ref) WHERE f.target_ref=?1 AND f.position=?2 AND f.kind='ending' AND f.source_id=t.turn_id AND f.source_ref=t.session_ref))",
     .Args = struct { session: []const u8, position: u64, turn: u64 },
     .Row = struct {
         session_ref: SessionText,
@@ -3069,6 +3111,31 @@ const Items = struct {
             read.* = .{ .position = place.position, .ordinal = place.ordinal, .field = place.field, .item = item };
             if (place.reasoning) |fact| try read.take(.{ .reasoning = fact });
         }
+    }
+
+    fn queueDetails(self: *const Items, r: anytype, items: []activity_facts.Item) !?*Details {
+        const session = self.session;
+        if (!session_id.valid(session)) return null;
+        var models: ending_details.Args.Buffer = .{};
+        var actions: action_details.Args.Buffer = .{};
+        const id = session[0..session_id.bytes].*;
+        for (self.reads, 0..) |*read, slot| switch (read.kind) {
+            6 => {
+                const ending = &read.item.value.turn_ended;
+                if (ending.ending.sign() == .failed and std.mem.eql(u8, ending.session.slice(), session))
+                    models.add(.{ .slot = slot, .session = id, .operation_id = ending.operation });
+            },
+            5 => if (read.state.content.read.content.owner) |owner| {
+                if (owner == .action) actions.add(.{ .slot = slot, .session = id, .action_id = owner.action });
+            },
+            else => {},
+        };
+        if (models.count == 0 and actions.count == 0) return null;
+        const details = try std.heap.page_allocator.create(Details);
+        details.* = .{ .models = models, .actions = actions, .endings = .{ .items = items } };
+        if (models.count != 0) r.readEach(ending_details, details.models.args(), models.count, &details.endings);
+        if (actions.count != 0) r.readEach(action_details, details.actions.args(), actions.count, &details.results);
+        return details;
     }
 
     fn queuePublished(self: *Items, a: anytype, at: []const ItemAt, keys: *published_results.Args.Buffer) !void {

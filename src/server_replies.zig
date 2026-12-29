@@ -31,7 +31,6 @@ const store_module = @import("store.zig");
 const line_intake = @import("line_intake.zig");
 const intake_transitions = @import("intake_transitions.zig");
 const host_request = @import("host_request.zig");
-const command_reply = @import("command_reply.zig");
 const wire_request = @import("wire_request.zig");
 const heap_unfilled = @import("heap_unfilled.zig");
 const activity_reply = @import("activity_reply.zig");
@@ -473,18 +472,14 @@ pub const Replies = struct {
             .host_info => try Replies.replyHostInfo(self, reply),
             .host_pause => |pause| try Replies.replyHostPause(self, reply, pause),
             .host_stop => |stop| try Replies.replyHostStop(self, reply, stop, prepared.drop),
-            .configure => |*command| try Replies.prepareConfigure(self, reply, prepared.drop, command),
-            .message => |*command| try Replies.replyMessage(self, reply, command, prepared.drop, prepared.environment, prepared.parts),
+            .configure, .message => unreachable,
             inline .session_stop, .session_archive, .session_pin, .session_retry, .model_interruption, .permission_decision, .action_background, .action_stop => |*command, tag| try Replies.replyControl(self, reply, prepared.drop, prepared.accepted_at_ns, comptime @field(command_spec.CommandKind, @tagName(tag)), command),
             .action_publish => |*command| try Replies.replyActionPublish(self, reply, command, null),
-            .app_call_claim => |*command| try Replies.replyAppCallClaim(self, reply, command, null, .start),
-            .app_call_result => |*command| try Replies.replyAppCallResult(self, reply, command, null, .start),
+            .app_call_claim, .app_call_result => unreachable,
             .history_import_begin, .history_import_item, .history_import_seal => try self.replyHistoryImport(reply, prepared, null, null),
             .observe_command => |*command| try Replies.replyObserveCommand(self, reply, command),
-            .read_result => |*command| try Replies.replyReadResult(self, reply, command),
+            .read_result, .read_action_arguments, .read_action_call_id => unreachable,
             .read_action => |*command| try Replies.replyReadAction(self, reply, command),
-            .read_action_arguments => |*command| Replies.deliverActionContent(self, reply, command, false),
-            .read_action_call_id => |*command| Replies.deliverActionContent(self, reply, command, true),
             .inspect_session => |*request_value| try Replies.replyInspectSession(self, reply, request_value, number),
             .list_sessions => |*request_value| try Replies.replyListSessions(self, reply, request_value, number),
             .model_list, .diagnostics, .skill_suggestions => try self.replyService(reply, request, null),
@@ -498,40 +493,6 @@ pub const Replies = struct {
             .tools_reload => |*reload| try Replies.replyToolsReload(self, reply, reload),
             .tools_status => try Replies.replyToolsStatus(self, reply),
         }
-    }
-
-    const MessageError = store_module.Store.MessageRefusal || error{OutOfMemory};
-
-    pub noinline fn submitMessage(self: *Replies, command: *const wire_request.MessageCommand, offer: *SessionEnvironments.Offer, receipt: ?*@import("creation_receipt.zig").Configuration) MessageError!store_module.MessageReply {
-        return Replies.submitMessageInput(self, command, offer, null, receipt);
-    }
-
-    fn submitMessageInput(self: *Replies, command: *const wire_request.MessageCommand, offer: *SessionEnvironments.Offer, loan: ?@import("InputCapture.zig").Loan, receipt: ?*@import("creation_receipt.zig").Configuration) MessageError!store_module.MessageReply {
-        std.debug.assert(offer.value() != null);
-        defer offer.deinit(self.allocator);
-        var memory: std.heap.ArenaAllocator = .init(self.allocator);
-        defer memory.deinit();
-        const dispatch: store_module.Store.MessageDispatch = if (self.live) .host else .direct;
-        const prepared = skill_owner.prepareHostMessage(memory.allocator(), self.allocator, self.io, self.store, command, self.bash_home, loan, dispatch) catch |err| switch (err) {
-            error.MultiLaneDispatchUnavailable => return error.MultiLaneDispatchUnavailable,
-            else => return command_reply.preparationFailed(store_module.MessageReply, self.store.isFenced(), err),
-        };
-        var inheritance: @import("child_environment.zig").Inheritance = .{ .environments = null };
-        defer inheritance.deinit(self.allocator);
-        var install: Install = undefined;
-        const committed = install.callback(self.environments, self.allocator, command, offer, &inheritance, memory.allocator()) catch |err|
-            return command_reply.preparationFailed(store_module.MessageReply, self.store.isFenced(), err);
-        return self.store.submitHostMessage(dispatch, command, loan, committed, prepared.initial, if (prepared.captured) |*value| value else null, receipt, self.probes.storeFaults(.command));
-    }
-
-    pub noinline fn submitConfigure(self: *Replies, command: *const wire_request.ConfigureCommand, receipt: ?*@import("creation_receipt.zig").Configuration) error{OutOfMemory}!store_module.ConfigureReply {
-        if (command.preset == null) return self.configureCapturedSkills(command, null, receipt);
-        var memory: std.heap.ArenaAllocator = .init(self.allocator);
-        defer memory.deinit();
-        var decision: store_module.PresetDecision = undefined;
-        const resolved = self.resolvePreset(command, memory.allocator(), &decision) catch |err| return self.configureFailure(err);
-        if (decision.rejection != null) return self.store.configureWithCreationCommittedInto(if (self.live) .host else .direct, command, &decision, null, null, self.allocator, null, receipt, self.probes.storeFaults(.command));
-        return self.configureCapturedSkills(resolved, &decision, receipt);
     }
 
     fn resolvePreset(self: *Replies, command: *const wire_request.ConfigureCommand, arena: std.mem.Allocator, decision: *store_module.PresetDecision) !*const wire_request.ConfigureCommand {
@@ -559,26 +520,6 @@ pub const Replies = struct {
         std.debug.assert(checked == .accepted);
         overlayConfiguration(&resolved.configuration, &command.configuration);
         return resolved;
-    }
-
-    fn configureFailure(self: *Replies, err: anyerror) error{OutOfMemory}!store_module.ConfigureReply {
-        return command_reply.preparationFailed(store_module.ConfigureReply, self.store.isFenced(), err);
-    }
-
-    noinline fn configureCapturedSkills(self: *Replies, command: *const wire_request.ConfigureCommand, preset: ?*const store_module.PresetDecision, receipt: ?*@import("creation_receipt.zig").Configuration) error{OutOfMemory}!store_module.ConfigureReply {
-        var memory: std.heap.ArenaAllocator = .init(self.allocator);
-        defer memory.deinit();
-        const reload_capture: ?store_module.CapturedSkill = if (command.reload_skills and !(self.store.commandExistsFor(command.key.slice(), command.session.slice()) catch |err| return Replies.configureFailure(self, err)))
-            @import("session_skills.zig").capture(memory.allocator(), self.allocator, self.io, self.store, command.session.slice(), &.{ .operation = .reload }, self.bash_home) catch |err| return Replies.configureFailure(self, err)
-        else
-            null;
-        const initial_skills = if (command.session.len == 0 and !command.reload_skills)
-            @import("session_skills.zig").initial(memory.allocator(), self.allocator, self.io, self.store, command.key.slice(), &command.configuration, self.bash_home) catch |err| return Replies.configureFailure(self, err)
-        else
-            null;
-        var inheritance = Install.configured(self.environments, self.allocator, command, memory.allocator()) catch |err| return Replies.configureFailure(self, err);
-        defer inheritance.deinit(self.allocator);
-        return self.store.configureWithCreationCommittedInto(if (self.live) .host else .direct, command, preset, initial_skills, if (reload_capture) |*value| value else null, self.allocator, inheritance.creationCallback(), receipt, self.probes.storeFaults(.command));
     }
 
     fn submitControl(self: *Replies, comptime kind: command_spec.CommandKind, command: *const @FieldType(wire_request.Request, @tagName(kind)), faults: store_module.Faults) host_reply.MutationResult(kind) {
@@ -615,12 +556,6 @@ pub const Replies = struct {
         if (result == .accepted) self.probes.traceSubject("control_accepted", "command_key", key);
         const answer = (try Replies.mutationAnswer(self, server_reply.allocatorOf(fd), drop, kind, subject, result)) orelse return;
         _ = try fd.start(answer, .{ .timing = timing });
-    }
-
-    noinline fn prepareConfigure(self: *Replies, fd: *Reply, drop: DropMode, command: *const wire_request.ConfigureCommand) !void {
-        const receipt = if (command.session.len == 0) try createUnfilled(self.allocator, @import("creation_receipt.zig").Configuration) else null;
-        defer if (receipt) |value| self.allocator.destroy(value);
-        _ = try Replies.answerMutation(self, fd, drop, .configure, command.session.slice(), try Replies.submitConfigure(self, command, receipt));
     }
 
     noinline fn replyHostInfo(self: *Replies, fd: *Reply) !void {
@@ -673,18 +608,6 @@ pub const Replies = struct {
         }
     }
 
-    noinline fn replyMessage(self: *Replies, fd: *Reply, command: *@FieldType(wire_request.Request, "message"), drop: DropMode, client_environment: ?*SessionEnvironments.Offer, parts: ?@import("InputCapture.zig").Loan) !void {
-        _ = try skill_owner.messageText(command, parts);
-        const receipt = if (command.configuration != null) try createUnfilled(self.allocator, @import("creation_receipt.zig").Configuration) else null;
-        defer if (receipt) |value| self.allocator.destroy(value);
-        const result = Replies.submitMessageInput(self, command, client_environment.?, parts, receipt) catch |err| {
-            if (err == error.OutOfMemory) return error.OutOfMemory;
-            const refusal: intake_transitions.Exchange.Refusal = .of(err, .other);
-            return refuse(fd, refusal.status, refusal.kind, refusal.code);
-        };
-        _ = try Replies.answerMutation(self, fd, drop, .message, command.session.slice(), result);
-    }
-
     noinline fn replyControl(self: *Replies, fd: *Reply, drop: DropMode, accepted_at_ns: u64, comptime kind: command_spec.CommandKind, command: *const @FieldType(wire_request.Request, @tagName(kind))) !void {
         var timing = ControlTiming.init(self.probes, self.io, command.key, @tagName(kind), accepted_at_ns);
         const result = Replies.submitControl(self, kind, command, self.probes.storeFaults(.{ .control = timing.storeTrace() }));
@@ -717,47 +640,34 @@ pub const Replies = struct {
         }
     }
 
-    noinline fn replyAppCallClaim(self: *Replies, fd: *Reply, command: *const protocol.AppCallClaim, request: ?*store_module.ClientRequest, result: store_module.ClientRequest.Result) !void {
+    noinline fn replyAppCallClaim(self: *Replies, fd: *Reply, command: *const protocol.AppCallClaim, request: *store_module.ClientRequest, result: store_module.ClientRequest.Result) !void {
         const lines = self.open_lines orelse return refuse(fd, 409, .invocation_error, "line_closed");
         if (result == .app_cutoff) {
-            if (result.app_cutoff) return request.?.submit(.{ .cut_off = lines.openLine() });
+            if (result.app_cutoff) return request.submit(.{ .cut_off = lines.openLine() });
             self.lifecycle.wakeDispatch();
             return refuse(fd, 409, .invocation_error, "line_closed");
         }
         if (result == .start and (command.line > std.math.maxInt(u32) or !lines.contains(command.line))) return refuse(fd, 409, .invocation_error, "line_closed");
         const claimant = self.store.appClaimant(@intCast(command.line));
         const handle = claimant.handle(command.claim);
-        const claimed = if (request) |client| claimed: {
-            if (result == .app_claim) break :claimed result.app_claim;
-            const saved = try client.arena().create(@TypeOf(handle));
+        if (result == .start) {
+            const saved = try request.arena().create(@TypeOf(handle));
             saved.* = handle;
-            return client.submit(.{ .claim = .{ .input = .{ .lane = command.lane.slice(), .served = command.served[0..command.served_len], .handle = saved, .clock = .{ .real = self.io }, .open = lines.openLine() }, .faults = self.probes.storeFaults(.command) } });
-        } else self.store.claimAppCall(command.lane.slice(), command.served[0..command.served_len], &handle, @intCast(@max(std.Io.Clock.real.now(self.io).toMilliseconds(), 0)), self.probes.storeFaults(.command)) catch |err|
-            return Replies.refuseRead(self, fd, "app call claim", err);
-        const call = claimed orelse return replyJson(fd, 200, comptime protocol.shapeBytes(protocol.app_call_claim_reply), renderAppCallClaim, .{@as(?protocol.ClaimedAppCall, null)});
-        if (!lines.contains(command.line)) {
-            if (request) |client| return client.submit(.{ .cut_off = lines.openLine() });
-            while (self.store.cutOffAppCall(lines.openLine()) catch |err| return Replies.refuseRead(self, fd, "app call cut-off", err)) {}
-            self.lifecycle.wakeDispatch();
-            return refuse(fd, 409, .invocation_error, "line_closed");
+            return request.submit(.{ .claim = .{ .input = .{ .lane = command.lane.slice(), .served = command.served[0..command.served_len], .handle = saved, .clock = .{ .real = self.io }, .open = lines.openLine() }, .faults = self.probes.storeFaults(.command) } });
         }
+        const call = result.app_claim orelse return replyJson(fd, 200, comptime protocol.shapeBytes(protocol.app_call_claim_reply), renderAppCallClaim, .{@as(?protocol.ClaimedAppCall, null)});
+        if (!lines.contains(command.line)) return request.submit(.{ .cut_off = lines.openLine() });
         var reply: protocol.ClaimedAppCall = .{ .handle = handle, .session = call.session.ref, .action_id = call.binding.action_id, .name = .{} };
         reply.name.set(call.name.slice()) catch unreachable;
         try replyJson(fd, 200, comptime protocol.shapeBytes(protocol.app_call_claim_reply), renderAppCallClaim, .{@as(?protocol.ClaimedAppCall, reply)});
     }
 
-    noinline fn replyAppCallResult(self: *Replies, fd: *Reply, command: *@FieldType(wire_request.Request, "app_call_result"), request: ?*store_module.ClientRequest, result: store_module.ClientRequest.Result) !void {
+    noinline fn replyAppCallResult(self: *Replies, fd: *Reply, command: *const @FieldType(wire_request.Request, "app_call_result"), request: *store_module.ClientRequest, result: store_module.ClientRequest.Result) !void {
         if (result == .app_settle) return self.answerAppResult(fd, result.app_settle);
         const handle = command.handle.slice()[0..store_module.app_call_handle_bytes];
-        const held = if (request) |client| switch (result) {
-            .start => return client.submit(.{ .held = handle }),
-            .held_call => result.held_call,
-            else => unreachable,
-        } else self.store.heldAppCall(handle) catch |err| return Replies.refuseRead(self, fd, "app call result", err);
-        const call = held orelse return self.answerAppResult(fd, null);
-        const alloc = if (request) |client| client.arena() else self.allocator;
-        const bytes = try alloc.alloc(u8, @intCast(command.text.length));
-        defer if (request == null) alloc.free(bytes);
+        if (result == .start) return request.submit(.{ .held = handle });
+        const call = result.held_call orelse return self.answerAppResult(fd, null);
+        const bytes = try request.arena().alloc(u8, @intCast(command.text.length));
         const count = try command.text.file.?.readPositionalAll(self.io, bytes, 0);
         if (count != bytes.len) return error.UnexpectedEndOfFile;
         const code: store_module.ActionResolutionCode = switch (command.outcome) {
@@ -769,12 +679,7 @@ pub const Replies = struct {
             .claimant = handle,
             .evidence = .{ .primary = .{ .effect = .answered } },
         }, .faults = self.probes.storeFaults(.command) };
-        if (request) |client| return client.submit(.{ .settle = item });
-        const settlement = self.store.settleActionAttemptResult(item.binding, item.code, item.result, item.faults) catch |err| switch (err) {
-            error.StaleActionAttemptBinding => return self.answerAppResult(fd, null),
-            else => return Replies.refuseRead(self, fd, "app call result", err),
-        };
-        return self.answerAppResult(fd, settlement);
+        return request.submit(.{ .settle = item });
     }
 
     fn answerAppResult(self: *Replies, fd: *Reply, settlement: ?store_module.ActionSettlement) !void {
@@ -853,12 +758,6 @@ pub const Replies = struct {
             },
         }
         try replyJson(fd, 200, host_reply.commandObservationBytes(&observation), host_reply.renderCommandObservation, .{ command.key.slice(), &observation });
-    }
-
-    noinline fn replyReadResult(self: *Replies, fd: *Reply, command: *@FieldType(wire_request.Request, "read_result")) !void {
-        const reference = self.store.commandResult(command.key.slice()) catch |err| return self.resultError(fd, err);
-        const location = self.store.openSessionContent(self.store.bind(), reference) catch |err| return Replies.refuseRead(self, fd, "result content read", err);
-        self.deliverContent(fd, .{ .location = location, .start = 0, .stream = true, .public = false });
     }
 
     noinline fn replyReadAction(self: *Replies, fd: *Reply, command: *@FieldType(wire_request.Request, "read_action")) !void {
@@ -1026,7 +925,7 @@ pub const Replies = struct {
             error.ContentNotFound, error.ContentIsText, error.RangeOutOfBounds => return refuse(fd, 409, .parts_unavailable, @errorName(err)),
             else => return Replies.refuseRead(self, fd, "public part content", err),
         };
-        self.deliverContent(fd, .{ .location = location, .start = command.start, .stream = command.stream, .public = true });
+        self.deliverContent(fd, .{ .location = location, .start = command.start, .stream = command.stream });
     }
 
     noinline fn replyActivityContent(self: *Replies, fd: *Reply, command: *@FieldType(wire_request.Request, "activity_content"), request_number: u64) !void {
@@ -1035,7 +934,7 @@ pub const Replies = struct {
             else => return Replies.refuseRead(self, fd, "activity content", err),
         };
         const tools = switch (body) {
-            .content => |stored| return self.deliverContent(fd, .{ .location = self.store.contentAt(self.store.bindToRef(command.session.slice()), stored), .start = 0, .stream = true, .public = true }),
+            .content => |stored| return self.deliverContent(fd, .{ .location = self.store.contentAt(self.store.bindToRef(command.session.slice()), stored), .start = 0, .stream = true }),
             .tool_set => |tools| tools,
         };
         var storage: store_module.SessionReportCapture = undefined;
@@ -1144,17 +1043,6 @@ pub const Replies = struct {
             fd.deinit();
             return self.refuseRead(fd, "reply content", err);
         };
-    }
-
-    noinline fn deliverActionContent(self: *Replies, fd: *Reply, command: anytype, comptime call_id: bool) void {
-        const phase = if (call_id) "Action call identity observation" else "Action argument observation";
-        const reference = if (call_id)
-            self.store.actionCallId(command.session.slice(), command.action_id)
-        else
-            self.store.actionArguments(command.session.slice(), command.action_id);
-        const resolved = reference catch |err| return self.actionContentError(fd, call_id, err);
-        const location = self.store.openSessionContent(self.store.bindToRef(command.session.slice()), resolved) catch |err| return Replies.refuseRead(self, fd, phase, err);
-        self.deliverContent(fd, .{ .location = location, .start = 0, .stream = true, .public = false });
     }
 
     fn requestFailed(self: *Replies, reply: *Reply, request: *const wire_request.Request, err: anyerror) !void {
@@ -1503,6 +1391,125 @@ test "preset overlay retains or replaces the whole preferences object" {
 }
 
 pub const testing_parts = if (builtin.is_test) struct {
+    pub fn needsClient(request: *const wire_request.Request) bool {
+        return switch (request.*) {
+            .message, .configure, .read_result, .read_action_arguments, .read_action_call_id => true,
+            else => false,
+        };
+    }
+
+    pub fn prepare(replies: *Replies, reply: *Reply, prepared: Prepared) !void {
+        if (!needsClient(prepared.request)) return replies.prepare(reply, prepared);
+        var driver: ClientDriver = undefined;
+        try driver.init(replies);
+        defer driver.deinit();
+        try driver.prepare(reply, prepared);
+    }
+
+    const Mutation = struct { protocol.Bounded(protocol.max_session_bytes), mutation_answer.Answer };
+
+    pub fn mutation(replies: *Replies, request: *wire_request.Request, parts: ?InputCapture.Loan, target: mutation_answer.Target) !Mutation {
+        const allocator = std.testing.allocator;
+        var retained: ?named_scratch.Owner = null;
+        defer std.debug.assert(retained == null);
+        var reply: Reply = undefined;
+        reply.init(std.testing.io, allocator, null);
+        defer reply.deinit();
+        {
+            var offer: SessionEnvironments.Offer = if (request.* == .message) try .init(allocator, 0) else .{};
+            defer offer.deinit(allocator);
+            try prepare(replies, &reply, .{
+                .socket = -1,
+                .drop = .none,
+                .instance = null,
+                .needs_instance = false,
+                .number = 1,
+                .accepted_at_ns = 0,
+                .request = request,
+                .environment = if (request.* == .message) &offer else null,
+                .parts = parts,
+                .retained_scratch = &retained,
+            });
+        }
+        const wire = try server_reply.sentWire(std.testing.io, allocator, &reply);
+        defer allocator.free(wire);
+        try std.testing.expect(wire.len >= 12);
+        const status = try std.fmt.parseInt(u16, wire[9..12], 10);
+        const session = switch (request.*) {
+            inline .message, .configure => |*command| command.session.slice(),
+            else => unreachable,
+        };
+        const decoded = @import("protocol_reply.zig").decodeMutationReply(.{ .status = status, .body = server_reply.bodyOf(wire) }, session, target);
+        return .{ decoded.context.session, try decoded.answer };
+    }
+
+    pub const ClientDriver = struct {
+        replies: *Replies,
+        units: []store_module.LaneUnit,
+        wake: @import("DispatchWake.zig") = .{},
+
+        pub fn init(self: *ClientDriver, replies: *Replies) !void {
+            const lanes = replies.store.lanes();
+            self.* = .{ .replies = replies, .units = try std.testing.allocator.alloc(store_module.LaneUnit, lanes.len) };
+            for (self.units, lanes) |*unit, *lane| {
+                unit.init(lane);
+                unit.attach(self.wake.sender());
+            }
+            replies.serveStore();
+        }
+
+        pub fn deinit(self: *ClientDriver) void {
+            for (self.units) |*unit| {
+                std.debug.assert(unit.idle() and unit.lane.nextLoan() == .none);
+                unit.stop();
+                unit.detach();
+            }
+            std.testing.allocator.free(self.units);
+            self.replies.live = false;
+        }
+
+        pub fn newClient(self: *ClientDriver) Client {
+            var client = Client.init(self.replies, store_module.LaneUnit.dispatchWake(self.wake.sender()));
+            client.request.fixture = true;
+            return client;
+        }
+
+        pub fn settle(self: *ClientDriver) !void {
+            for (self.units) |*unit| {
+                if (!unit.receive(false)) continue;
+                unit.settleForTesting();
+                return;
+            }
+            return error.TestUnexpectedResult;
+        }
+
+        fn settleBirth(self: *ClientDriver, client: *const Client) !void {
+            const birth: *const store_module.Birth = @fieldParentPtr("loan", client.request.waiting.?);
+            const store = self.replies.store;
+            const loop = try std.testing.allocator.create(store_module.MailLoop);
+            defer std.testing.allocator.destroy(loop);
+            loop.init(store, store.bindTo(&birth.request.parent), .{}, skill_owner.mail_files);
+            defer std.debug.assert(loop.drain());
+            while (!client.ready()) {
+                try std.testing.expect(try loop.advance());
+                if (loop.waiting) try self.settle();
+            }
+            try std.testing.expect(!loop.waiting and loop.birth == null);
+        }
+
+        pub fn prepare(self: *ClientDriver, reply: *Reply, prepared: Prepared) !void {
+            var client = self.newClient();
+            defer client.deinit();
+            while (true) {
+                try client.prepare(self.replies, reply, prepared);
+                if (!client.pending()) return;
+                if (client.request.waiting.?.kind == .mail) try self.settleBirth(&client) else try self.settle();
+                try std.testing.expect(reply.body == .none);
+                try std.testing.expect(client.ready());
+            }
+        }
+    };
+
     pub fn sharedOf(host: *Fixture) Shared {
         return .{
             .io = host.io,
@@ -1624,7 +1631,7 @@ fn deliverActivityContentForTesting(replies: *Replies, fd: std.posix.fd_t, reque
 test "damaged content refuses only the affected read or ends its started body" {
     const action_arguments = "{\"description\":\"Run\",\"cmd\":\"true\"}";
     const Route = enum { activity, part, result, arguments, call_id };
-    const Damage = enum { digest, short, missing_content, missing_part, invalid_range, inflated_length, marked_parts };
+    const Damage = enum { digest, short, missing_content, missing_part, invalid_range, inflated_length, marked_parts, delete_after_prepare, exhausted };
     const Case = struct {
         fn prepareRequest(storage: *store_module.Store, tmp: *std.testing.TmpDir, route: Route, text: []const u8, request: *wire_request.Request) !void {
             const testing = store_module.testing;
@@ -1667,6 +1674,11 @@ test "damaged content refuses only the affected read or ends its started body" {
             }
         }
 
+        fn expectRefusal(wire: []const u8, comptime status: u16, comptime kind: protocol.ErrorType, comptime code: []const u8) !void {
+            try std.testing.expect(std.mem.startsWith(u8, wire, std.fmt.comptimePrint("HTTP/1.1 {d} ", .{status})));
+            try std.testing.expectEqualStrings("{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"" ++ @tagName(kind) ++ "\",\"code\":\"" ++ code ++ "\"}", server_reply.bodyOf(wire));
+        }
+
         fn check(route: Route, damage: Damage, later: bool) !void {
             errdefer std.debug.print("{t} {t} later={}\n", .{ route, damage, later });
             const testing = store_module.testing;
@@ -1677,9 +1689,12 @@ test "damaged content refuses only the affected read or ends its started body" {
             try testing.testingSqliteStore(&storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
             const good = try testing.configureTestSession(&storage, "intact");
-            var bytes: [protocol.content_window_bytes + action_arguments.len]u8 = undefined;
-            const text = bytes[0..if (later) bytes.len else action_arguments.len];
+            const public = route == .activity or route == .part;
+            const window: usize = if (public) protocol.content_window_bytes else store_module.ContentReader.content_window_bytes;
+            const text = try std.testing.allocator.alloc(u8, action_arguments.len + if (later) window else 0);
+            defer std.testing.allocator.free(text);
             @memset(text, if (route == .arguments) ' ' else 'x');
+            text[text.len - 1] = 'Z';
             if (route == .arguments) @memcpy(text[text.len - action_arguments.len ..], action_arguments);
             var request: wire_request.Request = undefined;
             try prepareRequest(&storage, &tmp, route, text, &request);
@@ -1691,7 +1706,7 @@ test "damaged content refuses only the affected read or ends its started body" {
             }
             switch (damage) {
                 .digest => try sql.exec(&storage, "UPDATE content SET payload=CAST(substr(payload,1,byte_length-1)||X'00' AS BLOB) WHERE content_id=?1", .{id}),
-                .invalid_range => {},
+                .invalid_range, .delete_after_prepare, .exhausted => {},
                 .short, .inflated_length => {
                     try sql.exec(&storage, "PRAGMA ignore_check_constraints=ON", .{});
                     defer sql.exec(&storage, "PRAGMA ignore_check_constraints=OFF", .{}) catch unreachable;
@@ -1702,45 +1717,67 @@ test "damaged content refuses only the affected read or ends its started body" {
                 },
                 .marked_parts => try sql.exec(&storage, "UPDATE content SET form=1 WHERE content_id=?1", .{id}),
                 .missing_part => try sql.exec(&storage, "DELETE FROM content_part WHERE part_content_id=?1", .{id}),
-                .missing_content => if (!later) try sql.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=?1", .{id}),
+                .missing_content => try sql.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=?1", .{id}),
             }
             var lease: platform.StoreLease = undefined;
             lease.paths = .{};
+            var root_buffer: [platform.max_scratch_path_bytes]u8 = undefined;
+            const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+            try lease.paths.scratch.set(root);
             var host = Fixture{ .io = std.testing.io, .allocator = std.testing.allocator, .lease = &lease, .store = &storage };
+            const limit = if (damage == .exhausted) @min(protocol.content_window_bytes, text.len - 1) else text.len;
+            var retention = output_retention.Queue.initialize(host.io, root, .{ .used = &host.scratch_used, .limit = limit }, &.{});
+            host.retention = &retention;
             var host_parts: TestParts = undefined;
             host_parts.attach(&host, &lease);
             var execution_state: execution_owner.Execution = undefined;
             var replies = testing_parts.startReplies(&host, &execution_state);
             var retained: ?named_scratch.Owner = null;
-            var reply: Reply = undefined;
-            reply.init(host.io, host.allocator, null);
-            defer reply.deinit();
-            try replies.prepare(&reply, .{ .socket = -1, .drop = .none, .instance = null, .needs_instance = false, .number = 1, .accepted_at_ns = 0, .request = &request, .environment = null, .parts = null, .retained_scratch = &retained });
-            if (later) {
-                if (damage == .missing_content) try sql.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=?1", .{id});
-                var sockets: [2]c_int = undefined;
-                try std.testing.expectEqual(0, std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &sockets));
-                defer _ = std.c.close(sockets[0]);
-                defer _ = std.c.close(sockets[1]);
-                try std.testing.expectError(error.SessionDamaged, sendReply(host.io, sockets[0], &reply));
-                _ = socket_os.shutdown(sockets[0], std.c.SHUT.WR);
-                var wire: [protocol.content_window_bytes + 512]u8 = undefined;
-                const count = std.c.recv(sockets[1], &wire, wire.len, std.c.MSG.WAITALL);
-                try std.testing.expect(count > 0);
-                const received = wire[0..@intCast(count)];
-                try std.testing.expect(std.mem.startsWith(u8, received, "HTTP/1.1 200 "));
-                try std.testing.expectEqualStrings(text[0..protocol.content_window_bytes], server_reply.bodyOf(received));
-            } else {
-                const wire = try server_reply.sentWire(host.io, host.allocator, &reply);
-                defer host.allocator.free(wire);
-                const refusal: ?[]const u8 = switch (damage) {
-                    .missing_content, .missing_part => "\"ContentNotFound\"",
-                    .invalid_range => "\"RangeOutOfBounds\"",
-                    else => null,
-                };
-                try std.testing.expect(std.mem.startsWith(u8, wire, if (refusal != null) "HTTP/1.1 409 " else "HTTP/1.1 500 "));
-                try std.testing.expect(std.mem.indexOf(u8, server_reply.bodyOf(wire), refusal orelse "\"SessionDamaged\"") != null);
+            {
+                var reply: Reply = undefined;
+                reply.init(host.io, host.allocator, null);
+                defer reply.deinit();
+                try testing_parts.prepare(&replies, &reply, .{ .socket = -1, .drop = .none, .instance = null, .needs_instance = false, .number = 1, .accepted_at_ns = 0, .request = &request, .environment = null, .parts = null, .retained_scratch = &retained });
+                const held: u64 = if (!public and damage == .delete_after_prepare) text.len else 0;
+                try std.testing.expectEqual(held, host.scratch_used.load(.acquire));
+                if (damage == .delete_after_prepare) try sql.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=?1", .{id});
+                if (later and public) {
+                    var sockets: [2]c_int = undefined;
+                    try std.testing.expectEqual(0, std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &sockets));
+                    defer _ = std.c.close(sockets[0]);
+                    defer _ = std.c.close(sockets[1]);
+                    try std.testing.expectError(error.SessionDamaged, sendReply(host.io, sockets[0], &reply));
+                    _ = socket_os.shutdown(sockets[0], std.c.SHUT.WR);
+                    var wire: [protocol.content_window_bytes + 512]u8 = undefined;
+                    const count = std.c.recv(sockets[1], &wire, wire.len, std.c.MSG.WAITALL);
+                    try std.testing.expect(count > 0);
+                    const received = wire[0..@intCast(count)];
+                    try std.testing.expect(std.mem.startsWith(u8, received, "HTTP/1.1 200 "));
+                    try std.testing.expect(std.mem.indexOf(u8, received, "\r\nContent-Type: application/octet-stream\r\n") != null);
+                    try std.testing.expectEqualStrings(text[0..protocol.content_window_bytes], server_reply.bodyOf(received));
+                } else {
+                    const wire = try server_reply.sentWire(host.io, host.allocator, &reply);
+                    defer host.allocator.free(wire);
+                    switch (damage) {
+                        .delete_after_prepare => {
+                            try std.testing.expect(std.mem.startsWith(u8, wire, "HTTP/1.1 200 "));
+                            try std.testing.expect(std.mem.indexOf(u8, wire, "\r\nContent-Type: text/plain; charset=utf-8\r\n") != null);
+                            try std.testing.expectEqualStrings(text, server_reply.bodyOf(wire));
+                        },
+                        .missing_content => switch (route) {
+                            .result => try expectRefusal(wire, 409, .result_unavailable, "result_deleted"),
+                            .arguments, .call_id => try expectRefusal(wire, 409, .action_unavailable, "ContentNotFound"),
+                            .activity => try expectRefusal(wire, 409, .activity_unavailable, "ContentNotFound"),
+                            .part => try expectRefusal(wire, 409, .parts_unavailable, "ContentNotFound"),
+                        },
+                        .missing_part => try expectRefusal(wire, 409, .parts_unavailable, "ContentNotFound"),
+                        .invalid_range => try expectRefusal(wire, 409, .parts_unavailable, "RangeOutOfBounds"),
+                        .exhausted => try expectRefusal(wire, 507, .observation_error, "ReportScratchExhausted"),
+                        .short, .digest, .inflated_length, .marked_parts => try expectRefusal(wire, 500, .observation_error, "SessionDamaged"),
+                    }
+                }
             }
+            try std.testing.expectEqual(0, host.scratch_used.load(.acquire));
             try std.testing.expect(!storage.isFenced() and host.lifecycle.launchAllowed());
             try std.testing.expect((try storage.inspectSessionForTesting(good.slice())).found);
             try testing.submitTestMessage(&storage, &tmp, "next", "next", good.slice(), "still here");
@@ -1748,13 +1785,17 @@ test "damaged content refuses only the affected read or ends its started body" {
     };
 
     for ([_]Damage{ .missing_part, .invalid_range, .inflated_length }) |damage| try Case.check(.part, damage, false);
-    for ([_]Route{ .result, .arguments, .call_id }) |route| try Case.check(route, .marked_parts, false);
+    for ([_]Route{ .result, .arguments, .call_id }) |route| {
+        try Case.check(route, .marked_parts, false);
+        try Case.check(route, .exhausted, false);
+        try Case.check(route, .exhausted, true);
+    }
     for (std.enums.values(Route)) |route| {
-        for ([_]bool{ false, true }) |later| {
-            for ([_]Damage{ .digest, .short, .missing_content }) |damage| {
-                if (damage == .missing_content and !later and route != .activity and route != .part) continue;
-                try Case.check(route, damage, later);
-            }
+        try Case.check(route, .missing_content, false);
+        try Case.check(route, .delete_after_prepare, true);
+        for ([_]Damage{ .digest, .short }) |damage| {
+            try Case.check(route, damage, false);
+            try Case.check(route, damage, true);
         }
     }
 }
@@ -1855,6 +1896,12 @@ test "INS-5 activity content stream native delivery reads each byte once and clo
     try std.testing.expect(!storage.isFenced());
 }
 
+fn configureForTest(replies: *Replies, command: *const wire_request.ConfigureCommand) !testing_parts.Mutation {
+    var request: wire_request.Request = .{ .configure = command.* };
+    try request.configure.store.set(replies.lease.paths.store_identity.slice());
+    return testing_parts.mutation(replies, &request, null, .configure);
+}
+
 test "presets seed configure before Store validation and idempotency" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1872,9 +1919,13 @@ test "presets seed configure before Store validation and idempotency" {
         \\{"model":"gpt-6.1-sol","effort":"low","compactAt":10000,"tools":[],"permissionMode":"ask","connection":"openai","instructions":"Preset instructions","outputSchema":{"type":"object"},"label":"Preset label"}
     , .{})).object;
     const presets = [_]core_tools.Preset{.{ .name = "review", .spec = spec }};
-    var host = Fixture{ .io = std.testing.io, .allocator = std.testing.allocator, .lease = undefined, .store = &storage, .presets = &presets };
+    var lease: platform.StoreLease = undefined;
+    lease.paths = .{};
+    try lease.paths.store_identity.set(root);
+    try lease.paths.scratch.set(root);
+    var host = Fixture{ .io = std.testing.io, .allocator = std.testing.allocator, .lease = &lease, .store = &storage, .presets = &presets };
     var host_parts: TestParts = undefined;
-    host_parts.attach(&host, undefined);
+    host_parts.attach(&host, &lease);
     var execution_state: execution_owner.Execution = undefined;
     const create = try arena.create(wire_request.ConfigureCommand);
     create.* = .{ .preset = .{} };
@@ -1886,19 +1937,16 @@ test "presets seed configure before Store validation and idempotency" {
     reload.* = .{ .preset = create.preset, .reload_skills = true };
     try reload.key.set("skills-reload-preset-empty");
     var replies = testing_parts.startReplies(&host, &execution_state);
-    const reload_refused = try Replies.submitConfigure(&replies, reload, null);
-    try std.testing.expect(reload_refused == .rejected);
-    try std.testing.expectEqual(protocol.ConfigurationRejection.unknown_session, reload_refused.rejected.code);
-    replies = testing_parts.repliesOf(&host, &execution_state);
-    try std.testing.expect((try Replies.submitConfigure(&replies, reload, null)).rejected.replayed);
+    for ([_]bool{ false, true }) |replayed| {
+        _, const refusal = try configureForTest(&replies, reload);
+        try std.testing.expectEqual(replayed, refusal.replayed);
+        try std.testing.expectEqualStrings("unknown_session", refusal.result.rejected.slice());
+    }
     reload.reload_skills = false;
-    replies = testing_parts.repliesOf(&host, &execution_state);
-    try std.testing.expect(try Replies.submitConfigure(&replies, reload, null) == .conflict);
-    replies = testing_parts.repliesOf(&host, &execution_state);
-    const first = try Replies.submitConfigure(&replies, create, null);
-    try std.testing.expect(first == .accepted);
-    try std.testing.expect(!first.accepted.replayed);
-    const session = first.accepted.session;
+    _, const conflict = try configureForTest(&replies, reload);
+    try std.testing.expect(conflict.result == .conflict);
+    const session, const first = try configureForTest(&replies, create);
+    try std.testing.expect(first.result == .accepted and !first.replayed);
     var observed = try storage.inspectSessionForTesting(session.slice());
     try std.testing.expectEqualStrings("gpt-6.1-sol", observed.model.slice());
     try std.testing.expectEqual(@as(?u64, 10000), observed.compaction_trigger_override);
@@ -1906,11 +1954,10 @@ test "presets seed configure before Store validation and idempotency" {
     try std.testing.expectEqualStrings("ask", observed.permission_mode.slice());
     try std.testing.expectEqualSlices(u8, &protocol.contentDigest("Preset instructions"), &observed.instructions.digest);
     try std.testing.expect(observed.output_schema != null);
-    replies = testing_parts.repliesOf(&host, &execution_state);
-    const replay = try Replies.submitConfigure(&replies, create, null);
-    try std.testing.expect(replay == .accepted and replay.accepted.replayed);
-    try std.testing.expectEqualStrings(session.slice(), replay.accepted.session.slice());
-    try std.testing.expectEqual(first.accepted.revision, replay.accepted.revision);
+    const replay_session, const replay = try configureForTest(&replies, create);
+    try std.testing.expect(replay.result == .accepted and replay.replayed);
+    try std.testing.expectEqualStrings(session.slice(), replay_session.slice());
+    try std.testing.expectEqual(first.result.accepted.configure.revision, replay.result.accepted.configure.revision);
 
     const override = try arena.create(wire_request.ConfigureCommand);
     override.* = .{ .preset = create.preset };
@@ -1935,10 +1982,9 @@ test "presets seed configure before Store validation and idempotency" {
         .length = "Overridden instructions".len,
         .digest = protocol.contentDigest("Overridden instructions"),
     };
-    replies = testing_parts.repliesOf(&host, &execution_state);
-    const overridden = try Replies.submitConfigure(&replies, override, null);
-    try std.testing.expect(overridden == .accepted);
-    try storage.inspectSession(overridden.accepted.session.slice(), &observed);
+    const other_session, const overridden = try configureForTest(&replies, override);
+    try std.testing.expect(overridden.result == .accepted);
+    try storage.inspectSession(other_session.slice(), &observed);
     try std.testing.expectEqualStrings("preset-override-model", observed.model.slice());
     try std.testing.expectEqualStrings("codex", observed.provider.?.slice());
     try std.testing.expectEqualStrings(root, observed.workspace.slice());
@@ -1954,13 +2000,12 @@ test "presets seed configure before Store validation and idempotency" {
         \\{"model":"gpt-6-sol","effort":"low","compactAt":10000,"tools":[],"permissionMode":"ask","connection":"openai","instructions":"Preset instructions","outputSchema":{"type":"object"},"label":"Preset label"}
     , .{})).object;
     const edited_presets = [_]core_tools.Preset{.{ .name = "review", .spec = edited_spec }};
-    host.presets = &edited_presets;
-    replies = testing_parts.repliesOf(&host, &execution_state);
-    const same = try Replies.submitConfigure(&replies, override, null);
-    try std.testing.expect(same == .accepted and same.accepted.replayed);
-    try std.testing.expectEqualStrings(overridden.accepted.session.slice(), same.accepted.session.slice());
-    replies = testing_parts.repliesOf(&host, &execution_state);
-    try std.testing.expect(try Replies.submitConfigure(&replies, create, null) == .conflict);
+    replies.presets = &edited_presets;
+    const same_session, const same = try configureForTest(&replies, override);
+    try std.testing.expect(same.result == .accepted and same.replayed);
+    try std.testing.expectEqualStrings(other_session.slice(), same_session.slice());
+    _, const changed = try configureForTest(&replies, create);
+    try std.testing.expect(changed.result == .conflict);
     try storage.inspectSession(session.slice(), &observed);
     try std.testing.expectEqualStrings("gpt-6.1-sol", observed.model.slice());
 
@@ -1971,35 +2016,27 @@ test "presets seed configure before Store validation and idempotency" {
     try invalid.configuration.workspace.value.set(root);
     invalid.configuration.compaction_trigger.state = .value;
     try invalid.configuration.compaction_trigger.value.set("0");
-    replies = testing_parts.repliesOf(&host, &execution_state);
-    const refused = try Replies.submitConfigure(&replies, invalid, null);
-    try std.testing.expect(refused == .rejected);
-    try std.testing.expectEqual(protocol.ConfigurationRejection.invalid_compaction_trigger, refused.rejected.code);
-    host.presets = &.{};
-    replies = testing_parts.repliesOf(&host, &execution_state);
-    try std.testing.expect(try Replies.submitConfigure(&replies, create, null) == .conflict);
+    _, const refused = try configureForTest(&replies, invalid);
+    try std.testing.expectEqualStrings("invalid_compaction_trigger", refused.result.rejected.slice());
+    replies.presets = &.{};
+    _, const removed = try configureForTest(&replies, create);
+    try std.testing.expect(removed.result == .conflict);
     const missing = try arena.create(wire_request.ConfigureCommand);
     missing.* = .{ .preset = create.preset };
     try missing.key.set("preset-missing");
-    replies = testing_parts.repliesOf(&host, &execution_state);
-    const unknown = try Replies.submitConfigure(&replies, missing, null);
-    try std.testing.expect(unknown == .rejected);
-    try std.testing.expectEqual(protocol.ConfigurationRejection.unknown_preset, unknown.rejected.code);
-    host.presets = &presets;
-    replies = testing_parts.repliesOf(&host, &execution_state);
-    const refused_again = try Replies.submitConfigure(&replies, missing, null);
-    try std.testing.expect(refused_again == .rejected and refused_again.rejected.replayed);
-    try std.testing.expectEqual(protocol.ConfigurationRejection.unknown_preset, refused_again.rejected.code);
+    _, const unknown = try configureForTest(&replies, missing);
+    try std.testing.expectEqualStrings("unknown_preset", unknown.result.rejected.slice());
+    replies.presets = &presets;
+    _, const refused_again = try configureForTest(&replies, missing);
+    try std.testing.expect(refused_again.replayed);
+    try std.testing.expectEqualStrings("unknown_preset", refused_again.result.rejected.slice());
     invalid.session = session;
     try invalid.key.set("preset-on-update");
-    replies = testing_parts.repliesOf(&host, &execution_state);
-    const update = try Replies.submitConfigure(&replies, invalid, null);
-    try std.testing.expect(update == .rejected);
-    try std.testing.expectEqual(protocol.ConfigurationRejection.preset_on_update, update.rejected.code);
-    replies = testing_parts.repliesOf(&host, &execution_state);
-    const update_replay = try Replies.submitConfigure(&replies, invalid, null);
-    try std.testing.expect(update_replay == .rejected and update_replay.rejected.replayed);
-    try std.testing.expectEqual(protocol.ConfigurationRejection.preset_on_update, update_replay.rejected.code);
+    for ([_]bool{ false, true }) |replayed| {
+        _, const update = try configureForTest(&replies, invalid);
+        try std.testing.expectEqual(replayed, update.replayed);
+        try std.testing.expectEqualStrings("preset_on_update", update.result.rejected.slice());
+    }
 }
 
 test "MCP list routes ask one named server or every server, refuse unknown or fenced asks, and report the Host instance" {
@@ -2122,6 +2159,15 @@ test "MCP list routes ask one named server or every server, refuse unknown or fe
 }
 
 test "configure parent inherits the Host environment only after a fresh creation" {
+    try inheritEnvironment(&.{ .engine = .sqlite });
+}
+
+test "store.mysql configure parent inherits the Host environment on a different lane only after a fresh creation" {
+    if (store_module.compiled_lanes < 2) return error.SkipZigTest;
+    try onMysql(inheritEnvironment);
+}
+
+fn inheritEnvironment(case: *const store_module.testing.Case) !void {
     const io = std.testing.io;
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -2133,7 +2179,7 @@ test "configure parent inherits the Host environment only after a fresh creation
     try lease.paths.scratch.set(root);
     try lease.paths.store_identity.set("s");
     var storage: store_module.Store = undefined;
-    try store_module.testing.testingSqliteStore(&storage, &tmp, io);
+    try store_module.testing.testingStoreLanes(case, &storage, &tmp, io);
     defer storage.close() catch unreachable;
     var environments: SessionEnvironments = undefined;
     try environments.init(io, allocator);
@@ -2146,12 +2192,7 @@ test "configure parent inherits the Host environment only after a fresh creation
     create.configuration.tools = try .of(&.{"bash"});
     const parent_reply = try storage.configure(&create, .{});
     const parent = parent_reply.accepted.session;
-    var offer = try SessionEnvironments.Offer.init(allocator, 4);
-    defer offer.deinit(allocator);
-    @memcpy(offer.room(), "A=1\x00");
-    environments.offer(parent.slice(), .{ .origin = .person, .admission = 1 }, &offer);
     var child: wire_request.ConfigureCommand = .{};
-    try child.key.set("env-child");
     child.configuration = (try store_module.testingCompleteConfiguration("unused", "", root, "model-a")).configuration;
     child.configuration.workspace.state = .omitted;
     child.configuration.provider.state = .omitted;
@@ -2160,31 +2201,54 @@ test "configure parent inherits the Host environment only after a fresh creation
     child.configuration.parent.state = .value;
     try child.configuration.parent.value.set(parent.slice());
     var replies = testing_parts.startReplies(&host, &execution_state);
-    const result = try Replies.submitConfigure(&replies, &child, null);
-    try std.testing.expect(result == .accepted);
-    const session = result.accepted.session;
-    const copied = (try environments.copy(session.slice(), allocator)).?;
-    defer allocator.free(copied);
-    try std.testing.expectEqualStrings("A=1\x00", copied);
-    const count = environments.len;
-    var newer = try SessionEnvironments.Offer.init(allocator, 4);
-    defer newer.deinit(allocator);
-    @memcpy(newer.room(), "B=2\x00");
-    environments.offer(parent.slice(), .{ .origin = .person, .admission = 2 }, &newer);
-    replies = testing_parts.repliesOf(&host, &execution_state);
-    const replay = try Replies.submitConfigure(&replies, &child, null);
-    try std.testing.expect(replay == .accepted and replay.accepted.replayed);
-    const retained = (try environments.copy(session.slice(), allocator)).?;
-    defer allocator.free(retained);
-    try std.testing.expectEqualStrings("A=1\x00", retained);
-    try child.key.set("env-child-refused");
-    child.configuration.provider.state = .value;
-    try child.configuration.provider.value.set("codex");
-    replies = testing_parts.repliesOf(&host, &execution_state);
-    const refusal = try Replies.submitConfigure(&replies, &child, null);
-    try std.testing.expect(refusal == .rejected);
-    try std.testing.expectEqual(protocol.ConfigurationRejection.parent_provider_forbidden, refusal.rejected.code);
-    try std.testing.expectEqual(count, environments.len);
+    const text = "child";
+    for ([_]std.meta.Tag(wire_request.Request){ .configure, .message }, 0..) |kind, index| {
+        var offer = try SessionEnvironments.Offer.init(allocator, 4);
+        defer offer.deinit(allocator);
+        @memcpy(offer.room(), "A=1\x00");
+        environments.offer(parent.slice(), .{ .origin = .person, .admission = index * 2 + 1 }, &offer);
+        var request: wire_request.Request = if (kind == .configure)
+            .{ .configure = child }
+        else
+            .{ .message = .{ .configuration = child.configuration, .text = .{ .state = .value, .borrowed = text.ptr, .length = text.len, .digest = protocol.contentDigest(text) } } };
+        const target: mutation_answer.Target = if (kind == .configure) .configure else .{ .message = .{ .bytes = text.len, .digest = protocol.contentDigest(text), .creates_session = true } };
+        const key = switch (request) {
+            inline .message, .configure => |*command| key: {
+                try command.store.set("s");
+                break :key &command.key;
+            },
+            else => unreachable,
+        };
+        var buffer: [64]u8 = undefined;
+        const lanes = storage.lanes().len;
+        const session = for (0..store_module.testing.homeDraws(@intCast(lanes))) |draw| {
+            try key.set(try std.fmt.bufPrint(&buffer, "env-child-{s}-{d}", .{ @tagName(kind), draw }));
+            const id, const result = try testing_parts.mutation(&replies, &request, null, target);
+            try std.testing.expect(result.result == .accepted and !result.replayed);
+            if (lanes == 1 or storage.bindToRef(id.slice()) != storage.bindToRef(parent.slice())) break id;
+        } else return error.TestUnexpectedResult;
+        const copied = (try environments.copy(session.slice(), allocator)).?;
+        defer allocator.free(copied);
+        try std.testing.expectEqualStrings("A=1\x00", copied);
+        const count = environments.len;
+        var newer = try SessionEnvironments.Offer.init(allocator, 4);
+        defer newer.deinit(allocator);
+        @memcpy(newer.room(), "B=2\x00");
+        environments.offer(parent.slice(), .{ .origin = .person, .admission = index * 2 + 2 }, &newer);
+        const replay_session, const replay = try testing_parts.mutation(&replies, &request, null, target);
+        try std.testing.expect(replay.result == .accepted and replay.replayed);
+        try std.testing.expectEqualStrings(session.slice(), replay_session.slice());
+        const retained = (try environments.copy(session.slice(), allocator)).?;
+        defer allocator.free(retained);
+        try std.testing.expectEqualStrings("A=1\x00", retained);
+        try key.set(try std.fmt.bufPrint(&buffer, "env-refused-{s}", .{@tagName(kind)}));
+        const configuration = if (kind == .configure) &request.configure.configuration else &request.message.configuration.?;
+        configuration.provider.state = .value;
+        try configuration.provider.value.set("codex");
+        _, const refusal = try testing_parts.mutation(&replies, &request, null, target);
+        try std.testing.expectEqualStrings("parent_provider_forbidden", refusal.result.rejected.slice());
+        try std.testing.expectEqual(count, environments.len);
+    }
 }
 
 test "every accepted control is traced exactly once before reply handling" {
@@ -2297,19 +2361,28 @@ test "every accepted control is traced exactly once before reply handling" {
     try std.testing.expectEqual(expected, covered);
 }
 
-test "SH-61 Host submits a sealed ordered input through Message admission" {
+test "SH-61 Host submits a sealed ordered input through Message admission and saves its skill once" {
+    try orderedMessage(&.{ .engine = .sqlite });
+}
+
+test "store.mysql SH-61 Host submits a sealed ordered input through Message admission and saves its skill once" {
+    try onMysql(orderedMessage);
+}
+
+fn orderedMessage(case: *const store_module.testing.Case) !void {
     const Capture = @import("InputCapture.zig");
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var root_buffer: [protocol.max_store_bytes]u8 = undefined;
     const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
-    var database_buffer: [platform.max_database_path_bytes]u8 = undefined;
+    try tmp.dir.createDirPath(std.testing.io, ".git");
+    try tmp.dir.createDirPath(std.testing.io, ".agents/skills/demo");
+    const file = ".agents/skills/demo/SKILL.md";
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = file, .data = "---\nname: demo\ndescription: First\n---\nbody\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "AGENTS.md", .data = "initial" });
     var storage: store_module.Store = undefined;
-    try store_module.opening.open(&storage, std.testing.io, try std.fmt.bufPrint(&database_buffer, "{s}/store.sqlite", .{root}), root);
+    try store_module.testing.testingStore(case, &storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
-    const configure = try store_module.testingCompleteConfiguration("parts-host-config", "", root, "model-a");
-    const configured = try storage.configure(&configure, .{});
-    try std.testing.expect(configured == .accepted);
     var lease: platform.StoreLease = undefined;
     lease.paths = .{};
     try lease.paths.store_identity.set(root);
@@ -2318,6 +2391,10 @@ test "SH-61 Host submits a sealed ordered input through Message admission" {
     var host_parts: TestParts = undefined;
     host_parts.attach(&host, &lease);
     var execution_state: execution_owner.Execution = undefined;
+    var replies = testing_parts.startReplies(&host, &execution_state);
+    const configure = try store_module.testingCompleteConfiguration("parts-host-config", "", root, "model-a");
+    const session, const configured = try configureForTest(&replies, &configure);
+    try std.testing.expect(configured.result == .accepted);
     var used: std.atomic.Value(u64) = .init(0);
     const spool = try tmp.dir.createFile(std.testing.io, "parts-spool", .{ .read = true });
     const index = try tmp.dir.createFile(std.testing.io, "parts-index", .{ .read = true });
@@ -2325,7 +2402,8 @@ test "SH-61 Host submits a sealed ordered input through Message admission" {
     capture.init(std.testing.io, spool, index, .{ .used = &used, .limit = 100000 });
     defer capture.close();
     const jpeg = @embedFile("testing/fixtures/input-baseline.jpg");
-    for ([_][]const u8{ "before", jpeg, "after" }, 0..) |bytes, ordinal| {
+    const before = "before /demo";
+    for ([_][]const u8{ before, jpeg, "after" }, 0..) |bytes, ordinal| {
         try capture.begin(if (ordinal == 1) .{ .image = .{ .assertion = .jpeg } } else .text, bytes.len);
         var offset: usize = 0;
         while (offset < bytes.len) {
@@ -2335,19 +2413,43 @@ test "SH-61 Host submits a sealed ordered input through Message admission" {
         try capture.end();
     }
     const loan = try capture.seal();
-    var command: wire_request.MessageCommand = .{ .session = configured.accepted.session };
-    try command.key.set("parts-host-message");
-    var offer = try SessionEnvironments.Offer.init(std.testing.allocator, 0);
-    var replies = testing_parts.startReplies(&host, &execution_state);
-    const result = try Replies.submitMessageInput(&replies, &command, &offer, loan, null);
-    try std.testing.expect(result == .accepted);
-    const content = result.accepted.content;
+    var request: wire_request.Request = .{ .message = .{ .session = session } };
+    try request.message.key.set("parts-host-message");
+    try request.message.store.set(root);
+    const Manifest = @import("input_parts.zig").Manifest;
+    var manifest: Manifest.Encoder = .{};
+    var entry: [Manifest.max_entry_bytes]u8 = undefined;
+    var cursor = loan.cursor();
+    while (try cursor.next()) |part| {
+        _ = try manifest.append(&.{ .length = part.range.length, .digest = part.range.digest, .kind = part.kind }, &entry);
+    }
+    const identity = (try manifest.finish()).parts;
+    const target: mutation_answer.Target = .{ .message = .{ .form = .parts, .bytes = identity.length, .digest = identity.digest } };
+    _, const accepted = try testing_parts.mutation(&replies, &request, loan, target);
+    try std.testing.expect(accepted.result == .accepted);
+    const content = accepted.input.?.accepted;
     try std.testing.expect(content == .parts);
     try std.testing.expectEqualSlices(u8, &loan.digest, &content.parts.identity.digest);
-    try std.testing.expectEqualDeep(@import("content_value.zig").Owner{ .message = result.accepted.admission_id }, content.parts.owner);
+    try std.testing.expectEqualDeep(@import("content_value.zig").Owner{ .message = accepted.result.accepted.message.admission }, content.parts.owner);
     var observed: store_module.Observed = undefined;
-    try storage.observeCommand(command.key.slice(), null, &observed);
+    try storage.observeCommand(request.message.key.slice(), null, &observed);
     try std.testing.expectEqualDeep(@import("content_value.zig").Available{ .value = content }, observed.full.observation.kind.message.?.content);
+    try tmp.dir.deleteFile(std.testing.io, file);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "AGENTS.md", .data = "edited" });
+    _, const replay = try testing_parts.mutation(&replies, &request, loan, target);
+    try std.testing.expect(replay.replayed);
+    try std.testing.expectEqual(accepted.result.accepted.message.admission, replay.result.accepted.message.admission);
+    try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&storage, "SELECT count(*) FROM context_capture WHERE session_ref=?1 AND name='demo'", .{session.slice()}));
+    const captures = "SELECT count(*) FROM context_capture WHERE session_ref=?1 AND kind='agents_md'";
+    try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&storage, captures, .{session.slice()}));
+    var reload: wire_request.ConfigureCommand = .{ .session = session, .reload_skills = true };
+    try reload.key.set("parts-host-reload");
+    for ([_]bool{ false, true }) |replayed| {
+        _, const answer = try configureForTest(&replies, &reload);
+        try std.testing.expectEqual(replayed, answer.replayed);
+        try std.testing.expectEqual(protocol.SkillsReloadStatus.reloaded, answer.result.accepted.configure.skills.?);
+        try std.testing.expectEqual(@as(u64, 2), try store_module.testing.queryU64(&storage, captures, .{session.slice()}));
+    }
 }
 
 pub const MutationWitness = struct {
@@ -2648,21 +2750,28 @@ test "SH-123 report scratch is sealed whole or discarded whole within the shared
 }
 
 test "an app claims a call only on its open line, a retried claim answers the same call, and only the holding handle settles it" {
-    try exerciseAppReply(.success);
-    try exerciseAppReply(.failure);
-    try exerciseAppReply(.expired);
-    try exerciseAppReply(.reoffered_failure);
+    try exerciseAppReplies(&.{ .engine = .sqlite });
 }
 
-fn exerciseAppReply(scenario: enum { success, failure, reoffered_failure, expired }) !void {
+test "an app claim on MySQL checks the Line on both sides of commit and lets only the holding handle settle the call" {
+    try onMysql(exerciseAppReplies);
+}
+
+fn exerciseAppReplies(case: *const store_module.testing.Case) !void {
+    try exerciseAppReply(.success, case);
+    try exerciseAppReply(.failure, case);
+    try exerciseAppReply(.expired, case);
+    try exerciseAppReply(.reoffered_failure, case);
+}
+
+fn exerciseAppReply(scenario: enum { success, failure, reoffered_failure, expired }, case: *const store_module.testing.Case) !void {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var root_buffer: [protocol.max_store_bytes]u8 = undefined;
     const root = root_buffer[0..try tmp.dir.realPath(io, &root_buffer)];
-    var database_buffer: [platform.max_database_path_bytes]u8 = undefined;
     var storage: store_module.Store = undefined;
-    try store_module.opening.open(&storage, io, try std.fmt.bufPrint(&database_buffer, "{s}/store.sqlite", .{root}), root);
+    try store_module.testing.testingStoreLanes(case, &storage, &tmp, io);
     defer storage.close() catch unreachable;
     var command = try store_module.testingCompleteConfiguration("app-claim-config", "", root, "model-a");
     command.configuration.tools = .{};
@@ -2687,80 +2796,95 @@ fn exerciseAppReply(scenario: enum { success, failure, reoffered_failure, expire
     var host_parts: TestParts = undefined;
     host_parts.attach(&host, &lease);
     var execution_state: execution_owner.Execution = undefined;
-    execution_state.init(&.{}, null, &host_parts.lifecycle, &host.scratch_used, null);
-    var open_lines: line_intake.OpenLines = try .init(std.testing.allocator, 2);
+    var replies = testing_parts.startReplies(&host, &execution_state);
+    var open_lines: line_intake.OpenLines = try .init(std.testing.allocator, 1);
     defer open_lines.deinit(std.testing.allocator);
-    open_lines.opened(1, 5);
-    var shared = testing_parts.sharedOf(&host);
-    shared.open_lines = &open_lines;
-    var replies = Replies.init(shared, testing_parts.factsOf(&host), &execution_state);
+    replies.open_lines = &open_lines;
 
-    var claim: protocol.AppCallClaim = .{ .line = 6, .claim = 1, .served_len = 1 };
+    const Exchange = struct {
+        const Close = struct { lines: *line_intake.OpenLines, when: enum { queued, committed } };
+
+        fn check(r: *Replies, request: *wire_request.Request, close: ?Close, comptime status: u16, body: []const u8) !void {
+            var driver: testing_parts.ClientDriver = undefined;
+            try driver.init(r);
+            defer driver.deinit();
+            var retained: ?named_scratch.Owner = null;
+            var reply: Reply = undefined;
+            reply.init(std.testing.io, std.testing.allocator, null);
+            defer reply.deinit();
+            const prepared: Prepared = .{ .socket = -1, .drop = .none, .instance = null, .needs_instance = false, .number = 1, .accepted_at_ns = 0, .request = request, .environment = null, .parts = null, .retained_scratch = &retained };
+            if (close) |cut| {
+                const generation = r.store.commitGeneration();
+                var client = driver.newClient();
+                defer client.deinit();
+                try client.prepare(r, &reply, prepared);
+                try std.testing.expect(client.pending() and !client.ready());
+                if (cut.when == .queued) cut.lines.closed(0);
+                while (client.pending()) {
+                    try driver.settle();
+                    try std.testing.expect(client.ready() and reply.body == .none);
+                    if (cut.when == .committed and r.store.commitGeneration() != generation and cut.lines.contains(request.app_call_claim.line)) cut.lines.closed(0);
+                    try client.prepare(r, &reply, prepared);
+                }
+            } else try driver.prepare(&reply, prepared);
+            const wire = try server_reply.sentWire(std.testing.io, std.testing.allocator, &reply);
+            defer std.testing.allocator.free(wire);
+            try std.testing.expect(std.mem.startsWith(u8, wire, std.fmt.comptimePrint("HTTP/1.1 {d} ", .{status})));
+            try std.testing.expectEqualStrings(body, server_reply.bodyOf(wire));
+        }
+    };
+
+    const answered_id = try store_module.testing.queryU64(&storage, "SELECT action_id FROM action_operation WHERE parent_operation_id=?1", .{model.operation_id});
+    const line_closed = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"invocation_error\",\"code\":\"line_closed\"}";
+    const no_call = "{\"call\":null}";
+    var request: wire_request.Request = .{ .app_call_claim = .{ .claim = 1, .served_len = 1 } };
+    const claim = &request.app_call_claim;
+    try claim.store.set(root);
     try claim.lane.set(session);
     claim.served[0] = @import("tool_record.zig").recordDigest(&.{ .name = "ask", .owner = .app, .description = "Ask.", .input_schema = "{\"type\":\"object\"}" });
     if (scenario == .reoffered_failure) {
         claim.served[0] = @import("tool_record.zig").recordDigest(&.{ .name = "ask", .owner = .app, .description = "Ask.", .input_schema = "{\"type\":\"object\"}", .app = .{ .replay = .safe, .restart_limit = 1 } });
-        const previous = storage.appClaimant(4).handle(1);
-        try std.testing.expect((try storage.claimAppCall(session, &.{claim.served[0]}, &previous, 0, .{})) != null);
-        try std.testing.expect(try storage.cutOffAppCall(open_lines.openLine()));
+        const offered = "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code IS NULL AND attempt_ordinal=0 AND sender_handle IS NULL AND app_restarts_left=?2";
+        claim.line = 3;
+        open_lines.opened(0, 3);
+        try Exchange.check(&replies, &request, .{ .lines = &open_lines, .when = .queued }, 200, no_call);
+        try std.testing.expectEqual(1, try store_module.testing.queryU64(&storage, offered, .{ answered_id, @as(u64, 1) }));
+        claim.line = 4;
+        open_lines.opened(0, 4);
+        try Exchange.check(&replies, &request, .{ .lines = &open_lines, .when = .committed }, 409, line_closed);
+        try std.testing.expectEqual(1, try store_module.testing.queryU64(&storage, offered, .{ answered_id, @as(u64, 0) }));
     }
-    const Exchange = struct {
-        fn claimed(r: *Replies, request: *const protocol.AppCallClaim) ![]u8 {
-            var reply: Reply = undefined;
-            reply.init(std.testing.io, std.testing.allocator, null);
-            defer reply.deinit();
-            try Replies.replyAppCallClaim(r, &reply, request, null, .start);
-            return server_reply.sentWire(std.testing.io, std.testing.allocator, &reply);
-        }
-    };
-    {
-        const wire = try Exchange.claimed(&replies, &claim);
-        defer std.testing.allocator.free(wire);
-        try std.testing.expect(std.mem.startsWith(u8, wire, "HTTP/1.1 409 "));
-        try std.testing.expect(std.mem.indexOf(u8, server_reply.bodyOf(wire), "line_closed") != null);
-    }
+    open_lines.opened(0, 5);
+    claim.line = 6;
+    try Exchange.check(&replies, &request, null, 409, line_closed);
     claim.line = 5;
     const handle = storage.appClaimant(5).handle(1);
-    for (0..2) |_| {
-        const wire = try Exchange.claimed(&replies, &claim);
-        defer std.testing.allocator.free(wire);
-        try std.testing.expect(std.mem.startsWith(u8, wire, "HTTP/1.1 200 "));
-        var expected: [256]u8 = undefined;
-        const action_id = (try storage.heldAppCall(&handle)).?.binding.action_id;
-        try std.testing.expectEqualStrings(try std.fmt.bufPrint(&expected, "{{\"call\":{{\"handle\":\"{s}\",\"session\":\"{s}\",\"action\":\"{d}\",\"name\":\"ask\"}}}}", .{ &handle, session, action_id }), server_reply.bodyOf(wire));
-    }
+    var buffer: [256]u8 = undefined;
+    const claimed = try std.fmt.bufPrint(&buffer, "{{\"call\":{{\"handle\":\"{s}\",\"session\":\"{s}\",\"action\":\"{d}\",\"name\":\"ask\"}}}}", .{ &handle, session, answered_id });
+    for (0..2) |_| try Exchange.check(&replies, &request, null, 200, claimed);
     claim.claim = 2;
-    {
-        const wire = try Exchange.claimed(&replies, &claim);
-        defer std.testing.allocator.free(wire);
-        try std.testing.expectEqualStrings("{\"call\":null}", server_reply.bodyOf(wire));
-    }
+    try Exchange.check(&replies, &request, null, 200, no_call);
+    try std.testing.expectEqual(answered_id, (try storage.heldAppCall(&handle)).?.binding.action_id);
 
-    const answered_id = (try storage.heldAppCall(&handle)).?.binding.action_id;
     if (scenario == .expired) try store_module.testing.exec(&storage, "UPDATE action_operation SET app_wait_until=5 WHERE action_id=?1", .{answered_id});
     const answer = "the app's answer";
     const file = try tmp.dir.createFile(io, "app-claim-result", .{ .read = true });
     defer file.close(io);
     try file.writeStreamingAll(io, answer);
-    var result: @FieldType(wire_request.Request, "app_call_result") = .{ .outcome = if (scenario == .success) .succeeded else .failed };
+    request = .{ .app_call_result = .{ .outcome = if (scenario == .success) .succeeded else .failed } };
+    const result = &request.app_call_result;
+    try result.store.set(root);
     result.text = .{ .state = .value, .file = file, .length = answer.len };
     for ([_][]const u8{ &storage.appClaimant(5).handle(2), &handle, &handle }, [_][]const u8{ "false", if (scenario == .expired) "false" else "true", "false" }) |by, settled| {
         try result.handle.set(by);
-        var reply: Reply = undefined;
-        reply.init(io, std.testing.allocator, null);
-        defer reply.deinit();
-        try Replies.replyAppCallResult(&replies, &reply, &result, null, .start);
-        const wire = try server_reply.sentWire(io, std.testing.allocator, &reply);
-        defer std.testing.allocator.free(wire);
-        var expected: [32]u8 = undefined;
-        try std.testing.expectEqualStrings(try std.fmt.bufPrint(&expected, "{{\"settled\":{s}}}", .{settled}), server_reply.bodyOf(wire));
+        try Exchange.check(&replies, &request, null, 200, try std.fmt.bufPrint(&buffer, "{{\"settled\":{s}}}", .{settled}));
     }
     try std.testing.expect((try storage.heldAppCall(&handle)) == null);
     const api = @import("diagnostic_read.zig");
-    var request: api.Request = .{};
-    try request.session.set(session);
+    var diagnostics: api.Request = .{};
+    try diagnostics.session.set(session);
     var page: api.Page = undefined;
-    try storage.readDiagnostics(&request, &page);
+    try storage.readDiagnostics(&diagnostics, &page);
     const expected: u8 = switch (scenario) {
         .success => 0,
         .failure, .expired => 1,
@@ -3004,8 +3128,6 @@ test "a serving Host on MySQL saves the refusal of a command whose Session refer
 }
 
 const MissingSession = struct {
-    fn notify(_: *anyopaque) void {}
-
     fn run(case: *const store_module.testing.Case) !void {
         const io = std.testing.io;
         var tmp = std.testing.tmpDir(.{});
@@ -3026,15 +3148,9 @@ const MissingSession = struct {
         var retention = output_retention.Queue.initialize(io, root, .{ .used = &host.scratch_used, .limit = 8 << 20 }, &.{});
         host.retention = &retention;
         var replies = testing_parts.startReplies(&host, &execution_state);
-        replies.serveStore();
-        var wake = try @import("DispatchWake.zig").init();
-        defer wake.deinit();
-        var unit: store_module.LaneUnit = .{ .lane = storage.testingLane() };
-        unit.attach(wake.sender());
-        defer {
-            unit.stop();
-            unit.detach();
-        }
+        var driver: testing_parts.ClientDriver = undefined;
+        try driver.init(&replies);
+        defer driver.deinit();
         const text = try tmp.dir.createFile(io, "text", .{ .read = true });
         defer text.close(io);
         try text.writeStreamingAll(io, "hello");
@@ -3058,10 +3174,7 @@ const MissingSession = struct {
             if (kind == .configure) command.reload_skills = true;
             if (kind == .message) command.text = .{ .state = .value, .file = text, .length = 5, .digest = protocol.contentDigest("hello") };
             for ([_][]const u8{ "\"replayed\":false", "\"replayed\":true" }) |replayed| {
-                var client = Client.init(&replies, .{ .context = &replies, .notify = notify });
-                client.request.fixture = true;
-                defer client.deinit();
-                const body = try send(&replies, &client, &unit, &request);
+                const body = try send(&driver, &request);
                 defer std.testing.allocator.free(body);
                 errdefer std.debug.print("{s} {s}: {s}\n", .{ @tagName(kind), target.session, body });
                 try std.testing.expect(std.mem.indexOf(u8, body, "\"status\":\"rejected\"") != null);
@@ -3072,27 +3185,19 @@ const MissingSession = struct {
         var inspect: wire_request.Request = .{ .inspect_session = .{} };
         try inspect.inspect_session.store.set(root);
         try inspect.inspect_session.session.set("bad");
-        var client = Client.init(&replies, .{ .context = &replies, .notify = notify });
-        client.request.fixture = true;
-        defer client.deinit();
-        const body = try send(&replies, &client, &unit, &inspect);
+        const body = try send(&driver, &inspect);
         defer std.testing.allocator.free(body);
         try std.testing.expect(std.mem.indexOf(u8, body, "multi_lane") == null);
         try std.testing.expect(!storage.isFenced());
     }
 
-    fn send(replies: *Replies, client: *Client, unit: *store_module.LaneUnit, request: *wire_request.Request) ![]u8 {
+    fn send(driver: *testing_parts.ClientDriver, request: *wire_request.Request) ![]u8 {
         var retained: ?named_scratch.Owner = null;
         var reply: Reply = undefined;
         reply.init(std.testing.io, std.testing.allocator, null);
         defer reply.deinit();
         const prepared: Prepared = .{ .socket = -1, .drop = .none, .instance = null, .needs_instance = false, .number = 992, .accepted_at_ns = 0, .request = request, .environment = null, .parts = null, .retained_scratch = &retained };
-        while (true) {
-            try client.prepare(replies, &reply, prepared);
-            if (!client.pending()) break;
-            if (!unit.receive(false)) return error.TestUnexpectedResult;
-            unit.settleForTesting();
-        }
+        try driver.prepare(&reply, prepared);
         const wire = try server_reply.sentWire(std.testing.io, std.testing.allocator, &reply);
         defer std.testing.allocator.free(wire);
         return std.testing.allocator.dupe(u8, server_reply.bodyOf(wire));
@@ -3101,28 +3206,13 @@ const MissingSession = struct {
 
 test "history import inbox resumes user, instructions, recorded calls and head before sealing" {
     const Check = struct {
-        fn notify(_: *anyopaque) void {}
-
-        fn send(replies: *Replies, units: []store_module.LaneUnit, request: *wire_request.Request, expected: []const u8) !void {
-            var client = Client.init(replies, .{ .context = replies, .notify = notify });
-            client.request.fixture = true;
-            defer client.deinit();
+        fn send(driver: *testing_parts.ClientDriver, request: *wire_request.Request, expected: []const u8) !void {
             var retained: ?named_scratch.Owner = null;
             var reply: Reply = undefined;
             reply.init(std.testing.io, std.testing.allocator, null);
             defer reply.deinit();
             const prepared: Prepared = .{ .socket = -1, .drop = .none, .instance = null, .needs_instance = false, .number = 991, .accepted_at_ns = 0, .request = request, .environment = null, .parts = null, .retained_scratch = &retained };
-            while (true) {
-                try client.prepare(replies, &reply, prepared);
-                if (!client.pending()) break;
-                try std.testing.expect(reply.body == .none);
-                for (units) |*unit| {
-                    if (!unit.receive(false)) continue;
-                    unit.settleForTesting();
-                    break;
-                } else return error.TestUnexpectedResult;
-                try std.testing.expect(client.ready());
-            }
+            try driver.prepare(&reply, prepared);
             try std.testing.expectEqualStrings(expected, reply.body.json);
         }
     };
@@ -3150,26 +3240,16 @@ test "history import inbox resumes user, instructions, recorded calls and head b
     var retention = output_retention.Queue.initialize(io, root, .{ .used = &host.scratch_used, .limit = 8 << 20 }, &.{});
     host.retention = &retention;
     var replies = testing_parts.startReplies(&host, &execution_state);
-    replies.serveStore();
-    var wake = try @import("DispatchWake.zig").init();
-    defer wake.deinit();
-    const units = try std.testing.allocator.alloc(store_module.LaneUnit, width);
-    defer std.testing.allocator.free(units);
-    for (units, storage.lanes()) |*unit, *lane| {
-        unit.* = .{ .lane = lane };
-        unit.attach(wake.sender());
-    }
-    defer for (units) |*unit| {
-        unit.stop();
-        unit.detach();
-    };
+    var driver: testing_parts.ClientDriver = undefined;
+    try driver.init(&replies);
+    defer driver.deinit();
     var request: wire_request.Request = .{ .history_import_begin = .{ .session = session, .transcript_version = 1 } };
     const begin = &request.history_import_begin;
     try begin.store.set(root);
     try begin.source.system.set("test");
     try begin.source.version.set("1");
     try begin.source.id.set("source");
-    try Check.send(&replies, units, &request, "{\"import_id\":\"1\",\"next_ordinal\":\"0\",\"sealed\":false}");
+    try Check.send(&driver, &request, "{\"import_id\":\"1\",\"next_ordinal\":\"0\",\"sealed\":false}");
     const lines = [_][]const u8{
         \\{"kind":"instructions","text":"be brief"}
         ,
@@ -3188,14 +3268,14 @@ test "history import inbox resumes user, instructions, recorded calls and head b
         try file.writeStreamingAll(io, line);
         request = .{ .history_import_item = .{ .session = session, .import_id = 1, .ordinal = ordinal, .item = .{ .state = .value, .file = file, .length = line.len } } };
         try request.history_import_item.store.set(root);
-        try Check.send(&replies, units, &request, "{\"landed\":true,\"dropped_reasoning\":\"0\"}");
+        try Check.send(&driver, &request, "{\"landed\":true,\"dropped_reasoning\":\"0\"}");
         try std.testing.expectEqual(0, host.scratch_used.load(.acquire));
     }
     request = .{ .history_import_seal = .{ .import_id = 1, .item_count = 0 } };
     try request.history_import_seal.store.set(root);
-    try Check.send(&replies, units, &request, "{\"sealed\":false,\"landed\":\"5\"}");
+    try Check.send(&driver, &request, "{\"sealed\":false,\"landed\":\"5\"}");
     request.history_import_seal.item_count = lines.len;
-    try Check.send(&replies, units, &request, "{\"sealed\":true,\"landed\":\"5\"}");
+    try Check.send(&driver, &request, "{\"sealed\":true,\"landed\":\"5\"}");
 }
 
 fn onMysql(comptime run: anytype) !void {

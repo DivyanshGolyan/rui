@@ -16,7 +16,7 @@ from typing import NamedTuple
 
 from git_command import git
 import release_publication as publication
-from release_numbers import format_source, migration_steps, schema_version
+from release_numbers import edited_shipped_steps, format_source, migration_steps, schema_version
 
 TAG = re.compile(r"v0\.([0-9]+)\.([0-9]+)")
 PUBLISH = re.compile(r"^@PUBLISH@\n", re.MULTILINE)
@@ -164,10 +164,10 @@ def refuse_drifted_steps(sha, releases):
     released_schema, _, released_sha = releases[last]
     shipped = migration_steps(format_source(Path.cwd(), released_sha))
     current = migration_steps(format_source(Path.cwd(), sha))
-    edited = sorted(start for start in shipped if start < released_schema and current.get(start) != shipped[start])
+    edited = edited_shipped_steps(current, shipped, released_schema)
     if edited:
-        raise SystemExit(f"{sha} changes the migration steps from {edited} that {last} shipped: restore them, "
-                         "and put the change in a new step")
+        raise SystemExit(f"{sha} changes the migration steps from {edited} below the format that {last} shipped. "
+                         "Restore the released migration history and put the change in a new step.")
 
 
 class DownloadPolicy(NamedTuple):

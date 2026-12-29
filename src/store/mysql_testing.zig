@@ -764,7 +764,7 @@ test "a refused current-schema fixture copy rolls back its earlier rows and rest
 }
 
 test "store.mysql row corruption keeps the schema reusable and restores foreign keys after refusal" {
-    const insert_pin = "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,source_id,position) VALUES(1,?1,'zzzzzz','ending',1,1)";
+    const insert_pin = "INSERT INTO session_inbox(target_ref,source_ref,kind,source_id,position) VALUES(?1,'zzzzzz','ending',1,1)";
     const database_name = scope: {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
@@ -1029,7 +1029,8 @@ test "store.mysql live store row repair rolls back with a refused ownership upda
     defer mutex.unlock(std.testing.io);
     var buffer: [128]u8 = undefined;
     try run(try std.fmt.bufPrint(&buffer, "USE {s}", .{name}));
-    try run("DELETE FROM store;UPDATE store_lane SET commit_seq=41 WHERE lane=0;CREATE TRIGGER refuse_owner_update BEFORE UPDATE ON store FOR EACH ROW SIGNAL SQLSTATE '45000'");
+    try run("DELETE FROM store;UPDATE store_lane SET commit_seq=41,content_id_mark=900 WHERE lane=0;" ++
+        "INSERT INTO provider_model_fact(provider,model_id,generation,efforts) VALUES('openai','old-model',7,0);CREATE TRIGGER refuse_owner_update BEFORE UPDATE ON store FOR EACH ROW SIGNAL SQLSTATE '45000'");
     {
         defer run("DROP TRIGGER refuse_owner_update") catch @panic("cannot restore ownership updates");
         try refusesMetadata(name, name, error.StatementFailed);
@@ -1047,9 +1048,13 @@ test "store.mysql live store row repair rolls back with a refused ownership upda
     try root.query("SELECT count(*) FROM store_lane WHERE lane=0 AND commit_seq<41");
     try std.testing.expectEqual(@as(u64, 1), try readU64(&root));
     inline for (schema.issued_identities) |issued| {
-        try root.query("SELECT " ++ comptime issued.mark() ++ "=(SELECT coalesce(max(" ++ issued.column ++ "),0) FROM " ++ issued.table ++ ") FROM store_lane");
+        try root.query("SELECT " ++ comptime issued.mark() ++ ">=(SELECT coalesce(max(" ++ issued.column ++ "),0) FROM " ++ issued.table ++ ") FROM store_lane");
         try std.testing.expectEqual(@as(u64, 1), try readU64(&root));
     }
+    try root.query("SELECT content_id_mark FROM store_lane WHERE lane=0");
+    try std.testing.expectEqual(@as(u64, 900), try readU64(&root));
+    try root.query("SELECT generation FROM provider_model_fact WHERE model_id='old-model'");
+    try std.testing.expectEqual(@as(u64, 0), try readU64(&root));
     try root.query("SELECT count(*) FROM session_publication WHERE last_seq>=(SELECT coalesce(max(created_seq),0) FROM session)");
     try std.testing.expectEqual(@as(u64, 1), try readU64(&root));
     var reopened = try admitMetadata(name, name);
@@ -1925,7 +1930,7 @@ test "L1 T04b a Store reopens with K, then one, then K lanes and keeps pending w
     try laneLifetime(store_core.compiled_lanes);
 }
 
-test "store.mysql live admission checks the index plan domain without pinning unforced key names" {
+test "store.mysql live admission checks column defaults and the index plan domain without pinning unforced key names" {
     const Alter = struct {
         fn index(name: []const u8, comptime table: []const u8, comptime alteration: []const u8) !void {
             mutex.lockUncancelable(std.testing.io);
@@ -1978,6 +1983,9 @@ test "store.mysql live admission checks the index plan domain without pinning un
     }
     try Alter.refuses(name, &tmp, "model_call", "DROP INDEX model_call_compaction_bases, ADD INDEX model_call_compaction_bases(session_ref,purpose,resolution_code(9),admission_position)", "DROP INDEX model_call_compaction_bases, ADD INDEX model_call_compaction_bases(session_ref,purpose,resolution_code(16),admission_position)", &epoch);
     try Alter.refuses(name, &tmp, "session", "DROP INDEX session_workspace_list, ADD INDEX session_workspace_list(workspace_digest(1),created_seq)", "DROP INDEX session_workspace_list, ADD INDEX session_workspace_list(workspace_digest,created_seq)", &epoch);
+
+    try Alter.refuses(name, &tmp, "session_child", "ALTER COLUMN retired SET DEFAULT 1", "ALTER COLUMN retired SET DEFAULT 0", &epoch);
+    try Alter.refuses(name, &tmp, "session_child", "ALTER COLUMN retired DROP DEFAULT", "ALTER COLUMN retired SET DEFAULT 0", &epoch);
 
     inline for (.{
         .{ "content", "digest" },
@@ -4854,6 +4862,20 @@ test "store.mysql service loans return diagnostic pages, skills and selected cat
     try std.testing.expectEqualStrings("saved", entries[0].id);
 }
 
+test "store.mysql Full history names the Message list when its text query fails" {
+    if (!try available()) return error.SkipZigTest;
+    const fixtures = @import("tests.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testing.openMysql(&storage, &tmp, std.testing.io, .{});
+    defer storage.close() catch unreachable;
+    const session = try fixtures.configureTestSessionAsk(&storage, "failed-text-config");
+    try testing.submitTestMessage(&storage, &tmp, "failed-text", "failed-text", session.slice(), "message");
+    try testing.failReadsExcept(&storage, "content", "content_id,slot,digest,byte_length,private,form");
+    try std.testing.expectError(error.MessageReadFailed, fixtures.testingFullHistory(&storage, &tmp, session.slice(), null));
+}
+
 test "store.mysql inspect loan matches full compound history and failed response binding" {
     if (!try available()) return error.SkipZigTest;
     const fixtures = @import("tests.zig");
@@ -4917,22 +4939,36 @@ test "store.mysql inspect loan matches full compound history and failed response
     defer page.value.deinit();
     try std.testing.expect(try unit.lane.enqueue(&page.value.loan, session, .fixture));
     try std.testing.expect(unit.receive(false));
+    const state = engineOf(unit.lane).mysql.state;
+    const reconnects = state.testing_shape.reconnects;
     var dropped = false;
     while (!unit.advance()) {
-        if (store_core.compiled_lanes > 1 and !dropped and capture.length > 0) {
-            engineOf(unit.lane).mysql.state.testing_drop = .next_pass;
+        if (store_core.compiled_lanes > 1 and !dropped and capture.length > 0 and unit.work.preflight.raw != null) {
+            state.testing_drop = .next_pass;
             dropped = true;
         }
         unit.awaitForTesting();
     }
     try std.testing.expect(dropped == (store_core.compiled_lanes > 1) and page.value.loan.done.isSet());
+    try std.testing.expectEqual(reconnects + @as(u64, @intFromBool(dropped)), state.testing_shape.reconnects);
     try std.testing.expect(unit.work.preflight.full == null);
     try page.value.loan.result;
     try std.testing.expect(page.value.pressure.hasRead());
     var sealed = try capture.seal();
     defer sealed.deinit();
+    try std.testing.expectEqual(sealed.length, used.load(.acquire));
     var bytes: [domain.SessionReport.read_window_bytes]u8 = undefined;
-    try std.testing.expectEqualStrings(expected, bytes[0..try sealed.read(0, &bytes)]);
+    const actual = bytes[0..try sealed.read(0, &bytes)];
+    try std.testing.expectEqualStrings(expected, actual);
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, actual, .{});
+    defer parsed.deinit();
+    const messages = parsed.value.object.get("full").?.object.get("messages").?.array.items;
+    const keys = [_][]const u8{ "question", "compound", "followup-a", "followup-b", "followup-c" };
+    try std.testing.expectEqual(keys.len, messages.len);
+    for (messages, keys) |message, key| try std.testing.expectEqualStrings(key, message.object.get("command_key").?.string);
+    try std.testing.expectEqualStrings(&body, messages[0].object.get("content").?.object.get("text").?.string);
+    try std.testing.expectEqualStrings("parts", messages[1].object.get("content").?.object.get("type").?.string);
+    try std.testing.expectEqualStrings("followup-c", messages[4].object.get("content").?.object.get("text").?.string);
     var full_scratch: domain.SessionReportCapture = .{ .io = storage.io, .writer = null, .budget = .{ .used = &used, .limit = 0 } };
     try full_scratch.create(scratch_path[0..length], 3, false);
     defer full_scratch.deinit();
@@ -6351,7 +6387,7 @@ fn recoverToolWrites(drop: Drop, lose_mcp: bool) !void {
     try std.testing.expectEqual(store_core.TicketState.pending, storage.ticketState(ticket));
     try recoverLoss(lost);
     try core.completion().core_done;
-    try mcp.completion().mcp_hand;
+    const handed_at = try mcp.completion().mcp_hand;
     try std.testing.expectEqual(if (drop == .before_commit) store_core.TicketState.redone else .durable, storage.ticketState(ticket));
     try std.testing.expectEqual(before + 2, storage.commitGeneration());
     try action_tests.expectResolution(&storage, local.action_id, "succeeded", "Found");
@@ -6368,6 +6404,7 @@ fn recoverToolWrites(drop: Drop, lose_mcp: bool) !void {
     try std.testing.expectEqualDeep(remote, page[0].binding);
     try std.testing.expectEqualStrings("docs", page[0].server.slice());
     try std.testing.expectEqualStrings("page-42", page[0].task_id.slice());
+    try std.testing.expectEqual(page[0].handed_at, handed_at);
     try std.testing.expectEqual(@as(?u64, 60000), page[0].ttl_ms);
     try std.testing.expectEqual(@as(?u64, 500), page[0].poll_interval_ms);
     try std.testing.expect(!storage.redoPending() and !storage.isFenced());

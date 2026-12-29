@@ -8,8 +8,6 @@ pub const Note = Bounded(tool_presentation.max_description_bytes);
 
 pub const Head = union(enum) { done: ?Note, tool };
 
-pub const Tool = struct { name: ?Name, presentation: tool_presentation.ToolPresentation };
-
 pub const Name = struct { read: []const u8, length: u64 };
 
 pub const unavailable_name = "(name unavailable)";
@@ -29,12 +27,6 @@ pub fn writeHead(out: *std.Io.Writer, item: *const facts.Item) error{ WriteFaile
         .assistant, .instruction, .skill, .agents_md, .turn_ended, .stop, .approval_requested, .session_changed, .compacted, .model_call => {},
     }
     return .{ .done = null };
-}
-
-pub fn writeTool(out: *std.Io.Writer, tool: *const Tool) std.Io.Writer.Error!?Note {
-    try writeName(out, tool.name);
-    const line = tool.presentation.line orelse return null;
-    return line.description();
 }
 
 pub fn writeName(out: *std.Io.Writer, value: ?Name) std.Io.Writer.Error!void {
@@ -113,27 +105,22 @@ test "an outline head names the entry, then its origin, reasoning part or hosted
     }
 }
 
-test "a tool's outline shows its name's whole characters, marks a cut name, says when the name is gone, and notes its line" {
-    const line = try tool_presentation.Line.plain("ran tests");
-    const Case = struct { name: ?Name, line: ?tool_presentation.Line, text: []const u8, note: ?[]const u8 };
+test "a tool's outline shows whole characters, marks a cut name and says when the name is gone" {
+    const Case = struct { name: ?Name, text: []const u8 };
     const cases = [_]Case{
-        .{ .name = null, .line = null, .text = " (name unavailable)", .note = null },
-        .{ .name = null, .line = line, .text = " (name unavailable)", .note = "ran tests" },
-        .{ .name = .{ .read = "bash", .length = 4 }, .line = null, .text = " bash", .note = null },
-        .{ .name = .{ .read = "bash", .length = 4 }, .line = line, .text = " bash", .note = "ran tests" },
-        .{ .name = .{ .read = "bash", .length = 9 }, .line = null, .text = " bash…", .note = null },
-        .{ .name = .{ .read = "ab\xc3", .length = 3 }, .line = null, .text = " ab…", .note = null },
-        .{ .name = .{ .read = "\xff\xff\xff\xff", .length = 4 }, .line = null, .text = " …", .note = null },
-        .{ .name = .{ .read = "", .length = 0 }, .line = null, .text = " ", .note = null },
+        .{ .name = null, .text = " (name unavailable)" },
+        .{ .name = .{ .read = "bash", .length = 4 }, .text = " bash" },
+        .{ .name = .{ .read = "bash", .length = 9 }, .text = " bash…" },
+        .{ .name = .{ .read = "ab\xc3", .length = 3 }, .text = " ab…" },
+        .{ .name = .{ .read = "\xff\xff\xff\xff", .length = 4 }, .text = " …" },
+        .{ .name = .{ .read = "", .length = 0 }, .text = " " },
     };
     for (cases, 0..) |case, row| {
         errdefer std.debug.print("row {d}\n", .{row});
         var buffer: [64]u8 = undefined;
         var out = std.Io.Writer.fixed(&buffer);
-        const tool: Tool = .{ .name = case.name, .presentation = testPresentation(case.line) };
-        const note = try writeTool(&out, &tool);
+        try writeName(&out, case.name);
         try std.testing.expectEqualStrings(case.text, out.buffered());
-        try std.testing.expectEqualDeep(case.note, if (note) |words| words.slice() else null);
     }
 }
 

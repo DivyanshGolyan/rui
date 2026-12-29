@@ -575,7 +575,7 @@ test "Session mail input completes a positioned ending without repeating Activit
             var tree: Tree = .{};
             try testing.answerTestTurn(&storage, &tmp, child.slice(), "input-task", &.{.{ .encoded = "answer", .decoded = "answer" }});
             try hop(&storage, child.slice(), parent.slice(), &tree, false);
-            try testing.exec(&storage, "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,source_id,position) SELECT 1000,?1,?2,'ending',turn_id,1 FROM turn WHERE session_ref=?2", .{ parent.slice(), child.slice() });
+            try testing.exec(&storage, "INSERT INTO session_inbox(target_ref,source_ref,kind,source_id,position) SELECT ?1,?2,'ending',turn_id,1 FROM turn WHERE session_ref=?2", .{ parent.slice(), child.slice() });
             try testing.exec(&storage, "UPDATE session_state SET next_position=2 WHERE session_ref=?1", .{parent.slice()});
             try testing.exec(&storage, "UPDATE session_mail SET kind='input' WHERE kind='ending'", .{});
             try hop(&storage, child.slice(), parent.slice(), &tree, true);

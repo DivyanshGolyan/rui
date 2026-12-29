@@ -202,6 +202,10 @@ pub fn leaseFailureCode(err: anyerror) []const u8 {
     return codex_auth.failureCode(err);
 }
 
+pub fn leaseUnreachable(err: anyerror) bool {
+    return err == error.RefreshUnreachable;
+}
+
 pub fn acceptsOutputSchema(route: protocol.Route) bool {
     return route != .chatgpt_device;
 }

@@ -75,11 +75,15 @@ fn remove(root: *std.json.Value, path: []const u8) void {
 }
 
 fn input(init: std.process.Init, settings: *hs.Settings, path: []const u8, value: []const u8, failure: *start_report.Failure) !void {
-    if (!std.mem.startsWith(u8, value, "@")) return assign(settings, init.gpa, path, value, failure);
+    return applyInput(.current, init, settings, path, value, failure);
+}
+
+fn applyInput(origin: hs.AssignmentOrigin, init: std.process.Init, settings: *hs.Settings, path: []const u8, value: []const u8, failure: *start_report.Failure) !void {
+    if (!std.mem.startsWith(u8, value, "@")) return hs.assignBytes(origin, .cli, settings, init.gpa, path, value, checks, failure);
     var wiping: secret_value.WipingAllocator = .{ .backing = init.gpa };
     const bytes = std.Io.Dir.cwd().readFileAlloc(init.io, value[1..], wiping.allocator(), .limited(hs.max_document_bytes)) catch return invalid(failure, "settings", "@FILE must be readable within the document byte bound");
     defer wiping.allocator().free(bytes);
-    try hs.assignJson(settings, init.gpa, path, bytes, checks, failure);
+    try hs.assignBytes(origin, .json, settings, init.gpa, path, bytes, checks, failure);
 }
 
 pub fn savedPath(init: std.process.Init, gpa: std.mem.Allocator, dir: []const u8) ![]const u8 {
@@ -1388,8 +1392,11 @@ pub fn prepare(init: std.process.Init, settings: *hs.Settings, failure: *start_r
     if (settings.store == .mysql and settings.interface.dir.anchored)
         try anchorPlacement(init, settings, cwd[0..try std.Io.Dir.cwd().realPath(init.io, &cwd)], failure);
     hs.anchor(settings, cwd[0..try std.Io.Dir.cwd().realPath(init.io, &cwd)]) catch return invalid(failure, "store.sqlite.dir", "Host directory exceeds the path byte bound");
-    supersedeProviders(settings);
-    try resolveProviders(init, settings, failure);
+    try finishIntake(init, settings, .explicit, failure);
+    return sealAdmission(init, settings, failure);
+}
+
+fn sealAdmission(init: std.process.Init, settings: *hs.Settings, failure: *start_report.Failure) !hs.Prepared {
     if (settings.store == .mysql) resolve(init, &settings.store.mysql.url) catch |err| return resolutionFailure(failure, "store.mysql.url", settings.store.mysql.url.source, err);
     for (settings.tools.mcp.names[0..settings.tools.mcp.len], settings.tools.mcp.values[0..settings.tools.mcp.len]) |*name, *server| {
         try resolveMcp(init, name.slice(), server, failure);
@@ -1483,15 +1490,6 @@ fn connectionFailure(failure: *start_report.Failure, name: []const u8, field: []
     var message: [start_report.max_refusal_message_bytes]u8 = undefined;
     failure.* = .init(.settings_invalid, std.fmt.bufPrint(&message, "connections.{s}.{s}: {s}", .{ name, field, @errorName(err) }) catch "connections: a connection cannot be served");
     return error.SettingsInvalid;
-}
-
-fn supersedeProviders(settings: *hs.Settings) void {
-    suppressRetiredProviders(settings);
-    for (settings.connections.entries) |*entry| {
-        inline for (std.enums.values(protocol.Provider)) |named| {
-            if (std.mem.eql(u8, entry.value.name.slice(), @tagName(named))) @field(settings.providers.entries, @tagName(named)) = null;
-        }
-    }
 }
 
 fn suppressRetiredProviders(settings: *hs.Settings) void {
@@ -1658,19 +1656,27 @@ pub fn storeKind(settings: *const hs.Settings) start_report.Store {
 pub const Admission = enum { foreground, detached };
 
 pub fn intake(init: std.process.Init, parsed: *const cli_args.Parsed, dir: []const u8, settings: *hs.Settings, failure: *start_report.Failure, admission: Admission) !void {
-    switch (admission) {
-        .foreground => try fillAt(init, parsed, dir, settings, failure),
-        .detached => {
-            const intent = try readStart(init, .{ .dir = dir, .settings_file = parsed.get("settings"), .assignments = parsed.all("set") }, settings, failure);
-            try finishSources(init, settings, intent, failure);
-        },
+    const request: Spawn = .{ .dir = dir, .settings_file = parsed.get("settings"), .assignments = parsed.all("set") };
+    const intent = switch (admission) {
+        .foreground => try readSources(init, request, settings, failure),
+        .detached => try readStart(init, request, settings, failure),
+    };
+    try finishIntake(init, settings, intent, failure);
+}
+
+fn finishIntake(init: std.process.Init, settings: *hs.Settings, intent: ProviderIntent, failure: *start_report.Failure) !void {
+    try finishSources(init, settings, intent, failure);
+    for (settings.connections.entries) |*entry| {
+        inline for (std.enums.values(protocol.Provider)) |named| {
+            if (std.mem.eql(u8, entry.value.name.slice(), @tagName(named))) @field(settings.providers.entries, @tagName(named)) = null;
+        }
     }
     try resolveProviders(init, settings, failure);
 }
 
 pub fn admitSelected(init: std.process.Init, dir: []const u8, settings: *hs.Settings, failure: *start_report.Failure) !hs.Prepared {
     try anchorPlacement(init, settings, dir, failure);
-    return prepare(init, settings, failure);
+    return sealAdmission(init, settings, failure);
 }
 
 fn parseForTest(gpa: std.mem.Allocator, args: []const []const u8) !cli_args.Parsed {
@@ -3258,34 +3264,67 @@ test "a document without connections adds none: OpenAI stays with the built-in s
     try std.testing.expectEqual(@as(usize, 0), connected.len);
 }
 
-test "SH-176 a connection under a non-built-in name is served at its own URL and key, and one under a built-in name supersedes that provider's entry" {
+test "SH-176 Host admission requires a built-in key only when no connection replaces that provider" {
     const gpa = std.testing.allocator;
     var environment: std.process.Environ.Map = .init(gpa);
     defer environment.deinit();
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
-    try environment.put("HOME", "/nonexistent-home");
     try environment.put("RUI_TEST_CONNECTION_KEY", "sk-synthetic-connection-key-0001");
+    try environment.put("RUI_TEST_PROVIDER_KEY", "sk-synthetic-provider-key");
     const init = initForTest(&arena, &environment);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = try testHostDir(&tmp, &root);
+    const path = try savedPath(init, arena.allocator(), dir);
+    const parsed = try parseForTest(arena.allocator(), &.{});
+    const settings = try gpa.create(hs.Settings);
+    defer gpa.destroy(settings);
+    settings.* = .{};
+    defer settings.deinit();
+    var failure: start_report.Failure = undefined;
     const connection_text = "{{\"name\":\"{s}\",\"label\":\"Alpha\",\"base_url\":\"https://alpha.example/v1\",\"credential\":{{\"kind\":\"key\",\"source\":{{\"kind\":\"env\",\"name\":\"RUI_TEST_CONNECTION_KEY\"}},\"placement\":\"bearer\"}},\"headers\":[],\"refusals\":[],\"formats\":[{{\"family\":\"responses\",\"dialect\":\"openai-responses/3\",\"web_search\":false}}],\"assign\":[],\"models\":{{\"list\":\"openai\"}}}}";
-    inline for (.{ "alpha", "openai" }) |name| {
-        const settings = try gpa.create(hs.Settings);
-        defer gpa.destroy(settings);
-        settings.* = .{};
-        defer settings.deinit();
-        var failure: start_report.Failure = undefined;
-        const document = try std.fmt.allocPrint(arena.allocator(), "{{\"providers\":{{\"openai\":{{\"key\":{{\"env\":\"RUI_TEST_UNSET_PROVIDER_KEY\"}}}}}},\"connections\":[" ++ connection_text ++ "]}}", .{name});
-        try hs.apply(settings, arena.allocator(), document, .file, checks, &failure);
-        var connected: providers.Connected = .{ .allocator = init.gpa };
-        defer connected.wipe();
-        try std.testing.expect((try resolveConnections(init, settings, &connected, .admission)) == null);
-        try std.testing.expectEqual(@as(usize, 1), connected.len);
-        const entry = &connected.entries[0];
-        try std.testing.expectEqualStrings(name, entry.name.slice());
-        try std.testing.expectEqualStrings("https://alpha.example/v1/responses", entry.formats.only().url);
-        try std.testing.expectEqualStrings("sk-synthetic-connection-key-0001", entry.key.bytes[0..entry.key.len]);
-        supersedeProviders(settings);
-        try std.testing.expectEqual(std.mem.eql(u8, name, "openai"), settings.providers.entries.openai == null);
+    const Case = struct { name: []const u8, key: []const u8, want: enum { replacement, both, missing } };
+    for ([_]Case{
+        .{ .name = "openai", .key = "RUI_TEST_UNSET_PROVIDER_KEY", .want = .replacement },
+        .{ .name = "alpha", .key = "RUI_TEST_UNSET_PROVIDER_KEY", .want = .missing },
+        .{ .name = "alpha", .key = "RUI_TEST_PROVIDER_KEY", .want = .both },
+    }) |case| {
+        const document = try std.fmt.allocPrint(arena.allocator(), "{{\"providers\":{{\"openai\":{{\"key\":{{\"env\":\"{s}\"}}}}}},\"connections\":[" ++ connection_text ++ "]}}", .{ case.key, case.name });
+        try private_file.publish(init.io, path, document);
+        var frame = try freezeStart(init, .{ .dir = dir }, settings, &failure);
+        defer frame.deinit(gpa);
+        settings.deinit();
+        const Door = enum { foreground, detached, frozen };
+        for (std.enums.values(Door)) |door| {
+            defer settings.deinit();
+            errdefer std.debug.print("{s} admission, expected {s}\n", .{ @tagName(door), @tagName(case.want) });
+            const loaded = switch (door) {
+                .foreground => intake(init, &parsed, dir, settings, &failure, .foreground),
+                .detached => intake(init, &parsed, dir, settings, &failure, .detached),
+                .frozen => intakeFrozen(init, frame.bytes, dir, settings, &failure),
+            };
+            if (case.want == .missing) {
+                try std.testing.expectError(error.SettingsInvalid, loaded);
+                try std.testing.expect(std.mem.startsWith(u8, failure.message.slice(), "providers.openai.key:"));
+                continue;
+            }
+            try loaded;
+            var connected: providers.Connected = .{ .allocator = init.gpa };
+            defer connected.wipe();
+            try std.testing.expect((try resolveConnections(init, settings, &connected, .admission)) == null);
+            try std.testing.expectEqual(@as(usize, 1), connected.len);
+            const entry = &connected.entries[0];
+            try std.testing.expectEqualStrings(case.name, entry.name.slice());
+            try std.testing.expectEqualStrings("https://alpha.example/v1/responses", entry.formats.only().url);
+            try std.testing.expectEqualStrings("sk-synthetic-connection-key-0001", entry.key.bytes[0..entry.key.len]);
+            const prepared = try admitSelected(init, dir, settings, &failure);
+            const builtin = prepared.get().providers.entries.openai;
+            if (case.want == .both) {
+                try std.testing.expectEqualStrings("sk-synthetic-provider-key", builtin.?.key.value());
+            } else try std.testing.expect(builtin == null);
+        }
     }
 }
 
@@ -3457,17 +3496,22 @@ pub fn launchReady(result: *HostLaunchResult, ready: @import("protocol_reply.zig
 
 pub const ProviderIntent = settings_handoff.ProviderIntent;
 
+const ReadOptions = struct {
+    capture: ?*?[]u8 = null,
+    assignments: hs.AssignmentOrigin = .current,
+};
+
 pub fn readSources(init: std.process.Init, request: Spawn, settings: *hs.Settings, failure: *start_report.Failure) !ProviderIntent {
     var canonical: [protocol.max_store_bytes]u8 = undefined;
     const directory = try platform.canonicalStoreDestination(init.io, request.dir, &canonical);
-    return readSourcesAt(init, directory, request, settings, failure, null);
+    return readSourcesAt(init, directory, request, settings, failure, .{});
 }
 
-fn readSourcesAt(init: std.process.Init, directory: []const u8, request: Spawn, settings: *hs.Settings, failure: *start_report.Failure, source: ?*?[]u8) !ProviderIntent {
+fn readSourcesAt(init: std.process.Init, directory: []const u8, request: Spawn, settings: *hs.Settings, failure: *start_report.Failure, options: ReadOptions) !ProviderIntent {
     var wiping: secret_value.WipingAllocator = .{ .backing = init.gpa };
     var memory: std.heap.ArenaAllocator = .init(wiping.allocator());
     defer memory.deinit();
-    const document = try @import("host_settings_file.zig").read(init.io, init.gpa, memory.allocator(), directory, settings, checks, failure, source);
+    const document = try @import("host_settings_file.zig").read(init.io, init.gpa, memory.allocator(), directory, settings, checks, failure, options.capture);
     var intent: ProviderIntent = if (document == .object and document.object.contains("providers")) .explicit else .automatic;
     if (request.settings_file) |file| {
         if (try readDocumentAt(init, file, settings, failure)) intent = .explicit;
@@ -3477,7 +3521,7 @@ fn readSourcesAt(init: std.process.Init, directory: []const u8, request: Spawn, 
         const path = assignment[0..equals];
         const selects_providers = std.mem.eql(u8, path, "providers") or std.mem.startsWith(u8, path, "providers.");
         if (selects_providers and intent == .automatic) try assign(settings, init.gpa, "providers", "{}", failure);
-        try input(init, settings, path, assignment[equals + 1 ..], failure);
+        try applyInput(options.assignments, init, settings, path, assignment[equals + 1 ..], failure);
         if (selects_providers) intent = .explicit;
     }
     try hs.checkRetiredConnections(settings, failure);
@@ -3524,7 +3568,7 @@ fn anchorAssignment(gpa: std.mem.Allocator, cwd: *Cwd, assignment: []const u8, f
     return std.fmt.allocPrint(gpa, "{s}={s}{s}", .{ named.setting, named.prefix, try std.fs.path.join(gpa, &.{ try cwdBase(cwd, named.setting, failure), named.file }) });
 }
 
-fn readDetachedAt(init: std.process.Init, directory: []const u8, request: Spawn, settings: *hs.Settings, failure: *start_report.Failure, source: ?*?[]u8) !ProviderIntent {
+fn readDetachedAt(init: std.process.Init, directory: []const u8, request: Spawn, settings: *hs.Settings, failure: *start_report.Failure, options: ReadOptions) !ProviderIntent {
     if (request.settings_file) |file| {
         if (std.mem.eql(u8, file, "-")) return invalid(failure, "settings", "a Host started by bare rui or rui host start has no stdin; pass a document on stdin with rui host serve --settings -");
         if (!std.fs.path.isAbsolute(file)) return invalid(failure, "settings", relative);
@@ -3534,7 +3578,7 @@ fn readDetachedAt(init: std.process.Init, directory: []const u8, request: Spawn,
         const value = assignment[equals + 1 ..];
         if (std.mem.startsWith(u8, value, "@") and !std.fs.path.isAbsolute(value[1..])) return invalid(failure, "settings", "@FILE " ++ relative);
     }
-    const intent = try readSourcesAt(init, directory, request, settings, failure, source);
+    const intent = try readSourcesAt(init, directory, request, settings, failure, options);
     try detachedValue(settings, failure);
     return intent;
 }
@@ -3648,22 +3692,24 @@ pub fn checkStart(init: std.process.Init, request: Spawn, failure: *start_report
 }
 
 pub fn freezeStart(init: std.process.Init, request: Spawn, settings: *hs.Settings, failure: *start_report.Failure) !settings_handoff.Owned {
-    return freezeStartWithCheckpoint(init, request, settings, failure, null);
+    return freeze(init, request, settings, failure, .restart);
 }
 
-fn freezeStartWithCheckpoint(init: std.process.Init, request: Spawn, settings: *hs.Settings, failure: *start_report.Failure, pending: ?*?checkpoint.Pending) !settings_handoff.Owned {
+fn freeze(init: std.process.Init, request: Spawn, settings: *hs.Settings, failure: *start_report.Failure, entry: union(enum) { restart, launch: *?checkpoint.Pending }) !settings_handoff.Owned {
     var canonical: [protocol.max_store_bytes]u8 = undefined;
     const directory = try platform.canonicalStoreDestination(init.io, request.dir, &canonical);
-    if (pending) |slot| {
-        if (request.settings_file == null and request.assignments.len == 0) {
+    var options: ReadOptions = .{};
+    switch (entry) {
+        .restart => options.assignments = .restart,
+        .launch => |slot| if (request.settings_file == null and request.assignments.len == 0) {
             slot.* = checkpoint.Pending.begin(init.io, init.gpa, directory) catch |err| result: {
                 reportCheckpointFailure(err);
                 break :result null;
             };
-        }
+            if (slot.*) |*candidate| options.capture = &candidate.document;
+        },
     }
-    const source = if (pending) |slot| if (slot.*) |*candidate| &candidate.document else null else null;
-    const intent = try readStartAt(init, directory, request, settings, failure, source);
+    const intent = try readStartAt(init, directory, request, settings, failure, options);
     return settings_handoff.freeze(init.gpa, directory, settings, intent, failure);
 }
 
@@ -3678,29 +3724,24 @@ pub fn decodeStart(init: std.process.Init, bytes: []const u8, selected: []const 
 
 pub fn intakeFrozen(init: std.process.Init, bytes: []const u8, selected: []const u8, settings: *hs.Settings, failure: *start_report.Failure) !void {
     const intent = try decodeStart(init, bytes, selected, settings, failure);
-    try finishDetached(init, settings, intent, failure);
-}
-
-pub fn finishDetached(init: std.process.Init, settings: *hs.Settings, intent: ProviderIntent, failure: *start_report.Failure) !void {
-    try finishSources(init, settings, intent, failure);
-    try resolveProviders(init, settings, failure);
+    try finishIntake(init, settings, intent, failure);
 }
 
 fn readStart(init: std.process.Init, request: Spawn, settings: *hs.Settings, failure: *start_report.Failure) !ProviderIntent {
     var canonical: [protocol.max_store_bytes]u8 = undefined;
     const directory = try platform.canonicalStoreDestination(init.io, request.dir, &canonical);
-    return readStartAt(init, directory, request, settings, failure, null);
+    return readStartAt(init, directory, request, settings, failure, .{});
 }
 
-fn readStartAt(init: std.process.Init, directory: []const u8, request: Spawn, settings: *hs.Settings, failure: *start_report.Failure, source: ?*?[]u8) !ProviderIntent {
-    const intent = try readDetachedAt(init, directory, request, settings, failure, source);
+fn readStartAt(init: std.process.Init, directory: []const u8, request: Spawn, settings: *hs.Settings, failure: *start_report.Failure, options: ReadOptions) !ProviderIntent {
+    const intent = try readDetachedAt(init, directory, request, settings, failure, options);
     try anchorPlacement(init, settings, directory, failure);
     if (request.settings_file == null and request.assignments.len == 0) return intent;
     const saved_settings = try init.gpa.create(hs.Settings);
     defer init.gpa.destroy(saved_settings);
     saved_settings.* = .{};
     defer saved_settings.deinit();
-    _ = try readSourcesAt(init, directory, .{ .dir = directory }, saved_settings, failure, null);
+    _ = try readSourcesAt(init, directory, .{ .dir = directory }, saved_settings, failure, .{});
     try anchorPlacement(init, saved_settings, directory, failure);
     var wiping: secret_value.WipingAllocator = .{ .backing = init.gpa };
     var comparison: std.heap.ArenaAllocator = .init(wiping.allocator());
@@ -3842,7 +3883,7 @@ fn selectedPaths(io: std.Io, dir: []const u8, frozen: ?FrozenPlacement, selectio
 
 fn admitStart(init: std.process.Init, arena: std.mem.Allocator, cwd: *Cwd, typed: Spawn, settings: *hs.Settings, reach_failure: *start_report.Failure, frozen: *?settings_handoff.Owned, pending: *?checkpoint.Pending) !Spawn {
     const anchored = try anchorTyped(arena, cwd, typed, reach_failure);
-    if (typed.frozen == null) frozen.* = try freezeStartWithCheckpoint(init, anchored, settings, reach_failure, pending);
+    if (typed.frozen == null) frozen.* = try freeze(init, anchored, settings, reach_failure, .{ .launch = pending });
     return anchored;
 }
 
@@ -4327,7 +4368,7 @@ test "Host start detached first provider assignment selects an exact ordered set
         settings.* = .{};
         defer settings.deinit();
         var failure: start_report.Failure = undefined;
-        _ = try readDetachedAt(init, dir, .{ .dir = dir, .assignments = case.assignments }, settings, &failure, null);
+        _ = try readDetachedAt(init, dir, .{ .dir = dir, .assignments = case.assignments }, settings, &failure, .{});
         try std.testing.expectEqual(case.openai, settings.providers.entries.openai != null);
         try std.testing.expectEqual(case.codex, settings.providers.entries.codex != null);
         try std.testing.expectEqual(case.chatgpt, settings.providers.entries.chatgpt != null);
@@ -4463,7 +4504,7 @@ test "Host start placement agrees across Store interface and every door without 
                 },
                 .starter => result: {
                     try checkStart(init, .{ .dir = dir }, &failure);
-                    _ = try readDetachedAt(init, dir, .{ .dir = dir }, settings, &failure, null);
+                    _ = try readDetachedAt(init, dir, .{ .dir = dir }, settings, &failure, .{});
                     try anchorPlacement(init, settings, dir, &failure);
                     break :result try platform.placementPaths(init.io, settings);
                 },
@@ -4682,6 +4723,76 @@ test "Host detached check shares source admission then resolves and seals withou
     try intake(init, &parsed, dir, settings, &failure, .detached);
     _ = try admitSelected(init, dir, settings, &failure);
     try std.testing.expectEqual(.mysql, std.meta.activeTag(settings.store));
+}
+
+test "Host restart handoff preserves execution siblings and order only for private assignments" {
+    const gpa = std.testing.allocator;
+    var environment: std.process.Environ.Map = .init(gpa);
+    defer environment.deinit();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const init = initForTest(&arena, &environment);
+    var tmp = try @import("socket_fixture.zig").Directory.init();
+    defer tmp.cleanup();
+    const dir = tmp.root[0..tmp.root_len];
+    const settings = try gpa.create(hs.Settings);
+    defer gpa.destroy(settings);
+    var failure: start_report.Failure = undefined;
+    const execution = "{\"activeCapacity\":1,\"paused\":true,\"backgroundAfterMs\":42}";
+    try tmp.dir.writeFile(init.io, .{ .sub_path = "values.json", .data = execution });
+    const from_file = try std.fmt.allocPrint(arena.allocator(), "execution=@{s}/values.json", .{dir});
+    for ([_][]const u8{ "execution=" ++ execution, from_file }) |assignment| {
+        try std.testing.expectError(error.SettingsInvalid, checkStart(init, .{ .dir = dir, .assignments = &.{assignment} }, &failure));
+        const request: Spawn = .{ .dir = dir, .assignments = &.{ "providers={}", "execution.paused=false", assignment, "execution={\"activeCapacity\":0}" } };
+        settings.* = .{};
+        defer settings.deinit();
+        var frame = try freezeStart(init, request, settings, &failure);
+        defer frame.deinit(gpa);
+        settings.deinit();
+        try std.testing.expectEqual(ProviderIntent.explicit, try decodeStart(init, frame.bytes, dir, settings, &failure));
+        try std.testing.expect(settings.execution.paused.value);
+        try std.testing.expectEqual(42, settings.execution.background_after_ms.value);
+    }
+    try tmp.dir.writeFile(init.io, .{ .sub_path = "host.json", .data = "{\"execution\":" ++ execution ++ "}" });
+    try tmp.dir.setFilePermissions(init.io, "host.json", .fromMode(0o600), .{});
+    settings.* = .{};
+    defer settings.deinit();
+    try std.testing.expectError(error.SettingsInvalid, freezeStart(init, .{ .dir = dir }, settings, &failure));
+    try std.testing.expect(std.mem.indexOf(u8, failure.message.slice(), "execution.activeCapacity: unknown setting") != null);
+}
+
+test "Host restart handoff distinguishes a fixed capacity request from invalid execution settings" {
+    const gpa = std.testing.allocator;
+    var environment: std.process.Environ.Map = .init(gpa);
+    defer environment.deinit();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const init = initForTest(&arena, &environment);
+    var tmp = try @import("socket_fixture.zig").Directory.init();
+    defer tmp.cleanup();
+    const dir = tmp.root[0..tmp.root_len];
+    const settings = try gpa.create(hs.Settings);
+    defer gpa.destroy(settings);
+    const retired = "execution={\"activeCapacity\":1,\"paused\":true}";
+    const cases = [_]struct { assignments: []const []const u8, diagnostic: []const u8 }{
+        .{ .assignments = &.{ retired, "execution.activeCapacity=1" }, .diagnostic = "~/.local/bin/rui host restart --all" },
+        .{ .assignments = &.{"execution={\"activeCapacity\":-1}"}, .diagnostic = "execution.activeCapacity" },
+        .{ .assignments = &.{"execution={\"activeCapacity\":1.5}"}, .diagnostic = "execution.activeCapacity" },
+        .{ .assignments = &.{"execution={\"activeCapacity\":\"1\"}"}, .diagnostic = "execution.activeCapacity" },
+        .{ .assignments = &.{"execution={\"activeCapacity\":1,\"activeCapa\\u0063ity\":2}"}, .diagnostic = "duplicate key" },
+        .{ .assignments = &.{"execution={\"activeCapacity\":1,\"paused\":1}"}, .diagnostic = "execution.paused" },
+        .{ .assignments = &.{"execution={\"activeCapacity\":1,\"unknownCapacity\":2}"}, .diagnostic = "execution.unknownCapacity" },
+        .{ .assignments = &.{ retired, "execution.unknownCapacity=2" }, .diagnostic = "execution.unknownCapacity" },
+    };
+    for (cases) |case| {
+        settings.* = .{};
+        defer settings.deinit();
+        var failure: start_report.Failure = undefined;
+        try std.testing.expectError(error.SettingsInvalid, freezeStart(init, .{ .dir = dir, .assignments = case.assignments }, settings, &failure));
+        errdefer std.debug.print("restart refusal: {s}\n", .{failure.message.slice()});
+        try std.testing.expectEqual(.settings_invalid, failure.code);
+        try std.testing.expect(std.mem.indexOf(u8, failure.message.slice(), case.diagnostic) != null);
+    }
 }
 
 test "Host restart sources preserve current release provider semantics" {

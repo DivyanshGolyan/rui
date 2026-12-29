@@ -4,7 +4,6 @@ import pathlib
 import model_fixture as fixture
 from host_process import wait_for
 from overview_fixture import world
-from product_defaults import compaction_trigger, start_effort
 
 PEER_PREFIX = (pathlib.Path(__file__).resolve().parents[2] / "src" / "peer_message.txt").read_text().split("{}", 1)[0]
 
@@ -30,13 +29,10 @@ def wait_state(w, session, kind):
 
 
 def cases():
-    model = "gpt-6-luna"
     middle_task, leaf_task, sibling_task = "Middle branch", "Leaf behind middle", "Visible sibling"
 
     def start(task, call):
-        spec = {"model": model, "connection": "codex", "effort": start_effort(model),
-                "compactAt": compaction_trigger("codex", model),
-                "permissionMode": "bypass", "tools": ["start_agent"]}
+        spec = {"model": "gpt-6-luna", "connection": "codex", "permissionMode": "bypass", "tools": ["start_agent"]}
         return "start_agent", call, json.dumps({"task": task, "attached": False, "spec": spec})
 
     replies = Replies({

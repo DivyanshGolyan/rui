@@ -165,8 +165,8 @@ test "only writes to what a dispatch handoff reads, an attempted Action's or mod
     const cases = [_]struct { sql: []const u8, moves: bool }{
         .{ .sql = "INSERT INTO command(command_key,session_ref,admission_cutoff) VALUES(?1,@session(?2),?3)", .moves = true },
         .{ .sql = "INSERT INTO command(command_key,kind,action_id) VALUES(?1,?2,?3)", .moves = false },
-        .{ .sql = "INSERT INTO session_inbox(inbox_id,target_ref,kind) VALUES(?1,?2,?3)", .moves = false },
-        .{ .sql = "INSERT INTO action_stop(stop_key,source_action_id,target_action_id) VALUES(?1,?2,?3)", .moves = true },
+        .{ .sql = "INSERT INTO session_inbox(position,target_ref,kind) VALUES(?1,?2,?3)", .moves = false },
+        .{ .sql = "INSERT INTO action_stop(source_action_id,target_action_id) VALUES(?1,?2)", .moves = true },
         .{ .sql = "UPDATE action_operation SET resolution_code=?2,resolved_at=@now WHERE action_id=?1", .moves = true },
         .{ .sql = "UPDATE action_operation SET attempt_ordinal=1 WHERE action_id=?1", .moves = false },
         .{ .sql = "UPDATE action_operation SET peer_outbox_id=?2 WHERE action_id=?1", .moves = false },

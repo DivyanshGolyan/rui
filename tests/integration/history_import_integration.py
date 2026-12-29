@@ -51,6 +51,7 @@ ANSWER_ITEM = json.dumps({
         {"kind": "text", "text": "Here is the plan."},
     ],
 })
+HEAD_ITEM = json.dumps({"kind": "head", "first_kept": 1, "summary": "We need a plan."})
 
 
 def post(socket_path, store, route, kind, **fields):
@@ -118,23 +119,29 @@ def main():
         assert refusal(land(socket_path, store, session, import_id, 0, '{"kind":"user"')) == "malformed"
         assert refusal(land(socket_path, store, session, import_id, 0,
                             '{"kind":"user","parts":[{"kind":"image","media_type":"image/bmp","data":"R0lG"}]}')) == "unsupported_image"
-        assert refusal(land(socket_path, store, session, import_id, 1, USER_ITEM)) == "session_importing"
-        assert refusal(seal(socket_path, store, str(int(import_id) + 1), 0)) == "import_not_found"
+        missing_id = str(int(import_id) + 1)
+        assert refusal(seal(socket_path, store, missing_id, 0)) == "import_not_found"
+        items = ((INSTRUCTIONS_ITEM, 0), (USER_ITEM, 0), (HEAD_ITEM, 0), (CALLS_ITEM, 0), (ANSWER_ITEM, 1))
+        for ordinal, (item, dropped_reasoning) in enumerate(items):
+            assert refusal(land(socket_path, store, session, missing_id, ordinal, item)) == "not_next"
+            assert refusal(land(socket_path, store, session, import_id, ordinal + 1, item)) == "not_next"
+            landed(land(socket_path, store, session, import_id, ordinal, item), dropped_reasoning)
 
-        landed(land(socket_path, store, session, import_id, 0, INSTRUCTIONS_ITEM), 0)
-        landed(land(socket_path, store, session, import_id, 1, USER_ITEM), 0)
-        landed(land(socket_path, store, session, import_id, 2, CALLS_ITEM), 0)
-        landed(land(socket_path, store, session, import_id, 3, ANSWER_ITEM), 1)
+        kinds = ("user", "assistant", "tool_result", "compacted", "instruction")
+        before = conversation_rows(socket_path, store, session, kinds=kinds)
+        for ordinal, (item, _) in enumerate(items):
+            assert refusal(land(socket_path, store, session, import_id, ordinal, item)) == "not_next"
+        assert refusal(land(socket_path, store, session, import_id, 0, USER_ITEM)) == "not_next"
+        assert refusal(land(socket_path, store, session, import_id, 1, INSTRUCTIONS_ITEM)) == "not_next"
+        assert conversation_rows(socket_path, store, session, kinds=kinds) == before
+        assert begin(socket_path, store, session) == (200, {"import_id": import_id, "next_ordinal": "5", "sealed": False})
 
-        assert refusal(land(socket_path, store, session, import_id, 2, CALLS_ITEM)) == "not_next"
-        landed(land(socket_path, store, session, import_id, 1, USER_ITEM), 0)
-        landed(land(socket_path, store, session, import_id, 0, INSTRUCTIONS_ITEM), 0)
-
-        assert seal(socket_path, store, import_id, 3) == (200, {"sealed": False, "landed": "4"}), "a short count seals nothing"
-        assert seal(socket_path, store, import_id, 4) == (200, {"sealed": True, "landed": "4"})
-        assert seal(socket_path, store, import_id, 4) == (200, {"sealed": True, "landed": "4"}), "sealing twice is sealed"
-        assert begin(socket_path, store, session)[1] == {"import_id": import_id, "next_ordinal": "4", "sealed": True}
-        assert refusal(land(socket_path, store, session, import_id, 4, USER_ITEM)) == "session_importing"
+        assert seal(socket_path, store, import_id, 4) == (200, {"sealed": False, "landed": "5"}), "a short count seals nothing"
+        for count in (5, 5, 6, 4):
+            assert seal(socket_path, store, import_id, count) == (200, {"sealed": True, "landed": "5"})
+        assert begin(socket_path, store, session) == (200, {"import_id": import_id, "next_ordinal": "5", "sealed": True})
+        assert refusal(land(socket_path, store, session, import_id, 1, USER_ITEM)) == "not_next"
+        assert refusal(land(socket_path, store, session, import_id, 5, USER_ITEM)) == "not_next"
 
         rows = conversation_rows(socket_path, store, session)
         assert [row_kind(row) for row in rows] == [

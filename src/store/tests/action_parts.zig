@@ -149,7 +149,11 @@ fn exercise(case: *testing.Case, background: bool) !void {
             defer if (open) storage.close() catch unreachable;
             const session = try propose(&storage, &tmp, runner);
             const selected = (try storage.nextAction(runner, .fromFree(2, true))).?;
-            const binding = (try storage.admitActionAttempt(selected, 30_000, .{})).?.permit.binding;
+            const binding = if (runner == .bash)
+                (try storage.admitNextActionAttempt(.fromFree(2, true), 30_000, .{})).?.permit.binding
+            else
+                (try storage.admitActionAttempt(selected, 30_000, .{})).?.permit.binding;
+            try std.testing.expectEqual(selected.action_id, binding.action_id);
             var promotion: @import("../../command_input.zig").ActionBackgroundCommand = .{ .session = session, .action_id = selected.action_id };
             try promotion.key.set("action-parts-promote");
             var receipt_position: u64 = 0;
@@ -236,9 +240,8 @@ test "compound Action Resolution background final yields and certifies maximum p
                 try testing.testingStoreWith(case, &storage, &tmp, std.testing.io, .{ .host_tool_set = &tool_set });
                 defer storage.close() catch unreachable;
                 _ = try propose(&storage, &tmp, .bash);
-                const selected = (try storage.nextAction(.bash, .fromFree(2, true))).?;
-                const binding = (try storage.admitActionAttempt(selected, 30_000, .{})).?.permit.binding;
-                try std.testing.expect(storage.backgroundAction(.{ .live_action = .{ .session = selected.session, .action_id = selected.action_id } }, .{}) == .accepted);
+                const binding = (try storage.admitNextActionAttempt(.fromFree(2, true), 30_000, .{})).?.permit.binding;
+                try std.testing.expect(storage.backgroundAction(.{ .live_action = .{ .session = binding.session, .action_id = binding.action_id } }, .{}) == .accepted);
                 const parts: [@import("../../input_parts.zig").max_parts]testing.MessagePart = @splat(.{ .bytes = "x" });
                 try testing.settleTestActionParts(&storage, &tmp, binding, &parts);
                 const current = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
@@ -266,7 +269,7 @@ test "compound Action Resolution background final yields and certifies maximum p
                             position = entry.position;
                             if (entry.kind == .tool_results) while (try view.nextToolResult()) |_| {};
                             if (entry.source_action) |source| {
-                                try std.testing.expectEqual(selected.action_id, source.id);
+                                try std.testing.expectEqual(binding.action_id, source.id);
                                 break :find_final entry.input.?;
                             }
                         },
@@ -337,8 +340,10 @@ test "Action settlement reports whether stop replaced text and parts" {
                     .{ .item_id = "target-item", .name = name, .encoded_call_id = "target-call", .decoded_call_id = "target-call", .encoded_arguments = encoded[1 .. encoded.len - 1], .decoded_arguments = arguments },
                     .{ .item_id = "stop-item", .name = "stop_action", .encoded_call_id = "stop-call", .decoded_call_id = "stop-call", .encoded_arguments = "{\\\"action\\\":\\\"1\\\"}", .decoded_arguments = "{\"action\":\"1\"}" },
                 });
-                const selected = (try storage.nextAction(runner, .fromFree(2, true))).?;
-                const binding = (try storage.admitActionAttempt(selected, 300_000, .{})).?.permit.binding;
+                const binding = if (runner == .bash)
+                    (try storage.admitNextActionAttempt(.fromFree(2, true), 300_000, .{})).?.permit.binding
+                else
+                    (try storage.admitActionAttempt((try storage.nextAction(runner, .fromFree(2, true))).?, 300_000, .{})).?.permit.binding;
                 const direct = stop == 2 or stop == 3;
                 const session_stop = stop == 1 or stop == 3;
                 if (direct) {
@@ -427,8 +432,7 @@ test "image floor retains whole inputs and tool group until overflow exhaustion"
                 .decoded_arguments = "{\"cmd\":\"true\",\"description\":\"Run command\"}",
             }};
             try shared.settleCallsForTesting(&storage, &tmp, first, "floor-output", &calls);
-            const selected = (try storage.nextAction(.bash, .fromFree(1, true))).?;
-            const floor_action = (try storage.admitActionAttempt(selected, 30_000, .{})).?.permit.binding;
+            const floor_action = (try storage.admitNextActionAttempt(.fromFree(1, true), 30_000, .{})).?.permit.binding;
             try testing.settleTestActionParts(&storage, &tmp, floor_action, &.{
                 .{ .bytes = "tool image" },
                 .{ .bytes = png, .kind = .{ .image = .{} } },

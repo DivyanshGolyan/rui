@@ -208,7 +208,7 @@ fn writeCause(w: *Writer, cause: diagnostic.Cause, decoder_reason: ?read.Decoder
             .plan => "The plan didn't cover this request.",
             .unavailable => "The requested model was unavailable.",
             .malformed_output, .unsupported_output => {
-                try w.writeAll(if (reason == .malformed_output) "Rui couldn't read the provider's reply" else "Rui doesn't support this reply format");
+                try w.writeAll(if (reason == .malformed_output) "Rui couldn't read the provider's reply" else marks.unsupported_output_words);
                 if (decoder_reason) |known| try w.print(" ({s})", .{@tagName(known)});
                 return w.writeByte('.');
             },

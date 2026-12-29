@@ -573,6 +573,7 @@ test "SH-75 a run's ending outcome exit and relaunch follow its facts" {
         try std.testing.expectEqual(warning[1], exit(f));
         f.hosts = .{ .ok = tally.finish(.other) };
         try std.testing.expect(windowGuidance(f, false, true));
+        try std.testing.expect(!hostsOf(f).leavesOwn());
         try std.testing.expectEqual(Exit.restart_failed, exit(f));
     };
     const cases = [_]struct { Selection, status.Refusal }{

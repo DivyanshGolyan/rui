@@ -1,7 +1,8 @@
 import { isUtf8 } from "node:buffer";
 import { createHash } from "node:crypto";
+import { addAbortListener } from "node:events";
 import { existsSync, readFileSync } from "node:fs";
-import { request, type IncomingMessage } from "node:http";
+import { request, type ClientRequest, type IncomingMessage } from "node:http";
 
 import type { Attempt } from "./profile.ts";
 import { RuiRequestError, type RequestAnswer } from "./errors.ts";
@@ -69,55 +70,61 @@ export function post(call: Post): Promise<Buffer> {
 	let timings: string[] | undefined;
 	const result = new Promise<Buffer>((resolve, reject) => {
 		const outgoing = request({ socketPath: call.socketPath, path: call.path, method: "POST", headers, agent: false });
-		let incoming: IncomingMessage | undefined;
-		const cleanup = () => call.signal?.removeEventListener("abort", abort);
-		const succeed = (reply: Buffer) => { cleanup(); resolve(reply); };
-		const fail = (error: unknown) => { cleanup(); reject(error); };
-		const abort = () => {
-			fail(call.signal?.reason);
-			incoming?.destroy();
-			outgoing.destroy();
-		};
-		call.signal?.addEventListener("abort", abort, { once: true });
-		const idle = call.limits?.idleMs ?? TRANSFER_IDLE_MS;
-		outgoing.setTimeout(idle);
-		outgoing.on("timeout", () => outgoing.destroy(new Error("the Host made no progress in time")));
-		outgoing.on("error", (error) => fail(new ConnectionError(error.message, { cause: error })));
-		outgoing.on("response", (response) => {
-			incoming = response;
-			if (call.attempt) timings = response.headersDistinct["x-rui-profile"];
-			outgoing.setTimeout(idle);
-			const chunks: Buffer[] = [];
-			let length = 0;
-			response.on("data", (chunk: Buffer) => {
-				const prefix = call.limits?.prefix;
-				if (prefix !== undefined && response.statusCode === 200) {
-					chunks.push(chunk);
-					length += chunk.length;
-					if (length >= prefix) {
-						response.destroy();
-						succeed(Buffer.concat(chunks).subarray(0, prefix));
-					}
-					return;
-				}
-				length += chunk.length;
-				const max = call.limits?.max ?? MAX_REPLY_BYTES;
-				if (length > max) {
-					response.destroy(new Error(`the reply exceeds ${max} bytes`));
-					return;
-				}
-				chunks.push(chunk);
-			});
-			response.on("error", (error) => fail(new ConnectionError(error.message, { cause: error })));
-			response.on("end", () => {
-				const reply = Buffer.concat(chunks);
-				if (response.statusCode === 200) return succeed(reply);
-				fail(refusal(response.statusCode, reply, call.path === "/v1/diagnostics"));
-			});
-		});
+		if (call.attempt) outgoing.on("response", (response) => { timings = response.headersDistinct["x-rui-profile"]; });
+		readHttpReply(outgoing, call, reject, resolve);
 		outgoing.end(payload);
 	});
 	return call.attempt ? result.finally(() => call.attempt?.finish(timings)) : result;
+}
+
+export function readHttpReply(
+	outgoing: ClientRequest,
+	{ signal, limits }: Pick<Post, "signal" | "limits">,
+	reject: (error: unknown) => void,
+	accept200?: (reply: Buffer) => void,
+): () => void {
+	let incoming: IncomingMessage | undefined;
+	const cleanup = () => abort?.[Symbol.dispose]();
+	const fail = (error: unknown) => { cleanup(); reject(error); };
+	const connectionError = (error: Error) => fail(new ConnectionError(error.message, { cause: error }));
+	const abort = signal && addAbortListener(signal, () => {
+		fail(signal.reason);
+		incoming?.destroy();
+		outgoing.destroy();
+	});
+	const idle = limits?.idleMs ?? TRANSFER_IDLE_MS;
+	outgoing.setTimeout(idle, () => outgoing.destroy(new Error("the Host made no progress in time")));
+	outgoing.on("error", connectionError);
+	outgoing.on("response", (response) => {
+		incoming = response;
+		outgoing.setTimeout(idle);
+		const accept = response.statusCode === 200 ? accept200 : undefined;
+		const prefix = accept && limits?.prefix;
+		const max = limits?.max ?? MAX_REPLY_BYTES;
+		const chunks: Buffer[] = [];
+		let length = 0;
+		response.on("data", (chunk: Buffer) => {
+			length += chunk.length;
+			if (prefix === undefined && length > max) {
+				response.destroy(new Error(`the reply exceeds ${max} bytes`));
+				return;
+			}
+			chunks.push(chunk);
+			if (accept && prefix !== undefined && length >= prefix) {
+				response.destroy();
+				cleanup();
+				accept(Buffer.concat(chunks).subarray(0, prefix));
+			}
+		});
+		response.on("error", connectionError);
+		response.on("end", () => {
+			cleanup();
+			const reply = Buffer.concat(chunks);
+			if (accept) accept(reply);
+			else reject(refusal(response.statusCode, reply, outgoing.path === "/v1/diagnostics"));
+		});
+	});
+	return cleanup;
 }
 
 const diagnosticRefusals = new Set([
@@ -138,7 +145,7 @@ const diagnosticRefusals = new Set([
 	"503/busy/OutOfMemory",
 ]);
 
-export function refusal(status: number | undefined, reply: Buffer, diagnostics = false): Error {
+function refusal(status: number | undefined, reply: Buffer, diagnostics = false): Error {
 	const text = reply.toString("utf8");
 	let parsed: (components["schemas"]["ErrorReply"] & { answer?: Partial<Extract<RequestAnswer, { code: string }>> }) | undefined;
 	try {

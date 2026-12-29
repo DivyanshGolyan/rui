@@ -1835,14 +1835,23 @@
         }
       ],
       "expect": [
-        "/rename         rename this chat",
         "/requests       recover a lost request",
         "/result         show a saved answer",
         "/setup          defaults for new chats",
         "/unpin",
-        "/review",
-        "Verify the project and"
+        "/review         Verify the project and review the implementation"
       ],
+      "expect_viewport": {
+        "46x30": {
+          "expect": [
+            "/requests       recover a lost requ…",
+            "/result         show a saved answer",
+            "/setup          defaults for new ch…",
+            "/unpin",
+            "/review         Verify the project …"
+          ]
+        }
+      },
       "absent": [
         "/unarchive",
         "/configure",
@@ -1856,7 +1865,7 @@
         "code its",
         "append catal"
       ],
-      "expect_regex": ["[0-9]+ more"],
+      "expect_regex": ["│   /rename +│ *$", "[0-9]+ more"],
       "absent_regex": [
         "type to narrow",
         "/review +Verify the project and review\\s*$"
@@ -5705,10 +5714,7 @@
           "timeout": 60
         }
       ],
-      "expect": [
-        "\u25aa Stopped",
-        "   Stopped"
-      ],
+      "expect": "\u25aa Stopped",
       "absent": [
         "Stopping"
       ],
@@ -5716,10 +5722,9 @@
         "140x40"
       ],
       "first_frame": true,
-      "expect_next": {
-        "\u25aa Stop the slow job": "   Stopped"
-      },
+      "expect_sidebar_regex": ["^│ +▪ Stop the slow job *│?$"],
       "absent_sidebar_regex": [
+        "^│ +The deadline check.*$",
         "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
       ]
     },
@@ -7744,7 +7749,7 @@
           ]
         },
         {
-          "wait": "Model not served"
+          "wait": "\u00d7 The requested model was unavailable."
         },
         {
           "keys": [
@@ -7786,22 +7791,22 @@
           "wait": "refused"
         }
       ],
+      "expect_regex": [
+        "\u00d7 The requested model was unavailable\\. HTTP\\s+404\\."
+      ],
       "expect": [
-        "Model not served",
         "refused",
         "gpt-6.1-sol"
       ],
       "expect_viewport": {
         "140x40": {
           "expect": [
-            "Model not served",
             "refused earlier",
             "gpt-6.1-sol"
           ]
         },
         "46x30": {
           "expect": [
-            "Model not served",
             "refused",
             "gpt-6.1-sol"
           ]
@@ -7836,7 +7841,7 @@
           ]
         },
         {
-          "wait": "Model not served"
+          "wait": "\u00d7 The requested model was unavailable."
         },
         {
           "text": "/model"
@@ -7850,22 +7855,22 @@
           "wait": "refused"
         }
       ],
+      "expect_regex": [
+        "\u00d7 The requested model was unavailable\\. HTTP\\s+404\\."
+      ],
       "expect": [
-        "Model not served",
         "refused",
         "gpt-6.1-sol"
       ],
       "expect_viewport": {
         "140x40": {
           "expect": [
-            "Model not served",
             "refused earlier",
             "gpt-6.1-sol"
           ]
         },
         "46x30": {
           "expect": [
-            "Model not served",
             "refused",
             "gpt-6.1-sol"
           ]

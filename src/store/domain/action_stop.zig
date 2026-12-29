@@ -32,8 +32,8 @@ const target = rsql.Read(.{
 });
 
 const save = rsql.Write(.{
-    .sql = "INSERT INTO action_stop(stop_key,source_action_id,target_action_id) VALUES(?1,?2,?3)",
-    .Args = struct { key: []const u8, model: u64, target: u64 },
+    .sql = "INSERT INTO action_stop(source_action_id,target_action_id) VALUES(?1,?2)",
+    .Args = struct { model: u64, target: u64 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.ActionSelectionChanged } },
 });
 const receiver = @import("action_control.zig").target;
@@ -62,7 +62,7 @@ pub const Source = union(enum) {
     command: *const command_input.ActionStopCommand,
 };
 
-const stopped_text = @import("../../tool_record.zig").Runner.bash.beforeAdmissionStopText();
+const stopped_text = @import("../../attempt_settlement.zig").direct_stop_text;
 const stopped_content: content.Import = blk: {
     @setEvalBranchQuota(1_000_000);
     break :blk .ofBytes(stopped_text, false);
@@ -85,8 +85,7 @@ pub const Stop = struct {
         };
     }
     pub const begin: ?rounds.At = .facts;
-    pub const Scratch = struct { stop_key: [130]u8 };
-    pub const Input = struct { source: Source, scratch: *Scratch };
+    pub const Input = struct { source: Source };
     pub const Result = union(enum) { model: Outcome, command: Reply };
     pub const Ordinary = store.Ordinary.action_attempt;
     pub const Guards = error{ActionSelectionChanged};
@@ -161,8 +160,7 @@ pub const Stop = struct {
         switch (t.input.source) {
             .model => |m| {
                 t.result = .{ .model = if (choice == .pending) .pending else .selected };
-                const key = try std.fmt.bufPrint(&t.input.scratch.stop_key, "a/{d}", .{m.binding.action_id});
-                r.write(save, .{ .key = key, .model = m.binding.action_id, .target = id });
+                r.write(save, .{ .model = m.binding.action_id, .target = id });
             },
             .command => _ = try t.record(r, .{ .accepted = .{ .replayed = false, .action_id = id, .resolution = null } }),
         }

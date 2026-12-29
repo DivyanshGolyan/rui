@@ -152,10 +152,9 @@ fn run(init: std.process.Init) !void {
                 var line: [16]u8 = undefined;
                 return std.Io.File.stdout().writeStreamingAll(init.io, try std.fmt.bufPrint(&line, "{s}\n", .{@tagName(observed.state)}));
             },
-            .facts => {
-                const schema = @import("store.zig");
-                var output: [128]u8 = undefined;
-                return std.Io.File.stdout().writeStreamingAll(init.io, try std.fmt.bufPrint(&output, "{{\"schema_version\":{d},\"minimum_schema_version\":{d}}}\n", .{ schema.schema_version, schema.minimum_schema_version }));
+            .facts => |fields| {
+                var output: [160]u8 = undefined;
+                return std.Io.File.stdout().writeStreamingAll(init.io, try installationFacts(&output, fields));
             },
         },
         .new_session => |tail| return @call(.never_inline, newSession, .{ init, tail }) catch |err| return if (caller_exit.reportedByOwner(err)) reportedFailure(err) else err,
@@ -206,6 +205,19 @@ fn run(init: std.process.Init) !void {
             return;
         },
     };
+}
+
+fn installationFacts(output: []u8, fields: ?cli_invocation.SqliteHeader) ![]const u8 {
+    const schema = @import("store.zig");
+    var writer = std.Io.Writer.fixed(output);
+    try writer.print("{{\"schema_version\":{d},\"minimum_schema_version\":{d}", .{ schema.schema_version, schema.minimum_schema_version });
+    if (fields) |header| {
+        if (schema.sqliteHeaderOpening(header.application_id, header.user_version)) |opening| {
+            try writer.print(",\"saved_version\":{d},\"opening\":\"{s}\"", .{ header.user_version, @tagName(opening) });
+        }
+    }
+    try writer.writeAll("}\n");
+    return writer.buffered();
 }
 
 fn reportedFailure(err: anyerror) anyerror {
@@ -260,7 +272,7 @@ noinline fn clientCommand(init: std.process.Init, command: cli_args.Command, par
     switch (command) {
         .session_start => _ = try configure(init, .{ .io = init.io }, parsed, null, true, null),
         .session_configure => _ = try configure(init, .{ .io = init.io }, parsed, null, false, null),
-        .session_send => try message(init, parsed, null),
+        .session_send => try message(init, parsed, null, null),
         .session_inspect => try inspect(init, parsed),
         .session_list => try sessions(init, parsed),
         .session_search => try searchSessions(init, parsed),
@@ -1158,6 +1170,10 @@ fn homeRequired(comptime _: []const u8) error{HomeUnavailable} {
 }
 
 fn selectedStore(init: std.process.Init, explicit: ?[]const u8, buffer: []u8) ![]const u8 {
+    return selectedStoreWithDefaults(init, explicit, buffer, null);
+}
+
+fn selectedStoreWithDefaults(init: std.process.Init, explicit: ?[]const u8, buffer: []u8, defaults: ?*const preferences.Values) ![]const u8 {
     const home = init.environ_map.get("HOME");
     var saved: ?store_target.SavedStore = null;
     while (true) switch (store_target.next(.{
@@ -1168,7 +1184,7 @@ fn selectedStore(init: std.process.Init, explicit: ?[]const u8, buffer: []u8) ![
         .home = home,
         .saved = saved,
     })) {
-        .load_saved => saved = savedStore(home.?, buffer),
+        .load_saved => saved = if (defaults) |values| storeFromDefaults(values, buffer) else savedStore(home.?, buffer),
         .selected => |selected| {
             const path = switch (selected.path) {
                 .given => |given| given,
@@ -1190,6 +1206,10 @@ fn storeRefusal(refused: store_target.Refusal) anyerror {
 
 fn savedStore(home: []const u8, buffer: []u8) store_target.SavedStore {
     const defaults = preferences.load(home) catch |err| return .{ .failed = err };
+    return storeFromDefaults(&defaults, buffer);
+}
+
+fn storeFromDefaults(defaults: *const preferences.Values, buffer: []u8) store_target.SavedStore {
     if (defaults.store.len == 0) return .none;
     @memcpy(buffer[0..defaults.store.len], defaults.store.slice());
     return .{ .path = buffer[0..defaults.store.len] };
@@ -1432,9 +1452,11 @@ fn host(init: std.process.Init, command: cli_args.Command, parsed: *const cli_ar
                 return writeRefusal(init.io, &failure, .invalid);
             };
             defer frozen.deinit(init.gpa);
-            return startHostRequest(init, .{ .dir = selected, .settings_file = parsed.get("settings"), .assignments = parsed.all("set"), .frozen = frozen.bytes }, false, .{});
+            _ = try startHostRequest(init, .{ .dir = selected, .settings_file = parsed.get("settings"), .assignments = parsed.all("set"), .frozen = frozen.bytes }, false, .{});
+            return;
         }
-        return startHostForTerminal(init, selected, false, parsed.get("settings"), parsed.all("set"), null);
+        _ = try startHostRequest(init, .{ .dir = selected, .settings_file = parsed.get("settings"), .assignments = parsed.all("set") }, false, .{});
+        return;
     }
     if (command == .host_pause) {
         const drain = host_drain.asked(parsed.has("drain"), try parsed.number(u32, "drain-seconds"));
@@ -1770,20 +1792,12 @@ fn startOverviewHostUsing(init: std.process.Init, selected: []const u8, readines
     return result.summary();
 }
 
-fn startHostForTerminal(init: std.process.Init, selected: []const u8, quiet: bool, settings_file: ?[]const u8, assignments: []const []const u8, readiness: ?*const provider_selection.Readinesses) !void {
-    return startHostForTerminalUsing(init, selected, quiet, settings_file, assignments, readiness, .{});
-}
-
-fn startHostForTerminalUsing(init: std.process.Init, selected: []const u8, quiet: bool, settings_file: ?[]const u8, assignments: []const []const u8, readiness: ?*const provider_selection.Readinesses, ops: host_start.Ops) !void {
-    _ = readiness;
-    return startHostRequest(init, .{ .dir = selected, .settings_file = settings_file, .assignments = assignments }, quiet, ops);
-}
-
-fn startHostRequest(init: std.process.Init, request: host_start.Spawn, quiet: bool, ops: host_start.Ops) !void {
+fn startHostRequest(init: std.process.Init, request: host_start.Spawn, quiet: bool, ops: host_start.Ops) !protocol_reply.HostInfoFacts {
     var progress: TerminalHostProgress = .{};
     var result: HostLaunchResult = .failed(.setup, error.HostLaunchFailed);
     launchHost(init, request, ops, .{ .context = &progress, .report = TerminalHostProgress.report }, &result);
     try reportHostLaunch(init.io, &result, quiet, request.assignments.len != 0 or request.settings_file != null, progress.shown);
+    return result.outcome.ready.facts;
 }
 
 const launchFailure = host_start.launchFailure;
@@ -2451,7 +2465,6 @@ fn newSession(init: std.process.Init, args: []const []const u8) !void {
     const refused = if (summary) |*launch| if (launch.* == .failed and launch.failed.reason() != null) launch.* else null else null;
     if (refused == null) if (entry.launch) |*launch| try reportHostLaunch(init.io, launch, true, false, 0);
     const selectors: new_session_selection.Intent = .{ .store = options.store, .provider = options.provider, .model = options.model };
-    const sign_in = entry.binding == null;
     return openOverview(init, .{
         .store = entry.store.slice(),
         .workspace = entry.workspace_buffer[0..entry.workspace_len],
@@ -2459,7 +2472,7 @@ fn newSession(init: std.process.Init, args: []const []const u8) !void {
         .directory = undefined,
         .provider = if (entry.binding) |*binding| binding.provider.slice() else null,
         .model = if (entry.binding) |*binding| binding.model.slice() else null,
-        .sign_in = sign_in,
+        .sign_in = entry.needsSignIn(),
         .login_at = entry.login_at,
         .selectors = selectors,
         .launch = refused,
@@ -2693,6 +2706,10 @@ const OverviewEntry = struct {
     binding: ?new_session_selection.Binding,
     launch: ?HostLaunchResult = null,
     login_at: ?u64,
+
+    fn needsSignIn(self: *const OverviewEntry) bool {
+        return self.binding == null and (self.launch == null or self.launch.?.outcome == .ready);
+    }
 };
 
 const OverviewLaunch = struct {
@@ -2720,21 +2737,39 @@ fn prepareOverview(init: std.process.Init, options: NewSessionOptions, entry: *O
     var fallback: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const destination = try snapshot.destination(home, &fallback);
     try preflightNewSession(init.io, destination.path, destination.saved);
-    const served = storeReadiness(init, destination.path, localReadiness(init)).readiness;
+    const readiness = overviewProviderReady(init, destination.path);
     const paths = platform.resolveClientPaths(init.io, destination.path) catch null;
-    const choice = try snapshot.choose(if (paths) |*selected| selected.store_identity.slice() else null, .resolved, &served);
+    const initial = try snapshot.beforeHost(if (paths) |*selected| .{
+        .kind = selected.kind,
+        .identity = selected.store_identity.slice(),
+    } else null, &readiness);
     entry.login_at = null;
     entry.launch = null;
-    entry.binding = choice.binding();
-    if (entry.binding == null) {
-        _ = try host_start.inspectConnection(init, destination.path);
-        return entry.store.set(destination.path);
-    }
+    entry.binding = null;
     try entry.store.set(destination.path);
+    switch (initial) {
+        .sign_in => {
+            _ = try host_start.inspectConnection(init, destination.path);
+            return;
+        },
+        .discover => {},
+        .selected => |binding| entry.binding = binding,
+    }
     entry.launch = .failed(.setup, error.HostLaunchFailed);
-    startSelectedOverviewHost(init, home, destination.path, &snapshot, choice, ops, &entry.launch.?);
+    startSelectedOverviewHost(init, home, destination.path, ops, &entry.launch.?);
     if (entry.launch.?.outcome == .ready) {
-        entry.binding = snapshot.launched(choice, &entry.launch.?.outcome.ready.facts.capabilities.connections);
+        const ready = &entry.launch.?.outcome.ready;
+        const choice = try snapshot.choose(ready.facts.store.slice(), .resolved, &readiness);
+        if (choice.binding() == null) {
+            entry.binding = null;
+            return;
+        }
+        const served = &ready.facts.capabilities.connections;
+        if (!snapshot.serves(choice, served)) {
+            const selector = ready.selector;
+            return launchFailure(&entry.launch.?, .provider_unserved, error.HostModelUnavailable, selector.slice());
+        }
+        entry.binding = snapshot.launched(choice, served);
         var canonical: [protocol.max_store_bytes]u8 = undefined;
         const selection = platform.resolveClientSelection(destination.path);
         try entry.store.set(if (selection == .mysql) destination.path else try platform.canonicalStoreDestination(init.io, destination.path, &canonical));
@@ -2773,17 +2808,11 @@ fn copiedKeySource(init: std.process.Init, source: @FieldType(host_start.Connect
     };
 }
 
-fn selectableReadiness(init: std.process.Init, store: []const u8) provider_selection.Readinesses {
-    var usable = storeReadiness(init, store, localReadiness(init)).readiness;
-    for (usable.names()) |name| usable.set(name, .configured);
-    return usable;
-}
-
 fn overviewProviderReady(init: std.process.Init, store: []const u8) provider_selection.Readinesses {
     return storeReadiness(init, store, localReadiness(init)).readiness;
 }
 
-fn startSelectedOverviewHost(init: std.process.Init, home: []const u8, store: []const u8, snapshot: *const new_session_selection.Snapshot, choice: new_session_selection.Choice, ops: OverviewLaunch, result: *HostLaunchResult) void {
+fn startSelectedOverviewHost(init: std.process.Init, home: []const u8, store: []const u8, ops: OverviewLaunch, result: *HostLaunchResult) void {
     if (ops.apply_settings) |cancellation| guided: {
         host_start.spawn(init, .{ .dir = store }, ops.host, null, result);
         const selected = (switch (result.outcome) {
@@ -2800,11 +2829,6 @@ fn startSelectedOverviewHost(init: std.process.Init, home: []const u8, store: []
             },
         }
     } else launchHost(init, .{ .dir = store }, ops.host, null, result);
-    if (result.outcome == .failed) return;
-    if (!snapshot.serves(choice, &result.outcome.ready.facts.capabilities.connections)) {
-        const selector = result.outcome.ready.selector;
-        launchFailure(result, .provider_unserved, error.HostModelUnavailable, selector.slice());
-    }
 }
 
 fn preflightNewSession(io: std.Io, destination: []const u8, saved: bool) !void {
@@ -3170,6 +3194,100 @@ test "configure reads every content setting's file from its option" {
     }
 }
 
+test "fresh Session Store selection uses the same saved revision as creation defaults" {
+    const io = std.testing.io;
+    var tmp = try @import("socket_fixture.zig").Directory.init();
+    defer tmp.cleanup();
+    const home = tmp.root[0..tmp.root_len];
+    const first = try preferences.update(home, .{ .store = .{ .set = home } }, &.initFill(.configured));
+    var other_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const other = try std.fmt.bufPrint(&other_buffer, "{s}/other", .{home});
+    try tmp.dir.createDir(io, "other", .fromMode(0o700));
+    _ = try preferences.update(home, .{ .store = .{ .set = other } }, &.initFill(.configured));
+    var env: std.process.Environ.Map = .init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("HOME", home);
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const init: std.process.Init = .{ .minimal = .{ .args = .{ .vector = &.{} }, .environ = .empty }, .arena = &arena, .gpa = std.testing.allocator, .io = io, .environ_map = &env, .preopens = .empty };
+    const previous = failure_held;
+    defer failure_held = previous;
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    try std.testing.expectEqualStrings(home, try selectedStoreWithDefaults(init, null, &buffer, &first));
+    try std.testing.expectEqualStrings(other, try selectedStore(init, null, &buffer));
+    try env.put("RUI_STORE", other);
+    try std.testing.expectError(error.InvalidRuiAddress, selectedStoreWithDefaults(init, null, &buffer, &first));
+    try std.testing.expectEqualStrings(other, try selectedStoreWithDefaults(init, other, &buffer, &first));
+    try env.put("RUI_ADDRESS", "k7m2qx");
+    try env.put("RUI_SENDER_HANDLE", "synthetic");
+    try std.testing.expectEqualStrings(other, try selectedStoreWithDefaults(init, null, &buffer, &first));
+}
+
+fn checkFreshCapture(command: cli_args.Command) !void {
+    const Change = struct {
+        var home: []const u8 = undefined;
+        var original: []const u8 = undefined;
+        var next: []const u8 = undefined;
+
+        fn emptyStdin(userdata: ?*anyopaque, operation: std.Io.Operation) std.Io.Cancelable!std.Io.Operation.Result {
+            if (operation == .file_read_streaming and operation.file_read_streaming.file.handle == std.Io.File.stdin().handle) return .{ .file_read_streaming = error.EndOfStream };
+            return std.testing.io.vtable.operate(userdata, operation);
+        }
+
+        fn openDir(userdata: ?*anyopaque, dir: std.Io.Dir, path: []const u8, options: std.Io.Dir.OpenOptions) std.Io.Dir.OpenError!std.Io.Dir {
+            if (std.mem.eql(u8, path, original)) {
+                original = "";
+                _ = preferences.update(home, .{ .store = .{ .set = next }, .model = .{ .set = "later" } }, &.initFill(.configured)) catch return error.Unexpected;
+            }
+            return std.testing.io.vtable.dirOpenDir(userdata, dir, path, options);
+        }
+    };
+    const previous = failure_held;
+    defer failure_held = previous;
+    const io = std.testing.io;
+    var tmp = try @import("socket_fixture.zig").Directory.init();
+    defer tmp.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const memory = arena.allocator();
+    const root = tmp.root[0..tmp.root_len];
+    const first = try std.fs.path.join(memory, &.{ root, "first" });
+    const second = try std.fs.path.join(memory, &.{ root, "second" });
+    try tmp.dir.createDir(io, "first", .fromMode(0o700));
+    try tmp.dir.createDir(io, "second", .fromMode(0o700));
+    _ = try preferences.update(root, .{ .store = .{ .set = first }, .provider = .{ .set = "openai" }, .model = .{ .set = "original" } }, &.initFill(.configured));
+    Change.home = root;
+    Change.original = first;
+    Change.next = second;
+    var vtable = io.vtable.*;
+    vtable.dirOpenDir = Change.openDir;
+    vtable.operate = Change.emptyStdin;
+    var environment: std.process.Environ.Map = .init(memory);
+    try environment.put("HOME", root);
+    const init: std.process.Init = .{ .minimal = .{ .args = .{ .vector = &.{} }, .environ = .empty }, .arena = &arena, .gpa = std.testing.allocator, .io = .{ .userdata = io.userdata, .vtable = &vtable }, .environ_map = &environment, .preopens = .empty };
+    const record = try std.fs.path.join(memory, &.{ root, "request.json" });
+    const args = [_][]const u8{ "--record", record, "--key", "request", "--text", "hello" };
+    var refusal: cli_args.Refusal = undefined;
+    const parsed = try command.definition().parse(if (command == .session_start) &args else args[0..4], memory, &refusal);
+    try std.testing.expectError(error.HostNotServing, configure(init, .{ .io = init.io }, &parsed, null, command == .session_start, null));
+    try std.testing.expectEqualStrings(second, (try preferences.load(root)).store.slice());
+    const bytes = try tmp.dir.readFileAlloc(io, "request.json", memory, .limited(4096));
+    const Request = struct { store: []const u8, configuration: struct { connection: []const u8, model: []const u8 } };
+    const saved = try std.json.parseFromSliceLeaky(Request, memory, bytes, .{ .ignore_unknown_fields = true });
+    try std.testing.expectEqualStrings("openai", saved.configuration.connection);
+    try std.testing.expectEqualStrings("original", saved.configuration.model);
+    try std.testing.expectEqualStrings(first, saved.store);
+    try std.testing.expectEqualStrings(first, failure_held.store.?);
+}
+
+test "fresh Session start captures the Store that supplied its binding" {
+    try checkFreshCapture(.session_start);
+}
+
+test "fresh Session configure captures the Store that supplied its binding" {
+    try checkFreshCapture(.session_configure);
+}
+
 fn configure(init: std.process.Init, requester: client.Requests, parsed: *const cli_args.Parsed, live: ?LiveAddress, start: bool, observed: ?*configure_outcome.Outcome) !bool {
     const io = init.io;
     const named = if (live) |address| address.session else parsed.get("session");
@@ -3179,17 +3297,21 @@ fn configure(init: std.process.Init, requester: client.Requests, parsed: *const 
     if (parsed.get("label")) |text| input.label = try labelArgument(text);
     var binding: new_session_selection.Binding = .{};
     var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
+    var store_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var operands: ?[]const client.MessageOperand = null;
     if (input.creation()) |creation| {
         const intent: new_session_selection.Intent = .{ .provider = creation.provider, .model = creation.model };
         const snapshot: new_session_selection.Snapshot = .{ .intent = intent, .defaults = if (creation.preferences) blk: {
             const home = init.environ_map.get("HOME") orelse return homeRequired("fresh configuration with omitted defaults reads saved preferences");
             break :blk preferences.load(home) catch |err| return preferenceFailure(err);
         } else .{} };
+        if (start and !creation.binding) operands = try messageOperands(init, parsed);
+        input.store = selectedStoreWithDefaults(init, parsed.get("store"), &store_buffer, if (creation.preferences) &snapshot.defaults else null) catch |err| {
+            return if (creation.binding) err else storeFailure(err);
+        };
         if (creation.binding) {
-            var store_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-            const store = try selectedStore(init, if (live) |address| address.store else parsed.get("store"), &store_buffer);
-            var usable = selectableReadiness(init, store);
-            binding = try snapshot.resolveUnprompted(&usable);
+            const readiness = overviewProviderReady(init, input.store);
+            binding = try snapshot.resolveUnprompted(&readiness);
             input.bind(binding.provider.slice(), binding.model.slice());
         }
         input.applySavedCreation(creation.savedEffort(snapshot.defaults.reasoning_effort), snapshot.defaults.permission_mode);
@@ -3201,7 +3323,7 @@ fn configure(init: std.process.Init, requester: client.Requests, parsed: *const 
         }
     }
     if (start) {
-        try message(init, parsed, input);
+        try message(init, parsed, input, operands);
         return false;
     }
     var step: ?client.Step = .store;
@@ -3215,7 +3337,7 @@ fn configureCaptured(init: std.process.Init, requester: client.Requests, parsed:
     const interactive = live != null;
     var input = configuration;
     var selected_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    input.store = try selectedStore(init, if (live) |address| address.store else parsed.get("store"), &selected_buffer);
+    if (input.creation() == null) input.store = try selectedStore(init, if (live) |address| address.store else parsed.get("store"), &selected_buffer);
 
     var directory_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const target = try captureTarget(init, parsed, &directory_buffer);
@@ -3251,22 +3373,24 @@ fn reportConfigurationFailure(report: configure_outcome.FailureReport) void {
     stderr.diagnostic("{f}", .{report});
 }
 
-fn message(init: std.process.Init, parsed: *const cli_args.Parsed, configuration: ?configure_input.ConfigureInput) !void {
-    var step: ?client.Step = .input_parse;
-    return messageWithStep(init, parsed, configuration, &step) catch |err| {
+fn messageOperands(init: std.process.Init, parsed: *const cli_args.Parsed) ![]const client.MessageOperand {
+    return @import("message_operands.zig").ofOptions(init.arena.allocator(), parsed);
+}
+
+fn message(init: std.process.Init, parsed: *const cli_args.Parsed, configuration: ?configure_input.ConfigureInput, operands: ?[]const client.MessageOperand) !void {
+    const input_operands = operands orelse try messageOperands(init, parsed);
+    var step: ?client.Step = .store;
+    return messageWithStep(init, parsed, configuration, input_operands, &step) catch |err| {
         return if (step == .store) storeFailure(err) else err;
     };
 }
 
-fn messageWithStep(init: std.process.Init, parsed: *const cli_args.Parsed, configuration: ?configure_input.ConfigureInput, step: *?client.Step) !void {
+fn messageWithStep(init: std.process.Init, parsed: *const cli_args.Parsed, configuration: ?configure_input.ConfigureInput, operands: []const client.MessageOperand, step: *?client.Step) !void {
     const io = init.io;
     const destination = if (configuration != null) "" else parsed.get("session").?;
-    const input_operands = try @import("message_operands.zig").ofOptions(init.arena.allocator(), parsed);
-    var input = client.MessageInput{ .store = "", .session = destination, .text_path = "-", .configuration = configuration, .operands = input_operands };
-
-    step.* = .store;
     var selected_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    input.store = try selectedStore(init, parsed.get("store"), &selected_buffer);
+    const store = if (configuration) |start| start.store else try selectedStore(init, parsed.get("store"), &selected_buffer);
+    const input = client.MessageInput{ .store = store, .session = destination, .text_path = "-", .configuration = configuration, .operands = operands };
     var directory_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const target = try captureTarget(init, parsed, &directory_buffer);
     var captured = try takeCapture(step, client.captureMessage(io, input, target));
@@ -3491,8 +3615,18 @@ fn preflightExistingOverview(io: std.Io, destination: []const u8) !platform.Path
     return platform.resolveClientPaths(io, destination);
 }
 
+fn existingOverviewBinding(init: std.process.Init, destination: []const u8, selectors: new_session_selection.Intent, facts: *const protocol_reply.HostInfoFacts) ?new_session_selection.Binding {
+    const snapshot: new_session_selection.Snapshot = .{
+        .intent = selectors,
+        .defaults = if (selectors.needsPreferences()) preferences.load(init.environ_map.get("HOME") orelse return null) catch return null else .{},
+    };
+    const readiness = overviewProviderReady(init, destination);
+    const choice = snapshot.choose(facts.store.slice(), .unprompted, &readiness) catch return null;
+    return snapshot.launched(choice, &facts.capabilities.connections);
+}
+
 fn openExistingOverview(init: std.process.Init, destination: []const u8, open: ?overview_view.Reference, selectors: new_session_selection.Intent, restoration: ?*const @import("relaunch_handoff.zig").Payload) !void {
-    try startHostForTerminal(init, destination, true, null, &.{}, null);
+    const facts = try startHostRequest(init, .{ .dir = destination }, true, .{});
     if (open) |reference| confirmSessionConfigured(init, .{ .io = init.io }, destination, &reference) catch |err| {
         if (err == error.SessionNotConfigured) stderr.diagnostic("rui: configure this Session before entering it\n", .{});
         return Overview.printFailure(err, destination, reference, null);
@@ -3503,13 +3637,7 @@ fn openExistingOverview(init: std.process.Init, destination: []const u8, open: ?
     defer init.gpa.destroy(workspace_buffer);
     const workspace = workspace_buffer[0..try cwd.realPath(init.io, workspace_buffer)];
     const home = init.environ_map.get("HOME");
-    const binding: ?new_session_selection.Binding = blk: {
-        const snapshot: new_session_selection.Snapshot = .{ .intent = selectors, .defaults = if (selectors.needsPreferences()) preferences.load(home orelse break :blk null) catch break :blk null else .{} };
-        const paths = platform.resolveClientPaths(init.io, destination) catch null;
-        const usable = selectableReadiness(init, destination);
-        const choice = snapshot.choose(if (paths) |*selected| selected.store_identity.slice() else null, .unprompted, &usable) catch break :blk null;
-        break :blk choice.binding();
-    };
+    const binding = existingOverviewBinding(init, destination, selectors, &facts);
     return openOverview(init, .{
         .store = destination,
         .workspace = workspace,
@@ -3661,18 +3789,20 @@ fn liveUsage(name: slash_commands.Name) []const u8 {
 const ReloadFixture = struct {
     const wire = @import("testing/fake_host.zig");
     const End = enum { complete, invalid, canonical, timeout, late, expired_read };
-    const head = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"instance\":\"11111111111111111111111111111111\",\"type\":\"";
-    const asked = head ++ "tools_reload_reply\",\"asked\":[{\"server\":\"beta\",\"generation\":\"3\"},{\"server\":\"alpha\",\"generation\":\"3\"},{\"server\":\"gamma\",\"generation\":\"3\"}]}";
-    const first = head ++ "tools_status\",\"servers\":[" ++
-        \\{"server":"alpha","state":"idle","last":"listed","finished":"3","tools":"7","left_out":"3","listen":"off"},
-        \\{"server":"beta","state":"listing","last":"listed","finished":"2","tools":"8","left_out":"1","listen":"off"},
-        \\{"server":"gamma","state":"waiting","last":"failed","finished":"3","tools":"11","left_out":"2","listen":"off"}]}
-    ;
-    const later = head ++ "tools_status\",\"servers\":[" ++
-        \\{"server":"alpha","state":"idle","last":"listed","finished":"4","tools":"42","left_out":"0","listen":"off"},
-        \\{"server":"beta","state":"idle","last":"listed","finished":"3","tools":"2","left_out":"0","listen":"off"},
-        \\{"server":"gamma","state":"idle","last":"listed","finished":"4","tools":"5","left_out":"0","listen":"off"}]}
-    ;
+    const Row = struct { server: []const u8, outcome: []const u8, tools: ?u64 = null, left_out: ?u64 = null };
+    const Scenario = struct {
+        instance: []const u8,
+        asked: std.json.Value,
+        first: std.json.Value,
+        later: std.json.Value,
+        complete: []const Row,
+        partial: []const Row,
+    };
+
+    asked: []const u8,
+    first: []const u8,
+    later: []const u8,
+    expected: []const Row,
     end: End,
     polls: usize = 0,
     elapsed: *Clock,
@@ -3691,10 +3821,10 @@ const ReloadFixture = struct {
     pub fn answer(self: *ReloadFixture, fd: std.posix.fd_t) !void {
         var buffer: [8192]u8 = undefined;
         const request = try wire.readRequest(fd, &buffer) orelse return;
-        if (request.is("/v1/control/tools-reload")) return wire.respond(fd, "200 OK", "application/json", "", asked);
+        if (request.is("/v1/control/tools-reload")) return wire.respond(fd, "200 OK", "application/json", "", self.asked);
         if (!request.is("/v1/tools-status")) return error.InvalidResponse;
         self.polls += 1;
-        if (self.polls == 1) return wire.respond(fd, "200 OK", "application/json", "", first);
+        if (self.polls == 1) return wire.respond(fd, "200 OK", "application/json", "", self.first);
         switch (self.end) {
             .complete => {},
             .invalid => return wire.respond(fd, "200 OK", "application/json", "", "{}"),
@@ -3709,7 +3839,7 @@ const ReloadFixture = struct {
                 return;
             },
         }
-        wire.respond(fd, "200 OK", "application/json", "", later);
+        wire.respond(fd, "200 OK", "application/json", "", self.later);
     }
 
     fn cli(init: std.process.Init, _: client.ReadContext, store: []const u8, _: []const u8, _: []u8) !void {
@@ -3766,21 +3896,27 @@ const ReloadFixture = struct {
                     try std.testing.expect(std.mem.indexOf(u8, printed, "[wait_timed_out]") != null);
                 },
             }
-            const Row = struct { server: []const u8, outcome: []const u8, tools: ?u64 = null, left_out: ?u64 = null };
             const Reply = struct { version: []const u8, type: []const u8, servers: []const Row };
             const json = try std.json.parseFromSliceLeaky(Reply, arena.allocator(), std.mem.sliceTo(printed, '\n'), .{});
             try std.testing.expectEqualStrings("mcp_reload", json.type);
-            try std.testing.expectEqualDeep(@as([]const Row, &.{
-                if (fixture.end == .complete) .{ .server = "beta", .outcome = "listed", .tools = 2, .left_out = 0 } else .{ .server = "beta", .outcome = "unresolved" },
-                .{ .server = "alpha", .outcome = "listed", .tools = 7, .left_out = 3 },
-                .{ .server = "gamma", .outcome = "failed", .tools = 11, .left_out = 2 },
-            }), json.servers);
+            try std.testing.expectEqualDeep(fixture.expected, json.servers);
         }
     };
 
     fn check(end: End, observer: Observer) !void {
         elapsed_ns.store(0, .release);
-        var fixture: ReloadFixture = .{ .end = end, .elapsed = &elapsed_ns };
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const gpa = arena.allocator();
+        const scenario = try std.json.parseFromSliceLeaky(Scenario, gpa, @embedFile("testing/fixtures/mcp-reload.json"), .{});
+        var fixture: ReloadFixture = .{
+            .end = end,
+            .elapsed = &elapsed_ns,
+            .asked = try std.json.Stringify.valueAlloc(gpa, .{ .version = protocol.wire_version, .instance = scenario.instance, .type = "tools_reload_reply", .asked = scenario.asked }, .{}),
+            .first = try std.json.Stringify.valueAlloc(gpa, .{ .version = protocol.wire_version, .instance = scenario.instance, .type = "tools_status", .servers = scenario.first }, .{}),
+            .later = try std.json.Stringify.valueAlloc(gpa, .{ .version = protocol.wire_version, .instance = scenario.instance, .type = "tools_status", .servers = scenario.later }, .{}),
+            .expected = if (end == .complete) scenario.complete else scenario.partial,
+        };
         try wire.withHost(&fixture, observer);
         if (end == .timeout) {
             try std.testing.expectEqual(2, fixture.polls);
@@ -4466,6 +4602,22 @@ fn waitRequest(init: std.process.Init, parsed: *const cli_args.Parsed) !void {
     }
 }
 
+fn inspectReport(
+    io: std.Io,
+    store: []const u8,
+    session: []const u8,
+    profile: protocol.ReportProfile,
+    sink: anytype,
+    reply_buffer: *client.ReplyBuffer,
+) !protocol_reply.ReportReply {
+    var origin: client.FailureOrigin = .local;
+    const requester: client.Requests = .{ .io = io, .failure_origin = &origin };
+    return requester.inspectSession(.{ .selected = store }, session, profile, sink, reply_buffer) catch |err| return switch (origin) {
+        .local => err,
+        .host_transport => readTransportFailure(io, store, err),
+    };
+}
+
 fn inspect(init: std.process.Init, parsed: *const cli_args.Parsed) !void {
     const io = init.io;
     const profile = switch (try @import("session_read_arguments.zig").inspection(parsed)) {
@@ -4489,7 +4641,7 @@ fn inspect(init: std.process.Init, parsed: *const cli_args.Parsed) !void {
         const file = try renderScratch(init);
         defer file.close(io);
         var response: client.ReplyBuffer = .{};
-        const wire_reply = client.inspectSession(io, selected_store, reference, .current, file, &response) catch |err| return readTransportFailure(io, selected_store, err);
+        const wire_reply = try inspectReport(io, selected_store, reference, profile, file, &response);
         const reply = try protocol_reply.CurrentReply.decode(io, file, reference, wire_reply);
         if (reply == .failure) {
             try writeCommandReply(io, wire_reply.command, .stdout, .read);
@@ -4504,7 +4656,7 @@ fn inspect(init: std.process.Init, parsed: *const cli_args.Parsed) !void {
     var reply_buffer: client.ReplyBuffer = .{};
     var output: JsonOutput = undefined;
     var sink: JsonOutput.Sink = .{ .writer = output.init(io, .stdout) };
-    const reply = try (client.Requests{ .io = io }).inspectSession(.{ .selected = selected_store }, reference, profile, &sink, &reply_buffer);
+    const reply = try inspectReport(io, selected_store, reference, profile, &sink, &reply_buffer);
     switch (reply) {
         .report => {
             try sink.writer.writeAll("\n");
@@ -5855,7 +6007,7 @@ fn closeDescriptor(fd: std.posix.fd_t) void {
 }
 
 const LaunchFixture = struct {
-    const Scenario = enum { success, os_error, refusal, timeout, missing_key, already_ready, incompatible, closed, full, identity, competitor, competitor_pending, competitor_absent, competitor_died, access, interrupted, migration_success, migration_timeout, migration_both, migration_eof, migration_final };
+    const Scenario = enum { success, os_error, refusal, settings_refusal, timeout, missing_key, already_ready, incompatible, closed, full, identity, competitor, competitor_pending, competitor_absent, competitor_died, access, interrupted, migration_success, migration_timeout, migration_both, migration_eof, migration_final };
     scenario: Scenario,
     launches: usize = 0,
     observations: usize = 0,
@@ -5945,6 +6097,7 @@ const LaunchFixture = struct {
             if (self.delay_refusal) return -@as(isize, @backingInt(std.posix.E.AGAIN));
             if (self.report_reads != 1) return 0;
             const failure: ?start_report.Failure = switch (self.scenario) {
+                .settings_refusal => .init(.settings_invalid, "invalid test setting"),
                 .competitor, .competitor_pending, .competitor_absent, .competitor_died => .init(.store_locked, "another Host owns this Store"),
                 else => null,
             };
@@ -6112,7 +6265,9 @@ test "Host launch owner returns one result for terminal and screen across its wh
                     if (case.scenario == .success) try std.testing.expectEqualStrings(LaunchFixture.note, result.startup());
                 },
                 .screen => summary = startOverviewHostUsing(init, store, &readiness, fixture.ops()),
-                .terminal, .quiet => startHostForTerminalUsing(init, store, surface == .quiet, null, &.{"tools.bash.timeoutMs=1000"}, &readiness, fixture.ops()) catch |err| {
+                .terminal, .quiet => if (startHostRequest(init, .{ .dir = store, .assignments = &.{"tools.bash.timeoutMs=1000"} }, surface == .quiet, fixture.ops())) |facts| {
+                    try std.testing.expectEqualStrings(store, facts.store.slice());
+                } else |err| {
                     terminal_error = err;
                 },
             }
@@ -6356,6 +6511,36 @@ test "CLI boundary classifies local failures with repair lines and exits" {
     try std.testing.expectEqual(caller_error.Code.store_unavailable, caller_error.of(error.StoreUnavailable));
 }
 
+test "Session inspection keeps a missing output file distinct from a missing Host socket" {
+    const wire = @import("testing/fake_host.zig");
+    const Host = struct {
+        pub fn answer(_: @This(), fd: std.posix.fd_t) !void {
+            var buffer: [8192]u8 = undefined;
+            _ = try wire.readRequest(fd, &buffer) orelse return;
+            wire.respond(fd, "200 OK", "application/json", "", "{}");
+        }
+    };
+    const Output = struct {
+        attempted: bool = false,
+
+        pub fn feed(self: *@This(), _: []const u8) !void {
+            self.attempted = true;
+            return error.FileNotFound;
+        }
+
+        pub fn run(self: *@This(), _: Host, _: std.Io.Dir, store: []const u8) !void {
+            var reply: client.ReplyBuffer = .{};
+            for (std.enums.values(protocol.ReportProfile)) |profile| {
+                self.attempted = false;
+                try std.testing.expectError(error.FileNotFound, inspectReport(std.testing.io, store, "k7m2qx", profile, self, &reply));
+                try std.testing.expect(self.attempted);
+            }
+        }
+    };
+    var output: Output = .{};
+    try wire.withHost(Host{}, &output);
+}
+
 test "Host transport classification requires Store lock evidence" {
     const Case = struct { err: anyerror, free: anyerror, held: anyerror };
     const cases = [_]Case{
@@ -6562,7 +6747,7 @@ test "host status and start classify a Host's reply however late it comes" {
     const diagnostics = try testPipe();
     defer closeDescriptor(diagnostics[0]);
     var newer_status: anyerror!void = undefined;
-    var newer_start: anyerror!void = undefined;
+    var newer_start: anyerror!protocol_reply.HostInfoFacts = undefined;
     var fenced_status: anyerror!void = undefined;
     {
         defer closeDescriptor(diagnostics[1]);
@@ -6579,7 +6764,7 @@ test "host status and start classify a Host's reply however late it comes" {
         failure_held = .{ .resource = "host", .operation = "status", .not_sent = false };
         newer_status = host(init, .host_status, &parsed);
         failure_held = .{ .resource = "host", .operation = "start", .not_sent = false };
-        newer_start = startHostForTerminal(init, store, false, null, &.{}, null);
+        newer_start = startHostRequest(init, .{ .dir = store }, false, .{});
         failure_held = .{ .resource = "host", .operation = "status", .not_sent = false };
         fenced_status = host(init, .host_status, &parsed);
     }
@@ -6978,8 +7163,18 @@ test "Host launch chosen usable bindings attach before startup document admissio
         fixture = .{ .scenario = if (ready) .already_ready else .success, .chatgpt = true };
         try prepareOverview(init, .{ .store = store, .provider = if (saved_selector) null else @tagName(provider) }, entry, .{ .host = fixture.ops() });
         try std.testing.expectEqualStrings(@tagName(provider), entry.binding.?.provider.slice());
-        try std.testing.expectEqualStrings(if (saved_selector) "saved-model" else if (provider == .openai and (ready or !invalid)) "" else product_defaults.recommended_model, entry.binding.?.model.slice());
+        const expected: []const u8 = if (saved_selector) "saved-model" else if (provider == .openai and (ready or !invalid)) "" else product_defaults.recommended_model;
+        try std.testing.expectEqualStrings(expected, entry.binding.?.model.slice());
         try std.testing.expectEqual(ready or !invalid, entry.launch.?.outcome == .ready);
+        if (entry.launch.?.outcome == .ready) {
+            const facts = &entry.launch.?.outcome.ready.facts;
+            const selectors: new_session_selection.Intent = .{ .store = store, .provider = if (saved_selector) null else @tagName(provider) };
+            const attached = existingOverviewBinding(init, store, selectors, facts).?;
+            try std.testing.expectEqualStrings(@tagName(provider), attached.provider.slice());
+            try std.testing.expectEqualStrings(expected, attached.model.slice());
+            const pinned = existingOverviewBinding(init, store, .{ .store = store, .provider = @tagName(provider), .model = "explicit-model" }, facts).?;
+            try std.testing.expectEqualStrings("explicit-model", pinned.model.slice());
+        }
     };
 }
 
@@ -7006,10 +7201,107 @@ test "Host launch scoped private keys start the Host before choosing a model" {
         try std.testing.expectEqualStrings("openai", entry.binding.?.provider.slice());
         try std.testing.expectEqualStrings("", entry.binding.?.model.slice());
         try std.testing.expect(entry.launch.?.outcome == .ready);
+        const attached = existingOverviewBinding(init, store, .{ .store = store, .provider = provider }, &entry.launch.?.outcome.ready.facts).?;
+        try std.testing.expectEqualStrings("openai", attached.provider.slice());
+        try std.testing.expectEqualStrings("", attached.model.slice());
         try prepareOverview(init, .{ .store = store, .provider = provider, .model = "custom-model" }, entry, .{ .host = fixture.ops() });
         try std.testing.expectEqualStrings("custom-model", entry.binding.?.model.slice());
         try std.testing.expect(entry.launch.?.outcome == .ready);
         try std.testing.expectEqual(@as(usize, 0), fixture.launches);
+    }
+}
+
+test "Host launch uses the ready Store identity for a remembered connection before checking what the Host serves" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var home_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const home = home_buffer[0..try tmp.dir.realPath(std.testing.io, &home_buffer)];
+    var environment: std.process.Environ.Map = .init(std.testing.allocator);
+    defer environment.deinit();
+    try environment.put("HOME", home);
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const init: std.process.Init = .{ .minimal = .{ .args = .{ .vector = &.{} }, .environ = .empty }, .arena = &arena, .gpa = std.testing.allocator, .io = std.testing.io, .environ_map = &environment, .preopens = .empty };
+    const store = try std.fs.path.join(arena.allocator(), &.{ home, "host" });
+    try saveScopedOpenAI(init, store);
+    var failure: start_report.Failure = undefined;
+    try host_start.savedEdit(init, store, "store.mysql.url", "env:UNRESOLVED_LOGIN", &failure);
+    const identity = "0123456789abcdef0123456789abcdef";
+    const entry = try init.gpa.create(OverviewEntry);
+    defer init.gpa.destroy(entry);
+    const other = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const second = try host_start.editSavedConnection(init, store, @import("connection.zig").Name.parse("anthropic").?, .{ .anthropic = "synthetic-key" }, &failure);
+    try std.testing.expect(second == .committed);
+    const directory = try preferences.update(home, .{ .store = .{ .set = store } }, &.initFill(.configured));
+    var idle: LaunchFixture = .{ .scenario = .success, .store_identity = identity };
+    try prepareOverview(init, .{}, entry, .{ .host = idle.ops() });
+    try std.testing.expect(entry.needsSignIn() and entry.launch == null);
+    try std.testing.expectEqual(0, idle.launches);
+
+    const remembered: preferences.LastChat = .{
+        .store = try .from(identity),
+        .connection = provider_route.nameOf(.openai),
+        .model = try .from("remembered-model"),
+        .effort = .high,
+    };
+    try std.testing.expect(try preferences.rememberChat(home, directory.defaults_revision, remembered, .keep));
+    for ([_]bool{ true, false }) |running| {
+        var fixture: LaunchFixture = .{ .scenario = if (running) .already_ready else .success, .store_identity = identity };
+        try prepareOverview(init, .{}, entry, .{ .host = fixture.ops() });
+        const binding = entry.binding orelse return error.TestExpectedBinding;
+        try std.testing.expectEqualStrings("openai", binding.provider.slice());
+        try std.testing.expectEqualStrings("remembered-model", binding.model.slice());
+        try std.testing.expectEqual(@as(usize, if (running) 0 else 1), fixture.launches);
+    }
+    var different: LaunchFixture = .{ .scenario = .already_ready, .store_identity = other };
+    try prepareOverview(init, .{}, entry, .{ .host = different.ops() });
+    try std.testing.expect(entry.needsSignIn());
+    try std.testing.expect(entry.launch.?.outcome == .ready);
+
+    var former: provider_selection.Readinesses = .initFill(.configured);
+    former.set(@import("connection.zig").Name.parse("removed").?, .configured);
+    const removed = try preferences.update(home, .{ .provider = .{ .set = "removed" } }, &former);
+    try std.testing.expectError(error.UnsupportedSelectionProvider, prepareOverview(init, .{}, entry, .{ .host = idle.ops() }));
+    try std.testing.expectEqual(0, idle.launches);
+    try std.testing.expect(try preferences.rememberChat(home, removed.defaults_revision, remembered, .keep));
+    try std.testing.expectError(error.UnsupportedSelectionProvider, prepareOverview(init, .{ .provider = "removed" }, entry, .{ .host = idle.ops() }));
+    try std.testing.expectEqual(0, idle.launches);
+
+    var mismatch: LaunchFixture = .{ .scenario = .success, .store_identity = other };
+    try std.testing.expectError(error.UnsupportedSelectionProvider, prepareOverview(init, .{}, entry, .{ .host = mismatch.ops() }));
+    try std.testing.expectEqual(1, mismatch.launches);
+    var matching: LaunchFixture = .{ .scenario = .success, .store_identity = identity };
+    try prepareOverview(init, .{}, entry, .{ .host = matching.ops() });
+    try std.testing.expect(entry.launch.?.outcome == .ready);
+    const resumed = existingOverviewBinding(init, store, .{ .store = store }, &entry.launch.?.outcome.ready.facts).?;
+    for ([_]new_session_selection.Binding{ entry.binding.?, resumed }) |binding| {
+        try std.testing.expectEqualStrings("openai", binding.provider.slice());
+        try std.testing.expectEqualStrings("remembered-model", binding.model.slice());
+    }
+
+    var failed: LaunchFixture = .{ .scenario = .settings_refusal };
+    try prepareOverview(init, .{}, entry, .{ .host = failed.ops() });
+    try std.testing.expect(entry.binding == null and !entry.needsSignIn());
+    const refusal = entry.launch.?.summary().failed;
+    try std.testing.expectEqual(start_report.StartError.settings_invalid, refusal.refusal.?.code);
+    try std.testing.expect(refusal.reason() != null);
+
+    const defaults = try preferences.update(home, .{ .store = .{ .set = store }, .provider = .{ .set = "openai" }, .model = .{ .set = "saved-model" } }, &.initFill(.configured));
+    try std.testing.expect(try preferences.rememberChat(home, defaults.defaults_revision, .{
+        .store = try .from(identity),
+        .connection = provider_route.nameOf(.codex),
+        .model = try .from("remembered-model"),
+        .effort = .high,
+    }, .keep));
+    for ([_]bool{ true, false }) |same| {
+        var fixture: LaunchFixture = .{ .scenario = .already_ready, .openai = !same, .store_identity = if (same) identity else other };
+        try prepareOverview(init, .{}, entry, .{ .host = fixture.ops() });
+        try std.testing.expect(entry.launch.?.outcome == .ready);
+        const attached = existingOverviewBinding(init, store, .{ .store = store }, &entry.launch.?.outcome.ready.facts).?;
+        for ([_]new_session_selection.Binding{ entry.binding.?, attached }) |binding| {
+            try std.testing.expectEqualStrings(if (same) "codex" else "openai", binding.provider.slice());
+            try std.testing.expectEqualStrings(if (same) "remembered-model" else "saved-model", binding.model.slice());
+        }
     }
 }
 
@@ -7103,14 +7395,13 @@ test "Host selection round trips every Store placement and interface through def
             lease_paths.store_identity = result.outcome.ready.facts.store;
             platform.retainReachableDirectory(&lease_paths, io, dir);
             try std.testing.expectEqualStrings(dir, lease_paths.selector());
-            var binding: new_session_selection.Binding = .{};
-            try binding.provider.set("openai");
-            try binding.model.set("test-model");
-            var unserved: LaunchFixture = .{ .scenario = .already_ready, .openai = false, .store_identity = if (kind == .mysql) mysql_identity else null };
-            const fresh: new_session_selection.Snapshot = .{ .intent = .{}, .defaults = .{} };
-            startSelectedOverviewHost(init, home, dir, &fresh, .{ .resolved = binding }, .{ .host = unserved.ops() }, result);
-            try std.testing.expectEqual(host_launch.Result.Cause.Kind.provider_unserved, result.outcome.failed.cause.kind);
-            try std.testing.expectEqualStrings(dir, result.outcome.failed.store.slice());
         }
+        try saveScopedOpenAI(init, dir);
+        var unserved: LaunchFixture = .{ .scenario = .already_ready, .openai = false, .store_identity = if (kind == .mysql) mysql_identity else null };
+        const entry = try gpa.create(OverviewEntry);
+        defer gpa.destroy(entry);
+        try prepareOverview(init, .{ .store = dir, .provider = "openai", .model = "test-model" }, entry, .{ .host = unserved.ops() });
+        try std.testing.expectEqual(host_launch.Result.Cause.Kind.provider_unserved, entry.launch.?.outcome.failed.cause.kind);
+        try std.testing.expectEqualStrings(dir, entry.launch.?.outcome.failed.store.slice());
     };
 }
