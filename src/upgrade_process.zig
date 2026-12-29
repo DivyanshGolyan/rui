@@ -48,8 +48,7 @@ pub fn dispose(allocator: std.mem.Allocator, result: Result) void {
 
 fn capture(allocator: std.mem.Allocator, io: std.Io, argv: []const []const u8, limit: usize, deadline: std.Io.Clock.Timestamp, context: Context, done: *std.atomic.Value(bool)) std.process.RunError!Result {
     defer done.store(true, .release);
-    if (context.input) |bytes| return captureInput(allocator, io, argv, limit, deadline, context, bytes);
-    return std.process.run(allocator, io, .{
+    const result = if (context.input) |bytes| try captureInput(allocator, io, argv, limit, deadline, context, bytes) else try std.process.run(allocator, io, .{
         .argv = argv,
         .environ_map = context.environ_map,
         .cwd = context.cwd,
@@ -57,6 +56,9 @@ fn capture(allocator: std.mem.Allocator, io: std.Io, argv: []const []const u8, l
         .stderr_limit = .limited(stderr_limit),
         .timeout = .{ .deadline = deadline },
     });
+    errdefer dispose(allocator, result);
+    if (deadline.durationFromNow(io).raw.nanoseconds <= 0) return error.Timeout;
+    return result;
 }
 
 fn captureInput(allocator: std.mem.Allocator, io: std.Io, argv: []const []const u8, limit: usize, deadline: std.Io.Clock.Timestamp, context: Context, bytes: []const u8) std.process.RunError!Result {
@@ -300,6 +302,47 @@ test "upgrade process deadline covers wait after child closes its output pipes" 
     defer allocator.free(marker);
     try std.testing.expectError(error.Timeout, runWithTimeout(allocator, io, &.{ "sh", "-c", ": > \"$1\"; exec 1>&- 2>&-; exec sleep 300", "upgrade-child", marker }, null, 1024, .fromSeconds(1)));
     _ = try std.Io.Dir.cwd().statFile(io, marker, .{});
+}
+
+test "upgrade process accepts a completed capture only before the deadline, even with earlier pipe EOF" {
+    const Completion = struct {
+        var time: std.Io.Timestamp = undefined;
+        var waited: bool = false;
+
+        fn wait(_: ?*anyopaque, child: *std.process.Child) std.process.Child.WaitError!std.process.Child.Term {
+            const term = try child.wait(std.testing.io);
+            waited = true;
+            return term;
+        }
+
+        fn now(_: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
+            if (clock == .awake and waited) return time;
+            return clock.now(std.testing.io);
+        }
+    };
+    const allocator = std.testing.allocator;
+    var io = std.testing.io;
+    var vtable = io.vtable.*;
+    vtable.childWait = Completion.wait;
+    vtable.now = Completion.now;
+    io.vtable = &vtable;
+    const argv = &.{ "/bin/sh", "-c", "printf out; printf err >&2; exec 1>&- 2>&-; exit 0" };
+    for ([_]?[]const u8{ null, "" }) |input| {
+        for ([_]i64{ -1, 0, 1 }) |offset| {
+            const deadline: std.Io.Clock.Timestamp = .fromNow(std.testing.io, .{ .raw = .fromSeconds(5), .clock = .awake });
+            Completion.time = deadline.raw.addDuration(.fromNanoseconds(offset));
+            Completion.waited = false;
+            var done: std.atomic.Value(bool) = .init(false);
+            const result = capture(allocator, io, argv, 1024, deadline, .{ .input = input }, &done);
+            defer if (result) |value| dispose(allocator, value) else |_| {};
+            if (offset < 0) {
+                const value = try result;
+                try std.testing.expect(value.term.success());
+                try std.testing.expectEqualStrings("out", value.stdout);
+                try std.testing.expectEqualStrings("err", value.stderr);
+            } else try std.testing.expectError(error.Timeout, result);
+        }
+    }
 }
 
 test "upgrade process context is scoped to one invocation and closes stdin" {

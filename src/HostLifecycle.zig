@@ -456,6 +456,13 @@ fn verify(init: std.process.Init, allocator: std.mem.Allocator, plan: *const Pla
     return .{ .unconfirmed = .verifying };
 }
 
+fn verificationPeer(allocator: std.mem.Allocator, io: std.Io, directory: []const u8, until: i96) error{OutOfMemory}!?identity.Snapshot {
+    return client.observeUpgradePeer(allocator, io, directory, until) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        return null;
+    };
+}
+
 fn verifyPass(init: std.process.Init, allocator: std.mem.Allocator, plan: *const Plan, executable: []const u8, version: candidate.Version, checked: settings_handoff.Digest, context: process.Context, until: i96) !?ActivationOutcome {
     const directory = plan.sources.request.dir;
     var probe: activation.Probe = .{ .checked = checked, .stopped = .{
@@ -470,10 +477,10 @@ fn verifyPass(init: std.process.Init, allocator: std.mem.Allocator, plan: *const
     var own: protocol_reply.HostStatus = undefined;
     while (true) switch (activation.verdict(probe)) {
         .read => |read| switch (read) {
-            .before => probe.before = if (client.observeUpgradePeer(allocator, init.io, directory, until)) |peer| peer: {
-                before = peer;
-                break :peer true;
-            } else |_| false,
+            .before => {
+                before = try verificationPeer(allocator, init.io, directory, until);
+                probe.before = before != null;
+            },
             .status => {
                 facts = client.readForeignHostStatus(allocator, init.io, executable, directory, until, context) catch |err| {
                     probe.status = switch (err) {
@@ -485,10 +492,10 @@ fn verifyPass(init: std.process.Init, allocator: std.mem.Allocator, plan: *const
                 };
                 probe.status = .{ .answered = .{ .instance = facts.instance, .store = facts.store.slice() } };
             },
-            .after => probe.after = if (client.observeUpgradePeer(allocator, init.io, directory, until)) |peer| peer: {
-                after = peer;
-                break :peer sameSnapshot(&before.?, &after.?);
-            } else |_| false,
+            .after => {
+                after = try verificationPeer(allocator, init.io, directory, until);
+                probe.after = if (after) |*peer| sameSnapshot(&before.?, peer) else false;
+            },
             .version => probe.version = version: {
                 const home = init.environ_map.get("HOME") orelse break :version .unknown;
                 const actual = (try installedVersion(allocator, init.io, home, after.?.executable, null)) orelse break :version .unknown;
@@ -505,11 +512,11 @@ fn verifyPass(init: std.process.Init, allocator: std.mem.Allocator, plan: *const
                     .fenced, .unavailable, .owned_unavailable, .access_failure => .unavailable,
                 };
             },
-            .final => probe.final = if (client.observeUpgradePeer(allocator, init.io, directory, until)) |peer| final: {
+            .final => probe.final = if (try verificationPeer(allocator, init.io, directory, until)) |peer| final: {
                 var last = peer;
                 defer last.deinit(allocator);
                 break :final if (sameSnapshot(&after.?, &last)) .{ .same = last.pid } else .differs;
-            } else |_| .differs,
+            } else .differs,
         },
         .again => return null,
         .done => |outcome| return outcome,
@@ -657,6 +664,63 @@ pub fn activate(init: std.process.Init, allocator: std.mem.Allocator, observatio
     };
     defer if (driver.checked) |result| process.dispose(private, result);
     return runActivation(facts, &driver);
+}
+
+test "replacement verification retries an unavailable peer but faults on snapshot allocation failure" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var temp = try @import("socket_fixture.zig").Directory.init();
+    defer temp.cleanup();
+    const directory = temp.root[0..temp.root_len];
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var environment: std.process.Environ.Map = .init(gpa);
+    defer environment.deinit();
+    const config = try std.fmt.allocPrint(arena.allocator(), "{{\"interface\":{{\"dir\":\"{s}\"}}}}", .{directory});
+    try temp.dir.writeFile(io, .{ .sub_path = "host.json", .data = config, .flags = .{ .permissions = .fromMode(0o600) } });
+    const paths = try platform.resolveClientPaths(io, directory);
+    try std.testing.expectEqualStrings(directory, std.fs.path.dirname(paths.socket.slice()).?);
+    const init: std.process.Init = .{ .minimal = .{ .args = .{ .vector = &.{} }, .environ = .empty }, .arena = &arena, .gpa = gpa, .io = io, .environ_map = &environment, .preopens = .empty };
+    const version: candidate.Version = .{ .schema = 90, .patch = 1 };
+    const sources = try Sources.init(gpa, &.{ "rui", "host", "serve", "--store", directory });
+    defer sources.deinit(gpa);
+    const plan: Plan = .{ .observed = .{ .foreign = true, .pid = 1, .facts = .{ .instance = @splat(1) } }, .snapshot = undefined, .sources = sources, .version = version };
+    const executable = "/nonexistent/fixture/bin/rui";
+    try std.testing.expectEqual(null, try verifyPass(init, gpa, &plan, executable, version, @splat(0), .{}, nowNanos(io) + std.time.ns_per_s));
+
+    const address = try std.Io.net.UnixAddress.init(paths.socket.slice());
+    var listener = try address.listen(io, .{});
+    defer listener.deinit(io);
+    var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
+    var driver: ActivationDriver = .{
+        .init = init,
+        .allocator = gpa,
+        .plan = &plan,
+        .private = failing.allocator(),
+        .arena = &arena,
+        .environment = &environment,
+        .context = .{},
+        .target = directory,
+        .executable = executable,
+        .version = version,
+        .cancellation = null,
+        .progress = null,
+    };
+    const outcome = runActivation(.{
+        .eligibility = .{ .managed = .{ .order = .lt, .environment_parses = true } },
+        .same_executable = false,
+        .sources = true,
+        .check = .{ .ok = @splat(0) },
+        .before_stop = .same,
+        .snapshot = .same,
+        .stop = .done,
+        .retired = true,
+        .start = .started,
+    }, &driver);
+    try std.testing.expect(failing.has_induced_failure);
+    try std.testing.expectEqual(.faulted, std.meta.activeTag(outcome));
+    try std.testing.expectEqual(.verify, outcome.faulted.effect);
+    try std.testing.expectEqualStrings("OutOfMemory", outcome.faulted.cause.slice());
 }
 
 test "SH-136 lifecycle preserves the effect and cause of every unexpected failure" {
