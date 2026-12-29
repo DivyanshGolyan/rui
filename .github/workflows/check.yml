@@ -46,11 +46,6 @@ on:
         description: This promotion requires the same native startup witness in the upgrade tier
         type: boolean
         default: false
-      compile_only:
-        description: Compile every gate and unit root and type-check macOS; run no tests
-        required: false
-        default: false
-        type: boolean
     outputs:
       release-qualification:
         description: Results of the required release checks and planned archive jobs
@@ -76,7 +71,7 @@ env:
   R2_SECRET_ACCESS_KEY: ${{ secrets.R2_READ_SECRET_ACCESS_KEY }}
 
 concurrency:
-  group: selected-${{ github.event_name }}-${{ github.event.pull_request.number || format('{0}-{1}', github.repository, github.ref_name) }}${{ inputs.promotion && format('-promotion-{0}', github.workflow) || '' }}${{ inputs.compile_only && '-compile' || '' }}
+  group: selected-${{ github.event_name }}-${{ github.event.pull_request.number || format('{0}-{1}', github.repository, github.ref_name) }}${{ inputs.promotion && format('-promotion-{0}', github.workflow) || '' }}
   cancel-in-progress: true
 
 # Cache timeout accounting, not a setup deadline:
@@ -271,7 +266,6 @@ jobs:
       pr_mysql_tests: ${{ steps.select.outputs.pr_mysql_tests }}
       pr_setup_targets: ${{ steps.select.outputs.pr_setup_targets }}
       pr_unit_cache: ${{ steps.select.outputs.pr_unit_cache }}
-      compile_only: ${{ steps.select.outputs.compile_only }}
     steps:
       - name: PR admission trigger ${{ github.event.pull_request.number }} ready
         if: ${{ github.event_name == 'pull_request' }}
@@ -311,7 +305,6 @@ jobs:
           DRAFT: ${{ github.event.pull_request.draft || false }}
           EVENT_NAME: ${{ github.event_name }}
           PROMOTION: ${{ inputs.promotion || false }}
-          COMPILE_ONLY: ${{ inputs.compile_only || false }}
           LINUX_TARGETS: ${{ inputs.linux_targets || '' }}
           NATIVE_TARGETS: ${{ inputs.native_targets || '' }}
           FULL_SELECTION: ${{ inputs.full_selection || inputs.cache_profile || false }}
@@ -346,7 +339,7 @@ jobs:
                      if os.environ.get(key.upper())}
           result = plan(selection, event_name=os.environ['EVENT_NAME'],
                         draft=os.environ['DRAFT'] == 'true', promotion=os.environ['PROMOTION'] == 'true',
-                        change_kind=kind, compile_only=os.environ['COMPILE_ONLY'] == 'true',
+                        change_kind=kind,
                         full_selection=os.environ.get('FULL_SELECTION') == 'true',
                         carried=json.load(open(os.environ['CARRIED_FILE']))['carried'], **focused)
           with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
@@ -384,7 +377,7 @@ jobs:
         run: python3 tests/ci/pr_shape.py --screens-named
   policy:
     needs: plan
-    if: ${{ !github.event.repository.private && needs.plan.outputs.change_kind == 'normal' && needs.plan.outputs.draft_run == 'false' && needs.plan.outputs.compile_only == 'false' && needs.plan.outputs.pr_job == 'false' }}
+    if: ${{ !github.event.repository.private && needs.plan.outputs.change_kind == 'normal' && needs.plan.outputs.draft_run == 'false' && needs.plan.outputs.pr_job == 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -1021,7 +1014,7 @@ jobs:
   linux_suites:
     name: linux suites (${{ matrix.name }})
     needs: [plan, linux_build, linux_build_unit, linux_archive, linux_fallback]
-    if: ${{ !cancelled() && needs.plan.outputs.compile_only == 'false' && needs.plan.outputs.pr_job == 'false' && needs.plan.outputs.targets != '' && needs.plan.outputs.targets != '[]' && needs.linux_build.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.linux_build_unit.result) && (inputs.release-version == '' || (needs.linux_archive.result == 'success' && needs.linux_archive.outputs.artifact != '') || needs.linux_fallback.result == 'success') }}
+    if: ${{ !cancelled() && needs.plan.outputs.pr_job == 'false' && needs.plan.outputs.targets != '' && needs.plan.outputs.targets != '[]' && needs.linux_build.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.linux_build_unit.result) && (inputs.release-version == '' || (needs.linux_archive.result == 'success' && needs.linux_archive.outputs.artifact != '') || needs.linux_fallback.result == 'success') }}
     runs-on: ubuntu-24.04
     timeout-minutes: ${{ inputs.promotion && 300 || 35 }}
     strategy:
@@ -1188,7 +1181,6 @@ jobs:
           NATIVE_RESULT: ${{ needs.linux_suites.result }}
           TYPECHECK: ${{ needs.plan.outputs.typecheck_macos }}
           TYPECHECK_RESULT: ${{ needs.macos_typecheck.result }}
-          COMPILE_ONLY: ${{ needs.plan.outputs.compile_only }}
           PROMOTION_HEAD: ${{ inputs.promotion-head }}
           EARLY_UNITS_RESULT: ${{ needs.linux_early_units.result }}
         run: bash tests/ci/require_linux_parts.sh
@@ -1413,7 +1405,6 @@ jobs:
           NATIVE_RESULT: ${{ needs.linux_suites.result }}
           TYPECHECK: ${{ needs.plan.outputs.typecheck_macos }}
           TYPECHECK_RESULT: ${{ needs.macos_typecheck.result }}
-          COMPILE_ONLY: ${{ needs.plan.outputs.compile_only }}
           PROMOTION_HEAD: ${{ inputs.promotion-head }}
           EARLY_UNITS_RESULT: ${{ needs.linux_early_units.result }}
         run: bash tests/ci/require_linux_parts.sh

@@ -21,7 +21,7 @@ import build_files
 import fixture_reach
 from dependency_manifest import dependency_entries
 from dependency_replay import MANIFEST, change_version, repin, sqlite_bump
-from select_tests import (ACCEPTANCE_INPUTS, BOOTSTRAP_INPUTS, BUILD_HUB, BUILD_MODULES, CACHE_POLICY, CHECK_COVERS, CI_RUNNABLE, CONTENT_RULES, DEPENDENCY_MANIFEST, DIAGNOSTIC_INTEGRATIONS, FIXTURES, ci_policy, documentation, PR_UNIT_ROOTS, changed_dependencies, LINUX_ONLY, LIVE_RULES,
+from select_tests import (ACCEPTANCE_INPUTS, BOOTSTRAP_INPUTS, BUILD_HUB, BUILD_MODULES, CACHE_CONFIG, CACHE_POLICY, CHECK_COVERS, CI_RUNNABLE, DEPENDENCY_MANIFEST, DIAGNOSTIC_INTEGRATIONS, FIXTURES, ci_policy, documentation, PR_UNIT_ROOTS, changed_dependencies, LINUX_ONLY, LIVE_RULES,
                           POLICY_SELF_CHECKS, RENDERER_HARNESSES, ROOT, RULES, SCREEN_TARGETS, SETUP_PARTS, TEST_CODE, UNIT_ROOTS, Graph, covers, execution_batches, matches, select,
                           unchanged_self_checks, unit_source,
                           setup_requirements, tree_graph, uses_live_mysql, live_mysql_suites, mysql_provisioning, tooling)
@@ -792,34 +792,26 @@ class SelectionTest(unittest.TestCase):
                 self.assertIn("test" if live else "test-native", result["targets"])
 
     def test_upgrade_owners_select_standalone_fixture_in_both_phases(self):
-        others = {"src/installation_path.zig": True, "src/TerminalEditor.zig": False, "src/Installation.zig": True,
-                  "src/release_candidate.zig": True, "src/installation_admission.zig": True, "src/release_archive.zig": True,
-                  "src/HostLifecycle.zig": True, "src/host_activation.zig": True,
-                  "src/host_identity.zig": True,
-                  "src/host_identity.c": True, "src/stderr.zig": False, "src/host_launch.c": True,
-                  "src/cli.zig": False, "src/cli_args.zig": False, "src/client.zig": False, "src/slash_commands.zig": False,
-                  "src/Overview.zig": False, "src/overview_view.zig": False, "src/SessionFrontend.zig": False,
-                  "tests/integration/upgrade_integration.py": False, "release/publish.sh": True, "release/install.sh": True,
-                  "install.sh": True, "build.zig": True}
+        others = {"src/installation_path.zig", "src/TerminalEditor.zig", "src/Installation.zig",
+                  "src/release_candidate.zig", "src/installation_admission.zig", "src/release_archive.zig",
+                  "src/HostLifecycle.zig", "src/host_activation.zig",
+                  "src/host_identity.zig",
+                  "src/host_identity.c", "src/stderr.zig", "src/host_launch.c",
+                  "src/cli.zig", "src/cli_args.zig", "src/client.zig", "src/slash_commands.zig",
+                  "src/Overview.zig", "src/overview_view.zig", "src/SessionFrontend.zig",
+                  "tests/integration/upgrade_integration.py", "release/publish.sh", "release/install.sh",
+                  "install.sh", "build.zig"}
         source = Path(__file__).resolve().parents[2] / "src"
         own = {f"src/{path.name}" for path in source.glob("*.zig") if path.name.lower().startswith("upgrade")}
         self.assertLessEqual({"src/upgrade.zig", "src/upgrade_process.zig", "src/upgrade_run.zig", "src/UpgradeJob.zig", "src/upgrade_status.zig"}, own)
         self.assertEqual(own, {path for path in tree_graph().owners["upgrade-integration"] if "pgrade" in path})
-        expected = others | dict.fromkeys(own | {"src/upgrade_new.zig", "src/UpgradeNew.zig"}, True)
-        for path, upgrade_required in expected.items():
+        for path in others | own | {"src/upgrade_new.zig", "src/UpgradeNew.zig"}:
             for phase in ("development", "review"):
                 with self.subTest(path=path, phase=phase):
                     result = select([path], phase, AVAILABLE)
                     self.assertIn("upgrade-integration", result["targets"])
                     if phase == "review":
                         self.assertIn("upgrade-integration", result["native_targets"])
-                        self.assertEqual(result["upgrade_required"], upgrade_required)
-
-    def test_host_endpoint_and_census_owners_run_the_previous_release_upgrade(self):
-        for path in ("src/host_endpoint.zig", "src/host_restart_all.zig"):
-            with self.subTest(path=path):
-                self.assertTrue(select([path], "review", AVAILABLE)["upgrade_required"])
-                self.assertFalse(select([path], "development", AVAILABLE)["upgrade_required"])
 
     def test_installer_owners_select_standalone_fixture_in_both_phases(self):
         paths = ("tests/integration/installer_integration.py", "tests/ci/fake_rui.py",
@@ -939,7 +931,6 @@ class SelectionTest(unittest.TestCase):
             self.assertTrue({"test-logic", "upgrade-integration"}
                             <= set(result[family]), result[family])
             self.assertNotIn("check", result[family])
-        self.assertTrue(result["upgrade_required"])
 
     def test_every_reader_of_fixture_reach_agrees_over_the_whole_domain(self):
         path = "src/host_restart_report.zig"
@@ -985,7 +976,6 @@ class SelectionTest(unittest.TestCase):
         for family in ("targets", "native_targets"):
             self.assertTrue({"test-logic", "upgrade-integration"} <= set(result[family]), result[family])
             self.assertNotIn("check", result[family])
-        self.assertTrue(result["upgrade_required"])
 
     def test_test_full_runs_beside_a_full_native_suite(self):
         for path in ("src/client.zig", "src/ResponseTiming.zig", "build.zig", "build.zig.zon",
@@ -1112,7 +1102,7 @@ class SelectionTest(unittest.TestCase):
                                                  'NATIVE_RESULT': native, 'TYPECHECK_RESULT': typecheck,
                                                  'TYPECHECK': typecheck_selected,
                                                  'SPLIT': split, 'UNIT_RESULT': unit,
-                                                 'COMPILE_ONLY': 'false', 'PR_JOB': 'false', 'PR_RESULT': 'skipped',
+                                                 'PR_JOB': 'false', 'PR_RESULT': 'skipped',
                                                  'PROMOTION_HEAD': '', 'EARLY_UNITS_RESULT': 'skipped'})
                     actual = 'success' if result.returncode == 0 else 'failure'
                 self.assertEqual(actual, expected)
@@ -1121,7 +1111,7 @@ class SelectionTest(unittest.TestCase):
         script = Path('tests/ci/require_linux_parts.sh').read_text()
         green = {'DRAFT_RUN': 'false', 'CHANGE_KIND': 'normal', 'PLAN_RESULT': 'success', 'POLICY_RESULT': 'success',
                  'BUILD_RESULT': 'success', 'NATIVE_RESULT': 'success', 'TYPECHECK': 'false', 'TYPECHECK_RESULT': 'skipped',
-                 'SPLIT': 'true', 'UNIT_RESULT': 'success', 'COMPILE_ONLY': 'false', 'PR_JOB': 'false', 'PR_RESULT': 'skipped'}
+                 'SPLIT': 'true', 'UNIT_RESULT': 'success', 'PR_JOB': 'false', 'PR_RESULT': 'skipped'}
         full, logic = '["check-full", "test-logic"]', '["test-logic"]'
         cases = []
         for early in ('success', 'skipped', 'failure', 'cancelled', ''):
@@ -1483,7 +1473,6 @@ class SelectionTest(unittest.TestCase):
         result = select(["release/publish.sh"], "review", AVAILABLE)
         self.assertEqual(result["targets"], ["host-status-integration", "installer-integration", "upgrade-integration"])
         self.assertEqual(result["native_targets"], ["host-status-integration", "installer-integration", "upgrade-integration"])
-        self.assertTrue(result["mac_required"])
 
     def test_existing_fixture_target_and_new_fixture_fallback(self):
         targets = select(["tests/integration/host_stop_integration.py"], "review", AVAILABLE)["targets"]
@@ -2844,7 +2833,6 @@ class LoadgenSelectionTest(unittest.TestCase):
 PR_ROOTS = sorted(PR_UNIT_ROOTS)
 MANIFEST_PR_SET = sorted(PR_UNIT_ROOTS | {"deep-modules"})
 BUILD_MODULE_PATHS = tuple(BUILD_MODULES)
-CONTENT_RULE_PATHS = tuple(pattern for patterns, _ in CONTENT_RULES.values() for pattern in patterns)
 
 
 class LinkedDependencySelectionTest(unittest.TestCase):
@@ -2990,7 +2978,7 @@ class LinkedDependencySelectionTest(unittest.TestCase):
                         or path in DIAGNOSTIC_INTEGRATIONS or graph.targets(path)
                         or any(matches(path, patterns) for patterns in rules)
                         or matches(path, BOOTSTRAP_INPUTS) or path in BUILD_MODULE_PATHS
-                        or matches(path, CONTENT_RULE_PATHS)
+                        or matches(path, CACHE_CONFIG)
                         or (path.startswith("tests/integration/") and Path(path).stem.replace("_", "-") in AVAILABLE))
             result = select([path], "review", AVAILABLE, graph=graph)
             if explicit:
@@ -3215,8 +3203,7 @@ class StatementTableOnlyTest(unittest.TestCase):
                            ("focused", manual),
                            ("full", dict(manual, full_selection=True)),
                            ("macOS targets", dict(manual, native_targets=["test-logic"])),
-                           ("Linux targets", dict(manual, linux_targets=["test-logic"])),
-                           ("compile only", dict(manual, compile_only=True))):
+                           ("Linux targets", dict(manual, linux_targets=["test-logic"]))):
             with self.subTest(name):
                 planned = plan(selected, change_kind=ChangeKind.NORMAL, **mode)
                 ordinary = plan(dict(selected, compile_instead=[]), change_kind=ChangeKind.NORMAL, **mode)

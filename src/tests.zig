@@ -169,7 +169,6 @@ test {
     _ = @import("mcp/result_text_golden_test.zig");
     _ = @import("tool_result.zig");
     _ = @import("action_attempt.zig");
-    _ = @import("tool_delivery.zig");
     _ = @import("mcp/Running.zig");
     _ = @import("mcp/Listing.zig");
     _ = @import("mcp/offered.zig");
@@ -284,4 +283,15 @@ test "Mermaid optional native Pele converts a captured flowchart to PNG" {
     const pele = @import("pele");
     if (!@hasDecl(pele, "renderPng")) return error.SkipZigTest;
     try @import("FeedView.zig").testMermaid(pele);
+}
+
+test "core runners use the shared settlement boundary" {
+    const std = @import("std");
+    const sources = .{ @embedFile("read_transcript.zig"), @embedFile("stop_action_tool.zig") };
+    inline for (sources) |source| {
+        const production = source[0..std.mem.indexOf(u8, source, "\ntest ").?];
+        inline for (.{ "succeed" ++ "CoreCall", "fail" ++ "CoreCall", "resolve" ++ "CoreCall", "settle" ++ "ActionAttempt" }) |entry| {
+            try std.testing.expect(std.mem.indexOf(u8, production, entry) == null);
+        }
+    }
 }

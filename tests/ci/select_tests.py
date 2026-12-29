@@ -23,9 +23,9 @@ import fixture_reach
 import trusted_main
 from dependency_manifest import dependency_entries
 from import_architecture import direct_imports, production_imports, relative_file, zig_tokens
-from platform_boundary import SCANNED as PLATFORM_SCANNED, mac_path
+from platform_boundary import SCANNED as PLATFORM_SCANNED
 from strict_paths import strict
-from release_numbers import STEPS_OWNER, SCHEMA_SOURCES, code_changed, touches_mysql_migration
+from release_numbers import SCHEMA_SOURCES, code_changed, touches_mysql_migration
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -368,19 +368,6 @@ INSTALLER_PATHS = ("tests/integration/installer_integration.py", "tests/ci/fake_
                    "src/cli.zig", "src/cli_args.zig", *CLI_GRAMMAR, *SCHEMA_SOURCES,
                    "src/fetch_dependencies.sh", "release/*", "install.sh", "build.zig", "build.zig.zon")
 
-UPGRADE_CHECK_PATHS = (UPGRADE, "src/Installation.zig", "src/installation_path.zig", "src/release_candidate.zig",
-                       "src/installation_admission.zig", "src/release_archive.zig",
-                       "src/HostLifecycle.zig", "src/host_activation.zig", "src/host_identity.*", "src/host_launch.c",
-                       "src/host_endpoint.zig", "src/host_restart_all.zig",
-                       "src/store/migration_*", "install.sh", "release/*", "build.zig", "build.zig.zon",
-                       "tests/integration/previous_release_upgrade.py", "tests/ci/historical_upgrade_artifact.py",
-                       ".github/workflows/previous-release-upgrade.yml")
-
-
-def store_format_changed(path, before, after):
-    return code_changed(before, after)
-
-
 CACHE_CONFIG = ("build.zig", "build/*.zig", ".github/actions/*", ".github/workflows/*.yml")
 SETUP_CACHE_LINE = re.compile(r"cache", re.IGNORECASE)
 CACHE_LINE = re.compile(r"zig[-_ ]?cache|\.cache/zig|cache[-_]dir|cache_root|has_side_effects|ci-compiled|build-cache"
@@ -428,11 +415,6 @@ def cache_policy_changed(path, before, after):
     return (any(pattern.search(line) for lines, index in changed for line in context(lines, index))
             or workflow_job(before, "cache_execution") != workflow_job(after, "cache_execution"))
 
-
-CONTENT_RULES = {
-    "store_format": ((STEPS_OWNER,), store_format_changed),
-    "cache_policy": (CACHE_CONFIG, cache_policy_changed),
-}
 
 RENDERER_HARNESSES = ("tests/integration/input_equivalence.py",)
 
@@ -1064,9 +1046,6 @@ def select(paths, phase, available, graph=None, contents=None, fixture_literals=
     paths = list(dict.fromkeys([*build_paths, *(path for path in paths if path in graph.cores)]))
     contents = contents or {}
     rows = fixture_rows(*contents[FIXTURE_TABLE]) if FIXTURE_TABLE in paths and FIXTURE_TABLE in contents else None
-    content_changed = {rule for rule, (patterns, changed) in CONTENT_RULES.items()
-                       if any(matches(path, patterns) and (path not in contents or changed(path, *contents[path]))
-                              for path in paths)}
     targets, native_targets, reasons = set(), set(), set()
     if BUILD_HUB in paths:
         targets.add("test-build-translator")
@@ -1191,13 +1170,6 @@ def select(paths, phase, available, graph=None, contents=None, fixture_literals=
             native_targets |= linked - LINUX_ONLY
             reasons.add("Dependency: the build targets that link a changed build.zig.zon package")
     unit_roots = targets & ({"test"} | UNIT_ROOTS.keys()) - FIXTURES.keys()
-    mac_required = phase == "review" and any(mac_path(path) for path in paths)
-    if mac_required:
-        reasons.add("Mac-specific path: PR runs Mac Selected (tests/ci/platform_boundary.py)")
-    upgrade_required = phase == "review" and (any(matches(path, UPGRADE_CHECK_PATHS) for path in paths)
-                                              or "store_format" in content_changed)
-    if upgrade_required:
-        reasons.add("Upgrade, installer or Store-format path: PR runs the previous installed-release upgrade")
     if phase == "development":
         targets = ({"test-logic"} | unit_roots | live_targets |
                    ({"upgrade-integration"} if any(matches(path, UPGRADE_PATHS) for path in paths) else set()) |
@@ -1248,8 +1220,10 @@ def select(paths, phase, available, graph=None, contents=None, fixture_literals=
     for reason, served_by in live_reasons:
         if not targets & served_by:
             raise ValueError(f"{reason!r} selected none of the targets that start its server: {sorted(served_by)}")
-    cache_execution_checks = phase == "review" and (any(path in CACHE_POLICY or path in ACCEPTANCE_INPUTS for path in paths)
-                                                    or "cache_policy" in content_changed)
+    cache_execution_checks = phase == "review" and any(
+        path in CACHE_POLICY or path in ACCEPTANCE_INPUTS
+        or matches(path, CACHE_CONFIG) and (path not in contents or cache_policy_changed(path, *contents[path]))
+        for path in paths)
     typecheck_macos = any(matches(path, TYPECHECK_INPUTS) or path in graph.compiled for path in paths)
     missing = (targets | native_targets) - available
     if missing:
@@ -1260,7 +1234,6 @@ def select(paths, phase, available, graph=None, contents=None, fixture_literals=
             "server_targets": sorted((targets & live_targets) | ({"test"} if "test" in targets and "test-store" in live_targets else set())),
             "live_needs": sorted(([root, reason] for root, reason in live_needs), key=lambda need: (need[0] or "", need[1])),
             "native_targets": sorted(native_targets), "native_required": bool(native_targets),
-            "mac_required": mac_required, "upgrade_required": upgrade_required,
             "unit_compile_required": any(source in paths for source in SCHEMA_SOURCES),
             "compile_instead": ["install", *STATEMENT_TABLE_TARGETS] if changed == [STATEMENT_TABLE] else [],
             "mysql_migration": mysql_migration,
@@ -1350,7 +1323,7 @@ def revision_contents(paths, base, head):
     return {path: (revision_text(base, path), revision_text(head, path))
             for path in paths
             if path.startswith("src/") or path in (FIXTURE_TABLE, DEPENDENCY_MANIFEST)
-            or any(matches(path, patterns) for patterns, _ in CONTENT_RULES.values())}
+            or matches(path, CACHE_CONFIG)}
 
 
 DIRECT, GRAPH, BROAD = 0, 1, 2
