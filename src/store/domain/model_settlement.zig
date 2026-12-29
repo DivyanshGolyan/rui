@@ -2654,7 +2654,7 @@ test "only the answer item carries the answer, as the empty content or its own t
 
 test "a failure close fills the context exactly when its turn ends with the context full" {
     var seen: std.enums.EnumSet(failure_class.Class) = .empty;
-    const codes = [_][]const u8{ "provider_policy", "provider_quota", "provider_plan", "provider_model_unavailable", "provider_sign_in_required", "provider_api_key_rejected", "ResourceExceeded", "provider_http_500", "provider_transport_permanent", "retry_exhausted", "cancelled", "local_failure" };
+    const codes = [_][]const u8{ "provider_policy", "provider_quota", "provider_plan", "provider_model_unavailable", "provider_sign_in_required", "provider_api_key_rejected", "ResourceExceeded", "provider_http_500", "provider_transport_permanent", "retry_exhausted", "cancelled", "malformed_provider_output", "unsupported_provider_output", "local_failure" };
     for (codes) |code| {
         seen.insert(failure_class.of(code));
         const close: failure_settlement.Close = .{ .failed = code };

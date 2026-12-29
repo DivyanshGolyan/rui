@@ -40,7 +40,7 @@ import report_issue
 from qualification import matrix_targets
 from pr_overlap import repo_from_remote
 from release_numbers import SCHEMA_SOURCES
-from select_tests import FIXTURES, SRC_ZIG, STORE_FORMAT_SOURCES
+from select_tests import FIXTURES, policy_tests
 
 import build_artifact
 import build_files
@@ -49,9 +49,8 @@ from caller_errors import inventory_path
 from dependency_manifest import dependency_entries, string_field
 import fixture_user
 import git_command
-from platform_boundary import SCANNED as PLATFORM_SCANNED
 import fixture_reach
-from select_tests import ACCEPTANCE_INPUTS, CLIENT_LOCALITY_INPUTS, COMMENT_LINT_INPUTS, DEEP_MODULES_ALLOWANCE_INPUTS, LIVE_MYSQL_DIALECT_TARGETS, LOOP_DEBT_INPUTS, MIXED_WORKLOAD_IMPORTS, TRUSTED_MAIN, changed_paths, deep_modules_input, matches, select, tree_graph
+from select_tests import CLIENT_LOCALITY_INPUTS, COMMENT_LINT_INPUTS, DEEP_MODULES_ALLOWANCE_INPUTS, LIVE_MYSQL_DIALECT_TARGETS, LOOP_DEBT_INPUTS, TRUSTED_MAIN, changed_paths, deep_modules_input, matches, select, tree_graph
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "integration"))
 import live_engines
@@ -60,93 +59,6 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 SCRIPT_COLUMN_INPUTS = (*SCHEMA_SOURCES, "tests/*.py", "tests/*.sh")
-
-
-SOURCE_POLICY = (
-    ((TRUSTED_MAIN,), (("test_caller_errors.py", "*"), ("test_flake_sources.py", "*"), ("test_comments.py", "*"),
-                       ("test_unit_reach.py", "*"), ("test_schema_rules.py", "*"), ("test_store_schema_version.py", "*"))),
-    (ACCEPTANCE_INPUTS, (("native_acceptance_test.py", "*"),)),
-    (CLIENT_LOCALITY_INPUTS, (("test_client_locality.py", "*"),)),
-    (DEEP_MODULES_ALLOWANCE_INPUTS, (("test_deep_modules_allowance.py", "*"),)),
-    (LOOP_DEBT_INPUTS, (("test_loop_debt.py", "*"),)),
-    ((".claude/skills/verify-rui/scripts/frames.json", ".claude/skills/verify-rui/features/*.md"),
-     (("test_verify_rui_map.py", "*"),)),
-    ((".claude/skills/verify-*.md", "src/*", "tests/formal/*"), (("test_skill_names.py", "*"),)),
-    (("tests/integration/settings_fixture.py",), (("test_settings_fixture.py", "*"),)),
-    (MIXED_WORKLOAD_IMPORTS, (("test_mixed_workload.py", "*"),)),
-    (("tests/ci/historical_upgrade_artifact.py",), (("test_historical_upgrade_artifact.py", "*"),)),
-    (("tests/integration/previous_release_upgrade.py", "tests/integration/host_serve_dialect.py"),
-     (("test_previous_release_upgrade.py", "*"),)),
-    (("tests/integration/upgrade_integration.py",), (("test_upgrade_fixture.py", "*"),)),
-    (("src/*.zig", "tests/*.zig"), (("test_import_architecture.py", "*"),)),
-    (("src/*.zig",), (("test_provider_locality.py", "*"), ("test_content_owner.py", "*"), ("test_key_reads.py", "*"), ("test_display_locality.py", "*"))),
-    (("src/*.zig", "tests/*.zig", "tests/integration/*.py", "tests/ci/test_*.py", "tests/ci/*_test.py"),
-     (("test_flake_sources.py", "SleepOrderingTest.test_tree_matches_the_shrink_only_allowlist"),)),
-    (PLATFORM_SCANNED, (("test_platform_boundary.py", "*"),)),
-    (("tests/integration/*.py", "tests/integration/*.sh"),
-     (("test_store_schema_fixtures.py", "*"),)),
-    (("src/*.zig", "tests/*.zig", "tests/integration/*.py", "tests/integration/*.sh"),
-     (("test_fixture_literals.py", "*"),)),
-    (("src/TestObservation.zig", "tests/integration/host_process.py"),
-     (("test_harness_contracts.py", "ObservationCodecTest"),)),
-    (("src/store/*.zig", "src/store.zig"), (("test_store_engine_boundary.py", "*"),
-                                          ("test_store_conformance.py", "*"))),
-    (("tests/ci/caller_errors.py", "tests/ci/import_architecture.py"), (("test_store_engine_boundary.py", "*"),)),
-    (STORE_FORMAT_SOURCES, (("test_store_engine_boundary.py", "FormatWriteTest.test_format_writers_match_the_shrink_only_ratchet"),)),
-    (SRC_ZIG, (("test_store_engine_boundary.py", "BaselineReferenceTest.test_baseline_references_match_the_shrink_only_ratchet"),
-               ("test_host_start_locality.py", "*"), ("test_harness_contracts.py", "TemporaryDirectoryTest"))),
-    (("src/*.zig", "build.zig", "build/*.zig", "tests/ci/build_files.py", "tests/ci/select_tests.py"),
-     (("test_prepush.py", "PrepushTest.test_full_runs_a_live_need_only_through_its_own_root_and_skips_every_other"),
-      ("test_selection.py", "SelectionTest.test_bash_lifecycle_values_keep_portable_checks"),
-      ("test_selection.py", "SelectionTest.test_every_functional_core_selects_the_boundary_check"),
-      ("test_selection.py", "SelectionTest.test_native_conformance_dependencies_keep_live_mysql"),
-      ("test_selection.py", "SelectionTest.test_registered_cores_reach_only_unit_roots_unless_a_fixture_names_them"),
-      ("test_selection.py", "SelectionTest.test_store_code_imports_no_protocol"),
-      ("test_selection.py", "SelectionTest.test_store_tests_reach_no_client_reply_decoder"),
-      ("test_selection.py", "SelectionTest.test_store_tests_reach_no_store_caller"),
-      ("test_selection.py", "SelectionTest.test_unit_roots_follow_store_imports"))),
-    (("tests/ci/*.py",),
-     (("test_selection.py", "SelectionTest.test_ci_test_methods_cannot_silently_replace_another_check"),)),
-    (("tests/ci/*.py", "tests/integration/*.py", ".claude/skills/verify-rui/scripts/verify-rui"),
-     (("test_selection.py", "SelectionTest.test_each_policy_self_check_is_selected_by_every_module_it_imports"),)),
-    (("tests/integration/*.py", "tests/integration/*.sh"),
-     (("test_harness_contracts.py", "ChildInputTest.test_no_fixture_closes_a_child_stdin_itself"),)),
-    (("tests/integration/*.py", "tests/integration/*.sh", "tests/qualification/*.py", "research/*.py",
-      "build.zig", "build/*.zig"),
-     (("test_harness_contracts.py", "FixtureImportTest.test_no_fixture_module_imports_another"),)),
-    (("tests/integration/*.py", "tests/integration/*.sh",
-      "tests/qualification/direct-pty/*.py", "tests/qualification/direct-pty/*.sh"),
-     (("test_harness_contracts.py", "FixtureEntryTest.test_every_fixture_entry_refuses_root_before_it_starts"),)),
-    ((*SCHEMA_SOURCES, "tests/integration/host_process.py"),(("test_store_schema_fixtures.py", "*"),)),
-    (("build.zig.zon", "src/http/http.zig", "tests/integration/*.py",
-      "tests/integration/*.sh", "tests/qualification/*.py", "tests/qualification/*.sh"),
-     (("test_transport_version_fixtures.py", "*"),)),
-    ((*SCHEMA_SOURCES, "src/store/migration_baseline.sqlite.sql",
-      "src/store/migration_baseline.mysql.sql", "src/store/migration_baseline_rows.sql"),
-     (("test_store_schema_version.py", "*"),)),
-    (("src/store/schema.zig", "tests/ci/schema_rules.py", "tests/ci/test_schema_rules.py"),
-     (("test_schema_rules.py", "*"),)),
-    (("tests/ci/prepush.py",), (("test_prepush_red.py", "*"),
-                              ("test_caller_errors.py", "CallerErrors.test_gate_is_explicitly_wired_in_local_feedback"),
-                              ("test_selection.py", "SelectionTest.test_prepush_leaves_server_targets_to_ci"))),
-)
-
-
-def policy_tests(paths):
-    focused = {}
-    for path in paths:
-        if path.endswith(".md"):
-            continue
-        if path.startswith("tests/ci/") and path.endswith(".py"):
-            name = Path(path).name
-            test = name if name.startswith("test_") else f"test_{name}"
-            if (ROOT / "tests/ci" / test).is_file():
-                focused.setdefault(test, set()).add("*")
-    for patterns, tests in SOURCE_POLICY:
-        if any(matches(path, patterns) for path in paths):
-            for module, test in tests:
-                focused.setdefault(module, set()).add(test)
-    return focused
 
 
 GENERATED = ("openapi.json", "clients/ts/src/wire.ts", "clients/ts/src/settings-kinds.ts", "clients/ts/src/rejections.ts", "clients/ts/src/host-environment.ts", "clients/ts/src/turn-endings.ts", "clients/ts/src/session-update.ts")

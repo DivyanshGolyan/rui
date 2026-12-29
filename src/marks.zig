@@ -45,14 +45,17 @@ pub const Cause = struct {
     detail: bool = false,
 };
 
+pub const unsupported_output_words = "Rui doesn't support this reply format";
+
 pub fn cause(code: []const u8, provider: ?connection.Name) Cause {
     if (std.mem.eql(u8, code, failure_class.ordered_input_not_supported)) return .{ .words = "This Host cannot send this input yet; no provider request was sent" };
     if (std.mem.eql(u8, code, failure_class.ordered_input_limit)) return .{ .words = "Input exceeds this Host's request limit; no provider request was sent" };
     if (std.mem.eql(u8, code, failure_class.authentication_backend_failed)) return .{ .words = "Rui couldn't get credentials for the provider" };
-    if (std.mem.eql(u8, code, "malformed_provider_output")) return .{ .words = "The model's reply didn't come through" };
     if (std.mem.eql(u8, code, failure_class.reasoning_deadline_exceeded)) return .{ .words = "The turn ran out of its time budget" };
     if (std.mem.eql(u8, code, failure_class.output_limit)) return .{ .words = "The reply hit the model's length limit" };
     return switch (failure_class.of(code)) {
+        .malformed_output => .{ .words = "The model's reply didn't come through" },
+        .unsupported_output => .{ .words = unsupported_output_words },
         .policy => .{ .words = "Refused by the provider" },
         .quota => .{ .words = "Out of quota", .place = (if (provider) |known| if (provider_route.builtInOf(known)) |built_in| built_in.facts().usage else null else null) orelse "Settings" },
         .plan => .{ .words = "Model not in plan", .place = "Settings" },
@@ -110,6 +113,9 @@ test "MRK-2 failure causes provide the appropriate explanation and advice" {
     const Case = struct { code: []const u8, provider: ?connection.Name = null, words: []const u8, place: ?[]const u8 = null };
     const cases = [_]Case{
         .{ .code = "malformed_provider_output", .words = "The model's reply didn't come through" },
+        .{ .code = "unsupported_provider_output", .words = "Rui doesn't support this reply format" },
+        .{ .code = "unsupported_output_schema", .words = "Rui doesn't support this reply format" },
+        .{ .code = "contradictory_provider_output", .words = "The model's reply didn't come through" },
         .{ .code = "provider_reasoning_deadline_exceeded", .words = "The turn ran out of its time budget" },
         .{ .code = "provider_output_limit", .words = "The reply hit the model's length limit" },
         .{ .code = "provider_policy", .words = "Refused by the provider" },
@@ -141,21 +147,15 @@ test "MRK-2 failure causes provide the appropriate explanation and advice" {
         } else try std.testing.expectEqual(@as(?[]const u8, null), shown.place);
     }
     try std.testing.expect(seen.eql(.full));
-    {
-        const codes = [_][]const u8{ "malformed_provider_output", "provider_policy", "provider_quota", "provider_plan", "provider_model_unavailable", "provider_http_401", "provider_api_key_rejected", "ResourceExceeded", "provider_tls_verification_failed", "retry_exhausted", "cancelled", "provider_http_400", "unknown" };
-        var provider_seen: std.enums.EnumSet(failure_class.Class) = .empty;
-        for (codes) |code| {
-            provider_seen.insert(failure_class.of(code));
-            const unknown = cause(code, null);
-            for (std.enums.values(@import("provider_name.zig").Provider)) |built_in| {
-                const provider = connection.Name.parse(@tagName(built_in)).?;
-                const shown = cause(code, provider);
-                try std.testing.expectEqualStrings(unknown.words, shown.words);
-                const usage = if (failure_class.of(code) == .quota) built_in.facts().usage else null;
-                try std.testing.expectEqualStrings(usage orelse unknown.place orelse "", shown.place orelse "");
-            }
+    for (cases) |case| {
+        if (case.provider != null) continue;
+        for (std.enums.values(@import("provider_name.zig").Provider)) |built_in| {
+            const provider = connection.Name.parse(@tagName(built_in)).?;
+            const shown = cause(case.code, provider);
+            try std.testing.expectEqualStrings(case.words, shown.words);
+            const usage = if (failure_class.of(case.code) == .quota) built_in.facts().usage else null;
+            try std.testing.expectEqualStrings(usage orelse case.place orelse "", shown.place orelse "");
         }
-        try std.testing.expect(provider_seen.eql(.full));
     }
     {
         const local = cause(failure_class.ordered_input_limit, null);

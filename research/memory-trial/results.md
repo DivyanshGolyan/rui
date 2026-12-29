@@ -36,7 +36,7 @@ No production-path changes are justified by this trial yet. The valid Instrument
 
 ## Reproduction and raw artifacts
 
-Driver: `run.py` beside this report. It is a disposable experiment, not a supported harness.
+See the [trial overview](README.md) for the archived driver and collection instructions.
 
 - `/tmp/latifa-memory-trial-baseline`: successful workload, snapshots without allocation logging.
 - `/tmp/latifa-memory-trial-logged3`: successful workload, snapshots and allocation histories.

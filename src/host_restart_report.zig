@@ -497,7 +497,6 @@ test "SH-137 lifecycle faults report the exact effect and cause at every stage" 
     const cases = [_]struct { effect: std.meta.Tag(activation.Effect), expected: []const u8 }{
         .{ .effect = .resolve_target, .expected = "failed during resolve_target (OutOfMemory); Host left running; inspect with its owning client, then retry" },
         .{ .effect = .confirm_current, .expected = "failed during confirm_current (OutOfMemory); Host left running; inspect with its owning client, then retry" },
-        .{ .effect = .reconstruct_sources, .expected = "failed during reconstruct_sources (OutOfMemory); Host left running; inspect with its owning client, then retry" },
         .{ .effect = .check_target, .expected = "failed during check_target (OutOfMemory); Host left running; inspect with its owning client, then retry" },
         .{ .effect = .reobserve, .expected = "failed during reobserve (OutOfMemory); Host left running; inspect with its owning client, then retry" },
         .{ .effect = .snapshot, .expected = "failed during snapshot (OutOfMemory); Host left running; inspect with its owning client, then retry" },

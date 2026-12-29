@@ -1778,12 +1778,12 @@ const TerminalHostProgress = struct {
 };
 
 fn startOverviewHost(init: std.process.Init, selected: []const u8) Overview.HostLaunch {
-    return startOverviewHostUsing(init, selected, null, .{});
+    return startOverviewHostUsing(init, selected, .{});
 }
 
-fn startOverviewHostUsing(init: std.process.Init, selected: []const u8, readiness: ?*const provider_selection.Readinesses, ops: host_start.Ops) Overview.HostLaunch {
+fn startOverviewHostUsing(init: std.process.Init, selected: []const u8, ops: host_start.Ops) Overview.HostLaunch {
     var result: HostLaunchResult = .failed(.setup, error.HostLaunchFailed);
-    startHost(init, selected, &.{}, readiness, ops, null, &result);
+    launchHost(init, .{ .dir = selected }, ops, null, &result);
     return result.summary();
 }
 
@@ -1796,11 +1796,6 @@ fn startHostRequest(init: std.process.Init, request: host_start.Spawn, quiet: bo
 }
 
 const launchFailure = host_start.launchFailure;
-
-fn startHost(init: std.process.Init, selected: []const u8, assignments: []const []const u8, readiness: ?*const provider_selection.Readinesses, ops: host_start.Ops, progress: ?HostLaunchProgress, result: *HostLaunchResult) void {
-    _ = readiness;
-    launchHost(init, .{ .dir = selected, .assignments = assignments }, ops, progress, result);
-}
 
 fn launchHost(init: std.process.Init, request: host_start.Spawn, ops: host_start.Ops, progress: ?HostLaunchProgress, result: *HostLaunchResult) void {
     const activation = @import("host_activation.zig");
@@ -6209,7 +6204,6 @@ test "Host launch owner returns one result for terminal and screen across its wh
         init.gpa = std.testing.allocator;
         init.arena = &arena;
         init.environ_map = &environment;
-        const readiness: provider_selection.Readinesses = .initFill(if (case.scenario == .missing_key) .missing else .configured);
         var fixture: LaunchFixture = .{ .scenario = case.scenario };
         const stdout = try tmp.dir.createFile(io, "stdout", .{ .read = true });
         defer stdout.close(io);
@@ -6233,7 +6227,7 @@ test "Host launch owner returns one result for terminal and screen across its wh
             switch (surface) {
                 .owner => {
                     var result: HostLaunchResult = .failed(.setup, error.HostLaunchFailed);
-                    startHost(init, store, &.{"tools.bash.timeoutMs=1000"}, &readiness, fixture.ops(), null, &result);
+                    launchHost(init, .{ .dir = store, .assignments = &.{"tools.bash.timeoutMs=1000"} }, fixture.ops(), null, &result);
                     summary = result.summary();
                     if (case.typed) {
                         try std.testing.expectEqual(.store_locked, result.outcome.failed.detail.refusal.code);
@@ -6259,7 +6253,7 @@ test "Host launch owner returns one result for terminal and screen across its wh
                     if (case.scenario == .refusal) try std.testing.expectEqualStrings(LaunchFixture.refusal, result.startup());
                     if (case.scenario == .success) try std.testing.expectEqualStrings(LaunchFixture.note, result.startup());
                 },
-                .screen => summary = startOverviewHostUsing(init, store, &readiness, fixture.ops()),
+                .screen => summary = startOverviewHostUsing(init, store, fixture.ops()),
                 .terminal, .quiet => if (startHostRequest(init, .{ .dir = store, .assignments = &.{"tools.bash.timeoutMs=1000"} }, surface == .quiet, fixture.ops())) |facts| {
                     try std.testing.expectEqualStrings(store, facts.store.slice());
                 } else |err| {
