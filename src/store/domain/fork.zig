@@ -399,8 +399,11 @@ fn inWindow(comptime position: []const u8, comptime end: []const u8) []const u8 
 const window_entries = "e.session_ref=batch.source AND " ++ inWindow("e.session_position", "window_end");
 const window_calls = "o.session_ref=batch.source AND " ++ inWindow("o.admission_position", "calls_end");
 
-const window_turns = "st.session_ref=batch.source AND (st.outcome_position IS NULL OR (st.outcome_position>=batch.window_start AND " ++
-    "st.outcome_position<=coalesce((SELECT min(x.outcome_position) FROM turn x WHERE x.session_ref=batch.source AND x.outcome_position>=batch.window_end),9223372036854775807))) AND " ++
+const nearby_turns = "SELECT c.turn_id FROM model_call c WHERE c.session_ref=batch.source AND " ++
+    "c.admission_position>=coalesce((SELECT max(p.admission_position) FROM model_call p WHERE p.session_ref=batch.source AND p.admission_position<batch.window_start),0) AND " ++
+    "c.admission_position<=coalesce((SELECT min(n.admission_position) FROM model_call n WHERE n.session_ref=batch.source AND n.admission_position>=batch.window_end),9223372036854775807)";
+
+const window_turns = "st.turn_id IN (" ++ nearby_turns ++ ") AND " ++
     "(st.turn_id IN (SELECT e.turn_id FROM conversation_entry e WHERE " ++ window_entries ++ ") OR " ++
     "st.turn_id IN (SELECT o.turn_id FROM model_call o WHERE " ++ window_calls ++ "))";
 
