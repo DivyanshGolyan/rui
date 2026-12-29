@@ -3241,10 +3241,11 @@ test "a spent app claim cannot take the next call or send it old output" {
                 try std.testing.expectEqual(operation.operation_id, second.parent_operation_id);
                 try std.testing.expect((try storage.heldAppCall(&old)) == null);
                 try std.testing.expectError(error.StaleActionAttemptBinding, storage.settleActionAttemptResult(second, .succeeded, .{ .value = .{ .text = "late" }, .claimant = &old }, .{}));
-                try std.testing.expect((try unit_calls.publishActionValue(&storage, &old, "late", "too late")) == .refused);
+                try std.testing.expectEqual(.resolved, (try unit_calls.publishActionValue(&storage, &old, "late", "too late")).refused);
                 const fresh = (try unit_calls.publishActionValue(&storage, &next, "key", "second")).accepted;
                 try std.testing.expect(!fresh.replayed and fresh.action_id == second.action_id and fresh.ordinal == 1);
                 try std.testing.expectEqual(receipt, (try unit_calls.publishActionValue(&storage, &old, "key", "first")).accepted);
+                try std.testing.expectEqual(.conflict, (try unit_calls.publishActionValue(&storage, &old, "key", "different")).refused);
                 try std.testing.expect((try storage.settleActionAttemptResult(second, .succeeded, .{ .value = .{ .text = "done" }, .claimant = &next }, .{})).kept);
                 try resolutionText(&storage, first.action_id, if (expire) "The app claimed this call but did not answer within 15 minutes." else "answered");
                 try resolutionText(&storage, second.action_id, "done");
@@ -3255,6 +3256,43 @@ test "a spent app claim cannot take the next call or send it old output" {
                 opened = true;
                 try std.testing.expectEqual(.unknown_handle, (try unit_calls.publishActionValue(&storage, &old, "new", "after reopen")).refused);
                 try std.testing.expectEqual(receipt, (try unit_calls.publishActionValue(&storage, &old, "key", "first")).accepted);
+                try std.testing.expectEqual(.conflict, (try unit_calls.publishActionValue(&storage, &old, "key", "different")).refused);
+            }
+        }
+    }.run);
+}
+
+test "checking closed Lines ignores the history of spent app claims" {
+    try store_testing.forEachEngine(struct {
+        fn open(_: *const anyopaque, line: u64) bool {
+            return line == 1;
+        }
+
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            var buffer: [128]u8 = undefined;
+            const call = try appCall(&storage, &tmp, "history", "bypass", ask_only_declaration, &buffer);
+            const line = storage.appClaimant(1);
+            var work: @import("scoped_lookups.zig").Work = .{};
+            for (0..33) |i| {
+                if (i != 0) {
+                    const operation = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                    try settleCallsForTesting(&storage, &tmp, operation, "next-call", &.{membershipCall("ask")});
+                }
+                const handle = line.handle(i + 1);
+                const claimed = (try storage.claimAppCall(call.root, &.{askDigest()}, &handle, 0, .{})).?;
+                if (i == 0 or i == 32) {
+                    var counter: store_testing.ReadWork = .{};
+                    try counter.begin(case, &storage);
+                    defer counter.cancel();
+                    try std.testing.expect(!try storage.cutOffAppCall(.{ .context = &storage, .contains = open }));
+                    try work.check(try counter.finish());
+                }
+                try std.testing.expect((try storage.settleActionAttemptResult(claimed.binding, .succeeded, .{ .value = .{ .text = "done" }, .claimant = &handle }, .{})).kept);
             }
         }
     }.run);
@@ -3289,6 +3327,7 @@ test "the app wait deadline rejects fresh background progress but preserves rece
                 try std.testing.expect((try storage.claimAppCall(call.root, &.{askDigest()}, &handle, 910_000, .{})) == null);
             }
             try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM action_value WHERE action_id=?1", .{call.action_id}));
+            try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE source_kind=4", .{}));
             try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE source_action_id=?1", .{call.action_id}));
         }
     }.run);

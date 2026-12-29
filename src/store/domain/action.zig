@@ -1457,9 +1457,9 @@ const HeldRow = struct { action_id: rsql.Positive, sender_handle: ?Bounded(app_c
 
 const line_claims = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT action.action_id,action.sender_handle,action.session_ref AS session FROM action_operation action " ++
+    .sql = "SELECT action.action_id,action.sender_handle,action.session_ref AS session FROM action_operation action @index(action_operation_ready) " ++
         "JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
-        "JOIN session_state state ON state.session_ref=action.session_ref WHERE action.sender_handle>=?1 AND action.sender_handle<?2 AND action.resolution_code IS NULL AND action." ++ action_attempted_sql ++
+        "JOIN session_state state ON state.session_ref=action.session_ref WHERE action.resolved_at IS NULL AND action.sender_handle>=?1 AND action.sender_handle<?2 AND action.resolution_code IS NULL AND action." ++ action_attempted_sql ++
         " AND " ++ builtinCallSql(.app) ++ " AND action.action_id>?3 ORDER BY action.action_id LIMIT ?4",
     .Args = struct { low: []const u8, high: []const u8, after: u64, limit: u64 },
     .Row = HeldRow,
