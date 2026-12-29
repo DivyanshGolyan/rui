@@ -404,7 +404,7 @@ const window_calls = "o.session_ref=batch.source AND " ++ inWindow("o.admission_
 const nearby_turns = "SELECT c.turn_id FROM model_call c WHERE c.session_ref=batch.source AND " ++
     "c.admission_position>=batch.calls_from AND c.admission_position<=batch.calls_to";
 
-// Read before the window: MySQL reruns a subquery that names a batch column for every row it filters.
+// MySQL: reruns a subquery that names a batch column for every row it filters.
 const call_bounds = rsql.Read(.{
     .sql = "SELECT coalesce((SELECT max(p.admission_position) FROM model_call p WHERE p.session_ref=?1 AND p.admission_position<?2),0) AS calls_from," ++
         "coalesce((SELECT min(n.admission_position) FROM model_call n WHERE n.session_ref=?1 AND n.admission_position>=?3),9223372036854775807) AS calls_to",
@@ -428,7 +428,7 @@ const held_command = " LEFT JOIN command held ON held.command_key=" ++ forkedKey
 const turns_from = "turn st LEFT JOIN turn held ON held.session_ref=batch.session AND held.outcome_position=" ++ forkedOutcomePosition("st") ++
     " WHERE " ++ window_turns ++ " AND held.turn_id IS NULL";
 
-// Driven from the window's calls: MySQL otherwise scans every command and each against the Session's calls.
+// MySQL: matching commands by IN scans every command, and each against every call of the Session.
 const interrupting = "model_call o CROSS JOIN command c ON c.command_key=o.interrupted_by_command_key";
 const interrupts_where = " WHERE " ++ window_calls ++ " AND held.command_seq IS NULL";
 const interrupts_from = interrupting ++ held_command ++ interrupts_where;
@@ -899,7 +899,7 @@ const renew_turns = rsql.Write(.{
     .expect = .{ .counted = .{ .otherwise = error.CorruptStore } },
 });
 
-// Every lookup is by equality: MySQL reads a Session's whole history per row for "the latest entry before this call".
+// MySQL: takes no index range from the updated row, so "the latest entry before this call" reads the whole history.
 fn renewedAdmission(comptime source: []const u8) []const u8 {
     return "SELECT f.admission_id FROM admission s JOIN command k ON k.command_key=s.command_key " ++
         "JOIN admission f ON f.command_key=" ++ forkedKey("k") ++ " WHERE s.admission_id=" ++ source;
