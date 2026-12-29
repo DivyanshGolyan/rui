@@ -69,14 +69,14 @@ export interface PiConversationImport {
 	readonly importId: string;
 	/** The import ended, so the Session takes Messages. */
 	readonly sealed: boolean;
-	/** Full visible history, including the prefix on resume. Null when already sealed without a scan. */
+	/** Full visible history, including the prefix on resume. Null when the Host reports a seal before the scan ends. */
 	readonly scan: PiScan | null;
-	/** Items this run sent. Zero when an earlier run had sealed the import. */
+	/** Distinct item ordinals this run sent. A resend counts once. A previously sealed import sends none. */
 	readonly sent: number;
 	/** Items the import holds, this run's and every earlier run's. */
 	readonly landed: number;
-	/** Reasoning bags the Host dropped from what this run sent, because another dialect or model
-	 * wrote them. */
+	/** Reasoning bags the Host reported dropping in this run's item replies. Excludes
+	 * earlier runs and items whose replies were lost after commit. */
 	readonly droppedReasoning: number;
 	/** What this run left behind, by reason. */
 	readonly skipped: PiSkipped;
