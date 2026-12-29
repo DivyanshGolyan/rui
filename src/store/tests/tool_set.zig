@@ -3138,6 +3138,196 @@ test "SH-194 a claimed call ends indeterminate when its line closes, after a Hos
     }.run);
 }
 
+test "client cut-off skips a damaged Session and recovers closed Line claims once in order" {
+    try store_testing.forEachEngineWith(.{Cutoff.client}, Cutoff.run);
+}
+
+test "Home cut-off skips a damaged Session and recovers closed Line claims once in order" {
+    try store_testing.forEachEngineWith(.{Cutoff.timer}, Cutoff.run);
+}
+
+test "client cut-off yields to a second Session between pages without growing request memory" {
+    try store_testing.forEachEngine(struct {
+        fn open(_: *const anyopaque, line: u64) bool {
+            return line == 1;
+        }
+
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            var buffers: [2][128]u8 = undefined;
+            const root = try createRoot(&storage, "open-page", two_app_tools, &buffers[0]);
+            const operation = try admitMessage(&storage, &tmp, "open-page-message", root);
+            const width = @import("../domain/action.zig").RecoveryPage.width;
+            var ids: [width][16]u8 = undefined;
+            var calls: [width]TestingCall = undefined;
+            for (&calls, &ids, 0..) |*call, *buffer, index| {
+                const id = try std.fmt.bufPrint(buffer, "call-{d}", .{index});
+                call.* = .{ .item_id = id, .name = "ask", .encoded_call_id = id, .decoded_call_id = id, .encoded_arguments = "{}", .decoded_arguments = "{}" };
+            }
+            try settleCallsForTesting(&storage, &tmp, operation, "open-page-calls", &calls);
+            const last = try appCall(&storage, &tmp, "closed-page", "bypass", two_app_tools, &buffers[1]);
+            const live = storage.appClaimant(1);
+            for (1..width + 1) |ordinal| {
+                const handle = live.handle(ordinal);
+                const claim = (try storage.claimAppCall(root, &.{askDigest()}, &handle, 0, .{})).?;
+                try std.testing.expect(claim.binding.action_id < last.action_id);
+            }
+            const closed = storage.appClaimant(2).handle(1);
+            try std.testing.expectEqual(last.action_id, (try storage.claimAppCall(last.root, &.{askDigest()}, &closed, 0, .{})).?.binding.action_id);
+            {
+                var wake = try @import("../../DispatchWake.zig").init();
+                defer wake.deinit();
+                var unit: Cutoff.Unit = .{ .lane = &storage.lanes()[0] };
+                unit.attach(wake.sender());
+                var scan: Cutoff.Request = .{ .store = &storage, .fixture = true, .memory = .init(std.testing.allocator), .wake = .{ .context = &wake, .notify = Cutoff.notify } };
+                defer scan.deinit();
+                var read: Cutoff.Request = .{ .store = &storage, .fixture = true, .memory = .init(std.testing.allocator), .wake = scan.wake };
+                defer read.deinit();
+                defer {
+                    unit.stop();
+                    unit.detach();
+                }
+                try scan.submit(.{ .cut_off = .{ .context = &storage, .contains = open } });
+                const held = scan.memory.queryCapacity();
+                try read.submit(.{ .held = &closed });
+                try std.testing.expect(unit.receive(true));
+                unit.settleForTesting();
+                try std.testing.expect(try scan.collect() == .redirected);
+                try std.testing.expect(unit.receive(true));
+                unit.settleForTesting();
+                try std.testing.expect(read.state() == .returned and scan.state() == .waiting);
+                try std.testing.expectEqual(last.action_id, (try read.collect()).held_call.?.binding.action_id);
+                try std.testing.expect(unit.receive(false));
+                unit.settleForTesting();
+                try std.testing.expect((try scan.collect()).app_cutoff);
+                try std.testing.expectEqual(held, scan.memory.queryCapacity());
+            }
+            try resolutionText(&storage, last.action_id, app_call_domain.cut_off_text);
+        }
+    }.run);
+}
+
+const Cutoff = enum {
+    client,
+    timer,
+
+    const Request = @import("../client_request.zig");
+    const Unit = @import("../lane_unit.zig").Unit;
+
+    fn notify(_: *anyopaque) void {}
+
+    fn send(request: *Request, units: []Unit, task: Request.Action) !Request.Result {
+        try request.submit(task);
+        for (0..8) |_| {
+            for (units) |*unit| {
+                if (!unit.receive(false)) continue;
+                unit.settleForTesting();
+                try std.testing.expect(unit.completion() == .client);
+                break;
+            } else return error.TestUnexpectedResult;
+            const result = try request.collect();
+            if (result != .redirected) return result;
+        }
+        return error.CutoffDidNotFinish;
+    }
+
+    fn scan(driver: Cutoff, request: *Request, units: []Unit) !bool {
+        const closed: app_call_domain.OpenLine = .{ .context = request, .contains = noAppLines };
+        if (driver == .client) return (try send(request, units, .{ .cut_off = closed })).app_cutoff;
+        const home = &units[units.len - 1];
+        try std.testing.expect(try home.submit(.{ .cut_off = closed }));
+        while (!home.advance()) home.awaitForTesting();
+        return home.completion().cut_off;
+    }
+
+    fn check(storage: *Store, broken: u64, resolved: u64, safe: u64) !u64 {
+        try std.testing.expect(!storage.isFenced());
+        try std.testing.expectEqual(1, try store_testing.queryU64(storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code IS NULL", .{broken}));
+        try std.testing.expectEqual(1, try store_testing.queryU64(storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND attempt_ordinal=1 AND resolution_code='indeterminate'", .{resolved}));
+        try resolutionText(storage, resolved, app_call_domain.cut_off_text);
+        try std.testing.expectEqual(1, try store_testing.queryU64(storage, offered_again_text, .{safe}));
+        try std.testing.expectEqual(0, try store_testing.queryU64(storage, "SELECT app_restarts_left FROM action_operation WHERE action_id=?1", .{safe}));
+        return store_testing.queryU64(storage, "SELECT acceptance_position FROM action_operation WHERE action_id=?1", .{resolved});
+    }
+
+    fn run(driver: Cutoff, case: *store_testing.Case) !void {
+        try driver.withDamage(case, "DELETE FROM turn WHERE session_ref=?1");
+        if (driver == .client) try driver.withDamage(case, "UPDATE model_call SET turn_id=0 WHERE session_ref=?1");
+    }
+
+    fn withDamage(driver: Cutoff, case: *store_testing.Case, comptime damage: [:0]const u8) !void {
+        errdefer std.debug.print("damage: {s}\n", .{damage});
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var storage: Store = undefined;
+        defer session_facts.HeadOracle.damaged = null;
+        const broken_id, const resolved_id, const safe_id, const saved = initial: {
+            try store_testing.testingStoreLanes(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const count: u8 = @intCast(storage.lanes().len);
+            const home: Home = .{ .index = count - 1, .count = count };
+            const next: Home = .{ .index = if (driver == .client) 0 else home.index, .count = count };
+            var buffers: [3][128]u8 = undefined;
+            const damaged = try appCallOn(&storage, &tmp, home, "broken-turn", "bypass", two_app_tools, &buffers[0]);
+            const healthy = try appCallOn(&storage, &tmp, next, "next-claim", "bypass", two_app_tools, &buffers[1]);
+            const safe = try appCallOn(&storage, &tmp, next, "safe-claim", "bypass", safe_ask_tool, &buffers[2]);
+            try std.testing.expect(damaged.action_id < healthy.action_id and healthy.action_id < safe.action_id);
+            const line = storage.appClaimant(1);
+            for ([_]AppCall{ damaged, healthy, safe }, 1..) |call, ordinal| {
+                const handle = line.handle(ordinal);
+                const now = (try waitUntil(&storage, call.action_id)).? - 1;
+                const digest = if (call.action_id == safe.action_id) safeAskDigest() else askDigest();
+                try std.testing.expectEqual(call.action_id, (try storage.claimAppCall(call.root, &.{digest}, &handle, now, .{})).?.binding.action_id);
+            }
+            session_facts.HeadOracle.damaged = damaged.operation.session;
+            try store_testing.handDelete(&storage, damage, .{damaged.root});
+            {
+                var wake = try @import("../../DispatchWake.zig").init();
+                defer wake.deinit();
+                const units = try std.testing.allocator.alloc(Unit, count);
+                defer std.testing.allocator.free(units);
+                for (storage.lanes(), units) |*lane, *unit| {
+                    unit.init(lane);
+                    unit.attach(wake.sender());
+                }
+                var request: Request = .{ .store = &storage, .fixture = true, .memory = .init(std.testing.allocator), .wake = .{ .context = &wake, .notify = notify } };
+                defer request.deinit();
+                defer for (units) |*unit| {
+                    unit.stop();
+                    unit.detach();
+                };
+                try std.testing.expect(try driver.scan(&request, units));
+                const third = line.handle(3);
+                const held = (try send(&request, units, .{ .held = &third })).held_call;
+                try std.testing.expectEqual(safe.action_id, held.?.binding.action_id);
+                try std.testing.expect(try driver.scan(&request, units));
+                try std.testing.expect(!try driver.scan(&request, units));
+            }
+            try std.testing.expect(storage.leavesOut(&damaged.operation.session));
+            try std.testing.expect(!storage.leavesOut(&healthy.operation.session));
+            try std.testing.expect(!storage.leavesOut(&safe.operation.session));
+            try std.testing.expectEqual(1, try store_testing.queryU64(&storage, claimed_text, .{ damaged.action_id, @as([]const u8, &line.handle(1)) }));
+            const position = try check(&storage, damaged.action_id, healthy.action_id, safe.action_id);
+            break :initial .{ damaged.action_id, healthy.action_id, safe.action_id, position };
+        };
+        try store_testing.testingStoreLanes(case, &storage, &tmp, std.testing.io);
+        defer storage.close() catch unreachable;
+        for (storage.lanes()) |*lane| {
+            var unit: Unit = .{ .lane = lane };
+            while (try unit.submit(.{ .recover = .{ .actions = .empty(), .models = .empty() } })) {
+                while (!unit.advance()) unit.awaitForTesting();
+                _ = try unit.completion().recovery;
+            }
+            try std.testing.expect(!unit.discovering());
+        }
+        try std.testing.expectEqual(saved, try check(&storage, broken_id, resolved_id, safe_id));
+    }
+};
+
 const safe_ask_tool = "[{\"name\":\"ask\",\"description\":\"Ask.\",\"input_schema\":{\"type\":\"object\"},\"replay\":\"safe\",\"restart_limit\":1}]";
 
 fn hostId(number: u8) [16]u8 {

@@ -2672,20 +2672,7 @@ pub const Store = struct {
         var job = input;
         job.page = &page;
         while (true) {
-            const result = transition.apply(lane, T, job, .{}) catch |err| {
-                const chosen = page.chosen orelse return err;
-                if (err != error.SessionDamaged) return err;
-                lane.dropDamaged(chosen.session, err, @typeName(T));
-                if (!page.skips(chosen.session)) return err;
-                continue;
-            };
-            switch (result) {
-                .routed => |away| {
-                    if (page.chosen == null or !lane.host.leavesOut(&away)) return result;
-                    page.passChosen();
-                },
-                .done => |recovered| if (recovered or !page.advance()) return result,
-            }
+            if (try lane.finishRecoveryPage(T, &page, transition.apply(lane, T, job, .{}), .direct)) |result| return result;
         }
     }
 
@@ -3364,6 +3351,15 @@ fn mergeReloaded(current: std.EnumArray(Identity, u64), read: std.EnumArray(Iden
 }
 
 pub const LaneMessage = Mutation(command_domain.SubmitMessage);
+
+pub const LaneCutoff = struct {
+    pub const Input = struct { open: app_call_domain.OpenLine, after: u64 = 0 };
+
+    loan: LaneLoan = .{ .kind = action_domain.RecoverUncertain.client_operation },
+    input: Input,
+    faults: Faults,
+    reply: ?transition.Routed(bool) = undefined,
+};
 
 pub const LaneRead = struct {
     pub const SavedContent = @import("domain/saved_content.zig");
@@ -4686,6 +4682,28 @@ pub const Lane = struct {
         if (!sessionDamaged(Ordinary.none, cause)) return false;
         lane.dropDamaged(session, cause, operation);
         return lane.ready.leftOut().contains(session);
+    }
+
+    pub fn finishRecoveryPage(lane: *Lane, comptime T: type, page: *action_domain.RecoveryPage, proven: anyerror!T.Result, access: enum { direct, scheduled }) !?T.Result {
+        const result = proven catch |err| damaged: {
+            if (err != error.SessionDamaged) return err;
+            const chosen = page.chosen orelse return err;
+            if (!lane.homes(&chosen.session)) break :damaged T.Result{ .routed = chosen.session };
+            if (!lane.leaveOutDamaged(chosen.session, err, @typeName(T))) return err;
+            page.passChosen();
+            return null;
+        };
+        switch (result) {
+            .routed => |session| {
+                if (access == .direct and lane.host.leavesOut(&session)) {
+                    page.passChosen();
+                    return null;
+                }
+                page.after = page.chosen.?.id - 1;
+            },
+            .done => |changed| if (!changed and page.advance()) return null,
+        }
+        return result;
     }
 
     pub const PickKind = enum {
