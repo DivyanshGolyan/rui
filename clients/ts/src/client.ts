@@ -206,11 +206,13 @@ export class Rui extends EventEmitter<{ exit: [ExitEvent] }> {
 	}
 
 	/**
-	 * Imports a foreign conversation into a fresh Session: one call sends every item and seals the import. Call it again
-	 * with the same source and items to resume after a crash, and again after it sealed to learn that it is done.
+	 * Imports a foreign conversation into a fresh Session and seals it. After a lost item reply,
+	 * the client checks the next ordinal and resends the item at most once if it is still missing.
+	 * To resume an interrupted call, supply the same source and items starting with the first one.
 	 */
 	importHistory(options: ImportHistoryOptions): Promise<ImportedHistory> {
-		return importHistory(this, options);
+		const { signal } = options;
+		return importHistory((path, build, retry) => this.#exchange(path, build, retry, undefined, undefined, signal), options);
 	}
 
 	/**

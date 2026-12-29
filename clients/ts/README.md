@@ -134,7 +134,9 @@ The client removes only its own temporary directory and leaves a caller-supplied
 After each child exits, the client waits up to 1 s for stdout to drain so it can check for a final Store fence.
 This includes replacements that exit before readiness. Calling `close()` during that wait keeps the original deadline.
 The client emits `exit` once per child. The `restarting` flag reports its plan at that point. An exit listener can still cancel the restart with `rui.close()`.
-If the Host exits on its own, the client restarts it, waiting 0.5 s and doubling up to 30 s, and retries interrupted calls once the new Host is ready, except for MCP operations that change Host state.
+If the Host exits on its own, the client restarts it, waiting 0.5 s and doubling up to 30 s.
+The client retries interrupted calls once the new Host is ready. It never retries MCP operations that change Host state.
+If `rui.importHistory` loses an item reply, it asks the Host for the next ordinal before reading another item. It resends the item once if the Host still expects its ordinal. Otherwise it continues at the ordinal the Host returns.
 Automatic restarts retry `store_locked` and `mysql_unreachable`.
 If the Store fails, the client remembers the first fence even during close. See `RuiStoreFailedError` below.
 For other failed attempts, waiting calls receive `RuiUnavailableError` with the startup error as its cause, even if an exit listener closes the client.
@@ -305,7 +307,9 @@ scan.scanned === scan.consumed + skipped.customKind + skipped.displayOnly
 
 Compare `scan.scanned` with an independent count of entries visible to that conversation in the same source snapshot. A fork includes its inherited prefix. A resume scans the whole view again. A sealed import with the same versions returns `scan: null`, while a completed empty scan reports two zeros. `readConversation` reports `null` until its items are exhausted.
 
-Each folded tool result counts as a consumed entry. `sent` counts items sent this run and `landed` counts items across runs. Check `skipped.reasoning`, `call`, `foreignImage` and `contextEdits` separately for missing parts or edits. `droppedReasoning` covers only the Host's drops from this run's sends.
+Each folded tool result counts as a consumed entry. Check `skipped.reasoning`, `call`, `foreignImage` and `contextEdits` separately for missing parts or edits.
+
+For both `rui.importHistory` and pi-durable imports, `sent` counts each ordinal sent this run once, even after a resend. `landed` counts items across runs. `droppedReasoning` counts only reasoning bags the Host reported dropping in item replies received this run. When the Host confirms a commit by ordinal after a lost reply, its drop count for that item stays unknown. A zero does not rule out drops in those items.
 
 Check `failed` and `sealed` as well. The balance cannot detect omissions by storage or changed content at previously landed ordinals. A seal checks item count. Neither check establishes lossless transfer or justifies deleting the source.
 
