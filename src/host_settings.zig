@@ -1420,6 +1420,19 @@ const Assignment = union(enum) {
         return parseJson(read, arg, at);
     }
 
+    fn forRestart(self: Assignment, at: []const u8, read: *const Read) Error!Assignment {
+        const pinned = "execution.activeCapacity";
+        if (std.mem.eql(u8, at, pinned)) return refuse(read.failure, at, "Rui no longer supports fixed capacity. Restarting may interrupt work on every eligible Host. Retry with the selected client by running ~/.local/bin/rui host restart --all");
+        if (!std.mem.eql(u8, at, "execution")) return self;
+        var execution = try self.value(Execution, at, read);
+        const retired = if (execution == .object) execution.object.fetchOrderedRemove("activeCapacity") else null;
+        if (retired) |field| {
+            var capacity: Count(usize, 0, std.math.maxInt(usize), 0) = .{};
+            try readValue(@TypeOf(capacity), &capacity, field.value, pinned, read);
+        }
+        return .{ .json = execution };
+    }
+
     fn isNull(self: Assignment) bool {
         return switch (self) {
             .cli => |arg| std.mem.eql(u8, arg, "null"),
@@ -1429,14 +1442,12 @@ const Assignment = union(enum) {
 };
 
 pub fn assign(settings: *Settings, gpa: std.mem.Allocator, leaf_path: []const u8, value: []const u8, checks: Checks, failure: *start_report.Failure) Error!void {
-    return assignBytes(.cli, settings, gpa, leaf_path, value, checks, failure);
+    return assignBytes(.current, .cli, settings, gpa, leaf_path, value, checks, failure);
 }
 
-pub fn assignJson(settings: *Settings, gpa: std.mem.Allocator, leaf_path: []const u8, bytes: []const u8, checks: Checks, failure: *start_report.Failure) Error!void {
-    return assignBytes(.json, settings, gpa, leaf_path, bytes, checks, failure);
-}
+pub const AssignmentOrigin = enum { current, restart };
 
-fn assignBytes(format: std.meta.Tag(Assignment), settings: *Settings, gpa: std.mem.Allocator, leaf_path: []const u8, bytes: []const u8, checks: Checks, failure: *start_report.Failure) Error!void {
+pub fn assignBytes(origin: AssignmentOrigin, format: std.meta.Tag(Assignment), settings: *Settings, gpa: std.mem.Allocator, leaf_path: []const u8, bytes: []const u8, checks: Checks, failure: *start_report.Failure) Error!void {
     var wiping: secret_value.WipingAllocator = .{ .backing = gpa };
     var memory: std.heap.ArenaAllocator = .init(wiping.allocator());
     defer memory.deinit();
@@ -1447,7 +1458,8 @@ fn assignBytes(format: std.meta.Tag(Assignment), settings: *Settings, gpa: std.m
         .cli => .{ .cli = bytes },
         .json => .{ .json = try parseJson(&read, bytes, leaf_path) },
     };
-    try assignAt(Settings, settings, leaf_path, input, leaf_path, &read);
+    const assignment = if (origin == .restart) try input.forRestart(leaf_path, &read) else input;
+    try assignAt(Settings, settings, leaf_path, assignment, leaf_path, &read);
 }
 
 fn assignAt(comptime T: type, dest: *T, remaining: []const u8, input: Assignment, full: []const u8, read: *const Read) Error!void {
