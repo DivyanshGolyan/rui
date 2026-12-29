@@ -31,7 +31,7 @@ WHITESPACE = [sys.executable, "-B", "tests/ci/prepush.py", "--fix-whitespace", "
 AVAILABLE = set(build_files.steps())
 
 
-class PrepushTest(unittest.TestCase):
+class PrepushCase(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
@@ -45,6 +45,55 @@ class PrepushTest(unittest.TestCase):
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(text)
 
+    def full_plan(self, paths, uid, *, mysql=False, environ=None):
+        return dict(prepush.checks(paths, AVAILABLE, "BASE", "full", mysql=mysql, euid=uid, environ=environ))
+
+
+class LivePlanTest(PrepushCase):
+    def test_full_runs_a_live_need_only_through_its_own_root_and_skips_every_other(self):
+        no_root = "no target runs only these tests"
+        cases = {
+            "src/request_encoding.zig": (None, None),
+            "src/store/rsql.zig": (["test-store"], None),
+            "src/store/mysql.zig": (["test-store"], None),
+            "src/store/Store.zig": (["test-store"], None),
+            "tests/integration/settings_integration.py": (["settings-integration"], None),
+            "src/host_start.zig": (["settings-integration"], None),
+            "src/find_tools_tests.zig": (None, [no_root]),
+            "src/read_transcript.zig": (None, [no_root]),
+            "src/store/wire/mysql_connection.zig": (["test-store"], ["(mysql-wire-integration)"]),
+        }
+        for path, (live, left) in cases.items():
+            with self.subTest(path=path):
+                self.file(path)
+                full = self.full_plan([path], 1000, mysql=True)
+                command = full.get("live MySQL")
+                self.assertEqual(command and command[4:-2], live)
+                skipped = full.get("live, CI only")
+                if left is None:
+                    self.assertIsNone(skipped)
+                else:
+                    self.assertIsInstance(skipped, prepush.Skipped, "recorded as skipped, never as passed")
+                    self.assertTrue(skipped.reason.endswith("CI runs it"))
+                    for text in left:
+                        self.assertIn(text, skipped.reason)
+                default = dict(prepush.checks([path], AVAILABLE, "BASE"))
+                self.assertFalse({"live MySQL", "live, CI only"} & set(default))
+
+    def test_the_live_mysql_step_never_runs_a_whole_suite(self):
+        candidates = {path for patterns, *_ in select_tests.LIVE_RULES for path in patterns if "*" not in path and not path.startswith("!")}
+        candidates |= {"src/store/rsql.zig", "src/store/Store.zig", "src/store/schema.zig", "src/store.zig"}
+        candidates |= select_tests.tree_graph().live_conformance
+        for path in sorted(candidates):
+            with self.subTest(path=path):
+                self.file(path)
+                command = dict(prepush.checks([path], AVAILABLE, "BASE", "full", mysql=True)).get("live MySQL")
+                if command:
+                    self.assertFalse(set(command) & {"test", "test-native", "check", "check-full"}, command)
+                    self.assertFalse(any(word.startswith("-Dtest-filter") for word in command))
+
+
+class PrepushTest(PrepushCase):
     def commands(self, paths, deleted=()):
         for path in paths:
             if path not in deleted:
@@ -65,9 +114,6 @@ class PrepushTest(unittest.TestCase):
                 suite = self.full_plan(paths, uid, environ=environment)["tests/ci (CI policy suite)"]
                 self.assertEqual(suite[:-1], [*python, "tests/ci/policy_suite.py", "--skips"])
                 self.assertEqual(json.loads(suite[-1]), select_tests.select(paths, "development", AVAILABLE)["policy_skips"])
-
-    def full_plan(self, paths, uid, *, mysql=False, environ=None):
-        return dict(prepush.checks(paths, AVAILABLE, "BASE", "full", mysql=mysql, euid=uid, environ=environ))
 
     def test_full_development_uses_the_lane_for_process_fixtures_and_unfiltered_shards(self):
         for path, target in (("tests/integration/installer_integration.py", "installer-integration"),
@@ -422,17 +468,8 @@ class PrepushTest(unittest.TestCase):
     def test_edits_select_the_tree_checks_that_read_them(self):
         locality = ("test_host_start_locality.py", "*")
         temporary = ("test_harness_contracts.py", "TemporaryDirectoryTest")
-        live = ("test_prepush.py",
-                "PrepushTest.test_full_runs_a_live_need_only_through_its_own_root_and_skips_every_other")
-        graph = {("test_selection.py", f"SelectionTest.{name}") for name in (
-            "test_bash_lifecycle_values_keep_portable_checks",
-            "test_every_functional_core_selects_the_boundary_check",
-            "test_native_conformance_dependencies_keep_live_mysql",
-            "test_registered_cores_reach_only_unit_roots_unless_a_fixture_names_them",
-            "test_store_code_imports_no_protocol",
-            "test_store_tests_reach_no_client_reply_decoder",
-            "test_store_tests_reach_no_store_caller",
-            "test_unit_roots_follow_store_imports")}
+        live = ("test_prepush.py", "LivePlanTest")
+        graph = ("test_selection.py", "GraphSelectionTest")
         duplicates = ("test_selection.py", "SelectionTest.test_ci_test_methods_cannot_silently_replace_another_check")
         imported = ("test_selection.py",
                     "SelectionTest.test_each_policy_self_check_is_selected_by_every_module_it_imports")
@@ -441,16 +478,16 @@ class PrepushTest(unittest.TestCase):
         imports = ("test_harness_contracts.py", "FixtureImportTest.test_no_fixture_module_imports_another")
         entry = ("test_harness_contracts.py",
                  "FixtureEntryTest.test_every_fixture_entry_refuses_root_before_it_starts")
-        every = {locality, temporary, live, stdin, imports, entry, *graph, *policy}
-        sources = {locality, temporary, live, *graph}
+        every = {locality, temporary, live, stdin, imports, entry, graph, *policy}
+        sources = {locality, temporary, live, graph}
         fixtures = {stdin, imports, entry}
         cases = {
             "src/server.zig": sources,
             "src/server_execution.zig": sources,
             "src/store/wire/mysql_connection.zig": sources,
-            "tests/ci/select_tests.py": {live, *graph, *policy},
-            "tests/ci/build_files.py": {live, *graph, *policy},
-            "build/unit.zig": {live, imports, *graph},
+            "tests/ci/select_tests.py": {live, graph, *policy},
+            "tests/ci/build_files.py": {live, graph, *policy},
+            "build/unit.zig": {live, imports, graph},
             "tests/ci/pr_shape.py": policy,
             "tests/integration/new_integration.py": {*fixtures, imported},
             "tests/integration/new_integration.sh": fixtures,
@@ -525,15 +562,14 @@ class PrepushTest(unittest.TestCase):
         self.assertNotIn("zig fmt", commands)
 
     def test_explicit_policy_routes_name_existing_test_modules_and_filters(self):
-        for _, tests in prepush.SOURCE_POLICY:
-            for module, pattern in tests:
-                with self.subTest(module=module, pattern=pattern):
-                    tree = ast.parse((ROOT / "tests/ci" / module).read_text())
+        for rule in select_tests.POLICY:
+            for unit in (*rule.ci, *rule.local):
+                module, _, pattern = unit.partition(".")
+                with self.subTest(unit=unit):
+                    tree = ast.parse((ROOT / "tests/ci" / f"{module}.py").read_text())
                     methods = [f"{node.name}.{child.name}" for node in tree.body if isinstance(node, ast.ClassDef)
                                for child in node.body if isinstance(child, ast.FunctionDef) and child.name.startswith("test_")]
-                    self.assertTrue(methods)
-                    if pattern != "*":
-                        self.assertTrue(any(pattern in method for method in methods))
+                    self.assertTrue(any(pattern in method for method in methods))
 
     def test_the_unfiltered_unit_compile_is_ci_unit_producer_command(self):
         import build_artifact
@@ -572,48 +608,6 @@ class PrepushTest(unittest.TestCase):
         self.assertIsInstance(without["live MySQL"], prepush.Skipped)
         self.assertIn("RUI_TEST_MYSQL_SOCKET", without["live MySQL"].reason)
         self.assertTrue(without["live MySQL"].reason.endswith("so CI runs test-store"))
-
-    def test_full_runs_a_live_need_only_through_its_own_root_and_skips_every_other(self):
-        no_root = "no target runs only these tests"
-        cases = {
-            "src/request_encoding.zig": (None, None),
-            "src/store/rsql.zig": (["test-store"], None),
-            "src/store/mysql.zig": (["test-store"], None),
-            "src/store/Store.zig": (["test-store"], None),
-            "tests/integration/settings_integration.py": (["settings-integration"], None),
-            "src/host_start.zig": (["settings-integration"], None),
-            "src/find_tools_tests.zig": (None, [no_root]),
-            "src/read_transcript.zig": (None, [no_root]),
-            "src/store/wire/mysql_connection.zig": (["test-store"], ["(mysql-wire-integration)"]),
-        }
-        for path, (live, left) in cases.items():
-            with self.subTest(path=path):
-                self.file(path)
-                full = self.full_plan([path], 1000, mysql=True)
-                command = full.get("live MySQL")
-                self.assertEqual(command and command[4:-2], live)
-                skipped = full.get("live, CI only")
-                if left is None:
-                    self.assertIsNone(skipped)
-                else:
-                    self.assertIsInstance(skipped, prepush.Skipped, "recorded as skipped, never as passed")
-                    self.assertTrue(skipped.reason.endswith("CI runs it"))
-                    for text in left:
-                        self.assertIn(text, skipped.reason)
-                default = dict(prepush.checks([path], AVAILABLE, "BASE"))
-                self.assertFalse({"live MySQL", "live, CI only"} & set(default))
-
-    def test_the_live_mysql_step_never_runs_a_whole_suite(self):
-        candidates = {path for patterns, *_ in select_tests.LIVE_RULES for path in patterns if "*" not in path and not path.startswith("!")}
-        candidates |= {"src/store/rsql.zig", "src/store/Store.zig", "src/store/schema.zig", "src/store.zig"}
-        candidates |= select_tests.tree_graph().live_conformance
-        for path in sorted(candidates):
-            with self.subTest(path=path):
-                self.file(path)
-                command = dict(prepush.checks([path], AVAILABLE, "BASE", "full", mysql=True)).get("live MySQL")
-                if command:
-                    self.assertFalse(set(command) & {"test", "test-native", "check", "check-full"}, command)
-                    self.assertFalse(any(word.startswith("-Dtest-filter") for word in command))
 
     def test_only_a_zig_source_edit_loads_the_reach_map_and_an_unknown_map_plans_without_one(self):
         def unreachable():

@@ -35,34 +35,11 @@ from host_process import ReleaseGate, dispose_all, wait_for
 AVAILABLE = set(build_files.steps())
 
 
-CODE_UNITS = frozenset({
-    "astra_review", "caller_errors.TrustedPending", "comments", "conflict_alert", "deep_modules_allowance", "docs_only",
-    "flake_sources.FlakeSourcesTest", "fresh_candidate", "historical_upgrade_artifact",
-    "release_under_test", "screens_cleanup", "sparse_checkouts", "typescript_policy",
-})
-HOST_UNITS = frozenset({
-    "case_deadline", "policy_suite", "prepush", "prepush_red", "store_shards.LauncherTest", "unit_reach",
-    "stop_at_first_failure", "fixture_user", "control_fixture", "loop_cost",
-})
-VERIFY_UNITS = frozenset({
-    "verify_rui", "verify_rui_build_here", "verify_rui_host_serve", "verify_rui_seed_fixture", "verify_rui_shots",
-})
-BUILD_UNITS = frozenset({
-    "build_artifact", "carry_results", "ci_plan", "coverage", "pr_shape", "promote_native_partitions", "promotion",
-    "quarantine.ListedTest", "quarantine.RunSelectedTest", "rsql_collector_fingerprint",
-    "selection.AssertedTextSelectionTest", "selection.BinarySourceSelectionTest", "selection.RuleMatchTest",
-    "admission", "agent_hooks", "unit_roots",
-})
-RELEASE_UNITS = frozenset({"release.PlanTest", "release_publication", "installer_boundary"})
-POLICY_UNITS = {short: f"test_{short}" for short in (
-    CODE_UNITS | HOST_UNITS | VERIFY_UNITS | BUILD_UNITS | RELEASE_UNITS | {
-        "build_transport", "selection.FullCheckPartitionTest", "client_locality", "formal_models",
-        "store_engine_boundary"})}
-CI_CODE_UNITS = frozenset(POLICY_UNITS) - {"formal_models", "client_locality"}
 FIXTURE_TREE_UNITS = frozenset({
     "caller_errors.TrustedPending", "deep_modules_allowance", "docs_only", "flake_sources.FlakeSourcesTest",
     "pr_shape", "selection.AssertedTextSelectionTest", "selection.BinarySourceSelectionTest", "admission",
-    "agent_hooks", "release.PlanTest", "case_deadline", "prepush", "prepush_red", "unit_reach",
+    "agent_hooks", "release.PlanTest", "case_deadline", "prepush.PrepushTest", "prepush.LivePlanTest",
+    "prepush_red", "unit_reach",
     "control_fixture", "stop_at_first_failure", "verify_rui",
 })
 ALWAYS_RUN_CLASSES = (
@@ -73,23 +50,12 @@ SOURCE_LINTS = (
     "test_content_owner", "test_host_settings_locality", "test_import_architecture", "test_key_reads",
     "test_platform_boundary", "test_provider_locality", "test_store_schema_version",
 )
-POLICY_PROBES = {
-    **{short: "tests/ci/unnamed_probe.py" for short in CI_CODE_UNITS},
-    **{short: "build/unit.zig" for short in BUILD_UNITS},
-    **{short: "tests/integration/host_process.py" for short in HOST_UNITS},
-    **{short: ".claude/skills/verify-rui/scripts/frames.json" for short in VERIFY_UNITS},
-    **{short: "release/platforms.json" for short in RELEASE_UNITS},
-    "build_transport": "src/build_transport.sh", "selection.FullCheckPartitionTest": "tests/integration/check.sh",
-    "client_locality": "src/cli.zig", "formal_models": "tests/formal/mysql_ownership/MysqlOwnership.tla",
-    "store_engine_boundary": "src/store/schema.zig",
-}
 REPO_PATH = re.compile(r"(?:src|release|docs|tests|research|clients|screen-emulator|\.github|\.claude)/\S+"
                        r"|build(?:\.zig\S*|/\S*)|install\.sh|openapi\.json|README\.md")
 
 
 def short_names(units):
-    by_unit = {unit: short for short, unit in POLICY_UNITS.items()}
-    return [by_unit[unit] for unit in units]
+    return {unit.removeprefix("test_") for unit in units}
 
 
 def named_paths(patterns):
@@ -589,6 +555,83 @@ class SharedHarnessSelectionTest(unittest.TestCase):
         self.assertIn("host-process-test", ready["targets"])
 
 
+class GraphSelectionTest(unittest.TestCase):
+    def test_native_conformance_dependencies_keep_live_mysql(self):
+        graph = tree_graph()
+        for path in ("src/find_tools.zig", "src/find_tools_tests.zig", "src/read_transcript.zig",
+                     "src/preset_settings_test.zig"):
+            for phase in ("development", "review"):
+                with self.subTest(path=path, phase=phase):
+                    result = select([path], phase, AVAILABLE, graph)
+                    self.assertIn("test", result["targets"])
+                    self.assertIn("test", result["server_targets"])
+        for path in graph.live_conformance & graph.reached["test-native"]:
+            with self.subTest(path=path):
+                result = select([path], "review", AVAILABLE, graph)
+                self.assertTrue(any(row["mysql_dialect"] for row in shards(result["targets"], mysql_suites=graph.live_mysql)["include"]))
+
+    def test_unit_roots_follow_store_imports(self):
+        native = select(["src/session_consent.zig"], "review", AVAILABLE)["targets"]
+        self.assertIn("test-native", native)
+        self.assertNotIn("test-store", native)
+        self.assertNotIn("test", native)
+        store = select(["src/store/rsql.zig"], "review", AVAILABLE)["targets"]
+        self.assertIn("test", store)
+        self.assertNotIn("test-native", store)
+        self.assertNotIn("test-store", store)
+
+    def test_every_functional_core_selects_the_boundary_check(self):
+        source = (Path(__file__).resolve().parents[2] / "src" / "logic_tests.zig").read_text()
+        listed = source.split("const cores = .{", 1)[1].split("\n};", 1)[0]
+        cores = re.findall(r'\.\{ "([^"]+\.zig)", @import', listed)
+        self.assertIn("BashLifecycle.zig", cores)
+        for core in cores:
+            with self.subTest(core=core):
+                self.assertIn("test-logic", select([f"src/{core}"], "review", AVAILABLE)["targets"])
+
+    def test_store_tests_reach_no_store_caller(self):
+        graph = tree_graph()
+        store = [name for name in graph.every if name.startswith("src/store/")]
+        callers = sorted(name for name in graph.closure(graph.every, store)
+                         if not name.startswith("src/store/") and "src/store.zig" in graph.every.get(name, ()))
+        self.assertEqual(callers, [], "Store tests reach these Store callers; move the tests that "
+                         "import them into the callers")
+
+    def test_store_tests_reach_no_client_reply_decoder(self):
+        graph = tree_graph()
+        self.assertNotIn("src/protocol_reply.zig", graph.reached["test-store"],
+                         "Move Store/client decoder contracts to protocol_reply_store_tests.zig")
+
+    def test_store_code_imports_no_protocol(self):
+        graph = tree_graph()
+        importers = sorted(name for name, imported in graph.production.items()
+                           if name.startswith("src/store/") and not matches(name, TEST_CODE)
+                           and "src/protocol.zig" in imported)
+        self.assertEqual(importers, [], "Store code imports protocol.zig; import the leaf that owns the "
+                         "value, and translate wire types where the Host calls the Store")
+
+    def test_registered_cores_reach_only_unit_roots_unless_a_fixture_names_them(self):
+        graph = tree_graph()
+        self.assertTrue(graph.cores)
+        for core in sorted(graph.cores):
+            with self.subTest(core=core):
+                reached = graph.targets(core) or set()
+                compiled = {target for target, files in graph.reached.items() if core in files}
+                named = {target for target, owners in graph.owners.items() if core in owners}
+                self.assertTrue(named <= reached)
+                self.assertEqual(reached - compiled - named, set())
+        for path in ("src/cli_value.zig", "src/draft_layout.zig", "src/keymap.zig"):
+            with self.subTest(path=path):
+                self.assertNotIn("check", select([path], "review", AVAILABLE)["targets"])
+
+    def test_bash_lifecycle_values_keep_portable_checks(self):
+        for path in ("src/BashLifecycle.zig", "src/deadline.zig"):
+            result = select([path], "review", AVAILABLE)
+            native = ["test-logic", "test-native"]
+            self.assertEqual(result["native_targets"], native, path)
+            self.assertEqual(result["targets"], sorted(native + ["deep-modules"]), path)
+
+
 class SelectionTest(unittest.TestCase):
     def test_dispatch_retention_runs_on_its_linux_owners_without_a_second_full_dispatch(self):
         witness = "dispatch-retention-integration"
@@ -748,30 +791,6 @@ class SelectionTest(unittest.TestCase):
                 self.assertEqual("test" in result["server_targets"], live)
                 self.assertIn("test" if live else "test-native", result["targets"])
 
-    def test_native_conformance_dependencies_keep_live_mysql(self):
-        graph = tree_graph()
-        for path in ("src/find_tools.zig", "src/find_tools_tests.zig", "src/read_transcript.zig",
-                     "src/preset_settings_test.zig"):
-            for phase in ("development", "review"):
-                with self.subTest(path=path, phase=phase):
-                    result = select([path], phase, AVAILABLE, graph)
-                    self.assertIn("test", result["targets"])
-                    self.assertIn("test", result["server_targets"])
-        for path in graph.live_conformance & graph.reached["test-native"]:
-            with self.subTest(path=path):
-                result = select([path], "review", AVAILABLE, graph)
-                self.assertTrue(any(row["mysql_dialect"] for row in shards(result["targets"], mysql_suites=graph.live_mysql)["include"]))
-
-    def test_unit_roots_follow_store_imports(self):
-        native = select(["src/session_consent.zig"], "review", AVAILABLE)["targets"]
-        self.assertIn("test-native", native)
-        self.assertNotIn("test-store", native)
-        self.assertNotIn("test", native)
-        store = select(["src/store/rsql.zig"], "review", AVAILABLE)["targets"]
-        self.assertIn("test", store)
-        self.assertNotIn("test-native", store)
-        self.assertNotIn("test-store", store)
-
     def test_upgrade_owners_select_standalone_fixture_in_both_phases(self):
         others = {"src/installation_path.zig", "src/TerminalEditor.zig", "src/Installation.zig",
                   "src/release_candidate.zig", "src/installation_admission.zig", "src/release_archive.zig",
@@ -883,50 +902,6 @@ class SelectionTest(unittest.TestCase):
         owned = select(["src/tests.zig", "src/mcp/Running.zig"], "review", AVAILABLE)["targets"]
         self.assertTrue({"settings-integration", "test-native"} <= set(owned))
         self.assertNotIn("check", owned)
-
-    def test_every_functional_core_selects_the_boundary_check(self):
-        source = (Path(__file__).resolve().parents[2] / "src" / "logic_tests.zig").read_text()
-        listed = source.split("const cores = .{", 1)[1].split("\n};", 1)[0]
-        cores = re.findall(r'\.\{ "([^"]+\.zig)", @import', listed)
-        self.assertIn("BashLifecycle.zig", cores)
-        for core in cores:
-            with self.subTest(core=core):
-                self.assertIn("test-logic", select([f"src/{core}"], "review", AVAILABLE)["targets"])
-
-    def test_store_tests_reach_no_store_caller(self):
-        graph = tree_graph()
-        store = [name for name in graph.every if name.startswith("src/store/")]
-        callers = sorted(name for name in graph.closure(graph.every, store)
-                         if not name.startswith("src/store/") and "src/store.zig" in graph.every.get(name, ()))
-        self.assertEqual(callers, [], "Store tests reach these Store callers; move the tests that "
-                         "import them into the callers")
-
-    def test_store_tests_reach_no_client_reply_decoder(self):
-        graph = tree_graph()
-        self.assertNotIn("src/protocol_reply.zig", graph.reached["test-store"],
-                         "Move Store/client decoder contracts to protocol_reply_store_tests.zig")
-
-    def test_store_code_imports_no_protocol(self):
-        graph = tree_graph()
-        importers = sorted(name for name, imported in graph.production.items()
-                           if name.startswith("src/store/") and not matches(name, TEST_CODE)
-                           and "src/protocol.zig" in imported)
-        self.assertEqual(importers, [], "Store code imports protocol.zig; import the leaf that owns the "
-                         "value, and translate wire types where the Host calls the Store")
-
-    def test_registered_cores_reach_only_unit_roots_unless_a_fixture_names_them(self):
-        graph = tree_graph()
-        self.assertTrue(graph.cores)
-        for core in sorted(graph.cores):
-            with self.subTest(core=core):
-                reached = graph.targets(core) or set()
-                compiled = {target for target, files in graph.reached.items() if core in files}
-                named = {target for target, owners in graph.owners.items() if core in owners}
-                self.assertTrue(named <= reached)
-                self.assertEqual(reached - compiled - named, set())
-        for path in ("src/cli_value.zig", "src/draft_layout.zig", "src/keymap.zig"):
-            with self.subTest(path=path):
-                self.assertNotIn("check", select([path], "review", AVAILABLE)["targets"])
 
     def test_http2_client_selects_its_own_tests(self):
         for path in ("src/http/Engine.zig", "src/http/policy.zig"):
@@ -1256,13 +1231,6 @@ class SelectionTest(unittest.TestCase):
         for family in ("targets", "native_targets"):
             self.assertIn("dispatch-debug-integration", full[family])
 
-    def test_bash_lifecycle_values_keep_portable_checks(self):
-        for path in ("src/BashLifecycle.zig", "src/deadline.zig"):
-            result = select([path], "review", AVAILABLE)
-            native = ["test-logic", "test-native"]
-            self.assertEqual(result["native_targets"], native, path)
-            self.assertEqual(result["targets"], sorted(native + ["deep-modules"]), path)
-
     def test_codex_credential_values_keep_portable_and_native_owner_checks(self):
         for path in ("src/codex_credential_policy.zig", "src/codex_token_wire.zig"):
             result = select([path], "review", AVAILABLE)
@@ -1388,17 +1356,18 @@ class SelectionTest(unittest.TestCase):
                 self.assertIn("current-facts-integration", combined[family])
 
     def test_policy_self_checks_run_only_when_their_inputs_change(self):
-        every = set(POLICY_UNITS)
+        every = short_names(POLICY_SELF_CHECKS)
+        tooling = every - {"formal_models", "client_locality"}
         store = "store_engine_boundary"
         for paths, run in (
                 (["src/unnamed_probe.zig", "tests/integration/unnamed_probe.py", "docs/unnamed_probe.md"],
-                 {"client_locality", store}),
-                (["src/store/unnamed_probe.zig"], {"client_locality", store}),
+                 {"client_locality", "prepush.LivePlanTest", store}),
+                (["src/store/unnamed_probe.zig"], {"client_locality", "prepush.LivePlanTest", store}),
                 (["src/ui/unnamed_probe.sql"], {store}),
                 (["src/ui/unnamed_probe.txt"], set()),
                 (["docs/unnamed_probe.md"], set()),
-                (["tests/ci/unnamed_probe.py"], CI_CODE_UNITS),
-                ([".github/workflows/unnamed_probe.yml"], CI_CODE_UNITS),
+                (["tests/ci/unnamed_probe.py"], tooling),
+                ([".github/workflows/unnamed_probe.yml"], tooling),
                 (["tests/formal/unnamed_probe.tla"], {"formal_models"}),
                 (["tests/ci/test_formal_models.py"], every - {"client_locality"}),
                 (["clients/ts/src/nested/unnamed_probe.ts"], {"client_locality"}),
@@ -1412,7 +1381,7 @@ class SelectionTest(unittest.TestCase):
             for phase in ("development", "review"):
                 with self.subTest(paths=paths, phase=phase):
                     skips = select(paths, phase, AVAILABLE)["policy_skips"]
-                    self.assertEqual(set(short_names(skips)), every - run)
+                    self.assertEqual(short_names(skips), every - run)
 
     def test_each_policy_self_check_is_selected_by_every_module_it_imports(self):
         @functools.cache
@@ -1427,7 +1396,7 @@ class SelectionTest(unittest.TestCase):
                            if (file := ROOT / folder / f"{name}.py").is_file()), None) for name in names)
             return {file.relative_to(ROOT).as_posix() for file in files if file}
 
-        for unit, _ in POLICY_SELF_CHECKS:
+        for unit in POLICY_SELF_CHECKS:
             root = f"tests/ci/{unit.partition('.')[0]}.py"
             pending = [(root, unit_source(unit))]
             if unit.startswith("test_verify_rui"):
@@ -2728,51 +2697,37 @@ exec /bin/sh {shlex.quote(str(original))} "$@"
 
 
 class PolicySelfCheckTableTest(unittest.TestCase):
-    def skipped(self, paths, phase="development"):
-        return set(short_names(select(paths, phase, AVAILABLE)["policy_skips"]))
+    def test_source_edits_keep_both_live_plan_checks_and_skip_other_prepush_tests(self):
+        import policy_suite
 
-    def test_table_names_the_declared_units(self):
-        self.assertEqual({unit for unit, _ in POLICY_SELF_CHECKS}, set(POLICY_UNITS.values()))
-
-    def test_each_tooling_entry_carries_the_ci_code_globs(self):
-        table = dict(POLICY_SELF_CHECKS)
-        for short in CI_CODE_UNITS:
-            with self.subTest(unit=short):
-                self.assertTrue({"tests/ci/*", ".github/*"} <= set(table[POLICY_UNITS[short]]))
-
-    def test_source_only_change_skips_the_modules_that_do_not_read_src(self):
-        run = {"client_locality", "store_engine_boundary"}
-        for phase in ("development", "review"):
-            with self.subTest(phase=phase):
-                self.assertEqual(self.skipped(["src/unnamed_probe.zig"], phase), set(POLICY_UNITS) - run)
-
-    def test_each_declared_module_runs_for_a_change_to_its_own_input(self):
-        table = dict(POLICY_SELF_CHECKS)
-        self.assertEqual(set(POLICY_PROBES), set(POLICY_UNITS))
-        for short, path in POLICY_PROBES.items():
-            with self.subTest(unit=short, path=path):
-                self.assertTrue(matches(path, table[POLICY_UNITS[short]]))
-                self.assertNotIn(short, self.skipped([path]))
+        for path in ("src/find_tools_tests.zig", "src/read_transcript.zig", "src/unnamed_probe.zig"):
+            with self.subTest(path=path):
+                skips = select([path], "review", AVAILABLE)["policy_skips"]
+                selected = {test.id() for test in policy_suite.suite(skips) if test.id().startswith("test_prepush.")}
+                self.assertEqual(selected, {
+                    "test_prepush.LivePlanTest.test_full_runs_a_live_need_only_through_its_own_root_and_skips_every_other",
+                    "test_prepush.LivePlanTest.test_the_live_mysql_step_never_runs_a_whole_suite",
+                })
 
     def test_a_declared_unit_also_runs_for_a_path_its_own_code_names(self):
         named = "src/store/migrations.zig"
-        unit, other = "release.PlanTest", "coverage"
-        table = dict(POLICY_SELF_CHECKS)
-        for short in (unit, other):
-            self.assertFalse(matches(named, table[POLICY_UNITS[short]]))
-        self.assertNotIn(unit, self.skipped([named]))
-        self.assertIn(other, self.skipped([named]))
+        unit, other = "test_release.PlanTest", "test_coverage"
+        for name in (unit, other):
+            self.assertFalse(matches(named, POLICY_SELF_CHECKS[name]))
+        skipped = unchanged_self_checks([named])
+        self.assertNotIn(unit, skipped)
+        self.assertIn(other, skipped)
 
     def test_a_class_entry_reads_no_other_test_class(self):
         own = unit_source("test_selection.RuleMatchTest")
         self.assertIn("class RuleMatchTest", own)
         self.assertIn("class FakeClock", own)
-        self.assertIn("POLICY_PROBES", own)
+        self.assertIn("REPO_PATH", own)
         self.assertNotIn("class SelectionTest", own)
         self.assertNotIn("class AssertedTextSelectionTest", own)
 
     def test_undeclared_modules_and_classes_always_run(self):
-        declared = {unit.split(".")[0] for unit in POLICY_UNITS.values()}
+        declared = {unit.split(".")[0] for unit in POLICY_SELF_CHECKS}
         undeclared = {path.stem for path in Path(__file__).parent.glob("test_*.py")} - declared
         for unit in SOURCE_LINTS:
             self.assertIn(unit, undeclared)
@@ -2791,18 +2746,18 @@ class PolicySelfCheckTableTest(unittest.TestCase):
                 self.assertIn(f"\nclass {kind}(", (Path(__file__).parent / f"{module}.py").read_text())
 
     def test_no_change_skips_every_declared_unit(self):
-        self.assertEqual(self.skipped([]), set(POLICY_UNITS))
+        self.assertEqual(set(unchanged_self_checks([])), set(POLICY_SELF_CHECKS))
 
     def test_repo_paths_read_by_each_module_match_its_inputs(self):
-        table = dict(POLICY_SELF_CHECKS)
         tracked = set(subprocess.run(["git", "ls-files"], capture_output=True, text=True, check=True).stdout.split())
-        for short, unit in POLICY_UNITS.items():
+        for unit, inputs in POLICY_SELF_CHECKS.items():
+            short = unit.removeprefix("test_")
             with self.subTest(unit=unit):
                 literals = {node.value for node in ast.walk(ast.parse(unit_source(unit)))
                             if isinstance(node, ast.Constant) and isinstance(node.value, str)}
                 paths = {value for value in literals if REPO_PATH.fullmatch(value)}
                 outside = {value for value in paths
-                           if not (matches(value, table[unit]) or matches(f"{value}/x", table[unit]))}
+                           if not (matches(value, inputs) or matches(f"{value}/x", inputs))}
                 for value in outside & tracked:
                     self.assertEqual(unchanged_self_checks([value]).count(unit), 0, value)
                 if short not in FIXTURE_TREE_UNITS:
