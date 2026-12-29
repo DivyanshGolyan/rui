@@ -765,6 +765,22 @@ def persistent_copy_case():
             retain_failure_state("copy failure state", state)
 
 
+def check_overview_launch(home, store, workspace):
+    records = home / ".config/rui/requests"
+    before_records = set(records.glob("*.json"))
+    sessions_before = run(home, "session", "list", "--store", store, "--all")
+    with terminal_process([str(fixture.RUI)], cwd=workspace,
+            env={**os.environ, "HOME": str(home)}) as (caller, master):
+        welcome = overview_frame(master, overview_title)
+        assert "Attached to the ready Host" not in welcome and "Diagnostics:" not in welcome, welcome
+        assert all(noise not in welcome for noise in ("request:", "New Session intent:", "Workspace:", "Provider:", "Permission:")), welcome
+        assert overview_store(leave_overview(master)) == str(store.resolve())
+        assert caller.wait(timeout=5) == 0
+    assert set(records.glob("*.json")) == before_records, "the overview captured a request"
+    sessions_after = run(home, "session", "list", "--store", store, "--all")
+    assert sessions_after == sessions_before, (sessions_before, sessions_after)
+
+
 def start_sign_in_host(store, url):
     credential = store.parent / f"{store.name}-host-codex.json"
     codex_fixture.credentials(credential)
@@ -1778,13 +1794,7 @@ def main(selected="all"):
         assert not (no_tty_home / ".local/share/rui/store").exists(), "non-TTY invocation changed the Store"
         before_missing = set(json.loads(run(preferences_home, "request", "list")))
         assert not credential.exists()
-        with terminal_process([str(fixture.RUI)], cwd=workspace,
-                env={**os.environ, "HOME": str(preferences_home)}) as (caller, master):
-            overview_frame(master, overview_title)
-            assert overview_store(leave_overview(master)) == str(store.resolve())
-            assert caller.wait(timeout=5) == 0
-        assert set(json.loads(run(preferences_home, "request", "list"))) == before_missing
-
+        check_overview_launch(preferences_home, store, workspace)
         fixture.stop_host(host)
         host = start_sign_in_host(store, url)
         master, slave = open_pty()
@@ -1937,24 +1947,7 @@ def main(selected="all"):
                 assert mode == "bypass" or "without asking" not in status, status
                 terminal_step(master, "\x03", "Your chats keep working")
                 assert caller.wait(timeout=5) == 0
-        records = preferences_home / ".config/rui/requests"
-        before_records = set(records.glob("*.json"))
-        sessions_before = run(preferences_home, "session", "list", "--store", store, "--all")
-        master, slave = open_pty()
-        caller = spawn([str(fixture.RUI)], cwd=workspace,
-            env={**os.environ, "HOME": str(preferences_home)},
-            stdin=slave, stdout=slave, stderr=slave)
-        try:
-            welcome = overview_frame(master, overview_title)
-            assert "Attached to the ready Host" not in welcome and "Diagnostics:" not in welcome, welcome
-            assert all(noise not in welcome for noise in ("request:", "New Session intent:", "Workspace:", "Provider:", "Permission:")), welcome
-            leave_overview(master)
-            assert caller.wait(timeout=5) == 0
-            assert set(records.glob("*.json")) == before_records, "the overview captured a request"
-            assert (sessions_after := run(preferences_home, "session", "list", "--store", store, "--all")) == sessions_before, (sessions_before, sessions_after)
-        finally:
-            dispose_all(lambda: stop_process(caller, timeout=5),
-                        lambda: close_pty(master), lambda: close_pty(slave))
+        check_overview_launch(preferences_home, store, workspace)
         blocked_home = state / "blocked-capture-home"
         blocked_config = blocked_home / ".config/rui"
         blocked_config.mkdir(parents=True, mode=0o700)
