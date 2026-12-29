@@ -233,7 +233,7 @@ const FailingList = struct {
     pub const list = session_report.FullList.turns;
     pub const kept_rows = 0;
 
-    pub fn values(_: *reads_domain.EdgeReadAccess, _: *const S.Row, _: anytype) error{}!session_report.FullRow {
+    pub fn values(_: *const S.Row, _: anytype) error{}!session_report.FullRow {
         unreachable;
     }
 };
@@ -306,56 +306,220 @@ test "Full history answers a list's first check before a later list's failed ste
                 var a: reads_domain.EdgeReadAccess = .open(&entry);
                 defer a.deinit();
                 var reply: TestingReportReply = .{ .capture = &capture, .execution = .{ .dispatch_fenced = false, .custody_occupied = 0, .scratch_used_bytes = 0 } };
-                var watched: session_report_read_domain.Watched(*TestingReportReply) = .{ .visitor = &reply };
-                try std.testing.expectError(
-                    if (check) error.CorruptStore else error.TurnReadFailed,
-                    report_domain.readRun(&a, .{ report_domain.Conversation, FailingList }, session.slice(), &watched),
-                );
+                var pages = report_domain.FullPages.init(session.slice(), &reply);
+                defer pages.deinit();
+                const group = a.lane.reportScratch(report_domain.FullRun(.{ report_domain.Conversation, FailingList }));
+                group.init(session.slice(), &pages.output);
+                group.queue(&a);
+                try std.testing.expectError(if (check) error.CorruptStore else error.TurnReadFailed, group.receive(&a, a.run()));
             }
         }
     }.run);
 }
 
-test "Full Conversation refuses an accepted assistant message without its entry" {
+const FullReader = enum {
+    blocking,
+    live,
+
+    fn read(reader: FullReader, storage: *Store, session: []const u8, capture: *report_domain.SessionReportCapture) !void {
+        var reply: TestingReportReply = .{ .capture = capture, .execution = .{ .dispatch_fenced = false, .custody_occupied = 0, .scratch_used_bytes = 0 } };
+        if (reader == .blocking) return storage.readSessionReport(session, .full, &reply);
+        const page = try @import("../../os/pages.zig").Mapped(session_report_read_domain.CurrentPage).map();
+        defer page.unmap();
+        page.value.* = .{ .session = session, .full = &reply };
+        defer page.value.deinit();
+        return storage.bindToRef(session).post(&page.value.loan, session, .direct);
+    }
+};
+
+test "Full Conversation damage takes precedence over scratch exhaustion while writing Turns" {
     try store_testing.forEachEngine(struct {
+        storage: *Store,
+        session: []const u8,
+        root: []const u8,
+
+        const turn = "],\"turns\":[{\"turn\":\"";
+
         fn run(case: *store_testing.Case) !void {
-            for ([_]bool{ false, true }) |fault| {
-                var tmp = std.testing.tmpDir(.{});
-                defer tmp.cleanup();
-                var storage: Store = undefined;
-                try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
-                defer storage.close() catch unreachable;
-                const session = try configureTestSessionAsk(&storage, "assistant-entry-config");
-                const answer = [_]TestingAnswerPart{.{ .encoded = "hello", .decoded = "hello" }};
-                try answerTestTurn(&storage, &tmp, session.slice(), "assistant-entry", &answer);
-                if (fault) {
-                    try store_testing.exec(&storage, "DELETE FROM conversation_entry WHERE entry_kind=3", .{});
-                    try std.testing.expectError(error.SessionDamaged, testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1024 * 1024, .full));
-                    try std.testing.expect(!storage.isFenced());
-                } else std.testing.allocator.free(try testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1024 * 1024, .full));
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try configureTestSessionAsk(&storage, "assistant-entry-config");
+            const answer = [_]TestingAnswerPart{.{ .encoded = "hello", .decoded = "hello" }};
+            try answerTestTurn(&storage, &tmp, session.slice(), "assistant-entry", &answer);
+            const body = try testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1 << 20, .full);
+            defer std.testing.allocator.free(body);
+            const turns = std.mem.indexOf(u8, body, turn).?;
+            const assistant = std.mem.lastIndexOf(u8, body[0..turns], ",{\"ordinal\":").?;
+            var root: [protocol.max_store_bytes]u8 = undefined;
+            const length = try tmp.dir.realPath(std.testing.io, &root);
+            const fixture: @This() = .{ .storage = &storage, .session = session.slice(), .root = root[0..length] };
+            try fixture.check(null, null);
+            try fixture.check(error.ReportScratchExhausted, turns);
+            try store_testing.exec(&storage, "DELETE FROM conversation_entry WHERE entry_kind=3", .{});
+            try fixture.check(error.SessionDamaged, null);
+            try fixture.check(error.SessionDamaged, assistant);
+        }
+
+        fn check(self: @This(), expected: ?anyerror, exhaust_at_turns: ?usize) !void {
+            var used = std.atomic.Value(u64).init(0);
+            for (std.enums.values(FullReader)) |reader| {
+                var capture: report_domain.SessionReportCapture = .{ .io = self.storage.io, .writer = null, .budget = .{ .used = &used, .limit = 1 << 20 } };
+                try capture.create(self.root, 1, false);
+                {
+                    defer capture.deinit();
+                    if (exhaust_at_turns) |start| {
+                        const offset = start + turn.len;
+                        const padding: [2 * capture.buffer.len]u8 = @splat(' ');
+                        const fill = padding.len - offset % capture.buffer.len;
+                        capture.budget.limit = fill + offset - capture.buffer.len;
+                        try capture.append(padding[0..fill]);
+                    }
+                    const result = reader.read(self.storage, self.session, &capture);
+                    if (exhaust_at_turns != null) {
+                        try std.testing.expectEqual(capture.budget.limit, used.load(.acquire));
+                        try std.testing.expect(std.mem.endsWith(u8, capture.buffer[0..capture.buffered], turn));
+                    }
+                    if (expected) |err| try std.testing.expectError(err, result) else try result;
+                }
+                try std.testing.expectEqual(@as(u64, 0), used.load(.acquire));
+                try std.testing.expect(!self.storage.isFenced());
             }
         }
     }.run);
 }
 
-test "Full history refuses content whose bytes no longer match their digest" {
+test "Full reports verify empty text without reading a payload" {
+    try store_testing.forEachEngine(struct {
+        const keys = [_][]const u8{ "first", "second", "middle", "third", "fourth", "last" };
+        const texts = [_][]const u8{ "", "", @as([4095]u8, @splat('x')) ++ "\"\n", "", "", "tail" };
+
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try configureTestSessionAsk(&storage, "empty-text-config");
+            var root: [protocol.max_store_bytes]u8 = undefined;
+            const length = try tmp.dir.realPath(std.testing.io, &root);
+            const before = storage.testing_content_work.content_rounds;
+            std.testing.allocator.free(try testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1 << 20, .current));
+            const head = storage.testing_content_work.content_rounds - before;
+            for (keys, texts, 1..) |key, text, count| {
+                try submitTestMessage(&storage, &tmp, key, key, session.slice(), text);
+                if (count == 2) try check(&storage, session.slice(), root[0..length], head, count);
+            }
+            try check(&storage, session.slice(), root[0..length], head + 4, keys.len);
+            try store_testing.handDelete(&storage, "UPDATE content SET byte_length=0 WHERE content_id=(SELECT content_id FROM admission WHERE command_key='last')", .{});
+            try check(&storage, session.slice(), root[0..length], head + 3, null);
+        }
+
+        fn check(storage: *Store, session: []const u8, root: []const u8, rounds: u16, count: ?usize) !void {
+            var used = std.atomic.Value(u64).init(0);
+            for (std.enums.values(FullReader)) |reader| {
+                var capture: report_domain.SessionReportCapture = .{ .io = storage.io, .writer = null, .budget = .{ .used = &used, .limit = 1 << 20 } };
+                try capture.create(root, 1, false);
+                {
+                    defer capture.deinit();
+                    const before = storage.testing_content_work.content_rounds;
+                    const result = reader.read(storage, session, &capture);
+                    try std.testing.expectEqual(rounds, storage.testing_content_work.content_rounds - before);
+                    if (count) |expected| {
+                        try result;
+                        var report = try capture.seal();
+                        defer report.deinit();
+                        var bytes: [report_domain.SessionReport.read_window_bytes]u8 = undefined;
+                        const body = bytes[0..try report.read(0, &bytes)];
+                        const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, body, .{});
+                        defer parsed.deinit();
+                        const messages = parsed.value.object.get("full").?.object.get("messages").?.array.items;
+                        try std.testing.expectEqual(expected, messages.len);
+                        for (messages, 0..) |message, i| {
+                            try std.testing.expectEqualStrings(keys[i], message.object.get("command_key").?.string);
+                            try std.testing.expectEqualStrings(texts[i], message.object.get("content").?.object.get("text").?.string);
+                        }
+                    } else {
+                        try std.testing.expectError(error.SessionDamaged, result);
+                        try std.testing.expect(used.load(.acquire) > 0);
+                    }
+                }
+                try std.testing.expectEqual(@as(u64, 0), used.load(.acquire));
+                try std.testing.expect(!storage.isFenced());
+            }
+        }
+    }.run);
+}
+
+test "Full history verifies text across message pages and refuses damage on the last page" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            for ([_]bool{ false, true }) |fault| {
-                var tmp = std.testing.tmpDir(.{});
-                defer tmp.cleanup();
-                var storage: Store = undefined;
-                try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
-                defer storage.close() catch unreachable;
-                const session = try configureTestSessionAsk(&storage, "digest-config");
-                const text: [2100]u8 = @splat('d');
-                try submitTestMessage(&storage, &tmp, "digest-message", "digest-message", session.slice(), &text);
-                if (fault) {
-                    try store_testing.zeroContent(&storage, "SELECT m.content_id FROM admission m WHERE m.command_key='digest-message'");
-                    try std.testing.expectError(error.SessionDamaged, testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1024 * 1024, .full));
-                    try std.testing.expect(!storage.isFenced());
-                } else std.testing.allocator.free(try testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1024 * 1024, .full));
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try configureTestSessionAsk(&storage, "digest-config");
+            const keys = [_][]const u8{ "one", "two", "three", "four", "five", "six", "seven", "eight", "nine" };
+            var text: [4100]u8 = @splat('d');
+            text[2047] = '\n';
+            text[2048] = '"';
+            text[4095] = '\\';
+            for (keys, 0..) |key, index| {
+                text[4096] = @intCast('a' + index);
+                try submitTestMessage(&storage, &tmp, key, key, session.slice(), &text);
             }
+            const before = storage.testing_content_work.rounds;
+            const content_before = storage.testing_content_work.content_rounds;
+            std.testing.allocator.free(try testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1 << 20, .current));
+            const head = storage.testing_content_work.rounds - before;
+            const head_content = storage.testing_content_work.content_rounds - content_before;
+            var root: [protocol.max_store_bytes]u8 = undefined;
+            const length = try tmp.dir.realPath(std.testing.io, &root);
+            var used = std.atomic.Value(u64).init(0);
+            const page = try @import("../../os/pages.zig").Mapped(session_report_read_domain.CurrentPage).map();
+            defer page.unmap();
+            for ([_]bool{ false, true }) |fault| {
+                var capture: report_domain.SessionReportCapture = .{ .io = storage.io, .writer = null, .budget = .{ .used = &used, .limit = 1 << 20 } };
+                try capture.create(root[0..length], 2, false);
+                defer capture.deinit();
+                var reply: TestingReportReply = .{ .capture = &capture, .execution = .{ .dispatch_fenced = false, .custody_occupied = 0, .scratch_used_bytes = 0 } };
+                page.value.* = .{ .session = session.slice(), .full = &reply };
+                defer page.value.deinit();
+                const lane = storage.bindToRef(session.slice());
+                const windows = storage.testing_content_work.content_rounds;
+                if (fault) {
+                    try store_testing.zeroContent(&storage, "SELECT m.content_id FROM admission m WHERE m.command_key='nine'");
+                    try std.testing.expectError(error.SessionDamaged, lane.post(&page.value.loan, session.slice(), .direct));
+                    try std.testing.expectEqual(head_content + 3 * keys.len, storage.testing_content_work.content_rounds - windows);
+                    try std.testing.expectError(error.SessionDamaged, testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1 << 20, .full));
+                    try std.testing.expect(!storage.isFenced());
+                    continue;
+                }
+                const rounds = storage.testing_content_work.rounds;
+                try lane.post(&page.value.loan, session.slice(), .direct);
+                try std.testing.expectEqual(head + 8, storage.testing_content_work.rounds - rounds);
+                try std.testing.expectEqual(head_content + 3 * keys.len, storage.testing_content_work.content_rounds - windows);
+                var sealed = try capture.seal();
+                defer sealed.deinit();
+                var bytes: [report_domain.SessionReport.read_window_bytes]u8 = undefined;
+                const body = bytes[0..try sealed.read(0, &bytes)];
+                const direct = try testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1 << 20, .full);
+                defer std.testing.allocator.free(direct);
+                try std.testing.expectEqualStrings(direct, body);
+                const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, body, .{});
+                defer parsed.deinit();
+                const messages = parsed.value.object.get("full").?.object.get("messages").?.array.items;
+                try std.testing.expectEqual(keys.len, messages.len);
+                for (messages, keys, 0..) |message, key, index| {
+                    text[4096] = @intCast('a' + index);
+                    try std.testing.expectEqualStrings(key, message.object.get("command_key").?.string);
+                    try std.testing.expectEqualStrings(&text, message.object.get("content").?.object.get("text").?.string);
+                }
+            }
+            try std.testing.expectEqual(@as(u64, 0), used.load(.acquire));
         }
     }.run);
 }

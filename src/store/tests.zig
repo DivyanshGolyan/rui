@@ -1389,7 +1389,6 @@ pub fn testingFullHistory(storage: *Store, tmp: *std.testing.TmpDir, session: []
         var watched: session_report_read_domain.Watched(*TestingReportReply) = .{ .visitor = &reply };
         const before = storage.testing_content_work.rounds;
         try report_domain.readFull(&a, session, &watched);
-        try capture.append("}");
         if (rounds) |out| out.* = storage.testing_content_work.rounds - before;
     }
     var report = try capture.seal();

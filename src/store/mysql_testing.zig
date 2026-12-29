@@ -4862,6 +4862,20 @@ test "store.mysql service loans return diagnostic pages, skills and selected cat
     try std.testing.expectEqualStrings("saved", entries[0].id);
 }
 
+test "store.mysql Full history names the Message list when its text query fails" {
+    if (!try available()) return error.SkipZigTest;
+    const fixtures = @import("tests.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testing.openMysql(&storage, &tmp, std.testing.io, .{});
+    defer storage.close() catch unreachable;
+    const session = try fixtures.configureTestSessionAsk(&storage, "failed-text-config");
+    try testing.submitTestMessage(&storage, &tmp, "failed-text", "failed-text", session.slice(), "message");
+    try testing.failReadsExcept(&storage, "content", "content_id,slot,digest,byte_length,private,form");
+    try std.testing.expectError(error.MessageReadFailed, fixtures.testingFullHistory(&storage, &tmp, session.slice(), null));
+}
+
 test "store.mysql inspect loan matches full compound history and failed response binding" {
     if (!try available()) return error.SkipZigTest;
     const fixtures = @import("tests.zig");
@@ -4925,22 +4939,36 @@ test "store.mysql inspect loan matches full compound history and failed response
     defer page.value.deinit();
     try std.testing.expect(try unit.lane.enqueue(&page.value.loan, session, .fixture));
     try std.testing.expect(unit.receive(false));
+    const state = engineOf(unit.lane).mysql.state;
+    const reconnects = state.testing_shape.reconnects;
     var dropped = false;
     while (!unit.advance()) {
-        if (store_core.compiled_lanes > 1 and !dropped and capture.length > 0) {
-            engineOf(unit.lane).mysql.state.testing_drop = .next_pass;
+        if (store_core.compiled_lanes > 1 and !dropped and capture.length > 0 and unit.work.preflight.raw != null) {
+            state.testing_drop = .next_pass;
             dropped = true;
         }
         unit.awaitForTesting();
     }
     try std.testing.expect(dropped == (store_core.compiled_lanes > 1) and page.value.loan.done.isSet());
+    try std.testing.expectEqual(reconnects + @as(u64, @intFromBool(dropped)), state.testing_shape.reconnects);
     try std.testing.expect(unit.work.preflight.full == null);
     try page.value.loan.result;
     try std.testing.expect(page.value.pressure.hasRead());
     var sealed = try capture.seal();
     defer sealed.deinit();
+    try std.testing.expectEqual(sealed.length, used.load(.acquire));
     var bytes: [domain.SessionReport.read_window_bytes]u8 = undefined;
-    try std.testing.expectEqualStrings(expected, bytes[0..try sealed.read(0, &bytes)]);
+    const actual = bytes[0..try sealed.read(0, &bytes)];
+    try std.testing.expectEqualStrings(expected, actual);
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, actual, .{});
+    defer parsed.deinit();
+    const messages = parsed.value.object.get("full").?.object.get("messages").?.array.items;
+    const keys = [_][]const u8{ "question", "compound", "followup-a", "followup-b", "followup-c" };
+    try std.testing.expectEqual(keys.len, messages.len);
+    for (messages, keys) |message, key| try std.testing.expectEqualStrings(key, message.object.get("command_key").?.string);
+    try std.testing.expectEqualStrings(&body, messages[0].object.get("content").?.object.get("text").?.string);
+    try std.testing.expectEqualStrings("parts", messages[1].object.get("content").?.object.get("type").?.string);
+    try std.testing.expectEqualStrings("followup-c", messages[4].object.get("content").?.object.get("text").?.string);
     var full_scratch: domain.SessionReportCapture = .{ .io = storage.io, .writer = null, .budget = .{ .used = &used, .limit = 0 } };
     try full_scratch.create(scratch_path[0..length], 3, false);
     defer full_scratch.deinit();
