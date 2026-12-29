@@ -428,14 +428,15 @@ fn beginCatalog(self: *Self, offered: *const @import("../tool_record.zig").HostT
     try @import("opening.zig").validateImportedToolSet(offered);
     const digest = try self.arena().create([32]u8);
     digest.* = tools.toolSetDigest(offered);
-    return .{ .offered = offered, .digest = digest, .start = null, .point = false };
+    return .{ .offered = offered, .digest = digest, .point = false };
 }
 
 fn finishCatalog(self: *Self, job: *core.Mutation(tools.SaveHostToolSet)) !Result {
-    if (job.reply) |id| return .{ .import_tools = id };
     var next = job.input;
-    const count = next.offered.records.len;
-    next.start = if (next.start) |at| if (at >= count) return error.CorruptStore else @min(count, at + tools.records_per_transaction) else 0;
+    switch (job.reply) {
+        .saved => |id| return .{ .import_tools = id },
+        .more => |start| next.start = start,
+    }
     job.* = .{ .input = next, .faults = .{} };
     try self.post(.{ .import_tools = job }, "", "");
     return .redirected;
