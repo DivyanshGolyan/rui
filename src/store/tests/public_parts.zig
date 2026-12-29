@@ -140,9 +140,8 @@ fn build(world: *World, case: *testing.Case, tmp: *std.testing.TmpDir, value: Va
     world.own = try propose(storage, tmp, .bash);
     world.peer = try testing.configureTestSession(storage, "public-parts-peer");
     world.stranger = try testing.configureTestSession(storage, "public-parts-stranger");
-    const selected = (try storage.nextAction(.bash, .fromFree(2, true))).?;
-    const binding = (try storage.admitActionAttempt(selected, 30_000, .{})).?.permit.binding;
-    world.action = selected.action_id;
+    const binding = (try storage.admitNextActionAttempt(.fromFree(2, true), 30_000, .{})).?.permit.binding;
+    world.action = binding.action_id;
     try testing.settleTestActionParts(storage, tmp, binding, parts);
     try testing.submitTestMessageParts(storage, tmp, "public-received", world.own.slice(), parts);
     try testing.submitTestMessageParts(storage, tmp, "public-sent", world.peer.slice(), parts);
@@ -231,15 +230,14 @@ test "seed CLI mixed parts fixture" {
     const mixed = try mixedParts(&name);
     const session = try propose(&storage, &tmp, .bash);
     const foreign = try testing.configureTestSession(&storage, "cli-foreign");
-    const selected = (try storage.nextAction(.bash, .fromFree(2, true))).?;
-    const binding = (try storage.admitActionAttempt(selected, 30_000, .{})).?.permit.binding;
+    const binding = (try storage.admitNextActionAttempt(.fromFree(2, true), 30_000, .{})).?.permit.binding;
     try testing.settleTestActionParts(&storage, &tmp, binding, &mixed);
     try testing.submitTestMessageParts(&storage, &tmp, "cli-mixed-message", session.slice(), &mixed);
     try testing.submitTestMessageParts(&storage, &tmp, "cli-text-message", session.slice(), &.{.{ .bytes = "only text" }});
     const admission = try testing.queryU64(&storage, "SELECT admission_id FROM admission WHERE command_key=?1", .{"cli-mixed-message"});
     const text_admission = try testing.queryU64(&storage, "SELECT admission_id FROM admission WHERE command_key=?1", .{"cli-text-message"});
     var output: [256]u8 = undefined;
-    const receipt = try std.fmt.bufPrint(&output, "{{\"session\":\"{s}\",\"foreign\":\"{s}\",\"admission\":\"{d}\",\"text_admission\":\"{d}\",\"action\":\"{d}\"}}\n", .{ session.slice(), foreign.slice(), admission, text_admission, selected.action_id });
+    const receipt = try std.fmt.bufPrint(&output, "{{\"session\":\"{s}\",\"foreign\":\"{s}\",\"admission\":\"{d}\",\"text_admission\":\"{d}\",\"action\":\"{d}\"}}\n", .{ session.slice(), foreign.slice(), admission, text_admission, binding.action_id });
     try storage.close();
     try directory.writeFile(std.testing.io, .{ .sub_path = "parts-seed.json", .data = receipt });
 }

@@ -937,7 +937,7 @@ test "the plain reads and the readiness rule answer what the readiness statement
                 .{ .item_id = "first", .name = "bash", .encoded_call_id = "first", .decoded_call_id = "first", .encoded_arguments = "{\\\"description\\\":\\\"First\\\",\\\"cmd\\\":\\\"one\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"description\":\"First\",\"cmd\":\"one\",\"timeout_ms\":null}" },
                 .{ .item_id = "held", .name = "bash", .encoded_call_id = "held", .decoded_call_id = "held", .encoded_arguments = "{\\\"description\\\":\\\"Held\\\",\\\"cmd\\\":\\\"two\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"description\":\"Held\",\"cmd\":\"two\",\"timeout_ms\":null}" },
             });
-            _ = (try storage.admitActionAttempt((try storage.nextAction(.bash, capacity)).?, 300_000, .{})).?;
+            _ = (try storage.admitNextActionAttempt(capacity, 300_000, .{})).?;
 
             const lanes = try configured(&storage, "lanes", &.{ "bash", "fetch_page", "read_image", "read_transcript", "stop_action" });
             try settleCallsForTesting(&storage, &tmp, try running(&storage, &tmp, lanes, "lanes-start"), "lanes-calls", &.{

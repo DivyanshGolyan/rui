@@ -1731,15 +1731,15 @@ pub const RecoverUncertain = struct {
     }
 };
 
-const ready_facts_sql = "SELECT action.action_id," ++ message_cutoff_sql ++ " AS message_cutoff,action.parent_operation_id,operation.turn_id," ++ rsql.session_head_columns ++ ",action.background_position IS NOT NULL AS background,";
-const ready_facts_from_sql = "FROM action_operation action JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
+const ready_facts_sql = "SELECT action.action_id," ++ message_cutoff_sql ++ " AS message_cutoff,action.parent_operation_id,operation.turn_id," ++ rsql.session_head_columns ++ ",action.background_position IS NOT NULL AS background " ++
+    "FROM action_operation action JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
     "JOIN turn active ON active.turn_id=operation.turn_id JOIN session s ON s.session_ref=action.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref ";
-const ReadyFacts = struct { action_id: rsql.Positive, message_cutoff: u64, parent_operation_id: rsql.Positive, turn_id: rsql.Positive, session: rsql.SessionHead, background: bool, timeout_override_ms: ?rsql.Positive };
+const ReadyFacts = struct { action_id: rsql.Positive, message_cutoff: u64, parent_operation_id: rsql.Positive, turn_id: rsql.Positive, session: rsql.SessionHead, background: bool };
 
 fn readyFacts(comptime runner: tool_defs.Runner) type {
     return rsql.Read(.{
         .loop_debt = true,
-        .sql = ready_facts_sql ++ (if (runner == .bash) "action.bash_timeout_override_ms" else "NULL") ++ " AS timeout_override_ms " ++ ready_facts_from_sql ++
+        .sql = ready_facts_sql ++
             "WHERE action.action_id=?1 AND action.session_ref=?2 AND " ++ ready_sql ++ " AND " ++ builtinCallSql(runner),
         .Args = struct { action_id: u64, session: []const u8 },
         .Row = ReadyFacts,
@@ -1778,7 +1778,7 @@ fn resolveUnattempted(r: anytype, found: *const ReadyFacts, code: ActionResoluti
 
 pub const retired_action_sql = retired_action.sql;
 const retired_action = rsql.Read(.{
-    .sql = ready_facts_sql ++ "NULL AS timeout_override_ms " ++ ready_facts_from_sql ++
+    .sql = ready_facts_sql ++
         "JOIN model_output_item tool_call ON tool_call.operation_id=action.parent_operation_id AND tool_call.call_ordinal=action.call_ordinal " ++ callOfferJoinsSql("operation") ++
         "WHERE action.action_id>?1 AND action.authorized=?2 AND " ++ action_read.unstarted("action") ++ " AND " ++ rules.render(eligible("action", "operation", "active")) ++
         " AND (action.authorized=1 OR NOT " ++ rules.render(messageDeclinesApproval("action")) ++ ")" ++
@@ -1924,6 +1924,7 @@ pub const AdmitSelected = struct {
 
     pub fn step(t: *AdmitSelected, r: *transition.Round(AdmitSelected), ran: ?rounds.At) !transition.Next(AdmitSelected) {
         if (ran == null) {
+            if (t.input.selected.runner == .bash) return .{ .done = null };
             queueReadyFacts(r, &t.input.selected, &t.facts);
             if (t.input.local) |local| {
                 const selected = &t.input.selected;
@@ -1946,7 +1947,6 @@ pub const AdmitSelected = struct {
         var random: [16]u8 = undefined;
         try std.Io.randomSecure(t.input.io, &random);
         t.sender = std.fmt.bytesToHex(random, .lower);
-        const timeout = if (found.timeout_override_ms) |value| value.get() else t.input.timeout_ms;
         if (t.input.local) |local| {
             if (!t.has_local.get() or !t.local.permitted) return error.CorruptStore;
             local.arguments = try certifiedArguments(&t.local);
@@ -1954,9 +1954,9 @@ pub const AdmitSelected = struct {
             local.execution.session = try .from(&found.session.ref);
             local.execution.sender_handle = try .from(&t.sender);
             local.execution.arguments = local.arguments.reference;
-            local.execution.timeout_ms = timeout;
+            local.execution.timeout_ms = t.input.timeout_ms;
         }
-        try queueAttempt(r, .{ .action_id = t.input.selected.action_id, .sender_handle = &t.sender, .session = found.session, .timeout_ms = timeout });
+        try queueAttempt(r, .{ .action_id = t.input.selected.action_id, .sender_handle = &t.sender, .session = found.session, .timeout_ms = t.input.timeout_ms });
         if (r.faults().attempt_before_commit) return error.InjectedAttemptCommitFailure;
         return .commit;
     }

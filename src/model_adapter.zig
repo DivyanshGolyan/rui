@@ -8014,9 +8014,8 @@ test "canonical ordered Action Resolution background final prefixes the same par
         try setup.submit("ordered-background-seed", "ordered-background-seed", session.slice(), "observe");
         const model = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
         try proposeOrderedActionsForTesting(&setup, model, &.{.{ .item_id = "background-shot", .call_id = "background-shot" }});
-        const selected = (try setup.storage.nextAction(.bash, .fromFree(2, true))).?;
-        const action = (try setup.storage.admitActionAttempt(selected, 30_000, .{})).?.permit.binding;
-        var promotion: @import("command_input.zig").ActionBackgroundCommand = .{ .session = session, .action_id = selected.action_id };
+        const action = (try setup.storage.admitNextActionAttempt(.fromFree(2, true), 30_000, .{})).?.permit.binding;
+        var promotion: @import("command_input.zig").ActionBackgroundCommand = .{ .session = session, .action_id = action.action_id };
         try promotion.key.set("ordered-promote");
         try std.testing.expect(setup.storage.backgroundAction(.{ .command = &promotion }, .{}) == .accepted);
         const continuation = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
@@ -8033,7 +8032,7 @@ test "canonical ordered Action Resolution background final prefixes the same par
         try std.testing.expectEqualStrings("user", final.object.get("role").?.string);
         const content = final.object.get("content").?.array.items;
         try std.testing.expectEqual(@as(usize, 3), content.len);
-        const prefix = try std.fmt.allocPrint(std.testing.allocator, "[Rui: background Action {d} reached its final Resolution. The result follows.]\n", .{selected.action_id});
+        const prefix = try std.fmt.allocPrint(std.testing.allocator, "[Rui: background Action {d} reached its final Resolution. The result follows.]\n", .{action.action_id});
         defer std.testing.allocator.free(prefix);
         try std.testing.expectEqualStrings(prefix, content[0].object.get("text").?.string);
         try expectOrderedPartsForTesting(content[1..], &parts);
@@ -8169,9 +8168,8 @@ test "old text request retries unchanged across later image message and final ac
         try proposeOrderedActionsForTesting(&setup, first, &.{ .{ .item_id = "legacy-item", .call_id = "legacy-call" }, .{ .item_id = "background-item", .call_id = "background-call" } });
         const legacy_action = (try setup.storage.admitNextActionAttempt(.{ .free_credit = .one, .mcp_open = true }, 300_000, .{})).?.permit.binding;
         try settleOrderedForTesting(&setup, legacy_action, &.{.{ .bytes = saved_mcp_json }});
-        const selected = (try setup.storage.nextAction(.bash, .fromFree(2, true))).?;
-        const background_binding = (try setup.storage.admitActionAttempt(selected, 30_000, .{})).?.permit.binding;
-        var promotion: @import("command_input.zig").ActionBackgroundCommand = .{ .session = session, .action_id = selected.action_id };
+        const background_binding = (try setup.storage.admitNextActionAttempt(.fromFree(2, true), 30_000, .{})).?.permit.binding;
+        var promotion: @import("command_input.zig").ActionBackgroundCommand = .{ .session = session, .action_id = background_binding.action_id };
         try promotion.key.set("replay-wire-promote");
         try std.testing.expect(setup.storage.backgroundAction(.{ .command = &promotion }, .{}) == .accepted);
         const original = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
