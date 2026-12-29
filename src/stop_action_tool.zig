@@ -1,27 +1,9 @@
 const std = @import("std");
-const tool_delivery = @import("tool_delivery.zig");
 const core = @import("core_tools.zig");
 const storage = @import("store.zig");
 const action_read = @import("action_read.zig");
 const host_reply = @import("host_reply.zig");
 const protocol = @import("protocol.zig");
-
-pub fn run(store: *storage.Store, arena: std.mem.Allocator, input: *const storage.CoreActionInput, faults: storage.Faults) !void {
-    if (input.arguments.reference.length > core.stop_action_max_argument_bytes) return fail(store, arena, input, "arguments exceed 4096 bytes", faults);
-    const bytes = try arena.alloc(u8, @intCast(input.arguments.reference.length));
-    try store.readCoreArguments(input, bytes);
-    const arguments = try parse(arena, bytes);
-    if (arguments == .rejected) return fail(store, arena, input, arguments.rejected, faults);
-    const stopped = try store.stopAction(input.binding, arguments.action, faults);
-    switch (afterStop(stopped)) {
-        .refused => |reason| return fail(store, arena, input, reason, faults),
-        .done => return,
-        .read => {},
-    }
-    const result = try arena.create(action_read.Read);
-    try store.readAction(&.{ .session = input.session, .action_id = arguments.action }, result);
-    _ = try tool_delivery.deliver(store, .{ .core = input.binding }, .succeeded, .{ .text = try render(arena, result) }, faults);
-}
 
 pub const Next = union(enum) { refused: []const u8, done, read };
 
@@ -59,11 +41,6 @@ pub fn refusal(arena: std.mem.Allocator, reason: []const u8) ![]const u8 {
     return std.fmt.allocPrint(arena, "Rui could not stop the Action: {s}.", .{reason});
 }
 
-fn fail(store: *storage.Store, arena: std.mem.Allocator, input: *const storage.CoreActionInput, reason: []const u8, faults: storage.Faults) !void {
-    const text = try refusal(arena, reason);
-    _ = try tool_delivery.deliver(store, .{ .core = input.binding }, .failed, .{ .text = text }, faults);
-}
-
 fn queueCallsForTesting(database: *storage.Store, tmp: *std.testing.TmpDir, arena: std.mem.Allocator, binding: storage.AttemptBinding, prefix: []const u8, name: []const u8, arguments: []const []const u8) !void {
     const items = try arena.alloc(storage.TestingCall, arguments.len);
     for (items, arguments, 0..) |*item, text, ordinal| {
@@ -72,111 +49,6 @@ fn queueCallsForTesting(database: *storage.Store, tmp: *std.testing.TmpDir, aren
         item.* = .{ .item_id = id, .name = name, .encoded_call_id = id, .decoded_call_id = id, .encoded_arguments = encoded[1 .. encoded.len - 1], .decoded_arguments = text };
     }
     try storage.settleCallsForTesting(database, tmp, binding, prefix, items);
-}
-
-test "stop_action settles owned Actions once and suppresses background input" {
-    try storage.testing.forEachEngine(struct {
-        fn check(case: *storage.testing.Case) !void {
-            for ([_]enum { running, restart, ended, waiting }{ .running, .restart, .ended, .waiting }) |mode| {
-                var tmp = std.testing.tmpDir(.{});
-                defer tmp.cleanup();
-                var database: storage.Store = undefined;
-                try storage.testing.testingStore(case, &database, &tmp, std.testing.io);
-                defer database.close() catch unreachable;
-                var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
-                defer arena_state.deinit();
-                const arena = arena_state.allocator();
-                var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-                const workspace = try storage.testingCanonicalCwd(std.testing.io, &workspace_buffer);
-                var configure = try storage.testingCompleteConfiguration("stop-test", "", workspace, "model-a");
-                configure.configuration.tools = try .of(&.{ "bash", "stop_action" });
-                configure.configuration.permission_mode.state = .value;
-                try configure.configuration.permission_mode.value.set(if (mode == .waiting) "ask" else "bypass");
-                const session = (try database.configure(&configure, .{})).accepted.session;
-                try storage.testingSubmitMessage(&database, &tmp, "stop-task", "stop-task", session.slice(), "run");
-                const first = (try database.admitNextModelAttempt(.{})).?.permit.binding;
-                try queueCallsForTesting(&database, &tmp, arena, first, "target", "bash", &.{"{\"cmd\":\"true\",\"description\":\"Held\"}"});
-                const target = try storage.testing.queryU64(&database, "SELECT action_id FROM action_operation WHERE parent_operation_id=?1", .{first.operation_id});
-                var background: @import("command_input.zig").ActionBackgroundCommand = .{ .session = session, .action_id = target };
-                try background.key.set("stop-background");
-                try std.testing.expect(database.backgroundAction(.{ .command = &background }, .{}) == .accepted);
-                const effect = if (mode != .waiting) (try database.admitNextActionAttempt(.fromFree(2, true), 30_000, .{})).?.permit.binding else null;
-                if (mode == .ended) _ = try database.settleActionAttempt(effect.?, .succeeded, "finished before stop", .{});
-                const second = (try database.admitNextModelAttempt(.{})).?.permit.binding;
-                const args = try std.fmt.allocPrint(arena, "{{\"action\":\"{d}\"}}", .{target});
-                try queueCallsForTesting(&database, &tmp, arena, second, "stop", "stop_action", &.{args});
-                const stop = (try database.nextCoreWork(.fromFree(2, true))).?.action;
-                if (mode == .ended) {
-                    var unit: storage.LaneUnit = .{ .lane = database.bindToRef(session.slice()) };
-                    try std.testing.expect(try unit.submit(.{ .stop = .{ .binding = stop.binding, .target = target, .faults = .{} } }));
-                    while (!unit.advance()) unit.awaitForTesting();
-                    try std.testing.expect(try unit.completion().stopped == .final);
-                    const request: action_read.Request = .{ .session = session, .action_id = target };
-                    const result = try arena.create(action_read.Read);
-                    try std.testing.expect(try unit.submit(.{ .action_read = .{ .arena = arena, .request = &request, .out = result } }));
-                    while (!unit.advance()) unit.awaitForTesting();
-                    try unit.completion().action_read;
-                    const expected = try arena.create(action_read.Read);
-                    try database.readAction(&request, expected);
-                    try std.testing.expectEqualStrings(try render(arena, expected), try render(arena, result));
-                }
-                try run(&database, arena, &stop, .{});
-                if (mode == .running) {
-                    try std.testing.expect((try database.actionSupersededByStop(effect.?)) != null);
-                    _ = try database.settleActionAttempt(effect.?, .succeeded, "late result", .{});
-                } else if (mode == .restart) {
-                    try database.close();
-                    try storage.testing.testingStore(case, &database, &tmp, std.testing.io);
-                    try storage.testing.recoverOnRestart(&database);
-                }
-                if (mode != .ended) {
-                    const resumed = (try database.nextCoreWork(.fromFree(2, true))).?.action;
-                    try run(&database, arena, &resumed, .{});
-                }
-                try std.testing.expectEqual(@as(u64, 1), try storage.testing.queryU64(&database, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code=?2", .{ target, if (mode == .ended) "succeeded" else "cancelled" }));
-                if (mode != .ended) try std.testing.expectEqual(@as(u64, 0), try storage.testing.queryU64(&database, "SELECT count(*) FROM admission WHERE source_action_id=?1", .{target}));
-                try std.testing.expectEqual(@as(u64, 1), try storage.testing.queryU64(&database, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code='succeeded'", .{stop.binding.action_id}));
-            }
-        }
-    }.check);
-}
-
-test "stop_action refuses another Session's Action" {
-    try storage.testing.forEachEngine(struct {
-        fn check(case: *storage.testing.Case) !void {
-            var tmp = std.testing.tmpDir(.{});
-            defer tmp.cleanup();
-            var database: storage.Store = undefined;
-            try storage.testing.testingStore(case, &database, &tmp, std.testing.io);
-            defer database.close() catch unreachable;
-            var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
-            defer arena_state.deinit();
-            const arena = arena_state.allocator();
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            const workspace = try storage.testingCanonicalCwd(std.testing.io, &workspace_buffer);
-            var configure = try storage.testingCompleteConfiguration("stop-owner", "", workspace, "model-a");
-            configure.configuration.tools = try .of(&.{ "bash", "stop_action" });
-            configure.configuration.permission_mode.state = .value;
-            try configure.configuration.permission_mode.value.set("bypass");
-            const owner = (try database.configure(&configure, .{})).accepted.session;
-            try storage.testingSubmitMessage(&database, &tmp, "owner-input", "owner-input", owner.slice(), "run");
-            const first = (try database.admitNextModelAttempt(.{})).?.permit.binding;
-            try queueCallsForTesting(&database, &tmp, arena, first, "target", "bash", &.{"{\"cmd\":\"true\",\"description\":\"Held\"}"});
-            const target = try storage.testing.queryU64(&database, "SELECT action_id FROM action_operation WHERE parent_operation_id=?1", .{first.operation_id});
-            const effect = (try database.admitNextActionAttempt(.fromFree(2, true), 30_000, .{})).?.permit.binding;
-            try configure.key.set("stop-foreign");
-            const foreign = (try database.configure(&configure, .{})).accepted.session;
-            try storage.testingSubmitMessage(&database, &tmp, "foreign-input", "foreign-input", foreign.slice(), "stop");
-            const second = (try database.admitModelAttempt(.message, .{})).?.permit.binding;
-            const args = try std.fmt.allocPrint(arena, "{{\"action\":\"{d}\"}}", .{target});
-            try queueCallsForTesting(&database, &tmp, arena, second, "foreign", "stop_action", &.{args});
-            const stop = (try database.nextCoreWork(.fromFree(2, true))).?.action;
-            try run(&database, arena, &stop, .{});
-            try std.testing.expectEqual(@as(u64, 1), try storage.testing.queryU64(&database, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code='failed'", .{stop.binding.action_id}));
-            try std.testing.expectEqual(@as(u64, 0), try storage.testing.queryU64(&database, "SELECT count(*) FROM action_stop WHERE target_action_id=?1", .{target}));
-            try std.testing.expect((try database.actionSupersededByStop(effect)) == null);
-        }
-    }.check);
 }
 
 test "stop_action cancellation races do not fence the Store" {
@@ -248,78 +120,194 @@ test "stop_action cancellation races do not fence the Store" {
     }.check);
 }
 
-test "stop_action returns a verified typed Resolution reference without fencing" {
-    try storage.testing.forEachEngine(struct {
-        fn check(case: *storage.testing.Case) !void {
-            const png = @embedFile("codecs/fixtures/image-input/pixel.png");
-            for ([_]bool{ false, true }) |reopen| {
+pub const testing = if (@import("builtin").is_test) struct {
+    const RunCoreAction = fn (*storage.Store, []const u8) anyerror!storage.CoreActionInput;
+
+    pub fn checkOwnedActions(comptime runCoreAction: RunCoreAction) !void {
+        try storage.testing.forEachEngine(struct {
+            fn check(case: *storage.testing.Case) !void {
+                for ([_]enum { running, restart, ended, waiting }{ .running, .restart, .ended, .waiting }) |mode| {
+                    var tmp = std.testing.tmpDir(.{});
+                    defer tmp.cleanup();
+                    var database: storage.Store = undefined;
+                    try storage.testing.testingStore(case, &database, &tmp, std.testing.io);
+                    defer database.close() catch unreachable;
+                    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+                    defer arena_state.deinit();
+                    const arena = arena_state.allocator();
+                    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
+                    const workspace = try storage.testingCanonicalCwd(std.testing.io, &workspace_buffer);
+                    var configure = try storage.testingCompleteConfiguration("stop-test", "", workspace, "model-a");
+                    configure.configuration.tools = try .of(&.{ "bash", "stop_action" });
+                    configure.configuration.permission_mode.state = .value;
+                    try configure.configuration.permission_mode.value.set(if (mode == .waiting) "ask" else "bypass");
+                    const session = (try database.configure(&configure, .{})).accepted.session;
+                    try storage.testingSubmitMessage(&database, &tmp, "stop-task", "stop-task", session.slice(), "run");
+                    const first = (try database.admitNextModelAttempt(.{})).?.permit.binding;
+                    try queueCallsForTesting(&database, &tmp, arena, first, "target", "bash", &.{"{\"cmd\":\"true\",\"description\":\"Held\"}"});
+                    const target = try storage.testing.queryU64(&database, "SELECT action_id FROM action_operation WHERE parent_operation_id=?1", .{first.operation_id});
+                    var background: @import("command_input.zig").ActionBackgroundCommand = .{ .session = session, .action_id = target };
+                    try background.key.set("stop-background");
+                    try std.testing.expect(database.backgroundAction(.{ .command = &background }, .{}) == .accepted);
+                    const effect = if (mode != .waiting) (try database.admitNextActionAttempt(.fromFree(2, true), 30_000, .{})).?.permit.binding else null;
+                    if (mode == .ended) _ = try database.settleActionAttempt(effect.?, .succeeded, "finished before stop", .{});
+                    const second = (try database.admitNextModelAttempt(.{})).?.permit.binding;
+                    const args = try std.fmt.allocPrint(arena, "{{\"action\":\"{d}\"}}", .{target});
+                    try queueCallsForTesting(&database, &tmp, arena, second, "stop", "stop_action", &.{args});
+                    const stop = try runCoreAction(&database, session.slice());
+                    try std.testing.expect(stop.tool == .stop_action);
+                    if (mode == .running) {
+                        try std.testing.expect((try database.actionSupersededByStop(effect.?)) != null);
+                        _ = try database.settleActionAttempt(effect.?, .succeeded, "late result", .{});
+                    } else if (mode == .restart) {
+                        try database.close();
+                        try storage.testing.testingStore(case, &database, &tmp, std.testing.io);
+                        try storage.testing.recoverOnRestart(&database);
+                    }
+                    if (mode != .ended) {
+                        const resumed = try runCoreAction(&database, session.slice());
+                        try std.testing.expectEqual(stop.binding.action_id, resumed.binding.action_id);
+                    }
+                    const code = if (mode == .ended) "succeeded" else "cancelled";
+                    const result = try arena.create(action_read.Read);
+                    try database.readAction(&.{ .session = session, .action_id = stop.binding.action_id }, result);
+                    try std.testing.expect(result.status == .resolved);
+                    const reply = (try std.json.parseFromSliceLeaky(std.json.Value, arena, result.status.resolved.window.text.slice(), .{})).object;
+                    try std.testing.expectEqualStrings(session.slice(), reply.get("session").?.string);
+                    try std.testing.expectEqualStrings(try std.fmt.allocPrint(arena, "{d}", .{target}), reply.get("action").?.string);
+                    try std.testing.expectEqualStrings("resolved", reply.get("state").?.string);
+                    const final = reply.get("final").?.object;
+                    try std.testing.expectEqualStrings(code, final.get("code").?.string);
+                    const expected = try arena.create(action_read.Read);
+                    try database.readAction(&.{ .session = session, .action_id = target }, expected);
+                    try std.testing.expect(expected.status == .resolved);
+                    const text = final.get("window").?.object.get("text").?.string;
+                    try std.testing.expectEqualStrings(expected.status.resolved.window.text.slice(), text);
+                    if (mode == .ended) try std.testing.expectEqualStrings("finished before stop", text);
+                    try std.testing.expectEqualStrings(try render(arena, expected), result.status.resolved.window.text.slice());
+                    try std.testing.expectEqual(@as(u64, 1), try storage.testing.queryU64(&database, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code=?2", .{ target, code }));
+                    if (mode != .ended) try std.testing.expectEqual(@as(u64, 0), try storage.testing.queryU64(&database, "SELECT count(*) FROM admission WHERE source_action_id=?1", .{target}));
+                    try std.testing.expectEqual(@as(u64, 1), try storage.testing.queryU64(&database, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code='succeeded'", .{stop.binding.action_id}));
+                }
+            }
+        }.check);
+    }
+
+    pub fn checkForeignAction(comptime runCoreAction: RunCoreAction) !void {
+        try storage.testing.forEachEngine(struct {
+            fn check(case: *storage.testing.Case) !void {
                 var tmp = std.testing.tmpDir(.{});
                 defer tmp.cleanup();
                 var database: storage.Store = undefined;
                 try storage.testing.testingStore(case, &database, &tmp, std.testing.io);
-                var opened = true;
-                defer if (opened) database.close() catch unreachable;
+                defer database.close() catch unreachable;
                 var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
                 defer arena_state.deinit();
                 const arena = arena_state.allocator();
                 var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-                var configure = try storage.testingCompleteConfiguration("typed-control", "", try storage.testingCanonicalCwd(std.testing.io, &workspace_buffer), "model-a");
-                configure.configuration.tools = try .of(&.{ "read_image", "stop_action" });
-                const session = (try database.configure(&configure, .{})).accepted.session;
-                try storage.testingSubmitMessage(&database, &tmp, "typed-task", "typed-task", session.slice(), "inspect");
+                const workspace = try storage.testingCanonicalCwd(std.testing.io, &workspace_buffer);
+                var configure = try storage.testingCompleteConfiguration("stop-owner", "", workspace, "model-a");
+                configure.configuration.tools = try .of(&.{ "bash", "stop_action" });
+                configure.configuration.permission_mode.state = .value;
+                try configure.configuration.permission_mode.value.set("bypass");
+                const owner = (try database.configure(&configure, .{})).accepted.session;
+                try storage.testingSubmitMessage(&database, &tmp, "owner-input", "owner-input", owner.slice(), "run");
                 const first = (try database.admitNextModelAttempt(.{})).?.permit.binding;
-                try queueCallsForTesting(&database, &tmp, arena, first, "typed-target", "read_image", &.{"{\"path\":\"image.png\"}"});
-                const selected = (try database.nextAction(.read_image, .fromFree(1, false))).?;
-                const effect = (try database.admitActionAttempt(selected, 1234, .{})).?.permit.binding;
-                try storage.testing.settleTestActionParts(&database, &tmp, effect, &.{
-                    .{ .bytes = png, .kind = .{ .image = .{} } },
-                });
-                const content_id = try storage.testing.queryU64(&database, "SELECT resolution_content_id FROM action_operation WHERE action_id=?1", .{selected.action_id});
-                if (reopen) {
-                    try database.close();
-                    opened = false;
-                    try storage.testing.testingStore(case, &database, &tmp, std.testing.io);
-                    opened = true;
-                }
-                const request: action_read.Request = .{ .session = session, .action_id = selected.action_id };
-                const original_position = try storage.testing.queryU64(&database, "SELECT acceptance_position FROM action_operation WHERE action_id=?1", .{selected.action_id});
-                const original_length = try storage.testing.queryU64(&database, "SELECT byte_length FROM content WHERE content_id=?1", .{content_id});
-                const next = (try database.admitNextModelAttempt(.{})).?.permit.binding;
-                const args = try std.fmt.allocPrint(arena, "{{\"action\":\"{d}\"}}", .{selected.action_id});
-                try queueCallsForTesting(&database, &tmp, arena, next, "typed-reader", "stop_action", &.{args});
-                const input = (try database.nextCoreWork(.fromFree(1, false))).?.action;
-                try run(&database, arena, &input, .{});
-                try std.testing.expect(!database.isFenced());
-                var result: action_read.Read = undefined;
-                try database.readAction(&.{ .session = session, .action_id = input.binding.action_id }, &result);
+                try queueCallsForTesting(&database, &tmp, arena, first, "target", "bash", &.{"{\"cmd\":\"true\",\"description\":\"Held\"}"});
+                const target = try storage.testing.queryU64(&database, "SELECT action_id FROM action_operation WHERE parent_operation_id=?1", .{first.operation_id});
+                const effect = (try database.admitNextActionAttempt(.fromFree(2, true), 30_000, .{})).?.permit.binding;
+                try configure.key.set("stop-foreign");
+                const foreign = (try database.configure(&configure, .{})).accepted.session;
+                try storage.testingSubmitMessage(&database, &tmp, "foreign-input", "foreign-input", foreign.slice(), "stop");
+                const second = (try database.admitModelAttempt(.message, .{})).?.permit.binding;
+                const args = try std.fmt.allocPrint(arena, "{{\"action\":\"{d}\"}}", .{target});
+                try queueCallsForTesting(&database, &tmp, arena, second, "foreign", "stop_action", &.{args});
+                const stop = try runCoreAction(&database, foreign.slice());
+                try std.testing.expect(stop.tool == .stop_action);
+                const result = try arena.create(action_read.Read);
+                try database.readAction(&.{ .session = foreign, .action_id = stop.binding.action_id }, result);
                 try std.testing.expect(result.status == .resolved);
-                const text = result.status.resolved.window.text.slice();
-                var retained: action_read.Read = undefined;
-                try database.readAction(&request, &retained);
-                try std.testing.expect(retained.status == .resolved_without_window);
-                const resolution = retained.status.resolved_without_window;
-                try std.testing.expectEqualStrings("succeeded", resolution.code.slice());
-                try std.testing.expectEqual(original_position, resolution.position);
-                try std.testing.expectEqual(original_length, resolution.content.value.parts.identity.length);
-                try std.testing.expectEqualStrings("succeeded", result.status.resolved.resolution.code.slice());
-                const json = try std.json.parseFromSlice(std.json.Value, arena, text, .{});
-                defer json.deinit();
-                const final = json.value.object.get("final").?.object;
-                try std.testing.expectEqualStrings("resolved", json.value.object.get("state").?.string);
-                try std.testing.expect(final.get("window").? == .null);
-                try std.testing.expectEqualStrings("parts", final.get("content").?.object.get("type").?.string);
-                try std.testing.expectEqualStrings("succeeded", final.get("code").?.string);
-                try std.testing.expectEqualStrings(try std.fmt.allocPrint(arena, "{d}", .{resolution.position}), final.get("position").?.string);
-                try std.testing.expectEqualStrings(try std.fmt.allocPrint(arena, "{d}", .{resolution.content.value.parts.identity.length}), final.get("content").?.object.get("bytes").?.string);
-                try std.testing.expectEqualStrings(&std.fmt.bytesToHex(resolution.content.value.parts.identity.digest, .lower), final.get("content").?.object.get("sha256").?.string);
-                try std.testing.expectEqualStrings(try std.fmt.allocPrint(arena, "{d}", .{selected.action_id}), final.get("content").?.object.get("owner").?.object.get("action").?.string);
-                try std.testing.expectEqual(content_id, try storage.testing.queryU64(&database, "SELECT resolution_content_id FROM action_operation WHERE action_id=?1", .{selected.action_id}));
-                try std.testing.expectEqual(@as(u64, 0), try storage.testing.queryU64(&database, "SELECT count(*) FROM action_stop WHERE target_action_id=?1", .{selected.action_id}));
-                try std.testing.expect(!database.isFenced());
+                try std.testing.expectEqualStrings("Rui could not stop the Action: action names no Action in your own Session.", result.status.resolved.window.text.slice());
+                try std.testing.expectEqual(@as(u64, 1), try storage.testing.queryU64(&database, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code='failed'", .{stop.binding.action_id}));
+                try std.testing.expectEqual(@as(u64, 0), try storage.testing.queryU64(&database, "SELECT count(*) FROM action_stop WHERE target_action_id=?1", .{target}));
+                try std.testing.expect((try database.actionSupersededByStop(effect)) == null);
             }
-        }
-    }.check);
-}
+        }.check);
+    }
+
+    pub fn checkTypedResolution(comptime runCoreAction: RunCoreAction) !void {
+        try storage.testing.forEachEngine(struct {
+            fn check(case: *storage.testing.Case) !void {
+                const png = @embedFile("codecs/fixtures/image-input/pixel.png");
+                for ([_]bool{ false, true }) |reopen| {
+                    var tmp = std.testing.tmpDir(.{});
+                    defer tmp.cleanup();
+                    var database: storage.Store = undefined;
+                    try storage.testing.testingStore(case, &database, &tmp, std.testing.io);
+                    var opened = true;
+                    defer if (opened) database.close() catch unreachable;
+                    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+                    defer arena_state.deinit();
+                    const arena = arena_state.allocator();
+                    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
+                    var configure = try storage.testingCompleteConfiguration("typed-control", "", try storage.testingCanonicalCwd(std.testing.io, &workspace_buffer), "model-a");
+                    configure.configuration.tools = try .of(&.{ "read_image", "stop_action" });
+                    const session = (try database.configure(&configure, .{})).accepted.session;
+                    try storage.testingSubmitMessage(&database, &tmp, "typed-task", "typed-task", session.slice(), "inspect");
+                    const first = (try database.admitNextModelAttempt(.{})).?.permit.binding;
+                    try queueCallsForTesting(&database, &tmp, arena, first, "typed-target", "read_image", &.{"{\"path\":\"image.png\"}"});
+                    const selected = (try database.nextAction(.read_image, .fromFree(1, false))).?;
+                    const effect = (try database.admitActionAttempt(selected, 1234, .{})).?.permit.binding;
+                    try storage.testing.settleTestActionParts(&database, &tmp, effect, &.{
+                        .{ .bytes = png, .kind = .{ .image = .{} } },
+                    });
+                    const content_id = try storage.testing.queryU64(&database, "SELECT resolution_content_id FROM action_operation WHERE action_id=?1", .{selected.action_id});
+                    if (reopen) {
+                        try database.close();
+                        opened = false;
+                        try storage.testing.testingStore(case, &database, &tmp, std.testing.io);
+                        opened = true;
+                    }
+                    const request: action_read.Request = .{ .session = session, .action_id = selected.action_id };
+                    const original_position = try storage.testing.queryU64(&database, "SELECT acceptance_position FROM action_operation WHERE action_id=?1", .{selected.action_id});
+                    const original_content = try storage.testingContentReference(&database, content_id);
+                    const next = (try database.admitNextModelAttempt(.{})).?.permit.binding;
+                    const args = try std.fmt.allocPrint(arena, "{{\"action\":\"{d}\"}}", .{selected.action_id});
+                    try queueCallsForTesting(&database, &tmp, arena, next, "typed-reader", "stop_action", &.{args});
+                    const input = try runCoreAction(&database, session.slice());
+                    try std.testing.expect(input.tool == .stop_action);
+                    try std.testing.expect(!database.isFenced());
+                    var result: action_read.Read = undefined;
+                    try database.readAction(&.{ .session = session, .action_id = input.binding.action_id }, &result);
+                    try std.testing.expect(result.status == .resolved);
+                    const text = result.status.resolved.window.text.slice();
+                    var retained: action_read.Read = undefined;
+                    try database.readAction(&request, &retained);
+                    try std.testing.expect(retained.status == .resolved_without_window);
+                    const resolution = retained.status.resolved_without_window;
+                    try std.testing.expectEqualStrings("succeeded", resolution.code.slice());
+                    try std.testing.expectEqual(original_position, resolution.position);
+                    try std.testing.expectEqualDeep(original_content, resolution.content.value.parts.identity);
+                    try std.testing.expectEqualStrings("succeeded", result.status.resolved.resolution.code.slice());
+                    const json = try std.json.parseFromSlice(std.json.Value, arena, text, .{});
+                    defer json.deinit();
+                    const final = json.value.object.get("final").?.object;
+                    try std.testing.expectEqualStrings("resolved", json.value.object.get("state").?.string);
+                    try std.testing.expect(final.get("window").? == .null);
+                    try std.testing.expectEqualStrings("parts", final.get("content").?.object.get("type").?.string);
+                    try std.testing.expectEqualStrings("succeeded", final.get("code").?.string);
+                    try std.testing.expectEqualStrings(try std.fmt.allocPrint(arena, "{d}", .{resolution.position}), final.get("position").?.string);
+                    try std.testing.expectEqualStrings(try std.fmt.allocPrint(arena, "{d}", .{resolution.content.value.parts.identity.length}), final.get("content").?.object.get("bytes").?.string);
+                    try std.testing.expectEqualStrings(&std.fmt.bytesToHex(resolution.content.value.parts.identity.digest, .lower), final.get("content").?.object.get("sha256").?.string);
+                    try std.testing.expectEqualStrings(try std.fmt.allocPrint(arena, "{d}", .{selected.action_id}), final.get("content").?.object.get("owner").?.object.get("action").?.string);
+                    try std.testing.expectEqual(content_id, try storage.testing.queryU64(&database, "SELECT resolution_content_id FROM action_operation WHERE action_id=?1", .{selected.action_id}));
+                    try std.testing.expectEqual(@as(u64, 0), try storage.testing.queryU64(&database, "SELECT count(*) FROM action_stop WHERE target_action_id=?1", .{selected.action_id}));
+                    try std.testing.expect(!database.isFenced());
+                }
+            }
+        }.check);
+    }
+} else struct {};
 
 test "client stop replays an existing compound Resolution after reopen" {
     try storage.testing.forEachEngine(struct {

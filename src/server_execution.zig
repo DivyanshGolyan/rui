@@ -9451,6 +9451,18 @@ test "search_sessions delivers the Store capability as a successful Action" {
     try search_sessions.testing.checkDelivery(testing_parts.runCoreAction);
 }
 
+test "stop_action settles owned Actions once and suppresses background input" {
+    try stop_tool.testing.checkOwnedActions(testing_parts.runCoreAction);
+}
+
+test "stop_action refuses another Session's Action" {
+    try stop_tool.testing.checkForeignAction(testing_parts.runCoreAction);
+}
+
+test "stop_action returns a verified typed Resolution reference without fencing" {
+    try stop_tool.testing.checkTypedResolution(testing_parts.runCoreAction);
+}
+
 fn runCoreCall(run: *Run) !void {
     _ = try runCoreCallFor(run, null);
 }
