@@ -9500,6 +9500,30 @@ const LaunchHost = struct {
     }
 };
 
+test "read_transcript core runner reads other Session outlines before full windows unknown id and self" {
+    try read_transcript.testing.checkWindows(testing_parts.runCoreAction);
+}
+
+test "read_transcript of a damaged Session fails that call only and leaves the Host running" {
+    try read_transcript.testing.checkDamage(testing_parts.runCoreAction);
+}
+
+test "EXR-66 read_transcript renders parts entries" {
+    try read_transcript.testing.checkParts(testing_parts.runCoreAction);
+}
+
+test "read_transcript opens public calls and no-content rows and identifies nonzero result ordinals" {
+    try read_transcript.testing.checkPublicCalls(testing_parts.runCoreAction);
+}
+
+test "searchActivity finds start_agent call names and stored JSON arguments not call IDs" {
+    try read_transcript.testing.checkSearch(testing_parts.runCoreAction);
+}
+
+test "read_transcript diagnostic reads only the addressed failure in the caller's Store page" {
+    try read_transcript.testing.checkDiagnostic(testing_parts.runCoreAction);
+}
+
 test "find_tools loads saved name and description matches once in one revision and settles newly loaded tools" {
     try @import("find_tools_tests.zig").checkNewlyLoadedTool(testing_parts.runCoreAction);
 }
