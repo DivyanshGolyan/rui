@@ -7744,7 +7744,7 @@
           ]
         },
         {
-          "wait": "Model not served"
+          "wait": "\u00d7 The requested model was unavailable."
         },
         {
           "keys": [
@@ -7786,22 +7786,22 @@
           "wait": "refused"
         }
       ],
+      "expect_regex": [
+        "\u00d7 The requested model was unavailable\\. HTTP\\s+404\\."
+      ],
       "expect": [
-        "Model not served",
         "refused",
         "gpt-6.1-sol"
       ],
       "expect_viewport": {
         "140x40": {
           "expect": [
-            "Model not served",
             "refused earlier",
             "gpt-6.1-sol"
           ]
         },
         "46x30": {
           "expect": [
-            "Model not served",
             "refused",
             "gpt-6.1-sol"
           ]
@@ -7836,7 +7836,7 @@
           ]
         },
         {
-          "wait": "Model not served"
+          "wait": "\u00d7 The requested model was unavailable."
         },
         {
           "text": "/model"
@@ -7850,22 +7850,22 @@
           "wait": "refused"
         }
       ],
+      "expect_regex": [
+        "\u00d7 The requested model was unavailable\\. HTTP\\s+404\\."
+      ],
       "expect": [
-        "Model not served",
         "refused",
         "gpt-6.1-sol"
       ],
       "expect_viewport": {
         "140x40": {
           "expect": [
-            "Model not served",
             "refused earlier",
             "gpt-6.1-sol"
           ]
         },
         "46x30": {
           "expect": [
-            "Model not served",
             "refused",
             "gpt-6.1-sol"
           ]
