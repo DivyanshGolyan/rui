@@ -21,19 +21,19 @@ def ready_call(payload):
 
 
 def refusal(call, api, judge=None):
+    from pr_overlap import file_paths, pr_files
     from pr_shape import ready_refusal
     judge = judge or ready_refusal
-    from conflict_alert import pages
     number, head, body, base = call
     if number:
         pr = api("GET", f"repos/{REPO}/pulls/{number}")
-        files = list(pages(api, f"repos/{REPO}/pulls/{number}/files?"))
+        _, paths = pr_files(api, REPO, number)
         body = pr["body"] or "" if body is None else body
         base = pr["base"]["ref"]
     else:
-        files = api("GET", f"repos/{REPO}/compare/{base}...{head}")["files"]
+        paths = file_paths(api("GET", f"repos/{REPO}/compare/{base}...{head}")["files"])
         body = body or ""
-    reason = judge([row["filename"] for row in files], body, base=f"origin/{base}", repo=REPO, number=number)
+    reason = judge(paths, body, base=f"origin/{base}", repo=REPO, number=number)
     return f"Refused: this PR would fail admission on its body. {reason}" if reason else None
 
 

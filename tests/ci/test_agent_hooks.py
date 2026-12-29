@@ -131,13 +131,14 @@ class ReadyPrShapeTest(unittest.TestCase):
 
     def test_the_judged_diff_is_against_the_prs_own_base(self):
         seen = []
-        judge = lambda paths, body, **kw: seen.append((paths, kw["base"])) or None
+        files = [{"filename": "docs/a.md", "previous_filename": "docs/b.md"}]
+        judge = lambda paths, body, **kw: seen.append((set(paths), kw["base"])) or None
         api = lambda method, path: (
             {"body": "b", "base": {"ref": "parent"}} if path.endswith("/pulls/9")
-            else {"files": [{"filename": "docs/a.md"}]} if "/compare/" in path else [{"filename": "docs/a.md"}])
+            else {"files": files} if "/compare/" in path else files)
         self.hook.refusal((9, None, None, None), api, judge)
         self.hook.refusal((None, "head", "b", "parent"), api, judge)
-        self.assertEqual(seen, [(["docs/a.md"], "origin/parent")] * 2)
+        self.assertEqual(seen, [({"docs/a.md", "docs/b.md"}, "origin/parent")] * 2)
 
     def test_a_refused_call_exits_2_with_the_reason_on_stderr(self):
         payload = {"tool_name": "mcp__github__create_pull_request",
@@ -148,6 +149,19 @@ class ReadyPrShapeTest(unittest.TestCase):
             self.assertEqual(self.hook.main(io.StringIO(json.dumps(payload)), api), 2)
         self.assertIn("would fail admission", stderr.getvalue())
         self.assertIn("nonempty fenced sketch", stderr.getvalue())
+
+    def test_moving_a_file_out_of_src_still_requires_a_sketch_on_create_and_update(self):
+        body = "No issue: Move the helper into tests."
+        files = [{"filename": "tests/helper.zig", "previous_filename": "src/helper.zig"}]
+
+        def api(method, path):
+            if path.endswith("/pulls/9"):
+                return {"body": body, "base": {"ref": "main"}}
+            return {"files": files} if "/compare/" in path else files
+
+        for call in ((None, "head", body, "main"), (9, None, None, None)):
+            with self.subTest(call=call):
+                self.assertIn("nonempty fenced sketch", self.hook.refusal(call, api) or "")
 
     def test_an_unreadable_pr_does_not_block(self):
         payload = {"tool_name": "mcp__github__update_pull_request", "tool_input": {**self.rui, "pullNumber": 9, "draft": False}}
