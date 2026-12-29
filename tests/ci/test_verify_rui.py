@@ -3493,16 +3493,17 @@ while True:
     def test_delayed_stop_ending_with_stale_stopping_fails_saved_captures(self):
         state = next(state for state in self.helper["load_scenario"](SCRIPT.with_name("frames.json"))["states"]
                      if state["name"] == "stop")
-        stale = "▪ Stopped\n   Stopped\n   Stopping…\n"
+        settled = f"│ ▪ {state['open']} │\n▪ Stopped"
+        stale = settled + "\n   Stopping…\n"
         run = types.SimpleNamespace(meta={"sha": "a" * 40}, store="/unused/store", sid=lambda _label: "session",
                                     rui_cmd=lambda *_args, **_kw: types.SimpleNamespace(returncode=0))
         terminal = types.SimpleNamespace(frame=committed(stale))
         ready = self.helper["frame_ready"]
         def wait(predicate, *_args, **_kwargs):
             self.assertFalse(predicate(types.SimpleNamespace(completed=stale)))
-            self.assertTrue(predicate(types.SimpleNamespace(completed="▪ Stopped\n   Stopped")))
+            self.assertTrue(predicate(types.SimpleNamespace(completed=settled)))
         terminal.wait = wait
-        ready(terminal, {**state, "first_frame": False, "expect_next": {}})
+        ready(terminal, {**state, "first_frame": False})
         with tempfile.TemporaryDirectory() as temp:
             out = Path(temp)
             for size in state["sizes"]:
@@ -3516,11 +3517,14 @@ while True:
         state = next(state for state in self.helper["load_scenario"](SCRIPT.with_name("frames.json"))["states"]
                      if state["name"] == "stop")
         failure = self.helper["frame_row_failure"]
-        wrong = "▪ Stop the slow job  now\n   Old completed answer\n▪ Another Session\n   Stopped\n▪ Stopped"
-        terminal = self.committed_terminal(wrong, state["sizes"][0])
+        row = f"│ ▪ {state['open']} │"
+        settled = f"{row}\n│ ▪ Another Session │\n▪ Stopped"
+        terminal = self.committed_terminal(settled.replace("▪", "◝", 1), state["sizes"][0])
         observed = self.helper["frame_ready"](terminal, state)
         self.assertIsNotNone(failure(state, observed.frame.text))
-        self.assertIsNone(failure(state, wrong.replace("Old completed answer", "Stopped")))
+        self.assertIsNone(failure(state, settled))
+        answer = self.helper["fixture_answer"](state["cast"][0]["messages"][0], 1, "realistic")
+        self.assertIsNotNone(failure(state, settled.replace(row, f"{row}\n│   {answer[:30]}… │")))
 
     def test_chat_frames_require_loaded_sidebar_rows_and_a_footer_on_the_last_row(self):
         states = {state["name"]: state for state in self.helper["load_scenario"](SCRIPT.with_name("frames.json"))["states"]}
