@@ -10480,6 +10480,24 @@ test "a prospective composer resumes after its Overview rereads the listing on u
     }
 }
 
+test "Overview terminal blur commits the open chat's paste before the end marker" {
+    const fixture = try EmptySessionOwner.create();
+    defer fixture.destroy();
+    _ = try fixture.resumeHistoricalEmpty();
+    const root = fixture.rig.overview.root.widget();
+    const chat = fixture.frontend();
+    var ctx = fixture.rig.context();
+    defer ctx.cmds.deinit(std.testing.allocator);
+
+    try app_events.send(&ctx, "abc\x1b[D\x1b[D\x1b[200~e\u{301}", root, chat.widget());
+    try std.testing.expectEqualStrings("abc", chat.input.composition().bytes);
+    try app_events.send(&ctx, "\x1b[O", root, chat.widget());
+    try std.testing.expectEqualStrings("ae\u{301}bc", chat.input.composition().bytes);
+    try std.testing.expect(fixture.rig.overview.root.input.inPaste());
+    try app_events.send(&ctx, "\x1b[I\x1b[201~\x1f!", root, chat.widget());
+    try std.testing.expectEqualStrings("a!bc", chat.input.composition().bytes);
+}
+
 test "upgrade handoff settles a pending paste into a new or existing draft" {
     for ([_]bool{ false, true }) |existing| {
         const fixture = try EmptySessionOwner.create();
