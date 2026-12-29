@@ -24,7 +24,7 @@ import unicodedata
 
 import host_process
 from host_process import assert_caller_error, canonical_fixture_root, dispose_all, preserve_failure_metadata, retain_failure_state, screen_fixture_root, stop_process
-from product_defaults import CATALOG, DEFAULTS, compaction_trigger, text_only_model
+from product_defaults import CATALOG, DEFAULTS, compaction_trigger, start_effort, text_only_model
 
 
 TIMED_ROW = re.compile(r"^(.*?) +(\d\d:\d\d)$")
@@ -763,6 +763,32 @@ def persistent_copy_case():
             shutil.rmtree(state)
         else:
             retain_failure_state("copy failure state", state)
+
+
+def check_overview_launch(home, store, workspace):
+    records = home / ".config/rui/requests"
+    before_records = set(records.glob("*.json"))
+    sessions_before = run(home, "session", "list", "--store", store, "--all")
+    with terminal_process([str(fixture.RUI)], cwd=workspace,
+            env={**os.environ, "HOME": str(home)}) as (caller, master):
+        welcome = overview_frame(master, overview_title)
+        assert "Attached to the ready Host" not in welcome and "Diagnostics:" not in welcome, welcome
+        assert all(noise not in welcome for noise in ("request:", "New Session intent:", "Workspace:", "Provider:", "Permission:")), welcome
+        assert overview_store(leave_overview(master)) == str(store.resolve())
+        assert caller.wait(timeout=5) == 0
+    assert set(records.glob("*.json")) == before_records, "the overview captured a request"
+    sessions_after = run(home, "session", "list", "--store", store, "--all")
+    assert sessions_after == sessions_before, (sessions_before, sessions_after)
+
+
+def start_sign_in_host(store, url):
+    credential = store.parent / f"{store.name}-host-codex.json"
+    codex_fixture.credentials(credential)
+    host, _ = host_process.start_ready_process(
+        [fixture.RUI, "host", "serve", "--store", store, "--set", "providers={}",
+         "--set", f"providers.codex.endpoint={url}", "--set", f"providers.codex.credentialFile={credential}"],
+        required_fields=host_process.READY_TRANSPORT)
+    return host
 
 
 def provider_prompt(master):
@@ -1566,6 +1592,19 @@ def main(selected="all"):
         assert no_home.returncode == 6 and "[home_unavailable]" in no_home.stderr, no_home
         alias = state / "store-alias"
         alias.symlink_to(store, target_is_directory=True)
+        route_home = state / "route-home"
+        route_home.mkdir()
+        defaults(route_home, "--notifications", "on")
+        key = route_home / ".config/rui/openai.key"
+        key.write_text(codex_fixture.OPENAI_KEY)
+        key.chmod(0o600)
+        assert defaults(route_home)["next_session"]["connection"] == "openai"
+        model_only = defaults(route_home, "--store", alias, "--model", "gpt-6-luna")
+        assert model_only["connection"] == defaults(route_home)["connection"] == "codex", model_only
+        unserved = defaults(route_home, "--connection", "openai", "--model", "gpt-5.5")
+        assert unserved["connection"] == "openai" and unserved["next_session"] == {"status": "choose_provider"}, unserved
+        defaults(route_home, "--model", "gpt-6-luna", success=False)
+        assert defaults(route_home)["model"] == "gpt-5.5"
         defaults(preferences_home, "--store", alias,
             "--connection", "codex", "--model", "gpt-6-luna")
         saved = preferences_home / ".config/rui/preferences"
@@ -1591,7 +1630,8 @@ def main(selected="all"):
         missing_setup = defaults(preferences_home)
         assert (missing_setup["store"], missing_setup["store_source"]) == (str(store.resolve()), "saved"), missing_setup
         assert missing_setup["local_credentials"]["codex"] == "missing" and missing_setup["next_session"] == {
-            "status": "selected", "connection": "codex", "model": "gpt-6-luna", "local_credential": "missing"}, missing_setup
+            "status": "selected", "connection": "codex", "model": "gpt-6-luna",
+            "reasoning_effort": start_effort("gpt-6-luna"), "local_credential": "missing"}, missing_setup
         assert missing_setup["host"]["status"] == "ready", missing_setup
         assert host_process.capability_routes(missing_setup["host"]["capabilities"])["codex"] != "chatgpt_device", missing_setup
         linked_home = state / "linked-home"
@@ -1691,8 +1731,17 @@ def main(selected="all"):
         assert saved_fields(saved, "connection", "model") == ("retired", "old-model")
         defaults(preferences_home, "--store", store)
         assert saved_fields(saved, "connection", "model") == ("retired", "old-model")
-        defaults(preferences_home, "--connection", "codex")
+        unpinned = defaults(preferences_home, "--connection", "codex")
         assert saved_fields(saved, "connection", "model") == ("codex", "")
+        assert unpinned["next_session"] == {
+            "status": "choose_model", "connection": "codex", "local_credential": "configured"}, unpinned
+        for command in ("start", "configure"):
+            record = state / f"{command}-without-model.json"
+            refused = invoke(preferences_home, "session", command, "--key", command, "--record", record,
+                             input="hello" if command == "start" else None, expect=2)
+            assert not refused.stdout and not record.exists(), refused
+            assert "[connection_model_required]" in refused.stderr, refused
+            assert "--model MODEL" in refused.stderr and "rui defaults configure" in refused.stderr, refused
         saved.write_text(f"version=1\nstore={store.resolve()}\nprovider=retired\nmodel=old-model\n")
         defaults(preferences_home, "--connection", "codex", "--model", "gpt-6-luna")
         saved.write_text(f"version=1\nstore={store.resolve()}\nprovider=codex\nmodel=old-model\n")
@@ -1703,7 +1752,8 @@ def main(selected="all"):
         saved.rename(saved.parent / "preferences.backup")
         sole = defaults(preferences_home)
         assert sole["connection"] is None and sole["next_session"] == {
-            "status": "selected", "connection": "codex", "model": "gpt-6.1-sol", "local_credential": "configured"}, sole
+            "status": "selected", "connection": "codex", "model": "gpt-6.1-sol",
+            "reasoning_effort": start_effort("gpt-6.1-sol"), "local_credential": "configured"}, sole
         (saved.parent / "preferences.backup").rename(saved)
         credential.unlink()
         saved.chmod(0o644)
@@ -1760,6 +1810,10 @@ def main(selected="all"):
         assert not (no_tty_home / ".config").exists(), "non-TTY invocation created preferences or a request"
         assert not (no_tty_home / ".local/share/rui/store").exists(), "non-TTY invocation changed the Store"
         before_missing = set(json.loads(run(preferences_home, "request", "list")))
+        assert not credential.exists()
+        check_overview_launch(preferences_home, store, workspace)
+        fixture.stop_host(host)
+        host = start_sign_in_host(store, url)
         master, slave = open_pty()
         try:
             deferred = spawn([str(fixture.RUI)], cwd=workspace,
@@ -1845,7 +1899,7 @@ def main(selected="all"):
             dispose_all(lambda: stop_process(expiring, timeout=5),
                         lambda: close_pty(master), lambda: close_pty(slave))
         longer_store = state / "another-longer-store-selector"
-        other_host = fixture.start_host(longer_store, url)
+        other_host = start_sign_in_host(longer_store, url)
         try:
             for index, (before, after) in enumerate(((store, longer_store), (longer_store, store))):
                 changing_home = state / f"changing-home-{index}"
@@ -1875,6 +1929,8 @@ def main(selected="all"):
                                 lambda: close_pty(master), lambda: close_pty(slave))
         finally:
             fixture.stop_host(other_host)
+        fixture.stop_host(host)
+        host = fixture.start_host(store, url)
         codex_fixture.credentials(credential)
         for index, (tools, code) in enumerate((("edit", "unknown_tool"), ("bash,edit", "unknown_tool"),
                                                ("edit,bash", "unknown_tool"), ("bash,bash", "internal_unexpected"),
@@ -1908,24 +1964,7 @@ def main(selected="all"):
                 assert mode == "bypass" or "without asking" not in status, status
                 terminal_step(master, "\x03", "Your chats keep working")
                 assert caller.wait(timeout=5) == 0
-        records = preferences_home / ".config/rui/requests"
-        before_records = set(records.glob("*.json"))
-        sessions_before = run(preferences_home, "session", "list", "--store", store, "--all")
-        master, slave = open_pty()
-        caller = spawn([str(fixture.RUI)], cwd=workspace,
-            env={**os.environ, "HOME": str(preferences_home)},
-            stdin=slave, stdout=slave, stderr=slave)
-        try:
-            welcome = overview_frame(master, overview_title)
-            assert "Attached to the ready Host" not in welcome and "Diagnostics:" not in welcome, welcome
-            assert all(noise not in welcome for noise in ("request:", "New Session intent:", "Workspace:", "Provider:", "Permission:")), welcome
-            leave_overview(master)
-            assert caller.wait(timeout=5) == 0
-            assert set(records.glob("*.json")) == before_records, "the overview captured a request"
-            assert (sessions_after := run(preferences_home, "session", "list", "--store", store, "--all")) == sessions_before, (sessions_before, sessions_after)
-        finally:
-            dispose_all(lambda: stop_process(caller, timeout=5),
-                        lambda: close_pty(master), lambda: close_pty(slave))
+        check_overview_launch(preferences_home, store, workspace)
         blocked_home = state / "blocked-capture-home"
         blocked_config = blocked_home / ".config/rui"
         blocked_config.mkdir(parents=True, mode=0o700)
@@ -2103,9 +2142,11 @@ def main(selected="all"):
             terminal_step(master, "/setup", "gpt-6-luna", composer=True)
             chat_info_frame(master)
             assert not credential.exists(), "local chat commands created credentials"
-            terminal_step(master, "/setup --model gpt-6-luna", "Saved defaults for future Sessions", composer=True)
-            saved_default(master, "/setup --model gpt-5.5", "Model: gpt-5.5")
             interactive_saved = preferences_home / ".config/rui/preferences"
+            for model in ("gpt-6-luna", "gpt-5.5"):
+                terminal_step(master, f"/setup --model {model}", "Saved defaults for future Sessions", composer=True)
+                assert saved_fields(interactive_saved, "connection", "model") == ("codex", model)
+            terminal_step(master, "/setup", "Model: gpt-5.5", composer=True)
             saved_default(master, "/setup --clear-model", "Model: not selected")
             assert saved_fields(interactive_saved, "connection", "model") == ("codex", "")
             cleared_preferences = interactive_saved.read_bytes()

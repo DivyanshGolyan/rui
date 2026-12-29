@@ -211,6 +211,7 @@ pub const SetupReport = struct {
 
 pub fn failure(err: anyerror) Failure {
     return switch (err) {
+        error.PreferenceStoreChanged => .{ .reason = "the default Store changed during setup" },
         error.PreferenceDirectorySyncFailed => .{ .saved = true, .reason = "durability unconfirmed; inspect HOME/.config/rui/preferences before another update" },
         error.UnsupportedPreferenceProvider => .{ .reason = "the provider must be " ++ provider_names },
         error.PreferenceProviderRequired => .{ .reason = "a model needs a provider: " ++ provider_names },
@@ -242,15 +243,9 @@ pub fn validateEdit(edit: Edit) !void {
     }
 }
 
-fn served(readiness: *const Readinesses, text: []const u8) bool {
-    const name = connection.Name.parse(text) orelse return false;
-    for (readiness.names()) |*one| if (one.eql(name)) return true;
-    return false;
-}
-
-pub fn apply(saved: Values, edit: Edit, store: ?[]const u8, readiness: *const Readinesses) !Values {
+pub fn apply(saved: Values, edit: Edit, store: ?[]const u8, providers: provider_selection.Facts) !Values {
     try validateEdit(edit);
-    if (edit.provider == .set and !served(readiness, edit.provider.set)) return error.UnsupportedPreferenceProvider;
+    if (edit.provider == .set and providers.lookup(connection.Name.parse(edit.provider.set).?) == null) return error.UnsupportedPreferenceProvider;
     var values = saved;
     if (edit.store == .set) {
         values.store.set(store.?) catch return error.InvalidPreferenceStore;
@@ -274,12 +269,17 @@ pub fn apply(saved: Values, edit: Edit, store: ?[]const u8, readiness: *const Re
         .keep => {},
         .clear => values.model = .{},
         .set => |model| {
-            const choice = provider_selection.resolve(model_capability.capabilities(readiness).slice(), null, model, if (values.provider.len != 0) values.provider.slice() else null, null) catch |err| switch (err) {
+            const choice = provider_selection.resolve(.{
+                .facts = providers,
+                .saved = .{ .provider = saved.provider.slice() },
+                .provider = if (edit.provider == .set) edit.provider.set else null,
+                .model = model,
+            }) catch |err| switch (err) {
                 error.UnsupportedSelectionProvider => return error.UnsupportedPreferenceProvider,
                 error.UnsupportedSelectionModel => return error.UnsupportedPreferenceModel,
             };
             if (choice == .chooser) return error.PreferenceProviderRequired;
-            values.provider.set(choice.selected.provider) catch unreachable;
+            values.provider.set(choice.selected.provider.slice()) catch unreachable;
             values.model.set(model) catch unreachable;
         },
     }
@@ -390,7 +390,7 @@ test "CLI-37 a document an earlier release wrote migrates to the current documen
 }
 
 test "CLI-23 an edit changes only what it names" {
-    const readiness: Readinesses = .initFill(.configured);
+    const ready: provider_selection.Facts = .init(.initFill(.configured), null);
     var saved: Values = .{};
     try saved.provider.set("codex");
     try saved.model.set("gpt-6-luna");
@@ -402,7 +402,7 @@ test "CLI-23 an edit changes only what it names" {
         .{ Edit{ .notifications = false }, "codex", "gpt-6-luna", false },
     };
     inline for (cases) |case| {
-        const actual = try apply(saved, case[0], null, &readiness);
+        const actual = try apply(saved, case[0], null, ready);
         try std.testing.expectEqualStrings(case[1], actual.provider.slice());
         try std.testing.expectEqualStrings(case[2], actual.model.slice());
         try std.testing.expectEqual(case[3], actual.notifications);
@@ -424,19 +424,19 @@ test "CLI-23 an edit changes only what it names" {
             try before.model.set("old-model");
         }
         for ([_]provider_selection.Readiness{ .configured, .renewal_due, .missing, .refresh_required, .credential_error }) |state| {
-            const states: Readinesses = .initFill(state);
+            const states: provider_selection.Facts = .init(.initFill(state), null);
             for (stores) |store| for (providers) |provider| for (models) |model| for (notifications) |notification| for (efforts) |effort| for (permissions) |permission| {
                 const edit: Edit = .{ .store = store, .provider = provider, .model = model, .notifications = notification, .reasoning_effort = effort, .permission_mode = permission };
                 const chosen = if (provider == .set) provider.set else original_provider;
                 if (model == .set and chosen.len == 0) {
-                    try std.testing.expectError(error.PreferenceProviderRequired, apply(before, edit, if (store == .set) "/new" else null, &states));
+                    try std.testing.expectError(error.PreferenceProviderRequired, apply(before, edit, if (store == .set) "/new" else null, states));
                     continue;
                 }
                 if (model == .set and std.mem.eql(u8, chosen, "retired")) {
-                    try std.testing.expectError(error.UnsupportedPreferenceProvider, apply(before, edit, if (store == .set) "/new" else null, &states));
+                    try std.testing.expectError(error.UnsupportedPreferenceProvider, apply(before, edit, if (store == .set) "/new" else null, states));
                     continue;
                 }
-                const result = try apply(before, edit, if (store == .set) "/new" else null, &states);
+                const result = try apply(before, edit, if (store == .set) "/new" else null, states);
                 try std.testing.expectEqualStrings(if (store == .set) "/new" else before.store.slice(), result.store.slice());
                 try std.testing.expectEqualStrings(chosen, result.provider.slice());
                 const kept_model = if (provider == .keep or std.mem.eql(u8, original_provider, chosen) or (std.mem.eql(u8, original_provider, "codex") and std.mem.eql(u8, chosen, "chatgpt"))) before.model.slice() else "";
@@ -459,8 +459,8 @@ test "CLI-23 an edit changes only what it names" {
             };
         }
     }
-    try std.testing.expectError(error.InvalidPreferenceModel, apply(saved, .{ .model = .{ .set = "two words" } }, null, &readiness));
-    try std.testing.expectError(error.UnsupportedPreferenceProvider, apply(saved, .{ .provider = .{ .set = "retired" } }, null, &readiness));
+    try std.testing.expectError(error.InvalidPreferenceModel, apply(saved, .{ .model = .{ .set = "two words" } }, null, ready));
+    try std.testing.expectError(error.UnsupportedPreferenceProvider, apply(saved, .{ .provider = .{ .set = "retired" } }, null, ready));
 }
 
 test "an edit changes preferences when it names any of them" {
@@ -507,6 +507,7 @@ test "an edit is refused before any write when it names a malformed connection, 
 
 test "a setup failure names its reason, or says whether the save or the read failed" {
     const cases = [_]struct { err: anyerror, changed: bool, code: []const u8 = "preferences_unavailable", line: []const u8 }{
+        .{ .err = error.PreferenceStoreChanged, .changed = true, .code = "preference_store_changed", .line = "rui: setup: the default Store changed during setup; no preferences saved.\n" },
         .{ .err = error.PreferenceDirectorySyncFailed, .changed = true, .line = "rui: setup: durability unconfirmed; inspect HOME/.config/rui/preferences before another update; no Session changed.\n" },
         .{ .err = error.InvalidPreferenceModel, .changed = true, .line = "rui: setup: a model ID is 1–256 printable non-space ASCII bytes; no preferences saved.\n" },
         .{ .err = error.UnsupportedPreferenceModel, .changed = false, .line = "rui: setup: a model ID is 1–256 printable non-space ASCII bytes; no preferences saved.\n" },

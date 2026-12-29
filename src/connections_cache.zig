@@ -5,7 +5,16 @@ const host_settings = @import("host_start.zig");
 const protocol = @import("protocol.zig");
 const Note = @import("connections_panel.zig").Note;
 
-pub const Snapshot = struct { facts: protocol.Connections, now: u64 };
+pub const Snapshot = struct {
+    facts: protocol.Connections,
+    now: u64,
+
+    pub fn sameRoutes(self: *const Snapshot, other: *const Snapshot) bool {
+        if (self.facts.len != other.facts.len) return false;
+        for (self.facts.slice(), other.facts.slice()) |a, b| if (!a.name.eql(b.name) or a.route != b.route) return false;
+        return true;
+    }
+};
 pub const RestartView = union(enum) { idle, running, done: @import("host_activation.zig").Category };
 
 pub const Fetched = struct {

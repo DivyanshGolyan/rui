@@ -338,7 +338,7 @@ pub fn addNamedConnection(self: *Self, ctx: *vxfw.EventContext, choice: @import(
 
 pub fn signedIn(self: *Self, ctx: *vxfw.EventContext) !void {
     if (self.input.settingsOpen()) {
-        self.settings_page.signedIn();
+        self.settings_page.credentialsChanged();
         return self.closeSignIn(ctx);
     }
     self.recordFrame(.none);
@@ -1292,11 +1292,14 @@ fn containsWidget(surface: vxfw.Surface, target: vxfw.Widget) bool {
     return false;
 }
 
+fn readSettingsFixture(_: *anyopaque) !@import("settings_read.zig").Stored {
+    var local: @import("preferences.zig").Readinesses = .initFill(.missing);
+    local.set(@import("provider_route.zig").nameOf(.codex), .configured);
+    return .{ .local = local };
+}
+
 test "App root opens settings in both layouts and Escape, or a click on the edge's esc, closes the choice, then the page" {
     const Backend = struct {
-        fn read(_: *anyopaque) !@import("preferences.zig").Values {
-            return .{};
-        }
         fn save(_: *anyopaque, _: @import("preferences.zig").Edit) !void {}
         fn saveState(_: *anyopaque) AppSettings.SaveState {
             return .idle;
@@ -1328,7 +1331,7 @@ test "App root opens settings in both layouts and Escape, or a click on the edge
     for ([_]u16{ 140, 46 }) |width| {
         var root: Self = .{ .overview = whole.widget(), .list = list.widget(), .settings_page = .{ .backend = .{
             .context = &data,
-            .read = Backend.read,
+            .read = readSettingsFixture,
             .save = Backend.save,
             .save_state = Backend.saveState,
             .upgrade = Backend.upgrade,
@@ -1413,9 +1416,6 @@ test "App root closes settings with Escape even while an Upgrade could be cancel
         run: ?upgrade_status.Run = null,
         escapes: usize = 0,
         others: usize = 0,
-        fn read(_: *anyopaque) !@import("preferences.zig").Values {
-            return .{};
-        }
         fn save(_: *anyopaque, _: @import("preferences.zig").Edit) !void {}
         fn saveState(_: *anyopaque) AppSettings.SaveState {
             return .idle;
@@ -1449,7 +1449,7 @@ test "App root closes settings with Escape even while an Upgrade could be cancel
         var fixture: Fixture = .{ .run = run };
         var root: Self = .{ .overview = fixture.widget(), .list = fixture.widget(), .settings_page = .{ .backend = .{
             .context = &fixture,
-            .read = Fixture.read,
+            .read = readSettingsFixture,
             .save = Fixture.save,
             .save_state = Fixture.saveState,
             .upgrade = Fixture.upgrade,
@@ -1628,10 +1628,7 @@ test "App root routes typed and pasted settings text only to the Model filter wi
         overview_keys: usize = 0,
         edit: ?preferences.Edit = null,
         fn backend(self: *@This()) AppSettings.Backend {
-            return .{ .context = self, .read = read, .save = save, .save_state = saveState, .upgrade = upgrade, .upgrade_facts = upgradeFacts, .caps = caps };
-        }
-        fn read(_: *anyopaque) !preferences.Values {
-            return .{};
+            return .{ .context = self, .read = readSettingsFixture, .save = save, .save_state = saveState, .upgrade = upgrade, .upgrade_facts = upgradeFacts, .caps = caps };
         }
         fn save(raw: *anyopaque, edit: preferences.Edit) !void {
             const self: *@This() = @ptrCast(@alignCast(raw));
@@ -1842,9 +1839,6 @@ test "Sign-in captures every mouse action above settings without background acti
 
 test "SUI-240 Root closes presentations and ticks settings, open or hidden, through its own owners" {
     const Backend = struct {
-        fn read(_: *anyopaque) !@import("preferences.zig").Values {
-            return .{};
-        }
         fn save(_: *anyopaque, _: @import("preferences.zig").Edit) !void {}
         fn saveState(_: *anyopaque) AppSettings.SaveState {
             return .saved;
@@ -1869,7 +1863,7 @@ test "SUI-240 Root closes presentations and ticks settings, open or hidden, thro
     var owner: Owner = .{};
     var root: Self = .{ .overview = empty.widget(), .list = empty.widget(), .settings_page = .{ .backend = .{
         .context = &data,
-        .read = Backend.read,
+        .read = readSettingsFixture,
         .save = Backend.save,
         .save_state = Backend.saveState,
         .upgrade = Backend.upgrade,
@@ -2158,9 +2152,6 @@ test "Root routes Keys scrolling to Settings over a retained multiline draft" {
 
 test "Root leaves a ground gap, not a rule, between the sidebar card and the chat" {
     const Backend = struct {
-        fn read(_: *anyopaque) !@import("preferences.zig").Values {
-            return .{};
-        }
         fn save(_: *anyopaque, _: @import("preferences.zig").Edit) !void {}
         fn saveState(_: *anyopaque) AppSettings.SaveState {
             return .pending;
@@ -2179,7 +2170,7 @@ test "Root leaves a ground gap, not a rule, between the sidebar card and the cha
         .overview = pane.widget(),
         .list = pane.widget(),
         .session = pane.widget(),
-        .settings_page = .{ .backend = .{ .context = &context, .read = Backend.read, .save = Backend.save, .save_state = Backend.saveState, .upgrade = Backend.upgrade, .upgrade_facts = Backend.upgradeFacts, .caps = Backend.caps } },
+        .settings_page = .{ .backend = .{ .context = &context, .read = readSettingsFixture, .save = Backend.save, .save_state = Backend.saveState, .upgrade = Backend.upgrade, .upgrade_facts = Backend.upgradeFacts, .caps = Backend.caps } },
     };
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();

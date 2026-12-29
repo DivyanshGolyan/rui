@@ -391,43 +391,40 @@ fn setup(init: std.process.Init, parsed: *const cli_args.Parsed, reader: SetupRe
     const edit = try @import("setup_input.zig").edit(parsed);
     const changed = edit.changes();
     const local = localReadiness(init);
-    const saved_before: ?preferences.Values = if (edit.store == .set) null else preferences.load(home) catch null;
-    var planned_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const planned_store: ?[]const u8 = if (edit.store == .set) edit.store.set else if (saved_before) |*saved| saved.chosenStore(preferences.defaultStore(home, &planned_buffer)) else null;
-    const planned_paths: ?platform.Paths = if (planned_store) |path| platform.resolveClientPaths(init.io, path) catch null else null;
-    const overlay = if (planned_paths != null) storeReadiness(init, planned_store.?, local) else defaults_report.overlayStore(local, null);
-    const readiness = overlay.readiness;
-    const values = (if (changed) preferences.update(home, edit, &readiness) else preferences.load(home)) catch |err| {
-        if (err == error.InvalidPreferenceStore and edit.store == .set) holdStore(edit.store.set);
-        stderr.diagnostic("{f}", .{preferences.failure(err).setupReport(changed, @tagName(caller_error.of(preferenceFailure(err))))});
-        return preferenceFailure(err);
-    };
-    if (parsed.get("model")) |model| try admitModel(model);
+    const saved = if (edit.store == .set) preferences.Values{} else preferences.load(home) catch |err| return setupFailure(edit, err);
     var fallback_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const prospective_store = values.chosenStore(preferences.defaultStore(home, &fallback_buffer));
-    const available_store: ?platform.Paths = if (prospective_store) |path| platform.resolveClientPaths(init.io, path) catch null else null;
-    const report_host: defaults_report.Host = if (available_store) |*paths| switch (client.hostStatus(init.io, .{ .bound = paths }, null)) {
+    const fallback = preferences.defaultStore(home, &fallback_buffer);
+    const store = if (edit.store == .set) edit.store.set else saved.chosenStore(fallback);
+    const paths: ?platform.Paths = if (store) |path| platform.resolveClientPaths(init.io, path) catch null else null;
+    const overlay = if (paths != null) storeReadiness(init, store.?, local) else defaults_report.overlayStore(local, null);
+    const readiness = overlay.readiness;
+    const report_host: defaults_report.Host = if (paths) |*destination| switch (client.hostStatus(init.io, .{ .bound = destination }, null)) {
         .ready => |current| .{ .ready = current.capabilities },
         .unavailable => .unavailable,
         .fenced, .owned_unavailable => .owned_unavailable,
         .incompatible => .incompatible,
         .access_failure => .access_failure,
     } else .store_unavailable;
+    const values = if (changed) preferences.updateForStore(home, edit, .{
+        .providers = report_host.providers(readiness),
+        .expected_store = if (edit.store == .keep) saved.store.slice() else if (paths) |*p| p.selector() else null,
+    }) catch |err| return setupFailure(edit, err) else saved;
+    if (parsed.get("model")) |model| try admitModel(model);
     var shown: [2]codex_auth.Shown = undefined;
     const accounts: defaults_report.Accounts = if (reader != .command_line) accountsOf(init, &readiness, &shown) else .{};
     const facts: defaults_report.Facts = .{
         .changed = changed,
         .values = values,
-        .store = prospective_store,
+        .store = values.chosenStore(fallback),
         .saved_store = values.store.len != 0,
-        .store_available = available_store != null,
+        .store_available = paths != null,
         .readiness = &readiness,
         .host = report_host,
         .accounts = accounts,
         .openai_key = overlay.key_source,
         .reader = reader,
         .names = signInNames(),
-        .defaults = .{ .permission_mode = product_defaults.permission_mode, .recommended_model = product_defaults.recommended_model },
+        .defaults = .{ .permission_mode = product_defaults.permission_mode },
     };
     if (reader == .command_line and edit.store != .keep) notice: {
         var bytes: [4 * std.Io.Dir.max_path_bytes + 256]u8 = undefined;
@@ -440,6 +437,13 @@ fn setup(init: std.process.Init, parsed: *const cli_args.Parsed, reader: SetupRe
     var output = std.Io.File.stdout().writerStreaming(init.io, &buffer);
     try defaults_report.writeText(&output.interface, &facts);
     try output.flush();
+}
+
+fn setupFailure(edit: preferences.Edit, err: anyerror) anyerror {
+    if (err == error.InvalidPreferenceStore and edit.store == .set) holdStore(edit.store.set);
+    const failure = preferenceFailure(err);
+    stderr.diagnostic("{f}", .{preferences.failure(err).setupReport(edit.changes(), @tagName(caller_error.of(failure)))});
+    return failure;
 }
 
 fn accountsOf(init: std.process.Init, readiness: *const provider_selection.Readinesses, shown: *[2]codex_auth.Shown) defaults_report.Accounts {
@@ -2465,8 +2469,7 @@ fn newSession(init: std.process.Init, args: []const []const u8) !void {
         .workspace = entry.workspace_buffer[0..entry.workspace_len],
         .home = entry.home,
         .directory = undefined,
-        .provider = if (entry.binding) |*binding| binding.provider.slice() else null,
-        .model = if (entry.binding) |*binding| binding.model.slice() else null,
+        .default = Overview.Options.chatDefault(entry.binding),
         .sign_in = entry.needsSignIn(),
         .login_at = entry.login_at,
         .selectors = selectors,
@@ -2734,37 +2737,39 @@ fn prepareOverview(init: std.process.Init, options: NewSessionOptions, entry: *O
     try preflightNewSession(init.io, destination.path, destination.saved);
     const readiness = overviewProviderReady(init, destination.path);
     const paths = platform.resolveClientPaths(init.io, destination.path) catch null;
-    const initial = try snapshot.beforeHost(if (paths) |*selected| .{
-        .kind = selected.kind,
-        .identity = selected.store_identity.slice(),
-    } else null, &readiness);
     entry.login_at = null;
     entry.launch = null;
     entry.binding = null;
     try entry.store.set(destination.path);
-    switch (initial) {
-        .sign_in => {
-            _ = try host_start.inspectConnection(init, destination.path);
-            return;
-        },
-        .discover => {},
-        .selected => |binding| entry.binding = binding,
+    const observed: protocol_reply.HostStatus = if (paths != null and ops.apply_settings == null) ops.host.observe(ops.host.context, init.io, &paths.?, null) else .unavailable;
+    if (observed == .ready) {
+        entry.launch = .failed(.setup, error.HostLaunchFailed);
+        host_start.launchReady(&entry.launch.?, observed.ready, &paths.?, true);
+    } else {
+        const initial = try snapshot.beforeHost(if (paths) |*selected| .{
+            .kind = selected.kind,
+            .identity = selected.store_identity.slice(),
+        } else null, .init(readiness, null));
+        switch (initial) {
+            .sign_in => {
+                _ = try host_start.inspectConnection(init, destination.path);
+                return;
+            },
+            .discover => {},
+            .selected => |binding| entry.binding = binding,
+        }
+        entry.launch = .failed(.setup, error.HostLaunchFailed);
+        startSelectedOverviewHost(init, home, destination.path, ops, &entry.launch.?);
     }
-    entry.launch = .failed(.setup, error.HostLaunchFailed);
-    startSelectedOverviewHost(init, home, destination.path, ops, &entry.launch.?);
     if (entry.launch.?.outcome == .ready) {
         const ready = &entry.launch.?.outcome.ready;
-        const choice = try snapshot.choose(ready.facts.store.slice(), .resolved, &readiness);
-        if (choice.binding() == null) {
-            entry.binding = null;
-            return;
-        }
+        entry.binding = try snapshot.choose(ready.facts.store.slice(), .resolved, .init(readiness, &ready.facts.capabilities.connections));
+        if (entry.binding == null) return;
         const served = &ready.facts.capabilities.connections;
-        if (!snapshot.serves(choice, served)) {
+        if (!snapshot.serves(entry.binding, served)) {
             const selector = ready.selector;
             return launchFailure(&entry.launch.?, .provider_unserved, error.HostModelUnavailable, selector.slice());
         }
-        entry.binding = snapshot.launched(choice, served);
         var canonical: [protocol.max_store_bytes]u8 = undefined;
         const selection = platform.resolveClientSelection(destination.path);
         try entry.store.set(if (selection == .mysql) destination.path else try platform.canonicalStoreDestination(init.io, destination.path, &canonical));
@@ -2784,7 +2789,7 @@ fn activateOverviewUsing(init: std.process.Init, intent: new_session_selection.I
 
 fn storeReadiness(init: std.process.Init, store: []const u8, local: provider_selection.Readinesses) defaults_report.Overlay {
     const info = host_start.inspectConnection(init, store) catch return overlayConnections(init, store, defaults_report.overlayStore(local, null));
-    return overlayConnections(init, store, defaults_report.overlayStore(local, .{ .readiness = info.readiness, .key_source = copiedKeySource(init, info.servedKey()) }));
+    return overlayConnections(init, store, defaults_report.overlayStore(local, .{ .readiness = info.readiness, .key_source = copiedKeySource(init, info.key_source) }));
 }
 
 fn overlayConnections(init: std.process.Init, store: []const u8, overlay: defaults_report.Overlay) defaults_report.Overlay {
@@ -2804,7 +2809,11 @@ fn copiedKeySource(init: std.process.Init, source: @FieldType(host_start.Connect
 }
 
 fn overviewProviderReady(init: std.process.Init, store: []const u8) provider_selection.Readinesses {
-    return storeReadiness(init, store, localReadiness(init)).readiness;
+    var arena: std.heap.ArenaAllocator = .init(init.gpa);
+    defer arena.deinit();
+    var read = init;
+    read.arena = &arena;
+    return storeReadiness(read, store, localReadiness(read)).readiness;
 }
 
 fn startSelectedOverviewHost(init: std.process.Init, home: []const u8, store: []const u8, ops: OverviewLaunch, result: *HostLaunchResult) void {
@@ -3306,7 +3315,8 @@ fn configure(init: std.process.Init, requester: client.Requests, parsed: *const 
         };
         if (creation.binding) {
             const readiness = overviewProviderReady(init, input.store);
-            binding = try snapshot.resolveUnprompted(&readiness);
+            const status: protocol_reply.HostStatus = if (intent.model == null or intent.provider == null) client.hostStatus(io, .{ .selected = input.store }, null) else .unavailable;
+            binding = try snapshot.headless(.init(readiness, if (status == .ready) &status.ready.capabilities.connections else null));
             input.bind(binding.provider.slice(), binding.model.slice());
         }
         input.applySavedCreation(creation.savedEffort(snapshot.defaults.reasoning_effort), snapshot.defaults.permission_mode);
@@ -3616,8 +3626,7 @@ fn existingOverviewBinding(init: std.process.Init, destination: []const u8, sele
         .defaults = if (selectors.needsPreferences()) preferences.load(init.environ_map.get("HOME") orelse return null) catch return null else .{},
     };
     const readiness = overviewProviderReady(init, destination);
-    const choice = snapshot.choose(facts.store.slice(), .unprompted, &readiness) catch return null;
-    return snapshot.launched(choice, &facts.capabilities.connections);
+    return snapshot.choose(facts.store.slice(), .unprompted, .init(readiness, &facts.capabilities.connections)) catch return null;
 }
 
 fn openExistingOverview(init: std.process.Init, destination: []const u8, open: ?overview_view.Reference, selectors: new_session_selection.Intent, restoration: ?*const @import("relaunch_handoff.zig").Payload) !void {
@@ -3638,8 +3647,7 @@ fn openExistingOverview(init: std.process.Init, destination: []const u8, open: ?
         .workspace = workspace,
         .home = home orelse "",
         .directory = undefined,
-        .provider = if (binding) |*value| value.provider.slice() else null,
-        .model = if (binding) |*value| value.model.slice() else null,
+        .default = Overview.Options.chatDefault(binding),
         .open = open,
         .selectors = selectors,
         .restoration = restoration,
@@ -5974,6 +5982,7 @@ const LaunchFixture = struct {
     clock: i96 = 0,
     startup_fd: c_int = -1,
     openai: bool = true,
+    codex_route: protocol.Route = .chatgpt_device,
     chatgpt: bool = false,
     store_identity: ?[]const u8 = null,
     assignments: usize = 0,
@@ -6020,7 +6029,7 @@ const LaunchFixture = struct {
         if (!ready) return if (self.scenario == .competitor_died and self.launches != 0 and self.reads == 1) .owned_unavailable else .unavailable;
         var store = paths.store_identity;
         if (self.store_identity) |value| store.set(value) catch unreachable;
-        return .{ .ready = .{ .store = store, .instance = @splat(1), .active_capacity = 4, .started_at = 1, .custody_occupied = 0, .paused = false, .capabilities = .{ .bash = true, .connections = protocol.connectionsOfRoutes(.{ .codex = .chatgpt_device, .openai = if (self.openai and (self.launches != 0 or self.scenario == .already_ready)) .key_file else .unserved, .chatgpt = if (self.chatgpt) .chatgpt_plan else .unserved }) } } };
+        return .{ .ready = .{ .store = store, .instance = @splat(1), .active_capacity = 4, .started_at = 1, .custody_occupied = 0, .paused = false, .capabilities = .{ .bash = true, .connections = protocol.connectionsOfRoutes(.{ .codex = self.codex_route, .openai = if (self.openai and (self.launches != 0 or self.scenario == .already_ready)) .key_file else .unserved, .chatgpt = if (self.chatgpt) .chatgpt_plan else .unserved }) } } };
     }
     fn verify(raw: ?*anyopaque, _: std.Io, _: *const platform.Paths, pid: c_int, started: u64, _: []const u8, _: ?i128, _: *protocol_reply.HostInfoFacts) bool {
         return cast(raw).exact_identity and cast(raw).scenario != .competitor and pid == 42 and started == 12;
@@ -6439,6 +6448,7 @@ test "CLI boundary classifies local failures with repair lines and exits" {
         .{ .err = error.UnsupportedPreferencesVersion, .code = .preferences_invalid, .exit = 6, .phrase = "repair or remove that file" },
         .{ .err = error.PreferencesUnavailable, .code = .preferences_unavailable, .exit = 6, .phrase = "preferences file (0600)" },
         .{ .err = error.InsecurePreferenceDirectory, .code = .preferences_unavailable, .exit = 6, .phrase = "HOME/.config/rui (0700)" },
+        .{ .err = error.PreferenceStoreChanged, .code = .preference_store_changed, .exit = 6, .phrase = "rui defaults inspect to confirm the Store" },
         .{ .err = error.InvalidPreferenceStore, .code = .preference_store_invalid, .exit = 2, .phrase = "rui defaults configure --store PATH" },
         .{ .err = error.UnsupportedPreferenceProvider, .code = .preference_provider_invalid, .exit = 2, .phrase = "--connection chatgpt or --connection openai." },
         .{ .err = error.InvalidPreferenceModel, .code = .preference_model_invalid, .exit = 2, .phrase = "1-256 printable non-space ASCII bytes" },
@@ -7120,7 +7130,7 @@ test "Host launch chosen usable bindings attach before startup document admissio
         fixture = .{ .scenario = if (ready) .already_ready else .success, .chatgpt = true };
         try prepareOverview(init, .{ .store = store, .provider = if (saved_selector) null else @tagName(provider) }, entry, .{ .host = fixture.ops() });
         try std.testing.expectEqualStrings(@tagName(provider), entry.binding.?.provider.slice());
-        const expected: []const u8 = if (saved_selector) "saved-model" else if (provider == .openai and (ready or !invalid)) "" else product_defaults.recommended_model;
+        const expected: []const u8 = if (saved_selector) "saved-model" else if (provider == .openai) "" else product_defaults.recommended_model;
         try std.testing.expectEqualStrings(expected, entry.binding.?.model.slice());
         try std.testing.expectEqual(ready or !invalid, entry.launch.?.outcome == .ready);
         if (entry.launch.?.outcome == .ready) {
@@ -7133,6 +7143,41 @@ test "Host launch chosen usable bindings attach before startup document admissio
             try std.testing.expectEqualStrings("explicit-model", pinned.model.slice());
         }
     };
+}
+
+test "New chat facts launch an unauthenticated endpoint without a local credential" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var home_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const home = home_buffer[0..try tmp.dir.realPath(std.testing.io, &home_buffer)];
+    var environment: std.process.Environ.Map = .init(std.testing.allocator);
+    defer environment.deinit();
+    try environment.put("HOME", home);
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const init: std.process.Init = .{ .minimal = .{ .args = .{ .vector = &.{} }, .environ = .empty }, .arena = &arena, .gpa = std.testing.allocator, .io = std.testing.io, .environ_map = &environment, .preopens = .empty };
+    const store = try std.fs.path.join(arena.allocator(), &.{ home, "store" });
+    var directory = try tmp.dir.createDirPathOpen(init.io, "store", .{ .permissions = .fromMode(0o700) });
+    defer directory.close(init.io);
+    const entry = try init.gpa.create(OverviewEntry);
+    defer init.gpa.destroy(entry);
+    for ([_]LaunchFixture.Scenario{ .already_ready, .success }) |scenario| {
+        if (scenario == .success) {
+            const file = try directory.createFile(init.io, "host.json", .{ .permissions = .fromMode(0o600) });
+            defer file.close(init.io);
+            try file.writeStreamingAll(init.io,
+                \\{"providers":{"codex":{"endpoint":"http://127.0.0.1:1/responses","unauthenticated":true}}}
+            );
+        }
+        for ([_]?[]const u8{ null, "custom-model" }) |model| {
+            var fixture: LaunchFixture = .{ .scenario = scenario, .codex_route = .endpoint, .openai = false };
+            try prepareOverview(init, .{ .store = store, .model = model }, entry, .{ .host = fixture.ops() });
+            try std.testing.expect(entry.launch != null and entry.launch.?.outcome == .ready);
+            try std.testing.expectEqualStrings("codex", entry.binding.?.provider.slice());
+            try std.testing.expectEqualStrings(model orelse "", entry.binding.?.model.slice());
+            try std.testing.expectEqual(provider_selection.Readiness.missing, overviewProviderReady(init, store).get(provider_route.nameOf(.codex)));
+        }
+    }
 }
 
 test "Host launch scoped private keys start the Host before choosing a model" {
@@ -7210,10 +7255,17 @@ test "Host launch uses the ready Store identity for a remembered connection befo
         try std.testing.expectEqualStrings("remembered-model", binding.model.slice());
         try std.testing.expectEqual(@as(usize, if (running) 0 else 1), fixture.launches);
     }
-    var different: LaunchFixture = .{ .scenario = .already_ready, .store_identity = other };
-    try prepareOverview(init, .{}, entry, .{ .host = different.ops() });
-    try std.testing.expect(entry.needsSignIn());
-    try std.testing.expect(entry.launch.?.outcome == .ready);
+    for ([_]bool{ false, true }) |openai| {
+        var different: LaunchFixture = .{ .scenario = .already_ready, .store_identity = other, .openai = openai };
+        try prepareOverview(init, .{}, entry, .{ .host = different.ops() });
+        try std.testing.expect(entry.launch.?.outcome == .ready);
+        try std.testing.expectEqual(!openai, entry.needsSignIn());
+        if (openai) {
+            const binding = entry.binding orelse return error.TestExpectedBinding;
+            try std.testing.expectEqualStrings("openai", binding.provider.slice());
+            try std.testing.expectEqualStrings("", binding.model.slice());
+        }
+    }
 
     var former: provider_selection.Readinesses = .initFill(.configured);
     former.set(@import("connection.zig").Name.parse("removed").?, .configured);

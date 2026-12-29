@@ -81,6 +81,10 @@ fn compactionTrigger(facts: []const catalog.Entry, direct: ?Provider, model: []c
     return @min(provider_trigger, @min(model_trigger, step_trigger));
 }
 
+pub fn creationEffort(facts: []const catalog.Entry, codec: ?@import("provider_name.zig").Codec, saved: ?catalog.ReasoningEffort, model: []const u8) ?catalog.ReasoningEffort {
+    return capability.startEffort(facts, codec, saved, model) orelse startEffort(facts, model);
+}
+
 pub fn startEffort(facts: []const catalog.Entry, model: []const u8) ?catalog.ReasoningEffort {
     const preferred = comptime std.meta.stringToEnum(catalog.ReasoningEffort, product.reasoning_effort).?;
     return capability.startEffort(facts, null, preferred, model) orelse blk: {
@@ -163,7 +167,7 @@ pub fn resolve(facts: []const catalog.Entry, request: Request) Resolved {
     }
     if (request.reasoning_effort.state == .explicit_null or (request.creating and request.reasoning_effort.state == .omitted)) {
         const saved_effort = requestedEffort(request.reasoning_effort, request.preferences);
-        const effort_or_default = capability.startEffort(facts, request.codec, saved_effort, request.model) orelse startEffort(facts, request.model);
+        const effort_or_default = creationEffort(facts, request.codec, saved_effort, request.model);
         if (effort_or_default) |effort| {
             out.reasoning_effort.state = .value;
             out.reasoning_effort.value.set(@tagName(effort)) catch unreachable;

@@ -115,7 +115,7 @@ pub const Hooks = struct {
     confirm: *const fn (std.process.Init, client.ReadContext, []const u8, []const u8) anyerror!void,
     transport_failure: *const fn (std.Io, []const u8, anyerror) anyerror,
     activate: ?SignIn.Activate = null,
-    ready: ?SignIn.Ready = null,
+    ready: SignIn.Ready,
     start_host: *const fn (std.process.Init, []const u8) HostLaunch,
 };
 
@@ -1280,8 +1280,7 @@ fn rememberConfirmed(self: *Self, confirmed: configure_outcome.Confirmed) !void 
         const revision = confirmed.revision orelse break :settled .read;
         const remembered = preferences.rememberChat(self.options.home, revision, confirmed.lastChat(), confirmed.default_effort) catch break :settled .publish;
         if (remembered) {
-            const next = try self.event(.{ .defaults_saved = .confirmed(confirmed) });
-            std.debug.assert(next == null);
+            try self.setNextDefault(.confirmed(confirmed));
         }
         return;
     };
@@ -2011,7 +2010,7 @@ fn create(init: std.process.Init, options: Options, hooks: Hooks, ops: Operation
     self.app_settings_line = .{ .props = .{ .caps = self.caps }, .userdata = self, .on_click = appClick };
     self.app_sessions.present(.{ .caps = self.caps, .on_press = .{ .userdata = self, .pressed = appClick }, .on_pointer = .{ .userdata = self, .moved = appPointer } });
     self.app_sessions.on_presence = .{ .userdata = self, .changed = appPresence };
-    self.state.init(storage, .{ .home = options.home, .login_at = options.login_at, .default = .of(options.provider, options.model) });
+    self.state.init(storage, .{ .home = options.home, .login_at = options.login_at, .default = options.default });
     self.confirmation.task.on_complete = .{ .context = &self.reader_wake, .notify = notifyReader };
     self.state.search = &self.search;
     if (options.launch) |launch| self.host.apply(.{ .launched = launch });
@@ -2064,7 +2063,7 @@ fn signedIn(raw: *anyopaque, ctx: *vxfw.EventContext, activation: SignIn.Activat
     const settings = self.root.input.settingsOpen();
     try self.appNext(ctx, try self.event(.{ .signed_in = .{
         .at_s = self.realMs() / 1000,
-        .binding = if (settings) null else view.Default.of(activation.binding.provider.slice(), activation.binding.model.slice()),
+        .binding = if (settings) null else Options.chatDefault(activation.binding),
         .default_failed = activation.default_failed,
     } }));
     try self.root.signedIn(ctx);
@@ -2102,20 +2101,26 @@ pub fn startUpgrade(self: *Self) !void {
     std.debug.assert(next == null);
 }
 
+fn localConnections(self: *const Self) provider_selection.Readinesses {
+    return self.hooks.ready(self.init, self.options.store);
+}
+
 fn settingsBackend(self: *Self) AppSettings.Backend {
     const Callbacks = struct {
         fn owner(raw: *anyopaque) *Self {
             return @ptrCast(@alignCast(raw));
         }
-        fn read(raw: *anyopaque) !preferences.Values {
-            return preferences.load(owner(raw).options.home);
+        fn read(raw: *anyopaque) !@import("settings_read.zig").Stored {
+            const overview = owner(raw);
+            const defaults = try preferences.load(overview.options.home);
+            const local = overview.localConnections();
+            if (overview.connections_seen != null and overview.state.followsDefaults()) try overview.resolveNewChat(defaults, local);
+            return .{ .values = defaults, .local = local };
         }
         fn pickStartupModel(raw: *anyopaque, ctx: *vxfw.EventContext, provider: view.Provider, id: []const u8) !void {
             const overview = owner(raw);
             const model = try protocol.Bounded(protocol.max_model_bytes).from(id);
-            const next = try overview.event(.{ .startup_model_picked = .{ .provider = provider, .model = model } });
-            try overview.root.showMain(ctx);
-            try overview.appNext(ctx, next);
+            try overview.appNext(ctx, try overview.event(.{ .startup_model_picked = .{ .provider = provider, .model = model } }));
         }
         fn save(raw: *anyopaque, edit: preferences.Edit) !void {
             return owner(raw).saveDefaults(edit);
@@ -2435,7 +2440,7 @@ fn runJob(self: *Self, context: client.ReadContext) !void {
             }
         },
         .defaults => |edit| {
-            const readiness: preferences.Readinesses = .initFill(.configured);
+            const readiness = self.localConnections();
             self.answer = .{ .defaults = try preferences.update(self.options.home, edit.edit, &readiness) };
         },
         .restart => self.answer = .{ .restarted = try self.ops.restart(self, requests) },
@@ -2625,9 +2630,18 @@ fn deliver(self: *Self, outcome: anyerror!void) !?Next {
 
 fn applySavedDefault(self: *Self, published: ?preferences.Values) !void {
     const defaults = published orelse preferences.load(self.options.home) catch return;
+    try self.resolveNewChat(defaults, self.localConnections());
+}
+
+fn resolveNewChat(self: *Self, defaults: preferences.Values, local: provider_selection.Readinesses) !void {
+    const snapshot: new_session_selection.Snapshot = .{ .intent = self.options.selectors, .defaults = defaults };
     const served = if (self.connections_seen) |*seen| &seen.facts else null;
-    const binding = new_session_selection.afterDefaultsSaved(self.options.selectors, defaults, self.state.nextBinding().provider, served);
-    const next = try self.event(.{ .defaults_saved = if (binding) |chosen| view.Default.of(chosen.provider.slice(), chosen.model.slice()) else null });
+    const binding = snapshot.choose(null, .new_chat, .init(local, served)) catch null;
+    try self.setNextDefault(Options.chatDefault(binding));
+}
+
+fn setNextDefault(self: *Self, binding: ?view.Default) !void {
+    const next = try self.event(.{ .defaults_saved = binding });
     std.debug.assert(next == null);
 }
 
@@ -2788,7 +2802,12 @@ fn leaveFinished(self: *Self, left: Left, settled: ?SessionFrontend.Departure, o
 
 fn takeHostRead(self: *Self, read: HostRead, asked: ?host_link.Ticket) !?Next {
     self.host.apply(.{ .read = read.observation });
+    const routes_changed = if (read.connections) |*latest| self.connections_seen == null or !self.connections_seen.?.sameRoutes(latest) else false;
     self.connections_seen = read.connections;
+    const refresh_default = self.state.followsDefaults() and !self.signInIsFirstRun();
+    if (routes_changed and self.options.home.len != 0 and (refresh_default or self.root.input.settingsOpen())) {
+        self.root.updateConnections(.routes_changed);
+    }
     if (read.memory) |memory| _ = try self.event(.{ .memory = memory });
     if (try self.event(.{ .host = read.observation.facts() })) |next| return next;
     const ticket = asked orelse return null;
@@ -3390,6 +3409,64 @@ const Rig = struct {
     attention: TerminalApp.Attention = undefined,
     last_focus: ?vxfw.Widget = null,
 
+    fn readChatRoutes(self: *Rig, routes: protocol.Connections) !void {
+        const overview = self.overview;
+        var read = overview.ops.host(overview);
+        read.observation.ready.facts.served = @import("connection_limits.zig").servedNames(routes.slice());
+        read.connections = .{ .facts = routes, .now = test_now_s };
+        try std.testing.expect(try overview.takeHostRead(read, null) == null);
+    }
+
+    fn pickAfterRouteChange(removed: bool) !void {
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        try tmp.dir.setPermissions(std.testing.io, .fromMode(0o700));
+        var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const home = path[0..try tmp.dir.realPath(std.testing.io, &path)];
+        var cancellation: client.Cancellation = .{};
+        const rig = try Rig.open(.{ .store = home, .workspace = "/work", .home = home, .directory = home }, fake_operations, &cancellation);
+        defer rig.close();
+        const overview = rig.overview;
+        try rig.readChatRoutes(protocol.connectionsOfRoutes(.{ .codex = .unserved, .openai = .endpoint, .chatgpt = .unserved }));
+        try overview.prepareLaunch(.defaults);
+        var ctx = rig.context();
+        defer ctx.cmds.deinit(std.testing.allocator);
+        const root = &overview.root;
+        try root.widget().handleEvent(&ctx, .init);
+        const page = root.settings_page.widget();
+        var before = try rig.shownTo(140, 30, page);
+        defer before.deinit();
+        try std.testing.expect(std.mem.indexOf(u8, try before.text(), "openai") != null);
+        try app_events.send(&ctx, "local-model", root.widget(), page);
+        try rig.readChatRoutes(protocol.connectionsOfRoutes(.{ .codex = .chatgpt_device, .openai = if (removed) .unserved else .endpoint, .chatgpt = .unserved }));
+        try app_events.send(&ctx, "\r", root.widget(), page);
+        if (removed) {
+            try std.testing.expect(root.input.settingsOpen());
+            try std.testing.expect(overview.app_session == null);
+            var after = try rig.shownTo(140, 30, page);
+            defer after.deinit();
+            try std.testing.expect(std.mem.indexOf(u8, try after.text(), "connection no longer served") != null);
+            try std.testing.expectEqualStrings("codex", overview.state.nextStart().?.provider.slice());
+        } else {
+            try std.testing.expect(!root.input.settingsOpen());
+            const session = overview.app_session orelse return error.TestExpectedDraft;
+            const draft = session.frontend.?.draftCreation().?;
+            try std.testing.expectEqualStrings("openai", draft.route.connection.slice());
+            try std.testing.expectEqualStrings("local-model", draft.route.model.slice());
+            try std.testing.expect(overview.state.nextStart() == null);
+        }
+    }
+
+    fn noneReady(_: std.process.Init, _: []const u8) preferences.Readinesses {
+        return .initFill(.missing);
+    }
+
+    fn codexReady(_: std.process.Init, _: []const u8) preferences.Readinesses {
+        var local: preferences.Readinesses = .initFill(.missing);
+        local.set(view.pn(.codex), .configured);
+        return local;
+    }
+
     fn open(options: Options, ops: Operations, interrupted: *client.Cancellation) !*Rig {
         Seen.now = .{};
         const rig = try std.testing.allocator.create(Rig);
@@ -3403,7 +3480,7 @@ const Rig = struct {
         errdefer std.testing.allocator.destroy(rig.screen);
         try rig.screen.init(std.testing.io, &rig.environ, true);
         errdefer rig.screen.deinit();
-        rig.overview = try create(rig.init, options, .{ .scratch = scratch, .command = undefined, .requests = undefined, .status = undefined, .confirm = confirmed, .transport_failure = transportFailure, .start_host = undefined }, ops, interrupted);
+        rig.overview = try create(rig.init, options, .{ .scratch = scratch, .command = undefined, .requests = undefined, .status = undefined, .confirm = confirmed, .transport_failure = transportFailure, .ready = codexReady, .start_host = undefined }, ops, interrupted);
         rig.overview.caps = .{ .depth = .none };
         rig.overview.session_screen = rig.screen;
         rig.out = .init(std.testing.allocator);
@@ -3584,7 +3661,7 @@ const Rig = struct {
 test "startup model picker owns focus on its first frame and accepts a typed ID" {
     for ([_]u16{ 46, 140 }) |width| {
         var cancellation: client.Cancellation = .{};
-        const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests", .provider = "loopback", .model = "" }, fake_operations, &cancellation);
+        const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests", .default = .of("loopback", "") }, fake_operations, &cancellation);
         defer rig.close();
         const root = &rig.overview.root;
         try rig.overview.prepareLaunch(rig.overview.options.launchIntent());
@@ -3703,7 +3780,7 @@ test "late image support reaches a compact session without drawing the list or i
 
 fn overviewGround() !void {
     var cancellation: client.Cancellation = .{};
-    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests", .provider = "codex", .model = "gpt-5.5", .selectors = .{ .provider = "codex", .model = "gpt-5.5" } }, fake_operations, &cancellation);
+    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests", .default = .of("codex", "gpt-5.5"), .selectors = .{ .provider = "codex", .model = "gpt-5.5" } }, fake_operations, &cancellation);
     defer rig.close();
     for ([_]struct { caps: Caps, ground: vaxis.Color }{
         .{ .caps = .{}, .ground = .{ .rgb = .{ 0x1b, 0x21, 0x36 } } },
@@ -3828,7 +3905,7 @@ test "App cursor contrasts with the painted ground, and the terminal background 
 
 test "each effect runs its client operation and each result reaches the core" {
     var cancellation: client.Cancellation = .{};
-    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests", .provider = "codex", .model = "gpt-5.5" }, fake_operations, &cancellation);
+    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests", .default = .of("codex", "gpt-5.5") }, fake_operations, &cancellation);
     defer rig.close();
     const overview = rig.overview;
     try std.testing.expect(try overview.event(.{ .tick = test_now_s * 1000 }) == null);
@@ -3882,7 +3959,7 @@ test "returning from a Session refreshes saved effort in facts and app settings"
     Scratch.dir = tmp.dir;
     Scratch.count = 0;
     var cancellation: client.Cancellation = .{};
-    const rig = try Rig.open(.{ .store = home, .workspace = "/work", .home = home, .directory = home, .provider = "codex", .model = "gpt-6-luna" }, ops, &cancellation);
+    const rig = try Rig.open(.{ .store = home, .workspace = "/work", .home = home, .directory = home, .default = .of("codex", "gpt-6-luna") }, ops, &cancellation);
     defer rig.close();
     rig.overview.hooks.scratch = Scratch.scratch;
     try std.testing.expect(try rig.next(.{ .open = .{ .reference = "k7m2qx".* } }) == null);
@@ -3895,7 +3972,7 @@ test "returning from a Session refreshes saved effort in facts and app settings"
     var ctx = rig.context();
     defer ctx.cmds.deinit(std.testing.allocator);
     try appSessionLeft(rig.overview, &ctx, .returned);
-    const values = try rig.overview.root.settings_page.backend.?.read(rig.overview);
+    const values = (try rig.overview.root.settings_page.backend.?.read(rig.overview)).values;
     try std.testing.expectEqual(@as(?model_capability.ReasoningEffort, .high), values.reasoning_effort);
 }
 
@@ -3912,7 +3989,7 @@ test "an overview left without a pick writes no default, pinned or not" {
         const home = home_buffer[0..try tmp.dir.realPath(std.testing.io, &home_buffer)];
         if (pinned) try pin(home, "openai", "gpt-6-luna");
         var cancellation: client.Cancellation = .{};
-        const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = home, .directory = "/requests", .provider = if (pinned) "openai" else "codex", .model = if (pinned) "gpt-6-luna" else "gpt-5.5" }, fake_operations, &cancellation);
+        const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = home, .directory = "/requests", .default = .of(if (pinned) "openai" else "codex", if (pinned) "gpt-6-luna" else "gpt-5.5") }, fake_operations, &cancellation);
         defer rig.close();
         var buffer: [1024]u8 = undefined;
         const guidance = try finishedGuidance(rig, &buffer);
@@ -3930,7 +4007,7 @@ test "a default saved elsewhere while the overview is open outlasts its exit wit
     const home = home_buffer[0..try tmp.dir.realPath(std.testing.io, &home_buffer)];
     try pin(home, "codex", "gpt-5.5");
     var cancellation: client.Cancellation = .{};
-    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = home, .directory = "/requests", .provider = "codex", .model = "gpt-5.5" }, fake_operations, &cancellation);
+    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = home, .directory = "/requests", .default = .of("codex", "gpt-5.5") }, fake_operations, &cancellation);
     defer rig.close();
     try std.testing.expect(try rig.settle() == null);
     try pin(home, "openai", "gpt-6-luna");
@@ -5335,7 +5412,7 @@ test "a listing failure under a conversation ends the overview once the terminal
 
 test "App sets the terminal title once per change, with how many Sessions need the person" {
     var cancellation: client.Cancellation = .{};
-    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests", .provider = "codex", .model = "gpt-5.5" }, fake_operations, &cancellation);
+    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests", .default = .of("codex", "gpt-5.5") }, fake_operations, &cancellation);
     defer rig.close();
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
@@ -6508,7 +6585,7 @@ test "a conversation's Upgrade waits for the conversation's running read, though
     Scratch.dir = tmp.dir;
     Scratch.count = 0;
     var cancellation: client.Cancellation = .{};
-    const rig = try Rig.open(.{ .store = home, .workspace = "/work", .home = home, .directory = home, .provider = "codex", .model = "gpt-6-luna" }, ops, &cancellation);
+    const rig = try Rig.open(.{ .store = home, .workspace = "/work", .home = home, .directory = home, .default = .of("codex", "gpt-6-luna") }, ops, &cancellation);
     defer rig.close();
     const overview = rig.overview;
     overview.hooks.scratch = Scratch.scratch;
@@ -7196,7 +7273,7 @@ test "a Session link that no longer opens returns to the Session it left with a 
     var ops = fake_operations;
     ops.open = openSession;
     var cancellation: client.Cancellation = .{};
-    const rig = try Rig.open(.{ .store = home, .workspace = "/work", .home = home, .directory = home, .provider = "codex", .model = "gpt-6-luna" }, ops, &cancellation);
+    const rig = try Rig.open(.{ .store = home, .workspace = "/work", .home = home, .directory = home, .default = .of("codex", "gpt-6-luna") }, ops, &cancellation);
     defer rig.close();
     const overview = rig.overview;
     overview.hooks.scratch = Scratch.scratch;
@@ -8083,7 +8160,7 @@ test "App settings typed saves own their strings and settle through the Overview
     const original_revision = (try preferences.load(home)).defaults_revision;
     try std.testing.expect(try preferences.rememberChat(home, original_revision, confirmed, .keep));
     var cancellation: client.Cancellation = .{};
-    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = home, .directory = "/requests", .provider = "codex", .model = "gpt-6-luna" }, fake_operations, &cancellation);
+    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = home, .directory = "/requests", .default = .of("codex", "gpt-6-luna") }, fake_operations, &cancellation);
     defer rig.close();
     const overview = rig.overview;
     const backend = overview.root.settings_page.backend.?;
@@ -8144,18 +8221,259 @@ fn confirmedSettingsChat(home: []const u8, cancellation: *client.Cancellation, p
     var readiness: preferences.Readinesses = .initFill(.configured);
     readiness.set(ConnectionName.parse(provider).?, .configured);
     const saved = try preferences.update(home, .{ .provider = .{ .set = provider }, .model = .{ .set = "saved" }, .reasoning_effort = .{ .set = .medium } }, &readiness);
-    const rig = try Rig.open(.{ .store = home, .workspace = "/work", .home = home, .directory = home, .provider = selectors.provider orelse provider, .model = selectors.model orelse "saved", .selectors = selectors }, fake_operations, cancellation);
+    const rig = try Rig.open(.{ .store = home, .workspace = "/work", .home = home, .directory = home, .default = .of(selectors.provider orelse provider, selectors.model orelse "saved"), .selectors = selectors }, fake_operations, cancellation);
     errdefer rig.close();
     const facts = protocol.connectionsOfRoutes(.{ .codex = .endpoint, .openai = .unserved, .chatgpt = .unserved });
-    var read = fake_operations.host(rig.overview);
-    read.observation.ready.facts.served = @import("connection_limits.zig").servedNames(facts.slice());
-    read.connections = .{ .facts = facts, .now = test_now_s };
-    _ = try rig.overview.takeHostRead(read, null);
+    try rig.readChatRoutes(facts);
     try rig.overview.rememberConfirmed(.{ .revision = saved.revision(), .accepted = .{
         .store = try .from(home),
         .choice = .{ .connection = view.pn(.codex), .model = try .from("remembered"), .effort = .high },
     } });
     return rig;
+}
+
+test "New chat facts select the second served connection in launch and Settings" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.setPermissions(std.testing.io, .fromMode(0o700));
+    var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const home = path[0..try tmp.dir.realPath(std.testing.io, &path)];
+    var cancellation: client.Cancellation = .{};
+    const rig = try Rig.open(.{ .store = home, .workspace = "/work", .home = home, .directory = home }, fake_operations, &cancellation);
+    defer rig.close();
+    const overview = rig.overview;
+    overview.hooks.ready = struct {
+        fn ready(_: std.process.Init, _: []const u8) preferences.Readinesses {
+            var local: preferences.Readinesses = .initFill(.missing);
+            local.set(view.pn(.openai), .configured);
+            return local;
+        }
+    }.ready;
+    const routes = protocol.connectionsOfRoutes(.{ .codex = .chatgpt_device, .openai = .key_file, .chatgpt = .unserved });
+    try std.testing.expectEqualStrings("openai", routes.items[1].name.slice());
+    try rig.readChatRoutes(routes);
+    const launch: new_session_selection.Snapshot = .{ .intent = .{}, .defaults = .{} };
+    const local = overview.localConnections();
+    const choice = try launch.choose(null, .resolved, .init(local, &routes));
+    try std.testing.expectEqualStrings("openai", choice.?.provider.slice());
+    var ctx = rig.context();
+    defer ctx.cmds.deinit(std.testing.allocator);
+    try overview.root.openSettings(&ctx);
+    const page = &overview.root.settings_page;
+    page.select(.model);
+    try std.testing.expectEqualStrings("Choose a model", page.fields[@backingInt(AppSettings.Row.model)].value);
+    try page.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.enter } });
+    try std.testing.expect(page.hasChoice());
+    try std.testing.expectEqualStrings("openai", page.model_choice.pickProvider().slice());
+    try std.testing.expectEqualStrings("openai", overview.state.nextStart().?.provider.slice());
+    try std.testing.expect(overview.state.nextStart().?.needsModel());
+}
+
+test "New chat facts reconsider the only usable connection when the Host adds or replaces a route" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.setPermissions(std.testing.io, .fromMode(0o700));
+    var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const home = path[0..try tmp.dir.realPath(std.testing.io, &path)];
+    for ([_]bool{ false, true }) |replace| {
+        var cancellation: client.Cancellation = .{};
+        const rig = try Rig.open(.{ .store = home, .workspace = "/work", .home = home, .directory = home }, fake_operations, &cancellation);
+        defer rig.close();
+        const overview = rig.overview;
+        try rig.readChatRoutes(protocol.connectionsOfRoutes(.{ .codex = .chatgpt_device, .openai = .unserved, .chatgpt = .unserved }));
+        try std.testing.expectEqualStrings("codex", overview.state.nextStart().?.provider.slice());
+        _ = try rig.press("\rkeep this");
+        try rig.readChatRoutes(protocol.connectionsOfRoutes(.{ .codex = if (replace) .unserved else .chatgpt_device, .openai = .endpoint, .chatgpt = .unserved }));
+        const frontend = overview.app_session.?.frontend.?;
+        try std.testing.expectEqualStrings("keep this", frontend.input.composition().bytes);
+        try std.testing.expectEqualStrings("codex", frontend.draftCreation().?.route.connection.slice());
+        try std.testing.expectEqualStrings(@import("product_defaults.zig").recommended_model, frontend.draftCreation().?.route.model.slice());
+        if (replace) {
+            const next = overview.state.nextStart() orelse return error.TestExpectedBinding;
+            try std.testing.expectEqualStrings("openai", next.provider.slice());
+            try std.testing.expect(next.needsModel());
+        } else try std.testing.expect(overview.state.nextStart() == null);
+    }
+}
+
+test "New chat facts keep a remembered recommendation only for its Store" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.setPermissions(std.testing.io, .fromMode(0o700));
+    var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const home = path[0..try tmp.dir.realPath(std.testing.io, &path)];
+    const model = @import("product_defaults.zig").recommended_model;
+    try std.testing.expect(try preferences.rememberChat(home, 0, .{
+        .store = try .from(home),
+        .connection = view.pn(.codex),
+        .model = try .from(model),
+        .effort = .high,
+    }, .keep));
+    for ([_]bool{ true, false }) |same| {
+        const store = if (same) home else "/other-store";
+        var cancellation: client.Cancellation = .{};
+        const launch: new_session_selection.Snapshot = .{ .intent = .{}, .defaults = try preferences.load(home) };
+        var local: preferences.Readinesses = .initFill(.missing);
+        local.set(view.pn(.codex), .configured);
+        const choice = try launch.choose(store, .resolved, .init(local, null));
+        const rig = try Rig.open(.{ .store = store, .workspace = "/work", .home = home, .directory = home, .default = Options.chatDefault(choice) }, fake_operations, &cancellation);
+        defer rig.close();
+        const overview = rig.overview;
+        try std.testing.expectEqualStrings(model, overview.state.nextStart().?.model.slice());
+        try rig.readChatRoutes(protocol.connectionsOfRoutes(.{ .codex = .endpoint, .openai = .unserved, .chatgpt = .unserved }));
+        const next = overview.state.nextStart() orelse return error.TestExpectedBinding;
+        try std.testing.expectEqualStrings("codex", next.provider.slice());
+        try std.testing.expectEqualStrings(if (same) model else "", next.model.slice());
+        if (!same) {
+            try overview.rememberConfirmed(.{ .revision = launch.defaults.revision(), .accepted = .{
+                .store = try .from(store),
+                .choice = .{ .connection = view.pn(.codex), .model = try .from(model), .effort = .high },
+            } });
+            try rig.readChatRoutes(protocol.connectionsOfRoutes(.{ .codex = .endpoint, .openai = .endpoint, .chatgpt = .unserved }));
+            try std.testing.expectEqualStrings(model, overview.state.nextStart().?.model.slice());
+        }
+    }
+}
+
+test "New chat facts wait for first-run sign-in to select the Store and binding" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.setPermissions(std.testing.io, .fromMode(0o700));
+    var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const home = path[0..try tmp.dir.realPath(std.testing.io, &path)];
+    var cancellation: client.Cancellation = .{};
+    const rig = try Rig.open(.{ .store = "/before", .workspace = "/work", .home = home, .directory = home, .sign_in = true }, fake_operations, &cancellation);
+    defer rig.close();
+    const overview = rig.overview;
+    overview.hooks.ready = Rig.noneReady;
+    try overview.prepareLaunch(.defaults);
+    try rig.readChatRoutes(protocol.connectionsOfRoutes(.{ .codex = .chatgpt_device, .openai = .unserved, .chatgpt = .unserved }));
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+    try overview.root.widget().handleEvent(&ctx, .init);
+    try overview.root.widget().handleEvent(&ctx, .tick);
+    try std.testing.expect(overview.state.nextStart() == null);
+    try std.testing.expect(overview.worker.thread == null);
+    try signedIn(overview, &ctx, .{ .binding = .{ .provider = try .from("codex"), .model = try .from("gpt-6-luna") }, .store = try .from("/after") });
+    try std.testing.expectEqualStrings("/after", overview.options.store);
+    try std.testing.expectEqualStrings("gpt-6-luna", overview.state.nextStart().?.model.slice());
+    try std.testing.expect(!overview.root.input.signInOpen());
+}
+
+test "New chat facts follow sign-in with unchanged Host routes" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.setPermissions(std.testing.io, .fromMode(0o700));
+    var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const home = path[0..try tmp.dir.realPath(std.testing.io, &path)];
+    var cancellation: client.Cancellation = .{};
+    const rig = try Rig.open(.{ .store = home, .workspace = "/work", .home = home, .directory = home }, fake_operations, &cancellation);
+    defer rig.close();
+    const overview = rig.overview;
+    const routes = protocol.connectionsOfRoutes(.{ .codex = .chatgpt_device, .openai = .key_file, .chatgpt = .unserved });
+    overview.hooks.ready = Rig.noneReady;
+    try rig.readChatRoutes(routes);
+    var ctx = rig.context();
+    defer ctx.cmds.deinit(std.testing.allocator);
+    try overview.root.openSettings(&ctx);
+    const page = &overview.root.settings_page;
+    page.select(.model);
+    try std.testing.expectEqualStrings("Choose a connection", page.fields[@backingInt(AppSettings.Row.model)].value);
+    try std.testing.expect(overview.state.nextStart() == null);
+    try overview.root.openSignIn(&ctx);
+    overview.hooks.ready = Rig.codexReady;
+    const model = @import("product_defaults.zig").recommended_model;
+    try signedIn(overview, &ctx, .{ .binding = .{ .provider = try .from("codex"), .model = try .from(model) }, .store = try .from(home) });
+    try rig.readChatRoutes(routes);
+    page.select(.model);
+    try std.testing.expectEqualStrings(model, page.fields[@backingInt(AppSettings.Row.model)].value);
+    const next = overview.state.nextStart() orelse return error.TestExpectedBinding;
+    try std.testing.expectEqualStrings("codex", next.provider.slice());
+    try std.testing.expectEqualStrings(model, next.model.slice());
+}
+
+test "New chat facts follow sign-out with unchanged Host routes and preserve drafts and confirmations" {
+    for ([_]bool{ false, true }) |confirmed| {
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        try tmp.dir.setPermissions(std.testing.io, .fromMode(0o700));
+        var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const home = path[0..try tmp.dir.realPath(std.testing.io, &path)];
+        var cancellation: client.Cancellation = .{};
+        const rig = try Rig.open(.{ .store = home, .workspace = "/work", .home = home, .directory = home }, fake_operations, &cancellation);
+        defer rig.close();
+        const overview = rig.overview;
+        const routes = protocol.connectionsOfRoutes(.{ .codex = .chatgpt_device, .openai = .key_file, .chatgpt = .unserved });
+        try rig.readChatRoutes(routes);
+        const model = @import("product_defaults.zig").recommended_model;
+        if (confirmed) try overview.rememberConfirmed(.{ .revision = (try preferences.load(home)).revision(), .accepted = .{
+            .store = try .from(home),
+            .choice = .{ .connection = view.pn(.codex), .model = try .from(model), .effort = .high },
+        } });
+        _ = try rig.press("\rkeep this");
+        var ctx = rig.context();
+        defer ctx.cmds.deinit(std.testing.allocator);
+        try overview.root.openSettings(&ctx);
+        const page = &overview.root.settings_page;
+        page.select(.model);
+        try std.testing.expectEqualStrings(model, page.fields[@backingInt(AppSettings.Row.model)].value);
+        page.local_sign_out = .{ .pending = .device_code };
+        overview.hooks.ready = Rig.noneReady;
+        overview.job = .{ .sign_out = .device_code };
+        overview.answer = .{ .signed_out = .{ .device_code = .removed } };
+        _ = try overview.deliver({});
+        try rig.readChatRoutes(routes);
+        try page.widget().handleEvent(&ctx, .tick);
+        page.select(.model);
+        try std.testing.expectEqualStrings("Choose a connection", page.fields[@backingInt(AppSettings.Row.model)].value);
+        if (confirmed) {
+            const next = overview.state.nextStart() orelse return error.TestExpectedBinding;
+            try std.testing.expectEqualStrings(model, next.model.slice());
+        } else try std.testing.expect(overview.state.nextStart() == null);
+        const frontend = overview.app_session.?.frontend.?;
+        try std.testing.expectEqualStrings("keep this", frontend.input.composition().bytes);
+        try std.testing.expectEqualStrings("codex", frontend.draftCreation().?.route.connection.slice());
+        try std.testing.expectEqualStrings(model, frontend.draftCreation().?.route.model.slice());
+    }
+}
+
+test "startup model uses the visible connection after a second usable route appears" {
+    try Rig.pickAfterRouteChange(false);
+}
+
+test "startup model reports a removed connection instead of silently closing Settings" {
+    try Rig.pickAfterRouteChange(true);
+}
+
+test "New chat facts redraw open Settings when a delayed Host identifies an endpoint" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.setPermissions(std.testing.io, .fromMode(0o700));
+    var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const home = path[0..try tmp.dir.realPath(std.testing.io, &path)];
+    _ = try preferences.update(home, .{ .provider = .{ .set = "codex" } }, &.initFill(.missing));
+    var cancellation: client.Cancellation = .{};
+    const rig = try Rig.open(.{ .store = home, .workspace = "/work", .home = home, .directory = home }, fake_operations, &cancellation);
+    defer rig.close();
+    const overview = rig.overview;
+    try overview.applySavedDefault(null);
+    try std.testing.expect(!overview.state.nextStart().?.needsModel());
+    var ctx = rig.context();
+    defer ctx.cmds.deinit(std.testing.allocator);
+    try overview.root.openSettings(&ctx);
+    const page = &overview.root.settings_page;
+    page.select(.model);
+    try std.testing.expect(page.modelTarget() != null);
+    const routes = protocol.connectionsOfRoutes(.{ .codex = .endpoint, .openai = .unserved, .chatgpt = .unserved });
+    try rig.readChatRoutes(routes);
+    ctx.redraw = false;
+    try page.widget().handleEvent(&ctx, .tick);
+    try std.testing.expect(ctx.redraw);
+    page.select(.model);
+    try std.testing.expectEqualStrings("Choose a model", page.fields[@backingInt(AppSettings.Row.model)].value);
+    try std.testing.expect(page.modelTarget() == null);
+    try std.testing.expect(overview.state.nextStart().?.needsModel());
 }
 
 test "Settings publishes the next New chat without changing an open draft" {
@@ -8248,7 +8566,7 @@ test "startup model survives unrelated Settings saves before and after choice" {
         var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const home = path[0..try tmp.dir.realPath(std.testing.io, &path)];
         var cancellation: client.Cancellation = .{};
-        const rig = try Rig.open(.{ .store = home, .workspace = "/work", .home = home, .directory = home, .provider = "openai", .model = "", .selectors = .{ .provider = "openai" } }, fake_operations, &cancellation);
+        const rig = try Rig.open(.{ .store = home, .workspace = "/work", .home = home, .directory = home, .default = .of("openai", ""), .selectors = .{ .provider = "openai" } }, fake_operations, &cancellation);
         defer rig.close();
         const overview = rig.overview;
         const pending = view.Default.of("openai", "").?;
@@ -9254,7 +9572,7 @@ fn sui4ModelFilter() !void {
         try pin(home, provider, "gpt-5.5");
         _ = try preferences.update(home, .{ .reasoning_effort = .{ .set = .high }, .permission_mode = .{ .set = .ask } }, &.initFill(.configured));
         var cancellation: client.Cancellation = .{};
-        const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = home, .directory = "/requests", .provider = provider, .model = "gpt-5.5" }, fake_operations, &cancellation);
+        const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = home, .directory = "/requests", .default = .of(provider, "gpt-5.5") }, fake_operations, &cancellation);
         defer rig.close();
         const overview = rig.overview;
         try std.testing.expect((try overview.event(.{ .clicked = .{ .target = .settings } })).? == .open_settings);
@@ -9333,7 +9651,7 @@ test "chat info Archive receives its worker answer after the ordinary ledger ent
         ops.open = openSession;
         ops.archive = Archive.archive;
         var cancellation: client.Cancellation = .{};
-        const rig = try Rig.open(.{ .store = home, .workspace = "/work", .home = home, .directory = home, .provider = "codex", .model = "gpt-5.5" }, ops, &cancellation);
+        const rig = try Rig.open(.{ .store = home, .workspace = "/work", .home = home, .directory = home, .default = .of("codex", "gpt-5.5") }, ops, &cancellation);
         defer rig.close();
         const overview = rig.overview;
         overview.hooks.scratch = Archive.scratch;
@@ -9377,7 +9695,7 @@ test "chat info Archive runs the archive through the real Overview lender and re
         var ops = fake_operations;
         ops.open = openSession;
         var cancellation: client.Cancellation = .{};
-        const rig = try Rig.open(.{ .store = home, .workspace = "/work", .home = home, .directory = home, .provider = "codex", .model = "gpt-5.5" }, ops, &cancellation);
+        const rig = try Rig.open(.{ .store = home, .workspace = "/work", .home = home, .directory = home, .default = .of("codex", "gpt-5.5") }, ops, &cancellation);
         defer rig.close();
         const overview = rig.overview;
         overview.hooks.scratch = Files.scratch;
@@ -9656,7 +9974,7 @@ test "Sign-in completion keeps the Settings default and restores Connections foc
         const home = path[0..try tmp.dir.realPath(std.testing.io, &path)];
         _ = try preferences.update(home, .{ .reasoning_effort = .{ .set = .low } }, &.initFill(.configured));
         var cancellation: client.Cancellation = .{};
-        const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = home, .directory = "/requests", .provider = "codex", .model = "gpt-6-luna" }, fake_operations, &cancellation);
+        const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = home, .directory = "/requests", .default = .of("codex", "gpt-6-luna") }, fake_operations, &cancellation);
         defer rig.close();
         const overview = rig.overview;
         const session: vxfw.Text = .{ .text = "Retained Session" };
@@ -9686,7 +10004,7 @@ test "Sign-in completion keeps the Settings default and restores Connections foc
 
 test "Sign-in admission waits for every pending default writer and Host upgrade" {
     var cancellation: client.Cancellation = .{};
-    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "", .directory = "/requests", .provider = "codex", .model = "gpt-6-luna" }, fake_operations, &cancellation);
+    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "", .directory = "/requests", .default = .of("codex", "gpt-6-luna") }, fake_operations, &cancellation);
     defer rig.close();
     const overview = rig.overview;
     var ctx = rig.context();
@@ -9738,7 +10056,7 @@ test "Sign-in Esc at the choice leaves unless the first-run screen has no defaul
         errdefer std.debug.print("sign-in escape: from={s} default={} retained={}\n", .{ @tagName(from), default, retained });
         Nav.files = 0;
         var cancellation: client.Cancellation = .{};
-        const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests", .provider = if (default) "codex" else null, .model = if (default) "gpt-6-luna" else null, .sign_in = from == .first_run }, fake_operations, &cancellation);
+        const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests", .default = if (default) .of("codex", "gpt-6-luna") else null, .sign_in = from == .first_run }, fake_operations, &cancellation);
         defer rig.close();
         const overview = rig.overview;
         try std.testing.expectEqual(default, overview.state.default != null);
@@ -9856,7 +10174,7 @@ fn checkAcceptedEmptyCreation() !void {
         var ops = fake_operations;
         ops.open = openSession;
         var cancellation: client.Cancellation = .{};
-        const rig = try Rig.open(.{ .store = home, .workspace = "/work", .home = home, .directory = home, .provider = "codex", .model = "gpt-6-luna" }, ops, &cancellation);
+        const rig = try Rig.open(.{ .store = home, .workspace = "/work", .home = home, .directory = home, .default = .of("codex", "gpt-6-luna") }, ops, &cancellation);
         defer rig.close();
         const overview = rig.overview;
         overview.hooks.scratch = Scratch.scratch;
@@ -9934,7 +10252,7 @@ fn checkCreationSnapshotAtActivation() !void {
         try pin(home, "codex", "gpt-6-luna");
         _ = try preferences.update(home, .{ .reasoning_effort = .{ .set = .low }, .permission_mode = .{ .set = .ask } }, &.initFill(.configured));
         var cancellation: client.Cancellation = .{};
-        const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = home, .directory = "/requests", .provider = "codex", .model = "gpt-6-luna" }, fake_operations, &cancellation);
+        const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = home, .directory = "/requests", .default = .of("codex", "gpt-6-luna") }, fake_operations, &cancellation);
         defer rig.close();
         _ = try preferences.update(home, .{ .reasoning_effort = .{ .set = .high }, .permission_mode = .{ .set = .bypass } }, &.initFill(.configured));
         if (click) try std.testing.expect(try rig.clickNewSession(width, 24) == null) else try std.testing.expect(try rig.press("\r") == null);
@@ -9972,7 +10290,7 @@ test "new and clear retire the old chat through the lender and open a prospectiv
         var ops = fake_operations;
         ops.open = openSession;
         var cancellation: client.Cancellation = .{};
-        const rig = try Rig.open(.{ .store = home, .workspace = "/work", .home = home, .directory = home, .provider = "codex", .model = "gpt-5.5" }, ops, &cancellation);
+        const rig = try Rig.open(.{ .store = home, .workspace = "/work", .home = home, .directory = home, .default = .of("codex", "gpt-5.5") }, ops, &cancellation);
         defer rig.close();
         const overview = rig.overview;
         overview.hooks.scratch = Files.scratch;
@@ -10050,7 +10368,7 @@ const EmptySessionOwner = struct {
         ops.list = list;
         ops.first_line = firstMessageLine;
         ops.open = openSession;
-        self.rig = try Rig.open(.{ .store = self.home(), .workspace = "/work", .home = self.home(), .directory = self.home(), .provider = "codex", .model = "gpt-6-luna", .restoration = restoration }, ops, &self.cancellation);
+        self.rig = try Rig.open(.{ .store = self.home(), .workspace = "/work", .home = self.home(), .directory = self.home(), .default = .of("codex", "gpt-6-luna"), .restoration = restoration }, ops, &self.cancellation);
         self.rig.overview.hooks.scratch = scratch;
         self.rig.overview.hooks.configure = configure;
         try self.rig.overview.restoreRelaunch();
@@ -11478,7 +11796,7 @@ test "wide launch opens a focused prospective composer and Escape returns to ove
     var ops = fake_operations;
     ops.open = openSession;
     var cancellation: client.Cancellation = .{};
-    const rig = try Rig.open(.{ .store = home, .workspace = "/work", .home = home, .directory = home, .provider = "codex", .model = "gpt-6-luna" }, ops, &cancellation);
+    const rig = try Rig.open(.{ .store = home, .workspace = "/work", .home = home, .directory = home, .default = .of("codex", "gpt-6-luna") }, ops, &cancellation);
     defer rig.close();
     _ = try view.step(&rig.overview.state, .{ .launch_start = .defaults });
     const overview = rig.overview;
@@ -11596,7 +11914,7 @@ test "SUI-43 overview rows survive chat exit animation and resize" {
     ops.list = Frames.list;
     ops.open = openSession;
     var cancellation: client.Cancellation = .{};
-    const rig = try Rig.open(.{ .store = home, .workspace = "/work", .home = home, .directory = home, .provider = "codex", .model = "gpt-6-luna" }, ops, &cancellation);
+    const rig = try Rig.open(.{ .store = home, .workspace = "/work", .home = home, .directory = home, .default = .of("codex", "gpt-6-luna") }, ops, &cancellation);
     defer rig.close();
     const overview = rig.overview;
     var animation_time_ms: u64 = 0;

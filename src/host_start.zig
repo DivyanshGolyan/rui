@@ -1057,13 +1057,6 @@ fn discardStagedKey(init: std.process.Init, directory: std.Io.Dir, path: []const
 pub const ConnectionInfo = struct {
     readiness: @import("provider_selection.zig").Readiness = .missing,
     key_source: ?@FieldType(hs.Secret(.provider_saved), "source") = null,
-    unauthenticated: bool = false,
-    pub fn reusable(self: *const @This()) bool {
-        return self.readiness.usable() and !self.unauthenticated and self.key_source != null;
-    }
-    pub fn servedKey(self: *const @This()) @FieldType(@This(), "key_source") {
-        return if (self.unauthenticated) null else self.key_source;
-    }
 };
 
 fn servedOpenAi(init: std.process.Init, settings: *const hs.Settings, entry: *hs.ProviderEntry(.api_key)) !bool {
@@ -1103,19 +1096,24 @@ pub fn inspectConnections(init: std.process.Init, dir: []const u8, readiness: *p
     const parsed = try cli_args.Command.host_serve.definition().parse(&.{}, init.arena.allocator(), &problem);
     var failure: start_report.Failure = undefined;
     try fillAt(init, &parsed, dir, settings, &failure);
-    for (@import("provider_route.zig").built_in_names) |name| {
+    inline for (std.enums.values(protocol.Provider)) |provider| {
+        const name = @import("provider_route.zig").nameOf(provider);
         if (settings.retired_connections.contains(name.slice())) readiness.set(name, .missing);
+        if (@field(settings.providers.entries, @tagName(provider))) |entry| {
+            if (entry.unauthenticated.value) readiness.setConnection(name, readiness.get(name), .none);
+        }
     }
     for (settings.connections.entries) |*entry| {
         const served = &entry.value;
-        readiness.set(served.name, connectionReadiness(init, served));
+        const credential = connectionReadiness(init, served) orelse readiness.get(served.name);
+        readiness.setConnection(served.name, credential, served.access());
     }
 }
 
-fn connectionReadiness(init: std.process.Init, served: *const served_connection.Connection) provider_selection.Readiness {
+fn connectionReadiness(init: std.process.Init, served: *const served_connection.Connection) ?provider_selection.Readiness {
     const access = served.access();
     switch (access) {
-        .none => return .configured,
+        .none => return null,
         .sign_in => {
             var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
             const path = credential_location.connectionCredentialFile(init.environ_map, served.name.slice(), &path_buffer) catch return .credential_error;
@@ -1182,7 +1180,7 @@ pub fn openAiForm(init: ?std.process.Init, dir: []const u8) !OpenAiForm {
                 error.HomeUnavailable => return .{},
                 else => return err,
             };
-            return .{ .reusable = info.reusable() };
+            return .{ .reusable = info.readiness.usable() and info.key_source != null };
         }
     }
     return .{ .name = null };
@@ -1209,12 +1207,8 @@ pub fn inspectConnection(init: std.process.Init, dir: []const u8) !ConnectionInf
 }
 
 fn inspectKeySource(init: std.process.Init, entry: *hs.ProviderEntry(.api_key)) !ConnectionInfo {
+    if (entry.unauthenticated.value) return .{};
     var result: ConnectionInfo = .{};
-    result.unauthenticated = entry.unauthenticated.value;
-    if (entry.unauthenticated.value) {
-        result.readiness = .configured;
-        return result;
-    }
     try defaultKeySource(init, &entry.key);
     result.key_source = entry.key.source;
     resolve(init, &entry.key) catch |err| {
@@ -4610,7 +4604,7 @@ test "Host start unsaved placement is refused but saved placement and other over
     try checkStart(init, .{ .dir = dir, .assignments = &.{"execution.backgroundAfterMs=3"} }, &failure);
 }
 
-test "inspectConnection reports the key source the Host will use" {
+test "New chat facts inspectConnection reports the key source the Host will use" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -4711,9 +4705,7 @@ test "inspectConnection reports the key source the Host will use" {
     const open_dir = try std.fs.path.join(a, &.{ home, "open" });
     try savedEdit(init, open_dir, "providers", "{\"openai\":{\"unauthenticated\":true}}", &failure);
     const from_open = try inspectConnection(init, open_dir);
-    try std.testing.expectEqual(true, from_open.unauthenticated);
-    try std.testing.expect(from_open.servedKey() == null);
-    try std.testing.expectEqual(Readiness.configured, from_open.readiness);
+    try std.testing.expectEqual(Readiness.missing, from_open.readiness);
     try std.testing.expectEqual(false, from_open.key_source != null);
 }
 

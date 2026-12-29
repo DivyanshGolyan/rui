@@ -2,6 +2,7 @@ const connection_display = @import("connection_display.zig");
 const std = @import("std");
 const glyphs = @import("widgets/glyphs.zig");
 const Caps = @import("terminal.zig").Caps;
+const provider_selection = @import("provider_selection.zig");
 const provider_route = @import("provider_route.zig");
 const setting_words = @import("setting_words.zig");
 const connection = @import("connection.zig");
@@ -36,7 +37,7 @@ pub const SaveState = enum { idle, pending, saved, failed };
 
 pub const Backend = struct {
     context: *anyopaque,
-    read: *const fn (*anyopaque) anyerror!preferences.Values,
+    read: *const fn (*anyopaque) anyerror!settings_read.Stored,
     save: *const fn (*anyopaque, preferences.Edit) anyerror!void,
     save_state: *const fn (*anyopaque) SaveState,
     upgrade: *const fn (*anyopaque) anyerror!void,
@@ -79,6 +80,7 @@ fn signOutScope(target: SignOutTarget) []const u8 {
 }
 
 pub const ConnectionUpdate = union(enum) {
+    routes_changed,
     mcp: anyerror![]const u8,
     saved: ?host_settings.SavedConnections,
     detail: struct { request: DetailRequest, result: DetailRead },
@@ -130,7 +132,7 @@ local_sign_out: LocalSignOut = .idle,
 requests: settings_requests.Requests = .{},
 refresh_state: connections_refresh.State = .{},
 reference_list: Panel.KeyList = .{},
-stored: settings_read.Stored = .{},
+stored: settings_read.Stored = .{ .local = .{} },
 panel: Panel = .{},
 model_choice: ModelChoice = .{},
 fields: [row_count]Panel.Field = undefined,
@@ -251,9 +253,8 @@ pub fn addNamed(self: *Self, choice: @import("sign_in.zig").Named) void {
     self.editorAction(.{ .add = choice });
 }
 
-pub fn signedIn(self: *Self) void {
+pub fn credentialsChanged(self: *Self) void {
     self.readValues();
-    _ = self.readConnections();
     self.refreshStep(.{ .opened = self.clock() });
 }
 
@@ -376,44 +377,53 @@ fn readValues(self: *Self) void {
         return;
     };
     const was_failed = self.stored.failed;
-    self.stored.values = backend.read(backend.context) catch {
+    self.stored = backend.read(backend.context) catch {
         self.stored.failed = true;
         self.failures.set(.model, " · couldn't read settings");
         return;
     };
-    self.stored.failed = false;
+    _ = self.readConnections();
     if (was_failed) self.failures.set(.model, null);
 }
 
-fn provider(self: *const Self) ?connection.Name {
-    return connection.Name.parse(if (self.stored.values.provider.len == 0) defaults.provider else self.stored.values.provider.slice());
+const Selected = @FieldType(provider_selection.Selection, "selected");
+
+fn selection(self: *const Self) ?Selected {
+    const result = provider_selection.resolve(.{
+        .facts = .init(self.stored.local, if (self.fetched.facts) |*snapshot| &snapshot.facts else null),
+        .saved = .{
+            .provider = self.stored.values.provider.slice(),
+            .model = self.stored.values.model.slice(),
+            .reasoning_effort = self.stored.values.reasoning_effort,
+        },
+    }) catch return null;
+    if (result == .chooser) return null;
+    return result.selected;
 }
 
-fn model(self: *const Self) []const u8 {
-    return if (self.stored.values.model.len == 0) defaults.recommended_model else self.stored.values.model.slice();
+fn serves(self: *const Self, provider: connection.Name) bool {
+    const snapshot = if (self.fetched.facts) |*current| current else return true;
+    return snapshot.facts.route(provider.slice()) != .unserved;
 }
 
 pub fn modelTarget(self: *const Self) ?picker.Target {
     if (self.stored.failed) return null;
-    return .init(self.provider(), self.model());
-}
-
-fn choiceEffort(self: *const Self) ?catalog.ReasoningEffort {
-    return self.stored.values.reasoning_effort;
+    const selected = self.selection() orelse return null;
+    return .init(selected.provider, selected.model orelse return null);
 }
 
 fn permissionMode(self: *const Self) protocol.PermissionMode {
     return self.stored.values.permission_mode orelse std.meta.stringToEnum(protocol.PermissionMode, defaults.permission_mode).?;
 }
 
-fn value(self: *const Self, row: Row) []const u8 {
+fn value(self: *const Self, row: Row, selected: ?Selected) []const u8 {
     if (row == .keys or row == .memory or row == .connections or row == .mcp) return "";
     if (row == .version) return self.version;
     if (row == .profiling) return self.profile_text;
     if (self.stored.failed) return "unavailable";
     return switch (row) {
-        .model => self.model(),
-        .effort => setting_words.effort(self.choiceEffort()),
+        .model => if (selected) |choice| choice.model orelse "Choose a model" else "Choose a connection",
+        .effort => setting_words.effort(if (selected) |choice| choice.effort else self.stored.values.reasoning_effort),
         .permissions => setting_words.permission(self.permissionMode()),
         .notifications => "",
         .version, .memory, .profiling, .keys, .connections, .mcp => unreachable,
@@ -438,6 +448,7 @@ fn bindWidth(self: *Self, columns: usize) void {
     const facts: Upgrade = if (self.backend) |backend| backend.upgrade_facts(backend.context) else .{};
     const caps = if (self.backend) |b| b.caps(b.context) else Caps{};
     const window: upgrade_status.Window = .{ .running = self.version, .relaunch_held = facts.relaunch_held != null, .columns = columns, .unicode = caps.unicode, .width = caps.width };
+    const selected = self.selection();
     for (std.enums.values(Row)) |row| self.fields[@backingInt(row)] = .{
         .label = switch (row) {
             .model => "Model",
@@ -451,7 +462,7 @@ fn bindWidth(self: *Self, columns: usize) void {
             .profiling => if (self.failures.get(.profiling) != null) "Profiling error" else "Profiling",
             .keys => "Keys",
         },
-        .value = self.value(row),
+        .value = self.value(row, selected),
         .toggle = if (row == .notifications and !self.stored.failed) self.stored.values.notifications else null,
         .tail = self.tail(row, facts, window),
         .selectable = row != .memory,
@@ -502,7 +513,6 @@ fn activate(raw: *anyopaque, ctx: *vxfw.EventContext, index: usize) !void {
         return ctx.consumeAndRedraw();
     }
     if (row == .keys or row == .connections) {
-        self.fetched.facts = null;
         if (row == .connections) {
             self.drawn.len = 0;
             self.drawn.live = 0;
@@ -535,14 +545,17 @@ fn activate(raw: *anyopaque, ctx: *vxfw.EventContext, index: usize) !void {
     }
     switch (row) {
         .model => {
-            const saved_provider = self.provider() orelse {
-                self.failures.set(.model, " · sign-in unavailable");
+            const selected = self.selection();
+            const served = if (self.fetched.facts) |*snapshot| snapshot.facts.slice() else &.{};
+            const model = if (selected) |choice| choice.model orelse "" else "";
+            const provider = if (selected) |choice| choice.provider else if (served.len != 0) served[0].name else {
+                self.failures.set(.model, if (self.stored.values.provider.len == 0) " · sign-in unavailable" else " · models unavailable");
                 return;
             };
             if (backend.models) |models|
-                self.model_choice.openSource(.{ .context = backend.context, .read = models }, saved_provider, self.model())
+                self.model_choice.openSource(.{ .context = backend.context, .read = models }, provider, model)
             else
-                self.model_choice.open(null, saved_provider, self.model());
+                self.model_choice.open(null, provider, model);
             if (!self.model_choice.isActive()) self.failures.set(.model, " · models unavailable");
         },
         .effort => self.showEfforts(),
@@ -559,7 +572,10 @@ fn activate(raw: *anyopaque, ctx: *vxfw.EventContext, index: usize) !void {
 fn showEfforts(self: *Self) void {
     const backend = self.backend orelse return;
     const models: ModelChoice.Snapshot = if (backend.models) |read| read(backend.context) else .{};
-    if (self.effort_choices.replace(.of(self.choiceEffort(), self.model(), models.effortRead(self.provider(), self.model()), null)) or !self.panel.choosing()) {
+    const selected = self.selection();
+    const provider = if (selected) |choice| choice.provider else null;
+    const model = if (selected) |choice| choice.model orelse "" else "";
+    if (self.effort_choices.replace(.of(self.stored.values.reasoning_effort, model, models.effortRead(provider, model), null)) or !self.panel.choosing()) {
         self.panel.openChoice(self.effort_choices.slice(), self.effort_choices.current);
     }
 }
@@ -588,12 +604,18 @@ fn pick(raw: *anyopaque, ctx: *vxfw.EventContext, field: usize, choice: usize) !
 
 fn pickModel(raw: *anyopaque, ctx: *vxfw.EventContext, id: []const u8) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
+    const provider = self.model_choice.pickProvider();
+    _ = self.readConnections();
+    if (!self.serves(provider.*)) {
+        self.failures.set(.model, " · connection no longer served");
+        return ctx.consumeAndRedraw();
+    }
     if (self.model_choice.pickedForStartup()) {
         const backend = self.backend.?;
-        return backend.pick_startup_model.?(backend.context, ctx, self.model_choice.pickProvider().*, id);
+        return backend.pick_startup_model.?(backend.context, ctx, provider.*, id);
     }
     try self.save(ctx, .model, .{
-        .provider = .{ .set = self.model_choice.pickProvider().slice() },
+        .provider = .{ .set = provider.slice() },
         .model = .{ .set = id },
     });
 }
@@ -621,6 +643,7 @@ fn readNotes(self: *const Self, facts: []const protocol.ConnectionFact, into: *[
 }
 
 fn askRestart(self: *Self) void {
+    self.readValues();
     const backend = self.backend orelse return;
     const restart = backend.restart_host orelse return;
     restart(backend.context);
@@ -643,12 +666,6 @@ fn hostLine(self: *const Self) connections_panel.Host {
     };
 }
 
-fn sameRoutes(before: []const protocol.ConnectionFact, after: []const protocol.ConnectionFact) bool {
-    if (before.len != after.len) return false;
-    for (before, after) |a, b| if (!a.name.eql(b.name) or a.route != b.route) return false;
-    return true;
-}
-
 fn readConnections(self: *Self) bool {
     const backend = self.backend orelse return false;
     const read = backend.connections orelse return false;
@@ -656,7 +673,7 @@ fn readConnections(self: *Self) bool {
     defer self.fetched.facts = next;
     const previous = if (self.fetched.facts) |*snapshot| snapshot else return next != null;
     const held = if (next) |*snapshot| snapshot else return true;
-    return connections_refresh.redraw(previous.now, held.now) or !sameRoutes(previous.facts.slice(), held.facts.slice());
+    return !previous.sameRoutes(held) or (self.shown.connectionsOpen() and connections_refresh.redraw(previous.now, held.now));
 }
 
 fn refreshStep(self: *Self, step_event: connections_refresh.Event) void {
@@ -712,6 +729,10 @@ fn sameSavedConnections(a: *const host_settings.SavedConnections, b: *const host
 
 pub fn updateConnections(self: *Self, update: ConnectionUpdate) void {
     const changed = switch (update) {
+        .routes_changed => changed: {
+            self.readValues();
+            break :changed true;
+        },
         .mcp => |reply| return self.mcp.receive(reply),
         .saved => |saved| self.showSavedConnections(saved),
         .detail => |detail| changed: {
@@ -1023,7 +1044,7 @@ fn connectionSignedOut(self: *Self, target: SignOutTarget, result: anyerror!chat
     if (!self.local_sign_out.apply(.{ .completed = .{ .target = target, .status = status } })) return false;
     self.connection_notice = LocalSignOut.note(target, status);
     switch (status) {
-        .cleared, .absent, .unconfirmed => self.refreshStep(.{ .opened = self.clock() }),
+        .cleared, .absent, .unconfirmed => self.credentialsChanged(),
         .failed, .unlocated => {},
     }
     return true;
@@ -1208,16 +1229,16 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
         if (self.shown.open == .mcp) self.mcp.refreshDue(ctx, self.clock());
         if (self.fetched.changed) {
             self.fetched.changed = false;
-            if (self.shown.connectionsOpen()) ctx.redraw = true;
+            ctx.redraw = true;
         }
         const was_saving = self.requests.saving != null;
         try self.poll();
         if (was_saving) ctx.redraw = true;
+        if (self.readConnections()) ctx.redraw = true;
         if (self.shown.connectionsOpen()) {
             const now = self.clock();
             if (self.connection_frames.takeDue(now *| std.time.ms_per_s)) ctx.redraw = true;
             self.refreshStep(.{ .tick = now });
-            if (self.readConnections()) ctx.redraw = true;
             if (!std.meta.eql(self.restartView(), self.drawn.restart)) ctx.redraw = true;
             if (self.fetched.facts) |snapshot| {
                 var now_notes: [connection.max_served]Note = @splat(.{});
@@ -1484,11 +1505,13 @@ const Fixture = struct {
         const self: *Fixture = @ptrCast(@alignCast(raw));
         return self.clock;
     }
-    fn read(raw: *anyopaque) !preferences.Values {
+    fn read(raw: *anyopaque) !settings_read.Stored {
         const self: *Fixture = @ptrCast(@alignCast(raw));
         self.read_calls += 1;
         if (self.fail_read) return error.AccessDenied;
-        return self.values;
+        var local: provider_selection.Readinesses = .initFill(.missing);
+        local.set(provider_route.nameOf(.codex), .configured);
+        return .{ .values = self.values, .local = local };
     }
     fn saveEdit(raw: *anyopaque, edit: preferences.Edit) !void {
         const self: *Fixture = @ptrCast(@alignCast(raw));
@@ -1594,16 +1617,16 @@ test "App settings choices submit typed edits and show saved values after the ba
     try fixture.values.provider.set("codex");
     try page.widget().handleEvent(&ctx, .tick);
     try std.testing.expectEqual(@as(?Row, .model), page.requests.saving);
-    try std.testing.expectEqualStrings(defaults.recommended_model, page.model());
+    try std.testing.expectEqualStrings(defaults.recommended_model, page.selection().?.model.?);
     fixture.save_status = .saved;
     try page.widget().handleEvent(&ctx, .tick);
-    try std.testing.expectEqualStrings(chosen_model, page.model());
+    try std.testing.expectEqualStrings(chosen_model, page.selection().?.model.?);
     try std.testing.expectEqual(@as(?[]const u8, null), page.failures.get(.model));
 
     page.select(.effort);
     try press(&page, &ctx, vaxis.Key.enter);
     try std.testing.expectEqualStrings("model default", page.effort_choices.slice()[0]);
-    for (page.effort_choices.slice()[1..]) |text| try std.testing.expect(capability.admitsReasoningEffort(capability.default_facts, null, page.model(), std.meta.stringToEnum(catalog.ReasoningEffort, text).?));
+    for (page.effort_choices.slice()[1..]) |text| try std.testing.expect(capability.admitsReasoningEffort(capability.default_facts, null, page.selection().?.model.?, std.meta.stringToEnum(catalog.ReasoningEffort, text).?));
     try std.testing.expect(page.effort_choices.slice().len > 1);
     const chosen_effort = page.effort_choices.pick(1).choose.?;
     page.panel.cursor.point(1);
@@ -1757,6 +1780,27 @@ test "App settings completion uses the backend outcome and reports read failures
     }
 }
 
+test "App settings refuses a removed connection on model save before the next tick" {
+    var fixture: Fixture = .{ .snapshot = .{
+        .facts = protocol.connectionsOfRoutes(.{ .codex = .chatgpt_device, .openai = .unserved, .chatgpt = .unserved }),
+        .now = 1,
+    } };
+    try fixture.values.provider.set("codex");
+    var page: Self = .{ .backend = fixture.backend() };
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+    try page.refresh();
+    try press(&page, &ctx, vaxis.Key.enter);
+    try std.testing.expect(page.hasChoice());
+    fixture.snapshot.?.facts = protocol.connectionsOfRoutes(.{ .codex = .unserved, .openai = .endpoint, .chatgpt = .unserved });
+    try press(&page, &ctx, vaxis.Key.enter);
+    try std.testing.expect(fixture.last_edit == null);
+    const text = try pageText(&page, ctx.alloc, 100, 20);
+    try std.testing.expect(std.mem.indexOf(u8, text, "Choose a connection") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "connection no longer served") != null);
+}
+
 test "startup model choice needs an edit or another row after a Settings tick loses a browsed ID" {
     const provider_name = connection.Name.parse("openai").?;
     const offers = [_]picker.Offer{.{ .provider = provider_name }};
@@ -1851,7 +1895,7 @@ test "startup model choice survives a pending Settings save until a model edit s
         _ = try page.widget().draw(draw_ctx);
         if (row == .model and answer == .saved) {
             try std.testing.expectEqualStrings("Settings", page.edgeLabels().title);
-            try std.testing.expectEqualStrings("local-offered", page.model());
+            try std.testing.expectEqualStrings("local-offered", page.selection().?.model.?);
             try std.testing.expectEqual(@as(?connection.Name, null), fixture.startup_provider);
         } else {
             try std.testing.expectEqualStrings("Choose model", page.edgeLabels().title);
@@ -1933,7 +1977,7 @@ test "Settings Version distinguishes the running client from a different install
     };
     for (cases) |case| {
         fixture.status = .{ .ended = .{ .how = case[0], .outcome = case[1] } };
-        try std.testing.expectEqualStrings("0.190.10000", page.value(.version));
+        try std.testing.expectEqualStrings("0.190.10000", page.value(.version, null));
         page.bind();
         try std.testing.expectEqualStrings(case[2], page.fields[@backingInt(Row.version)].tail.?);
     }
@@ -1968,7 +2012,6 @@ test "Settings Version distinguishes both releases in a narrow panel" {
 
 test "App settings page text and ground at 99x20 and 46x20" {
     var fixture: Fixture = .{};
-    fixture.values.reasoning_effort = .low;
     const release_version = "0.60.0";
     var page: Self = .{ .backend = fixture.backend(), .version = release_version };
     try page.refresh();
@@ -2007,7 +2050,8 @@ test "App settings model and effort choices reflect saved values without assumin
     var page: Self = .{ .backend = fixture.backend() };
     try page.refresh();
     page.bind();
-    try std.testing.expectEqualStrings("model default", page.fields[@backingInt(Row.effort)].value);
+    try std.testing.expectEqualStrings("Choose a model", page.fields[@backingInt(Row.model)].value);
+    try std.testing.expectEqual(null, page.modelTarget());
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
@@ -2262,7 +2306,7 @@ test "App settings Profiling applies explicit choices locally without saving cha
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
     try page.show();
     page.select(.profiling);
-    try std.testing.expect(std.mem.startsWith(u8, page.value(.profiling), "Off ·"));
+    try std.testing.expect(std.mem.startsWith(u8, page.value(.profiling, null), "Off ·"));
     var changes: profile.Changes = .{};
     try profile.setMode(std.testing.io, home, .timings_memory, &changes);
     const modes = [_]profile.Mode{ .timings_memory, .timings, .off, .timings, .timings_memory };
@@ -2273,7 +2317,7 @@ test "App settings Profiling applies explicit choices locally without saving cha
         try std.testing.expectEqualStrings("Off", choice.list.labels[0]);
         try std.testing.expectEqualStrings("Timings", choice.list.labels[1]);
         try std.testing.expectEqualStrings("Timings + memory", choice.list.labels[2]);
-        try std.testing.expect(std.mem.startsWith(u8, page.value(.profiling), choice.list.labels[choice.selected]));
+        try std.testing.expect(std.mem.startsWith(u8, page.value(.profiling, null), choice.list.labels[choice.selected]));
         try press(&page, &ctx, if (@backingInt(after) > @backingInt(before)) vaxis.Key.down else vaxis.Key.up);
         try press(&page, &ctx, vaxis.Key.enter);
         try std.testing.expect(!page.hasChoice());
@@ -2283,7 +2327,7 @@ test "App settings Profiling applies explicit choices locally without saving cha
             .timings => "Timings (",
             .timings_memory => "Timings + memory (",
         };
-        try std.testing.expect(std.mem.startsWith(u8, page.value(.profiling), prefix));
+        try std.testing.expect(std.mem.startsWith(u8, page.value(.profiling, null), prefix));
         try std.testing.expectEqual(0, fixture.save_calls);
     }
 }

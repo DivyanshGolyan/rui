@@ -4,7 +4,6 @@ const preference_document = @import("preference_document.zig");
 const provider_selection = @import("provider_selection.zig");
 const provider_route = @import("provider_route.zig");
 const connection = @import("connection.zig");
-const model_capability = @import("model_capability.zig");
 const TerminalText = @import("TerminalText.zig");
 const session_settings = @import("session_settings.zig");
 const connection_flag = "--" ++ session_settings.cliName("provider");
@@ -16,6 +15,10 @@ pub const Host = union(enum) {
     owned_unavailable,
     incompatible,
     access_failure,
+
+    pub fn providers(self: *const Host, local: provider_selection.Readinesses) provider_selection.Facts {
+        return .init(local, if (self.* == .ready) &self.ready.connections else null);
+    }
 };
 
 pub const Account = struct {
@@ -47,7 +50,6 @@ const provider_count = @typeInfo(protocol.Provider).@"enum".field_names.len;
 
 pub const Defaults = struct {
     permission_mode: []const u8,
-    recommended_model: []const u8,
 };
 
 pub const KeySource = union(enum) { file: []const u8, env: []const u8 };
@@ -98,10 +100,14 @@ pub const NextSession = union(enum) {
 };
 
 pub fn nextSession(facts: *const Facts) NextSession {
-    const values = &facts.values;
-    const provider: ?[]const u8 = if (values.provider.len != 0) values.provider.slice() else null;
-    const model: ?[]const u8 = if (values.model.len != 0) values.model.slice() else null;
-    const selection = provider_selection.resolve(model_capability.capabilities(facts.readiness).slice(), null, null, provider, model) catch |err| return switch (err) {
+    const selection = provider_selection.resolve(.{
+        .facts = facts.host.providers(facts.readiness.*),
+        .saved = .{
+            .provider = facts.values.provider.slice(),
+            .model = facts.values.model.slice(),
+            .reasoning_effort = facts.values.reasoning_effort,
+        },
+    }) catch |err| return switch (err) {
         error.UnsupportedSelectionProvider => .unsupported_provider,
         error.UnsupportedSelectionModel => .unsupported_model,
     };
@@ -144,9 +150,13 @@ pub fn writeJson(writer: *std.Io.Writer, facts: *const Facts) !void {
     switch (nextSession(facts)) {
         .chooser => try writer.writeAll("{\"status\":\"choose_provider\"}"),
         .selected => |selected| {
-            try writer.print("{{\"status\":\"selected\",\"connection\":\"{s}\",\"model\":", .{selected.provider});
-            try std.json.Stringify.value(selected.model, .{}, writer);
-            try writer.print(",\"local_credential\":\"{s}\"}}", .{@tagName(selected.readiness)});
+            if (selected.model) |model| {
+                try writer.print("{{\"status\":\"selected\",\"connection\":\"{s}\",\"model\":", .{selected.provider.slice()});
+                try std.json.Stringify.value(model, .{}, writer);
+                try writer.writeAll(",\"reasoning_effort\":");
+                try std.json.Stringify.value(if (selected.effort) |effort| @tagName(effort) else null, .{}, writer);
+            } else try writer.print("{{\"status\":\"choose_model\",\"connection\":\"{s}\"", .{selected.provider.slice()});
+            try writer.print(",\"local_credential\":\"{s}\"}}", .{@tagName(selected.local.readiness)});
         },
         .unsupported_provider => try writer.writeAll("{\"status\":\"unsupported_provider\"}"),
         .unsupported_model => try writer.writeAll("{\"status\":\"unsupported_model\"}"),
@@ -193,7 +203,7 @@ pub fn writeText(writer: *std.Io.Writer, facts: *const Facts) !void {
     const names = &facts.names;
     try writer.writeAll(if (!facts.changed) "Defaults (read only):\n" else if (facts.reader == .conversation) "Saved defaults for future Sessions. Active Session unchanged.\n" else "Saved defaults for future Sessions.\n");
     const selection = nextSession(facts);
-    if (facts.reader == .conversation and facts.changed and facts.store_available and selection == .selected and selection.selected.readiness.usable()) return;
+    if (facts.reader == .conversation and facts.changed and facts.store_available and selection == .selected and selection.selected.model != null and selection.selected.local.usable()) return;
     try writer.writeAll("Store: ");
     try safeText(writer, facts.store orelse "unavailable");
     try writer.writeAll(if (facts.saved_store) " (saved)\n" else " (HOME fallback)\n");
@@ -201,17 +211,18 @@ pub fn writeText(writer: *std.Io.Writer, facts: *const Facts) !void {
     try safeField(writer, "Connection: ", if (values.provider.len != 0) shownOf(names, values.provider.slice()) else "not selected");
     try safeField(writer, "Model: ", if (values.model.len != 0) values.model.slice() else "not selected");
     try writer.writeAll(if (values.notifications) "Notifications: on\n" else "Notifications: off\n");
-    try safeField(writer, "Reasoning effort: ", if (values.reasoning_effort) |effort| @tagName(effort) else "each model's default");
+    const effort = if (selection == .selected) selection.selected.effort else values.reasoning_effort;
+    try safeField(writer, "Reasoning effort: ", if (effort) |level| @tagName(level) else "model default");
     try safeField(writer, "Permissions: ", if (values.permission_mode) |mode| @tagName(mode) else facts.defaults.permission_mode);
     try writeSignIns(writer, facts.readiness, facts.accounts, names, facts.openai_key);
     switch (selection) {
-        .unsupported_provider => try writer.print("Next Session: saved connection is unsupported; no fallback. Repair with `rui defaults configure " ++ connection_flag ++ " {s} --model {s}`.\n", .{ names.choices, facts.defaults.recommended_model }),
-        .unsupported_model => try writer.print("Next Session: saved model is unsupported; no fallback. Repair with `rui defaults configure " ++ connection_flag ++ " {s} --model {s}`.\n", .{ names.choices, facts.defaults.recommended_model }),
+        .unsupported_provider => try writer.print("Next Session: saved connection is unsupported; no fallback. Repair with `rui defaults configure " ++ connection_flag ++ " {s} --model MODEL`.\n", .{names.choices}),
+        .unsupported_model => try writer.print("Next Session: saved model is unsupported; no fallback. Repair with `rui defaults configure " ++ connection_flag ++ " {s} --model MODEL`.\n", .{names.choices}),
         .chooser => try writer.print("Next Session: choose a connection with `rui defaults configure " ++ connection_flag ++ " {s}`; ChatGPT login: `{s}`; OpenAI key: `{s}`.\n", .{ names.choices, names.loginFor("chatgpt"), names.loginFor("openai") }),
         .selected => |selected| {
-            const login = loginOf(names, selected.provider);
-            try writer.print("Next Session: {s} / {s} (", .{ shownOf(names, selected.provider), selected.model });
-            switch (selected.readiness) {
+            const login = loginOf(names, selected.provider.slice());
+            try writer.print("Next Session: {s} / {s} (", .{ shownOf(names, selected.provider.slice()), selected.model orelse "choose a model" });
+            if (selected.local.access == .none) try writer.writeAll("no credential required; remote acceptance not checked") else switch (selected.local.readiness) {
                 .configured => try writer.writeAll("local credential configured; remote acceptance not checked"),
                 .deferred_command => try writer.writeAll("credential command will be checked at Host startup; key not yet checked"),
                 .renewal_due => try writer.writeAll("local credential usable; renewal due at dispatch; remote acceptance not checked"),
@@ -333,7 +344,7 @@ test "CLI-30 the defaults report is a function of its facts" {
         .login = .{ "rui auth login chatgpt --device-code", "rui auth login openai", "rui auth login chatgpt" },
         .choices = "codex|openai|chatgpt",
     };
-    const defaults: Defaults = .{ .permission_mode = "bypass", .recommended_model = "gpt-6.1-sol" };
+    const defaults: Defaults = .{ .permission_mode = "bypass" };
     const Readiness = provider_selection.Readiness;
     const states = std.enums.values(Readiness);
 
@@ -544,8 +555,8 @@ test "CLI-30 the defaults report is a function of its facts" {
         }
     }
 
-    inline for (@typeInfo(protocol.Provider).@"enum".field_names) |name| {
-        const provider = std.meta.stringToEnum(protocol.Provider, name).?;
+    for ([_]protocol.Provider{ .codex, .chatgpt }) |provider| {
+        const name = @tagName(provider);
         var readiness = provider_selection.Readinesses.initFill(.missing);
         readiness.set(provider_route.nameOf(provider), .configured);
         var facts: Facts = .{ .changed = false, .values = .{}, .store = "/s", .saved_store = false, .store_available = true, .readiness = &readiness, .host = .unavailable, .names = names, .defaults = defaults };
@@ -553,13 +564,13 @@ test "CLI-30 the defaults report is a function of its facts" {
         var output = std.Io.Writer.fixed(&output_buffer);
         try writeText(&output, &facts);
         var expected_buffer: [256]u8 = undefined;
-        const expected = try std.fmt.bufPrint(&expected_buffer, "Next Session: {s} / gpt-6.1-sol (local credential configured; remote acceptance not checked).\n", .{names.shownFor(@tagName(provider))});
+        const expected = try std.fmt.bufPrint(&expected_buffer, "Next Session: {s} / gpt-6.1-sol (local credential configured; remote acceptance not checked).\n", .{names.shownFor(name)});
         try std.testing.expect(std.mem.indexOf(u8, output.buffered(), expected) != null);
         var json_buffer: [4096]u8 = undefined;
         var json = std.Io.Writer.fixed(&json_buffer);
         try writeJson(&json, &facts);
         var json_expected_buffer: [256]u8 = undefined;
-        const json_expected = try std.fmt.bufPrint(&json_expected_buffer, "\"next_session\":{{\"status\":\"selected\",\"connection\":\"{s}\",\"model\":\"gpt-6.1-sol\",\"local_credential\":\"configured\"}}", .{name});
+        const json_expected = try std.fmt.bufPrint(&json_expected_buffer, "\"next_session\":{{\"status\":\"selected\",\"connection\":\"{s}\",\"model\":\"gpt-6.1-sol\",\"reasoning_effort\":\"low\",\"local_credential\":\"configured\"}}", .{name});
         try std.testing.expect(std.mem.indexOf(u8, json.buffered(), json_expected) != null);
     }
     {
@@ -573,6 +584,24 @@ test "CLI-30 the defaults report is a function of its facts" {
         try std.testing.expect(std.mem.indexOf(u8, json.buffered(), "\"next_session\":{\"status\":\"choose_provider\"}") != null);
     }
 
+    {
+        var readiness = provider_selection.Readinesses.initFill(.missing);
+        readiness.set(provider_route.nameOf(.codex), .configured);
+        const connections = protocol.connectionsOfRoutes(.{ .codex = .unserved, .chatgpt = .unserved, .openai = .endpoint });
+        var facts: Facts = .{ .changed = true, .values = .{}, .store = "/s", .saved_store = true, .store_available = true, .readiness = &readiness, .host = .{ .ready = .{ .bash = true, .connections = connections } }, .reader = .conversation, .names = names, .defaults = defaults };
+        try facts.values.provider.set("codex");
+        try facts.values.model.set("saved-model");
+        var buffer: [8192]u8 = undefined;
+        var json = std.Io.Writer.fixed(&buffer);
+        try writeJson(&json, &facts);
+        try std.testing.expect(std.mem.indexOf(u8, json.buffered(), "\"next_session\":{\"status\":\"choose_provider\"}") != null);
+        var text = std.Io.Writer.fixed(&buffer);
+        try writeText(&text, &facts);
+        try std.testing.expect(std.mem.indexOf(u8, text.buffered(), "Next Session: choose a connection") != null);
+        facts.host = .unavailable;
+        try std.testing.expectEqualStrings("saved-model", nextSession(&facts).selected.model.?);
+    }
+
     const hostile_store = "/a\"b\n";
     const selections = [_]struct {
         provider: []const u8,
@@ -583,18 +612,21 @@ test "CLI-30 the defaults report is a function of its facts" {
         json: []const u8,
     }{
         .{ .provider = "", .model = "", .readiness = .missing, .provider_line = "Connection: not selected\n", .next = "Next Session: choose a connection with `rui defaults configure --connection codex|openai|chatgpt`; ChatGPT login: `rui auth login chatgpt`; OpenAI key: `rui auth login openai`.\n", .json = "\"next_session\":{\"status\":\"choose_provider\"}" },
-        .{ .provider = "codex", .model = "gpt-6-luna", .readiness = .configured, .provider_line = "Connection: ChatGPT (device code)\n", .next = "Next Session: ChatGPT (device code) / gpt-6-luna (local credential configured; remote acceptance not checked).\n", .json = "\"next_session\":{\"status\":\"selected\",\"connection\":\"codex\",\"model\":\"gpt-6-luna\",\"local_credential\":\"configured\"}" },
-        .{ .provider = "codex", .model = "gpt-6-luna", .readiness = .deferred_command, .provider_line = "Connection: ChatGPT (device code)\n", .next = "Next Session: ChatGPT (device code) / gpt-6-luna (credential command will be checked at Host startup; key not yet checked).\n", .json = "\"next_session\":{\"status\":\"selected\",\"connection\":\"codex\",\"model\":\"gpt-6-luna\",\"local_credential\":\"deferred_command\"}" },
-        .{ .provider = "codex", .model = "gpt-6-luna", .readiness = .renewal_due, .provider_line = "Connection: ChatGPT (device code)\n", .next = "Next Session: ChatGPT (device code) / gpt-6-luna (local credential usable; renewal due at dispatch; remote acceptance not checked).\n", .json = "\"next_session\":{\"status\":\"selected\",\"connection\":\"codex\",\"model\":\"gpt-6-luna\",\"local_credential\":\"renewal_due\"}" },
-        .{ .provider = "codex", .model = "gpt-6-luna", .readiness = .missing, .provider_line = "Connection: ChatGPT (device code)\n", .next = "Next Session: ChatGPT (device code) / gpt-6-luna (credential missing; run `rui auth login chatgpt --device-code`. No fallback).\n", .json = "\"next_session\":{\"status\":\"selected\",\"connection\":\"codex\",\"model\":\"gpt-6-luna\",\"local_credential\":\"missing\"}" },
-        .{ .provider = "codex", .model = "gpt-6-luna", .readiness = .refresh_required, .provider_line = "Connection: ChatGPT (device code)\n", .next = "Next Session: ChatGPT (device code) / gpt-6-luna (credential refresh required; login may be required. No fallback).\n", .json = "\"next_session\":{\"status\":\"selected\",\"connection\":\"codex\",\"model\":\"gpt-6-luna\",\"local_credential\":\"refresh_required\"}" },
-        .{ .provider = "codex", .model = "gpt-6-luna", .readiness = .credential_error, .provider_line = "Connection: ChatGPT (device code)\n", .next = "Next Session: ChatGPT (device code) / gpt-6-luna (credential error; inspect private Rui credential or log in. No fallback).\n", .json = "\"next_session\":{\"status\":\"selected\",\"connection\":\"codex\",\"model\":\"gpt-6-luna\",\"local_credential\":\"credential_error\"}" },
-        .{ .provider = "retired", .model = "old-model", .readiness = .configured, .provider_line = "Connection: retired\n", .next = "Next Session: saved connection is unsupported; no fallback. Repair with `rui defaults configure --connection codex|openai|chatgpt --model gpt-6.1-sol`.\n", .json = "\"next_session\":{\"status\":\"unsupported_provider\"}" },
-        .{ .provider = "codex", .model = "bad model", .readiness = .configured, .provider_line = "Connection: ChatGPT (device code)\n", .next = "Next Session: saved model is unsupported; no fallback. Repair with `rui defaults configure --connection codex|openai|chatgpt --model gpt-6.1-sol`.\n", .json = "\"next_session\":{\"status\":\"unsupported_model\"}" },
+        .{ .provider = "openai", .model = "", .readiness = .configured, .provider_line = "Connection: OpenAI\n", .next = "Next Session: OpenAI / choose a model (local credential configured; remote acceptance not checked).\n", .json = "\"next_session\":{\"status\":\"choose_model\",\"connection\":\"openai\",\"local_credential\":\"configured\"}" },
+        .{ .provider = "codex", .model = "gpt-6-luna", .readiness = .configured, .provider_line = "Connection: ChatGPT (device code)\n", .next = "Next Session: ChatGPT (device code) / gpt-6-luna (local credential configured; remote acceptance not checked).\n", .json = "\"next_session\":{\"status\":\"selected\",\"connection\":\"codex\",\"model\":\"gpt-6-luna\",\"reasoning_effort\":\"low\",\"local_credential\":\"configured\"}" },
+        .{ .provider = "codex", .model = "gpt-6-luna", .readiness = .deferred_command, .provider_line = "Connection: ChatGPT (device code)\n", .next = "Next Session: ChatGPT (device code) / gpt-6-luna (credential command will be checked at Host startup; key not yet checked).\n", .json = "\"next_session\":{\"status\":\"selected\",\"connection\":\"codex\",\"model\":\"gpt-6-luna\",\"reasoning_effort\":\"low\",\"local_credential\":\"deferred_command\"}" },
+        .{ .provider = "codex", .model = "gpt-6-luna", .readiness = .renewal_due, .provider_line = "Connection: ChatGPT (device code)\n", .next = "Next Session: ChatGPT (device code) / gpt-6-luna (local credential usable; renewal due at dispatch; remote acceptance not checked).\n", .json = "\"next_session\":{\"status\":\"selected\",\"connection\":\"codex\",\"model\":\"gpt-6-luna\",\"reasoning_effort\":\"low\",\"local_credential\":\"renewal_due\"}" },
+        .{ .provider = "codex", .model = "gpt-6-luna", .readiness = .missing, .provider_line = "Connection: ChatGPT (device code)\n", .next = "Next Session: ChatGPT (device code) / gpt-6-luna (credential missing; run `rui auth login chatgpt --device-code`. No fallback).\n", .json = "\"next_session\":{\"status\":\"selected\",\"connection\":\"codex\",\"model\":\"gpt-6-luna\",\"reasoning_effort\":\"low\",\"local_credential\":\"missing\"}" },
+        .{ .provider = "codex", .model = "gpt-6-luna", .readiness = .refresh_required, .provider_line = "Connection: ChatGPT (device code)\n", .next = "Next Session: ChatGPT (device code) / gpt-6-luna (credential refresh required; login may be required. No fallback).\n", .json = "\"next_session\":{\"status\":\"selected\",\"connection\":\"codex\",\"model\":\"gpt-6-luna\",\"reasoning_effort\":\"low\",\"local_credential\":\"refresh_required\"}" },
+        .{ .provider = "codex", .model = "gpt-6-luna", .readiness = .credential_error, .provider_line = "Connection: ChatGPT (device code)\n", .next = "Next Session: ChatGPT (device code) / gpt-6-luna (credential error; inspect private Rui credential or log in. No fallback).\n", .json = "\"next_session\":{\"status\":\"selected\",\"connection\":\"codex\",\"model\":\"gpt-6-luna\",\"reasoning_effort\":\"low\",\"local_credential\":\"credential_error\"}" },
+        .{ .provider = "retired", .model = "old-model", .readiness = .configured, .provider_line = "Connection: retired\n", .next = "Next Session: saved connection is unsupported; no fallback. Repair with `rui defaults configure --connection codex|openai|chatgpt --model MODEL`.\n", .json = "\"next_session\":{\"status\":\"unsupported_provider\"}" },
+        .{ .provider = "codex", .model = "bad model", .readiness = .configured, .provider_line = "Connection: ChatGPT (device code)\n", .next = "Next Session: saved model is unsupported; no fallback. Repair with `rui defaults configure --connection codex|openai|chatgpt --model MODEL`.\n", .json = "\"next_session\":{\"status\":\"unsupported_model\"}" },
     };
     for ([_]Reader{ .command_line, .overview, .conversation }) |reader| for ([_]bool{ false, true }) |changed| for ([_]bool{ false, true }) |saved| for ([_]bool{ false, true }) |available| for ([_]bool{ false, true }) |hostile| for (selections) |selection| {
         var readiness = provider_selection.Readinesses.initFill(.missing);
-        readiness.set(provider_route.nameOf(.codex), selection.readiness);
+        if (connection.Name.parse(selection.provider)) |name| if (provider_route.builtInOf(name) != null) {
+            readiness.set(name, selection.readiness);
+        };
         var values: preference_document.Values = .{};
         try values.provider.set(selection.provider);
         try values.model.set(selection.model);
@@ -648,7 +680,7 @@ test "CLI-30 the defaults report is a function of its facts" {
         var text = std.Io.Writer.fixed(&text_buffer);
         try writeText(&text, &facts);
         var expected_buffer: [512]u8 = undefined;
-        const effort_text = if (effort_index > 0) @tagName(efforts[effort_index - 1]) else "each model's default";
+        const effort_text = if (effort_index > 0) @tagName(efforts[effort_index - 1]) else "model default";
         const mode_text = if (mode_index > 0) @tagName(modes[mode_index - 1]) else defaults.permission_mode;
         const expected = try std.fmt.bufPrint(&expected_buffer, "{s}Reasoning effort: {s}\nPermissions: {s}\n", .{ if (notifications) "Notifications: on\n" else "Notifications: off\n", effort_text, mode_text });
         try std.testing.expect(std.mem.indexOf(u8, text.buffered(), expected) != null);
