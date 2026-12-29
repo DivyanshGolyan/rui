@@ -23,7 +23,7 @@ pub const Active = struct {
     interval: Interval = undefined,
 
     pub const expired: action_attempt.Resolution = .{ .text = .{ .code = .timed_out, .text = "The recurring timer reached its 24-hour limit." } };
-    pub const stopped: action_attempt.Resolution = .{ .text = .{ .code = .cancelled, .text = tool_record.Runner.timer.stoppedText(false, "") } };
+    pub const stopped: action_attempt.Resolution = .{ .text = .{ .code = .cancelled, .text = tool_record.Runner.timer.stoppedText("") } };
 
     pub fn due(self: *Active, now_ns: i96) union(enum) { waiting, expired, tick: []const u8 } {
         return switch (self.interval.advance(now_ns)) {

@@ -1647,7 +1647,7 @@ const Home = struct {
         switch (call.input.tool) {
             .list_mcp_servers, .configure_mcp_server => {
                 defer home.clearCore();
-                return home.link.mcp.manage(native.attempts, toolResults(run), run.settings.mcp_management, &call.input, if (call.bytes.len == call.input.arguments.reference.length) call.bytes else null);
+                return home.link.local.manage(native.attempts, toolResults(run), &home.link.unit, run.settings.mcp_management, &call.input, call.bytes);
             },
             else => {
                 try call.execute(run, &home.link.unit);
@@ -2080,7 +2080,8 @@ const Home = struct {
             .catalog_source => |answer| native.catalog.source(native, answer, draining) catch |err| native.catalog.fail(native, err),
             .catalog_save => |answer| if (answer) |_| native.catalog.finish(native) else |err| native.catalog.fail(native, err),
             .mcp_catalog => |answer| return home.relist.?.catalogSaved(try answer, server_host.nowNs(run.shared.io) / std.time.ns_per_ms),
-            .action, .mcp_refuse, .hosted_admit, .mcp_input, .mcp_hand, .hosted_check, .mcp_tasks => return home.link.mcp.finish(unit, native.attempts, toolResults(run), run.settings.mcp_servers, completed, draining),
+            .mcp_refuse => |answer| return answer,
+            .action, .hosted_admit, .mcp_input, .mcp_hand, .hosted_check, .mcp_tasks => return home.link.mcp.finish(unit, native.attempts, toolResults(run), run.settings.mcp_servers, completed, draining),
             .bash => |bash_answer| {
                 const held = home.link.bash.?;
                 home.link.bash = null;

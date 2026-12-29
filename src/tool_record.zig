@@ -672,26 +672,15 @@ pub const Runner = enum {
         };
     }
 
-    pub fn beforeAdmissionStopText(self: Runner) []const u8 {
+    pub fn stoppedText(self: Runner, result: []const u8) []const u8 {
         return switch (self) {
-            .bash => @import("bash_action_text.zig").stopped_before_admission,
-            .read_image, .github_pr_watch, .timer => @import("action_text.zig").stopped_before_admission,
-            .mcp => @import("mcp_action_text.zig").stopped_before_admission,
-            .app => @import("action_text.zig").stopped_before_admission,
-            .core => @import("action_text.zig").stopped_before_admission,
-            .provider, .imported => unreachable,
-        };
-    }
-
-    pub fn stoppedText(self: Runner, _: anytype, result: []const u8) []const u8 {
-        return switch (self) {
-            .bash => @import("bash_action_text.zig").stopped_before_admission,
+            .bash => @import("action_text.zig").stopped_before_admission,
             .read_image => "Stopped before this image read completed.",
             .github_pr_watch => "Stopped before this GitHub watch completed.",
             .timer => "Stopped the recurring timer.",
             .mcp => result,
             .app => "Stopped before the app returned a result.",
-            .core => "Stopped during an MCP server operation. Check the server status before retrying.",
+            .core => @import("mcp_action_text.zig").management_stopped,
             .provider, .imported => unreachable,
         };
     }
@@ -705,7 +694,7 @@ pub const Runner = enum {
             .mcp => @import("mcp_action_text.zig").indeterminate,
             .app => "The Host stopped while this app call was running. The app may have run it; it was not automatically repeated.",
             .imported => "The source of this imported history stopped before this call returned. Rui did not run it.",
-            .core => "The Host stopped during an MCP server operation. It was not repeated. Check the server status before retrying.",
+            .core => @import("mcp_action_text.zig").management_indeterminate,
             .provider => unreachable,
         };
     }
@@ -1496,7 +1485,7 @@ test "PRW-40 watcher catalog registers a Host Action with a bounded schema and i
     try std.testing.expectEqual(Owner.rui, row.record.owner);
     try std.testing.expectEqualStrings("watch_github", row.record.name);
     try std.testing.expectEqualDeep(Profile{ .excerpt_bytes = 10_000, .retain = true }, Runner.github_pr_watch.resultProfile(false));
-    try std.testing.expectEqualStrings("Stopped before this GitHub watch completed.", Runner.github_pr_watch.stoppedText(false, ""));
+    try std.testing.expectEqualStrings("Stopped before this GitHub watch completed.", Runner.github_pr_watch.stoppedText(""));
     try std.testing.expectEqualStrings("The Host stopped during this GitHub watch. The watch was not automatically repeated.", Runner.github_pr_watch.indeterminateText());
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();

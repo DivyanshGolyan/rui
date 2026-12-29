@@ -5,6 +5,15 @@ const tool_result = @import("tool_result.zig");
 const result_fault = @import("result_fault.zig");
 const result_text = @import("mcp/result_text.zig");
 
+pub fn stopResolution(sent: bool) Resolution {
+    const text = @import("mcp_action_text.zig");
+    return .{ .text = .{
+        .code = if (sent) .indeterminate else .cancelled,
+        .text = if (sent) text.stop_unknown else text.stop_not_sent,
+        .evidence = .{ .primary = .{ .cause = .interrupted, .effect = if (sent) .possible else .excluded } },
+    } };
+}
+
 const ImageDecoder = struct {
     encoded: []const u8 = "",
     decoder: @import("mcp/result_parts.zig").Decoder = undefined,
