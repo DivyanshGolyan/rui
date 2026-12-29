@@ -391,36 +391,33 @@ fn setup(init: std.process.Init, parsed: *const cli_args.Parsed, reader: SetupRe
     const edit = try @import("setup_input.zig").edit(parsed);
     const changed = edit.changes();
     const local = localReadiness(init);
-    const saved_before: ?preferences.Values = if (edit.store == .set) null else preferences.load(home) catch null;
-    var planned_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const planned_store: ?[]const u8 = if (edit.store == .set) edit.store.set else if (saved_before) |*saved| saved.chosenStore(preferences.defaultStore(home, &planned_buffer)) else null;
-    const planned_paths: ?platform.Paths = if (planned_store) |path| platform.resolveClientPaths(init.io, path) catch null else null;
-    const overlay = if (planned_paths != null) storeReadiness(init, planned_store.?, local) else defaults_report.overlayStore(local, null);
-    const readiness = overlay.readiness;
-    const values = (if (changed) preferences.update(home, edit, &readiness) else preferences.load(home)) catch |err| {
-        if (err == error.InvalidPreferenceStore and edit.store == .set) holdStore(edit.store.set);
-        stderr.diagnostic("{f}", .{preferences.failure(err).setupReport(changed, @tagName(caller_error.of(preferenceFailure(err))))});
-        return preferenceFailure(err);
-    };
-    if (parsed.get("model")) |model| try admitModel(model);
+    const saved = if (edit.store == .set) preferences.Values{} else preferences.load(home) catch |err| return setupFailure(edit, err);
     var fallback_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const prospective_store = values.chosenStore(preferences.defaultStore(home, &fallback_buffer));
-    const available_store: ?platform.Paths = if (prospective_store) |path| platform.resolveClientPaths(init.io, path) catch null else null;
-    const report_host: defaults_report.Host = if (available_store) |*paths| switch (client.hostStatus(init.io, .{ .bound = paths }, null)) {
+    const fallback = preferences.defaultStore(home, &fallback_buffer);
+    const store = if (edit.store == .set) edit.store.set else saved.chosenStore(fallback);
+    const paths: ?platform.Paths = if (store) |path| platform.resolveClientPaths(init.io, path) catch null else null;
+    const overlay = if (paths != null) storeReadiness(init, store.?, local) else defaults_report.overlayStore(local, null);
+    const readiness = overlay.readiness;
+    const report_host: defaults_report.Host = if (paths) |*destination| switch (client.hostStatus(init.io, .{ .bound = destination }, null)) {
         .ready => |current| .{ .ready = current.capabilities },
         .unavailable => .unavailable,
         .fenced, .owned_unavailable => .owned_unavailable,
         .incompatible => .incompatible,
         .access_failure => .access_failure,
     } else .store_unavailable;
+    const values = if (changed) preferences.updateForStore(home, edit, .{
+        .providers = report_host.providers(readiness),
+        .expected_store = if (edit.store == .keep) saved.store.slice() else if (paths) |*p| p.selector() else null,
+    }) catch |err| return setupFailure(edit, err) else saved;
+    if (parsed.get("model")) |model| try admitModel(model);
     var shown: [2]codex_auth.Shown = undefined;
     const accounts: defaults_report.Accounts = if (reader != .command_line) accountsOf(init, &readiness, &shown) else .{};
     const facts: defaults_report.Facts = .{
         .changed = changed,
         .values = values,
-        .store = prospective_store,
+        .store = values.chosenStore(fallback),
         .saved_store = values.store.len != 0,
-        .store_available = available_store != null,
+        .store_available = paths != null,
         .readiness = &readiness,
         .host = report_host,
         .accounts = accounts,
@@ -440,6 +437,13 @@ fn setup(init: std.process.Init, parsed: *const cli_args.Parsed, reader: SetupRe
     var output = std.Io.File.stdout().writerStreaming(init.io, &buffer);
     try defaults_report.writeText(&output.interface, &facts);
     try output.flush();
+}
+
+fn setupFailure(edit: preferences.Edit, err: anyerror) anyerror {
+    if (err == error.InvalidPreferenceStore and edit.store == .set) holdStore(edit.store.set);
+    const failure = preferenceFailure(err);
+    stderr.diagnostic("{f}", .{preferences.failure(err).setupReport(edit.changes(), @tagName(caller_error.of(failure)))});
+    return failure;
 }
 
 fn accountsOf(init: std.process.Init, readiness: *const provider_selection.Readinesses, shown: *[2]codex_auth.Shown) defaults_report.Accounts {
@@ -1276,7 +1280,7 @@ fn classifyHostTransportFailure(err: anyerror, lock: client.HostLockState) anyer
 
 fn preferenceFailure(err: anyerror) anyerror {
     return switch (err) {
-        error.AccessDenied, error.PermissionDenied, error.FileNotFound, error.NotDir, error.ReadOnlyFileSystem, error.SymLinkLoop => error.PreferencesUnavailable,
+        error.AccessDenied, error.PermissionDenied, error.FileNotFound, error.NotDir, error.ReadOnlyFileSystem, error.SymLinkLoop, error.PreferenceStoreChanged => error.PreferencesUnavailable,
         else => err,
     };
 }

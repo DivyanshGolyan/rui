@@ -1588,6 +1588,19 @@ def main(selected="all"):
         assert no_home.returncode == 6 and "[home_unavailable]" in no_home.stderr, no_home
         alias = state / "store-alias"
         alias.symlink_to(store, target_is_directory=True)
+        route_home = state / "route-home"
+        route_home.mkdir()
+        defaults(route_home, "--notifications", "on")
+        key = route_home / ".config/rui/openai.key"
+        key.write_text(codex_fixture.OPENAI_KEY)
+        key.chmod(0o600)
+        assert defaults(route_home)["next_session"]["connection"] == "openai"
+        model_only = defaults(route_home, "--store", alias, "--model", "gpt-6-luna")
+        assert model_only["connection"] == defaults(route_home)["connection"] == "codex", model_only
+        unserved = defaults(route_home, "--connection", "openai", "--model", "gpt-5.5")
+        assert unserved["connection"] == "openai" and unserved["next_session"] == {"status": "choose_provider"}, unserved
+        defaults(route_home, "--model", "gpt-6-luna", success=False)
+        assert defaults(route_home)["model"] == "gpt-5.5"
         defaults(preferences_home, "--store", alias,
             "--connection", "codex", "--model", "gpt-6-luna")
         saved = preferences_home / ".config/rui/preferences"

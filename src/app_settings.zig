@@ -397,7 +397,7 @@ fn selection(self: *const Self) ?Selected {
             .reasoning_effort = self.stored.values.reasoning_effort,
         },
     }) catch return null;
-    if (result == .chooser or !self.serves(result.selected.provider)) return null;
+    if (result == .chooser) return null;
     return result.selected;
 }
 

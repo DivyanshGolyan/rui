@@ -15,6 +15,10 @@ pub const Host = union(enum) {
     owned_unavailable,
     incompatible,
     access_failure,
+
+    pub fn providers(self: *const Host, local: provider_selection.Readinesses) provider_selection.Facts {
+        return .init(local, if (self.* == .ready) &self.ready.connections else null);
+    }
 };
 
 pub const Account = struct {
@@ -97,7 +101,7 @@ pub const NextSession = union(enum) {
 
 pub fn nextSession(facts: *const Facts) NextSession {
     const selection = provider_selection.resolve(.{
-        .facts = .init(facts.readiness.*, if (facts.host == .ready) &facts.host.ready.connections else null),
+        .facts = facts.host.providers(facts.readiness.*),
         .saved = .{
             .provider = facts.values.provider.slice(),
             .model = facts.values.model.slice(),
@@ -578,6 +582,24 @@ test "CLI-30 the defaults report is a function of its facts" {
         var json = std.Io.Writer.fixed(&json_buffer);
         try writeJson(&json, &facts);
         try std.testing.expect(std.mem.indexOf(u8, json.buffered(), "\"next_session\":{\"status\":\"choose_provider\"}") != null);
+    }
+
+    {
+        var readiness = provider_selection.Readinesses.initFill(.missing);
+        readiness.set(provider_route.nameOf(.codex), .configured);
+        const connections = protocol.connectionsOfRoutes(.{ .codex = .unserved, .chatgpt = .unserved, .openai = .endpoint });
+        var facts: Facts = .{ .changed = true, .values = .{}, .store = "/s", .saved_store = true, .store_available = true, .readiness = &readiness, .host = .{ .ready = .{ .bash = true, .connections = connections } }, .reader = .conversation, .names = names, .defaults = defaults };
+        try facts.values.provider.set("codex");
+        try facts.values.model.set("saved-model");
+        var buffer: [8192]u8 = undefined;
+        var json = std.Io.Writer.fixed(&buffer);
+        try writeJson(&json, &facts);
+        try std.testing.expect(std.mem.indexOf(u8, json.buffered(), "\"next_session\":{\"status\":\"choose_provider\"}") != null);
+        var text = std.Io.Writer.fixed(&buffer);
+        try writeText(&text, &facts);
+        try std.testing.expect(std.mem.indexOf(u8, text.buffered(), "Next Session: choose a connection") != null);
+        facts.host = .unavailable;
+        try std.testing.expectEqualStrings("saved-model", nextSession(&facts).selected.model.?);
     }
 
     const hostile_store = "/a\"b\n";

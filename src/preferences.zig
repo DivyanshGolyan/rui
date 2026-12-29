@@ -75,13 +75,22 @@ test "a failed save says whether the file holds it, and why, without an error na
     try std.testing.expectEqual(@as(?[]const u8, null), failure(error.AccessDenied).reason);
 }
 
+const Source = struct {
+    providers: provider_selection.Facts,
+    expected_store: ?[]const u8 = null,
+};
+
 pub fn update(home: []const u8, edit: Edit, readiness: *const Readinesses) !Values {
-    return (try saveWithSync(home, edit, readiness, .edit, NativeDirectorySync{})).values;
+    return updateForStore(home, edit, .{ .providers = .init(readiness.*, null) });
+}
+
+pub fn updateForStore(home: []const u8, edit: Edit, source: Source) !Values {
+    return (try saveWithSync(home, edit, source, .edit, NativeDirectorySync{})).values;
 }
 
 pub fn rememberChat(home: []const u8, revision: u64, choice: LastChat, default_effort: document.EffortEdit) !bool {
     const readiness: Readinesses = .initFill(.configured);
-    const published = try saveWithSync(home, .{ .reasoning_effort = default_effort }, &readiness, .{ .chat = .{ .revision = revision, .choice = choice } }, NativeDirectorySync{});
+    const published = try saveWithSync(home, .{ .reasoning_effort = default_effort }, .{ .providers = .init(readiness, null) }, .{ .chat = .{ .revision = revision, .choice = choice } }, NativeDirectorySync{});
     return published.remembered;
 }
 
@@ -89,12 +98,12 @@ pub const LoginDefault = publication_plan.LoginDefault;
 
 pub fn fillProviderAfterLogin(home: []const u8, provider: protocol.Provider) !LoginDefault {
     const readiness: Readinesses = .initFill(.configured);
-    return (try saveWithSync(home, .{ .provider = .{ .set = @tagName(provider) } }, &readiness, .{ .login = provider }, NativeDirectorySync{})).login.?;
+    return (try saveWithSync(home, .{ .provider = .{ .set = @tagName(provider) } }, .{ .providers = .init(readiness, null) }, .{ .login = provider }, NativeDirectorySync{})).login.?;
 }
 
 pub fn saveProviderAfterLogin(home: []const u8, provider: protocol.Provider) !void {
     const readiness: Readinesses = .initFill(.configured);
-    _ = try saveWithSync(home, .{ .provider = .{ .set = @tagName(provider) } }, &readiness, .login_selected, NativeDirectorySync{});
+    _ = try saveWithSync(home, .{ .provider = .{ .set = @tagName(provider) } }, .{ .providers = .init(readiness, null) }, .login_selected, NativeDirectorySync{});
 }
 
 noinline fn resolveStore(value: []const u8) !@import("host_settings.zig").OsBytes(protocol.max_store_bytes) {
@@ -107,10 +116,14 @@ noinline fn resolveStore(value: []const u8) !@import("host_settings.zig").OsByte
     return selector;
 }
 
-fn apply(saved: Values, edit: Edit, readiness: *const Readinesses) !Values {
+fn apply(saved: Values, edit: Edit, source: Source) !Values {
     var selector: @import("host_settings.zig").OsBytes(protocol.max_store_bytes) = .{};
     if (edit.store == .set) selector = try resolveStore(edit.store.set);
-    return document.apply(saved, edit, if (edit.store == .set) selector.slice() else null, readiness);
+    const store = if (edit.store == .set) selector.slice() else null;
+    if (source.expected_store) |expected| {
+        if (!std.mem.eql(u8, expected, store orelse saved.store.slice())) return error.PreferenceStoreChanged;
+    }
+    return document.apply(saved, edit, store, source.providers);
 }
 
 const NativeDirectorySync = struct {
@@ -121,7 +134,7 @@ const NativeDirectorySync = struct {
 
 const Publication = publication_plan.Publication;
 
-fn saveWithSync(home: []const u8, edit: Edit, readiness: *const Readinesses, publication: Publication, directory_sync: anytype) !publication_plan.Published {
+fn saveWithSync(home: []const u8, edit: Edit, source: Source, publication: Publication, directory_sync: anytype) !publication_plan.Published {
     try validateDirectoryPath(home);
     try document.validateEdit(edit);
     if (edit.store == .set) _ = try resolveStore(edit.store.set);
@@ -171,7 +184,7 @@ fn saveWithSync(home: []const u8, edit: Edit, readiness: *const Readinesses, pub
     const saved = (try read(dir)).values;
     try validateSaved(&saved);
     if (publication_plan.loginKeeps(&saved, publication)) |kept| return kept;
-    const published = switch (publication_plan.publish(&saved, try apply(saved, edit, readiness), edit, publication)) {
+    const published = switch (publication_plan.publish(&saved, try apply(saved, edit, source), edit, publication)) {
         .keep => |kept| return kept,
         .write => |written| written,
     };
@@ -376,7 +389,7 @@ test "directory sync failures preserve complete preference publication" {
             defer dir.close(io);
             try std.testing.expectEqual(@as(c_int, 0), c.fstat(dir.handle, &fault.expected[index]));
         }
-        const result = saveWithSync(home, .{ .model = .{ .set = "new-pin" } }, &codexOnly(.missing), .edit, &fault);
+        const result = saveWithSync(home, .{ .model = .{ .set = "new-pin" } }, .{ .providers = .init(codexOnly(.missing), null) }, .edit, &fault);
         if (cut == 0) {
             _ = try result;
         } else try std.testing.expectError(error.PreferenceDirectorySyncFailed, result);
@@ -817,6 +830,27 @@ test "preference login fill and setup serialize without losing an explicit pin" 
     if (setup.failure) |err| return err;
     const saved = try load(home);
     try std.testing.expect(saved.provider.eql("codex") and saved.model.eql("deliberate-pin"));
+}
+
+test "the model edit uses the selected Store's routes under the preference lock" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const home = path[0..try tmp.dir.realPath(io, &path)];
+    const local = codexOnly(.configured);
+    const host = protocol.connectionsOfRoutes(.{ .codex = .unserved, .chatgpt = .unserved, .openai = .endpoint });
+    const edit: Edit = .{ .model = .{ .set = "my-model" } };
+    const observed: Source = .{ .expected_store = "", .providers = .init(local, &host) };
+    const value = try updateForStore(home, edit, observed);
+    try std.testing.expect(value.provider.eql("openai") and value.model.eql("my-model"));
+    try tmp.dir.createDir(io, "store", .fromMode(0o700));
+    var store_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const store = try std.fmt.bufPrint(&store_buffer, "{s}/store", .{home});
+    const other = try update(home, .{ .store = .{ .set = store }, .provider = .{ .set = "codex" } }, &local);
+    try std.testing.expectError(error.PreferenceStoreChanged, updateForStore(home, edit, observed));
+    try std.testing.expectError(error.PreferenceProviderRequired, updateForStore(home, edit, .{ .expected_store = store, .providers = observed.providers }));
+    const current = try load(home);
+    try std.testing.expect(current.provider.eql("codex") and current.model.len == 0 and current.revision() == other.revision());
 }
 
 test "any built-in provider can be saved, and a model alone needs one ready provider" {

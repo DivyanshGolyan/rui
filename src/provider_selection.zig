@@ -127,6 +127,9 @@ pub fn resolve(request: Request) !Selection {
     const named = request.provider orelse if (saved.provider.len != 0) saved.provider else null;
     const parsed = if (named) |text| connection.Name.parse(text) orelse return error.UnsupportedSelectionProvider else request.facts.automatic(request.unprompted) orelse return .chooser;
     const entry = request.facts.lookup(parsed) orelse if (request.unprompted and request.provider != null) Local.of(parsed, .missing) else return error.UnsupportedSelectionProvider;
+    if (request.provider == null) {
+        if (request.facts.served) |host| if (host.route(parsed.slice()) == .unserved) return .chooser;
+    }
     const sign_in = entry.access == .sign_in;
     const pin = if (std.mem.eql(u8, saved.provider, parsed.slice()) and saved.model.len != 0) saved.model else null;
     const model: ?[]const u8 = request.model orelse pin orelse if (sign_in) product.recommended_model else null;
@@ -160,6 +163,10 @@ test "Automatic connection selection counts only Host routes while explicit and 
         try std.testing.expectEqualStrings("codex", offline.selected.provider.slice());
         const named = try resolve(.{ .facts = .init(local, &host), .provider = "codex", .unprompted = unprompted });
         try std.testing.expectEqual(Readiness.configured, named.selected.local.readiness);
+        const saved: Saved = .{ .provider = "codex", .model = "saved-model" };
+        try std.testing.expectEqual(Selection.chooser, try resolve(.{ .facts = .init(local, &host), .saved = saved, .unprompted = unprompted }));
+        const retained = try resolve(.{ .facts = .init(local, null), .saved = saved, .unprompted = unprompted });
+        try std.testing.expectEqualStrings("saved-model", retained.selected.model.?);
         const online = try resolve(.{ .facts = .init(local, &host), .unprompted = unprompted });
         try std.testing.expect(online == .selected);
         try std.testing.expectEqualStrings("openai", online.selected.provider.slice());
