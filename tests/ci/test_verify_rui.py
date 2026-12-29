@@ -1,6 +1,5 @@
 import contextlib
 import copy
-import hashlib
 import io
 import json
 import os
@@ -570,7 +569,7 @@ class SubmissionTest(RecordedRun):
         self.provider(8, text, when + 1 if received is None else received)
         observation = {"state": "completed", "kind": "message", "target": session, "result": {"status": "completed"},
                        "input": {"type": "text", "bytes": str(len(text.encode())),
-                                 "sha256": hashlib.sha256(text.encode()).hexdigest()}}
+                                 "sha256": self.module["content_digest"](text.encode())}}
         (self.root / "inspect").write_text(json.dumps({"key": "new", "observation": observation}))
         (self.root / "read-result").write_text(self.answer)
         return grader
@@ -850,17 +849,21 @@ class SubmissionTest(RecordedRun):
         self.assertFalse(grader.submit()[0])
 
     def test_submission_rejects_equal_length_substitution_in_the_store_alone(self):
-        text = "hello physical"
+        text = "input"
+        self.record["text"]["value"] = text
+        self.answer = 'Fixture answer 8: received "input"'
         self.draw(1, "", text)
         (self.term / "term.json").write_text(json.dumps({"session": "approve"}))
         self.enter()
         self.draw(2, text + "\n\n" + self.answer)
         (self.term / "exit.json").write_text("{}")
         args = (1, "--submission", text, '["old"]', "1")
-        self.assertEqual(self.wait(*args)["gen"], 2)
+        proof = self.wait(*args)
+        self.assertEqual(proof["gen"], 2)
+        self.assertEqual(proof["input"]["sha256"], "295e577a7a0c2608c470cb327496d5b7f60b8f53b5ebf48f6878d2cdd614e333")
         path = self.root / "inspect"
         inspected = json.loads(path.read_text())
-        inspected["observation"]["input"]["sha256"] = hashlib.sha256(b"HELLO physical").hexdigest()
+        inspected["observation"]["input"]["sha256"] = self.module["content_digest"](b"other")
         path.write_text(json.dumps(inspected))
         self.assertIn("input", self.wait(*args, success=False).stderr)
 

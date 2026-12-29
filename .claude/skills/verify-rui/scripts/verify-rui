@@ -1720,6 +1720,11 @@ def reply_frame(run, reader, after, text, answer, received, deadline):
     return reader.wait(matches, f"reply to {text!r} after gen {after}", deadline)
 
 
+def content_digest(data):
+    domain = b"rui/content/v1"
+    return hashlib.sha256(len(domain).to_bytes(8, "big") + domain + data).hexdigest()
+
+
 def captured_message(run, key, session):
     path = run.home / ".config/rui/requests" / f"{key}.json"
     capture = json.loads(path.read_text())
@@ -1745,7 +1750,7 @@ def wait_submission(run, reader, session, text, before, mark, deadline):
     content = message.get("input", {})
     expected = text.encode()
     if (content.get("type") != "text" or content.get("bytes") != str(len(expected))
-            or content.get("sha256") != hashlib.sha256(expected).hexdigest()
+            or content.get("sha256") != content_digest(expected)
             or message.get("result", {}).get("status") != "completed"):
         raise FrameFailure(f"request {key}: unexpected input or result: {message!r}")
     provider = provider_requests(run)[before.provider_count:]
