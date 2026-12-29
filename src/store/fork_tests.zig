@@ -56,6 +56,15 @@ test "a fork at the first message opens empty, takes no input until sealed, and 
     try store_testing.forEachEngine(Case.run);
 }
 
+fn finishPagesChecked(storage: *Store, fork: []const u8) !void {
+    while (true) {
+        const page = try forking.forkPage(storage, std.testing.io, fork, 1, .{});
+        try store_testing.expectChecks(storage);
+        if (page == .complete) return;
+        try std.testing.expectEqual(Paged.more, page);
+    }
+}
+
 fn forkWhole(storage: *Store, source: []const u8, message: ?u64, window: u32) !change_ring.Id {
     const fork = (try forking.openFork(storage, std.testing.io, source, message, .{})).opened;
     while (try forking.forkPage(storage, std.testing.io, &fork, window, .{}) == .more) {}
@@ -219,6 +228,7 @@ fn deleteSession(storage: *Store, session: []const u8) !void {
         "DELETE FROM admission WHERE session_ref=?1",
         "DELETE FROM session_revision WHERE session_ref=?1",
         "DELETE FROM command WHERE target=?1",
+        "DELETE FROM session_model_choice WHERE session_ref=?1",
         "DELETE FROM session_state WHERE session_ref=?1",
         "DELETE FROM session WHERE session_ref=?1",
     }) |sql| try store_testing.handDelete(storage, sql, .{session});
@@ -333,6 +343,7 @@ test "a fork of a long chat is given what the source was given, and stands witho
             try std.testing.expect(std.mem.endsWith(u8, stands, ";later"));
             try deleteSession(&storage, source);
             try deleteSession(&storage, &last_fork);
+            try store_testing.expectChecks(&storage);
             try std.testing.expectEqualStrings(stands, try renderCopy(arena, &storage, again_call));
         }
     };
@@ -446,12 +457,7 @@ test "a fork finishes after a reopened Store, repeated steps and a failed commit
             try storage.close();
             try store_testing.testingStore(engine, &storage, &tmp, std.testing.io);
             try store_testing.expectChecks(&storage);
-            while (true) {
-                const page = try forking.forkPage(&storage, std.testing.io, &fork, 1, .{});
-                try store_testing.expectChecks(&storage);
-                if (page == .complete) break;
-                try std.testing.expectEqual(Paged.more, page);
-            }
+            try finishPagesChecked(&storage, &fork);
             const copied = try rowsOf(&storage, &fork);
             try std.testing.expectEqual(Paged.complete, try forking.forkPage(&storage, std.testing.io, &fork, 3, .{}));
             try std.testing.expectEqual(copied, try rowsOf(&storage, &fork));
@@ -713,13 +719,25 @@ test "a fork during proactive compaction keeps its first admission without queui
             try std.testing.expectEqual(Sealed.sealed, try forking.sealFork(&storage, target, .{}));
             try std.testing.expectEqual(@as(u64, 2), (try storage.inspectSessionForTesting(session)).pending_messages);
             try std.testing.expectEqual(@as(u64, 0), (try storage.inspectSessionForTesting(target)).pending_messages);
-            try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{target}));
-            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM conversation_entry WHERE session_ref=?1 AND entry_kind=1", .{target}));
+            const advancing = (try forking.openFork(&storage, std.testing.io, session, null, .{})).opened;
+            try store_testing.settleCompactionForTesting(&storage, &tmp, compact, &.{.compaction});
+            _ = try admit(&storage, session);
+            try finishPagesChecked(&storage, &advancing);
+            try std.testing.expectEqual(Sealed.sealed, try forking.sealFork(&storage, &advancing, .{}));
             try deleteSession(&storage, session);
             try store_testing.expectChecks(&storage);
             try storage.close();
             try store_testing.testingStore(engine, &storage, &tmp, std.testing.io);
             try store_testing.expectChecks(&storage);
+            for ([_]change_ring.Id{ fork, advancing }) |copy| {
+                var request: protocol.ActivityPage = .{ .view = .raw, .kinds = .initOne(.admission) };
+                try request.session.set(&copy);
+                const activity = try @import("Store.zig").activityPageForTesting(&storage, request);
+                try std.testing.expectEqual(2, activity.count);
+                try std.testing.expectEqual(.applied, activity.items[0].value.admission.state);
+                try std.testing.expectEqual(.excluded, activity.items[1].value.admission.state);
+                try std.testing.expectEqual(@as(u64, 0), (try storage.inspectSessionForTesting(&copy)).pending_messages);
+            }
             try std.testing.expect(try storage.admitNextModelAttempt(.{}) == null);
             var buffer: [4096]u8 = undefined;
             const next = try nextRequest(&storage, &tmp, target, "next", &.{"new input"}, &buffer);
