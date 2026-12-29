@@ -1908,6 +1908,7 @@ test "an ended Turn shows one plain cause line for every failure class, and its 
         .{ "cancelled", null, "▪ Stopped" },
         .{ "provider_http_400", null, "× Provider refused the request" },
         .{ "unknown\x1b[2J", null, "× That didn't work" },
+        .{ "unsupported_provider_output", null, "× Rui doesn't support this reply format" },
         .{ "malformed_provider_output", null, "× The model's reply didn't come through" },
     };
     var seen: std.enums.EnumSet(failure_class.Class) = .empty;

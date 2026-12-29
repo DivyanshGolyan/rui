@@ -69,7 +69,7 @@ pub const TurnOutcome = union(enum) {
                 .policy, .plan, .model, .sign_in, .api_key, .refused => .provider_refused,
                 .unreachable_provider, .retries_exhausted => .provider_unavailable,
                 .overflow => .context_full,
-                .interrupted, .other => .failed,
+                .interrupted, .malformed_output, .unsupported_output, .other => .failed,
             },
         };
     }

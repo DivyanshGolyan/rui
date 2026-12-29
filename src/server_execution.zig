@@ -5009,8 +5009,9 @@ noinline fn rejectContradictoryOutput(
     const rejection: output_decode.Rejection = .{ .stage = .response, .byte_offset = rejected.length };
     var detail: [512]u8 = undefined;
     const diagnostic = rejection.format(err, &detail);
-    const capture = retainFailedResponse(run, rejected, answered.retention("contradictory_provider_output", diagnostic, http_status));
-    saveImmediateFailure(run, answered.owner.binding, answered.rejection("contradictory_provider_output", diagnostic, .empty).withEvidence(answered.outputEvidence(.{ .provider = .malformed_output }, http_status, capture)), .ordinary);
+    const failure = @import("output_rejection.zig").failure(.contradictory_provider_output);
+    const capture = retainFailedResponse(run, rejected, answered.retention(failure.code, diagnostic, http_status));
+    saveImmediateFailure(run, answered.owner.binding, answered.rejection(failure.code, diagnostic, .empty).withEvidence(answered.outputEvidence(failure.cause, http_status, capture)), .ordinary);
 }
 
 fn advanceRetainedCleanup(
