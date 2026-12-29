@@ -702,6 +702,7 @@ test "every declared conflict emits its own catalog code" {
 test "typed choices share enum names with help and refuse unknown values" {
     const Case = struct { command: Command, name: []const u8, choices: []const []const u8 };
     const cases = [_]Case{
+        .{ .command = .host_serve, .name = "paused", .choices = &.{ "true", "false" } },
         .{ .command = .session_start, .name = "permission-mode", .choices = &.{ "ask", "bypass" } },
         .{ .command = .defaults_configure, .name = "permission-mode", .choices = &.{ "ask", "bypass" } },
         .{ .command = .session_configure, .name = "reasoning-effort", .choices = &.{ "none", "low", "medium", "high", "xhigh", "max", "persistent", "default" } },

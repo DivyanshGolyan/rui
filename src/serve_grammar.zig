@@ -27,6 +27,15 @@ pub fn serving(argv: []const []const u8) bool {
     return argv.len >= 3 and std.mem.eql(u8, argv[1], "host") and std.mem.eql(u8, argv[2], "serve");
 }
 
+pub fn launchAssignments(allocator: std.mem.Allocator, parsed: *const grammar.Parsed) ![][]const u8 {
+    const given = parsed.all("set");
+    const paused = parsed.get("paused");
+    const assignments = try allocator.alloc([]const u8, given.len + @as(usize, @intFromBool(paused != null)));
+    @memcpy(assignments[0..given.len], given);
+    if (paused) |value_text| assignments[given.len] = host_settings.pauseAssignment(std.mem.eql(u8, value_text, "true"));
+    return assignments;
+}
+
 pub fn runningSources(arena: std.mem.Allocator, argv: []const []const u8) !RunningSources {
     if (!serving(argv)) return error.HostPeerNotServing;
     var problem: grammar.Refusal = undefined;
@@ -40,10 +49,9 @@ pub fn runningSources(arena: std.mem.Allocator, argv: []const []const u8) !Runni
         if (std.mem.eql(u8, option.name, settings_handoff.input_option)) continue;
         if (option.hidden and parsed.hasNamed(option.name)) restartable = false;
     }
-    const given = parsed.all("set");
-    const assignments = try arena.alloc([]const u8, given.len);
+    const assignments = try launchAssignments(arena, &parsed);
     var kept: usize = 0;
-    for (given) |assignment| {
+    for (assignments) |assignment| {
         if (!host_settings.knows(assignment[0 .. std.mem.indexOfScalar(u8, assignment, '=') orelse assignment.len])) continue;
         assignments[kept] = assignment;
         kept += 1;
@@ -52,7 +60,7 @@ pub fn runningSources(arena: std.mem.Allocator, argv: []const []const u8) !Runni
         .dir = parsed.get("store"),
         .settings_file = parsed.get("settings"),
         .assignments = assignments[0..kept],
-        .restartable = restartable,
+        .restartable = restartable and kept < parsed.repeats.len,
     };
 }
 
@@ -99,7 +107,8 @@ pub const definition: grammar.Definition = .{
     .resource = .host,
     .name = "serve",
     .description = "Run a foreground Host. Apply saved Host settings, then --settings FILE|- and repeated --set PATH=VALUE in order. Provider credentials belong to this Host, not its peer callers.",
-    .options = settings_options ++ serve_test ++ if (@import("build_options").test_pauses) &[_]Option{ hiddenNumber("test-pause-fd", 0, std.math.maxInt(c_int)), hiddenValue("test-github-api-origin") } else &[_]Option{},
+    .details = "--paused true holds new Turns from launch. Use false to allow them. On launch and managed restart, --paused applies last, after saved settings, --settings and every --set.\n",
+    .options = settings_options ++ &[_]Option{grammar.choice("paused", enum { true, false })} ++ serve_test ++ if (@import("build_options").test_pauses) &[_]Option{ hiddenNumber("test-pause-fd", 0, std.math.maxInt(c_int)), hiddenValue("test-github-api-origin") } else &[_]Option{},
 };
 
 comptime {
@@ -107,11 +116,11 @@ comptime {
     var visible: usize = 0;
     for (definition.options) |option| {
         if (option.hidden) continue;
-        if (!std.mem.eql(u8, option.name, "store") and !std.mem.eql(u8, option.name, "settings") and !std.mem.eql(u8, option.name, "set")) @compileError("unexpected visible Host serve option");
         visible += 1;
     }
-    if (visible != 3) @compileError("Host serve must expose exactly store, settings, set");
-    for ([_][]const u8{ "store", "settings", "set" }) |name| {
+    const public = [_][]const u8{ "store", "settings", "set", "paused" };
+    if (visible != public.len) @compileError("unexpected public Host serve option");
+    for (public) |name| {
         var count: usize = 0;
         for (definition.options) |option| {
             if (!option.hidden and std.mem.eql(u8, name, option.name)) count += 1;
@@ -134,6 +143,8 @@ test "running Host sources have one syntax owner" {
         .{ .argv = &.{ "rui", "host", "serve", "--settings", "/document", "--set", "providers={}", "--set", "execution.paused=false" }, .settings = "/document", .assignments = &.{ "providers={}", "execution.paused=false" } },
         .{ .argv = &.{ "rui", "host", "serve", "--store", "/host", "--settings", "/document-\xff", "--set", "execution=@/values-\xff", "--" ++ settings_handoff.input_option, "5" }, .dir = "/host", .settings = "/document-\xff", .assignments = &.{"execution=@/values-\xff"} },
         .{ .argv = &.{ "rui", "host", "serve", "--set", "execution.activeCapacity=2", "--set", "execution.paused=true" }, .assignments = &.{"execution.paused=true"} },
+        .{ .argv = &.{ "rui", "host", "serve", "--paused", "true", "--set", "providers={}" }, .assignments = &.{ "providers={}", "execution.paused=true" } },
+        .{ .argv = &.{ "rui", "host", "serve", "--paused", "false" }, .assignments = &.{"execution.paused=false"} },
         .{ .argv = &.{ "rui", "host", "serve", "--settings", "-" }, .settings = "-" },
         .{ .argv = &.{ "rui", "host", "serve", "--settings", "relative.json" }, .settings = "relative.json" },
         .{ .argv = &.{ "rui", "host", "serve", "--store", "/host", "--fault", "injected" }, .dir = "/host", .restartable = false },
@@ -161,12 +172,15 @@ test "running Host sources have one syntax owner" {
     const limit = @as(grammar.Parsed, undefined).repeats.len;
     var full: [3 + 2 * limit][]const u8 = undefined;
     @memcpy(full[0..3], &[_][]const u8{ "rui", "host", "serve" });
-    for (0..limit) |index| {
+    for (1..limit) |index| {
         full[3 + 2 * index] = "--set";
         full[4 + 2 * index] = "execution.paused=false";
     }
-    try std.testing.expect(!(try runningSources(arena.allocator(), &full)).restartable);
-    try std.testing.expect((try runningSources(arena.allocator(), full[0 .. full.len - 2])).restartable);
+    for ([_][2][]const u8{ .{ "--set", "execution.paused=false" }, .{ "--paused", "true" } }) |first| {
+        @memcpy(full[3..5], &first);
+        try std.testing.expect(!(try runningSources(arena.allocator(), &full)).restartable);
+        try std.testing.expect((try runningSources(arena.allocator(), full[0 .. full.len - 2])).restartable);
+    }
 }
 
 test "a process serves a Host only as host serve, and its Store must be named and absolute" {

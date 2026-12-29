@@ -200,6 +200,9 @@ Settings are saved sparsely in `PATH/host.json`, privately and atomically.
 `--edit` opens a private copy in `$VISUAL`, `$EDITOR` or `vi`, in that order. Use a command that waits, such as `code --wait`. Rui saves valid changes only if the original file is unchanged.
 The settings document sets a new Host: `host_start` reads and composes its sources for bare `rui`, `rui host start` and `rui host serve`. Every client can inspect available leaves with `rui host settings --paths`, save them with `rui host set`, and check admission with `rui host settings --check`.
 The order is defaults, saved settings, `--settings FILE|-`, then repeatable `--set PATH=VALUE` assignments in order.
+For `rui host serve`, `--paused true` holds new Turns from launch. `--paused false` allows them to start.
+On launch and managed restart, Rui applies `--paused` last. It overrides saved settings, `--settings` and every `--set`, including values reread from `@FILE`.
+Omit `--paused` to use the normal settings order.
 Use `rui host set --store PATH SETTING @FILE` to read a JSON value from a file.
 `settings` fills in defaults and shows secret sources, not secret bytes; saved literal secrets are refused.
 `unset` removes the saved assignment, restoring its default when no later source overrides it.

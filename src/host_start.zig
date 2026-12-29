@@ -1298,7 +1298,7 @@ fn automaticNamed(automatic: []const protocol.Provider, name: []const u8) bool {
 }
 
 pub fn fillAt(init: std.process.Init, parsed: *const cli_args.Parsed, dir: []const u8, settings: *hs.Settings, failure: *start_report.Failure) !void {
-    const intent = try readSources(init, .{ .dir = dir, .settings_file = parsed.get("settings"), .assignments = parsed.all("set") }, settings, failure);
+    const intent = try readParsedSources(init, parsed, dir, settings, failure, .foreground);
     try finishSources(init, settings, intent, failure);
 }
 
@@ -1635,12 +1635,18 @@ pub fn storeKind(settings: *const hs.Settings) start_report.Store {
 pub const Admission = enum { foreground, detached };
 
 pub fn intake(init: std.process.Init, parsed: *const cli_args.Parsed, dir: []const u8, settings: *hs.Settings, failure: *start_report.Failure, admission: Admission) !void {
-    const request: Spawn = .{ .dir = dir, .settings_file = parsed.get("settings"), .assignments = parsed.all("set") };
-    const intent = switch (admission) {
-        .foreground => try readSources(init, request, settings, failure),
-        .detached => try readStart(init, request, settings, failure),
-    };
+    const intent = try readParsedSources(init, parsed, dir, settings, failure, admission);
     try finishIntake(init, settings, intent, failure);
+}
+
+fn readParsedSources(init: std.process.Init, parsed: *const cli_args.Parsed, dir: []const u8, settings: *hs.Settings, failure: *start_report.Failure, admission: Admission) !ProviderIntent {
+    const assignments = try @import("serve_grammar.zig").launchAssignments(init.gpa, parsed);
+    defer init.gpa.free(assignments);
+    const request: Spawn = .{ .dir = dir, .settings_file = parsed.get("settings"), .assignments = assignments };
+    return switch (admission) {
+        .foreground => readSources(init, request, settings, failure),
+        .detached => readStart(init, request, settings, failure),
+    };
 }
 
 fn finishIntake(init: std.process.Init, settings: *hs.Settings, intent: ProviderIntent, failure: *start_report.Failure) !void {
@@ -1867,6 +1873,68 @@ test "Host start private file origin refuses literal secrets and assignments ove
     try std.testing.expect(settings.providers.entries.codex != null);
     try private.setFilePermissions(init.io, "host.json", .fromMode(0o644), .{});
     try std.testing.expectError(error.SettingsInvalid, readDocument(init, path, settings, &failure));
+}
+
+test "Host serve pause overrides saved settings and every assignment" {
+    const gpa = std.testing.allocator;
+    var environment: std.process.Environ.Map = .init(gpa);
+    defer environment.deinit();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const init = initForTest(&arena, &environment);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = try testHostDir(&tmp, &root);
+    var failure: start_report.Failure = undefined;
+    try savedEdit(init, dir, "execution.paused", "true", &failure);
+    const settings = try gpa.create(hs.Settings);
+    defer gpa.destroy(settings);
+    settings.* = .{};
+    defer settings.deinit();
+    const parsed = try parseForTest(arena.allocator(), &.{ "--paused", "false", "--set", "execution.paused=false", "--set", "execution.paused=true" });
+    try fillAt(init, &parsed, dir, settings, &failure);
+    try std.testing.expect(!settings.execution.paused.value);
+}
+
+test "Host serve pause wins when a managed restart rereads an assignment file" {
+    const gpa = std.testing.allocator;
+    var environment: std.process.Environ.Map = .init(gpa);
+    defer environment.deinit();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const init = initForTest(&arena, &environment);
+    var tmp = try @import("socket_fixture.zig").Directory.init();
+    defer tmp.cleanup();
+    const dir = tmp.root[0..tmp.root_len];
+    const settings = try gpa.create(hs.Settings);
+    defer gpa.destroy(settings);
+    settings.* = .{};
+    defer settings.deinit();
+    var failure: start_report.Failure = undefined;
+    const file = try std.fmt.allocPrint(arena.allocator(), "execution=@{s}/values.json", .{dir});
+    const argv = [_][]const u8{ "rui", "host", "serve", "--store", dir, "--paused", "false", "--set", "providers={}", "--set", file };
+    try tmp.dir.writeFile(init.io, .{ .sub_path = "values.json", .data = "{\"paused\":false}" });
+    const parsed = try parseForTest(arena.allocator(), argv[3..]);
+    try intake(init, &parsed, dir, settings, &failure, .foreground);
+    try std.testing.expect(!settings.execution.paused.value);
+    const running = try @import("serve_grammar.zig").runningSources(arena.allocator(), &argv);
+    try std.testing.expect(running.restartable);
+    const request: Spawn = .{ .dir = try running.store(), .settings_file = running.settings_file, .assignments = running.assignments };
+    const edits = [_]struct { json: []const u8, delay: u64 }{
+        .{ .json = "{\"paused\":true,\"backgroundAfterMs\":42}", .delay = 42 },
+        .{ .json = "{\"paused\":false,\"backgroundAfterMs\":43}", .delay = 43 },
+    };
+    for (edits) |edit| {
+        try tmp.dir.writeFile(init.io, .{ .sub_path = "values.json", .data = edit.json });
+        settings.deinit();
+        var frame = try freezeStart(init, request, settings, &failure);
+        defer frame.deinit(gpa);
+        settings.deinit();
+        try intakeFrozen(init, frame.bytes, dir, settings, &failure);
+        try std.testing.expectEqual(edit.delay, settings.execution.background_after_ms.value);
+        try std.testing.expect(!settings.execution.paused.value);
+    }
 }
 
 test "Host start pipe file and assignment admissions retain source values" {
@@ -3486,7 +3554,7 @@ const ReadOptions = struct {
     assignments: hs.AssignmentOrigin = .current,
 };
 
-pub fn readSources(init: std.process.Init, request: Spawn, settings: *hs.Settings, failure: *start_report.Failure) !ProviderIntent {
+fn readSources(init: std.process.Init, request: Spawn, settings: *hs.Settings, failure: *start_report.Failure) !ProviderIntent {
     var canonical: [protocol.max_store_bytes]u8 = undefined;
     const directory = try platform.canonicalStoreDestination(init.io, request.dir, &canonical);
     return readSourcesAt(init, directory, request, settings, failure, .{});

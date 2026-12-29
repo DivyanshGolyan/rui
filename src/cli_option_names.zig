@@ -46,6 +46,7 @@ pub const names = [_][]const u8{
     "output-reservation",
     "output-schema",
     "parent",
+    "paused",
     "part",
     "permission-mode",
     "position",

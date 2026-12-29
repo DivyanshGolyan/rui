@@ -524,20 +524,89 @@ test("closing Rui rejects a parked watch and leaves its signal alone", { skip, t
 	}
 });
 
-test("a Host opened paused holds Turns until resume, and a restarted one opens paused again", { skip }, async () => {
-	const rui = await connect(newStore(), { execution: { paused: true } });
-	try {
-		assert.equal((await hostInfo(rui)).paused, true);
-		await rui.resume();
-		assert.equal((await hostInfo(rui)).paused, false);
-		const exited = once(rui, "exit");
-		process.kill(rui.pid!, "SIGKILL");
-		const retried = hostInfo(rui);
-		await exited;
-		assert.equal((await retried).paused, true);
-	} finally {
+test("pause holds queued work from the start of a replacement Host", { skip }, async t => {
+	const root = realpathSync(mkdtempSync(join(tmpdir(), "rui-ts-pause-")));
+	const rui = await connect(join(root, "store"), {
+		providers: { openai: { endpoint: "https://127.0.0.1:1/v1/responses", key } },
+	});
+	t.after(async () => {
 		await rui.close();
+		rmSync(root, { recursive: true, force: true });
+	});
+	await rui.pause();
+	const session = await rui.sessions.create({ workspace: root, connection: "openai", model: "model-a" }, { idempotencyKey: "create" });
+	await session.send("queued", { idempotencyKey: "send" });
+	const exited = once(rui, "exit");
+	process.kill(rui.pid!, "SIGKILL");
+	await exited;
+	const status = await session.status();
+	assert.equal(rui.hostInfo?.paused, true);
+	assert.equal(status.pendingMessages, "1");
+	assert.equal(status.turn, null);
+	await rui.resume();
+	assert.equal((await hostInfo(rui)).paused, false);
+});
+
+test("resume overrides a paused launch setting on automatic restart", { skip }, async t => {
+	const rui = await connect(newStore(), { execution: { paused: true } });
+	t.after(() => rui.close());
+	assert.equal(rui.hostInfo?.paused, true);
+	await rui.resume();
+	assert.equal((await hostInfo(rui)).paused, false);
+	const exited = once(rui, "exit");
+	process.kill(rui.pid!, "SIGKILL");
+	await exited;
+	await rui.sessions.list();
+	assert.equal(rui.hostInfo?.paused, false);
+});
+
+test("a pause without a reply takes effect before the replacement is ready", { skip }, async t => {
+	const rui = await connect(newStore());
+	t.after(() => rui.close());
+	const first = rui.pid!;
+	const requests = channel("http.client.request.start");
+	function dropReply(message: unknown) {
+		if (message && typeof message === "object" && "request" in message && message.request instanceof ClientRequest) {
+			requests.unsubscribe(dropReply);
+			message.request.once("response", response => {
+				response.destroy(new Error("lost pause reply"));
+				process.kill(first, "SIGKILL");
+			});
+		}
 	}
+	requests.subscribe(dropReply);
+	t.after(() => { requests.unsubscribe(dropReply); });
+	await rui.pause();
+	assert.notEqual(rui.pid, first);
+	assert.equal(rui.hostInfo?.paused, true);
+});
+
+test("the last request during restart determines how the new Host opens", { skip }, async t => {
+	const rui = await connect(newStore());
+	t.after(() => rui.close());
+	const exited = once(rui, "exit");
+	const resuming = rui.resume();
+	process.kill(rui.pid!, "SIGKILL");
+	await exited;
+	await Promise.all([resuming, rui.pause()]);
+	assert.equal(rui.hostInfo?.paused, true);
+	assert.equal((await hostInfo(rui)).paused, true);
+});
+
+test("resume after a replacement spawns reaches that Host and the next one", { skip }, async t => {
+	const rui = await connect(newStore(), { execution: { paused: true } });
+	t.after(() => rui.close());
+	const spawned = new Promise<void>(resolve => {
+		observeChildren(t, child => child.once("spawn", resolve));
+	});
+	process.kill(rui.pid!, "SIGKILL");
+	await Promise.all([rui.sessions.list(), spawned.then(() => rui.resume())]);
+	assert.equal((await hostInfo(rui)).paused, false);
+	const exited = once(rui, "exit");
+	process.kill(rui.pid!, "SIGKILL");
+	await exited;
+	await rui.sessions.list();
+	assert.equal(rui.hostInfo?.paused, false);
 });
 
 function observeChildren(t: TestContext, onLaunch?: (child: ChildProcess) => void) {

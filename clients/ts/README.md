@@ -135,7 +135,10 @@ After each child exits, the client waits up to 1 s for stdout to drain so it can
 This includes replacements that exit before readiness. Calling `close()` during that wait keeps the original deadline.
 The client emits `exit` once per child. The `restarting` flag reports its plan at that point. An exit listener can still cancel the restart with `rui.close()`.
 If the Host exits on its own, the client restarts it, waiting 0.5 s and doubling up to 30 s.
-The client retries interrupted calls once the new Host is ready. It never retries MCP operations that change Host state.
+On automatic restart, the client passes `--paused true` for `rui.pause()` or `--paused false` for `rui.resume()` to `rui host serve`. The last request wins even if its reply was lost.
+A request made during the restart delay also sets how the replacement starts. After launch, a new request reaches that Host when it is ready.
+A fresh `Rui.connect()` uses the supplied and saved settings again.
+The client retries other interrupted calls once the new Host is ready. It never retries MCP operations that change Host state.
 If `rui.importHistory` loses an item reply, it asks the Host for the next ordinal before reading another item. It resends the item once if the Host still expects its ordinal. Otherwise it continues at the ordinal the Host returns.
 Automatic restarts retry `store_locked` and `mysql_unreachable`.
 If the Store fails, the client remembers the first fence even during close. See `RuiStoreFailedError` below.

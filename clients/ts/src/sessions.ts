@@ -503,15 +503,6 @@ export async function models(link: Link): Promise<ModelSummary[]> {
 	return reply.connections.flatMap((entry) => entry.models.map((model) => ({ connection: entry.connection, id: model.id, known: model.known, refused: model.refused })));
 }
 
-export async function setPaused(link: Link, paused: boolean): Promise<void> {
-	await link.exchange("/v1/control/host-pause", (store) => JSON.stringify({
-		version: WIRE_VERSION,
-		kind: "host_pause",
-		store,
-		paused,
-	} satisfies Schemas["HostPauseRequest"]));
-}
-
 const RELOAD_POLL_MS = 250;
 const RELOAD_WAIT_MS = 60_000;
 

@@ -19,7 +19,7 @@ import { openRecorder, type Recorder } from "./profile.ts";
 import { resolveBinary } from "./binary.ts";
 import { TRANSPORT_ENVIRONMENT } from "./host-environment.ts";
 import { RuiRequestError, RuiStartError, RuiStoreFailedError, RuiUnavailableError } from "./errors.ts";
-import { models, reloadTools, Session, Sessions, setPaused, type ModelSummary, type ToolReloadOutcome } from "./sessions.ts";
+import { models, reloadTools, Session, Sessions, type ModelSummary, type ToolReloadOutcome } from "./sessions.ts";
 import { ConnectionError, HostFenceReply, post, WIRE_VERSION, type ReplyLimits } from "./transport.ts";
 import type { components } from "./wire.ts";
 
@@ -93,6 +93,7 @@ interface Waiter {
 
 interface Launch {
 	binary: string;
+	paused?: boolean;
 	document: Buffer;
 	interfaceDir: PreparedSettings["interfaceDir"];
 	aliasReady?: Promise<void>;
@@ -198,11 +199,31 @@ export class Rui extends EventEmitter<{ exit: [ExitEvent] }> {
 
 	/** Holds every new Turn until `resume`. Running work continues. */
 	pause(): Promise<void> {
-		return setPaused(this, true);
+		return this.#setPaused(true);
 	}
 
 	resume(): Promise<void> {
-		return setPaused(this, false);
+		return this.#setPaused(false);
+	}
+
+	async #setPaused(paused: boolean): Promise<void> {
+		this.#launch.paused = paused;
+		let host = this.#host;
+		if (!host) {
+			host = await this.#ready();
+			if (this.#launch.paused !== paused || host.info.paused === paused) return;
+		}
+		try {
+			await this.#exchange("/v1/control/host-pause", (store) => JSON.stringify({
+				version: WIRE_VERSION,
+				kind: "host_pause",
+				store,
+				paused,
+			} satisfies Schemas["HostPauseRequest"]), false);
+		} catch (error) {
+			if (!(error instanceof RuiUnavailableError && host.exitObserved.aborted)) throw error;
+			await this.#ready();
+		}
 	}
 
 	/**
@@ -578,7 +599,9 @@ function disposeLaunch(launch: Launch): void {
 async function start(launch: Launch, closing?: AbortSignal, spawned?: (child: Child | undefined) => void): Promise<Host> {
 	let child;
 	try {
-		child = spawn(launch.binary, ["host", "serve", "--settings", "-"], {
+		const args = ["host", "serve", "--settings", "-"];
+		if (launch.paused !== undefined) args.push("--paused", String(launch.paused));
+		child = spawn(launch.binary, args, {
 			env: launch.env,
 			stdio: ["pipe", "pipe", "inherit"],
 		});

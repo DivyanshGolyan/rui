@@ -154,17 +154,6 @@ test("status agrees with native and CLI inspection for configured and loaded too
 	}
 });
 
-test("a paused Host takes Messages and resumes", { skip }, async () => {
-	const rui = await connect();
-	try {
-		await rui.pause();
-		await rui.resume();
-		await rui.pause();
-	} finally {
-		await rui.close();
-	}
-});
-
 test("the feed lists entries, continues after a cursor, and reads long text", { skip }, async () => {
 	const rui = await connect();
 	try {
