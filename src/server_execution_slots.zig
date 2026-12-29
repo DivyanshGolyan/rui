@@ -902,7 +902,9 @@ pub fn cancel(self: *Slots, slot: *ExecutionSlot, why: Release, shared: anytype)
             self.release(slot, shared);
             return .dropped_transfer;
         },
-        .stop_bash => self.changeBash(slot, bash.Execution.requestInfrastructureShutdown, .{std.Io.Clock.Timestamp.now(shared.io, .awake)}),
+        .stop_bash => if (!slot.bash.execution.retired()) {
+            self.changeBash(slot, bash.Execution.requestInfrastructureShutdown, .{std.Io.Clock.Timestamp.now(shared.io, .awake)});
+        },
     }
     return .done;
 }

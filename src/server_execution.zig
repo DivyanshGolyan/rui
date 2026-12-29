@@ -1104,7 +1104,7 @@ test {
 const SettlementLoan = union(enum) {
     stopping: *ExecutionSlot,
     model: ?SettleEntry,
-    action: struct { slot: usize, result: *tool_result.Result, instructions: agents_md.Unshown },
+    action: BashCompletion,
 
     fn finish(loan: *SettlementLoan, native: *NativeTurn, delivery: store_module.LaneUnit.Group.Delivery, draining: bool) !void {
         const run = native.run;
@@ -1131,15 +1131,10 @@ const SettlementLoan = union(enum) {
                     _ = releaseSlot(run, native.workspace, slot, .superseded);
                     return;
                 }
-                const slot = run.slots.at(loan.action.slot);
+                const slot = loan.action.slot;
                 std.debug.assert(std.meta.eql(a.binding, slot.bash.attempt.binding));
-                defer loan.action.instructions.deinit();
-                defer loan.action.result.destroy();
-                const settled = a.result;
-                loan.action.result.settleRetention(if (settled) |resolved| resolved.kept else |_| false);
-                run.shared.probes.traceAction("bash_result_returned", a.binding);
-                closeBashDelivery(run, slot);
-                _ = try settled;
+                loan.action.finish(run, a.result);
+                _ = try a.result;
                 if (comptime test_pause.enabled) {
                     if (actionHeld(run, .action_result_committed, a.binding)) slot.bash.gate = .holding_result;
                 }
@@ -1809,11 +1804,17 @@ const Home = struct {
         std.debug.assert(run.slots.indexOf(slot) == item.slot);
         const unit = &home.link.unit;
         const loan = home.nextLoan();
-        if (slot.* == .bash) {
-            _ = home.link.ready.popFirst();
-            return home.settleBash(native, slot, loan);
-        }
         _ = home.link.ready.popFirst();
+        if (slot.* == .bash) {
+            loan.* = .{ .action = undefined };
+            const output = try loan.action.prepare(run, slot) orelse return true;
+            if (!loan.action.claim(run)) return error.DuplicateTerminalDelivery;
+            unit.settleAction(output, home.othersReady()) catch |err| {
+                loan.action.finish(run, err);
+                return err;
+            };
+            return true;
+        }
         const completion = slot.provider.completion.?;
         std.debug.assert(completion.transfer == &slot.provider.transfer);
         const binding = slot.provider.owner.binding;
@@ -1835,37 +1836,6 @@ const Home = struct {
             run.release(slot);
         }
         try home.link.unit.settleModel(output, home.othersReady());
-        return true;
-    }
-
-    fn settleBash(home: *Home, native: *NativeTurn, slot: *ExecutionSlot, loan: *SettlementLoan) !bool {
-        const run = native.run;
-        const active = &slot.bash;
-        const binding = active.attempt.binding;
-        run.shared.probes.traceAction("bash_retired", binding);
-        const result = toolResults(run).create(binding.action_id, tool_record.Runner.bash.resultProfile(true)) catch |err| {
-            _ = failBash(run, slot, "Bash result allocation", err);
-            return err;
-        };
-        var parked = false;
-        defer if (!parked) result.destroy();
-        const saved = materializeBashResult(run, slot, result) orelse return true;
-        loan.* = .{ .action = .{ .slot = active.attempt.token.index, .result = result, .instructions = .init(run.shared.allocator) } };
-        defer if (!parked) loan.action.instructions.deinit();
-        const reached = reachedAgentsMd(run, &loan.action.instructions, &active.execution.named);
-        errdefer {
-            result.settleRetention(false);
-            closeBashDelivery(run, slot);
-        }
-        if (!run.slots.claimTerminalDelivery(active.attempt.token)) return error.DuplicateTerminalDelivery;
-        try home.link.unit.settleAction(.{
-            .binding = binding,
-            .code = saved.code,
-            .faults = run.shared.probes.storeFaults(.action_result),
-            .reached = reached,
-            .result = .{ .value = saved.value, .evidence = bashResultEvidence(saved.code) },
-        }, home.othersReady());
-        parked = true;
         return true;
     }
 
@@ -3630,35 +3600,71 @@ fn startBash(context: anytype) !void {
     context.created.* = try context.plan.spawn(context.refused, context.pad);
 }
 
-noinline fn completeBash(run: *Run, slot: *ExecutionSlot) void {
-    const active = &slot.bash;
-    const binding = active.attempt.binding;
-    run.shared.probes.traceAction("bash_retired", binding);
-    const profile = tool_record.Runner.bash.resultProfile(true);
-    const result = toolResults(run).create(binding.action_id, profile) catch |err| {
-        _ = failBash(run, slot, "Bash result allocation", err);
-        return;
-    };
-    defer result.destroy();
-    const materialized = materializeBashResult(run, slot, result) orelse return;
-    const code = materialized.code;
-    const value = materialized.value;
-    var instructions = agents_md.Unshown.init(run.shared.allocator);
-    defer instructions.deinit();
-    const reached = if (reachedAgentsMd(run, &instructions, &active.execution.named) != null)
-        instructions.collect(run.shared.store, active.execution.session.slice()) catch &.{}
-    else
-        &.{};
-    run.shared.probes.holdAt(.{ .action_result = binding });
-    if (comptime test_pause.enabled) reachAction(run, .action_result_ready, binding);
-    const resolution: action_attempt.Resolution = .{ .result = .{ .code = code, .value = value, .retained = result, .agents_md = reached, .evidence = bashResultEvidence(code) } };
-    const delivered = active.attempt.settle(resolution);
-    run.shared.probes.traceAction("bash_result_returned", binding);
-    switch (delivered) {
-        .delivered, .session_stop => if (comptime test_pause.enabled) reachAction(run, .action_result_committed, binding),
-        .lost, .fenced => {},
+const BashCompletion = struct {
+    slot: *ExecutionSlot,
+    result: *tool_result.Result,
+    instructions: agents_md.Unshown,
+
+    noinline fn prepare(self: *BashCompletion, run: *Run, slot: *ExecutionSlot) !?store_module.Store.ActionSettleItem {
+        const active = &slot.bash;
+        const binding = active.attempt.binding;
+        run.shared.probes.traceAction("bash_retired", binding);
+        const result = toolResults(run).create(binding.action_id, tool_record.Runner.bash.resultProfile(true)) catch |err| {
+            _ = failBash(run, slot, "Bash result allocation", err);
+            return err;
+        };
+        const code = active.execution.writeResult(bashScratch(run), run.shared.retention, result) catch |err| {
+            defer result.destroy();
+            _ = failBash(run, slot, "Bash outcome materialization", err);
+            return null;
+        };
+        const value = switch (result.finish()) {
+            .value => |value| value,
+            .failed => |failure| {
+                defer result.destroy();
+                _ = active.attempt.settle(.{ .fence = .{ .phase = "Bash result finalization", .fault = failure.failure } });
+                closeBashDelivery(run, slot);
+                return null;
+            },
+        };
+        self.* = .{ .slot = slot, .result = result, .instructions = .init(run.shared.allocator) };
+        return .{
+            .binding = binding,
+            .code = code,
+            .faults = run.shared.probes.storeFaults(.action_result),
+            .reached = reachedAgentsMd(run, &self.instructions, &active.execution.named),
+            .result = .{ .value = value, .evidence = bashResultEvidence(code) },
+        };
     }
-    closeBashDelivery(run, slot);
+
+    fn claim(self: *BashCompletion, run: *Run) bool {
+        if (run.slots.claimTerminalDelivery(self.slot.bash.attempt.token)) return true;
+        self.finish(run, error.DuplicateTerminalDelivery);
+        return false;
+    }
+
+    fn finish(self: *BashCompletion, run: *Run, settled: anyerror!store_module.ActionSettlement) void {
+        defer self.instructions.deinit();
+        defer self.result.destroy();
+        self.result.settleRetention(if (settled) |answer| answer.kept else |_| false);
+        run.shared.probes.traceAction("bash_result_returned", self.slot.bash.attempt.binding);
+        closeBashDelivery(run, self.slot);
+    }
+};
+
+noinline fn completeBash(run: *Run, slot: *ExecutionSlot) void {
+    var completion: BashCompletion = undefined;
+    var item = (completion.prepare(run, slot) catch return) orelse return;
+    if (item.reached != null) {
+        item.result.agents_md = completion.instructions.collect(run.shared.store, slot.bash.execution.session.slice()) catch &.{};
+    }
+    run.shared.probes.holdAt(.{ .action_result = item.binding });
+    if (comptime test_pause.enabled) reachAction(run, .action_result_ready, item.binding);
+    if (!completion.claim(run)) return;
+    const settled = run.shared.store.settleActionAttemptResult(item.binding, item.code, item.result, item.faults);
+    completion.finish(run, settled);
+    _ = settled catch |err| return run.storeFailure(bash_labels.result, err);
+    if (comptime test_pause.enabled) reachAction(run, .action_result_committed, item.binding);
 }
 
 fn reachedAgentsMd(run: *Run, instructions: *agents_md.Unshown, named: *const bash_paths.Named) ?*store_module.ReachedAgentsMd {
@@ -3667,26 +3673,6 @@ fn reachedAgentsMd(run: *Run, instructions: *agents_md.Unshown, named: *const ba
     if (places.len == 0 or !run.mayPrepare()) return null;
     const io = run.shared.io;
     return instructions.prepare(io, places, agents_md.bashLimits(io)) catch null;
-}
-
-const MaterializedBashResult = struct {
-    code: store_module.ActionResolutionCode,
-    value: @import("tool_result.zig").Value,
-};
-
-noinline fn materializeBashResult(run: *Run, slot: *ExecutionSlot, result: *@import("tool_result.zig").Result) ?MaterializedBashResult {
-    const code = slot.bash.execution.writeResult(bashScratch(run), run.shared.retention, result) catch |err| {
-        _ = failBash(run, slot, "Bash outcome materialization", err);
-        return null;
-    };
-    return switch (result.finish()) {
-        .value => |value| .{ .code = code, .value = value },
-        .failed => |failure| {
-            _ = slot.bash.attempt.settle(.{ .fence = .{ .phase = "Bash result finalization", .fault = failure.failure } });
-            closeBashDelivery(run, slot);
-            return null;
-        },
-    };
 }
 
 fn failBash(run: *Run, slot: *ExecutionSlot, phase: []const u8, err: anyerror) bool {
@@ -6650,7 +6636,150 @@ test "cleanup publication follows complete execution retirement" {
     try std.testing.expectEqual(@as(u64, 0), used.load(.acquire));
 }
 
-test "Bash leaves continuation to normal admission and releases both spills on lost custody or fenced settlement" {
+fn initBashSettlement(fixture: *PendingOverflowFixture) !void {
+    fixture.* = .{ .tmp = undefined, .storage = undefined, .root = undefined, .root_length = undefined, .lease = undefined, .host = undefined, .run = undefined, .work = undefined, .retention = undefined };
+    try fixture.init();
+}
+
+fn launchBashForSettlement(fixture: *PendingOverflowFixture, line: []const u8) !store_module.AttemptBinding {
+    const storage = &fixture.storage;
+    const tmp = &fixture.tmp;
+    const root = fixture.path();
+    var command = try store_module.testingCompleteConfiguration("bash-spill-config", "", root, "model-a");
+    command.configuration.tools = try .of(&.{"bash"});
+    command.configuration.permission_mode.state = .value;
+    try command.configuration.permission_mode.value.set("bypass");
+    const configured = try storage.configure(&command, .{});
+    try std.testing.expect(configured == .accepted);
+    const session = configured.accepted.session;
+    try store_module.testingSubmitMessage(storage, tmp, "bash-spill-message", "bash-spill-message", session.slice(), "run");
+    const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+    const arguments = try std.json.Stringify.valueAlloc(std.testing.allocator, .{ .description = "Run command", .cmd = line, .timeout_ms = 10_000 }, .{});
+    defer std.testing.allocator.free(arguments);
+    const encoded = try std.json.Stringify.valueAlloc(std.testing.allocator, arguments, .{});
+    defer std.testing.allocator.free(encoded);
+    try store_module.settleCallsForTesting(storage, tmp, model, "bash-spill-calls", &.{.{
+        .item_id = "item-1",
+        .name = "bash",
+        .encoded_call_id = "call-1",
+        .decoded_call_id = "call-1",
+        .encoded_arguments = encoded[1 .. encoded.len - 1],
+        .decoded_arguments = arguments,
+    }});
+
+    const run = &fixture.run;
+    const work = fixture.work.value;
+    try fixture.lease.paths.store_identity.set(root);
+    run.bash_scan = .fixed((&test_places)[0..1]);
+    const admission = storage.admitNextBash(.fromFree(1, true), 10_000, .{}, &work.bash_lanes.at(0).input);
+    const parts = fixture.execution.attempts(storage, run.shared.probes, 30_000);
+    const attempt = (try action_attempt.attachSettled(parts, run.slots.take().?, bash_labels, admission)).?;
+    queueBashAttempt(run, 0, attempt);
+    const slot = run.slots.at(attempt.token.index);
+    while (slot.* == .bash_preparing) try std.testing.expect(advanceBashPreparation(run, work));
+    try std.testing.expect(slot.* == .bash);
+    return model;
+}
+
+test "Bash shutdown preserves a retired command and both spills on either side of settlement submission" {
+    const StopAt = enum {
+        running,
+        submitted,
+        queued,
+
+        fn queuedForDelivery(native: *NativeTurn) bool {
+            _ = advanceBash(native.run, native.workspace, native.now());
+            return native.run.slots.at(0).bash.completed != null;
+        }
+
+        pub fn beforeSweep(at: @This(), native: *NativeTurn, homes: []Home) !?[]Home {
+            const io = native.run.shared.io;
+            if (at != .running) {
+                try test_poll.waitUntil(io, test_poll.after(io, .fromSeconds(10)), native, queuedForDelivery);
+                const child = native.run.slots.at(0).bash.execution;
+                try child.checkRetired();
+                try std.testing.expectEqual(.succeeded, child.resultCode(bashScratch(native.run)));
+                if (at == .submitted) try std.testing.expect(try homes[0].complete(native));
+            }
+            _ = native.run.shared.lifecycle.advance(.ending);
+            return null;
+        }
+    };
+    const io = std.testing.io;
+    const testing = store_module.testing;
+    const line = "printf 'OUT%023997d' 0; printf 'ERR%023997d' 0 >&2";
+    for (std.enums.values(StopAt)) |at| {
+        errdefer std.debug.print("Bash shutdown while {t}\n", .{at});
+        const mapped = try pages.Mapped(PendingOverflowFixture).map();
+        defer mapped.unmap();
+        const fixture = mapped.value;
+        var wake: [2]std.posix.fd_t = undefined;
+        try std.testing.expectEqual(0, std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &wake));
+        defer for (wake) |fd| {
+            _ = std.c.close(fd);
+        };
+        for (wake) |fd| try std.testing.expect(@import("os").socket.configure(fd, false));
+        try initBashSettlement(fixture);
+        defer fixture.deinit();
+        const run = &fixture.run;
+        const db = &fixture.storage;
+        const work = fixture.work.value;
+        run.shared.lifecycle.* = .initServing(io, &fixture.lease, false, wake, db.launchGate());
+        _ = try launchBashForSettlement(fixture, if (at == .running) "kill -STOP $$" else line);
+        const active = &run.slots.at(0).bash;
+        const child = active.execution;
+        const names = [_]protocol.Bounded(96){ child.stdout_capture.name, child.stderr_capture.name };
+        const binding = active.attempt.binding;
+        try std.testing.expect(db.backgroundAction(.{ .live_action = .{ .session = binding.session, .action_id = binding.action_id } }, .{}) == .accepted);
+        var measurement: lifecycle_measurement.Measurement = .{};
+        var native = NativeTurn.init(run, work, null, &measurement, active.attempt.parts);
+        try serveHomes(&native, db.lanes(), at);
+        shutdownExecution(run, work);
+        try std.testing.expect(!run.shared.lifecycle.stopping());
+        try std.testing.expectEqual(0, fixture.execution.custody.occupied());
+        try std.testing.expectEqual(0, run.slots.status().occupied);
+        try std.testing.expectEqual(if (at == .running) @as(usize, 0) else 2, fixture.retention.occupied());
+        if (at != .running) for (names, [_][]const u8{ "OUT", "ERR" }) |name, prefix| {
+            const file = try fixture.tmp.dir.openFile(io, name.slice(), .{});
+            defer file.close(io);
+            try std.testing.expectEqual(24_000, try file.length(io));
+            var bytes: [3]u8 = undefined;
+            try std.testing.expectEqual(bytes.len, try file.readPositionalAll(io, &bytes, 0));
+            try std.testing.expectEqualStrings(prefix, &bytes);
+        };
+        fixture.retention.cleanupAll();
+        try std.testing.expectEqual(0, fixture.retention.occupied());
+        for (names) |name| try std.testing.expectError(error.FileNotFound, fixture.tmp.dir.statFile(io, name.slice(), .{}));
+        try fixture.expectReleased();
+        try db.close();
+        try store_module.testingStoreWith(&.{ .engine = .sqlite }, db, &fixture.tmp, io, .{});
+        try std.testing.expectEqual(1, try testing.queryU64(db, "SELECT count(*) FROM admission WHERE source_action_id=?1", .{binding.action_id}));
+        try std.testing.expectEqual(1, try testing.queryU64(db, "SELECT attempt_ordinal FROM action_operation WHERE action_id=?1", .{binding.action_id}));
+        try std.testing.expectEqual(1, try testing.queryU64(db, "SELECT count(*) FROM admission m JOIN action_operation a ON a.action_id=m.source_action_id WHERE a.action_id=?1 AND m.content_id=a.resolution_content_id", .{binding.action_id}));
+        const read = @import("action_read.zig");
+        var request: read.Request = .{ .action_id = binding.action_id };
+        try request.session.set(&binding.session);
+        var saved: read.Read = undefined;
+        var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer output.deinit();
+        while (true) {
+            try db.readAction(&request, &saved);
+            try std.testing.expect(saved.status == .resolved);
+            const answer = &saved.status.resolved;
+            try std.testing.expectEqualStrings(if (at == .running) "infrastructure_shutdown" else "succeeded", answer.resolution.code.slice());
+            try output.writer.writeAll(answer.window.text.slice());
+            if (!answer.window.more) break;
+            request.offset = answer.window.next;
+        }
+        if (at != .running) {
+            try std.testing.expect(std.mem.startsWith(u8, output.written(), "Bash succeeded. Exit code: 0."));
+            for ([_][]const u8{ "stdout:\nOUT", "stderr:\nERR", names[0].slice(), names[1].slice() }) |part|
+                try std.testing.expect(std.mem.indexOf(u8, output.written(), part) != null);
+        }
+    }
+}
+
+test "Bash leaves continuation to normal admission and releases both spills unless the Store keeps the result" {
     const Completion = struct {
         state: *Run,
         slot: *ExecutionSlot,
@@ -6658,102 +6787,25 @@ test "Bash leaves continuation to normal admission and releases both spills on l
             completeBash(self.state, self.slot);
         }
     };
-    for ([_]enum { delivered, lost, fenced }{ .delivered, .lost, .fenced }) |outcome| {
-        var tmp = std.testing.tmpDir(.{});
-        defer tmp.cleanup();
-        var storage: store_module.Store = undefined;
-        try store_module.testingStoreWith(&.{ .engine = .sqlite }, &storage, &tmp, std.testing.io, .{});
-        defer storage.close() catch unreachable;
-        var root_buffer: [protocol.max_store_bytes]u8 = undefined;
-        const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
-        var command = try store_module.testingCompleteConfiguration("bash-spill-config", "", root, "model-a");
-        command.configuration.tools = try .of(&.{"bash"});
-        command.configuration.permission_mode.state = .value;
-        try command.configuration.permission_mode.value.set("bypass");
-        const configured = try storage.configure(&command, .{});
-        try std.testing.expect(configured == .accepted);
-        const session = configured.accepted.session;
-        try store_module.testingSubmitMessage(&storage, &tmp, "bash-spill-message", "bash-spill-message", session.slice(), "run");
-        const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-        const arguments = "{\"description\":\"Write both streams\",\"cmd\":\"printf '%024000d' 0; printf '%024000d' 0 >&2\",\"timeout_ms\":10000}";
-        const encoded = try std.json.Stringify.valueAlloc(std.testing.allocator, arguments, .{});
-        defer std.testing.allocator.free(encoded);
-        try store_module.settleCallsForTesting(&storage, &tmp, model, "bash-spill-calls", &.{.{
-            .item_id = "item-1",
-            .name = "bash",
-            .encoded_call_id = "call-1",
-            .decoded_call_id = "call-1",
-            .encoded_arguments = encoded[1 .. encoded.len - 1],
-            .decoded_arguments = arguments,
-        }});
-        var input: store_module.ActionExecutionInput = undefined;
-        var admission = (try storage.admitNextBash(.{ .free_credit = .one, .mcp_open = true }, 10_000, .{}, &input)).?;
-        var records: [2]execution.CustodyRecord = @splat(.{});
-        var lease: platform.StoreLease = undefined;
-        lease.paths = .{};
-        try lease.paths.scratch.set(root);
-        var host = Fixture{ .io = std.testing.io, .allocator = std.testing.allocator, .lease = &lease, .store = &storage };
-        var host_parts: TestParts = undefined;
-        host_parts.attach(&host, &lease);
-        var execution_state: execution_owner.Execution = undefined;
-        var run: Run = testing_parts.startRun(&host, &execution_state, &records);
-        var entries: [2]output_retention.Entry = @splat(.{});
-        var retention = output_retention.Queue.initialize(std.testing.io, root, .{ .used = &host.scratch_used, .limit = 1024 * 1024 }, &entries);
-        defer retention.cleanupAll();
-        run.shared.retention = &retention;
-        run.bash_scan = .fixed((&test_places)[0..1]);
-        const token = execution_state.custody.reserve().?;
-        var slot_entries: [2]Slots.Entry = undefined;
-        run.slots.table = Slots.testSlots(&slot_entries, &.{.{ .bash_preparing = .{ .attempt = try testBashAttempt(testing_parts.sharedOf(&host), &execution_state.custody, token, &admission.permit) } }});
+    const Outcome = enum { delivered, stopped, lost, fenced };
+    for (std.enums.values(Outcome)) |outcome| {
+        const mapped = try pages.Mapped(PendingOverflowFixture).map();
+        defer mapped.unmap();
+        const fixture = mapped.value;
+        try initBashSettlement(fixture);
+        defer fixture.deinit();
+        const tmp = &fixture.tmp;
+        const storage = &fixture.storage;
+        const host = &fixture.host;
+        const run = &fixture.run;
+        const retention = &fixture.retention;
+        const model = try launchBashForSettlement(fixture, "printf '%024000d' 0; printf '%024000d' 0 >&2");
         const slot = run.slots.at(0);
-        const binding = slot.bash_preparing.attempt.binding;
-        const arguments_location = try storage.openContent(storage.bindToRef(input.session.slice()), input.arguments);
-        const scratch = bashScratch(&run);
-        const work = try pages.Mapped(struct { preparation: bash.Preparation, prepared: bash.Prepared }).map();
-        defer work.unmap();
-        const preparation = &work.value.preparation;
-        if (preparation.start(scratch, std.testing.allocator, arguments_location, &.{}, &input, root, default_bash_path, binding.action_id, .{})) |initial| {
-            var failure = initial;
-            try failure.cleanup.cleanup(scratch);
-            return failure.cause;
-        }
-        var preparation_owned = true;
-        defer if (preparation_owned) {
-            var cleanup = preparation.cancel();
-            cleanup.cleanup(scratch) catch unreachable;
-        };
-        var window: [bash.copy_window_bytes]u8 = undefined;
-        const prepared = &work.value.prepared;
-        while (true) {
-            var progress = preparation.advance(prepared, &window);
-            switch (progress) {
-                .pending => {},
-                .prepared => {
-                    preparation_owned = false;
-                    break;
-                },
-                .failed => |*failure| {
-                    preparation_owned = false;
-                    try failure.cleanup.cleanup(scratch);
-                    return failure.cause;
-                },
-            }
-        }
-        defer prepared.cleanup() catch unreachable;
-        var refused: bash.ArgumentSizes = .{};
-        const bash_execution = try std.testing.allocator.create(bash.Execution);
-        bash_execution.* = prepared.launch(bash.default_facts, null, &refused, &test_places, &.unopened) catch |err| {
-            std.testing.allocator.destroy(bash_execution);
-            return err;
-        };
-        run.slots.moveSlot(run.shared.lifecycle, slot, .bash, .{ .attempt = slot.bash_preparing.attempt, .execution = bash_execution });
-        const service = .{ .execution = bash_execution, .scratch = scratch, .window = &window };
-        defer if (slot.* == .bash) {
-            bash_execution.requestInfrastructureShutdown(.now(std.testing.io, .awake));
-            test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(5)), service, bash_service.retired) catch unreachable;
-            bash_execution.reclaim(scratch, &retention, std.testing.allocator) catch unreachable;
-            std.testing.allocator.destroy(bash_execution);
-        };
+        const binding = slot.bash.attempt.binding;
+        const token = slot.bash.attempt.token;
+        const bash_execution = slot.bash.execution;
+        const scratch = bashScratch(run);
+        const service = .{ .execution = bash_execution, .scratch = scratch, .window = &fixture.work.value.bash_window };
         try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(10)), service, bash_service.retired);
         try bash_execution.checkRetired();
         try std.testing.expectEqual(store_module.ActionResolutionCode.succeeded, bash_execution.resultCode(scratch));
@@ -6776,7 +6828,7 @@ test "Bash leaves continuation to normal admission and releases both spills on l
         defer owner.deinit();
         try owner.arm(.{ .point = .action_result_ready });
         host.probes.attachPauseOwner(&owner);
-        var completion: Completion = .{ .state = &run, .slot = slot };
+        var completion: Completion = .{ .state = run, .slot = slot };
         const thread = try std.Thread.spawn(.{}, Completion.run, .{&completion});
         var joined = false;
         defer {
@@ -6795,15 +6847,19 @@ test "Bash leaves continuation to normal admission and releases both spills on l
             }
             try std.testing.expect(reserved);
         }
+        if (outcome == .stopped) {
+            const stop = try store_module.testingCompleteSessionStop("stop-before-save", &binding.session);
+            try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
+        }
         try owner.release(arrival.id, .proceed);
         thread.join();
         joined = true;
         host.probes.attachPauseOwner(null);
         try std.testing.expect(slot.* == .bash and slot.bash.delivery == .closed);
-        try execution_state.custody.checkDetached(token, .{ .action = binding });
+        try fixture.execution.custody.checkDetached(token, .{ .action = binding });
         try std.testing.expectEqual(outcome != .fenced, host.lifecycle.launchAllowed());
         if (outcome == .delivered) {
-            try std.testing.expectEqual(@as(usize, 1), execution_state.custody.occupied());
+            try std.testing.expectEqual(@as(usize, 1), fixture.execution.custody.occupied());
             const continuation = (try storage.admitModelAttempt(.tool_continuation, .{})) orelse return error.ExpectedContinuation;
             try std.testing.expectEqual(model.turn_id, continuation.permit.binding.turn_id);
             try std.testing.expectEqual(@as(usize, 2), retention.occupied());
@@ -6813,17 +6869,18 @@ test "Bash leaves continuation to normal admission and releases both spills on l
         try std.testing.expectEqual(@as(u64, 0), host.scratch_used.load(.acquire));
         try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(std.testing.io, stdout_name.slice(), .{}));
         try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(std.testing.io, stderr_name.slice(), .{}));
-        try std.testing.expect(reclaimBash(&run, slot, .now(std.testing.io, .awake)));
+        try std.testing.expect(reclaimBash(run, slot, .now(std.testing.io, .awake)));
         try std.testing.expect(slot.* == .free);
-        try std.testing.expectEqual(@as(usize, 0), execution_state.custody.occupied());
+        try std.testing.expectEqual(@as(usize, 0), fixture.execution.custody.occupied());
         try storage.close();
-        try store_module.testingStoreWith(&.{ .engine = .sqlite }, &storage, &tmp, std.testing.io, .{});
-        const resolved = try store_module.testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code='succeeded'", .{binding.action_id});
+        try store_module.testingStoreWith(&.{ .engine = .sqlite }, storage, tmp, std.testing.io, .{});
+        const expected: []const u8 = if (outcome == .stopped) "cancelled" else "succeeded";
+        const resolved = try store_module.testing.queryU64(storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code=?2", .{ binding.action_id, expected });
         try std.testing.expectEqual(@as(u64, if (outcome == .fenced) 0 else 1), resolved);
-        const unresolved = try store_module.testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code IS NULL", .{binding.action_id});
+        const unresolved = try store_module.testing.queryU64(storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code IS NULL", .{binding.action_id});
         try std.testing.expectEqual(@as(u64, if (outcome == .fenced) 1 else 0), unresolved);
         if (outcome == .lost) {
-            const report = try store_module.testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1024 * 1024, .full);
+            const report = try store_module.testingSessionReportWithProfile(storage, tmp, &model.session, 1024 * 1024, .full);
             defer std.testing.allocator.free(report);
             try std.testing.expect(std.mem.indexOf(u8, report, "prior result") != null);
         }
