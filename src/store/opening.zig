@@ -2,6 +2,7 @@ const std = @import("std");
 const store_core = @import("Store.zig");
 const tool_record = @import("../tool_record.zig");
 const tool_set_domain = @import("domain/tool_set.zig");
+const SaveHostToolSet = tool_set_domain.SaveHostToolSet;
 const transition = @import("transition.zig");
 const change_ring = @import("../change_ring.zig");
 const rsql = @import("rsql.zig");
@@ -84,7 +85,7 @@ fn deriveSelectedHeld(lane: *store_core.Lane, selected: []const rsql.SessionHead
 
 pub fn saveHostToolSet(self: *Store, offered: *const tool_record.HostToolSet) !void {
     var host = try hostSummary(offered);
-    _ = try saveToolSet(self, offered, saveHostToolSetHeld, &host);
+    _ = try saveToolSet(self, offered, &host);
 }
 
 pub fn hostSummary(offered: *const tool_record.HostToolSet) !store_core.HostTools {
@@ -100,7 +101,7 @@ pub fn hostSummary(offered: *const tool_record.HostToolSet) !store_core.HostTool
 
 pub fn saveImportedToolSet(self: *Store, offered: *const tool_record.HostToolSet) !u64 {
     try validateImportedToolSet(offered);
-    return saveToolSet(self, offered, saveImportedToolSetHeld, {});
+    return saveToolSet(self, offered, null);
 }
 
 pub fn validateImportedToolSet(offered: *const tool_record.HostToolSet) !void {
@@ -108,25 +109,22 @@ pub fn validateImportedToolSet(offered: *const tool_record.HostToolSet) !void {
     for (offered.records) |*record| if (record.owner != .imported) return error.InvalidHostToolSet;
 }
 
-fn saveImportedToolSetHeld(lane: *store_core.Lane, _: void, offered: *const tool_record.HostToolSet, digest: *const [32]u8, start: ?usize) !?u64 {
-    return transition.apply(lane, tool_set_domain.SaveHostToolSet, .{ .offered = offered, .digest = digest, .start = start, .point = false }, .{});
-}
-
-fn saveToolSet(self: *Store, offered: *const tool_record.HostToolSet, comptime held: anytype, summary: anytype) !u64 {
+fn saveToolSet(self: *Store, offered: *const tool_record.HostToolSet, host: ?*store_core.HostTools) !u64 {
     const digest = tool_set_domain.toolSetDigest(offered);
-    if (try self.queue().write(held, self.bind(), .{ summary, offered, &digest, @as(?usize, null) })) |set_id| return set_id;
-    var start: usize = 0;
-    while (start < offered.records.len) : (start += tool_set_domain.records_per_transaction)
-        _ = try self.queue().write(held, self.bind(), .{ summary, offered, &digest, start });
-    return (try self.queue().write(held, self.bind(), .{ summary, offered, &digest, offered.records.len })) orelse error.CorruptStore;
+    var input: SaveHostToolSet.Input = .{ .offered = offered, .digest = &digest, .point = host != null };
+    while (true) switch (try self.queue().write(saveToolSetHeld, self.bind(), .{ self, input, host })) {
+        .more => |start| input.start = start,
+        .saved => |id| return id,
+    };
 }
 
-fn saveHostToolSetHeld(lane: *store_core.Lane, host: *store_core.HostTools, offered: *const tool_record.HostToolSet, digest: *const [32]u8, start: ?usize) !?u64 {
-    const self = lane.host;
-    const set_id = (try transition.apply(lane, tool_set_domain.SaveHostToolSet, .{ .offered = offered, .digest = digest, .start = start }, .{})) orelse return null;
-    host.set_id = set_id;
-    self.adoptHostTools(host.*);
-    return set_id;
+fn saveToolSetHeld(lane: *store_core.Lane, self: *Store, input: SaveHostToolSet.Input, host: ?*store_core.HostTools) !SaveHostToolSet.Result {
+    const result = try transition.apply(lane, SaveHostToolSet, input, .{});
+    if (host) |summary| if (result == .saved) {
+        summary.set_id = result.saved;
+        self.adoptHostTools(summary.*);
+    };
+    return result;
 }
 
 test "the Action runner follows the frozen offer across a built-in catalog addition" {
@@ -144,7 +142,7 @@ test "the Action runner follows the frozen offer across a built-in catalog addit
             const external: tool_record.Record = .{ .name = @tagName(builtin), .owner = .mcp, .server = "notes", .description = "Read a note.", .input_schema = "{\"type\":\"object\"}" };
             const historical: tool_record.HostToolSet = .{ .records = &.{external}, .digests = &.{tool_record.recordDigest(&external)} };
             var old_host: store_core.HostTools = .{ .set_id = 0, .member_count = historical.records.len, .verified_builtins = false };
-            _ = try saveToolSet(&storage, &historical, saveHostToolSetHeld, &old_host);
+            _ = try saveToolSet(&storage, &historical, &old_host);
 
             var workspace: [protocol.max_workspace_bytes]u8 = undefined;
             var create = try testing.completeConfiguration("external-session", "", try testing.canonicalCwd(std.testing.io, &workspace), "model-a");

@@ -439,14 +439,15 @@ pub const Unit = struct {
         pub fn save(c: *const Catalog, db: *Store) !void {
             return @import("opening.zig").saveHostToolSet(db, &c.offered);
         }
-        fn finish(c: *Catalog, db: *Store, saved: anyerror!?u64) !bool {
-            if (try saved) |id| {
-                c.host.set_id = id;
-                db.adoptHostTools(c.host);
-                return true;
+        fn finish(c: *Catalog, db: *Store, result: anyerror!catalog.SaveHostToolSet.Result) !bool {
+            switch (try result) {
+                .more => |start| c.start = start,
+                .saved => |id| {
+                    c.host.set_id = id;
+                    db.adoptHostTools(c.host);
+                    return true;
+                },
             }
-            const count = c.offered.records.len;
-            c.start = if (c.start) |at| if (at >= count) return error.CorruptStore else @min(count, at + catalog.records_per_transaction) else 0;
             return false;
         }
     };
