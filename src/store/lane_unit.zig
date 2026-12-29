@@ -688,7 +688,7 @@ pub const Unit = struct {
         mutation: Mutation,
         activity_page: struct { job: *core.LaneRead, scratch: reads.ActivityQuery.Scratch, t: reads.ActivityQuery, run: transition.Run(reads.ActivityQuery) },
         read: Job(core.LaneRead.Query),
-        transcript_search: Job(core.LaneRead.Query),
+        transcript_read: Job(core.LaneRead.Query),
         bash: Bash,
         arguments: Arguments,
         prepare: struct { task: Preparation.Query, run: transition.Run(Preparation.Query) },
@@ -765,9 +765,21 @@ pub const Unit = struct {
             page: *@import("../activity_facts.zig").Page,
             previews: []Preview,
         },
+        entry: *Entry,
         search: *Search,
 
         pub const Preview = reads.ActivityPreview;
+        pub const Entry = struct {
+            request: @import("../activity_read.zig").ReadActivityContent,
+            read: reads.ActivityRead,
+            job: core.LaneRead,
+
+            pub fn init(e: *Entry, request: @FieldType(Entry, "request"), view: reads.ActivityRead.EntryView) void {
+                e.request = request;
+                e.read = .{ .input = .{ .entry = .{ .request = &e.request, .view = view } } };
+                e.job = .{ .query = .{ .activity = &e.read } };
+            }
+        };
         pub const Workspace = struct { scratch: reads.ActivityQuery.Scratch, items: reads.ActivityItemReads };
         pub const Search = struct {
             request: @import("../activity_read.zig").ActivitySearch,
@@ -982,10 +994,10 @@ pub const Unit = struct {
                     job.t = .{ .io = u.lane.host.io, .request = input.request, .page = input.page, .previews = input.previews, .scratch = &input.workspace.scratch, .item_reads = &input.workspace.items };
                     u.running(job.run.beginUnit(u.lane, &job.t, .{}));
                 },
-                .search => |search| {
-                    try search.request.validate();
-                    assert(u.lane.host.bindToRef(search.request.session.slice()) == u.lane);
-                    u.startRead(.transcript_search, &search.job);
+                inline .entry, .search => |input, tag| {
+                    if (tag == .search) try input.request.validate();
+                    assert(u.lane.host.bindToRef(input.request.session.slice()) == u.lane);
+                    u.startRead(.transcript_read, &input.job);
                 },
             },
             .catalog => |input| {
@@ -1190,7 +1202,7 @@ pub const Unit = struct {
                 defer job.t.deinit();
                 break :answer .{ .transcript = job.run.answer };
             },
-            .transcript_search => |*query| answer: {
+            .transcript_read => |*query| answer: {
                 defer query.t.job.query.activity.deinit();
                 break :answer .{ .transcript = query.run.provenAnswer(u.lost()) };
             },
@@ -1721,7 +1733,7 @@ pub const Unit = struct {
             .mail => |hop| if (hop.writes()) .save else if (hop.continueLoan()) .continue_mail else .finish_mail,
             .page, .query, .standing, .prepare, .pick_core, .catalog_source, .catalog, .skill_context, .transcript, .parts, .action_read, .mcp_input, .hosted_check, .mcp_tasks => .done,
             .activity_page => .finish_page,
-            inline .read, .transcript_search => |*q, tag| if (q.t.continues(q.run.answer)) .continue_read else if (tag == .read) .finish_read else .done,
+            inline .read, .transcript_read => |*q, tag| if (q.t.continues(q.run.answer)) .continue_read else if (tag == .read) .finish_read else .done,
             else => .save,
         };
     }
@@ -1808,7 +1820,7 @@ pub const Unit = struct {
                     .continue_read => {
                         u.enterPhase(.idle);
                         switch (u.work) {
-                            inline .read, .transcript_search => |*q, tag| u.startRead(tag, q.t.job),
+                            inline .read, .transcript_read => |*q, tag| u.startRead(tag, q.t.job),
                             else => unreachable,
                         }
                         return false;
@@ -1951,7 +1963,7 @@ pub const Unit = struct {
             },
             .preflight => |*pre| u.startLoan(pre.caller, false),
             .activity_page => |*q| u.startLoan(&q.job.loan, false),
-            inline .read, .transcript_search => |*q, tag| {
+            inline .read, .transcript_read => |*q, tag| {
                 q.t.job.restart();
                 u.startRead(tag, q.t.job);
             },
