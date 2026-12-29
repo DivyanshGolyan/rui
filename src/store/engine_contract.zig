@@ -4277,6 +4277,30 @@ test "the logical digest distinguishes Stores that differ only in saved Session 
     }.run);
 }
 
+test "the logical digest compares saved tool owners and member order across JSON renderings" {
+    try store_testing.forEachEngine(struct {
+        fn withDetail(storage: *Store, detail: []const u8) ![32]u8 {
+            try store_testing.exec(storage, "UPDATE tool_set SET detail=?1", .{detail});
+            return store_testing.logicalDigest(storage);
+        }
+
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const saved = try withDetail(&storage, "{\"rui\":[\"bash\",\"timer\"],\"provider\":[]}");
+            const rendered = try withDetail(&storage, "{ \"provider\": [], \"rui\": [\"bash\", \"timer\"] }");
+            try std.testing.expectEqual(saved, rendered);
+            const moved = try withDetail(&storage, "{\"rui\":[\"bash\"],\"provider\":[\"timer\"]}");
+            try std.testing.expect(!std.mem.eql(u8, &saved, &moved));
+            const reversed = try withDetail(&storage, "{\"rui\":[\"timer\",\"bash\"],\"provider\":[]}");
+            try std.testing.expect(!std.mem.eql(u8, &saved, &reversed));
+        }
+    }.run);
+}
+
 test "SH-110 each Store entry point takes its round budget on its common path on every engine" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {

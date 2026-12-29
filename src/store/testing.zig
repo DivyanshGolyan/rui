@@ -1247,9 +1247,9 @@ fn planRows(storage: *Store, arena: std.mem.Allocator, definition: *const catalo
     const rows = try arena.alloc([]const u8, table.rows.len);
     for (rows, table.rows) |*encoded, row| {
         var bytes: std.ArrayList(u8) = .empty;
-        for (definition.columns) |column| {
+        for (definition.columns) |*column| {
             if (!column.engines.on(dialect) or column.stamp or column.role == .clock or column.role == .commit_sequence) continue;
-            const field = row[columnIndex(table.names, column.name)];
+            const field = try comparisonField(arena, column, table.names, row);
             if (field) |value| {
                 try appendLength(arena, &bytes, value.len);
                 try bytes.appendSlice(arena, value);
@@ -1625,6 +1625,32 @@ fn columnIndex(names: []const []const u8, name: []const u8) usize {
     @panic("logicalDigest: a table lost a column the digest names");
 }
 
+fn comparisonField(arena: std.mem.Allocator, column: *const catalog.Column, names: []const []const u8, row: []const ?[]const u8) !?[]const u8 {
+    const bytes = row[columnIndex(names, column.name)] orelse return null;
+    if (column.role != .engine_rendered_json) return bytes;
+    var value = try std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{});
+    sortJsonKeys(&value);
+    return try std.json.Stringify.valueAlloc(arena, value, .{});
+}
+
+fn sortJsonKeys(value: *std.json.Value) void {
+    switch (value.*) {
+        .object => |*object| {
+            const ByKey = struct {
+                keys: []const []const u8,
+
+                pub fn lessThan(self: @This(), a: usize, b: usize) bool {
+                    return std.mem.lessThan(u8, self.keys[a], self.keys[b]);
+                }
+            };
+            object.sort(ByKey{ .keys = object.keys() });
+            for (object.values()) |*child| sortJsonKeys(child);
+        },
+        .array => |array| for (array.items) |*child| sortJsonKeys(child),
+        else => {},
+    }
+}
+
 fn canonicalText(arena: std.mem.Allocator, ordinals: *const Ordinals, bytes: []const u8) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     var i: usize = 0;
@@ -1643,30 +1669,27 @@ fn canonicalText(arena: std.mem.Allocator, ordinals: *const Ordinals, bytes: []c
 fn logicalRow(arena: std.mem.Allocator, ordinals: *const Ordinals, content_digests: *const Digests, store_id: *const [32]u8, table: *const catalog.Table, names: []const []const u8, row: []const ?[]const u8) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     const is_content = std.mem.eql(u8, table.name, "content");
-    for (table.columns) |column| {
+    for (table.columns) |*column| {
         if (column.engines != .all or column.stamp) continue;
-        const mask = switch (column.role) {
-            .value => false,
+        const field = try comparisonField(arena, column, names, row);
+        const value: ?[]const u8 = switch (column.role) {
             .sqlite_search => continue,
-            .clock, .store_instance, .commit_sequence, .random_handle, .session_digest, .engine_rendered_json => true,
+            .clock, .store_instance, .commit_sequence, .random_handle, .session_digest => if (field == null) null else "masked",
+            .engine_rendered_json => field,
+            .value => if (is_content and std.mem.eql(u8, column.name, "digest"))
+                try canonicalDigest(arena, content_digests, field)
+            else if (field) |bytes| blk: {
+                if (std.mem.eql(u8, column.name, "field_metadata")) {
+                    const copy = try arena.dupe(u8, bytes);
+                    var at: usize = 0;
+                    while (at + 40 <= copy.len) : (at += 40) {
+                        if (content_digests.get(copy[at + 8 ..][0..32].*)) |canonical| @memcpy(copy[at + 8 ..][0..32], &canonical);
+                    }
+                    break :blk copy;
+                }
+                break :blk try canonicalText(arena, ordinals, try std.mem.replaceOwned(u8, arena, bytes, store_id, "store"));
+            } else null,
         };
-        const name = column.name;
-        const field = row[columnIndex(names, name)];
-        var value: ?[]const u8 = field;
-        if (is_content and std.mem.eql(u8, name, "digest")) {
-            value = try canonicalDigest(arena, content_digests, field);
-        } else if (std.mem.eql(u8, name, "field_metadata") and field != null) {
-            const copy = try arena.dupe(u8, field.?);
-            var at: usize = 0;
-            while (at + 40 <= copy.len) : (at += 40) {
-                if (content_digests.get(copy[at + 8 ..][0..32].*)) |canonical| @memcpy(copy[at + 8 ..][0..32], &canonical);
-            }
-            value = copy;
-        } else if (mask) {
-            value = if (field == null) null else "masked";
-        } else if (field) |bytes| {
-            value = try canonicalText(arena, ordinals, try std.mem.replaceOwned(u8, arena, bytes, store_id, "store"));
-        }
         if (value) |bytes| {
             try out.append(arena, 1);
             try appendLength(arena, &out, bytes.len);
