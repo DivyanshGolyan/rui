@@ -1002,7 +1002,8 @@ fn theRequestAfterAnImportedHeadStartsAtItsSummary(case: *store_testing.Case) !v
         while (try forking.forkPage(&storage, std.testing.io, &fork, window, .{}) == .more) {}
         try std.testing.expectEqual(.sealed, try forking.sealFork(&storage, &fork, .{}));
         try store_testing.expectChecks(&storage);
-        try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage,
+        try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(
+            &storage,
             "SELECT count(*) FROM turn t JOIN model_call o ON o.turn_id=t.turn_id AND o.purpose=1 " ++
                 "JOIN admission a ON a.admission_id=t.first_admission_id AND a.session_ref=t.session_ref " ++
                 "WHERE t.session_ref=?1 AND a.turn_id<>t.turn_id",
