@@ -62,7 +62,7 @@ pub const Source = union(enum) {
     command: *const command_input.ActionStopCommand,
 };
 
-const stopped_text = @import("../../tool_record.zig").Runner.bash.beforeAdmissionStopText();
+const stopped_text = @import("../../attempt_settlement.zig").direct_stop_text;
 const stopped_content: content.Import = blk: {
     @setEvalBranchQuota(1_000_000);
     break :blk .ofBytes(stopped_text, false);
