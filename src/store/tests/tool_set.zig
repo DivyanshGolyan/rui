@@ -3146,6 +3146,71 @@ test "Home cut-off skips a damaged Session and recovers closed Line claims once 
     try store_testing.forEachEngineWith(.{Cutoff.timer}, Cutoff.run);
 }
 
+test "client cut-off yields to a second Session between pages without growing request memory" {
+    try store_testing.forEachEngine(struct {
+        fn open(_: *const anyopaque, line: u64) bool {
+            return line == 1;
+        }
+
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            var buffers: [2][128]u8 = undefined;
+            const root = try createRoot(&storage, "open-page", two_app_tools, &buffers[0]);
+            const operation = try admitMessage(&storage, &tmp, "open-page-message", root);
+            const width = @import("../domain/action.zig").RecoveryPage.width;
+            var ids: [width][16]u8 = undefined;
+            var calls: [width]TestingCall = undefined;
+            for (&calls, &ids, 0..) |*call, *buffer, index| {
+                const id = try std.fmt.bufPrint(buffer, "call-{d}", .{index});
+                call.* = .{ .item_id = id, .name = "ask", .encoded_call_id = id, .decoded_call_id = id, .encoded_arguments = "{}", .decoded_arguments = "{}" };
+            }
+            try settleCallsForTesting(&storage, &tmp, operation, "open-page-calls", &calls);
+            const last = try appCall(&storage, &tmp, "closed-page", "bypass", two_app_tools, &buffers[1]);
+            const live = storage.appClaimant(1);
+            for (1..width + 1) |ordinal| {
+                const handle = live.handle(ordinal);
+                const claim = (try storage.claimAppCall(root, &.{askDigest()}, &handle, 0, .{})).?;
+                try std.testing.expect(claim.binding.action_id < last.action_id);
+            }
+            const closed = storage.appClaimant(2).handle(1);
+            try std.testing.expectEqual(last.action_id, (try storage.claimAppCall(last.root, &.{askDigest()}, &closed, 0, .{})).?.binding.action_id);
+            {
+                var wake = try @import("../../DispatchWake.zig").init();
+                defer wake.deinit();
+                var unit: Cutoff.Unit = .{ .lane = &storage.lanes()[0] };
+                unit.attach(wake.sender());
+                var scan: Cutoff.Request = .{ .store = &storage, .fixture = true, .memory = .init(std.testing.allocator), .wake = .{ .context = &wake, .notify = Cutoff.notify } };
+                defer scan.deinit();
+                var read: Cutoff.Request = .{ .store = &storage, .fixture = true, .memory = .init(std.testing.allocator), .wake = scan.wake };
+                defer read.deinit();
+                defer {
+                    unit.stop();
+                    unit.detach();
+                }
+                try scan.submit(.{ .cut_off = .{ .context = &storage, .contains = open } });
+                const held = scan.memory.queryCapacity();
+                try read.submit(.{ .held = &closed });
+                try std.testing.expect(unit.receive(true));
+                unit.settleForTesting();
+                try std.testing.expect(try scan.collect() == .redirected);
+                try std.testing.expect(unit.receive(true));
+                unit.settleForTesting();
+                try std.testing.expect(read.state() == .returned and scan.state() == .waiting);
+                try std.testing.expectEqual(last.action_id, (try read.collect()).held_call.?.binding.action_id);
+                try std.testing.expect(unit.receive(false));
+                unit.settleForTesting();
+                try std.testing.expect((try scan.collect()).app_cutoff);
+                try std.testing.expectEqual(held, scan.memory.queryCapacity());
+            }
+            try resolutionText(&storage, last.action_id, app_call_domain.cut_off_text);
+        }
+    }.run);
+}
+
 const Cutoff = enum {
     client,
     timer,
@@ -3161,6 +3226,7 @@ const Cutoff = enum {
             for (units) |*unit| {
                 if (!unit.receive(false)) continue;
                 unit.settleForTesting();
+                try std.testing.expect(unit.completion() == .client);
                 break;
             } else return error.TestUnexpectedResult;
             const result = try request.collect();

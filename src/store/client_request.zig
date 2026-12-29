@@ -30,7 +30,7 @@ const Job = union(enum) {
 
     action_publish: *core.Mutation(values.Publish),
     app_claim: *core.Mutation(calls.ClaimNext),
-    app_cutoff: *core.Mutation(action.RecoverUncertain),
+    app_cutoff: *core.LaneCutoff,
     app_settle: *core.Mutation(action.SettleAttempt),
     start,
     read: *core.LaneRead,
@@ -237,10 +237,7 @@ fn claim(self: *Self, input: calls.ClaimNext.Input, faults: core.Faults) !void {
 }
 
 fn cutOff(self: *Self, open: app.OpenLine) !void {
-    const page = if (self.job == .app_cutoff) self.job.app_cutoff.input.page else try self.arena().create(action.RecoveryPage);
-    page.* = .{};
-    const input: action.RecoverUncertain.Input = .{ .page = page, .active = .empty(), .scope = .{ .closed = .{ .instance = app.Claimant.instanceRange(self.store.instance), .open = open } } };
-    _ = try self.submitAction(.app_cutoff, input, "", .{});
+    _ = try self.submitAction(.app_cutoff, core.LaneCutoff.Input{ .open = open }, "", .{});
 }
 
 fn heldCall(self: *Self, handle: *const [app.handle_bytes]u8) !void {

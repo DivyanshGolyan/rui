@@ -2672,9 +2672,7 @@ pub const Store = struct {
         var job = input;
         job.page = &page;
         while (true) {
-            const result = try lane.finishRecoveryPage(T, &page, transition.apply(lane, T, job, .{})) orelse continue;
-            if (result == .done or !lane.host.leavesOut(&result.routed)) return result;
-            page.passChosen();
+            if (try lane.finishRecoveryPage(T, &page, transition.apply(lane, T, job, .{}), .direct)) |result| return result;
         }
     }
 
@@ -3354,6 +3352,15 @@ fn mergeReloaded(current: std.EnumArray(Identity, u64), read: std.EnumArray(Iden
 
 pub const LaneMessage = Mutation(command_domain.SubmitMessage);
 
+pub const LaneCutoff = struct {
+    pub const Input = struct { open: app_call_domain.OpenLine, after: u64 = 0 };
+
+    loan: LaneLoan = .{ .kind = action_domain.RecoverUncertain.client_operation },
+    input: Input,
+    faults: Faults,
+    reply: ?transition.Routed(bool) = undefined,
+};
+
 pub const LaneRead = struct {
     pub const SavedContent = @import("domain/saved_content.zig");
     pub fn deinit(job: *LaneRead) void {
@@ -3625,7 +3632,7 @@ pub fn Mutation(comptime T: type) type {
         } },
         input: T.Input,
         faults: Faults,
-        reply: if (T == action_domain.RecoverUncertain) ?T.Result else T.Result = undefined,
+        reply: T.Result = undefined,
 
         fn commandKey(client: *const LaneLoan) []const u8 {
             const job: *const @This() = @fieldParentPtr("loan", client);
@@ -4677,7 +4684,7 @@ pub const Lane = struct {
         return lane.ready.leftOut().contains(session);
     }
 
-    pub fn finishRecoveryPage(lane: *Lane, comptime T: type, page: *action_domain.RecoveryPage, proven: anyerror!T.Result) !?T.Result {
+    pub fn finishRecoveryPage(lane: *Lane, comptime T: type, page: *action_domain.RecoveryPage, proven: anyerror!T.Result, access: enum { direct, scheduled }) !?T.Result {
         const result = proven catch |err| damaged: {
             if (err != error.SessionDamaged) return err;
             const chosen = page.chosen orelse return err;
@@ -4687,7 +4694,13 @@ pub const Lane = struct {
             return null;
         };
         switch (result) {
-            .routed => page.after = page.chosen.?.id - 1,
+            .routed => |session| {
+                if (access == .direct and lane.host.leavesOut(&session)) {
+                    page.passChosen();
+                    return null;
+                }
+                page.after = page.chosen.?.id - 1;
+            },
             .done => |changed| if (!changed and page.advance()) return null,
         }
         return result;
