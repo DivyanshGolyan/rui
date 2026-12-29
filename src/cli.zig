@@ -152,10 +152,18 @@ fn run(init: std.process.Init) !void {
                 var line: [16]u8 = undefined;
                 return std.Io.File.stdout().writeStreamingAll(init.io, try std.fmt.bufPrint(&line, "{s}\n", .{@tagName(observed.state)}));
             },
-            .facts => {
+            .facts => |fields| {
                 const schema = @import("store.zig");
-                var output: [128]u8 = undefined;
-                return std.Io.File.stdout().writeStreamingAll(init.io, try std.fmt.bufPrint(&output, "{{\"schema_version\":{d},\"minimum_schema_version\":{d}}}\n", .{ schema.schema_version, schema.minimum_schema_version }));
+                var output: [160]u8 = undefined;
+                var writer = std.Io.Writer.fixed(&output);
+                try writer.print("{{\"schema_version\":{d},\"minimum_schema_version\":{d}", .{ schema.schema_version, schema.minimum_schema_version });
+                if (fields) |header| {
+                    if (schema.sqliteHeaderOpening(header.application_id, header.user_version)) |opening| {
+                        try writer.print(",\"saved_version\":{d},\"opening\":\"{s}\"", .{ header.user_version, @tagName(opening) });
+                    }
+                }
+                try writer.writeAll("}\n");
+                return std.Io.File.stdout().writeStreamingAll(init.io, writer.buffered());
             },
         },
         .new_session => |tail| return @call(.never_inline, newSession, .{ init, tail }) catch |err| return if (caller_exit.reportedByOwner(err)) reportedFailure(err) else err,

@@ -20,11 +20,13 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/ci"))
 import fake_rui
 import release
+from release_numbers import format_source, migration_steps
 
 TEMPLATE = (ROOT / "release/install.sh").read_text()
 PUBLISH = (ROOT / "release/publish.sh").read_text()
 POLICY = release.download_policy((ROOT / "src/download_policy.zig").read_text())
 PLATFORM = os_semantics.native_release_target()
+MINIMUM_FORMAT = min(migration_steps(format_source(ROOT)))
 
 
 KEPT = "Saved work and sign-in were kept."
@@ -38,9 +40,9 @@ UNKNOWN_COMPATIBILITY = ("Could not establish compatibility for the defaults-sel
                          "installing did not migrate or reset saved work. MySQL schema changes remain operator-owned.")
 
 
-def unopenable(saved, supported=40, minimum=None):
+def unopenable(saved):
     return (f"Your defaults-selected Store uses format {saved}; this build supports SQLite formats "
-            f"{minimum or supported} through {supported}. Installing did not change the Store. "
+            f"{MINIMUM_FORMAT} through {host_process.STORE_SCHEMA}. Installing did not change the Store. "
             "Use a compatible build or follow the Store recovery guidance.")
 
 
@@ -283,7 +285,7 @@ shutil.copyfile(source, args[args.index("-o") + 1])
             path.write_text("keep")
         self.report(self.install("0.35.0"))
         previous = (self.bin / "rui").resolve()
-        fake_rui.saved_work(self.home, 35)
+        fake_rui.saved_work(self.home, host_process.STORE_SCHEMA)
         second = self.install("0.35.1")
         self.assertEqual(self.report(second), [f"Updated Rui from 0.35.0 to 0.35.1. {KEPT}"])
         self.assertEqual(subprocess.check_output([self.bin / "rui"], text=True), "0.35.1\n")
@@ -337,14 +339,14 @@ shutil.copyfile(source, args[args.index("-o") + 1])
             "Rui 0.40.0 is already selected. No installation changed.", unopenable(37)])
         self.start_over()
         self.report(self.install("0.37.5"))
-        fake_rui.saved_work(self.home, 40)
+        fake_rui.saved_work(self.home, host_process.STORE_SCHEMA)
         self.assertEqual(self.report(self.install("0.40.0")), [f"Updated Rui from 0.37.5 to 0.40.0. {KEPT}"])
 
     def test_committed_wal_makes_the_old_header_inconclusive(self):
         fake_rui.saved_work(self.home, 37)
-        database = fake_rui.saved_work(self.home, 40, unwritten=True)
+        database = fake_rui.saved_work(self.home, host_process.STORE_SCHEMA, unwritten=True)
         self.addCleanup(database.close)
-        self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (40,))
+        self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (host_process.STORE_SCHEMA,))
         store = self.home / ".local/share/rui/store"
         wal = store / "rui.sqlite3-wal"
         self.assertGreater(wal.stat().st_size, 0)
@@ -384,12 +386,28 @@ shutil.copyfile(source, args[args.index("-o") + 1])
             NEXT])
 
     def test_supported_startup_migration_is_not_a_reset(self):
-        fake_rui.saved_work(self.home, 39)
-        result = self.install("0.40.0", TEST_MINIMUM_SCHEMA="38")
-        self.assertEqual(self.report(result)[1],
-                         "Your defaults-selected SQLite Store uses format 39. Host startup can back it up and migrate it "
-                         "to format 40; installing alone does not migrate it. MySQL schema changes remain operator-owned.")
-        self.assertNotIn("fresh", result.stdout)
+        for saved in (MINIMUM_FORMAT, host_process.STORE_SCHEMA - 1):
+            with self.subTest(saved=saved):
+                fake_rui.saved_work(self.home, saved)
+                result = self.install("0.40.0")
+                self.assertEqual(self.report(result)[1],
+                                 f"Your defaults-selected SQLite Store uses format {saved}. Host startup can back it up and migrate it "
+                                 f"to format {host_process.STORE_SCHEMA}; installing alone does not migrate it. MySQL schema changes remain operator-owned.")
+                self.assertNotIn("fresh", result.stdout)
+
+    def test_format_advice_requires_a_versioned_rui_header(self):
+        current = host_process.STORE_SCHEMA
+        database = self.home / ".local/share/rui/store/rui.sqlite3"
+        for identity, saved in ((0, current - 1), (98, current - 1), (98, current), (98, current + 1),
+                                (fake_rui.APPLICATION_ID, 0), (fake_rui.APPLICATION_ID, -1), (0, 0)):
+            with self.subTest(identity=identity, saved=saved):
+                fake_rui.saved_work(self.home, saved, application_id=identity)
+                before = database.read_bytes()
+                self.assertEqual(self.report(self.install("0.40.0"))[1:2], [UNKNOWN_COMPATIBILITY])
+                self.assertEqual(database.read_bytes(), before)
+        fake_rui.saved_work(self.home, current - 1)
+        database.write_bytes(database.read_bytes()[:64])
+        self.assertEqual(self.report(self.install("0.40.0"))[1:2], [UNKNOWN_COMPATIBILITY])
 
     def test_historical_target_without_range_facts_is_unknown(self):
         fake_rui.saved_work(self.home, 39)
@@ -399,8 +417,9 @@ shutil.copyfile(source, args[args.index("-o") + 1])
 
     def test_incomplete_or_inverted_target_range_is_unknown(self):
         fake_rui.saved_work(self.home, 39)
-        for facts in ('{"minimum_schema_version":38}', '{"schema_version":40}',
-                      '{"schema_version":40,"minimum_schema_version":41}'):
+        for facts in ('{"minimum_schema_version":38,"schema_version":40}',
+                      '{"minimum_schema_version":38}', '{"schema_version":40}',
+                      '{"schema_version":40,"minimum_schema_version":41,"saved_version":39,"opening":"migrate"}'):
             with self.subTest(facts=facts):
                 result = self.install("0.40.0", TEST_FACTS=facts)
                 self.assertIn(UNKNOWN_COMPATIBILITY, self.report(result))
@@ -754,10 +773,9 @@ pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_bytes(b"fixture archive")
         self.assertEqual((self.repo / "build.zig.zon").read_text(), self.manifest)
 
     def test_source_install_reports_the_built_binary_store_format(self):
-        supported = 41
+        supported = host_process.STORE_SCHEMA
         fake_rui.saved_work(self.home, supported - 1)
-        script = installer_command("rui unreleased (0000000)", str(supported), "GENERATION")
-        result = self.install(TEST_RUI_SCRIPT=script, TEST_MINIMUM_SCHEMA=str(supported - 1))
+        result = self.install()
         self.assertEqual(self.report(result)[1:2], [
             f"Your defaults-selected SQLite Store uses format {supported - 1}. Host startup can back it up and migrate it "
             f"to format {supported}; installing alone does not migrate it. MySQL schema changes remain operator-owned."])
