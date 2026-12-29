@@ -458,7 +458,7 @@ const named_admissions = rsql.Read(.{
         " WHERE e.session_ref=?1 AND e.session_position>=?2 AND e.session_position<?3) " ++
         "SELECT m.admission_id,held.command_seq IS NULL AS needs_command,@same(m.source_kind,4) AS has_value FROM named CROSS JOIN admission m ON m.admission_id=named.admission_id " ++
         "CROSS JOIN command c ON c.command_key=m.command_key LEFT JOIN command held ON held.command_key=@concat(?6,c.command_seq) " ++
-        "LEFT JOIN admission copied ON copied.command_key=held.command_key WHERE m.session_ref=?1 AND copied.admission_id IS NULL ORDER BY m.admission_id",
+        "LEFT JOIN admission copied ON copied.command_key=held.command_key WHERE m.session_ref=?1 AND copied.admission_id IS NULL",
     .Args = struct { source: []const u8, start: u64, end: u64, calls_start: u64, calls_end: u64, prefix: []const u8 },
     .Row = struct { admission_id: u64, needs_command: bool, has_value: bool },
     .cardinality = .{ .at_most = window_positions + 1 },
@@ -472,8 +472,7 @@ const AdmissionRows = rsql.RowListOf(struct {
     closing: u64,
     prefix: Bounded(prefix_bytes),
     command_base: u64,
-    renewed_id: u64,
-    handle: Bounded(2 * handle_random_bytes),
+    admission_base: u64,
 }, window_positions + 1);
 
 const held_command = " LEFT JOIN command held ON held.command_key=" ++ forkedKey("c");
@@ -637,7 +636,7 @@ const copy_pages = rsql.Write(.{
 const copy_admission_commands = copyRows(AdmissionRows, copying("command", "c", commandValues("command_base", "ft.turn_id", "NULL", "fc.operation_id", "fx.action_id"), admission_commands_from));
 
 const copy_admissions = copyRows(AdmissionRows, copying("admission", "m", .{
-    .admission_id = "batch.renewed_id",
+    .admission_id = newId("admission_base", "m.admission_id"),
     .command_key = forkedKey("k"),
     .turn_id = "CASE WHEN m.source_kind IS NULL THEN ft.turn_id END",
     .retry_turn_id = "rt.turn_id",
@@ -716,9 +715,15 @@ const copy_held_values = rsql.Write(.{
     .expect = .{ .counted = .{ .otherwise = error.CorruptStore } },
 });
 
-const copy_admitted_values = copyRows(AdmissionRows, value_columns ++
-    "SELECT f.action_id,v.ordinal," ++ handleSql("batch.handle") ++ ",v.publication_key,v.content_id,batch.renewed_id,v.published_at FROM @rows(?1) batch " ++
-    "CROSS JOIN action_value v ON v.admission_id=batch.admission_id CROSS JOIN action_operation a ON a.action_id=v.action_id" ++ valueAction("batch.session"));
+const copy_admitted_values = rsql.Write(.{
+    .sql = value_columns ++ "SELECT @ordered f.action_id,v.ordinal," ++ handleSql("?5") ++ ",v.publication_key,v.content_id,fa.admission_id,v.published_at " ++
+        "FROM admission fa @mysql_primary(admission_id) CROSS JOIN admission m @index(admission_activity) " ++
+        "ON m.session_ref=?1 AND m.source_kind=fa.source_kind AND m.admission_position=fa.admission_position " ++
+        "CROSS JOIN action_value v ON v.admission_id=m.admission_id CROSS JOIN action_operation a ON a.action_id=v.action_id" ++ valueAction("?2") ++
+        " WHERE fa.session_ref=?2 AND fa.admission_id>=?3 AND fa.admission_id<?4 AND fa.source_kind=4",
+    .Args = struct { source: []const u8, fork: []const u8, start: u64, end: u64, handle: []const u8 },
+    .expect = .{ .counted = .{ .otherwise = error.CorruptStore } },
+});
 
 pub const lost_result = "{\"error\":\"" ++ action_receipt.continued ++ "\"}";
 
@@ -948,19 +953,24 @@ pub const Page = struct {
         }, n.pages);
         scratch.admissions = .{};
         if (named.len != 0) {
-            for (named, 0..) |row, index| scratch.admissions.add(.{
+            for (named) |row| scratch.admissions.add(.{
                 .session = t.row.session,
                 .admission_id = row.admission_id,
                 .cut = t.row.cut,
                 .closing = t.row.closing,
                 .prefix = t.row.prefix,
                 .command_base = command_base,
-                .renewed_id = admission_base + index,
-                .handle = if (row.has_value) try .from(&scratch.handle) else .{},
+                .admission_base = admission_base,
             });
             r.writeCount(copy_admission_commands, scratch.admissions.args(), commands);
             r.writeCount(copy_admissions, scratch.admissions.args(), named.len);
-            if (values != 0) r.writeCount(copy_admitted_values, scratch.admissions.args(), values);
+            if (values != 0) r.writeCount(copy_admitted_values, .{
+                .source = scratch.origin.source.slice(),
+                .fork = &t.found.?.session.ref,
+                .start = admission_base,
+                .end = admission_base + named.len,
+                .handle = &scratch.handle,
+            }, values);
         }
         r.writeCount(copy_stops, rows, n.stops);
         r.write(renew_stop_selection, rows);
