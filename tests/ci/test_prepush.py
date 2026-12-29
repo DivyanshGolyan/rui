@@ -424,15 +424,7 @@ class PrepushTest(unittest.TestCase):
         temporary = ("test_harness_contracts.py", "TemporaryDirectoryTest")
         live = ("test_prepush.py",
                 "PrepushTest.test_full_runs_a_live_need_only_through_its_own_root_and_skips_every_other")
-        graph = {("test_selection.py", f"SelectionTest.{name}") for name in (
-            "test_bash_lifecycle_values_keep_portable_checks",
-            "test_every_functional_core_selects_the_boundary_check",
-            "test_native_conformance_dependencies_keep_live_mysql",
-            "test_registered_cores_reach_only_unit_roots_unless_a_fixture_names_them",
-            "test_store_code_imports_no_protocol",
-            "test_store_tests_reach_no_client_reply_decoder",
-            "test_store_tests_reach_no_store_caller",
-            "test_unit_roots_follow_store_imports")}
+        graph = ("test_selection.py", "GraphSelectionTest")
         duplicates = ("test_selection.py", "SelectionTest.test_ci_test_methods_cannot_silently_replace_another_check")
         imported = ("test_selection.py",
                     "SelectionTest.test_each_policy_self_check_is_selected_by_every_module_it_imports")
@@ -441,16 +433,16 @@ class PrepushTest(unittest.TestCase):
         imports = ("test_harness_contracts.py", "FixtureImportTest.test_no_fixture_module_imports_another")
         entry = ("test_harness_contracts.py",
                  "FixtureEntryTest.test_every_fixture_entry_refuses_root_before_it_starts")
-        every = {locality, temporary, live, stdin, imports, entry, *graph, *policy}
-        sources = {locality, temporary, live, *graph}
+        every = {locality, temporary, live, stdin, imports, entry, graph, *policy}
+        sources = {locality, temporary, live, graph}
         fixtures = {stdin, imports, entry}
         cases = {
             "src/server.zig": sources,
             "src/server_execution.zig": sources,
             "src/store/wire/mysql_connection.zig": sources,
-            "tests/ci/select_tests.py": {live, *graph, *policy},
-            "tests/ci/build_files.py": {live, *graph, *policy},
-            "build/unit.zig": {live, imports, *graph},
+            "tests/ci/select_tests.py": {live, graph, *policy},
+            "tests/ci/build_files.py": {live, graph, *policy},
+            "build/unit.zig": {live, imports, graph},
             "tests/ci/pr_shape.py": policy,
             "tests/integration/new_integration.py": {*fixtures, imported},
             "tests/integration/new_integration.sh": fixtures,
@@ -525,15 +517,14 @@ class PrepushTest(unittest.TestCase):
         self.assertNotIn("zig fmt", commands)
 
     def test_explicit_policy_routes_name_existing_test_modules_and_filters(self):
-        for _, tests in prepush.SOURCE_POLICY:
-            for module, pattern in tests:
-                with self.subTest(module=module, pattern=pattern):
-                    tree = ast.parse((ROOT / "tests/ci" / module).read_text())
+        for rule in select_tests.POLICY:
+            for unit in (*rule.ci, *rule.local):
+                module, _, pattern = unit.partition(".")
+                with self.subTest(unit=unit):
+                    tree = ast.parse((ROOT / "tests/ci" / f"{module}.py").read_text())
                     methods = [f"{node.name}.{child.name}" for node in tree.body if isinstance(node, ast.ClassDef)
                                for child in node.body if isinstance(child, ast.FunctionDef) and child.name.startswith("test_")]
-                    self.assertTrue(methods)
-                    if pattern != "*":
-                        self.assertTrue(any(pattern in method for method in methods))
+                    self.assertTrue(any(pattern in method for method in methods))
 
     def test_the_unfiltered_unit_compile_is_ci_unit_producer_command(self):
         import build_artifact
