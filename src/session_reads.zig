@@ -1862,10 +1862,13 @@ test "SUI-164 one observation read settles an accepted Message on the Store that
     const input = "\",\"input\":{\"type\":\"text\",\"bytes\":\"11\",\"sha256\":\"" ++ @as([64]u8, @splat('a')) ++ "\"},\"queue\":{\"admission\":\"23\",\"admitted_at\":\"1762329000\"}";
     const binding = ",\"binding\":{\"turn\":\"37\",\"operation\":\"41\",\"attempt\":\"0\"}";
     const work = ",\"work\":{\"state\":{\"kind\":\"working\",\"since\":\"1762329010\"},\"first_action\":null,\"actions\":{\"stop\":false,\"interrupt\":null,\"decide\":null}}";
+    const approval = ",\"work\":{\"state\":{\"kind\":\"approval\",\"since\":\"1762329010\"},\"first_action\":\"57\",\"actions\":{\"stop\":false,\"interrupt\":null,\"decide\":null}}";
     const Case = struct { body: ?[]const u8, store: enum { took, other }, verdict: ?Submission.Verdict, asked: bool = true };
     const cases = [_]Case{
         .{ .body = head ++ accepted ++ "processing" ++ input ++ binding ++ work ++ "}}", .store = .took, .verdict = .taken },
         .{ .body = head ++ accepted ++ "queued" ++ input ++ work ++ "}}", .store = .took, .verdict = .queued },
+        .{ .body = head ++ accepted ++ "waiting_for_permission" ++ input ++ binding ++ approval ++ "}}", .store = .took, .verdict = .taken },
+        .{ .body = head ++ accepted ++ "waiting_for_permission" ++ input ++ approval ++ "}}", .store = .took, .verdict = .queued },
         .{ .body = head ++ accepted ++ "cancelled" ++ input ++ ",\"result\":{\"status\":\"cancelled\",\"code\":\"cancelled\"}}}", .store = .took, .verdict = .stopped },
         .{ .body = head ++ "{\"status\":\"absent\"}}", .store = .took, .verdict = .unverified },
         .{ .body = head ++ "{\"status\":\"accepted\",\"kind\":\"message\",\"target\":\"a1b2c3\",\"state\":\"processing" ++ input ++ binding ++ work ++ "}}", .store = .took, .verdict = .unverified },

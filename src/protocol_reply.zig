@@ -1888,6 +1888,14 @@ pub const CommandObservation = struct {
         return null;
     }
 
+    pub fn messageAdmissionState(self: *const CommandObservation) ?@FieldType(protocol.ActivityItem.Message, "state") {
+        if (self.status != .accepted or self.kind != .message) return null;
+        const state = self.state orelse return null;
+        if (state == .rejected) return null;
+        if (self.binding != null) return .applied;
+        return if (state == .cancelled) .excluded else .queued;
+    }
+
     pub fn forMessage(self: CommandObservation, address: *const MessageAddress) !CommandObservation {
         if (!self.key.eql(address.key.slice())) return error.RequestBindingMismatch;
         if (self.status == .absent) return error.RequestNotAdmitted;
