@@ -6436,15 +6436,7 @@ const HeldFrontend = struct {
 
     fn deliver(held: *HeldFrontend, ctx: *vxfw.EventContext, event: vxfw.Event) !void {
         testEnsureQueue(&held.self);
-        ctx.consume_event = false;
-        if (event == .tick) return held.root.widget().handleEvent(ctx, event);
-        ctx.phase = .capturing;
-        try held.root.widget().captureEvent(ctx, event);
-        if (ctx.consume_event) return;
-        try held.self.widget().captureEvent(ctx, event);
-        if (ctx.consume_event) return;
-        ctx.phase = .at_target;
-        try held.self.widget().handleEvent(ctx, event);
+        try @import("testing/app_events.zig").deliver(ctx, event, held.root.widget(), held.self.widget());
     }
 
     fn keys(held: *HeldFrontend, bytes: []const u8) !void {
