@@ -75,18 +75,14 @@ pub const Edit = struct {
     reasoning_effort: EffortEdit = .keep,
     permission_mode: union(enum) { keep, set: PermissionMode, clear } = .keep,
 
-    pub fn movesStart(self: Edit) bool {
-        return self.provider != .keep or self.model != .keep;
+    pub fn changesChatDefaults(self: Edit) bool {
+        return self.store != .keep or self.provider != .keep or self.model != .keep or self.reasoning_effort != .keep;
     }
 
     pub fn changes(self: Edit) bool {
-        return self.store != .keep or self.provider != .keep or self.model != .keep or self.notifications != null or self.reasoning_effort != .keep or self.permission_mode != .keep;
+        return self.changesChatDefaults() or self.notifications != null or self.permission_mode != .keep;
     }
 };
-
-pub fn changesChatDefaults(edit: Edit) bool {
-    return edit.store != .keep or edit.provider != .keep or edit.model != .keep or edit.reasoning_effort != .keep;
-}
 
 pub fn validate(values: *const Values) !void {
     if (values.store.len != 0 and !validAbsoluteText(values.store.slice())) return error.InvalidPreferenceStore;

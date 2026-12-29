@@ -267,6 +267,7 @@ const Answer = union(enum) {
     reply: Reply,
     menu: struct { value: model_picker.Menu },
     model_refresh: client.ModelRefreshReply,
+    defaults: preferences.Values,
     mcp: []const u8,
     saved_connections: ?SavedConnections,
     connection_detail: AppSettings.DetailRead,
@@ -2435,7 +2436,7 @@ fn runJob(self: *Self, context: client.ReadContext) !void {
         },
         .defaults => |edit| {
             const readiness: preferences.Readinesses = .initFill(.configured);
-            _ = try preferences.update(self.options.home, edit.edit, &readiness);
+            self.answer = .{ .defaults = try preferences.update(self.options.home, edit.edit, &readiness) };
         },
         .restart => self.answer = .{ .restarted = try self.ops.restart(self, requests) },
         .mcp => |command| self.answer = .{ .mcp = try @import("mcp_client.zig").request(self.init.io, self.init.gpa, self.options.store, command) },
@@ -2612,8 +2613,8 @@ fn deliver(self: *Self, outcome: anyerror!void) !?Next {
         },
         .defaults => |change| {
             const save = view.DefaultsWrite.of(outcome, self.state.hasLeft());
-            const next = if (save.saved) try self.event(.{ .defaults_saved = self.savedDefault(change.edit) }) else null;
-            std.debug.assert(next == null);
+            const published = if (save.written) answer.defaults else null;
+            if (save.saved and change.edit.changesChatDefaults()) try self.applySavedDefault(published);
             const ended = try self.event(.{ .defaults_written = save.written });
             std.debug.assert(ended == null);
             if (save.departure) |err| return err;
@@ -2622,12 +2623,12 @@ fn deliver(self: *Self, outcome: anyerror!void) !?Next {
     return null;
 }
 
-fn savedDefault(self: *const Self, edit: preferences.Edit) ?view.Default {
-    if (!edit.movesStart() or !self.options.selectors.needsPreferences() or self.options.home.len == 0) return null;
-    const defaults = preferences.load(self.options.home) catch return null;
-    const served = self.state.served();
-    const binding = new_session_selection.afterDefaultsSaved(self.options.selectors, defaults, self.state.nextBinding().provider, if (served) |*names| names.slice() else null) orelse return null;
-    return view.Default.of(binding.provider.slice(), binding.model.slice());
+fn applySavedDefault(self: *Self, published: ?preferences.Values) !void {
+    const defaults = published orelse preferences.load(self.options.home) catch return;
+    const served = if (self.connections_seen) |*seen| &seen.facts else null;
+    const binding = new_session_selection.afterDefaultsSaved(self.options.selectors, defaults, self.state.nextBinding().provider, served);
+    const next = try self.event(.{ .defaults_saved = if (binding) |chosen| view.Default.of(chosen.provider.slice(), chosen.model.slice()) else null });
+    std.debug.assert(next == null);
 }
 
 fn listModels(self: *Self, requests: client.Requests, gpa: std.mem.Allocator, model_job: ModelWork) !ModelBody {
@@ -8138,6 +8139,102 @@ test "App settings typed saves own their strings and settle through the Overview
         try std.testing.expectEqual(@as(?protocol.PermissionMode, mode), page.stored.values.permission_mode);
         try std.testing.expectEqual(@as(?AppSettings.Row, null), page.requests.saving);
         try std.testing.expectEqualStrings("gpt-5.5", overview.state.default.?.model.slice());
+    }
+}
+
+fn confirmedSettingsChat(home: []const u8, cancellation: *client.Cancellation, provider: []const u8, selectors: new_session_selection.Intent) !*Rig {
+    var readiness: preferences.Readinesses = .initFill(.configured);
+    readiness.set(ConnectionName.parse(provider).?, .configured);
+    const saved = try preferences.update(home, .{ .provider = .{ .set = provider }, .model = .{ .set = "saved" }, .reasoning_effort = .{ .set = .medium } }, &readiness);
+    const rig = try Rig.open(.{ .store = home, .workspace = "/work", .home = home, .directory = home, .provider = selectors.provider orelse provider, .model = selectors.model orelse "saved", .selectors = selectors }, fake_operations, cancellation);
+    errdefer rig.close();
+    const facts = protocol.connectionsOfRoutes(.{ .codex = .endpoint, .openai = .unserved, .chatgpt = .unserved });
+    var read = fake_operations.host(rig.overview);
+    read.observation.ready.facts.served = @import("connection_limits.zig").servedNames(facts.slice());
+    read.connections = .{ .facts = facts, .now = test_now_s };
+    _ = try rig.overview.takeHostRead(read, null);
+    try rig.overview.rememberConfirmed(.{ .revision = saved.revision(), .accepted = .{
+        .store = try .from(home),
+        .choice = .{ .connection = view.pn(.codex), .model = try .from("remembered"), .effort = .high },
+    } });
+    return rig;
+}
+
+test "Settings publishes the next New chat without changing an open draft" {
+    const Case = struct {
+        edit: preferences.Edit,
+        draft: bool = false,
+        launch: enum { defaults, model, named } = .defaults,
+        later_save: bool = false,
+        model: []const u8,
+        effort: ?model_capability.ReasoningEffort,
+    };
+    const low: preferences.Edit = .{ .reasoning_effort = .{ .set = .low } };
+    for ([_]Case{
+        .{ .edit = .{ .notifications = false }, .model = "remembered", .effort = .high },
+        .{ .edit = low, .draft = true, .model = "remembered", .effort = .high },
+        .{ .edit = low, .model = "saved", .effort = .low },
+        .{ .edit = .{ .reasoning_effort = .clear }, .model = "saved", .effort = null },
+        .{ .edit = low, .launch = .model, .model = "explicit", .effort = .low },
+        .{ .edit = low, .launch = .named, .draft = true, .model = "remembered", .effort = .high },
+        .{ .edit = low, .launch = .named, .model = "explicit", .effort = .low },
+        .{ .edit = .{ .model = .{ .set = "published" } }, .later_save = true, .model = "published", .effort = .medium },
+    }) |case| {
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        try tmp.dir.setPermissions(std.testing.io, .fromMode(0o700));
+        var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const home = path[0..try tmp.dir.realPath(std.testing.io, &path)];
+        var cancellation: client.Cancellation = .{};
+        const rig = try confirmedSettingsChat(home, &cancellation, "codex", switch (case.launch) {
+            .defaults => .{},
+            .model => .{ .model = "explicit" },
+            .named => .{ .store = home, .provider = "codex", .model = "explicit" },
+        });
+        defer rig.close();
+        const overview = rig.overview;
+        if (case.draft) _ = try rig.press("\rkeep this");
+        try overview.saveDefaults(case.edit);
+        if (case.later_save) {
+            try overview.dispatch(.all);
+            try rig.answered();
+            try pin(home, "codex", "later");
+        }
+        _ = try rig.settle();
+        try std.testing.expectEqual(AppSettings.SaveState.saved, overview.defaultsSave());
+        if (!case.draft) _ = try rig.press("\r");
+        const frontend = overview.app_session.?.frontend.?;
+        const creation = frontend.draftCreation().?;
+        try std.testing.expectEqualStrings(if (case.draft) "keep this" else "", frontend.input.composition().bytes);
+        try std.testing.expectEqualStrings("codex", creation.route.connection.slice());
+        try std.testing.expectEqualStrings(case.model, creation.route.model.slice());
+        try std.testing.expectEqual(case.effort, creation.route.effort orelse creation.preferences.reasoning_effort);
+    }
+}
+
+test "Settings publishes the next New chat without a sendable model when the saved connection is unavailable" {
+    for ([_][]const u8{ "openai", "retired" }) |provider| {
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        try tmp.dir.setPermissions(std.testing.io, .fromMode(0o700));
+        var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const home = path[0..try tmp.dir.realPath(std.testing.io, &path)];
+        var cancellation: client.Cancellation = .{};
+        const rig = try confirmedSettingsChat(home, &cancellation, provider, .{});
+        defer rig.close();
+        const overview = rig.overview;
+        try overview.saveDefaults(.{ .reasoning_effort = .{ .set = .low } });
+        _ = try rig.settle();
+        try std.testing.expectEqual(AppSettings.SaveState.saved, overview.defaultsSave());
+        _ = try rig.press("\r");
+        const frontend = overview.app_session.?.frontend.?;
+        const creation = frontend.draftCreation().?;
+        try std.testing.expectEqualStrings("codex", creation.route.connection.slice());
+        try std.testing.expectEqualStrings("", creation.route.model.slice());
+        try std.testing.expectEqual(@as(?model_capability.ReasoningEffort, .low), creation.preferences.reasoning_effort);
+        _ = try rig.press("hold this\r");
+        try std.testing.expectEqualStrings("hold this", frontend.input.composition().bytes);
+        try std.testing.expect(frontend.submission.core.intent == null);
     }
 }
 

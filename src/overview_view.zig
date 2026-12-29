@@ -3626,9 +3626,7 @@ fn stepEvent(gpa: Allocator, state: *State, event: Event) error{OutOfMemory}!Eff
                 state.say(.attention, "Chat settings confirmed · Could not {s}", .{failure.text()});
             }
         },
-        .defaults_saved => |saved| {
-            if (saved) |binding| state.default = binding;
-        },
+        .defaults_saved => |binding| state.default = binding,
         .defaults_written => |written| state.defaults_written = written,
         .signed_in => |signed| {
             if (signed.binding) |binding| state.default = binding;

@@ -136,13 +136,16 @@ pub const Snapshot = struct {
     }
 };
 
-pub fn afterDefaultsSaved(intent: Intent, defaults: preferences.Values, fallback: ?[]const u8, served: ?[]const connection.Name) ?Binding {
-    if (!intent.needsPreferences()) return null;
+pub fn afterDefaultsSaved(intent: Intent, defaults: preferences.Values, fallback: ?[]const u8, served: ?*const protocol.Connections) ?Binding {
     var snapshot: Snapshot = .{ .intent = intent, .defaults = defaults };
     snapshot.intent.provider = intent.provider orelse if (defaults.provider.len != 0) defaults.provider.slice() else fallback;
     var usable: provider_selection.Readinesses = if (served == null) .initFill(.configured) else .{};
-    if (served) |names| for (names) |name| usable.set(name, .configured);
-    return snapshot.resolve(&usable) catch null;
+    if (served) |facts| {
+        const names = @import("connection_limits.zig").servedNames(facts.slice());
+        for (names.slice()) |name| usable.set(name, .configured);
+    }
+    const choice = snapshot.choose(null, .resolved, &usable) catch return null;
+    return snapshot.launched(choice, served orelse &.{});
 }
 
 pub const Binding = struct {
@@ -414,20 +417,22 @@ test "startup model uses an explicit pin, a matching saved pin, or a recommendat
 }
 
 test "saved defaults leave a new chat on the intent's names, then the saved ones, then the fallback, among served connections" {
-    const openai = connection.Name.parse("openai").?;
-    const codex = connection.Name.parse("codex").?;
+    const openai = protocol.connectionsOfRoutes(.{ .openai = .key_file, .codex = .unserved, .chatgpt = .unserved });
+    const codex = protocol.connectionsOfRoutes(.{ .openai = .unserved, .codex = .chatgpt_device, .chatgpt = .unserved });
     var saved: preferences.Values = .{};
     try saved.provider.set("openai");
     try saved.model.set("saved-model");
-    const Case = struct { intent: Intent, defaults: preferences.Values, fallback: ?[]const u8, served: ?[]const connection.Name, provider: ?[]const u8 };
+    const Case = struct { intent: Intent, defaults: preferences.Values, fallback: ?[]const u8, served: ?*const protocol.Connections, provider: ?[]const u8, model: []const u8 = "" };
     const cases = [_]Case{
-        .{ .intent = .{ .store = "/s", .provider = "codex", .model = "m" }, .defaults = saved, .fallback = null, .served = null, .provider = null },
-        .{ .intent = .{}, .defaults = saved, .fallback = "codex", .served = null, .provider = "openai" },
-        .{ .intent = .{}, .defaults = saved, .fallback = "codex", .served = &.{openai}, .provider = "openai" },
-        .{ .intent = .{}, .defaults = saved, .fallback = null, .served = &.{codex}, .provider = null },
-        .{ .intent = .{ .provider = "codex" }, .defaults = saved, .fallback = null, .served = &.{codex}, .provider = "codex" },
-        .{ .intent = .{}, .defaults = .{}, .fallback = "codex", .served = &.{codex}, .provider = "codex" },
-        .{ .intent = .{}, .defaults = .{}, .fallback = null, .served = &.{codex}, .provider = "codex" },
+        .{ .intent = .{ .store = "/s", .provider = "codex", .model = "m" }, .defaults = saved, .fallback = null, .served = null, .provider = "codex", .model = "m" },
+        .{ .intent = .{}, .defaults = saved, .fallback = "codex", .served = null, .provider = "openai", .model = "saved-model" },
+        .{ .intent = .{}, .defaults = saved, .fallback = "codex", .served = &openai, .provider = "openai", .model = "saved-model" },
+        .{ .intent = .{}, .defaults = saved, .fallback = null, .served = &codex, .provider = null },
+        .{ .intent = .{ .provider = "codex" }, .defaults = saved, .fallback = null, .served = &codex, .provider = "codex", .model = product_defaults.recommended_model },
+        .{ .intent = .{}, .defaults = .{}, .fallback = "codex", .served = &codex, .provider = "codex", .model = product_defaults.recommended_model },
+        .{ .intent = .{}, .defaults = .{}, .fallback = null, .served = &codex, .provider = "codex", .model = product_defaults.recommended_model },
+        .{ .intent = .{}, .defaults = .{}, .fallback = "openai", .served = &openai, .provider = "openai" },
+        .{ .intent = .{ .model = "pinned" }, .defaults = saved, .fallback = "codex", .served = &openai, .provider = "openai", .model = "pinned" },
     };
     for (cases, 0..) |case, row| {
         errdefer std.debug.print("row {d}\n", .{row});
@@ -435,6 +440,7 @@ test "saved defaults leave a new chat on the intent's names, then the saved ones
         if (case.provider) |name| {
             const got = binding orelse return error.TestExpectedBinding;
             try std.testing.expectEqualStrings(name, got.provider.slice());
+            try std.testing.expectEqualStrings(case.model, got.model.slice());
         } else try std.testing.expectEqual(@as(?Binding, null), binding);
     }
 }
