@@ -32,7 +32,7 @@ export class RuiRequestError extends Error {
 	readonly missing: readonly MissingSetting[] | undefined;
 
 	constructor(type: RequestErrorType, code: RequestErrorCode, message?: string | null, missing?: readonly MissingSetting[] | null, status?: number) {
-		const sentence = REJECTION_SENTENCES[code] ?? "Rui rejected the request.";
+		const sentence = Object.hasOwn(REJECTION_SENTENCES, code) ? REJECTION_SENTENCES[code] : "Rui rejected the request.";
 		super(message ?? `${sentence}${missing ? ` Missing: ${missing.join(", ")}.` : ""} [${code}]`);
 		this.type = type;
 		this.status = status;

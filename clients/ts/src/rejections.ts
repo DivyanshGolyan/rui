@@ -1,4 +1,4 @@
-// Generated from src/caller_error.zig by `zig build openapi`. Do not edit.
+// Generated from src/caller_error.zig and src/protocol.zig by `zig build openapi`. Do not edit.
 export const REJECTION_SENTENCES: Readonly<Record<string, string>> = {
 	"action_not_backgroundable": "This core tool does not run as a background Action.",
 	"action_not_pending": "That Action is not awaiting a permission decision.",
@@ -64,3 +64,16 @@ export const REJECTION_SENTENCES: Readonly<Record<string, string>> = {
 	"unsupported_reasoning_effort": "The effort word is invalid, unsupported by the listed model, or clears an assigned effort.",
 	"workspace_is_immutable": "An existing Session cannot change its workspace."
 };
+
+export const ERROR_TYPES = [
+	"invocation_error",
+	"observation_error",
+	"busy",
+	"unsupported",
+	"host_unavailable",
+	"result_unavailable",
+	"action_unavailable",
+	"activity_unavailable",
+	"failed_response_unavailable",
+	"parts_unavailable",
+] as const;

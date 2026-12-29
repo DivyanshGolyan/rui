@@ -389,10 +389,13 @@ test("unknown tool refusals preserve MCP advisory detail through request errors"
 test("TS-11 a rejection without detail reads as the Host catalog's sentence", async () => {
 	const codes = Object.keys(REJECTION_SENTENCES);
 	assert.ok(codes.includes("missing_settings") && codes.includes("unknown_session"));
-	for (const code of [...codes, "future_rejection"]) {
+	for (const [code, sentence] of [
+		...Object.entries(REJECTION_SENTENCES),
+		["future_rejection", "Rui rejected the request."],
+		["constructor", "Rui rejected the request."],
+	] as const) {
 		const missing = code === "missing_settings" ? ["model", "workspace"] : null;
 		const link: Link = { exchange: async () => Buffer.from(JSON.stringify({ answer: { status: "rejected", code, message: null, missing } })) };
-		const sentence = REJECTION_SENTENCES[code] ?? "Rui rejected the request.";
 		await assert.rejects(new Session(link, "abc123").send("task", { idempotencyKey: "send" }), (error: unknown) =>
 			error instanceof RuiRequestError && error.code === code
 			&& error.message === `${sentence}${missing ? " Missing: model, workspace." : ""} [${code}]`);

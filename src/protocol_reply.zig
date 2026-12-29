@@ -3286,6 +3286,7 @@ test "diagnostics preserve Host refusal facts for unfamiliar codes" {
     try std.testing.expectEqualStrings("multi_lane_dispatch_unavailable", failure.diagnostic.code.slice());
     const observation = try decodeReadFailure(.{ .status = 500, .body = prefix ++ "observation_error\",\"code\":\"NewReadError\"}" }, false);
     try std.testing.expectEqualStrings("NewReadError", observation.diagnostic.code.slice());
+    try std.testing.expectError(error.InvalidResponse, decodeReadFailure(.{ .status = 500, .body = prefix ++ "invented\",\"code\":\"NewReadError\"}" }, false));
     try std.testing.expectError(error.InvalidResponse, decodeReadFailure(.{ .status = 409, .body = prefix ++ "activity_unavailable\",\"code\":\"DiagnosticsUnavailable\",\"answer\":{}}" }, false));
     try std.testing.expectError(error.InvalidResponse, decodeReadFailure(.{ .status = 409, .body = "{\"version\":\"stale\",\"type\":\"activity_unavailable\",\"code\":\"DiagnosticsUnavailable\"}" }, false));
 }
@@ -3294,7 +3295,7 @@ pub fn decodeReadFailure(reply: CommandReply, result_read: bool) !ReadFailure {
     if (reply.body.len > protocol.max_response_bytes) return error.InvalidResponse;
     const Wire = struct {
         version: JsonString(8),
-        type: JsonString(32),
+        type: JsonEnum(protocol.ErrorType),
         code: JsonString(protocol.max_code_bytes),
         observation: OmittableJson(struct {}) = .{},
         answer: OmittableJson(struct {}) = .{},
@@ -3307,9 +3308,9 @@ pub fn decodeReadFailure(reply: CommandReply, result_read: bool) !ReadFailure {
     scanner.ensureTotalStackCapacity(protocol.max_response_bytes) catch unreachable;
     const wire = std.json.parseFromTokenSourceLeaky(Wire, fixed.allocator(), &scanner, .{ .ignore_unknown_fields = true }) catch return error.InvalidResponse;
     if (wire.observation.value != null or wire.answer.value != null) return error.InvalidResponse;
-    const failure: ReadFailure = .{ .status = reply.status, .diagnostic = .{ .type = wire.type.value, .code = wire.code.value } };
+    const failure: ReadFailure = .{ .status = reply.status, .diagnostic = .{ .type = .from(@tagName(wire.type.value)) catch return error.InvalidResponse, .code = wire.code.value } };
     try validateInvocationDiagnostic(reply.status, wire.version.slice(), failure.diagnostic);
-    if (wire.type.eql("result_unavailable") and (!result_read or reply.status != 409 or
+    if (wire.type.value == .result_unavailable and (!result_read or reply.status != 409 or
         (!wire.code.eql("result_not_found") and !wire.code.eql("result_not_ready") and !wire.code.eql("result_failed") and !wire.code.eql("result_deleted")))) return error.InvalidResponse;
     return failure;
 }

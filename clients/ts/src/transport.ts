@@ -6,6 +6,7 @@ import { request, type ClientRequest, type IncomingMessage } from "node:http";
 
 import type { Attempt } from "./profile.ts";
 import { RuiRequestError, type RequestAnswer } from "./errors.ts";
+import { ERROR_TYPES } from "./rejections.ts";
 import type { components } from "./wire.ts";
 
 export const WIRE_VERSION = wireVersion();
@@ -127,8 +128,8 @@ export function readHttpReply(
 	return cleanup;
 }
 
-function diagnosticField(value: unknown, maxBytes: number): boolean {
-	return typeof value === "string" && value.length > 0 && Buffer.byteLength(value) <= maxBytes && !/[\uD800-\uDFFF]/u.test(value);
+function diagnosticCode(value: unknown): boolean {
+	return typeof value === "string" && value.length > 0 && Buffer.byteLength(value) <= 96 && !/[\uD800-\uDFFF]/u.test(value);
 }
 
 function refusal(status: number | undefined, reply: Buffer, diagnostics = false): Error {
@@ -142,7 +143,7 @@ function refusal(status: number | undefined, reply: Buffer, diagnostics = false)
 	const dispatch = status === 503 && parsed?.type === "host_unavailable" && parsed.code === "dispatch_fenced";
 	const current = (diagnostics || store || dispatch) && parsed?.version === WIRE_VERSION && isUtf8(reply) && hasUniqueFenceFields(text);
 	if (diagnostics && (!parsed || !current || status === undefined || "answer" in parsed || "observation" in parsed ||
-		!diagnosticField(parsed.type, 32) || !diagnosticField(parsed.code, 96) || parsed.type === "result_unavailable" ||
+		typeof parsed.type !== "string" || !diagnosticCode(parsed.code) || parsed.type === "result_unavailable" ||
 		(parsed.code === "canonical_store_failure" && !store) ||
 		(parsed.code === "host_instance_changed" && parsed.type !== "invocation_error"))) {
 		return new RuiRequestError("invocation_error", "invalid_response");
@@ -151,6 +152,7 @@ function refusal(status: number | undefined, reply: Buffer, diagnostics = false)
 		return new HostFenceReply(store ? "store" : "dispatch", status);
 	}
 	if (parsed && typeof parsed.code === "string" && typeof parsed.type === "string") {
+		if (!ERROR_TYPES.includes(parsed.type)) return new RuiRequestError("invocation_error", "invalid_response");
 		return new RuiRequestError(parsed.type, parsed.code, undefined, undefined, status);
 	}
 	if (parsed?.answer && typeof parsed.answer.code === "string" && typeof parsed.answer.status === "string") {

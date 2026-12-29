@@ -160,6 +160,9 @@ test("diagnostics preserve Host refusals and reject malformed envelopes", async 
 			return true;
 		});
 	}
+	status = 500;
+	response = JSON.stringify({ version: WIRE_VERSION, type: "invented", code: "NewReadError" });
+	await assert.rejects(session.diagnostics(), { code: "invalid_response" });
 	status = 409;
 	const refusal = { version: WIRE_VERSION, type: "activity_unavailable", code: "DiagnosticsUnavailable" };
 	for (const patch of [

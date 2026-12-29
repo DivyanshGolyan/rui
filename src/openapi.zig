@@ -1598,10 +1598,14 @@ pub fn renderRejections(gpa: std.mem.Allocator) ![]u8 {
     sentences.sort(SortKeys{ .keys = sentences.keys() });
     var out: std.Io.Writer.Allocating = .init(gpa);
     errdefer out.deinit();
-    try out.writer.writeAll("// Generated from src/caller_error.zig by `zig build openapi`. Do not edit.\n" ++
+    try out.writer.writeAll("// Generated from src/caller_error.zig and src/protocol.zig by `zig build openapi`. Do not edit.\n" ++
         "export const REJECTION_SENTENCES: Readonly<Record<string, string>> = ");
     try std.json.Stringify.value(Value{ .object = sentences }, .{ .whitespace = .indent_tab }, &out.writer);
-    try out.writer.writeAll(";\n");
+    try out.writer.writeAll(";\n\nexport const ERROR_TYPES = [\n");
+    for (std.meta.tags(protocol.ErrorType)) |kind| {
+        try out.writer.print("\t\"{s}\",\n", .{@tagName(kind)});
+    }
+    try out.writer.writeAll("] as const;\n");
     return out.toOwnedSlice();
 }
 
