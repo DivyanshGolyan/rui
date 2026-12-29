@@ -765,6 +765,16 @@ def persistent_copy_case():
             retain_failure_state("copy failure state", state)
 
 
+def start_sign_in_host(store, url):
+    credential = store.parent / f"{store.name}-host-codex.json"
+    codex_fixture.credentials(credential)
+    host, _ = host_process.start_ready_process(
+        [fixture.RUI, "host", "serve", "--store", store, "--set", "providers={}",
+         "--set", f"providers.codex.endpoint={url}", "--set", f"providers.codex.credentialFile={credential}"],
+        required_fields=host_process.READY_TRANSPORT)
+    return host
+
+
 def provider_prompt(master):
     return await_screen(master, "Welcome to Rui")
 
@@ -1767,6 +1777,16 @@ def main(selected="all"):
         assert not (no_tty_home / ".config").exists(), "non-TTY invocation created preferences or a request"
         assert not (no_tty_home / ".local/share/rui/store").exists(), "non-TTY invocation changed the Store"
         before_missing = set(json.loads(run(preferences_home, "request", "list")))
+        assert not credential.exists()
+        with terminal_process([str(fixture.RUI)], cwd=workspace,
+                env={**os.environ, "HOME": str(preferences_home)}) as (caller, master):
+            overview_frame(master, overview_title)
+            assert overview_store(leave_overview(master)) == str(store.resolve())
+            assert caller.wait(timeout=5) == 0
+        assert set(json.loads(run(preferences_home, "request", "list"))) == before_missing
+
+        fixture.stop_host(host)
+        host = start_sign_in_host(store, url)
         master, slave = open_pty()
         try:
             deferred = spawn([str(fixture.RUI)], cwd=workspace,
@@ -1852,7 +1872,7 @@ def main(selected="all"):
             dispose_all(lambda: stop_process(expiring, timeout=5),
                         lambda: close_pty(master), lambda: close_pty(slave))
         longer_store = state / "another-longer-store-selector"
-        other_host = fixture.start_host(longer_store, url)
+        other_host = start_sign_in_host(longer_store, url)
         try:
             for index, (before, after) in enumerate(((store, longer_store), (longer_store, store))):
                 changing_home = state / f"changing-home-{index}"
@@ -1882,6 +1902,8 @@ def main(selected="all"):
                                 lambda: close_pty(master), lambda: close_pty(slave))
         finally:
             fixture.stop_host(other_host)
+        fixture.stop_host(host)
+        host = fixture.start_host(store, url)
         codex_fixture.credentials(credential)
         for index, (tools, code) in enumerate((("edit", "unknown_tool"), ("bash,edit", "unknown_tool"),
                                                ("edit,bash", "unknown_tool"), ("bash,bash", "internal_unexpected"),
