@@ -3559,7 +3559,7 @@ const BashCompletion = struct {
             .value => |value| value,
             .failed => |failure| {
                 defer result.destroy();
-                _ = active.attempt.settle(.{ .fence = .{ .phase = "Bash result finalization", .fault = failure.failure } });
+                _ = active.attempt.fence("Bash result finalization", failure.failure);
                 closeBashDelivery(run, slot);
                 return null;
             },
@@ -3613,7 +3613,7 @@ fn reachedAgentsMd(run: *Run, instructions: *agents_md.Unshown, named: *const ba
 }
 
 fn failBash(run: *Run, slot: *ExecutionSlot, phase: []const u8, err: anyerror) bool {
-    _ = slot.bash.attempt.settle(.{ .fence = .{ .phase = phase, .fault = .{ .capture = err } } });
+    _ = slot.bash.attempt.fence(phase, .{ .capture = err });
     if (slot.bash.delivery != .open) return false;
     closeBashDelivery(run, slot);
     return true;
@@ -3698,7 +3698,7 @@ fn settleActionFailure(run: *Run, slot: *ExecutionSlot, failure: BashBeforeLaunc
         } }) catch |err| run.storeFailure("Bash failure delivery", err);
         return;
     }
-    _ = slot.bash_preparing.attempt.settle(.{ .text = .{ .code = code, .text = result, .evidence = bashBeforeLaunch(failure) } });
+    _ = slot.bash_preparing.attempt.settleText(.{ .code = code, .text = result, .evidence = bashBeforeLaunch(failure) });
 }
 
 fn bashBeforeLaunch(failure: BashBeforeLaunch) @import("diagnostic.zig").Evidence {
@@ -4896,8 +4896,9 @@ noinline fn rejectContradictoryOutput(
     const rejection: output_decode.Rejection = .{ .stage = .response, .byte_offset = rejected.length };
     var detail: [512]u8 = undefined;
     const diagnostic = rejection.format(err, &detail);
-    const capture = retainFailedResponse(run, rejected, answered.retention("contradictory_provider_output", diagnostic, http_status));
-    saveImmediateFailure(run, answered.owner.binding, answered.rejection("contradictory_provider_output", diagnostic, .empty).withEvidence(answered.outputEvidence(.{ .provider = .malformed_output }, http_status, capture)), .ordinary);
+    const failure = @import("output_rejection.zig").failure(.contradictory_provider_output);
+    const capture = retainFailedResponse(run, rejected, answered.retention(failure.code, diagnostic, http_status));
+    saveImmediateFailure(run, answered.owner.binding, answered.rejection(failure.code, diagnostic, .empty).withEvidence(answered.outputEvidence(failure.cause, http_status, capture)), .ordinary);
 }
 
 fn advanceRetainedCleanup(
@@ -6707,7 +6708,7 @@ test "Bash leaves continuation to normal admission and releases both spills unle
         }
         try std.testing.expectEqual(@as(u64, 48_000), host.scratch_used.load(.acquire));
         if (outcome == .lost) {
-            try std.testing.expectEqual(action_attempt.Delivered.delivered, slot.bash.attempt.settle(.{ .text = .{ .code = .succeeded, .text = "prior result" } }));
+            try std.testing.expectEqual(action_attempt.Delivered.delivered, slot.bash.attempt.settleText(.{ .code = .succeeded, .text = "prior result" }));
         } else if (outcome == .fenced) host.probes.arm(.result_before_commit);
 
         var owner = test_pause.PauseController.init(std.testing.io, std.heap.c_allocator);

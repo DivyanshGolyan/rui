@@ -3,7 +3,6 @@ const execution = @import("execution.zig");
 const store = @import("store.zig");
 const result_fault = @import("result_fault.zig");
 const server_host = @import("server_host.zig");
-const tool_delivery = @import("tool_delivery.zig");
 const tool_result = @import("tool_result.zig");
 
 pub const launchDeferred = server_host.Lifecycle.launchDeferred;
@@ -36,9 +35,19 @@ pub const Start = enum { effect, channel };
 
 const Evidence = @import("diagnostic.zig").Evidence;
 
+const TextResolution = struct {
+    code: store.ActionResolutionCode,
+    evidence: ?Evidence = null,
+    text: []const u8,
+
+    fn stored(self: TextResolution) store.Store.AttemptResult {
+        return .{ .value = .{ .text = self.text }, .evidence = self.evidence };
+    }
+};
+
 pub const Resolution = union(enum) {
-    text: struct { code: store.ActionResolutionCode, evidence: ?Evidence = null, text: []const u8 },
-    result: struct { code: store.ActionResolutionCode, evidence: ?Evidence = null, value: tool_delivery.Value, retained: *tool_result.Result, agents_md: []const store.AgentsMdCandidate = &.{} },
+    text: TextResolution,
+    result: struct { code: store.ActionResolutionCode, evidence: ?Evidence = null, value: tool_result.Value, retained: *tool_result.Result },
     fence: struct { phase: []const u8, fault: result_fault.Failure },
 
     pub const storage_full: Resolution = storageFull(.possible);
@@ -51,8 +60,8 @@ pub const Resolution = union(enum) {
         if (custody) |token| if (!parts.custody.claimTerminalDelivery(token)) return error.DuplicateTerminalDelivery;
         const faults = parts.probes.storeFaults(.action_result);
         try unit.settleAction(switch (resolution) {
-            .text => |t| .{ .binding = binding, .code = t.code, .result = .{ .value = .{ .text = t.text }, .evidence = t.evidence }, .faults = faults },
-            .result => |r| .{ .binding = binding, .code = r.code, .result = .{ .value = r.value, .evidence = r.evidence, .agents_md = r.agents_md }, .faults = faults },
+            .text => |t| .{ .binding = binding, .code = t.code, .result = t.stored(), .faults = faults },
+            .result => |r| .{ .binding = binding, .code = r.code, .result = .{ .value = r.value, .evidence = r.evidence }, .faults = faults },
             .fence => unreachable,
         }, false);
     }
@@ -162,11 +171,18 @@ pub const Attempt = struct {
         }.handoff);
     }
 
-    pub fn settle(self: *Attempt, resolution: Resolution) Delivered {
-        return switch (resolution) {
-            .text => |text| deliver(self, text.code, text.evidence, .{ .text = text.text }, &.{}, null, self.labels.failure),
-            .result => |result| deliver(self, result.code, result.evidence, result.value, result.agents_md, result.retained, self.labels.result),
-            .fence => |fence| fenceAt(self.parts, fence.phase, fence.fault),
+    pub fn fence(self: *const Attempt, phase: []const u8, fault: result_fault.Failure) Delivered {
+        return fenceAt(self.parts, phase, fault);
+    }
+
+    pub fn settleText(self: *const Attempt, text: TextResolution) Delivered {
+        const parts = self.parts;
+        if (!parts.custody.claimTerminalDelivery(self.token)) return .lost;
+        const faults = parts.probes.storeFaults(.action_result);
+        const settled = parts.store.settleActionAttemptResult(self.binding, text.code, text.stored(), faults) catch |err| return self.fence(self.labels.failure, .{ .store = err });
+        return switch (settled.outcome) {
+            .effect => .delivered,
+            .session_stop => .session_stop,
         };
     }
 
@@ -176,24 +192,6 @@ pub const Attempt = struct {
         return .{ .custody = self.parts.custody, .token = self.token };
     }
 };
-
-fn deliver(attempt: *const Attempt, code: store.ActionResolutionCode, evidence: ?Evidence, value: tool_delivery.Value, agents_md: []const store.AgentsMdCandidate, retained: ?*tool_result.Result, phase: []const u8) Delivered {
-    var kept = false;
-    defer if (retained) |result_value| result_value.settleRetention(kept);
-    const parts = attempt.parts;
-    if (!parts.custody.claimTerminalDelivery(attempt.token)) return .lost;
-    const faults = parts.probes.storeFaults(.action_result);
-    const settled = tool_delivery.deliver(parts.store, .{ .attempt = .{
-        .binding = attempt.binding,
-        .agents_md = agents_md,
-        .evidence = evidence,
-    } }, code, value, faults) catch |err| return fenceAt(parts, phase, .{ .store = err });
-    kept = settled.attempt.kept;
-    return switch (settled.attempt.outcome) {
-        .effect => .delivered,
-        .session_stop => .session_stop,
-    };
-}
 
 fn fenceAt(parts: Parts, phase: []const u8, fault: result_fault.Failure) Delivered {
     switch (fault) {
@@ -215,8 +213,6 @@ pub const Closing = struct {
 const SessionRef = @FieldType(@FieldType(store.ConfigureReply, "accepted"), "session");
 const protocol = @import("protocol.zig");
 const action_read = @import("action_read.zig");
-const tool_record = @import("tool_record.zig");
-
 const read_image = @import("server_read_image.zig");
 const chosen: std.Io.Clock.Timestamp = .{ .raw = .{ .nanoseconds = 1_000 * std.time.ns_per_ms }, .clock = .awake };
 
@@ -335,12 +331,12 @@ const Fixture = struct {
         try std.testing.expectEqual(.attempted, read.status.pending);
     }
 
-    fn expectResolved(self: *Fixture, code: []const u8, text: ?[]const u8) !void {
+    fn expectResolved(self: *Fixture, code: []const u8, text: []const u8) !void {
         var read: action_read.Read = undefined;
         try self.storage.readAction(&.{ .session = self.session, .action_id = self.selected.action_id }, &read);
         try std.testing.expect(std.meta.activeTag(read.status) == .resolved);
         try std.testing.expectEqualStrings(code, read.status.resolved.resolution.code.slice());
-        if (text) |expected| try std.testing.expectEqualStrings(expected, read.status.resolved.window.text.slice());
+        try std.testing.expectEqualStrings(text, read.status.resolved.window.text.slice());
     }
 
     fn expectStillReady(self: *Fixture) !void {
@@ -395,6 +391,7 @@ test "EXR-95 a repeated selection leaves only the admitted attempt in custody th
     fx.unit.settleForTesting();
     try std.testing.expectEqual(.effect, (try fx.unit.completion().action.result).outcome);
     try std.testing.expect(!fx.custody.holdsUndeliveredAction(attempt.token));
+    try std.testing.expectError(error.DuplicateTerminalDelivery, resolution.submit(&fx.unit, fx.parts(), attempt.binding, attempt.token));
     const closing = attempt.close();
     try std.testing.expectEqual(1, fx.custody.occupied());
     closing.finish();
@@ -495,42 +492,60 @@ test "EXR-96 an open channel stays pending until a write succeeds and cannot wri
     }
 }
 
-test "EXR-97 after lane shutdown each Resolution delivers once or fences dispatch" {
-    const Case = enum { text, result, storage_full, fence };
-    for ([_]Case{ .text, .result, .storage_full, .fence }) |case| {
+test "EXR-97 after lane shutdown an Attempt delivers text once, yields to stop or fences dispatch" {
+    const Case = enum { text, session_stop, storage_full, store_failure, fence };
+    for (std.enums.values(Case)) |case| {
         var fx: Fixture = undefined;
         try fx.open();
-        defer fx.close();
-        var attempt = (try fx.admit()).?;
-        _ = fx.lifecycle.advance(.ending);
-        fx.detach();
-        switch (case) {
-            .text => {
-                try std.testing.expectEqual(Delivered.delivered, attempt.settle(.{ .text = .{ .code = .succeeded, .text = "done" } }));
-                try fx.expectResolved("succeeded", "done");
-                try std.testing.expectEqual(Delivered.lost, attempt.settle(.{ .text = .{ .code = .succeeded, .text = "again" } }));
-                try fx.expectResolved("succeeded", "done");
-                try std.testing.expect(!fx.stopping());
-            },
-            .result => {
-                const retained = try fx.results().create(fx.selected.action_id, tool_record.Runner.read_image.resultProfile(false));
-                defer retained.destroy();
-                try std.testing.expectEqual(Delivered.delivered, attempt.settle(.{ .result = .{ .code = .succeeded, .value = .{ .text = "answer" }, .retained = retained } }));
-                try fx.expectResolved("succeeded", null);
-                try std.testing.expect(!fx.stopping());
-            },
-            .storage_full => {
-                try std.testing.expectEqual(Delivered.delivered, attempt.settle(.storage_full));
-                try fx.expectResolved("storage_failed", result_fault.storage_failed_text);
-                try std.testing.expect(!fx.stopping());
-            },
-            .fence => {
-                const resolution: Resolution = .{ .fence = .{ .phase = "test fence", .fault = .{ .store = error.InputOutput } } };
-                try std.testing.expectEqual(Delivered.fenced, attempt.settle(resolution));
-                try std.testing.expect(fx.stopping());
-                try fx.expectPending();
-            },
+        defer fx.tmp.cleanup();
+        {
+            defer fx.closeStore();
+            var attempt = (try fx.admit()).?;
+            if (case == .session_stop) try fx.stopSession();
+            _ = fx.lifecycle.advance(.ending);
+            fx.detach();
+            switch (case) {
+                .text => {
+                    try std.testing.expectEqual(Delivered.delivered, attempt.settleText(.{ .code = .succeeded, .text = "done" }));
+                    try fx.expectResolved("succeeded", "done");
+                    try std.testing.expectEqual(Delivered.lost, attempt.settleText(.{ .code = .succeeded, .text = "again" }));
+                    try fx.expectResolved("succeeded", "done");
+                    try std.testing.expect(!fx.stopping());
+                },
+                .session_stop => {
+                    try std.testing.expectEqual(Delivered.session_stop, attempt.settleText(.{ .code = .succeeded, .text = "late" }));
+                    try fx.expectResolved("cancelled", "Stopped before this image read completed.");
+                    try std.testing.expect(!fx.stopping());
+                },
+                .storage_full => {
+                    try std.testing.expectEqual(Delivered.delivered, attempt.settleText(Resolution.storage_full.text));
+                    try fx.expectResolved("storage_failed", result_fault.storage_failed_text);
+                    try store.testing.expectActionEvidence(&fx.storage, fx.session.slice(), fx.selected.action_id, .attempted, .{
+                        .primary = .{ .cause = .{ .storage = .capacity }, .effect = .possible },
+                        .capture = .failed,
+                    });
+                    try std.testing.expect(!fx.stopping());
+                },
+                .store_failure => {
+                    fx.probes.arm(.result_before_commit);
+                    try std.testing.expectEqual(Delivered.fenced, attempt.settleText(.{ .code = .failed, .text = "failed" }));
+                    try std.testing.expect(fx.stopping());
+                    try std.testing.expectEqual(Delivered.lost, attempt.settleText(.{ .code = .failed, .text = "again" }));
+                    try std.testing.expect(fx.storage.isFenced());
+                },
+                .fence => {
+                    try std.testing.expectEqual(Delivered.fenced, attempt.fence("test fence", .{ .store = error.InputOutput }));
+                    try std.testing.expect(fx.stopping());
+                    try fx.expectPending();
+                },
+            }
+            fx.release(&attempt);
+            try std.testing.expectEqual(0, fx.custody.occupied());
         }
-        fx.release(&attempt);
+        if (case == .store_failure) {
+            try store.testing.testingSqliteStore(&fx.storage, &fx.tmp, std.testing.io);
+            defer fx.closeStore();
+            try fx.expectPending();
+        }
     }
 }

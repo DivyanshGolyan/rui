@@ -35,10 +35,7 @@ const max_ref_bytes = 1024;
 const max_cursor_bytes = 1024;
 
 pub fn validatePr(pr: watch.PrKey) !void {
-    if (pr.owner.len > 39 or pr.repo.len > 100) return error.InvalidTarget;
-    var buf: [185]u8 = undefined;
-    const url = std.fmt.bufPrint(&buf, "https://github.com/{s}/{s}/pull/{d}", .{ pr.owner, pr.repo, pr.number }) catch unreachable;
-    _ = watch.parseUrl(url) catch return error.InvalidTarget;
+    if (pr.number == 0 or !@import("github_target.zig").validRepository(pr.owner, pr.repo)) return error.InvalidTarget;
 }
 
 fn encodeRef(ref: []const u8, buf: *[3 * max_ref_bytes]u8) ![]const u8 {

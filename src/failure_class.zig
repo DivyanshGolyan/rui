@@ -13,7 +13,23 @@ pub const Class = enum {
     unreachable_provider,
     retries_exhausted,
     interrupted,
+    malformed_output,
+    unsupported_output,
     other,
+};
+
+pub const Output = enum {
+    malformed_provider_output,
+    unsupported_provider_output,
+    unsupported_output_schema,
+    contradictory_provider_output,
+
+    pub fn class(self: Output) Class {
+        return switch (self) {
+            .malformed_provider_output, .contradictory_provider_output => .malformed_output,
+            .unsupported_provider_output, .unsupported_output_schema => .unsupported_output,
+        };
+    }
 };
 
 pub const ordered_input_not_supported = "local_ordered_input_not_supported";
@@ -50,6 +66,7 @@ pub fn of(code: []const u8) Class {
         .{ "invalid_provider_headers", Class.unreachable_provider },
     };
     inline for (fixed) |entry| if (std.mem.eql(u8, code, entry[0])) return entry[1];
+    if (std.meta.stringToEnum(Output, code)) |output| return output.class();
     return .other;
 }
 
@@ -125,7 +142,6 @@ test "saved failure codes name what the person can do" {
         .{ "ResourceExceeded", Class.overflow },
         .{ "retry_exhausted", Class.retries_exhausted },
         .{ "cancelled", Class.interrupted },
-        .{ "malformed_provider_output", Class.other },
         .{ "provider_authentication_backend_failed", Class.other },
     };
     inline for (cases) |case| try std.testing.expectEqual(case[1], of(case[0]));

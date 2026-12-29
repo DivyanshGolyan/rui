@@ -127,13 +127,13 @@ class PlanFixture:
         self.git('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '--allow-empty', '-qm', 'fixture')
         return self.git('rev-parse', 'HEAD')
 
-    def run(self, base=None, candidate=None, event='pull_request', draft=False, promotion=False, compile_only=False,
+    def run(self, base=None, candidate=None, event='pull_request', draft=False, promotion=False,
             native_targets=None, full_selection=False):
         self.output = self.root / 'output'
         self.output.write_text('')
         script = step_script(job(CHECK.read_text(), 'plan'), 'Select existing targets')
         env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1', BASE=base or self.base, DRAFT=str(draft).lower(), EVENT_NAME=event,
-                   PROMOTION=str(promotion).lower(), COMPILE_ONLY=str(compile_only).lower(),
+                   PROMOTION=str(promotion).lower(),
                    FULL_SELECTION=str(full_selection).lower(),
                    GITHUB_REF_NAME='5/merge', CANDIDATE_REF=candidate or self.git('rev-parse', 'HEAD'),
                    GITHUB_OUTPUT=str(self.output), GITHUB_STEP_SUMMARY=str(self.root / 'summary'),
@@ -306,7 +306,7 @@ class AdmissionTest(unittest.TestCase):
         env = dict(DRAFT_RUN='false', CHANGE_KIND='documentation', PLAN_RESULT='success', POLICY_RESULT='skipped',
                    TARGETS='[]', COMPILE_TARGETS='[]', SPLIT='false', BUILD_RESULT='skipped',
                    UNIT_RESULT='skipped', NATIVE_RESULT='skipped', PR_JOB='false', PR_RESULT='skipped',
-                   TYPECHECK='false', TYPECHECK_RESULT='skipped', COMPILE_ONLY='false', EARLY_UNITS_RESULT='skipped')
+                   TYPECHECK='false', TYPECHECK_RESULT='skipped', EARLY_UNITS_RESULT='skipped')
 
         def run(values):
             return subprocess.run(['bash', '-euc', script], env=values,
@@ -330,7 +330,7 @@ class AdmissionTest(unittest.TestCase):
         env = dict(DRAFT_RUN='false', PLAN_RESULT='success', POLICY_RESULT='success', TARGETS='[]', COMPILE_TARGETS='[]', SPLIT='false',
                    BUILD_RESULT='skipped', UNIT_RESULT='skipped',
                    NATIVE_RESULT='skipped', TYPECHECK='false', TYPECHECK_RESULT='skipped',
-                   PR_JOB='false', PR_RESULT='skipped', COMPILE_ONLY='false',
+                   PR_JOB='false', PR_RESULT='skipped',
                    PROMOTION_HEAD='', EARLY_UNITS_RESULT='skipped')
         self.assertEqual(subprocess.run(['bash', '-euc', script], env=env).returncode, 0)
         for kind in ('', 'docs', 'unknown'):
@@ -707,47 +707,14 @@ class CandidatePlanTest(unittest.TestCase):
             self.assertEqual((second.repo / 'src/history_memo.zig').read_text(), '')
             self.assertEqual(plan_sources()['src/history_memo.zig'], '')
 
-    def test_ready_prs_run_the_upgrade_only_for_what_it_exercises(self):
-        available = set(build_files.steps())
-        for path, required in (('src/store/migrations.zig', True), ('src/upgrade_process.zig', True),
-                               ('install.sh', True), ('build.zig', True),
-                               ('.github/workflows/previous-release-upgrade.yml', True),
-                               ('tests/ci/historical_upgrade_artifact.py', True),
-                               ('src/cli.zig', False), ('src/Overview.zig', False), ('src/store/Store.zig', False),
-                               ('tests/ci/release.py', False), ('README.md', False)):
-            with self.subTest(path=path):
-                self.assertEqual(select([path], 'review', available)['upgrade_required'], required)
-                self.assertFalse(select([path], 'development', available)['upgrade_required'])
-        for path in ('tests/ci/test_previous_release_upgrade.py', '.github/workflows/cache-maintenance.yml'):
-            with self.subTest(path=path):
-                self.assertFalse(select([path], 'review', available)['upgrade_required'])
-
-    def test_step_edits_run_the_upgrade_only_when_the_store_format_changes(self):
-        available = set(build_files.steps())
-        steps = 'src/store/migrations.zig'
-        source = (ROOT / steps).read_text()
-        appended = source.removesuffix('};\n') + '    .{ .sqlite = &.{"SELECT 1"}, .mysql = &.{"SELECT 1"} },\n};\n'
-        for after, required in (
-                (source + '// a note\n', False),
-                (source.replace('pub const steps', '/// Each step.\npub const steps'), False),
-                (appended, True),
-                (source.replace('"DROP TABLE tool_record_51"', '"DROP TABLE  tool_record_51"'), True),
-                (None, True)):
-            with self.subTest(required=required):
-                self.assertEqual(select([steps], 'review', available, contents={steps: (source, after)})
-                                 ['upgrade_required'], required)
-        self.assertFalse(select(['src/store/schema.zig'], 'review', available)['upgrade_required'],
-                         "the Store format moves only with a step")
-
-    def test_plan_reads_the_store_format_from_both_revisions(self):
-        schema = 'src/store/migrations.zig'
-        source = (ROOT / schema).read_text()
-        for after, upgrade in (('// a note\n' + source, 'false'),
-                               (source.replace('"DROP TABLE tool_record_51"', '"DROP TABLE  tool_record_51"'), 'true')):
-            with self.subTest(upgrade=upgrade), PlanFixture() as fixture:
-                fixture.write(schema, after)
+    def test_migration_edits_compile_all_units_and_run_store_tests(self):
+        path = 'src/store/migrations.zig'
+        source = (ROOT / path).read_text()
+        for edit, after in (('comment', '// a note\n' + source),
+                            ('SQL', source.replace('"DROP TABLE tool_record_51"', '"DROP TABLE  tool_record_51"'))):
+            with self.subTest(edit=edit), PlanFixture() as fixture:
+                fixture.write(path, after)
                 output = fixture.plan(self, candidate=fixture.commit())
-                self.assertIn(f'"upgrade_required": {upgrade}', (fixture.root / 'summary').read_text())
                 self.assertEqual(set(json.loads(output['linux_compile_targets'])) - set(json.loads(output['targets'])), {'test'})
                 self.assertIn('test-store', json.loads(output['targets']))
                 self.assertNotIn('test', json.loads(output['targets']))
@@ -925,19 +892,17 @@ class CandidatePlanTest(unittest.TestCase):
         with PlanFixture() as fixture:
             fixture.write('tests/ci/ci_plan.py', """from types import SimpleNamespace
 
-def plan(selection, *, event_name, draft, promotion, change_kind, compile_only, full_selection, carried):
+def plan(selection, *, event_name, draft, promotion, change_kind, full_selection, carried):
     return SimpleNamespace(outputs=dict(owner='called', event=event_name, draft=draft,
-        promotion=promotion, kind=change_kind.value, base=selection['base'], compile_only=compile_only,
+        promotion=promotion, kind=change_kind.value, base=selection['base'],
         full_selection=full_selection),
         selection=dict(summary='from owner'))
 """)
             candidate = fixture.commit()
             output = fixture.plan(self, candidate=candidate, draft=True)
             self.assertEqual(output, dict(owner='called', event='pull_request', draft='true',
-                promotion='false', kind='normal', base=fixture.base, compile_only='false',
+                promotion='false', kind='normal', base=fixture.base,
                 candidate_ref=candidate, full_selection='false'))
-            built = fixture.plan(self, candidate=candidate, event='push', compile_only=True)
-            self.assertEqual((built['event'], built['compile_only']), ('push', 'true'))
             full = fixture.plan(self, candidate=candidate, event='workflow_dispatch', full_selection=True)
             self.assertEqual(full['full_selection'], 'true')
             summary = (fixture.root / 'summary').read_text()
@@ -1140,7 +1105,7 @@ def plan(selection, *, event_name, draft, promotion, change_kind, compile_only, 
             return eval(expression, {'__builtins__': {}, 'needs': needs,
                                      'contains': lambda values, value: value in values, 'fromJSON': json.loads})
 
-        plan = SimpleNamespace(outputs=SimpleNamespace(pr_job='false', compile_only='false', targets='["check-full"]'))
+        plan = SimpleNamespace(outputs=SimpleNamespace(pr_job='false', targets='["check-full"]'))
         for version, result, artifact, backup, runs_backup, runs_suites in (
             ('', 'skipped', '', 'skipped', False, True),
             ('0.80.0', 'success', '123', 'skipped', False, True),
@@ -1155,32 +1120,6 @@ def plan(selection, *, event_name, draft, promotion, change_kind, compile_only, 
                                         linux_fallback=SimpleNamespace(result=backup))
                 self.assertEqual(condition(fallback, needs, version), runs_backup)
                 self.assertEqual(condition(suites, needs, version), runs_suites)
-
-    def test_compile_only_plan_flows_through_the_real_linux_aggregate(self):
-        workflow = CHECK.read_text()
-        linux = LINUX_PARTS.read_text()
-        with PlanFixture() as fixture:
-            fixture.write('README.md', 'Main moved. Same line.\n')
-            candidate = fixture.commit()
-            output = fixture.plan(self, candidate=candidate, event='push', compile_only=True)
-            self.assertEqual(output['compile_only'], 'true')
-            self.assertEqual(json.loads(output['targets']), ['check', 'test-logic'])
-            built = {name: 'skipped' for name in ('policy', 'macos', 'cache_execution', 'linux_suites', 'pr_linux')}
-            built.update(plan='success', linux_build='success', linux_build_unit='success',
-                         macos_typecheck='success')
-            result = self.aggregate(workflow, 'linux', linux, output, built)
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            for part in ('plan', 'linux_build', 'linux_build_unit', 'macos_typecheck'):
-                for value in ('skipped', 'failure', 'cancelled'):
-                    with self.subTest(part=part, result=value):
-                        self.assertNotEqual(self.aggregate(workflow, 'linux', linux, output,
-                                                           dict(built, **{part: value})).returncode, 0)
-            for part in ('policy', 'linux_suites'):
-                with self.subTest(ran=part):
-                    self.assertNotEqual(self.aggregate(workflow, 'linux', linux, output,
-                                                       dict(built, **{part: 'success'})).returncode, 0)
-            for part in ('policy', 'linux_suites'):
-                self.assertIn("needs.plan.outputs.compile_only == 'false'", job(workflow, part).split('\n    if:', 1)[1].split('\n', 1)[0])
 
     def test_only_a_new_head_reopen_or_readiness_starts_a_candidate(self):
         on = CHECK.read_text().split('\npermissions:', 1)[0]
@@ -1291,7 +1230,7 @@ class JobGraphTest(unittest.TestCase):
         from types import SimpleNamespace
         group = re.search(r'(?m)^concurrency:\n  group: (.*)\n  cancel-in-progress: true$', CHECK.read_text())[1]
 
-        def key(number=None, sha='a', base='main', promotion=False, compile_only=False):
+        def key(number=None, sha='a', base='main', promotion=False):
             head = SimpleNamespace(sha=sha, repo=SimpleNamespace(full_name='o/r' if number else ''),
                                    ref='topic' if number else '')
             pull = SimpleNamespace(number=number, head=head, base=SimpleNamespace(ref=base))
@@ -1299,7 +1238,7 @@ class JobGraphTest(unittest.TestCase):
                                      event_name='pull_request' if number else 'workflow_dispatch',
                                      ref_name=f'{number}/merge' if number else 'main',
                                      workflow='Promote' if promotion else 'Selected checks')
-            inputs = SimpleNamespace(promotion=promotion, compile_only=compile_only)
+            inputs = SimpleNamespace(promotion=promotion)
 
             def render(match):
                 expression = translate(match[1], 'plan', {}, {}, {})
@@ -1310,24 +1249,21 @@ class JobGraphTest(unittest.TestCase):
         self.assertEqual(key(5), key(5, sha='b'))
         self.assertEqual(key(), 'selected-workflow_dispatch-o/r-main')
         self.assertEqual(key(promotion=True), 'selected-workflow_dispatch-o/r-main-promotion-promote')
-        self.assertEqual(key(compile_only=True), 'selected-workflow_dispatch-o/r-main-compile')
 
     def test_a_pull_request_push_runs_only_the_linux_part_and_admission(self):
-        macos = {'macos_build', 'macos_suites', 'macos', 'linux'}
-        with PlanFixture() as fixture:
-            fixture.write('build.zig', plan_sources()['build.zig'] + '\n// fixture change\n')
-            candidate = fixture.commit()
-            ready = self.runs(fixture, candidate=candidate)
-            self.assertEqual(ready, {'plan', 'pr_linux', 'admission'})
-            draft = self.runs(fixture, candidate=candidate, draft=True)
-            self.assertEqual(draft, {'admission'})
+        for path in ('build.zig', 'src/upgrade_process.zig', 'src/Overview.zig'):
+            with self.subTest(path=path), PlanFixture() as fixture:
+                fixture.write(path, plan_sources().get(path, '') + '\n// fixture change\n')
+                candidate = fixture.commit()
+                ready = self.runs(fixture, candidate=candidate)
+                self.assertEqual(ready, {'plan', 'pr_linux', 'admission'})
+                draft = self.runs(fixture, candidate=candidate, draft=True)
+                self.assertEqual(draft, {'admission'})
         with PlanFixture() as fixture:
             fixture.write('README.md', 'First sentence. Second sentence.\n')
             candidate = fixture.commit()
             documentation = self.runs(fixture, candidate=candidate)
             self.assertEqual(documentation, {'plan', 'admission'})
-        for runs in (ready, draft, documentation):
-            self.assertFalse(macos & runs)
 
     def test_the_mac_build_starts_only_after_a_successful_plan(self):
         for plan, starts in (('success', True), ('failure', False)):
@@ -1348,9 +1284,6 @@ class JobGraphTest(unittest.TestCase):
             promoted = self.runs(fixture, event='workflow_call', candidate=candidate, promotion=True)
             self.assertTrue({'macos_build', 'macos_suites', 'linux'} <= promoted)
             self.assertFalse({'admission', 'pr_linux'} & promoted)
-            compiled = self.runs(fixture, event='workflow_call', candidate=candidate, compile_only=True)
-            self.assertTrue({'linux'} <= compiled)
-            self.assertFalse({'admission', 'macos_build', 'macos_suites', 'macos'} & compiled)
 
     def test_pull_request_gates_are_declared_where_the_graph_test_reads_them(self):
         text = CHECK.read_text()
