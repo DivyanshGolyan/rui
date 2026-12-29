@@ -59,7 +59,7 @@ fn result(storage: *Store, session: protocol.Bounded(protocol.max_session_bytes)
     return bytes;
 }
 
-test "find_tools loads saved name and description matches once in one revision and settles newly loaded tools" {
+pub fn checkNewlyLoadedTool(comptime runCoreAction: fn (*Store, []const u8) anyerror!store.CoreActionInput) !void {
     try testing.forEachEngine(struct {
         fn run(case: *testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
@@ -114,7 +114,7 @@ test "find_tools loads saved name and description matches once in one revision a
             const quoted = try std.json.Stringify.valueAlloc(alloc, arguments, .{});
             const found = [_]store.TestingCall{.{ .item_id = "found", .name = "read_transcript", .encoded_call_id = "found", .decoded_call_id = "found", .encoded_arguments = quoted[1 .. quoted.len - 1], .decoded_arguments = arguments }};
             try store.settleCallsForTesting(&storage, &tmp, next, "find-found", &found);
-            const read = try @import("server_execution.zig").testing_parts.runCoreAction(&storage, session.slice());
+            const read = try runCoreAction(&storage, session.slice());
             try std.testing.expect(read.tool == .read_transcript);
             try std.testing.expectEqual(next.operation_id, read.binding.parent_operation_id);
             const saved = try alloc.create(@import("action_read.zig").Read);

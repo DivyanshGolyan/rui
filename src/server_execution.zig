@@ -9310,6 +9310,14 @@ const LaunchHost = struct {
     }
 };
 
+test "find_tools loads saved name and description matches once in one revision and settles newly loaded tools" {
+    try @import("find_tools_tests.zig").checkNewlyLoadedTool(testing_parts.runCoreAction);
+}
+
+test "search_sessions delivers the Store capability as a successful Action" {
+    try search_sessions.testing.checkDelivery(testing_parts.runCoreAction);
+}
+
 fn runCoreCall(run: *Run) !void {
     _ = try runCoreCallFor(run, null);
 }
