@@ -8,6 +8,37 @@ import { canonical, dispatched, emptyPage, failureOf, info, openScripted, openSc
 
 const tool = { name: "ping", description: "Return ok.", inputSchema: { type: "object" }, run: () => "ok" };
 
+for (const concurrent of [false, true]) {
+	test(`a Store failure on an app claim rejects done with the latched error (${concurrent ? "pending status read" : "claim alone"})`, { timeout: 5_000 }, async (t) => {
+		const steps: Step[] = [];
+		if (concurrent) {
+			const call = { session: "k7m2qx", handle: "h1", action: "1", name: tool.name };
+			steps.push({ kind: "reply", status: 200, body: JSON.stringify({ call }) }, { kind: "hold", status: 200, body: "{}" });
+		}
+		steps.push({ kind: "reply", status: 500, body: canonical });
+		const { rui, close } = await openScriptedLine([[{ type: "resync" }]], steps);
+		t.after(close);
+		const server = rui.tools.serve("k7m2qx", [tool]);
+		const error = await failureOf(server.done);
+		assert.ok(error instanceof RuiStoreFailedError);
+		assert.equal(await failureOf(info(rui)), error);
+	});
+}
+
+test("a caller's Store error cancels a pending claim without fencing this client", { timeout: 5_000 }, async (t) => {
+	const { rui, receipt, close } = await openScriptedLine([[]], [
+		{ kind: "hold", status: 200, body: '{"call":null}', receipt: "claim" },
+		{ kind: "reply", status: 200, body: "healthy" },
+	]);
+	t.after(close);
+	const caller = new AbortController();
+	const server = rui.tools.serve("k7m2qx", [tool], { signal: caller.signal });
+	await receipt("claim", "held", t.signal);
+	caller.abort(new RuiStoreFailedError());
+	await server.done;
+	assert.equal((await info(rui)).toString(), "healthy");
+});
+
 for (const { name, plans, error } of [
 	{ name: "Store failure", plans: [[{ kind: "reply", status: 500, body: canonical }]], error: RuiStoreFailedError },
 	{ name: "fatal restart", plans: [[{ kind: "exit" }], [{ kind: "dispatch_fenced", storeFailed: false }]], error: RuiUnavailableError },

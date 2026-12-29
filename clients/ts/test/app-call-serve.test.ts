@@ -186,28 +186,35 @@ test("a held call aborts and sends no answer once its Action resolves elsewhere 
 	await server.done;
 });
 
-const busy = new RuiRequestError("busy", "ordinary_capacity_exhausted");
-const scratch = new RuiRequestError("observation_error", "ReportScratchExhausted");
+const transientRefusals = [
+	new RuiRequestError("busy", "ordinary_capacity_exhausted"),
+	new RuiRequestError("observation_error", "ReportScratchExhausted"),
+	new RuiRequestError("host_unavailable", "multi_lane_dispatch_unavailable"),
+	new RuiRequestError("invocation_error", "ScratchCapacityExhausted"),
+];
 
-test("a lost claim and transient refusals retry under one number until the call is answered", async () => {
-	const failures = [new Error("connection reset"), busy, scratch];
-	const host = scripted({
-		calls: [{ handle: "h1", session: "abc123", action: "4", name: "alpha" }],
-		claim() {
-			const error = failures.shift();
-			if (error) return Promise.reject(error);
-		},
+for (const refusal of transientRefusals) {
+	test(`a lost claim and a transient refusal retry under one number until answered (${refusal.code})`, async (t) => {
+		const failures = [new Error("connection reset"), refusal];
+		const host = scripted({
+			calls: [{ handle: "h1", session: "abc123", action: "4", name: "alpha" }],
+			claim() {
+				const error = failures.shift();
+				if (error) return Promise.reject(error);
+			},
+		});
+		const server = serveAppTools(host.link, "abc123", [alpha]);
+		t.after(() => server.close());
+		await settle();
+		host.hello();
+		await until(() => host.requests.some((request) => request.path === "/v1/app-call-result"));
+		const claims = host.requests.filter((request) => request.path === "/v1/app-call-claim").map((request) => request.claim);
+		assert.deepEqual(claims, ["1", "1", "1", "2"]);
+		assert.ok(host.requests.some((request) => request.path === "/v1/app-call-result" && request.handle === "h1"));
+		server.close();
+		await server.done;
 	});
-	const server = serveAppTools(host.link, "abc123", [alpha]);
-	await settle();
-	host.hello();
-	await until(() => host.requests.some((request) => request.path === "/v1/app-call-result"));
-	const claims = host.requests.filter((request) => request.path === "/v1/app-call-claim").map((request) => request.claim);
-	assert.deepEqual(claims, ["1", "1", "1", "1", "2"]);
-	assert.ok(host.requests.some((request) => request.path === "/v1/app-call-result" && request.handle === "h1"));
-	server.close();
-	await server.done;
-});
+}
 
 for (const waiting of [false, true]) {
 	test(`an empty claim retry checks once without another Line event (${waiting ? "next call" : "idle"})`, async (t) => {
@@ -587,8 +594,7 @@ for (const stage of ["arguments", "tool result"]) {
 
 const unavailable = new RuiUnavailableError("lost read");
 for (const { name, errors, fatal } of [
-	{ name: "busy", errors: [busy, busy], fatal: false },
-	{ name: "scratch exhausted", errors: [scratch, scratch], fatal: false },
+	...transientRefusals.map((error) => ({ name: error.code, errors: [error, error], fatal: false })),
 	{ name: "Host unavailable", errors: [unavailable, unavailable], fatal: false },
 	{ name: "Store failed", errors: [new RuiStoreFailedError()], fatal: true },
 	{ name: "one unknown failure", errors: [new Error("lost")], fatal: false },
