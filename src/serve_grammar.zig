@@ -172,12 +172,15 @@ test "running Host sources have one syntax owner" {
     const limit = @as(grammar.Parsed, undefined).repeats.len;
     var full: [3 + 2 * limit][]const u8 = undefined;
     @memcpy(full[0..3], &[_][]const u8{ "rui", "host", "serve" });
-    for (0..limit) |index| {
+    for (1..limit) |index| {
         full[3 + 2 * index] = "--set";
         full[4 + 2 * index] = "execution.paused=false";
     }
-    try std.testing.expect(!(try runningSources(arena.allocator(), &full)).restartable);
-    try std.testing.expect((try runningSources(arena.allocator(), full[0 .. full.len - 2])).restartable);
+    for ([_][2][]const u8{ .{ "--set", "execution.paused=false" }, .{ "--paused", "true" } }) |first| {
+        @memcpy(full[3..5], &first);
+        try std.testing.expect(!(try runningSources(arena.allocator(), &full)).restartable);
+        try std.testing.expect((try runningSources(arena.allocator(), full[0 .. full.len - 2])).restartable);
+    }
 }
 
 test "a process serves a Host only as host serve, and its Store must be named and absolute" {
