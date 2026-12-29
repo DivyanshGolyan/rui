@@ -341,10 +341,20 @@ fn searchContinuation(out: *std.Io.Writer, session: []const u8, arguments: *cons
 }
 
 fn render(store: *storage.Store, arena: std.mem.Allocator, session: []const u8, arguments: *const core.ReadTranscript) ![]const u8 {
-    const reading = try arena.create(Reading);
-    reading.* = .{ .arguments = arguments.* };
     var output: std.Io.Writer.Allocating = .init(arena);
     const out = &output.writer;
+    if (arguments.query == null and arguments.full == null and arguments.diagnostic == null) {
+        const request = try arena.create(protocol.ActivityPage);
+        try prepare(request, session, arguments);
+        const page = try arena.create(protocol.ActivityFacts);
+        try store.activityPage(request, page);
+        try writeHeading(out, session, page);
+        for (page.items[0..page.count]) |*item| try outline(store, arena, session, item, out);
+        try continuation(out, session, arguments, page);
+        return output.written();
+    }
+    const reading = try arena.create(Reading);
+    reading.* = .{ .arguments = arguments.* };
     switch (try reading.start(arena, session)) {
         .entry => |entry| {
             store.readActivity(&entry.read) catch |err| {
@@ -364,12 +374,7 @@ fn render(store: *storage.Store, arena: std.mem.Allocator, session: []const u8, 
             }
             try searchContinuation(out, session, arguments, facts);
         },
-        .page => |input| {
-            try store.activityPage(input.request, input.page);
-            try writeHeading(out, session, input.page);
-            for (input.page.items[0..input.page.count]) |*item| try outline(store, arena, session, item, out);
-            try continuation(out, session, arguments, input.page);
-        },
+        .page => unreachable,
     }
     return output.written();
 }
