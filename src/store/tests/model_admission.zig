@@ -1234,6 +1234,7 @@ test "picked continuation work stays within the requested Session among open Tur
                     try settleCallsForTesting(&storage, &tmp, turn, key, &rejected);
                 }
                 try ModelOracle.submit(&storage, &tmp, sessions[1], "more", 1);
+                if (case.engine == .mysql) try store_testing.HistoryStats.analyzed.apply(&storage);
                 const prefixes = [_]u8{ turns[0].session[0], turns[1].session[0], turns[2].session[0] };
                 const peer_base = (std.mem.findNone(u8, "1234", &prefixes).? + 1) * 100000;
                 try store_testing.withoutForeignKeys(&storage, "INSERT INTO turn(turn_id,session_ref,first_admission_id,input_cutoff,operation_id) " ++ projection_sequence ++
