@@ -441,15 +441,15 @@ test "Mermaid Session switch cannot replace a previous conversion until join" {
     try t.expect(self.task.thread == null);
 }
 
+fn captureConversion(raw: *anyopaque, ticket: Diagrams.Ticket, request: Request) void {
+    const owner = runtime(raw);
+    owner.job = .{ .ticket = ticket };
+    owner.job.source.set(request);
+}
+
 test "Mermaid conversion follows identical visible content through row replacement and duplicate departure" {
     const t = std.testing;
     const Held = struct {
-        fn capture(raw: *anyopaque, ticket: Diagrams.Ticket, request: Request) void {
-            const owner = runtime(raw);
-            owner.job = .{ .ticket = ticket };
-            owner.job.source.set(request);
-        }
-
         fn wait(raw: *anyopaque, task: *ClientTask) !void {
             const resume_gate: *std.Io.Event = @ptrCast(@alignCast(raw));
             resume_gate.waitUncancelable(task.io);
@@ -465,7 +465,7 @@ test "Mermaid conversion follows identical visible content through row replaceme
     var diagrams: Diagrams = undefined;
     self.attach(&diagrams);
     defer self.deinit();
-    diagrams.start = Held.capture;
+    diagrams.start = captureConversion;
     const body = "flowchart LR\nStart --> End\n";
     const batch = diagrams.beginRead();
     batch.add(.{ .position = 1 }, 0, body);
@@ -496,9 +496,6 @@ test "Mermaid conversion follows identical visible content through row replaceme
 test "Mermaid visible demand preempts nearby work and reclaims its terminal budget" {
     if (!enabled) return error.SkipZigTest;
     const t = std.testing;
-    const Probe = struct {
-        fn startJob(_: *anyopaque, _: Diagrams.Ticket, _: Request) void {}
-    };
     var bytes = std.Io.Writer.Allocating.init(t.allocator);
     defer bytes.deinit();
     var vx: vaxis.Vaxis = undefined;
@@ -506,7 +503,7 @@ test "Mermaid visible demand preempts nearby work and reclaims its terminal budg
     var self: Self = .{ .io = t.io, .terminal = .{ .out = &bytes.writer, .vx = &vx }, .attachments = &attachments };
     var diagrams: Diagrams = undefined;
     self.attach(&diagrams);
-    diagrams.start = Probe.startJob;
+    diagrams.start = captureConversion;
     defer self.deinit();
     const near: Request = .{ .source = "near", .pixels = .{ .width = 1024, .height = 2048 } };
     var visible = near;
@@ -514,13 +511,15 @@ test "Mermaid visible demand preempts nearby work and reclaims its terminal budg
     const caps: Caps = .{ .images = true };
     diagrams.beginFrame(0).nearby(near);
     _ = diagrams.finishFrame(null, caps, false);
-    const speculative = diagrams.running.?;
+    const speculative = diagrams.running orelse return error.MissingConversion;
+    try t.expectEqualDeep(speculative, self.job.ticket);
+    try t.expectEqualStrings(near.source, self.job.source.request.source);
     try t.expectEqual(near.digest(profile), speculative.digest);
     const both = diagrams.beginFrame(0);
     both.nearby(near);
     both.add(visible);
     _ = diagrams.finishFrame(null, caps, false);
-    try t.expect(diagrams.cancelled);
+    try t.expectError(error.Cancelled, self.task.requests().check());
     try t.expect(!diagrams.settle(speculative, .ready));
     attachments.entries[0] = .{ .digest = @splat(42), .image = .init(99, 3072, 2048) };
     self.live[0] = .{ .key = speculative.digest, .image = .init(17, 1024, 2048), .source = undefined };
@@ -528,15 +527,24 @@ test "Mermaid visible demand preempts nearby work and reclaims its terminal budg
     self.count = 1;
     try t.expectEqual(terminal_limit, self.used());
     _ = diagrams.finishFrame(null, caps, false);
-    try t.expectEqual(visible.digest(profile), diagrams.running.?.digest);
+    try t.expectEqualStrings(visible.source, self.job.source.request.source);
+    try t.expectEqual(visible.digest(profile), self.job.ticket.digest);
     try t.expectEqual(0, self.count);
     try t.expect(self.used() + reservation(visible) <= terminal_limit);
     try t.expectEqual(99, attachments.lookup(@splat(42)).?.id);
-    try t.expect(!diagrams.settle(diagrams.running.?, .invalid));
+    try t.expect(!diagrams.settle(self.job.ticket, .invalid));
     _ = diagrams.finishFrame(null, caps, false);
-    try t.expectEqual(speculative.digest, diagrams.running.?.digest);
+    const resumed = self.job.ticket;
+    try t.expectEqual(speculative.digest, resumed.digest);
     _ = diagrams.finishFrame(null, caps, true);
-    try t.expect(diagrams.cancelled);
+    try t.expect(!diagrams.settle(resumed, .ready));
+    diagrams.beginFrame(0).nearby(near);
+    _ = diagrams.finishFrame(null, caps, true);
+    try t.expect(diagrams.running == null);
+    diagrams.beginFrame(0).nearby(near);
+    _ = diagrams.finishFrame(null, caps, false);
+    try t.expectEqual(speculative.digest, self.job.ticket.digest);
+    try t.expect(resumed.sequence != self.job.ticket.sequence);
 }
 
 test "Mermaid nearby upload failure retries on later visible demand without poisoning the source" {
