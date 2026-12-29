@@ -76,13 +76,72 @@ fn installedVersion(allocator: std.mem.Allocator, io: std.Io, home: []const u8, 
     defer build.deinit(allocator);
     return switch (build) {
         .released => |value| value.version,
-        .source => source: {
-            const result = try process.runWithTimeout(allocator, io, &.{ executable, "--version" }, cancellation, 512, .fromSeconds(5));
-            defer process.dispose(allocator, result);
-            break :source if (result.term.success()) releaseVersion(result.stdout) else null;
+        .source => Installation.executableVersion(allocator, io, executable, cancellation) catch |err| switch (err) {
+            error.UpgradeChildFailed => null,
+            else => return err,
         },
         else => null,
     };
+}
+
+test "restart reads the same complete version from running and selected source builds within five seconds" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(allocator);
+    defer arena.deinit();
+    var environment: std.process.Environ.Map = .init(allocator);
+    defer environment.deinit();
+    const init: std.process.Init = .{ .minimal = .{ .args = .{ .vector = &.{} }, .environ = .empty }, .arena = &arena, .gpa = allocator, .io = io, .environ_map = &environment, .preopens = .empty };
+    const home = try temporary.dir.realPathFileAlloc(io, ".", arena.allocator());
+    try environment.put("HOME", home);
+    const build = ".local/lib/rui/fixture";
+    const binary = try std.fmt.allocPrint(arena.allocator(), "{s}/" ++ build ++ "/bin/rui", .{home});
+    try temporary.dir.createDirPath(io, build ++ "/bin");
+    try temporary.dir.writeFile(io, .{ .sub_path = build ++ "/revision", .data = "source\n" });
+    try temporary.dir.createDirPath(io, ".local/bin");
+    try temporary.dir.symLink(io, binary, ".local/bin/rui", .{});
+
+    const Target = @import("host_restart_all.zig").Target;
+    const prefix = "rui 0.90.1 (";
+    const full = prefix ++ @as([1024 - prefix.len - 2]u8, @splat('x')) ++ ")\n";
+    const expected: candidate.Version = .{ .schema = 90, .patch = 1 };
+    const Row = struct { stdout: []const u8, exit: u8 = 0, running: anyerror!?candidate.Version, selected: anyerror!candidate.Version };
+    for ([_]Row{
+        .{ .stdout = full, .running = expected, .selected = expected },
+        .{ .stdout = full, .exit = 1, .running = null, .selected = error.UpgradeChildFailed },
+        .{ .stdout = full ++ "\n", .running = error.StreamTooLong, .selected = error.StreamTooLong },
+        .{ .stdout = prefix ++ "truncated\n", .running = null, .selected = error.IneligibleInstallation },
+        .{ .stdout = "rui 0.090.1 (fixture)\n", .running = null, .selected = error.IneligibleInstallation },
+    }) |row| {
+        const script = try std.fmt.allocPrint(arena.allocator(), "#!/bin/sh\n[ \"$#\" = 1 ] && [ \"$1\" = --version ] || exit 3\nprintf '%s' '{s}'\nexit {d}\n", .{ row.stdout, row.exit });
+        try temporary.dir.writeFile(io, .{ .sub_path = build ++ "/bin/rui", .data = script, .flags = .{ .permissions = .fromMode(0o700) } });
+        try std.testing.expectEqual(row.running, installedVersion(allocator, io, home, binary, null));
+        const selected = Target.init(init, allocator, home, null, null);
+        defer if (selected) |target| target.deinit(allocator) else |_| {};
+        const version: anyerror!candidate.Version = if (selected) |target| target.version else |err| err;
+        try std.testing.expectEqual(row.selected, version);
+    }
+
+    const Delayed = struct {
+        var started: std.atomic.Value(bool) = .init(false);
+        fn now(_: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
+            const time = clock.now(std.testing.io);
+            return if (clock == .awake and started.swap(true, .monotonic)) time.addDuration(.fromSeconds(6)) else time;
+        }
+    };
+    var vtable = io.vtable.*;
+    vtable.now = Delayed.now;
+    var late = init;
+    late.io.vtable = &vtable;
+    try temporary.dir.writeFile(io, .{ .sub_path = build ++ "/bin/rui", .data = "#!/bin/sh\nprintf 'rui 0.90.1 (fixture)\\n'\n" });
+    Delayed.started.store(false, .monotonic);
+    try std.testing.expectError(error.Timeout, installedVersion(allocator, late.io, home, binary, null));
+    Delayed.started.store(false, .monotonic);
+    try std.testing.expectError(error.Timeout, Target.init(late, allocator, home, null, null));
+    Delayed.started.store(false, .monotonic);
+    try std.testing.expectError(error.Timeout, Installation.executableVersion(allocator, late.io, binary, null));
 }
 
 pub fn observe(allocator: std.mem.Allocator, io: std.Io, home: []const u8, directory: []const u8, cancellation: ?*const client.Cancellation) !Observation {
@@ -324,26 +383,16 @@ pub fn awaitRetirementWithin(io: std.Io, store: []const u8, within_ns: u64) !boo
     return true;
 }
 
-pub fn releaseVersion(reported: []const u8) ?candidate.Version {
-    if (!std.mem.startsWith(u8, reported, "rui ")) return null;
-    const end = std.mem.indexOf(u8, reported[4..], " (") orelse return null;
-    return candidate.Version.parse(reported[4..][0..end]) catch null;
-}
-
-fn arguments(allocator: std.mem.Allocator, binary: []const u8, request: host_start.Spawn, command: enum { check, start, status }) ![]const []const u8 {
+fn arguments(allocator: std.mem.Allocator, binary: []const u8, request: host_start.Spawn, command: enum { check, start }) ![]const []const u8 {
     var argv: std.ArrayList([]const u8) = .empty;
-    try argv.appendSlice(allocator, &.{ binary, "host", switch (command) {
-        .check => "settings",
-        .start => "start",
-        .status => "status",
-    } });
-    if (command == .check) try argv.appendSlice(allocator, &.{ "--check", "--" ++ settings_handoff.check_option });
-    if (command == .start) try argv.appendSlice(allocator, &.{ "--" ++ settings_handoff.input_option, "0" });
+    try argv.appendSlice(allocator, &.{ binary, "host" });
+    try argv.appendSlice(allocator, switch (command) {
+        .check => &.{ "settings", "--check", "--" ++ settings_handoff.check_option },
+        .start => &.{ "start", "--" ++ settings_handoff.input_option, "0" },
+    });
     try argv.appendSlice(allocator, &.{ "--store", request.dir });
-    if (command != .status) {
-        if (request.settings_file) |file| try argv.appendSlice(allocator, &.{ "--settings", file });
-        for (request.assignments) |value| try argv.appendSlice(allocator, &.{ "--set", value });
-    }
+    if (request.settings_file) |file| try argv.appendSlice(allocator, &.{ "--settings", file });
+    for (request.assignments) |value| try argv.appendSlice(allocator, &.{ "--set", value });
     return argv.toOwnedSlice(allocator);
 }
 
@@ -400,16 +449,14 @@ fn retired(io: std.Io, allocator: std.mem.Allocator, plan: *const Plan) !bool {
 
 fn verify(init: std.process.Init, allocator: std.mem.Allocator, plan: *const Plan, executable: []const u8, version: candidate.Version, checked: settings_handoff.Digest, context: process.Context) !ActivationOutcome {
     const until = nowNanos(init.io) + @import("HostStartupWait.zig").readiness_ns;
-    const argv = try arguments(allocator, executable, plan.sources.request, .status);
-    defer allocator.free(argv);
     while (nowNanos(init.io) < until) {
-        if (try verifyPass(init, allocator, plan, argv, version, checked, context, until)) |outcome| return outcome;
+        if (try verifyPass(init, allocator, plan, executable, version, checked, context, until)) |outcome| return outcome;
         _ = try sleepToward(init.io, until);
     }
     return .{ .unconfirmed = .verifying };
 }
 
-fn verifyPass(init: std.process.Init, allocator: std.mem.Allocator, plan: *const Plan, argv: []const []const u8, version: candidate.Version, checked: settings_handoff.Digest, context: process.Context, until: i96) !?ActivationOutcome {
+fn verifyPass(init: std.process.Init, allocator: std.mem.Allocator, plan: *const Plan, executable: []const u8, version: candidate.Version, checked: settings_handoff.Digest, context: process.Context, until: i96) !?ActivationOutcome {
     const directory = plan.sources.request.dir;
     var probe: activation.Probe = .{ .checked = checked, .stopped = .{
         .instance = plan.observed.facts.instance,
@@ -428,16 +475,15 @@ fn verifyPass(init: std.process.Init, allocator: std.mem.Allocator, plan: *const
                 break :peer true;
             } else |_| false,
             .status => {
-                const result = process.runIn(allocator, init.io, argv, null, 8192, .fromNanoseconds(@intCast(@max(1, until - nowNanos(init.io)))), context) catch {
-                    probe.status = .unavailable;
+                facts = client.readForeignHostStatus(allocator, init.io, executable, directory, until, context) catch |err| {
+                    probe.status = switch (err) {
+                        error.OutOfMemory => return err,
+                        error.ForeignHostStatusFailed, error.InvalidForeignHostStatus => .unanswered,
+                        else => .unavailable,
+                    };
                     continue;
                 };
-                defer process.dispose(allocator, result);
-                const parsed = if (result.term.success()) try client.parseUpgradeStatus(allocator, result.stdout) else null;
-                if (parsed) |value| {
-                    facts = value;
-                    probe.status = .{ .answered = .{ .instance = facts.instance, .store = facts.store.slice() } };
-                } else probe.status = .unanswered;
+                probe.status = .{ .answered = .{ .instance = facts.instance, .store = facts.store.slice() } };
             },
             .after => probe.after = if (client.observeUpgradePeer(allocator, init.io, directory, until)) |peer| peer: {
                 after = peer;
@@ -686,25 +732,22 @@ test "upgrade public commands preserve semantic sources and Host directory routi
         .{ .dir = "/host", .assignments = &.{"interface.dir=/moved/interface"} },
         .{ .dir = "/host", .assignments = &.{"store.mysql.url=env:PRIVATE_DATABASE"} },
     }) |request| {
-        inline for (.{ .check, .start, .status }) |command| {
+        inline for (.{ .check, .start }) |command| {
             const argv = try arguments(arena.allocator(), "/target/bin/rui", request, command);
             try std.testing.expectEqualStrings("/target/bin/rui", argv[0]);
             try std.testing.expectEqualStrings("host", argv[1]);
-            const at: usize = if (command == .status) 3 else 5;
-            try std.testing.expectEqualStrings("--store", argv[at]);
-            try std.testing.expectEqualStrings(request.dir, argv[at + 1]);
-            var offset = at + 2;
-            if (command != .status) {
-                if (request.settings_file) |file| {
-                    try std.testing.expectEqualStrings("--settings", argv[offset]);
-                    try std.testing.expectEqualStrings(file, argv[offset + 1]);
-                    offset += 2;
-                }
-                for (request.assignments) |value| {
-                    try std.testing.expectEqualStrings("--set", argv[offset]);
-                    try std.testing.expectEqualStrings(value, argv[offset + 1]);
-                    offset += 2;
-                }
+            try std.testing.expectEqualStrings("--store", argv[5]);
+            try std.testing.expectEqualStrings(request.dir, argv[6]);
+            var offset: usize = 7;
+            if (request.settings_file) |file| {
+                try std.testing.expectEqualStrings("--settings", argv[offset]);
+                try std.testing.expectEqualStrings(file, argv[offset + 1]);
+                offset += 2;
+            }
+            for (request.assignments) |value| {
+                try std.testing.expectEqualStrings("--set", argv[offset]);
+                try std.testing.expectEqualStrings(value, argv[offset + 1]);
+                offset += 2;
             }
             try std.testing.expectEqual(offset, argv.len);
         }

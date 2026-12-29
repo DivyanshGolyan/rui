@@ -188,9 +188,10 @@ fn regular(io: std.Io, name: []const u8, executable: bool) !bool {
 }
 
 pub fn executableVersion(allocator: Allocator, io: std.Io, binary: []const u8, cancellation: ?*const client.Cancellation) !?releases.Version {
-    const output = try process.output(allocator, io, &.{ binary, "--version" }, cancellation, 1024);
-    defer allocator.free(output);
-    const line = std.mem.trimEnd(u8, output, "\n");
+    const result = try process.runWithTimeout(allocator, io, &.{ binary, "--version" }, cancellation, 1024, .fromSeconds(5));
+    defer process.dispose(allocator, result);
+    if (!result.term.success()) return error.UpgradeChildFailed;
+    const line = std.mem.trimEnd(u8, result.stdout, "\n");
     if (!std.mem.startsWith(u8, line, "rui ") or !std.mem.endsWith(u8, line, ")")) return null;
     const end = std.mem.indexOf(u8, line[4..], " (") orelse return null;
     return releases.Version.parse(line[4..][0..end]) catch null;

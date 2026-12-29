@@ -1070,8 +1070,10 @@ fn observeHostForUpgradeAt(allocator: std.mem.Allocator, io: std.Io, paths: *con
     };
 }
 
+const upgrade_process = @import("upgrade_process.zig");
+
 pub const ForeignHostReader = struct {
-    status: *const fn (allocator: std.mem.Allocator, io: std.Io, executable: []const u8, directory: []const u8, until: i128) anyerror!StatusFacts = readForeignHostStatus,
+    status: *const fn (allocator: std.mem.Allocator, io: std.Io, executable: []const u8, directory: []const u8, until: i128, context: upgrade_process.Context) anyerror!StatusFacts = readForeignHostStatus,
     generation: *const fn (pid: c_int) anyerror!u64 = @import("host_identity.zig").generation,
 };
 
@@ -1084,23 +1086,18 @@ fn readForeignHost(allocator: std.mem.Allocator, io: std.Io, pid: c_int, directo
     var wiping: @import("secret_value.zig").WipingAllocator = .{ .backing = allocator };
     var snapshot = try identity.snapshot(wiping.allocator(), pid);
     defer snapshot.deinit(wiping.allocator());
-    const facts = try reader.status(allocator, io, snapshot.executable, directory, until);
+    const facts = try reader.status(allocator, io, snapshot.executable, directory, until, .{});
     try (upgrade_discovery.Process{ .pid = pid, .started = snapshot.started }).confirm(pid, reader.generation(pid) catch null);
     return facts;
 }
 
-pub fn readForeignHostStatus(allocator: std.mem.Allocator, io: std.Io, executable: []const u8, directory: []const u8, until: i128) !StatusFacts {
+pub fn readForeignHostStatus(allocator: std.mem.Allocator, io: std.Io, executable: []const u8, directory: []const u8, until: i128, context: upgrade_process.Context) !StatusFacts {
     if (until <= std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds) return error.TransferInactive;
-    const processes = try std.process.run(allocator, io, .{
-        .argv = &.{ executable, "host", "status", "--store", directory },
-        .stdout_limit = .limited(foreign_status_limit),
-        .stderr_limit = .limited(4096),
-        .timeout = .{ .deadline = .{ .raw = .{ .nanoseconds = @intCast(until) }, .clock = .awake } },
-    });
-    defer allocator.free(processes.stdout);
-    defer allocator.free(processes.stderr);
-    if (!processes.term.success()) return error.ForeignHostStatusFailed;
-    return (try parseUpgradeStatus(allocator, processes.stdout)) orelse error.InvalidForeignHostStatus;
+    const deadline: std.Io.Clock.Timestamp = .{ .raw = .{ .nanoseconds = @intCast(until) }, .clock = .awake };
+    const result = try upgrade_process.runUntilIn(allocator, io, &.{ executable, "host", "status", "--store", directory }, null, foreign_status_limit, deadline, context);
+    defer upgrade_process.dispose(allocator, result);
+    if (!result.term.success()) return error.ForeignHostStatusFailed;
+    return (try parseUpgradeStatus(allocator, result.stdout)) orelse error.InvalidForeignHostStatus;
 }
 
 const foreign_status_limit = 64 * 1024;
@@ -1160,8 +1157,8 @@ pub fn observeUpgradePeer(allocator: std.mem.Allocator, io: std.Io, directory: [
     return identity.snapshot(allocator, try identity.peer(fd));
 }
 
-pub fn parseUpgradeStatus(allocator: std.mem.Allocator, bytes: []const u8) !?StatusFacts {
-    if (bytes.len > 64 * 1024) return null;
+fn parseUpgradeStatus(allocator: std.mem.Allocator, bytes: []const u8) !?StatusFacts {
+    if (bytes.len > foreign_status_limit) return null;
     const Envelope = struct {
         type: []const u8,
         status: []const u8,
@@ -1608,7 +1605,7 @@ test "SH-99 upgrade Host observation reads the current wire in one exchange and 
         var directory_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
         var directory_len: usize = 0;
 
-        fn status(allocator: std.mem.Allocator, io: std.Io, executable: []const u8, directory: []const u8, until: i128) anyerror!StatusFacts {
+        fn status(allocator: std.mem.Allocator, io: std.Io, executable: []const u8, directory: []const u8, until: i128, _: upgrade_process.Context) anyerror!StatusFacts {
             _ = allocator;
             _ = io;
             _ = executable;
@@ -4441,23 +4438,41 @@ test "WIR-5 foreign Host status decodes through its own executable" {
             try file.writeStreamingAll(std.testing.io, body);
         }
     };
-    try Script.write(tmp.dir, "ready", "#!/bin/sh\nif [ \"$1\" != host ] || [ \"$2\" != status ] || [ \"$3\" != --store ] || [ \"$4\" != /host ]; then exit 3; fi\nprintf '%s\\n' '" ++ released ++ "'\n");
-    try Script.write(tmp.dir, "refused", "#!/bin/sh\nexit 1\n");
-    try Script.write(tmp.dir, "garbled", "#!/bin/sh\nprintf 'not json\\n'\n");
+    const command =
+        \\[ "$#" = 4 ] && [ "$1" = host ] && [ "$2" = status ] && [ "$3" = --store ] && [ "$4" = /host ] || exit 3
+        \\
+    ++ std.fmt.comptimePrint("printf '%s%{d}s' '{s}' ''\n", .{ 64 * 1024 - released.len, released });
     const ready = try std.fmt.allocPrint(allocator, "{s}/ready", .{root});
     defer allocator.free(ready);
-    const read = try readForeignHostStatus(allocator, io, ready, "/host", until);
-    try std.testing.expectEqualStrings("/host", read.store.slice());
+    var environment: std.process.Environ.Map = .init(allocator);
+    defer environment.deinit();
+    try environment.put("RUI_STATUS_TEST", "captured");
+    const captured: upgrade_process.Context = .{ .environ_map = &environment, .cwd = .{ .path = "/" } };
+    const inherited = "#!/bin/sh\n" ++ command;
+    const replacement = "#!/bin/sh\n[ \"$RUI_STATUS_TEST\" = captured ] && [ \"$(pwd)\" = / ] || exit 4\n" ++ command;
+    inline for (.{ inherited, replacement }, .{ upgrade_process.Context{}, captured }) |script, context| {
+        try Script.write(tmp.dir, "ready", script);
+        const read = try readForeignHostStatus(allocator, io, ready, "/host", until, context);
+        try std.testing.expectEqualStrings("/host", read.store.slice());
+        try std.testing.expectEqual(facts.instance, read.instance);
+        try std.testing.expectEqual(facts.settings_digest, read.settings_digest);
+        try Script.write(tmp.dir, "ready", script ++ "printf ' '\n");
+        try std.testing.expectError(error.StreamTooLong, readForeignHostStatus(allocator, io, ready, "/host", until, context));
+        try Script.write(tmp.dir, "ready", script ++ "printf '%4097s' '' >&2\n");
+        try std.testing.expectError(error.StreamTooLong, readForeignHostStatus(allocator, io, ready, "/host", until, context));
+    }
+    try Script.write(tmp.dir, "refused", "#!/bin/sh\nexit 1\n");
+    try Script.write(tmp.dir, "garbled", "#!/bin/sh\nprintf 'not json\\n'\n");
     const refused = try std.fmt.allocPrint(allocator, "{s}/refused", .{root});
     defer allocator.free(refused);
-    try std.testing.expectError(error.ForeignHostStatusFailed, readForeignHostStatus(allocator, io, refused, "/host", until));
+    try std.testing.expectError(error.ForeignHostStatusFailed, readForeignHostStatus(allocator, io, refused, "/host", until, .{}));
     const garbled = try std.fmt.allocPrint(allocator, "{s}/garbled", .{root});
     defer allocator.free(garbled);
-    try std.testing.expectError(error.InvalidForeignHostStatus, readForeignHostStatus(allocator, io, garbled, "/host", until));
+    try std.testing.expectError(error.InvalidForeignHostStatus, readForeignHostStatus(allocator, io, garbled, "/host", until, .{}));
     const missing = try std.fmt.allocPrint(allocator, "{s}/missing", .{root});
     defer allocator.free(missing);
-    try std.testing.expectError(error.FileNotFound, readForeignHostStatus(allocator, io, missing, "/host", until));
-    try std.testing.expectError(error.TransferInactive, readForeignHostStatus(allocator, io, ready, "/host", std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds - 1));
+    try std.testing.expectError(error.FileNotFound, readForeignHostStatus(allocator, io, missing, "/host", until, .{}));
+    try std.testing.expectError(error.TransferInactive, readForeignHostStatus(allocator, io, ready, "/host", std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds - 1, .{}));
 }
 
 fn socketPair() ![2]std.posix.fd_t {

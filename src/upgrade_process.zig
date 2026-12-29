@@ -1,14 +1,14 @@
 const std = @import("std");
 const launch_transfer = @import("host_launch_transfer.zig");
-const client = @import("client.zig");
+const Cancellation = @import("cancellation.zig");
 const policy = @import("download_policy.zig");
 const stderr_limit = 4096;
 
-pub fn check(cancellation: ?*const client.Cancellation) error{Cancelled}!void {
+pub fn check(cancellation: ?*const Cancellation) error{Cancelled}!void {
     if (cancellation) |token| if (token.stopped.load(.acquire)) return error.Cancelled;
 }
 
-pub fn waitForTestGate(allocator: std.mem.Allocator, io: std.Io, selected_gate: ?[]const u8, cancellation: ?*const client.Cancellation, timeout: std.Io.Duration) !void {
+pub fn waitForTestGate(allocator: std.mem.Allocator, io: std.Io, selected_gate: ?[]const u8, cancellation: ?*const Cancellation, timeout: std.Io.Duration) !void {
     const gate = selected_gate orelse return;
     try check(cancellation);
     const held = std.Io.Dir.cwd().openFile(io, gate, .{}) catch |err| {
@@ -94,25 +94,25 @@ fn captureInput(allocator: std.mem.Allocator, io: std.Io, argv: []const []const 
     return .{ .term = term, .stdout = captured_stdout, .stderr = try stderr_bytes.toOwnedSlice(allocator) };
 }
 
-pub fn run(allocator: std.mem.Allocator, io: std.Io, argv: []const []const u8, cancellation: ?*const client.Cancellation, limit: usize) !Result {
+pub fn run(allocator: std.mem.Allocator, io: std.Io, argv: []const []const u8, cancellation: ?*const Cancellation, limit: usize) !Result {
     return runWithTimeout(allocator, io, argv, cancellation, limit, .fromSeconds(300));
 }
 
-pub fn runWithTimeout(allocator: std.mem.Allocator, io: std.Io, argv: []const []const u8, cancellation: ?*const client.Cancellation, limit: usize, timeout: std.Io.Duration) !Result {
+pub fn runWithTimeout(allocator: std.mem.Allocator, io: std.Io, argv: []const []const u8, cancellation: ?*const Cancellation, limit: usize, timeout: std.Io.Duration) !Result {
     return runIn(allocator, io, argv, cancellation, limit, timeout, .{});
 }
 
-pub fn runIn(allocator: std.mem.Allocator, io: std.Io, argv: []const []const u8, cancellation: ?*const client.Cancellation, limit: usize, timeout: std.Io.Duration, context: Context) !Result {
+pub fn runIn(allocator: std.mem.Allocator, io: std.Io, argv: []const []const u8, cancellation: ?*const Cancellation, limit: usize, timeout: std.Io.Duration, context: Context) !Result {
     try check(cancellation);
     const deadline: std.Io.Clock.Timestamp = .fromNow(io, .{ .raw = timeout, .clock = .awake });
     return runUntilIn(allocator, io, argv, cancellation, limit, deadline, context);
 }
 
-fn runUntil(allocator: std.mem.Allocator, io: std.Io, argv: []const []const u8, cancellation: ?*const client.Cancellation, limit: usize, deadline: std.Io.Clock.Timestamp) !Result {
+fn runUntil(allocator: std.mem.Allocator, io: std.Io, argv: []const []const u8, cancellation: ?*const Cancellation, limit: usize, deadline: std.Io.Clock.Timestamp) !Result {
     return runUntilIn(allocator, io, argv, cancellation, limit, deadline, .{});
 }
 
-fn runUntilIn(allocator: std.mem.Allocator, io: std.Io, argv: []const []const u8, cancellation: ?*const client.Cancellation, limit: usize, deadline: std.Io.Clock.Timestamp, context: Context) !Result {
+pub fn runUntilIn(allocator: std.mem.Allocator, io: std.Io, argv: []const []const u8, cancellation: ?*const Cancellation, limit: usize, deadline: std.Io.Clock.Timestamp, context: Context) !Result {
     try check(cancellation);
     if (deadline.durationFromNow(io).raw.nanoseconds <= 0) return error.Timeout;
     var done: std.atomic.Value(bool) = .init(false);
@@ -134,7 +134,7 @@ fn runUntilIn(allocator: std.mem.Allocator, io: std.Io, argv: []const []const u8
     return future.await(io);
 }
 
-pub fn output(allocator: std.mem.Allocator, io: std.Io, argv: []const []const u8, cancellation: ?*const client.Cancellation, limit: usize) ![]u8 {
+pub fn output(allocator: std.mem.Allocator, io: std.Io, argv: []const []const u8, cancellation: ?*const Cancellation, limit: usize) ![]u8 {
     const result = try run(allocator, io, argv, cancellation, limit);
     defer allocator.free(result.stderr);
     errdefer allocator.free(result.stdout);
@@ -157,11 +157,11 @@ pub const Download = struct {
         try policy.writeDiagnostic(writer, self.stderr orelse return);
     }
 
-    pub fn output(self: *Download, allocator: std.mem.Allocator, io: std.Io, request: Request, cancellation: ?*const client.Cancellation, limit: usize) ![]u8 {
+    pub fn output(self: *Download, allocator: std.mem.Allocator, io: std.Io, request: Request, cancellation: ?*const Cancellation, limit: usize) ![]u8 {
         return self.outputUntil(allocator, io, request, cancellation, limit, "curl", .fromNow(io, .{ .raw = .fromNanoseconds(policy.download_timeout_ns), .clock = .awake }));
     }
 
-    pub fn outputUntil(self: *Download, allocator: std.mem.Allocator, io: std.Io, request: Request, cancellation: ?*const client.Cancellation, limit: usize, executable: []const u8, deadline: std.Io.Clock.Timestamp) ![]u8 {
+    pub fn outputUntil(self: *Download, allocator: std.mem.Allocator, io: std.Io, request: Request, cancellation: ?*const Cancellation, limit: usize, executable: []const u8, deadline: std.Io.Clock.Timestamp) ![]u8 {
         var family = self.family;
         while (true) {
             try check(cancellation);
@@ -197,7 +197,7 @@ pub const Download = struct {
     }
 };
 
-pub fn downloadOutput(allocator: std.mem.Allocator, io: std.Io, request: Download.Request, cancellation: ?*const client.Cancellation, limit: usize, download: ?*Download) ![]u8 {
+pub fn downloadOutput(allocator: std.mem.Allocator, io: std.Io, request: Download.Request, cancellation: ?*const Cancellation, limit: usize, download: ?*Download) ![]u8 {
     var local: Download = .{};
     defer local.deinit(allocator);
     return (download orelse &local).output(allocator, io, request, cancellation, limit);
@@ -234,7 +234,7 @@ test "upgrade process download failure retains only the last attempt's diagnosti
 }
 
 test "upgrade process pre-cancellation starts no child" {
-    var token: client.Cancellation = .{};
+    var token: Cancellation = .{};
     token.requestStop();
     try std.testing.expectError(error.Cancelled, run(std.testing.allocator, std.testing.io, &.{"definitely-not-a-program"}, &token, 10));
 }
@@ -252,7 +252,7 @@ test "upgrade process cancellation kills a child after it records readiness" {
         allocator: std.mem.Allocator,
         io: std.Io,
         marker: []const u8,
-        token: *const client.Cancellation,
+        token: *const Cancellation,
         input: ?[]const u8,
         failure: ?anyerror = null,
         fn execute(self: *@This()) void {
@@ -274,7 +274,7 @@ test "upgrade process cancellation kills a child after it records readiness" {
     defer allocator.free(input);
     @memset(input, 'i');
     for ([_]?[]const u8{ null, input }) |pending| {
-        var token: client.Cancellation = .{};
+        var token: Cancellation = .{};
         var worker: Worker = .{ .allocator = allocator, .io = io, .marker = marker, .token = &token, .input = pending };
         {
             const thread = try std.Thread.spawn(.{}, Worker.execute, .{&worker});
@@ -398,7 +398,7 @@ test "upgrade process download cancellation and expired deadline start no child"
     const io = std.testing.io;
     var download: Download = .{};
     defer download.deinit(allocator);
-    var cancellation: client.Cancellation = .{};
+    var cancellation: Cancellation = .{};
     cancellation.requestStop();
     const request: Download.Request = .{ .url = "https://fixture.invalid" };
     const missing = "/nonexistent/rui-download-child";
@@ -417,7 +417,7 @@ test "upgrade test gate is opt-in, acknowledges only held gates and bounds cance
     defer allocator.free(gate);
     const entered = try std.fmt.allocPrint(allocator, "{s}.entered", .{gate});
     defer allocator.free(entered);
-    var token: client.Cancellation = .{};
+    var token: Cancellation = .{};
     token.requestStop();
     try waitForTestGate(allocator, io, null, &token, .fromSeconds(0));
     try waitForTestGate(allocator, io, gate, null, .fromSeconds(0));
