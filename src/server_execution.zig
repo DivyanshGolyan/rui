@@ -8429,7 +8429,9 @@ test "catalog refresh releases the response while saving and validates only the 
         fn publish(self: @This(), expected: model_list.CatalogStatus) !void {
             const native = self.native;
             const lists = native.run.shared.model_lists;
-            const work = native.workspace.listings.getPtr(.catalog);
+            const response = native.workspace.listings.getPtr(.catalog).response.?;
+            pages.unmap_for_testing = .{ .address = @intFromPtr(response.ptr), .len = response.len };
+            defer pages.unmap_for_testing = null;
             const unit = &self.home.link.unit;
             unit.attach(native.run.shared.lifecycle.dispatchSender());
             defer {
@@ -8437,7 +8439,7 @@ test "catalog refresh releases the response while saving and validates only the 
                 unit.detach();
             }
             try std.testing.expect(try self.home.startClass(native, .catalog));
-            const response_released = work.response == null;
+            const before_settlement = pages.unmap_for_testing.?.calls;
             const status = (try lists.capture(std.testing.allocator, .status)).catalog_status;
             var result: anyerror!void = {};
             if (unit.idle()) {
@@ -8447,7 +8449,8 @@ test "catalog refresh releases the response while saving and validates only the 
                 result = self.home.finish(native, false);
                 try std.testing.expectEqual(.pending, status);
             }
-            try std.testing.expect(response_released);
+            try std.testing.expectEqual(.once, std.meta.activeTag(before_settlement));
+            try std.testing.expectEqual(.once, std.meta.activeTag(pages.unmap_for_testing.?.calls));
             try std.testing.expectEqual(expected, (try lists.capture(std.testing.allocator, .status)).catalog_status);
             try std.testing.expect(!native.reactor.?.listingPending());
             return result;
@@ -8500,10 +8503,12 @@ test "catalog refresh releases the response while saving and validates only the 
     try std.testing.expectEqualStrings("\"next\"", unchanged.etag.?.slice());
     try std.testing.expectEqual(@as(?u32, 123), (try storage.modelFact(model.key())).?.context_window);
 
-    try refresh.request("\"next\"", .{ .status = 200, .body = "not JSON" });
-    try refresh.publish(.failed);
-    try std.testing.expectEqual(saved.generation, (try storage.readModelCatalogSource()).?.generation);
-    try std.testing.expectEqual(@as(?u32, 123), (try storage.modelFact(model.key())).?.context_window);
+    for ([_]Reply{ .{ .status = 200, .body = "not JSON" }, .{ .status = 503 } }) |rejected| {
+        try refresh.request("\"next\"", rejected);
+        try refresh.publish(.failed);
+        try std.testing.expectEqual(saved.generation, (try storage.readModelCatalogSource()).?.generation);
+        try std.testing.expectEqual(@as(?u32, 123), (try storage.modelFact(model.key())).?.context_window);
+    }
 
     const Unusable = struct { etag: ?[]const u8, origin: [64]u8 };
     for ([_]Unusable{
