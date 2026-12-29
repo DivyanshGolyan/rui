@@ -112,17 +112,17 @@ pub fn validateImportedToolSet(offered: *const tool_record.HostToolSet) !void {
 fn saveToolSet(self: *Store, offered: *const tool_record.HostToolSet, host: ?*store_core.HostTools) !u64 {
     const digest = tool_set_domain.toolSetDigest(offered);
     var input: SaveHostToolSet.Input = .{ .offered = offered, .digest = &digest, .point = host != null };
-    while (true) switch (try self.queue().write(saveToolSetHeld, self.bind(), .{ input, host })) {
+    while (true) switch (try self.queue().write(saveToolSetHeld, self.bind(), .{ self, input, host })) {
         .more => |start| input.start = start,
         .saved => |id| return id,
     };
 }
 
-fn saveToolSetHeld(lane: *store_core.Lane, input: SaveHostToolSet.Input, host: ?*store_core.HostTools) !SaveHostToolSet.Result {
+fn saveToolSetHeld(lane: *store_core.Lane, self: *Store, input: SaveHostToolSet.Input, host: ?*store_core.HostTools) !SaveHostToolSet.Result {
     const result = try transition.apply(lane, SaveHostToolSet, input, .{});
     if (host) |summary| if (result == .saved) {
         summary.set_id = result.saved;
-        lane.host.adoptHostTools(summary.*);
+        self.adoptHostTools(summary.*);
     };
     return result;
 }
