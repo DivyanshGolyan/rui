@@ -388,7 +388,7 @@ esac
         drifted = self.commit(48, steps=["CREATE TABLE a(y)"])
         self.main(drifted)
         self.published("v0.48.0", shipped)
-        with self.assertRaisesRegex(SystemExit, "changes the migration steps from \\[47\\] that v0.48.0 shipped"):
+        with self.assertRaisesRegex(SystemExit, r"changes the migration steps from \[47\] below the format that v0\.48\.0 shipped"):
             self.plan(drifted)
         appended = self.commit(49, steps=["CREATE TABLE a(x)", "ALTER TABLE a RENAME x TO y"])
         self.main(appended)
