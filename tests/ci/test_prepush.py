@@ -80,6 +80,18 @@ class LivePlanTest(PrepushCase):
                 default = dict(prepush.checks([path], AVAILABLE, "BASE"))
                 self.assertFalse({"live MySQL", "live, CI only"} & set(default))
 
+    def test_the_live_mysql_step_never_runs_a_whole_suite(self):
+        candidates = {path for patterns, *_ in select_tests.LIVE_RULES for path in patterns if "*" not in path and not path.startswith("!")}
+        candidates |= {"src/store/rsql.zig", "src/store/Store.zig", "src/store/schema.zig", "src/store.zig"}
+        candidates |= select_tests.tree_graph().live_conformance
+        for path in sorted(candidates):
+            with self.subTest(path=path):
+                self.file(path)
+                command = dict(prepush.checks([path], AVAILABLE, "BASE", "full", mysql=True)).get("live MySQL")
+                if command:
+                    self.assertFalse(set(command) & {"test", "test-native", "check", "check-full"}, command)
+                    self.assertFalse(any(word.startswith("-Dtest-filter") for word in command))
+
 
 class PrepushTest(PrepushCase):
     def commands(self, paths, deleted=()):
@@ -596,18 +608,6 @@ class PrepushTest(PrepushCase):
         self.assertIsInstance(without["live MySQL"], prepush.Skipped)
         self.assertIn("RUI_TEST_MYSQL_SOCKET", without["live MySQL"].reason)
         self.assertTrue(without["live MySQL"].reason.endswith("so CI runs test-store"))
-
-    def test_the_live_mysql_step_never_runs_a_whole_suite(self):
-        candidates = {path for patterns, *_ in select_tests.LIVE_RULES for path in patterns if "*" not in path and not path.startswith("!")}
-        candidates |= {"src/store/rsql.zig", "src/store/Store.zig", "src/store/schema.zig", "src/store.zig"}
-        candidates |= select_tests.tree_graph().live_conformance
-        for path in sorted(candidates):
-            with self.subTest(path=path):
-                self.file(path)
-                command = dict(prepush.checks([path], AVAILABLE, "BASE", "full", mysql=True)).get("live MySQL")
-                if command:
-                    self.assertFalse(set(command) & {"test", "test-native", "check", "check-full"}, command)
-                    self.assertFalse(any(word.startswith("-Dtest-filter") for word in command))
 
     def test_only_a_zig_source_edit_loads_the_reach_map_and_an_unknown_map_plans_without_one(self):
         def unreachable():
