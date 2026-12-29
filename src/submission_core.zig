@@ -133,7 +133,6 @@ pub fn Core(comptime Loan: type) type {
             dispose,
             discard,
             quiesce,
-            retire,
             begin: struct { intent: Intent(Loan), before: ?queue_lifecycle.Queue },
             reserved: [36]u8,
             launched,
@@ -188,7 +187,6 @@ pub fn Core(comptime Loan: type) type {
                     self.retry = null;
                     return .{};
                 },
-                .retire => return self.retire(),
                 .begin => |start| {
                     std.debug.assert(self.intent == null and !running);
                     std.debug.assert(start.intent.ticket() == null or self.accepted_loan == null);

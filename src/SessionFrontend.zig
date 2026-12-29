@@ -9535,8 +9535,7 @@ test "App Session accepted message refresh keeps the next draft intact without p
     defer fixture.deinit();
     const self = fixture.self;
     const original = self.input.submitText("accepted original");
-    self.submission.holdAccepted(original, @splat('K'), .{});
-    self.submission.core.accepted = .{ .kind = .message, .key = @splat('K') };
+    try self.submission.acceptTestMessage(original, @splat('K'), .{});
     defer _ = self.submission.send(.dispose) catch unreachable;
     _ = self.input.append("next draft");
     self.screen.feed.at_end = false;
@@ -9563,10 +9562,8 @@ test "SUI-165 a refresh asks the Host about a held accepted Message and settles 
     const self = fixture.self;
     for (std.enums.values(Submission.Verdict), 0..) |verdict, round| {
         const key: [36]u8 = @splat(@intCast('A' + round));
-        _ = self.submission.send(.{ .observe = .{ .begin = .{ .key = key, .before = null } } }) catch unreachable;
-        var store: protocol.Bounded(protocol.max_store_bytes) = .{};
-        try store.set("/canonical-store");
-        self.submission.holdAccepted(self.input.submitText("accepted original"), key, store);
+        const store = try protocol.Bounded(protocol.max_store_bytes).from("/canonical-store");
+        try self.submission.acceptTestMessage(self.input.submitText("accepted original"), key, .{ .store = store });
         defer _ = self.submission.send(.dispose) catch unreachable;
         _ = self.input.append("next draft");
         self.reading.opening.on(.{ .landed = .opening });
@@ -10732,8 +10729,7 @@ test "SessionFrontend a feed read started before a send is retried without advan
         }.complete);
         const key: [36]u8 = @splat('K');
         const ticket = self.input.submitText("waiting");
-        _ = self.submission.send(.{ .observe = .{ .begin = .{ .key = key, .before = null } } }) catch unreachable;
-        self.submission.holdAccepted(ticket, key, .{});
+        try self.submission.acceptTestMessage(ticket, key, .{});
         defer _ = self.submission.send(.dispose) catch unreachable;
         try self.settleReader();
         try std.testing.expectEqualDeep(before, self.pace.at());
@@ -10749,7 +10745,44 @@ test "SessionFrontend a feed read started before a send is retried without advan
     }
 }
 
+test "SessionFrontend an approval on the current Turn keeps an unbound Message queued on refresh" {
+    const key: [36]u8 = @splat('K');
+    var fixture = try FeedFixture.create();
+    defer fixture.destroy();
+    const self = &fixture.held.self;
+    try self.submission.acceptTestMessage(self.input.submitText("waiting original"), key, .{ .store = try .from("origin") });
+    defer _ = self.submission.send(.dispose) catch unreachable;
+    const before = try fixture.held.shown();
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, before, "waiting original"));
+    var observed: protocol_reply.CommandObservation = .{ .key = try .from(&key), .status = .accepted, .kind = .message, .state = .waiting_for_permission };
+    fixture.opening_verdict = Submission.verdict(observed);
+    try fixture.pageWithQueue(.opening, &.{.{ .key = 10, .text = "", .admission = true, .message_key = key }}, true, true, .{
+        .queued = .{ .count = 1, .oldest_position = 10, .newest_admission = 7, .newest_position = 10 },
+        .shown = .{ .admission = 7, .line = try .from("waiting original") },
+    });
+    self.live.work.state = .{ .approval = .{ .since = 1 } };
+    const queued = try fixture.held.shown();
+    try std.testing.expect(std.mem.indexOf(u8, queued, "Needs approval") != null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, queued, "waiting original"));
+    try std.testing.expect(std.mem.indexOf(u8, queued, "(faded) waiting original") != null);
+    observed.binding = .{ .turn = 2, .operation = 3, .attempt = 1 };
+    fixture.opening_verdict = Submission.verdict(observed);
+    try fixture.page(.opening, &.{.{ .key = 12, .text = "later\n" }}, false, true);
+    try std.testing.expect(std.mem.indexOf(u8, try fixture.held.shown(), "waiting original") == null);
+}
+
 test "SessionFrontend a watched send appears once while a snapshot empties before its terminal row attaches" {
+    const Worker = struct {
+        fn wait(raw: *anyopaque, task: *Task) !void {
+            const ready: *std.Io.Event = @ptrCast(@alignCast(raw));
+            ready.waitUncancelable(task.io);
+        }
+
+        fn finish(ready: *std.Io.Event, frontend: *Self) !void {
+            ready.set(std.testing.io);
+            try std.testing.expect(frontend.joinAdmission() == .accepted);
+        }
+    };
     const key: [36]u8 = @splat('K');
     for ([_]bool{ false, true }) |receipt_first| for ([_]bool{ false, true }) |stopped| {
         const fixture = try FeedFixture.create();
@@ -10757,17 +10790,26 @@ test "SessionFrontend a watched send appears once while a snapshot empties befor
         const self = &fixture.held.self;
         try fixture.page(.opening, &.{.{ .key = 1, .text = "earlier\n" }}, true, true);
         const ticket = self.input.submitText("waiting original");
-        _ = self.submission.send(.{ .observe = .{ .begin = .{ .key = key, .before = null } } }) catch unreachable;
-        if (receipt_first) _ = self.submission.send(.{ .observe = .{ .receipt = .{ .key = key, .admission = 7 } } }) catch unreachable;
-        self.submission.holdAccepted(ticket, key, .{});
-        defer _ = self.submission.send(.dispose) catch unreachable;
+        try self.submission.prepareTestMessage(ticket, key, .{});
+        var ready: std.Io.Event = .unset;
+        try self.submission.task.start(std.testing.io, &ready, Worker.wait);
+        errdefer {
+            ready.set(std.testing.io);
+            _ = self.submission.join();
+        }
+        if (receipt_first) try Worker.finish(&ready, self);
+        try std.testing.expectEqualStrings("waiting original", try self.input.message(ticket));
         var line: queued_line.Line = .{};
         try line.set("waiting original");
         try fixture.pageWithQueue(.scan, &.{.{ .key = 10, .text = "", .admission = true, .message_key = key }}, false, false, .{
             .queued = .{ .count = 1, .oldest_position = 10, .newest_admission = 7, .newest_position = 10 },
             .shown = .{ .admission = 7, .line = line },
         });
-        if (!receipt_first) _ = self.submission.send(.{ .observe = .{ .receipt = .{ .key = key, .admission = 7 } } }) catch unreachable;
+        if (!receipt_first) {
+            try std.testing.expectEqualStrings("waiting original", try self.input.message(ticket));
+            try Worker.finish(&ready, self);
+        }
+        try std.testing.expectError(error.NoSubmission, self.input.message(ticket));
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, try fixture.held.shown(), "waiting original"));
         try fixture.page(.scan, &.{}, false, false);
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, try fixture.held.shown(), "waiting original"));
@@ -10779,6 +10821,7 @@ test "SessionFrontend a watched send appears once while a snapshot empties befor
         const terminal = try fixture.held.shown();
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, terminal, "waiting original"));
         if (stopped) try std.testing.expect(std.mem.indexOf(u8, terminal, "Stopped before it ran") != null);
+        try std.testing.expect((try self.submission.send(.dispose)).release == null);
     };
 }
 
@@ -10808,7 +10851,7 @@ test "SessionFrontend Opening settles a represented preview after a detached ter
         var fixture = try FeedFixture.create();
         defer fixture.destroy();
         const self = &fixture.held.self;
-        self.submission.holdAccepted(self.input.submitText("waiting original"), key, try .from("origin"));
+        try self.submission.acceptTestMessage(self.input.submitText("waiting original"), key, .{ .store = try .from("origin") });
         defer _ = self.submission.send(.dispose) catch unreachable;
         try fixture.pageWithQueue(.opening, &.{.{ .key = 10, .text = "", .admission = true, .message_key = key }}, false, false, .{
             .queued = .{ .count = 1, .oldest_position = 10, .newest_admission = 7, .newest_position = 10 },
@@ -10853,9 +10896,7 @@ test "SUI-166 a replay page whose aggregate is refused still hands off the keyed
     defer fixture.destroy();
     const self = &fixture.held.self;
     const ticket = self.input.submitText("local input");
-    _ = self.submission.send(.{ .observe = .{ .begin = .{ .key = @splat('K'), .before = null } } }) catch unreachable;
-    _ = self.submission.send(.{ .observe = .{ .receipt = .{ .key = @splat('K'), .admission = 7 } } }) catch unreachable;
-    self.submission.holdAccepted(ticket, @splat('K'), .{});
+    try self.submission.acceptTestMessage(ticket, @splat('K'), .{});
     defer _ = self.submission.send(.dispose) catch unreachable;
     try fixture.page(.opening, &.{.{ .key = 1, .text = "earlier\n" }}, true, true);
     self.queue.update(.{ .landed = .{ .cutoff = 100, .queued = .{}, .line = null } });
@@ -10879,7 +10920,7 @@ fn queuedAndTakenAcrossWork() !void {
         try std.testing.expect(std.mem.indexOf(u8, working, "first request") != null);
         try std.testing.expect(std.mem.indexOf(u8, working, "Thinking") != null);
         const ticket = self.input.submitText("waiting one");
-        self.submission.holdAccepted(ticket, @splat('K'), .{});
+        try self.submission.acceptTestMessage(ticket, @splat('K'), .{ .admission = 1 });
         defer _ = self.submission.send(.dispose) catch unreachable;
         var first_line: queued_line.Line = .{};
         try first_line.set("waiting one");
@@ -11047,9 +11088,7 @@ fn localAppliedFill() !void {
     defer fixture.destroy();
     const self = &fixture.held.self;
     const ticket = self.input.submitText("local input");
-    _ = self.submission.send(.{ .observe = .{ .begin = .{ .key = @splat('K'), .before = null } } }) catch unreachable;
-    _ = self.submission.send(.{ .observe = .{ .receipt = .{ .key = @splat('K'), .admission = 7 } } }) catch unreachable;
-    self.submission.holdAccepted(ticket, @splat('K'), .{});
+    try self.submission.acceptTestMessage(ticket, @splat('K'), .{});
     defer _ = self.submission.send(.dispose) catch unreachable;
     try fixture.page(.opening, &.{}, true, true);
     self.queue.queued = .{ .count = 2, .oldest_position = 1, .newest_admission = 7, .newest_position = 2 };
@@ -11156,9 +11195,7 @@ fn newerQueueHandoff() !void {
     defer fixture.destroy();
     const self = &fixture.held.self;
     const original = self.input.submitText("local original");
-    _ = self.submission.send(.{ .observe = .{ .begin = .{ .key = @splat('K'), .before = null } } }) catch unreachable;
-    _ = self.submission.send(.{ .observe = .{ .receipt = .{ .key = @splat('K'), .admission = 7 } } }) catch unreachable;
-    self.submission.holdAccepted(original, @splat('K'), .{});
+    try self.submission.acceptTestMessage(original, @splat('K'), .{});
     defer _ = self.submission.send(.dispose) catch unreachable;
     try fixture.page(.opening, &.{}, true, true);
     const before = try fixture.held.shown();
@@ -11185,7 +11222,7 @@ fn stoppedQueueHandoff() !void {
     defer fixture.destroy();
     const self = &fixture.held.self;
     const ticket = self.input.submitText("stopped original");
-    self.submission.holdAccepted(ticket, @splat('K'), .{});
+    try self.submission.acceptTestMessage(ticket, @splat('K'), .{});
     defer _ = self.submission.send(.dispose) catch unreachable;
     try fixture.page(.opening, &.{}, true, true);
     try fixture.page(.scan, &.{.{ .key = 2, .text = "◌ not sent\nother\n", .excluded_key = @splat('J') }}, true, true);
@@ -11232,7 +11269,7 @@ fn keyedAcceptedHandoff() !void {
     defer fixture.destroy();
     const self = &fixture.held.self;
     const original = self.input.submitText("accepted keyed original");
-    self.submission.holdAccepted(original, @splat('K'), .{});
+    try self.submission.acceptTestMessage(original, @splat('K'), .{});
     defer _ = self.submission.send(.dispose) catch unreachable;
     _ = self.input.append("next draft");
     try fixture.page(.opening, &.{.{ .key = 10, .text = "other message\n", .message_key = @splat('J') }}, true, true);
@@ -11809,8 +11846,7 @@ test "SessionFrontend forward activity pages keep completed step summaries on sc
     const held = fixture.held;
     const key: [36]u8 = @splat('K');
     const ticket = held.self.input.submitText("queued original");
-    _ = held.self.submission.send(.{ .observe = .{ .begin = .{ .key = key, .before = null } } }) catch unreachable;
-    held.self.submission.holdAccepted(ticket, key, .{});
+    try held.self.submission.acceptTestMessage(ticket, key, .{});
     defer _ = held.self.submission.send(.dispose) catch unreachable;
     var line: queued_line.Line = .{};
     try line.set("queued original");
