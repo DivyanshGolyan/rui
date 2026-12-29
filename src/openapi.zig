@@ -2624,6 +2624,44 @@ fn rejectWorkState(document: *Document, schema: Value, state: Value) !void {
     try std.testing.expect(!conforms(document.schemas, schema, state));
 }
 
+test "Command observation schema and decoder require the payload for each outcome" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var document: Document = .init(arena.allocator());
+    _ = try document.build();
+    const schema = document.schemas.get("ObserveCommandReply").?;
+    const examples = protocol_reply.testing_observations;
+    inline for (examples.cases) |case| {
+        const head = examples.prefix ++ "\"kind\":\"" ++ case[0] ++ "\",\"status\":";
+        try checkObservation(&document, schema, head ++ "\"accepted\"" ++ case[1] ++ "}}", true);
+        try checkObservation(&document, schema, head ++ "\"rejected\",\"code\":\"unknown_session\"" ++ case[2] ++ "}}", true);
+        try checkObservation(&document, schema, head ++ "\"accepted\"}}", false);
+        try checkObservation(&document, schema, head ++ "\"rejected\"" ++ case[2] ++ "}}", false);
+        if (case[2].len != 0) try checkObservation(&document, schema, head ++ "\"rejected\",\"code\":\"unknown_session\"}}", false);
+        try checkObservation(&document, schema, head ++ "\"absent\"}}", false);
+    }
+    const pin = examples.prefix ++ "\"kind\":\"session_pin\",\"status\":";
+    inline for (.{ "7", "null", "\"false\"" }) |value| {
+        try checkObservation(&document, schema, pin ++ "\"accepted\",\"pinned\":" ++ value ++ "}}", false);
+    }
+    try checkObservation(&document, schema, pin ++ "\"rejected\",\"code\":\"unknown_session\",\"pinned\":false}}", false);
+    try checkObservation(&document, schema, pin ++ "\"accepted\",\"code\":\"skills_reloaded\",\"pinned\":false}}", false);
+    try checkObservation(&document, schema, examples.prefix ++ "\"kind\":\"action_stop\",\"status\":\"accepted\",\"action_target\":{\"action\":\"29\"}}}", false);
+    const reload = examples.prefix ++ "\"kind\":\"configure\",\"status\":\"accepted\",\"code\":\"skills_reloaded\",\"revision\":\"3\",\"created\":";
+    try checkObservation(&document, schema, reload ++ "false}}", true);
+    try checkObservation(&document, schema, reload ++ "true}}", false);
+}
+
+fn checkObservation(document: *Document, schema: Value, text: []const u8, valid: bool) !void {
+    errdefer std.debug.print("command observation: {s}\n", .{text});
+    const parsed = protocol_reply.CommandObservation.parse(.{ .status = 200, .body = text }, "k");
+    if (valid) {
+        _ = try parsed;
+    } else try std.testing.expectError(error.InvalidObservation, parsed);
+    const json = try std.json.parseFromSliceLeaky(Value, document.arena, text, .{});
+    try std.testing.expectEqual(valid, conforms(document.schemas, schema, json));
+}
+
 test "Message observation schema requires Host state and bounds recovery" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
