@@ -4418,7 +4418,7 @@ fn advanceDurableLaunches(run: *Run, reactor: ?*provider.Reactor) bool {
     if (comptime test_pause.enabled) moved = releaseHeldResults(run);
     var walk = run.slots.each(.launching);
     while (walk.next()) |slot| {
-        if (run.homes.len != 0 and !run.shared.store.bindTo(&slot.provider.owner.binding.session).available()) continue;
+        if (!run.shared.store.bindTo(&slot.provider.owner.binding.session).available()) continue;
         const ticket = slot.provider.awaiting_sync.?;
         switch (gatedLaunch(run, slot, parkedLaunch(run, ticket, "dispatch handoff", null))) {
             .wait => {},
@@ -4435,23 +4435,16 @@ fn advanceDurableLaunches(run: *Run, reactor: ?*provider.Reactor) bool {
 
 fn submitRequest(run: *Run, reactor: *provider.Reactor, slot: *ExecutionSlot, ticket: store_module.Ticket) !void {
     const lifecycle = run.shared.lifecycle;
-    const independent_home = run.homes.len != 0;
-    if (independent_home) try lifecycle.tryLaunch();
-    defer if (independent_home) lifecycle.endLaunch();
+    try lifecycle.tryLaunch();
+    defer lifecycle.endLaunch();
     const owner = &slot.provider.owner;
     try run.shared.store.withDispatchHandoff(owner.binding, owner.watch, ticket, .{ .run = run, .reactor = reactor, .slot = slot }, struct {
         fn handoff(context: anytype) !void {
-            if (context.run.homes.len != 0) return context.reactor.submit(&context.slot.provider.transfer, context, consume);
-            try context.run.shared.lifecycle.withEffectLaunch(context, launch);
+            try context.reactor.submit(&context.slot.provider.transfer, context, consume);
         }
 
         fn consume(context: anytype) !void {
             try context.run.slots.authorizeLaunch(context.slot, .now(context.run.shared.io, .awake));
-        }
-
-        fn launch(context: anytype) !void {
-            try consume(context);
-            context.reactor.launch(&context.slot.provider.transfer);
         }
     }.handoff);
 }
@@ -9187,6 +9180,8 @@ const LaunchHost = struct {
     homes: [3]*LaneLink = undefined,
     messages: [2]Message = undefined,
 
+    const message_keys = [_][]const u8{ "first-home", "second-home", "third-home" };
+
     const Message = struct {
         command: wire_request.MessageCommand,
         reply: store_module.MessageReply = undefined,
@@ -9221,18 +9216,28 @@ const LaunchHost = struct {
     };
 
     fn init(self: *LaunchHost, lanes: u8, with_bash: bool) !void {
+        try self.initSessions(lanes, lanes, with_bash);
+    }
+
+    fn initSessions(self: *LaunchHost, lanes: u8, sessions: u8, with_bash: bool) !void {
         const fixture = &self.fixture;
         fixture.* = .{ .tmp = undefined, .storage = undefined, .root = undefined, .root_length = undefined, .lease = undefined, .host = undefined, .run = undefined, .work = undefined, .retention = undefined };
         if (store_module.compiled_lanes < lanes) return error.SkipZigTest;
-        fixture.tmp = std.testing.tmpDir(.{});
-        errdefer fixture.tmp.cleanup();
-        try store_module.testing.hostSchedule.open(&fixture.storage, &fixture.tmp);
-        errdefer store_module.testing.hostSchedule.close(&fixture.storage);
-        try fixture.initParts();
-        errdefer fixture.deinitParts();
-        for (0..lanes) |i| {
-            const key = ([_][]const u8{ "first-home", "second-home", "third-home" })[i];
-            const session = try store_module.testing.configureTestSessionHomedOn(&fixture.storage, @intCast(i), store_module.compiled_lanes, key);
+        if (lanes == 1) {
+            try fixture.init();
+        } else {
+            fixture.tmp = std.testing.tmpDir(.{});
+            errdefer fixture.tmp.cleanup();
+            try store_module.testing.hostSchedule.open(&fixture.storage, &fixture.tmp);
+            errdefer store_module.testing.hostSchedule.close(&fixture.storage);
+            try fixture.initParts();
+        }
+        fixture.run.credentials = .{ .allocator = std.testing.allocator, .io = std.testing.io };
+        errdefer self.deinit();
+        fixture.host.lifecycle.store_gate = fixture.storage.launchGate();
+        for (0..sessions) |i| {
+            const key = message_keys[i];
+            const session = try store_module.testing.configureTestSessionHomedOn(&fixture.storage, @intCast(i % lanes), @intCast(fixture.storage.lanes().len), key);
             fixture.sessions[i] = session;
             if (with_bash) {
                 if (i == 0) try store_module.testing.hostSchedule.queueBash(&fixture.storage, &fixture.tmp, session.slice(), "old-bash");
@@ -9247,12 +9252,18 @@ const LaunchHost = struct {
         fixture.run.lane_count = lanes;
     }
 
-    fn deinit(self: *LaunchHost) void {
+    fn detach(self: *LaunchHost) void {
         for (self.fixture.run.homes) |home| {
             home.unit.stop();
             home.unit.detach();
         }
         self.fixture.run.homes = &.{};
+    }
+
+    fn deinit(self: *LaunchHost) void {
+        self.detach();
+        defer self.fixture.run.credentials.deinit();
+        if (self.fixture.storage.kind() == .sqlite) return self.fixture.deinit();
         self.fixture.deinitParts();
         store_module.testing.hostSchedule.close(&self.fixture.storage);
         self.fixture.tmp.cleanup();
@@ -9279,7 +9290,9 @@ const LaunchHost = struct {
     }
 
     fn model(self: *LaunchHost, index: usize) !AttemptOwner {
-        const unit = &self.homes[index].unit;
+        const lane = self.fixture.storage.bindToRef(self.fixture.sessions[index].slice());
+        const home = &self.owners[lane.index];
+        const unit = &home.link.unit;
         try survey(unit);
         var prep: store_module.ModelAdmissionPreparation = .{};
         defer prep.deinit();
@@ -9288,13 +9301,37 @@ const LaunchHost = struct {
         const result = unit.completion().admission;
         try std.testing.expectEqual(1, try result.result);
         var saved = result.saved[0];
-        const slots = &self.fixture.run.slots;
-        const token = slots.take().?;
-        const slot = try slots.attachSlot(token, &saved.permit);
-        const binding = slot.model_preparing.binding;
+        const run = &self.fixture.run;
+        const token = run.slots.take().?;
+        beginAdmittedAttempt(run, token, &saved, &home.scratch.model_preparation, .prepare);
+        const binding = run.slots.at(token.index).model_preparing.binding;
         try std.testing.expectEqualStrings(self.fixture.sessions[index].slice(), &binding.session);
         try std.testing.expect(unit.lane.authorized(binding));
         return .{ .token = token, .binding = binding, .purpose = .assistant_response, .watch = saved.watch };
+    }
+
+    fn initReactor(self: *LaunchHost, reactor: *provider.Reactor, formats: provider.Formats) !void {
+        const fixture = &self.fixture;
+        var endpoints: provider.Endpoints = .{};
+        try endpoints.set(provider_route.nameOf(.codex), formats);
+        try reactor.initForTesting(std.testing.allocator, std.testing.io, .{
+            .credentials = &fixture.run.credentials,
+            .endpoints = endpoints,
+            .capacity = fixture.run.slots.capacity(),
+            .inactivity_seconds = 5,
+            .scratch_path = fixture.path(),
+            .budget = fixture.budget(),
+        });
+    }
+
+    fn park(self: *LaunchHost, reactor: *provider.Reactor, index: usize) !*ExecutionSlot {
+        const owner = try self.model(index);
+        try self.fixture.parkTransfer(reactor, owner);
+        const ticket = try self.fixture.storage.durableTicketFor(&owner.binding.session, false);
+        const slots = &self.fixture.run.slots;
+        const slot = slots.at(owner.token.index);
+        slots.setLaunchTicket(slot, ticket);
+        return slot;
     }
 };
 
@@ -9447,18 +9484,11 @@ test "launch arbitration leaves two deferred models linked while a third home la
     defer host.deinit();
     const fixture = &host.fixture;
     const run = &fixture.run;
-    var credentials: provider.Credentials = .{ .allocator = std.testing.allocator, .io = std.testing.io };
-    defer credentials.deinit();
     var reactor: provider.Reactor = undefined;
-    try reactor.initForTesting(std.testing.allocator, std.testing.io, .{ .credentials = &credentials, .endpoints = provider.builtInEndpoints(.{ .codex = "http://127.0.0.1:1/responses", .openai = null, .chatgpt = null }), .capacity = 3, .inactivity_seconds = 1, .scratch_path = fixture.path(), .budget = fixture.budget() });
+    try host.initReactor(&reactor, .testingResponses("http://127.0.0.1:1/responses"));
     defer reactor.deinit();
     defer shutdownExecution(run, fixture.work.value);
-    for (0..3) |index| {
-        const owner = try host.model(index);
-        try fixture.parkTransfer(&reactor, owner);
-        const ticket = try fixture.storage.durableTicketFor(&owner.binding.session, false);
-        run.slots.setLaunchTicket(run.slots.at(owner.token.index), ticket);
-    }
+    for (0..3) |index| _ = try host.park(&reactor, index);
     for (&host.messages, 0..) |*message, i| try message.enqueue(fixture, &host.homes[i].unit, fixture.sessions[i].slice(), if (i == 0) "new-first" else "new-second");
     try std.testing.expect(advanceDurableLaunches(run, &reactor));
     try std.testing.expectEqual(2, run.slots.table.count(.launching));
@@ -9596,11 +9626,7 @@ const Schedule = struct {
         const run = self.native.run;
         var launching = run.slots.each(.launching);
         const slot = launching.next() orelse return false;
-        try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(5)), .{ .store = run.shared.store, .ticket = slot.provider.awaiting_sync.? }, struct {
-            fn settled(context: anytype) !bool {
-                return context.store.ticketState(context.ticket) != .pending;
-            }
-        }.settled);
+        try waitForLaunchTicket(run.shared.store, slot.provider.awaiting_sync.?);
         return self.native.advanceDurableLaunches();
     }
 
@@ -9753,160 +9779,266 @@ fn interruptedRun(path: ModelPath, arrival: Arrival, after: usize) !bool {
     return reached;
 }
 
+fn waitForLaunchTicket(store: *store_module.Store, ticket: store_module.Ticket) !void {
+    try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(5)), .{ .store = store, .ticket = ticket }, struct {
+        fn settled(context: anytype) !bool {
+            return context.store.ticketState(context.ticket) != .pending;
+        }
+    }.settled);
+}
+
+fn expectNoModelRequest(reactor: *provider.Reactor, peer: *http.testing.Peer) !void {
+    try reactor.client.drive(reactor);
+    try peer.pump();
+    try std.testing.expectEqual(0, peer.seen.requests);
+    try std.testing.expect(!reactor.hasConnections());
+}
+
 test "prepared requests require the saved family before authentication or dispatch" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
     for ([_]bool{ true, false }) |leased| {
         for ([_]bool{ false, true }) |supported| {
-            const mapped = try pages.Mapped(PendingOverflowFixture).map();
+            const mapped = try pages.Mapped(LaunchHost).map();
             defer mapped.unmap();
-            const fixture = mapped.value;
-            fixture.* = .{ .tmp = undefined, .storage = undefined, .root = undefined, .root_length = undefined, .lease = undefined, .host = undefined, .run = undefined, .work = undefined, .retention = undefined };
-            try fixture.init();
-            defer fixture.deinit();
-            const owner = try fixture.admit(0, "saved-family", false);
+            const host = mapped.value;
+            try host.init(1, false);
+            defer host.deinit();
+            const fixture = &host.fixture;
             const run = &fixture.run;
-            const slot = run.slots.at(0);
+            const home = &host.owners[0];
+            const unit = &home.link.unit;
+            const owner = try host.model(0);
+            const slot = run.slots.at(owner.token.index);
             const peer = try http.testing.Peer.start(gpa, .{});
             defer peer.stop();
             const name = provider_route.nameOf(.codex);
-            const formats: provider.Formats = if (supported) .testingResponses(peer.url()) else .one(.{ .url = peer.url(), .codec = .@"anthropic-messages/1" });
             var served: providers.Providers = .{};
-            try served.table.set(name, .{ .formats = formats, .credential = if (leased) .{ .chatgpt_device = .{ .path = "/unused", .refresh = .synthetic } } else .none });
+            try served.table.set(name, .{ .formats = .testingResponses(peer.url()), .credential = if (leased) .{ .chatgpt_device = .{ .path = "/unused", .refresh = .synthetic } } else .none });
             run.settings.providers = &served;
+            run.settings.limits.request_preparation_byte_allowance = 64;
+            run.settings.limits.request_preparation_item_allowance = 4;
             var worker: AuthWorker = .{ .io = io };
             run.auth_worker = &worker;
             run.scratch_budget = fixture.budget();
-            run.credentials = .{ .allocator = gpa, .io = io };
-            defer run.credentials.deinit();
-            var endpoints: provider.Endpoints = .{};
-            try endpoints.set(name, formats);
             var reactor: provider.Reactor = undefined;
-            try reactor.initForTesting(gpa, io, .{ .credentials = &run.credentials, .endpoints = endpoints, .capacity = 1, .inactivity_seconds = 5, .scratch_path = fixture.path(), .budget = fixture.budget() });
+            var measurement: lifecycle_measurement.Measurement = .{};
+            var native = NativeTurn.init(run, fixture.work.value, &reactor, &measurement, fixture.execution.attempts(&fixture.storage, run.shared.probes, run.settings.background_after_ms));
+            native.workspace.listings = .initFill(.{ .fetch = undefined, .credential = null, .response = null });
+            const formats: provider.Formats = if (supported) .testingResponses(peer.url()) else .one(.{ .url = peer.url(), .codec = .@"anthropic-messages/1" });
+            try host.initReactor(&reactor, formats);
             defer reactor.deinit();
-            var preparation: model_adapter.Preparation = undefined;
-            var retained: ?named_scratch.Owner = null;
-            preparation.page.open(owner.binding);
-            try preparation.init(io, fixture.path(), fixture.budget(), protocol.servedBuiltIns(.endpoint), null, .{}, &retained);
-            defer if (preparation.state.active) preparation.cancel();
-            defer if (slot.* == .model_authenticating) {
-                preparation.request.deinit(io, fixture.budget());
-                run.release(slot);
-            } else if (slot.* == .provider) {
-                slot.provider.transfer.deinit();
-                run.release(slot);
-            };
-            var listings: listing_slot.ListingArray(ListingWork) = .initFill(.{ .fetch = undefined, .credential = null, .response = null });
+            errdefer shutdownExecution(run, fixture.work.value);
+            try std.testing.expect(try home.prepare(&native));
+            served.table.findMut(name).?.formats = formats;
             var scratch_written = false;
             var advances: usize = 0;
             while (slot.* == .model_preparing) : (advances += 1) {
                 try std.testing.expect(advances < 4096);
-                try std.testing.expect(advanceOfflineModelPreparation(run, &reactor, 0, &preparation, .{ .fixed = &preparation.request }, &listings, 64, 4));
+                try std.testing.expect(try home.prepare(&native));
+                if (!unit.idle()) {
+                    try LaunchHost.finish(unit);
+                    try home.finish(&native, false);
+                }
                 scratch_written = scratch_written or fixture.host.scratch_used.load(.acquire) != 0;
             }
             try std.testing.expect(scratch_written);
-            try std.testing.expect(retained == null);
             if (supported and leased) {
                 try std.testing.expect(worker.state == .requested);
                 try std.testing.expect(slot.* == .model_authenticating);
             } else try std.testing.expect(worker.state == .idle);
             if (supported and !leased) {
                 try std.testing.expect(slot.* == .provider);
-                try test_poll.waitUntil(io, test_poll.after(io, .fromSeconds(5)), .{ .peer = peer, .reactor = &reactor }, struct {
-                    fn sent(context: anytype) !bool {
-                        try context.reactor.client.drive(context.reactor);
-                        try context.peer.pump();
-                        return context.peer.seen.requests == 1;
-                    }
-                }.sent);
-            } else {
-                try reactor.client.drive(&reactor);
-                try peer.pump();
-                try std.testing.expectEqual(0, peer.seen.requests);
-            }
+                if (slot.provider.awaiting_sync) |ticket| {
+                    try waitForLaunchTicket(&fixture.storage, ticket);
+                    try std.testing.expect(native.advanceDurableLaunches());
+                }
+                try waitForAnswers(peer, &reactor, 1);
+                try std.testing.expectEqual(1, peer.seen.requests);
+            } else try expectNoModelRequest(&reactor, peer);
             if (!supported) {
+                try std.testing.expect(try unit.startFailure(false));
+                try LaunchHost.finish(unit);
+                try home.finish(&native, false);
                 try fixture.expectReleased();
                 try std.testing.expect(fixture.host.lifecycle.launchAllowed());
+                host.detach();
                 var observed: store_module.Observed = undefined;
-                try fixture.storage.observeCommand("saved-family-first", null, &observed);
+                try fixture.storage.observeCommand(LaunchHost.message_keys[0], null, &observed);
                 const failed = observed.full.observation.kind.message.?.queue.?.state.failed;
                 try std.testing.expectEqualStrings("incompatible_saved_connection", failed.code.slice());
             }
+            shutdownExecution(run, fixture.work.value);
+            try fixture.expectReleased();
         }
     }
 }
 
 test "a Session stopped while its claimed call waits at the handoff never launches" {
     if (!test_pause.enabled) return error.SkipZigTest;
-    const mapped = try pages.Mapped(PendingOverflowFixture).map();
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const mapped = try pages.Mapped(LaunchHost).map();
     defer mapped.unmap();
-    const fixture = mapped.value;
-    fixture.* = .{ .tmp = undefined, .storage = undefined, .root = undefined, .root_length = undefined, .lease = undefined, .host = undefined, .run = undefined, .work = undefined, .retention = undefined };
-    try fixture.init();
-    defer fixture.deinit();
-    const owner = try fixture.admit(0, "stopped-at-handoff", false);
-    var credentials: provider.Credentials = .{ .allocator = std.testing.allocator, .io = std.testing.io };
-    defer credentials.deinit();
-    var reactor: provider.Reactor = undefined;
-    try reactor.initForTesting(std.testing.allocator, std.testing.io, .{ .credentials = &credentials, .endpoints = provider.builtInEndpoints(.{ .codex = "http://127.0.0.1:1/responses", .openai = null, .chatgpt = null }), .capacity = 1, .inactivity_seconds = 1, .scratch_path = fixture.path(), .budget = fixture.budget() });
-    defer reactor.deinit();
-    defer shutdownExecution(&fixture.run, fixture.work.value);
-    var home: Home = .{ .link = .{ .unit = .{ .lane = fixture.storage.bind() } }, .scratch = &fixture.work.value.lane0 };
+    const host = mapped.value;
+    try host.init(1, false);
+    defer host.deinit();
+    const fixture = &host.fixture;
+    const run = &fixture.run;
+    const home = &host.owners[0];
     const unit = &home.link.unit;
-    try std.testing.expect(try unit.lane.beginAdmission(1));
-    unit.lane.selectSession(owner.binding.session);
-    unit.lane.endAdmission();
-    unit.lane.authorize(.{ .permit = .{ .binding = owner.binding }, .watch = owner.watch });
-    try fixture.parkTransfer(&reactor, owner);
-    const slot = fixture.run.slots.at(0);
-    fixture.run.slots.setLaunchTicket(slot, launchTicket(&fixture.run, &owner.binding.session, "test", false).?);
-    slot.provider.gate = .holding_handoff;
-    var stop: protocol.SessionStopCommand = .{};
-    try stop.key.set("stop-at-handoff");
-    try stop.session.set(fixture.sessions[0].slice());
-    try std.testing.expect(fixture.storage.stopSession(&stop, .{}) == .accepted);
-    unit.attach(fixture.run.shared.lifecycle.dispatchSender());
-    defer {
-        unit.stop();
-        unit.detach();
-    }
-    var native: NativeTurn = .{ .run = &fixture.run, .workspace = fixture.work.value, .reactor = null, .measurement = undefined, .attempts = undefined };
+    const peer = try http.testing.Peer.start(gpa, .{});
+    defer peer.stop();
+    var reactor: provider.Reactor = undefined;
+    try host.initReactor(&reactor, .testingResponses(peer.url()));
+    defer reactor.deinit();
+    defer shutdownExecution(run, fixture.work.value);
+    var measurement: lifecycle_measurement.Measurement = .{};
+    var native = NativeTurn.init(run, fixture.work.value, &reactor, &measurement, fixture.execution.attempts(&fixture.storage, run.shared.probes, run.settings.background_after_ms));
+    var pause = test_pause.PauseController.init(io, gpa);
+    defer pause.deinit();
+    try pause.arm(.{ .point = .model_before_handoff });
+    run.shared.probes.attachPauseOwner(&pause);
+    defer run.shared.probes.attachPauseOwner(null);
+    const slot = try host.park(&reactor, 0);
+    try waitForLaunchTicket(&fixture.storage, slot.provider.awaiting_sync.?);
+    try std.testing.expect(!native.advanceDurableLaunches());
+    const arrival = try pause.wait(.{ .point = .model_before_handoff });
+    var stop: store_module.testing.LaneStop = .{};
+    try stop.enqueue(unit.lane, fixture.sessions[0].slice());
+    try std.testing.expect(unit.receive(false));
+    try LaunchHost.finish(unit);
+    try stop.job.loan.wait(io);
+    try std.testing.expect(stop.job.reply == .accepted);
     while (unit.reconcile()) {
         try LaunchHost.finish(unit);
         try home.finish(&native, false);
     }
-    try std.testing.expect(advanceDurableLaunches(&fixture.run, &reactor));
-    try std.testing.expectEqual(@as(usize, 0), fixture.run.slots.status().occupied);
+    try std.testing.expect(unit.lane.pendingLaunch(fixture.sessions[0].slice()) == null);
+    try pause.release(arrival.id, .proceed);
+    try std.testing.expect(native.advanceDurableLaunches());
+    try expectNoModelRequest(&reactor, peer);
+    try fixture.expectReleased();
+    try std.testing.expect(run.shared.lifecycle.launchAllowed());
+}
+
+test "model handoff waits for mutations and busy launch locks and respects reactor shutdown" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    for ([_]bool{ false, true }) |stopped| {
+        const mapped = try pages.Mapped(LaunchHost).map();
+        defer mapped.unmap();
+        const host = mapped.value;
+        try host.init(1, false);
+        defer host.deinit();
+        const fixture = &host.fixture;
+        const run = &fixture.run;
+        const home = &host.owners[0];
+        const unit = &home.link.unit;
+        const session = fixture.sessions[0].slice();
+        const peer = try http.testing.Peer.start(gpa, .{});
+        defer peer.stop();
+        var reactor: provider.Reactor = undefined;
+        try host.initReactor(&reactor, .testingResponses(peer.url()));
+        defer reactor.deinit();
+        errdefer shutdownExecution(run, fixture.work.value);
+        var measurement: lifecycle_measurement.Measurement = .{};
+        var native = NativeTurn.init(run, fixture.work.value, &reactor, &measurement, fixture.execution.attempts(&fixture.storage, run.shared.probes, run.settings.background_after_ms));
+        const owner = try host.model(0);
+        try fixture.parkTransfer(&reactor, owner);
+        const slot = run.slots.at(owner.token.index);
+        const ticket = try fixture.storage.durableTicketFor(&owner.binding.session, false);
+        try waitForLaunchTicket(&fixture.storage, ticket);
+        try std.testing.expect(fixture.storage.ticketState(ticket) == .durable);
+        var pin: protocol.SessionPinCommand = .{ .pinned = true };
+        try pin.key.set("pin-before-launch");
+        try pin.session.set(session);
+        var request: store_module.ClientRequest = .{ .store = &fixture.storage, .fixture = true, .memory = .init(gpa), .wake = store_module.LaneUnit.dispatchWake(run.shared.lifecycle.dispatchSender()) };
+        defer request.deinit();
+        try request.write(.session_pin, &pin, .{}, .{});
+        const moved = handOffRequest(run, &reactor, slot, ticket);
+        try std.testing.expect(unit.receive(false));
+        try LaunchHost.finish(unit);
+        try request.waiting.?.wait(io);
+        try std.testing.expect((try request.collect()).session_pin == .accepted);
+        try std.testing.expect(!moved);
+        try std.testing.expectEqualDeep(ticket, slot.provider.awaiting_sync.?);
+        while (unit.reconcile()) {
+            try LaunchHost.finish(unit);
+            try home.finish(&native, false);
+        }
+        {
+            const gate = fixture.storage.launchGate();
+            gate.lock(io);
+            defer gate.unlock(io);
+            run.shared.lifecycle.resetDispatchWake();
+            try std.testing.expect(!native.advanceDurableLaunches());
+            try std.testing.expect(run.shared.lifecycle.dispatchWakeIsSet());
+        }
+        {
+            reactor.mutex.lockUncancelable(io);
+            defer reactor.mutex.unlock(io);
+            run.shared.lifecycle.resetDispatchWake();
+            try std.testing.expect(!native.advanceDurableLaunches());
+            try std.testing.expect(run.shared.lifecycle.dispatchWakeIsSet());
+        }
+        try std.testing.expectEqualDeep(ticket, slot.provider.awaiting_sync.?);
+        try std.testing.expectEqualDeep(execution.CustodyBinding.of(owner.binding), unit.lane.pendingLaunch(session).?);
+        try fixture.execution.custody.checkAttached(owner.token, .{ .model = owner.binding });
+        try expectNoModelRequest(&reactor, peer);
+        if (stopped) reactor.stop();
+        try std.testing.expect(native.advanceDurableLaunches());
+        try std.testing.expect(!native.advanceDurableLaunches());
+        if (stopped) {
+            try expectNoModelRequest(&reactor, peer);
+            try std.testing.expect(unit.lane.pendingLaunch(session) != null);
+            try fixture.expectReleased();
+        } else {
+            try waitForAnswers(peer, &reactor, 1);
+            try std.testing.expectEqual(1, peer.seen.requests);
+            try std.testing.expect(unit.lane.pendingLaunch(session) == null);
+            try std.testing.expectError(error.DispatchPermitConsumed, run.slots.authorizeLaunch(slot, native.now()));
+        }
+        try std.testing.expect(run.shared.lifecycle.launchAllowed());
+        shutdownExecution(run, fixture.work.value);
+        try fixture.expectReleased();
+    }
 }
 
 test "durable launches visit only the calls waiting for a sync" {
-    const mapped = try pages.Mapped(PendingOverflowFixture).map();
+    const mapped = try pages.Mapped(LaunchHost).map();
     defer mapped.unmap();
-    const fixture = mapped.value;
-    fixture.* = .{ .tmp = undefined, .storage = undefined, .root = undefined, .root_length = undefined, .lease = undefined, .host = undefined, .run = undefined, .work = undefined, .retention = undefined };
-    try fixture.init();
-    defer fixture.deinit();
-    const owners = [_]AttemptOwner{ try fixture.admit(0, "walk-launched", false), try fixture.admit(1, "walk-parked", false) };
-    var credentials: provider.Credentials = .{ .allocator = std.testing.allocator, .io = std.testing.io };
-    defer credentials.deinit();
+    const host = mapped.value;
+    try host.initSessions(1, 2, false);
+    defer host.deinit();
+    const fixture = &host.fixture;
+    const run = &fixture.run;
+    const peer = try http.testing.Peer.start(std.testing.allocator, .{});
+    defer peer.stop();
     var reactor: provider.Reactor = undefined;
-    try reactor.initForTesting(std.testing.allocator, std.testing.io, .{ .credentials = &credentials, .endpoints = provider.builtInEndpoints(.{ .codex = "http://127.0.0.1:1/responses", .openai = null, .chatgpt = null }), .capacity = 2, .inactivity_seconds = 1, .scratch_path = fixture.path(), .budget = fixture.budget() });
+    try host.initReactor(&reactor, .testingResponses(peer.url()));
     defer reactor.deinit();
-    defer shutdownExecution(&fixture.run, fixture.work.value);
-    for (owners) |owner| try fixture.parkTransfer(&reactor, owner);
-    const parked = fixture.run.slots.at(1);
-    const ticket = launchTicket(&fixture.run, &owners[1].binding.session, "test", false).?;
-    try std.testing.expectEqual(store_module.TicketState.durable, fixture.storage.ticketStateWithTiming(ticket, null));
-    fixture.run.slots.setLaunchTicket(parked, ticket);
-    try std.testing.expectEqual(@as(usize, 1), fixture.run.slots.table.count(.launching));
-    try std.testing.expectEqual(@as(usize, 1), fixture.run.slots.table.count(.provider));
-    try std.testing.expect(advanceDurableLaunches(&fixture.run, &reactor));
-    try std.testing.expectEqual(@as(usize, 0), fixture.run.slots.table.count(.launching));
-    var walk = fixture.run.slots.each(.provider);
-    try std.testing.expectEqual(fixture.run.slots.at(0), walk.next().?);
+    errdefer shutdownExecution(run, fixture.work.value);
+    const first = try host.park(&reactor, 0);
+    try waitForLaunchTicket(&fixture.storage, first.provider.awaiting_sync.?);
+    try std.testing.expect(advanceDurableLaunches(run, &reactor));
+    try waitForAnswers(peer, &reactor, 1);
+    try std.testing.expectEqual(1, peer.seen.requests);
+    const parked = try host.park(&reactor, 1);
+    try waitForLaunchTicket(&fixture.storage, parked.provider.awaiting_sync.?);
+    try std.testing.expectEqual(1, run.slots.table.count(.launching));
+    try std.testing.expectEqual(1, run.slots.table.count(.provider));
+    try std.testing.expect(advanceDurableLaunches(run, &reactor));
+    try std.testing.expectEqual(0, run.slots.table.count(.launching));
+    var walk = run.slots.each(.provider);
+    try std.testing.expectEqual(first, walk.next().?);
     try std.testing.expectEqual(parked, walk.next().?);
     try std.testing.expect(walk.next() == null);
-    try std.testing.expect(!advanceDurableLaunches(&fixture.run, &reactor));
+    try std.testing.expect(!advanceDurableLaunches(run, &reactor));
+    try waitForAnswers(peer, &reactor, 2);
+    try std.testing.expectEqual(2, peer.seen.requests);
+    shutdownExecution(run, fixture.work.value);
+    try fixture.expectReleased();
 }
 
 const TestBashChild = struct {
