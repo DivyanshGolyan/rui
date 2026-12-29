@@ -2804,7 +2804,8 @@ fn takeHostRead(self: *Self, read: HostRead, asked: ?host_link.Ticket) !?Next {
     self.host.apply(.{ .read = read.observation });
     const routes_changed = if (read.connections) |*latest| self.connections_seen == null or !self.connections_seen.?.sameRoutes(latest) else false;
     self.connections_seen = read.connections;
-    if (routes_changed and self.options.home.len != 0 and (self.state.followsDefaults() or self.root.input.settingsOpen())) {
+    const refresh_default = self.state.followsDefaults() and !self.signInIsFirstRun();
+    if (routes_changed and self.options.home.len != 0 and (refresh_default or self.root.input.settingsOpen())) {
         self.root.updateConnections(.routes_changed);
     }
     if (read.memory) |memory| _ = try self.event(.{ .memory = memory });
@@ -8334,6 +8335,32 @@ test "New chat facts keep a remembered recommendation only for its Store" {
             try std.testing.expectEqualStrings(model, overview.state.nextStart().?.model.slice());
         }
     }
+}
+
+test "New chat facts wait for first-run sign-in to select the Store and binding" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.setPermissions(std.testing.io, .fromMode(0o700));
+    var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const home = path[0..try tmp.dir.realPath(std.testing.io, &path)];
+    var cancellation: client.Cancellation = .{};
+    const rig = try Rig.open(.{ .store = "/before", .workspace = "/work", .home = home, .directory = home, .sign_in = true }, fake_operations, &cancellation);
+    defer rig.close();
+    const overview = rig.overview;
+    overview.hooks.ready = Rig.noneReady;
+    try overview.prepareLaunch(.defaults);
+    try rig.readChatRoutes(protocol.connectionsOfRoutes(.{ .codex = .chatgpt_device, .openai = .unserved, .chatgpt = .unserved }));
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+    try overview.root.widget().handleEvent(&ctx, .init);
+    try overview.root.widget().handleEvent(&ctx, .tick);
+    try std.testing.expect(overview.state.nextStart() == null);
+    try std.testing.expect(overview.worker.thread == null);
+    try signedIn(overview, &ctx, .{ .binding = .{ .provider = try .from("codex"), .model = try .from("gpt-6-luna") }, .store = try .from("/after") });
+    try std.testing.expectEqualStrings("/after", overview.options.store);
+    try std.testing.expectEqualStrings("gpt-6-luna", overview.state.nextStart().?.model.slice());
+    try std.testing.expect(!overview.root.input.signInOpen());
 }
 
 test "New chat facts follow sign-in with unchanged Host routes" {
