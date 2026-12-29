@@ -2000,11 +2000,11 @@ fn sh107_a_content_sink_opens_only_on_a(case: *store_testing.Case) !void {
                 return .done;
             }
             _ = try r.identity(.turn_id);
-            const before = try store_core.takeIdentity(b.lane, .content_id);
+            const before = try store_core.takeIdentity(b.lane, .content_id, 1);
             const digests = [3][32]u8{ protocol.contentDigest("sink0"), protocol.contentDigest("sink1"), protocol.contentDigest("sink2") };
             r.write(TestingRound.insert_content, .{ .content_id = before, .digest = digests[0], .length = 4 });
             const first = try content_domain.insertRow(r, &.{ .digest = digests[1], .length = 4, .private = false });
-            const between = try store_core.takeIdentity(b.lane, .content_id);
+            const between = try store_core.takeIdentity(b.lane, .content_id, 1);
             b.never = try r.identity(.content_id);
             b.last = try content_domain.insertRow(r, &.{ .digest = digests[2], .length = 4, .private = false });
             try std.testing.expectEqual(first + 3, b.last);

@@ -601,11 +601,14 @@ fn rowMarkerWithInput(comptime Args: type, comptime input: []const u8, comptime 
         } ++ " AS " ++ name;
     }
     const relation = "JSON_TABLE(CONVERT(" ++ input ++ " USING utf8mb4),'$[*]' COLUMNS(" ++ columns ++ "))";
+    // MySQL: reads a one-row relation as constants, so bounds from it take an index range, only under LIMIT 1.
+    const one_row = Args.max == 1 and input[0] == arg_a[0];
+    const limit = if (one_row) " LIMIT 1" else "";
     return .{
         .name = "rows",
         .arity = 1,
         .sqlite = "(SELECT " ++ sqlite ++ " FROM json_each(" ++ input ++ "))",
-        .mysql = if (binary) "(SELECT " ++ mysql ++ " FROM " ++ relation ++ " j)" else relation,
+        .mysql = if (binary or one_row) "(SELECT " ++ mysql ++ " FROM " ++ relation ++ " j" ++ limit ++ ")" else relation,
     };
 }
 
@@ -3527,6 +3530,7 @@ pub const CatalogBinding = RowListOf(struct {
 }, 1);
 const expression_markers = [_]ExpressionMarker{
     .{ .name = "operand", .arity = 2, .sqlite = arg_b, .mysql = arg_b },
+    .{ .name = "concat", .arity = 2, .sqlite = "((" ++ arg_a ++ ")||(" ++ arg_b ++ "))", .mysql = "CONCAT(" ++ arg_a ++ "," ++ arg_b ++ ")" },
     .{ .name = "bytes", .arity = 1, .sqlite = "CAST(" ++ arg_a ++ " AS BLOB)", .mysql = "CAST(" ++ arg_a ++ " AS BINARY)" },
     .{ .name = "octets", .arity = 1, .sqlite = "length(CAST(" ++ arg_a ++ " AS BLOB))", .mysql = "OCTET_LENGTH(" ++ arg_a ++ ")" },
     .{

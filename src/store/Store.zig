@@ -6509,7 +6509,7 @@ test "a savepoint rollback leaves another executor's second, identities, touched
     try begin(first);
     try commit(first);
     try begin(first);
-    _ = try takeIdentity(first, .content_id);
+    _ = try takeIdentity(first, .content_id, 1);
     first.shard.touched.touch("firsta", 1);
     var undo = a.startRollback(.{});
 
@@ -6545,12 +6545,12 @@ const Admitted = struct {
     }
 };
 
-pub fn takeIdentity(lane: *Lane, comptime column: Identity) error{ IdentityExhausted, IdentityOutsideTransaction }!u64 {
+pub fn takeIdentity(lane: *Lane, comptime column: Identity, count: u64) error{ IdentityExhausted, IdentityOutsideTransaction }!u64 {
     if (!lane.engine.inTransaction()) return error.IdentityOutsideTransaction;
     const counter = lane.host.identities().next.getPtr(column);
-    const value = if (lane.unit != null) @atomicRmw(u64, counter, .Add, 1, .monotonic) else counter.*;
-    if (value > std.math.maxInt(i64)) return error.IdentityExhausted;
-    if (lane.unit == null) counter.* = value + 1;
+    const value = if (lane.unit != null) @atomicRmw(u64, counter, .Add, count, .monotonic) else counter.*;
+    if (value > std.math.maxInt(i64) - (count -| 1)) return error.IdentityExhausted;
+    if (lane.unit == null) counter.* = value + count;
     lane.shard.transaction.taken.insert(column);
     return value;
 }

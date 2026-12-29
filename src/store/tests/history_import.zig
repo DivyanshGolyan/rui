@@ -1010,6 +1010,11 @@ fn theRequestAfterAnImportedHeadStartsAtItsSummary(case: *store_testing.Case) !v
     try settleSummary(&storage, &tmp, head, "import-request-summary", "earlier: the first turn", importedItem(s, id, 5));
     try std.testing.expectEqual(history_import.SealAnswer{ .sealed = .{ .landed = 6 } }, try storage.sealHistoryImport(id, 6, .{}));
 
+    const forking = @import("../forking.zig");
+    const windows = [_]u32{ 1, @import("../domain/fork.zig").window_positions };
+    var forks: [windows.len]change_ring.Id = undefined;
+    for (&forks) |*fork| fork.* = (try forking.openFork(&storage, std.testing.io, s, null, .{})).opened;
+
     try store_testing.submitTestMessage(&storage, &tmp, "import-request-live", "import-request-live", s, "and now?");
     const next = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
     var rendered: [8192]u8 = undefined;
@@ -1026,10 +1031,29 @@ fn theRequestAfterAnImportedHeadStartsAtItsSummary(case: *store_testing.Case) !v
         "SELECT count(*) FROM model_call o JOIN tool_set t ON t.tool_set_id=o.tool_set_id WHERE o.operation_id=?1 AND t.member_count>0",
         .{next.operation_id},
     ));
+    try fixtures.settleMessagesForTesting(&storage, &tmp, next, 1, false, null);
+    try store_testing.expectChecks(&storage);
+    for (&forks, windows) |*fork, window| {
+        while (true) {
+            const page = try forking.forkPage(&storage, std.testing.io, fork, window, .{});
+            try store_testing.expectChecks(&storage);
+            if (page == .complete) break;
+            try std.testing.expectEqual(.more, page);
+        }
+        try std.testing.expectEqual(.sealed, try forking.sealFork(&storage, fork, .{}));
+        try store_testing.expectChecks(&storage);
+        try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(
+            &storage,
+            "SELECT count(*) FROM turn t JOIN model_call o ON o.turn_id=t.turn_id AND o.purpose=1 " ++
+                "JOIN admission a ON a.admission_id=t.first_admission_id AND a.session_ref=t.session_ref " ++
+                "WHERE t.session_ref=?1 AND a.turn_id<>t.turn_id",
+            .{@as([]const u8, fork)},
+        ));
+    }
     try std.testing.expect(!storage.isFenced());
 }
 
-test "the request after an imported head reads the history that head left, with the Session's instructions and tools still declared" {
+test "a fork preserves the admission shared with an imported head and the original request keeps its instructions and tools" {
     try store_testing.forEachEngine(theRequestAfterAnImportedHeadStartsAtItsSummary);
 }
 
@@ -1118,4 +1142,36 @@ fn headsCoverTheMessagesTheirSummaryReplaced(case: *store_testing.Case) !void {
 
 test "an imported head covers the Messages its summary replaced and keeps the ones above its floor" {
     try store_testing.forEachEngine(headsCoverTheMessagesTheirSummaryReplaced);
+}
+
+test "an existing rui.fork history import resumes after reopen and stays outside fork paging" {
+    const forking = @import("../forking.zig");
+    try store_testing.forEachEngine(struct {
+        fn run(engine: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(engine, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try configure(&storage, "legacy-import");
+            const legacy: history_import.Source = .{ .system = "rui.fork", .version = "1", .id = "arbitrary external source" };
+            const original = try begun(try storage.beginHistoryImport(session.slice(), source, 1, .{}));
+            try store_testing.exec(&storage, "UPDATE session SET import_source_system=?1,import_source_version=?2,import_source_id=?3 WHERE import_id=?4", .{ legacy.system, legacy.version, legacy.id, original.import_id });
+            try storage.close();
+            try store_testing.testingStore(engine, &storage, &tmp, std.testing.io);
+            try std.testing.expectEqual(.not_open, try forking.forkPage(&storage, std.testing.io, session.slice(), 1, .{}));
+            try std.testing.expectEqual(.not_open, try forking.sealFork(&storage, session.slice(), .{}));
+            const resumed = try begun(try storage.beginHistoryImport(session.slice(), legacy, 1, .{}));
+            try std.testing.expectEqual(original, resumed);
+            const step = stepAt(resumed.import_id, resumed.next_ordinal);
+            var key: [history_import.Step.max_key_bytes]u8 = undefined;
+            var item = try importedMessage(&tmp, "legacy-item", step.key(&key), session.slice(), "resumed");
+            defer item.removeTemporaryContent(std.testing.io) catch unreachable;
+            try std.testing.expect((try storage.appendImportedMessage(&item, null, step, .{})) == .accepted);
+            try std.testing.expect((try storage.sealHistoryImport(resumed.import_id, 1, .{})) == .sealed);
+            const sealed = try begun(try storage.beginHistoryImport(session.slice(), legacy, 1, .{}));
+            try std.testing.expect(sealed.sealed);
+            try std.testing.expectEqual(1, sealed.next_ordinal);
+        }
+    }.run);
 }

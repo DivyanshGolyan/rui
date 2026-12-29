@@ -41,7 +41,7 @@ pub const Step = struct {
 
 const next_item = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT EXISTS(SELECT 1 FROM session WHERE session_ref=?1 AND import_id=?2 AND import_next_ordinal=?3 AND import_sealed_at IS NULL) AS fits",
+    .sql = "SELECT EXISTS(SELECT 1 FROM session WHERE session_ref=?1 AND import_id=?2 AND import_next_ordinal=?3 AND import_sealed_at IS NULL AND import_transcript_version<>" ++ fork_version ++ ") AS fits",
     .Args = struct { session: []const u8, import_id: u64, ordinal: u64 },
     .Row = struct { fits: bool },
     .cardinality = .one,
@@ -64,6 +64,9 @@ test "an import step is keyed by import and ordinal, and holds by that key" {
     const widest: Step = .{ .import_id = std.math.maxInt(u64), .ordinal = std.math.maxInt(u64) };
     try std.testing.expectEqual(Step.max_key_bytes, widest.key(&buffer).len);
 }
+
+const TranscriptVersion = u32;
+pub const fork_version = std.fmt.comptimePrint("{d}", .{std.math.maxInt(TranscriptVersion) + 1});
 
 pub const Source = struct {
     system: []const u8,
@@ -114,7 +117,7 @@ fn SessionFacts() type {
 const by_source = rsql.Read(.{
     .sql = "SELECT import_id,session_ref=?3 AS same_session,import_source_version=?4 AND import_transcript_version=?5 AS same_format,import_next_ordinal AS next_ordinal,import_sealed_at IS NOT NULL AS sealed " ++
         "FROM session WHERE import_source_system=?1 AND import_source_id=?2",
-    .Args = struct { system: []const u8, id: []const u8, session: []const u8, version: []const u8, transcript_version: u32 },
+    .Args = struct { system: []const u8, id: []const u8, session: []const u8, version: []const u8, transcript_version: TranscriptVersion },
     .Row = Bound,
     .cardinality = .optional,
 });
@@ -141,7 +144,7 @@ const Bound = struct {
 const insert = rsql.Write(.{
     .sql = "UPDATE session SET import_id=?1,import_source_system=?3,import_source_version=?4,import_source_id=?5,import_transcript_version=?6," ++
         "import_next_ordinal=0 WHERE session_ref=@session(?2) AND import_id IS NULL",
-    .Args = struct { import_id: u64, session: rsql.SessionHead, system: []const u8, version: []const u8, id: []const u8, transcript_version: u32 },
+    .Args = struct { import_id: u64, session: rsql.SessionHead, system: []const u8, version: []const u8, id: []const u8, transcript_version: TranscriptVersion },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
@@ -158,7 +161,7 @@ pub const Begin = struct {
         return transition.ownerOf(t.input.session);
     }
     pub const begin: ?rounds.At = .facts;
-    pub const Input = struct { session: []const u8, source: Source, transcript_version: u32 };
+    pub const Input = struct { session: []const u8, source: Source, transcript_version: TranscriptVersion };
     pub const Result = BeginAnswer;
     pub const Ordinary = error{};
     pub const Guards = Ordinary;
@@ -209,7 +212,7 @@ const seal_facts = rsql.Read(.{
     .sql = "SELECT " ++ rsql.sessionHeadColumnsOf("session") ++ ",import_next_ordinal AS next_ordinal,import_sealed_at IS NOT NULL AS sealed," ++
         "EXISTS(SELECT 1 FROM model_call c @index(model_call_import_ordinal) WHERE c.session_ref=session.session_ref AND c.import_ordinal=session.import_next_ordinal " ++
         "AND (c.resolved_at IS NULL OR EXISTS(SELECT 1 FROM action_operation o WHERE o.session_ref=c.session_ref AND o.parent_operation_id=c.operation_id AND o.resolution_code IS NULL))) AS item_unfinished " ++
-        "FROM session LEFT JOIN session_state session_state ON session_state.session_ref=session.session_ref WHERE import_id=?1",
+        "FROM session LEFT JOIN session_state session_state ON session_state.session_ref=session.session_ref WHERE import_id=?1 AND import_transcript_version<>" ++ fork_version,
     .Args = struct { import_id: u64 },
     .Row = struct { session: rsql.SessionHead, next_ordinal: u64, sealed: bool, item_unfinished: bool },
     .cardinality = .optional,
