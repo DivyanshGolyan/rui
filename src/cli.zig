@@ -3764,18 +3764,20 @@ fn liveUsage(name: slash_commands.Name) []const u8 {
 const ReloadFixture = struct {
     const wire = @import("testing/fake_host.zig");
     const End = enum { complete, invalid, canonical, timeout, late, expired_read };
-    const head = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"instance\":\"11111111111111111111111111111111\",\"type\":\"";
-    const asked = head ++ "tools_reload_reply\",\"asked\":[{\"server\":\"beta\",\"generation\":\"3\"},{\"server\":\"alpha\",\"generation\":\"3\"},{\"server\":\"gamma\",\"generation\":\"3\"}]}";
-    const first = head ++ "tools_status\",\"servers\":[" ++
-        \\{"server":"alpha","state":"idle","last":"listed","finished":"3","tools":"7","left_out":"3","listen":"off"},
-        \\{"server":"beta","state":"listing","last":"listed","finished":"2","tools":"8","left_out":"1","listen":"off"},
-        \\{"server":"gamma","state":"waiting","last":"failed","finished":"3","tools":"11","left_out":"2","listen":"off"}]}
-    ;
-    const later = head ++ "tools_status\",\"servers\":[" ++
-        \\{"server":"alpha","state":"idle","last":"listed","finished":"4","tools":"42","left_out":"0","listen":"off"},
-        \\{"server":"beta","state":"idle","last":"listed","finished":"3","tools":"2","left_out":"0","listen":"off"},
-        \\{"server":"gamma","state":"idle","last":"listed","finished":"4","tools":"5","left_out":"0","listen":"off"}]}
-    ;
+    const Row = struct { server: []const u8, outcome: []const u8, tools: ?u64 = null, left_out: ?u64 = null };
+    const Scenario = struct {
+        instance: []const u8,
+        asked: std.json.Value,
+        first: std.json.Value,
+        later: std.json.Value,
+        complete: []const Row,
+        partial: []const Row,
+    };
+
+    asked: []const u8,
+    first: []const u8,
+    later: []const u8,
+    expected: []const Row,
     end: End,
     polls: usize = 0,
     elapsed: *Clock,
@@ -3794,10 +3796,10 @@ const ReloadFixture = struct {
     pub fn answer(self: *ReloadFixture, fd: std.posix.fd_t) !void {
         var buffer: [8192]u8 = undefined;
         const request = try wire.readRequest(fd, &buffer) orelse return;
-        if (request.is("/v1/control/tools-reload")) return wire.respond(fd, "200 OK", "application/json", "", asked);
+        if (request.is("/v1/control/tools-reload")) return wire.respond(fd, "200 OK", "application/json", "", self.asked);
         if (!request.is("/v1/tools-status")) return error.InvalidResponse;
         self.polls += 1;
-        if (self.polls == 1) return wire.respond(fd, "200 OK", "application/json", "", first);
+        if (self.polls == 1) return wire.respond(fd, "200 OK", "application/json", "", self.first);
         switch (self.end) {
             .complete => {},
             .invalid => return wire.respond(fd, "200 OK", "application/json", "", "{}"),
@@ -3812,7 +3814,7 @@ const ReloadFixture = struct {
                 return;
             },
         }
-        wire.respond(fd, "200 OK", "application/json", "", later);
+        wire.respond(fd, "200 OK", "application/json", "", self.later);
     }
 
     fn cli(init: std.process.Init, _: client.ReadContext, store: []const u8, _: []const u8, _: []u8) !void {
@@ -3869,21 +3871,27 @@ const ReloadFixture = struct {
                     try std.testing.expect(std.mem.indexOf(u8, printed, "[wait_timed_out]") != null);
                 },
             }
-            const Row = struct { server: []const u8, outcome: []const u8, tools: ?u64 = null, left_out: ?u64 = null };
             const Reply = struct { version: []const u8, type: []const u8, servers: []const Row };
             const json = try std.json.parseFromSliceLeaky(Reply, arena.allocator(), std.mem.sliceTo(printed, '\n'), .{});
             try std.testing.expectEqualStrings("mcp_reload", json.type);
-            try std.testing.expectEqualDeep(@as([]const Row, &.{
-                if (fixture.end == .complete) .{ .server = "beta", .outcome = "listed", .tools = 2, .left_out = 0 } else .{ .server = "beta", .outcome = "unresolved" },
-                .{ .server = "alpha", .outcome = "listed", .tools = 7, .left_out = 3 },
-                .{ .server = "gamma", .outcome = "failed", .tools = 11, .left_out = 2 },
-            }), json.servers);
+            try std.testing.expectEqualDeep(fixture.expected, json.servers);
         }
     };
 
     fn check(end: End, observer: Observer) !void {
         elapsed_ns.store(0, .release);
-        var fixture: ReloadFixture = .{ .end = end, .elapsed = &elapsed_ns };
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const gpa = arena.allocator();
+        const scenario = try std.json.parseFromSliceLeaky(Scenario, gpa, @embedFile("testing/fixtures/mcp-reload.json"), .{});
+        var fixture: ReloadFixture = .{
+            .end = end,
+            .elapsed = &elapsed_ns,
+            .asked = try std.json.Stringify.valueAlloc(gpa, .{ .version = protocol.wire_version, .instance = scenario.instance, .type = "tools_reload_reply", .asked = scenario.asked }, .{}),
+            .first = try std.json.Stringify.valueAlloc(gpa, .{ .version = protocol.wire_version, .instance = scenario.instance, .type = "tools_status", .servers = scenario.first }, .{}),
+            .later = try std.json.Stringify.valueAlloc(gpa, .{ .version = protocol.wire_version, .instance = scenario.instance, .type = "tools_status", .servers = scenario.later }, .{}),
+            .expected = if (end == .complete) scenario.complete else scenario.partial,
+        };
         try wire.withHost(&fixture, observer);
         if (end == .timeout) {
             try std.testing.expectEqual(2, fixture.polls);
