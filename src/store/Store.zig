@@ -2669,12 +2669,12 @@ pub const Store = struct {
         return recoverPaged(lane, action_domain.RecoverUncertain, .{ .page = undefined, .active = active, .scope = .{ .host = app_call_domain.Claimant.instanceRange(self.instance) } });
     }
 
-    pub fn claimAppCall(self: *Store, lane: []const u8, served: []const [32]u8, handle: *const [app_call_domain.handle_bytes]u8, now_ms: u64, faults: Faults) !?app_call_steps.Claimed {
+    pub fn claimAppCall(self: *Store, lane: []const u8, served: []const tool_record.app_tools.Served, handle: *const [app_call_domain.handle_bytes]u8, now_ms: u64, faults: Faults) !app_call_steps.ClaimResult {
         if (served.len == 0 or served.len > app_call_steps.max_served) return error.InvalidAppCallClaim;
         return self.routeScan(claimAppCallHeld, .{ lane, served, handle, now_ms, faults });
     }
 
-    fn claimAppCallHeld(lane: *Lane, app_lane: []const u8, served: []const [32]u8, handle: *const [app_call_domain.handle_bytes]u8, now_ms: u64, faults: Faults) !transition.Routed(?app_call_steps.Claimed) {
+    fn claimAppCallHeld(lane: *Lane, app_lane: []const u8, served: []const tool_record.app_tools.Served, handle: *const [app_call_domain.handle_bytes]u8, now_ms: u64, faults: Faults) !app_call_steps.ClaimNext.Result {
         return transition.apply(lane, app_call_steps.ClaimNext, .{ .lane = app_lane, .served = served, .handle = handle, .clock = .{ .at = now_ms } }, faults);
     }
 

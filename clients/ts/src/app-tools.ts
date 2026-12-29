@@ -46,7 +46,7 @@ export interface ServeOptions {
 	signal?: AbortSignal;
 }
 
-/** A running `serve`. `done` waits for submitted answers and rejects if checking a call or delivering an answer fails. */
+/** A running `serve`. `done` waits for submitted answers and rejects if a waiting call has a different definition, a status check fails or delivery fails. */
 export interface AppToolServer {
 	readonly done: Promise<void>;
 	close(): void;
@@ -96,7 +96,7 @@ export function serveAppTools(link: ServeLink, lane: string, tools: readonly App
 	const byName = new Map(tools.map((tool) => [tool.name, tool]));
 	if (byName.size !== tools.length) throw new TypeError("serve: two app tools share a name");
 	if (tools.length === 0) throw new TypeError("serve: no app tools to serve");
-	const served = tools.map((tool) => recordDigest(tool));
+	const served = tools.map((tool) => ({ name: tool.name, digest: recordDigest(tool) }));
 	const stop = new AbortController();
 	const signals = [stop.signal];
 	if (link.stopped) signals.push(link.stopped);
@@ -222,6 +222,7 @@ export function serveAppTools(link: ServeLink, lane: string, tools: readonly App
 				pendingClaim = undefined;
 				wait = REOPEN_MS;
 				if (signal.aborted || token !== under) return;
+				if ("mismatch" in reply) throw new Error(`App tool ${reply.mismatch} has a different definition from the waiting call on lane ${lane}`);
 				if (reply.call === null) {
 					if (retrying) continue;
 					return;
@@ -282,6 +283,13 @@ export function serveAppTools(link: ServeLink, lane: string, tools: readonly App
 	return { done, close: () => stop.abort() };
 }
 
+function schemaJson(value: unknown): string {
+	if (Array.isArray(value)) return `[${value.map(schemaJson).join(",")}]`;
+	if (value === null || typeof value !== "object") return JSON.stringify(value);
+	const entries = Object.entries(value).sort(([a], [b]) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
+	return `{${entries.map(([key, child]) => `${JSON.stringify(key)}:${schemaJson(child)}`).join(",")}}`;
+}
+
 /** The digest the Host stores for an app tool's record (`tool_record.RecordIdentity.digest`). A claim
  * names these, so the Host hands out only calls made against the declaration this process serves. */
 export function recordDigest(spec: AppToolSpec): string {
@@ -295,7 +303,7 @@ export function recordDigest(spec: AppToolSpec): string {
 	field(hash, "app");
 	field(hash, "");
 	hash.update(contentDigest(spec.description));
-	hash.update(contentDigest(JSON.stringify(spec.inputSchema)));
+	hash.update(contentDigest(schemaJson(JSON.parse(JSON.stringify(spec.inputSchema)))));
 	field(hash, "rui/tool-record/app-policy");
 	field(hash, replay);
 	field(hash, Buffer.of(restartLimit));

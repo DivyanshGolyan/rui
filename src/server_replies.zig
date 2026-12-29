@@ -655,7 +655,11 @@ pub const Replies = struct {
             saved.* = handle;
             return request.submit(.{ .claim = .{ .input = .{ .lane = command.lane.slice(), .served = command.served[0..command.served_len], .handle = saved, .clock = .{ .real = self.io }, .open = lines.openLine() }, .faults = self.probes.storeFaults(.command) } });
         }
-        const call = result.app_claim orelse return replyJson(fd, 200, comptime protocol.shapeBytes(protocol.app_call_claim_reply), renderAppCallClaim, .{@as(?protocol.ClaimedAppCall, null)});
+        const call = switch (result.app_claim) {
+            .mismatch => |name| return replyJson(fd, 200, comptime protocol.shapeBytes(protocol.app_call_mismatch_reply), renderAppCallMismatch, .{name.slice()}),
+            .idle => return replyJson(fd, 200, comptime protocol.shapeBytes(protocol.app_call_claim_reply), renderAppCallClaim, .{@as(?protocol.ClaimedAppCall, null)}),
+            .claimed => |held| held,
+        };
         if (!lines.contains(command.line)) return request.submit(.{ .cut_off = lines.openLine() });
         var reply: protocol.ClaimedAppCall = .{ .handle = handle, .session = call.session.ref, .action_id = call.binding.action_id, .name = .{} };
         reply.name.set(call.name.slice()) catch unreachable;
@@ -1585,6 +1589,10 @@ fn renderModelRefresh(out: protocol.JsonOut, snapshot: ModelLists.Snapshot, usag
     const instance = std.fmt.bytesToHex(instance_id, .lower);
     writer.print(",\"instance\":\"{s}\",\"generation\":\"{d}\",\"status\":\"{s}\",\"cause\":\"{s}\"", .{ &instance, generation, @tagName(status), @tagName(cause) }) catch return error.BufferTooLarge;
     writer.writeAll(protocol.model_list_reply.suffix(snapshot.catalog_status)) catch return error.BufferTooLarge;
+}
+
+fn renderAppCallMismatch(out: protocol.JsonOut, name: []const u8) !void {
+    try out.appendShape(protocol.app_call_mismatch_reply, .{name});
 }
 
 fn renderAppCallClaim(out: protocol.JsonOut, call: ?protocol.ClaimedAppCall) !void {
@@ -2841,9 +2849,9 @@ fn exerciseAppReply(scenario: enum { success, failure, reoffered_failure, expire
     const claim = &request.app_call_claim;
     try claim.store.set(root);
     try claim.lane.set(session);
-    claim.served[0] = @import("tool_record.zig").recordDigest(&.{ .name = "ask", .owner = .app, .description = "Ask.", .input_schema = "{\"type\":\"object\"}" });
+    claim.served[0] = .of(&.{ .name = "ask", .owner = .app, .description = "Ask.", .input_schema = "{\"type\":\"object\"}" });
     if (scenario == .reoffered_failure) {
-        claim.served[0] = @import("tool_record.zig").recordDigest(&.{ .name = "ask", .owner = .app, .description = "Ask.", .input_schema = "{\"type\":\"object\"}", .app = .{ .replay = .safe, .restart_limit = 1 } });
+        claim.served[0] = .of(&.{ .name = "ask", .owner = .app, .description = "Ask.", .input_schema = "{\"type\":\"object\"}", .app = .{ .replay = .safe, .restart_limit = 1 } });
         const offered = "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code IS NULL AND attempt_ordinal=0 AND sender_handle IS NULL AND app_restarts_left=?2";
         claim.line = 3;
         open_lines.opened(0, 3);

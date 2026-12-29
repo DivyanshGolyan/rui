@@ -416,19 +416,55 @@ await rui.close();
 
 ## App tools
 
-A lane root declares the app tools its tree offers with `appTools` on `create` or `update`; `[]` clears them.
-Each record has a `name`, a `description` and an `inputSchema` object; `replay` (`"safe"` or `"unsafe"`, the default), `restartLimit` (0 to 16) and `waitMs` (1000 to 3600000) are optional.
-The Host validates the whole list and refuses a bad one by name, so nothing is saved partly.
-A child Session refuses `appTools` with `app_tools_on_child`.
-Connect-time presets do not take `appTools`.
+Use one `AppTool[]` for the agent and the server. The Host receives the declarations.
+The client calls your `run` function and sends its return value to the model.
+With a connected `rui`, create a fresh root Session and serve its whole tree by passing the root's ID.
 
 ```ts
-await rui.sessions.create({
-	workspace: "/work/project",
-	model: "gpt-6.1-sol",
-	appTools: [{ name: "lookup", description: "Find a record by id.", inputSchema: { type: "object", properties: { id: { type: "string" } }, required: ["id"] }, replay: "safe" }],
-}, { idempotencyKey: "project:tools" });
+import { appTool } from "ruicode";
+
+const appTools = [appTool({
+	name: "lookup",
+	description: "Find a record by ID.",
+	inputSchema: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
+	replay: "safe",
+	run(input) {
+		if (input && typeof input === "object" && "id" in input && input.id === "42") return "Blue notebook";
+		return { text: "Record not found", failed: true };
+	},
+})];
+const session = await rui.sessions.create({
+	workspace: process.cwd(), connection: "openai", model: "gpt-6.1-sol",
+	tools: [], permissionMode: "bypass", appTools,
+}, { idempotencyKey: crypto.randomUUID() });
+const server = rui.tools.serve(session.id, appTools);
+const watch = new AbortController();
+server.done.catch((error) => watch.abort(error));
+try {
+	await session.send("Use lookup to find record 42.", { idempotencyKey: crypto.randomUUID() });
+	for await (const entry of session.watch({ signal: watch.signal })) {
+		if (entry.kind === "tool_result") console.log(await session.readContent(entry));
+		if (entry.kind === "turn_ended") break;
+	}
+} finally {
+	server.close();
+	await server.done;
+}
 ```
+
+Watch `server.done` as soon as you start serving. If a waiting call has the same name but a different definition,
+`done` rejects with the tool name and that server stops. This aborts its other running calls.
+The mismatched call stays available to a matching server until `waitMs` expires.
+Object key order in `inputSchema` does not matter. Array order, the description and the effective policy must match.
+
+`replay` defaults to `"unsafe"`. Use `"safe"` only when repeating a call is safe.
+`restartLimit` allows 0 to 16 repeats of a safe call and defaults to 3.
+`waitMs` ranges from 1000 to 3600000 and defaults to 900000 (15 minutes).
+
+Replace the list with `session.update({ appTools })` or clear it with `session.update({ appTools: [] })`.
+If a Session saved an older, order-sensitive schema, update its list before the next Turn.
+The Host validates the whole list before saving it. A child Session refuses `appTools` with `app_tools_on_child`.
+Connect-time presets do not take `appTools`.
 
 ## Archive and restore
 

@@ -1292,6 +1292,17 @@ pub const app_tools = struct {
         invalid_app_tool_policy,
     };
 
+    pub const Served = struct {
+        name: Bounded(max_name_bytes),
+        digest: [32]u8,
+
+        pub const max_count = 64;
+
+        pub fn of(record: *const Record) Served {
+            return .{ .name = Bounded(max_name_bytes).from(record.name) catch unreachable, .digest = recordDigest(record) };
+        }
+    };
+
     pub const Declaration = struct {
         records: []Record,
         digests: [][32]u8,
@@ -1342,6 +1353,25 @@ pub const app_tools = struct {
         return std.mem.order(u8, a.name, b.name) == .lt;
     }
 
+    const SchemaKeys = struct {
+        keys: []const []const u8,
+
+        pub fn lessThan(self: SchemaKeys, a: usize, b: usize) bool {
+            return std.mem.order(u8, self.keys[a], self.keys[b]) == .lt;
+        }
+    };
+
+    fn sortSchemaKeys(value: *std.json.Value) void {
+        switch (value.*) {
+            .object => |*object| {
+                object.sortUnstable(SchemaKeys{ .keys = object.keys() });
+                for (object.values()) |*child| sortSchemaKeys(child);
+            },
+            .array => |array| for (array.items) |*child| sortSchemaKeys(child),
+            else => {},
+        }
+    }
+
     fn recordOf(arena: std.mem.Allocator, item: std.json.Value) ParseError!Record {
         if (item != .object) return error.InvalidAppTools;
         var members = item.object.iterator();
@@ -1356,8 +1386,9 @@ pub const app_tools = struct {
         if (built_in_tool_set.find(name.string) != null) return error.AppToolBuiltInClash;
         const description = item.object.get("description") orelse return error.InvalidAppTools;
         if (description != .string or !tool_presentation.ToolPresentation.validDescription(description.string)) return error.InvalidAppTools;
-        const schema = item.object.get("input_schema") orelse return error.InvalidAppTools;
+        var schema = item.object.get("input_schema") orelse return error.InvalidAppTools;
         if (schema != .object) return error.InvalidAppTools;
+        sortSchemaKeys(&schema);
         const schema_text = try std.json.Stringify.valueAlloc(arena, schema, .{});
         shape.check(schema_text) catch return error.InvalidAppTools;
         const policy: AppPolicy = .{

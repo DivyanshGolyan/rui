@@ -251,7 +251,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Claims the oldest ready call in a lane made against a tool the app serves, for the app's open line. A retry with the same line and claim answers the call that claim holds; read its arguments with /v1/read-action-arguments. */
+        /** Claims the oldest ready call in a lane made against a tool the app serves, for the app's open line. If no call matches, mismatch names a waiting tool with a different definition. A retry with the same line and claim answers the call that claim holds. Read its arguments with /v1/read-action-arguments. */
         post: operations["appCallClaim"];
         delete?: never;
         options?: never;
@@ -1146,6 +1146,8 @@ export interface components {
         };
         AppCallClaimReply: {
             call: components["schemas"]["ClaimedAppCall"] | null;
+        } | {
+            mismatch: string;
         };
         AppCallClaimRequest: {
             version: components["schemas"]["WireVersion"];
@@ -1155,7 +1157,10 @@ export interface components {
             lane: string;
             line: components["schemas"]["Decimal"];
             claim: components["schemas"]["Decimal"];
-            served: string[];
+            served: {
+                name: string;
+                digest: string;
+            }[];
         };
         AppCallResultReply: {
             settled: boolean;

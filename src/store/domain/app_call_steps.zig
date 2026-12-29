@@ -171,13 +171,17 @@ const claim_facts = rsql.Read(.{
 });
 
 const OfferedChoice = struct {
-    served: []const [32]u8,
-    chosen: ?struct { action_id: u64, wait_ms: u64, name: Bounded(tool_record.max_name_bytes) } = null,
-    corrupt: bool = false,
+    served: []const tool_record.app_tools.Served,
+    result: union(enum) {
+        idle,
+        mismatch: Bounded(tool_record.max_name_bytes),
+        chosen: struct { action_id: u64, wait_ms: u64, name: Bounded(tool_record.max_name_bytes) },
+        corrupt,
+    } = .idle,
 
     pub fn visit(choice: *OfferedChoice, row: *const offered.Row) bool {
         const policy = (tool_set.storedAppPolicy(row.owner, row.replay.slice(), row.restart_limit, row.record_wait_ms) catch null) orelse {
-            choice.corrupt = true;
+            choice.result = .corrupt;
             return false;
         };
         const description = row.description orelse return true;
@@ -192,15 +196,19 @@ const OfferedChoice = struct {
             .app = policy,
         };
         const digest = identity.digest();
-        for (choice.served) |served| if (std.mem.eql(u8, &served, &digest)) {
-            choice.chosen = .{ .action_id = row.action_id.get(), .wait_ms = row.wait_ms, .name = row.name };
-            return false;
-        };
+        for (choice.served) |*served| {
+            if (!served.name.eql(row.name.slice())) continue;
+            if (std.mem.eql(u8, &served.digest, &digest)) {
+                choice.result = .{ .chosen = .{ .action_id = row.action_id.get(), .wait_ms = row.wait_ms, .name = row.name } };
+                return false;
+            }
+            if (choice.result == .idle) choice.result = .{ .mismatch = row.name };
+        }
         return true;
     }
 };
 
-pub const max_served = 64;
+pub const max_served = tool_record.app_tools.Served.max_count;
 
 const claim_by_handle = rsql.Read(.{
     .loop_debt = true,
@@ -244,6 +252,12 @@ pub fn heldBy(a: anytype, handle: *const [app_call.handle_bytes]u8) !?Claimed {
     return lookup.result();
 }
 
+pub const ClaimResult = union(enum) {
+    idle,
+    claimed: Claimed,
+    mismatch: Bounded(tool_record.max_name_bytes),
+};
+
 pub const ClaimNext = struct {
     pub const client_operation = .app_claim;
     pub const rounds = transition.rounds(.{ .scan = .{.always}, .facts = .{.branch} });
@@ -253,7 +267,7 @@ pub const ClaimNext = struct {
     pub const begin: ?rounds.At = .scan;
     pub const Input = struct {
         lane: []const u8,
-        served: []const [32]u8,
+        served: []const tool_record.app_tools.Served,
         handle: *const [app_call.handle_bytes]u8,
         clock: Clock,
         open: ?app_call.OpenLine = null,
@@ -283,7 +297,7 @@ pub const ClaimNext = struct {
             };
         }
     };
-    pub const Result = transition.Routed(?Claimed);
+    pub const Result = transition.Routed(ClaimResult);
     pub const Ordinary = store_core.Ordinary.none;
     pub const Guards = error{ActionSelectionChanged};
     pub const Declined = error{};
@@ -292,33 +306,36 @@ pub const ClaimNext = struct {
     choice: OfferedChoice = undefined,
     held: claim_by_handle.Result = null,
     facts: claim_facts.Result = null,
-    claimed: ?Claimed = null,
+    claimed: Claimed = undefined,
 
     pub fn step(t: *ClaimNext, r: *transition.Round(ClaimNext), ran: ?rounds.At) !transition.Next(ClaimNext) {
         const at = ran orelse {
             t.choice = .{ .served = t.input.served };
-            t.claimed = null;
             r.read(claim_by_handle, .{ .handle = t.input.handle }, &t.held);
             r.readEach(offered, .{ .lane = t.input.lane, .now_ms = t.input.clock.millis() }, std.math.maxInt(u64), &t.choice);
             return .{ .round = .scan };
         };
         if (t.held) |found| {
             if (t.redirect(r, &found.session.ref)) |away| return .{ .done = .{ .routed = away } };
-            t.claimed = try activeClaim(found);
+            const held = try activeClaim(found) orelse return .{ .done = .{ .done = .idle } };
             if (found.wait_until) |until| {
-                if (action.AppExpiry.due(until, t.input.clock.millis())) return .{ .done = .{ .done = null } };
+                if (action.AppExpiry.due(until, t.input.clock.millis())) return .{ .done = .{ .done = .idle } };
             }
-            return .{ .done = .{ .done = t.claimed } };
+            return .{ .done = .{ .done = .{ .claimed = held } } };
         }
-        if (t.choice.corrupt) return error.CorruptStore;
-        const chosen = t.choice.chosen orelse return .{ .done = .{ .done = null } };
+        const chosen = switch (t.choice.result) {
+            .corrupt => return error.CorruptStore,
+            .idle => return .{ .done = .{ .done = .idle } },
+            .mismatch => |name| return .{ .done = .{ .done = .{ .mismatch = name } } },
+            .chosen => |call| call,
+        };
         if (at == .scan) {
             r.read(claim_facts, .{ .action_id = chosen.action_id }, &t.facts);
             return .{ .round = .facts };
         }
         const found = t.facts orelse return error.ActionSelectionChanged;
         if (t.redirect(r, &found.session.ref)) |away| return .{ .done = .{ .routed = away } };
-        if (t.input.open) |open| if (!open.holds(t.input.handle)) return .{ .done = .{ .done = null } };
+        if (t.input.open) |open| if (!open.holds(t.input.handle)) return .{ .done = .{ .done = .idle } };
         try action.queueAttempt(r, .{ .action_id = chosen.action_id, .sender_handle = t.input.handle, .session = found.session, .timeout_ms = chosen.wait_ms });
         t.claimed = .{
             .binding = .{ .session = found.session.ref, .action_id = chosen.action_id, .parent_operation_id = found.parent_operation_id.get(), .turn_id = found.turn_id.get() },
@@ -334,6 +351,6 @@ pub const ClaimNext = struct {
     }
 
     pub fn committed(t: *const ClaimNext) Result {
-        return .{ .done = t.claimed };
+        return .{ .done = .{ .claimed = t.claimed } };
     }
 };

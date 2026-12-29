@@ -3017,9 +3017,9 @@ fn appTurn(case: *store_testing.Case, meter: *RoundMeter, replies: *store_testin
     const due = (try unit_calls.nextAppCallDue(&storage)).?;
     try meter.stop(.nextAppCallDue);
     const handle = storage.appClaimant(1).handle(1);
-    const served = [_][32]u8{tool_defs.recordDigest(&.{ .name = "ask", .owner = .app, .description = "Ask.", .input_schema = "{\"type\":\"object\"}" })};
+    const served = [_]@import("../tool_record.zig").app_tools.Served{.of(&.{ .name = "ask", .owner = .app, .description = "Ask.", .input_schema = "{\"type\":\"object\"}" })};
     meter.start();
-    try std.testing.expect((try replies.keep(storage.claimAppCall(configured.accepted.session.slice(), &served, &handle, due - 1, .{}))) != null);
+    try std.testing.expect((try replies.keep(storage.claimAppCall(configured.accepted.session.slice(), &served, &handle, due - 1, .{}))) == .claimed);
     try meter.stop(.claimAppCall);
     meter.start();
     try std.testing.expect((try replies.keep(storage.heldAppCall(&handle))) != null);

@@ -106,7 +106,7 @@ pub const Result = union(enum) {
     import_resolve: Reply(.import_resolve),
 
     action_publish: values.Result,
-    app_claim: ?calls.Claimed,
+    app_claim: calls.ClaimResult,
     app_cutoff: bool,
     held_call: ?calls.Claimed,
     app_settle: action.ActionSettlement,

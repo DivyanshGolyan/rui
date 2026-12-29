@@ -120,7 +120,7 @@ test("serve claims under its line with its digests, runs the tool and answers wi
 	assert.equal(claims.length, 2, "it claims until none waits");
 	assert.deepEqual(claims[0], {
 		path: "/v1/app-call-claim", version: claims[0]!.version, kind: "app_call_claim", store: "/store",
-		lane: "abc123", line: "7", claim: "1", served: [recordDigest(alpha), recordDigest(beta)],
+		lane: "abc123", line: "7", claim: "1", served: [{ name: "alpha", digest: recordDigest(alpha) }, { name: "beta", digest: recordDigest(beta) }],
 	});
 	assert.equal(claims[1]!.claim, "2", "each claim has its own number");
 	const result = host.requests.find((request) => request.path === "/v1/app-call-result");

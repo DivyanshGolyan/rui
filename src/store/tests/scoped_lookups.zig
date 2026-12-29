@@ -175,7 +175,7 @@ test "scoped lookups poll one app lane behind ordinary actions and other waiting
             try counter.begin(case, db);
             defer counter.cancel();
             const handle: [32]u8 = @splat('a');
-            try std.testing.expect(try db.claimAppCall(ref, &.{@splat(1)}, &handle, 1, .{}) == null);
+            try std.testing.expect(try db.claimAppCall(ref, &.{.{ .name = try .from("ask"), .digest = @splat(1) }}, &handle, 1, .{}) == .idle);
             try work.check(try counter.finish());
         }
     }.run);
