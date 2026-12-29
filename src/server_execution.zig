@@ -2762,7 +2762,10 @@ const CatalogWork = struct {
     }
 
     fn save(self: *CatalogWork, unit: *store_module.LaneUnit, work: *ListingWork, fetch: *const provider.ListingFetch) !void {
-        const body = try fetch.answer(work.response.?, true);
+        const response = work.response.?;
+        work.response = null;
+        defer pages.unmapZeroed(response);
+        const body = try fetch.answer(response, true);
         if (fetch.stream.status().? == 304) {
             self.advance(.validating);
             _ = try unit.submit(.catalog_source);
@@ -2807,17 +2810,6 @@ fn checkCatalogGeneration(work: *ListingWork, current: ?store_module.ModelCatalo
     const generation = work.generation orelse return error.UnexpectedNotModified;
     const saved = current orelse return error.UnexpectedNotModified;
     if (saved.generation != generation or catalogValidator(work.url.?, &saved) == null) return error.UnexpectedNotModified;
-}
-
-noinline fn saveCatalogAnswer(store: *store_module.Store, work: *ListingWork, status: u16, body: []const u8) !void {
-    if (status == 304) return checkCatalogGeneration(work, try store.readModelCatalogSource());
-    std.debug.assert(status == 200);
-    var arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
-    defer arena.deinit();
-    const entries = try models_dev.parse(arena.allocator(), body);
-    pages.unmapZeroed(work.response.?);
-    work.response = null;
-    try store.saveModelFacts(entries, if (work.fetch.etag) |*etag| etag.slice() else null, &catalogOrigin(work.url.?));
 }
 
 fn endListing(run: *Run, reactor: *provider.Reactor, kind: listing_slot.ListingSlot, work: *ListingWork) void {
@@ -8395,51 +8387,155 @@ test "Host fences discard prepared Bash without settling and retain failed clean
     }
 }
 
-fn mappedResponse(bytes: []const u8) ![]u8 {
-    const response = try pages.mapZeroed(u8, bytes.len);
-    @memcpy(response, bytes);
-    return response;
-}
+test "catalog refresh releases the response while saving and validates only the requested generation" {
+    const Reply = struct {
+        status: u16,
+        body: []const u8 = "",
+        etag: []const u8 = "\"ignored\"",
 
-test "catalog answer slims saves and a 304 keeps its generation and facts" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var root_buffer: [protocol.max_store_bytes]u8 = undefined;
-    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
-    var path_buffer: [platform.max_database_path_bytes]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buffer, "{s}/catalog.sqlite3", .{root});
-    var storage: store_module.Store = undefined;
-    try store_module.opening.open(&storage, std.testing.io, path, root);
-    defer storage.close() catch unreachable;
-    const fixture = "{\"openai\":{\"models\":{\"catalog-test\":{\"limit\":{\"context\":123}}}}}";
-    var work: ListingWork = .{ .url = "https://catalog.example/first", .fetch = .{ .stream = .idle, .finished = true }, .credential = null, .response = try mappedResponse(fixture) };
-    defer if (work.response) |bytes| pages.unmapZeroed(bytes);
-    work.fetch.etag = .{};
-    try work.fetch.etag.?.set("\"saved\"");
-    try saveCatalogAnswer(&storage, &work, 200, work.response.?);
-    try std.testing.expect(work.response == null);
-    try std.testing.expectEqual(@as(?u32, 123), (try storage.modelFact(.{ .provider = "openai", .id = "catalog-test" })).?.context_window);
-    const first = (try storage.readModelCatalogSource()).?;
-    try std.testing.expectEqualStrings("\"saved\"", catalogValidator(work.url.?, &first).?);
-    try std.testing.expect(catalogValidator("https://catalog.example/another", &first) == null);
-    var missing = first;
-    missing.etag = .{};
-    try std.testing.expect(catalogValidator(work.url.?, &missing) == null);
-    missing.etag = null;
-    try std.testing.expect(catalogValidator(work.url.?, &missing) == null);
-    try std.testing.expectError(error.UnexpectedNotModified, saveCatalogAnswer(&storage, &work, 304, ""));
-    work.generation = first.generation + 1;
-    try std.testing.expectError(error.UnexpectedNotModified, saveCatalogAnswer(&storage, &work, 304, ""));
-    work.generation = first.generation;
-    try saveCatalogAnswer(&storage, &work, 304, "not JSON, deliberately unread");
+        fn send(peer: *http.testing.Peer, stream: *http.testing.Peer.Stream) void {
+            const reply: *const @This() = @ptrCast(@alignCast(peer.options.context.?));
+            peer.respondHeaders(stream, reply.status, reply.body, &.{.{ .name = "etag", .value = reply.etag }});
+        }
+    };
+    const Refresh = struct {
+        native: *NativeTurn,
+        home: *Home,
+        peer: *http.testing.Peer,
+
+        fn request(self: @This(), validator: []const u8, response: Reply) !void {
+            const native = self.native;
+            const lists = native.run.shared.model_lists;
+            try std.testing.expect(lists.request(.{ .manual = null }).wake);
+            native.noteLifecycleOpportunity();
+            const unit = &self.home.link.unit;
+            unit.attach(native.run.shared.lifecycle.dispatchSender());
+            defer {
+                unit.stop();
+                unit.detach();
+            }
+            try std.testing.expect(try self.home.startClass(native, .catalog));
+            try LaunchHost.finish(unit);
+            try self.home.finish(native, false);
+            var reply = response;
+            self.peer.options.context = &reply;
+            defer self.peer.options.context = null;
+            try waitForAnswers(self.peer, native.reactor.?, 1);
+            _ = try native.collectCompletions();
+            try std.testing.expectEqualStrings(validator, self.peer.streams.getLast().if_none_match.items);
+            try std.testing.expectEqual(.pending, (try lists.capture(std.testing.allocator, .status)).catalog_status);
+        }
+
+        fn publish(self: @This(), expected: model_list.CatalogStatus) !void {
+            const native = self.native;
+            const lists = native.run.shared.model_lists;
+            const response = native.workspace.listings.getPtr(.catalog).response.?;
+            pages.unmap_for_testing = .{ .address = @intFromPtr(response.ptr), .len = response.len };
+            defer pages.unmap_for_testing = null;
+            const unit = &self.home.link.unit;
+            unit.attach(native.run.shared.lifecycle.dispatchSender());
+            defer {
+                unit.stop();
+                unit.detach();
+            }
+            try std.testing.expect(try self.home.startClass(native, .catalog));
+            const before_settlement = pages.unmap_for_testing.?.calls;
+            const status = (try lists.capture(std.testing.allocator, .status)).catalog_status;
+            var result: anyerror!void = {};
+            if (unit.idle()) {
+                try std.testing.expectEqual(.failed, status);
+            } else {
+                unit.settleForTesting();
+                result = self.home.finish(native, false);
+                try std.testing.expectEqual(.pending, status);
+            }
+            try std.testing.expectEqual(.once, std.meta.activeTag(before_settlement));
+            try std.testing.expectEqual(.once, std.meta.activeTag(pages.unmap_for_testing.?.calls));
+            try std.testing.expectEqual(expected, (try lists.capture(std.testing.allocator, .status)).catalog_status);
+            try std.testing.expect(!native.reactor.?.listingPending());
+            return result;
+        }
+    };
+    const mapped = try pages.Mapped(PendingOverflowFixture).map();
+    defer mapped.unmap();
+    const fixture = mapped.value;
+    try fixture.init();
+    defer fixture.deinit();
+    const storage = &fixture.storage;
+    const run = &fixture.run;
+    const peer = try http.testing.Peer.start(std.testing.allocator, .{ .on_request = Reply.send });
+    defer peer.stop();
+    var urls: listing_slot.ListingArray(?[]const u8) = .initFill(null);
+    urls.set(.catalog, peer.url());
+    const work = fixture.work.value.listings.getPtr(.catalog);
+    work.url = peer.url();
+    run.credentials = .{ .allocator = std.testing.allocator, .io = std.testing.io };
+    defer run.credentials.deinit();
+    var reactor: provider.Reactor = undefined;
+    try reactor.initForTesting(std.testing.allocator, std.testing.io, .{ .credentials = &run.credentials, .endpoints = .{}, .listing_urls = urls, .capacity = 1, .inactivity_seconds = 5, .scratch_path = fixture.path(), .budget = fixture.budget() });
+    defer reactor.deinit();
+    var measurement: lifecycle_measurement.Measurement = .{};
+    var native = NativeTurn.init(run, fixture.work.value, &reactor, &measurement, fixture.execution.attempts(storage, run.shared.probes, 30_000));
+    errdefer native.catalog.close(&native);
+    var home: Home = undefined;
+    home.init(storage.bind(), &fixture.work.value.lane0);
+    const refresh: Refresh = .{ .native = &native, .home = &home, .peer = peer };
+    const model: @import("model_catalog.zig").Entry = .{ .provider = "openai", .id = "catalog-test", .context_window = 456, .efforts = .{} };
+    const origin = catalogOrigin(peer.url());
+    const replacement: Reply = .{ .status = 200, .etag = "\"next\"", .body =
+        \\{"openai":{"models":{"catalog-test":{"limit":{"context":123}}}}}
+    };
+    try storage.saveModelFacts(&.{model}, "\"old\"", &origin);
+    const original = (try storage.readModelCatalogSource()).?;
+    try refresh.request("\"old\"", replacement);
+    try refresh.publish(.validated);
+    const saved = (try storage.readModelCatalogSource()).?;
+    try std.testing.expectEqual(original.generation + 1, saved.generation);
+    try std.testing.expectEqualStrings("\"next\"", saved.etag.?.slice());
+    try std.testing.expectEqualStrings(&origin, saved.origin.?.slice());
+    try std.testing.expectEqual(@as(?u32, 123), (try storage.modelFact(model.key())).?.context_window);
+
+    try refresh.request("\"next\"", .{ .status = 304 });
+    try refresh.publish(.validated);
     const unchanged = (try storage.readModelCatalogSource()).?;
-    try std.testing.expectEqual(first.generation, unchanged.generation);
-    try std.testing.expectEqual(first.fetched_at, unchanged.fetched_at);
-    try std.testing.expectEqualStrings("\"saved\"", unchanged.etag.?.slice());
-    try std.testing.expectEqual(@as(?u32, 123), (try storage.modelFact(.{ .provider = "openai", .id = "catalog-test" })).?.context_window);
-    work.response = try mappedResponse("not JSON");
-    try std.testing.expectError(error.InvalidCatalog, saveCatalogAnswer(&storage, &work, 200, work.response.?));
-    try std.testing.expectEqual(first.generation, (try storage.readModelCatalogSource()).?.generation);
+    try std.testing.expectEqual(saved.generation, unchanged.generation);
+    try std.testing.expectEqual(saved.fetched_at, unchanged.fetched_at);
+    try std.testing.expectEqualStrings("\"next\"", unchanged.etag.?.slice());
+    try std.testing.expectEqual(@as(?u32, 123), (try storage.modelFact(model.key())).?.context_window);
+
+    for ([_]Reply{ .{ .status = 200, .body = "not JSON" }, .{ .status = 503 } }) |rejected| {
+        try refresh.request("\"next\"", rejected);
+        try refresh.publish(.failed);
+        try std.testing.expectEqual(saved.generation, (try storage.readModelCatalogSource()).?.generation);
+        try std.testing.expectEqual(@as(?u32, 123), (try storage.modelFact(model.key())).?.context_window);
+    }
+
+    const Unusable = struct { etag: ?[]const u8, origin: [64]u8 };
+    for ([_]Unusable{
+        .{ .etag = "\"other\"", .origin = catalogOrigin("https://catalog.example/another") },
+        .{ .etag = "", .origin = origin },
+        .{ .etag = null, .origin = origin },
+    }) |source| {
+        try storage.saveModelFacts(&.{model}, source.etag, &source.origin);
+        try refresh.request("", .{ .status = 304 });
+        try refresh.publish(.failed);
+    }
+
+    try storage.saveModelFacts(&.{}, "\"current\"", &origin);
+    try refresh.request("\"current\"", .{ .status = 304 });
+    try storage.saveModelFacts(&.{model}, "\"current\"", &origin);
+    const newer = (try storage.readModelCatalogSource()).?;
+    try refresh.publish(.failed);
+    try std.testing.expectEqual(newer.generation, (try storage.readModelCatalogSource()).?.generation);
+    try std.testing.expectEqual(@as(?u32, 456), (try storage.modelFact(model.key())).?.context_window);
+
+    try refresh.request("\"current\"", replacement);
+    store_module.testing.failCommits(storage, true);
+    defer store_module.testing.failCommits(storage, false);
+    try std.testing.expectError(error.StoreFenced, refresh.publish(.failed));
+    try std.testing.expect(storage.isFenced());
+    try std.testing.expectEqual(newer.generation, try store_module.testing.queryU64(storage, "SELECT catalog_generation FROM store", .{}));
+    try std.testing.expectEqual(456, try store_module.testing.queryU64(storage, "SELECT context_window FROM provider_model_fact WHERE provider=?1 AND model_id=?2", .{ model.provider, model.id }));
 }
 
 const ReloadScript = struct {
