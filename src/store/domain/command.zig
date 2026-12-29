@@ -415,10 +415,13 @@ const Supersession = struct {
                 const held = self.held orelse return;
                 if (held.stopped or held.turn_id.get() != action.turn_id) return;
                 const id = try content_domain.singleChunk(r, &self.content, text);
-                const evidence = @import("../../diagnostic.zig").Evidence{ .primary = .{ .cause = .{ .tool = .superseded }, .effect = .excluded } };
-                try action_domain.resolveAttempt(r, action, session, .cancelled, id, self.content.sized(), held.background, evidence);
-                try turn_domain.queueContinuation(r, action.turn_id, session);
-                try self.final.admit(r, &session, action.action_id, id, self.content.sized(), .{ .background = held.background, .stopped = false });
+                try action_domain.resolveAttempt(r, &self.final, action, session, .{
+                    .code = .cancelled,
+                    .content_id = id,
+                    .sized = self.content.sized(),
+                    .evidence = .{ .primary = .{ .cause = .{ .tool = .superseded }, .effect = .excluded } },
+                    .state = .{ .background = held.background, .stopped = false },
+                }, error.StaleActionAttemptBinding);
             },
         }
     }

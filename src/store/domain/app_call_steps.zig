@@ -202,20 +202,21 @@ const OfferedChoice = struct {
 
 pub const max_served = 64;
 
-const held_by_handle = rsql.Read(.{
+const claim_by_handle = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT action.action_id,action.parent_operation_id,operation.turn_id," ++ rsql.session_head_columns ++ "," ++
+    .sql = "SELECT action.action_id,action.parent_operation_id,operation.turn_id,action.resolution_code IS NOT NULL AS resolved,action.app_wait_until AS wait_until," ++ rsql.session_head_columns ++ "," ++
         "(" ++ action.offeredCallSelectSql("action", "operation", "tool.name") ++ " LIMIT 1) AS name FROM action_operation action " ++
         "JOIN model_call operation ON operation.operation_id=action.parent_operation_id JOIN session s ON s.session_ref=action.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
-        "WHERE action.sender_handle=?1 AND action.resolution_code IS NULL AND action.attempt_ordinal=1",
+        "WHERE action.sender_handle=?1 AND action.attempt_ordinal=1",
     .Args = struct { handle: []const u8 },
-    .Row = struct { action_id: rsql.Positive, parent_operation_id: rsql.Positive, turn_id: rsql.Positive, session: rsql.SessionHead, name: ?Bounded(tool_record.max_name_bytes) },
+    .Row = struct { action_id: rsql.Positive, parent_operation_id: rsql.Positive, turn_id: rsql.Positive, resolved: bool, wait_until: ?u64, session: rsql.SessionHead, name: ?Bounded(tool_record.max_name_bytes) },
     .cardinality = .optional,
 });
 
 pub const Claimed = struct { binding: ActionAttemptBinding, session: rsql.SessionHead, name: Bounded(tool_record.max_name_bytes) };
 
-fn claimedOf(held: @typeInfo(held_by_handle.Result).optional.child) !Claimed {
+fn activeClaim(held: claim_by_handle.Row) !?Claimed {
+    if (held.resolved) return null;
     return .{
         .binding = .{ .session = held.session.ref, .action_id = held.action_id.get(), .parent_operation_id = held.parent_operation_id.get(), .turn_id = held.turn_id.get() },
         .session = held.session,
@@ -225,14 +226,14 @@ fn claimedOf(held: @typeInfo(held_by_handle.Result).optional.child) !Claimed {
 
 pub const Held = struct {
     handle: *const [app_call.handle_bytes]u8,
-    row: held_by_handle.Result = null,
+    row: claim_by_handle.Result = null,
 
     pub fn queue(t: *Held, r: anytype) void {
-        r.read(held_by_handle, .{ .handle = t.handle }, &t.row);
+        r.read(claim_by_handle, .{ .handle = t.handle }, &t.row);
     }
 
     pub fn result(t: *const Held) !?Claimed {
-        return if (t.row) |found| try claimedOf(found) else null;
+        return if (t.row) |found| try activeClaim(found) else null;
     }
 };
 
@@ -289,7 +290,7 @@ pub const ClaimNext = struct {
 
     input: Input,
     choice: OfferedChoice = undefined,
-    held: held_by_handle.Result = null,
+    held: claim_by_handle.Result = null,
     facts: claim_facts.Result = null,
     claimed: ?Claimed = null,
 
@@ -297,13 +298,16 @@ pub const ClaimNext = struct {
         const at = ran orelse {
             t.choice = .{ .served = t.input.served };
             t.claimed = null;
-            r.read(held_by_handle, .{ .handle = t.input.handle }, &t.held);
+            r.read(claim_by_handle, .{ .handle = t.input.handle }, &t.held);
             r.readEach(offered, .{ .lane = t.input.lane, .now_ms = t.input.clock.millis() }, std.math.maxInt(u64), &t.choice);
             return .{ .round = .scan };
         };
         if (t.held) |found| {
             if (t.redirect(r, &found.session.ref)) |away| return .{ .done = .{ .routed = away } };
-            t.claimed = try claimedOf(found);
+            t.claimed = try activeClaim(found);
+            if (found.wait_until) |until| {
+                if (action.AppExpiry.due(until, t.input.clock.millis())) return .{ .done = .{ .done = null } };
+            }
             return .{ .done = .{ .done = t.claimed } };
         }
         if (t.choice.corrupt) return error.CorruptStore;
