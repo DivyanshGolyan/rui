@@ -85,15 +85,40 @@ def admit(state, store, endpoint_url, name, fault=None, gated=False):
     if gated:
         arguments += ["--fault", "bash-fault-gated"]
     host = fixture.start_host(store, endpoint_url, *arguments)
-    if gated:
-        (store / "scratch" / "bash-fault-gate").write_text("blocked")
-    session = bash_fixture.configure(state, store, f"{name}-config")
-    fixture.message(state, store, f"{name}-message", session, "execute")
-    action = fixture.wait_for(
-        lambda: bash_fixture.action_for(store, session), f"{name} Action"
-    )
-    bash_fixture.allow(state, store, f"{name}-allow", session, action["action"])
-    return host, session
+    try:
+        if gated:
+            (store / "scratch" / "bash-fault-gate").write_text("blocked")
+        session = bash_fixture.configure(state, store, f"{name}-config")
+        fixture.message(state, store, f"{name}-message", session, "execute")
+        action = fixture.wait_for(
+            lambda: bash_fixture.action_for(store, session), f"{name} Action"
+        )
+        bash_fixture.allow(state, store, f"{name}-allow", session, action["action"])
+        return host, session
+    except BaseException:
+        host_process.dispose_all(lambda: fixture.stop_host(host))
+        raise
+
+
+def prove_failed_admission(root):
+    state = root / "refused"
+    state.mkdir(mode=0o700)
+    record = state / "refused-allow.json"
+    record.mkdir()
+    endpoint, url = endpoint_for("refused", "true")
+    try:
+        host, _ = admit(state, state / "store", url, "refused")
+    except AssertionError as error:
+        if getattr(error, "__notes__", None):
+            raise
+        assert str(record) in str(error), error
+        assert not host_process.host_waits(), "refused approval left a live Host"
+        assert endpoint.thread.is_alive(), "admission retired its caller's endpoint"
+    else:
+        fixture.stop_host(host)
+        raise AssertionError("Bash approval accepted a directory as a request record")
+    finally:
+        endpoint.retire()
 
 
 def control_closed_while_host_alive(host, store, session):
@@ -309,6 +334,7 @@ def main():
         if sys.argv[2:] == ["--pid-publication-only"]:
             completed = True
             return
+        prove_failed_admission(root)
         natural_exit_signaling(root)
         natural_exit_signaling(root, inherited_ignore=True)
         name = "lifecycle-observe"

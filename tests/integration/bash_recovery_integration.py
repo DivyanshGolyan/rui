@@ -12,8 +12,8 @@ import bash_fixture as bash
 import model_fixture as fixture
 import human_cli_fixture as human
 import host_process
+import os_semantics
 from terminal_process import terminal_process
-from bash_fixture import finish_case, start_case
 
 
 RUI = pathlib.Path(sys.argv[1]).resolve()
@@ -32,93 +32,96 @@ def assert_continuation(endpoint, name, result, stdin="x"):
     assert [item["content"][0]["text"] for item in continuation["input"] if item.get("role") == "user"] == ["run"]
 
 
-def prove_lost_bash_permit_becomes_indeterminate(state):
-    case = start_case(
-        state,
-        "attempt-before-launch",
-        "action.attempt_committed",
-        lambda marker: f"cat >> {marker}",
-    )
-    store, marker, endpoint, keeper, original_host, original_diagnostics, session = case
-    recovered_host = None
+def prove_failed_recovery_setup(state):
+    root = state / "refused"
+    root.mkdir(mode=0o700)
+    case = bash.RecoveryCase(root, "refused", "action.attempt_committed")
+    record = root / f"{case.message_key}.json"
+    record.mkdir()
+    descriptors = len(os_semantics.open_descriptor_names(os.getpid()))
+    destination = os.environ.pop("RUI_FAILURE_ARTIFACTS", None)
     try:
-        keeper.wait(action=1)
-        crash = fixture.crash_host(original_host, state, "attempt-before-launch-crash", original_diagnostics)
-        assert crash["returncode"] == -signal.SIGKILL and not marker.exists(), crash
-        recovered_host = fixture.start_host(store, f"http://127.0.0.1:{endpoint.server_port}/responses")
-        fixture.wait_for(lambda: bash.resolution(store, session) == "indeterminate", "indeterminate Action")
-        result = bash.result_text(store, session)
-        fixture.wait_for(lambda: fixture.completed_observation(store, "attempt-before-launch-message"), "continuation")
-        assert not marker.exists()
-        assert_continuation(endpoint, "attempt-before-launch", result)
+        with case:
+            raise RuntimeError("Bash submission accepted a directory as a request record")
+    except AssertionError as error:
+        if getattr(error, "__notes__", None):
+            raise
+        assert str(record) in str(error), error
     finally:
-        finish_case(original_host, recovered_host, keeper, endpoint)
+        if destination is not None:
+            os.environ["RUI_FAILURE_ARTIFACTS"] = destination
+    assert not host_process.host_waits(), "refused submission left a live Host"
+    assert case.endpoint.retired, "refused submission left the endpoint running"
+    assert len(os_semantics.open_descriptor_names(os.getpid())) == descriptors, "recovery leaked descriptors"
+
+
+def prove_lost_bash_permit_becomes_indeterminate(state):
+    with bash.RecoveryCase(state, "attempt-before-launch", "action.attempt_committed") as case:
+        case.pause.wait(action=1)
+        crash = case.crash()
+        assert crash["returncode"] == -signal.SIGKILL and not case.marker.exists(), crash
+        case.restart()
+        fixture.wait_for(lambda: bash.resolution(case.store, case.session) == "indeterminate", "indeterminate Action")
+        result = bash.result_text(case.store, case.session)
+        fixture.wait_for(lambda: fixture.completed_observation(case.store, case.message_key), "continuation")
+        assert not case.marker.exists()
+        assert_continuation(case.endpoint, "attempt-before-launch", result)
 
 
 def prove_effect_without_result_becomes_indeterminate(state):
-    marker = state / "effect-before-result-effect"
-    case = start_case(state, "effect-before-result", "action.result_ready", f"cat >> {marker}")
-    store, _, endpoint, keeper, original_host, original_diagnostics, session = case
-    recovered_host = None
-    continuation_release = threading.Event()
-    try:
-        keeper.wait(action=1)
-        assert marker.read_text() == "x"
-        crash = fixture.crash_host(original_host, state, "effect-before-result-crash", original_diagnostics)
+    with bash.RecoveryCase(state, "effect-before-result", "action.result_ready") as case:
+        case.pause.wait(action=1)
+        assert case.marker.read_text() == "x"
+        crash = case.crash()
         assert crash["returncode"] == -signal.SIGKILL, crash
-        endpoint.responses[0] = (endpoint.responses[0], continuation_release)
-        recovered_host = fixture.start_host(store, f"http://127.0.0.1:{endpoint.server_port}/responses")
-        fixture.wait_for(lambda: bash.resolution(store, session) == "indeterminate", "indeterminate effect")
-        result = bash.result_text(store, session)
-        home = state / "effect-before-result-home"
-        home.mkdir()
-        with terminal_process([str(RUI), "session", "resume", "--store", str(store), "--", session],
-            env={**os.environ, "HOME": str(home)},
-        ) as (entered, master):
-            human.read_terminal(master)
-            info = human.chat_info_frame(master)
-            assert "Model" in info and "Allowed tools" in info, info
-            report = json.loads(human.run(home, "session", "inspect", "--store", store,
-                                         "--session", session, "--profile", "full"))
-            action, = report["full"]["actions"]
-            assert action["action"] == "1" and action["resolution"] == "indeterminate", action
-            assert action["result"]["text"] == result, action
-            assert bash.resolution(store, session) == "indeterminate"
-            human.terminal_step(master, "\x03", "Your chats keep working while you are away.")
-            assert entered.wait(timeout=5) == 0
-        continuation_release.set()
-        fixture.wait_for(lambda: fixture.completed_observation(store, "effect-before-result-message"), "continuation")
-        assert marker.read_text() == "x"
-        assert_continuation(endpoint, "effect-before-result", result)
-    finally:
-        continuation_release.set()
-        finish_case(original_host, recovered_host, keeper, endpoint)
+        continuation_release = threading.Event()
+        case.endpoint.responses[0] = (case.endpoint.responses[0], continuation_release)
+        try:
+            case.restart()
+            fixture.wait_for(lambda: bash.resolution(case.store, case.session) == "indeterminate", "indeterminate effect")
+            result = bash.result_text(case.store, case.session)
+            home = state / "effect-before-result-home"
+            home.mkdir()
+            with terminal_process([str(RUI), "session", "resume", "--store", str(case.store), "--", case.session],
+                env={**os.environ, "HOME": str(home)},
+            ) as (entered, master):
+                human.read_terminal(master)
+                info = human.chat_info_frame(master)
+                assert "Model" in info and "Allowed tools" in info, info
+                report = json.loads(human.run(home, "session", "inspect", "--store", case.store,
+                                             "--session", case.session, "--profile", "full"))
+                action, = report["full"]["actions"]
+                assert action["action"] == "1" and action["resolution"] == "indeterminate", action
+                assert action["result"]["text"] == result, action
+                assert bash.resolution(case.store, case.session) == "indeterminate"
+                human.terminal_step(master, "\x03", "Your chats keep working while you are away.")
+                assert entered.wait(timeout=5) == 0
+        finally:
+            continuation_release.set()
+        fixture.wait_for(lambda: fixture.completed_observation(case.store, case.message_key), "continuation")
+        assert case.marker.read_text() == "x"
+        assert_continuation(case.endpoint, "effect-before-result", result)
 
 
 def prove_committed_bash_result_survives_restart(state):
-    marker = state / "result-after-commit-effect"
-    case = start_case(state, "result-after-commit", "action.result_committed", f"cat >> {marker}")
-    store, _, endpoint, keeper, original_host, original_diagnostics, session = case
-    recovered_host = None
-    try:
-        keeper.wait(action=1)
-        original_result = bash.result_text(store, session)
-        assert marker.read_text() == "x" and bash.resolution(store, session) == "succeeded"
-        crash = fixture.crash_host(original_host, state, "result-after-commit-crash", original_diagnostics)
+    with bash.RecoveryCase(state, "result-after-commit", "action.result_committed") as case:
+        case.pause.wait(action=1)
+        original_result = bash.result_text(case.store, case.session)
+        assert case.marker.read_text() == "x" and bash.resolution(case.store, case.session) == "succeeded"
+        crash = case.crash()
         assert crash["returncode"] == -signal.SIGKILL, crash
-        recovered_host = fixture.start_host(store, f"http://127.0.0.1:{endpoint.server_port}/responses")
-        fixture.wait_for(lambda: fixture.completed_observation(store, "result-after-commit-message"), "continuation")
-        result = bash.result_text(store, session)
+        case.restart()
+        fixture.wait_for(lambda: fixture.completed_observation(case.store, case.message_key), "continuation")
+        result = bash.result_text(case.store, case.session)
         assert result == original_result
-        assert fixture.read_result(store, "result-after-commit-message") == b"result-after-commit completed"
-        assert bash.resolution(store, session) == "succeeded" and marker.read_text() == "x"
-        assert_continuation(endpoint, "result-after-commit", result)
-    finally:
-        finish_case(original_host, recovered_host, keeper, endpoint)
+        assert fixture.read_result(case.store, case.message_key) == b"result-after-commit completed"
+        assert bash.resolution(case.store, case.session) == "succeeded" and case.marker.read_text() == "x"
+        assert_continuation(case.endpoint, "result-after-commit", result)
 
 
 def main():
     state = pathlib.Path(tempfile.mkdtemp(prefix="rui-bash-recovery."))
+    prove_failed_recovery_setup(state)
     prove_lost_bash_permit_becomes_indeterminate(state)
     prove_effect_without_result_becomes_indeterminate(state)
     prove_committed_bash_result_survives_restart(state)

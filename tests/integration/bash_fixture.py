@@ -222,40 +222,51 @@ def stage_action(state, store, name, command, stdin=None):
         dispose_owner_case(host, endpoint)
 
 
-def start_case(state, name, transition, command, stdin="x"):
-    store = state / f"{name}-store"
-    marker = state / f"{name}-effect"
-    if callable(command):
-        command = command(marker)
-    responses = []
-    add_exchange(responses, name, command, answer=f"{name} completed", stdin=stdin)
-    endpoint = fixture.SuccessEndpoint(responses)
-    endpoint.start()
-    keeper = PauseGate(transition)
-    host = fixture.start_host(
-        store,
-        f"http://127.0.0.1:{endpoint.server_port}/responses",
-        "--test-phase-trace",
-        observations="recovery",
-        pause=keeper,
-    )
-    diagnostics = HostDiagnostics(host)
-    session = configure(state, store, f"{name}-configure", permission="bypass")
-    fixture.message(state, store, f"{name}-message", session, "run")
-    return store, marker, endpoint, keeper, host, diagnostics, session
+class RecoveryCase:
+    def __init__(self, state, name, transition):
+        self._state = state
+        self._name = name
+        self._transition = transition
+        self.store = state / f"{name}-store"
+        self.marker = state / f"{name}-effect"
+        self.message_key = f"{name}-message"
 
-
-def finish_case(original_host, recovered_host, keeper, endpoint):
-    incoming_error = sys.exc_info()[1]
-    errors = []
-    for dispose in (lambda: fixture.stop_host(original_host) if original_host is not None else None,
-                    lambda: fixture.stop_host(recovered_host) if recovered_host is not None else None,
-                    keeper.close, endpoint.retire):
+    def __enter__(self):
+        responses = []
+        add_exchange(responses, self._name, f"cat >> {shlex.quote(str(self.marker))}",
+                     answer=f"{self._name} completed", stdin="x")
+        self.pause = self._host = None
+        self.endpoint = fixture.SuccessEndpoint(responses)
         try:
-            dispose()
-        except BaseException as error:
-            errors.append(error)
-    if errors:
-        if incoming_error is None:
-            raise errors[0]
-        incoming_error.add_note("Bash recovery cleanup failed: " + ", ".join(type(error).__name__ for error in errors))
+            self.endpoint.start()
+            self._url = f"http://127.0.0.1:{self.endpoint.server_port}/responses"
+            self.pause = PauseGate(self._transition)
+            self._host = fixture.start_host(
+                self.store, self._url, "--test-phase-trace", observations="recovery", pause=self.pause,
+            )
+            self._diagnostics = HostDiagnostics(self._host)
+            self.session = configure(self._state, self.store, f"{self._name}-configure", permission="bypass")
+            fixture.message(self._state, self.store, self.message_key, self.session, "run")
+            return self
+        except BaseException:
+            self._close()
+            raise
+
+    def crash(self):
+        receipt = fixture.crash_host(self._host, self._state, f"{self._name}-crash", self._diagnostics)
+        self._host = None
+        return receipt
+
+    def restart(self):
+        assert self._host is None, "crash the original Host before starting its replacement"
+        self._host = fixture.start_host(self.store, self._url)
+
+    def _close(self):
+        dispose_all(
+            lambda: fixture.stop_host(self._host) if self._host is not None else None,
+            lambda: self.pause.close() if self.pause is not None else None,
+            self.endpoint.retire,
+        )
+
+    def __exit__(self, *exc):
+        self._close()
