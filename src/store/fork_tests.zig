@@ -284,6 +284,8 @@ test "a fork of a long chat is given what the source was given, and stands witho
             var actions: [3]@import("domain/action.zig").ActionAttemptBinding = undefined;
             for (&actions, &inputs) |*action, *input|
                 action.* = (try storage.admitNextBash(.fromFree(3, true), 30_000, .{}, input)).?.permit.binding;
+            const held = (try storage.publishActionValueFrom(actions[1].session, inputs[1].sender_handle.slice(), "held", "before background", .{})).accepted;
+            try std.testing.expect(held.admission_id == null);
             for ([_]usize{ 1, 2 }) |at| {
                 var command: @import("../command_input.zig").ActionBackgroundCommand = .{ .action_id = actions[at].action_id };
                 try command.session.set(source);
@@ -334,8 +336,10 @@ test "a fork of a long chat is given what the source was given, and stands witho
             try settleText(&storage, &tmp, fifth);
             try settleText(&storage, &tmp, try admit(&storage, source));
             const late = try forkWhole(&storage, source, null, window);
-            try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_value v JOIN action_operation a ON a.action_id=v.action_id WHERE a.session_ref=?1", .{@as([]const u8, &late)}));
+            try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_value v JOIN action_operation a ON a.action_id=v.action_id WHERE a.session_ref=?1 AND v.admission_id IS NOT NULL", .{@as([]const u8, &late)}));
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE session_ref=?1 AND background_position IS NOT NULL AND resolution_code='indeterminate'", .{@as([]const u8, &late)}));
+            const saved = try store_testing.queryU64(&storage, "SELECT action_id FROM action_operation WHERE session_ref=?1 AND resolution_code='indeterminate'", .{@as([]const u8, &late)});
+            try expectAction(&storage, &late, saved, &.{ "before background", "published while running" }, lost_result);
             const again = try forkWhole(&storage, &last_fork, null, window);
             try store_testing.submitTestMessage(&storage, &tmp, "again", "again", &again, "later");
             const again_call = try admit(&storage, &again);
@@ -350,9 +354,34 @@ test "a fork of a long chat is given what the source was given, and stands witho
     try store_testing.forEachEngine(Case.run);
 }
 
+fn startBackground(storage: *Store, tmp: *std.testing.TmpDir, input: *ActionInput) !@import("domain/action.zig").ActionAttemptBinding {
+    const created = try fixtures.configureTestSessionWithMode(storage, "background-config", "bypass");
+    const source = created.slice();
+    try store_testing.submitTestMessage(storage, tmp, "go", "go", source, "go");
+    try fixtures.settleCallsForTesting(storage, tmp, try admit(storage, source), "background-call", &.{testingCall("background", "bash")});
+    const action = (try storage.admitNextBash(.fromFree(3, true), 30_000, .{}, input)).?.permit.binding;
+    var command: @import("../command_input.zig").ActionBackgroundCommand = .{ .action_id = action.action_id };
+    try command.session.set(source);
+    try command.key.set("background");
+    try std.testing.expect(storage.backgroundAction(.{ .command = &command }, .{}) == .accepted);
+    return action;
+}
+
+fn expectAction(storage: *Store, fork: []const u8, action: u64, values: []const []const u8, result: []const u8) !void {
+    const read = @import("../action_read.zig");
+    var answer: read.Read = undefined;
+    try storage.readAction(&.{ .session = try .from(fork), .action_id = action }, &answer);
+    try std.testing.expectEqualStrings(result, answer.status.resolved.window.text.slice());
+    try std.testing.expectEqual(values.len, answer.values.count);
+    for (values, answer.values.items[0..answer.values.count], 1..) |text, item, ordinal| {
+        try std.testing.expectEqual(ordinal, item.ordinal);
+        try std.testing.expectEqualStrings(text, answer.values.bytes[item.start..][0..item.length]);
+    }
+}
+
 const Background = struct { publishes: bool, settles: bool, heard: bool, cut: enum { idle, message, running } };
 
-test "a background Action stays in the background in a fork only where its value or final notice was projected" {
+test "a fork keeps background values and promises delivery only for a projected final notice" {
     const Case = struct {
         fn run(engine: *store_testing.Case) !void {
             for ([_]bool{ false, true }) |publishes| for (std.enums.values(@FieldType(Background, "cut"))) |cut| for ([_][2]bool{ .{ false, false }, .{ true, false }, .{ true, true } }) |end| {
@@ -371,17 +400,9 @@ test "a background Action stays in the background in a fork only where its value
             var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
             defer arena_state.deinit();
             const arena = arena_state.allocator();
-            const created = try fixtures.configureTestSessionWithMode(&storage, "background-config", "bypass");
-            const source = created.slice();
-
-            try store_testing.submitTestMessage(&storage, &tmp, "go", "go", source, "go");
-            try fixtures.settleCallsForTesting(&storage, &tmp, try admit(&storage, source), "background-call", &.{testingCall("background", "bash")});
             var input: ActionInput = undefined;
-            const action = (try storage.admitNextBash(.fromFree(3, true), 30_000, .{}, &input)).?.permit.binding;
-            var command: @import("../command_input.zig").ActionBackgroundCommand = .{ .action_id = action.action_id };
-            try command.session.set(source);
-            try command.key.set("background");
-            try std.testing.expect(storage.backgroundAction(.{ .command = &command }, .{}) == .accepted);
+            const action = try startBackground(&storage, &tmp, &input);
+            const source: []const u8 = &action.session;
             if (background.publishes)
                 try std.testing.expect((try storage.publishActionValueFrom(action.session, input.sender_handle.slice(), "value", "shown value", .{})) == .accepted);
             try settleText(&storage, &tmp, try admit(&storage, source));
@@ -405,11 +426,22 @@ test "a background Action stays in the background in a fork only where its value
             try std.testing.expectEqual(@as(u64, @intFromBool(!settled)), try store_testing.queryU64(&storage, row ++ "resolution_code='indeterminate'", .{fork_ref}));
 
             var receipt_bytes: action_receipt.Bytes = undefined;
-            const receipt = action_receipt.format(try store_testing.queryU64(&storage, "SELECT action_id FROM action_operation WHERE session_ref=?1", .{fork_ref}), &receipt_bytes);
+            const renewed = try store_testing.queryU64(&storage, "SELECT action_id FROM action_operation WHERE session_ref=?1", .{fork_ref});
+            try std.testing.expect(renewed != action.action_id);
+            try expectAction(&storage, fork_ref, renewed, if (background.publishes) &.{"shown value"} else &.{}, if (settled) "the result" else lost_result);
+            const receipt = action_receipt.format(renewed, &receipt_bytes);
             if (background.settles and !background.heard and background.cut == .idle) try settleText(&storage, &tmp, try admit(&storage, source));
             try store_testing.submitTestMessage(&storage, &tmp, "after", "after", &fork, "after");
             const request = try renderCopy(arena, &storage, try admit(&storage, &fork));
-            try std.testing.expectEqual(kept, std.mem.indexOf(u8, request, receipt) != null);
+            errdefer std.debug.print("{s}\n", .{request});
+            try std.testing.expectEqual(background.heard, std.mem.indexOf(u8, request, receipt) != null);
+            try std.testing.expectEqual(background.heard, std.mem.indexOf(u8, request, action_receipt.note) != null);
+            try std.testing.expectEqual(kept and settled and !background.heard, std.mem.indexOf(u8, request, "has a saved result") != null);
+            if (kept) {
+                const id = try std.fmt.allocPrint(arena, "\"action\":\"{d}\"", .{renewed});
+                try std.testing.expect(std.mem.indexOf(u8, request, id) != null);
+            }
+            try std.testing.expectEqual(!settled, std.mem.indexOf(u8, request, "kept running in the original chat") != null);
             try std.testing.expectEqual(settled and (background.heard or !kept), std.mem.indexOf(u8, request, "the result") != null);
             try std.testing.expectEqual(!settled and !kept, std.mem.indexOf(u8, request, lost_result) != null);
             try std.testing.expectEqual(background.publishes, std.mem.indexOf(u8, request, "shown value") != null);
@@ -665,6 +697,93 @@ fn proactiveCompaction(storage: *Store, tmp: *std.testing.TmpDir) !AttemptBindin
     try std.testing.expectEqual(.compaction, try storage.modelOperationKind(compact));
     try std.testing.expectEqual(@as(u64, 2), (try storage.inspectSessionForTesting(session)).pending_messages);
     return compact;
+}
+
+const Trigger = enum { value, final };
+
+fn checkCompactionInput(storage: *Store, fork: []const u8, original: u64, trigger: Trigger) !void {
+    var request: protocol.ActivityPage = .{ .view = .raw, .kinds = .initOne(.received) };
+    try request.session.set(fork);
+    const page = try @import("Store.zig").activityPageForTesting(storage, request);
+    try std.testing.expectEqual(1, page.count);
+    const message = page.items[0].value.received;
+    try std.testing.expectEqual(.excluded, message.state);
+    try std.testing.expect(message.turn == null);
+    const action = message.origin.action;
+    try std.testing.expect(action != original);
+    try expectAction(storage, fork, action, if (trigger == .value) &.{"trigger value"} else &.{}, if (trigger == .value) lost_result else "trigger result");
+    try std.testing.expectEqual(@as(u64, 0), (try storage.inspectSessionForTesting(fork)).pending_messages);
+}
+
+fn forkCompaction(trigger: Trigger, engine: *store_testing.Case) !void {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try store_testing.testingStore(engine, &storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    var input: ActionInput = undefined;
+    const action = try startBackground(&storage, &tmp, &input);
+    const session: []const u8 = &action.session;
+    try settleText(&storage, &tmp, try admit(&storage, session));
+    try setCompactionTrigger(&storage, session, "1");
+    switch (trigger) {
+        .value => try std.testing.expect((try storage.publishActionValueFrom(action.session, input.sender_handle.slice(), "first", "trigger value", .{})) == .accepted),
+        .final => _ = try storage.settleActionAttempt(action, .succeeded, "trigger result", .{}),
+    }
+    const compact = try admit(&storage, session);
+    try std.testing.expectEqual(.compaction, try storage.modelOperationKind(compact));
+    try std.testing.expectEqual(@as(u64, 1), (try storage.inspectSessionForTesting(session)).pending_messages);
+    const small = (try forking.openFork(&storage, std.testing.io, session, null, .{})).opened;
+    const normal = (try forking.openFork(&storage, std.testing.io, session, null, .{})).opened;
+    try finishPagesChecked(&storage, &small);
+    try checkCompactionInput(&storage, &small, action.action_id, trigger);
+    try std.testing.expectEqual(Sealed.sealed, try forking.sealFork(&storage, &small, .{}));
+
+    if (trigger == .value) _ = try storage.settleActionAttempt(action, .succeeded, "late result", .{});
+    try store_testing.settleCompactionForTesting(&storage, &tmp, compact, &.{.compaction});
+    _ = try admit(&storage, session);
+    try std.testing.expectEqual(Paged.complete, try forking.forkPage(&storage, std.testing.io, &normal, window_positions, .{}));
+    try store_testing.expectChecks(&storage);
+    try checkCompactionInput(&storage, &normal, action.action_id, trigger);
+    try std.testing.expectEqual(Sealed.sealed, try forking.sealFork(&storage, &normal, .{}));
+    const advanced = (try forking.openFork(&storage, std.testing.io, session, null, .{})).opened;
+    var request: protocol.ActivityPage = .{ .view = .raw, .kinds = .initOne(.received) };
+    try request.session.set(&advanced);
+    var before_projection = false;
+    while (true) {
+        const more = try forking.forkPage(&storage, std.testing.io, &advanced, 1, .{});
+        try store_testing.expectChecks(&storage);
+        const page = try @import("Store.zig").activityPageForTesting(&storage, request);
+        if (more == .complete) {
+            try std.testing.expectEqual(@as(usize, if (trigger == .value) 2 else 1), page.count);
+            for (page.items[0..page.count]) |*item| try std.testing.expectEqual(.applied, item.value.received.state);
+            break;
+        }
+        try std.testing.expectEqual(Paged.more, more);
+        if (page.count != 0 and page.items[0].value.received.turn == null) before_projection = true;
+    }
+    try std.testing.expect(before_projection);
+    try std.testing.expectEqual(Sealed.sealed, try forking.sealFork(&storage, &advanced, .{}));
+    try deleteSession(&storage, session);
+    try store_testing.expectChecks(&storage);
+    for ([_]change_ring.Id{ small, normal }) |copy| try checkCompactionInput(&storage, &copy, action.action_id, trigger);
+    try std.testing.expect(try storage.admitNextModelAttempt(.{}) == null);
+    const again = try forkWhole(&storage, &normal, null, window_positions);
+    try setCompactionTrigger(&storage, &again, "1000000");
+    var buffer: [4096]u8 = undefined;
+    const next = try nextRequest(&storage, &tmp, &again, "next", &.{"new input"}, &buffer);
+    try std.testing.expect(std.mem.indexOf(u8, next.request, "trigger") == null);
+    try std.testing.expect(std.mem.indexOf(u8, next.request, "late result") == null);
+    try std.testing.expect(std.mem.indexOf(u8, next.request, action_receipt.note) == null);
+    try std.testing.expectEqual(trigger == .value, std.mem.indexOf(u8, next.request, "kept running in the original chat") != null);
+}
+
+test "a published value that opens proactive compaction stays readable and excluded on fork pages" {
+    try store_testing.forEachEngineWith(.{Trigger.value}, forkCompaction);
+}
+
+test "a final notice that opens proactive compaction stays readable and excluded on fork pages" {
+    try store_testing.forEachEngineWith(.{Trigger.final}, forkCompaction);
 }
 
 test "a fork across a failed compaction excludes its queued input until the next Turn projects it" {
