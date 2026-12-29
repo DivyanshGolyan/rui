@@ -61,7 +61,7 @@ rui host restart --all
 ```
 
 `--all` is required; this command does not accept `--store` yet.
-It discovers this user's running Hosts through private runtime sockets and same-user process hints, authenticates each resolved socket peer, and restarts eligible Hosts one at a time on the selected installed build, preserving capacity and saved work. Process hints are not stop authority; saved DIR placement finds nested MySQL and moved interfaces without a registry. Discovery can also identify older Hosts at the legacy flat socket and hand them over through the same authenticated activation path.
+It discovers this user's running Hosts through private runtime sockets and same-user process hints, authenticates each resolved socket peer, and restarts eligible Hosts one at a time on the selected installed build, preserving saved work. Process hints are not stop authority; saved DIR placement finds nested MySQL and moved interfaces without a registry. Discovery can also identify older Hosts at the legacy flat socket and hand them over through the same authenticated activation path.
 Each line names the Host directory (independently of its Store identity) and reports restarted, already current, left running with a reason, or failure with recovery instructions; a target build that cannot be resolved or checked fails before any stop, and the Host keeps running; a total follows.
 Socket discovery retries transient connection refusal for up to 200 ms inside its observation deadline.
 A standard SQLite Host serves from its private interface directory `/tmp/rui-<uid>/<hash>/`, which holds `rui.sock`; it holds an exclusive lock on that directory for its whole life, and no routing hint file exists.
@@ -75,7 +75,6 @@ A failed or unconfirmed restart returns an operational caller error; installer a
 The selected build must report a verified release version; an unversioned source target cannot be activated by the existing lifecycle and is reported without stopping Hosts.
 
 The Upgrade restart may interrupt work in all Sessions across every affected Store, not only the client's selected Store.
-A running Host keeps its configured capacity through the restart.
 Installation and activation are reported separately.
 Unsupported or application-owned Hosts remain running with an explained successful skip; when a check refused, the skip names that check and its cause. A failed or unconfirmed Host restart returns `host_restart_failed` (exit 6) after the installation receipt; the binary upgrade is not rolled back.
 Automatic activation supports released and source managed `host serve` launches whose public settings can be preserved and whose executable reports a verified numeric version.
@@ -85,6 +84,15 @@ When that selection is released but its running Host came from a managed source 
 Check, start and status receive the same captured Host environment with cwd `/` and null stdin. Snapshots, normalized source buffers, environment copies and subprocess captures are kept only in memory and wiped after the operation.
 Saved moved SQLite storage, explicit interfaces and MySQL use the shared starter. DIR is retained separately from wire Store identity; unsaved nondefault placement remains subject to the ordinary detached starter's discoverability rule.
 After exact-instance stop, upgrade waits for the old process generation to retire (an unreaped zombie is retired) and its runtime/Store lease to retire before starting. A concurrent new owner is never stopped. Targets without `settings --check` also leave the old Host running.
+
+A replacement Host calculates its [execution capacity](#capacity-and-file-limits) from its open-file limit. The capacity can change after a restart.
+When restarting an older Host, the selected client drops `--set execution.activeCapacity=N`.
+The private restart check also ignores a valid `activeCapacity` inside a `--set execution` object and keeps the other fields, including `paused`.
+`host start`, `host serve`, `host set`, `host settings --check`, `host.json` and `--settings` documents still reject the retired field.
+
+If an older `rui upgrade` installs the new build but the restart check refuses a fixed `execution.activeCapacity`, the old Host stays running.
+When the refusal directs you to the selected client, run `~/.local/bin/rui host restart --all`.
+This can interrupt work on every eligible Host.
 
 Updates keep saved work and sign-in.
 Retained earlier builds are not an unconditional rollback after a Store migration.
