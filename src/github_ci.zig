@@ -78,26 +78,26 @@ pub fn observe(arena: Allocator, client: anytype, target: Target, jobs: bool, pr
     }
 }
 
-fn attemptOf(sample: Observation) !Attempt {
+fn attemptOf(sample: Observation) !?Attempt {
     const row = try wire.field(sample.payload, "workflow_run");
     const sequence = std.math.cast(u32, try wire.id(row, "run_attempt")) orelse return invalid;
+    const key: Attempt.Key = .{ .run = @fromBackingInt(try wire.id(row, "id")), .number = @fromBackingInt(sequence) };
+    const status = try wire.text(row, "status", false);
     const result = try wire.text(row, "conclusion", true);
-    return .{
-        .key = .{ .run = @fromBackingInt(try wire.id(row, "id")), .number = @fromBackingInt(sequence) },
-        .superseded = sample.workflow_superseded,
-        .status = std.meta.stringToEnum(Attempt.Status, (try wire.text(row, "status", false)).string) orelse return invalid,
-        .conclusion = if (result == .null) null else std.meta.stringToEnum(Attempt.Conclusion, result.string) orelse return invalid,
-    };
+    return Attempt.parse(key, status.string, if (result == .null) null else result.string);
 }
 
 fn attempts(a: Allocator, samples: []const Observation) ![]Attempt {
     const entries = try a.alloc(Attempt, samples.len);
-    for (entries, samples) |*entry, sample| entry.* = try attemptOf(sample);
+    for (entries, samples) |*entry, sample| {
+        entry.* = (try attemptOf(sample)) orelse return error.ObservationGap;
+        entry.superseded = sample.workflow_superseded;
+    }
     return entries;
 }
 
 fn finishRuns(a: Allocator, client: anytype, target: Target, head: ?workflows.Digest, current: []const Observation, previous: ?[]const Observation, jobs: bool, progress: *Progress) ![]const Observation {
-    const runs = if (previous) |old| try recover(a, client, target, head, current, old) else current;
+    const runs = try recover(a, client, target, head, current, previous);
     if (!jobs) return runs;
     return jobSamples(a, client, target, runs, previous, progress);
 }
@@ -115,7 +115,8 @@ fn exactRun(a: Allocator, client: anytype, target: Target, key: Attempt.Key, pri
     if (!std.mem.eql(u8, prior.identity, exact.identity)) return invalid;
     const old = try wire.field(prior.payload, "workflow_run");
     if (!std.ascii.eqlIgnoreCase((try wire.text(old, "head_sha", false)).string, (try wire.text(raw, "head_sha", false)).string)) return invalid;
-    return if (completed(exact) and (try attemptOf(exact)).conclusion != null) exact else null;
+    const attempt = (try attemptOf(exact)) orelse return null;
+    return if (attempt.status == .completed) exact else null;
 }
 
 fn retainPrevious(output: *std.ArrayList(Observation), tracker: *const watch.AttemptTracker, previous: []const Observation, keys: []const Attempt.Key) void {
@@ -127,9 +128,11 @@ fn retainPrevious(output: *std.ArrayList(Observation), tracker: *const watch.Att
     }
 }
 
-fn recover(a: Allocator, client: anytype, target: Target, head: ?workflows.Digest, current: []const Observation, previous: []const Observation) ![]const Observation {
+fn recover(a: Allocator, client: anytype, target: Target, head: ?workflows.Digest, current: []const Observation, saved: ?[]const Observation) ![]const Observation {
+    const listed = try attempts(a, current);
+    const previous = saved orelse return current;
     const tracker = try watch.AttemptTracker.restore(a, head, try attempts(a, previous));
-    const plan = try tracker.plan(a, head, try attempts(a, current));
+    const plan = try tracker.plan(a, head, listed);
     var output: std.ArrayList(Observation) = .initBuffer(try a.alloc(Observation, plan.due.len + plan.current.len + plan.retained.len));
     if (plan.due.len != 0) {
         var rotation = previous[0].workflow_rotation;
@@ -372,6 +375,8 @@ test "GitHub CI direct run owns termination independently of the job source" {
     const a = storage.allocator();
     var progress: Progress = .{};
     const target = try @import("github_target.zig").parse("https://github.com/a/b/actions/runs/7");
+    const incomplete = try std.mem.replaceOwned(u8, a, run_json, "in_progress", "completed");
+    try std.testing.expectError(error.ObservationGap, observe(a, Fixture{ .body = incomplete }, target, false, null, &progress));
     const finished = try std.mem.replaceOwned(u8, a, run_json, "\"in_progress\",\"conclusion\":null", "\"completed\",\"conclusion\":\"failure\"");
     for ([_]Text{ run_json, finished }, [_]bool{ false, true }) |body, terminal| {
         for ([_]Text{ "{\"total_count\":0,\"jobs\":[]}", "{\"total_count\":1,\"jobs\":[" ++ job_json ++ "]}" }, 0..) |page, count| {
@@ -757,6 +762,7 @@ test "GitHub CI run and job checkpoints retain superseded attempts until one exa
     defer storage.deinit();
     const a = storage.allocator();
     const done = comptime linkedRun("2", "3");
+    const incomplete = try std.mem.replaceOwned(u8, a, done, "\"success\"", "null");
     const page = "{\"total_count\":1,\"workflow_runs\":[" ++ done ++ "]}";
     const active = try std.mem.replaceOwned(u8, a, page, "\"completed\",\"conclusion\":\"success\"", "\"in_progress\",\"conclusion\":null");
     const rerun = try std.mem.replaceOwned(u8, a, active, "\"run_attempt\":1", "\"run_attempt\":2");
@@ -776,6 +782,7 @@ test "GitHub CI run and job checkpoints retain superseded attempts until one exa
             for ([_]Step{
                 .{ .list = active, .reads = 0 },
                 .{ .list = rerun, .exact = "{}", .reads = 1, .delivery = if (jobs) null else 2 },
+                .{ .list = rerun, .exact = incomplete, .reads = 1 },
                 .{ .list = empty, .exact = linkedRun("1", "3"), .reads = 1 },
                 .{ .list = empty, .exact = "{}", .reads = 1 },
                 .{ .list = page, .exact = "{}", .reads = 1 },
@@ -808,6 +815,45 @@ test "GitHub CI run and job checkpoints retain superseded attempts until one exa
                 try source.save(&history, 0, current);
             }
         }
+    }
+}
+
+test "GitHub CI delivers one valid completion with or without an incomplete listing" {
+    const sources = @import("github_sources.zig");
+    const compare = @import("github_sample.zig").compare;
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
+    const done = comptime "{\"total_count\":1,\"workflow_runs\":[" ++ linkedRun("2", "3") ++ "]}";
+    const incomplete = try std.mem.replaceOwned(u8, a, done, "\"success\"", "null");
+    const active = try std.mem.replaceOwned(u8, a, incomplete, "completed", "in_progress");
+    const args = try std.json.parseFromSliceLeaky(Value, a, "{\"only\":[\"workflow_run\"]}", .{});
+    const base = "https://github.com/a/b/";
+    for ([_]Text{ base ++ "actions/workflows/ci.yml", base ++ "commit/" ++ test_sha, base ++ "pull/3" }) |url| {
+        const target = try @import("github_target.zig").parse(url);
+        const sub = (try @import("github_selector.zig").parse(a, args, target.kind())).ok;
+        var client: ScopedFixture = .{ .body = active };
+        const initial = try sources.observe(a, &client, target, "workflow_run", null);
+        try std.testing.expectEqual(0, (try compare(a, sub, null, initial.rows)).deliveries.items.len);
+        for ([_]bool{ false, true }) |gap| {
+            if (gap) {
+                client.body = incomplete;
+                try std.testing.expectError(error.ObservationGap, sources.observe(a, &client, target, "workflow_run", initial));
+            }
+            client.body = done;
+            const current = try sources.observe(a, &client, target, "workflow_run", initial);
+            const changes = try compare(a, sub, initial.rows, current.rows);
+            try std.testing.expectEqual(1, changes.deliveries.items.len);
+            const delivery = changes.deliveries.items[0];
+            try std.testing.expect(delivery.end == null);
+            try std.testing.expectEqualStrings("completed", (try wire.text(delivery.payload, "action", false)).string);
+            const run = try wire.field(delivery.payload, "workflow_run");
+            try std.testing.expectEqualStrings("success", (try wire.text(run, "conclusion", false)).string);
+            const repeated = try sources.observe(a, &client, target, "workflow_run", current);
+            try std.testing.expectEqual(0, (try compare(a, sub, current.rows, repeated.rows)).deliveries.items.len);
+        }
+        client.body = incomplete;
+        try std.testing.expectError(error.ObservationGap, sources.observe(a, &client, target, "workflow_run", null));
     }
 }
 
