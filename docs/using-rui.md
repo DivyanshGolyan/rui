@@ -215,9 +215,16 @@ Click and release on a Session name to open it. Click the arrow or count next to
 With the parent Session highlighted, press Alt-Left to collapse it or Alt-Right to expand it.
 Leaving an empty chat hides it from the list, but it remains available through CLI list, inspect and resume.
 
-A stop works like `rui session stop`: if its reply is lost, the overview says it is not sure the Session stopped, and prints the `rui request recover` command when you leave.
+If a Stop fails before upload or is still queued when you leave, the overview reports that it was not sent.
+If the Host may have received the Stop but Rui has no reply, the overview marks it unconfirmed.
+
+When Rui prints a saved request handle on exit, use `rui request inspect HANDLE` to check the request.
+If the Host accepted a Session Stop and completion is pending, check again later.
+For a tool Stop, [read the Action](scripting.md#read-an-action) to see its final result.
+Use `rui request recover HANDLE` only to resend the saved request.
+If the Host never received a Session Stop or archive request, resending it can stop newer work.
+
 To stop every Session that Ctrl-X could stop at once, run `rui session stop --all`.
-A stop still waiting to be sent when you leave is reported as not sent.
 Sessions the stopped Session messaged keep running.
 
 If the title looks misaligned, try IBM Plex Mono. Set `NO_COLOR` to keep your terminal’s background.

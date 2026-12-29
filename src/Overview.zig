@@ -2535,13 +2535,13 @@ fn deliver(self: *Self, outcome: anyerror!void) !?Next {
         .lines => |reads| for (reads.slice(), answer.lines[0..reads.len]) |read, *line| {
             if (try self.event(.{ .first_line = line.firstLine(read) })) |next| return next;
         },
-        .stop => |reference| return self.event(.{ .stop = .{ .reference = reference, .outcome = answer.reply.stop() } }),
+        .stop => |reference| return self.event(.{ .stop = .{ .reference = reference, .outcome = answer.reply.result() } }),
         .stop_action => |request| {
-            return self.event(.{ .stop_action = .{ .request = request, .outcome = answer.reply.stop() } });
+            return self.event(.{ .stop_action = .{ .request = request, .outcome = answer.reply.result() } });
         },
-        .pin => |request| return self.event(.{ .pin = answer.reply.pin(request) }),
+        .pin => |request| return self.event(.{ .pin = .{ .request = request, .outcome = answer.reply.result() } }),
         .archive => |request| {
-            const result = answer.reply.archive(request);
+            const result: view.ArchiveResult = .{ .request = request, .outcome = answer.reply.result() };
             if (self.app_session) |attached| if (attached.frontend) |frontend| frontend.archiveAnswered(result);
             return self.event(.{ .archive = result });
         },
@@ -2751,8 +2751,8 @@ fn archiveState(raw: *anyopaque) @import("chat_info.zig").SaveState {
     const self: *Self = @ptrCast(@alignCast(raw));
     return switch (view.requestStatus(&self.state, .archive, self.opened) orelse return .idle) {
         .pending => .pending,
-        .done => .saved,
-        .failed, .unknown => .failed,
+        .done, .accepted => .saved,
+        .failed, .unknown, .not_sent => .failed,
     };
 }
 
@@ -3276,7 +3276,7 @@ const fake_operations: Operations = .{
         fn stop(_: *Self, _: client.Requests, input: client.SessionStopInput, reply: *Reply) !void {
             Seen.now.stops += 1;
             Seen.now.stopped = input.session[0..6].*;
-            reply.* = .{ .outcome = .accepted };
+            reply.* = .{ .outcome = .completed };
         }
     }.stop,
     .stop_action = struct {
@@ -3284,7 +3284,7 @@ const fake_operations: Operations = .{
             Seen.now.action_stops += 1;
             Seen.now.stopped = input.session[0..6].*;
             Seen.now.stopped_action = input.action_id;
-            reply.* = .{ .outcome = .accepted };
+            reply.* = .{ .outcome = .completed };
         }
     }.stop,
     .archive = struct {
@@ -3292,7 +3292,7 @@ const fake_operations: Operations = .{
             Seen.now.archives += 1;
             Seen.now.archive_session = input.session[0..6].*;
             Seen.now.archive_requested = input.archived;
-            reply.* = .{ .outcome = .accepted, .archive_pending = input.archived };
+            reply.* = .{ .outcome = if (input.archived) .accepted else .completed, .handle = try .from("archive-handle") };
         }
     }.archive,
     .pin = struct {
@@ -3300,7 +3300,7 @@ const fake_operations: Operations = .{
             Seen.now.pins += 1;
             Seen.now.pin_session = input.session[0..6].*;
             Seen.now.pin_requested = input.pinned;
-            reply.* = .{ .outcome = .accepted };
+            reply.* = .{ .outcome = .completed };
         }
     }.pin,
     .models = struct {
@@ -4257,14 +4257,16 @@ test "Ctrl-C ends the overview" {
     try std.testing.expectEqual(@as(?Ending, .overview), try rig.press("\x03"));
 }
 
-test "a stop whose reply was lost names its request on departure while its job still runs" {
-    var ops = fake_operations;
-    ops.stop = struct {
+fn stopOnDeparture(sent: client.Stepped(client.MutationSendError, protocol_reply.MutationReply), buffer: []u8) ![]const u8 {
+    const Host = struct {
+        var result: @TypeOf(sent) = undefined;
         fn stop(_: *Self, _: client.Requests, _: client.SessionStopInput, reply: *Reply) !void {
-            Seen.now.stops += 1;
-            reply.* = .unconfirmed("stop-handle");
+            return reply.record(result, "stop-handle");
         }
-    }.stop;
+    };
+    Host.result = sent;
+    var ops = fake_operations;
+    ops.stop = Host.stop;
     var cancellation: client.Cancellation = .{};
     const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, ops, &cancellation);
     defer rig.close();
@@ -4273,8 +4275,90 @@ test "a stop whose reply was lost names its request on departure while its job s
     try std.testing.expect(try rig.press("\x1b[H\x1b[B\x1b[B\x18\x18") == null);
     try rig.overview.dispatch(.all);
     try std.testing.expectEqual(Job.stop, std.meta.activeTag(rig.overview.job));
+    return finishedGuidance(rig, buffer);
+}
+
+test "a stop whose reply was lost offers a read-only check and warns before a resend" {
     var buffer: [1024]u8 = undefined;
-    try std.testing.expectEqualStrings("rui: Not sure k7m2qx stopped. Check with: rui request recover stop-handle\n", try finishedGuidance(rig, &buffer));
+    const lost = try stopOnDeparture(.{ .failed = .{ .step = .admission_response, .err = error.Cancelled } }, &buffer);
+    try std.testing.expectEqualStrings("rui: Stop for k7m2qx is unconfirmed. Check with rui request inspect stop-handle\n" ++
+        "Resending can stop newer work. To resend, run rui request recover stop-handle\n", lost);
+}
+
+test "a stop joined on departure reports the completion in the receipt" {
+    var buffer: [1024]u8 = undefined;
+    for (std.enums.values(protocol.SessionStopCompletion)) |completion| {
+        const guidance = try stopOnDeparture(.{ .done = .{
+            .status = 200,
+            .context = .{ .kind = .session_stop, .session = try .from("k7m2qx") },
+            .target = .session_stop,
+            .answer = .{ .result = .{ .accepted = .{ .session_stop = .{ .turn = 7, .admission_cutoff = 9, .completion = completion } } }, .replayed = false },
+        } }, &buffer);
+        try std.testing.expectEqualStrings(switch (completion) {
+            .pending => "rui: Stop for k7m2qx was accepted and is pending. Check with rui request inspect stop-handle\n",
+            .completed => "rui: Stopped k7m2qx.\n",
+        }, guidance);
+    }
+}
+
+test "archive joined on departure distinguishes a pending request from a completed archive" {
+    const Host = struct {
+        var completion: protocol.SessionStopCompletion = undefined;
+        fn archive(_: *Self, _: client.Requests, input: client.SessionArchiveInput, reply: *Reply) !void {
+            return reply.record(.{ .done = .{
+                .status = 200,
+                .context = .{ .kind = .session_archive, .session = try .from(input.session) },
+                .target = .{ .session_archive = .{ .archived = input.archived } },
+                .answer = .{ .result = .{ .accepted = .{ .session_archive = .{ .archived = input.archived, .completion = completion } } }, .replayed = false },
+            } }, "archive-handle");
+        }
+    };
+    var ops = fake_operations;
+    ops.archive = Host.archive;
+    for (std.enums.values(protocol.SessionStopCompletion)) |completion| {
+        Host.completion = completion;
+        var cancellation: client.Cancellation = .{};
+        const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, ops, &cancellation);
+        defer rig.close();
+        _ = try rig.overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .working, .input = .{ .archive = .active } } });
+        try rig.overview.dispatch(.all);
+        try std.testing.expectEqual(Job.archive, std.meta.activeTag(rig.overview.job));
+        var buffer: [1024]u8 = undefined;
+        try std.testing.expectEqualStrings(switch (completion) {
+            .pending => "rui: Archive for k7m2qx was accepted and is pending. Check with rui request inspect archive-handle\n",
+            .completed => "rui: Archive request completed for k7m2qx.\n",
+        }, try finishedGuidance(rig, &buffer));
+    }
+}
+
+test "a tool stop joined on departure distinguishes acceptance from an already finished tool" {
+    const Host = struct {
+        var resolution: ?u64 = null;
+        fn stop(_: *Self, _: client.Requests, input: client.ActionStopInput, reply: *Reply) !void {
+            return reply.record(.{ .done = .{
+                .status = 200,
+                .context = .{ .kind = .action_stop, .session = try .from(input.session) },
+                .target = .{ .action_stop = input.action_id },
+                .answer = .{ .result = .{ .accepted = .{ .action_stop = resolution } }, .replayed = false },
+            } }, "tool-handle");
+        }
+    };
+    var ops = fake_operations;
+    ops.stop_action = Host.stop;
+    for ([_]?u64{ null, 23 }) |resolution| {
+        Host.resolution = resolution;
+        var cancellation: client.Cancellation = .{};
+        const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, ops, &cancellation);
+        defer rig.close();
+        _ = try rig.overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .working, .input = .{ .stop_action = 7 } } });
+        try rig.overview.dispatch(.all);
+        try std.testing.expectEqual(Job.stop_action, std.meta.activeTag(rig.overview.job));
+        var buffer: [1024]u8 = undefined;
+        try std.testing.expectEqualStrings(if (resolution == null)
+            "rui: Stop for tool 7 in k7m2qx was accepted. Check with rui request inspect tool-handle\n"
+        else
+            "rui: Tool 7 in k7m2qx had already finished.\n", try finishedGuidance(rig, &buffer));
+    }
 }
 
 fn finishedGuidance(rig: *Rig, buffer: []u8) ![]const u8 {
@@ -4451,7 +4535,7 @@ test "a stop answered under a conversation says so there, and goes before a list
             reply.* = .unconfirmed("stop-handle");
         }
     }.stop;
-    const unsure = "! k7m2qx stop unsure; details on exit";
+    const unsure = "! k7m2qx stop unconfirmed · details on exit";
     var cancellation: client.Cancellation = .{};
     const finished = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, ops, &cancellation);
     defer finished.close();
@@ -5273,8 +5357,7 @@ test "a stop captured and then not sent keeps its handle, here and on departure"
     var ops = fake_operations;
     ops.stop = struct {
         fn stop(_: *Self, _: client.Requests, _: client.SessionStopInput, reply: *Reply) !void {
-            const Sent = client.Stepped(client.MutationSendError, protocol_reply.MutationReply);
-            return reply.record(Sent{ .failed = .{ .step = .connect, .err = error.FileNotFound } }, "stop-handle");
+            return reply.record(.{ .failed = .{ .step = .connect, .err = error.FileNotFound } }, "stop-handle");
         }
     }.stop;
     var cancellation: client.Cancellation = .{};
@@ -5284,9 +5367,10 @@ test "a stop captured and then not sent keeps its handle, here and on departure"
     try std.testing.expect(try rig.settle() == null);
     try std.testing.expect(try rig.press("\x1b[H\x1b[B\x1b[B\x18\x18") == null);
     try std.testing.expect(try rig.settle() == null);
-    try say_text.expect("! k7m2qx stop unsure; details on exit", rig.overview.state.notice.?.said());
+    try say_text.expect("! k7m2qx stop not sent · details on exit", rig.overview.state.notice.?.said());
     var buffer: [1024]u8 = undefined;
-    try std.testing.expectEqualStrings("rui: Not sure k7m2qx stopped. Check with: rui request recover stop-handle\n", try finishedGuidance(rig, &buffer));
+    try std.testing.expectEqualStrings("rui: Stop for k7m2qx was not sent. Check with rui request inspect stop-handle\n" ++
+        "Resending can stop newer work. To resend, run rui request recover stop-handle\n", try finishedGuidance(rig, &buffer));
 }
 
 test "leaving drops a stop still queued instead of sending it" {
@@ -6328,7 +6412,7 @@ test "Esc while Upgrade waits for a held archive keeps the cancel: nothing check
         fn archive(_: *Self, requests: client.Requests, _: client.SessionArchiveInput, reply: *Reply) !void {
             entered.store(true, .release);
             try test_poll.waitUntil(requests.io, test_poll.after(requests.io, .fromSeconds(10)), &release, test_poll.isSet);
-            reply.* = .{ .outcome = .accepted };
+            reply.* = .{ .outcome = .completed };
         }
 
         fn completed(overview: *Self) bool {
@@ -9135,8 +9219,8 @@ test "chat info Archive receives its worker answer after the ordinary ledger ent
         }
         fn archive(_: *Self, _: client.Requests, _: client.SessionArchiveInput, reply: *Reply) !void {
             reply.* = switch (outcome) {
-                .completed => .{ .outcome = .accepted },
-                .pending => .{ .outcome = .accepted, .archive_pending = true },
+                .completed => .{ .outcome = .completed },
+                .pending => .{ .outcome = .accepted, .handle = try .from("archive-handle") },
                 .failed => .refused("archive_refused"),
                 .unknown => .unconfirmed("archive-handle"),
             };
@@ -12336,7 +12420,7 @@ fn expectMarkedArchive(state: *view.State, refs: [3]view.Reference, expected: [3
         } else return error.UnexpectedArchive;
         try std.testing.expect(request.archived and !archived[index]);
         archived[index] = true;
-        effects = try view.step(state, .{ .archive = .{ .request = request, .outcome = .{ .requested = .completed } } });
+        effects = try view.step(state, .{ .archive = .{ .request = request, .outcome = .completed } });
     }
     try std.testing.expectEqual(expected, archived);
 }
