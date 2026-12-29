@@ -65,7 +65,8 @@ test "an import step is keyed by import and ordinal, and holds by that key" {
     try std.testing.expectEqual(Step.max_key_bytes, widest.key(&buffer).len);
 }
 
-pub const fork_version = std.fmt.comptimePrint("{d}", .{std.math.maxInt(@FieldType(Begin.Input, "transcript_version")) + 1});
+const TranscriptVersion = u32;
+pub const fork_version = std.fmt.comptimePrint("{d}", .{std.math.maxInt(TranscriptVersion) + 1});
 
 pub const Source = struct {
     system: []const u8,
@@ -116,7 +117,7 @@ fn SessionFacts() type {
 const by_source = rsql.Read(.{
     .sql = "SELECT import_id,session_ref=?3 AS same_session,import_source_version=?4 AND import_transcript_version=?5 AS same_format,import_next_ordinal AS next_ordinal,import_sealed_at IS NOT NULL AS sealed " ++
         "FROM session WHERE import_source_system=?1 AND import_source_id=?2",
-    .Args = struct { system: []const u8, id: []const u8, session: []const u8, version: []const u8, transcript_version: u32 },
+    .Args = struct { system: []const u8, id: []const u8, session: []const u8, version: []const u8, transcript_version: TranscriptVersion },
     .Row = Bound,
     .cardinality = .optional,
 });
@@ -143,7 +144,7 @@ const Bound = struct {
 const insert = rsql.Write(.{
     .sql = "UPDATE session SET import_id=?1,import_source_system=?3,import_source_version=?4,import_source_id=?5,import_transcript_version=?6," ++
         "import_next_ordinal=0 WHERE session_ref=@session(?2) AND import_id IS NULL",
-    .Args = struct { import_id: u64, session: rsql.SessionHead, system: []const u8, version: []const u8, id: []const u8, transcript_version: u32 },
+    .Args = struct { import_id: u64, session: rsql.SessionHead, system: []const u8, version: []const u8, id: []const u8, transcript_version: TranscriptVersion },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
@@ -160,7 +161,7 @@ pub const Begin = struct {
         return transition.ownerOf(t.input.session);
     }
     pub const begin: ?rounds.At = .facts;
-    pub const Input = struct { session: []const u8, source: Source, transcript_version: u32 };
+    pub const Input = struct { session: []const u8, source: Source, transcript_version: TranscriptVersion };
     pub const Result = BeginAnswer;
     pub const Ordinary = error{};
     pub const Guards = Ordinary;
