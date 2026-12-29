@@ -127,7 +127,7 @@ test "stop_action settles owned Actions once and suppresses background input" {
                 } else if (mode == .restart) {
                     try database.close();
                     try storage.testing.testingStore(case, &database, &tmp, std.testing.io);
-                    try std.testing.expect(try database.recoverOneUncertainAction(.empty()));
+                    try storage.testing.recoverOnRestart(&database);
                 }
                 if (mode != .ended) {
                     const resumed = (try database.nextCoreWork(.fromFree(2, true))).?.action;
@@ -426,7 +426,7 @@ test "client Action stop shares selection, replay and final input suppression" {
                 } else if (mode == .restart) {
                     try database.close();
                     try storage.testing.testingStore(case, &database, &tmp, std.testing.io);
-                    try std.testing.expect(try database.recoverOneUncertainAction(.empty()));
+                    try storage.testing.recoverOnRestart(&database);
                 }
                 const replay = database.requestActionStop(&stop, .{});
                 try std.testing.expect(replay == .accepted and replay.accepted.replayed);

@@ -695,7 +695,7 @@ fn timerRecovery(engine: *const store.testing.Case) !void {
     }
     try store.testing.testingStoreLanes(engine, &home.storage, &home.tmp, TestHome.io);
     defer home.storage.close() catch unreachable;
-    try std.testing.expect(try home.storage.recoverOneUncertainAction(.empty()));
+    try store.testing.recoverOnRestart(&home.storage);
     try home.expectResolution("indeterminate");
     try home.expectValue(0, "timer/1");
     try std.testing.expect(try home.storage.nextCoreWork(.fromFree(1, true)) == null);
@@ -973,8 +973,8 @@ const ImageTest = struct {
             if (stopped) {
                 try expectSaved(&home, "cancelled", null);
             } else {
+                try store.testing.recoverOnRestart(&home.storage);
                 try expectSaved(&home, "storage_failed", @import("result_fault.zig").storage_failed_text);
-                try std.testing.expect(!try home.storage.recoverOneUncertainAction(.empty()));
             }
         }
     }
@@ -1028,7 +1028,7 @@ const ImageTest = struct {
             var read: TestHome.Read = undefined;
             try home.read(0, &read);
             try std.testing.expectEqual(.attempted, read.status.pending);
-            try std.testing.expect(try home.storage.recoverOneUncertainAction(.empty()));
+            try store.testing.recoverOnRestart(&home.storage);
             try expectSaved(&home, "indeterminate", null);
         }
     }
@@ -1262,7 +1262,7 @@ const WatchTest = struct {
             try std.testing.expectEqual(.attempted, read.status.pending);
             try store.testing.testingStoreLanes(engine, &home.storage, &home.tmp, io);
             defer home.storage.close() catch unreachable;
-            try std.testing.expect(try home.storage.recoverOneUncertainAction(.empty()));
+            try store.testing.recoverOnRestart(&home.storage);
             try home.read(0, &read);
             try std.testing.expectEqualStrings("indeterminate", read.status.resolved.resolution.code.slice());
             try std.testing.expect(try home.storage.nextCoreWork(.fromFree(1, true)) == null);

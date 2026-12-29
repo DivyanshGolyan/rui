@@ -182,7 +182,7 @@ test "MCP server actions list without approval, require ask for changes and reco
             if (interrupted) {
                 try std.testing.expect(!home.busy());
                 try std.testing.expectEqual(0, custody.occupied());
-                try std.testing.expect(try storage.recoverOneUncertainAction(.empty()));
+                try testing.recoverOnRestart(&storage);
                 try std.testing.expect((try storage.nextCoreWork(capacity)) == null);
                 try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code='indeterminate'", .{input.binding.action_id}));
                 continue;
