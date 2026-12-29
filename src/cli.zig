@@ -5116,24 +5116,6 @@ const StartConfiguration = struct {
     }
 };
 
-fn writeCreationConfiguration(writer: *std.Io.Writer, config: @import("creation_receipt.zig").Configuration) !void {
-    try writer.writeAll(",\"configuration\":{\"connection\":");
-    try std.json.Stringify.value(config.connection.slice(), .{}, writer);
-    try writer.writeAll(",\"model\":");
-    try std.json.Stringify.value(config.model.slice(), .{}, writer);
-    try writer.writeAll(",\"reasoning_effort\":");
-    try std.json.Stringify.value(if (config.reasoning_effort) |effort| @tagName(effort) else null, .{}, writer);
-    try writer.writeAll(",\"workspace\":");
-    try std.json.Stringify.value(config.workspace.slice(), .{}, writer);
-    try writer.writeAll(",\"tools\":");
-    try (@import("creation_receipt_wire.zig").NamesJson{ .value = config.tools.slice() }).writeJson(writer);
-    try writer.writeAll(",\"loaded_tools\":");
-    try (@import("creation_receipt_wire.zig").NamesJson{ .value = config.loaded_tools.slice() }).writeJson(writer);
-    try writer.print(",\"permission_mode\":\"{s}\",\"compaction_trigger\":", .{@tagName(config.permission_mode)});
-    if (config.compaction_trigger) |trigger| try writer.print("\"{d}\"", .{trigger}) else try writer.writeAll("null");
-    try writer.writeByte('}');
-}
-
 fn writeMutationJson(writer: *std.Io.Writer, reply: protocol_reply.MutationReply, configuration: ?StartConfiguration) !void {
     try writer.writeAll("{\"context\":");
     try std.json.Stringify.value(.{
@@ -5171,66 +5153,47 @@ fn writeMutationJson(writer: *std.Io.Writer, reply: protocol_reply.MutationReply
         try writer.writeAll("}}");
         return;
     };
-    try writer.print(",\"answer\":{{\"status\":\"{s}\",\"replayed\":{}", .{ @tagName(answer.result), answer.replayed });
-    if (reply.target == .model_interruption) {
-        try writer.writeAll(",\"target\":{\"session\":");
-        try std.json.Stringify.value(reply.context.session.slice(), .{}, writer);
-        try writer.print(",\"turn\":\"{d}\",\"operation\":\"{d}\"}}", .{ reply.target.model_interruption.turn, reply.target.model_interruption.operation });
-    } else {
-        try writer.writeAll(",\"session\":");
-        try std.json.Stringify.value(reply.context.session.slice(), .{}, writer);
-    }
-    if (reply.target == .permission_decision) try writer.print(",\"action\":\"{d}\",\"decision\":\"{s}\"", .{ reply.target.permission_decision.action, @tagName(reply.target.permission_decision.decision) });
-    if (reply.target == .action_stop) try writer.print(",\"action\":\"{d}\"", .{reply.target.action_stop});
-    if (reply.target == .action_background) try writer.print(",\"action\":\"{d}\"", .{reply.target.action_background});
-    switch (answer.result) {
-        .accepted => |accepted| switch (accepted) {
-            .configure => |value| {
-                try writer.print(",\"revision\":\"{d}\",\"created\":{}", .{ value.revision, value.created });
-                if (value.skills) |status| try writer.print(",\"skills\":\"{s}\"", .{@tagName(status)});
-                if (value.configuration) |config| try writeCreationConfiguration(writer, config);
-            },
-            .message => |value| {
-                try writer.print(",\"admission\":\"{d}\"", .{value.admission});
-                if (value.configuration) |config| try writeCreationConfiguration(writer, config);
-            },
-            .session_stop => |value| {
-                try writer.writeAll(",\"selection\":{\"turn\":");
-                if (value.turn) |turn| try writer.print("\"{d}\"", .{turn}) else try writer.writeAll("null");
-                try writer.print(",\"admission_cutoff\":\"{d}\"}}", .{value.admission_cutoff});
-            },
-            .session_archive => |value| try writer.print(",\"archived\":{}", .{value.archived}),
-            .session_pin => |value| try writer.print(",\"pinned\":{}", .{value.pinned}),
-            .session_retry => |value| try writer.print(",\"retry_offer\":\"{d}\"", .{value.retry_offer}),
-            .action_stop => |position| {
-                try writer.writeAll(",\"resolution_position\":");
-                if (position) |p| try writer.print("\"{d}\"", .{p}) else try writer.writeAll("null");
-            },
-            .action_background => |selection| try writer.print(",\"action_selection\":{{\"kind\":\"{s}\",\"position\":\"{d}\"}}", .{ @tagName(selection.kind), selection.position }),
-            .model_interruption, .permission_decision => {},
-        },
-        .rejected => |code| {
-            try writer.writeAll(",\"code\":");
-            try std.json.Stringify.value(code.slice(), .{}, writer);
-            if (answer.missing) |missing| {
-                try writer.writeAll(",\"missing\":");
-                try missing.writeJson(writer);
+    try protocol_reply.writeMutationAnswerJson(writer, &answer, reply.context.session.slice(), reply.target);
+    try writer.writeByte('}');
+}
+
+test "mutation JSON preserves Host outcomes for every command" {
+    const host_reply = @import("host_reply.zig");
+    const witness = @import("server_replies.zig").MutationWitness;
+    inline for (comptime std.meta.tags(protocol.CommandKind)) |kind| {
+        const Result = host_reply.MutationResult(kind);
+        var accepted = witness.accepted(kind);
+        if (kind == .configure) accepted.accepted.choice = .{
+            .connection = @import("connection.zig").Name.parse("marlin-2").?,
+            .model = try .from("model/quoted"),
+            .effort = .high,
+        };
+        const rejected: Result = if (kind == .message)
+            .{ .rejected = .{ .replayed = true, .code = .unknown_session, .content = witness.content } }
+        else
+            .{ .rejected = .{ .replayed = true, .code = .invalid_session_reference } };
+        for ([_]Result{ accepted, rejected, .conflict }) |result| {
+            var response: protocol.ResponseBuffer = .{};
+            try response.render(host_reply.renderMutationReply(kind), .{ witness.subject(kind), result });
+            const reply = protocol_reply.decodeMutationReply(.{ .status = host_reply.httpStatus(result), .body = response.slice() }, witness.session, witness.target(kind, false));
+            var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena.deinit();
+            const allocator = arena.allocator();
+            var output: std.Io.Writer.Allocating = .init(allocator);
+            try writeMutationJson(&output.writer, reply, null);
+            var expected = try std.json.parseFromSliceLeaky(std.json.Value, allocator, response.slice(), .{});
+            var actual = try std.json.parseFromSliceLeaky(std.json.Value, allocator, output.written(), .{});
+            for ([_][]const u8{ "version", "type", "execution" }) |key| _ = expected.object.orderedRemove(key);
+            const answer = expected.object.getPtr("answer").?;
+            for ([_][]const u8{ "message", "missing" }) |key| {
+                const value = answer.object.get(key) orelse continue;
+                if (value == .null) _ = answer.object.orderedRemove(key);
             }
-        },
-        .conflict => try writer.writeAll(",\"code\":\"idempotency_key_conflict\""),
-    }
-    try writer.writeByte('}');
-    if (answer.input) |input| {
-        try writer.writeAll(",\"input\":");
-        switch (input) {
-            .accepted => |value| try (protocol.MessageInputJson{ .value = value }).writeJson(writer),
-            .rejected => |receipt| try receipt.writeJson(writer),
+            _ = actual.object.orderedRemove("context");
+            _ = actual.object.orderedRemove("request_target");
+            try std.testing.expectEqualStrings(try std.json.Stringify.valueAlloc(allocator, expected, .{}), try std.json.Stringify.valueAlloc(allocator, actual, .{}));
         }
-        if (answer.result == .accepted) try writer.print(",\"queue\":{{\"status\":\"queued\",\"admission\":\"{d}\"}}", .{answer.result.accepted.message.admission});
     }
-    if (reply.target == .session_stop) try writer.print(",\"completion\":{{\"status\":\"{s}\"}}", .{if (answer.result == .accepted) @tagName(answer.result.accepted.session_stop.completion) else "unavailable"});
-    if (reply.target == .session_archive) try writer.print(",\"completion\":{{\"status\":\"{s}\"}}", .{if (answer.result == .accepted) @tagName(answer.result.accepted.session_archive.completion) else "unavailable"});
-    try writer.writeByte('}');
 }
 
 test "CLI-6 start_receipt_configuration" {
