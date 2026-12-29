@@ -494,7 +494,7 @@ test "a call handed to a server task is backgrounded, skipped by recovery and se
         .{ .server = "docs", .task_id = &longest, .ttl_ms = null, .poll_interval_ms = null },
         .{ .server = "", .task_id = "t", .ttl_ms = null, .poll_interval_ms = null },
     }) |invalid| try std.testing.expectError(error.InvalidActionTask, storage.handActionToServer(local, invalid, .{}));
-    try storage.handActionToServer(held, handle, .{});
+    const handed_at = try storage.handActionToServer(held, handle, .{});
     try std.testing.expectError(error.StaleActionAttemptBinding, storage.handActionToServer(held, handle, .{}));
     try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND background_position IS NOT NULL AND resolution_code IS NULL", .{held.action_id}));
 
@@ -510,6 +510,7 @@ test "a call handed to a server task is backgrounded, skipped by recovery and se
     try std.testing.expectEqual(@as(?u64, 1_800_000), open[0].ttl_ms);
     try std.testing.expectEqual(@as(?u64, null), open[0].poll_interval_ms);
     try std.testing.expect(open[0].handed_at > 0);
+    try std.testing.expectEqual(open[0].handed_at, handed_at);
     try std.testing.expectEqual(@as(usize, 0), try storage.readServerTasks(held.action_id, &open));
 
     _ = try storage.settleActionAttempt(open[0].binding, .succeeded, "42 rows", .{});

@@ -501,11 +501,12 @@ fn run(case: Case) !void {
 }
 
 const task_created = Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"resultType\":\"task\",\"taskId\":\"t-1\",\"status\":\"working\",\"ttlMs\":600000,\"pollIntervalMs\":60000}}");
+const task_short = Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"resultType\":\"task\",\"taskId\":\"t-1\",\"status\":\"working\",\"ttlMs\":5000,\"pollIntervalMs\":60000}}");
 const task_done = Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"resultType\":\"complete\",\"taskId\":\"t-1\",\"status\":\"completed\",\"ttlMs\":600000,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"task payload\"}]}}}");
 const task_asks = Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"resultType\":\"complete\",\"taskId\":\"t-1\",\"status\":\"input_required\",\"ttlMs\":600000}}");
 const task_proxy_error = "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/html\r\nContent-Length: 9\r\n\r\n<h1>503\n";
 const task_cancelled = Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}");
-const TaskCase = enum { completed, live_remove, unreadable_poll, restart, replaced, readded, stop, stop_poll, expire_poll, question, server_gone };
+const TaskCase = enum { completed, live_remove, unreadable_poll, restart, replaced, readded, stop, stop_poll, expire_poll, expire_live, expire_restored, question, server_gone };
 
 test "live MCP removal keeps an admitted call and its later task on the retiring server" {
     try runTask(.live_remove);
@@ -537,6 +538,11 @@ test "Host MCP task releases an outstanding poll on Session stop or task expiry"
     try runTask(.expire_poll);
 }
 
+test "Host MCP task expires at the committed deadline after a delayed acknowledgement with or without restart" {
+    try runTask(.expire_restored);
+    try runTask(.expire_live);
+}
+
 test "Host MCP task that asks a question settles outcome unknown and is cancelled" {
     try runTask(.question);
 }
@@ -559,9 +565,19 @@ fn runTask(case: TaskCase) !void {
     try runTaskOn(case, .sqlite);
 }
 
+fn taskTime(comptime ms: u64) @TypeOf(std.testing.io.vtable.now) {
+    return struct {
+        fn now(userdata: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
+            if (clock != .real) return std.testing.io.vtable.now(userdata, clock);
+            return .fromNanoseconds(ms * std.time.ns_per_ms);
+        }
+    }.now;
+}
+
 const TaskDrive = struct {
     run: mcp.TestDrive,
     script: *const Script,
+    delayed_ack: ?*std.Io.VTable = null,
 
     fn wait(self: @This(), comptime until: enum { admitted, held, polling, settled, drained }) !void {
         try poll.waitUntil(std.testing.io, poll.after(std.testing.io, .fromSeconds(10)), self, struct {
@@ -570,7 +586,12 @@ const TaskDrive = struct {
                     if (entry.want == .poll and entry.request == null) entry.due_ms = 0;
                 }
                 const answer = try d.run.next();
-                if (answer) |done| try d.run.finish(done);
+                if (answer) |done| {
+                    if (done == .mcp_hand) {
+                        if (d.delayed_ack) |clock| clock.now = taskTime(101_000);
+                    }
+                    try d.run.finish(done);
+                }
                 return switch (until) {
                     .admitted => d.run.home.calls.any(),
                     .held => d.run.home.heldTasks() == 1 and !d.run.home.calls.any(),
@@ -592,8 +613,12 @@ fn runTaskOn(case: TaskCase, engine: store.testing.Engine) !void {
     defer tmp.cleanup();
     const storage = try allocator.create(store.Store);
     defer allocator.destroy(storage);
+    const delayed = case == .expire_live or case == .expire_restored;
+    var clock = std.testing.io.vtable.*;
+    if (delayed) clock.now = taskTime(100_999);
+    const io: std.Io = .{ .userdata = std.testing.io.userdata, .vtable = &clock };
     const options: store.testing.TestingStoreOptions = .{ .host_tool_set = &host_tool_set, .lanes = store.hostLanes(engine == .mysql) };
-    try store.testingStoreWith(&.{ .engine = engine }, storage, &tmp, std.testing.io, options);
+    try store.testingStoreWith(&.{ .engine = engine }, storage, &tmp, io, options);
     var storage_open = true;
     defer if (storage_open) storage.close() catch unreachable;
     const workspace_buffer = try allocator.create([protocol.max_workspace_bytes]u8);
@@ -618,14 +643,14 @@ fn runTaskOn(case: TaskCase, engine: store.testing.Engine) !void {
 
     const script = try allocator.create(Script);
     defer allocator.destroy(script);
-    script.* = .{ .reply = task_created, .gate_request = if (case == .stop_poll or case == .expire_poll) 2 else 0, .more = switch (case) {
+    script.* = .{ .reply = if (delayed) task_short else task_created, .gate_request = if (case == .stop_poll or case == .expire_poll) 2 else 0, .more = switch (case) {
         .completed, .live_remove, .restart => &.{task_done},
         .unreadable_poll => &.{ task_proxy_error, task_done },
         .stop => &.{task_cancelled},
         .stop_poll => &.{ task_done, task_cancelled },
         .expire_poll => &.{task_done},
         .question => &.{ task_asks, task_cancelled },
-        .server_gone, .replaced, .readded => &.{},
+        .server_gone, .replaced, .readded, .expire_live, .expire_restored => &.{},
     } };
     try script.start();
     defer script.stop();
@@ -643,7 +668,7 @@ fn runTaskOn(case: TaskCase, engine: store.testing.Engine) !void {
     var custody: [1]execution.CustodyRecord = @splat(.{});
     const host = try allocator.create(Fixture);
     defer allocator.destroy(host);
-    host.* = .{ .io = std.testing.io, .allocator = allocator, .lease = undefined, .store = storage, .mcp_servers = .{ .servers = &servers }, .retention = &queue };
+    host.* = .{ .io = io, .allocator = allocator, .lease = undefined, .store = storage, .mcp_servers = .{ .servers = &servers }, .retention = &queue };
     var host_parts: TestParts = undefined;
     host_parts.attach(host, undefined);
     var execution_state: execution_owner.Execution = undefined;
@@ -667,7 +692,11 @@ fn runTaskOn(case: TaskCase, engine: store.testing.Engine) !void {
         for (&homes) |*h| h.shutdown(results);
     }
     const home = &homes[storage.bindToRef(session.slice()).index];
-    var drive: TaskDrive = .{ .run = .{ .unit = unit, .home = home, .parts = parts, .results = results, .servers = host.mcp_servers }, .script = script };
+    var drive: TaskDrive = .{
+        .run = .{ .unit = unit, .home = home, .parts = parts, .results = results, .servers = host.mcp_servers },
+        .script = script,
+        .delayed_ack = if (delayed) &clock else null,
+    };
     {
         unit.init(storage.bindToRef(session.slice()));
         unit.attach(wake.sender());
@@ -705,6 +734,12 @@ fn runTaskOn(case: TaskCase, engine: store.testing.Engine) !void {
         try std.testing.expectEqual(0, used.load(.acquire));
         try std.testing.expectEqual(@as(u64, 1), try store.testing.queryU64(storage, "SELECT count(*) FROM action_operation WHERE task_handed_at IS NOT NULL", .{}));
         try std.testing.expectEqual(@as(u64, 0), try store.testing.queryU64(storage, "SELECT count(*) FROM action_operation WHERE resolution_code IS NOT NULL", .{}));
+        if (delayed) {
+            try std.testing.expectEqual(100, try store.testing.queryU64(storage, "SELECT task_handed_at FROM action_operation", .{}));
+            clock.now = taskTime(104_999);
+            try std.testing.expect(!try home.start(unit, parts, results));
+            clock.now = taskTime(105_000);
+        }
         if (case == .stop_poll or case == .expire_poll) {
             try drive.wait(.polling);
             try std.testing.expectEqual(1, execution_state.custody.occupied());
@@ -715,13 +750,13 @@ fn runTaskOn(case: TaskCase, engine: store.testing.Engine) !void {
     const requests: usize = switch (case) {
         .completed, .live_remove, .restart, .stop, .expire_poll => 2,
         .question, .unreadable_poll, .stop_poll => 3,
-        .server_gone, .replaced, .readded => 1,
+        .server_gone, .replaced, .readded, .expire_live, .expire_restored => 1,
     };
     var discovery: mcp.Discovery = .{};
     var recovered: [1]mcp.Server = undefined;
     var replacement_url: [128]u8 = undefined;
     switch (case) {
-        .restart, .replaced, .readded, .server_gone => {
+        .restart, .replaced, .readded, .server_gone, .expire_restored => {
             const target = if (changed) try std.fmt.bufPrint(&replacement_url, "http://127.0.0.1:{d}/mcp", .{replacement.port}) else url;
             if (changed) {
                 const settings = try allocator.create(@import("host_settings.zig").Settings);
@@ -749,7 +784,7 @@ fn runTaskOn(case: TaskCase, engine: store.testing.Engine) !void {
             } else {
                 storage_open = false;
                 try storage.close();
-                try store.testingStoreWith(&.{ .engine = engine }, storage, &tmp, std.testing.io, options);
+                try store.testingStoreWith(&.{ .engine = engine }, storage, &tmp, io, options);
                 storage_open = true;
                 try store.testing.recoverOnRestart(storage);
                 recovered[0] = try .testingHttp(&mcp_client, "docs", target, "rotated", 4_000);
@@ -772,7 +807,7 @@ fn runTaskOn(case: TaskCase, engine: store.testing.Engine) !void {
             stop.session = session;
             try expectHere(@src(), storage.stopSession(&stop, .{}) == .accepted);
         },
-        .completed, .live_remove, .unreadable_poll, .question, .expire_poll => {},
+        .completed, .live_remove, .unreadable_poll, .question, .expire_poll, .expire_live => {},
     }
     if (case == .live_remove) try std.testing.expectEqual(@as(?anyerror, null), try owner.settleForTesting(std.testing.io, storage, 0));
     {
@@ -780,7 +815,10 @@ fn runTaskOn(case: TaskCase, engine: store.testing.Engine) !void {
         unit.attach(wake.sender());
         defer unit.detach();
         defer drive.run.drain();
-        try drive.wait(.settled);
+        if (delayed or case == .restart) {
+            try std.testing.expect(try home.start(unit, parts, results));
+            _ = try drive.run.wait(.action);
+        } else try drive.wait(.settled);
         if (case == .stop or case == .stop_poll or case == .question) {
             try std.testing.expectEqual(requests - 1, script.requests.load(.acquire));
             try drive.wait(.drained);
@@ -803,12 +841,12 @@ fn runTaskOn(case: TaskCase, engine: store.testing.Engine) !void {
     try std.testing.expectEqualStrings(switch (case) {
         .completed, .live_remove, .unreadable_poll, .restart, .expire_poll => "tasks/get",
         .stop, .stop_poll, .question => "tasks/cancel",
-        .server_gone, .replaced, .readded => "tools/call",
+        .server_gone, .replaced, .readded, .expire_live, .expire_restored => "tools/call",
     }, last.get("method").?.string);
     if (requests > 1) try std.testing.expectEqualStrings("t-1", last.get("params").?.object.get("taskId").?.string);
     const code = switch (case) {
         .completed, .live_remove, .unreadable_poll, .restart => "succeeded",
-        .stop, .stop_poll, .question, .server_gone, .replaced, .readded, .expire_poll => "indeterminate",
+        .stop, .stop_poll, .question, .server_gone, .replaced, .readded, .expire_poll, .expire_live, .expire_restored => "indeterminate",
     };
     try std.testing.expectEqual(@as(u64, 1), try store.testing.queryU64(storage, "SELECT count(*) FROM action_operation WHERE resolution_code=?1", .{code}));
     const report = try store.testingSessionReportWithProfile(storage, &tmp, session.slice(), 1024 * 1024, .full);
@@ -816,7 +854,7 @@ fn runTaskOn(case: TaskCase, engine: store.testing.Engine) !void {
     try expectHere(@src(), std.mem.indexOf(u8, report, switch (case) {
         .completed, .live_remove, .unreadable_poll, .restart => "task payload",
         .stop, .stop_poll => "stopped",
-        .expire_poll => "time to live",
+        .expire_poll, .expire_live, .expire_restored => "time to live",
         .question => "asked a question",
         .server_gone, .replaced, .readded => "no longer configured",
     }) != null);

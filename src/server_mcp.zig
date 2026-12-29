@@ -383,13 +383,19 @@ pub const Home = struct {
             .answer => |a| a,
         };
         if (runningTask(answer)) |task| {
-            const hand: server_mcp_tasks.Handed = .{ .binding = binding, .target = active.target, .task = task };
+            const hand: server_mcp_tasks.Handed = .{
+                .binding = binding,
+                .target = active.target,
+                .task_id = task.id,
+                .ttl_ms = task.ttl_ms,
+                .poll_interval_ms = task.poll_interval_ms,
+            };
             if (task.status == .input_required) {
                 h.calls.tasks.cancel(results, hand);
                 return h.deliver(u, parts, binding, textResolution(.indeterminate, @import("mcp_action_text.zig").task_question));
             }
             h.key = active.target.?.taskKey();
-            const handle: store.ServerTaskHandle = .{ .server = &h.key, .task_id = task.id, .ttl_ms = task.ttl_ms, .poll_interval_ms = task.poll_interval_ms };
+            const handle: store.ServerTaskHandle = .{ .server = &h.key, .task_id = hand.task_id, .ttl_ms = hand.ttl_ms, .poll_interval_ms = hand.poll_interval_ms };
             if (u.submit(.{ .mcp_hand = .{ .input = .{ .binding = binding, .handle = handle }, .faults = parts.probes.storeFaults(.action_result) } })) |started| {
                 std.debug.assert(started);
                 h.hand = hand;
@@ -472,13 +478,13 @@ pub const Home = struct {
                 h.release(results, false);
             },
             .mcp_hand => |answer| {
-                answer catch |err| {
+                const handed_at = answer catch |err| {
                     if (err != error.SupersededByControl or draining) return err;
                     h.calls.tasks.cancel(results, h.hand.?);
                     return h.deliver(u, parts, h.current.?.attempt.binding, stopResolution(true));
                 };
                 if (!parts.custody.claimTerminalDelivery(h.current.?.attempt.token)) return error.DuplicateTerminalDelivery;
-                if (!draining) try h.calls.tasks.handedOff(results, h.hand.?);
+                if (!draining) try h.calls.tasks.handedOff(results, handed_at, h.hand.?);
                 h.release(results, false);
             },
             .mcp_tasks => |answer| if (!draining) try h.discovery.?.distribute(results, servers, try answer),

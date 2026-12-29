@@ -2329,12 +2329,12 @@ pub const Store = struct {
         }
     };
 
-    pub fn handActionToServer(self: *Store, binding: ActionAttemptBinding, handle: action_task_domain.Handle, faults: Faults) !void {
+    pub fn handActionToServer(self: *Store, binding: ActionAttemptBinding, handle: action_task_domain.Handle, faults: Faults) !action_task_domain.HandToServer.Result {
         if (!action_task_domain.validHandle(handle)) return error.InvalidActionTask;
         return self.queue().write(handActionToServerHeld, self.bindTo(&binding.session), .{ binding, handle, faults });
     }
 
-    fn handActionToServerHeld(lane: *Lane, binding: ActionAttemptBinding, handle: action_task_domain.Handle, faults: Faults) !void {
+    fn handActionToServerHeld(lane: *Lane, binding: ActionAttemptBinding, handle: action_task_domain.Handle, faults: Faults) !action_task_domain.HandToServer.Result {
         return transition.apply(lane, action_task_domain.HandToServer, .{ .binding = binding, .handle = handle }, faults);
     }
 

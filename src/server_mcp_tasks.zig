@@ -10,8 +10,10 @@ const Bounded = @import("bounded.zig").Bounded;
 const task_poll = @import("mcp_task_poll.zig");
 
 const pollDelayMs = task_poll.delayMs;
-const expired = task_poll.expired;
-const Want = task_poll.Want;
+const Want = union(task_poll.Want) {
+    poll: struct { handed_at_s: u64 },
+    cancel,
+};
 
 const execution = @import("execution.zig");
 
@@ -32,17 +34,22 @@ pub const Held = struct {
     binding: store.ActionAttemptBinding,
     task_id: Bounded(reply.max_task_id_bytes),
     ttl_ms: ?u64,
-    handed_at_s: u64,
     delay_ms: u64,
     due_ms: u64,
     want: Want,
     request: ?*Request = null,
+
+    fn pollExpired(self: *const Held, now_unix_ms: u64) bool {
+        return task_poll.expired(self.want.poll.handed_at_s, self.ttl_ms, now_unix_ms);
+    }
 };
 
 pub const Handed = struct {
     target: ?*server_settings.Server = null,
     binding: store.ActionAttemptBinding,
-    task: reply.Task,
+    task_id: []const u8,
+    ttl_ms: ?u64 = null,
+    poll_interval_ms: ?u64 = null,
 };
 
 const slice = @import("store_slice.zig");
@@ -81,8 +88,8 @@ pub const Tasks = struct {
     held: std.array_hash_map.Auto(u64, *Held) = .empty,
     next: usize = 0,
 
-    pub fn handedOff(self: *Tasks, results: tool_result.Results, handed: Handed) !void {
-        try self.push(results, handed, .poll);
+    pub fn handedOff(self: *Tasks, results: tool_result.Results, handed_at_s: u64, handed: Handed) !void {
+        try self.add(results.allocator, handed, .{ .poll = .{ .handed_at_s = handed_at_s } }, server_settings.nowMs(results.io));
     }
 
     pub fn heldCount(self: *const Tasks) usize {
@@ -114,39 +121,19 @@ pub const Tasks = struct {
     }
 
     pub fn cancel(self: *Tasks, results: tool_result.Results, handed: Handed) void {
-        self.push(results, handed, .cancel) catch return;
-    }
-
-    fn push(self: *Tasks, results: tool_result.Results, handed: Handed, want: Want) !void {
-        var entry: Held = .{
-            .target = handed.target,
-            .binding = handed.binding,
-            .task_id = .{},
-            .ttl_ms = handed.task.ttl_ms,
-            .handed_at_s = unixMs(results.io) / 1000,
-            .delay_ms = pollDelayMs(handed.task.poll_interval_ms),
-            .due_ms = 0,
-            .want = want,
-        };
-        try entry.task_id.set(handed.task.id);
-        entry.due_ms = if (want == .cancel) 0 else server_settings.nowMs(results.io) +| entry.delay_ms;
-        try self.add(results.allocator, entry);
+        self.add(results.allocator, handed, .cancel, null) catch return;
     }
 
     fn restore(self: *Tasks, results: tool_result.Results, servers: server_settings.Connections, found: store.ServerTask) !void {
-        var entry: Held = .{
+        try self.add(results.allocator, .{
             .target = servers.recoverTask(found.server.slice()),
             .binding = found.binding,
-            .task_id = .{},
+            .task_id = found.task_id.slice(),
             .ttl_ms = found.ttl_ms,
-            .handed_at_s = found.handed_at,
-            .delay_ms = pollDelayMs(found.poll_interval_ms),
-            .due_ms = 0,
-            .want = .poll,
-        };
-        try entry.task_id.set(found.task_id.slice());
-        try self.add(results.allocator, entry);
+            .poll_interval_ms = found.poll_interval_ms,
+        }, .{ .poll = .{ .handed_at_s = found.handed_at } }, null);
     }
+
     pub fn remove(self: *Tasks, results: tool_result.Results, entry: *Held) void {
         const removed = self.held.fetchSwapRemove(entry.binding.action_id).?;
         std.debug.assert(removed.value == entry);
@@ -155,7 +142,17 @@ pub const Tasks = struct {
         results.allocator.destroy(entry);
     }
 
-    fn add(self: *Tasks, allocator: std.mem.Allocator, entry: Held) !void {
+    fn add(self: *Tasks, allocator: std.mem.Allocator, handed: Handed, want: Want, delay_from_ms: ?u64) !void {
+        const delay_ms = pollDelayMs(handed.poll_interval_ms);
+        const entry: Held = .{
+            .target = handed.target,
+            .binding = handed.binding,
+            .task_id = try .from(handed.task_id),
+            .ttl_ms = handed.ttl_ms,
+            .delay_ms = delay_ms,
+            .due_ms = if (delay_from_ms) |now| now +| delay_ms else 0,
+            .want = want,
+        };
         const slot = try self.held.getOrPut(allocator, entry.binding.action_id);
         if (slot.found_existing) return;
         errdefer self.held.swapRemoveAt(slot.index);
@@ -212,7 +209,7 @@ pub const Tasks = struct {
 const Next = union(enum) { wait, keep, drop, failure: []const u8, answer: result_text.Ended };
 
 fn needsCheck(entry: *Held, results: tool_result.Results, now: u64) bool {
-    return entry.want == .poll and (now >= entry.due_ms or expired(entry.handed_at_s, entry.ttl_ms, unixMs(results.io)));
+    return entry.want == .poll and (now >= entry.due_ms or entry.pollExpired(unixMs(results.io)));
 }
 
 const Interruption = enum {
@@ -228,7 +225,7 @@ const Interruption = enum {
 };
 
 fn serviceEntry(entry: *Held, parts: action_attempt.Parts, results: tool_result.Results, now: u64, stopped: bool) Next {
-    const interruption: ?Interruption = if (stopped) .stop else if (entry.want == .poll and expired(entry.handed_at_s, entry.ttl_ms, unixMs(results.io))) .expiry else null;
+    const interruption: ?Interruption = if (stopped) .stop else if (entry.want == .poll and entry.pollExpired(unixMs(results.io))) .expiry else null;
     if (entry.request) |request| {
         if (entry.want == .poll and now >= entry.due_ms) entry.due_ms = now +| entry.delay_ms;
         const next = switch (request.running.step(now, if (interruption == null) .observe else .stop)) {
@@ -298,7 +295,7 @@ fn retry(entry: *Held, now: u64) Next {
 
 fn afterPoll(entry: *Held, ended: Running.Ended, interruption: ?Interruption, now: u64) Next {
     const ending = if (ended == .answer) ended.answer.ended else null;
-    const decision = task_poll.after(entry.want, ending, entry.ttl_ms);
+    const decision = task_poll.after(std.meta.activeTag(entry.want), ending, entry.ttl_ms);
     if (interruption) |cause| {
         if (decision != .settle or result_text.classify(ended.answer.ended) == .indeterminate) return cause.settle(entry, now);
     }
@@ -334,12 +331,12 @@ test "a held task keeps its address while other tasks join and leave" {
     var ids: [40][8]u8 = undefined;
     for (&ids, 0..) |*id, index| {
         const text_id = try std.fmt.bufPrint(id, "t-{d}", .{index});
-        try tasks.handedOff(results, .{ .binding = .{ .session = "abcdef".*, .action_id = index + 1, .parent_operation_id = 1, .turn_id = 1 }, .task = .{ .id = text_id, .status = .working, .ttl_ms = null, .poll_interval_ms = null } });
+        try tasks.handedOff(results, 1, .{ .binding = .{ .session = "abcdef".*, .action_id = index + 1, .parent_operation_id = 1, .turn_id = 1 }, .task_id = text_id });
     }
     const first = tasks.held.values()[0];
     const borrowed = first.task_id.slice();
     tasks.remove(results, tasks.held.values()[1]);
-    for (0..20) |index| try tasks.handedOff(results, .{ .binding = .{ .session = "abcdef".*, .action_id = 100 + index, .parent_operation_id = 1, .turn_id = 1 }, .task = .{ .id = "late", .status = .working, .ttl_ms = null, .poll_interval_ms = null } });
+    for (0..20) |index| try tasks.handedOff(results, 1, .{ .binding = .{ .session = "abcdef".*, .action_id = 100 + index, .parent_operation_id = 1, .turn_id = 1 }, .task_id = "late" });
     try std.testing.expectEqual(first, tasks.held.values()[0]);
     try std.testing.expectEqual(borrowed.ptr, first.task_id.slice().ptr);
     try std.testing.expectEqualStrings("t-0", borrowed);
@@ -387,10 +384,12 @@ test "MCP held tasks deliver only a definite task result on stop and expiry" {
         var tasks: Tasks = .{};
         defer tasks.shutdown(results);
         Clock.ms = 0;
-        try tasks.handedOff(results, .{
+        try tasks.handedOff(results, 0, .{
             .target = &target,
             .binding = .{ .session = "abcdef".*, .action_id = 1, .parent_operation_id = 1, .turn_id = 1 },
-            .task = .{ .id = "t", .status = .working, .ttl_ms = if (stopped) null else 2000, .poll_interval_ms = 1000 },
+            .task_id = "t",
+            .ttl_ms = if (stopped) null else 2000,
+            .poll_interval_ms = 1000,
         });
         Clock.ms = 1000;
         const entry = tasks.poll(parts, results, null, true).check;
@@ -431,7 +430,7 @@ test "MCP task cancellation shares custody with other work and releases all requ
     const parts: action_attempt.Parts = .{ .custody = &custody, .store = undefined, .lifecycle = &lifecycle, .probes = undefined, .background_after_ms = null };
     var tasks: Tasks = .{};
     defer tasks.shutdown(results);
-    for (0..capacity) |index| tasks.cancel(results, .{ .target = &target, .binding = .{ .session = "abcdef".*, .action_id = index + 1, .parent_operation_id = 1, .turn_id = 1 }, .task = .{ .id = "task", .status = .working, .ttl_ms = null, .poll_interval_ms = null } });
+    for (0..capacity) |index| tasks.cancel(results, .{ .target = &target, .binding = .{ .session = "abcdef".*, .action_id = index + 1, .parent_operation_id = 1, .turn_id = 1 }, .task_id = "task" });
     for (0..capacity - 1) |_| try std.testing.expectEqual(.progress, tasks.poll(parts, results, null, true));
     try std.testing.expectEqual(capacity - 1, try tasks.checkCustody(&custody));
     try std.testing.expect(custody.reserve() == null);
@@ -488,10 +487,12 @@ test "MCP tasks retain independent advised deadlines and TTLs through duplicate 
     const results: tool_result.Results = .{ .allocator = std.testing.allocator, .io = std.testing.io, .retention = undefined };
     var tasks: Tasks = .{};
     defer tasks.shutdown(results);
+    const handed_at_s = unixMs(results.io) / 1000;
     for (0..store.server_task_page + 2) |index| {
-        try tasks.handedOff(results, .{
+        try tasks.handedOff(results, handed_at_s, .{
             .binding = .{ .session = "abcdef".*, .action_id = index + 1, .parent_operation_id = 1, .turn_id = 1 },
-            .task = .{ .id = "task", .status = .working, .ttl_ms = 9_000, .poll_interval_ms = null },
+            .task_id = "task",
+            .ttl_ms = 9_000,
         });
     }
     const now = 500;
@@ -515,9 +516,9 @@ test "MCP tasks retain independent advised deadlines and TTLs through duplicate 
         const entry = tasks.held.get(i + 1).?;
         try std.testing.expectEqual(now + delay, entry.due_ms);
         try std.testing.expectEqual(80_000 + i, entry.ttl_ms.?);
-        const expiry = entry.handed_at_s * 1000 + 80_000 + i;
-        try std.testing.expect(!expired(entry.handed_at_s, entry.ttl_ms, expiry - 1));
-        try std.testing.expect(expired(entry.handed_at_s, entry.ttl_ms, expiry));
+        const expiry = handed_at_s * 1000 + 80_000 + i;
+        try std.testing.expect(!entry.pollExpired(expiry - 1));
+        try std.testing.expect(entry.pollExpired(expiry));
         try std.testing.expect(!needsCheck(entry, results, now + delay - 1));
         try std.testing.expect(needsCheck(entry, results, now + delay));
     }
@@ -527,7 +528,7 @@ test "MCP tasks that stay due are each checked before any is checked again" {
     const results: tool_result.Results = .{ .allocator = std.testing.allocator, .io = std.testing.io, .retention = undefined };
     var tasks: Tasks = .{};
     defer tasks.shutdown(results);
-    for (1..4) |id| try tasks.handedOff(results, .{ .binding = .{ .session = "abcdef".*, .action_id = id, .parent_operation_id = 1, .turn_id = 1 }, .task = .{ .id = "task", .status = .working, .ttl_ms = null, .poll_interval_ms = null } });
+    for (1..4) |id| try tasks.handedOff(results, 1, .{ .binding = .{ .session = "abcdef".*, .action_id = id, .parent_operation_id = 1, .turn_id = 1 }, .task_id = "task" });
     for (tasks.held.values()) |entry| entry.due_ms = 0;
     for (0..2) |_| {
         try std.testing.expect(tasks.poll(undefined, results, null, false) == .wait);
@@ -556,10 +557,11 @@ test "MCP task beyond the first page pins a removed server until completion" {
     var tasks: Tasks = .{};
     defer tasks.shutdown(results);
     const last = store.server_task_page + 1;
-    for (1..last + 1) |id| try tasks.handedOff(results, .{
+    for (1..last + 1) |id| try tasks.handedOff(results, 1, .{
         .target = if (id == last) target else null,
         .binding = .{ .session = "abcdef".*, .action_id = id, .parent_operation_id = 1, .turn_id = 1 },
-        .task = .{ .id = "job", .status = .working, .ttl_ms = null, .poll_interval_ms = 1000 },
+        .task_id = "job",
+        .poll_interval_ms = 1000,
     });
     const settings = try gpa.create(@import("host_settings.zig").Settings);
     defer gpa.destroy(settings);

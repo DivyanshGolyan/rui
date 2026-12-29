@@ -1076,7 +1076,7 @@ pub const Unit = struct {
         hosted_admit: anyerror!?action.ActionAttemptAdmission,
         mcp_input: anyerror!void,
         hosted_check: anyerror!@import("../attempt.zig").MessageCutoff,
-        mcp_hand: anyerror!void,
+        mcp_hand: anyerror!task.HandToServer.Result,
         mcp_tasks: anyerror!usize,
         core_pick: anyerror!?action.CoreWork,
         skill_context: anyerror!skills.ToolContext.Result,
@@ -1179,7 +1179,10 @@ pub const Unit = struct {
         return switch (u.work) {
             .mcp_catalog => |*m| .{ .mcp_catalog = m.source.finish(u.lane.host, m.run.provenAnswer(u.lost())) },
             .hosted_admit => |*m| .{ .hosted_admit = u.hostedAdmission(m) },
-            .mcp_hand => |*m| .{ .mcp_hand = if (m.run.provenAnswer(u.lost())) u.lane.finishAttempt(.of(m.t.input.binding), null) else |err| err },
+            .mcp_hand => |*m| .{ .mcp_hand = if (m.run.provenAnswer(u.lost())) |handed_at| answer: {
+                u.lane.finishAttempt(.of(m.t.input.binding), null);
+                break :answer handed_at;
+            } else |err| err },
             inline .mcp_refuse, .mcp_input, .hosted_check, .mcp_tasks => |*job, tag| @unionInit(Result, @tagName(tag), job.run.provenAnswer(u.lost())),
             .pick_core => |*job| .{ .core_pick = if (job.t.orLeftOut(job.run.answer)) |picked| picked orelse null else |err| err },
             .skill_context => |*job| answer: {

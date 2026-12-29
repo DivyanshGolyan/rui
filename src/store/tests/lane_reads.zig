@@ -115,7 +115,7 @@ test "only a handed-off MCP task keeps readable input after reopening clears sen
                 defer storage.close() catch unreachable;
                 const held = try startServerTask(&storage, &tmp, 0, "held");
                 const local = try startServerTask(&storage, &tmp, 0, "local");
-                try storage.handActionToServer(held, .{ .server = "docs", .task_id = "task", .ttl_ms = null, .poll_interval_ms = null }, .{});
+                _ = try storage.handActionToServer(held, .{ .server = "docs", .task_id = "task", .ttl_ms = null, .poll_interval_ms = null }, .{});
                 try storage.readActionExecutionInput(.mcp, held, &input);
                 try std.testing.expectEqual(32, input.sender_handle.slice().len);
                 break :blk .{ held, local };
@@ -141,7 +141,7 @@ test "opening skips missing Session state when restoring server tasks" {
             const missing = try startServerTask(&storage, &tmp, 0, "missing");
             const healthy = try startServerTask(&storage, &tmp, 0, "healthy");
             for ([_]action_domain.ActionAttemptBinding{ missing, healthy }) |binding| {
-                try storage.handActionToServer(binding, .{ .server = "docs", .task_id = &binding.session, .ttl_ms = null, .poll_interval_ms = null }, .{});
+                _ = try storage.handActionToServer(binding, .{ .server = "docs", .task_id = &binding.session, .ttl_ms = null, .poll_interval_ms = null }, .{});
             }
             try store_testing.handDelete(&storage, "DELETE FROM session_state WHERE session_ref=?1", .{&missing.session});
             try storage.close();
@@ -210,7 +210,7 @@ test "readServerTasks returns a task handed on lane 1 inside an open group and a
             {
                 const deferral = storage.queue().groupForTesting();
                 defer deferral.end();
-                try storage.handActionToServer(held, handle, .{});
+                _ = try storage.handActionToServer(held, handle, .{});
                 try expectOneServerTask(&storage, held, "lane-read-task-1");
                 try storage.settle();
             }
