@@ -26,7 +26,7 @@ pub fn settle(facts: Facts, bound_turn: u64, claimant: ?[]const u8, result: []co
     if (facts.direct_stop) return .{ .stopped = direct_stop_text };
     if (!facts.stopped or facts.runner == .mcp) return .as_reported;
     const runner = facts.runner orelse return .{ .stopped = direct_stop_text };
-    return .{ .stopped = runner.stoppedText(false, result) };
+    return .{ .stopped = runner.stoppedText(result) };
 }
 
 test "only the bound turn's attempt settles, and an app call only by the claimant holding it" {
@@ -68,15 +68,16 @@ test "a direct stop or a stopped turn cancels an attempt with its runner's words
         } else if (!stopped or runner == .mcp) {
             try std.testing.expectEqual(Settlement.as_reported, settled);
         } else if (runner) |known| {
-            try std.testing.expectEqualStrings(known.stoppedText(false, "the result"), settled.stopped);
+            try std.testing.expectEqualStrings(known.stoppedText("the result"), settled.stopped);
         } else try std.testing.expectEqualStrings(direct_stop_text, settled.stopped);
     };
     const words = [_]struct { Runner, []const u8 }{
         .{ .read_image, "Stopped before this image read completed." },
         .{ .github_pr_watch, "Stopped before this GitHub watch completed." },
         .{ .timer, "Stopped the recurring timer." },
+        .{ .core, "Stopped during an MCP server operation. Check the server status before retrying." },
         .{ .app, "Stopped before the app returned a result." },
-        .{ .bash, @import("bash_action_text.zig").stopped_before_admission },
+        .{ .bash, @import("action_text.zig").stopped_before_admission },
     };
     for (words) |word| {
         const claimant: ?[]const u8 = if (word[0] == .app) "h" else null;

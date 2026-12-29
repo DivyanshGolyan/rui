@@ -29,8 +29,14 @@ fn execute(manager: anytype, arena: std.mem.Allocator, list: bool, arguments: []
     return .{ .code = if (status.@"error" != null) .failed else .succeeded, .text = reply };
 }
 
+pub const Input = struct {
+    manager: *Manager,
+    list: bool,
+    arguments: []const u8,
+};
+
 pub const Worker = struct {
-    lifecycle: *host.Lifecycle,
+    attempt: action_attempt.Attempt = undefined,
     manager: *Manager,
     arena: std.heap.ArenaAllocator,
     list: bool,
@@ -39,23 +45,38 @@ pub const Worker = struct {
     done: std.atomic.Value(bool) = .init(false),
     result: Result = undefined,
 
-    pub fn create(allocator: std.mem.Allocator, manager: *Manager, lifecycle: *host.Lifecycle, list: bool, arguments: []const u8) !*Worker {
+    pub fn init(allocator: std.mem.Allocator, input: Input) !Worker {
         var arena: std.heap.ArenaAllocator = .init(allocator);
         errdefer arena.deinit();
-        const owned = try arena.allocator().dupe(u8, arguments);
-        const worker = try allocator.create(Worker);
-        worker.* = .{ .manager = manager, .lifecycle = lifecycle, .arena = arena, .list = list, .arguments = owned };
-        return worker;
+        const arguments = try arena.allocator().dupe(u8, input.arguments);
+        return .{ .manager = input.manager, .list = input.list, .arguments = arguments, .arena = arena };
     }
 
-    pub fn start(self: *Worker) !void {
-        self.thread = try @import("signal_stack.zig").spawn(.{}, work, .{self});
+    pub const stopped: action_attempt.Resolution = .{ .text = .{
+        .code = .cancelled,
+        .text = @import("mcp_action_text.zig").stop_not_sent,
+        .evidence = .{ .primary = .{ .cause = .interrupted, .effect = .excluded } },
+    } };
+
+    pub fn launch(self: *Worker, io: std.Io, ticket: store.Ticket) !?action_attempt.Resolution {
+        switch (self.attempt.launchDurable(.effect, .now(io, .awake), ticket, self, start)) {
+            .started => return null,
+            .authority, .handoff => |err| switch (err) {
+                error.SupersededByControl => return stopped,
+                error.McpWorkerStartFailed => return .{ .text = .{ .code = .failed, .text = "Unable to start the MCP management worker." } },
+                else => return err,
+            },
+        }
+    }
+
+    fn start(self: *Worker) !void {
+        self.thread = @import("signal_stack.zig").spawn(.{}, work, .{self}) catch return error.McpWorkerStartFailed;
     }
 
     fn work(self: *Worker) void {
         self.result = execute(self.manager, self.arena.allocator(), self.list, self.arguments);
         self.done.store(true, .release);
-        self.lifecycle.wakeDispatch();
+        self.attempt.parts.lifecycle.wakeDispatch();
     }
 
     pub fn ready(self: *Worker) ?action_attempt.Resolution {
@@ -63,11 +84,12 @@ pub const Worker = struct {
         return .{ .text = .{ .code = self.result.code, .text = self.result.text } };
     }
 
-    pub fn release(self: *Worker) void {
+    pub fn destroy(self: *Worker, results: @import("tool_result.zig").Results) void {
+        const closing = self.attempt.close();
         if (self.thread) |thread| thread.join();
-        const allocator = self.arena.child_allocator;
         self.arena.deinit();
-        allocator.destroy(self);
+        results.allocator.destroy(self);
+        closing.finish();
     }
 };
 
@@ -102,13 +124,15 @@ test "MCP server actions list without approval, require ask for changes and reco
     const testing = store.testing;
     const protocol = @import("protocol.zig");
     const execution = @import("execution.zig");
-    const mcp = @import("server_mcp.zig");
+    const Local = @import("server_hosted_actions.zig").Local;
     const Relist = @import("server_mcp_relist.zig").Relist;
     const CoreTool = @import("tool_record.zig").CoreTool;
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     const reply = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"" ++ protocol.mcp_manage.reply_type ++ "\",\"servers\":[]}";
-    for ([_][]const u8{ "ask", "bypass" }) |mode| {
+    for ([_]enum { ask, bypass, unavailable }{ .ask, .bypass, .unavailable }) |scenario| {
+        const ask = scenario == .ask;
+        const mode = if (ask) "ask" else "bypass";
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         var storage: store.Store = undefined;
@@ -127,7 +151,6 @@ test "MCP server actions list without approval, require ask for changes and reco
             .{ .item_id = "list", .name = "list_mcp_servers", .encoded_call_id = "list", .decoded_call_id = "list", .encoded_arguments = "{}", .decoded_arguments = "{}" },
             .{ .item_id = "reload", .name = "configure_mcp_server", .encoded_call_id = "reload", .decoded_call_id = "reload", .encoded_arguments = "{\\\"operation\\\":\\\"reload\\\"}", .decoded_arguments = "{\"operation\":\"reload\"}" },
         });
-        const ask = std.mem.eql(u8, mode, "ask");
         const report = try store.testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1024 * 1024, .current);
         defer allocator.free(report);
         try std.testing.expect(std.mem.indexOf(u8, report, "\"tool\":\"list_mcp_servers\",\"permission_revision\":\"1\",\"authorization\":\"core\"") != null);
@@ -160,37 +183,69 @@ test "MCP server actions list without approval, require ask for changes and reco
             const input = (try storage.nextCoreWork(capacity)).?.action;
             try std.testing.expectEqual(tool, input.tool);
             const interrupted = reload and !ask;
-            var home: mcp.Home = .{};
+            var home: Local = .{};
             {
                 const arguments = try arena.allocator().alloc(u8, @intCast(input.arguments.reference.length));
                 try storage.readCoreArguments(&input, arguments);
-                const drive = try mcp.TestDrive.attach(&home, parts, results, .{}, session.slice());
-                defer drive.deinit();
-                try home.manage(parts, results, manager, &input, arguments);
+                const unit = try allocator.create(store.LaneUnit);
+                defer allocator.destroy(unit);
+                unit.init(storage.bindToRef(session.slice()));
+                unit.attach(lifecycle.dispatchSender());
+                defer unit.detach();
+                defer home.shutdown(parts, results);
+                defer unit.stop();
+                if (scenario == .unavailable) {
+                    try home.manage(parts, results, unit, null, &input, arguments);
+                    try std.testing.expectEqual(0, custody.occupied());
+                    unit.settleForTesting();
+                    try unit.completion().mcp_refuse;
+                    var refused: @import("action_read.zig").Read = undefined;
+                    try storage.readAction(&.{ .session = session, .action_id = input.binding.action_id }, &refused);
+                    try std.testing.expectEqualStrings("spawn_failed", refused.status.resolved.resolution.code.slice());
+                    try std.testing.expectEqualStrings("MCP management is unavailable on this Host.", refused.status.resolved.window.text.slice());
+                    break;
+                }
+                try home.manage(parts, results, unit, manager, &input, arguments);
                 @memset(arguments, 0);
-                _ = try drive.wait(.hosted_check);
-                try std.testing.expect(home.busy() and home.contains(input.binding.action_id));
-                try std.testing.expectEqual(1, try home.calls.checkCustody(&custody));
+                const Driver = struct {
+                    local: *Local,
+                    lane: *store.LaneUnit,
+                    attempts: action_attempt.Parts,
+                    output: @import("tool_result.zig").Results,
+                    target: std.meta.Tag(store.LaneUnit.Result),
+
+                    fn step(self: *@This()) !bool {
+                        if (self.lane.idle()) _ = try self.local.start(self.lane, self.attempts, self.output, .now(io, .awake));
+                        if (self.lane.idle() or !self.lane.advance()) return false;
+                        const completed = self.lane.completion();
+                        try self.local.finish(self.lane, &completed, self.attempts, self.output, &.{}, false);
+                        return completed == self.target;
+                    }
+                };
+                const poll = @import("test_poll");
+                var drive: Driver = .{ .local = &home, .lane = unit, .attempts = parts, .output = results, .target = .hosted_check };
+                try poll.waitUntil(io, poll.after(io, .fromSeconds(10)), &drive, Driver.step);
+                try std.testing.expect(home.contains(input.binding.action_id));
+                try std.testing.expectEqual(1, custody.occupied());
                 if (interrupted) {
                     _ = lifecycle.advance(.stopping);
                 } else {
-                    _ = try drive.wait(.action);
-                    try std.testing.expect(!home.busy());
+                    drive.target = .action;
+                    try poll.waitUntil(io, poll.after(io, .fromSeconds(10)), &drive, Driver.step);
+                    try std.testing.expect(!home.any());
                     try std.testing.expectEqual(0, custody.occupied());
                 }
             }
             if (interrupted) {
-                try std.testing.expect(!home.busy());
+                try std.testing.expect(!home.any());
                 try std.testing.expectEqual(0, custody.occupied());
                 try testing.recoverOnRestart(&storage);
                 try std.testing.expect((try storage.nextCoreWork(capacity)) == null);
-                try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code='indeterminate'", .{input.binding.action_id}));
-                continue;
             }
             var read: @import("action_read.zig").Read = undefined;
             try storage.readAction(&.{ .session = session, .action_id = input.binding.action_id }, &read);
-            try std.testing.expectEqualStrings("succeeded", read.status.resolved.resolution.code.slice());
-            try std.testing.expectEqualStrings(reply, read.status.resolved.window.text.slice());
+            try std.testing.expectEqualStrings(if (interrupted) "indeterminate" else "succeeded", read.status.resolved.resolution.code.slice());
+            try std.testing.expectEqualStrings(if (interrupted) "The Host stopped during an MCP server operation. It was not repeated. Check the server status before retrying." else reply, read.status.resolved.window.text.slice());
         }
     }
 }

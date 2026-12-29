@@ -2679,15 +2679,7 @@ pub const CreationResult = union(enum) {
     aborted,
 };
 
-const unattempted_stop_text = blk: {
-    const runners = @import("../../tool_record.zig").Runner;
-    const text = runners.bash.beforeAdmissionStopText();
-    for (.{ runners.bash, runners.mcp, runners.core }) |runner| {
-        if (!std.mem.eql(u8, text, runner.beforeAdmissionStopText()))
-            @compileError("unattempted cancellation batch requires one runner text");
-    }
-    break :blk text;
-};
+const unattempted_stop_text = @import("../../action_text.zig").stopped_before_admission;
 
 const unattempted_stop_content: content_domain.Import = blk: {
     @setEvalBranchQuota(1_000_000);

@@ -366,7 +366,7 @@ pub const Active = struct {
         self.worker.loan.answer(io, receipt);
     }
 
-    pub const stopped: action_attempt.Resolution = .{ .text = .{ .code = .cancelled, .text = tool_record.Runner.github_pr_watch.stoppedText(false, "") } };
+    pub const stopped: action_attempt.Resolution = .{ .text = .{ .code = .cancelled, .text = tool_record.Runner.github_pr_watch.stoppedText("") } };
 
     pub fn stop(self: *Active) void {
         self.stopping = true;

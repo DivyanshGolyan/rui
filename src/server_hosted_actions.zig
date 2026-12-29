@@ -14,7 +14,11 @@ const Image = server_read_image.Active;
 const Timer = server_timer.Active;
 const Watch = server_github_pr_watch.Active;
 
+const management = @import("server_mcp_tools.zig");
+const Kind = std.meta.Tag(Runner);
+
 const Runner = union(enum) {
+    management: *management.Worker,
     read_image: *Image,
     timer: *Timer,
     github_pr_watch: *Watch,
@@ -27,6 +31,7 @@ const Runner = union(enum) {
 
     fn labels(runner: Runner) action_attempt.Labels {
         return switch (runner) {
+            .management => management.labels,
             .read_image => server_read_image.labels,
             .timer => server_timer.labels,
             .github_pr_watch => server_github_pr_watch.labels,
@@ -49,9 +54,13 @@ const Preparing = struct {
     bytes: [@max(@import("read_image_arguments.zig").max_argument_bytes, @import("timer_arguments.zig").max_argument_bytes, @import("github_arguments.zig").max_bytes)]u8 = undefined,
 
     fn launch(prep: *Preparing, runner: Runner, results: tool_result.Results, watch_config: *const server_github_pr_watch.Config) !?Resolution {
-        const input = prep.input.forLaunch(runner.attempt().binding);
+        const input = switch (runner) {
+            .management => |worker| return worker.launch(results.io, prep.ticket),
+            else => prep.input.forLaunch(runner.attempt().binding),
+        };
         const bytes = prep.bytes[0..@intCast(input.arguments.length)];
         switch (runner) {
+            .management => unreachable,
             .timer => |timer| {
                 const parsed = @import("timer_arguments.zig").parse(bytes) orelse return error.CorruptStore;
                 try server_timer.launchTimer(timer, results.io, input, parsed, prep.ticket);
@@ -75,6 +84,7 @@ const Call = struct {
         switch (call.state) {
             .selected => |prep| {
                 allocator.destroy(prep);
+                if (call.runner == .management) call.runner.management.arena.deinit();
                 switch (call.runner) {
                     inline else => |active| allocator.destroy(active),
                 }
@@ -94,10 +104,11 @@ const Call = struct {
 
     fn apply(call: *Call, event: Event) void {
         const next: @FieldType(Call, "state") = switch (event) {
-            .admitted => .{ .arguments = call.state.selected },
+            .admitted => if (call.runner == .management) .{ .launch = call.state.selected } else .{ .arguments = call.state.selected },
             .read => .{ .launch = call.state.arguments },
             .began => |failure| if (failure) |value| .{ .resolving = value } else .running,
             .stopped => .{ .resolving = switch (call.runner) {
+                .management => management.Worker.stopped,
                 .timer => Timer.stopped,
                 .read_image => server_read_image.stopped,
                 .github_pr_watch => Watch.stopped,
@@ -146,6 +157,7 @@ pub const Local = struct {
             if (call.state == .selected) continue;
             const attempt = call.runner.attempt();
             if (!std.meta.eql(attempt.binding, binding)) continue;
+            if (call.runner == .management and attempt.stage == .began) return .retired;
             if (stopped) {
                 call.stop(results);
                 return .settling;
@@ -157,7 +169,21 @@ pub const Local = struct {
         return .absent;
     }
 
+    pub fn manage(local: *Local, parts: action_attempt.Parts, results: tool_result.Results, unit: *store.LaneUnit, manager: ?*@import("mcp_management.zig").Manager, input: *const store.CoreActionInput, arguments: []const u8) !void {
+        const selected: store.ReadyAction = .{ .session = input.binding.session, .action_id = input.binding.action_id, .runner = .core };
+        if (manager == null or arguments.len != input.arguments.reference.length) {
+            const text = if (manager == null) "MCP management is unavailable on this Host." else "MCP arguments exceed the settings document size limit.";
+            _ = try unit.submit(.{ .mcp_refuse = .{ .input = .{ .selected = selected, .code = .spawn_failed, .text = text }, .faults = parts.probes.storeFaults(.action_result) } });
+            return;
+        }
+        return local.admitRunner(.management, parts, results, selected, unit, .{ .manager = manager.?, .list = input.tool == .list_mcp_servers, .arguments = arguments });
+    }
+
     pub fn admit(local: *Local, comptime kind: std.meta.Tag(store.CoreWork), parts: action_attempt.Parts, results: tool_result.Results, selected: store.ReadyAction, unit: *store.LaneUnit, watch_config: *const server_github_pr_watch.Config) !void {
+        return local.admitRunner(@field(Kind, @tagName(kind)), parts, results, selected, unit, watch_config);
+    }
+
+    fn admitRunner(local: *Local, comptime kind: Kind, parts: action_attempt.Parts, results: tool_result.Results, selected: store.ReadyAction, unit: *store.LaneUnit, config: if (kind == .management) management.Input else *const server_github_pr_watch.Config) !void {
         std.debug.assert(local.pending == null);
         const allocator = results.allocator;
         const token = parts.custody.reserve() orelse return;
@@ -174,15 +200,16 @@ pub const Local = struct {
         active.* = switch (kind) {
             .read_image, .github_pr_watch => .{},
             .timer => .{ .attempt = undefined, .sender = undefined, .message = undefined },
-            else => unreachable,
+            .management => try .init(allocator, config),
         };
+        defer if (kind == .management and !started) active.arena.deinit();
         const timeout = switch (kind) {
             .timer => server_timer.timeout_ms,
             .read_image => server_read_image.timeout_ms,
-            .github_pr_watch => watch_config.limits.deadline_ms,
-            else => unreachable,
+            .github_pr_watch => config.limits.deadline_ms,
+            .management => 300_000,
         };
-        started = try unit.submit(.{ .hosted_admit = .{ .selected = selected, .timeout_ms = timeout, .local = &prep.input, .faults = parts.probes.storeFaults(.attempt_admission) } });
+        started = try unit.submit(.{ .hosted_admit = .{ .selected = selected, .timeout_ms = timeout, .local = if (kind == .management) null else &prep.input, .faults = parts.probes.storeFaults(.attempt_admission) } });
         if (!started) return;
         call.* = .{ .runner = @unionInit(Runner, @tagName(kind), active), .state = .{ .selected = prep } };
         local.calls.append(&call.node);
@@ -228,8 +255,9 @@ pub const Local = struct {
     }
 
     fn service(call: *Call, unit: *store.LaneUnit, parts: action_attempt.Parts, results: tool_result.Results, now: std.Io.Clock.Timestamp) !bool {
-        if (call.controls != parts.store.controlGeneration()) return check(call, parts, unit);
+        if (call.runner != .management and call.controls != parts.store.controlGeneration()) return check(call, parts, unit);
         const resolution = switch (call.runner) {
+            .management => |worker| worker.ready() orelse return false,
             .read_image => |image| server_read_image.step(image, results) orelse return true,
             .timer => |timer| switch (timer.due(now.raw.nanoseconds)) {
                 .waiting => return false,
@@ -257,10 +285,12 @@ pub const Local = struct {
                     return err;
                 };
                 attempt.* = attached orelse return local.remove(call, results);
-                prep.reader.open(parts.store.locate(unit.lane, prep.input.arguments));
                 call.apply(.admitted);
-                const length = prep.input.arguments.reference.length;
-                if (length == 0 or length > prep.bytes.len) return error.CorruptStore;
+                if (call.state == .arguments) {
+                    prep.reader.open(parts.store.locate(unit.lane, prep.input.arguments));
+                    const length = prep.input.arguments.reference.length;
+                    if (length == 0 or length > prep.bytes.len) return error.CorruptStore;
+                } else attempt.background_after_ms = null;
                 const session = attempt.binding.session;
                 prep.ticket = try parts.store.durableTicketFor(&session, false);
             },
@@ -296,7 +326,7 @@ pub const Local = struct {
                         call.apply(.{ .resolved = resolution });
                     },
                     .github_pr_watch => |watch| watch.published(results.io, receipt),
-                    .read_image => unreachable,
+                    .management, .read_image => unreachable,
                 }
             },
             .action => |answer| {
