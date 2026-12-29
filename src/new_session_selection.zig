@@ -186,7 +186,7 @@ test "a Host must serve a named or resolved connection, but a remembered chat ca
         const remembered = try snapshot.choose("store-a", .resolved, .init(readiness, &.{}));
         try std.testing.expectEqual(name == null, snapshot.serves(remembered, &.{}));
         try std.testing.expect(snapshot.serves(remembered, &served));
-        const fresh = try snapshot.choose(null, .resolved, .init(readiness, &.{}));
+        const fresh = try snapshot.choose(null, .resolved, .init(readiness, &served));
         try std.testing.expect(!snapshot.serves(fresh, &.{}));
         try std.testing.expect(snapshot.serves(fresh, &served));
     }

@@ -90,22 +90,16 @@ pub const Facts = struct {
     }
 
     fn automatic(self: *const Facts, unprompted: bool) ?connection.Name {
+        const served = if (self.served) |host| @import("connection_limits.zig").servedNames(host.slice()) else null;
+        const candidates = if (served) |*names| names.slice() else self.local.names();
+        if (served != null and candidates.len == 1) return candidates[0];
         var only: ?connection.Name = null;
-        for (self.local.names()) |name| {
+        for (candidates) |name| {
             if (!self.lookup(name).?.usable()) continue;
             if (only != null) return null;
             only = name;
         }
-        if (self.served) |host| {
-            for (host.slice()) |*entry| {
-                if (self.local.map.get(entry.name) != null or !self.lookup(entry.name).?.usable()) continue;
-                if (only != null) return null;
-                only = entry.name;
-            }
-            if (only == null and host.len == 1) return host.items[0].name;
-            if (host.len != 0) return only;
-        }
-        if (only != null or !unprompted) return only;
+        if (only != null or served != null or !unprompted) return only;
         return connection.Name.parse(product.provider).?;
     }
 };
