@@ -1280,7 +1280,7 @@ fn classifyHostTransportFailure(err: anyerror, lock: client.HostLockState) anyer
 
 fn preferenceFailure(err: anyerror) anyerror {
     return switch (err) {
-        error.AccessDenied, error.PermissionDenied, error.FileNotFound, error.NotDir, error.ReadOnlyFileSystem, error.SymLinkLoop, error.PreferenceStoreChanged => error.PreferencesUnavailable,
+        error.AccessDenied, error.PermissionDenied, error.FileNotFound, error.NotDir, error.ReadOnlyFileSystem, error.SymLinkLoop => error.PreferencesUnavailable,
         else => err,
     };
 }
@@ -6486,6 +6486,7 @@ test "CLI boundary classifies local failures with repair lines and exits" {
         .{ .err = error.UnsupportedPreferencesVersion, .code = .preferences_invalid, .exit = 6, .phrase = "repair or remove that file" },
         .{ .err = error.PreferencesUnavailable, .code = .preferences_unavailable, .exit = 6, .phrase = "preferences file (0600)" },
         .{ .err = error.InsecurePreferenceDirectory, .code = .preferences_unavailable, .exit = 6, .phrase = "HOME/.config/rui (0700)" },
+        .{ .err = error.PreferenceStoreChanged, .code = .preference_store_changed, .exit = 6, .phrase = "rui defaults inspect to confirm the Store" },
         .{ .err = error.InvalidPreferenceStore, .code = .preference_store_invalid, .exit = 2, .phrase = "rui defaults configure --store PATH" },
         .{ .err = error.UnsupportedPreferenceProvider, .code = .preference_provider_invalid, .exit = 2, .phrase = "--connection chatgpt or --connection openai." },
         .{ .err = error.InvalidPreferenceModel, .code = .preference_model_invalid, .exit = 2, .phrase = "1-256 printable non-space ASCII bytes" },

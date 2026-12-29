@@ -211,7 +211,7 @@ pub const SetupReport = struct {
 
 pub fn failure(err: anyerror) Failure {
     return switch (err) {
-        error.PreferenceStoreChanged => .{ .reason = "the default Store changed during setup; retry the edit" },
+        error.PreferenceStoreChanged => .{ .reason = "the default Store changed during setup" },
         error.PreferenceDirectorySyncFailed => .{ .saved = true, .reason = "durability unconfirmed; inspect HOME/.config/rui/preferences before another update" },
         error.UnsupportedPreferenceProvider => .{ .reason = "the provider must be " ++ provider_names },
         error.PreferenceProviderRequired => .{ .reason = "a model needs a provider: " ++ provider_names },
@@ -507,6 +507,7 @@ test "an edit is refused before any write when it names a malformed connection, 
 
 test "a setup failure names its reason, or says whether the save or the read failed" {
     const cases = [_]struct { err: anyerror, changed: bool, code: []const u8 = "preferences_unavailable", line: []const u8 }{
+        .{ .err = error.PreferenceStoreChanged, .changed = true, .code = "preference_store_changed", .line = "rui: setup: the default Store changed during setup; no preferences saved.\n" },
         .{ .err = error.PreferenceDirectorySyncFailed, .changed = true, .line = "rui: setup: durability unconfirmed; inspect HOME/.config/rui/preferences before another update; no Session changed.\n" },
         .{ .err = error.InvalidPreferenceModel, .changed = true, .line = "rui: setup: a model ID is 1–256 printable non-space ASCII bytes; no preferences saved.\n" },
         .{ .err = error.UnsupportedPreferenceModel, .changed = false, .line = "rui: setup: a model ID is 1–256 printable non-space ASCII bytes; no preferences saved.\n" },
