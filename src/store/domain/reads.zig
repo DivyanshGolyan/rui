@@ -1320,7 +1320,7 @@ pub const ActivityQuery = struct {
                 const round = s.items.round;
                 const more = try s.items.advance(r, &t.scan);
                 if (round == 2) {
-                    t.details = try t.queueDetails(r);
+                    t.details = try s.items.queueDetails(r, page.items[0..page.count]);
                     if (t.details != null) return .{ .round = .items };
                 }
                 if (more) return .{ .round = .items };
@@ -1461,31 +1461,6 @@ pub const ActivityQuery = struct {
         return .{ .round = .items };
     }
 
-    fn queueDetails(t: *ActivityQuery, r: *Round) !?*Details {
-        const session = t.request.session.slice();
-        if (!session_id.valid(session)) return null;
-        var models: ending_details.Args.Buffer = .{};
-        var actions: action_details.Args.Buffer = .{};
-        const id = session[0..session_id.bytes].*;
-        for (t.scratch.items.reads, 0..) |*read, slot| switch (read.kind) {
-            6 => {
-                const ending = &read.item.value.turn_ended;
-                if (ending.ending.sign() == .failed and std.mem.eql(u8, ending.session.slice(), session))
-                    models.add(.{ .slot = slot, .session = id, .operation_id = ending.operation });
-            },
-            5 => if (read.state.content.read.content.owner) |owner| {
-                if (owner == .action) actions.add(.{ .slot = slot, .session = id, .action_id = owner.action });
-            },
-            else => {},
-        };
-        if (models.count == 0 and actions.count == 0) return null;
-        const details = try std.heap.page_allocator.create(Details);
-        details.* = .{ .models = models, .actions = actions, .endings = .{ .items = t.page.items[0..t.page.count] } };
-        if (models.count != 0) r.readEach(ending_details, details.models.args(), models.count, &details.endings);
-        if (actions.count != 0) r.readEach(action_details, details.actions.args(), actions.count, &details.results);
-        return details;
-    }
-
     fn preview(t: *ActivityQuery, r: *Round) !Next {
         const output = t.previews orelse return .{ .done = {} };
         while (t.next_preview < t.page.count) {
@@ -1514,7 +1489,9 @@ pub const ActivityQuery = struct {
 
 pub const activity_search_budget = 8 * 1024 * 1024;
 
-pub const activity_failures = .{ .{ page_session, error.SessionReadFailed }, .{ activity_sequence_guard, error.StatementFailed } } ++ read_failures;
+const session_birth = @import("command.zig").session_birth;
+
+pub const activity_failures = .{ .{ session_birth, error.SessionReadFailed }, .{ page_session, error.SessionReadFailed }, .{ activity_sequence_guard, error.StatementFailed } } ++ read_failures;
 
 pub const ActivitySearchState = struct {
     pub const Outlines = struct {
@@ -1551,58 +1528,92 @@ pub const ActivitySearchState = struct {
 
 pub const ActivityRead = struct {
     pub const Step = enum { rows, raw, done };
+    pub const EntryView = union(enum) { full: *ActivityPreview, diagnostic };
     pub const Input = union(enum) {
         search: *ActivitySearchState,
+        entry: struct { request: *const activity_read.ReadActivityContent, view: EntryView, birth: session_birth.Result = null },
         body: struct { request: *const activity_read.ReadActivityContent, result: ActivityBody = undefined },
     };
     input: Input,
     scan: ReasoningScan.Storage = .{},
     items: Items = undefined,
     item: activity_facts.Item = undefined,
+    details: ?*Details = null,
     guard: activity_sequence_guard.Result = null,
     phase: enum { start, session, cursor, fetch, rows, item, fields, parts, window, complete, preview, missing } = .start,
     end: u64 = std.math.maxInt(i64),
 
+    pub fn validate(t: *const ActivityRead) !void {
+        switch (t.input) {
+            .search => |search| try search.request.validate(),
+            inline .entry, .body => |input| {
+                const request = input.request;
+                if (request.position == 0 or request.position > std.math.maxInt(i64) or request.ordinal > std.math.maxInt(i64)) return error.ContentNotFound;
+            },
+        }
+    }
+
     pub fn deinit(t: *ActivityRead) void {
         t.scan.deinit();
+        if (t.details) |details| std.heap.page_allocator.destroy(details);
     }
 
     pub fn restart(t: *ActivityRead) void {
         t.deinit();
         switch (t.input) {
             .search => |s| s.* = .{ .request = s.request, .out = s.out, .outlines = s.outlines },
-            .body => {},
+            .body, .entry => {},
         }
         t.* = .{ .input = t.input };
     }
 
     pub fn step(t: *ActivityRead, scratch: *ActivityItemReads, r: anytype) !Step {
         const session = switch (t.input) {
-            .search => |search| search.request.session.slice(),
-            .body => |body| body.request.session.slice(),
+            inline else => |input| input.request.session.slice(),
         };
         if (t.phase == .start) {
             t.phase = .session;
-            if (t.input == .search) {
-                const s = t.input.search;
-                s.out.count = 0;
-                s.out.next = null;
-                s.session.workspace = &s.workspace;
-                r.readInto(page_session, .{ .session = session }, &s.session, &s.found);
+            switch (t.input) {
+                .search => |s| {
+                    s.out.count = 0;
+                    s.out.next = null;
+                    s.session.workspace = &s.workspace;
+                    r.readInto(page_session, .{ .session = session }, &s.session, &s.found);
+                },
+                .entry => |*entry| r.read(session_birth, .{ .session = session }, &entry.birth),
+                .body => {},
             }
             r.read(activity_sequence_guard, .{ .session = session }, &t.guard);
             return .rows;
         }
-        if (t.input == .body) {
-            const request = t.input.body.request;
-            if (t.phase == .session) {
-                if (t.guard != null) return error.CorruptStore;
-                try t.startItem(scratch, session, .{ .position = request.position, .ordinal = request.ordinal, .field = request.field });
-                t.phase = .item;
+        if (t.input != .search) {
+            switch (t.phase) {
+                .session => {
+                    if (t.input == .entry and t.input.entry.birth == null) return error.SessionNotFound;
+                    if (t.guard != null) return error.CorruptStore;
+                    const address = if (t.input == .entry) t.input.entry.request else t.input.body.request;
+                    try t.startItem(scratch, session, .{ .position = address.position, .ordinal = address.ordinal, .field = address.field });
+                    t.phase = .item;
+                },
+                .item => {},
+                .preview => {
+                    try t.input.entry.view.full.verify();
+                    return .done;
+                },
+                .complete => {
+                    attachActionDetails((&t.item)[0..1], t.details.?.results.slice());
+                    return .done;
+                },
+                else => unreachable,
             }
             if (try t.items.advance(r, &t.scan)) return .rows;
-            t.input.body.result = try projectedBody(request, &t.item, t.items.reads[0].projected());
-            return .done;
+            const next = try t.projectExact(r);
+            switch (next) {
+                .raw => t.phase = .preview,
+                .rows => t.phase = .complete,
+                .done => {},
+            }
+            return next;
         }
         const s = t.input.search;
         const request = s.request;
@@ -1700,6 +1711,21 @@ pub const ActivityRead = struct {
             r.read(missing_assistant_entry, .{ .session = session, .lower = 1, .upper = lower - 1 }, &s.older_missing);
         }
         return .rows;
+    }
+
+    fn projectExact(t: *ActivityRead, r: anytype) !Step {
+        switch (t.input) {
+            .body => |*body| body.result = try projectedBody(body.request, &t.item, t.items.reads[0].projected()),
+            .entry => |entry| switch (entry.view) {
+                .full => |preview| if (try preview.queue(&t.items.reads[0], r)) return .raw,
+                .diagnostic => {
+                    t.details = try t.items.queueDetails(r, (&t.item)[0..1]);
+                    if (t.details != null) return .rows;
+                },
+            },
+            .search => unreachable,
+        }
+        return .done;
     }
 
     fn project(t: *ActivityRead, request: *const activity_read.ActivitySearch) enum { fields, parts, budget } {
@@ -3089,6 +3115,31 @@ const Items = struct {
             read.* = .{ .position = place.position, .ordinal = place.ordinal, .field = place.field, .item = item };
             if (place.reasoning) |fact| try read.take(.{ .reasoning = fact });
         }
+    }
+
+    fn queueDetails(self: *const Items, r: anytype, items: []activity_facts.Item) !?*Details {
+        const session = self.session;
+        if (!session_id.valid(session)) return null;
+        var models: ending_details.Args.Buffer = .{};
+        var actions: action_details.Args.Buffer = .{};
+        const id = session[0..session_id.bytes].*;
+        for (self.reads, 0..) |*read, slot| switch (read.kind) {
+            6 => {
+                const ending = &read.item.value.turn_ended;
+                if (ending.ending.sign() == .failed and std.mem.eql(u8, ending.session.slice(), session))
+                    models.add(.{ .slot = slot, .session = id, .operation_id = ending.operation });
+            },
+            5 => if (read.state.content.read.content.owner) |owner| {
+                if (owner == .action) actions.add(.{ .slot = slot, .session = id, .action_id = owner.action });
+            },
+            else => {},
+        };
+        if (models.count == 0 and actions.count == 0) return null;
+        const details = try std.heap.page_allocator.create(Details);
+        details.* = .{ .models = models, .actions = actions, .endings = .{ .items = items } };
+        if (models.count != 0) r.readEach(ending_details, details.models.args(), models.count, &details.endings);
+        if (actions.count != 0) r.readEach(action_details, details.actions.args(), actions.count, &details.results);
+        return details;
     }
 
     fn queuePublished(self: *Items, a: anytype, at: []const ItemAt, keys: *published_results.Args.Buffer) !void {

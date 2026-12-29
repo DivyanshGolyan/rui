@@ -1690,24 +1690,25 @@ pub const Store = struct {
     }
 
     pub fn searchActivity(self: *Store, request: *const activity_read.ActivitySearch, out: *activity_facts.Search) !void {
-        try request.validate();
         const mapped = try @import("../os/pages.zig").Mapped(reads_domain.ActivitySearchState).map();
         defer mapped.unmap();
         mapped.value.* = .{ .request = request, .out = out };
         var read: reads_domain.ActivityRead = .{ .input = .{ .search = mapped.value } };
-        defer read.deinit();
-        var job: LaneRead = .{ .query = .{ .activity = &read } };
         defer self.bindToRef(request.session.slice()).noteContentRead(mapped.value.read_bytes);
-        try self.readPublic(&job, request.session.slice(), .snapshot);
+        try self.readActivity(&read);
     }
 
     pub fn openActivityBody(self: *Store, request: *const activity_read.ReadActivityContent) !reads_domain.ActivityBody {
-        if (request.position == 0 or request.position > std.math.maxInt(i64) or request.ordinal > std.math.maxInt(i64)) return error.ContentNotFound;
         var read: reads_domain.ActivityRead = .{ .input = .{ .body = .{ .request = request } } };
-        defer read.deinit();
-        var job: LaneRead = .{ .query = .{ .activity = &read } };
-        try self.readPublic(&job, request.session.slice(), .snapshot);
+        try self.readActivity(&read);
         return read.input.body.result;
+    }
+
+    pub fn readActivity(self: *Store, read: *reads_domain.ActivityRead) !void {
+        defer read.deinit();
+        try read.validate();
+        var job: LaneRead = .{ .query = .{ .activity = read } };
+        try self.readSnapshot(&job);
     }
 
     pub fn openActivityContent(self: *Store, request: *const activity_read.ReadActivityContent) !ContentLocation {
