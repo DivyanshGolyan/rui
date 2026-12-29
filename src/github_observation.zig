@@ -95,6 +95,21 @@ pub fn pullBase(root: Value) Invalid!Base {
     };
 }
 
+test "pullBase requires a positive base repository ID" {
+    const prefix =
+        \\{"base":{"ref":"main","sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","repo":
+    ;
+    const valid = try std.json.parseFromSlice(Value, std.testing.allocator, prefix ++ "{\"id\":1}}}", .{});
+    defer valid.deinit();
+    _ = try pullBase(valid.value);
+
+    inline for (.{ "{}", "{\"id\":null}", "{\"id\":0}", "{\"id\":-1}" }) |repo| {
+        const doc = try std.json.parseFromSlice(Value, std.testing.allocator, prefix ++ repo ++ "}}", .{});
+        defer doc.deinit();
+        try std.testing.expectError(error.InvalidResponse, pullBase(doc.value));
+    }
+}
+
 test "PRW-206 GraphQL queue membership requires a matching complete observation" {
     const base: Base = .{ .ref = identity("base-ref", "main"), .sha = @splat(0xbb) };
     const prefix = "{\"data\":{\"repository\":{\"pullRequest\":{\"headRefOid\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"baseRefOid\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"baseRefName\":\"main\"";
