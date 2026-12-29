@@ -8230,6 +8230,62 @@ test "New chat facts select the second served connection in launch and Settings"
     try std.testing.expect(overview.state.nextStart().?.needsModel());
 }
 
+fn readChatRoutes(overview: *Self, codex: provider_route.Route, openai: provider_route.Route) !void {
+    const routes = protocol.connectionsOfRoutes(.{ .codex = codex, .openai = openai, .chatgpt = .unserved });
+    var read = fake_operations.host(overview);
+    read.observation.ready.facts.served = @import("connection_limits.zig").servedNames(routes.slice());
+    read.connections = .{ .facts = routes, .now = test_now_s };
+    _ = try overview.takeHostRead(read, null);
+}
+
+test "New chat facts reconsider the only usable connection when the Host adds or replaces a route" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.setPermissions(std.testing.io, .fromMode(0o700));
+    var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const home = path[0..try tmp.dir.realPath(std.testing.io, &path)];
+    for ([_]bool{ false, true }) |replace| {
+        var cancellation: client.Cancellation = .{};
+        const rig = try Rig.open(.{ .store = home, .workspace = "/work", .home = home, .directory = home }, fake_operations, &cancellation);
+        defer rig.close();
+        const overview = rig.overview;
+        try readChatRoutes(overview, .chatgpt_device, .unserved);
+        try std.testing.expectEqualStrings("codex", overview.state.nextStart().?.provider.slice());
+        try readChatRoutes(overview, if (replace) .unserved else .chatgpt_device, .endpoint);
+        if (replace) {
+            const next = overview.state.nextStart() orelse return error.TestExpectedBinding;
+            try std.testing.expectEqualStrings("openai", next.provider.slice());
+            try std.testing.expect(next.needsModel());
+        } else try std.testing.expect(overview.state.nextStart() == null);
+    }
+}
+
+test "New chat facts keep a remembered recommendation only for its Store" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.setPermissions(std.testing.io, .fromMode(0o700));
+    var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const home = path[0..try tmp.dir.realPath(std.testing.io, &path)];
+    const model = @import("product_defaults.zig").recommended_model;
+    try std.testing.expect(try preferences.rememberChat(home, 0, .{
+        .store = try .from(home),
+        .connection = view.pn(.codex),
+        .model = try .from(model),
+        .effort = .high,
+    }, .keep));
+    for ([_]bool{ true, false }) |same| {
+        const store = if (same) home else "/other-store";
+        var cancellation: client.Cancellation = .{};
+        const rig = try Rig.open(.{ .store = store, .workspace = "/work", .home = home, .directory = home, .provider = "codex", .model = model }, fake_operations, &cancellation);
+        defer rig.close();
+        const overview = rig.overview;
+        try readChatRoutes(overview, .endpoint, .unserved);
+        const next = overview.state.nextStart() orelse return error.TestExpectedBinding;
+        try std.testing.expectEqualStrings("codex", next.provider.slice());
+        try std.testing.expectEqualStrings(if (same) model else "", next.model.slice());
+    }
+}
+
 test "New chat facts redraw open Settings when a delayed Host identifies an endpoint" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();

@@ -159,6 +159,23 @@ test "CM-62 model identifier admission: a bounded printable identifier is admitt
         try std.testing.expectError(error.UnsupportedSelectionModel, resolve(.{ .facts = .init(readiness, null), .provider = "codex", .model = invalid }));
 }
 
+test "Automatic connection selection counts only Host routes while explicit and offline selection retain local credentials" {
+    var local: Readinesses = .initFill(.missing);
+    local.set(provider_route.nameOf(.codex), .configured);
+    const host = protocol.connectionsOfRoutes(.{ .codex = .unserved, .chatgpt = .unserved, .openai = .endpoint });
+    for ([_]bool{ false, true }) |unprompted| {
+        const offline = try resolve(.{ .facts = .init(local, null), .unprompted = unprompted });
+        try std.testing.expectEqualStrings("codex", offline.selected.provider.slice());
+        const named = try resolve(.{ .facts = .init(local, &host), .provider = "codex", .unprompted = unprompted });
+        try std.testing.expectEqual(Readiness.configured, named.selected.local.readiness);
+        const online = try resolve(.{ .facts = .init(local, &host), .unprompted = unprompted });
+        try std.testing.expect(online == .selected);
+        try std.testing.expectEqualStrings("openai", online.selected.provider.slice());
+        try std.testing.expectEqual(null, online.selected.model);
+        try std.testing.expectEqual(Selection.chooser, try resolve(.{ .facts = .init(local, &.{}), .unprompted = unprompted }));
+    }
+}
+
 test "CM-57 connection selection resolves explicit names and a sole usable connection across counts and readiness" {
     const built_ins = provider_route.built_in_names.len;
     var name_text: [connection.max_served][16]u8 = undefined;
