@@ -8334,6 +8334,36 @@ test "SUI-135 Configure ledger capacity is released only by the matching observe
     try std.testing.expectEqual(IntentAdmission.admitted, next.intent_admission);
 }
 
+test "a conflicting Configure cannot reuse the earlier edit's receipt to change the default effort" {
+    const ref = "k7m2qx".*;
+    const original: configure_outcome.Original = .{ .key = "01234567-89ab-4cde-8012-0123456789ab".*, .store = try .from("/store-a") };
+    const provider = connection.Name.parse("codex").?;
+    var state = try opened(&.{session(&ref, .{ .idle = ago(0) }, .{})});
+    defer testRelease(&state);
+    const receipt: configure_outcome.Resolved = .{ .original = original, .accepted = true, .choice = .{ .connection = provider, .model = try .from("gpt-5.5"), .effort = .high } };
+    const edits = [_]struct { text: []const u8, effort: ReasoningEffort, outcome: configure_outcome.Outcome, recover: bool }{
+        .{ .text = "/effort high", .effort = .high, .outcome = configure_outcome.failed(original, true), .recover = true },
+        .{ .text = "/effort low", .effort = .low, .outcome = configure_outcome.of(original, .{ .result = .conflict, .replayed = false }), .recover = false },
+    };
+    for (edits, 7..) |edit, revision| {
+        const intent: configure_outcome.Intent = .{ .text = edit.text, .remember = .{ .connection = provider, .revision = revision } };
+        const reserved = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .reserve = intent } } } });
+        try std.testing.expectEqual(IntentAdmission.admitted, reserved.intent_admission);
+        const completion: configure_outcome.Completion = .{ .outcome = edit.outcome, .default_effort = .{ .set = edit.effort } };
+        const completed = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .completed = completion } } } });
+        try std.testing.expect(completed.remember_chat == null);
+        const pending = latestUnknownConfigure(&state, ref);
+        const observed = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .observed = receipt } } } });
+        if (edit.recover) {
+            const confirmed = observed.remember_chat orelse return error.MissingConfirmedChoice;
+            try std.testing.expectEqualDeep(receipt.choice.?, confirmed.accepted.choice);
+            try std.testing.expectEqual(ReasoningEffort.high, confirmed.default_effort.set);
+        } else try std.testing.expect(observed.remember_chat == null);
+        try std.testing.expectEqual(edit.recover, pending != null);
+        try std.testing.expect(latestUnknownConfigure(&state, ref) == null);
+    }
+}
+
 test "SUI-135 identical Configure keys in different Stores retire independently" {
     const ref = "k7m2qx".*;
     const key: [36]u8 = "01234567-89ab-4cde-8012-0123456789ab".*;

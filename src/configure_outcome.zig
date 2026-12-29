@@ -236,7 +236,7 @@ test "a configure reply settles its outcome" {
         .{ .answer = configured.accepted(choice), .outcome = .accepted_choice },
         .{ .answer = configured.accepted(null), .outcome = .accepted_plain },
         .{ .answer = configured.answer(.{ .rejected = try .from("model_unavailable") }), .outcome = .rejected },
-        .{ .answer = configured.answer(.conflict), .outcome = .unconfirmed },
+        .{ .answer = configured.answer(.conflict), .outcome = .rejected },
         .{ .answer = error.CanonicalStoreFailure, .outcome = .unconfirmed },
         .{ .answer = error.HostInvocationFailed, .outcome = .unconfirmed },
         .{ .answer = error.InvalidResponse, .outcome = .unconfirmed },
