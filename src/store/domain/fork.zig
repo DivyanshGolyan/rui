@@ -377,6 +377,8 @@ const Window = struct {
     window_start: u64,
     window_end: u64,
     calls_end: u64,
+    calls_from: u64,
+    calls_to: u64,
     cut: u64,
     running: bool,
     closing: u64,
@@ -400,8 +402,16 @@ const window_entries = "e.session_ref=batch.source AND " ++ inWindow("e.session_
 const window_calls = "o.session_ref=batch.source AND " ++ inWindow("o.admission_position", "calls_end");
 
 const nearby_turns = "SELECT c.turn_id FROM model_call c WHERE c.session_ref=batch.source AND " ++
-    "c.admission_position>=coalesce((SELECT max(p.admission_position) FROM model_call p WHERE p.session_ref=batch.source AND p.admission_position<batch.window_start),0) AND " ++
-    "c.admission_position<=coalesce((SELECT min(n.admission_position) FROM model_call n WHERE n.session_ref=batch.source AND n.admission_position>=batch.window_end),9223372036854775807)";
+    "c.admission_position>=batch.calls_from AND c.admission_position<=batch.calls_to";
+
+// Read before the window: MySQL reruns a subquery that names a batch column for every row it filters.
+const call_bounds = rsql.Read(.{
+    .sql = "SELECT coalesce((SELECT max(p.admission_position) FROM model_call p WHERE p.session_ref=?1 AND p.admission_position<?2),0) AS calls_from," ++
+        "coalesce((SELECT min(n.admission_position) FROM model_call n WHERE n.session_ref=?1 AND n.admission_position>=?3),9223372036854775807) AS calls_to",
+    .Args = struct { source: []const u8, start: u64, end: u64 },
+    .Row = struct { calls_from: u64, calls_to: u64 },
+    .cardinality = .one,
+});
 
 const window_turns = "st.turn_id IN (" ++ nearby_turns ++ ") AND " ++
     "(st.turn_id IN (SELECT e.turn_id FROM conversation_entry e WHERE " ++ window_entries ++ ") OR " ++
@@ -418,8 +428,10 @@ const held_command = " LEFT JOIN command held ON held.command_key=" ++ forkedKey
 const turns_from = "turn st LEFT JOIN turn held ON held.session_ref=batch.session AND held.outcome_position=" ++ forkedOutcomePosition("st") ++
     " WHERE " ++ window_turns ++ " AND held.turn_id IS NULL";
 
-const interrupts_from = "command c" ++ held_command ++
-    " WHERE c.command_key IN (SELECT o.interrupted_by_command_key FROM model_call o WHERE " ++ window_calls ++ ") AND held.command_seq IS NULL";
+// Driven from the window's calls: MySQL otherwise scans every command and each against the Session's calls.
+const interrupting = "model_call o CROSS JOIN command c ON c.command_key=o.interrupted_by_command_key";
+const interrupts_where = " WHERE " ++ window_calls ++ " AND held.command_seq IS NULL";
+const interrupts_from = interrupting ++ held_command ++ interrupts_where;
 
 const calls_joins = forkedTurn("ft", "o.turn_id") ++ " LEFT JOIN command ik ON ik.command_key=o.interrupted_by_command_key";
 const calls_where = " WHERE " ++ window_calls;
@@ -562,8 +574,7 @@ const copy_interrupts = copy(copying("command", "c", commandValues(
     "NULL",
     "(SELECT batch.operation_base+count(*) FROM model_call o WHERE " ++ window_calls ++ " AND o.operation_id<c.operation_id)",
     "NULL",
-), "CROSS JOIN command c" ++ forkedTurn("ft", "c.turn_id") ++ held_command ++
-    " WHERE c.command_key IN (SELECT o.interrupted_by_command_key FROM model_call o WHERE " ++ window_calls ++ ") AND held.command_seq IS NULL"));
+), "CROSS JOIN " ++ interrupting ++ forkedTurn("ft", "c.turn_id") ++ held_command ++ interrupts_where));
 
 const copy_calls = copy(copying("model_call", "o", .{
     .operation_id = newId("operation_base", "o.operation_id"),
@@ -701,8 +712,8 @@ const advance = rsql.Write(.{
 pub const Page = struct {
     pub const path: transition.Path = .edge;
     pub const pass: transition.Pass = .wide;
-    pub const rounds = transition.rounds(.{ .facts = .{.always}, .counts = .{.always}, .receipts = .{.paged}, .fault = .{.branch} });
-    pub const round_budget = 3;
+    pub const rounds = transition.rounds(.{ .facts = .{.always}, .bounds = .{.always}, .counts = .{.always}, .receipts = .{.paged}, .fault = .{.branch} });
+    pub const round_budget = 4;
     pub const commit: transition.Commit = .transaction;
     pub fn owner(t: *const Page) transition.Owner {
         return transition.ownerOf(t.input.fork);
@@ -723,6 +734,7 @@ pub const Page = struct {
 
     input: Input,
     found: fork_facts.Result = null,
+    bounds: call_bounds.Result = undefined,
     counts: Counts = undefined,
     row: Window = undefined,
     receipt_after: u64 = 0,
@@ -748,6 +760,8 @@ pub const Page = struct {
                     .window_start = from,
                     .window_end = to,
                     .calls_end = to + @intFromBool(origin.running and to == origin.cut),
+                    .calls_from = 0,
+                    .calls_to = 0,
                     .cut = origin.cut,
                     .running = origin.running,
                     .closing = origin.cut + @intFromBool(origin.running),
@@ -764,6 +778,12 @@ pub const Page = struct {
                     .action_base = 0,
                     .lost_content_id = 0,
                 };
+                r.read(call_bounds, .{ .source = t.input.scratch.origin.source.slice(), .start = from, .end = to }, &t.bounds);
+                return .{ .round = .bounds };
+            },
+            .bounds => {
+                t.row.calls_from = t.bounds.calls_from;
+                t.row.calls_to = t.bounds.calls_to;
                 r.read(count_window, t.bind(), &t.counts);
                 return .{ .round = .counts };
             },
