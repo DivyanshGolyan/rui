@@ -121,7 +121,6 @@ pub const Snapshot = struct {
 };
 
 pub fn afterDefaultsSaved(intent: Intent, defaults: preferences.Values, fallback: ?[]const u8, served: ?*const protocol.Connections) ?Binding {
-    if (!intent.needsPreferences()) return null;
     var snapshot: Snapshot = .{ .intent = intent, .defaults = defaults };
     snapshot.intent.provider = intent.provider orelse if (defaults.provider.len != 0) defaults.provider.slice() else fallback;
     var usable: provider_selection.Readinesses = if (served == null) .initFill(.configured) else .{};
@@ -397,7 +396,7 @@ test "saved defaults leave a new chat on the intent's names, then the saved ones
     try saved.model.set("saved-model");
     const Case = struct { intent: Intent, defaults: preferences.Values, fallback: ?[]const u8, served: ?*const protocol.Connections, provider: ?[]const u8, model: []const u8 = "" };
     const cases = [_]Case{
-        .{ .intent = .{ .store = "/s", .provider = "codex", .model = "m" }, .defaults = saved, .fallback = null, .served = null, .provider = null },
+        .{ .intent = .{ .store = "/s", .provider = "codex", .model = "m" }, .defaults = saved, .fallback = null, .served = null, .provider = "codex", .model = "m" },
         .{ .intent = .{}, .defaults = saved, .fallback = "codex", .served = null, .provider = "openai", .model = "saved-model" },
         .{ .intent = .{}, .defaults = saved, .fallback = "codex", .served = &openai, .provider = "openai", .model = "saved-model" },
         .{ .intent = .{}, .defaults = saved, .fallback = null, .served = &codex, .provider = null },
