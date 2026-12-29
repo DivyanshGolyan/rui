@@ -34,7 +34,7 @@ import trusted_main
 from conflict_alert import gh, github, pages
 from land_reviewed import missing_parents
 from merge_review import NEXT_STEP, READ_ERRORS, UnreadThreads, full_id, pull_context, record, reviewer_refusal
-from pr_overlap import branch_changes, origin_repo, overlaps, report
+from pr_overlap import branch_changes, origin_repo, overlaps, pr_files, report
 from pr_shape import CLOSING, ready_refusal as shape_ready_refusal, screens_required, visible_lines
 from review_evidence import REASONS, WITHOUT_PART, Verdict, interim_marker
 from review_findings import repeated_findings
@@ -124,14 +124,11 @@ def ready_draft(repo, pr, run=None, *, checkout=None):
                 raise
 
 
-def pr_changes(repo, number):
-    return {row["filename"] for row in pages(github, f"repos/{repo}/pulls/{number}/files?")}, []
-
-
-def land_clean(repo, pr, run=None, refuse=None):
+def land_clean(api, repo, pr, run=None):
     number, base = pr["number"], pr["base"]["ref"]
     if pr["draft"]:
-        if reason := (refuse or (lambda pr, repo: body_refusal(pr, repo, lambda _: pr_changes(repo, number))))(pr, repo):
+        _, paths = pr_files(api, repo, number)
+        if reason := body_refusal(pr, repo, paths):
             return f"{reason} Fix the body, then run `open_pr.py ready`."
         if reason := ready_draft(repo, pr, run):
             return reason
@@ -225,7 +222,7 @@ def post_review(api, repo, pr, args, land=land_clean):
             posted += f"\n{limit_guidance(count)}{kept_naming(api, repo, pr['number'])}"
         return 0, posted
     try:
-        return 0, f"{posted} {land(repo, pr)}"
+        return 0, f"{posted} {land(api, repo, pr)}"
     except READ_ERRORS as error:
         detail = getattr(error, "stderr", None) or str(error)
         return 1, f"{posted} Could not mark it ready: {detail.strip()}"
@@ -278,9 +275,10 @@ def red_claim(api, repo, branch, title, body, now):
     return red_claim_refusal(targets, pages(api, f"repos/{repo}/pulls?state=open"), red, repo, branch, now)
 
 
-def body_refusal(pr, repo, changes=None):
+def body_refusal(pr, repo, paths=None):
     base = f"origin/{pr['base']['ref']}"
-    paths, _ = (changes or branch_changes)(base)
+    if paths is None:
+        paths, _ = branch_changes(base)
     reason = shape_ready_refusal(paths, pr["body"] or "", base=base, repo=repo, number=pr["number"])
     return f"PR #{pr['number']} would fail admission on its body: {reason}" if reason else None
 
