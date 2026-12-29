@@ -1930,7 +1930,7 @@ test "Host serve pause wins when a managed restart rereads an assignment file" {
     try std.testing.expect(!settings.execution.paused.value);
     const running = try @import("serve_grammar.zig").runningSources(arena.allocator(), &argv);
     try std.testing.expect(running.restartable);
-    const request = try restartSources(arena.allocator(), .{ .dir = try running.store(), .settings_file = running.settings_file, .assignments = running.assignments });
+    const request: Spawn = .{ .dir = try running.store(), .settings_file = running.settings_file, .assignments = running.assignments };
     const edits = [_]struct { json: []const u8, delay: u64 }{
         .{ .json = "{\"paused\":true,\"backgroundAfterMs\":42}", .delay = 42 },
         .{ .json = "{\"paused\":false,\"backgroundAfterMs\":43}", .delay = 43 },
