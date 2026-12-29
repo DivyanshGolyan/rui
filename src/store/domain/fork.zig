@@ -1,6 +1,9 @@
 const std = @import("std");
 const rsql = @import("../rsql.zig");
 const transition = @import("../transition.zig");
+const rules = @import("../rules/rule.zig");
+const sourced_input = @import("sourced_input.zig");
+const tool_fulfillment = @import("tool_fulfillment.zig");
 const catalog = @import("../catalog.zig");
 const command_replay = @import("../command_replay.zig");
 const change_ring = @import("../../change_ring.zig");
@@ -453,11 +456,11 @@ const named_admissions = rsql.Read(.{
         "WHERE o.session_ref=?1 AND o.admission_position>=?4 AND o.admission_position<?5 UNION " ++
         "SELECT coalesce(e.source_admission_id,e.source_skill_admission_id) FROM " ++ entries ++
         " WHERE e.session_ref=?1 AND e.session_position>=?2 AND e.session_position<?3) " ++
-        "SELECT m.admission_id,held.command_seq IS NULL AS needs_command FROM named CROSS JOIN admission m ON m.admission_id=named.admission_id " ++
+        "SELECT m.admission_id,held.command_seq IS NULL AS needs_command,@same(m.source_kind,4) AS has_value FROM named CROSS JOIN admission m ON m.admission_id=named.admission_id " ++
         "CROSS JOIN command c ON c.command_key=m.command_key LEFT JOIN command held ON held.command_key=@concat(?6,c.command_seq) " ++
-        "LEFT JOIN admission copied ON copied.command_key=held.command_key WHERE m.session_ref=?1 AND copied.admission_id IS NULL",
+        "LEFT JOIN admission copied ON copied.command_key=held.command_key WHERE m.session_ref=?1 AND copied.admission_id IS NULL ORDER BY m.admission_id",
     .Args = struct { source: []const u8, start: u64, end: u64, calls_start: u64, calls_end: u64, prefix: []const u8 },
-    .Row = struct { admission_id: u64, needs_command: bool },
+    .Row = struct { admission_id: u64, needs_command: bool, has_value: bool },
     .cardinality = .{ .at_most = window_positions + 1 },
     .compound = true,
 });
@@ -469,7 +472,8 @@ const AdmissionRows = rsql.RowListOf(struct {
     closing: u64,
     prefix: Bounded(prefix_bytes),
     command_base: u64,
-    admission_base: u64,
+    renewed_id: u64,
+    handle: Bounded(2 * handle_random_bytes),
 }, window_positions + 1);
 
 const held_command = " LEFT JOIN command held ON held.command_key=" ++ forkedKey("c");
@@ -511,18 +515,8 @@ const window_actions = items ++ " CROSS JOIN action_operation a ON a.parent_oper
 
 const settled = "a.acceptance_position<batch.cut";
 
-const told = "EXISTS(SELECT 1 FROM admission told JOIN conversation_entry heard ON heard.source_admission_id=told.admission_id " ++
-    "WHERE told.source_action_id=a.action_id AND heard.session_position<batch.cut)";
-const shown = "EXISTS(SELECT 1 FROM action_value v JOIN conversation_entry heard ON heard.source_admission_id=v.admission_id " ++
-    "WHERE v.action_id=a.action_id AND heard.session_position<batch.cut)";
-const background = "(" ++ shown ++ " OR (" ++ settled ++ " AND " ++ told ++ "))";
-
 fn whenSettled(comptime column: []const u8, comptime otherwise: []const u8) []const u8 {
     return "CASE WHEN " ++ settled ++ " THEN a." ++ column ++ " ELSE " ++ otherwise ++ " END";
-}
-
-fn whenBackground(comptime column: []const u8) []const u8 {
-    return "CASE WHEN " ++ background ++ " THEN a." ++ column ++ " END";
 }
 
 const window_instructions = entries ++ " CROSS JOIN context_capture k ON k.session_ref=e.session_ref AND k.sequence=e.source_capture_sequence";
@@ -537,18 +531,7 @@ fn valueAction(comptime fork: []const u8) []const u8 {
 fn heldValuesFrom(comptime source: []const u8, comptime start: []const u8, comptime end: []const u8, comptime cut: []const u8, comptime joins: []const u8) []const u8 {
     return window_actions ++ " CROSS JOIN action_value v ON v.action_id=a.action_id" ++ joins ++
         " WHERE i.session_ref=" ++ source ++ " AND i.session_position>=" ++ start ++ " AND i.session_position<" ++ end ++
-        " AND v.admission_id IS NULL AND a.acceptance_position<" ++ cut;
-}
-
-fn sentValuesFrom(comptime source: []const u8, comptime start: []const u8, comptime end: []const u8, comptime joins: []const u8) []const u8 {
-    return entries ++ " CROSS JOIN action_value v ON v.admission_id=e.source_admission_id" ++ joins ++
-        " WHERE e.session_ref=" ++ source ++ " AND e.session_position>=" ++ start ++ " AND e.session_position<" ++ end ++ " AND e.entry_kind=1";
-}
-
-fn sentValueJoins(comptime fork: []const u8, comptime prefix: []const u8) []const u8 {
-    return " CROSS JOIN action_operation a ON a.action_id=v.action_id" ++ valueAction(fork) ++
-        " CROSS JOIN admission m ON m.admission_id=v.admission_id CROSS JOIN command k ON k.command_key=m.command_key " ++
-        "CROSS JOIN admission fa ON fa.command_key=@concat(" ++ prefix ++ ",k.command_seq)";
+        " AND v.admission_id IS NULL AND " ++ rules.render(tool_fulfillment.actionPosition("a")) ++ "<" ++ cut;
 }
 
 const Counts = struct {
@@ -564,7 +547,6 @@ const Counts = struct {
     instructions: u64,
     skills: u64,
     held_values: u64,
-    sent_values: u64,
 };
 
 fn counted(comptime from: []const u8, comptime as: []const u8) []const u8 {
@@ -579,8 +561,7 @@ const count_window = rsql.Read(.{
         counted(window_actions ++ items_where, "actions") ++ "," ++
         counted(window_actions ++ items_where ++ " AND (a.acceptance_position IS NULL OR a.acceptance_position>=batch.cut)", "unsettled_actions") ++ "," ++
         counted(window_instructions ++ entries_where, "instructions") ++ "," ++ counted(window_skills ++ entries_where, "skills") ++ "," ++
-        counted(heldValuesFrom("batch.source", "batch.window_start", "batch.window_end", "batch.cut", ""), "held_values") ++ "," ++
-        counted(sentValuesFrom("batch.source", "batch.window_start", "batch.window_end", ""), "sent_values") ++
+        counted(heldValuesFrom("batch.source", "batch.window_start", "batch.window_end", "batch.cut", ""), "held_values") ++
         " FROM @rows(?1) batch",
     .Args = WindowRows,
     .Row = Counts,
@@ -656,7 +637,7 @@ const copy_pages = rsql.Write(.{
 const copy_admission_commands = copyRows(AdmissionRows, copying("command", "c", commandValues("command_base", "ft.turn_id", "NULL", "fc.operation_id", "fx.action_id"), admission_commands_from));
 
 const copy_admissions = copyRows(AdmissionRows, copying("admission", "m", .{
-    .admission_id = newId("admission_base", "m.admission_id"),
+    .admission_id = "batch.renewed_id",
     .command_key = forkedKey("k"),
     .turn_id = "CASE WHEN m.source_kind IS NULL THEN ft.turn_id END",
     .retry_turn_id = "rt.turn_id",
@@ -701,12 +682,11 @@ const copy_actions = copy(copying("action_operation", "a", .{
     .parent_operation_id = "fc.operation_id",
     .resolution_code = whenSettled("resolution_code", "'indeterminate'"),
     .resolution_content_id = whenSettled("resolution_content_id", "batch.lost_content_id"),
-    .acceptance_position = "CASE WHEN " ++ background ++ " THEN " ++ whenSettled("acceptance_position", "batch.closing+1") ++
-        " ELSE coalesce(a.background_position,a.acceptance_position) END",
+    .acceptance_position = rules.render(tool_fulfillment.actionPosition("a")),
     .resolved_at = whenSettled("resolved_at", "@now"),
-    .background_content_id = whenBackground("background_content_id"),
-    .background_position = whenBackground("background_position"),
-    .background_at = whenBackground("background_at"),
+    .background_content_id = "NULL",
+    .background_position = "NULL",
+    .background_at = "NULL",
     .outcome_text = whenSettled("outcome_text", "NULL"),
     .outcome_link_at = whenSettled("outcome_link_at", "NULL"),
     .outcome_link_session = whenSettled("outcome_link_session", "NULL"),
@@ -736,37 +716,56 @@ const copy_held_values = rsql.Write(.{
     .expect = .{ .counted = .{ .otherwise = error.CorruptStore } },
 });
 
-const copy_sent_values = rsql.Write(.{
-    .sql = value_columns ++ "SELECT @ordered f.action_id,v.ordinal," ++ handleSql("?6") ++ ",v.publication_key,v.content_id,fa.admission_id,v.published_at FROM " ++
-        sentValuesFrom("?1", "?2", "?3", sentValueJoins("?4", "?5")),
-    .Args = struct { source: []const u8, start: u64, end: u64, fork: []const u8, prefix: []const u8, handle: []const u8 },
-    .expect = .{ .counted = .{ .otherwise = error.CorruptStore } },
-});
+const copy_admitted_values = copyRows(AdmissionRows, value_columns ++
+    "SELECT f.action_id,v.ordinal," ++ handleSql("batch.handle") ++ ",v.publication_key,v.content_id,batch.renewed_id,v.published_at FROM @rows(?1) batch " ++
+    "CROSS JOIN action_value v ON v.admission_id=batch.admission_id CROSS JOIN action_operation a ON a.action_id=v.action_id" ++ valueAction("batch.session"));
 
-pub const lost_result = "{\"error\":\"This command was still running when this chat was forked. It kept running in the original chat, and its result is not available here.\"}";
+pub const lost_result = "{\"error\":\"" ++ action_receipt.continued ++ "\"}";
 
 const background_actions = rsql.Read(.{
-    .sql = "SELECT action_id FROM action_operation WHERE session_ref=?1 AND action_id>?2 AND action_id<?3 AND background_content_id IS NOT NULL ORDER BY action_id",
-    .Args = struct { session: []const u8, after: u64, end: u64 },
-    .Row = struct { action_id: rsql.Positive },
+    .sql = "SELECT DISTINCT f.action_id,a.background_position,a.background_at," ++ whenSettled("acceptance_position", "batch.closing+1") ++ " AS acceptance_position," ++
+        "EXISTS(SELECT 1 FROM admission final JOIN conversation_entry heard ON heard.source_admission_id=final.admission_id " ++
+        "WHERE final.source_action_id=a.action_id AND heard.session_position<batch.cut) AS delivered," ++
+        "CASE WHEN f.resolution_code='indeterminate' THEN c.digest END AS uncertain_digest FROM @rows(?1) batch " ++ admission_from ++
+        " CROSS JOIN action_operation a ON a.action_id=" ++ rules.render(sourced_input.actionId("m")) ++ valueAction("batch.session") ++
+        " " ++ content_domain.Field.join("c", "f.resolution_content_id") ++
+        "WHERE m.source_kind IN (3,4) AND f.background_position IS NULL ORDER BY f.action_id",
+    .Args = AdmissionRows,
+    .Row = struct {
+        action_id: rsql.Positive,
+        background_position: rsql.Positive,
+        background_at: rsql.Positive,
+        acceptance_position: rsql.Positive,
+        delivered: bool,
+        uncertain_digest: ?[32]u8,
+
+        fn delivery(row: *const @This(), lost: *const content_domain.Import) action_receipt.Delivery {
+            if (row.delivered) return .normal;
+            if (row.uncertain_digest) |digest| {
+                if (std.mem.eql(u8, &digest, &lost.digest)) return .continued_in_original;
+            }
+            return .recorded;
+        }
+    },
     .cardinality = .each,
 });
 
 const write_receipt = rsql.Write(.{
-    .sql = "UPDATE action_operation SET background_content_id=?3 WHERE session_ref=@session(?1) AND action_id=?2",
-    .Args = struct { session: rsql.SessionHead, action_id: u64, content_id: u64 },
+    .sql = "UPDATE action_operation SET background_content_id=?3,background_position=?4,background_at=?5,acceptance_position=?6 " ++
+        "WHERE session_ref=@session(?1) AND action_id=?2",
+    .Args = struct { session: rsql.SessionHead, action_id: u64, content_id: u64, position: u64, at: u64, acceptance: u64 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
 const Receipts = struct {
     const capacity = 8;
 
-    ids: [capacity]u64 = undefined,
+    actions: [capacity]background_actions.Row = undefined,
     texts: [capacity]action_receipt.Bytes = undefined,
     count: u8 = 0,
 
     pub fn visit(receipts: *Receipts, row: *const background_actions.Row) bool {
-        receipts.ids[receipts.count] = row.action_id.get();
+        receipts.actions[receipts.count] = row.*;
         receipts.count += 1;
         return true;
     }
@@ -809,7 +808,6 @@ pub const Page = struct {
     bounds: page_bounds.Result = undefined,
     counts: Counts = undefined,
     row: Window = undefined,
-    receipt_after: u64 = 0,
 
     pub fn step(t: *Page, r: *transition.Round(Page), ran: ?rounds.At) !transition.Next(Page) {
         const at = ran orelse {
@@ -878,12 +876,19 @@ pub const Page = struct {
             },
             .receipts => {
                 const receipts = &t.input.scratch.receipts;
-                for (receipts.ids[0..receipts.count], receipts.texts[0..receipts.count]) |id, *bytes| {
-                    const text = action_receipt.format(id, bytes);
+                for (receipts.actions[0..receipts.count], receipts.texts[0..receipts.count]) |*action, *bytes| {
+                    const id = action.action_id.get();
+                    const text = action_receipt.formatFor(id, bytes, action.delivery(&t.input.scratch.lost));
                     var value: content_domain.Import = .ofBytes(text, false);
                     const content_id = try content_domain.singleChunk(r, &value, text);
-                    r.write(write_receipt, .{ .session = t.found.?.session, .action_id = id, .content_id = content_id });
-                    t.receipt_after = id;
+                    r.write(write_receipt, .{
+                        .session = t.found.?.session,
+                        .action_id = id,
+                        .content_id = content_id,
+                        .position = action.background_position.get(),
+                        .at = action.background_at.get(),
+                        .acceptance = action.acceptance_position.get(),
+                    });
                 }
                 if (receipts.count == Receipts.capacity) return t.readReceipts(r);
                 try publishHead(r, t.found.?.session, &t.input.scratch.derived);
@@ -903,11 +908,8 @@ pub const Page = struct {
     fn readReceipts(t: *Page, r: *transition.Round(Page)) transition.Next(Page) {
         const receipts = &t.input.scratch.receipts;
         receipts.count = 0;
-        r.readEach(background_actions, .{
-            .session = &t.found.?.session.ref,
-            .after = @max(t.receipt_after, t.row.action_base -| 1),
-            .end = t.row.action_base + t.counts.actions,
-        }, Receipts.capacity, receipts);
+        const admissions = &t.input.scratch.admissions;
+        if (admissions.count != 0) r.readEach(background_actions, admissions.args(), Receipts.capacity, receipts);
         return .{ .round = .receipts };
     }
 
@@ -917,7 +919,11 @@ pub const Page = struct {
         t.row.operation_base = try r.identities(.operation_id, n.calls);
         const named = t.input.scratch.named.slice();
         var commands: u64 = 0;
-        for (named) |row| commands += @intFromBool(row.needs_command);
+        var values: u64 = 0;
+        for (named) |row| {
+            commands += @intFromBool(row.needs_command);
+            values += @intFromBool(row.has_value);
+        }
         const admission_base = try r.identities(.admission_id, named.len);
         t.row.interrupt_base = try r.identities(.command_seq, n.interrupts + commands + n.stops);
         const command_base = t.row.interrupt_base + n.interrupts;
@@ -940,19 +946,21 @@ pub const Page = struct {
             .end = t.row.window_end,
             .fork = &t.found.?.session.ref,
         }, n.pages);
+        scratch.admissions = .{};
         if (named.len != 0) {
-            scratch.admissions = .{};
-            for (named) |row| scratch.admissions.add(.{
+            for (named, 0..) |row, index| scratch.admissions.add(.{
                 .session = t.row.session,
                 .admission_id = row.admission_id,
                 .cut = t.row.cut,
                 .closing = t.row.closing,
                 .prefix = t.row.prefix,
                 .command_base = command_base,
-                .admission_base = admission_base,
+                .renewed_id = admission_base + index,
+                .handle = if (row.has_value) try .from(&scratch.handle) else .{},
             });
             r.writeCount(copy_admission_commands, scratch.admissions.args(), commands);
             r.writeCount(copy_admissions, scratch.admissions.args(), named.len);
+            if (values != 0) r.writeCount(copy_admitted_values, scratch.admissions.args(), values);
         }
         r.writeCount(copy_stops, rows, n.stops);
         r.write(renew_stop_selection, rows);
@@ -970,14 +978,6 @@ pub const Page = struct {
             .cut = t.row.cut,
             .handle = &scratch.handle,
         }, n.held_values);
-        r.writeCount(copy_sent_values, .{
-            .source = scratch.origin.source.slice(),
-            .start = t.row.window_start,
-            .end = t.row.window_end,
-            .fork = &t.found.?.session.ref,
-            .prefix = t.row.prefix.slice(),
-            .handle = &scratch.handle,
-        }, n.sent_values);
         r.write(advance, .{ .session = t.found.?.session, .from = t.row.window_start, .to = t.row.window_end });
     }
 
