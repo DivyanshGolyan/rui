@@ -997,19 +997,9 @@ fn theRequestAfterAnImportedHeadStartsAtItsSummary(case: *store_testing.Case) !v
     try std.testing.expectEqual(history_import.SealAnswer.sealed, try storage.sealHistoryImport(id, 6, .{}));
 
     const forking = @import("../forking.zig");
-    for ([_]u32{ 1, @import("../domain/fork.zig").window_positions }) |window| {
-        const fork = (try forking.openFork(&storage, std.testing.io, s, null, .{})).opened;
-        while (try forking.forkPage(&storage, std.testing.io, &fork, window, .{}) == .more) {}
-        try std.testing.expectEqual(.sealed, try forking.sealFork(&storage, &fork, .{}));
-        try store_testing.expectChecks(&storage);
-        try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(
-            &storage,
-            "SELECT count(*) FROM turn t JOIN model_call o ON o.turn_id=t.turn_id AND o.purpose=1 " ++
-                "JOIN admission a ON a.admission_id=t.first_admission_id AND a.session_ref=t.session_ref " ++
-                "WHERE t.session_ref=?1 AND a.turn_id<>t.turn_id",
-            .{@as([]const u8, &fork)},
-        ));
-    }
+    const windows = [_]u32{ 1, @import("../domain/fork.zig").window_positions };
+    var forks: [windows.len]change_ring.Id = undefined;
+    for (&forks) |*fork| fork.* = (try forking.openFork(&storage, std.testing.io, s, null, .{})).opened;
 
     try store_testing.submitTestMessage(&storage, &tmp, "import-request-live", "import-request-live", s, "and now?");
     const next = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
@@ -1027,6 +1017,25 @@ fn theRequestAfterAnImportedHeadStartsAtItsSummary(case: *store_testing.Case) !v
         "SELECT count(*) FROM model_call o JOIN tool_set t ON t.tool_set_id=o.tool_set_id WHERE o.operation_id=?1 AND t.member_count>0",
         .{next.operation_id},
     ));
+    try fixtures.settleMessagesForTesting(&storage, &tmp, next, 1, false, null);
+    try store_testing.expectChecks(&storage);
+    for (&forks, windows) |*fork, window| {
+        while (true) {
+            const page = try forking.forkPage(&storage, std.testing.io, fork, window, .{});
+            try store_testing.expectChecks(&storage);
+            if (page == .complete) break;
+            try std.testing.expectEqual(.more, page);
+        }
+        try std.testing.expectEqual(.sealed, try forking.sealFork(&storage, fork, .{}));
+        try store_testing.expectChecks(&storage);
+        try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(
+            &storage,
+            "SELECT count(*) FROM turn t JOIN model_call o ON o.turn_id=t.turn_id AND o.purpose=1 " ++
+                "JOIN admission a ON a.admission_id=t.first_admission_id AND a.session_ref=t.session_ref " ++
+                "WHERE t.session_ref=?1 AND a.turn_id<>t.turn_id",
+            .{@as([]const u8, fork)},
+        ));
+    }
     try std.testing.expect(!storage.isFenced());
 }
 
