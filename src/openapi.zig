@@ -703,35 +703,21 @@ const ToolNames = struct {
 
 fn observationSchema(d: *Document) anyerror!Value {
     const o = protocol.command_observation_reply;
-    var kinds: [std.meta.tags(protocol.CommandKind).len + 3]Value = undefined;
+    var kinds: [std.meta.tags(protocol.CommandKind).len + 2]Value = undefined;
     kinds[0] = try d.shapeSchema(o.absent);
-    kinds[kinds.len - 2] = try d.shapeSchema(tuple(o.statusHead(.configure, .accepted)) ++ o.revision_with_choice ++ o.tail);
     kinds[kinds.len - 1] = try d.shapeSchema(o.not_modified);
     inline for (comptime std.meta.tags(protocol.CommandKind), 1..) |kind, index| {
-        if (comptime kind == .message) {
-            const observation = command_spec.spec(kind).Observation;
-            const accepted = observation.accepted(protocol).values;
-            const rejected = observation.rejected(protocol).values;
-            var variants: [accepted.len + rejected.len]Value = undefined;
-            inline for (accepted, 0..) |body, at| {
-                variants[at] = try d.shapeSchema(tuple(o.statusHead(kind, .accepted)) ++ body ++ o.tail);
-            }
-            inline for (rejected, accepted.len..) |body, at| {
-                variants[at] = try d.shapeSchema(tuple(o.statusHead(kind, .rejected)) ++ o.code ++ body ++ o.tail);
-            }
-            kinds[index] = try d.anyOf(&variants);
-            continue;
+        const observation = command_spec.spec(kind).Observation;
+        const accepted = observation.accepted(protocol).values;
+        const rejected = observation.rejected(protocol).values;
+        var variants: [accepted.len + rejected.len]Value = undefined;
+        inline for (accepted, 0..) |body, at| {
+            variants[at] = try d.shapeSchema(tuple(o.statusHead(kind, .accepted)) ++ body ++ o.tail);
         }
-        const bodies = if (comptime kind == .configure)
-            .{ .{}, o.revision }
-        else
-            command_spec.spec(kind).Observation.shapes(protocol).values;
-        var variants: [2 * bodies.len]Value = undefined;
-        inline for (bodies, 0..) |body, at| {
-            variants[2 * at] = try d.shapeSchema(tuple(o.head(kind)) ++ body ++ o.tail);
-            variants[2 * at + 1] = try d.shapeSchema(tuple(o.head(kind)) ++ o.code ++ body ++ o.tail);
+        inline for (rejected, accepted.len..) |body, at| {
+            variants[at] = try d.shapeSchema(tuple(o.statusHead(kind, .rejected)) ++ o.code ++ body ++ o.tail);
         }
-        kinds[index] = try d.merge(&variants);
+        kinds[index] = try d.anyOf(&variants);
     }
     return d.anyOf(&kinds);
 }
@@ -843,33 +829,6 @@ pub const Document = struct {
         }
         if (distinct.items.len == 1) return distinct.items[0];
         return d.object(.{ .anyOf = try d.array(distinct.items) });
-    }
-
-    fn merge(d: *Document, variants: []const Value) !Value {
-        var properties: ObjectMap = .empty;
-        var alternatives: std.StringArrayHashMapUnmanaged(std.ArrayList(Value)) = .empty;
-        var counts: std.StringArrayHashMapUnmanaged(usize) = .empty;
-        for (variants) |each| {
-            const props = each.object.get("properties").?.object;
-            for (props.keys(), props.values()) |name, schema| {
-                const slot = try alternatives.getOrPut(d.arena, name);
-                if (!slot.found_existing) slot.value_ptr.* = .empty;
-                try slot.value_ptr.append(d.arena, schema);
-                const count = try counts.getOrPut(d.arena, name);
-                count.value_ptr.* = if (count.found_existing) count.value_ptr.* + 1 else 1;
-            }
-        }
-        var required: std.json.Array = .init(d.arena);
-        for (alternatives.keys(), alternatives.values()) |name, schemas| {
-            try properties.put(d.arena, name, try d.anyOf(schemas.items));
-            if (counts.get(name).? == variants.len) try required.append(.{ .string = name });
-        }
-        return d.object(.{
-            .type = Value{ .string = "object" },
-            .properties = Value{ .object = properties },
-            .required = Value{ .array = required },
-            .additionalProperties = Value{ .bool = false },
-        });
     }
 
     fn typeRef(d: *Document, comptime T: type) !Value {
