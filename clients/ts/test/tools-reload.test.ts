@@ -1,16 +1,24 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 
 import { RuiRequestError, RuiStoreFailedError, RuiWaitTimeoutError } from "../src/errors.ts";
 import { readToolsStatus, reloadTools, type Link } from "../src/sessions.ts";
 import { WIRE_VERSION } from "../src/transport.ts";
 import type { components } from "../src/wire.ts";
 
-async function advance(t: { mock: { timers: { tick(ms: number): void } } }, ms: number, step = 250): Promise<void> {
-	for (let elapsed = 0; elapsed < ms; elapsed += step) {
+function mockClock(t: TestContext) {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const clock = { wall: 0, elapsed: 0 };
+	t.mock.method(Date, "now", () => clock.wall);
+	t.mock.method(performance, "now", () => clock.elapsed);
+	return clock;
+}
+
+async function advance(t: TestContext, ms: number): Promise<void> {
+	for (let elapsed = 0; elapsed < ms; elapsed += 250) {
 		await new Promise((resolve) => setImmediate(resolve));
-		t.mock.timers.tick(step);
+		t.mock.timers.tick(250);
 	}
 	await new Promise((resolve) => setImmediate(resolve));
 }
@@ -151,10 +159,21 @@ test("reloadTools keeps each server's first completed listing and both counts in
 	assert.deepEqual(result, expected);
 });
 
-test("reloadTools accepts just the pending rows up to a millisecond before the deadline", async (t) => {
-	t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+test("reloadTools accepts a timely completion when the wall clock jumps forward", async (t) => {
+	const clock = mockClock(t);
+	const { link } = fakeLink(fixture.asked, [fixture.first, () => {
+		clock.wall += 61_000;
+		clock.elapsed = 250;
+		return fixture.later;
+	}]);
+	const [result] = await Promise.all([reloadTools(link), advance(t, 250)]);
+	assert.deepEqual(result, expected);
+});
+
+test("reloadTools accepts just the pending rows a fraction of a millisecond before the deadline", async (t) => {
+	const clock = mockClock(t);
 	const { link } = fakeLink(fixture.asked, [fixture.first, "busy", () => {
-		t.mock.timers.setTime(59_999);
+		clock.elapsed = 59_999.75;
 		return fixture.later.filter((row) => pending.includes(row.server));
 	}]);
 	const [result] = await Promise.all([reloadTools(link), advance(t, 500)]);
@@ -170,9 +189,9 @@ test("reloadTools propagates a Store failure after some servers have finished", 
 
 for (const elapsed of [60_000, 61_000]) {
 	test(`reloadTools rejects a completion at ${elapsed} ms and names only the pending servers`, async (t) => {
-		t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+		const clock = mockClock(t);
 		const { link } = fakeLink(fixture.asked, [fixture.first, () => {
-			t.mock.timers.setTime(elapsed);
+			clock.elapsed = elapsed;
 			return fixture.later;
 		}]);
 		await Promise.all([assert.rejects(reloadTools(link), timedOut), advance(t, 250)]);
@@ -180,24 +199,35 @@ for (const elapsed of [60_000, 61_000]) {
 }
 
 test("reloadTools stops polling at the deadline after a busy Host reply", async (t) => {
-	t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+	const clock = mockClock(t);
 	const { link, polls } = fakeLink(fixture.asked, [fixture.first, () => {
-		t.mock.timers.setTime(59_900);
+		clock.elapsed = 59_900;
 		return "busy";
 	}, fixture.later]);
 	const result = assert.rejects(reloadTools(link), timedOut);
 	await advance(t, 250);
-	await Promise.all([result, advance(t, 100, 100)]);
+	clock.elapsed = 60_000;
+	t.mock.timers.tick(100);
+	await result;
 	assert.equal(polls(), 2);
 });
 
 test("reloadTools cancels a blocked status read at the original deadline", async (t) => {
-	t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+	const clock = mockClock(t);
+	let read: AbortSignal | undefined;
 	const { link } = fakeLink(fixture.asked, [fixture.first, (signal) => new Promise<Status>((_, reject) => {
 		assert.ok(signal);
+		read = signal;
 		signal.addEventListener("abort", () => reject(signal.reason), { once: true });
 	})]);
-	await Promise.all([assert.rejects(reloadTools(link), timedOut), advance(t, 60_000)]);
+	const result = assert.rejects(reloadTools(link), timedOut);
+	await advance(t, 250);
+	clock.elapsed = 59_999.75;
+	t.mock.timers.tick(59_750);
+	assert.equal(read?.aborted, false);
+	clock.elapsed = 60_000;
+	t.mock.timers.tick(1);
+	await result;
 });
 
 test("reloadTools keeps polling through a busy Host until the asked list lands", async (t) => {

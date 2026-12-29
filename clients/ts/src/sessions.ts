@@ -536,30 +536,33 @@ export async function reloadTools(link: Link, server?: string): Promise<ToolRelo
 		} satisfies Schemas["ToolsReloadRequest"])),
 	);
 	if (reply.asked.length === 0) return [];
-	const deadline = Date.now() + RELOAD_WAIT_MS;
+	const deadline = performance.now() + RELOAD_WAIT_MS;
+	const remainingMs = () => Math.ceil(deadline - performance.now());
 	let listings: ToolListing[] = reply.asked;
 	const timeout = () => {
 		const pending = listings.filter((listing) => "generation" in listing);
 		return new RuiWaitTimeoutError(`MCP tool lists still pending after 60 seconds: ${pending.map((ask) => ask.server).join(", ")}`);
 	};
 	const controller = new AbortController();
-	const checkDeadline = () => {
-		controller.signal.throwIfAborted();
-		if (Date.now() >= deadline) throw timeout();
+	let timer: NodeJS.Timeout | undefined;
+	const abortAtDeadline = () => {
+		const delay = remainingMs();
+		if (delay > 0) timer = setTimeout(abortAtDeadline, delay);
+		else controller.abort(timeout());
 	};
-	const timer = setTimeout(() => controller.abort(timeout()), deadline - Date.now());
+	abortAtDeadline();
 	try {
-		for (;;) {
-			checkDeadline();
+		while (remainingMs() > 0) {
 			const status = await readToolsStatus(link, controller.signal);
-			checkDeadline();
+			if (remainingMs() <= 0) break;
 			if (status !== undefined) {
 				listings = listings.map((listing) => observeListing(listing, reply.instance, status));
 				if (listings.every((listing) => "outcome" in listing)) return listings;
 			}
-			const delay = Math.min(RELOAD_POLL_MS, deadline - Date.now());
+			const delay = Math.min(RELOAD_POLL_MS, remainingMs());
 			if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
 		}
+		throw timeout();
 	} finally {
 		clearTimeout(timer);
 	}
