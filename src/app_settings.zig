@@ -1762,6 +1762,25 @@ test "App settings completion uses the backend outcome and reports read failures
     }
 }
 
+test "App settings refuses a removed connection before saving a model even before the next tick" {
+    var fixture: Fixture = .{ .snapshot = .{
+        .facts = protocol.connectionsOfRoutes(.{ .codex = .chatgpt_device, .openai = .unserved, .chatgpt = .unserved }),
+        .now = 1,
+    } };
+    var page: Self = .{ .backend = fixture.backend() };
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+    try page.refresh();
+    try press(&page, &ctx, vaxis.Key.enter);
+    try std.testing.expect(page.hasChoice());
+    fixture.snapshot.?.facts = protocol.connectionsOfRoutes(.{ .codex = .unserved, .openai = .endpoint, .chatgpt = .unserved });
+    try press(&page, &ctx, vaxis.Key.enter);
+    try std.testing.expect(fixture.last_edit == null);
+    const text = try pageText(&page, ctx.alloc, 100, 20);
+    try std.testing.expect(std.mem.indexOf(u8, text, "connection no longer served") != null);
+}
+
 test "startup model choice needs an edit or another row after a Settings tick loses a browsed ID" {
     const provider_name = connection.Name.parse("openai").?;
     const offers = [_]picker.Offer{.{ .provider = provider_name }};
