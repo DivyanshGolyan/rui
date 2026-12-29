@@ -31,7 +31,6 @@ const store_module = @import("store.zig");
 const line_intake = @import("line_intake.zig");
 const intake_transitions = @import("intake_transitions.zig");
 const host_request = @import("host_request.zig");
-const command_reply = @import("command_reply.zig");
 const wire_request = @import("wire_request.zig");
 const heap_unfilled = @import("heap_unfilled.zig");
 const activity_reply = @import("activity_reply.zig");
@@ -473,8 +472,7 @@ pub const Replies = struct {
             .host_info => try Replies.replyHostInfo(self, reply),
             .host_pause => |pause| try Replies.replyHostPause(self, reply, pause),
             .host_stop => |stop| try Replies.replyHostStop(self, reply, stop, prepared.drop),
-            .configure => |*command| try Replies.prepareConfigure(self, reply, prepared.drop, command),
-            .message => |*command| try Replies.replyMessage(self, reply, command, prepared.drop, prepared.environment, prepared.parts),
+            .configure, .message => unreachable,
             inline .session_stop, .session_archive, .session_pin, .session_retry, .model_interruption, .permission_decision, .action_background, .action_stop => |*command, tag| try Replies.replyControl(self, reply, prepared.drop, prepared.accepted_at_ns, comptime @field(command_spec.CommandKind, @tagName(tag)), command),
             .action_publish => |*command| try Replies.replyActionPublish(self, reply, command, null),
             .app_call_claim, .app_call_result => unreachable,
@@ -495,40 +493,6 @@ pub const Replies = struct {
             .tools_reload => |*reload| try Replies.replyToolsReload(self, reply, reload),
             .tools_status => try Replies.replyToolsStatus(self, reply),
         }
-    }
-
-    const MessageError = store_module.Store.MessageRefusal || error{OutOfMemory};
-
-    pub noinline fn submitMessage(self: *Replies, command: *const wire_request.MessageCommand, offer: *SessionEnvironments.Offer, receipt: ?*@import("creation_receipt.zig").Configuration) MessageError!store_module.MessageReply {
-        return Replies.submitMessageInput(self, command, offer, null, receipt);
-    }
-
-    fn submitMessageInput(self: *Replies, command: *const wire_request.MessageCommand, offer: *SessionEnvironments.Offer, loan: ?@import("InputCapture.zig").Loan, receipt: ?*@import("creation_receipt.zig").Configuration) MessageError!store_module.MessageReply {
-        std.debug.assert(offer.value() != null);
-        defer offer.deinit(self.allocator);
-        var memory: std.heap.ArenaAllocator = .init(self.allocator);
-        defer memory.deinit();
-        const dispatch: store_module.Store.MessageDispatch = if (self.live) .host else .direct;
-        const prepared = skill_owner.prepareHostMessage(memory.allocator(), self.allocator, self.io, self.store, command, self.bash_home, loan, dispatch) catch |err| switch (err) {
-            error.MultiLaneDispatchUnavailable => return error.MultiLaneDispatchUnavailable,
-            else => return command_reply.preparationFailed(store_module.MessageReply, self.store.isFenced(), err),
-        };
-        var inheritance: @import("child_environment.zig").Inheritance = .{ .environments = null };
-        defer inheritance.deinit(self.allocator);
-        var install: Install = undefined;
-        const committed = install.callback(self.environments, self.allocator, command, offer, &inheritance, memory.allocator()) catch |err|
-            return command_reply.preparationFailed(store_module.MessageReply, self.store.isFenced(), err);
-        return self.store.submitHostMessage(dispatch, command, loan, committed, prepared.initial, if (prepared.captured) |*value| value else null, receipt, self.probes.storeFaults(.command));
-    }
-
-    pub noinline fn submitConfigure(self: *Replies, command: *const wire_request.ConfigureCommand, receipt: ?*@import("creation_receipt.zig").Configuration) error{OutOfMemory}!store_module.ConfigureReply {
-        if (command.preset == null) return self.configureCapturedSkills(command, null, receipt);
-        var memory: std.heap.ArenaAllocator = .init(self.allocator);
-        defer memory.deinit();
-        var decision: store_module.PresetDecision = undefined;
-        const resolved = self.resolvePreset(command, memory.allocator(), &decision) catch |err| return self.configureFailure(err);
-        if (decision.rejection != null) return self.store.configureWithCreationCommittedInto(if (self.live) .host else .direct, command, &decision, null, null, self.allocator, null, receipt, self.probes.storeFaults(.command));
-        return self.configureCapturedSkills(resolved, &decision, receipt);
     }
 
     fn resolvePreset(self: *Replies, command: *const wire_request.ConfigureCommand, arena: std.mem.Allocator, decision: *store_module.PresetDecision) !*const wire_request.ConfigureCommand {
@@ -556,26 +520,6 @@ pub const Replies = struct {
         std.debug.assert(checked == .accepted);
         overlayConfiguration(&resolved.configuration, &command.configuration);
         return resolved;
-    }
-
-    fn configureFailure(self: *Replies, err: anyerror) error{OutOfMemory}!store_module.ConfigureReply {
-        return command_reply.preparationFailed(store_module.ConfigureReply, self.store.isFenced(), err);
-    }
-
-    noinline fn configureCapturedSkills(self: *Replies, command: *const wire_request.ConfigureCommand, preset: ?*const store_module.PresetDecision, receipt: ?*@import("creation_receipt.zig").Configuration) error{OutOfMemory}!store_module.ConfigureReply {
-        var memory: std.heap.ArenaAllocator = .init(self.allocator);
-        defer memory.deinit();
-        const reload_capture: ?store_module.CapturedSkill = if (command.reload_skills and !(self.store.commandExistsFor(command.key.slice(), command.session.slice()) catch |err| return Replies.configureFailure(self, err)))
-            @import("session_skills.zig").capture(memory.allocator(), self.allocator, self.io, self.store, command.session.slice(), &.{ .operation = .reload }, self.bash_home) catch |err| return Replies.configureFailure(self, err)
-        else
-            null;
-        const initial_skills = if (command.session.len == 0 and !command.reload_skills)
-            @import("session_skills.zig").initial(memory.allocator(), self.allocator, self.io, self.store, command.key.slice(), &command.configuration, self.bash_home) catch |err| return Replies.configureFailure(self, err)
-        else
-            null;
-        var inheritance = Install.configured(self.environments, self.allocator, command, memory.allocator()) catch |err| return Replies.configureFailure(self, err);
-        defer inheritance.deinit(self.allocator);
-        return self.store.configureWithCreationCommittedInto(if (self.live) .host else .direct, command, preset, initial_skills, if (reload_capture) |*value| value else null, self.allocator, inheritance.creationCallback(), receipt, self.probes.storeFaults(.command));
     }
 
     fn submitControl(self: *Replies, comptime kind: command_spec.CommandKind, command: *const @FieldType(wire_request.Request, @tagName(kind)), faults: store_module.Faults) host_reply.MutationResult(kind) {
@@ -612,12 +556,6 @@ pub const Replies = struct {
         if (result == .accepted) self.probes.traceSubject("control_accepted", "command_key", key);
         const answer = (try Replies.mutationAnswer(self, server_reply.allocatorOf(fd), drop, kind, subject, result)) orelse return;
         _ = try fd.start(answer, .{ .timing = timing });
-    }
-
-    noinline fn prepareConfigure(self: *Replies, fd: *Reply, drop: DropMode, command: *const wire_request.ConfigureCommand) !void {
-        const receipt = if (command.session.len == 0) try createUnfilled(self.allocator, @import("creation_receipt.zig").Configuration) else null;
-        defer if (receipt) |value| self.allocator.destroy(value);
-        _ = try Replies.answerMutation(self, fd, drop, .configure, command.session.slice(), try Replies.submitConfigure(self, command, receipt));
     }
 
     noinline fn replyHostInfo(self: *Replies, fd: *Reply) !void {
@@ -668,18 +606,6 @@ pub const Replies = struct {
                 try replyJson(fd, 200, comptime protocol.shapeBytes(protocol.host_drain_reply), host_reply.renderHostDrain, .{until_unix_ms});
             },
         }
-    }
-
-    noinline fn replyMessage(self: *Replies, fd: *Reply, command: *@FieldType(wire_request.Request, "message"), drop: DropMode, client_environment: ?*SessionEnvironments.Offer, parts: ?@import("InputCapture.zig").Loan) !void {
-        _ = try skill_owner.messageText(command, parts);
-        const receipt = if (command.configuration != null) try createUnfilled(self.allocator, @import("creation_receipt.zig").Configuration) else null;
-        defer if (receipt) |value| self.allocator.destroy(value);
-        const result = Replies.submitMessageInput(self, command, client_environment.?, parts, receipt) catch |err| {
-            if (err == error.OutOfMemory) return error.OutOfMemory;
-            const refusal: intake_transitions.Exchange.Refusal = .of(err, .other);
-            return refuse(fd, refusal.status, refusal.kind, refusal.code);
-        };
-        _ = try Replies.answerMutation(self, fd, drop, .message, command.session.slice(), result);
     }
 
     noinline fn replyControl(self: *Replies, fd: *Reply, drop: DropMode, accepted_at_ns: u64, comptime kind: command_spec.CommandKind, command: *const @FieldType(wire_request.Request, @tagName(kind))) !void {
@@ -1465,19 +1391,56 @@ test "preset overlay retains or replaces the whole preferences object" {
 }
 
 pub const testing_parts = if (builtin.is_test) struct {
-    pub fn savedRead(request: *const wire_request.Request) bool {
+    pub fn needsClient(request: *const wire_request.Request) bool {
         return switch (request.*) {
-            .read_result, .read_action_arguments, .read_action_call_id => true,
+            .message, .configure, .read_result, .read_action_arguments, .read_action_call_id => true,
             else => false,
         };
     }
 
     pub fn prepare(replies: *Replies, reply: *Reply, prepared: Prepared) !void {
-        if (!savedRead(prepared.request)) return replies.prepare(reply, prepared);
+        if (!needsClient(prepared.request)) return replies.prepare(reply, prepared);
         var driver: ClientDriver = undefined;
         try driver.init(replies);
         defer driver.deinit();
         try driver.prepare(reply, prepared);
+    }
+
+    const Mutation = struct { protocol.Bounded(protocol.max_session_bytes), mutation_answer.Answer };
+
+    pub fn mutation(replies: *Replies, request: *wire_request.Request, parts: ?InputCapture.Loan, target: mutation_answer.Target) !Mutation {
+        const allocator = std.testing.allocator;
+        var retained: ?named_scratch.Owner = null;
+        defer std.debug.assert(retained == null);
+        var reply: Reply = undefined;
+        reply.init(std.testing.io, allocator, null);
+        defer reply.deinit();
+        {
+            var offer: SessionEnvironments.Offer = if (request.* == .message) try .init(allocator, 0) else .{};
+            defer offer.deinit(allocator);
+            try prepare(replies, &reply, .{
+                .socket = -1,
+                .drop = .none,
+                .instance = null,
+                .needs_instance = false,
+                .number = 1,
+                .accepted_at_ns = 0,
+                .request = request,
+                .environment = if (request.* == .message) &offer else null,
+                .parts = parts,
+                .retained_scratch = &retained,
+            });
+        }
+        const wire = try server_reply.sentWire(std.testing.io, allocator, &reply);
+        defer allocator.free(wire);
+        try std.testing.expect(wire.len >= 12);
+        const status = try std.fmt.parseInt(u16, wire[9..12], 10);
+        const session = switch (request.*) {
+            inline .message, .configure => |*command| command.session.slice(),
+            else => unreachable,
+        };
+        const decoded = @import("protocol_reply.zig").decodeMutationReply(.{ .status = status, .body = server_reply.bodyOf(wire) }, session, target);
+        return .{ decoded.context.session, try decoded.answer };
     }
 
     pub const ClientDriver = struct {
@@ -1497,6 +1460,7 @@ pub const testing_parts = if (builtin.is_test) struct {
 
         pub fn deinit(self: *ClientDriver) void {
             for (self.units) |*unit| {
+                std.debug.assert(unit.idle() and unit.lane.nextLoan() == .none);
                 unit.stop();
                 unit.detach();
             }
@@ -1519,13 +1483,27 @@ pub const testing_parts = if (builtin.is_test) struct {
             return error.TestUnexpectedResult;
         }
 
+        fn settleBirth(self: *ClientDriver, client: *const Client) !void {
+            const birth: *const store_module.Birth = @fieldParentPtr("loan", client.request.waiting.?);
+            const store = self.replies.store;
+            const loop = try std.testing.allocator.create(store_module.MailLoop);
+            defer std.testing.allocator.destroy(loop);
+            loop.init(store, store.bindTo(&birth.request.parent), .{}, skill_owner.mail_files);
+            defer std.debug.assert(loop.drain());
+            while (!client.ready()) {
+                try std.testing.expect(try loop.advance());
+                if (loop.waiting) try self.settle();
+            }
+            try std.testing.expect(!loop.waiting and loop.birth == null);
+        }
+
         pub fn prepare(self: *ClientDriver, reply: *Reply, prepared: Prepared) !void {
             var client = self.newClient();
             defer client.deinit();
             while (true) {
                 try client.prepare(self.replies, reply, prepared);
                 if (!client.pending()) return;
-                try self.settle();
+                if (client.request.waiting.?.kind == .mail) try self.settleBirth(&client) else try self.settle();
                 try std.testing.expect(reply.body == .none);
                 try std.testing.expect(client.ready());
             }
@@ -1918,6 +1896,12 @@ test "INS-5 activity content stream native delivery reads each byte once and clo
     try std.testing.expect(!storage.isFenced());
 }
 
+fn configureForTest(replies: *Replies, command: *const wire_request.ConfigureCommand) !testing_parts.Mutation {
+    var request: wire_request.Request = .{ .configure = command.* };
+    try request.configure.store.set(replies.lease.paths.store_identity.slice());
+    return testing_parts.mutation(replies, &request, null, .configure);
+}
+
 test "presets seed configure before Store validation and idempotency" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1935,9 +1919,13 @@ test "presets seed configure before Store validation and idempotency" {
         \\{"model":"gpt-6.1-sol","effort":"low","compactAt":10000,"tools":[],"permissionMode":"ask","connection":"openai","instructions":"Preset instructions","outputSchema":{"type":"object"},"label":"Preset label"}
     , .{})).object;
     const presets = [_]core_tools.Preset{.{ .name = "review", .spec = spec }};
-    var host = Fixture{ .io = std.testing.io, .allocator = std.testing.allocator, .lease = undefined, .store = &storage, .presets = &presets };
+    var lease: platform.StoreLease = undefined;
+    lease.paths = .{};
+    try lease.paths.store_identity.set(root);
+    try lease.paths.scratch.set(root);
+    var host = Fixture{ .io = std.testing.io, .allocator = std.testing.allocator, .lease = &lease, .store = &storage, .presets = &presets };
     var host_parts: TestParts = undefined;
-    host_parts.attach(&host, undefined);
+    host_parts.attach(&host, &lease);
     var execution_state: execution_owner.Execution = undefined;
     const create = try arena.create(wire_request.ConfigureCommand);
     create.* = .{ .preset = .{} };
@@ -1949,19 +1937,16 @@ test "presets seed configure before Store validation and idempotency" {
     reload.* = .{ .preset = create.preset, .reload_skills = true };
     try reload.key.set("skills-reload-preset-empty");
     var replies = testing_parts.startReplies(&host, &execution_state);
-    const reload_refused = try Replies.submitConfigure(&replies, reload, null);
-    try std.testing.expect(reload_refused == .rejected);
-    try std.testing.expectEqual(protocol.ConfigurationRejection.unknown_session, reload_refused.rejected.code);
-    replies = testing_parts.repliesOf(&host, &execution_state);
-    try std.testing.expect((try Replies.submitConfigure(&replies, reload, null)).rejected.replayed);
+    for ([_]bool{ false, true }) |replayed| {
+        _, const refusal = try configureForTest(&replies, reload);
+        try std.testing.expectEqual(replayed, refusal.replayed);
+        try std.testing.expectEqualStrings("unknown_session", refusal.result.rejected.slice());
+    }
     reload.reload_skills = false;
-    replies = testing_parts.repliesOf(&host, &execution_state);
-    try std.testing.expect(try Replies.submitConfigure(&replies, reload, null) == .conflict);
-    replies = testing_parts.repliesOf(&host, &execution_state);
-    const first = try Replies.submitConfigure(&replies, create, null);
-    try std.testing.expect(first == .accepted);
-    try std.testing.expect(!first.accepted.replayed);
-    const session = first.accepted.session;
+    _, const conflict = try configureForTest(&replies, reload);
+    try std.testing.expect(conflict.result == .conflict);
+    const session, const first = try configureForTest(&replies, create);
+    try std.testing.expect(first.result == .accepted and !first.replayed);
     var observed = try storage.inspectSessionForTesting(session.slice());
     try std.testing.expectEqualStrings("gpt-6.1-sol", observed.model.slice());
     try std.testing.expectEqual(@as(?u64, 10000), observed.compaction_trigger_override);
@@ -1969,11 +1954,10 @@ test "presets seed configure before Store validation and idempotency" {
     try std.testing.expectEqualStrings("ask", observed.permission_mode.slice());
     try std.testing.expectEqualSlices(u8, &protocol.contentDigest("Preset instructions"), &observed.instructions.digest);
     try std.testing.expect(observed.output_schema != null);
-    replies = testing_parts.repliesOf(&host, &execution_state);
-    const replay = try Replies.submitConfigure(&replies, create, null);
-    try std.testing.expect(replay == .accepted and replay.accepted.replayed);
-    try std.testing.expectEqualStrings(session.slice(), replay.accepted.session.slice());
-    try std.testing.expectEqual(first.accepted.revision, replay.accepted.revision);
+    const replay_session, const replay = try configureForTest(&replies, create);
+    try std.testing.expect(replay.result == .accepted and replay.replayed);
+    try std.testing.expectEqualStrings(session.slice(), replay_session.slice());
+    try std.testing.expectEqual(first.result.accepted.configure.revision, replay.result.accepted.configure.revision);
 
     const override = try arena.create(wire_request.ConfigureCommand);
     override.* = .{ .preset = create.preset };
@@ -1998,10 +1982,9 @@ test "presets seed configure before Store validation and idempotency" {
         .length = "Overridden instructions".len,
         .digest = protocol.contentDigest("Overridden instructions"),
     };
-    replies = testing_parts.repliesOf(&host, &execution_state);
-    const overridden = try Replies.submitConfigure(&replies, override, null);
-    try std.testing.expect(overridden == .accepted);
-    try storage.inspectSession(overridden.accepted.session.slice(), &observed);
+    const other_session, const overridden = try configureForTest(&replies, override);
+    try std.testing.expect(overridden.result == .accepted);
+    try storage.inspectSession(other_session.slice(), &observed);
     try std.testing.expectEqualStrings("preset-override-model", observed.model.slice());
     try std.testing.expectEqualStrings("codex", observed.provider.?.slice());
     try std.testing.expectEqualStrings(root, observed.workspace.slice());
@@ -2017,13 +2000,12 @@ test "presets seed configure before Store validation and idempotency" {
         \\{"model":"gpt-6-sol","effort":"low","compactAt":10000,"tools":[],"permissionMode":"ask","connection":"openai","instructions":"Preset instructions","outputSchema":{"type":"object"},"label":"Preset label"}
     , .{})).object;
     const edited_presets = [_]core_tools.Preset{.{ .name = "review", .spec = edited_spec }};
-    host.presets = &edited_presets;
-    replies = testing_parts.repliesOf(&host, &execution_state);
-    const same = try Replies.submitConfigure(&replies, override, null);
-    try std.testing.expect(same == .accepted and same.accepted.replayed);
-    try std.testing.expectEqualStrings(overridden.accepted.session.slice(), same.accepted.session.slice());
-    replies = testing_parts.repliesOf(&host, &execution_state);
-    try std.testing.expect(try Replies.submitConfigure(&replies, create, null) == .conflict);
+    replies.presets = &edited_presets;
+    const same_session, const same = try configureForTest(&replies, override);
+    try std.testing.expect(same.result == .accepted and same.replayed);
+    try std.testing.expectEqualStrings(other_session.slice(), same_session.slice());
+    _, const changed = try configureForTest(&replies, create);
+    try std.testing.expect(changed.result == .conflict);
     try storage.inspectSession(session.slice(), &observed);
     try std.testing.expectEqualStrings("gpt-6.1-sol", observed.model.slice());
 
@@ -2034,35 +2016,27 @@ test "presets seed configure before Store validation and idempotency" {
     try invalid.configuration.workspace.value.set(root);
     invalid.configuration.compaction_trigger.state = .value;
     try invalid.configuration.compaction_trigger.value.set("0");
-    replies = testing_parts.repliesOf(&host, &execution_state);
-    const refused = try Replies.submitConfigure(&replies, invalid, null);
-    try std.testing.expect(refused == .rejected);
-    try std.testing.expectEqual(protocol.ConfigurationRejection.invalid_compaction_trigger, refused.rejected.code);
-    host.presets = &.{};
-    replies = testing_parts.repliesOf(&host, &execution_state);
-    try std.testing.expect(try Replies.submitConfigure(&replies, create, null) == .conflict);
+    _, const refused = try configureForTest(&replies, invalid);
+    try std.testing.expectEqualStrings("invalid_compaction_trigger", refused.result.rejected.slice());
+    replies.presets = &.{};
+    _, const removed = try configureForTest(&replies, create);
+    try std.testing.expect(removed.result == .conflict);
     const missing = try arena.create(wire_request.ConfigureCommand);
     missing.* = .{ .preset = create.preset };
     try missing.key.set("preset-missing");
-    replies = testing_parts.repliesOf(&host, &execution_state);
-    const unknown = try Replies.submitConfigure(&replies, missing, null);
-    try std.testing.expect(unknown == .rejected);
-    try std.testing.expectEqual(protocol.ConfigurationRejection.unknown_preset, unknown.rejected.code);
-    host.presets = &presets;
-    replies = testing_parts.repliesOf(&host, &execution_state);
-    const refused_again = try Replies.submitConfigure(&replies, missing, null);
-    try std.testing.expect(refused_again == .rejected and refused_again.rejected.replayed);
-    try std.testing.expectEqual(protocol.ConfigurationRejection.unknown_preset, refused_again.rejected.code);
+    _, const unknown = try configureForTest(&replies, missing);
+    try std.testing.expectEqualStrings("unknown_preset", unknown.result.rejected.slice());
+    replies.presets = &presets;
+    _, const refused_again = try configureForTest(&replies, missing);
+    try std.testing.expect(refused_again.replayed);
+    try std.testing.expectEqualStrings("unknown_preset", refused_again.result.rejected.slice());
     invalid.session = session;
     try invalid.key.set("preset-on-update");
-    replies = testing_parts.repliesOf(&host, &execution_state);
-    const update = try Replies.submitConfigure(&replies, invalid, null);
-    try std.testing.expect(update == .rejected);
-    try std.testing.expectEqual(protocol.ConfigurationRejection.preset_on_update, update.rejected.code);
-    replies = testing_parts.repliesOf(&host, &execution_state);
-    const update_replay = try Replies.submitConfigure(&replies, invalid, null);
-    try std.testing.expect(update_replay == .rejected and update_replay.rejected.replayed);
-    try std.testing.expectEqual(protocol.ConfigurationRejection.preset_on_update, update_replay.rejected.code);
+    for ([_]bool{ false, true }) |replayed| {
+        _, const update = try configureForTest(&replies, invalid);
+        try std.testing.expectEqual(replayed, update.replayed);
+        try std.testing.expectEqualStrings("preset_on_update", update.result.rejected.slice());
+    }
 }
 
 test "MCP list routes ask one named server or every server, refuse unknown or fenced asks, and report the Host instance" {
@@ -2185,6 +2159,15 @@ test "MCP list routes ask one named server or every server, refuse unknown or fe
 }
 
 test "configure parent inherits the Host environment only after a fresh creation" {
+    try inheritEnvironment(&.{ .engine = .sqlite });
+}
+
+test "store.mysql configure parent inherits the Host environment on a different lane only after a fresh creation" {
+    if (store_module.compiled_lanes < 2) return error.SkipZigTest;
+    try onMysql(inheritEnvironment);
+}
+
+fn inheritEnvironment(case: *const store_module.testing.Case) !void {
     const io = std.testing.io;
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -2196,7 +2179,7 @@ test "configure parent inherits the Host environment only after a fresh creation
     try lease.paths.scratch.set(root);
     try lease.paths.store_identity.set("s");
     var storage: store_module.Store = undefined;
-    try store_module.testing.testingSqliteStore(&storage, &tmp, io);
+    try store_module.testing.testingStoreLanes(case, &storage, &tmp, io);
     defer storage.close() catch unreachable;
     var environments: SessionEnvironments = undefined;
     try environments.init(io, allocator);
@@ -2209,12 +2192,7 @@ test "configure parent inherits the Host environment only after a fresh creation
     create.configuration.tools = try .of(&.{"bash"});
     const parent_reply = try storage.configure(&create, .{});
     const parent = parent_reply.accepted.session;
-    var offer = try SessionEnvironments.Offer.init(allocator, 4);
-    defer offer.deinit(allocator);
-    @memcpy(offer.room(), "A=1\x00");
-    environments.offer(parent.slice(), .{ .origin = .person, .admission = 1 }, &offer);
     var child: wire_request.ConfigureCommand = .{};
-    try child.key.set("env-child");
     child.configuration = (try store_module.testingCompleteConfiguration("unused", "", root, "model-a")).configuration;
     child.configuration.workspace.state = .omitted;
     child.configuration.provider.state = .omitted;
@@ -2223,31 +2201,54 @@ test "configure parent inherits the Host environment only after a fresh creation
     child.configuration.parent.state = .value;
     try child.configuration.parent.value.set(parent.slice());
     var replies = testing_parts.startReplies(&host, &execution_state);
-    const result = try Replies.submitConfigure(&replies, &child, null);
-    try std.testing.expect(result == .accepted);
-    const session = result.accepted.session;
-    const copied = (try environments.copy(session.slice(), allocator)).?;
-    defer allocator.free(copied);
-    try std.testing.expectEqualStrings("A=1\x00", copied);
-    const count = environments.len;
-    var newer = try SessionEnvironments.Offer.init(allocator, 4);
-    defer newer.deinit(allocator);
-    @memcpy(newer.room(), "B=2\x00");
-    environments.offer(parent.slice(), .{ .origin = .person, .admission = 2 }, &newer);
-    replies = testing_parts.repliesOf(&host, &execution_state);
-    const replay = try Replies.submitConfigure(&replies, &child, null);
-    try std.testing.expect(replay == .accepted and replay.accepted.replayed);
-    const retained = (try environments.copy(session.slice(), allocator)).?;
-    defer allocator.free(retained);
-    try std.testing.expectEqualStrings("A=1\x00", retained);
-    try child.key.set("env-child-refused");
-    child.configuration.provider.state = .value;
-    try child.configuration.provider.value.set("codex");
-    replies = testing_parts.repliesOf(&host, &execution_state);
-    const refusal = try Replies.submitConfigure(&replies, &child, null);
-    try std.testing.expect(refusal == .rejected);
-    try std.testing.expectEqual(protocol.ConfigurationRejection.parent_provider_forbidden, refusal.rejected.code);
-    try std.testing.expectEqual(count, environments.len);
+    const text = "child";
+    for ([_]std.meta.Tag(wire_request.Request){ .configure, .message }, 0..) |kind, index| {
+        var offer = try SessionEnvironments.Offer.init(allocator, 4);
+        defer offer.deinit(allocator);
+        @memcpy(offer.room(), "A=1\x00");
+        environments.offer(parent.slice(), .{ .origin = .person, .admission = index * 2 + 1 }, &offer);
+        var request: wire_request.Request = if (kind == .configure)
+            .{ .configure = child }
+        else
+            .{ .message = .{ .configuration = child.configuration, .text = .{ .state = .value, .borrowed = text.ptr, .length = text.len, .digest = protocol.contentDigest(text) } } };
+        const target: mutation_answer.Target = if (kind == .configure) .configure else .{ .message = .{ .bytes = text.len, .digest = protocol.contentDigest(text), .creates_session = true } };
+        const key = switch (request) {
+            inline .message, .configure => |*command| key: {
+                try command.store.set("s");
+                break :key &command.key;
+            },
+            else => unreachable,
+        };
+        var buffer: [64]u8 = undefined;
+        const lanes = storage.lanes().len;
+        const session = for (0..store_module.testing.homeDraws(@intCast(lanes))) |draw| {
+            try key.set(try std.fmt.bufPrint(&buffer, "env-child-{s}-{d}", .{ @tagName(kind), draw }));
+            const id, const result = try testing_parts.mutation(&replies, &request, null, target);
+            try std.testing.expect(result.result == .accepted and !result.replayed);
+            if (lanes == 1 or storage.bindToRef(id.slice()) != storage.bindToRef(parent.slice())) break id;
+        } else return error.TestUnexpectedResult;
+        const copied = (try environments.copy(session.slice(), allocator)).?;
+        defer allocator.free(copied);
+        try std.testing.expectEqualStrings("A=1\x00", copied);
+        const count = environments.len;
+        var newer = try SessionEnvironments.Offer.init(allocator, 4);
+        defer newer.deinit(allocator);
+        @memcpy(newer.room(), "B=2\x00");
+        environments.offer(parent.slice(), .{ .origin = .person, .admission = index * 2 + 2 }, &newer);
+        const replay_session, const replay = try testing_parts.mutation(&replies, &request, null, target);
+        try std.testing.expect(replay.result == .accepted and replay.replayed);
+        try std.testing.expectEqualStrings(session.slice(), replay_session.slice());
+        const retained = (try environments.copy(session.slice(), allocator)).?;
+        defer allocator.free(retained);
+        try std.testing.expectEqualStrings("A=1\x00", retained);
+        try key.set(try std.fmt.bufPrint(&buffer, "env-refused-{s}", .{@tagName(kind)}));
+        const configuration = if (kind == .configure) &request.configure.configuration else &request.message.configuration.?;
+        configuration.provider.state = .value;
+        try configuration.provider.value.set("codex");
+        _, const refusal = try testing_parts.mutation(&replies, &request, null, target);
+        try std.testing.expectEqualStrings("parent_provider_forbidden", refusal.result.rejected.slice());
+        try std.testing.expectEqual(count, environments.len);
+    }
 }
 
 test "every accepted control is traced exactly once before reply handling" {
@@ -2360,19 +2361,28 @@ test "every accepted control is traced exactly once before reply handling" {
     try std.testing.expectEqual(expected, covered);
 }
 
-test "SH-61 Host submits a sealed ordered input through Message admission" {
+test "SH-61 Host submits a sealed ordered input through Message admission and saves its skill once" {
+    try orderedMessage(&.{ .engine = .sqlite });
+}
+
+test "store.mysql SH-61 Host submits a sealed ordered input through Message admission and saves its skill once" {
+    try onMysql(orderedMessage);
+}
+
+fn orderedMessage(case: *const store_module.testing.Case) !void {
     const Capture = @import("InputCapture.zig");
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var root_buffer: [protocol.max_store_bytes]u8 = undefined;
     const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
-    var database_buffer: [platform.max_database_path_bytes]u8 = undefined;
+    try tmp.dir.createDirPath(std.testing.io, ".git");
+    try tmp.dir.createDirPath(std.testing.io, ".agents/skills/demo");
+    const file = ".agents/skills/demo/SKILL.md";
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = file, .data = "---\nname: demo\ndescription: First\n---\nbody\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "AGENTS.md", .data = "initial" });
     var storage: store_module.Store = undefined;
-    try store_module.opening.open(&storage, std.testing.io, try std.fmt.bufPrint(&database_buffer, "{s}/store.sqlite", .{root}), root);
+    try store_module.testing.testingStore(case, &storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
-    const configure = try store_module.testingCompleteConfiguration("parts-host-config", "", root, "model-a");
-    const configured = try storage.configure(&configure, .{});
-    try std.testing.expect(configured == .accepted);
     var lease: platform.StoreLease = undefined;
     lease.paths = .{};
     try lease.paths.store_identity.set(root);
@@ -2381,6 +2391,10 @@ test "SH-61 Host submits a sealed ordered input through Message admission" {
     var host_parts: TestParts = undefined;
     host_parts.attach(&host, &lease);
     var execution_state: execution_owner.Execution = undefined;
+    var replies = testing_parts.startReplies(&host, &execution_state);
+    const configure = try store_module.testingCompleteConfiguration("parts-host-config", "", root, "model-a");
+    const session, const configured = try configureForTest(&replies, &configure);
+    try std.testing.expect(configured.result == .accepted);
     var used: std.atomic.Value(u64) = .init(0);
     const spool = try tmp.dir.createFile(std.testing.io, "parts-spool", .{ .read = true });
     const index = try tmp.dir.createFile(std.testing.io, "parts-index", .{ .read = true });
@@ -2388,7 +2402,8 @@ test "SH-61 Host submits a sealed ordered input through Message admission" {
     capture.init(std.testing.io, spool, index, .{ .used = &used, .limit = 100000 });
     defer capture.close();
     const jpeg = @embedFile("testing/fixtures/input-baseline.jpg");
-    for ([_][]const u8{ "before", jpeg, "after" }, 0..) |bytes, ordinal| {
+    const before = "before /demo";
+    for ([_][]const u8{ before, jpeg, "after" }, 0..) |bytes, ordinal| {
         try capture.begin(if (ordinal == 1) .{ .image = .{ .assertion = .jpeg } } else .text, bytes.len);
         var offset: usize = 0;
         while (offset < bytes.len) {
@@ -2398,19 +2413,43 @@ test "SH-61 Host submits a sealed ordered input through Message admission" {
         try capture.end();
     }
     const loan = try capture.seal();
-    var command: wire_request.MessageCommand = .{ .session = configured.accepted.session };
-    try command.key.set("parts-host-message");
-    var offer = try SessionEnvironments.Offer.init(std.testing.allocator, 0);
-    var replies = testing_parts.startReplies(&host, &execution_state);
-    const result = try Replies.submitMessageInput(&replies, &command, &offer, loan, null);
-    try std.testing.expect(result == .accepted);
-    const content = result.accepted.content;
+    var request: wire_request.Request = .{ .message = .{ .session = session } };
+    try request.message.key.set("parts-host-message");
+    try request.message.store.set(root);
+    const Manifest = @import("input_parts.zig").Manifest;
+    var manifest: Manifest.Encoder = .{};
+    var entry: [Manifest.max_entry_bytes]u8 = undefined;
+    var cursor = loan.cursor();
+    while (try cursor.next()) |part| {
+        _ = try manifest.append(&.{ .length = part.range.length, .digest = part.range.digest, .kind = part.kind }, &entry);
+    }
+    const identity = (try manifest.finish()).parts;
+    const target: mutation_answer.Target = .{ .message = .{ .form = .parts, .bytes = identity.length, .digest = identity.digest } };
+    _, const accepted = try testing_parts.mutation(&replies, &request, loan, target);
+    try std.testing.expect(accepted.result == .accepted);
+    const content = accepted.input.?.accepted;
     try std.testing.expect(content == .parts);
     try std.testing.expectEqualSlices(u8, &loan.digest, &content.parts.identity.digest);
-    try std.testing.expectEqualDeep(@import("content_value.zig").Owner{ .message = result.accepted.admission_id }, content.parts.owner);
+    try std.testing.expectEqualDeep(@import("content_value.zig").Owner{ .message = accepted.result.accepted.message.admission }, content.parts.owner);
     var observed: store_module.Observed = undefined;
-    try storage.observeCommand(command.key.slice(), null, &observed);
+    try storage.observeCommand(request.message.key.slice(), null, &observed);
     try std.testing.expectEqualDeep(@import("content_value.zig").Available{ .value = content }, observed.full.observation.kind.message.?.content);
+    try tmp.dir.deleteFile(std.testing.io, file);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "AGENTS.md", .data = "edited" });
+    _, const replay = try testing_parts.mutation(&replies, &request, loan, target);
+    try std.testing.expect(replay.replayed);
+    try std.testing.expectEqual(accepted.result.accepted.message.admission, replay.result.accepted.message.admission);
+    try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&storage, "SELECT count(*) FROM context_capture WHERE session_ref=?1 AND name='demo'", .{session.slice()}));
+    const captures = "SELECT count(*) FROM context_capture WHERE session_ref=?1 AND kind='agents_md'";
+    try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&storage, captures, .{session.slice()}));
+    var reload: wire_request.ConfigureCommand = .{ .session = session, .reload_skills = true };
+    try reload.key.set("parts-host-reload");
+    for ([_]bool{ false, true }) |replayed| {
+        _, const answer = try configureForTest(&replies, &reload);
+        try std.testing.expectEqual(replayed, answer.replayed);
+        try std.testing.expectEqual(protocol.SkillsReloadStatus.reloaded, answer.result.accepted.configure.skills.?);
+        try std.testing.expectEqual(@as(u64, 2), try store_module.testing.queryU64(&storage, captures, .{session.slice()}));
+    }
 }
 
 pub const MutationWitness = struct {

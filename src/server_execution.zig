@@ -11564,7 +11564,14 @@ const HostSchedule = struct {
             var retained: ?named_scratch.Owner = null;
             var offer = try SessionEnvironments.Offer.init(allocator, 0);
             defer offer.deinit(allocator);
-            try self.service.prepare(&reply, .{ .socket = -1, .drop = .none, .instance = null, .needs_instance = false, .number = 1, .accepted_at_ns = 0, .request = &self.request, .environment = &offer, .parts = null, .retained_scratch = &retained });
+            self.service.serveStore();
+            var client = replies.Client.init(&self.service, store_module.LaneUnit.dispatchWake(self.wake));
+            defer client.deinit();
+            while (true) {
+                try client.prepare(&self.service, &reply, .{ .socket = -1, .drop = .none, .instance = null, .needs_instance = false, .number = 1, .accepted_at_ns = 0, .request = &self.request, .environment = &offer, .parts = null, .retained_scratch = &retained });
+                if (!client.pending()) break;
+                client.request.waiting.?.done.waitUncancelable(io);
+            }
             const wire = try reply_wire.sentWire(io, allocator, &reply);
             defer allocator.free(wire);
             try std.testing.expect(std.mem.startsWith(u8, wire, "HTTP/1.1 200 "));

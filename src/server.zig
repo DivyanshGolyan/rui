@@ -2390,7 +2390,133 @@ fn adoptRequestForTest(exchange: *Intake.Exchange, io: std.Io, allocator: std.me
     exchange.request = &ingress.request;
 }
 
-test "inline skills binding under heap exhaustion answers 503 without key admission or Host fencing" {
+test "Host preparation failures leave keys free and cannot mask a malformed Session or parent refusal" {
+    try preparationFailures(&.{ .engine = .sqlite });
+}
+
+test "store.mysql Host preparation failures leave keys free and cannot mask a malformed Session or parent refusal" {
+    preparationFailures(&.{ .engine = .mysql }) catch |err| return if (err == error.MysqlRequired) error.SkipZigTest else err;
+}
+
+fn preparationFailures(case: *const store_module.testing.Case) !void {
+    const Row = struct {
+        name: []const u8 = "absent",
+        parent: bool = false,
+        err: anyerror,
+        fenced: bool = false,
+        status: u16,
+        code: []const u8,
+    };
+    for ([_]Row{
+        .{ .err = error.OutOfMemory, .status = 503, .code = "OutOfMemory" },
+        .{ .err = error.OutOfMemory, .fenced = true, .status = 503, .code = "OutOfMemory" },
+        .{ .err = error.CanonicalStoreFailure, .status = 500, .code = "canonical_store_failure" },
+        .{ .err = error.CanonicalStoreFailure, .fenced = true, .status = 500, .code = "canonical_store_failure" },
+        .{ .err = error.SessionDamaged, .status = 500, .code = "SessionDamaged" },
+        .{ .err = error.SessionDamaged, .fenced = true, .status = 500, .code = "canonical_store_failure" },
+        .{ .err = error.AccessDenied, .status = 400, .code = "AccessDenied" },
+        .{ .err = error.AccessDenied, .name = "bad", .status = 200, .code = "invalid_session_reference" },
+        .{ .err = error.AccessDenied, .name = "bad!id", .status = 200, .code = "invalid_session_reference" },
+        .{ .err = error.AccessDenied, .parent = true, .status = 400, .code = "AccessDenied" },
+        .{ .err = error.AccessDenied, .parent = true, .name = "bad", .status = 200, .code = "unknown_session" },
+        .{ .err = error.AccessDenied, .parent = true, .name = "bad!id", .status = 200, .code = "unknown_session" },
+    }) |row| for ([_]Route{ .message, .configure }) |route| {
+        errdefer std.debug.print("{s}, session {s}, parent {}, {t}, fenced {}\n", .{ @tagName(route), row.name, row.parent, row.err, row.fenced });
+        const io = std.testing.io;
+        const allocator = std.testing.allocator;
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var storage: store_module.Store = undefined;
+        try store_module.testing.testingStore(case, &storage, &tmp, io);
+        defer storage.close() catch unreachable;
+        var lease: platform.StoreLease = undefined;
+        lease.paths = .{};
+        try lease.paths.store_identity.set("s");
+        var host: Fixture = .{ .io = io, .allocator = allocator, .lease = &lease, .store = &storage };
+        var host_parts: TestParts = undefined;
+        host_parts.attach(&host, &lease);
+        var execution_state: execution_owner.Execution = undefined;
+        var replies = server_replies.testing_parts.startReplies(&host, &execution_state);
+        var intake = testIntake(&host, &replies);
+        const key = "failed-prepare";
+        const text = "prompt";
+        const saved = row.status == 200;
+        const attempts: usize = if (saved) 2 else 1;
+        for (0..attempts) |attempt| {
+            var driver: server_replies.testing_parts.ClientDriver = undefined;
+            try driver.init(&replies);
+            defer driver.deinit();
+            var exchange: Intake.Exchange = .{
+                .owner = &intake,
+                .fd = -1,
+                .route = route,
+                .number = 1,
+                .state = .reply,
+                .accepted_at_ns = 0,
+                .deadline = 0,
+                .header = .{ .route = route, .content_length = 0 },
+                .client = driver.newClient(),
+            };
+            defer std.debug.assert(exchange.cleanup());
+            const session = if (row.parent) "" else row.name;
+            var request: wire_request.Request = if (route == .message) .{ .message = .{
+                .store = try .from("s"),
+                .key = try .from(key),
+                .session = try .from(session),
+                .text = .{ .state = .value, .borrowed = text.ptr, .length = text.len, .digest = protocol.contentDigest(text) },
+            } } else .{ .configure = .{ .store = try .from("s"), .key = try .from(key), .session = try .from(session), .reload_skills = !row.parent } };
+            if (row.parent) {
+                const child: wire_request.Configuration = .{ .parent = .{ .state = .value, .value = try .from(row.name) } };
+                if (route == .message) request.message.configuration = child else request.configure.configuration = child;
+            }
+            exchange.request = &request;
+            if (route == .message) exchange.environment = try .init(allocator, 0);
+            while (true) {
+                exchange.prepare() catch |err| exchange.fail(err);
+                const client = if (exchange.client) |*pending| pending else break;
+                switch (client.request.waiting.?.kind) {
+                    .preflight, .read => {
+                        const lane = storage.bind();
+                        const read = lane.takeLoan() orelse return error.TestUnexpectedResult;
+                        if (row.fenced) store_module.fenceForTesting(&storage, error.CanonicalStoreFailure);
+                        lane.finishLoan(read, row.err);
+                    },
+                    else => try driver.settle(),
+                }
+            }
+            try std.testing.expect(exchange.request == null and exchange.environment == null);
+            const wire = try sentReplyWire(io, allocator, exchange.reply.?);
+            defer allocator.free(wire);
+            errdefer std.debug.print("{s}\n", .{wire});
+            try std.testing.expect(wire.len >= 12);
+            try std.testing.expectEqual(row.status, try std.fmt.parseInt(u16, wire[9..12], 10));
+            const decoder = @import("protocol_reply.zig");
+            const target: decoder.MutationTarget = if (route == .configure) .configure else .{ .message = .{ .bytes = text.len, .digest = protocol.contentDigest(text), .creates_session = row.parent } };
+            const decoded = decoder.decodeMutationReply(.{ .status = row.status, .body = server_reply.bodyOf(wire) }, session, target);
+            if (saved) {
+                const answer = try decoded.answer;
+                try std.testing.expectEqualStrings(row.code, answer.result.rejected.slice());
+                try std.testing.expectEqual(attempt != 0, answer.replayed);
+            } else {
+                try std.testing.expect(decoded.diagnostic != null);
+                try std.testing.expectEqualStrings(row.code, decoded.diagnostic.?.code.slice());
+            }
+        }
+        try std.testing.expectEqual(row.fenced, storage.isFenced());
+        try std.testing.expectEqual(@as(u64, @intFromBool(saved)), try store_module.testing.queryU64(&storage, "SELECT count(*) FROM command WHERE command_key=?1", .{key}));
+        if (saved) {
+            try std.testing.expect(host.lifecycle.launchAllowed());
+            var root_buffer: [protocol.max_workspace_bytes]u8 = undefined;
+            const root = root_buffer[0..try tmp.dir.realPath(io, &root_buffer)];
+            var healthy: wire_request.Request = .{ .configure = try store_module.testingCompleteConfiguration("healthy", "", root, "model-a") };
+            try healthy.configure.store.set("s");
+            _, const accepted = try server_replies.testing_parts.mutation(&replies, &healthy, null, .configure);
+            try std.testing.expect(accepted.result == .accepted and !accepted.replayed);
+        }
+    };
+}
+
+test "inline skills binding under heap exhaustion leaves no key admission or Host fence" {
     const skills = @import("skills.zig");
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2430,36 +2556,28 @@ test "inline skills binding under heap exhaustion answers 503 without key admiss
     var execution_state: execution_owner.Execution = undefined;
     execution_state.init(&.{}, null, &host_parts.lifecycle, &host.scratch_used, null);
     const text = "prompt /demo";
-    var command: wire_request.MessageCommand = .{ .session = configured.accepted.session, .text = .{ .state = .value, .borrowed = text.ptr, .length = text.len, .digest = protocol.contentDigest(text) } };
-    try command.key.set("pressure-key");
+    var message: wire_request.Request = .{ .message = .{ .store = try .from(root), .session = configured.accepted.session, .text = .{ .state = .value, .borrowed = text.ptr, .length = text.len, .digest = protocol.contentDigest(text) } } };
+    try message.message.key.set("pressure-key");
+    const target: @import("mutation_answer.zig").Target = .{ .message = .{ .bytes = text.len, .digest = protocol.contentDigest(text) } };
     var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
     var fail_index: usize = 0;
+    var replies = server_replies.testing_parts.repliesOf(&host, &execution_state);
     while (true) : (fail_index += 1) {
-        var oom_offer = try SessionEnvironments.Offer.init(std.testing.allocator, 0);
         failing = .init(std.testing.allocator, .{ .fail_index = fail_index });
-        host.allocator = failing.allocator();
-        var replies = server_replies.testing_parts.repliesOf(&host, &execution_state);
-        const result = Replies.submitMessage(&replies, &command, &oom_offer, null);
-        host.allocator = std.testing.allocator;
+        replies.allocator = failing.allocator();
+        const result = server_replies.testing_parts.mutation(&replies, &message, null, target);
         try std.testing.expect(!storage.isFenced() and host.lifecycle.launchAllowed());
-        if (!failing.has_induced_failure) break;
+        if (!failing.has_induced_failure) {
+            _, const answer = try result;
+            try std.testing.expect(answer.result == .accepted and !answer.replayed);
+            break;
+        }
         try std.testing.expectError(error.OutOfMemory, result);
-        try std.testing.expect(!try storage.commandExists(command.key.slice()));
+        try std.testing.expect(!try storage.commandExists(message.message.key.slice()));
     }
     try std.testing.expect(fail_index > 2);
-    try std.testing.expect(try storage.commandExists(command.key.slice()));
-    var replies = server_replies.testing_parts.repliesOf(&host, &execution_state);
-    var intake = testIntake(&host, &replies);
-    const accepted_at = nowNs(std.testing.io);
-    var exchange = Intake.Exchange{ .owner = &intake, .fd = -1, .accepted_at_ns = accepted_at, .deadline = @as(i128, accepted_at) + 10 * std.time.ns_per_s };
-    defer if (exchange.reply) |reply| {
-        reply.deinit();
-        host.allocator.destroy(reply);
-    };
-    exchange.fail(error.OutOfMemory);
-    const sent = try sentReplyWire(std.testing.io, std.testing.allocator, exchange.reply.?);
-    defer std.testing.allocator.free(sent);
-    try std.testing.expect(std.mem.startsWith(u8, sent, "HTTP/1.1 503 "));
+    try std.testing.expect(try storage.commandExists(message.message.key.slice()));
+    try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&storage, "SELECT count(*) FROM context_capture WHERE session_ref=?1 AND name='demo'", .{configured.accepted.session.slice()}));
     host.allocator = failing.allocator();
     replies = server_replies.testing_parts.repliesOf(&host, &execution_state);
     try std.testing.expectError(error.OutOfMemory, Replies.readSkillSuggestions(&replies, std.testing.allocator, .{ .session = configured.accepted.session.slice() }, ""));
@@ -2473,31 +2591,26 @@ test "inline skills binding under heap exhaustion answers 503 without key admiss
     defer preview.deinit(std.testing.allocator);
     try std.testing.expectEqual(@import("skill_suggestions.zig").capacity, preview.entries.len);
     try std.testing.expectEqual(entries.len, preview.total);
-    var retry_offer = try SessionEnvironments.Offer.init(std.testing.allocator, 0);
-    replies = server_replies.testing_parts.repliesOf(&host, &execution_state);
-    const accepted = try Replies.submitMessage(&replies, &command, &retry_offer, null);
-    try std.testing.expect(accepted == .accepted and accepted.accepted.replayed);
-    try std.testing.expectEqual(@as(u64, text.len), accepted.accepted.content.text.length);
+    _, const accepted = try server_replies.testing_parts.mutation(&replies, &message, null, target);
+    try std.testing.expect(accepted.result == .accepted and accepted.replayed);
+    try std.testing.expectEqual(@as(u64, text.len), accepted.input.?.accepted.text.length);
     try std.testing.expect(host.lifecycle.launchAllowed() and !storage.isFenced());
-    replies.serveStore();
-    var detached_offer = try SessionEnvironments.Offer.init(std.testing.allocator, 0);
-    try std.testing.expectError(error.MultiLaneDispatchUnavailable, Replies.submitMessage(&replies, &command, &detached_offer, null));
-    var reload: wire_request.ConfigureCommand = .{ .session = configured.accepted.session, .reload_skills = true };
-    try reload.key.set("pressure-reload");
+    try expectDetachedMessage(&host, &message);
+    var reload: wire_request.Request = .{ .configure = .{ .store = try .from(root), .session = configured.accepted.session, .reload_skills = true } };
+    try reload.configure.key.set("pressure-reload");
     fail_index = 0;
     while (true) : (fail_index += 1) {
         failing = .init(std.testing.allocator, .{ .fail_index = fail_index });
-        host.allocator = failing.allocator();
-        replies = server_replies.testing_parts.repliesOf(&host, &execution_state);
-        const result = Replies.submitConfigure(&replies, &reload, null);
-        host.allocator = std.testing.allocator;
+        replies.allocator = failing.allocator();
+        const result = server_replies.testing_parts.mutation(&replies, &reload, null, .configure);
         try std.testing.expect(!storage.isFenced() and host.lifecycle.launchAllowed());
         if (!failing.has_induced_failure) {
-            try std.testing.expectEqual(protocol.SkillsReloadStatus.reloaded, (try result).accepted.skills.?);
+            _, const answer = try result;
+            try std.testing.expectEqual(protocol.SkillsReloadStatus.reloaded, answer.result.accepted.configure.skills.?);
             break;
         }
         try std.testing.expectError(error.OutOfMemory, result);
-        try std.testing.expect(!try storage.commandExists(reload.key.slice()));
+        try std.testing.expect(!try storage.commandExists(reload.configure.key.slice()));
     }
     try std.testing.expect(fail_index > 2);
     try store_module.testingFailReadsOf(&storage, "session");
@@ -3772,7 +3885,16 @@ test "only a fresh Message changes its Session's environment; a replay or a reje
             exchange.apply(try exchange.work());
             try std.testing.expectEqual(.ready, exchange.state);
             exchange.apply(.prepare);
-            try exchange.prepare();
+            var driver: server_replies.testing_parts.ClientDriver = undefined;
+            try driver.init(&replies);
+            defer driver.deinit();
+            exchange.client = driver.newClient();
+            while (true) {
+                try exchange.prepare();
+                if (exchange.client == null) break;
+                try std.testing.expect(exchange.environment != null);
+                try driver.settle();
+            }
             try std.testing.expectEqual(null, exchange.environment);
         }
     };
@@ -3903,10 +4025,10 @@ test "MySQL Host readiness reports doublewrite OFF while SQLite stays unchanged"
     try std.testing.expect(protocol.shapeBytes(shape.head) + optional_bytes <= protocol.max_host_info_response_bytes);
 }
 
-fn prepareTest(replies: *Replies, reply: *Reply, header: Header, request: *wire_request.Request, offer: ?*SessionEnvironments.Offer, parts: ?@import("InputCapture.zig").Loan) !void {
+fn prepareTest(replies: *Replies, reply: *Reply, header: Header, request: *wire_request.Request) !void {
     var retained: ?named_scratch.Owner = null;
     defer std.debug.assert(retained == null);
-    try replies.prepare(reply, .{
+    try server_replies.testing_parts.prepare(replies, reply, .{
         .socket = -1,
         .drop = header.drop,
         .instance = header.instance,
@@ -3914,8 +4036,8 @@ fn prepareTest(replies: *Replies, reply: *Reply, header: Header, request: *wire_
         .number = 0,
         .accepted_at_ns = 0,
         .request = request,
-        .environment = offer,
-        .parts = parts,
+        .environment = null,
+        .parts = null,
         .retained_scratch = &retained,
     });
 }
@@ -3956,7 +4078,7 @@ test "creation receipt survives dropped and failed reply allocation" {
     var reply: Reply = undefined;
     reply.init(std.testing.io, std.testing.allocator, null);
     defer reply.deinit();
-    try std.testing.expectError(error.OutOfMemory, prepareTest(&replies, &reply, header, request, null, null));
+    try std.testing.expectError(error.OutOfMemory, prepareTest(&replies, &reply, header, request));
     try std.testing.expect(!try storage.commandExists(request.configure.key.slice()));
     try std.testing.expectEqual(receipt_failure.allocated_bytes, receipt_failure.freed_bytes);
     var accounting = std.testing.FailingAllocator.init(std.testing.allocator, .{});
@@ -3965,14 +4087,14 @@ test "creation receipt survives dropped and failed reply allocation" {
     reply.deinit();
     replies = server_replies.testing_parts.repliesOf(&host, &execution_state);
     reply.init(std.testing.io, output_failure.allocator(), null);
-    try prepareTest(&replies, &reply, header, request, null, null);
+    try prepareTest(&replies, &reply, header, request);
     try std.testing.expect(reply.next(0) == .retire);
     try std.testing.expect(try storage.commandExists(request.configure.key.slice()));
     try std.testing.expect(accounting.allocations > 0);
     try std.testing.expectEqual(accounting.allocated_bytes, accounting.freed_bytes);
     reply.deinit();
     reply.init(std.testing.io, std.testing.allocator, null);
-    try prepareTest(&replies, &reply, header, request, null, null);
+    try prepareTest(&replies, &reply, header, request);
     const first_body = try sentBody(std.testing.allocator, &reply);
     defer std.testing.allocator.free(first_body);
     try std.testing.expect(std.mem.indexOf(u8, first_body, "\"configuration\"") != null);
@@ -3988,7 +4110,7 @@ test "creation receipt survives dropped and failed reply allocation" {
     const first_session = try readSession(first_body);
     try std.testing.expectEqual(accounting.allocated_bytes, accounting.freed_bytes);
     reply.deinit();
-    try prepareTest(&replies, &reply, header, request, null, null);
+    try prepareTest(&replies, &reply, header, request);
     const replayed_body = try sentBody(std.testing.allocator, &reply);
     defer std.testing.allocator.free(replayed_body);
     try std.testing.expectEqualStrings(first_session.slice(), (try readSession(replayed_body)).slice());
@@ -3996,11 +4118,11 @@ test "creation receipt survives dropped and failed reply allocation" {
     reply.deinit();
     try request.configure.key.set("receipt-drop");
     header.drop = .after_commit;
-    try prepareTest(&replies, &reply, header, request, null, null);
+    try prepareTest(&replies, &reply, header, request);
     try std.testing.expect(reply.next(0) == .retire);
     try std.testing.expectEqual(accounting.allocated_bytes, accounting.freed_bytes);
     header.drop = .none;
-    try prepareTest(&replies, &reply, header, request, null, null);
+    try prepareTest(&replies, &reply, header, request);
     const dropped_body = try sentBody(std.testing.allocator, &reply);
     defer std.testing.allocator.free(dropped_body);
     try std.testing.expect(std.mem.indexOf(u8, dropped_body, "\"configuration\"") != null);
@@ -4008,7 +4130,7 @@ test "creation receipt survives dropped and failed reply allocation" {
     const dropped_session = try readSession(dropped_body);
     try std.testing.expectEqual(accounting.allocated_bytes, accounting.freed_bytes);
     reply.deinit();
-    try prepareTest(&replies, &reply, header, request, null, null);
+    try prepareTest(&replies, &reply, header, request);
     const dropped_replay = try sentBody(std.testing.allocator, &reply);
     defer std.testing.allocator.free(dropped_replay);
     try std.testing.expectEqualStrings(dropped_session.slice(), (try readSession(dropped_replay)).slice());
@@ -4194,7 +4316,7 @@ test "SH-51 a route that cannot serve a parts value refuses it as ordinary and l
             try std.testing.expectEqual(.ready, exchange.state);
             const reply = try exchange.ensureReply();
             exchange.apply(.prepare);
-            const saved = server_replies.testing_parts.savedRead(exchange.request.?);
+            const saved = server_replies.testing_parts.needsClient(exchange.request.?);
             var driver: server_replies.testing_parts.ClientDriver = undefined;
             if (saved) {
                 try driver.init(&replies);
@@ -5314,7 +5436,7 @@ test "SH-65 Host wire admits image bytes in order and preserves refusal identity
             var reply: Reply = undefined;
             reply.init(std.testing.io, std.testing.allocator, null);
             defer reply.deinit();
-            try replies.prepare(&reply, .{ .socket = -1, .drop = .none, .instance = null, .needs_instance = false, .number = 991, .accepted_at_ns = 0, .request = request, .environment = &offer, .parts = ingress.parts_loan, .retained_scratch = &retained });
+            try server_replies.testing_parts.prepare(&replies, &reply, .{ .socket = -1, .drop = .none, .instance = null, .needs_instance = false, .number = 991, .accepted_at_ns = 0, .request = request, .environment = &offer, .parts = ingress.parts_loan, .retained_scratch = &retained });
             const sent = try sentBody(std.testing.allocator, &reply);
             defer std.testing.allocator.free(sent);
             try std.testing.expect(std.mem.indexOf(u8, sent, expected) != null);
@@ -5388,24 +5510,40 @@ test "dispatch wake and intake use independent directions of the Host socket pai
     try std.testing.expectEqual(@as(u8, 'x'), byte[0]);
 }
 
+fn expectDetachedMessage(host: *Fixture, request: *wire_request.Request) !void {
+    var execution_state: execution_owner.Execution = undefined;
+    var replies = server_replies.testing_parts.startReplies(host, &execution_state);
+    replies.serveStore();
+    var intake = testIntake(host, &replies);
+    var exchange: Intake.Exchange = .{
+        .owner = &intake,
+        .fd = -1,
+        .accepted_at_ns = 0,
+        .deadline = 0,
+        .state = .reply,
+        .route = .message,
+        .header = .{ .route = .message, .content_length = 0 },
+        .number = 1,
+        .request = request,
+        .environment = try .init(host.allocator, 0),
+    };
+    defer std.debug.assert(exchange.cleanup());
+    try exchange.prepare();
+    try std.testing.expect(exchange.client == null and exchange.environment == null);
+    const wire = try sentReplyWire(host.io, host.allocator, exchange.reply.?);
+    defer host.allocator.free(wire);
+    try std.testing.expect(std.mem.startsWith(u8, wire, "HTTP/1.1 503 "));
+    try std.testing.expect(std.mem.indexOf(u8, wire, "multi_lane_dispatch_unavailable") != null);
+    try std.testing.expect(!host.store.isFenced() and host.lifecycle.launchAllowed());
+}
+
 const LaneMessageTest = struct {
-    const Wake = @import("DispatchWake.zig");
     const Session = protocol.Bounded(protocol.max_session_bytes);
     const Race = enum { none, reserve, shutdown };
     const Window = enum { preflight, submission };
 
-    replies: *Replies,
-    wake: *Wake,
+    driver: *server_replies.testing_parts.ClientDriver,
     request: *wire_request.Request,
-    reply: Reply = undefined,
-    done: std.atomic.Value(bool) = .init(false),
-    result: anyerror!void = undefined,
-
-    fn worker(self: *LaneMessageTest, offer: *SessionEnvironments.Offer) void {
-        self.result = prepareTest(self.replies, &self.reply, .{ .route = .message, .content_length = 0 }, self.request, offer, null);
-        self.done.store(true, .release);
-        self.wake.signal();
-    }
 
     fn intervene(unit: *store_module.LaneUnit, id: change_ring.Id, race: Race) !void {
         switch (race) {
@@ -5421,44 +5559,38 @@ const LaneMessageTest = struct {
 
     fn send(self: *LaneMessageTest, unit: *store_module.LaneUnit, session: Session, key: []const u8, text: []const u8, race: Race, window: Window, status: []const u8, code: []const u8) !void {
         const id = session.slice()[0..change_ring.id_bytes].*;
-        try std.testing.expect(self.replies.store.bindTo(&id) == unit.lane);
+        try std.testing.expect(self.driver.replies.store.bindTo(&id) == unit.lane);
         self.request.* = .{ .message = .{ .session = session, .text = .{ .state = .value, .borrowed = text.ptr, .length = text.len, .digest = protocol.contentDigest(text) } } };
         try self.request.message.key.set(key);
-        try self.request.message.store.set(self.replies.lease.paths.store_identity.slice());
+        try self.request.message.store.set(self.driver.replies.lease.paths.store_identity.slice());
         var offer = try SessionEnvironments.Offer.init(std.testing.allocator, 0);
         defer offer.deinit(std.testing.allocator);
-        self.reply.init(std.testing.io, std.testing.allocator, null);
-        defer self.reply.deinit();
-        self.done.store(false, .release);
+        var reply: Reply = undefined;
+        reply.init(std.testing.io, std.testing.allocator, null);
+        defer reply.deinit();
+        var retained: ?named_scratch.Owner = null;
+        const prepared: server_replies.Prepared = .{ .socket = -1, .drop = .none, .instance = null, .needs_instance = false, .number = 1, .accepted_at_ns = 0, .request = self.request, .environment = &offer, .parts = null, .retained_scratch = &retained };
+        var client = self.driver.newClient();
+        defer client.deinit();
         if (window == .preflight) try intervene(unit, id, race);
         var preflight = false;
-        {
-            const thread = try std.Thread.spawn(.{}, worker, .{ self, &offer });
-            defer thread.join();
-            errdefer unit.stop();
-            while (true) {
-                self.wake.reset();
-                if (self.done.load(.acquire)) break;
-                if (!unit.receive(false)) {
-                    var wait = self.wake.waitUntil(Wake.afterMs(10_000));
-                    try std.testing.expect(try wait.poll());
-                    continue;
-                }
-                if (unit.phase == .preflight) {
-                    preflight = true;
-                    if (window == .submission) try intervene(unit, id, race);
-                }
-                while (!unit.idle() and !unit.advance()) unit.awaitForTesting();
+        while (true) {
+            try client.prepare(self.driver.replies, &reply, prepared);
+            if (!client.pending()) break;
+            try std.testing.expect(unit.receive(false));
+            if (unit.phase == .preflight) {
+                preflight = true;
+                if (window == .submission) try intervene(unit, id, race);
             }
+            unit.settleForTesting();
         }
-        try self.result;
         try std.testing.expectEqual(window == .submission or race == .reserve, preflight);
-        const wire = try server_reply.sentWire(std.testing.io, std.testing.allocator, &self.reply);
+        const wire = try server_reply.sentWire(std.testing.io, std.testing.allocator, &reply);
         defer std.testing.allocator.free(wire);
         try std.testing.expect(std.mem.startsWith(u8, wire, status));
         try std.testing.expect(std.mem.indexOf(u8, wire, code) != null);
         if (std.mem.eql(u8, status, "HTTP/1.1 200 ")) try std.testing.expect(std.mem.indexOf(u8, wire, session.slice()) != null);
-        try std.testing.expect(!self.replies.store.isFenced() and self.replies.lifecycle.launchAllowed());
+        try std.testing.expect(!self.driver.replies.store.isFenced() and self.driver.replies.lifecycle.launchAllowed());
     }
 
     fn run() !void {
@@ -5495,24 +5627,16 @@ const LaneMessageTest = struct {
         var execution_state: execution_owner.Execution = undefined;
         execution_state.init(&.{}, null, &parts.lifecycle, &host.scratch_used, null);
         var replies = server_replies.testing_parts.repliesOf(&host, &execution_state);
-        replies.serveStore();
-        var wake = try Wake.init();
-        defer wake.deinit();
-        var client: LaneMessageTest = .{ .replies = &replies, .wake = &wake, .request = try std.testing.allocator.create(wire_request.Request) };
-        defer std.testing.allocator.destroy(client.request);
-        const units = try std.testing.allocator.alloc(store_module.LaneUnit, 2);
-        defer std.testing.allocator.free(units);
+        const request = try std.testing.allocator.create(wire_request.Request);
+        defer std.testing.allocator.destroy(request);
         {
-            for (units, 0..) |*unit, index| {
-                unit.* = .{ .lane = &storage.lanes()[index] };
-                unit.attach(wake.sender());
-            }
-            defer for (units) |*unit| {
-                unit.stop();
-                unit.detach();
-            };
+            var driver: server_replies.testing_parts.ClientDriver = undefined;
+            try driver.init(&replies);
+            defer driver.deinit();
+            var client: LaneMessageTest = .{ .driver = &driver, .request = request };
+            const units = driver.units;
             parts.lifecycle.finishHomeStartup();
-            if (storage.lanes().len == units.len) try parts.lifecycle.awaitHomes(&storage);
+            try parts.lifecycle.awaitHomes(&storage);
             try client.send(&units[0], a, "skill", "use /demo", .none, .submission, "HTTP/1.1 200 ", "\"status\":\"accepted\"");
             (try tmp.dir.createFile(io, "AGENTS.md", .{})).close(io);
             try client.send(&units[0], a, "governing", "plain", .none, .submission, "HTTP/1.1 200 ", "\"status\":\"accepted\"");
@@ -5528,7 +5652,9 @@ const LaneMessageTest = struct {
             try client.send(&units[1], b, "fourth", "hello", .none, .submission, "HTTP/1.1 200 ", "\"status\":\"accepted\"");
         }
         try std.testing.expectError(error.MultiLaneDispatchUnavailable, parts.lifecycle.awaitHomes(&storage));
-        try client.send(&units[0], a, "detached", "hello", .none, .preflight, "HTTP/1.1 503 ", "multi_lane_dispatch_unavailable");
+        request.message.session = a;
+        try request.message.key.set("detached");
+        try expectDetachedMessage(&host, request);
         store_module.testing.hostSchedule.close(&storage);
         is_open = false;
         try store_module.testing.hostSchedule.open(&storage, &tmp);
@@ -5579,7 +5705,7 @@ test "store.mysql intake finishes a committed Configure and a queued refusal onc
     const facts = server_replies.testing_parts.factsOf(&host);
     var replies = Replies.init(shared, facts, &state);
     replies.serveStore();
-    var wake = try LaneMessageTest.Wake.init();
+    var wake = try @import("DispatchWake.zig").init();
     defer wake.deinit();
     var unit: store_module.LaneUnit = .{ .lane = storage.bindToRef(session.slice()) };
     unit.attach(wake.sender());
