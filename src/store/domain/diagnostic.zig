@@ -26,8 +26,16 @@ pub fn settledEvidence(payload: ?Payload, paired: bool, claim: ?Payload) ?Eviden
 const Row = @import("../../diagnostic_read.zig").Row;
 pub const Rejection = rsql.Blob(160);
 
+const rejection_codes = blk: {
+    var codes: []const u8 = "";
+    for (@import("std").enums.values(@import("../../failure_class.zig").Output)) |output| {
+        codes = codes ++ (if (codes.len == 0) "'" else ",'") ++ @tagName(output) ++ "'";
+    }
+    break :blk codes;
+};
+
 pub const rejection_sql = "CASE WHEN f.edge=2 AND f.retry_due_at_ms IS NULL AND f.occurrence=o.attempt_ordinal AND c.edge IS NULL " ++
-    "AND o.resolution_code IN ('malformed_provider_output','unsupported_provider_output','unsupported_output_schema','contradictory_provider_output') THEN " ++
+    "AND o.resolution_code IN (" ++ rejection_codes ++ ") THEN " ++
     @import("content.zig").Field.boundedBytes("o.resolution_content_id", Rejection.blob_capacity, "private=0 AND form=0") ++ " END AS rejection";
 
 pub fn withRejection(row: Row, rejection: ?Rejection) Row {
