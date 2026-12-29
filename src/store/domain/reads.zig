@@ -372,6 +372,8 @@ const publication_source = "FROM conversation_entry e @index(conversation_entry_
     "LEFT JOIN action_operation b @index(action_operation_background) ON b.session_ref=e.session_ref AND b.background_position=e.session_position " ++
     "WHERE e.session_ref=?1 AND e.entry_kind=7 AND e.session_position ";
 
+const publication_time = "coalesce(b.background_at,a.resolved_at,op.resolved_at) ";
+
 const published_calls = "(SELECT CASE WHEN coalesce(b.parent_operation_id,a.parent_operation_id)=op.operation_id " ++
     "OR c.acceptance_position=e.session_position THEN c.call_ordinal+1 END FROM model_output_item c WHERE c.operation_id=op.operation_id " ++
     "AND c.call_ordinal IS NOT NULL ORDER BY c.operation_id DESC,c.call_ordinal DESC LIMIT 1)";
@@ -414,8 +416,7 @@ fn Publications(comptime forward: bool) type {
             "UNION ALL SELECT e.session_position,0,CASE WHEN item.message_content_id IS NOT NULL THEN 0 END,NULL FROM conversation_entry e @index(conversation_entry_activity_assistant) " ++
             "LEFT JOIN model_output_item item ON item.operation_id=e.source_operation_id AND item.item_ordinal=e.source_item_ordinal " ++
             "WHERE e.session_ref=?1 AND e.entry_kind=3 AND e.session_position BETWEEN ?2 AND ?3 " ++
-            "UNION ALL SELECT e.session_position,1," ++ published_calls ++ "," ++
-            "coalesce(b.background_at,a.resolved_at,op.resolved_at) " ++ publication_source ++ "BETWEEN ?2 AND ?3 " ++
+            "UNION ALL SELECT e.session_position,1," ++ published_calls ++ "," ++ publication_time ++ publication_source ++ "BETWEEN ?2 AND ?3 " ++
             "UNION ALL SELECT i.session_position,0,CASE WHEN i.hosted_action IS NOT NULL THEN 1 END,op.resolved_at FROM model_output_item i @index(model_output_kind_history) LEFT JOIN model_call op ON op.operation_id=i.operation_id " ++
             "WHERE i.session_ref=?1 AND i.item_kind=5 AND i.session_position BETWEEN ?2 AND ?3 " ++
             "), events(position,ordinal,steps,at) AS (SELECT admission_position,0,CASE WHEN source_kind IN (" ++ feedSources(false, true) ++ ") THEN 1 ELSE 0 END,admitted_at FROM admission @index(admission_activity) " ++
@@ -705,10 +706,6 @@ fn resolutionActionSql(comptime call: []const u8, comptime action: []const u8) [
     return "CASE WHEN " ++ call ++ ".rejection_content_id IS NULL AND " ++ action ++ ".background_content_id IS NULL THEN " ++ action ++ ".action_id END";
 }
 
-fn timeSql(comptime action: []const u8, comptime operation: []const u8) []const u8 {
-    return "coalesce(" ++ action ++ ".background_at," ++ action ++ ".resolved_at," ++ operation ++ ".resolved_at)";
-}
-
 fn codeSql(comptime call: []const u8, comptime action: []const u8) []const u8 {
     return "coalesce(" ++ call ++ ".rejection_code,CASE WHEN " ++ action ++ ".background_position IS NOT NULL THEN 'background' ELSE " ++ action ++ ".resolution_code END)";
 }
@@ -725,8 +722,7 @@ const public_tool_result = rsql.Read(.{
         "WHERE linked.operation_id=op.operation_id AND linked.item_kind=3 AND CASE WHEN linked.session_ref=op.session_ref AND t.session_ref=op.session_ref " ++
         "AND linked.attempt_ordinal=op.attempt_ordinal AND " ++
         "((linked.rejection_code IS NOT NULL AND a.action_id IS NULL AND (rejection.content_id IS NULL OR rejection.private=0)) OR (linked.rejection_code IS NULL AND a.action_id IS NOT NULL AND a.session_ref=op.session_ref AND (result.content_id IS NULL OR result.private=0))) THEN 0 ELSE 1 END=1) AS consistent,op.operation_id," ++
-        "(SELECT " ++ timeSql("a", "op") ++ " FROM model_output_item c LEFT JOIN action_operation a ON a.parent_operation_id=c.operation_id AND a.call_ordinal=c.call_ordinal " ++
-        "WHERE c.operation_id=op.operation_id AND c.item_kind=3 ORDER BY " ++ rules.render(tool_fulfillment.position("c", "a")) ++ " DESC LIMIT 1) AS at," ++
+        "(SELECT " ++ publication_time ++ publication_source ++ "=?2 AND e.source_operation_id=last.operation_id AND " ++ published_calls ++ ">=?3) AS at," ++
         resolutionActionSql("tool_call", "action") ++ " AS resolution_action " ++
         "FROM last LEFT JOIN model_call op ON op.operation_id=last.operation_id AND op.session_ref=last.session_ref AND " ++ store_schema.resolutionIs("op.resolution_code", .tool_proposals) ++ " " ++
         "LEFT JOIN model_output_item tool_call ON tool_call.operation_id=op.operation_id AND tool_call.call_ordinal+1=?3 " ++
@@ -1248,7 +1244,7 @@ pub const ActivityQuery = struct {
 
         fn include(s: *Scratch, row: *const PublicationRow) !bool {
             if (!try row.visible()) return true;
-            return s.projection.visit(.{ .position = row.position, .ordinal = row.ordinal, .steps = row.steps orelse return error.CorruptStore, .at = row.at });
+            return s.projection.visit(.{ .position = row.position, .ordinal = row.ordinal, .steps = row.steps, .at = row.at });
         }
     };
 
