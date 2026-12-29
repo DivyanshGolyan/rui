@@ -36,7 +36,6 @@ field-leak widgets/Hover.Hover.targets
 hand-set-flag http/H2Session.H2Session.protocol_failure
 hand-set-flag line.Line.resync_owed
 hand-set-flag store/domain/model_settlement.Batch.last
-hand-set-flag store/engine/Mysql.State.committing
 hand-set-flag store/engine/Mysql.State.statement_done
 hand-set-flag store/wire/mysql_connection.Connection.lost
 scattered-transition activity_facts.Item.value
@@ -51,7 +50,6 @@ scattered-transition store/domain/content_parts.Saving.stage
 scattered-transition store/domain/model_admission.AdmissionPreparation.phase
 scattered-transition store/domain/model_admission.PartsPressure.Read.stream
 scattered-transition store/engine/Mysql.State.begin
-scattered-transition store/engine/Mysql.State.inline_commit
 scattered-transition store/wire/mysql.Client.state
 scattered-transition wire_request.Ingress.content_state
 shallow-module SessionInput
