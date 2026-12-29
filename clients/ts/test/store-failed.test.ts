@@ -25,6 +25,20 @@ for (const concurrent of [false, true]) {
 	});
 }
 
+test("a Store failure frame during an app claim rejects done with the latched error", { timeout: 5_000 }, async (t) => {
+	const { rui, receipt, close } = await openScriptedLine([[{ wait: true }, { type: "failed", code: "store_failed" }]], [
+		{ kind: "hold", status: 200, body: '{"call":null}', receipt: "claim" },
+	]);
+	t.after(close);
+	const server = rui.tools.serve("k7m2qx", [tool]);
+	await receipt("claim", "held", t.signal);
+	assert.ok(rui.pid);
+	process.kill(rui.pid, "SIGUSR1");
+	const error = await failureOf(server.done);
+	assert.ok(error instanceof RuiStoreFailedError);
+	assert.equal(await failureOf(info(rui)), error);
+});
+
 test("a caller's Store error cancels a pending claim without fencing this client", { timeout: 5_000 }, async (t) => {
 	const { rui, receipt, close } = await openScriptedLine([[]], [
 		{ kind: "hold", status: 200, body: '{"call":null}', receipt: "claim" },

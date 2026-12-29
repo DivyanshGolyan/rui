@@ -120,6 +120,8 @@ process.stdin.on("data", chunk => {
         }
         upgraded = true;
         const upgrade = () => {
+          socket.cork();
+          process.nextTick(() => socket.uncork());
           socket.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: rui-line/1\r\nConnection: Upgrade\r\n\r\n");
           socket.write(frameOf({ type: "hello", line: 1, instance }));
           // A frame with silent set is a Host that closes its line after hello, without answering a watch.
