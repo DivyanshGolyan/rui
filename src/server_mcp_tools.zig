@@ -323,7 +323,7 @@ fn pendingManagement(ending: enum { shutdown, cancel }) !void {
         var read: @import("action_read.zig").Read = undefined;
         try storage.readAction(&.{ .session = try .from(&binding.session), .action_id = binding.action_id }, &read);
         try std.testing.expectEqualStrings("cancelled", read.status.resolved.resolution.code.slice());
-        try std.testing.expectEqualStrings("Cancelled by Session stop. Failed, not run: the MCP request was not sent.", read.status.resolved.window.text.slice());
+        try std.testing.expectEqualStrings(@import("mcp_action_text.zig").stop_not_sent, read.status.resolved.window.text.slice());
         try testing.expectActionEvidence(&storage, &binding.session, binding.action_id, .attempted, .{ .primary = .{ .cause = .interrupted, .effect = .excluded } });
     };
 }
