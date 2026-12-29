@@ -85,8 +85,7 @@ pub const Importer = struct {
             else => unreachable,
         } else try self.store.sealHistoryImport(command.import_id, command.item_count, self.faults);
         return switch (answer) {
-            .sealed => .{ .answered = .{ .sealed = true, .landed = command.item_count } },
-            .count_mismatch => |mismatch| .{ .answered = .{ .sealed = false, .landed = mismatch.landed } },
+            .sealed, .count_mismatch => |count| .{ .answered = .{ .sealed = answer == .sealed, .landed = count.landed } },
             .import_not_found, .item_unfinished => .{ .refused = @tagName(std.meta.activeTag(answer)) },
         };
     }
@@ -336,7 +335,7 @@ pub const ItemFlow = struct {
                 },
                 inline .message, .configure => |answer| return switch (answer) {
                     .accepted => .{ .answered = .{ .dropped_reasoning = 0 } },
-                    .rejected => |rejected| .{ .refused = @tagName(rejected.code) },
+                    .rejected => |rejected| .{ .refused = if (rejected.code == .session_importing) @tagName(store_module.ImportOpen.Refusal.not_next) else @tagName(rejected.code) },
                     .conflict => .{ .refused = @tagName(Refusal.conflict) },
                     .session_damaged => error.SessionDamaged,
                     .infrastructure_failure => error.CanonicalStoreFailure,
