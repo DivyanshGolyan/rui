@@ -8,7 +8,7 @@ const heap_unfilled = @import("heap_unfilled.zig");
 const listing_slot = @import("listing_slot.zig");
 const tool_result = @import("tool_result.zig");
 const server_mcp = @import("server_mcp.zig");
-const HostedActions = @import("server_hosted_actions.zig").HostedActions;
+const WatchConfig = @import("server_github_pr_watch.zig").Config;
 const server_mcp_relist = @import("server_mcp_relist.zig");
 const server_mcp_settings = @import("server_mcp_settings.zig");
 const tool_record = @import("tool_record.zig");
@@ -1074,14 +1074,12 @@ fn withTransport(run: *Run, workspace: *Workspace, reactor: ?*provider.Reactor, 
         run.shared.allocator.destroy(run.bash_groups.?);
         run.bash_groups = null;
     };
-    var hosted: HostedActions = .init(run.shared.github_environment, run.shared.probes.githubFixtureOrigin());
     const attempts: action_attempt.Parts = run.execution.attempts(run.shared.store, run.shared.probes, run.settings.background_after_ms);
     defer shutdownExecution(run, workspace);
-    defer hosted.shutdown(toolResults(run));
 
     var measurement: lifecycle_measurement.Measurement = .{};
     defer traceStop(run, &measurement);
-    var native = NativeTurn.init(run, workspace, reactor, &measurement, &hosted, attempts);
+    var native = NativeTurn.init(run, workspace, reactor, &measurement, attempts);
     serveHomes(&native, run.shared.store.lanes(), null) catch |err| run.shared.lifecycle.fenceDispatch("execution lanes", err);
 }
 
@@ -1692,7 +1690,7 @@ const Home = struct {
                 return home.link.mcp.admit(native.attempts, toolResults(run), run.settings.mcp_servers, call);
             },
             inline .read_image, .github_pr_watch, .timer => |call, kind| {
-                return home.link.local.admit(kind, native.attempts, toolResults(run), call, &home.link.unit, native.hosted);
+                return home.link.local.admit(kind, native.attempts, toolResults(run), call, &home.link.unit, &native.watch_config);
             },
         }
     }
@@ -2022,7 +2020,7 @@ const Home = struct {
         const completed = unit.completion();
         switch (answerOwner(.{ .draining = draining, .core_call = home.core_call != null, .local_pending = home.link.local.pending != null })) {
             .dropped_core => return home.clearCore(),
-            .local => return home.link.local.finish(unit, &completed, native.attempts, toolResults(run), native.hosted, draining),
+            .local => return home.link.local.finish(unit, &completed, native.attempts, toolResults(run), &native.watch_config, draining),
             .home => {},
         }
         switch (completed) {
@@ -2373,7 +2371,7 @@ const NativeTurn = struct {
     reactor: ?*provider.Reactor,
     workspace: *Workspace,
     measurement: *lifecycle_measurement.Measurement,
-    hosted: *HostedActions,
+    watch_config: WatchConfig = .{},
     attempts: action_attempt.Parts,
     catalog: CatalogWork = .{},
     crossings: store_module.LaneUnit.Crossings = .{},
@@ -2461,8 +2459,15 @@ const NativeTurn = struct {
         native.measurement.waited(started, native.now());
     }
 
-    fn init(run: *Run, workspace: *Workspace, reactor: ?*provider.Reactor, measurement: *lifecycle_measurement.Measurement, hosted: *HostedActions, attempts: action_attempt.Parts) NativeTurn {
-        return .{ .run = run, .workspace = workspace, .reactor = reactor, .measurement = measurement, .hosted = hosted, .attempts = attempts };
+    fn init(run: *Run, workspace: *Workspace, reactor: ?*provider.Reactor, measurement: *lifecycle_measurement.Measurement, attempts: action_attempt.Parts) NativeTurn {
+        return .{
+            .run = run,
+            .workspace = workspace,
+            .reactor = reactor,
+            .measurement = measurement,
+            .watch_config = .init(run.shared.github_environment, run.shared.probes.githubFixtureOrigin()),
+            .attempts = attempts,
+        };
     }
 
     pub fn now(self: *NativeTurn) std.Io.Clock.Timestamp {
@@ -2515,7 +2520,7 @@ const NativeTurn = struct {
 
     pub fn workInFlight(self: *const NativeTurn) bool {
         for (self.run.homes) |link| if (link.local.any() or link.mcp.busy()) return true;
-        return self.run.slots.status().occupied != 0 or self.hosted.any();
+        return self.run.slots.status().occupied != 0;
     }
 
     fn activeOperations(self: *const NativeTurn) store_module.ActiveOperationFilter {
@@ -3086,7 +3091,7 @@ fn activeActionContains(context: *const anyopaque, action_id: u64) bool {
     for (active.run.homes) |link| {
         if (link.local.contains(action_id) or link.mcp.contains(action_id)) return true;
     }
-    return active.hosted.contains(action_id) or active.run.slots.find(.{ .action = action_id }) != null;
+    return active.run.slots.find(.{ .action = action_id }) != null;
 }
 
 fn bashScratch(run: *Run) bash.Scratch {
@@ -7203,7 +7208,7 @@ test "a failed model admission releases its reservation and fences the Store and
         unit.detach();
     }
     try LaunchHost.recoverAndSurvey(unit);
-    var native: NativeTurn = .{ .run = &fixture.run, .workspace = fixture.work.value, .reactor = null, .hosted = undefined, .measurement = undefined, .attempts = undefined };
+    var native: NativeTurn = .{ .run = &fixture.run, .workspace = fixture.work.value, .reactor = null, .measurement = undefined, .attempts = undefined };
     fixture.parts.probes.hooks = .{ .failures = .initOne(.attempt_before_commit) };
     try std.testing.expect(try home.startAdmission(&native, .message, null));
     while (!unit.advance()) unit.awaitForTesting();
@@ -9022,18 +9027,23 @@ test "recovery separates live Actions from model operations and sees backend rem
     var run: Run = .{ .shared = undefined, .settings = undefined, .execution = undefined, .slots = .{ .pool = &custody } };
     run.slots.table = Slots.testSlots(&entries, &.{.{ .provider = .{ .owner = .{ .token = custody.reserve().?, .binding = .{ .session = "abcdef".*, .turn_id = 1, .operation_id = 2, .attempt_ordinal = 1 } } } }});
     var active: server_mcp.Active = .{ .attempt = .{ .parts = undefined, .token = custody.reserve().?, .labels = undefined, .background_after_ms = null, .binding = .{ .session = "abcdef".*, .turn_id = 3, .parent_operation_id = 4, .action_id = 5 } } };
-    var hosted: HostedActions = .{};
-    defer hosted.mcp.entries.deinit(std.testing.allocator);
-    var turn: NativeTurn = .{ .run = &run, .reactor = null, .workspace = undefined, .measurement = undefined, .hosted = &hosted, .attempts = undefined };
+    var link: LaneLink = .{ .unit = undefined };
+    run.homes = &.{&link};
+    defer link.mcp.calls.entries.deinit(std.testing.allocator);
+    var turn: NativeTurn = .{ .run = &run, .reactor = null, .workspace = undefined, .measurement = undefined, .attempts = undefined };
     const actions = turn.activeActions();
     const models = turn.activeOperations();
     try std.testing.expectEqual(records.len, actions.maximum_exclusions);
     try std.testing.expectEqual(entries.len, models.maximum_exclusions);
-    try hosted.mcp.entries.append(std.testing.allocator, &active);
+    try std.testing.expect(turn.workInFlight());
+    try link.mcp.calls.entries.append(std.testing.allocator, &active);
     try std.testing.expect(actions.contains(5) and !models.contains(5));
     try std.testing.expect(models.contains(2) and !actions.contains(2));
-    _ = hosted.mcp.entries.pop();
+    run.slots.table.set(run.slots.at(0), .free);
+    try std.testing.expect(turn.workInFlight());
+    _ = link.mcp.calls.entries.pop();
     try std.testing.expect(!actions.contains(5));
+    try std.testing.expect(!turn.workInFlight());
 }
 
 const PendingOverflowFixture = struct {
@@ -9292,7 +9302,7 @@ fn runCoreCall(run: *Run) !void {
     var home: Home = .{ .link = .{ .unit = .{ .lane = run.shared.store.bind() } }, .scratch = undefined };
     defer home.clearCore();
     const unit = &home.link.unit;
-    var native: NativeTurn = .{ .run = run, .reactor = null, .workspace = undefined, .measurement = undefined, .hosted = undefined, .attempts = undefined };
+    var native: NativeTurn = .{ .run = run, .reactor = null, .workspace = undefined, .measurement = undefined, .attempts = undefined };
     unit.attach(run.shared.lifecycle.dispatchSender());
     defer {
         unit.stop();
@@ -9318,7 +9328,7 @@ fn admitLive(run: *Run, workspace: *Workspace, lane: u8, kind: execution_turn.Ki
         unit.detach();
     }
     try LaunchHost.recoverAndSurvey(unit);
-    var native: NativeTurn = .{ .run = run, .workspace = workspace, .reactor = null, .hosted = undefined, .measurement = undefined, .attempts = undefined };
+    var native: NativeTurn = .{ .run = run, .workspace = workspace, .reactor = null, .measurement = undefined, .attempts = undefined };
     const preparation = if (kind == .tool_continuation) &home.continuations else &home.messages;
     while (oldestLaneModel(run, lane) == null) {
         if (!unit.lane.current()) try LaunchHost.survey(unit);
@@ -9349,7 +9359,7 @@ fn reconcileControlsLive(run: *Run, workspace: *Workspace) !void {
             unit.lane.authorize(.{ .permit = .{ .binding = binding }, .watch = watch });
         }
     }
-    var native: NativeTurn = .{ .run = run, .workspace = workspace, .reactor = null, .hosted = undefined, .measurement = undefined, .attempts = undefined };
+    var native: NativeTurn = .{ .run = run, .workspace = workspace, .reactor = null, .measurement = undefined, .attempts = undefined };
     while (unit.reconcile()) {
         try LaunchHost.finish(unit);
         try home.finish(&native, false);
@@ -9381,7 +9391,7 @@ test "a home with only future retries reserves no admission credit until one is 
         unit.detach();
     }
     try LaunchHost.recoverAndSurvey(unit);
-    var native: NativeTurn = .{ .run = &fixture.run, .workspace = fixture.work.value, .reactor = null, .hosted = undefined, .measurement = undefined, .attempts = undefined };
+    var native: NativeTurn = .{ .run = &fixture.run, .workspace = fixture.work.value, .reactor = null, .measurement = undefined, .attempts = undefined };
     try std.testing.expect(unit.lane.current() and unit.lane.ready.set.retryWaiting());
     const now = native.unixMilliseconds().?;
     home.tokens = .{ .open = std.math.maxInt(usize) };
@@ -9416,7 +9426,7 @@ test "a current dispatch pass keeps older continuations ahead of new lower opera
         const ready = &lane.ready.set;
         const gpa = std.testing.allocator;
         try ready.apply(gpa, "before".*, .{ .provider = 0, .continuation = 90 });
-        var native: NativeTurn = .{ .run = &fixture.run, .workspace = fixture.work.value, .reactor = null, .hosted = undefined, .measurement = undefined, .attempts = undefined };
+        var native: NativeTurn = .{ .run = &fixture.run, .workspace = fixture.work.value, .reactor = null, .measurement = undefined, .attempts = undefined };
         try std.testing.expect(lane.current());
         try std.testing.expect(!try home.startClass(&native, .survey));
         try ready.apply(gpa, "after1".*, .{ .provider = 0, .continuation = 20 });
@@ -9518,7 +9528,7 @@ test "launch arbitration checks supersession before retrying parked Bash and pro
                     prepared.faults.spawn = true;
                     try std.testing.expect(!advanceBashPreparation(run, fixture.work.value));
                     try std.testing.expect(unit.failures.first == null);
-                    var native = NativeTurn.init(run, fixture.work.value, null, undefined, undefined, attempt.parts);
+                    var native = NativeTurn.init(run, fixture.work.value, null, undefined, attempt.parts);
                     const home = &host.owners[0];
                     try std.testing.expect(try home.start(&native, native.unixMilliseconds()));
                     try LaunchHost.finish(unit);
@@ -9690,8 +9700,7 @@ fn interruptedRun(path: ModelPath, arrival: Arrival, after: usize) !bool {
         try storage.settleModelAttemptFailure(binding, .{ .uncorrelated = "temporary" }, .{ .retryable = .{ .waits_ms = .{ 60_000, 60_000, 60_000 } } }, .{});
     }
     var measurement: lifecycle_measurement.Measurement = .{};
-    var hosted: HostedActions = .{};
-    var native = NativeTurn.init(run, fixture.work.value, &reactor, &measurement, &hosted, fixture.execution.attempts(storage, run.shared.probes, 30_000));
+    var native = NativeTurn.init(run, fixture.work.value, &reactor, &measurement, fixture.execution.attempts(storage, run.shared.probes, 30_000));
     const homes = try heap_unfilled.allocUnfilled(run.shared.allocator, Home, 1);
     const home = &homes[0];
     home.init(&storage.lanes()[0], &fixture.work.value.lane0);
@@ -9861,7 +9870,7 @@ test "a Session stopped while its claimed call waits at the handoff never launch
         unit.stop();
         unit.detach();
     }
-    var native: NativeTurn = .{ .run = &fixture.run, .workspace = fixture.work.value, .reactor = null, .hosted = undefined, .measurement = undefined, .attempts = undefined };
+    var native: NativeTurn = .{ .run = &fixture.run, .workspace = fixture.work.value, .reactor = null, .measurement = undefined, .attempts = undefined };
     while (unit.reconcile()) {
         try LaunchHost.finish(unit);
         try home.finish(&native, false);
@@ -10113,7 +10122,7 @@ test "a settlement that a Stop superseded on the lane leaves the Host serving" {
     run.homes = &links;
     try link.unit.settleModel(settleItemOf(run, work, &loan.model.?), false);
     while (!link.unit.idle()) if (!link.unit.advance()) link.unit.awaitForTesting();
-    var native = NativeTurn.init(run, work, null, undefined, undefined, undefined);
+    var native = NativeTurn.init(run, work, null, undefined, undefined);
     try loan.finish(&native, link.unit.nextDelivery().?, false);
     try fixture.expectReleased();
 }
@@ -10536,7 +10545,7 @@ fn driveCompletions(fixture: *PendingOverflowFixture, grouped: bool) ![17]Attemp
         fixture.run.homes = links[0..homes.len];
         fixture.run.lane_count = @intCast(homes.len);
         fixture.host.probes.arm(.lane_scratch_map);
-        var native: NativeTurn = .{ .run = &fixture.run, .workspace = work, .reactor = &reactor, .hosted = undefined, .measurement = undefined, .attempts = undefined };
+        var native: NativeTurn = .{ .run = &fixture.run, .workspace = work, .reactor = &reactor, .measurement = undefined, .attempts = undefined };
         defer {
             drainHomes(&native, homes);
             fixture.run.homes = &.{};
@@ -10763,7 +10772,7 @@ test "lane group releases and accounts for a proved model before a replayed Acti
     unit.attach(wake.sender());
     run.homes = &.{&home.link};
     run.lane_count = store_module.compiled_lanes;
-    var native: NativeTurn = .{ .run = run, .workspace = work, .reactor = &reactor, .hosted = undefined, .measurement = undefined, .attempts = undefined };
+    var native: NativeTurn = .{ .run = run, .workspace = work, .reactor = &reactor, .measurement = undefined, .attempts = undefined };
     defer drainHomes(&native, homes);
     const Delay = @TypeOf(unit.closing.delay);
     Delay.watch(@TypeOf(unit.closing));
@@ -10900,7 +10909,7 @@ test "lane group saves unseen Bash instructions and keeps spills according to it
             unit.detach();
             fixture.run.homes = &.{};
         }
-        var native: NativeTurn = .{ .run = &fixture.run, .workspace = fixture.work.value, .reactor = null, .hosted = undefined, .measurement = undefined, .attempts = undefined };
+        var native: NativeTurn = .{ .run = &fixture.run, .workspace = fixture.work.value, .reactor = null, .measurement = undefined, .attempts = undefined };
         const Delay = @TypeOf(unit.closing.delay);
         Delay.watch(@TypeOf(unit.closing));
         defer _ = Delay.stop();
@@ -11436,8 +11445,7 @@ const HostSchedule = struct {
         try reactor.initForTesting(allocator, io, .{ .credentials = &run.credentials, .endpoints = provider.builtInEndpoints(.{ .codex = self.peer.url(), .openai = null, .chatgpt = null }), .capacity = capacity, .inactivity_seconds = 5, .scratch_path = root, .budget = budget });
         defer reactor.deinit();
         var measurement: lifecycle_measurement.Measurement = .{};
-        var hosted: HostedActions = .{};
-        var native: NativeTurn = .{ .run = &run, .workspace = workspace, .reactor = &reactor, .measurement = &measurement, .hosted = &hosted, .attempts = owner.attempts(&storage, host.probes, null) };
+        var native: NativeTurn = .{ .run = &run, .workspace = workspace, .reactor = &reactor, .measurement = &measurement, .attempts = owner.attempts(&storage, host.probes, null) };
         {
             defer shutdownExecution(&run, workspace);
             defer if (self.thread) |thread| thread.join();
@@ -11647,7 +11655,7 @@ fn coreContinuation(loss: TranscriptLoss, engine: *const store_module.testing.Ca
         host.lifecycle.dispatch_wake = try DispatchWake.init();
         defer host.lifecycle.dispatch_wake.deinit();
         var dispatch: Run = testing_parts.dispatchOf(&host);
-        var native: NativeTurn = .{ .run = &dispatch, .reactor = null, .workspace = undefined, .measurement = undefined, .hosted = undefined, .attempts = undefined };
+        var native: NativeTurn = .{ .run = &dispatch, .reactor = null, .workspace = undefined, .measurement = undefined, .attempts = undefined };
         const home = &homes[0];
         home.* = .{ .link = .{ .unit = .{ .lane = caller } }, .scratch = undefined };
         defer if (!drained) home.clearCore();
@@ -11822,7 +11830,7 @@ fn exerciseAgentTool(engine: *const store_module.testing.Case, case: AgentCase) 
     var parts: TestParts = undefined;
     parts.attach(&host, undefined);
     var dispatch: Run = testing_parts.dispatchOf(&host);
-    var native: NativeTurn = .{ .run = &dispatch, .reactor = null, .workspace = undefined, .measurement = undefined, .hosted = undefined, .attempts = undefined };
+    var native: NativeTurn = .{ .run = &dispatch, .reactor = null, .workspace = undefined, .measurement = undefined, .attempts = undefined };
     const homes = try std.testing.allocator.alloc(Home, count);
     var drained = false;
     defer if (!drained) std.testing.allocator.free(homes);

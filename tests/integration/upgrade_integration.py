@@ -99,8 +99,8 @@ os.execv(plan["curl"], [plan["curl"], *args])
     def observed(self):
         return [json.loads(line) for line in self.log.read_text().splitlines()]
 
-    def assert_attempts(self, expected):
-        observed = [(row["path"], row["family"], row["code"]) for row in self.observed()]
+    def assert_first_attempts(self, expected):
+        observed = [(row["path"], row["family"], row["code"]) for row in self.observed()][:len(expected)]
         assert observed == expected, ("curl attempts", observed, expected)
 
 
@@ -1653,6 +1653,22 @@ def terminal_handoffs(root, binary, releases, artifacts):
     browsing_case(root, binary, releases, artifacts)
 
 
+@contextlib.contextmanager
+def unreachable_host(c):
+    script = c.root / "sealed" / "host"
+    script.parent.mkdir()
+    script.write_text("import signal\nprint('ready', flush=True)\nsignal.pause()\n")
+    hidden = subprocess.Popen(["rui", "host", "serve", "--store", str(c.root / "sealed-store")],
+                              executable=sys.executable, cwd=script.parent, env=c.env, stdout=subprocess.PIPE)
+    try:
+        assert hidden.stdout.readline() == b"ready\n"
+        yield
+    finally:
+        hidden.kill()
+        hidden.wait()
+        hidden.stdout.close()
+
+
 def terminal_download_recovery(root, binary, releases, artifacts):
     with case(root, binary, releases, "terminal-download-recovery") as c:
         c.old_selection()
@@ -1662,8 +1678,9 @@ def terminal_download_recovery(root, binary, releases, artifacts):
         c.env["PATH"] = f"{shadow.parent}:{c.env['PATH']}"
         curl = CurlAttempts(c, {"/releases/latest": [0, 6]})
         gate = releases.gate_archive()
-        with terminal_process(overview_args(binary, c), env=c.env, cwd=c.root, columns=TERMINAL_COLUMNS) as (process, master):
-            screen = TerminalScreen(master, process)
+        with unreachable_host(c), \
+                terminal_process(overview_args(binary, c), env=c.env, cwd=c.root, columns=TERMINAL_COLUMNS) as (process, master):
+            screen = TerminalScreen(master, process, record=True)
             screen.launch_overview()
             screen.until(lambda: curl.log.exists() and any(row["path"] == "/releases/redirect" for row in curl.observed()),
                          "background read finished its redirect before the request")
@@ -1673,25 +1690,23 @@ def terminal_download_recovery(root, binary, releases, artifacts):
             screen.save(artifacts, "download-recovering-settings")
             assert c.link.resolve() == c.original
             gate.release.set()
-            screen.contains(f" · upgraded to {releases.version}")
-            screen.contains("recovery instructions on exit")
-            screen.save(artifacts, "download-recovered-settings")
-            screen.close_settings()
-            screen.sidebar()
+            screen.until(lambda: c.link.resolve() != c.original, "recovered archive published")
+            proof_relaunched(c, screen, process)
             proof_ready(c, previous, old_host)
             screen.save(artifacts, "download-recovered")
-            curl.assert_attempts([("/releases/latest", "normal", 0),
-                                 ("/releases/redirect", "normal", 0),
-                                 ("/releases/latest", "normal", 6),
-                                 ("/releases/latest", "ipv4", 0),
-                                 ("/releases/redirect", "ipv4", 0),
-                                 (releases.sums_path, "ipv4", 0),
-                                 (releases.archive_path, "ipv4", 0)])
-            receipt = exit_on_sigint(screen, process, "recovered download report after terminal restoration")
+            curl.assert_first_attempts([("/releases/latest", "normal", 0),
+                                       ("/releases/redirect", "normal", 0),
+                                       ("/releases/latest", "normal", 6),
+                                       ("/releases/latest", "ipv4", 0),
+                                       ("/releases/redirect", "ipv4", 0),
+                                       (releases.sums_path, "ipv4", 0),
+                                       (releases.archive_path, "ipv4", 0)])
+            receipt = screen.recorded.split(b"\x1b[?1049l", 1)[1].split(b"\x1b[?1049h", 1)[0]
             assert b"Upgraded to Rui" in receipt and b"restarted on " in receipt, receipt.decode()
             assert b"curl fixture final" not in receipt, receipt.decode()
             assert os.fsencode(shadow) in receipt, "recovery lost the retained PATH guidance"
-            assert screen.entries == screen.restorations == 1, "retained guidance relaunched the TUI"
+            assert b"sealed-store" in receipt, "recovery lost the unreachable Host's report"
+            exit_on_sigint(screen, process, "exit after the recovered download relaunched")
             assert (c.home / ".config/rui/codex.json").read_bytes() == credential
             if artifacts is not None:
                 (artifacts / "download-recovered.pty-tail.ansi").write_bytes(screen.tail)

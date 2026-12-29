@@ -6,7 +6,6 @@ const server_host = @import("server_host.zig");
 const TestHost = if (@import("builtin").is_test) @import("server_host_testing.zig").Fixture else void;
 const tool_delivery = @import("tool_delivery.zig");
 const tool_result = @import("tool_result.zig");
-const action_publication = @import("action_publication.zig");
 const TurnAdmission = @import("execution_turn.zig").Admission;
 
 pub const launchDeferred = server_host.Lifecycle.launchDeferred;
@@ -207,10 +206,6 @@ pub const Attempt = struct {
                 }.write);
             }
         }.handoff);
-    }
-
-    pub fn publisher(self: *const Attempt, sender_handle: []const u8) action_publication.Publisher {
-        return .{ .store = self.parts.store, .lifecycle = self.parts.lifecycle, .session = self.binding.session, .handle = sender_handle };
     }
 
     pub fn settle(self: *Attempt, resolution: Resolution) Delivered {

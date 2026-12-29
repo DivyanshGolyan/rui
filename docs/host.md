@@ -48,7 +48,7 @@ The Version row in the terminal's app settings starts the same run from the over
 After installing, it redraws in the new Rui and returns to the same place with unsent drafts intact.
 Restart keeps the current Store even if saved defaults changed, and restores existing work without requiring fresh-session preferences or local sign-in.
 That also resolves the old client's protocol/restart hold; a failed or unconfirmed Host activation still needs its recovery instructions.
-If Rui must show recovery or repair instructions, follow the departure guidance instead; see the [Upgrade contract](contracts/store.md#store-format-and-upgrades).
+The window stays on the old Rui only when its own Host was not updated or one of its requests is unfinished or unconfirmed, and says which; see the [Upgrade contract](contracts/store.md#store-format-and-upgrades).
 
 A selected source build or managed build with unknown release identity is refused before installation.
 The standalone release installer can deliberately convert it to a release.

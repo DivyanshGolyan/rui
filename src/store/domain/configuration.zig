@@ -1658,6 +1658,8 @@ fn applyClaimed(a: anytype, request: *const Request, faults: Faults, reads: *Con
     const content_actions = reads.validated.content_actions;
     if (reads.apps.phase == .saving) {
         reads.apps.set_id = try tool_set.insertAppToolSet(a, &reads.apps, request.declarations);
+        if (reads.tools) |*selection| selection.reuse(&reads.apps);
+        if (reads.loaded_tools) |*selection| selection.reuse(&reads.apps);
     }
     reads.step = .{ .applying = undefined };
     const applied = &reads.applied;

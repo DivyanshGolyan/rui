@@ -25,7 +25,6 @@ test {
     _ = @import("image_file_source.zig");
     _ = @import("read_image_arguments.zig");
     _ = @import("os/read_image_file.zig");
-    _ = @import("server_read_image.zig");
     _ = @import("server_github_pr_watch.zig");
     _ = @import("server_hosted_actions.zig");
     _ = @import("host_start.zig");

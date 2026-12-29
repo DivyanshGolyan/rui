@@ -561,6 +561,13 @@ pub fn guides(outcome: Outcome) bool {
     };
 }
 
+fn selectedGuides(selected: Selected) bool {
+    return switch (selected) {
+        .outcome => |outcome| guides(outcome),
+        .failed => true,
+    };
+}
+
 pub fn clientSafe(outcome: Outcome) bool {
     return switch (outcome) {
         .client_incompatible, .unconfirmed, .failed, .replacement_observed, .refused => false,
@@ -625,6 +632,10 @@ pub const Summary = struct {
     counts: Counts,
     guidance: GuidanceScope,
     own: Selected,
+
+    pub fn leavesOwn(self: Summary) bool {
+        return selectedGuides(self.own);
+    }
 };
 
 pub const Tally = struct {
@@ -641,11 +652,7 @@ pub const Tally = struct {
         if (selected == .failed and selected.failed.stage == .discovery) {
             self.counts.unresolved += 1;
         } else self.counts.add(selectedCategory(selected));
-        const needs_guidance = switch (selected) {
-            .outcome => |value| guides(value),
-            .failed => true,
-        };
-        if (needs_guidance) switch (line.place) {
+        if (selectedGuides(selected)) switch (line.place) {
             .own, .unverified_store, .unlocated => self.guidance = .local_or_unknown,
             .other => if (self.guidance == .none) {
                 self.guidance = .other_stores;
