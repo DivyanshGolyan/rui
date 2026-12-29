@@ -8,10 +8,17 @@
       "restart_limit": 2,
       "wait_ms": 5000
     },
-    { "name": "beta", "description": "Beta has the default policy.", "input_schema": { "type": "object" } }
+    { "name": "beta", "description": "Beta has the default policy.", "input_schema": { "type": "object" } },
+    {
+      "name": "gamma",
+      "description": "Gamma uses the safe defaults.",
+      "input_schema": { "type": "object", "examples": [{ "2": "two", "10": "ten", "🌏": false, "Ａ": true }, { "text": "later" }] },
+      "replay": "safe"
+    }
   ],
   "digests": {
-    "alpha": "bff456b1588283b5bcb3927319c37287dbdd91f8067e7342efed86ba95ed0c9c",
-    "beta": "d6550c8e402c0f48a42b97754d157d9b67fac73cd30e9a0730d9612654d0b178"
+    "alpha": "426767e856b8ffb0a21d6448a421bade9e94b04a6dce6e839f1758d189710e79",
+    "beta": "d6550c8e402c0f48a42b97754d157d9b67fac73cd30e9a0730d9612654d0b178",
+    "gamma": "593b54139ef17d10868f733d98bc6f51f1527fe194a159ced0010a5f6eb71015"
   }
 }

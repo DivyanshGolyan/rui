@@ -31,6 +31,10 @@ const mcp_digests = blk: {
 };
 const mcp_tool_set: tool_defs.HostToolSet = .{ .records = &mcp_records, .digests = &mcp_digests };
 
+fn servedAsk() [1]@import("../../tool_record.zig").app_tools.Served {
+    return .{.of(&.{ .name = "ask", .owner = .app, .description = "Ask.", .input_schema = "{\"type\":\"object\"}" })};
+}
+
 fn openLanes(case: *const store_testing.Case, storage: *Store, tmp: *std.testing.TmpDir, host_tool_set: *const tool_defs.HostToolSet) !void {
     return store_testing.testingStoreWith(case, storage, tmp, std.testing.io, .{
         .lanes = switch (case.engine) {
@@ -258,7 +262,7 @@ test "client app loans claim across homes, replay publication and settle only on
             try settleAppCalls(&storage, &tmp, try startAppTurn(&storage, &tmp, session));
             const due = try appCallDue(&storage);
             const handle = storage.appClaimant(1).handle(1);
-            const served = [_][32]u8{tool_defs.recordDigest(&.{ .name = "ask", .owner = .app, .description = "Ask.", .input_schema = "{\"type\":\"object\"}" })};
+            const served = servedAsk();
             var wake = try @import("../../DispatchWake.zig").init();
             defer wake.deinit();
             const units = try std.testing.allocator.alloc(Unit, storage.lanes().len);
@@ -274,7 +278,7 @@ test "client app loans claim across homes, replay publication and settle only on
             var request: Request = .{ .store = &storage, .fixture = true, .memory = .init(std.testing.allocator), .wake = .{ .context = &wake, .notify = notify } };
             defer request.deinit();
             try request.submit(.{ .claim = .{ .input = .{ .lane = session.slice(), .served = &served, .handle = &handle, .clock = .{ .at = due - 1 } }, .faults = .{} } });
-            const call = (try receive(&request, units)).app_claim orelse return error.TestUnexpectedResult;
+            const call = (try receive(&request, units)).app_claim.claimed;
             try std.testing.expectEqualStrings(session.slice(), &call.binding.session);
             var background: @import("../../command_input.zig").ActionBackgroundCommand = .{ .action_id = call.binding.action_id };
             try background.key.set("client-background");
@@ -358,7 +362,7 @@ test "a client app claim waits its chat's turn and reads the time when it scans"
             vtable.now = now;
             const clock: std.Io = .{ .userdata = std.testing.io.userdata, .vtable = &vtable };
             const handle = storage.appClaimant(1).handle(1);
-            const served = [_][32]u8{tool_defs.recordDigest(&.{ .name = "ask", .owner = .app, .description = "Ask.", .input_schema = "{\"type\":\"object\"}" })};
+            const served = servedAsk();
             var wake = try @import("../../DispatchWake.zig").init();
             defer wake.deinit();
             const units = try std.testing.allocator.alloc(Unit, storage.lanes().len);
@@ -381,7 +385,7 @@ test "a client app claim waits its chat's turn and reads the time when it scans"
             try std.testing.expect(step(&units[0]));
             try std.testing.expect(try claiming.collect() == .redirected);
             clock_ms = due;
-            try std.testing.expect((try finish(claiming, units)).app_claim == null);
+            try std.testing.expect((try finish(claiming, units)).app_claim == .idle);
 
             if (storage.lanes().len < 2) return;
             clock_ms = due - 1;
@@ -405,7 +409,7 @@ test "a client app claim waits its chat's turn and reads the time when it scans"
             _ = try finish(&queued[0], units);
             _ = try finish(&queued[1], units);
             try std.testing.expect((try finish(&queued[2], units)).session_stop == .accepted);
-            try std.testing.expect((try finish(claiming, units)).app_claim == null);
+            try std.testing.expect((try finish(claiming, units)).app_claim == .idle);
         }
     }.run);
 }
@@ -614,8 +618,8 @@ test "a damaged app call answers SessionDamaged and leaves other Sessions workin
             try settleAppCalls(&storage, &tmp, try startAppTurn(&storage, &tmp, session));
             const due = try appCallDue(&storage);
             const handle = storage.appClaimant(1).handle(1);
-            const served = [_][32]u8{tool_defs.recordDigest(&.{ .name = "ask", .owner = .app, .description = "Ask.", .input_schema = "{\"type\":\"object\"}" })};
-            const call = (try storage.claimAppCall(session.slice(), &served, &handle, due - 1, .{})).?;
+            const served = servedAsk();
+            const call = (try storage.claimAppCall(session.slice(), &served, &handle, due - 1, .{})).claimed;
             try std.testing.expect((try testing_live.publishActionValue(&storage, &handle, "value-key", "value")) == .accepted);
             try damageAppCall(&storage, call.binding.action_id);
             try std.testing.expectError(error.SessionDamaged, testing_live.publishActionValue(&storage, &handle, "value-key", "value"));
@@ -642,11 +646,11 @@ test "heldAppCall returns a claim made on lane 1 inside an open group and after 
             try settleAppCalls(&storage, &tmp, model);
             const due = try appCallDue(&storage);
             const handle = storage.appClaimant(1).handle(1);
-            const served = [_][32]u8{tool_defs.recordDigest(&.{ .name = "ask", .owner = .app, .description = "Ask.", .input_schema = "{\"type\":\"object\"}" })};
+            const served = servedAsk();
             {
                 const deferral = storage.queue().groupForTesting();
                 defer deferral.end();
-                try std.testing.expect((try storage.claimAppCall(session.slice(), &served, &handle, due - 1, .{})) != null);
+                try std.testing.expect((try storage.claimAppCall(session.slice(), &served, &handle, due - 1, .{})) == .claimed);
                 try std.testing.expect((try storage.heldAppCall(&handle)) != null);
                 try storage.settle();
             }

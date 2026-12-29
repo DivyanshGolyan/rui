@@ -352,11 +352,12 @@ pub const AppCallClaim = struct {
     lane: Bounded(max_session_bytes) = .{},
     line: u64 = 0,
     claim: u64 = 0,
-    served: [max_app_call_served][32]u8 = undefined,
+    served: [max_app_call_served]ServedAppTool = undefined,
     served_len: usize = 0,
 };
 
-pub const max_app_call_served = 64;
+const ServedAppTool = @import("tool_record.zig").app_tools.Served;
+pub const max_app_call_served = ServedAppTool.max_count;
 
 pub const AppCallOutcome = enum { succeeded, failed };
 
@@ -1766,10 +1767,23 @@ fn ParserOf(comptime Custody: type) type {
                     out.served_len = 0;
                     if (!try self.consumeIf(']')) while (true) {
                         if (out.served_len == max_app_call_served) return error.InvalidJsonShape;
-                        var hex: Bounded(64) = .{};
-                        try self.readSmallString(&hex);
-                        if (hex.len != 64) return error.InvalidJsonShape;
-                        _ = std.fmt.hexToBytes(&out.served[out.served_len], hex.slice()) catch return error.InvalidJsonShape;
+                        const tool = &out.served[out.served_len];
+                        tool.name = .{};
+                        const Member = enum { name, digest };
+                        var fields: Members = .{};
+                        var found: std.enums.EnumSet(Member) = .empty;
+                        try self.expectByte('{');
+                        while (try self.nextField(Member, &fields, &found)) |member| switch (member) {
+                            .name => try self.readSmallString(&tool.name),
+                            .digest => {
+                                var hex: Bounded(64) = .{};
+                                try self.readSmallString(&hex);
+                                if (hex.len != 64) return error.InvalidJsonShape;
+                                _ = std.fmt.hexToBytes(&tool.digest, hex.slice()) catch return error.InvalidJsonShape;
+                            },
+                        };
+                        try require(Member, found, &.{ .name, .digest });
+                        if (!tool_name.valid(tool.name.slice())) return error.InvalidToolName;
                         out.served_len += 1;
                         if (try self.consumeIf(']')) break;
                         try self.expectByte(',');
@@ -2618,9 +2632,10 @@ pub fn carriesValue(kind: Kind) bool {
 }
 
 pub const app_call_claim_request_head = .{ "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"app_call_claim\",\"store\":", store_hole, ",\"lane\":", session_hole, ",\"line\":\"", Hole.decimal, "\",\"claim\":\"", Hole.decimal, "\",\"served\":[" };
-pub const app_call_served_digest = .{ "\"", Hole{ .hex = 32 }, "\"" };
-pub const app_call_claim_request = app_call_claim_request_head ++ app_call_served_digest ++ .{"]}"};
-pub const app_call_claim_request_bytes = shapeBytes(app_call_claim_request) + (max_app_call_served - 1) * (",".len + shapeBytes(app_call_served_digest));
+pub const app_call_served_tool = .{ "{\"name\":", Hole{ .string = max_tool_name_bytes }, ",\"digest\":\"", Hole{ .hex = 32 }, "\"}" };
+pub const app_call_claim_request = app_call_claim_request_head ++ app_call_served_tool ++ .{"]}"};
+pub const app_call_claim_request_bytes = shapeBytes(app_call_claim_request) + (max_app_call_served - 1) * (",".len + shapeBytes(app_call_served_tool));
+pub const app_call_mismatch_reply = .{ "{\"mismatch\":", Hole{ .string = max_tool_name_bytes }, "}" };
 pub const app_call_claim_reply = .{ "{\"call\":", Hole{ .optional_json = ClaimedAppCallJson }, "}" };
 
 pub const ClaimedAppCall = struct {
@@ -3549,7 +3564,7 @@ test "every request renders as JSON with all of its optional members and with no
         .{ action_background_request, .{ text, text, text, id } },
         .{ action_stop_request, .{ text, text, text, id } },
         .{ action_publish_request, .{ text, text, text, text } },
-        .{ app_call_claim_request, .{ text, text, id, id, digest } },
+        .{ app_call_claim_request, .{ text, text, id, id, text, digest } },
         .{ app_call_result_request, .{ text, text, std.meta.tags(AppCallOutcome)[0], text } },
         .{ history_import_begin_request, .{ text, text, text, text, text, id } },
         .{ history_import_item_request, .{ text, text, id, id, text } },

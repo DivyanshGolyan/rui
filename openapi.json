@@ -826,7 +826,7 @@
     "/v1/app-call-claim": {
       "post": {
         "operationId": "appCallClaim",
-        "summary": "Claims the oldest ready call in a lane made against a tool the app serves, for the app's open line. A retry with the same line and claim answers the call that claim holds; read its arguments with /v1/read-action-arguments.",
+        "summary": "Claims the oldest ready call in a lane made against a tool the app serves, for the app's open line. If no call matches, mismatch names a waiting tool with a different definition. A retry with the same line and claim answers the call that claim holds. Read its arguments with /v1/read-action-arguments.",
         "parameters": [
           {
             "$ref": "#/components/parameters/WireVersion"
@@ -4440,23 +4440,41 @@
         "additionalProperties": false
       },
       "AppCallClaimReply": {
-        "type": "object",
-        "properties": {
-          "call": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/ClaimedAppCall"
-              },
-              {
-                "type": "null"
+        "anyOf": [
+          {
+            "type": "object",
+            "properties": {
+              "call": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ClaimedAppCall"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               }
-            ]
+            },
+            "required": [
+              "call"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "mismatch": {
+                "type": "string",
+                "maxLength": 64,
+                "x-rui-max-bytes": 64
+              }
+            },
+            "required": [
+              "mismatch"
+            ],
+            "additionalProperties": false
           }
-        },
-        "required": [
-          "call"
-        ],
-        "additionalProperties": false
+        ]
       },
       "AppCallClaimRequest": {
         "type": "object",
@@ -4486,8 +4504,23 @@
           "served": {
             "type": "array",
             "items": {
-              "type": "string",
-              "pattern": "^[0-9a-f]{64}$"
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string",
+                  "maxLength": 64,
+                  "x-rui-max-bytes": 64
+                },
+                "digest": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{64}$"
+                }
+              },
+              "required": [
+                "name",
+                "digest"
+              ],
+              "additionalProperties": false
             },
             "minItems": 1,
             "maxItems": 64

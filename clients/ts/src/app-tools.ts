@@ -46,7 +46,7 @@ export interface ServeOptions {
 	signal?: AbortSignal;
 }
 
-/** A running `serve`. `done` waits for submitted answers and rejects if checking a call or delivering an answer fails. */
+/** A running `serve`. `done` waits for submitted answers and rejects if the Host refuses a claim permanently, a waiting call has a different definition, a status check fails or delivery fails. */
 export interface AppToolServer {
 	readonly done: Promise<void>;
 	close(): void;
@@ -63,11 +63,15 @@ async function pause(ms: number, signal: AbortSignal): Promise<void> {
 	}
 }
 
+function transientRefusal(error: RuiRequestError): boolean {
+	return error.type === "busy" || error.type === "host_unavailable" ||
+		(error.type === "observation_error" && error.code === "ReportScratchExhausted") ||
+		(error.type === "invocation_error" && error.code === "ScratchCapacityExhausted");
+}
+
 function retryStatusRead(error: unknown, attempt: number): boolean {
 	if (error instanceof RuiStoreFailedError) return false;
-	if (error instanceof RuiRequestError) {
-		return error.type === "busy" || (error.type === "observation_error" && error.code === "ReportScratchExhausted");
-	}
+	if (error instanceof RuiRequestError) return transientRefusal(error);
 	return error instanceof RuiUnavailableError || attempt === 0;
 }
 
@@ -96,7 +100,7 @@ export function serveAppTools(link: ServeLink, lane: string, tools: readonly App
 	const byName = new Map(tools.map((tool) => [tool.name, tool]));
 	if (byName.size !== tools.length) throw new TypeError("serve: two app tools share a name");
 	if (tools.length === 0) throw new TypeError("serve: no app tools to serve");
-	const served = tools.map((tool) => recordDigest(tool));
+	const served = tools.map((tool) => ({ name: tool.name, digest: recordDigest(tool) }));
 	const stop = new AbortController();
 	const signals = [stop.signal];
 	if (link.stopped) signals.push(link.stopped);
@@ -106,7 +110,9 @@ export function serveAppTools(link: ServeLink, lane: string, tools: readonly App
 	const deliveries = new Map<string, Promise<void>>();
 	let claims = 0;
 
+	const isLatchedStoreFailure = (error: unknown) => error instanceof RuiStoreFailedError && link.stopped?.reason === error;
 	const fail = (error: unknown) => {
+		if (isLatchedStoreFailure(error) && failures.includes(error)) return;
 		failures.push(error);
 		stop.abort(error);
 	};
@@ -123,6 +129,7 @@ export function serveAppTools(link: ServeLink, lane: string, tools: readonly App
 
 	const serveLine = async () => {
 		const departed = new AbortController();
+		const lineClosed = () => departed.abort(new Error("the app's line closed"));
 		const signal = AbortSignal.any([stopping, departed.signal]);
 		const runningCalls = new Map<string, { session: string; controller: AbortController; status: ReturnType<typeof singleFlight> }>();
 		let token: string | undefined;
@@ -162,7 +169,7 @@ export function serveAppTools(link: ServeLink, lane: string, tools: readonly App
 				runningCalls.delete(call.handle);
 				controller.abort(new Error("the call ended"));
 			}, (error) => {
-				if (!running.aborted || (error instanceof RuiStoreFailedError && link.stopped?.reason === error)) fail(error);
+				if (!running.aborted || isLatchedStoreFailure(error)) fail(error);
 			});
 			runningCalls.set(call.handle, { session: call.session, controller, status });
 			if (changedDuringClaim) status.kick();
@@ -213,8 +220,13 @@ export function serveAppTools(link: ServeLink, lane: string, tools: readonly App
 					reply = JSON.parse((await link.exchange("/v1/app-call-claim", (store) => JSON.stringify({
 						version: WIRE_VERSION, kind: "app_call_claim", store, lane, line: under, claim, served,
 					} satisfies Schemas["AppCallClaimRequest"]), undefined, undefined, signal)).toString("utf8"));
-				} catch {
-					if (signal.aborted) return;
+				} catch (error) {
+					if (signal.aborted && !isLatchedStoreFailure(error)) return;
+					if (error instanceof RuiStoreFailedError) throw error;
+					if (error instanceof RuiRequestError) {
+						if (error.type === "invocation_error" && error.code === "line_closed") return lineClosed();
+						if (!transientRefusal(error)) throw error;
+					}
 					await pause(wait, signal);
 					wait = Math.min(wait * 2, MAX_RETRY_MS);
 					continue;
@@ -222,6 +234,7 @@ export function serveAppTools(link: ServeLink, lane: string, tools: readonly App
 				pendingClaim = undefined;
 				wait = REOPEN_MS;
 				if (signal.aborted || token !== under) return;
+				if ("mismatch" in reply) throw new Error(`App tool ${reply.mismatch} has a different definition from the waiting call on lane ${lane}`);
 				if (reply.call === null) {
 					if (retrying) continue;
 					return;
@@ -243,9 +256,7 @@ export function serveAppTools(link: ServeLink, lane: string, tools: readonly App
 					}
 					if (line) claimer.kick();
 				},
-				closed() {
-					departed.abort(new Error("the app's line closed"));
-				},
+				closed: lineClosed,
 			}, stopping);
 		} catch {
 			departed.abort();
@@ -282,6 +293,13 @@ export function serveAppTools(link: ServeLink, lane: string, tools: readonly App
 	return { done, close: () => stop.abort() };
 }
 
+function schemaJson(value: unknown): string {
+	if (Array.isArray(value)) return `[${value.map(schemaJson).join(",")}]`;
+	if (value === null || typeof value !== "object") return JSON.stringify(value);
+	const entries = Object.entries(value).sort(([a], [b]) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
+	return `{${entries.map(([key, child]) => `${JSON.stringify(key)}:${schemaJson(child)}`).join(",")}}`;
+}
+
 /** The digest the Host stores for an app tool's record (`tool_record.RecordIdentity.digest`). A claim
  * names these, so the Host hands out only calls made against the declaration this process serves. */
 export function recordDigest(spec: AppToolSpec): string {
@@ -295,7 +313,7 @@ export function recordDigest(spec: AppToolSpec): string {
 	field(hash, "app");
 	field(hash, "");
 	hash.update(contentDigest(spec.description));
-	hash.update(contentDigest(JSON.stringify(spec.inputSchema)));
+	hash.update(contentDigest(schemaJson(JSON.parse(JSON.stringify(spec.inputSchema)))));
 	field(hash, "rui/tool-record/app-policy");
 	field(hash, replay);
 	field(hash, Buffer.of(restartLimit));

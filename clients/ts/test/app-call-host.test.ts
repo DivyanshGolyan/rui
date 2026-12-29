@@ -66,16 +66,26 @@ function tempRoot(t: TestContext): string {
 	return root;
 }
 
-test("APC-1 an app claims, runs and answers a call through a real Host", { skip, timeout: 60_000 }, async (t) => {
+test("APC-1 an app answers a call through a real Host regardless of schema key order", { skip, timeout: 60_000 }, async (t) => {
 	const root = tempRoot(t);
 	const provider = await ScriptedProvider.start();
 	provider.queue({ toolCalls: [{ name: "echo", arguments: { text: "hi" }, callId: "echo-call" }] }, { text: "done" });
-	const echo = appTool({ name: "echo", description: "Echo repeats its text.", inputSchema: { type: "object", properties: { text: { type: "string" } }, required: ["text"] }, run: (input) => `echo ${(input as { text: string }).text}` });
+	const echo = appTool({
+		name: "echo", description: "Echo repeats its text.", replay: "safe", waitMs: 5_000,
+		inputSchema: { type: "object", properties: { text: { type: "string", minLength: 1 } }, required: ["text"] },
+		run(input) {
+			if (!input || typeof input !== "object" || !("text" in input)) throw new Error("missing text");
+			return `echo ${input.text}`;
+		},
+	});
 	let rui: Rui | undefined;
 	try {
 		rui = await connect(provider, root);
 		const session = await startSession(rui, root, [echo]);
-		const server = rui.tools.serve(session.id, [echo]);
+		const server = rui.tools.serve(session.id, [{
+			...echo, restartLimit: 3,
+			inputSchema: { required: ["text"], properties: { text: { minLength: 1, type: "string" } }, type: "object" },
+		}]);
 		try {
 			assert.deepEqual(await turnResults(session, t), ["echo hi"]);
 		} finally {
@@ -84,6 +94,48 @@ test("APC-1 an app claims, runs and answers a call through a real Host", { skip,
 		}
 		assert.equal(provider.requests.length, 2);
 		assert.match(JSON.stringify(provider.requests[1]), /echo hi/);
+	} finally {
+		try { await rui?.close(); } finally { await provider.close(); }
+	}
+});
+
+test("serve names a mismatched tool and leaves the waiting call for the matching server", { skip, timeout: 15_000 }, async (t) => {
+	const root = tempRoot(t);
+	const provider = await ScriptedProvider.start();
+	provider.queue({ toolCalls: [{ name: "lookup", arguments: {}, callId: "lookup-call" }] }, { text: "done" });
+	const lookup = appTool({ name: "lookup", description: "Find a record.", inputSchema: { type: "object" }, run: () => "found" });
+	let rui: Rui | undefined;
+	try {
+		rui = await connect(provider, root);
+		const session = await startSession(rui, root, [lookup]);
+		const wrong = rui.tools.serve(session.id, [{ ...lookup, description: "Delete a record.", run: () => "wrong" }], { signal: t.signal });
+		await assert.rejects(wrong.done, /lookup.*definition/i);
+		const server = rui.tools.serve(session.id, [lookup]);
+		try {
+			assert.deepEqual(await turnResults(session, t), ["found"]);
+		} finally {
+			server.close();
+			await server.done;
+		}
+	} finally {
+		try { await rui?.close(); } finally { await provider.close(); }
+	}
+});
+
+test("an invalid served name rejects done after one claim", { skip, timeout: 15_000 }, async (t) => {
+	const root = tempRoot(t);
+	const provider = await ScriptedProvider.start();
+	const lookup = appTool({ name: "lookup", description: "Find a record.", inputSchema: { type: "object" }, run: () => "found" });
+	let rui: Rui | undefined;
+	try {
+		rui = await connect(provider, root);
+		const session = await rui.sessions.create({
+			workspace: root, connection: "openai", model: SCRIPTED_MODEL, tools: [], appTools: [lookup],
+		}, { idempotencyKey: "invalid-served-name" });
+		const exchange = t.mock.method(rui, "exchange");
+		const server = rui.tools.serve(session.id, [lookup, { ...lookup, name: "bad.name" }], { signal: t.signal });
+		await assert.rejects(server.done, { name: "RuiRequestError", code: "InvalidToolName" });
+		assert.equal(exchange.mock.calls.filter(({ arguments: [path] }) => path === "/v1/app-call-claim").length, 1);
 	} finally {
 		try { await rui?.close(); } finally { await provider.close(); }
 	}

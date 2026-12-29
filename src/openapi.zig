@@ -176,9 +176,9 @@ pub const routes = [_]Route{
     .{
         .path = "/v1/app-call-claim",
         .kind = .app_call_claim,
-        .summary = "Claims the oldest ready call in a lane made against a tool the app serves, for the app's open line. A retry with the same line and claim answers the call that claim holds; read its arguments with /v1/read-action-arguments.",
-        .variants = &.{variant(protocol.app_call_claim_request_head ++ .{ServedDigests} ++ .{"]}"}, .{.{ 1, "\"k7m2qx\"" }})},
-        .reply = jsonReply(.{protocol.app_call_claim_reply}),
+        .summary = "Claims the oldest ready call in a lane made against a tool the app serves, for the app's open line. If no call matches, mismatch names a waiting tool with a different definition. A retry with the same line and claim answers the call that claim holds. Read its arguments with /v1/read-action-arguments.",
+        .variants = &.{variant(protocol.app_call_claim_request_head ++ .{ServedAppTools} ++ .{"]}"}, .{.{ 1, "\"k7m2qx\"" }})},
+        .reply = jsonReply(.{ protocol.app_call_claim_reply, protocol.app_call_mismatch_reply }),
     },
     .{
         .path = "/v1/app-call-result",
@@ -414,15 +414,13 @@ const SearchHit = struct {
     pub const openapi_shape = search_wire.hit_head ++ .{BoundedListOf(search_wire.highlight_shape, @import("session_search.zig").max_highlights, false)} ++ .{"],\"witnesses\":["} ++ .{BoundedListOf(SearchWitness, @import("session_search.zig").max_terms, false)} ++ .{"]}"};
 };
 
-const ServedDigests = struct {
+const ServedAppTools = struct {
     pub const is_list = true;
     pub fn openapi_inline(d: *Document) !Value {
-        return d.object(.{ .type = Value{ .string = "array" }, .items = try d.shapeSchema(protocol.app_call_served_digest), .minItems = Value{ .integer = 1 }, .maxItems = Value{ .integer = protocol.max_app_call_served } });
+        return d.object(.{ .type = Value{ .string = "array" }, .items = try d.shapeSchema(protocol.app_call_served_tool), .minItems = Value{ .integer = 1 }, .maxItems = Value{ .integer = protocol.max_app_call_served } });
     }
     pub fn openapi_example(out: *std.Io.Writer) !void {
-        try out.writeByte('"');
-        try writeHoleExample(out, protocol.app_call_served_digest[1], true);
-        try out.writeByte('"');
+        try writeExampleWith(out, protocol.app_call_served_tool, .{}, false);
     }
 };
 
