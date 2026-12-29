@@ -462,6 +462,7 @@ pub const SettleFailure = struct {
     };
     pub const Result = void;
     pub const Ordinary = store_core.Ordinary.attempt_binding || error{FloorPreparationRequired};
+
     pub const Guards = store_core.Ordinary.attempt_binding;
     pub const Declined = error{};
 
@@ -471,6 +472,11 @@ pub const SettleFailure = struct {
     facts: attempt_facts.Result = undefined,
     content: FailureContent = .{ .diagnostic = null },
     reads: union { floor: *history_floor_domain.FloorSearch, context: context_changed.Result } = undefined,
+
+    pub fn needsFloor(result: anyerror!void) bool {
+        return if (result) |_| false else |err| err == error.FloorPreparationRequired;
+    }
+
     fn settling(t: *const SettleFailure) failure_settlement.Settling {
         return .of(t.input.disposition.*, t.refused_revision, t.input.binding.attempt_ordinal);
     }

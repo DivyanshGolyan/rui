@@ -97,12 +97,6 @@ pub fn each(self: *Slots, shelf: Shelf) SlotTable.Iterator {
     return self.table.each(shelf);
 }
 
-pub fn nextFailure(self: *Slots) ?*ExecutionSlot {
-    const slot = self.table.first(.model_failure_preparing) orelse return null;
-    self.table.requeue(slot);
-    return slot;
-}
-
 pub fn at(self: *Slots, index: usize) *ExecutionSlot {
     return self.table.at(index);
 }
@@ -270,50 +264,9 @@ pub const ModelRefreshingSlot = struct {
     cancelled: bool = false,
 };
 
-pub const PendingFailure = struct {
-    floor: store_module.HistoryFloorPreparation,
-    code: protocol.Bounded(96),
-    diagnostic: protocol.Bounded(512),
-    report: failure_report.Report,
-    request_id: protocol.Bounded(256),
-    kind: std.meta.Tag(store_module.ModelFailure),
-    evidence: diagnostics.Evidence,
-
-    pub fn init(self: *PendingFailure, operation: u64, failure: store_module.ModelFailure) void {
-        self.code = .{};
-        self.diagnostic = .{};
-        self.request_id = .{};
-        self.kind = failure;
-        self.evidence = failure.evidence();
-        self.code.set(failure.code()) catch unreachable;
-        self.report = failure.report().*;
-        if (failure.diagnostic()) |detail| self.diagnostic.set(detail) catch unreachable;
-        switch (failure) {
-            .uncorrelated, .unanswered => {},
-            .correlated => |record| self.request_id = record.request_id,
-            .rejected => |record| self.request_id = record.request_id,
-        }
-        self.floor.init(operation);
-    }
-
-    pub fn value(self: *const PendingFailure) store_module.ModelFailure {
-        return switch (self.kind) {
-            .uncorrelated => .{ .uncorrelated = self.code.slice() },
-            .unanswered => .{ .unanswered = .{ .code = self.code.slice(), .report = self.report, .evidence = self.evidence } },
-            .correlated => .{ .correlated = .{ .code = self.code.slice(), .request_id = self.request_id, .report = self.report, .evidence = self.evidence } },
-            .rejected => .{ .rejected = .{ .code = self.code.slice(), .request_id = self.request_id, .report = self.report, .diagnostic = self.diagnostic.slice(), .evidence = self.evidence } },
-        };
-    }
-};
-
 const ModelFailurePreparingSlot = struct {
     owner: AttemptOwner,
     response: provider.SealedResponse,
-
-    pub fn deinit(self: *ModelFailurePreparingSlot) void {
-        self.response.state(PendingFailure).floor.deinit();
-        self.response.deinit();
-    }
 };
 
 comptime {
@@ -506,7 +459,7 @@ pub fn find(self: *Slots, key: Search) ?*ExecutionSlot {
         .operation => |id| findOperation(&self.table, id),
         .action => |id| findAction(&self.table, id),
         .binding => |binding| findBinding(&self.table, binding, model_shelves ++ action_shelves),
-        .saving_failure => |binding| findBinding(&self.table, binding, .{.saving_failure}),
+        .saving_failure => |binding| findBinding(&self.table, binding, .{ .saving_failure, .model_failure_preparing }),
         .transfer => |transfer| slotOfTransfer(&self.table, transfer),
         .quiet => |index| if (shelfOf(self.at(index)) == .bash_quiet) self.at(index) else null,
     };
@@ -848,7 +801,7 @@ pub fn setLaunchTicket(self: *Slots, slot: *ExecutionSlot, awaited: ?store_modul
 
 pub const Release = enum { shutdown, superseded };
 
-const SlotRelease = enum { keep, cancel_preparation, flag_cancelled, drop_auth_request, finish, drop_failure, drop_transfer, discard_bash, stop_bash };
+const SlotRelease = enum { keep, cancel_preparation, flag_cancelled, drop_auth_request, finish, drop_transfer, discard_bash, stop_bash };
 
 fn slotRelease(kind: std.meta.Tag(ExecutionSlot), why: Release) SlotRelease {
     return switch (kind) {
@@ -857,7 +810,7 @@ fn slotRelease(kind: std.meta.Tag(ExecutionSlot), why: Release) SlotRelease {
         .model_preparing => .cancel_preparation,
         .model_authenticating => if (why == .shutdown) .drop_auth_request else .flag_cancelled,
         .model_refreshing => if (why == .shutdown) .finish else .flag_cancelled,
-        .model_failure_preparing => .drop_failure,
+        .model_failure_preparing => .finish,
         .provider => .drop_transfer,
         .bash_preparing => .discard_bash,
         .bash => if (why == .shutdown) .stop_bash else .keep,
@@ -893,10 +846,6 @@ pub fn cancel(self: *Slots, slot: *ExecutionSlot, why: Release, shared: anytype)
             else => unreachable,
         },
         .finish => self.release(slot, shared),
-        .drop_failure => {
-            slot.model_failure_preparing.deinit();
-            self.release(slot, shared);
-        },
         .drop_transfer => {
             slot.provider.transfer.deinit();
             self.release(slot, shared);
@@ -921,6 +870,10 @@ fn release(self: *Slots, slot: *ExecutionSlot, shared: anytype) void {
             const closing = active.attempt.close();
             self.moveSlot(shared.lifecycle, slot, .free, {});
             closing.finish();
+        },
+        .model_failure_preparing => |*active| {
+            active.response.deinit();
+            self.moveSlot(shared.lifecycle, slot, .free, {});
         },
         else => self.moveSlot(shared.lifecycle, slot, .free, {}),
     }

@@ -12,7 +12,7 @@ const rules = @import("../rules/rule.zig");
 const content_parts = @import("content_parts.zig");
 const content_domain = @import("content.zig");
 const store_core = @import("../Store.zig");
-const store_access = @import("../access.zig");
+const transition = @import("../transition.zig");
 const store_schema = @import("../schema.zig");
 const replay_wire = @import("replay_wire.zig");
 
@@ -288,8 +288,14 @@ pub const Preparation = struct {
         self.* = .{ .search = .{ .operation = operation } };
     }
 
-    pub fn completedFloor(self: *const Preparation) *const Prepared {
-        return &self.prepared.?;
+    pub fn restart(self: *Preparation) void {
+        const operation = self.search.operation;
+        self.deinit();
+        self.init(operation);
+    }
+
+    pub fn completedFloor(self: *const Preparation) ?*const Prepared {
+        return if (self.prepared) |*prepared| prepared else null;
     }
 
     pub fn deinit(self: *Preparation) void {
@@ -316,15 +322,30 @@ pub const Preparation = struct {
         return weight;
     }
 
-    pub fn step(self: *Preparation, a: anytype) !bool {
-        const pending = try self.queue(a);
-        switch (pending) {
-            .local, .raw => {},
-            else => try store_access.runAs(a, error.CorruptStore),
+    pub const Query = struct {
+        pub const rounds = transition.rounds(.{ .fields = .{ .branch, error.CorruptStore }, .window = .{.raw} });
+        pub const round_budget = 0;
+        pub const begin: ?rounds.At = null;
+        pub const commit: transition.Commit = .none;
+        pub const Result = bool;
+        pub const Ordinary = store_core.Ordinary.none;
+
+        work: *Preparation,
+        pending: ReadStep = .local,
+
+        pub fn step(q: *Query, r: *transition.Round(Query), ran: ?rounds.At) !transition.Next(Query) {
+            if (ran == null) {
+                q.pending = try q.work.queue(r);
+                switch (q.pending) {
+                    .raw => return .{ .round = .window },
+                    .local => {},
+                    else => return .{ .round = .fields },
+                }
+            }
+            q.work.accept(q.pending);
+            return .{ .done = q.work.ready };
         }
-        self.accept(pending);
-        return self.ready;
-    }
+    };
 
     pub fn accept(self: *Preparation, pending: ReadStep) void {
         switch (pending) {

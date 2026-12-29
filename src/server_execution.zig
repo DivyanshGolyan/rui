@@ -159,7 +159,7 @@ const ProviderSlot = Slots.ProviderSlot;
 const ModelPreparingSlot = Slots.ModelPreparingSlot;
 const ModelAuthenticatingSlot = Slots.ModelAuthenticatingSlot;
 const ModelRefreshingSlot = Slots.ModelRefreshingSlot;
-const PendingFailure = Slots.PendingFailure;
+const HistoryFloor = store_module.HistoryFloorPreparation;
 pub const ExecutionSlot = Slots.ExecutionSlot;
 const Release = Slots.Release;
 
@@ -1547,7 +1547,13 @@ const Home = struct {
         }
         if (try home.link.unit.startFailure(home.othersReady())) return true;
         if (home.link.unit.reconcile()) return true;
-        if (!native.run.shared.lifecycle.acceptsPreparation()) return try home.complete(native) or home.link.unit.receive(home.othersReady());
+        if (!native.run.shared.lifecycle.acceptsPreparation()) {
+            if (home.link.unit.retireFloor(null)) |binding| {
+                releaseFailure(native.run, binding);
+                return true;
+            }
+            return try home.complete(native) or home.link.unit.receive(home.othersReady());
+        }
         if (home.link.mcp.picked()) {
             if (try home.link.mcp.start(&home.link.unit, native.attempts, toolResults(native.run))) return true;
             return home.link.unit.receive(home.othersReady());
@@ -1576,6 +1582,7 @@ const Home = struct {
             },
             .client => return unit.receive(home.othersReady()),
             .completion => return home.complete(native),
+            .failure_floor => return unit.prepareFailure(),
             .preparation => return home.prepare(native),
             .task_discovery => return home.link.mcp.discover(unit),
             .mcp => return home.link.mcp.start(unit, native.attempts, toolResults(native.run)),
@@ -2039,6 +2046,7 @@ const Home = struct {
                     .promote => return unit.promote(binding.action),
                     .revoke => |stopped| stopped,
                 };
+                if (unit.retireFloor(binding)) |retired| return releaseFailure(run, retired);
                 switch (try home.link.revoke(native.attempts, toolResults(run), binding, stopped)) {
                     .absent => {},
                     .retired => return lane.finishAttempt(binding, null),
@@ -4372,7 +4380,7 @@ fn launchPreparedRequest(
         .credential = headers.takeCredential(),
         .routing = .{ .turn_id = binding.turn_id, .owner = served.credential.routingOwner(lease) },
         .faults = run.shared.probes.transferFaults(),
-        .response_workspace_bytes = if (owner.purpose == .compaction) @sizeOf(PendingFailure) else 0,
+        .response_workspace_bytes = if (owner.purpose == .compaction) @sizeOf(HistoryFloor) else 0,
     }, &retained_response) catch |err| {
         request.deinit(run.shared.io, run.scratch_budget.?);
         if (retained_response) |retained| {
@@ -4661,16 +4669,10 @@ fn settleAnswered(
         .{ .correlated = .{ .code = code, .request_id = answered.request_id, .report = report } };
     const observed = record.withEvidence(evidence);
     if (plan.refresh_first and beginForcedRefresh(run, slot, &answered, report, active.rejection.refresh_once, answered_response, evidence, observed, disposition)) return .moved_on;
-    if (beginOverflowFailure(run, owner, observed, disposition, &answered_response.*.?)) |pending| {
-        if (!pending) return .retire;
-        const response = answered_response.*.?;
-        answered_response.* = null;
-        active.transfer.deinit();
-        run.slots.moveSlot(run.shared.lifecycle, slot, .model_failure_preparing, .{ .owner = owner, .response = response });
-        return .moved_on;
-    }
-    settleFailure(run, owner.token, owner.binding, observed, disposition);
-    return .retire;
+    active.transfer.deinit();
+    settleResponseFailure(run, slot, owner, observed, disposition, &answered_response.*.?);
+    answered_response.* = null;
+    return .moved_on;
 }
 
 fn unansweredReport(connection_name: ?[]const u8, words: []const u8) failure_report.Report {
@@ -4734,8 +4736,6 @@ noinline fn completeRejectedTransfer(run: *Run, workspace: *Workspace, slot: *Ex
     const owner = slot.provider.owner;
     const answered: AnsweredAttempt = .{ .owner = owner, .request_id = rejected.request_id };
     const response = &rejected.response;
-    var response_owned = true;
-    defer if (response_owned) response.deinit();
     const rejection = &workspace.interpretation.rejected;
     run.shared.probes.traceOperation("validation_failed", owner.binding);
     stderr.print("rui: provider output rejected for operation {d}: {s}\n", .{ owner.binding.operation_id, @errorName(rejection.reason) });
@@ -4745,16 +4745,7 @@ noinline fn completeRejectedTransfer(run: *Run, workspace: *Workspace, slot: *Ex
     const disposition = failureClass(run.settings.limits, rejection.kind, null, null);
     const cause = if (workspace.provider_failure.refusal) |refusal| provider_facts.refusalCause(refusal) else output_decode.failureCause(rejection.reason);
     const record = answered.rejection(rejection.code, diagnostic, workspace.provider_failure.report).withEvidence(answered.outputEvidence(cause, http_status, capture));
-    if (beginOverflowFailure(run, owner, record, disposition, response)) |pending| {
-        if (pending) {
-            response_owned = false;
-            run.slots.moveSlot(run.shared.lifecycle, slot, .model_failure_preparing, .{ .owner = owner, .response = response.* });
-            return;
-        }
-    } else settleFailure(run, owner.token, owner.binding, record, disposition);
-    response.deinit();
-    response_owned = false;
-    run.release(slot);
+    settleResponseFailure(run, slot, owner, record, disposition, response);
 }
 
 const Interpreted = union(enum) {
@@ -5254,83 +5245,53 @@ fn settleFailure(
     saveImmediateFailure(run, binding, failure, disposition);
 }
 
-const FailureSave = enum { finished, prepare_floor };
+fn settleResponseFailure(
+    run: *Run,
+    slot: *ExecutionSlot,
+    owner: AttemptOwner,
+    failure: store_module.ModelFailure,
+    disposition: store_module.ModelFailureClass,
+    response: *provider.SealedResponse,
+) void {
+    if (run.slots.claimTerminalDelivery(owner.token)) {
+        const floor = if (owner.purpose == .compaction and disposition == .context_overflow) response.state(HistoryFloor) else null;
+        const queued = saveFailure(run, owner.binding, failure, disposition, floor);
+        if (queued and floor != null) {
+            run.slots.moveSlot(run.shared.lifecycle, slot, .model_failure_preparing, .{ .owner = owner, .response = response.* });
+            return;
+        }
+    }
+    response.deinit();
+    run.release(slot);
+}
+
+fn saveImmediateFailure(run: *Run, binding: store_module.AttemptBinding, failure: store_module.ModelFailure, disposition: store_module.ModelFailureClass) void {
+    _ = saveFailure(run, binding, failure, disposition, null);
+}
 
 fn saveFailure(
     run: *Run,
     binding: store_module.AttemptBinding,
     failure: store_module.ModelFailure,
     disposition: store_module.ModelFailureClass,
-    floor: ?*const store_module.HistoryFloorPreparation,
-) FailureSave {
-    const settled = run.shared.store.settleModelAttemptFailurePrepared(
-        binding,
-        failure,
-        disposition,
-        run.shared.probes.storeFaults(.model_failure),
-        if (floor) |f| f.completedFloor() else null,
-    ) catch |err| {
-        run.callUnsaved(&binding.session, "model failure save", err);
-        return .finished;
+    floor: ?*HistoryFloor,
+) bool {
+    const faults = run.shared.probes.storeFaults(.model_failure);
+    if (run.homes.len == 0) {
+        run.shared.store.settleModelAttemptFailure(binding, failure, disposition, faults) catch |err| run.callUnsaved(&binding.session, "model failure save", err);
+        return false;
+    }
+    const unit = &run.homeOf(&binding.session).unit;
+    unit.queueFailure(run.shared.allocator, .{ .model = .{
+        .binding = binding,
+        .failure = failure,
+        .disposition = disposition,
+        .faults = faults,
+        .floor = floor,
+    } }) catch |err| {
+        run.storeFailure("model failure delivery", err);
+        return false;
     };
-    if (!settled) return .prepare_floor;
-    return .finished;
-}
-
-fn saveImmediateFailure(run: *Run, binding: store_module.AttemptBinding, failure: store_module.ModelFailure, disposition: store_module.ModelFailureClass) void {
-    if (run.homes.len != 0) {
-        const unit = &run.homeOf(&binding.session).unit;
-        unit.queueFailure(run.shared.allocator, .{ .model = .{
-            .binding = binding,
-            .failure = failure,
-            .disposition = disposition,
-            .faults = run.shared.probes.storeFaults(.model_failure),
-        } }) catch |err| run.storeFailure("model failure delivery", err);
-        return;
-    }
-    if (saveFailure(run, binding, failure, disposition, null) == .prepare_floor)
-        run.shared.lifecycle.fenceDispatch("model failure preparation", error.MissingOverflowPreparation);
-}
-
-fn beginOverflowFailure(
-    run: *Run,
-    owner: AttemptOwner,
-    failure: store_module.ModelFailure,
-    disposition: store_module.ModelFailureClass,
-    response: *provider.SealedResponse,
-) ?bool {
-    if (run.homes.len != 0 or owner.purpose != .compaction or disposition != .context_overflow) return null;
-    if (!run.slots.claimTerminalDelivery(owner.token)) return false;
-    if (saveFailure(run, owner.binding, failure, disposition, null) == .finished) return false;
-    response.state(PendingFailure).init(owner.binding.operation_id, failure);
-    return true;
-}
-
-fn advancePendingFailure(run: *Run) bool {
-    const slot = run.slots.nextFailure() orelse return false;
-    const active = &slot.model_failure_preparing;
-    const owner = active.owner;
-    const pending = active.response.state(PendingFailure);
-    if (!run.shared.lifecycle.launchAllowed()) {
-        active.deinit();
-        run.release(slot);
-        return true;
-    }
-    if (!pending.floor.ready) {
-        _ = run.shared.store.advanceHistoryFloorFor(&owner.binding.session, &pending.floor) catch |err| {
-            run.callUnsaved(&owner.binding.session, "overflow floor preparation", err);
-            active.deinit();
-            run.release(slot);
-        };
-        return true;
-    }
-    if (saveFailure(run, owner.binding, pending.value(), .context_overflow, &pending.floor) == .finished) {
-        active.deinit();
-        run.release(slot);
-    } else {
-        pending.floor.deinit();
-        pending.floor.init(owner.binding.operation_id);
-    }
     return true;
 }
 
@@ -6284,7 +6245,7 @@ test "forced refresh captures retire before custody publication across Store cla
             .codec = .@"openai-responses/1",
             .headers = .{ .count = 0 },
         }, binding, .{
-            .response_workspace_bytes = @sizeOf(PendingFailure),
+            .response_workspace_bytes = @sizeOf(HistoryFloor),
             .routing = .{ .turn_id = binding.turn_id, .owner = @splat(1) },
         }, &retained);
         const epoch = slot.provider.transfer.routedTurn().?.epoch;
@@ -6309,11 +6270,11 @@ test "forced refresh captures retire before custody publication across Store cla
             .fields = &.{.{ .name = "x-request-id", .value = "refused-request" }},
         } }));
         const response = &slot.provider.transfer.response;
-        try std.testing.expectEqual(@as(usize, @sizeOf(PendingFailure)), response.workspace.len);
+        try std.testing.expectEqual(@as(usize, @sizeOf(HistoryFloor)), response.workspace.len);
         try std.testing.expectEqual(http.Verdict.accept, fixture.reactor.observe(&slot.provider.transfer.stream, .{ .body = body.len }));
         try response.file.writePositionalAll(io, body, 0);
         try response.seal(io, false, body.len);
-        try std.testing.expectEqual(@as(u64, @max(@sizeOf(PendingFailure), body.len)), response.charged);
+        try std.testing.expectEqual(@as(u64, @max(@sizeOf(HistoryFloor), body.len)), response.charged);
         try std.testing.expectEqual(@as(u64, 19) + response.charged, fixture.host.scratch_used.load(.acquire));
         switch (kind) {
             .superseded => {
@@ -9115,10 +9076,11 @@ const PendingOverflowFixture = struct {
     }
 
     fn admit(self: *PendingOverflowFixture, index: usize, key: []const u8, compound: bool) !AttemptOwner {
-        return self.admitOn(0, index, key, compound);
+        return self.admitOn(0, index, key, if (compound) .middle else .none);
     }
 
-    fn admitOn(self: *PendingOverflowFixture, lane: u8, index: usize, key: []const u8, compound: bool) !AttemptOwner {
+    fn admitOn(self: *PendingOverflowFixture, lane: u8, index: usize, key: []const u8, parts: enum { none, middle, last }) !AttemptOwner {
+        const compound = parts != .none;
         const session = if (self.storage.kind() == .mysql)
             try store_module.testing.configureTestSessionHomedOn(&self.storage, lane, store_module.compiled_lanes, key)
         else
@@ -9131,7 +9093,7 @@ const PendingOverflowFixture = struct {
             defer std.testing.allocator.free(large);
             @memset(large, 'x');
             try store_module.testing.submitTestMessageParts(&self.storage, &self.tmp, try std.fmt.bufPrint(&name, "{s}-middle", .{key}), session.slice(), &.{ .{ .bytes = large }, .{ .bytes = @embedFile("codecs/fixtures/image-input/pixel.png"), .kind = .{ .image = .{} } } });
-            try store_module.testingSubmitMessage(&self.storage, &self.tmp, try std.fmt.bufPrint(&name, "{s}-last", .{key}), try std.fmt.bufPrint(&name, "{s}-last", .{key}), session.slice(), "last");
+            if (parts == .middle) try store_module.testingSubmitMessage(&self.storage, &self.tmp, try std.fmt.bufPrint(&name, "{s}-last", .{key}), try std.fmt.bufPrint(&name, "{s}-last", .{key}), session.slice(), "last");
         }
         var admission = (try self.storage.admitNextModelAttempt(.{})).?;
         if (compound) {
@@ -9157,9 +9119,52 @@ const PendingOverflowFixture = struct {
         fixture.run.slots.moveSlot(fixture.run.shared.lifecycle, fixture.run.slots.at(index), .provider, .{ .owner = owner, .transfer = transfer });
     }
 
-    fn stage(self: *PendingOverflowFixture, index: usize, owner: AttemptOwner) !void {
+    fn attach(self: *PendingOverflowFixture, links: *[1]*LaneLink) ![]Home {
+        const homes = try heap_unfilled.allocUnfilled(std.testing.allocator, Home, 1);
+        self.work.value.lane0.idle();
+        homes[0].init(&self.storage.lanes()[0], &self.work.value.lane0);
+        errdefer heap_unfilled.freeUnfilled(std.testing.allocator, Home, homes);
+        const unit = &homes[0].link.unit;
+        unit.attach(self.run.shared.lifecycle.dispatchSender());
+        errdefer {
+            unit.stop();
+            unit.detach();
+        }
+        try authorizePreparing(&self.run, unit);
+        links[0] = &homes[0].link;
+        self.run.homes = links;
+        return homes;
+    }
+
+    fn turn(self: *PendingOverflowFixture, reactor: ?*provider.Reactor) NativeTurn {
+        return .init(&self.run, self.work.value, reactor, undefined, self.execution.attempts(&self.storage, self.run.shared.probes, 30_000));
+    }
+
+    fn advance(home: *Home, native: *NativeTurn) !void {
+        const unit = &home.link.unit;
+        if (unit.idle()) try std.testing.expect(try home.start(native, null));
+        while (!unit.idle()) {
+            unit.awaitForTesting();
+            var sweep: independent.Sweep = .{};
+            try home.advanceUnit(native, &sweep);
+        }
+    }
+
+    fn answer(slot: *ExecutionSlot, status: u16, home: *Home) void {
+        const active = &slot.provider;
+        active.completion = .{
+            .transfer = &active.transfer,
+            .outcome = .{ .transport_finished = .{ .disposition = if (status == 200) .success else .permanent_http, .http_status = status } },
+            .fact = provider_facts.answered(status),
+            .queued_after = 0,
+        };
+        active.completed = .{ .slot = active.owner.token.index };
+        home.link.ready.append(&active.completed.node);
+    }
+
+    fn stage(self: *PendingOverflowFixture, owner: AttemptOwner) !*HistoryFloor {
         var retained: ?named_scratch.Owner = null;
-        var capture = try provider.ResponseCapture.init(std.testing.io, self.path(), self.budget(), owner.binding, false, false, &retained, @sizeOf(PendingFailure));
+        var capture = try provider.ResponseCapture.init(std.testing.io, self.path(), self.budget(), owner.binding, false, false, &retained, @sizeOf(HistoryFloor));
         errdefer capture.deinit(std.testing.io, self.budget());
         try capture.seal(std.testing.io, false, 0);
         var response: provider.SealedResponse = .{ .io = std.testing.io, .file = capture.file, .length = capture.length, .charged = capture.charged, .budget = self.budget(), .workspace = capture.workspace };
@@ -9167,10 +9172,11 @@ const PendingOverflowFixture = struct {
         try request_id.set("original-overflow-request");
         var diagnostic: [37]u8 = @splat('d');
         const failure: store_module.ModelFailure = .{ .rejected = .{ .code = "provider_context_overflow", .request_id = request_id, .diagnostic = &diagnostic, .report = .ofMessage("original report") } };
-        try std.testing.expectEqual(@as(?bool, true), beginOverflowFailure(&self.run, owner, failure, .context_overflow, &response));
+        const slot = self.run.slots.at(owner.token.index);
+        const work = response.state(HistoryFloor);
+        settleResponseFailure(&self.run, slot, owner, failure, .context_overflow, &response);
         @memset(&diagnostic, 'z');
-        self.run.slots.moveSlot(self.run.shared.lifecycle, self.run.slots.at(index), .model_failure_preparing, .{ .owner = owner, .response = response });
-        try std.testing.expectEqualStrings("ddddddddddddddddddddddddddddddddddddd", self.run.slots.at(index).model_failure_preparing.response.state(PendingFailure).diagnostic.slice());
+        return work;
     }
 
     fn expectReleased(self: *PendingOverflowFixture) !void {
@@ -9338,6 +9344,17 @@ fn admitLive(run: *Run, workspace: *Workspace, lane: u8, kind: execution_turn.Ki
     }
 }
 
+fn authorizePreparing(run: *Run, unit: *store_module.LaneUnit) !void {
+    var walk = run.slots.each(.model_preparing);
+    while (walk.next()) |slot| {
+        const binding = slot.model_preparing.binding;
+        try std.testing.expect(try unit.lane.beginAdmission(1));
+        unit.lane.selectSession(binding.session);
+        unit.lane.endAdmission();
+        unit.lane.authorize(.{ .permit = .{ .binding = binding }, .watch = slot.model_preparing.watch });
+    }
+}
+
 fn reconcileControlsLive(run: *Run, workspace: *Workspace) !void {
     var home: Home = .{ .link = .{ .unit = .{ .lane = run.shared.store.bind() } }, .scratch = &workspace.lane0 };
     const unit = &home.link.unit;
@@ -9346,19 +9363,7 @@ fn reconcileControlsLive(run: *Run, workspace: *Workspace) !void {
         unit.stop();
         unit.detach();
     }
-    inline for (.{ .model_preparing, .model_failure_preparing }) |kind| {
-        var walk = run.slots.each(kind);
-        while (walk.next()) |slot| {
-            const binding, const watch = if (kind == .model_preparing)
-                .{ slot.model_preparing.binding, slot.model_preparing.watch }
-            else
-                .{ slot.model_failure_preparing.owner.binding, slot.model_failure_preparing.owner.watch };
-            try std.testing.expect(try unit.lane.beginAdmission(1));
-            unit.lane.selectSession(binding.session);
-            unit.lane.endAdmission();
-            unit.lane.authorize(.{ .permit = .{ .binding = binding }, .watch = watch });
-        }
-    }
+    try authorizePreparing(run, unit);
     var native: NativeTurn = .{ .run = run, .workspace = workspace, .reactor = null, .measurement = undefined, .attempts = undefined };
     while (unit.reconcile()) {
         try LaunchHost.finish(unit);
@@ -10128,8 +10133,6 @@ test "a settlement that a Stop superseded on the lane leaves the Host serving" {
 }
 
 test "pending compound overflow advances round robin while another completion settles" {
-    var phase: []const u8 = "stage pending failures";
-    errdefer std.debug.print("pending fairness phase {s}\n", .{phase});
     const mapped = try pages.Mapped(PendingOverflowFixture).map();
     defer mapped.unmap();
     const fixture = mapped.value;
@@ -10137,44 +10140,45 @@ test "pending compound overflow advances round robin while another completion se
     try fixture.init();
     defer fixture.deinit();
     const first = try fixture.admit(0, "pending-first", true);
-    try fixture.stage(0, first);
     const second = try fixture.admit(1, "pending-second", true);
-    try fixture.stage(1, second);
-    const work = fixture.work.value;
-    try std.testing.expect(advancePendingFailure(&fixture.run));
-    try std.testing.expect(fixture.run.slots.at(0).model_failure_preparing.response.state(PendingFailure).floor.facts != null);
-    try std.testing.expect(fixture.run.slots.at(1).model_failure_preparing.response.state(PendingFailure).floor.facts == null);
-    try std.testing.expect(advancePendingFailure(&fixture.run));
-    try std.testing.expect(fixture.run.slots.at(1).model_failure_preparing.response.state(PendingFailure).floor.facts != null);
     const normal = try fixture.admit(2, "pending-normal", false);
     var credentials: provider.Credentials = .{ .allocator = std.testing.allocator, .io = std.testing.io };
     defer credentials.deinit();
     var reactor: provider.Reactor = undefined;
     try reactor.initForTesting(std.testing.allocator, std.testing.io, .{ .credentials = &credentials, .endpoints = provider.builtInEndpoints(.{ .codex = "http://127.0.0.1:1/responses", .openai = null, .chatgpt = null }), .capacity = 1, .inactivity_seconds = 1, .scratch_path = fixture.path(), .budget = fixture.budget() });
     defer reactor.deinit();
-    const item = "{\"type\":\"message\",\"id\":\"normal-answer\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"normal completed\"}]}";
-    const body = "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":" ++ item ++ "}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"normal-response\",\"status\":\"completed\",\"output\":[" ++ item ++ "]}}\n\n";
-    var retained: ?named_scratch.Owner = null;
-    const request_file = try fixture.tmp.dir.createFile(std.testing.io, "normal-request", .{ .read = true });
-    const request: provider.PreparedRequest = .{ .file = request_file, .length = 0, .charged = 0, .structured_output = false, .provider = provider_route.nameOf(.codex), .codec = .@"openai-responses/2", .headers = .{ .count = 0 } };
-    var transfer: provider.Transfer = undefined;
-    try transfer.start(&reactor, &request, normal.binding, .{ .response_workspace_bytes = body.len }, &retained);
-    fixture.run.slots.moveSlot(fixture.run.shared.lifecycle, fixture.run.slots.at(2), .provider, .{ .owner = normal, .transfer = transfer });
-    try fixture.run.slots.at(2).provider.transfer.response.file.writePositionalAll(std.testing.io, body, 0);
-    try std.testing.expectEqual(http.Verdict.accept, reactor.observe(&fixture.run.slots.at(2).provider.transfer.stream, .{ .body = body.len }));
-    try fixture.run.slots.at(2).provider.transfer.response.seal(std.testing.io, false, body.len);
-    completeTransferNow(&fixture.run, work, fixture.run.slots.at(2), .{ .transfer = &fixture.run.slots.at(2).provider.transfer, .outcome = .{ .transport_finished = .{ .disposition = .success, .http_status = 200 } }, .fact = provider_facts.answered(200), .queued_after = 0 });
-    try std.testing.expect(fixture.run.slots.at(2).* == .free);
-    phase = "normal completion committed its authoritative final output";
-    try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&fixture.storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND resolution_code='answer' AND output_item_count=1", .{normal.binding.operation_id}));
-    try std.testing.expectEqual(@as(usize, 2), fixture.execution.custody.occupied());
-    var steps: usize = 0;
-    while (fixture.execution.custody.occupied() != 0) : (steps += 1) {
-        try std.testing.expect(steps < 512);
-        try std.testing.expect(advancePendingFailure(&fixture.run));
+    defer shutdownExecution(&fixture.run, fixture.work.value);
+    var native = fixture.turn(&reactor);
+    var links: [1]*LaneLink = undefined;
+    {
+        const homes = try fixture.attach(&links);
+        defer drainHomes(&native, homes);
+        const home = &homes[0];
+        const one = try fixture.stage(first);
+        const two = try fixture.stage(second);
+        const body = settleBody("normal completed", "normal-answer");
+        try prepareSettleRequest(fixture, &reactor, 2, normal, "", body.len);
+        const slot = fixture.run.slots.at(2);
+        try slot.provider.transfer.response.file.writePositionalAll(std.testing.io, body, 0);
+        try std.testing.expectEqual(http.Verdict.accept, reactor.observe(&slot.provider.transfer.stream, .{ .body = body.len }));
+        try slot.provider.transfer.response.seal(std.testing.io, false, body.len);
+        for (0..512) |_| {
+            try PendingOverflowFixture.advance(home, &native);
+            try std.testing.expect(!one.ready and !two.ready);
+            if (one.facts != null and two.facts != null) break;
+        } else return error.NoFloorProgress;
+        PendingOverflowFixture.answer(slot, 200, home);
+        for (0..512) |_| {
+            try PendingOverflowFixture.advance(home, &native);
+            if (slot.* == .free) break;
+        } else return error.NoCompletionProgress;
+        try std.testing.expectEqual(@as(usize, 2), fixture.execution.custody.occupied());
+        for (0..512) |_| {
+            try PendingOverflowFixture.advance(home, &native);
+            if (fixture.execution.custody.occupied() == 0) break;
+        } else return error.NoFloorProgress;
     }
-    try std.testing.expect(steps > 4);
-    phase = "retained original failure committed";
+    try store_module.testing.hostSchedule.expectAnswer(&fixture.storage, normal.binding.operation_id, "normal completed");
     for ([_]AttemptOwner{ first, second }) |owner| {
         try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&fixture.storage, "SELECT count(*) FROM model_call o JOIN content c ON c.content_id=o.resolution_content_id WHERE o.operation_id=?1 AND resolution_code='context_overflow' AND last_failure_code='provider_context_overflow' AND request_id='original-overflow-request' AND c.digest=?2", .{ owner.binding.operation_id, store_module.testing.Blob{ .bytes = &protocol.contentDigest("ddddddddddddddddddddddddddddddddddddd") } }));
     }
@@ -10183,41 +10187,80 @@ test "pending compound overflow advances round robin while another completion se
 }
 
 test "pending compound overflow cancellation fence and shutdown release partial floor owners" {
-    for ([_]enum { damaged, stop_cursor, stop_ready, fence, shutdown }{ .damaged, .stop_cursor, .stop_ready, .fence, .shutdown }) |mode| {
+    const Mode = enum { damaged, stop_cursor, stop_ready, fence, shutdown, reading, reconnect };
+    for (std.enums.values(Mode)) |mode| {
+        errdefer std.debug.print("overflow cancellation {t}\n", .{mode});
         const mapped = try pages.Mapped(PendingOverflowFixture).map();
         defer mapped.unmap();
         const fixture = mapped.value;
         fixture.* = .{ .tmp = undefined, .storage = undefined, .root = undefined, .root_length = undefined, .lease = undefined, .host = undefined, .run = undefined, .work = undefined, .retention = undefined };
-        try fixture.init();
+        fixture.initForBurst(mode == .reconnect) catch |err| switch (err) {
+            error.SkipZigTest => continue,
+            else => return err,
+        };
         defer fixture.deinit();
         const owner = try fixture.admit(0, "pending-control", true);
-        try fixture.stage(0, owner);
-        const pending = fixture.run.slots.at(0).model_failure_preparing.response.state(PendingFailure);
-        var steps: usize = 0;
-        while (if (mode == .stop_ready) !pending.floor.ready else mode != .damaged and pending.floor.cursor == null) : (steps += 1) {
-            try std.testing.expect(steps < 256);
-            try std.testing.expect(advancePendingFailure(&fixture.run));
-        }
-        try std.testing.expect(fixture.host.scratch_used.load(.acquire) >= @sizeOf(PendingFailure));
-        switch (mode) {
-            .damaged => {
-                try store_module.testing.handDelete(&fixture.storage, "DELETE FROM session_revision WHERE session_ref=?1", .{fixture.sessions[0].slice()});
-                try std.testing.expect(advancePendingFailure(&fixture.run));
-                try std.testing.expect(fixture.host.lifecycle.launchAllowed());
-                try std.testing.expect(fixture.storage.leavesOut(&owner.binding.session));
-            },
-            .stop_cursor, .stop_ready => {
-                var stop: protocol.SessionStopCommand = .{};
-                try stop.key.set("pending-stop");
-                try stop.session.set(fixture.sessions[0].slice());
-                try std.testing.expect(fixture.storage.stopSession(&stop, .{}) == .accepted);
-                try reconcileControlsLive(&fixture.run, fixture.work.value);
-            },
-            .fence => {
-                _ = fixture.host.lifecycle.advance(.fenced);
-                try std.testing.expect(advancePendingFailure(&fixture.run));
-            },
-            .shutdown => shutdownExecution(&fixture.run, fixture.work.value),
+        var native = fixture.turn(null);
+        var links: [1]*LaneLink = undefined;
+        {
+            const homes = try fixture.attach(&links);
+            defer drainHomes(&native, homes);
+            const home = &homes[0];
+            const unit = &home.link.unit;
+            const work = try fixture.stage(owner);
+            try PendingOverflowFixture.advance(home, &native);
+            try std.testing.expect(unit.lane.authorized(owner.binding));
+            for (0..512) |_| {
+                try PendingOverflowFixture.advance(home, &native);
+                if (if (mode == .stop_ready) work.ready else work.cursor != null) break;
+            } else return error.NoFloorProgress;
+            try std.testing.expect(fixture.host.scratch_used.load(.acquire) >= @sizeOf(HistoryFloor));
+            switch (mode) {
+                .reconnect => {
+                    const state = store_module.testing.engineOf(unit.lane).mysql.state;
+                    const before = state.testing_shape.reconnects;
+                    state.testing_drop = .next_pass;
+                    try std.testing.expect(try home.startClass(&native, .failure_floor));
+                    try PendingOverflowFixture.advance(home, &native);
+                    try std.testing.expectEqual(before + 1, state.testing_shape.reconnects);
+                    try std.testing.expect(work.cursor == null and work.facts == null);
+                    try std.testing.expect(unit.lane.authorized(owner.binding));
+                    for (0..512) |_| {
+                        try PendingOverflowFixture.advance(home, &native);
+                        if (work.ready) break;
+                    } else return error.NoFloorProgress;
+                },
+                .damaged => {
+                    try store_module.testing.handDelete(&fixture.storage, "DELETE FROM content_part WHERE content_id IN (SELECT content_id FROM admission WHERE session_ref=?1)", .{fixture.sessions[0].slice()});
+                    for (0..512) |_| {
+                        try PendingOverflowFixture.advance(home, &native);
+                        if (fixture.execution.custody.occupied() == 0) break;
+                    } else return error.NoFloorProgress;
+                    try std.testing.expect(fixture.host.lifecycle.launchAllowed());
+                    try std.testing.expect(fixture.storage.leavesOut(&owner.binding.session));
+                    try fixture.expectReleased();
+                },
+                .stop_cursor, .stop_ready => {
+                    var stop: store_module.testing.LaneStop = .{};
+                    try stop.enqueue(unit.lane, fixture.sessions[0].slice());
+                    try std.testing.expect(try home.startClass(&native, .client));
+                    try PendingOverflowFixture.advance(home, &native);
+                    unit.lane.awaitAnswers();
+                    try std.testing.expect(stop.job.loan.returned());
+                    try stop.job.loan.result;
+                    try std.testing.expect(stop.job.reply == .accepted);
+                    try PendingOverflowFixture.advance(home, &native);
+                    try std.testing.expect(!unit.lane.authorized(owner.binding));
+                    try fixture.expectReleased();
+                },
+                .fence => {
+                    _ = fixture.host.lifecycle.advance(.fenced);
+                    try PendingOverflowFixture.advance(home, &native);
+                    try fixture.expectReleased();
+                },
+                .reading => try std.testing.expect(try home.startClass(&native, .failure_floor)),
+                .shutdown => {},
+            }
         }
         try fixture.expectReleased();
         const changes = fixture.run.slots.status().revision;
@@ -10228,33 +10271,57 @@ test "pending compound overflow cancellation fence and shutdown release partial 
     }
 }
 
-test "pending compound overflow sent through immediate failure fences without a history scan" {
+test "pending compound overflow discards a stale floor and commits once against the current prefix" {
     const mapped = try pages.Mapped(PendingOverflowFixture).map();
     defer mapped.unmap();
     const fixture = mapped.value;
     fixture.* = .{ .tmp = undefined, .storage = undefined, .root = undefined, .root_length = undefined, .lease = undefined, .host = undefined, .run = undefined, .work = undefined, .retention = undefined };
     try fixture.init();
     defer fixture.deinit();
-    const owner = try fixture.admit(0, "pending-immediate", true);
-    saveImmediateFailure(&fixture.run, owner.binding, .{ .uncorrelated = "provider_context_overflow" }, .context_overflow);
-    try std.testing.expect(!fixture.host.lifecycle.launchAllowed());
-    try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&fixture.storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND resolution_code IS NULL AND last_failure_code IS NULL AND history_level IS NULL", .{owner.binding.operation_id}));
-    try std.testing.expectEqual(@as(u64, 0), fixture.host.scratch_used.load(.acquire));
-    try std.testing.expect(!fixture.storage.isFenced());
+    const owner = try fixture.admit(0, "pending-stale", true);
+    var native = fixture.turn(null);
+    var links: [1]*LaneLink = undefined;
+    {
+        const homes = try fixture.attach(&links);
+        defer drainHomes(&native, homes);
+        const home = &homes[0];
+        const work = try fixture.stage(owner);
+        for (0..512) |_| {
+            try PendingOverflowFixture.advance(home, &native);
+            if (work.ready) break;
+        } else return error.NoFloorProgress;
+        try std.testing.expect(work.prepared.?.room != null);
+        try store_module.testing.exec(&fixture.storage, "UPDATE model_call SET context_window=2000000 WHERE operation_id=?1", .{owner.binding.operation_id});
+        try std.testing.expect(try home.startClass(&native, .failure_floor));
+        try PendingOverflowFixture.advance(home, &native);
+        try std.testing.expect(home.link.unit.lane.authorized(owner.binding));
+        try std.testing.expectEqual(@as(usize, 1), fixture.execution.custody.occupied());
+        for (0..512) |_| {
+            try PendingOverflowFixture.advance(home, &native);
+            if (fixture.execution.custody.occupied() == 0) break;
+        } else return error.NoFloorProgress;
+    }
+    try std.testing.expect(try store_module.testing.turnEndedForTesting(&fixture.storage, owner.binding.turn_id, "ResourceExceeded"));
+    try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&fixture.storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND resolution_code='context_overflow' AND request_id='original-overflow-request'", .{owner.binding.operation_id}));
+    try fixture.expectReleased();
+    try std.testing.expect(fixture.host.lifecycle.launchAllowed());
 }
 
 test "pending compound overflow from HTTP and SSE retains original failure through response ownership transfer" {
     const Transport = enum { http, sse };
-    for ([_]Transport{ .http, .sse }) |transport| {
+    for ([_]bool{ false, true }) |mysql| for ([_]Transport{ .http, .sse }) |transport| {
         var phase: []const u8 = "prepare real transfer";
         errdefer std.debug.print("pending {s} overflow phase {s}\n", .{ @tagName(transport), phase });
         const mapped = try pages.Mapped(PendingOverflowFixture).map();
         defer mapped.unmap();
         const fixture = mapped.value;
         fixture.* = .{ .tmp = undefined, .storage = undefined, .root = undefined, .root_length = undefined, .lease = undefined, .host = undefined, .run = undefined, .work = undefined, .retention = undefined };
-        try fixture.init();
+        fixture.initForBurst(mysql) catch |err| switch (err) {
+            error.SkipZigTest => continue,
+            else => return err,
+        };
         defer fixture.deinit();
-        const owner = try fixture.admit(0, if (transport == .http) "pending-http" else "pending-sse", true);
+        const owner = try fixture.admitOn(0, 0, if (transport == .http) "pending-http" else "pending-sse", .last);
         var credentials: provider.Credentials = .{ .allocator = std.testing.allocator, .io = std.testing.io };
         defer credentials.deinit();
         var reactor: provider.Reactor = undefined;
@@ -10273,79 +10340,61 @@ test "pending compound overflow from HTTP and SSE retains original failure throu
             "{\"error\":{\"code\":\"context_length_exceeded\",\"message\":\"original HTTP report\"}}"
         else
             "data: {\"type\":\"error\",\"code\":\"context_length_exceeded\",\"message\":\"original SSE report\"}\n\n";
-        const report: []const u8 = if (transport == .http) "context_length_exceeded: original HTTP report" else "context_length_exceeded: original SSE report";
         const correlation: []const u8 = if (transport == .http) "original-http-request" else "original-sse-request";
         const status: u16 = if (transport == .http) 400 else 200;
-        var retained: ?named_scratch.Owner = null;
-        const request_file = try fixture.tmp.dir.createFile(std.testing.io, "pending-overflow-request", .{ .read = true });
-        const request: provider.PreparedRequest = .{ .file = request_file, .length = 0, .charged = 0, .structured_output = false, .provider = provider_route.nameOf(.codex), .codec = .@"openai-responses/2", .headers = .{ .count = 0 } };
-        var transfer: provider.Transfer = undefined;
-        try transfer.start(&reactor, &request, owner.binding, .{ .response_workspace_bytes = @sizeOf(PendingFailure) }, &retained);
         const slot = fixture.run.slots.at(0);
-        fixture.run.slots.moveSlot(fixture.run.shared.lifecycle, slot, .provider, .{ .owner = owner, .transfer = transfer });
-        try std.testing.expectEqual(http.Verdict.accept, reactor.observe(&slot.provider.transfer.stream, .{ .head = .{
-            .kind = .final,
-            .status = status,
-            .fields = &.{.{ .name = "x-request-id", .value = correlation }},
-        } }));
-        try std.testing.expectEqual(http.Verdict.accept, reactor.observe(&slot.provider.transfer.stream, .{ .body = body.len }));
-        try slot.provider.transfer.response.file.writePositionalAll(std.testing.io, body, 0);
-        try slot.provider.transfer.response.seal(std.testing.io, false, body.len);
-        const response_fd = slot.provider.transfer.response.file.handle;
-        try std.testing.expect(std.c.fcntl(response_fd, std.c.F.GETFD) >= 0);
-        phase = "decode provider failure and hand response to pending owner";
-        completeTransferNow(&fixture.run, fixture.work.value, slot, .{
-            .transfer = &slot.provider.transfer,
-            .outcome = .{ .transport_finished = .{ .disposition = if (transport == .http) .permanent_http else .success, .http_status = status } },
-            .fact = provider_facts.answered(status),
-            .queued_after = 0,
-        });
-        try std.testing.expect(slot.* == .model_failure_preparing);
-        try std.testing.expectEqual(response_fd, slot.model_failure_preparing.response.file.handle);
-        try std.testing.expect(std.c.fcntl(response_fd, std.c.F.GETFD) >= 0);
-        try fixture.execution.custody.checkAttached(owner.token, .{ .model = owner.binding });
-        try Slots.checkSlotCustodyAgreement(fixture.run.slots.table.entries(), &fixture.execution.custody, null);
-        const pending = slot.model_failure_preparing.response.state(PendingFailure);
-        const expected_kind: std.meta.Tag(store_module.ModelFailure) = if (transport == .http) .correlated else .rejected;
-        try std.testing.expectEqual(expected_kind, pending.kind);
-        const restored = pending.value().evidence();
-        try std.testing.expectEqual(diagnostics.Effect.answered, restored.primary.effect);
-        try std.testing.expectEqual(diagnostics.Capture.disabled, restored.capture);
-        if (transport == .http) {
-            try std.testing.expectEqualDeep(provider_facts.answered(status), restored.primary);
-        } else try std.testing.expectEqual(status, restored.primary.status.?);
-        try std.testing.expectEqualStrings("provider_context_overflow", pending.code.slice());
-        try std.testing.expectEqualStrings(correlation, pending.request_id.slice());
-        try expectPendingReport(report, &pending.report);
+        var links: [1]*LaneLink = undefined;
+        var native = fixture.turn(&reactor);
         var diagnostic: protocol.Bounded(512) = .{};
-        if (transport == .sse) {
-            try std.testing.expectEqual(error.ContextOverflow, fixture.work.value.interpretation.rejected.reason);
-            var expected_buffer: [512]u8 = undefined;
-            try diagnostic.set(fixture.work.value.interpretation.rejected.format(&expected_buffer));
+        var response_fd: std.posix.fd_t = undefined;
+        {
+            const homes = try fixture.attach(&links);
+            defer drainHomes(&native, homes);
+            const home = &homes[0];
+            try prepareSettleRequest(fixture, &reactor, 0, owner, "", @sizeOf(HistoryFloor));
+            try std.testing.expectEqual(http.Verdict.accept, reactor.observe(&slot.provider.transfer.stream, .{ .head = .{
+                .kind = .final,
+                .status = status,
+                .fields = &.{.{ .name = "x-request-id", .value = correlation }},
+            } }));
+            try std.testing.expectEqual(http.Verdict.accept, reactor.observe(&slot.provider.transfer.stream, .{ .body = body.len }));
+            try slot.provider.transfer.response.file.writePositionalAll(std.testing.io, body, 0);
+            try slot.provider.transfer.response.seal(std.testing.io, false, body.len);
+            response_fd = slot.provider.transfer.response.file.handle;
+            phase = "decode provider failure on an attached Home";
+            PendingOverflowFixture.answer(slot, status, home);
+            try std.testing.expect(try home.complete(&native));
+            if (transport == .sse) {
+                try std.testing.expectEqual(error.ContextOverflow, fixture.work.value.interpretation.rejected.reason);
+                var expected_buffer: [512]u8 = undefined;
+                try diagnostic.set(fixture.work.value.interpretation.rejected.format(&expected_buffer));
+            }
+            fixture.work.value.provider_failure.clear();
+            fixture.work.value.provider_failure.report = .ofMessage("later unrelated provider report");
+            if (transport == .sse) fixture.work.value.interpretation.rejected.code = "later_unrelated_rejection";
+            phase = "settle the provider rejection in the scheduled Store lane";
+            var steps: usize = 0;
+            while (slot.* != .free) : (steps += 1) {
+                try std.testing.expect(steps < 512);
+                try std.testing.expect(std.c.fcntl(response_fd, std.c.F.GETFD) >= 0);
+                try std.testing.expectEqual(@as(u64, @sizeOf(HistoryFloor)), fixture.host.scratch_used.load(.acquire));
+                try std.testing.expect(home.link.unit.lane.authorized(owner.binding));
+                try std.testing.expect(native.activeOperations().contains(owner.binding.operation_id));
+                try fixture.execution.custody.checkAttached(owner.token, .{ .model = owner.binding });
+                try Slots.checkSlotCustodyAgreement(fixture.run.slots.table.entries(), &fixture.execution.custody, null);
+                try PendingOverflowFixture.advance(home, &native);
+            }
+            try std.testing.expect(steps > 1);
+            try std.testing.expect(!native.activeOperations().contains(owner.binding.operation_id));
         }
-        try std.testing.expectEqualStrings(diagnostic.slice(), pending.diagnostic.slice());
-        try std.testing.expectEqual(@as(u64, @sizeOf(PendingFailure)), fixture.host.scratch_used.load(.acquire));
-        try std.testing.expectEqual(@as(usize, 1), fixture.execution.custody.occupied());
-        fixture.work.value.provider_failure.clear();
-        fixture.work.value.provider_failure.report = .ofMessage("later unrelated provider report");
-        if (transport == .sse) fixture.work.value.interpretation.rejected.code = "later_unrelated_rejection";
-        phase = "finish bounded floor walk with retained original failure";
-        var steps: usize = 0;
-        while (slot.* == .model_failure_preparing) : (steps += 1) {
-            try std.testing.expect(steps < 512);
-            try std.testing.expect(std.c.fcntl(response_fd, std.c.F.GETFD) >= 0);
-            try fixture.execution.custody.checkAttached(owner.token, .{ .model = owner.binding });
-            const saved = slot.model_failure_preparing.response.state(PendingFailure);
-            try std.testing.expectEqual(expected_kind, saved.kind);
-            try std.testing.expectEqualStrings("provider_context_overflow", saved.code.slice());
-            try std.testing.expectEqualStrings(correlation, saved.request_id.slice());
-            try expectPendingReport(report, &saved.report);
-            try std.testing.expectEqualStrings(diagnostic.slice(), saved.diagnostic.slice());
-            try std.testing.expect(advancePendingFailure(&fixture.run));
-        }
-        try std.testing.expect(steps > 1);
-        try expectSavedEvidence(&fixture.storage, fixture.sessions[0].slice(), owner.binding, restored);
+        try expectSavedEvidence(&fixture.storage, fixture.sessions[0].slice(), owner.binding, .{
+            .primary = if (transport == .http) provider_facts.answered(status) else .{ .cause = .{ .provider = .unknown }, .effect = .answered, .status = status },
+            .capture = .disabled,
+        });
         try std.testing.expect(std.c.fcntl(response_fd, std.c.F.GETFD) < 0);
+        const report: []const u8 = if (transport == .http) "context_length_exceeded: original HTTP report" else "context_length_exceeded: original SSE report";
+        const saved = try store_module.testing.queryText(failure_report.json.max_bytes, &fixture.storage, "SELECT outcome_report FROM turn WHERE turn_id=?1", .{owner.binding.turn_id});
+        try expectPendingReport(report, &(failure_report.json.decode(saved.slice()) orelse return error.MissingFailureReport));
         if (transport == .http) {
             try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&fixture.storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND resolution_code='context_overflow' AND last_failure_code='provider_context_overflow' AND request_id=?2 AND resolution_content_id IS NULL", .{ owner.binding.operation_id, correlation }));
         } else {
@@ -10353,7 +10402,7 @@ test "pending compound overflow from HTTP and SSE retains original failure throu
         }
         try fixture.expectReleased();
         try std.testing.expect(fixture.host.lifecycle.launchAllowed());
-    }
+    };
 }
 
 test "EXR-92 a Host started before its MCP server serves holds the server's new tool after a pushed list change" {
@@ -10505,7 +10554,7 @@ fn driveCompletions(fixture: *PendingOverflowFixture, grouped: bool) ![17]Attemp
     var owners: [17]AttemptOwner = undefined;
     for (owners[0..if (grouped) @as(usize, 17) else 2], 0..) |*owner, i| {
         var buffer: [48]u8 = undefined;
-        owner.* = try fixture.admitOn(@intFromBool(i == 16), i, try std.fmt.bufPrint(&buffer, "settle-{d}", .{i}), false);
+        owner.* = try fixture.admitOn(@intFromBool(i == 16), i, try std.fmt.bufPrint(&buffer, "settle-{d}", .{i}), .none);
     }
     const peer = try http.testing.Peer.start(std.testing.allocator, .{
         .context = &bodies,
