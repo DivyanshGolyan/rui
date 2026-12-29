@@ -405,7 +405,6 @@ const items = "model_output_item i @mysql_unique(session_ref)";
 const window_entries = "e.session_ref=batch.source AND " ++ inWindow("e.session_position", "window_end");
 const window_calls = "o.session_ref=batch.source AND " ++ inWindow("o.admission_position", "calls_end");
 
-// A Session runs one turn at a time, so the turns a window touches lie between those of the calls around it.
 const turn_bounds = rsql.Read(.{
     .sql = "SELECT coalesce((SELECT p.turn_id FROM model_call p @index(model_call_admission) WHERE p.session_ref=?1 AND p.admission_position<?2 " ++
         "ORDER BY p.admission_position DESC LIMIT 1),0) AS first_turn,coalesce((SELECT n.turn_id FROM model_call n @index(model_call_admission) " ++
@@ -416,10 +415,10 @@ const turn_bounds = rsql.Read(.{
 });
 
 const turns_of_window = "turn st @index(turn_session_latest)";
-// A turn strictly inside that range has all its calls in the window, so only the two at its ends read the window.
-// MySQL: reads all the Session's calls for this EXISTS unless it sits under OR.
+const inside_range = "st.turn_id>batch.first_turn AND st.turn_id<batch.last_turn";
+// MySQL: reads all the Session's calls for an EXISTS that is not under OR.
 const window_turns = "st.session_ref=batch.source AND st.turn_id>=batch.first_turn AND st.turn_id<=batch.last_turn AND " ++
-    "(st.turn_id>batch.first_turn AND st.turn_id<batch.last_turn AND " ++
+    "(" ++ inside_range ++ " AND " ++
     "EXISTS(SELECT 1 FROM model_call made @index(model_call_turn_history) WHERE made.turn_id=st.turn_id AND made.session_ref=batch.source) OR " ++
     "st.turn_id IN (SELECT e.turn_id FROM " ++ entries ++ " WHERE " ++ window_entries ++ ") OR " ++
     "st.turn_id IN (SELECT o.turn_id FROM " ++ calls ++ " WHERE " ++ window_calls ++ "))";
