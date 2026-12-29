@@ -3,7 +3,7 @@ from urllib.parse import urlencode
 
 from conflict_alert import github, pages
 from pr_data import instant
-from report_issue import run_jobs
+from report_issue import action_rows, run_jobs
 
 
 @dataclass(frozen=True)
@@ -27,6 +27,11 @@ def current_attempt(repo, run_id, attempt):
 
 def selected_checks(run):
     return run["name"] == "Selected checks" and run["event"] == "pull_request"
+
+
+def check_workflow(repo, run):
+    return (selected_checks(run) and run["path"] == ".github/workflows/check.yml"
+            and run["repository"]["full_name"] == repo)
 
 
 def plan_triggers(jobs):
@@ -82,8 +87,7 @@ def associated_numbers(repo, run):
 
 def run_owner(repo, attempt):
     run = attempt.run
-    if (not selected_checks(run) or run["path"] != ".github/workflows/check.yml"
-            or run["repository"]["full_name"] != repo):
+    if not check_workflow(repo, run):
         return None
     numbers = associated_numbers(repo, run)
     if triggers := plan_triggers(attempt.jobs):
@@ -97,3 +101,26 @@ def run_owner(repo, attempt):
 
 def open_head(pr):
     return pr["head"]["sha"] if pr and pr["state"] == "open" else None
+
+
+def ready(pr, head):
+    return pr is not None and pr["draft"] is False and open_head(pr) == head
+
+
+def latest_pr_attempt(repo, pr):
+    head, number = pr["head"]["sha"], pr["number"]
+    path = f"repos/{repo}/actions/workflows/check.yml/runs?event=pull_request&head_sha={head}&per_page=100"
+    runs = action_rows(path, "workflow_runs")
+    candidates = (run for run in runs
+                  if check_workflow(repo, run) and run["head_sha"] == head and same_source(run, pr)
+                  and (not run.get("pull_requests") or any(link["number"] == number for link in run["pull_requests"])))
+    for candidate in sorted(candidates, key=lambda item: item["run_number"], reverse=True):
+        attempt = current_attempt(repo, candidate["id"], candidate["run_attempt"])
+        if attempt is None or attempt.run["head_sha"] != head:
+            return None
+        owner = run_owner(repo, attempt)
+        if owner is None:
+            return None
+        if owner["number"] == number:
+            return attempt if ready(owner, head) else None
+    return None

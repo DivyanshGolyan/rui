@@ -6,8 +6,7 @@ import sys
 
 from conflict_alert import github, pages
 from failure_cause import BENIGN_CONCLUSIONS
-from pr_run import current_attempt, open_head, run_owner, same_source, selected_checks
-from report_issue import action_rows
+from pr_run import current_attempt, latest_pr_attempt, ready, run_owner, selected_checks
 
 MARKER = "<!-- admission-failure run={run} attempt={attempt} -->"
 NOISE = "Process completed with exit code"
@@ -47,10 +46,6 @@ def comment_body(run, failure, annotations):
                     "Check its result, then rerun failed jobs manually or push a fix.")
     return (f"{marker}\nAdmission failed for `{run['head_sha'][:12]}` ([job]({failure.job['html_url']})):\n\n"
             f"{listed}\n\n{recovery}")
-
-
-def ready(pr, head):
-    return pr is not None and pr["draft"] is False and open_head(pr) == head
 
 
 def failed(result):
@@ -93,28 +88,11 @@ def newest_run(runs):
     return max(filter(selected_checks, runs), key=lambda run: run["run_number"], default=None)
 
 
-def edited_attempt(repo, number, head):
+def rerun(repo, number, head):
     edited = github("GET", f"repos/{repo}/pulls/{number}")
     if not ready(edited, head):
         return None
-    path = f"repos/{repo}/actions/workflows/check.yml/runs?event=pull_request&head_sha={head}&per_page=100"
-    runs = action_rows(path, "workflow_runs")
-    candidates = (run for run in runs if selected_checks(run) and run["head_sha"] == head and same_source(run, edited)
-                  and (not run.get("pull_requests") or any(pr["number"] == number for pr in run["pull_requests"])))
-    for candidate in sorted(candidates, key=lambda item: item["run_number"], reverse=True):
-        attempt = current_attempt(repo, candidate["id"], candidate["run_attempt"])
-        if attempt is None or attempt.run["head_sha"] != head:
-            return None
-        pr = run_owner(repo, attempt)
-        if pr is None:
-            return None
-        if pr["number"] == number:
-            return attempt if ready(pr, head) else None
-    return None
-
-
-def rerun(repo, number, head):
-    attempt = edited_attempt(repo, number, head)
+    attempt = latest_pr_attempt(repo, edited)
     failure = admission_failure(attempt)
     if failure is None or failure.blocker is not None:
         return None
