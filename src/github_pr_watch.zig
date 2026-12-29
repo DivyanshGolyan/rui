@@ -8,12 +8,6 @@ pub const PrKey = struct {
     number: u64,
 };
 
-pub fn parseUrl(url: []const u8) error{InvalidUrl}!PrKey {
-    const target = @import("github_target.zig").parse(url) catch return error.InvalidUrl;
-    if (target.subject != .pull_request) return error.InvalidUrl;
-    return .{ .owner = target.owner, .repo = target.repo, .number = target.subject.pull_request };
-}
-
 pub const Digest = workflow_attempt.Digest;
 pub const Identity = [32]u8;
 pub const Lifecycle = enum { open, draft, closed, merged };
@@ -25,37 +19,9 @@ pub fn validatePage(page: u8) !void {
     if (page == 0 or page > observation_page_limit) return error.InvalidPage;
 }
 
-pub const Metadata = struct {
-    title: ?Identity = null,
-    body: ?Identity = null,
-    labels: ?[]const u64 = null,
-    assignees: ?[]const u64 = null,
-    milestone: ?Milestone = null,
-    locked: ?bool = null,
-    base: ?Base = null,
-    mergeable: ?bool = null,
-    merge_state: ?MergeState = null,
-    auto_merge: ?AutoMerge = null,
-};
-
-pub const MetadataSets = struct {
-    labels: [observation_page_size]u64 = undefined,
-    assignees: [observation_page_size]u64 = undefined,
-};
-
-pub const Milestone = union(enum) { none, id: u64 };
-pub const MergeState = enum { behind, blocked, clean, dirty, draft, has_hooks, unstable };
-pub const AutoMerge = enum { disabled, merge, squash, rebase };
-
 pub const QueueState = enum { awaiting_checks, locked, mergeable, queued, unmergeable };
 pub const QueueEntry = struct { id: Identity, state: QueueState };
 pub const QueueMembership = union(enum) { absent, entry: QueueEntry };
-
-pub const Base = struct {
-    repository_id: u64,
-    ref: Identity,
-    sha: Digest,
-};
 
 pub const AttemptSample = struct {
     coverage: Coverage = .partial,
@@ -103,28 +69,6 @@ pub fn encodeAccountChoice(buffer: []u8, names: []const []const u8) error{NoSpac
     for (names, 0..) |name, i| out.print("{s}\"{s}\"", .{ if (i == 0) "" else ",", name }) catch return error.NoSpaceLeft;
     out.writeAll("]}") catch return error.NoSpaceLeft;
     return out.buffered();
-}
-
-test "PRW-1 URL accepts only bounded unambiguous GitHub pull requests" {
-    _ = try parseUrl("https://github.com/alice_acme/repo/pull/1");
-    try std.testing.expectError(error.InvalidUrl, parseUrl("https://github.com/_alice/repo/pull/1"));
-    const key = try parseUrl("https://github.com/Octocat/a-repo_1.git/pull/42");
-    try std.testing.expectEqualStrings("Octocat", key.owner);
-    try std.testing.expectEqualStrings("a-repo_1.git", key.repo);
-    try std.testing.expectEqual(@as(u64, 42), key.number);
-    const bad = [_][]const u8{
-        "http://github.com/a/b/pull/1",                     "https://GITHUB.com/a/b/pull/1",
-        "https://github.com.evil/a/b/pull/1",               "https://x@github.com/a/b/pull/1",
-        "https://github.com:443/a/b/pull/1",                "https://github.com/a/b/pull/0",
-        "https://github.com/a/b/pull/01",                   "https://github.com/a/b/pull/1/",
-        "https://github.com/a/b/pull/1?q=x",                "https://github.com/a/b/pull/1#x",
-        "https://github.com/a/%62/pull/1",                  "https://github.com/a/../pull/1",
-        "https://github.com/a/b/pull/18446744073709551616", "https://github.com/a--b/b/pull/1",
-        "https://github.com/a/b/issues/1",                  "https://github.com/a/b/pull/+1",
-        "https://github.com/a/b/pull/1#issuecomment-2",     "https://github.com/a/b/pull/1#discussion_r2",
-        "https://github.com/a/b/pull/1/files#r2",           "https://github.com/a/b/pull/1/checks?check_run_id=2",
-    };
-    for (bad) |url| try std.testing.expectError(error.InvalidUrl, parseUrl(url));
 }
 
 test "PRW-63 an account choice lists the sorted logins or asks for authentication" {

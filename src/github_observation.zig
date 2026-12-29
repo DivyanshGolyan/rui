@@ -53,27 +53,6 @@ pub fn pull(root: Value) Invalid!Pull {
     return .{ .head = head, .lifecycle = lifecycle, .review_requested = users.len + teams.len > 0 };
 }
 
-pub const Metadata = watch.Metadata;
-const Milestone = watch.Milestone;
-const MergeState = watch.MergeState;
-const AutoMerge = watch.AutoMerge;
-const Base = watch.Base;
-
-pub fn metadata(root: Value, sets: *watch.MetadataSets) Metadata {
-    return .{
-        .title = textDigest(root, "title"),
-        .body = textDigest(root, "body"),
-        .labels = idSet(field(root, "labels") catch .null, &sets.labels) catch null,
-        .assignees = idSet(field(root, "assignees") catch .null, &sets.assignees) catch null,
-        .milestone = pullMilestone(root) catch null,
-        .locked = boolean(field(root, "locked") catch .null) catch null,
-        .base = pullBase(root) catch null,
-        .mergeable = boolean(field(root, "mergeable") catch .null) catch null,
-        .merge_state = std.meta.stringToEnum(MergeState, string(field(root, "mergeable_state") catch .null) catch ""),
-        .auto_merge = pullAutoMerge(root) catch null,
-    };
-}
-
 pub fn mergeQueue(root: Value, head: watch.Digest, base: Base) Invalid!watch.QueueMembership {
     if (root != .object or root.object.contains("errors")) return error.InvalidResponse;
     const pr = try field(try field(try field(root, "data"), "repository"), "pullRequest");
@@ -105,137 +84,19 @@ pub fn graphqlRateLimited(root: Value) bool {
     return false;
 }
 
-fn textDigest(root: Value, name: []const u8) ?watch.Identity {
-    const value = field(root, name) catch return null;
-    if (value == .null and std.mem.eql(u8, name, "body")) return identity("body-null", "");
-    if (value != .string) return null;
-    return identity(name, value.string);
-}
+const Base = struct { ref: watch.Identity, sha: watch.Digest };
 
-fn idSet(value: Value, buffer: *[watch.observation_page_size]u64) Invalid![]const u64 {
-    const items = try array(value);
-    const ids = buffer[0..items.len];
-    for (items, ids) |item, *id| id.* = try number(try field(item, "id"));
-    std.mem.sort(u64, ids, {}, idBefore);
-    for (ids, 0..) |id, i| {
-        if (i > 0 and id == ids[i - 1]) return error.InvalidResponse;
-    }
-    return ids;
-}
-
-fn idBefore(_: void, left: u64, right: u64) bool {
-    return left < right;
-}
-
-fn pullMilestone(root: Value) Invalid!Milestone {
-    const milestone = try field(root, "milestone");
-    return if (milestone == .null) .none else .{ .id = try number(try field(milestone, "id")) };
-}
-
-fn baseRepositoryId(base: Value) Invalid!u64 {
-    return number(try field(try field(base, "repo"), "id"));
-}
-
-fn pullBase(root: Value) Invalid!Base {
+pub fn pullBase(root: Value) Invalid!Base {
     const base = try field(root, "base");
+    _ = try number(try field(try field(base, "repo"), "id"));
     return .{
-        .repository_id = try baseRepositoryId(base),
         .ref = identity("base-ref", try string(try field(base, "ref"))),
         .sha = try digest(try field(base, "sha")),
     };
 }
 
-fn pullAutoMerge(root: Value) Invalid!AutoMerge {
-    const auto_merge = try field(root, "auto_merge");
-    if (auto_merge == .null) return .disabled;
-    const method = try string(try field(auto_merge, "merge_method"));
-    if (std.mem.eql(u8, method, "disabled")) return error.InvalidResponse;
-    return std.meta.stringToEnum(AutoMerge, method) orelse error.InvalidResponse;
-}
-
-fn testMetadata(sets: *watch.MetadataSets, json: []const u8) !Metadata {
-    const doc = try std.json.parseFromSlice(Value, std.testing.allocator, json, .{});
-    defer doc.deinit();
-    return metadata(doc.value, sets);
-}
-
-test "PRW-201 REST metadata retains identities and private digests after JSON release" {
-    var initial_sets: watch.MetadataSets = undefined;
-    var next_sets: watch.MetadataSets = undefined;
-    const initial = try testMetadata(&initial_sets,
-        \\{"title":"private heading","body":"private body","labels":[{"id":8,"name":"a"},{"id":2,"name":"b"}],
-        \\ "assignees":[{"id":9,"login":"a"},{"id":3,"login":"b"}],"milestone":{"id":7,"title":"private"},"locked":true,
-        \\ "base":{"ref":"main","sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","repo":{"id":10}},
-        \\ "mergeable":false,"mergeable_state":"dirty","auto_merge":{"merge_method":"squash","commit_message":"private"}}
-    );
-    const next = try testMetadata(&next_sets,
-        \\{"title":"edited heading","body":"private body","labels":[{"id":2,"name":"renamed"},{"id":8,"name":"a"}],
-        \\ "assignees":[{"id":3,"login":"b"},{"id":15,"login":"a"}],"milestone":{"id":7,"title":"edited"},"locked":false,
-        \\ "base":{"ref":"main","sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","repo":{"id":10}},
-        \\ "mergeable":true,"mergeable_state":"clean","auto_merge":null}
-    );
-    try std.testing.expect(!std.mem.eql(u8, &initial.title.?, &next.title.?));
-    try std.testing.expectEqual(initial.body.?, next.body.?);
-    try std.testing.expectEqualSlices(u64, &.{ 2, 8 }, initial.labels.?);
-    try std.testing.expectEqualSlices(u64, initial.labels.?, next.labels.?);
-    try std.testing.expectEqualSlices(u64, &.{ 3, 9 }, initial.assignees.?);
-    try std.testing.expectEqualSlices(u64, &.{ 3, 15 }, next.assignees.?);
-    try std.testing.expectEqual(Milestone{ .id = 7 }, initial.milestone.?);
-    try std.testing.expectEqual(initial.milestone.?, next.milestone.?);
-    try std.testing.expect(initial.locked.? and !next.locked.?);
-    try std.testing.expect(!initial.mergeable.? and next.mergeable.?);
-    try std.testing.expectEqual(MergeState.dirty, initial.merge_state.?);
-    try std.testing.expectEqual(MergeState.clean, next.merge_state.?);
-    try std.testing.expectEqual(AutoMerge.squash, initial.auto_merge.?);
-    try std.testing.expectEqual(AutoMerge.disabled, next.auto_merge.?);
-    try std.testing.expectEqual(initial.base.?.repository_id, next.base.?.repository_id);
-    try std.testing.expectEqual(initial.base.?.ref, next.base.?.ref);
-    try std.testing.expectEqual(@as(watch.Digest, @splat(0xbb)), next.base.?.sha);
-    try std.testing.expect(std.mem.eql(u8, &next.base.?.ref, &identity("base-ref", "main")));
-    try std.testing.expect(!std.mem.eql(u8, &next.base.?.ref, &identity("base-ref", "release")));
-
-    const retargets = [_][]const u8{
-        \\{"base":{"ref":"release","sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","repo":{"id":10}}}
-        ,
-        \\{"base":{"ref":"main","sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","repo":{"id":11}}}
-        ,
-    };
-    for (retargets) |json| {
-        const other = (try testMetadata(&initial_sets, json)).base.?;
-        try std.testing.expect(other.repository_id != next.base.?.repository_id or !std.mem.eql(u8, &other.ref, &next.base.?.ref));
-    }
-}
-
-test "PRW-202 REST metadata distinguishes an unavailable value from a definite clearing" {
-    var sets: watch.MetadataSets = undefined;
-    const incomplete = try testMetadata(&sets,
-        \\{"title":null,"labels":[{"id":4},{}],"assignees":[{"id":9},{"id":9}],"milestone":{},
-        \\ "locked":false,"base":{"ref":"main","repo":null},"mergeable":null,"mergeable_state":"unknown","auto_merge":{}}
-    );
-    var expected: Metadata = .{ .locked = false };
-    try std.testing.expectEqualDeep(expected, incomplete);
-    expected.locked = null;
-    try std.testing.expectEqualDeep(expected, try testMetadata(&sets, "{}"));
-    try std.testing.expectEqualDeep(expected, try testMetadata(&sets, "null"));
-
-    const cleared = try testMetadata(&sets,
-        \\{"body":null,"labels":[],"assignees":[],"milestone":null,"locked":false,"mergeable":false,"auto_merge":null}
-    );
-    try std.testing.expect(cleared.body != null);
-    try std.testing.expectEqualSlices(u64, &.{}, cleared.labels.?);
-    try std.testing.expectEqualSlices(u64, &.{}, cleared.assignees.?);
-    try std.testing.expectEqual(Milestone.none, cleared.milestone.?);
-    try std.testing.expectEqual(false, cleared.locked.?);
-    try std.testing.expectEqual(false, cleared.mergeable.?);
-    try std.testing.expectEqual(AutoMerge.disabled, cleared.auto_merge.?);
-    const empty_body = try testMetadata(&sets, "{\"body\":\"\"}");
-    try std.testing.expect(!std.mem.eql(u8, &cleared.body.?, &empty_body.body.?));
-    const unknown = try testMetadata(&sets, "{\"mergeable_state\":\"future_state\",\"auto_merge\":{\"merge_method\":\"disabled\"}}");
-    try std.testing.expectEqualDeep(expected, unknown);
-}
-
 test "PRW-206 GraphQL queue membership requires a matching complete observation" {
-    const base: Base = .{ .repository_id = 1, .ref = identity("base-ref", "main"), .sha = @splat(0xbb) };
+    const base: Base = .{ .ref = identity("base-ref", "main"), .sha = @splat(0xbb) };
     const prefix = "{\"data\":{\"repository\":{\"pullRequest\":{\"headRefOid\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"baseRefOid\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"baseRefName\":\"main\"";
     const suffix = "}}}}";
     const Case = struct { json: []const u8, state: ?watch.QueueState = null, absent: bool = false };

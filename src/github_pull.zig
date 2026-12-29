@@ -144,8 +144,7 @@ pub fn queue(arena: Allocator, client: anytype, target: Target, previous: ?[]con
     const raw = try getPull(arena, client, target, .cached);
     const status = try parse.pull(raw);
     if (status.lifecycle == .merged or status.lifecycle == .closed) return &.{};
-    var sets: watch.MetadataSets = .{};
-    const base = parse.metadata(raw, &sets).base orelse return invalid;
+    const base = try parse.pullBase(raw);
     const pr: watch.PrKey = .{ .owner = target.owner, .repo = target.repo, .number = target.subject.pull_request };
     const root = try rest.graphql(arena, client, .{ .merge_queue = pr });
     const membership = try parse.mergeQueue(root, status.head, base);
