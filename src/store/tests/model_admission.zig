@@ -3475,6 +3475,7 @@ const ModelPlanTrial = struct {
         try std.testing.expect(serial.stopSession(&stop, .{}) == .accepted);
         try store_core.reloadIdentitiesForTesting(storage.testingLane());
         try store_core.reloadIdentitiesForTesting(serial.testingLane());
+        const vtable = store_testing.comparisonClock();
         const states = std.enums.values(State);
         for (0..std.math.pow(usize, states.len, width)) |code| {
             var contexts: [3]T.Context = undefined;
@@ -3495,6 +3496,10 @@ const ModelPlanTrial = struct {
                 expected[count] = i;
                 count += 1;
                 if (state != .stopped) {
+                    storage.io.vtable = &vtable;
+                    defer storage.io = std.testing.io;
+                    serial.io.vtable = &vtable;
+                    defer serial.io = std.testing.io;
                     try ModelOracle.submit(&storage, &tmp, session, @tagName(state), code);
                     try ModelOracle.submit(&serial, &serial_tmp, session, @tagName(state), code);
                 }

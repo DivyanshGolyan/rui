@@ -17,6 +17,7 @@ const output_format = @import("../output_format.zig");
 const output_decode = @import("../output_decode.zig");
 const store_core = @import("Store.zig");
 const rsql = @import("rsql.zig");
+const catalog = @import("catalog.zig");
 const sqlite = @import("sqlite.zig");
 const mysql_testing = @import("mysql_testing.zig");
 const mysql_dialect_check = @import("mysql_dialect_check.zig");
@@ -1227,28 +1228,28 @@ fn sqliteField(statement: *sqlite.c.sqlite3_stmt, column: c_int, arena: std.mem.
 }
 
 pub fn samePlanState(left: *Store, right: *Store) !bool {
-    const dialect: @import("catalog.zig").Dialect = if (left.kind() == .mysql) .mysql else .sqlite;
+    const dialect: catalog.Dialect = if (left.kind() == .mysql) .mysql else .sqlite;
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
-    for (@import("schema.zig").tables) |table| {
+    for (&catalog.tables) |*table| {
         if (!table.engines.on(dialect)) continue;
         defer _ = arena.reset(.retain_capacity);
-        const a = try planRows(left, arena.allocator(), table.name);
-        const b = try planRows(right, arena.allocator(), table.name);
+        const a = try planRows(left, arena.allocator(), table, dialect);
+        const b = try planRows(right, arena.allocator(), table, dialect);
         if (a.len != b.len) return false;
         for (a, b) |first, second| if (!std.mem.eql(u8, first, second)) return false;
     }
     return std.meta.eql(left.identities().next, right.identities().next);
 }
 
-fn planRows(storage: *Store, arena: std.mem.Allocator, name: []const u8) ![]const []const u8 {
-    const table = try tableRows(storage, arena, name);
+fn planRows(storage: *Store, arena: std.mem.Allocator, definition: *const catalog.Table, dialect: catalog.Dialect) ![]const []const u8 {
+    const table = try tableRows(storage, arena, definition.name);
     const rows = try arena.alloc([]const u8, table.rows.len);
     for (rows, table.rows) |*encoded, row| {
         var bytes: std.ArrayList(u8) = .empty;
-        for (table.names, row) |column, field| {
-            if (std.mem.eql(u8, column, "commit_seq") or std.mem.endsWith(u8, column, "_at") or
-                std.mem.endsWith(u8, column, "_at_ms") or contains(&clock_columns, column)) continue;
+        for (definition.columns) |column| {
+            if (!column.engines.on(dialect) or column.stamp or column.role == .clock or column.role == .commit_sequence) continue;
+            const field = row[columnIndex(table.names, column.name)];
             if (field) |value| {
                 try appendLength(arena, &bytes, value.len);
                 try bytes.appendSlice(arena, value);
@@ -1268,8 +1269,18 @@ pub fn storeIdentity(storage: *Store, arena: std.mem.Allocator) ![32]u8 {
     return id[0..32].*;
 }
 
+pub fn comparisonClock() std.Io.VTable {
+    var vtable = std.testing.io.vtable.*;
+    vtable.now = struct {
+        fn now(userdata: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
+            if (clock == .real) return .{ .nanoseconds = 1_800_000_000 * std.time.ns_per_s };
+            return std.testing.io.vtable.now(userdata, clock);
+        }
+    }.now;
+    return vtable;
+}
+
 pub fn logicalDigest(storage: *Store) ![32]u8 {
-    const schema = @import("schema.zig");
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1278,20 +1289,15 @@ pub fn logicalDigest(storage: *Store) ![32]u8 {
     var content_digests = try contentDigests(storage, arena, &ordinals, &payloads);
     const store_id = try storeIdentity(storage, arena);
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
-    inline for (comptime schema.objects(.sqlite)) |object| {
-        if (object.kind != .table) continue;
-        const shared = comptime for (schema.tables) |definition| {
-            if (std.mem.eql(u8, object.name, definition.name)) break definition.engines == .all;
-        } else false;
-        if (!shared) continue;
-        const table = try tableRows(storage, arena, object.name);
-        const kept = comptime sqliteColumns(object.sql);
-        var encoded: std.ArrayList([]const u8) = .empty;
-        for (table.rows) |row| try encoded.append(arena, try logicalRow(arena, &ordinals, &content_digests, &store_id, object.name, table.names, row, kept));
-        std.mem.sort([]const u8, encoded.items, {}, lessBytes);
-        hasher.update(object.name);
-        hashLength(&hasher, encoded.items.len);
-        for (encoded.items) |row| {
+    for (&catalog.tables) |*definition| {
+        if (definition.engines != .all) continue;
+        const table = try tableRows(storage, arena, definition.name);
+        const encoded = try arena.alloc([]const u8, table.rows.len);
+        for (encoded, table.rows) |*bytes, row| bytes.* = try logicalRow(arena, &ordinals, &content_digests, &store_id, definition, table.names, row);
+        std.mem.sort([]const u8, encoded, {}, lessBytes);
+        hasher.update(definition.name);
+        hashLength(&hasher, encoded.len);
+        for (encoded) |row| {
             hashLength(&hasher, row.len);
             hasher.update(row);
         }
@@ -1423,10 +1429,12 @@ pub const ReplyDigest = struct {
     }
 
     fn isClockField(comptime field_name: []const u8) bool {
-        @setEvalBranchQuota(10_000);
-        for (clock_columns) |clock| if (std.mem.eql(u8, field_name, clock)) return true;
+        @setEvalBranchQuota(100_000);
+        for (catalog.tables) |table| for (table.columns) |column| {
+            if (std.mem.eql(u8, field_name, column.name)) return column.stamp or column.role == .clock;
+        };
         return std.mem.endsWith(u8, field_name, "_at") or std.mem.endsWith(u8, field_name, "_at_ms") or
-            std.mem.eql(u8, field_name, "since") or std.mem.eql(u8, field_name, "now_ms") or std.mem.eql(u8, field_name, "at");
+            std.mem.eql(u8, field_name, "now_ms") or std.mem.eql(u8, field_name, "at");
     }
 
     fn clockSet(value: anytype) bool {
@@ -1632,13 +1640,18 @@ fn canonicalText(arena: std.mem.Allocator, ordinals: *const Ordinals, bytes: []c
     return out.toOwnedSlice(arena);
 }
 
-fn logicalRow(arena: std.mem.Allocator, ordinals: *const Ordinals, content_digests: *const Digests, store_id: *const [32]u8, table: []const u8, names: []const []const u8, row: []const ?[]const u8, kept: []const []const u8) ![]const u8 {
+fn logicalRow(arena: std.mem.Allocator, ordinals: *const Ordinals, content_digests: *const Digests, store_id: *const [32]u8, table: *const catalog.Table, names: []const []const u8, row: []const ?[]const u8) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
-    const is_content = std.mem.eql(u8, table, "content");
-    for (names, row) |name, field| {
-        if (!contains(kept, name)) continue;
-        if (is_content and std.mem.eql(u8, name, "payload")) continue;
-        if (std.mem.eql(u8, table, "store") and std.mem.startsWith(u8, name, "corpus_")) continue;
+    const is_content = std.mem.eql(u8, table.name, "content");
+    for (table.columns) |column| {
+        if (column.engines != .all or column.stamp) continue;
+        const mask = switch (column.role) {
+            .value => false,
+            .sqlite_search => continue,
+            .clock, .store_instance, .commit_sequence, .random_handle, .session_digest, .engine_rendered_json => true,
+        };
+        const name = column.name;
+        const field = row[columnIndex(names, name)];
         var value: ?[]const u8 = field;
         if (is_content and std.mem.eql(u8, name, "digest")) {
             value = try canonicalDigest(arena, content_digests, field);
@@ -1649,7 +1662,7 @@ fn logicalRow(arena: std.mem.Allocator, ordinals: *const Ordinals, content_diges
                 if (content_digests.get(copy[at + 8 ..][0..32].*)) |canonical| @memcpy(copy[at + 8 ..][0..32], &canonical);
             }
             value = copy;
-        } else if (masked(table, name)) {
+        } else if (mask) {
             value = if (field == null) null else "masked";
         } else if (field) |bytes| {
             value = try canonicalText(arena, ordinals, try std.mem.replaceOwned(u8, arena, bytes, store_id, "store"));
@@ -1663,53 +1676,10 @@ fn logicalRow(arena: std.mem.Allocator, ordinals: *const Ordinals, content_diges
     return out.toOwnedSlice(arena);
 }
 
-fn sqliteColumns(comptime sql: []const u8) []const []const u8 {
-    comptime {
-        @setEvalBranchQuota(1_000_000);
-        var names: []const []const u8 = &.{};
-        var lines = std.mem.splitScalar(u8, sql, '\n');
-        _ = lines.next();
-        while (lines.next()) |line| {
-            if (line.len == 0 or line[0] != ' ') continue;
-            const body = std.mem.trimStart(u8, line, " ");
-            const end = std.mem.indexOfAny(u8, body, " (,") orelse continue;
-            const word = body[0..end];
-            const constraint = for ([_][]const u8{ "PRIMARY", "UNIQUE", "CHECK", "FOREIGN", "CONSTRAINT" }) |keyword| {
-                if (std.mem.eql(u8, word, keyword)) break true;
-            } else false;
-            if (!constraint) names = names ++ &[_][]const u8{word};
-        }
-        return names;
-    }
-}
-
-fn contains(names: []const []const u8, name: []const u8) bool {
-    for (names) |candidate| if (std.mem.eql(u8, candidate, name)) return true;
-    return false;
-}
-
 fn appendLength(arena: std.mem.Allocator, out: *std.ArrayList(u8), length: usize) !void {
     var bytes: [8]u8 = undefined;
     std.mem.writeInt(u64, &bytes, length, .little);
     try out.appendSlice(arena, &bytes);
-}
-
-const clock_columns = [_][]const u8{
-    "admitted_at",      "applied_at",  "attempt_at",   "background_at", "changed_at",  "created_at",      "decided_at",         "delivered_at",
-    "fetched_at",       "outcome_at",  "published_at", "recorded_at",   "resolved_at", "retry_due_at_ms", "retry_scheduled_at", "stopped_at",
-    "obligation_since", "observed_at",
-};
-
-fn masked(table: []const u8, name: []const u8) bool {
-    if (std.mem.eql(u8, table, "command") and std.mem.eql(u8, name, "input_digest")) return true;
-    if (std.mem.eql(u8, table, "action_value") and std.mem.eql(u8, name, "handle")) return true;
-    if (std.mem.eql(u8, table, "action_operation") and std.mem.eql(u8, name, "sender_handle")) return true;
-    for (clock_columns) |clock| if (std.mem.eql(u8, name, clock)) return true;
-    if (std.mem.eql(u8, table, "store")) for ([_][]const u8{ "store_selector", "store_id", "epoch", "catalog_fetched_at" }) |column| {
-        if (std.mem.eql(u8, name, column)) return true;
-    };
-    if (std.mem.eql(u8, table, "store_lane") and std.mem.eql(u8, name, "commit_seq")) return true;
-    return false;
 }
 
 const Digests = std.AutoHashMap([32]u8, [32]u8);

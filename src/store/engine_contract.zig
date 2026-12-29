@@ -2471,14 +2471,7 @@ fn sh110_each_store_entry_point_takes_its_round(case: *store_testing.Case) !void
     var storage: Store = undefined;
     try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
-    const MailClock = struct {
-        fn now(userdata: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
-            if (clock == .real) return .{ .nanoseconds = 1_800_000_000 * std.time.ns_per_s };
-            return std.testing.io.vtable.now(userdata, clock);
-        }
-    };
-    var vtable = std.testing.io.vtable.*;
-    vtable.now = MailClock.now;
+    const vtable = store_testing.comparisonClock();
     storage.io.vtable = &vtable;
     defer storage.io = std.testing.io;
     var meter: RoundMeter = .{ .storage = &storage };
@@ -4263,6 +4256,23 @@ test "SH-110 mail upgrade rehearses plain, compound and compacted Turns on the c
                 try std.testing.expect(shared_fixtures.keepsPassBudget(point, measured.shape));
                 if (case.engine == .mysql) try std.testing.expectEqual(measured.shape.expected(), measured.shape.queries);
             }
+        }
+    }.run);
+}
+
+test "the logical digest distinguishes Stores that differ only in saved Session detail" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try configureTestSession(&storage, "digest");
+            const before = try store_testing.logicalDigest(&storage);
+            try store_testing.writeHeadForTesting(&storage, session.slice(), @import("../session_state.zig").detail.tree_text);
+            const after = try store_testing.logicalDigest(&storage);
+            try std.testing.expect(!std.mem.eql(u8, &before, &after));
         }
     }.run);
 }
