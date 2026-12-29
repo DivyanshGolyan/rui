@@ -883,11 +883,7 @@ fn itemVerdict(data: []const u8, kind: codec_abi.OutputKind, call: [3]Range) Ver
 fn streamError(scratch: *InterpretScratch, data: []const u8) Verdict {
     var body: codec_abi.ErrorBody = undefined;
     classify(&scratch.failure, data, &body);
-    return .{ .failed = .{
-        .reason = if (body.context_overflow) .context_overflow else .reported_provider_failure,
-        .refusal = body.refusal,
-        .report = .{ .code = body.report.code, .message = body.report.message },
-    } };
+    return .{ .failed = body.streamFailure() };
 }
 
 fn completed(scan: *const Scan, at: *codec_abi.At) anyerror!Verdict {

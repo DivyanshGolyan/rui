@@ -344,7 +344,8 @@ pub fn quotaResetsAt(code: []const u8, diagnostic: ?[]const u8) ?u64 {
     const bytes = diagnostic orelse return null;
     const quota = transport_policy.Quota.parse(bytes) orelse return null;
     if (!std.mem.eql(u8, quota.failureCode(), code)) return null;
-    return quota.resets_at;
+    const reset = quota.resets_at orelse return null;
+    return if (WorkState.validNumber(reset)) reset else null;
 }
 
 fn bounded(comptime capacity: usize, text: []const u8) error{CorruptStore}!Bounded(capacity) {

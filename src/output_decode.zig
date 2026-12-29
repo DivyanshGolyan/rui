@@ -62,7 +62,7 @@ pub fn errorReport(codec: protocol.Codec, scratch: *codecs.ClassifyScratch, byte
     return found.refusal;
 }
 
-fn readReport(report: *failure_report.Report, bytes: []const u8, ranges: anytype) void {
+fn readReport(report: *failure_report.Report, bytes: []const u8, ranges: codec_abi.ReportRanges) void {
     for ([_]*failure_report.Part{ &report.code, &report.message }, [_]?codec_abi.ReportRange{ ranges.code, ranges.message }) |part, range| {
         part.clear();
         if (range) |found| readPart(bytes[@intCast(found.start)..][0..@intCast(found.length)], found.escape, part);
