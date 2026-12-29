@@ -275,10 +275,18 @@ const source_facts = rsql.Read(.{
     .cardinality = .optional,
 });
 
+const Derived = session_facts_domain.Derived(1);
+
+fn publishHead(r: anytype, head: rsql.SessionHead, derived: *const Derived) !void {
+    const state = derived.head(0) orelse return error.CorruptStore;
+    (try r.positions(head)).derived(state);
+    r.obligationsChanged(head);
+}
+
 pub const Open = struct {
     pub const path: transition.Path = .edge;
-    pub const rounds = transition.rounds(.{ .facts = .{.always}, .draw = .{.paged}, .publication = .{.always}, .fault = .{.branch} });
-    pub const round_budget = 3;
+    pub const rounds = transition.rounds(.{ .facts = .{.always}, .draw = .{.paged}, .publication = .{.always}, .derived = .{.always}, .fault = .{.branch} });
+    pub const round_budget = 4;
     pub const commit: transition.Commit = .transaction;
     pub fn owner(t: *const Open) transition.Owner {
         return transition.ownerOf(t.input.source);
@@ -299,6 +307,7 @@ pub const Open = struct {
     publication: configuration_domain.Publication = undefined,
     rows: [OpeningRows.bufferBytes(1)]u8 = undefined,
     stop_key: StopKey = undefined,
+    derived: Derived = .{},
 
     pub fn step(t: *Open, r: *transition.Round(Open), ran: ?rounds.At) !transition.Next(Open) {
         const input = t.input;
@@ -322,6 +331,11 @@ pub const Open = struct {
             },
             .publication => {
                 try t.write(r);
+                t.derived.queue(r, &.{t.reference});
+                return .{ .round = .derived };
+            },
+            .derived => {
+                try publishHead(r, t.head(), &t.derived);
                 if (r.faults().before_commit) return .{ .round = .fault };
                 return .commit;
             },
@@ -335,12 +349,15 @@ pub const Open = struct {
         return .{ .round = .draw };
     }
 
+    fn head(t: *const Open) rsql.SessionHead {
+        return .{ .ref = t.reference, .workspace_key = .of(t.source.?.workspace_key.get()), .next_position = .of(t.point.closing() + 2) };
+    }
+
     fn write(t: *Open, r: *transition.Round(Open)) !void {
         const source = t.source.?;
         const fork: []const u8 = &t.reference;
-        const next = t.point.closing() + 2;
-        const head: rsql.SessionHead = .{ .ref = t.reference, .workspace_key = .of(source.workspace_key.get()), .next_position = .of(next) };
-        r.created(head, .idle);
+        const created = t.head();
+        r.created(created, .idle);
 
         var prefix: [prefix_bytes]u8 = undefined;
         var source_id: [source_id_bytes]u8 = undefined;
@@ -358,11 +375,11 @@ pub const Open = struct {
         });
         const args = rows.args();
         r.writeCount(open_session, args, 1);
-        r.write(open_state, .{ .session = head, .next = next, .detail = session_state.detail.idle_text });
+        r.write(open_state, .{ .session = created, .next = created.next_position.get(), .detail = session_state.detail.idle_text });
         r.writeCount(open_model_choices, args, source.model_choices);
         r.writeCount(open_revision_commands, args, source.revisions);
         r.writeCount(open_revisions, args, source.revisions);
-        if (t.point.unfinished != .none) try writeStop(r, head, &t.stop_key, t.point.closing() - 1, 0, 0);
+        if (t.point.unfinished != .none) try writeStop(r, created, &t.stop_key, t.point.closing() - 1, 0, 0);
     }
 
     pub fn committed(t: *const Open) Opened {
@@ -779,6 +796,7 @@ pub const Page = struct {
         handle: [2 * handle_random_bytes]u8,
         lost: content_domain.Import,
         receipts: Receipts,
+        derived: Derived,
     };
     pub const Input = struct { fork: []const u8, window: u32, scratch: *Scratch, io: std.Io };
     pub const Result = Paged;
@@ -855,6 +873,7 @@ pub const Page = struct {
             },
             .counts => {
                 try t.write(r);
+                t.input.scratch.derived.queue(r, &.{t.row.session});
                 return t.readReceipts(r);
             },
             .receipts => {
@@ -867,6 +886,7 @@ pub const Page = struct {
                     t.receipt_after = id;
                 }
                 if (receipts.count == Receipts.capacity) return t.readReceipts(r);
+                try publishHead(r, t.found.?.session, &t.input.scratch.derived);
                 if (r.faults().before_commit) return .{ .round = .fault };
                 return .commit;
             },
@@ -1186,7 +1206,7 @@ pub const Seal = struct {
         compacted: Newest,
         refusals: Refusals,
         context: model_admission.StoredContext.Text,
-        derived: session_facts_domain.Derived(1),
+        derived: Derived,
     };
     pub const Input = struct { fork: []const u8, scratch: *Scratch };
     pub const Result = Sealed;
@@ -1234,16 +1254,11 @@ pub const Seal = struct {
                 }
                 if (scratch.refusals.count == Refusals.capacity) return t.readRefusals(r);
                 r.write(seal_session, .{ .session = found.session });
-                scratch.derived = .{};
                 scratch.derived.queue(r, &.{found.session.ref});
                 return .{ .round = .derived };
             },
             .derived => {
-                const head = t.found.?.session;
-                if (scratch.derived.head(0)) |state| {
-                    (try r.positions(head)).derived(state);
-                    r.obligationsChanged(head);
-                }
+                try publishHead(r, t.found.?.session, &scratch.derived);
                 if (r.faults().before_commit) return .{ .round = .fault };
                 return .commit;
             },
