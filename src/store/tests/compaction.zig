@@ -1599,8 +1599,7 @@ test "compound Action Resolution pressure counts Text bytes and images through u
                     .decoded_arguments = "{\"cmd\":\"one\",\"description\":\"Run command\"}",
                 }};
                 try settleCallsForTestingWithFaults(&storage, &tmp, first, "result-pressure-output", &calls, .{}, "{\"input_tokens\":990,\"output_tokens\":0}");
-                const selected = (try storage.nextAction(.bash, .fromFree(1, true))).?;
-                const action = (try storage.admitActionAttempt(selected, 30_000, .{})).?.permit.binding;
+                const action = (try storage.admitNextActionAttempt(.fromFree(1, true), 30_000, .{})).?.permit.binding;
                 try store_testing.settleTestActionParts(&storage, &tmp, action, &.{
                     .{ .bytes = text[0..length] },
                     .{ .bytes = png, .kind = .{ .image = .{} } },

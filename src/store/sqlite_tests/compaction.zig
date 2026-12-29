@@ -402,8 +402,7 @@ test "a compaction's floor weighs compound Action Resolutions as a whole Tool Re
         }
         try tests.settleCallsForTesting(&storage, &tmp, first, "result-floor-output", calls[0..count]);
         for (0..count) |index| {
-            const selected = (try storage.nextAction(.bash, .fromFree(1, true))).?;
-            const action = (try storage.admitActionAttempt(selected, 30_000, .{})).?.permit.binding;
+            const action = (try storage.admitNextActionAttempt(.fromFree(1, true), 30_000, .{})).?.permit.binding;
             try store_testing.settleTestActionParts(&storage, &tmp, action, &.{
                 .{ .bytes = if (index + 1 == count) large else "small" },
                 .{ .bytes = @embedFile("../../codecs/fixtures/image-input/pixel.png"), .kind = .{ .image = .{} } },
