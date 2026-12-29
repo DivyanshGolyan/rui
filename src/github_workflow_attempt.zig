@@ -49,6 +49,17 @@ pub const Attempt = struct {
     conclusion: ?Conclusion,
     superseded: bool = false,
 
+    pub fn parse(key: Key, status_text: []const u8, conclusion_text: ?[]const u8) error{InvalidResponse}!?Attempt {
+        if (@backingInt(key.run) == 0 or @backingInt(key.number) == 0) return error.InvalidResponse;
+        const status = std.meta.stringToEnum(Status, status_text) orelse return error.InvalidResponse;
+        const conclusion = if (conclusion_text) |text|
+            std.meta.stringToEnum(Conclusion, text) orelse return error.InvalidResponse
+        else
+            null;
+        if ((status == .completed) != (conclusion != null)) return null;
+        return .{ .key = key, .status = status, .conclusion = conclusion };
+    }
+
     pub fn indexOf(entries: []const Attempt, key: Key) ?usize {
         for (entries, 0..) |entry, i| if (std.meta.eql(entry.key, key)) return i;
         return null;
@@ -158,13 +169,8 @@ pub const Run = struct {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.InvalidResponse,
         };
-        const status = std.meta.stringToEnum(Attempt.Status, wire.status) orelse return error.InvalidResponse;
-        const conclusion = if (wire.conclusion) |text|
-            std.meta.stringToEnum(Attempt.Conclusion, text) orelse return error.InvalidResponse
-        else
-            null;
-        if (@backingInt(wire.id) == 0 or @backingInt(wire.run_attempt) == 0 or
-            (status == .completed) != (conclusion != null)) return error.InvalidResponse;
+        const key: Attempt.Key = .{ .run = wire.id, .number = wire.run_attempt };
+        const attempt = (try Attempt.parse(key, wire.status, wire.conclusion)) orelse return error.InvalidResponse;
         const associations = try scratch.alloc(Pull, wire.pull_requests.len);
         for (wire.pull_requests, associations) |link, *out| {
             out.* = .{
@@ -175,7 +181,7 @@ pub const Run = struct {
             };
         }
         return .{
-            .attempt = .{ .key = .{ .run = wire.id, .number = wire.run_attempt }, .status = status, .conclusion = conclusion },
+            .attempt = attempt,
             .suite = wire.check_suite_id,
             .base_repo = if (wire.repository) |repo| repo.id else null,
             .source_repo = if (wire.head_repository) |repo| repo.id else null,
