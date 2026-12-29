@@ -184,7 +184,7 @@ test "MCP server actions list without approval, require ask for changes and reco
             try std.testing.expectEqual(tool, input.tool);
             const interrupted = reload and !ask;
             var home: Local = .{};
-            {
+            run_action: {
                 const arguments = try arena.allocator().alloc(u8, @intCast(input.arguments.reference.length));
                 try storage.readCoreArguments(&input, arguments);
                 const unit = try allocator.create(store.LaneUnit);
@@ -199,11 +199,8 @@ test "MCP server actions list without approval, require ask for changes and reco
                     try std.testing.expectEqual(0, custody.occupied());
                     unit.settleForTesting();
                     try unit.completion().mcp_refuse;
-                    var refused: @import("action_read.zig").Read = undefined;
-                    try storage.readAction(&.{ .session = session, .action_id = input.binding.action_id }, &refused);
-                    try std.testing.expectEqualStrings("spawn_failed", refused.status.resolved.resolution.code.slice());
-                    try std.testing.expectEqualStrings("MCP management is unavailable on this Host.", refused.status.resolved.window.text.slice());
-                    break;
+                    try std.testing.expect(!storage.isFenced());
+                    break :run_action;
                 }
                 try home.manage(parts, results, unit, manager, &input, arguments);
                 @memset(arguments, 0);
@@ -244,6 +241,11 @@ test "MCP server actions list without approval, require ask for changes and reco
             }
             var read: @import("action_read.zig").Read = undefined;
             try storage.readAction(&.{ .session = session, .action_id = input.binding.action_id }, &read);
+            if (scenario == .unavailable) {
+                try std.testing.expectEqualStrings("spawn_failed", read.status.resolved.resolution.code.slice());
+                try std.testing.expectEqualStrings("MCP management is unavailable on this Host.", read.status.resolved.window.text.slice());
+                break;
+            }
             try std.testing.expectEqualStrings(if (interrupted) "indeterminate" else "succeeded", read.status.resolved.resolution.code.slice());
             try std.testing.expectEqualStrings(if (interrupted) "The Host stopped during an MCP server operation. It was not repeated. Check the server status before retrying." else reply, read.status.resolved.window.text.slice());
         }
