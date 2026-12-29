@@ -1,5 +1,6 @@
 import contextlib
 import copy
+import hashlib
 import io
 import json
 import os
@@ -548,11 +549,12 @@ class SubmissionTest(RecordedRun):
         body.write_text(json.dumps({"instructions": prompt}))
         self.append(self.run.evidence / "provider.jsonl", {"n": n, "t_ns": received, "kind": "echo", "user_text": text})
 
-    def draw(self, gen, feed, draft="", *, late=False, caret=None, width=70, marker=""):
-        rows = feed.splitlines() + drawn_composer(draft.split("\n"), width=width)
+    def draw(self, gen, feed, draft="", *, late=False, caret=None, width=70, marker="", status=""):
+        box = composer_drawing(width, draft.split("\n"), "model · low", status)
         if marker:
             start = (width - len(marker)) // 2
-            rows[-3] = rows[-3][:start - 1] + " " + marker + " " + rows[-3][start + len(marker) + 1:]
+            box[0] = box[0][:start - 1] + " " + marker + " " + box[0][start + len(marker) + 1:]
+        rows = feed.splitlines() + box
         if caret is None:
             caret = cell_width(draft.split("\n")[-1])
         self.append(self.root / "reply" if late else self.log, {
@@ -567,7 +569,8 @@ class SubmissionTest(RecordedRun):
         text = self.record["text"]["value"]
         self.provider(8, text, when + 1 if received is None else received)
         observation = {"state": "completed", "kind": "message", "target": session, "result": {"status": "completed"},
-                       "input": {"type": "text", "bytes": str(len(text.encode()))}}
+                       "input": {"type": "text", "bytes": str(len(text.encode())),
+                                 "sha256": hashlib.sha256(text.encode()).hexdigest()}}
         (self.root / "inspect").write_text(json.dumps({"key": "new", "observation": observation}))
         (self.root / "read-result").write_text(self.answer)
         return grader
@@ -630,6 +633,23 @@ class SubmissionTest(RecordedRun):
         passed, facts = grader.submit(text)
         self.assertTrue(passed, facts)
         self.assertEqual(facts["gen"], 4)
+
+    def test_draft_wait_skips_identical_visible_rows_when_the_box_reports_hidden_lines(self):
+        text = "four\nfive\nsix"
+        for gen, label in enumerate(("↑ 3 more lines", "↓ 1 more line", "^ 2 - v 4 more lines"), 1):
+            self.draw(gen, "", text, marker=label)
+        self.draw(4, "↑ 3 more lines", text)
+        (self.term / "exit.json").write_text("{}")
+        self.assertEqual(self.wait(0, "--draft", text)["gen"], 4)
+
+    def test_opening_notice_blocks_only_the_status_position(self):
+        text = "Opening…"
+        self.draw(1, "", text, status=text)
+        self.draw(2, "", text)
+        self.draw(3, text, "hello")
+        (self.term / "exit.json").write_text("{}")
+        self.assertEqual(self.wait(0, "--draft", text)["gen"], 2)
+        self.assertEqual(self.wait(2, "--draft", "hello")["gen"], 3)
 
     def test_draft_distinguishes_placeholder_literal_and_padding_at_the_caret(self):
         self.draw(1, "", PLACEHOLDER, caret=0)
@@ -824,6 +844,21 @@ class SubmissionTest(RecordedRun):
         grader = self.enter()
         self.draw(2, "hello physical\n\n" + self.answer)
         self.assertFalse(grader.submit()[0])
+
+    def test_submission_rejects_equal_length_substitution_in_the_store_alone(self):
+        text = "hello physical"
+        self.draw(1, "", text)
+        (self.term / "term.json").write_text(json.dumps({"session": "approve"}))
+        self.enter()
+        self.draw(2, text + "\n\n" + self.answer)
+        (self.term / "exit.json").write_text("{}")
+        args = (1, "--submission", text, '["old"]', "1")
+        self.assertEqual(self.wait(*args)["gen"], 2)
+        path = self.root / "inspect"
+        inspected = json.loads(path.read_text())
+        inspected["observation"]["input"]["sha256"] = hashlib.sha256(b"HELLO physical").hexdigest()
+        path.write_text(json.dumps(inspected))
+        self.assertIn("input", self.wait(*args, success=False).stderr)
 
     def test_submit_rejects_a_different_saved_result(self):
         grader = self.enter()

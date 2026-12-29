@@ -363,6 +363,12 @@ class TerminalProcessTest(unittest.TestCase):
                         self.assertFalse(current.draft("wrong", caret))
                         if text:
                             self.assertFalse(current.draft("", 0))
+        clipped = capture([], "kept", 4)
+        self.assertTrue(clipped.draft("kept", 4))
+        label = " ↑ 3 more lines "
+        top = "╭" + label.center(28, "─") + "╮"
+        clipped.completed = clipped.completed.replace(composer_drawing(30)[0], top)
+        self.assertFalse(clipped.draft("kept", 4))
         literal = capture([], PLACEHOLDER, 0)
         self.assertTrue(literal.draft(PLACEHOLDER, 0))
         self.assertFalse(literal.draft("", 0), "typed text that reads like the placeholder is not an empty editor")
