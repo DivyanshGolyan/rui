@@ -462,3 +462,35 @@ test "a fork finishes after a reopened Store, repeated steps and a failed commit
     };
     try store_testing.forEachEngine(Case.run);
 }
+
+test "a fork copies the skill a steered message named when a page ends between them" {
+    const Case = struct {
+        fn run(engine: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(engine, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena_state.deinit();
+            const arena = arena_state.allocator();
+            const created = try fixtures.configureTestSessionWithMode(&storage, "steered-config", "bypass");
+            const source = created.slice();
+            try store_testing.submitTestMessage(&storage, &tmp, "go", "go", source, "go");
+            const first = try admit(&storage, source);
+            try store_testing.submitTestMessage(&storage, &tmp, "plain", "plain", source, "plain");
+            try store_testing.submitTestMessageBound(&storage, &tmp, "skilled", "skilled", source, "skilled", first_bound);
+            try settleText(&storage, &tmp, first);
+            try settleText(&storage, &tmp, try admit(&storage, source));
+
+            const fork = try forkWhole(&storage, source, null, 1);
+            try store_testing.submitTestMessage(&storage, &tmp, "after", "after", source, "after");
+            const original = try admit(&storage, source);
+            const expected = try renderCopy(arena, &storage, original);
+            try settleText(&storage, &tmp, original);
+            try store_testing.submitTestMessage(&storage, &tmp, "after-fork", "after-fork", &fork, "after");
+            try std.testing.expectEqualStrings(expected, try renderCopy(arena, &storage, try admit(&storage, &fork)));
+        }
+    };
+    try store_testing.forEachEngine(Case.run);
+}

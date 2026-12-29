@@ -399,18 +399,21 @@ fn inWindow(comptime position: []const u8, comptime end: []const u8) []const u8 
 const window_entries = "e.session_ref=batch.source AND " ++ inWindow("e.session_position", "window_end");
 const window_calls = "o.session_ref=batch.source AND " ++ inWindow("o.admission_position", "calls_end");
 
-fn namedTurn(comptime turn: []const u8) []const u8 {
-    return "(" ++ turn ++ ".turn_id IN (SELECT e.turn_id FROM conversation_entry e WHERE " ++ window_entries ++ ") OR " ++
-        turn ++ ".turn_id IN (SELECT o.turn_id FROM model_call o WHERE " ++ window_calls ++ "))";
-}
+const window_turns = "st.session_ref=batch.source AND (st.outcome_position IS NULL OR (st.outcome_position>=batch.window_start AND " ++
+    "st.outcome_position<=coalesce((SELECT min(x.outcome_position) FROM turn x WHERE x.session_ref=batch.source AND x.outcome_position>=batch.window_end),9223372036854775807))) AND " ++
+    "(st.turn_id IN (SELECT e.turn_id FROM conversation_entry e WHERE " ++ window_entries ++ ") OR " ++
+    "st.turn_id IN (SELECT o.turn_id FROM model_call o WHERE " ++ window_calls ++ "))";
 
-const named_admission = "(m.admission_id IN (SELECT e.source_admission_id FROM conversation_entry e WHERE " ++ window_entries ++ ") OR " ++
-    "m.admission_id IN (SELECT t.first_admission_id FROM turn t WHERE t.session_ref=batch.source AND " ++ namedTurn("t") ++ "))";
+const named_admissions = "turn st CROSS JOIN admission m ON m.session_ref=batch.source AND m.turn_id=st.turn_id";
+
+const named_admission = window_turns ++ " AND (m.admission_id=st.first_admission_id OR " ++
+    "m.admission_id IN (SELECT e.source_admission_id FROM conversation_entry e WHERE " ++ window_entries ++ ") OR " ++
+    "m.admission_id IN (SELECT e.source_skill_admission_id FROM conversation_entry e WHERE " ++ window_entries ++ "))";
 
 const held_command = " LEFT JOIN command held ON held.command_key=" ++ forkedKey("c");
 
 const turns_from = "turn st LEFT JOIN turn held ON held.session_ref=batch.session AND held.outcome_position=" ++ forkedOutcomePosition("st") ++
-    " WHERE st.session_ref=batch.source AND " ++ namedTurn("st") ++ " AND held.turn_id IS NULL";
+    " WHERE " ++ window_turns ++ " AND held.turn_id IS NULL";
 
 const interrupts_from = "command c" ++ held_command ++
     " WHERE c.command_key IN (SELECT o.interrupted_by_command_key FROM model_call o WHERE " ++ window_calls ++ ") AND held.command_seq IS NULL";
@@ -429,8 +432,8 @@ fn pagesFrom(comptime source: []const u8, comptime start: []const u8, comptime e
 }
 
 const admission_commands_joins = forkedTurn("ft", "c.turn_id") ++ forkedCall("fc", "c.operation_id") ++ forkedAction("fx", "c.action_id") ++ held_command;
-const admission_commands_where = " WHERE c.command_key IN (SELECT m.command_key FROM admission m WHERE m.session_ref=batch.source AND " ++ named_admission ++
-    ") AND held.command_seq IS NULL";
+const admission_commands_from = named_admissions ++ " CROSS JOIN command c ON c.command_key=m.command_key" ++ admission_commands_joins ++
+    " WHERE " ++ named_admission ++ " AND held.command_seq IS NULL";
 
 const stops_joins = forkedTurn("ft", "c.turn_id") ++ forkedTurn("sel", "c.selected_turn_id") ++ forkedCall("fc", "c.operation_id") ++ forkedAction("fx", "c.action_id") ++ held_command;
 const stops_where = " WHERE c.session_ref=batch.source AND " ++ inWindow("c.stop_position", "window_end") ++ " AND held.command_seq IS NULL AND " ++
@@ -439,7 +442,7 @@ const stops_where = " WHERE c.session_ref=batch.source AND " ++ inWindow("c.stop
 const admissions_joins = " LEFT JOIN command k ON k.command_key=m.command_key LEFT JOIN admission held ON held.command_key=" ++ forkedKey("k") ++
     forkedTurn("ft", "m.turn_id") ++ forkedTurn("rt", "m.retry_turn_id") ++
     forkedAction("fx", "m.source_action_id");
-const admissions_where = " WHERE m.session_ref=batch.source AND " ++ named_admission ++ " AND held.admission_id IS NULL";
+const admissions_from = named_admissions ++ admissions_joins ++ " WHERE " ++ named_admission ++ " AND held.admission_id IS NULL";
 
 const entries_joins = forkedTurn("ft", "e.turn_id") ++ forkedAdmission("fa", "e.source_admission_id") ++
     forkedAdmission("sa", "e.source_skill_admission_id") ++ forkedCall("fc", "e.source_operation_id");
@@ -514,8 +517,8 @@ fn counted(comptime from: []const u8, comptime as: []const u8) []const u8 {
 const count_window = rsql.Read(.{
     .sql = "SELECT " ++ counted(turns_from, "turns") ++ "," ++ counted(interrupts_from, "interrupts") ++ "," ++
         counted("model_call o" ++ calls_where, "calls") ++ "," ++ counted("model_output_item i" ++ items_where, "items") ++ "," ++
-        counted(pagesFrom("batch.source", "batch.window_start", "batch.window_end", "batch.session"), "pages") ++ "," ++ counted("command c" ++ admission_commands_joins ++ admission_commands_where, "admission_commands") ++ "," ++
-        counted("admission m" ++ admissions_joins ++ admissions_where, "admissions") ++ "," ++
+        counted(pagesFrom("batch.source", "batch.window_start", "batch.window_end", "batch.session"), "pages") ++ "," ++ counted(admission_commands_from, "admission_commands") ++ "," ++
+        counted(admissions_from, "admissions") ++ "," ++
         counted("command c" ++ stops_joins ++ stops_where, "stops") ++ "," ++ counted("conversation_entry e" ++ entries_where, "entries") ++ "," ++
         counted(window_actions ++ items_where, "actions") ++ "," ++
         counted(window_actions ++ items_where ++ " AND (a.acceptance_position IS NULL OR a.acceptance_position>=batch.cut)", "unsettled_actions") ++ "," ++
@@ -591,8 +594,7 @@ const copy_pages = rsql.Write(.{
     .expect = .{ .counted = .{ .otherwise = error.CorruptStore } },
 });
 
-const copy_admission_commands = copy(copying("command", "c", commandValues("command_base", "ft.turn_id", "NULL", "fc.operation_id", "fx.action_id"), "CROSS JOIN command c" ++
-    admission_commands_joins ++ admission_commands_where));
+const copy_admission_commands = copy(copying("command", "c", commandValues("command_base", "ft.turn_id", "NULL", "fc.operation_id", "fx.action_id"), "CROSS JOIN " ++ admission_commands_from));
 
 const copy_admissions = copy(copying("admission", "m", .{
     .admission_id = newId("admission_base", "m.admission_id"),
@@ -600,7 +602,7 @@ const copy_admissions = copy(copying("admission", "m", .{
     .turn_id = "ft.turn_id",
     .retry_turn_id = "rt.turn_id",
     .source_action_id = "fx.action_id",
-}, "CROSS JOIN admission m" ++ admissions_joins ++ admissions_where));
+}, "CROSS JOIN " ++ admissions_from));
 
 const copy_stops = copy(copying("command", "c", commandValues("stop_base", "ft.turn_id", "sel.turn_id", "fc.operation_id", "fx.action_id"), "CROSS JOIN command c" ++
     stops_joins ++ stops_where));
