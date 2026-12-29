@@ -3503,6 +3503,38 @@ test "openai-chat-completions/1 interleaved calls keep missing arguments empty o
     }
 }
 
+test "Chat quota errors preserve the provider reset and report over HTTP and streams" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    inline for (.{
+        .{ "", @as(?u64, null) },
+        .{ ",\"resets_at\":1800000123", @as(?u64, 1_800_000_123) },
+        .{ ",\"resets_at\":0", @as(?u64, 0) },
+        .{ ",\"resets_at\":18446744073709551615", @as(?u64, std.math.maxInt(u64)) },
+    }) |case| {
+        const body = "{\"error\":{\"code\":\"usage_limit_reached\",\"message\":\"Out.\"" ++ case[0] ++ "}}";
+        const expected: transport_policy.Quota = .{ .refusal = .quota, .resets_at = case[1] };
+        var http: Classified = undefined;
+        try classifyForTesting(&tmp, chat_codec, body, body.len, 429, &http);
+        try std.testing.expectEqual(expected, http.response.quota);
+        try expectReport("usage_limit_reached: Out.", &http.failure.report);
+
+        try std.testing.expectError(error.PermanentProviderFailure, validateTestingWire(&tmp, chat_codec, "data: " ++ body ++ "\n\n", 65536, .assistant_response));
+        const rejected = testing_interpretation.rejected;
+        try std.testing.expectEqualStrings("provider_quota", rejected.code);
+        try expectReport("usage_limit_reached: Out.", &testingProviderFailure().report);
+        var buffer: [512]u8 = undefined;
+        const saved = rejected.format(&buffer);
+        if (case[1] != null) {
+            try std.testing.expectEqual(expected, transport_policy.Quota.parse(saved));
+        } else {
+            var location: [512]u8 = undefined;
+            const at: Rejection = .{ .stage = .event, .byte_offset = "data: ".len };
+            try std.testing.expectEqualStrings(at.format(error.PermanentProviderFailure, &location), saved);
+        }
+    }
+}
+
 test "openai-chat-completions/1 interleaved calls preserve provider failures and their location" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

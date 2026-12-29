@@ -58,28 +58,49 @@ test "a quota reset is read from a saved record and never fences" {
             var storage: Store = undefined;
             try store_testing.testingStore(store_case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            for ([_]struct { code: []const u8, diagnostic: ?[]const u8, resets_at: ?u64 }{
+            const cases = [_]struct { code: []const u8, diagnostic: ?[]const u8, resets_at: ?u64 }{
                 .{ .code = "provider_quota", .diagnostic = "{\"refusal\":\"quota\",\"resets_at\":null}", .resets_at = null },
+                .{ .code = "provider_quota", .diagnostic = "{\"refusal\":\"quota\",\"resets_at\":1800000123}", .resets_at = 1_800_000_123 },
+                .{ .code = "provider_quota", .diagnostic = "{\"refusal\":\"quota\",\"resets_at\":0}", .resets_at = null },
+                .{ .code = "provider_quota", .diagnostic = "{\"refusal\":\"quota\",\"resets_at\":18446744073709551615}", .resets_at = null },
                 .{ .code = "provider_plan", .diagnostic = "{\"refusal\":\"plan\",\"resets_at\":42}", .resets_at = 42 },
                 .{ .code = "provider_quota", .diagnostic = null, .resets_at = null },
                 .{ .code = "provider_quota", .diagnostic = "{\"refusal\":\"quota\",\"resets_at\":4x}", .resets_at = null },
                 .{ .code = "provider_quota", .diagnostic = "{\"refusal\":\"plan\",\"resets_at\":42}", .resets_at = null },
                 .{ .code = "provider_http_403", .diagnostic = "{\"refusal\":\"quota\",\"resets_at\":42}", .resets_at = null },
-            }, 0..) |case, index| {
+            };
+            var sessions: [cases.len]Session = undefined;
+            for (cases, &sessions, 0..) |case, *session, index| {
                 var key_buffer: [32]u8 = undefined;
                 const key = try std.fmt.bufPrint(&key_buffer, "quota-{d}", .{index});
                 var message_buffer: [32]u8 = undefined;
                 const message = try std.fmt.bufPrint(&message_buffer, "quota-message-{d}", .{index});
-                const session = try configureTestSession(&storage, key);
+                session.* = try configureTestSession(&storage, key);
                 try submitTestMessage(&storage, &tmp, message, message, session.slice(), "q");
                 const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
                 const failure: ModelFailure = if (case.diagnostic) |detail| .{ .rejected = .{ .code = case.code, .diagnostic = detail, .request_id = .{}, .report = .empty } } else .{ .uncorrelated = case.code };
                 try storage.settleModelAttemptFailure(binding, failure, .ordinary, .{});
-                var request: protocol.ActivityPage = .{};
-                try request.session.set(session.slice());
-                const failed = (try store_core.activityPageForTesting(&storage, request)).work.work.state.failed;
+                _ = try shared_fixtures.expectOneWork(&storage, &tmp, session.slice(), "failed");
+            }
+            try std.testing.expect(!storage.isFenced());
+            try storage.close();
+            try store_testing.testingStore(store_case, &storage, &tmp, std.testing.io);
+            for (cases, sessions) |case, session| {
+                var row = try shared_fixtures.testingListRow(&storage, &tmp, session.slice());
+                defer row.deinit();
+                const reset = row.get(&.{ "work", "state", "resets_at" });
+                try std.testing.expectEqual(case.resets_at, if (reset == .null) null else try std.fmt.parseInt(u64, reset.string, 10));
+                const failed = (try store_core.activityPageForTesting(&storage, .{ .session = session })).work.work.state.failed;
                 try std.testing.expectEqualStrings(case.code, failed.code.slice());
                 try std.testing.expectEqual(case.resets_at, failed.resets_at);
+                if (case.diagnostic) |diagnostic| {
+                    const bytes = try shared_fixtures.testingSessionReportWithProfile(&storage, &tmp, session.slice(), 64 * 1024, .full);
+                    defer std.testing.allocator.free(bytes);
+                    var report = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, bytes, .{});
+                    defer report.deinit();
+                    const operation = report.value.object.get("full").?.object.get("model_operations").?.array.items[0].object;
+                    try std.testing.expectEqualStrings(diagnostic, operation.get("resolution").?.object.get("content").?.object.get("text").?.string);
+                }
             }
             try std.testing.expect(!storage.isFenced());
         }
