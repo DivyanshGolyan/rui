@@ -153,13 +153,10 @@ pub fn collect(self: *Self) !Result {
                 break :claimed try self.submitAction(.app_claim, next, &session, job.faults);
             },
         },
-        .app_cutoff => |job| switch (job.reply) {
-            .done => |answer| if (!answer and job.input.page.advance())
-                try self.submitAction(.app_cutoff, job.input, "", job.faults)
-            else
-                .{ .app_cutoff = answer },
+        .app_cutoff => |job| if (job.reply) |reply| switch (reply) {
+            .done => |changed| .{ .app_cutoff = changed },
             .routed => |session| try self.submitAction(.app_cutoff, job.input, &session, job.faults),
-        },
+        } else try self.submitAction(.app_cutoff, job.input, "", job.faults),
         .preflight => |read| .{ .preflight = if (read.answer() == .fresh) read.row.workspace.slice() else null },
         .report => |page| .{ .report = if (page.failed) |*selection| selection.binding() else null },
         .read => |read| switch (read.query) {

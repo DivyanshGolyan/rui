@@ -24,7 +24,8 @@ fn Writing(comptime T: type) type {
             if (operation == .catalog) lane.releaseBulkMemory(.saved);
             if (T.Result == void) return lane.finishLoan(&w.job.loan, answer);
             w.job.reply = switch (operation) {
-                .action_publish, .app_claim, .app_cutoff, .app_settle => answer catch |err| return lane.finishLoan(&w.job.loan, err),
+                .action_publish, .app_claim, .app_settle => answer catch |err| return lane.finishLoan(&w.job.loan, err),
+                .app_cutoff => lane.finishRecoveryPage(T, w.job.input.page, answer) catch |err| return lane.finishLoan(&w.job.loan, err),
                 .session_pin, .session_retry => answer catch |err| Store.commandFailure(T.Result, err),
                 .import_begin, .import_seal, .import_tools, .import_open, .import_settle, .import_resolve => answer catch |err| return lane.finishLoan(&w.job.loan, err),
                 .action_stop => .{ .command = Store.noteControl(lane, if (answer) |stopped| stopped.command else |err| Store.commandFailure(stop_action.Reply, err)) },
@@ -1056,7 +1057,7 @@ pub const Unit = struct {
     fn cutOff(u: *Unit, open: app_call.OpenLine, after: u64) void {
         u.select(.cut_off);
         const job = &u.work.cut_off;
-        job.page = .{ .after = after };
+        job.page = .{ .after = after, .left = u.lane.ready.leftOut() };
         const closed = action.RecoverUncertain.Closed{ .open = open, .home = u.lane.sliceHome(), .instance = app_call.Claimant.instanceRange(u.lane.host.instance) };
         job.t = .{ .input = .{ .active = .empty(), .scope = .{ .closed = closed }, .page = &job.page } };
         u.beginWrite(job, .{}, false);
@@ -1440,6 +1441,7 @@ pub const Unit = struct {
         comptime assert(@TypeOf(w.*).operation == kind);
         w.job = @fieldParentPtr("loan", caller);
         if (kind == .message) u.retained.reserve(.{ .message = .{ .input = w.job } });
+        if (kind == .app_cutoff) w.job.input.page.left = u.lane.ready.leftOut();
         w.t = if (kind == .action_publish) .atHome(w.job.input) else .{ .input = w.job.input };
         u.beginWrite(w, w.job.faults, others_ready);
     }
@@ -2043,8 +2045,8 @@ pub const Unit = struct {
             .survey => |*s| s.release(),
             .catalog_save => lane.releaseBulkMemory(.saved),
             .cut_off => |*job| {
-                const changed = local(job.run.provenAnswer(u.lost())) catch return true;
-                if (!changed and job.page.advance()) {
+                const result = lane.finishRecoveryPage(action.RecoverUncertain, &job.page, job.run.provenAnswer(u.lost())) catch return true;
+                if (result == null) {
                     u.cutOff(job.t.input.scope.closed.open, job.page.after);
                     return false;
                 }
