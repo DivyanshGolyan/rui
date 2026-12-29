@@ -477,8 +477,7 @@ pub const Replies = struct {
             .message => |*command| try Replies.replyMessage(self, reply, command, prepared.drop, prepared.environment, prepared.parts),
             inline .session_stop, .session_archive, .session_pin, .session_retry, .model_interruption, .permission_decision, .action_background, .action_stop => |*command, tag| try Replies.replyControl(self, reply, prepared.drop, prepared.accepted_at_ns, comptime @field(command_spec.CommandKind, @tagName(tag)), command),
             .action_publish => |*command| try Replies.replyActionPublish(self, reply, command, null),
-            .app_call_claim => |*command| try Replies.replyAppCallClaim(self, reply, command, null, .start),
-            .app_call_result => |*command| try Replies.replyAppCallResult(self, reply, command, null, .start),
+            .app_call_claim, .app_call_result => unreachable,
             .history_import_begin, .history_import_item, .history_import_seal => try self.replyHistoryImport(reply, prepared, null, null),
             .observe_command => |*command| try Replies.replyObserveCommand(self, reply, command),
             .read_result, .read_action_arguments, .read_action_call_id => unreachable,
@@ -715,47 +714,34 @@ pub const Replies = struct {
         }
     }
 
-    noinline fn replyAppCallClaim(self: *Replies, fd: *Reply, command: *const protocol.AppCallClaim, request: ?*store_module.ClientRequest, result: store_module.ClientRequest.Result) !void {
+    noinline fn replyAppCallClaim(self: *Replies, fd: *Reply, command: *const protocol.AppCallClaim, request: *store_module.ClientRequest, result: store_module.ClientRequest.Result) !void {
         const lines = self.open_lines orelse return refuse(fd, 409, .invocation_error, "line_closed");
         if (result == .app_cutoff) {
-            if (result.app_cutoff) return request.?.submit(.{ .cut_off = lines.openLine() });
+            if (result.app_cutoff) return request.submit(.{ .cut_off = lines.openLine() });
             self.lifecycle.wakeDispatch();
             return refuse(fd, 409, .invocation_error, "line_closed");
         }
         if (result == .start and (command.line > std.math.maxInt(u32) or !lines.contains(command.line))) return refuse(fd, 409, .invocation_error, "line_closed");
         const claimant = self.store.appClaimant(@intCast(command.line));
         const handle = claimant.handle(command.claim);
-        const claimed = if (request) |client| claimed: {
-            if (result == .app_claim) break :claimed result.app_claim;
-            const saved = try client.arena().create(@TypeOf(handle));
+        if (result == .start) {
+            const saved = try request.arena().create(@TypeOf(handle));
             saved.* = handle;
-            return client.submit(.{ .claim = .{ .input = .{ .lane = command.lane.slice(), .served = command.served[0..command.served_len], .handle = saved, .clock = .{ .real = self.io }, .open = lines.openLine() }, .faults = self.probes.storeFaults(.command) } });
-        } else self.store.claimAppCall(command.lane.slice(), command.served[0..command.served_len], &handle, @intCast(@max(std.Io.Clock.real.now(self.io).toMilliseconds(), 0)), self.probes.storeFaults(.command)) catch |err|
-            return Replies.refuseRead(self, fd, "app call claim", err);
-        const call = claimed orelse return replyJson(fd, 200, comptime protocol.shapeBytes(protocol.app_call_claim_reply), renderAppCallClaim, .{@as(?protocol.ClaimedAppCall, null)});
-        if (!lines.contains(command.line)) {
-            if (request) |client| return client.submit(.{ .cut_off = lines.openLine() });
-            while (self.store.cutOffAppCall(lines.openLine()) catch |err| return Replies.refuseRead(self, fd, "app call cut-off", err)) {}
-            self.lifecycle.wakeDispatch();
-            return refuse(fd, 409, .invocation_error, "line_closed");
+            return request.submit(.{ .claim = .{ .input = .{ .lane = command.lane.slice(), .served = command.served[0..command.served_len], .handle = saved, .clock = .{ .real = self.io }, .open = lines.openLine() }, .faults = self.probes.storeFaults(.command) } });
         }
+        const call = result.app_claim orelse return replyJson(fd, 200, comptime protocol.shapeBytes(protocol.app_call_claim_reply), renderAppCallClaim, .{@as(?protocol.ClaimedAppCall, null)});
+        if (!lines.contains(command.line)) return request.submit(.{ .cut_off = lines.openLine() });
         var reply: protocol.ClaimedAppCall = .{ .handle = handle, .session = call.session.ref, .action_id = call.binding.action_id, .name = .{} };
         reply.name.set(call.name.slice()) catch unreachable;
         try replyJson(fd, 200, comptime protocol.shapeBytes(protocol.app_call_claim_reply), renderAppCallClaim, .{@as(?protocol.ClaimedAppCall, reply)});
     }
 
-    noinline fn replyAppCallResult(self: *Replies, fd: *Reply, command: *@FieldType(wire_request.Request, "app_call_result"), request: ?*store_module.ClientRequest, result: store_module.ClientRequest.Result) !void {
+    noinline fn replyAppCallResult(self: *Replies, fd: *Reply, command: *const @FieldType(wire_request.Request, "app_call_result"), request: *store_module.ClientRequest, result: store_module.ClientRequest.Result) !void {
         if (result == .app_settle) return self.answerAppResult(fd, result.app_settle);
         const handle = command.handle.slice()[0..store_module.app_call_handle_bytes];
-        const held = if (request) |client| switch (result) {
-            .start => return client.submit(.{ .held = handle }),
-            .held_call => result.held_call,
-            else => unreachable,
-        } else self.store.heldAppCall(handle) catch |err| return Replies.refuseRead(self, fd, "app call result", err);
-        const call = held orelse return self.answerAppResult(fd, null);
-        const alloc = if (request) |client| client.arena() else self.allocator;
-        const bytes = try alloc.alloc(u8, @intCast(command.text.length));
-        defer if (request == null) alloc.free(bytes);
+        if (result == .start) return request.submit(.{ .held = handle });
+        const call = result.held_call orelse return self.answerAppResult(fd, null);
+        const bytes = try request.arena().alloc(u8, @intCast(command.text.length));
         const count = try command.text.file.?.readPositionalAll(self.io, bytes, 0);
         if (count != bytes.len) return error.UnexpectedEndOfFile;
         const code: store_module.ActionResolutionCode = switch (command.outcome) {
@@ -767,12 +753,7 @@ pub const Replies = struct {
             .claimant = handle,
             .evidence = .{ .primary = .{ .effect = .answered } },
         }, .faults = self.probes.storeFaults(.command) };
-        if (request) |client| return client.submit(.{ .settle = item });
-        const settlement = self.store.settleActionAttemptResult(item.binding, item.code, item.result, item.faults) catch |err| switch (err) {
-            error.StaleActionAttemptBinding => return self.answerAppResult(fd, null),
-            else => return Replies.refuseRead(self, fd, "app call result", err),
-        };
-        return self.answerAppResult(fd, settlement);
+        return request.submit(.{ .settle = item });
     }
 
     fn answerAppResult(self: *Replies, fd: *Reply, settlement: ?store_module.ActionSettlement) !void {
@@ -2730,21 +2711,23 @@ test "SH-123 report scratch is sealed whole or discarded whole within the shared
 }
 
 test "an app claims a call only on its open line, a retried claim answers the same call, and only the holding handle settles it" {
-    try exerciseAppReply(.success);
-    try exerciseAppReply(.failure);
-    try exerciseAppReply(.expired);
-    try exerciseAppReply(.reoffered_failure);
+    try store_module.testing.forEachEngineWith(.{.success}, exerciseAppReply);
+    try store_module.testing.forEachEngineWith(.{.failure}, exerciseAppReply);
+    try store_module.testing.forEachEngineWith(.{.expired}, exerciseAppReply);
 }
 
-fn exerciseAppReply(scenario: enum { success, failure, reoffered_failure, expired }) !void {
+test "an app claim keeps a safe call's restart until the Line closes after commit" {
+    try store_module.testing.forEachEngineWith(.{.reoffered_failure}, exerciseAppReply);
+}
+
+fn exerciseAppReply(scenario: enum { success, failure, reoffered_failure, expired }, case: *const store_module.testing.Case) !void {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var root_buffer: [protocol.max_store_bytes]u8 = undefined;
     const root = root_buffer[0..try tmp.dir.realPath(io, &root_buffer)];
-    var database_buffer: [platform.max_database_path_bytes]u8 = undefined;
     var storage: store_module.Store = undefined;
-    try store_module.opening.open(&storage, io, try std.fmt.bufPrint(&database_buffer, "{s}/store.sqlite", .{root}), root);
+    try store_module.testing.testingStoreLanes(case, &storage, &tmp, io);
     defer storage.close() catch unreachable;
     var command = try store_module.testingCompleteConfiguration("app-claim-config", "", root, "model-a");
     command.configuration.tools = .{};
@@ -2769,80 +2752,95 @@ fn exerciseAppReply(scenario: enum { success, failure, reoffered_failure, expire
     var host_parts: TestParts = undefined;
     host_parts.attach(&host, &lease);
     var execution_state: execution_owner.Execution = undefined;
-    execution_state.init(&.{}, null, &host_parts.lifecycle, &host.scratch_used, null);
-    var open_lines: line_intake.OpenLines = try .init(std.testing.allocator, 2);
+    var replies = testing_parts.startReplies(&host, &execution_state);
+    var open_lines: line_intake.OpenLines = try .init(std.testing.allocator, 1);
     defer open_lines.deinit(std.testing.allocator);
-    open_lines.opened(1, 5);
-    var shared = testing_parts.sharedOf(&host);
-    shared.open_lines = &open_lines;
-    var replies = Replies.init(shared, testing_parts.factsOf(&host), &execution_state);
+    replies.open_lines = &open_lines;
 
-    var claim: protocol.AppCallClaim = .{ .line = 6, .claim = 1, .served_len = 1 };
+    const Exchange = struct {
+        const Close = struct { lines: *line_intake.OpenLines, when: enum { queued, committed } };
+
+        fn check(r: *Replies, request: *wire_request.Request, close: ?Close, comptime status: u16, body: []const u8) !void {
+            var driver: testing_parts.ClientDriver = undefined;
+            try driver.init(r);
+            defer driver.deinit();
+            var retained: ?named_scratch.Owner = null;
+            var reply: Reply = undefined;
+            reply.init(std.testing.io, std.testing.allocator, null);
+            defer reply.deinit();
+            const prepared: Prepared = .{ .socket = -1, .drop = .none, .instance = null, .needs_instance = false, .number = 1, .accepted_at_ns = 0, .request = request, .environment = null, .parts = null, .retained_scratch = &retained };
+            if (close) |cut| {
+                const generation = r.store.commitGeneration();
+                var client = driver.newClient();
+                defer client.deinit();
+                try client.prepare(r, &reply, prepared);
+                try std.testing.expect(client.pending() and !client.ready());
+                if (cut.when == .queued) cut.lines.closed(0);
+                while (client.pending()) {
+                    try driver.settle();
+                    try std.testing.expect(client.ready() and reply.body == .none);
+                    if (cut.when == .committed and r.store.commitGeneration() != generation and cut.lines.contains(request.app_call_claim.line)) cut.lines.closed(0);
+                    try client.prepare(r, &reply, prepared);
+                }
+            } else try driver.prepare(&reply, prepared);
+            const wire = try server_reply.sentWire(std.testing.io, std.testing.allocator, &reply);
+            defer std.testing.allocator.free(wire);
+            try std.testing.expect(std.mem.startsWith(u8, wire, std.fmt.comptimePrint("HTTP/1.1 {d} ", .{status})));
+            try std.testing.expectEqualStrings(body, server_reply.bodyOf(wire));
+        }
+    };
+
+    const answered_id = try store_module.testing.queryU64(&storage, "SELECT action_id FROM action_operation WHERE parent_operation_id=?1", .{model.operation_id});
+    const line_closed = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"invocation_error\",\"code\":\"line_closed\"}";
+    const no_call = "{\"call\":null}";
+    var request: wire_request.Request = .{ .app_call_claim = .{ .claim = 1, .served_len = 1 } };
+    const claim = &request.app_call_claim;
+    try claim.store.set(root);
     try claim.lane.set(session);
     claim.served[0] = @import("tool_record.zig").recordDigest(&.{ .name = "ask", .owner = .app, .description = "Ask.", .input_schema = "{\"type\":\"object\"}" });
     if (scenario == .reoffered_failure) {
         claim.served[0] = @import("tool_record.zig").recordDigest(&.{ .name = "ask", .owner = .app, .description = "Ask.", .input_schema = "{\"type\":\"object\"}", .app = .{ .replay = .safe, .restart_limit = 1 } });
-        const previous = storage.appClaimant(4).handle(1);
-        try std.testing.expect((try storage.claimAppCall(session, &.{claim.served[0]}, &previous, 0, .{})) != null);
-        try std.testing.expect(try storage.cutOffAppCall(open_lines.openLine()));
+        const offered = "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code IS NULL AND attempt_ordinal=0 AND sender_handle IS NULL AND app_restarts_left=?2";
+        claim.line = 3;
+        open_lines.opened(0, 3);
+        try Exchange.check(&replies, &request, .{ .lines = &open_lines, .when = .queued }, 200, no_call);
+        try std.testing.expectEqual(1, try store_module.testing.queryU64(&storage, offered, .{ answered_id, @as(u64, 1) }));
+        claim.line = 4;
+        open_lines.opened(0, 4);
+        try Exchange.check(&replies, &request, .{ .lines = &open_lines, .when = .committed }, 409, line_closed);
+        try std.testing.expectEqual(1, try store_module.testing.queryU64(&storage, offered, .{ answered_id, @as(u64, 0) }));
     }
-    const Exchange = struct {
-        fn claimed(r: *Replies, request: *const protocol.AppCallClaim) ![]u8 {
-            var reply: Reply = undefined;
-            reply.init(std.testing.io, std.testing.allocator, null);
-            defer reply.deinit();
-            try Replies.replyAppCallClaim(r, &reply, request, null, .start);
-            return server_reply.sentWire(std.testing.io, std.testing.allocator, &reply);
-        }
-    };
-    {
-        const wire = try Exchange.claimed(&replies, &claim);
-        defer std.testing.allocator.free(wire);
-        try std.testing.expect(std.mem.startsWith(u8, wire, "HTTP/1.1 409 "));
-        try std.testing.expect(std.mem.indexOf(u8, server_reply.bodyOf(wire), "line_closed") != null);
-    }
+    open_lines.opened(0, 5);
+    claim.line = 6;
+    try Exchange.check(&replies, &request, null, 409, line_closed);
     claim.line = 5;
     const handle = storage.appClaimant(5).handle(1);
-    for (0..2) |_| {
-        const wire = try Exchange.claimed(&replies, &claim);
-        defer std.testing.allocator.free(wire);
-        try std.testing.expect(std.mem.startsWith(u8, wire, "HTTP/1.1 200 "));
-        var expected: [256]u8 = undefined;
-        const action_id = (try storage.heldAppCall(&handle)).?.binding.action_id;
-        try std.testing.expectEqualStrings(try std.fmt.bufPrint(&expected, "{{\"call\":{{\"handle\":\"{s}\",\"session\":\"{s}\",\"action\":\"{d}\",\"name\":\"ask\"}}}}", .{ &handle, session, action_id }), server_reply.bodyOf(wire));
-    }
+    var buffer: [256]u8 = undefined;
+    const claimed = try std.fmt.bufPrint(&buffer, "{{\"call\":{{\"handle\":\"{s}\",\"session\":\"{s}\",\"action\":\"{d}\",\"name\":\"ask\"}}}}", .{ &handle, session, answered_id });
+    for (0..2) |_| try Exchange.check(&replies, &request, null, 200, claimed);
     claim.claim = 2;
-    {
-        const wire = try Exchange.claimed(&replies, &claim);
-        defer std.testing.allocator.free(wire);
-        try std.testing.expectEqualStrings("{\"call\":null}", server_reply.bodyOf(wire));
-    }
+    try Exchange.check(&replies, &request, null, 200, no_call);
+    try std.testing.expectEqual(answered_id, (try storage.heldAppCall(&handle)).?.binding.action_id);
 
-    const answered_id = (try storage.heldAppCall(&handle)).?.binding.action_id;
     if (scenario == .expired) try store_module.testing.exec(&storage, "UPDATE action_operation SET app_wait_until=5 WHERE action_id=?1", .{answered_id});
     const answer = "the app's answer";
     const file = try tmp.dir.createFile(io, "app-claim-result", .{ .read = true });
     defer file.close(io);
     try file.writeStreamingAll(io, answer);
-    var result: @FieldType(wire_request.Request, "app_call_result") = .{ .outcome = if (scenario == .success) .succeeded else .failed };
+    request = .{ .app_call_result = .{ .outcome = if (scenario == .success) .succeeded else .failed } };
+    const result = &request.app_call_result;
+    try result.store.set(root);
     result.text = .{ .state = .value, .file = file, .length = answer.len };
     for ([_][]const u8{ &storage.appClaimant(5).handle(2), &handle, &handle }, [_][]const u8{ "false", if (scenario == .expired) "false" else "true", "false" }) |by, settled| {
         try result.handle.set(by);
-        var reply: Reply = undefined;
-        reply.init(io, std.testing.allocator, null);
-        defer reply.deinit();
-        try Replies.replyAppCallResult(&replies, &reply, &result, null, .start);
-        const wire = try server_reply.sentWire(io, std.testing.allocator, &reply);
-        defer std.testing.allocator.free(wire);
-        var expected: [32]u8 = undefined;
-        try std.testing.expectEqualStrings(try std.fmt.bufPrint(&expected, "{{\"settled\":{s}}}", .{settled}), server_reply.bodyOf(wire));
+        try Exchange.check(&replies, &request, null, 200, try std.fmt.bufPrint(&buffer, "{{\"settled\":{s}}}", .{settled}));
     }
     try std.testing.expect((try storage.heldAppCall(&handle)) == null);
     const api = @import("diagnostic_read.zig");
-    var request: api.Request = .{};
-    try request.session.set(session);
+    var diagnostics: api.Request = .{};
+    try diagnostics.session.set(session);
     var page: api.Page = undefined;
-    try storage.readDiagnostics(&request, &page);
+    try storage.readDiagnostics(&diagnostics, &page);
     const expected: u8 = switch (scenario) {
         .success => 0,
         .failure, .expired => 1,
