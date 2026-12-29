@@ -84,7 +84,7 @@ def compaction_trigger(provider, model, *, catalog_provider=DEFAULT_CATALOG_PROV
 
 def codex_wait_configuration(workspace) -> dict:
     return {"workspace": str(workspace), "connection": "codex", "model": "gpt-6-sol", "tools": ["bash"],
-            "permissionMode": "ask", "compactAt": compaction_trigger("codex", "gpt-6-sol"), "effort": "medium"}
+            "permissionMode": "ask", "effort": "medium"}
 
 
 def start_effort(model, saved=None, *, catalog_provider=DEFAULT_CATALOG_PROVIDER):

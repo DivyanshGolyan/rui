@@ -1564,8 +1564,7 @@ def browsing_case(root, binary, releases, artifacts):
     import overview_tree_counts_cases as tree
 
     name = "gpt-6-luna"
-    spec = {"model": name, "connection": "codex", "effort": tree.start_effort(name),
-            "compactAt": tree.compaction_trigger("codex", name), "permissionMode": "bypass", "tools": ["start_agent"]}
+    spec = {"model": name, "connection": "codex", "permissionMode": "bypass", "tools": ["start_agent"]}
     child = json.dumps({"task": "Child branch", "attached": False, "spec": spec})
     replies = tree.Replies({
         "make branch": [model.sse_tool_calls("branch", [("start_agent", "branch", child)]), tree.answer("Root ready")],
