@@ -73,6 +73,25 @@ function messageWorkTypeContract(work: PendingMessageWork): void {
 }
 void messageWorkTypeContract;
 
+function commandObservationTypeContract(): void {
+	const pin = { kind: "session_pin", target: "k7m2qx" } as const;
+	const observations: CommandObservation[] = [
+		{ ...pin, status: "accepted", pinned: false },
+		{ ...pin, status: "rejected", code: "unknown_session" },
+		// @ts-expect-error An accepted pin carries the saved boolean.
+		{ ...pin, status: "accepted" },
+		// @ts-expect-error A number is not a pin state.
+		{ ...pin, status: "accepted", pinned: 7 },
+		// @ts-expect-error A rejection carries a code.
+		{ ...pin, status: "rejected" },
+		{ kind: "action_stop", status: "accepted", target: "k7m2qx", action_target: { action: "29" }, resolution_position: null },
+		// @ts-expect-error An accepted stop includes the position even when unresolved.
+		{ kind: "action_stop", status: "accepted", target: "k7m2qx", action_target: { action: "29" } },
+	];
+	void observations;
+}
+void commandObservationTypeContract;
+
 const idleWork: CurrentReport["work"] = {
 	state: { kind: "idle", since: "9007199254740993" }, turn: null, operation: null, first_action: null, actions: { stop: false, interrupt: null, decide: null, retry_offer: null }, latest_outcome: null,
 };
