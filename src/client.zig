@@ -366,7 +366,7 @@ pub const Requests = struct {
         var buffer: ReplyBuffer = .{};
         return switch (try readReportResponse(self.measured(&read.attempt), read.fd, &sink, &buffer, null)) {
             .report => .{ .page = try wire.parsePage(sink.buffer.slice(), store, query) },
-            .command => |reply| .{ .failure = try protocol_reply.decodeDiagnosticsFailure(reply) },
+            .command => |reply| .{ .failure = try protocol_reply.decodeReadFailure(reply, false) },
         };
     }
 

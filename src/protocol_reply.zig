@@ -3278,50 +3278,24 @@ test "canonical presentation releases allocations on acceptance and late rejecti
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{true});
 }
 
-pub fn decodeDiagnosticsFailure(reply: CommandReply) !ReadFailure {
-    const failure = try decodeReadFailure(reply, false);
-    const allowed = [_]struct { status: u16, kind: protocol.ErrorType, code: []const u8 }{
-        .{ .status = 409, .kind = .activity_unavailable, .code = "DiagnosticsUnavailable" },
-        .{ .status = 409, .kind = .invocation_error, .code = "host_instance_changed" },
-        .{ .status = 409, .kind = .invocation_error, .code = "wrong_store_identity" },
-        .{ .status = 500, .kind = .invocation_error, .code = "canonical_store_failure" },
-        .{ .status = 503, .kind = .host_unavailable, .code = "dispatch_fenced" },
-        .{ .status = 507, .kind = .invocation_error, .code = "ScratchCapacityExhausted" },
-        .{ .status = 507, .kind = .observation_error, .code = "ReportScratchExhausted" },
-        .{ .status = 500, .kind = .observation_error, .code = "report_scratch_cleanup_failed" },
-        .{ .status = 500, .kind = .observation_error, .code = "SessionDamaged" },
-        .{ .status = 503, .kind = .busy, .code = "ordinary_capacity_exhausted" },
-        .{ .status = 503, .kind = .busy, .code = "control_capacity_exhausted" },
-        .{ .status = 503, .kind = .busy, .code = "discovery_capacity_exhausted" },
-        .{ .status = 503, .kind = .busy, .code = "line_capacity_exhausted" },
-        .{ .status = 503, .kind = .busy, .code = "host_stopping" },
-        .{ .status = 503, .kind = .busy, .code = "OutOfMemory" },
-    };
-    for (allowed) |item| {
-        if (failure.status == item.status and failure.diagnostic.type.eql(@tagName(item.kind)) and failure.diagnostic.code.eql(item.code)) return failure;
-    }
-    return error.InvalidResponse;
-}
-
-test "diagnostics only admit matching refusal triples on the current wire" {
-    const head = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"activity_unavailable\",\"code\":\"";
-    const missing = head ++ "DiagnosticsUnavailable\"}";
-    _ = try decodeDiagnosticsFailure(.{ .status = 409, .body = missing });
-    const damage = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"observation_error\",\"code\":\"SessionDamaged\"}";
-    const failure = try decodeDiagnosticsFailure(.{ .status = 500, .body = damage });
-    try std.testing.expect(!failure.fenced() and failure.err() != error.CanonicalStoreFailure);
-    try std.testing.expectError(error.InvalidResponse, decodeDiagnosticsFailure(.{ .status = 409, .body = damage }));
-    try std.testing.expectError(error.InvalidResponse, decodeDiagnosticsFailure(.{ .status = 500, .body = missing }));
-    try std.testing.expectError(error.InvalidResponse, decodeDiagnosticsFailure(.{ .status = 409, .body = head ++ "private-sentinel\"}" }));
-    try std.testing.expectError(error.InvalidResponse, decodeDiagnosticsFailure(.{ .status = 409, .body = head ++ "DiagnosticsUnavailable\",\"answer\":{}}" }));
-    try std.testing.expectError(error.InvalidResponse, decodeDiagnosticsFailure(.{ .status = 409, .body = "{\"version\":\"stale\",\"type\":\"activity_unavailable\",\"code\":\"DiagnosticsUnavailable\"}" }));
+test "diagnostics preserve Host refusal facts for unfamiliar codes" {
+    const prefix = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"";
+    const failure = try decodeReadFailure(.{ .status = 503, .body = prefix ++ "host_unavailable\",\"code\":\"multi_lane_dispatch_unavailable\"}" }, false);
+    try std.testing.expectEqual(503, failure.status);
+    try std.testing.expectEqualStrings("host_unavailable", failure.diagnostic.type.slice());
+    try std.testing.expectEqualStrings("multi_lane_dispatch_unavailable", failure.diagnostic.code.slice());
+    const observation = try decodeReadFailure(.{ .status = 500, .body = prefix ++ "observation_error\",\"code\":\"NewReadError\"}" }, false);
+    try std.testing.expectEqualStrings("NewReadError", observation.diagnostic.code.slice());
+    try std.testing.expectError(error.InvalidResponse, decodeReadFailure(.{ .status = 500, .body = prefix ++ "invented\",\"code\":\"NewReadError\"}" }, false));
+    try std.testing.expectError(error.InvalidResponse, decodeReadFailure(.{ .status = 409, .body = prefix ++ "activity_unavailable\",\"code\":\"DiagnosticsUnavailable\",\"answer\":{}}" }, false));
+    try std.testing.expectError(error.InvalidResponse, decodeReadFailure(.{ .status = 409, .body = "{\"version\":\"stale\",\"type\":\"activity_unavailable\",\"code\":\"DiagnosticsUnavailable\"}" }, false));
 }
 
 pub fn decodeReadFailure(reply: CommandReply, result_read: bool) !ReadFailure {
     if (reply.body.len > protocol.max_response_bytes) return error.InvalidResponse;
     const Wire = struct {
         version: JsonString(8),
-        type: JsonString(32),
+        type: JsonEnum(protocol.ErrorType),
         code: JsonString(protocol.max_code_bytes),
         observation: OmittableJson(struct {}) = .{},
         answer: OmittableJson(struct {}) = .{},
@@ -3334,9 +3308,10 @@ pub fn decodeReadFailure(reply: CommandReply, result_read: bool) !ReadFailure {
     scanner.ensureTotalStackCapacity(protocol.max_response_bytes) catch unreachable;
     const wire = std.json.parseFromTokenSourceLeaky(Wire, fixed.allocator(), &scanner, .{ .ignore_unknown_fields = true }) catch return error.InvalidResponse;
     if (wire.observation.value != null or wire.answer.value != null) return error.InvalidResponse;
-    const failure: ReadFailure = .{ .status = reply.status, .diagnostic = .{ .type = wire.type.value, .code = wire.code.value } };
+    const kind = @FieldType(InvocationDiagnostic, "type").from(@tagName(wire.type.value)) catch return error.InvalidResponse;
+    const failure: ReadFailure = .{ .status = reply.status, .diagnostic = .{ .type = kind, .code = wire.code.value } };
     try validateInvocationDiagnostic(reply.status, wire.version.slice(), failure.diagnostic);
-    if (wire.type.eql("result_unavailable") and (!result_read or reply.status != 409 or
+    if (wire.type.value == .result_unavailable and (!result_read or reply.status != 409 or
         (!wire.code.eql("result_not_found") and !wire.code.eql("result_not_ready") and !wire.code.eql("result_failed") and !wire.code.eql("result_deleted")))) return error.InvalidResponse;
     return failure;
 }

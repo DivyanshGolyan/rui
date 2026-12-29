@@ -26,13 +26,16 @@ export class RuiRequestError extends Error {
 	readonly code: RequestErrorCode;
 	/** The Host's error class, such as `invocation_error` or `busy`. */
 	readonly type: RequestErrorType;
+	/** HTTP status of a Host refusal, when available. */
+	readonly status: number | undefined;
 	/** Every setting a new Session lacked, set exactly when `code` is `missing_settings`. */
 	readonly missing: readonly MissingSetting[] | undefined;
 
-	constructor(type: RequestErrorType, code: RequestErrorCode, message?: string | null, missing?: readonly MissingSetting[] | null) {
-		const sentence = REJECTION_SENTENCES[code] ?? "Rui rejected the request.";
+	constructor(type: RequestErrorType, code: RequestErrorCode, message?: string | null, missing?: readonly MissingSetting[] | null, status?: number) {
+		const sentence = Object.hasOwn(REJECTION_SENTENCES, code) ? REJECTION_SENTENCES[code] : "Rui rejected the request.";
 		super(message ?? `${sentence}${missing ? ` Missing: ${missing.join(", ")}.` : ""} [${code}]`);
 		this.type = type;
+		this.status = status;
 		this.code = code;
 		this.missing = missing ?? undefined;
 	}
