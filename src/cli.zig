@@ -4569,6 +4569,22 @@ fn waitRequest(init: std.process.Init, parsed: *const cli_args.Parsed) !void {
     }
 }
 
+fn inspectReport(
+    io: std.Io,
+    store: []const u8,
+    session: []const u8,
+    profile: protocol.ReportProfile,
+    sink: anytype,
+    reply_buffer: *client.ReplyBuffer,
+) !protocol_reply.ReportReply {
+    var origin: client.FailureOrigin = .local;
+    const requester: client.Requests = .{ .io = io, .failure_origin = &origin };
+    return requester.inspectSession(.{ .selected = store }, session, profile, sink, reply_buffer) catch |err| return switch (origin) {
+        .local => err,
+        .host_transport => readTransportFailure(io, store, err),
+    };
+}
+
 fn inspect(init: std.process.Init, parsed: *const cli_args.Parsed) !void {
     const io = init.io;
     const profile = switch (try @import("session_read_arguments.zig").inspection(parsed)) {
@@ -4592,7 +4608,7 @@ fn inspect(init: std.process.Init, parsed: *const cli_args.Parsed) !void {
         const file = try renderScratch(init);
         defer file.close(io);
         var response: client.ReplyBuffer = .{};
-        const wire_reply = client.inspectSession(io, selected_store, reference, .current, file, &response) catch |err| return readTransportFailure(io, selected_store, err);
+        const wire_reply = try inspectReport(io, selected_store, reference, profile, file, &response);
         const reply = try protocol_reply.CurrentReply.decode(io, file, reference, wire_reply);
         if (reply == .failure) {
             try writeCommandReply(io, wire_reply.command, .stdout, .read);
@@ -4607,7 +4623,7 @@ fn inspect(init: std.process.Init, parsed: *const cli_args.Parsed) !void {
     var reply_buffer: client.ReplyBuffer = .{};
     var output: JsonOutput = undefined;
     var sink: JsonOutput.Sink = .{ .writer = output.init(io, .stdout) };
-    const reply = try (client.Requests{ .io = io }).inspectSession(.{ .selected = selected_store }, reference, profile, &sink, &reply_buffer);
+    const reply = try inspectReport(io, selected_store, reference, profile, &sink, &reply_buffer);
     switch (reply) {
         .report => {
             try sink.writer.writeAll("\n");
@@ -6457,6 +6473,36 @@ test "CLI boundary classifies local failures with repair lines and exits" {
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, line, "\n"));
     }
     try std.testing.expectEqual(caller_error.Code.store_unavailable, caller_error.of(error.StoreUnavailable));
+}
+
+test "Session inspection keeps a missing output file distinct from a missing Host socket" {
+    const wire = @import("testing/fake_host.zig");
+    const Host = struct {
+        pub fn answer(_: @This(), fd: std.posix.fd_t) !void {
+            var buffer: [8192]u8 = undefined;
+            _ = try wire.readRequest(fd, &buffer) orelse return;
+            wire.respond(fd, "200 OK", "application/json", "", "{}");
+        }
+    };
+    const Output = struct {
+        attempted: bool = false,
+
+        pub fn feed(self: *@This(), _: []const u8) !void {
+            self.attempted = true;
+            return error.FileNotFound;
+        }
+
+        pub fn run(self: *@This(), _: Host, _: std.Io.Dir, store: []const u8) !void {
+            var reply: client.ReplyBuffer = .{};
+            for (std.enums.values(protocol.ReportProfile)) |profile| {
+                self.attempted = false;
+                try std.testing.expectError(error.FileNotFound, inspectReport(std.testing.io, store, "k7m2qx", profile, self, &reply));
+                try std.testing.expect(self.attempted);
+            }
+        }
+    };
+    var output: Output = .{};
+    try wire.withHost(Host{}, &output);
 }
 
 test "Host transport classification requires Store lock evidence" {

@@ -2058,17 +2058,6 @@ pub fn captureModelInterruption(io: std.Io, input: ModelInterruptionInput, targe
     return writeModelInterruptionCapture(io, &opening.paths, input, opening.location);
 }
 
-pub fn inspectSession(
-    io: std.Io,
-    store_path: []const u8,
-    session: []const u8,
-    profile: protocol.ReportProfile,
-    destination: std.Io.File,
-    reply_buffer: *ReplyBuffer,
-) !protocol_reply.ReportReply {
-    return (Requests{ .io = io }).inspectSession(.{ .selected = store_path }, session, profile, destination, reply_buffer);
-}
-
 pub fn listSessions(
     io: std.Io,
     store_path: []const u8,
