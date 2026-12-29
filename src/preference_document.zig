@@ -274,7 +274,7 @@ pub fn apply(saved: Values, edit: Edit, store: ?[]const u8, readiness: *const Re
         .keep => {},
         .clear => values.model = .{},
         .set => |model| {
-            const choice = provider_selection.resolve(.{ .saved = .{ .provider = values.provider.slice() }, .local = readiness, .model = model }) catch |err| switch (err) {
+            const choice = provider_selection.resolve(.{ .saved = .{ .provider = values.provider.slice() }, .facts = .init(readiness.*, null), .model = model }) catch |err| switch (err) {
                 error.UnsupportedSelectionProvider => return error.UnsupportedPreferenceProvider,
                 error.UnsupportedSelectionModel => return error.UnsupportedPreferenceModel,
             };

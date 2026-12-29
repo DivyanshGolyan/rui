@@ -19,13 +19,19 @@ pub const Readiness = enum {
     }
 };
 
-const Local = struct {
+const Access = std.meta.Tag(connection.Connection.Access);
+
+pub const Local = struct {
     readiness: Readiness,
-    sign_in: bool,
+    access: Access,
+
+    pub fn usable(self: Local) bool {
+        return self.access == .none or self.readiness.usable();
+    }
 
     fn of(name: connection.Name, state: Readiness) Local {
         const builtin = provider_route.builtInOf(name);
-        return .{ .readiness = state, .sign_in = if (builtin) |provider| provider.facts().credential == .sign_in else false };
+        return .{ .readiness = state, .access = if (builtin != null and builtin.?.facts().credential == .sign_in) .sign_in else .key };
     }
 };
 
@@ -46,8 +52,8 @@ pub const Readinesses = struct {
         self.map.set(name, .of(name, state)) catch unreachable;
     }
 
-    pub fn setConnection(self: *Readinesses, name: connection.Name, state: Readiness, sign_in: bool) void {
-        self.map.set(name, .{ .readiness = state, .sign_in = sign_in }) catch unreachable;
+    pub fn setConnection(self: *Readinesses, name: connection.Name, state: Readiness, access: Access) void {
+        self.map.set(name, .{ .readiness = state, .access = access }) catch unreachable;
     }
 
     pub fn names(self: *const Readinesses) []const connection.Name {
@@ -61,32 +67,56 @@ pub const Saved = struct {
     reasoning_effort: ?capability.ReasoningEffort = null,
 };
 
+pub const Facts = struct {
+    local: Readinesses,
+    served: ?*const protocol.Connections,
+
+    pub fn init(local: Readinesses, served: ?*const protocol.Connections) Facts {
+        return .{ .local = local, .served = served };
+    }
+
+    pub fn lookup(self: *const Facts, name: connection.Name) ?Local {
+        const local = self.local.map.get(name);
+        const route = if (self.served) |host| host.route(name.slice()) else .unserved;
+        return .{
+            .readiness = if (local) |entry| entry.readiness else .missing,
+            .access = switch (route) {
+                .unserved => return local,
+                .endpoint => .none,
+                .key_file => .key,
+                .chatgpt_device, .chatgpt_plan => .sign_in,
+            },
+        };
+    }
+
+    fn automatic(self: *const Facts, unprompted: bool) ?connection.Name {
+        var only: ?connection.Name = null;
+        for (self.local.names()) |name| {
+            if (!self.lookup(name).?.usable()) continue;
+            if (only != null) return null;
+            only = name;
+        }
+        if (self.served) |host| {
+            for (host.slice()) |*entry| {
+                if (self.local.map.get(entry.name) != null or !self.lookup(entry.name).?.usable()) continue;
+                if (only != null) return null;
+                only = entry.name;
+            }
+            if (only == null and host.len == 1) return host.items[0].name;
+            if (host.len != 0) return only;
+        }
+        if (only != null or !unprompted) return only;
+        return connection.Name.parse(product.provider).?;
+    }
+};
+
 pub const Request = struct {
+    facts: Facts,
     saved: Saved = .{},
     provider: ?[]const u8 = null,
     model: ?[]const u8 = null,
     fallback: ?[]const u8 = null,
-    local: ?*const Readinesses = null,
-    served: ?*const protocol.Connections = null,
     unprompted: bool = false,
-
-    fn automatic(self: Request) ?[]const u8 {
-        if (self.local) |local| {
-            var only: ?[]const u8 = null;
-            for (local.names(), local.map.values[0..local.map.len]) |*name, entry| {
-                if (!entry.readiness.usable()) continue;
-                if (only != null) return null;
-                only = name.slice();
-            }
-            if (only != null) return only;
-        }
-        if (self.served) |served| {
-            if (served.len == 1) return served.items[0].name.slice();
-            if (served.len != 0) return null;
-        }
-        if (!self.unprompted and (self.local != null or self.served != null)) return null;
-        return product.provider;
-    }
 };
 
 pub const Selection = union(enum) {
@@ -95,25 +125,18 @@ pub const Selection = union(enum) {
         provider: connection.Name,
         model: ?[]const u8,
         effort: ?capability.ReasoningEffort,
-        readiness: Readiness,
+        local: Local,
     },
 };
 
 pub fn resolve(request: Request) !Selection {
     const saved = request.saved;
     const preferred = if (saved.provider.len != 0) saved.provider else request.fallback;
-    const name = request.provider orelse preferred orelse request.automatic() orelse return .chooser;
-    const parsed = connection.Name.parse(name) orelse return error.UnsupportedSelectionProvider;
-    const local = if (request.local) |available| available.map.get(parsed) else null;
-    const route = if (request.served) |served| served.route(name) else .unserved;
-    if (request.local != null and local == null and route == .unserved and !(request.unprompted and request.provider != null)) return error.UnsupportedSelectionProvider;
-    const entry = local orelse Local.of(parsed, .missing);
-    const sign_in = switch (route) {
-        .chatgpt_device, .chatgpt_plan => true,
-        .endpoint, .key_file => false,
-        .unserved => entry.sign_in,
-    };
-    const pin = if (std.mem.eql(u8, saved.provider, name) and saved.model.len != 0) saved.model else null;
+    const named = request.provider orelse preferred;
+    const parsed = if (named) |text| connection.Name.parse(text) orelse return error.UnsupportedSelectionProvider else request.facts.automatic(request.unprompted) orelse return .chooser;
+    const entry = request.facts.lookup(parsed) orelse if (request.unprompted and request.provider != null) Local.of(parsed, .missing) else return error.UnsupportedSelectionProvider;
+    const sign_in = entry.access == .sign_in;
+    const pin = if (std.mem.eql(u8, saved.provider, parsed.slice()) and saved.model.len != 0) saved.model else null;
     const model: ?[]const u8 = request.model orelse pin orelse if (sign_in) product.recommended_model else null;
     if (model) |id| if (!capability.validModelSyntax(id)) return error.UnsupportedSelectionModel;
     const builtin = provider_route.builtInOf(parsed);
@@ -123,17 +146,17 @@ pub fn resolve(request: Request) !Selection {
         .provider = parsed,
         .model = model,
         .effort = if (model) |id| @import("configuration_defaults.zig").creationEffort(facts, codec, saved.reasoning_effort, id) else saved.reasoning_effort,
-        .readiness = entry.readiness,
+        .local = entry,
     } };
 }
 
 test "CM-62 model identifier admission: a bounded printable identifier is admitted as the model, and any other is refused" {
-    var readiness: Readinesses = .initFill(.configured);
-    try std.testing.expectEqualStrings("family=variant", (try resolve(.{ .local = &readiness, .provider = "codex", .model = "family=variant" })).selected.model.?);
+    const readiness: Readinesses = .initFill(.configured);
+    try std.testing.expectEqualStrings("family=variant", (try resolve(.{ .facts = .init(readiness, null), .provider = "codex", .model = "family=variant" })).selected.model.?);
     const maximum = @as([256]u8, @splat('x'));
-    try std.testing.expectEqualStrings(&maximum, (try resolve(.{ .local = &readiness, .provider = "codex", .model = &maximum })).selected.model.?);
+    try std.testing.expectEqualStrings(&maximum, (try resolve(.{ .facts = .init(readiness, null), .provider = "codex", .model = &maximum })).selected.model.?);
     for ([_][]const u8{ "", "bad model", "bad\nmodel", "\x7f", "\xc3\xa9", &@as([257]u8, @splat('x')) }) |invalid|
-        try std.testing.expectError(error.UnsupportedSelectionModel, resolve(.{ .local = &readiness, .provider = "codex", .model = invalid }));
+        try std.testing.expectError(error.UnsupportedSelectionModel, resolve(.{ .facts = .init(readiness, null), .provider = "codex", .model = invalid }));
 }
 
 test "CM-57 connection selection resolves explicit names and a sole usable connection across counts and readiness" {
@@ -149,11 +172,11 @@ test "CM-57 connection selection resolves explicit names and a sole usable conne
             try std.testing.expectEqual(built_ins + count, readiness.names().len);
             for (served[0..count], 0..) |name, index| try std.testing.expectEqualStrings(name.slice(), readiness.names()[built_ins + index].slice());
             try std.testing.expectEqual(Readiness.missing, readiness.get(connection.Name.parse("absent").?));
-            const explicit = try resolve(.{ .local = &readiness, .provider = served[sole].slice() });
+            const explicit = try resolve(.{ .facts = .init(readiness, null), .provider = served[sole].slice() });
             try std.testing.expectEqualStrings(served[sole].slice(), explicit.selected.provider.slice());
-            try std.testing.expectEqual(state, explicit.selected.readiness);
-            try std.testing.expectError(error.UnsupportedSelectionProvider, resolve(.{ .local = &readiness, .provider = "absent" }));
-            const default = try resolve(.{ .local = &readiness });
+            try std.testing.expectEqual(state, explicit.selected.local.readiness);
+            try std.testing.expectError(error.UnsupportedSelectionProvider, resolve(.{ .facts = .init(readiness, null), .provider = "absent" }));
+            const default = try resolve(.{ .facts = .init(readiness, null) });
             if (state.usable()) {
                 try std.testing.expectEqualStrings(served[sole].slice(), default.selected.provider.slice());
             } else {
@@ -161,7 +184,7 @@ test "CM-57 connection selection resolves explicit names and a sole usable conne
             }
             var pair = readiness;
             pair.set(built_ins_first(), .configured);
-            const pair_default = try resolve(.{ .local = &pair });
+            const pair_default = try resolve(.{ .facts = .init(pair, null) });
             if (state.usable()) {
                 try std.testing.expectEqual(Selection.chooser, pair_default);
             } else {
@@ -172,14 +195,14 @@ test "CM-57 connection selection resolves explicit names and a sole usable conne
 
     const host = protocol.connectionsOfRoutes(.{ .codex = .unserved, .chatgpt = .unserved, .openai = .key_file });
     const missing: Readinesses = .initFill(.missing);
-    const only_served = try resolve(.{ .local = &missing, .served = &host });
+    const only_served = try resolve(.{ .facts = .init(missing, &host) });
     try std.testing.expectEqualStrings("openai", only_served.selected.provider.slice());
     try std.testing.expectEqual(null, only_served.selected.model);
 
     var full: Readinesses = .initFill(.missing);
     for (0..connection.max_served - built_ins) |index| full.set(connection.Name.parse(try std.fmt.bufPrint(&name_text[index], "conn-{d}", .{index})).?, .missing);
     try std.testing.expectEqual(connection.max_served, full.names().len);
-    try std.testing.expectError(error.ServedFull, full.map.set(connection.Name.parse("extra").?, .{ .readiness = .missing, .sign_in = false }));
+    try std.testing.expectError(error.ServedFull, full.map.set(connection.Name.parse("extra").?, .{ .readiness = .missing, .access = .key }));
 }
 
 fn built_ins_first() connection.Name {

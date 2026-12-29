@@ -37,7 +37,7 @@ pub const SaveState = enum { idle, pending, saved, failed };
 
 pub const Backend = struct {
     context: *anyopaque,
-    read: *const fn (*anyopaque) anyerror!preferences.Values,
+    read: *const fn (*anyopaque) anyerror!settings_read.Stored,
     save: *const fn (*anyopaque, preferences.Edit) anyerror!void,
     save_state: *const fn (*anyopaque) SaveState,
     upgrade: *const fn (*anyopaque) anyerror!void,
@@ -131,7 +131,7 @@ local_sign_out: LocalSignOut = .idle,
 requests: settings_requests.Requests = .{},
 refresh_state: connections_refresh.State = .{},
 reference_list: Panel.KeyList = .{},
-stored: settings_read.Stored = .{},
+stored: settings_read.Stored = .{ .local = .{} },
 panel: Panel = .{},
 model_choice: ModelChoice = .{},
 fields: [row_count]Panel.Field = undefined,
@@ -376,12 +376,11 @@ fn readValues(self: *Self) void {
         return;
     };
     const was_failed = self.stored.failed;
-    self.stored.values = backend.read(backend.context) catch {
+    self.stored = backend.read(backend.context) catch {
         self.stored.failed = true;
         self.failures.set(.model, " · couldn't read settings");
         return;
     };
-    self.stored.failed = false;
     _ = self.readConnections();
     if (was_failed) self.failures.set(.model, null);
 }
@@ -390,7 +389,7 @@ const Selected = @FieldType(provider_selection.Selection, "selected");
 
 fn selection(self: *const Self) ?Selected {
     const result = provider_selection.resolve(.{
-        .served = if (self.fetched.facts) |*snapshot| &snapshot.facts else null,
+        .facts = .init(self.stored.local, if (self.fetched.facts) |*snapshot| &snapshot.facts else null),
         .saved = .{
             .provider = self.stored.values.provider.slice(),
             .model = self.stored.values.model.slice(),
@@ -507,7 +506,6 @@ fn activate(raw: *anyopaque, ctx: *vxfw.EventContext, index: usize) !void {
         return ctx.consumeAndRedraw();
     }
     if (row == .keys or row == .connections) {
-        self.fetched.facts = null;
         if (row == .connections) {
             self.drawn.len = 0;
             self.drawn.live = 0;
@@ -544,7 +542,7 @@ fn activate(raw: *anyopaque, ctx: *vxfw.EventContext, index: usize) !void {
             const served = if (self.fetched.facts) |*snapshot| snapshot.facts.slice() else &.{};
             const model = if (selected) |choice| choice.model orelse "" else "";
             const provider = if (selected) |choice| choice.provider else if (served.len != 0) served[0].name else {
-                self.failures.set(.model, " · sign-in unavailable");
+                self.failures.set(.model, if (self.stored.values.provider.len == 0) " · sign-in unavailable" else " · models unavailable");
                 return;
             };
             if (backend.models) |models|
@@ -654,12 +652,6 @@ fn hostLine(self: *const Self) connections_panel.Host {
     };
 }
 
-fn sameRoutes(before: []const protocol.ConnectionFact, after: []const protocol.ConnectionFact) bool {
-    if (before.len != after.len) return false;
-    for (before, after) |a, b| if (!a.name.eql(b.name) or a.route != b.route) return false;
-    return true;
-}
-
 fn readConnections(self: *Self) bool {
     const backend = self.backend orelse return false;
     const read = backend.connections orelse return false;
@@ -667,7 +659,7 @@ fn readConnections(self: *Self) bool {
     defer self.fetched.facts = next;
     const previous = if (self.fetched.facts) |*snapshot| snapshot else return next != null;
     const held = if (next) |*snapshot| snapshot else return true;
-    return connections_refresh.redraw(previous.now, held.now) or !sameRoutes(previous.facts.slice(), held.facts.slice());
+    return !previous.sameRoutes(held) or (self.shown.connectionsOpen() and connections_refresh.redraw(previous.now, held.now));
 }
 
 fn refreshStep(self: *Self, step_event: connections_refresh.Event) void {
@@ -1224,11 +1216,11 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
         const was_saving = self.requests.saving != null;
         try self.poll();
         if (was_saving) ctx.redraw = true;
+        if (self.readConnections()) ctx.redraw = true;
         if (self.shown.connectionsOpen()) {
             const now = self.clock();
             if (self.connection_frames.takeDue(now *| std.time.ms_per_s)) ctx.redraw = true;
             self.refreshStep(.{ .tick = now });
-            if (self.readConnections()) ctx.redraw = true;
             if (!std.meta.eql(self.restartView(), self.drawn.restart)) ctx.redraw = true;
             if (self.fetched.facts) |snapshot| {
                 var now_notes: [connection.max_served]Note = @splat(.{});
@@ -1495,11 +1487,13 @@ const Fixture = struct {
         const self: *Fixture = @ptrCast(@alignCast(raw));
         return self.clock;
     }
-    fn read(raw: *anyopaque) !preferences.Values {
+    fn read(raw: *anyopaque) !settings_read.Stored {
         const self: *Fixture = @ptrCast(@alignCast(raw));
         self.read_calls += 1;
         if (self.fail_read) return error.AccessDenied;
-        return self.values;
+        var local: provider_selection.Readinesses = .initFill(.missing);
+        local.set(provider_route.nameOf(.codex), .configured);
+        return .{ .values = self.values, .local = local };
     }
     fn saveEdit(raw: *anyopaque, edit: preferences.Edit) !void {
         const self: *Fixture = @ptrCast(@alignCast(raw));

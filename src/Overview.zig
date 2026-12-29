@@ -115,7 +115,7 @@ pub const Hooks = struct {
     confirm: *const fn (std.process.Init, client.ReadContext, []const u8, []const u8) anyerror!void,
     transport_failure: *const fn (std.Io, []const u8, anyerror) anyerror,
     activate: ?SignIn.Activate = null,
-    ready: ?SignIn.Ready = null,
+    ready: SignIn.Ready,
     start_host: *const fn (std.process.Init, []const u8) HostLaunch,
 };
 
@@ -1280,8 +1280,7 @@ fn rememberConfirmed(self: *Self, confirmed: configure_outcome.Confirmed) !void 
         const revision = confirmed.revision orelse break :settled .read;
         const remembered = preferences.rememberChat(self.options.home, revision, confirmed.lastChat(), confirmed.default_effort) catch break :settled .publish;
         if (remembered) {
-            const next = try self.event(.{ .defaults_saved = .confirmed(confirmed) });
-            std.debug.assert(next == null);
+            try self.setNextDefault(.confirmed(confirmed));
         }
         return;
     };
@@ -2102,13 +2101,18 @@ pub fn startUpgrade(self: *Self) !void {
     std.debug.assert(next == null);
 }
 
+fn localConnections(self: *const Self) provider_selection.Readinesses {
+    return self.hooks.ready(self.init, self.options.store);
+}
+
 fn settingsBackend(self: *Self) AppSettings.Backend {
     const Callbacks = struct {
         fn owner(raw: *anyopaque) *Self {
             return @ptrCast(@alignCast(raw));
         }
-        fn read(raw: *anyopaque) !preferences.Values {
-            return preferences.load(owner(raw).options.home);
+        fn read(raw: *anyopaque) !@import("settings_read.zig").Stored {
+            const overview = owner(raw);
+            return .{ .values = try preferences.load(overview.options.home), .local = overview.localConnections() };
         }
         fn pickStartupModel(raw: *anyopaque, ctx: *vxfw.EventContext, provider: view.Provider, id: []const u8) !void {
             const overview = owner(raw);
@@ -2435,7 +2439,7 @@ fn runJob(self: *Self, context: client.ReadContext) !void {
             }
         },
         .defaults => |edit| {
-            const readiness: preferences.Readinesses = .initFill(.configured);
+            const readiness = self.localConnections();
             self.answer = .{ .defaults = try preferences.update(self.options.home, edit.edit, &readiness) };
         },
         .restart => self.answer = .{ .restarted = try self.ops.restart(self, requests) },
@@ -2625,10 +2629,29 @@ fn deliver(self: *Self, outcome: anyerror!void) !?Next {
 
 fn applySavedDefault(self: *Self, published: ?preferences.Values) !void {
     const defaults = published orelse preferences.load(self.options.home) catch return;
-    const served = if (self.connections_seen) |*seen| &seen.facts else null;
-    const binding = new_session_selection.afterDefaultsSaved(self.options.selectors, defaults, self.state.nextBinding().provider, served);
-    const next = try self.event(.{ .defaults_saved = if (binding) |chosen| view.Default.of(chosen.provider.slice(), chosen.model.slice()) else null });
+    try self.setNextDefault(self.newChatDefault(defaults, self.localConnections(), if (self.connections_seen) |*seen| seen else null));
+}
+
+fn newChatDefault(self: *const Self, defaults: preferences.Values, local: provider_selection.Readinesses, seen: ?*const AppSettings.ConnectionsSnapshot) ?view.Default {
+    const facts: provider_selection.Facts = .init(local, if (seen) |host| &host.facts else null);
+    const binding = new_session_selection.afterDefaultsSaved(self.options.selectors, defaults, self.state.nextBinding().provider, facts) orelse return null;
+    return view.Default.of(binding.provider.slice(), binding.model.slice());
+}
+
+fn setNextDefault(self: *Self, binding: ?view.Default) !void {
+    const next = try self.event(.{ .defaults_saved = binding });
     std.debug.assert(next == null);
+}
+
+fn refreshNewChat(self: *Self, latest: *const AppSettings.ConnectionsSnapshot) !void {
+    const previous = if (self.connections_seen) |*seen| seen else null;
+    if (self.options.home.len == 0 or (previous != null and previous.?.sameRoutes(latest))) return;
+    const defaults = preferences.load(self.options.home) catch return;
+    const local = self.localConnections();
+    if (self.state.nextStart()) |current| {
+        if (!current.followsDefault(&defaults, self.newChatDefault(defaults, local, previous))) return;
+    }
+    try self.setNextDefault(self.newChatDefault(defaults, local, latest));
 }
 
 fn listModels(self: *Self, requests: client.Requests, gpa: std.mem.Allocator, model_job: ModelWork) !ModelBody {
@@ -2788,6 +2811,7 @@ fn leaveFinished(self: *Self, left: Left, settled: ?SessionFrontend.Departure, o
 
 fn takeHostRead(self: *Self, read: HostRead, asked: ?host_link.Ticket) !?Next {
     self.host.apply(.{ .read = read.observation });
+    if (read.connections) |*latest| try self.refreshNewChat(latest);
     self.connections_seen = read.connections;
     if (read.memory) |memory| _ = try self.event(.{ .memory = memory });
     if (try self.event(.{ .host = read.observation.facts() })) |next| return next;
@@ -3390,6 +3414,12 @@ const Rig = struct {
     attention: TerminalApp.Attention = undefined,
     last_focus: ?vxfw.Widget = null,
 
+    fn codexReady(_: std.process.Init, _: []const u8) preferences.Readinesses {
+        var local: preferences.Readinesses = .initFill(.missing);
+        local.set(view.pn(.codex), .configured);
+        return local;
+    }
+
     fn open(options: Options, ops: Operations, interrupted: *client.Cancellation) !*Rig {
         Seen.now = .{};
         const rig = try std.testing.allocator.create(Rig);
@@ -3403,7 +3433,7 @@ const Rig = struct {
         errdefer std.testing.allocator.destroy(rig.screen);
         try rig.screen.init(std.testing.io, &rig.environ, true);
         errdefer rig.screen.deinit();
-        rig.overview = try create(rig.init, options, .{ .scratch = scratch, .command = undefined, .requests = undefined, .status = undefined, .confirm = confirmed, .transport_failure = transportFailure, .start_host = undefined }, ops, interrupted);
+        rig.overview = try create(rig.init, options, .{ .scratch = scratch, .command = undefined, .requests = undefined, .status = undefined, .confirm = confirmed, .transport_failure = transportFailure, .ready = codexReady, .start_host = undefined }, ops, interrupted);
         rig.overview.caps = .{ .depth = .none };
         rig.overview.session_screen = rig.screen;
         rig.out = .init(std.testing.allocator);
@@ -3895,7 +3925,7 @@ test "returning from a Session refreshes saved effort in facts and app settings"
     var ctx = rig.context();
     defer ctx.cmds.deinit(std.testing.allocator);
     try appSessionLeft(rig.overview, &ctx, .returned);
-    const values = try rig.overview.root.settings_page.backend.?.read(rig.overview);
+    const values = (try rig.overview.root.settings_page.backend.?.read(rig.overview)).values;
     try std.testing.expectEqual(@as(?model_capability.ReasoningEffort, .high), values.reasoning_effort);
 }
 
@@ -8158,6 +8188,79 @@ fn confirmedSettingsChat(home: []const u8, cancellation: *client.Cancellation, p
         .choice = .{ .connection = view.pn(.codex), .model = try .from("remembered"), .effort = .high },
     } });
     return rig;
+}
+
+test "New chat facts select the second served connection in launch and Settings" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.setPermissions(std.testing.io, .fromMode(0o700));
+    var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const home = path[0..try tmp.dir.realPath(std.testing.io, &path)];
+    var cancellation: client.Cancellation = .{};
+    const rig = try Rig.open(.{ .store = home, .workspace = "/work", .home = home, .directory = home }, fake_operations, &cancellation);
+    defer rig.close();
+    const overview = rig.overview;
+    overview.hooks.ready = struct {
+        fn ready(_: std.process.Init, _: []const u8) preferences.Readinesses {
+            var local: preferences.Readinesses = .initFill(.missing);
+            local.set(view.pn(.openai), .configured);
+            return local;
+        }
+    }.ready;
+    const routes = protocol.connectionsOfRoutes(.{ .codex = .chatgpt_device, .openai = .key_file, .chatgpt = .unserved });
+    try std.testing.expectEqualStrings("openai", routes.items[1].name.slice());
+    var read = fake_operations.host(overview);
+    read.observation.ready.facts.served = @import("connection_limits.zig").servedNames(routes.slice());
+    read.connections = .{ .facts = routes, .now = test_now_s };
+    _ = try overview.takeHostRead(read, null);
+    const launch: new_session_selection.Snapshot = .{ .intent = .{}, .defaults = .{} };
+    const local = overview.localConnections();
+    const choice = try launch.choose(null, .resolved, .init(local, &routes));
+    try std.testing.expectEqualStrings("openai", choice.binding().?.provider.slice());
+    var ctx = rig.context();
+    defer ctx.cmds.deinit(std.testing.allocator);
+    try overview.root.openSettings(&ctx);
+    const page = &overview.root.settings_page;
+    page.select(.model);
+    try std.testing.expectEqualStrings("Choose a model", page.fields[@backingInt(AppSettings.Row.model)].value);
+    try page.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.enter } });
+    try std.testing.expect(page.hasChoice());
+    try std.testing.expectEqualStrings("openai", page.model_choice.pickProvider().slice());
+    try std.testing.expectEqualStrings("openai", overview.state.nextStart().?.provider.slice());
+    try std.testing.expect(overview.state.nextStart().?.needsModel());
+}
+
+test "New chat facts redraw open Settings when a delayed Host identifies an endpoint" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.setPermissions(std.testing.io, .fromMode(0o700));
+    var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const home = path[0..try tmp.dir.realPath(std.testing.io, &path)];
+    _ = try preferences.update(home, .{ .provider = .{ .set = "codex" } }, &.initFill(.missing));
+    var cancellation: client.Cancellation = .{};
+    const rig = try Rig.open(.{ .store = home, .workspace = "/work", .home = home, .directory = home }, fake_operations, &cancellation);
+    defer rig.close();
+    const overview = rig.overview;
+    try overview.applySavedDefault(null);
+    try std.testing.expect(!overview.state.nextStart().?.needsModel());
+    var ctx = rig.context();
+    defer ctx.cmds.deinit(std.testing.allocator);
+    try overview.root.openSettings(&ctx);
+    const page = &overview.root.settings_page;
+    page.select(.model);
+    try std.testing.expect(page.modelTarget() != null);
+    const routes = protocol.connectionsOfRoutes(.{ .codex = .endpoint, .openai = .unserved, .chatgpt = .unserved });
+    var read = fake_operations.host(overview);
+    read.observation.ready.facts.served = @import("connection_limits.zig").servedNames(routes.slice());
+    read.connections = .{ .facts = routes, .now = test_now_s };
+    _ = try overview.takeHostRead(read, null);
+    ctx.redraw = false;
+    try page.widget().handleEvent(&ctx, .tick);
+    try std.testing.expect(ctx.redraw);
+    page.select(.model);
+    try std.testing.expectEqualStrings("Choose a model", page.fields[@backingInt(AppSettings.Row.model)].value);
+    try std.testing.expect(page.modelTarget() == null);
+    try std.testing.expect(overview.state.nextStart().?.needsModel());
 }
 
 test "Settings publishes the next New chat without changing an open draft" {

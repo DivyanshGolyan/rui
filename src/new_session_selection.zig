@@ -50,26 +50,25 @@ pub const Snapshot = struct {
         };
     }
 
-    pub fn beforeHost(self: *const Snapshot, placement: ?Placement, readiness: *const provider_selection.Readinesses) !BeforeHost {
+    pub fn beforeHost(self: *const Snapshot, placement: ?Placement, facts: provider_selection.Facts) !BeforeHost {
         if (placement) |store| {
-            if (store.kind == .mysql and store.identity.len == 0 and self.mayChooseMysqlChat(readiness)) return .discover;
+            if (store.kind == .mysql and store.identity.len == 0 and self.mayChooseMysqlChat(facts)) return .discover;
         }
-        const choice = try self.choose(if (placement) |store| store.identity else null, .resolved, readiness, null);
+        const choice = try self.choose(if (placement) |store| store.identity else null, .resolved, facts);
         return if (choice.binding()) |binding| .{ .selected = binding } else .sign_in;
     }
 
-    fn mayChooseMysqlChat(self: *const Snapshot, readiness: *const provider_selection.Readinesses) bool {
+    fn mayChooseMysqlChat(self: *const Snapshot, facts: provider_selection.Facts) bool {
         const chat = self.defaults.last_chat orelse return false;
-        return self.intent.provider == null and @import("store_id.zig").valid(chat.store.slice()) and readiness.get(chat.connection).usable();
+        return self.intent.provider == null and @import("store_id.zig").valid(chat.store.slice()) and (facts.lookup(chat.connection) orelse return false).usable();
     }
 
-    pub fn choose(self: *const Snapshot, store_identity: ?[]const u8, fallback: Fallback, readiness: *const provider_selection.Readinesses, served: ?*const protocol.Connections) !Choice {
+    pub fn choose(self: *const Snapshot, store_identity: ?[]const u8, fallback: Fallback, facts: provider_selection.Facts) !Choice {
         if (store_identity) |store| if (self.rememberedBinding(store)) |remembered| return .{ .remembered = remembered };
         const selection = try provider_selection.resolve(.{
             .provider = self.intent.provider,
             .model = self.intent.model,
-            .local = readiness,
-            .served = served,
+            .facts = facts,
             .unprompted = fallback == .unprompted,
             .saved = .{
                 .provider = self.defaults.provider.slice(),
@@ -77,7 +76,7 @@ pub const Snapshot = struct {
                 .reasoning_effort = self.defaults.reasoning_effort,
             },
         });
-        if (selection == .chooser or (fallback == .resolved and !selection.selected.readiness.usable())) return .{ .resolved = null };
+        if (selection == .chooser or (fallback == .resolved and !selection.selected.local.usable())) return .{ .resolved = null };
         return .{ .resolved = try Binding.from(selection.selected) };
     }
 
@@ -88,20 +87,20 @@ pub const Snapshot = struct {
         };
     }
 
-    pub fn headless(self: *const Snapshot, readiness: *const provider_selection.Readinesses, served: ?*const protocol.Connections) !Binding {
-        const choice = try self.choose(null, .unprompted, readiness, served);
+    pub fn headless(self: *const Snapshot, facts: provider_selection.Facts) !Binding {
+        const choice = try self.choose(null, .unprompted, facts);
         const binding = choice.binding() orelse return error.ConnectionRequired;
         if (binding.model.len == 0) return error.ConnectionModelRequired;
         return binding;
     }
 };
 
-pub fn afterDefaultsSaved(intent: Intent, defaults: preferences.Values, fallback: ?[]const u8, served: ?*const protocol.Connections) ?Binding {
+pub fn afterDefaultsSaved(intent: Intent, defaults: preferences.Values, fallback: ?[]const u8, facts: provider_selection.Facts) ?Binding {
     const selection = provider_selection.resolve(.{
         .provider = intent.provider,
         .model = intent.model,
         .fallback = fallback,
-        .served = served,
+        .facts = facts,
         .saved = .{
             .provider = defaults.provider.slice(),
             .model = defaults.model.slice(),
@@ -109,7 +108,7 @@ pub fn afterDefaultsSaved(intent: Intent, defaults: preferences.Values, fallback
         },
     }) catch return null;
     if (selection == .chooser) return null;
-    if (served) |host| if (host.route(selection.selected.provider.slice()) == .unserved) return null;
+    if (facts.served) |host| if (host.route(selection.selected.provider.slice()) == .unserved) return null;
     return Binding.from(selection.selected) catch return null;
 }
 
@@ -165,7 +164,7 @@ test "a new Session takes the chat remembered for its Store unless another conne
         .{ .intent = .{ .provider = "beta", .model = "pinned" }, .identity = "store-a", .fallback = .unprompted, .provider = "beta", .model = "pinned", .remembered = false },
     }) |row| {
         const snapshot: Snapshot = .{ .intent = row.intent, .defaults = remembering };
-        const choice = try snapshot.choose(row.identity, row.fallback, &readiness, null);
+        const choice = try snapshot.choose(row.identity, row.fallback, .init(readiness, null));
         try std.testing.expectEqual(row.remembered, choice == .remembered);
         const binding = choice.binding();
         if (row.provider) |provider| {
@@ -184,10 +183,10 @@ test "a Host must serve a named or resolved connection, but a remembered chat ca
     const served = protocol.connectionsOfRoutes(.{ .openai = .key_file, .codex = .unserved, .chatgpt = .unserved });
     for ([_]?[]const u8{ null, "openai" }) |name| {
         snapshot.intent.provider = name;
-        const remembered = try snapshot.choose("store-a", .resolved, &readiness, &.{});
+        const remembered = try snapshot.choose("store-a", .resolved, .init(readiness, &.{}));
         try std.testing.expectEqual(name == null, snapshot.serves(remembered, &.{}));
         try std.testing.expect(snapshot.serves(remembered, &served));
-        const fresh = try snapshot.choose(null, .resolved, &readiness, &.{});
+        const fresh = try snapshot.choose(null, .resolved, .init(readiness, &.{}));
         try std.testing.expect(!snapshot.serves(fresh, &.{}));
         try std.testing.expect(snapshot.serves(fresh, &served));
     }
@@ -262,20 +261,20 @@ test "CM-58 new Session binding takes a usable served name, and an unprompted ca
         var readiness: provider_selection.Readinesses = .initFill(.missing);
         readiness.set(alpha, state);
         const bare: Snapshot = .{ .intent = .{}, .defaults = .{} };
-        const attached = try bare.choose(null, .unprompted, &readiness, null);
+        const attached = try bare.choose(null, .unprompted, .init(readiness, null));
         try std.testing.expectEqualStrings(if (state.usable()) "alpha" else product_defaults.provider, attached.binding().?.provider.slice());
         if (state.usable()) {
-            try std.testing.expectError(error.ConnectionModelRequired, bare.headless(&readiness, null));
-        } else try std.testing.expectEqualStrings(product_defaults.provider, (try bare.headless(&readiness, null)).provider.slice());
+            try std.testing.expectError(error.ConnectionModelRequired, bare.headless(.init(readiness, null)));
+        } else try std.testing.expectEqualStrings(product_defaults.provider, (try bare.headless(.init(readiness, null))).provider.slice());
 
         const explicit: Snapshot = .{ .intent = .{ .provider = "alpha" }, .defaults = .{} };
-        const bound = (try explicit.choose(null, .resolved, &readiness, null)).binding();
+        const bound = (try explicit.choose(null, .resolved, .init(readiness, null))).binding();
         if (state.usable()) try std.testing.expectEqualStrings("alpha", bound.?.provider.slice()) else try std.testing.expectEqual(@as(?Binding, null), bound);
 
         var saved: Snapshot = .{ .intent = .{}, .defaults = .{} };
         try saved.defaults.provider.set("alpha");
         try saved.defaults.model.set("saved-model");
-        const saved_bound = (try saved.choose(null, .resolved, &readiness, null)).binding();
+        const saved_bound = (try saved.choose(null, .resolved, .init(readiness, null))).binding();
         if (state.usable()) {
             try std.testing.expectEqualStrings("alpha", saved_bound.?.provider.slice());
             try std.testing.expectEqualStrings("saved-model", saved_bound.?.model.slice());
@@ -284,24 +283,24 @@ test "CM-58 new Session binding takes a usable served name, and an unprompted ca
 
     var both: provider_selection.Readinesses = .initFill(.configured);
     var none_saved: Snapshot = .{ .intent = .{}, .defaults = .{} };
-    try std.testing.expectEqual(@as(?Binding, null), (try none_saved.choose(null, .resolved, &both, null)).binding());
+    try std.testing.expectEqual(@as(?Binding, null), (try none_saved.choose(null, .resolved, .init(both, null))).binding());
     try none_saved.defaults.provider.set("openai");
-    try std.testing.expectEqualStrings("openai", (try none_saved.choose(null, .resolved, &both, null)).binding().?.provider.slice());
+    try std.testing.expectEqualStrings("openai", (try none_saved.choose(null, .resolved, .init(both, null))).binding().?.provider.slice());
     both.set(provider_route.nameOf(.openai), .missing);
-    try std.testing.expectEqual(@as(?Binding, null), (try none_saved.choose(null, .resolved, &both, null)).binding());
+    try std.testing.expectEqual(@as(?Binding, null), (try none_saved.choose(null, .resolved, .init(both, null))).binding());
 
     var usable: provider_selection.Readinesses = .initFill(.configured);
     usable.set(alpha, .configured);
     var snapshot: Snapshot = .{ .intent = .{}, .defaults = .{} };
-    try std.testing.expectError(error.ConnectionRequired, snapshot.headless(&usable, null));
+    try std.testing.expectError(error.ConnectionRequired, snapshot.headless(.init(usable, null)));
     try snapshot.defaults.provider.set("gone");
-    try std.testing.expectError(error.UnsupportedSelectionProvider, snapshot.headless(&usable, null));
+    try std.testing.expectError(error.UnsupportedSelectionProvider, snapshot.headless(.init(usable, null)));
     snapshot.intent = .{ .provider = "alpha", .model = "pin" };
-    try std.testing.expectEqualStrings("alpha", (try snapshot.headless(&usable, null)).provider.slice());
+    try std.testing.expectEqualStrings("alpha", (try snapshot.headless(.init(usable, null))).provider.slice());
     var retained_source: Snapshot = .{ .intent = .{}, .defaults = .{} };
     try retained_source.defaults.provider.set("alpha");
     try retained_source.defaults.model.set("before-choice-model");
-    const retained = try retained_source.headless(&usable, null);
+    const retained = try retained_source.headless(.init(usable, null));
     try retained_source.defaults.model.set("after");
     try std.testing.expectEqualStrings("before-choice-model", retained.model.slice());
 }
@@ -309,7 +308,7 @@ test "CM-58 new Session binding takes a usable served name, and an unprompted ca
 test "CM-60 headless key connections require an explicit or matching saved model" {
     var saved: Snapshot = .{ .intent = .{}, .defaults = .{} };
     try saved.defaults.provider.set("openai");
-    try std.testing.expectError(error.ConnectionModelRequired, saved.headless(&.initFill(.configured), null));
+    try std.testing.expectError(error.ConnectionModelRequired, saved.headless(.init(.initFill(.configured), null)));
 
     const known = connection.Name.parse("alpha").?;
     var usable: provider_selection.Readinesses = .initFill(.missing);
@@ -330,9 +329,9 @@ test "CM-60 headless key connections require an explicit or matching saved model
             .explicit, .absent => {},
         }
         switch (model_case) {
-            .explicit => try std.testing.expectEqualStrings("explicit-model", (try snapshot.headless(&usable, null)).model.slice()),
-            .saved_matching => try std.testing.expectEqualStrings("saved-model", (try snapshot.headless(&usable, null)).model.slice()),
-            .saved_other, .absent => try std.testing.expectError(error.ConnectionModelRequired, snapshot.headless(&usable, null)),
+            .explicit => try std.testing.expectEqualStrings("explicit-model", (try snapshot.headless(.init(usable, null))).model.slice()),
+            .saved_matching => try std.testing.expectEqualStrings("saved-model", (try snapshot.headless(.init(usable, null))).model.slice()),
+            .saved_other, .absent => try std.testing.expectError(error.ConnectionModelRequired, snapshot.headless(.init(usable, null))),
         }
     };
 }
@@ -352,7 +351,7 @@ test "the served route determines whether an unpinned connection offers the sign
         var served: protocol.Connections = .{};
         served.items[0] = .{ .name = case.name, .label = .{}, .route = case.route };
         served.len = 1;
-        const choice = try snapshot.choose(null, .resolved, &readiness, &served);
+        const choice = try snapshot.choose(null, .resolved, .init(readiness, &served));
         try std.testing.expectEqualStrings(case.expected, choice.binding().?.model.slice());
     }
 }
@@ -377,7 +376,7 @@ test "saved defaults leave a new chat on the intent's names, then the saved ones
     };
     for (cases, 0..) |case, row| {
         errdefer std.debug.print("row {d}\n", .{row});
-        const binding = afterDefaultsSaved(case.intent, case.defaults, case.fallback, case.served);
+        const binding = afterDefaultsSaved(case.intent, case.defaults, case.fallback, .init(.initFill(.missing), case.served));
         if (case.provider) |name| {
             const got = binding orelse return error.TestExpectedBinding;
             try std.testing.expectEqualStrings(name, got.provider.slice());

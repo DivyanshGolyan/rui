@@ -1356,6 +1356,12 @@ pub const Default = struct {
         return .{ .provider = chat.accepted.choice.connection, .model = chat.accepted.choice.model };
     }
 
+    pub fn followsDefault(self: *const Default, saved: *const @import("preference_document.zig").Values, previous: ?Default) bool {
+        if (saved.last_chat) |chat| if (self.provider.eql(chat.connection) and self.model.eql(chat.model.slice())) return false;
+        const prior = previous orelse return false;
+        return self.eql(&prior);
+    }
+
     pub fn needsModel(self: Default) bool {
         return self.model.len == 0;
     }

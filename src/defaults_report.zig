@@ -97,8 +97,7 @@ pub const NextSession = union(enum) {
 
 pub fn nextSession(facts: *const Facts) NextSession {
     const selection = provider_selection.resolve(.{
-        .local = facts.readiness,
-        .served = if (facts.host == .ready) &facts.host.ready.connections else null,
+        .facts = .init(facts.readiness.*, if (facts.host == .ready) &facts.host.ready.connections else null),
         .saved = .{
             .provider = facts.values.provider.slice(),
             .model = facts.values.model.slice(),
@@ -153,7 +152,7 @@ pub fn writeJson(writer: *std.Io.Writer, facts: *const Facts) !void {
                 try writer.writeAll(",\"reasoning_effort\":");
                 try std.json.Stringify.value(if (selected.effort) |effort| @tagName(effort) else null, .{}, writer);
             } else try writer.print("{{\"status\":\"choose_model\",\"connection\":\"{s}\"", .{selected.provider.slice()});
-            try writer.print(",\"local_credential\":\"{s}\"}}", .{@tagName(selected.readiness)});
+            try writer.print(",\"local_credential\":\"{s}\"}}", .{@tagName(selected.local.readiness)});
         },
         .unsupported_provider => try writer.writeAll("{\"status\":\"unsupported_provider\"}"),
         .unsupported_model => try writer.writeAll("{\"status\":\"unsupported_model\"}"),
@@ -200,7 +199,7 @@ pub fn writeText(writer: *std.Io.Writer, facts: *const Facts) !void {
     const names = &facts.names;
     try writer.writeAll(if (!facts.changed) "Defaults (read only):\n" else if (facts.reader == .conversation) "Saved defaults for future Sessions. Active Session unchanged.\n" else "Saved defaults for future Sessions.\n");
     const selection = nextSession(facts);
-    if (facts.reader == .conversation and facts.changed and facts.store_available and selection == .selected and selection.selected.model != null and selection.selected.readiness.usable()) return;
+    if (facts.reader == .conversation and facts.changed and facts.store_available and selection == .selected and selection.selected.model != null and selection.selected.local.usable()) return;
     try writer.writeAll("Store: ");
     try safeText(writer, facts.store orelse "unavailable");
     try writer.writeAll(if (facts.saved_store) " (saved)\n" else " (HOME fallback)\n");
@@ -219,7 +218,7 @@ pub fn writeText(writer: *std.Io.Writer, facts: *const Facts) !void {
         .selected => |selected| {
             const login = loginOf(names, selected.provider.slice());
             try writer.print("Next Session: {s} / {s} (", .{ shownOf(names, selected.provider.slice()), selected.model orelse "choose a model" });
-            switch (selected.readiness) {
+            if (selected.local.access == .none) try writer.writeAll("no credential required; remote acceptance not checked") else switch (selected.local.readiness) {
                 .configured => try writer.writeAll("local credential configured; remote acceptance not checked"),
                 .deferred_command => try writer.writeAll("credential command will be checked at Host startup; key not yet checked"),
                 .renewal_due => try writer.writeAll("local credential usable; renewal due at dispatch; remote acceptance not checked"),

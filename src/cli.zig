@@ -2734,37 +2734,40 @@ fn prepareOverview(init: std.process.Init, options: NewSessionOptions, entry: *O
     try preflightNewSession(init.io, destination.path, destination.saved);
     const readiness = overviewProviderReady(init, destination.path);
     const paths = platform.resolveClientPaths(init.io, destination.path) catch null;
-    const initial = try snapshot.beforeHost(if (paths) |*selected| .{
-        .kind = selected.kind,
-        .identity = selected.store_identity.slice(),
-    } else null, &readiness);
     entry.login_at = null;
     entry.launch = null;
     entry.binding = null;
     try entry.store.set(destination.path);
-    switch (initial) {
-        .sign_in => {
-            _ = try host_start.inspectConnection(init, destination.path);
-            return;
-        },
-        .discover => {},
-        .selected => |binding| entry.binding = binding,
+    const observed: protocol_reply.HostStatus = if (paths != null and ops.apply_settings == null) ops.host.observe(ops.host.context, init.io, &paths.?, null) else .unavailable;
+    if (observed == .ready) {
+        entry.launch = .failed(.setup, error.HostLaunchFailed);
+        host_start.launchReady(&entry.launch.?, observed.ready, &paths.?, true);
+    } else {
+        const initial = try snapshot.beforeHost(if (paths) |*selected| .{
+            .kind = selected.kind,
+            .identity = selected.store_identity.slice(),
+        } else null, .init(readiness, null));
+        switch (initial) {
+            .sign_in => {
+                _ = try host_start.inspectConnection(init, destination.path);
+                return;
+            },
+            .discover => {},
+            .selected => |binding| entry.binding = binding,
+        }
+        entry.launch = .failed(.setup, error.HostLaunchFailed);
+        startSelectedOverviewHost(init, home, destination.path, ops, &entry.launch.?);
     }
-    entry.launch = .failed(.setup, error.HostLaunchFailed);
-    startSelectedOverviewHost(init, home, destination.path, ops, &entry.launch.?);
     if (entry.launch.?.outcome == .ready) {
         const ready = &entry.launch.?.outcome.ready;
-        const choice = try snapshot.choose(ready.facts.store.slice(), .resolved, &readiness, &ready.facts.capabilities.connections);
-        if (choice.binding() == null) {
-            entry.binding = null;
-            return;
-        }
+        const choice = try snapshot.choose(ready.facts.store.slice(), .resolved, .init(readiness, &ready.facts.capabilities.connections));
+        entry.binding = choice.binding();
+        if (entry.binding == null) return;
         const served = &ready.facts.capabilities.connections;
         if (!snapshot.serves(choice, served)) {
             const selector = ready.selector;
             return launchFailure(&entry.launch.?, .provider_unserved, error.HostModelUnavailable, selector.slice());
         }
-        entry.binding = choice.binding();
         var canonical: [protocol.max_store_bytes]u8 = undefined;
         const selection = platform.resolveClientSelection(destination.path);
         try entry.store.set(if (selection == .mysql) destination.path else try platform.canonicalStoreDestination(init.io, destination.path, &canonical));
@@ -2784,7 +2787,7 @@ fn activateOverviewUsing(init: std.process.Init, intent: new_session_selection.I
 
 fn storeReadiness(init: std.process.Init, store: []const u8, local: provider_selection.Readinesses) defaults_report.Overlay {
     const info = host_start.inspectConnection(init, store) catch return overlayConnections(init, store, defaults_report.overlayStore(local, null));
-    return overlayConnections(init, store, defaults_report.overlayStore(local, .{ .readiness = info.readiness, .key_source = copiedKeySource(init, info.servedKey()) }));
+    return overlayConnections(init, store, defaults_report.overlayStore(local, .{ .readiness = info.readiness, .key_source = copiedKeySource(init, info.key_source) }));
 }
 
 fn overlayConnections(init: std.process.Init, store: []const u8, overlay: defaults_report.Overlay) defaults_report.Overlay {
@@ -2804,7 +2807,11 @@ fn copiedKeySource(init: std.process.Init, source: @FieldType(host_start.Connect
 }
 
 fn overviewProviderReady(init: std.process.Init, store: []const u8) provider_selection.Readinesses {
-    return storeReadiness(init, store, localReadiness(init)).readiness;
+    var arena: std.heap.ArenaAllocator = .init(init.gpa);
+    defer arena.deinit();
+    var read = init;
+    read.arena = &arena;
+    return storeReadiness(read, store, localReadiness(read)).readiness;
 }
 
 fn startSelectedOverviewHost(init: std.process.Init, home: []const u8, store: []const u8, ops: OverviewLaunch, result: *HostLaunchResult) void {
@@ -3307,7 +3314,7 @@ fn configure(init: std.process.Init, requester: client.Requests, parsed: *const 
         if (creation.binding) {
             const readiness = overviewProviderReady(init, input.store);
             const status: protocol_reply.HostStatus = if (intent.model == null or intent.provider == null) client.hostStatus(io, .{ .selected = input.store }, null) else .unavailable;
-            binding = try snapshot.headless(&readiness, if (status == .ready) &status.ready.capabilities.connections else null);
+            binding = try snapshot.headless(.init(readiness, if (status == .ready) &status.ready.capabilities.connections else null));
             input.bind(binding.provider.slice(), binding.model.slice());
         }
         input.applySavedCreation(creation.savedEffort(snapshot.defaults.reasoning_effort), snapshot.defaults.permission_mode);
@@ -3617,7 +3624,7 @@ fn existingOverviewBinding(init: std.process.Init, destination: []const u8, sele
         .defaults = if (selectors.needsPreferences()) preferences.load(init.environ_map.get("HOME") orelse return null) catch return null else .{},
     };
     const readiness = overviewProviderReady(init, destination);
-    const choice = snapshot.choose(facts.store.slice(), .unprompted, &readiness, &facts.capabilities.connections) catch return null;
+    const choice = snapshot.choose(facts.store.slice(), .unprompted, .init(readiness, &facts.capabilities.connections)) catch return null;
     return choice.binding();
 }
 
@@ -6012,6 +6019,7 @@ const LaunchFixture = struct {
     clock: i96 = 0,
     startup_fd: c_int = -1,
     openai: bool = true,
+    codex_route: protocol.Route = .chatgpt_device,
     chatgpt: bool = false,
     store_identity: ?[]const u8 = null,
     assignments: usize = 0,
@@ -6058,7 +6066,7 @@ const LaunchFixture = struct {
         if (!ready) return if (self.scenario == .competitor_died and self.launches != 0 and self.reads == 1) .owned_unavailable else .unavailable;
         var store = paths.store_identity;
         if (self.store_identity) |value| store.set(value) catch unreachable;
-        return .{ .ready = .{ .store = store, .instance = @splat(1), .active_capacity = 4, .started_at = 1, .custody_occupied = 0, .paused = false, .capabilities = .{ .bash = true, .connections = protocol.connectionsOfRoutes(.{ .codex = .chatgpt_device, .openai = if (self.openai and (self.launches != 0 or self.scenario == .already_ready)) .key_file else .unserved, .chatgpt = if (self.chatgpt) .chatgpt_plan else .unserved }) } } };
+        return .{ .ready = .{ .store = store, .instance = @splat(1), .active_capacity = 4, .started_at = 1, .custody_occupied = 0, .paused = false, .capabilities = .{ .bash = true, .connections = protocol.connectionsOfRoutes(.{ .codex = self.codex_route, .openai = if (self.openai and (self.launches != 0 or self.scenario == .already_ready)) .key_file else .unserved, .chatgpt = if (self.chatgpt) .chatgpt_plan else .unserved }) } } };
     }
     fn verify(raw: ?*anyopaque, _: std.Io, _: *const platform.Paths, pid: c_int, started: u64, _: []const u8, _: ?i128, _: *protocol_reply.HostInfoFacts) bool {
         return cast(raw).exact_identity and cast(raw).scenario != .competitor and pid == 42 and started == 12;
@@ -7172,6 +7180,41 @@ test "Host launch chosen usable bindings attach before startup document admissio
             try std.testing.expectEqualStrings("explicit-model", pinned.model.slice());
         }
     };
+}
+
+test "New chat facts launch an unauthenticated endpoint without a local credential" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var home_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const home = home_buffer[0..try tmp.dir.realPath(std.testing.io, &home_buffer)];
+    var environment: std.process.Environ.Map = .init(std.testing.allocator);
+    defer environment.deinit();
+    try environment.put("HOME", home);
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const init: std.process.Init = .{ .minimal = .{ .args = .{ .vector = &.{} }, .environ = .empty }, .arena = &arena, .gpa = std.testing.allocator, .io = std.testing.io, .environ_map = &environment, .preopens = .empty };
+    const store = try std.fs.path.join(arena.allocator(), &.{ home, "store" });
+    var directory = try tmp.dir.createDirPathOpen(init.io, "store", .{ .permissions = .fromMode(0o700) });
+    defer directory.close(init.io);
+    const entry = try init.gpa.create(OverviewEntry);
+    defer init.gpa.destroy(entry);
+    for ([_]LaunchFixture.Scenario{ .already_ready, .success }) |scenario| {
+        if (scenario == .success) {
+            const file = try directory.createFile(init.io, "host.json", .{ .permissions = .fromMode(0o600) });
+            defer file.close(init.io);
+            try file.writeStreamingAll(init.io,
+                \\{"providers":{"codex":{"endpoint":"http://127.0.0.1:1/responses","unauthenticated":true}}}
+            );
+        }
+        for ([_]?[]const u8{ null, "custom-model" }) |model| {
+            var fixture: LaunchFixture = .{ .scenario = scenario, .codex_route = .endpoint, .openai = false };
+            try prepareOverview(init, .{ .store = store, .model = model }, entry, .{ .host = fixture.ops() });
+            try std.testing.expect(entry.launch != null and entry.launch.?.outcome == .ready);
+            try std.testing.expectEqualStrings("codex", entry.binding.?.provider.slice());
+            try std.testing.expectEqualStrings(model orelse "", entry.binding.?.model.slice());
+            try std.testing.expectEqual(provider_selection.Readiness.missing, overviewProviderReady(init, store).get(provider_route.nameOf(.codex)));
+        }
+    }
 }
 
 test "Host launch scoped private keys start the Host before choosing a model" {
