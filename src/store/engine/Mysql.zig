@@ -60,18 +60,12 @@ pub const State = struct {
     long_query: bool = false,
     begin: Begin = .none,
     joined: Joined = .none,
-    prefix_results: u8 = 0,
-    committing: bool = false,
-    commit_stood: bool = false,
-    commit_result: u8 = 0,
-    inline_commit: enum { none, buffered, sent } = .none,
-    commit_out: bool = false,
+    commit: Commit = .none,
     sink: content.SinkState = .{},
     doublewrite: Bounded(32) = .{},
     store_id: [32]u8 = undefined,
     testing_database: if (is_test) [40]u8 else void = if (is_test) @splat(0) else {},
     testing_oracle: if (is_test) ?Store.TestingOracle else void = if (is_test) null else {},
-    fence_result: u8 = 0,
     login: ?Login = null,
     target: ?wire.Connection.Login = null,
     recovery: ?Recovery = null,
@@ -109,7 +103,44 @@ pub const State = struct {
     }
 };
 
-const Begin = enum { none, pending, buffered, sent };
+const Begin = enum { none, pending, buffered, awaiting_reply, sent };
+
+const Commit = enum {
+    none,
+    kept_out,
+    separate,
+    inline_buffered,
+    inline_sent,
+    stood,
+
+    fn phase(c: Commit) mysql_commit.Commit {
+        return switch (c) {
+            .none, .kept_out => .open,
+            .separate, .inline_buffered, .inline_sent => .sent,
+            .stood => .stood,
+        };
+    }
+
+    fn withWrites(c: Commit) bool {
+        return c == .inline_buffered or c == .inline_sent;
+    }
+
+    const Event = enum { keep_out, queue, append, batch_sent, server_error, pass_failed, acknowledged, pass_ended, reset };
+
+    fn after(c: Commit, event: Event) Commit {
+        return switch (event) {
+            .keep_out => .kept_out,
+            .queue => .separate,
+            .append => .inline_buffered,
+            .batch_sent => if (c == .inline_buffered) .inline_sent else c,
+            .server_error => if (c.withWrites()) .none else c,
+            .pass_failed => if (c == .separate) .none else c,
+            .acknowledged => .stood,
+            .pass_ended => if (c.withWrites()) c else .none,
+            .reset => .none,
+        };
+    }
+};
 
 const Joined = enum {
     none,
@@ -361,7 +392,7 @@ pub fn check(self: *Mysql) Failure!void {
 
 fn lost(self: *Mysql) Failure {
     const s = self.state;
-    const phase: mysql_commit.Commit = if (s.commit_stood) .stood else if (s.committing) .sent else .open;
+    const phase = s.commit.phase();
     const err: Failure = switch (mysql_commit.lost(phase)) {
         .connection_lost => error.StoreConnectionLost,
         .commit_outcome_unknown => error.CommitOutcomeUnknown,
@@ -419,10 +450,7 @@ fn serverError(self: *Mysql, err: wire.mysql.ServerError) Failure {
     self.state.last_error.keep(err);
     self.state.generation = prepared.newGeneration();
     const code = err.code;
-    if (self.state.inline_commit != .none) {
-        self.state.inline_commit = .none;
-        self.state.committing = false;
-    }
+    self.state.commit = self.state.commit.after(.server_error);
     if (code == 1213 or code == 1305) self.state.endTransaction();
     return switch (code) {
         1114, 1021 => error.CanonicalStorageFull,
@@ -655,7 +683,6 @@ fn appendControls(self: *Mysql) Failure!void {
     const s = self.state;
     if (s.begin == .pending) {
         s.connection.batch().writeAll(begin_sql) catch return error.BindFailed;
-        s.prefix_results += 1;
         s.begin = .buffered;
     }
 }
@@ -735,24 +762,21 @@ pub fn receivePass(self: *Mysql) Failure!void {
 }
 
 fn passFailed(self: *Mysql, err: Failure) Failure {
-    if (self.state.inline_commit != .none or err == error.CommitOutcomeUnknown) return err;
-    self.state.committing = false;
-    self.state.commit_result = 0;
+    if (err != error.CommitOutcomeUnknown) self.state.commit = self.state.commit.after(.pass_failed);
     return err;
 }
 
 fn sendMessage(self: *Mysql) Failure!void {
     try self.check();
-    self.state.commit_stood = false;
-    if (is_test and (self.state.testing_drop == .next_pass or ((self.state.commit_result != 0 or self.state.inline_commit != .none) and
-        self.state.testing_drop == .before_commit)))
+    if (is_test and (self.state.testing_drop == .next_pass or
+        (self.state.commit.phase() == .sent and self.state.testing_drop == .before_commit)))
     {
         self.state.testing_drop = .none;
         self.state.connection.disconnect();
     }
     if (!self.state.long_query and self.state.connection.batchLen() != 0) {
         self.state.countGroupBytes(self.state.connection.batchLen());
-        if (metrics.enabled and self.state.commit_result != 0) self.state.ticket_probe.mark(self.state.io, .commit_sent_ns);
+        if (metrics.enabled and self.state.commit == .separate) self.state.ticket_probe.mark(self.state.io, .commit_sent_ns);
         try self.sendBatch();
     }
 }
@@ -771,39 +795,31 @@ fn sendBatch(self: *Mysql) Failure!void {
 
 fn batchSent(self: *Mysql) void {
     self.state.prepares_building.sent(&self.state.prepares_reading, self.state.lane, self.state.generation);
-    if (self.state.inline_commit == .buffered) self.state.inline_commit = .sent;
-    if (is_test and self.state.inline_commit == .sent and self.state.testing_drop == .after_commit) {
+    self.state.commit = self.state.commit.after(.batch_sent);
+    if (is_test and self.state.commit == .inline_sent and self.state.testing_drop == .after_commit) {
         self.state.testing_drop = .none;
         while (!self.state.connection.isReady()) _ = self.state.connection.next() catch break;
         self.state.connection.disconnect();
     }
-    if (self.state.begin == .buffered) self.state.begin = .sent;
+    if (self.state.begin == .buffered) self.state.begin = .awaiting_reply;
     self.state.joined = self.state.joined.after(.batch_sent);
 }
 
 fn readPrefix(self: *Mysql) Failure!void {
-    while (self.state.prefix_results != 0) {
-        const fence = self.state.fence_result == 1;
-        const commit = self.state.commit_result == 1;
-        if (is_test and commit and self.state.testing_drop == .after_commit) {
-            self.state.testing_drop = .none;
-            _ = self.state.connection.next() catch {};
-            self.state.connection.disconnect();
-        }
-        if (metrics.enabled and commit) self.state.ticket_probe.mark(self.state.io, .commit_reply_ns);
-        if (fence) try self.stepFence() else _ = try self.stepWrite();
-        if (metrics.enabled and commit) self.state.ticket_probe.mark(self.state.io, .commit_ack_ns);
-        self.state.prefix_results -= 1;
-        self.state.fence_result -|= 1;
-        self.state.commit_result -|= 1;
-        if (commit) self.committed();
+    if (self.state.begin == .awaiting_reply) {
+        self.state.begin = .sent;
+        _ = try self.stepWrite();
     }
+    if (self.state.commit == .separate) try self.stepCommit();
     self.state.statement_done = false;
     self.state.entries_ended = 0;
     self.state.prepare_due = self.state.prepares_reading.leads(0);
 }
 
-fn forgetEntries(s: *State) void {
+fn forgetPass(s: *State, event: Commit.Event) void {
+    if (s.begin == .awaiting_reply) s.begin = .sent;
+    s.commit = s.commit.after(event);
+    s.long_query = false;
     s.entries_bound = 0;
     s.entries_ended = 0;
     s.tail_entry = 0;
@@ -840,9 +856,8 @@ fn awakeNs(io: std.Io) u64 {
 }
 fn committed(self: *Mysql) void {
     const s = self.state;
-    s.committing = false;
     if (track_groups) s.group.committed(if (is_test) &s.testing_metrics else s.counters, if (metrics.enabled) awakeNs(s.io) else 0);
-    s.commit_stood = true;
+    s.commit = s.commit.after(.acknowledged);
     s.endTransaction();
     s.commit_seq += 1;
     s.commits_inline = false;
@@ -853,16 +868,7 @@ fn committed(self: *Mysql) void {
 }
 
 pub fn finishPass(self: *Mysql) Failure!void {
-    defer {
-        forgetEntries(self.state);
-        self.state.commit_out = false;
-        self.state.long_query = false;
-        self.state.prefix_results = 0;
-        self.state.fence_result = 0;
-        self.state.commit_result = 0;
-        self.state.committing = false;
-        self.state.commit_stood = false;
-    }
+    defer forgetPass(self.state, .pass_ended);
     const prior = self.state.pass_failure;
     self.state.pass_failure = null;
     self.drain() catch |err| {
@@ -879,14 +885,7 @@ pub fn discardBatch(self: *Mysql) Failure!void {
     self.state.joined = self.state.joined.after(.batch_discarded);
     if (self.state.begin == .buffered) self.state.begin = .pending;
     self.state.connection.discardBatch();
-    forgetEntries(self.state);
-    self.state.commit_out = false;
-    self.state.long_query = false;
-    self.state.prefix_results = 0;
-    self.state.fence_result = 0;
-    self.state.commit_result = 0;
-    self.state.committing = false;
-    self.state.commit_stood = false;
+    forgetPass(self.state, .pass_ended);
 }
 pub fn discard(_: *Mysql, _: ?engine.Statement) void {}
 
@@ -1112,15 +1111,12 @@ pub fn queueCommit(self: *Mysql) Failure!void {
         s.ticket_probe.request(s.io, s.counters.query_ns, s.counters.round_trips);
     }
     try self.check();
-    std.debug.assert(self.state.begin != .none and self.state.commit_result == 0);
+    std.debug.assert(self.state.begin != .none and self.state.commit.phase() == .open);
     if (self.state.long_query or self.state.connection.batchLen() != 0) return error.StatementFailed;
     try self.appendControls();
     writeSave(self.state) catch return error.BindFailed;
-    self.state.fence_result = self.state.prefix_results + 1;
-    self.state.prefix_results += 2;
     if (track_groups) self.state.group.sending(.separate);
-    self.state.commit_result = self.state.prefix_results;
-    self.state.committing = true;
+    self.state.commit = self.state.commit.after(.queue);
     if (is_test) self.state.testing_shape.controls += 1;
 }
 
@@ -1138,13 +1134,11 @@ pub fn groupBytes(self: *const Mysql) u64 {
 
 pub fn appendCommit(self: *Mysql) bool {
     const s = self.state;
-    std.debug.assert(s.inline_commit == .none);
-    if (s.failure != null or s.long_query or s.commit_out or s.commit_result != 0) return false;
+    if (s.failure != null or s.long_query or s.commit != .none) return false;
     if (s.begin == .none or s.begin == .pending or fence_bytes + 8 > s.connection.batchRoom()) return false;
     writeSave(s) catch return false;
-    s.committing = true;
     if (track_groups) s.group.sending(.with_writes);
-    s.inline_commit = .buffered;
+    s.commit = s.commit.after(.append);
     s.entries_bound +|= 1;
     return true;
 }
@@ -1167,7 +1161,7 @@ pub fn dropTail(self: *Mysql) void {
 }
 
 pub fn commitSent(self: *const Mysql) bool {
-    return self.state.inline_commit == .sent;
+    return self.state.commit == .inline_sent;
 }
 
 pub fn fenceAfterCommit(self: *Mysql) Failure {
@@ -1176,29 +1170,33 @@ pub fn fenceAfterCommit(self: *Mysql) Failure {
 }
 
 pub fn commitKeptOut(self: *const Mysql) bool {
-    return self.state.commit_out;
+    return self.state.commit == .kept_out;
 }
 
 pub fn keepCommitOut(self: *Mysql) void {
-    self.state.commit_out = true;
+    self.state.commit = self.state.commit.after(.keep_out);
 }
 
 pub fn stepCommit(self: *Mysql) Failure!void {
     const s = self.state;
     try self.stepFence();
+    if (is_test and s.commit == .separate and s.testing_drop == .after_commit) {
+        s.testing_drop = .none;
+        _ = s.connection.next() catch {};
+        s.connection.disconnect();
+    }
+    if (metrics.enabled and s.commit == .separate) s.ticket_probe.mark(s.io, .commit_reply_ns);
     _ = try self.stepWrite();
-    s.inline_commit = .none;
+    if (metrics.enabled and s.commit == .separate) s.ticket_probe.mark(s.io, .commit_ack_ns);
     self.committed();
 }
 
 pub fn settleCommit(self: *Mysql) Failure!void {
     const s = self.state;
-    const state = s.inline_commit;
-    s.inline_commit = .none;
-    if (state == .none) return;
+    if (!s.commit.withWrites()) return;
+    defer s.commit = s.commit.after(.reset);
     if (s.failure) |err| return err;
-    s.committing = false;
-    if (state == .buffered) return;
+    if (s.commit == .inline_buffered) return;
     s.failure = error.CommitOutcomeUnknown;
     return error.CommitOutcomeUnknown;
 }
@@ -1232,19 +1230,11 @@ pub fn noteHomes(self: *Mysql, touched: *const change_ring.Touched) void {
 
 fn forgetLostTransaction(self: *Mysql) void {
     const s = self.state;
-    forgetEntries(s);
+    forgetPass(s, .reset);
     s.endTransaction();
     s.sink.close();
-    s.long_query = false;
-    s.prefix_results = 0;
-    s.fence_result = 0;
     s.pass_failure = null;
     s.statement_done = false;
-    s.committing = false;
-    s.commit_stood = false;
-    s.commit_result = 0;
-    s.inline_commit = .none;
-    s.commit_out = false;
     s.failure = null;
     s.commits_inline = false;
 }
@@ -1419,7 +1409,7 @@ test "lane recovery preserves the commit target through expired send cleanup" {
     try state.connection.prepare(.{ .address = .{ .unix_socket = "unused" }, .user = "u", .password = "", .database = "db" });
     defer state.connection.close();
     state.independent = &gate;
-    state.committing = true;
+    state.commit = .separate;
     state.sending = .{ .deadline = 0 };
     try std.testing.expectError(error.CommitOutcomeUnknown, db.answered());
     try std.testing.expectError(error.CommitOutcomeUnknown, db.finishPass());
