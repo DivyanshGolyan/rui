@@ -1509,21 +1509,6 @@ pub const Request = struct {
     configure_remember: ?configure_outcome.Remember = null,
     configure_default_effort: configure_outcome.EffortEdit = .keep,
 
-    fn reportHold(self: *const Request, state: *State) void {
-        const operation = switch (self.kind) {
-            .stop_action => "tool stop",
-            .unarchive => "restore",
-            else => @tagName(self.kind),
-        };
-        const status = switch (self.status) {
-            .pending => "pending",
-            .not_sent => "not sent",
-            .unknown => "unconfirmed",
-            else => unreachable,
-        };
-        state.say(.attention, "{s} {s} {s} · details on exit", .{ &self.session.?, operation, status });
-    }
-
     fn writeMutation(self: *const Request, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         const ref = &self.session.?;
         const text = self.text.slice();
@@ -2872,6 +2857,21 @@ pub const State = struct {
         held.text.set(text[0..end]) catch unreachable;
     }
 
+    fn reportHold(self: *State, held: *const Request) void {
+        const operation = switch (held.kind) {
+            .stop_action => "tool stop",
+            .unarchive => "restore",
+            else => @tagName(held.kind),
+        };
+        const status = switch (held.status) {
+            .pending => "pending",
+            .not_sent => "not sent",
+            .unknown => "unconfirmed",
+            else => unreachable,
+        };
+        self.say(.attention, "{s} {s} {s} · details on exit", .{ &held.session.?, operation, status });
+    }
+
     fn answerMutation(self: *State, at: usize, outcome: MutationOutcome) void {
         const held = &self.requests[at];
         switch (outcome) {
@@ -2890,7 +2890,7 @@ pub const State = struct {
             },
             .not_sent, .unconfirmed => |handle| {
                 self.answer(at, if (outcome == .not_sent) .not_sent else .unknown, handle);
-                held.reportHold(self);
+                self.reportHold(held);
             },
         }
     }
@@ -4963,7 +4963,7 @@ fn stopKey(state: *State, exact: ?StopTarget, effects: *Effects) void {
 }
 
 fn refuseStop(state: *State, ref: Reference, kind: Kind) void {
-    if (state.openStop(ref)) |held| if (held.status != .pending) return held.reportHold(state);
+    if (state.openStop(ref)) |held| if (held.status != .pending) return state.reportHold(held);
     if (rules.get(kind).word) |word_| return state.say(.quiet, "{s} is already {s}.", .{ &ref, word_ });
     if (kind == .stopping) return state.say(.quiet, "{s}: {s}", .{ &ref, work_line.stopping.words });
     state.say(.quiet, "{s} cannot be stopped now.", .{&ref});
@@ -5255,7 +5255,7 @@ const ArchiveBlock = union(enum) {
             .changed => state.say(.attention, "Chat no longer available for this action.", .{}),
             .upgrade => state.say(.attention, upgrade_recovery, .{}),
             .busy => state.say(.attention, "Busy; try again shortly.", .{}),
-            .held => |held| held.reportHold(state),
+            .held => |held| state.reportHold(held),
         }
     }
 };
@@ -5270,7 +5270,7 @@ fn archiveBlock(state: *const State, ref: Reference, source: ArchiveState, archi
 
 fn pinIntent(state: *State, request: PinRequest, effects: *Effects) void {
     if (!admitHostRequest(state)) return;
-    if (organizationHold(state, request.reference)) |held| return held.reportHold(state);
+    if (organizationHold(state, request.reference)) |held| return state.reportHold(held);
     if (state.request(if (request.pinned) .pin else .unpin, request.reference)) {
         effects.add(.{ .pin = request });
         effects.intent_admission = .admitted;
