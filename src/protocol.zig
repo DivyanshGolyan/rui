@@ -3030,15 +3030,18 @@ pub const ChatChoiceJson = struct {
     pub const member = .{ ",\"choice\":", Hole{ .json = ChatChoiceJson } };
 };
 
+pub const mutation_session = .{ ",\"session\":", session_hole };
+
 pub const configuration_reply = struct {
     const head = "{\"version\":\"" ++ wire_version ++ "\",\"type\":\"" ++ command_spec.spec(.configure).reply_type ++ "\",\"answer\":{\"status\":";
     const execution = "},\"execution\":{\"status\":\"unavailable\",\"reason\":\"direct_reply_does_not_wait_for_model_processing\"}}";
-    const accepted_head = .{ head ++ "\"accepted\",\"replayed\":", Hole.boolean, ",\"session\":", Hole{ .string = max_session_bytes }, ",\"revision\":\"", Hole.decimal };
-    const created = .{ "\",\"created\":", Hole.boolean };
-    const addressed = .{"\",\"created\":false"};
+    const accepted_head = .{ head ++ "\"accepted\",\"replayed\":", Hole.boolean } ++ mutation_session;
+    const created = command_observation_reply.revision;
+    const addressed = command_observation_reply.existing_revision;
+    pub const skills = .{ ",\"skills\":\"", Hole{ .tag = SkillsReloadStatus }, "\"" };
     pub const accepted = accepted_head ++ created ++ .{execution};
     pub const accepted_create = accepted_head ++ created ++ creation_configuration_shape ++ .{execution};
-    pub const accepted_skills = accepted_head ++ addressed ++ .{ ",\"skills\":\"", Hole{ .tag = SkillsReloadStatus }, "\"" ++ execution };
+    pub const accepted_skills = accepted_head ++ addressed ++ skills ++ .{execution};
     pub const accepted_choice = accepted_head ++ addressed ++ ChatChoiceJson.member ++ .{execution};
     pub const rejected = .{ head ++ "\"rejected\",\"replayed\":", Hole.boolean, ",\"session\":", Hole{ .string = max_session_bytes }, ",\"code\":\"", Hole{ .tag = ConfigurationRejection }, "\",\"message\":", Hole{ .optional_string = @import("tool_record.zig").HostToolSet.max_refusal_message_bytes }, ",\"missing\":", Hole{ .optional_json = @import("required_settings.zig").Missing }, execution };
     pub const conflict = .{ head ++ "\"conflict\",\"replayed\":false,\"session\":", Hole{ .string = max_session_bytes }, ",\"code\":\"idempotency_key_conflict\"" ++ execution };
@@ -3048,9 +3051,12 @@ pub const configuration_reply = struct {
 pub const message_reply = struct {
     const head = "{\"version\":\"" ++ wire_version ++ "\",\"type\":\"" ++ command_spec.spec(.message).reply_type ++ "\",\"answer\":{\"status\":";
     const execution = ",\"execution\":{\"status\":\"queued\"}}";
-    pub const accepted = .{ head ++ "\"accepted\",\"replayed\":", Hole.boolean, ",\"session\":", Hole{ .string = max_session_bytes }, ",\"admission\":\"", Hole.decimal, "\"},\"input\":", Hole{ .json = MessageInputJson }, ",\"queue\":{\"status\":\"queued\",\"admission\":\"", Hole.decimal, "\"}" ++ execution };
-    pub const accepted_create = .{ head ++ "\"accepted\",\"replayed\":", Hole.boolean, ",\"session\":", Hole{ .string = max_session_bytes }, ",\"admission\":\"", Hole.decimal, "\"" } ++ creation_configuration_shape ++ .{"},\"input\":"} ++
-        .{ Hole{ .json = MessageInputJson }, ",\"queue\":{\"status\":\"queued\",\"admission\":\"", Hole.decimal, "\"}" ++ execution };
+    pub const admission = .{ ",\"admission\":\"", Hole.decimal, "\"" };
+    pub const queue = .{ ",\"queue\":{\"status\":\"queued\",\"admission\":\"", Hole.decimal, "\"}" };
+    const accepted_head = .{ head ++ "\"accepted\",\"replayed\":", Hole.boolean } ++ mutation_session ++ admission;
+    const accepted_tail = .{ "},\"input\":", Hole{ .json = MessageInputJson } } ++ queue ++ .{execution};
+    pub const accepted = accepted_head ++ accepted_tail;
+    pub const accepted_create = accepted_head ++ creation_configuration_shape ++ accepted_tail;
     const rejection = .{ head ++ "\"rejected\",\"replayed\":", Hole.boolean, ",\"session\":", Hole{ .string = max_session_bytes }, ",\"code\":\"", Hole{ .tag = MessageRejection }, "\",\"message\":", Hole{ .optional_string = @import("tool_record.zig").HostToolSet.max_refusal_message_bytes }, ",\"missing\":", Hole{ .optional_json = @import("required_settings.zig").Missing }, "},\"input\":" };
     pub const rejected = rejection ++ content_reference_shape ++ .{execution};
     pub const rejected_parts = rejection ++ parts_reference_shape ++ .{execution};
@@ -3060,7 +3066,7 @@ pub const message_reply = struct {
 
 pub const session_stop_reply = struct {
     const head = "{\"version\":\"" ++ wire_version ++ "\",\"type\":\"" ++ command_spec.spec(.session_stop).reply_type ++ "\",\"answer\":{\"status\":";
-    pub const accepted = .{ head ++ "\"accepted\",\"replayed\":", Hole.boolean, ",\"session\":", Hole{ .string = max_session_bytes }, ",\"selection\":{\"turn\":", Hole.optional_id, ",\"admission_cutoff\":\"", Hole.decimal, "\"}},\"completion\":{\"status\":\"", Hole{ .tag = SessionStopCompletion }, "\"}}" };
+    pub const accepted = .{ head ++ "\"accepted\",\"replayed\":", Hole.boolean } ++ mutation_session ++ command_observation_reply.selection ++ .{"}"} ++ command_observation_reply.completion ++ .{"}"};
     pub const rejected = .{ head ++ "\"rejected\",\"replayed\":", Hole.boolean, ",\"session\":", Hole{ .string = max_session_bytes }, ",\"code\":\"", Hole{ .tag = SessionStopRejection }, "\"},\"completion\":{\"status\":\"unavailable\"}}" };
     pub const conflict = .{ head ++ "\"conflict\",\"replayed\":false,\"session\":", Hole{ .string = max_session_bytes }, ",\"code\":\"idempotency_key_conflict\"},\"completion\":{\"status\":\"unavailable\"}}" };
     pub const max_bytes = maxShapeBytes(.{ accepted, rejected, conflict });
@@ -3068,7 +3074,7 @@ pub const session_stop_reply = struct {
 
 pub const session_archive_reply = struct {
     const head = "{\"version\":\"" ++ wire_version ++ "\",\"type\":\"" ++ command_spec.spec(.session_archive).reply_type ++ "\",\"answer\":{\"status\":";
-    pub const accepted = .{ head ++ "\"accepted\",\"replayed\":", Hole.boolean, ",\"session\":", Hole{ .string = max_session_bytes }, ",\"archived\":", Hole.boolean, "},\"completion\":{\"status\":\"", Hole{ .tag = SessionStopCompletion }, "\"}}" };
+    pub const accepted = .{ head ++ "\"accepted\",\"replayed\":", Hole.boolean } ++ mutation_session ++ command_observation_reply.archived ++ .{"}"} ++ command_observation_reply.completion ++ .{"}"};
     pub const rejected = .{ head ++ "\"rejected\",\"replayed\":", Hole.boolean, ",\"session\":", Hole{ .string = max_session_bytes }, ",\"code\":\"", Hole{ .tag = SessionArchiveRejection }, "\"},\"completion\":{\"status\":\"unavailable\"}}" };
     pub const conflict = .{ head ++ "\"conflict\",\"replayed\":false,\"session\":", Hole{ .string = max_session_bytes }, ",\"code\":\"idempotency_key_conflict\"},\"completion\":{\"status\":\"unavailable\"}}" };
     pub const max_bytes = maxShapeBytes(.{ accepted, rejected, conflict });
@@ -3076,7 +3082,7 @@ pub const session_archive_reply = struct {
 
 pub const session_pin_reply = struct {
     const head = "{\"version\":\"" ++ wire_version ++ "\",\"type\":\"" ++ command_spec.spec(.session_pin).reply_type ++ "\",\"answer\":{\"status\":";
-    pub const accepted = .{ head ++ "\"accepted\",\"replayed\":", Hole.boolean, ",\"session\":", Hole{ .string = max_session_bytes }, ",\"pinned\":", Hole.boolean, "}}" };
+    pub const accepted = .{ head ++ "\"accepted\",\"replayed\":", Hole.boolean } ++ mutation_session ++ command_observation_reply.session_pin ++ .{"}}"};
     pub const rejected = .{ head ++ "\"rejected\",\"replayed\":", Hole.boolean, ",\"session\":", Hole{ .string = max_session_bytes }, ",\"code\":\"", Hole{ .tag = SessionPinRejection }, "\"}}" };
     pub const conflict = .{ head ++ "\"conflict\",\"replayed\":false,\"session\":", Hole{ .string = max_session_bytes }, ",\"code\":\"idempotency_key_conflict\"}}" };
     pub const max_bytes = maxShapeBytes(.{ accepted, rejected, conflict });
@@ -3084,7 +3090,7 @@ pub const session_pin_reply = struct {
 
 pub const session_retry_reply = struct {
     const head = "{\"version\":\"" ++ wire_version ++ "\",\"type\":\"" ++ command_spec.spec(.session_retry).reply_type ++ "\",\"answer\":{\"status\":";
-    pub const accepted = .{ head ++ "\"accepted\",\"replayed\":", Hole.boolean, ",\"session\":", Hole{ .string = max_session_bytes }, ",\"retry_offer\":\"", Hole.decimal, "\"}}" };
+    pub const accepted = .{ head ++ "\"accepted\",\"replayed\":", Hole.boolean } ++ mutation_session ++ command_observation_reply.session_retry ++ .{"}}"};
     pub const rejected = .{ head ++ "\"rejected\",\"replayed\":", Hole.boolean, ",\"session\":", Hole{ .string = max_session_bytes }, ",\"code\":\"", Hole{ .tag = SessionRetryRejection }, "\"}}" };
     pub const conflict = .{ head ++ "\"conflict\",\"replayed\":false,\"session\":", Hole{ .string = max_session_bytes }, ",\"code\":\"idempotency_key_conflict\"}}" };
     pub const max_bytes = maxShapeBytes(.{ accepted, rejected, conflict });
@@ -3102,7 +3108,7 @@ pub const model_interruption_reply = struct {
 
 pub const permission_decision_reply = struct {
     const head = "{\"version\":\"" ++ wire_version ++ "\",\"type\":\"" ++ command_spec.spec(.permission_decision).reply_type ++ "\",\"answer\":{\"status\":";
-    const target = .{ ",\"session\":", Hole{ .string = max_session_bytes }, ",\"action\":\"", Hole.decimal, "\",\"decision\":\"", Hole{ .tag = PermissionDecision }, "\"" };
+    pub const target = mutation_session ++ .{ ",\"action\":\"", Hole.decimal, "\",\"decision\":\"", Hole{ .tag = PermissionDecision }, "\"" };
     pub const accepted = .{ head ++ "\"accepted\",\"replayed\":", Hole.boolean } ++ target ++ .{"}}"};
     pub const rejected = .{ head ++ "\"rejected\",\"replayed\":", Hole.boolean } ++ target ++ .{ ",\"code\":\"", Hole{ .tag = PermissionDecisionRejection }, "\"}}" };
     pub const conflict = .{head ++ "\"conflict\",\"replayed\":false"} ++ target ++ .{",\"code\":\"idempotency_key_conflict\"}}"};
@@ -3111,7 +3117,7 @@ pub const permission_decision_reply = struct {
 
 pub const action_background_reply = struct {
     const head = "{\"version\":\"" ++ wire_version ++ "\",\"type\":\"" ++ command_spec.spec(.action_background).reply_type ++ "\",\"answer\":{\"status\":";
-    const target = .{ ",\"session\":", session_hole, ",\"action\":\"", Hole.decimal, "\"" };
+    pub const target = action_stop_reply.target;
     pub const selection = .{ ",\"action_selection\":{\"kind\":\"", Hole{ .tag = @FieldType(@import("action_control.zig").Selection, "kind") }, "\",\"position\":\"", Hole.decimal, "\"}" };
     pub const accepted = .{ head ++ "\"accepted\",\"replayed\":", Hole.boolean } ++ target ++ selection ++ .{"}}"};
     pub const rejected = .{ head ++ "\"rejected\",\"replayed\":", Hole.boolean } ++ target ++ .{ ",\"code\":\"", Hole{ .tag = @import("action_control.zig").Rejection }, "\"}}" };
@@ -3121,7 +3127,7 @@ pub const action_background_reply = struct {
 
 pub const action_stop_reply = struct {
     const head = "{\"version\":\"" ++ wire_version ++ "\",\"type\":\"" ++ command_spec.spec(.action_stop).reply_type ++ "\",\"answer\":{\"status\":";
-    const target = .{ ",\"session\":", session_hole, ",\"action\":\"", Hole.decimal, "\"" };
+    pub const target = mutation_session ++ .{ ",\"action\":\"", Hole.decimal, "\"" };
     pub const selection = .{ ",\"resolution_position\":", Hole.optional_id };
     pub const accepted = .{ head ++ "\"accepted\",\"replayed\":", Hole.boolean } ++ target ++ selection ++ .{"}}"};
     pub const rejected = .{ head ++ "\"rejected\",\"replayed\":", Hole.boolean } ++ target ++ .{ ",\"code\":\"", Hole{ .tag = @import("action_control.zig").Rejection }, "\"}}" };
@@ -3212,10 +3218,13 @@ pub const command_observation_reply = struct {
         failed_state ++ input ++ queue ++ binding ++ failed,
         failed_state ++ input ++ queue ++ binding ++ failed ++ recovery,
     };
-    pub const session_stop = .{ ",\"selection\":{\"turn\":", Hole.optional_id, ",\"admission_cutoff\":\"", Hole.decimal, "\"},\"completion\":{\"status\":\"", Hole{ .tag = SessionStopCompletion }, "\"}" };
+    pub const selection = .{ ",\"selection\":{\"turn\":", Hole.optional_id, ",\"admission_cutoff\":\"", Hole.decimal, "\"}" };
+    pub const archived = .{ ",\"archived\":", Hole.boolean };
+    pub const completion = .{ ",\"completion\":{\"status\":\"", Hole{ .tag = SessionStopCompletion }, "\"}" };
+    pub const session_stop = selection ++ completion;
     pub const session_pin = .{ ",\"pinned\":", Hole.boolean };
     pub const session_retry = .{ ",\"retry_offer\":\"", Hole.decimal, "\"" };
-    pub const session_archive = .{ ",\"archived\":", Hole.boolean, ",\"completion\":{\"status\":\"", Hole{ .tag = SessionStopCompletion }, "\"}" };
+    pub const session_archive = archived ++ completion;
     pub const model_interruption = .{",\"interruption_target\":"} ++ model_interruption_target_shape;
     pub const permission_decision = .{ ",\"permission_target\":{\"action\":\"", Hole.decimal, "\",\"decision\":\"", Hole{ .tag = PermissionDecision }, "\"}" };
     pub const action_target = .{ ",\"action_target\":{\"action\":\"", Hole.decimal, "\"}" };

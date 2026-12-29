@@ -1907,13 +1907,10 @@ pub const CommandObservation = struct {
         try writer.print("{{\"status\":\"{s}\"", .{@tagName(self.status)});
         if (self.kind) |kind| try writer.print(",\"kind\":\"{s}\",\"target\":", .{@tagName(kind)});
         if (self.target) |*target| try std.json.Stringify.value(target.slice(), .{}, writer);
-        if (self.code) |*code| {
-            try writer.writeAll(",\"code\":");
-            try std.json.Stringify.value(code.slice(), .{}, writer);
-        }
-        if (self.state) |state| try writer.print(",\"state\":\"{s}\"", .{@tagName(state)});
-        if (self.revision) |revision| try writer.print(",\"revision\":\"{d}\",\"created\":{}", .{ revision, self.created.? });
-        if (self.choice) |choice| try protocol.writeShape(writer, protocol.ChatChoiceJson.member, .{protocol.ChatChoiceJson{ .value = choice }});
+        const shapes = protocol.command_observation_reply;
+        if (self.code) |*code| try protocol.writeShape(writer, shapes.code, .{code.slice()});
+        if (self.state) |state| try protocol.writeShape(writer, shapes.state, .{state});
+        if (self.revision) |revision| try writeAcceptedJson(writer, .configure, .{ .revision = revision, .created = self.created.?, .choice = self.choice });
         if (self.input) |input| {
             try writer.writeAll(",\"input\":");
             try (protocol.AvailableMessageInputJson{ .value = input }).writeJson(writer);
@@ -1948,28 +1945,16 @@ pub const CommandObservation = struct {
             try writer.writeAll(",\"recovery\":");
             try (protocol.MessageRecoveryJson{ .calls = recovery.unknown_outcomes[0..recovery.count], .more = recovery.more }).writeJson(writer);
         }
-        if (self.selection) |selection| {
-            try writer.writeAll(",\"selection\":{\"turn\":");
-            if (selection.turn) |turn| try writer.print("\"{d}\"", .{turn}) else try writer.writeAll("null");
-            try writer.print(",\"admission_cutoff\":\"{d}\"}},\"completion\":{{\"status\":\"{s}\"}}", .{ selection.admission_cutoff, @tagName(self.completion.?) });
-        }
-        if (self.archived) |archived| {
-            try writer.print(",\"archived\":{s},\"completion\":{{\"status\":\"{s}\"}}", .{ if (archived) "true" else "false", @tagName(self.completion.?) });
-        }
-        if (self.pinned) |pinned| try writer.print(",\"pinned\":{}", .{pinned});
-        if (self.retry_offer) |retry_offer| try writer.print(",\"retry_offer\":\"{d}\"", .{retry_offer});
-        if (self.interruption_target) |*target| {
-            try writer.writeAll(",\"interruption_target\":{\"session\":");
-            try std.json.Stringify.value(target.session.slice(), .{}, writer);
-            try writer.print(",\"turn\":\"{d}\",\"operation\":\"{d}\"}}", .{ target.turn, target.operation });
-        }
-        if (self.permission_target) |target| try writer.print(",\"permission_target\":{{\"action\":\"{d}\",\"decision\":\"{s}\"}}", .{ target.action, @tagName(target.decision) });
-        if (self.action_target) |action| try writer.print(",\"action_target\":{{\"action\":\"{d}\"}}", .{action});
-        if (self.kind == .action_stop and self.status == .accepted) {
-            try writer.writeAll(",\"resolution_position\":");
-            if (self.resolution_position) |p| try writer.print("\"{d}\"", .{p}) else try writer.writeAll("null");
-        }
-        if (self.action_selection) |selection| try writer.print(",\"action_selection\":{{\"kind\":\"{s}\",\"position\":\"{d}\"}}", .{ @tagName(selection.kind), selection.position });
+        if (self.selection) |selection| try writeAcceptedJson(writer, .session_stop, .{ .turn = selection.turn, .admission_cutoff = selection.admission_cutoff, .completion = self.completion.? });
+        if (self.archived) |archived| try writeAcceptedJson(writer, .session_archive, .{ .archived = archived, .completion = self.completion.? });
+        if (self.completion) |completion| try protocol.writeShape(writer, shapes.completion, .{completion});
+        if (self.pinned) |pinned| try writeAcceptedJson(writer, .session_pin, .{ .pinned = pinned });
+        if (self.retry_offer) |offer| try writeAcceptedJson(writer, .session_retry, .{ .retry_offer = offer });
+        if (self.interruption_target) |*target| try protocol.writeShape(writer, shapes.model_interruption, .{ target.session.slice(), target.turn, target.operation });
+        if (self.permission_target) |target| try protocol.writeShape(writer, shapes.permission_decision, .{ target.action, target.decision });
+        if (self.action_target) |action| try protocol.writeShape(writer, shapes.action_target, .{action});
+        if (self.kind == .action_stop and self.status == .accepted) try writeAcceptedJson(writer, .action_stop, self.resolution_position);
+        if (self.action_selection) |selection| try writeAcceptedJson(writer, .action_background, selection);
         try writer.writeByte('}');
     }
 
@@ -2140,6 +2125,74 @@ pub const CommandObservation = struct {
 pub const MutationTarget = mutation_answer.Target;
 pub const MutationAnswer = mutation_answer.Answer;
 pub const InvocationDiagnostic = mutation_answer.InvocationDiagnostic;
+
+const AcceptedReceipt = @FieldType(@FieldType(MutationAnswer, "result"), "accepted");
+
+pub fn writeMutationAnswerJson(writer: *std.Io.Writer, answer: *const MutationAnswer, session: []const u8, target: MutationTarget) !void {
+    try writer.print(",\"answer\":{{\"status\":\"{s}\",\"replayed\":{}", .{ @tagName(answer.result), answer.replayed });
+    switch (target) {
+        .model_interruption => |interrupt| try protocol.writeShape(writer, .{",\"target\":"} ++ protocol.model_interruption_target_shape, .{ session, interrupt.turn, interrupt.operation }),
+        .permission_decision => |permission| try protocol.writeShape(writer, protocol.permission_decision_reply.target, .{ session, permission.action, permission.decision }),
+        .action_stop, .action_background => |action| try protocol.writeShape(writer, protocol.action_stop_reply.target, .{ session, action }),
+        else => try protocol.writeShape(writer, protocol.mutation_session, .{session}),
+    }
+    switch (answer.result) {
+        .accepted => |accepted| switch (accepted) {
+            inline else => |value, kind| try writeAcceptedJson(writer, kind, value),
+        },
+        .rejected => |code| {
+            try protocol.writeShape(writer, protocol.command_observation_reply.code, .{code.slice()});
+            if (answer.missing) |missing| {
+                try writer.writeAll(",\"missing\":");
+                try missing.writeJson(writer);
+            }
+        },
+        .conflict => try writer.writeAll(",\"code\":\"idempotency_key_conflict\""),
+    }
+    try writer.writeByte('}');
+    if (answer.input) |input| {
+        try writer.writeAll(",\"input\":");
+        switch (input) {
+            .accepted => |value| try (protocol.MessageInputJson{ .value = value }).writeJson(writer),
+            .rejected => |receipt| try receipt.writeJson(writer),
+        }
+        if (answer.result == .accepted) try protocol.writeShape(writer, protocol.message_reply.queue, .{answer.result.accepted.message.admission});
+    }
+    if (target == .session_stop or target == .session_archive) {
+        if (answer.result == .accepted) {
+            const accepted = answer.result.accepted;
+            try protocol.writeShape(writer, protocol.command_observation_reply.completion, .{if (target == .session_stop) accepted.session_stop.completion else accepted.session_archive.completion});
+        } else try writer.writeAll(",\"completion\":{\"status\":\"unavailable\"}");
+    }
+}
+
+fn writeAcceptedJson(writer: *std.Io.Writer, comptime kind: std.meta.Tag(AcceptedReceipt), value: @FieldType(AcceptedReceipt, @tagName(kind))) !void {
+    const shapes = protocol.command_observation_reply;
+    switch (kind) {
+        .configure => {
+            try protocol.writeShape(writer, shapes.revision, .{ value.revision, value.created });
+            if (value.choice) |choice| try protocol.writeShape(writer, protocol.ChatChoiceJson.member, .{protocol.ChatChoiceJson{ .value = choice }});
+            if (value.skills) |status| try protocol.writeShape(writer, protocol.configuration_reply.skills, .{status});
+            if (value.configuration) |*config| try writeConfiguration(writer, config);
+        },
+        .message => {
+            try protocol.writeShape(writer, protocol.message_reply.admission, .{value.admission});
+            if (value.configuration) |*config| try writeConfiguration(writer, config);
+        },
+        .session_stop => try protocol.writeShape(writer, shapes.selection, .{ value.turn, value.admission_cutoff }),
+        .session_archive => try protocol.writeShape(writer, shapes.archived, .{value.archived}),
+        .session_pin => try protocol.writeShape(writer, shapes.session_pin, .{value.pinned}),
+        .session_retry => try protocol.writeShape(writer, shapes.session_retry, .{value.retry_offer}),
+        .action_stop => try protocol.writeShape(writer, shapes.action_stop, .{value}),
+        .action_background => try protocol.writeShape(writer, shapes.action_selection, .{ value.kind, value.position }),
+        .model_interruption, .permission_decision => {},
+    }
+}
+
+fn writeConfiguration(writer: *std.Io.Writer, config: *const @import("creation_receipt.zig").Configuration) !void {
+    const NamesJson = @import("creation_receipt_wire.zig").NamesJson;
+    try protocol.writeShape(writer, protocol.creation_configuration_shape, .{ config.connection.slice(), config.model.slice(), config.reasoning_effort, config.workspace.slice(), NamesJson{ .value = config.tools.slice() }, NamesJson{ .value = config.loaded_tools.slice() }, config.permission_mode, config.compaction_trigger });
+}
 
 pub fn validateInvocationDiagnostic(status: u16, version: []const u8, diagnostic: InvocationDiagnostic) error{InvalidResponse}!void {
     return mutation_answer.validateInvocationDiagnostic(protocol.wire_version, status, version, diagnostic);
