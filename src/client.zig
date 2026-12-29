@@ -490,7 +490,7 @@ pub const Requests = struct {
         try protocol.writeShape(&body.writer, protocol.mcp_manage.request, .{ paths.store_identity.slice(), command });
         var read = try openRead(self, &paths, protocol.mcp_manage.path, body.written(), null);
         defer read.close(self.io);
-        return readReportBody(self.measured(&read.attempt), read.fd, gpa, toolsRefusal, null);
+        return readReportBody(self.measured(&read.attempt), read.fd, gpa, ToolsRefusal{}, null);
     }
 
     pub fn reloadTools(self: Requests, gpa: std.mem.Allocator, store_path: []const u8, server: ?[]const u8) !ToolsAsked {
@@ -504,7 +504,7 @@ pub const Requests = struct {
         }
         var read = try openRead(self, &paths, "/v1/control/tools-reload", body.slice(), null);
         defer read.close(self.io);
-        const reply = try readReportBody(self.measured(&read.attempt), read.fd, gpa, toolsRefusal, null);
+        const reply = try readReportBody(self.measured(&read.attempt), read.fd, gpa, ToolsRefusal{ .reload_server = server }, null);
         defer gpa.free(reply);
         return parseToolsAsked(gpa, reply);
     }
@@ -516,7 +516,7 @@ pub const Requests = struct {
         try body.appendShape(protocol.tools_status_request, .{paths.store_identity.slice()});
         var read = try openRead(self, &paths, "/v1/tools-status", body.slice(), deadline);
         defer read.close(self.io);
-        const reply = try readReportBody(self.measured(&read.attempt), read.fd, gpa, toolsRefusal, deadline);
+        const reply = try readReportBody(self.measured(&read.attempt), read.fd, gpa, ToolsRefusal{}, deadline);
         defer gpa.free(reply);
         return parseToolsStatus(gpa, reply);
     }
@@ -4081,7 +4081,7 @@ fn parseToolsStatus(gpa: std.mem.Allocator, reply: []const u8) !ToolsStatus {
     return out;
 }
 
-fn readReportBody(requests: Requests, fd: std.posix.fd_t, gpa: std.mem.Allocator, comptime refusal: anytype, until: ?i128) ![]u8 {
+fn readReportBody(requests: Requests, fd: std.posix.fd_t, gpa: std.mem.Allocator, refusal: anytype, until: ?i128) ![]u8 {
     const Sink = struct {
         bytes: std.ArrayList(u8) = .empty,
         gpa: std.mem.Allocator,
@@ -4094,25 +4094,31 @@ fn readReportBody(requests: Requests, fd: std.posix.fd_t, gpa: std.mem.Allocator
     var buffer: ReplyBuffer = .{};
     return switch (try readReportResponse(requests, fd, &sink, &buffer, until)) {
         .report => try sink.bytes.toOwnedSlice(gpa),
-        .command => |reply| return refusal(reply),
+        .command => |reply| return refusal.classify(reply),
     };
 }
 
-fn toolsRefusal(reply: protocol_reply.CommandReply) error{ UnknownMcpServer, HostStopped, HostBusy, CanonicalStoreFailure, InvalidResponse } {
-    if (host_away.unavailable(reply.status, reply.body)) |unavailable| return switch (unavailable) {
-        .busy => error.HostBusy,
-        .fenced => error.HostStopped,
-    };
-    const failure = protocol_reply.decodeReadFailure(reply, false) catch |err| return err;
-    if (failure.err() == error.CanonicalStoreFailure) return error.CanonicalStoreFailure;
-    if (failure.status == 400 and failure.diagnostic.type.eql("invocation_error") and failure.diagnostic.code.eql("unknown_mcp_server")) return error.UnknownMcpServer;
-    return error.InvalidResponse;
-}
+const ToolsRefusal = struct {
+    reload_server: ?[]const u8 = null,
 
-fn modelListRefusal(reply: protocol_reply.CommandReply) error{InvalidResponse} {
-    _ = reply;
-    return error.InvalidResponse;
-}
+    fn classify(self: ToolsRefusal, reply: protocol_reply.CommandReply) error{ UnknownMcpServer, HostStopped, HostBusy, CanonicalStoreFailure, InvalidResponse } {
+        if (host_away.unavailable(reply.status, reply.body)) |unavailable| return switch (unavailable) {
+            .busy => error.HostBusy,
+            .fenced => error.HostStopped,
+        };
+        const failure = protocol_reply.decodeReadFailure(reply, false) catch |err| return err;
+        if (failure.err() == error.CanonicalStoreFailure) return error.CanonicalStoreFailure;
+        if (self.reload_server != null and failure.status == 400 and
+            failure.diagnostic.type.eql("invocation_error") and failure.diagnostic.code.eql("unknown_mcp_server")) return error.UnknownMcpServer;
+        return error.InvalidResponse;
+    }
+};
+
+const modelListRefusal = struct {
+    fn classify(_: @This(), _: protocol_reply.CommandReply) error{InvalidResponse} {
+        return error.InvalidResponse;
+    }
+}{};
 
 fn readModelListResponse(requests: Requests, fd: std.posix.fd_t, gpa: std.mem.Allocator) ![]u8 {
     return readReportBody(requests, fd, gpa, modelListRefusal, null);
@@ -8027,18 +8033,42 @@ test "tools reload and status replies parse into typed rows with the Host instan
     try std.testing.expectError(error.InvalidResponse, parseToolsStatus(allocator, "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"tools_status\",\"instance\":\"" ++ instance ++ "\",\"servers\":[{\"server\":\"docs\",\"state\":\"paused\",\"last\":\"failed\",\"finished\":\"3\",\"tools\":\"12\",\"left_out\":\"2\"}]}"));
 }
 
-test "tools refusals propagate a canonical Store failure only for a valid invocation envelope" {
-    const failure = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"invocation_error\",\"code\":\"canonical_store_failure\"";
-    try std.testing.expectEqual(error.CanonicalStoreFailure, toolsRefusal(.{ .status = 500, .body = failure ++ "}" }));
-    try std.testing.expectEqual(error.InvalidResponse, toolsRefusal(.{ .status = 503, .body = failure ++ "}" }));
-    try std.testing.expectEqual(error.InvalidResponse, toolsRefusal(.{ .status = 500, .body = failure ++ ",\"answer\":{}}" }));
+test "tools refusals can name an unknown server only on a named reload" {
+    const wire = @import("testing/fake_host.zig");
+    const Host = struct {
+        pub fn answer(_: @This(), fd: std.posix.fd_t) !void {
+            var buffer: [8192]u8 = undefined;
+            _ = try wire.readRequest(fd, &buffer) orelse return;
+            wire.respond(fd, "400 Bad Request", "application/json", "", "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"invocation_error\",\"code\":\"unknown_mcp_server\"}");
+        }
+    };
+    try wire.withHost(Host{}, struct {
+        pub fn run(_: Host, _: std.Io.Dir, store: []const u8) !void {
+            const client: Requests = .{ .io = std.testing.io };
+            const gpa = std.testing.allocator;
+            const deadline = std.Io.Clock.Timestamp.fromNow(client.io, .{ .raw = .fromSeconds(10), .clock = .awake });
+            try std.testing.expectError(error.UnknownMcpServer, client.reloadTools(gpa, store, "docs"));
+            try std.testing.expectError(error.InvalidResponse, client.toolsStatus(gpa, store, deadline.raw.nanoseconds));
+            try std.testing.expectError(error.InvalidResponse, client.reloadTools(gpa, store, null));
+            try std.testing.expectError(error.InvalidResponse, client.manageMcp(gpa, store, "{\"operation\":\"list\"}"));
+        }
+    });
 }
 
-test "tools refusals identify an unknown server only for a current HTTP 400 invocation error" {
+test "tools refusals propagate a canonical Store failure only for a valid invocation envelope" {
+    const refusal: ToolsRefusal = .{};
+    const failure = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"invocation_error\",\"code\":\"canonical_store_failure\"";
+    try std.testing.expectEqual(error.CanonicalStoreFailure, refusal.classify(.{ .status = 500, .body = failure ++ "}" }));
+    try std.testing.expectEqual(error.InvalidResponse, refusal.classify(.{ .status = 503, .body = failure ++ "}" }));
+    try std.testing.expectEqual(error.InvalidResponse, refusal.classify(.{ .status = 500, .body = failure ++ ",\"answer\":{}}" }));
+}
+
+test "tools refusals on a named reload identify an unknown server only for a current HTTP 400 invocation error" {
+    const refusal: ToolsRefusal = .{ .reload_server = "docs" };
     const version = "{\"version\":\"" ++ protocol.wire_version ++ "\",";
     const unknown = "\"type\":\"invocation_error\",\"code\":\"unknown_mcp_server\"";
     const body = version ++ unknown ++ "}";
-    try std.testing.expectEqual(error.UnknownMcpServer, toolsRefusal(.{ .status = 400, .body = body }));
+    try std.testing.expectEqual(error.UnknownMcpServer, refusal.classify(.{ .status = 400, .body = body }));
     for ([_][]const u8{
         "{\"code\":\"unknown_mcp_server\"}",
         "{" ++ unknown ++ "}",
@@ -8047,16 +8077,17 @@ test "tools refusals identify an unknown server only for a current HTTP 400 invo
         version ++ "\"type\":\"busy\",\"code\":\"unknown_mcp_server\"}",
         version ++ unknown ++ ",\"answer\":{}}",
         version ++ unknown ++ ",\"observation\":null}",
-    }) |malformed| try std.testing.expectEqual(error.InvalidResponse, toolsRefusal(.{ .status = 400, .body = malformed }));
-    try std.testing.expectEqual(error.InvalidResponse, toolsRefusal(.{ .status = 503, .body = body }));
+    }) |malformed| try std.testing.expectEqual(error.InvalidResponse, refusal.classify(.{ .status = 400, .body = malformed }));
+    try std.testing.expectEqual(error.InvalidResponse, refusal.classify(.{ .status = 503, .body = body }));
 }
 
 test "tools refusals distinguish a fenced Host, a busy Host and malformed replies" {
-    try std.testing.expectEqual(error.HostStopped, toolsRefusal(.{ .status = 503, .body = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"host_unavailable\",\"code\":\"dispatch_fenced\"}" }));
-    try std.testing.expectEqual(error.HostBusy, toolsRefusal(.{ .status = 503, .body = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"busy\",\"code\":\"ordinary_capacity_exhausted\"}" }));
-    try std.testing.expectEqual(error.InvalidResponse, toolsRefusal(.{ .status = 503, .body = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"busy\",\"code\":\"ordinary_capacity_exhausted\",\"extra\":1}" }));
-    try std.testing.expectEqual(error.InvalidResponse, toolsRefusal(.{ .status = 400, .body = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"invocation_error\",\"code\":\"dispatch_fenced\"}" }));
-    try std.testing.expectEqual(error.InvalidResponse, toolsRefusal(.{ .status = 503, .body = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"invocation_error\",\"code\":\"WrongWireVersion\"}" }));
+    const refusal: ToolsRefusal = .{};
+    try std.testing.expectEqual(error.HostStopped, refusal.classify(.{ .status = 503, .body = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"host_unavailable\",\"code\":\"dispatch_fenced\"}" }));
+    try std.testing.expectEqual(error.HostBusy, refusal.classify(.{ .status = 503, .body = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"busy\",\"code\":\"ordinary_capacity_exhausted\"}" }));
+    try std.testing.expectEqual(error.InvalidResponse, refusal.classify(.{ .status = 503, .body = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"busy\",\"code\":\"ordinary_capacity_exhausted\",\"extra\":1}" }));
+    try std.testing.expectEqual(error.InvalidResponse, refusal.classify(.{ .status = 400, .body = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"invocation_error\",\"code\":\"dispatch_fenced\"}" }));
+    try std.testing.expectEqual(error.InvalidResponse, refusal.classify(.{ .status = 503, .body = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"invocation_error\",\"code\":\"WrongWireVersion\"}" }));
 }
 
 test "MCP tool list landing: empty, pending, landed, missing, never and restarted asks reach one outcome each" {
