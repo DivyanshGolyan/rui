@@ -8031,15 +8031,33 @@ test "tools reload and status replies parse into typed rows with the Host instan
 }
 
 test "tools refusals propagate a canonical Store failure only for a valid invocation envelope" {
-    const body = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"invocation_error\",\"code\":\"canonical_store_failure\"}";
-    try std.testing.expectEqual(error.CanonicalStoreFailure, toolsRefusal(.{ .status = 500, .body = body }));
+    const failure = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"invocation_error\",\"code\":\"canonical_store_failure\"";
+    try std.testing.expectEqual(error.CanonicalStoreFailure, toolsRefusal(.{ .status = 500, .body = failure ++ "}" }));
+    try std.testing.expectEqual(error.InvalidResponse, toolsRefusal(.{ .status = 503, .body = failure ++ "}" }));
+    try std.testing.expectEqual(error.InvalidResponse, toolsRefusal(.{ .status = 500, .body = failure ++ ",\"answer\":{}}" }));
+}
+
+test "tools refusals identify an unknown server only for a current HTTP 400 invocation error" {
+    const version = "{\"version\":\"" ++ protocol.wire_version ++ "\",";
+    const unknown = "\"type\":\"invocation_error\",\"code\":\"unknown_mcp_server\"";
+    const body = version ++ unknown ++ "}";
+    try std.testing.expectEqual(error.UnknownMcpServer, toolsRefusal(.{ .status = 400, .body = body }));
+    for ([_][]const u8{
+        "{\"code\":\"unknown_mcp_server\"}",
+        "{" ++ unknown ++ "}",
+        version ++ "\"code\":\"unknown_mcp_server\"}",
+        "{\"version\":\"" ++ protocol.other_wire_version ++ "\"," ++ unknown ++ "}",
+        version ++ "\"type\":\"busy\",\"code\":\"unknown_mcp_server\"}",
+        version ++ unknown ++ ",\"answer\":{}}",
+        version ++ unknown ++ ",\"observation\":null}",
+    }) |malformed| try std.testing.expectEqual(error.InvalidResponse, toolsRefusal(.{ .status = 400, .body = malformed }));
     try std.testing.expectEqual(error.InvalidResponse, toolsRefusal(.{ .status = 503, .body = body }));
 }
 
-test "tools refusals distinguish an unknown server, a fenced Host, a busy Host and malformed replies" {
-    try std.testing.expectEqual(error.UnknownMcpServer, toolsRefusal(.{ .status = 400, .body = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"invocation_error\",\"code\":\"unknown_mcp_server\"}" }));
+test "tools refusals distinguish a fenced Host, a busy Host and malformed replies" {
     try std.testing.expectEqual(error.HostStopped, toolsRefusal(.{ .status = 503, .body = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"host_unavailable\",\"code\":\"dispatch_fenced\"}" }));
     try std.testing.expectEqual(error.HostBusy, toolsRefusal(.{ .status = 503, .body = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"busy\",\"code\":\"ordinary_capacity_exhausted\"}" }));
+    try std.testing.expectEqual(error.InvalidResponse, toolsRefusal(.{ .status = 503, .body = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"busy\",\"code\":\"ordinary_capacity_exhausted\",\"extra\":1}" }));
     try std.testing.expectEqual(error.InvalidResponse, toolsRefusal(.{ .status = 400, .body = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"invocation_error\",\"code\":\"dispatch_fenced\"}" }));
     try std.testing.expectEqual(error.InvalidResponse, toolsRefusal(.{ .status = 503, .body = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"invocation_error\",\"code\":\"WrongWireVersion\"}" }));
 }
