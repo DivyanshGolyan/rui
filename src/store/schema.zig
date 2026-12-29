@@ -1149,10 +1149,24 @@ pub const MigrationNotice = struct {
     pub const Event = union(enum) { begin: u32, end };
 };
 
+fn requireSqliteIdentity(id: u32) error{WrongStoreIdentity}!void {
+    if (id != application_id) return error.WrongStoreIdentity;
+}
+
+fn sqliteOpening(found: u32) schema_catalog.Opening {
+    return schema_catalog.opening(found, migration_baseline, schema_version);
+}
+
+pub fn sqliteHeaderOpening(id: u32, found: i32) ?schema_catalog.Opening {
+    requireSqliteIdentity(id) catch return null;
+    if (found <= 0) return null;
+    return sqliteOpening(@intCast(found));
+}
+
 pub fn openExisting(io: std.Io, database: *c.sqlite3, selector: []const u8, identity_mismatch: ?*IdentityMismatch, notice: ?MigrationNotice) !void {
-    if (try sqlite.pragmaInt(database, "PRAGMA application_id") != application_id) return error.WrongStoreIdentity;
+    try requireSqliteIdentity(try sqlite.pragmaInt(database, "PRAGMA application_id"));
     const found = try sqlite.pragmaInt(database, "PRAGMA user_version");
-    const first_step = switch (schema_catalog.opening(found, migration_baseline, schema_version)) {
+    const first_step = switch (sqliteOpening(found)) {
         .current => return validateCurrent(database, selector, identity_mismatch),
         .refused => return error.WrongStoreVersion,
         .migrate => |step| step,
