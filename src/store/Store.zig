@@ -2931,9 +2931,8 @@ pub const Store = struct {
         defer work.deinit();
         while (true) {
             while (!try self.advanceHistoryFloorFor(&binding.session, work)) {}
-            if (try self.settleModelAttemptFailurePrepared(binding, failure, disposition, faults, &work.prepared.?)) return;
-            work.deinit();
-            work.init(binding.operation_id);
+            if (try self.settleModelAttemptFailurePrepared(binding, failure, disposition, faults, work.completedFloor())) return;
+            work.restart();
         }
     }
 
@@ -2942,7 +2941,7 @@ pub const Store = struct {
         return self.queue().run(advanceHistoryFloorHeld, self.bind(), .{work});
     }
 
-    pub fn advanceHistoryFloorFor(self: *Store, session: *const change_ring.Id, work: *@import("domain/history_floor.zig").Preparation) !bool {
+    fn advanceHistoryFloorFor(self: *Store, session: *const change_ring.Id, work: *@import("domain/history_floor.zig").Preparation) !bool {
         return self.queue().run(advanceHistoryFloorHeld, self.bindTo(session), .{work});
     }
 
@@ -2984,10 +2983,9 @@ pub const Store = struct {
         const entry = try enter(lane, .settleModelAttemptFailurePrepared, .fromControl(faults.control_trace));
         defer entry.release();
         var settlement: model_settlement_domain.SettleFailure = .{ .input = .{ .entry = &entry, .floor = lane.reportScratch(@import("domain/history_floor.zig").FloorSearch), .prepared = prepared, .io = self.io, .binding = binding, .failure = &failure, .disposition = &disposition } };
-        entry.finishRequest(model_settlement_domain.SettleFailure.Ordinary, faults, "model failure save", transition.run(&entry, model_settlement_domain.SettleFailure, &settlement, faults)) catch |err| {
-            if (err == error.FloorPreparationRequired) return false;
-            return err;
-        };
+        const result = entry.finishRequest(model_settlement_domain.SettleFailure.Ordinary, faults, "model failure save", transition.run(&entry, model_settlement_domain.SettleFailure, &settlement, faults));
+        if (model_settlement_domain.SettleFailure.needsFloor(result)) return false;
+        try result;
         return true;
     }
 

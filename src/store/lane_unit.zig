@@ -166,6 +166,31 @@ const PartWalk = struct {
     }
 };
 
+const FloorRead = struct {
+    pub const rounds = transition.rounds(.{ .fields = .{ .branch, error.CorruptStore }, .window = .{.raw} });
+    pub const round_budget = 0;
+    pub const begin: ?rounds.At = null;
+    pub const commit: transition.Commit = .none;
+    pub const Result = void;
+    pub const Ordinary = core.Ordinary.none;
+
+    work: *Floor,
+    pending: @import("domain/history_floor.zig").ReadStep = .local,
+
+    pub fn step(q: *FloorRead, r: *transition.Round(FloorRead), ran: ?rounds.At) !transition.Next(FloorRead) {
+        if (ran == null) {
+            q.pending = try q.work.queue(r);
+            switch (q.pending) {
+                .raw => return .{ .round = .window },
+                .local => {},
+                else => return .{ .round = .fields },
+            }
+        }
+        q.work.accept(q.pending);
+        return .{ .done = {} };
+    }
+};
+
 const PartStep = struct {
     pub const rounds = transition.rounds(.{ .rows = .{.branch}, .window = .{.raw} });
     pub const round_budget = 0;
@@ -324,8 +349,18 @@ const Terminal = struct {
         }
     }
 
+    fn find(queue: *const std.DoublyLinkedList, target: LaunchBinding) ?*Terminal {
+        var cursor = queue.last;
+        while (cursor) |node| : (cursor = node.prev) {
+            const terminal: *Terminal = @fieldParentPtr("node", node);
+            if (std.meta.eql(terminal.binding(), target)) return terminal;
+        }
+        return null;
+    }
+
     fn destroy(node: *std.DoublyLinkedList.Node) void {
         const self: *Terminal = @fieldParentPtr("node", node);
+        if (self.input == .model) if (self.input.model.floor) |work| work.deinit();
         self.allocator.destroy(self);
     }
 };
@@ -425,6 +460,7 @@ const Retry = struct {
 
 const Freeze = admission.AdmitModel.InsertOffer;
 const Preparation = admission.AdmissionPreparation;
+const Floor = @import("domain/history_floor.zig").Preparation;
 
 pub const Unit = struct {
     pub const Catalog = struct {
@@ -462,6 +498,7 @@ pub const Unit = struct {
     group_begun: bool = false,
     work: Work = undefined,
     failures: std.DoublyLinkedList = .{},
+    floors: std.DoublyLinkedList = .{},
     saving_failure: bool = false,
     drain_mode: enum { settle, retired } = .settle,
     retained: Group = .{},
@@ -469,7 +506,7 @@ pub const Unit = struct {
 
     pub const Failure = union(enum) {
         action: Store.ActionSettleItem,
-        model: struct { binding: core.AttemptBinding, failure: model.ModelFailure, disposition: model.ModelFailureClass, faults: core.Faults },
+        model: struct { binding: core.AttemptBinding, failure: model.ModelFailure, disposition: model.ModelFailureClass, faults: core.Faults, floor: ?*Floor = null },
         refresh: struct { binding: core.AttemptBinding, evidence: @import("../diagnostic.zig").Evidence, failure: model.ModelFailure, disposition: model.ModelFailureClass, faults: core.Faults },
     };
 
@@ -478,22 +515,51 @@ pub const Unit = struct {
         errdefer allocator.destroy(node);
         node.* = .{ .allocator = allocator, .input = failure };
         try node.own();
+        if (failure == .model) if (failure.model.floor) |work| work.init(failure.model.binding.operation_id);
         u.failures.append(&node.node);
     }
 
     pub fn awaitingFailure(u: *const Unit, binding: LaunchBinding) bool {
-        var cursor = u.failures.last;
-        while (cursor) |node| : (cursor = node.prev) {
-            const terminal: *Terminal = @fieldParentPtr("node", node);
-            if (std.meta.eql(terminal.binding(), binding)) return true;
+        return Terminal.find(&u.failures, binding) != null or Terminal.find(&u.floors, binding) != null;
+    }
+
+    pub fn revokeAttempt(u: *Unit, binding: LaunchBinding) void {
+        if (u.retireFloor(binding) == null) u.lane.finishAttempt(binding, null);
+    }
+
+    pub fn retireFloor(u: *Unit, target: ?LaunchBinding) ?LaunchBinding {
+        assert(u.idle());
+        const terminal: *Terminal = if (target) |wanted|
+            Terminal.find(&u.floors, wanted) orelse return null
+        else
+            @fieldParentPtr("node", u.floors.first orelse return null);
+        const binding = terminal.binding();
+        u.floors.remove(&terminal.node);
+        Terminal.destroy(&terminal.node);
+        u.lane.finishAttempt(binding, null);
+        return binding;
+    }
+
+    pub fn prepareFailure(u: *Unit) !bool {
+        assert(u.idle() and u.failures.first == null);
+        const terminal: *Terminal = @fieldParentPtr("node", u.floors.first orelse return false);
+        const work = terminal.input.model.floor.?;
+        if (work.ready) {
+            u.failures.prepend(u.floors.popFirst().?);
+            return u.startFailure(false);
         }
-        return false;
+        u.select(.failure_floor);
+        const job = &u.work.failure_floor;
+        job.t = .{ .work = work };
+        u.running(job.run.beginUnit(u.lane, &job.t, .{}));
+        return true;
     }
 
     pub const Drain = union(enum) { done, started, retired: LaunchBinding };
 
     pub fn drainFailure(u: *Unit) !Drain {
         assert(u.idle() and u.lane.stopping() and !u.saving_failure);
+        if (u.retireFloor(null)) |binding| return .{ .retired = binding };
         if (u.drain_mode == .retired or u.lane.host.isFenced()) {
             const node = u.failures.popFirst() orelse return .done;
             defer Terminal.destroy(node);
@@ -515,6 +581,7 @@ pub const Unit = struct {
                 f.t = .{ .input = .{
                     .entry = &f.run.entry,
                     .floor = u.lane.reportScratch(@import("domain/history_floor.zig").FloorSearch),
+                    .prepared = if (m.floor) |work| work.completedFloor() else null,
                     .io = u.lane.host.io,
                     .binding = m.binding,
                     .failure = &m.failure,
@@ -680,7 +747,7 @@ pub const Unit = struct {
         expire: Job(app.ExpireOne),
         cut_off: struct { caller: ?*core.LaneCutoff, page: action.RecoveryPage, t: action.RecoverUncertain, run: transition.Run(action.RecoverUncertain) },
         survey: Survey,
-        standing: struct { t: Standing, run: transition.Run(Standing) },
+        standing: Job(Standing),
         promote: struct { t: Control, run: transition.Run(Control) },
         preflight: Client.Read,
         mail: *@import("mail_round.zig").Hop,
@@ -700,7 +767,8 @@ pub const Unit = struct {
         page: history.PageUnit,
         query: struct { t: history.PageQuery, scratch: history.PageQuery.Scratch, run: transition.Run(history.PageQuery) },
         seal: struct { view: *history.RequestPage, t: history.RecordSeal, run: transition.Run(history.RecordSeal) },
-        failure: struct { t: model.SettleFailure, run: transition.Run(model.SettleFailure) },
+        failure: Job(model.SettleFailure),
+        failure_floor: Job(FloorRead),
         claim: Job(model.ClaimAuthRefresh),
         model: Store.OutputUnit,
         action: Store.ActionUnit,
@@ -1124,8 +1192,8 @@ pub const Unit = struct {
         action: struct { binding: action.ActionAttemptBinding, result: anyerror!action.ActionSettlement },
     };
 
-    fn leftDamaged(u: *Unit, binding: LaunchBinding, result: anyerror!void) anyerror!void {
-        result catch |err| {
+    fn failureAnswer(u: *Unit, comptime T: type, binding: LaunchBinding, result: anyerror!T) anyerror!T {
+        return result catch |err| {
             const cause = core.unsavedFailure(err);
             if (cause == error.SessionDamaged) u.lane.dropDamaged(binding.session(), err, "model failure save");
             return cause;
@@ -1187,7 +1255,7 @@ pub const Unit = struct {
             const terminal: *Terminal = @fieldParentPtr("node", u.failures.popFirst().?);
             defer Terminal.destroy(&terminal.node);
             return .{ .failure = .{ .binding = terminal.binding(), .result = switch (u.work) {
-                .failure => |*f| u.leftDamaged(terminal.binding(), f.run.provenAnswer(u.lost())),
+                .failure => |*f| u.failureAnswer(void, terminal.binding(), f.run.provenAnswer(u.lost())),
                 .action => if (u.retained.members()[0].action.answer.?) |_| {} else |err| err,
                 else => unreachable,
             } } };
@@ -1223,7 +1291,16 @@ pub const Unit = struct {
             .action_read => |*job| .{ .action_read = job.run.answer },
             inline .resolve_core, .find_tools, .settle_skill, .unavailable => |*job| .{ .core_done = u.servedCore(job.t.owner().session, if (job.run.provenAnswer(u.lost())) |_| {} else |err| err) },
             .publish => |*job| .{ .publish = job.run.provenAnswer(u.lost()) },
-            .failure, .claim => unreachable,
+            .failure => .{ .preparation = {} },
+            .failure_floor => |*job| blk: {
+                job.run.provenAnswer(u.lost()) catch |err| {
+                    const binding = u.retireFloor(null).?;
+                    break :blk .{ .failure = .{ .binding = binding, .result = u.failureAnswer(void, binding, err) } };
+                };
+                u.floors.append(u.floors.popFirst().?);
+                break :blk .{ .preparation = {} };
+            },
+            .claim => unreachable,
             .catalog_source => |*q| .{ .catalog_source = q.run.answer },
             .catalog_save => |*job| .{ .catalog_save = job.run.provenAnswer(u.lost()) },
             .expire => |*job| .{ .expire = local(job.run.provenAnswer(u.lost())) },
@@ -1259,6 +1336,7 @@ pub const Unit = struct {
     pub fn detach(u: *Unit) void {
         assert(u.idle());
         while (u.failures.popFirst()) |node| Terminal.destroy(node);
+        while (u.floors.popFirst()) |node| Terminal.destroy(node);
         u.restart.queue.deinit(std.heap.page_allocator);
         u.restart = .{};
         u.lane.detach();
@@ -1595,7 +1673,7 @@ pub const Unit = struct {
     fn claimResult(u: *Unit) Result {
         const terminal: *Terminal = @fieldParentPtr("node", u.failures.first.?);
         const claim = terminal.input.refresh;
-        const claimed: anyerror!bool = u.work.claim.run.provenAnswer(u.lost()) catch |err| if (u.leftDamaged(terminal.binding(), err)) unreachable else |cause| cause;
+        const claimed = u.failureAnswer(bool, terminal.binding(), u.work.claim.run.provenAnswer(u.lost()));
         const declined = if (claimed) |saved| !saved else |_| false;
         if (declined) {
             terminal.input = .{ .model = .{ .binding = claim.binding, .failure = claim.failure, .disposition = claim.disposition, .faults = claim.faults } };
@@ -1631,6 +1709,7 @@ pub const Unit = struct {
             .standing => "control reconciliation",
             .claim => "credential refresh claim",
             .failure => "model failure save",
+            .failure_floor => "overflow floor preparation",
             .pick_core => "core tool selection",
             .publish => "action value publication",
             .unavailable => "unavailable call arguments",
@@ -1743,7 +1822,7 @@ pub const Unit = struct {
     fn afterRun(u: *Unit) enum { continue_mail, finish_mail, finish_page, continue_read, finish_read, done, save } {
         return switch (u.work) {
             .mail => |hop| if (hop.writes()) .save else if (hop.continueLoan()) .continue_mail else .finish_mail,
-            .page, .query, .standing, .prepare, .pick_core, .catalog_source, .catalog, .skill_context, .transcript, .parts, .action_read, .mcp_input, .hosted_check, .mcp_tasks => .done,
+            .page, .query, .standing, .prepare, .failure_floor, .pick_core, .catalog_source, .catalog, .skill_context, .transcript, .parts, .action_read, .mcp_input, .hosted_check, .mcp_tasks => .done,
             .activity_page => .finish_page,
             inline .read, .transcript_read => |*q, tag| if (q.t.continues(q.run.answer)) .continue_read else if (tag == .read) .finish_read else .done,
             else => .save,
@@ -1952,6 +2031,10 @@ pub const Unit = struct {
             },
             .survey => |*s| _ = try u.submit(s.request()),
             .failure, .claim => if (!try u.startFailure(false)) unreachable,
+            .failure_floor => |*job| {
+                job.t.work.restart();
+                job.run.answer = {};
+            },
             .mail => |hop| {
                 hop.restart();
                 u.startMail(hop);
@@ -2085,7 +2168,18 @@ pub const Unit = struct {
                 .message => {},
                 inline else => |*w| w.finish(lane, u.lost()),
             },
-            .failure => |*f| if (!u.lost()) lane.finishAttempt(.of(f.t.input.binding), null),
+            .failure => |*f| if (!u.lost()) {
+                const terminal: *Terminal = @fieldParentPtr("node", u.failures.first.?);
+                if (model.SettleFailure.needsFloor(f.run.answer)) {
+                    if (terminal.input.model.floor) |work| {
+                        if (work.ready) work.restart();
+                        u.floors.append(u.failures.popFirst().?);
+                        u.saving_failure = false;
+                        return true;
+                    }
+                }
+                lane.finishAttempt(.of(f.t.input.binding), null);
+            },
             .claim => |*c| if (!u.lost()) {
                 _ = c.run.provenAnswer(false) catch lane.finishAttempt(.of(c.t.input.binding), null);
             },
