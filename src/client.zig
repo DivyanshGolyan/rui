@@ -4099,16 +4099,13 @@ fn readReportBody(requests: Requests, fd: std.posix.fd_t, gpa: std.mem.Allocator
 }
 
 fn toolsRefusal(reply: protocol_reply.CommandReply) error{ UnknownMcpServer, HostStopped, HostBusy, CanonicalStoreFailure, InvalidResponse } {
-    protocol_reply.checkCanonicalFailure(reply) catch |err| return err;
-    const Refusal = struct { type: []const u8 = "", code: []const u8 = "" };
-    var storage: [protocol.max_control_error_response_bytes * 2]u8 = undefined;
-    var arena = std.heap.FixedBufferAllocator.init(&storage);
-    const refusal = std.json.parseFromSliceLeaky(Refusal, arena.allocator(), reply.body, .{ .ignore_unknown_fields = true }) catch return error.InvalidResponse;
     if (host_away.unavailable(reply.status, reply.body)) |unavailable| return switch (unavailable) {
         .busy => error.HostBusy,
         .fenced => error.HostStopped,
     };
-    if (std.mem.eql(u8, refusal.code, "unknown_mcp_server")) return error.UnknownMcpServer;
+    const failure = protocol_reply.decodeReadFailure(reply, false) catch |err| return err;
+    if (failure.err() == error.CanonicalStoreFailure) return error.CanonicalStoreFailure;
+    if (failure.status == 400 and failure.diagnostic.type.eql("invocation_error") and failure.diagnostic.code.eql("unknown_mcp_server")) return error.UnknownMcpServer;
     return error.InvalidResponse;
 }
 
