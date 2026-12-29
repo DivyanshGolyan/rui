@@ -899,12 +899,16 @@ const renew_turns = rsql.Write(.{
     .expect = .{ .counted = .{ .otherwise = error.CorruptStore } },
 });
 
-const renewed_first = "SELECT f.admission_id FROM admission s JOIN command k ON k.command_key=s.command_key " ++
-    "JOIN admission f ON f.command_key=" ++ forkedKey("k") ++ " WHERE s.admission_id=turn.first_admission_id";
+// Every lookup is by equality: MySQL reads a Session's whole history per row for "the latest entry before this call".
+fn renewedAdmission(comptime source: []const u8) []const u8 {
+    return "SELECT f.admission_id FROM admission s JOIN command k ON k.command_key=s.command_key " ++
+        "JOIN admission f ON f.command_key=" ++ forkedKey("k") ++ " WHERE s.admission_id=" ++ source;
+}
+
+const renewed_first = renewedAdmission("turn.first_admission_id");
 
 const renew_call_inputs = rsql.Write(.{
-    .sql = "UPDATE model_call SET input_cutoff=max(coalesce((SELECT e.source_admission_id FROM conversation_entry e " ++
-        "WHERE e.session_ref=batch.session AND e.entry_kind=1 AND e.session_position<model_call.admission_position ORDER BY e.session_position DESC LIMIT 1),0)," ++
+    .sql = "UPDATE model_call SET input_cutoff=max(coalesce((" ++ renewedAdmission("model_call.input_cutoff") ++ "),0)," ++
         "(SELECT t.first_admission_id FROM turn t WHERE t.turn_id=model_call.turn_id)) " ++
         "FROM @rows(?1) batch WHERE model_call.session_ref=batch.session",
     .Args = SealingRows,
