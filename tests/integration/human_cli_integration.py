@@ -1289,12 +1289,16 @@ def renderer_cases():
             tty.wait(CHOICE)
             assert "printf oversized" not in tty.capture.completed, tty.capture.completed
             records = set((home / ".config/rui/requests").glob("*.json"))
-            tty.send("\r", marker)
+            warning = tty.send("\r", "Action exceeds in-app preview. Approval disabled.")
+            assert CHOICE in warning, warning
+            assert set((home / ".config/rui/requests").glob("*.json")) == records
+            tty.send("\x1b[C\r", marker)
             decisions = [json.loads(path.read_text()) for path in set((home / ".config/rui/requests").glob("*.json")) - records]
-            assert [(item["action"], item["decision"]) for item in decisions] == [(action, "allow_once")], decisions
+            assert [(item["action"], item["decision"]) for item in decisions] == [(action, "deny")], decisions
+            assert not (workspace / "renderer-oversized-effect").exists()
             tty.caller.send_signal(signal.SIGINT)
             tty.finish()
-        print("renderer: an oversized Action can be approved; left waiting, its exact shell commands survive exit", flush=True)
+        print("renderer: an oversized Action survives exit, refuses approval and accepts denial", flush=True)
 
         completed = True
     finally:
