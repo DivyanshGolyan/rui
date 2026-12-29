@@ -212,14 +212,16 @@ pub const Row = union(enum) {
 pub const Publication = struct {
     position: u64,
     ordinal: u64,
-    steps: u64,
+    steps: ?u64,
     at: ?u64,
 
-    fn clip(self: Publication, window: Window) ?Publication {
-        if (self.position != window.start.position) return self;
+    const Ordinals = struct { ordinal: u64, steps: u64 };
+
+    fn clip(self: Publication, window: Window) error{CorruptStore}!?Ordinals {
+        var result: Ordinals = .{ .ordinal = self.ordinal, .steps = self.steps orelse return error.CorruptStore };
+        if (self.position != window.start.position) return result;
         const cursor = window.start.ordinal;
-        const last = self.ordinal + (self.steps -| 1);
-        var result = self;
+        const last = self.ordinal + (result.steps -| 1);
         switch (window.direction) {
             .forward => {
                 if (cursor >= last) return null;
@@ -260,32 +262,33 @@ pub const Projection = struct {
     }
 
     pub fn start(window: Window, request: *const Request, page: *Page) Projection {
+        const skip = @intFromBool(window.request_position != 0 and window.request_ordinal == null);
         return .{ .window = window, .request = request, .page = page, .band = switch (window.direction) {
-            .forward => .{ .lower = window.start.position, .upper = @min(window.end, window.start.position + initial_width - 1) },
-            .backward => .{ .lower = window.start.position -| (initial_width - 1), .upper = window.start.position },
+            .forward => .{ .lower = window.start.position + skip, .upper = @min(window.end, window.start.position + initial_width - 1) },
+            .backward => .{ .lower = window.start.position -| (initial_width - 1), .upper = window.start.position - skip },
         } };
     }
 
     pub fn visit(self: *Projection, publication: Publication) error{CorruptStore}!bool {
-        const fact = publication.clip(self.window) orelse return true;
-        self.found = true;
         const page = self.page;
+        if (self.pending == null and Row.count(page) == self.request.limit) return self.more();
+        const fact = try publication.clip(self.window) orelse return true;
+        self.found = true;
         if (fact.steps == 0 or self.request.view == .expanded) {
             self.flush();
             const count = @max(fact.steps, 1);
             for (0..count) |offset| {
                 if (Row.count(page) == self.request.limit) return self.more();
                 const ordinal = fact.ordinal + if (self.window.direction == .forward) offset else count - 1 - offset;
-                self.item(.{ .position = fact.position, .ordinal = ordinal }, fact.at);
+                self.item(.{ .position = publication.position, .ordinal = ordinal }, publication.at);
             }
             self.width = initial_width;
             return true;
         }
-        if (self.pending == null and Row.count(page) == self.request.limit) return self.more();
-        const at = fact.at orelse return error.CorruptStore;
+        const at = publication.at orelse return error.CorruptStore;
         const range: StepRange = .{
-            .first = .{ .position = fact.position, .ordinal = fact.ordinal },
-            .last = .{ .position = fact.position, .ordinal = fact.ordinal + fact.steps - 1 },
+            .first = .{ .position = publication.position, .ordinal = fact.ordinal },
+            .last = .{ .position = publication.position, .ordinal = fact.ordinal + fact.steps - 1 },
             .first_at = at,
             .last_at = at,
             .count = fact.steps,
