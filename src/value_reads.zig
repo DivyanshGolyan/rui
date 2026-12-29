@@ -42,6 +42,10 @@ pub const Display = struct {
         return .{ .display = .{ .length = measured.length, .reads = reads, .labels = chosen, .images = if (!measured.has_images) .none else if (tiles) .tiled else .labelled, .body = .{ .parts = list } } };
     }
 
+    pub fn tiledParts(self: *const Display) ?*const protocol_reply.PartList {
+        return if (self.images == .tiled) &self.body.parts else null;
+    }
+
     pub fn stream(self: *const Display, requests: client.Requests, sink: anytype) !?protocol_reply.ReadFailure {
         return self.streamUsing(self.reads.withStandaloneRequests(requests), sink);
     }
@@ -100,7 +104,7 @@ fn labels(owner: content_value.Owner, tiles: bool) part_text.Labels {
     };
 }
 
-pub fn readList(reads: client.SessionReads, parts: content_value.Value.Parts, scratch: std.Io.File) !protocol_reply.PublicPartsReply {
+fn readList(reads: client.SessionReads, parts: content_value.Value.Parts, scratch: std.Io.File) !protocol_reply.PublicPartsReply {
     var sink: ScratchSink = .{ .io = reads.io(), .file = scratch };
     var reply_buffer: client.ReplyBuffer = .{};
     const reply = try reads.readPublicParts(parts.owner, &sink, &reply_buffer);
