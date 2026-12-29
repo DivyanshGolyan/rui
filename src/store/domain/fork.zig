@@ -34,22 +34,22 @@ pub const Opened = union(enum) {
     refused: Refusal,
 };
 
-pub const Paged = enum { more, complete, not_open };
+pub const Paged = enum { more, complete, not_open, gone };
 
-pub const Sealed = enum { sealed, not_open, pages_remain };
+pub const Sealed = enum { sealed, not_open, pages_remain, gone };
 
 const prefix_bytes = "rui.core/fork/".len + session_id.bytes + 1;
-const source_id_bytes = 2 * (session_id.bytes + 1) + 20 + 2;
+const source_id_bytes = 2 * session_id.bytes + 2 * 20 + 1 + 4;
 
 const Ref = Bounded(session_id.bytes);
 
 const Origin = struct {
     source: Ref,
-    cut: u64,
-    running: bool,
+    birth_id: u64,
+    point: fork_cut.Point,
 
-    fn format(source: []const u8, cut: u64, running: bool, fork: []const u8, buffer: *[source_id_bytes]u8) []const u8 {
-        return std.fmt.bufPrint(buffer, "{s}/{d}/{d}/{s}", .{ source, cut, @intFromBool(running), fork }) catch unreachable;
+    fn format(source: []const u8, birth_id: u64, point: fork_cut.Point, fork: []const u8, buffer: *[source_id_bytes]u8) []const u8 {
+        return std.fmt.bufPrint(buffer, "{s}/{d}/{d}/{d}/{s}", .{ source, point.position, @intFromBool(point.running), birth_id, fork }) catch unreachable;
     }
 
     fn parse(text: []const u8) !Origin {
@@ -57,7 +57,8 @@ const Origin = struct {
         const source = parts.next() orelse return error.CorruptStore;
         const cut = std.fmt.parseInt(u64, parts.next() orelse return error.CorruptStore, 10) catch return error.CorruptStore;
         const running = parts.next() orelse return error.CorruptStore;
-        return .{ .source = Ref.from(source) catch return error.CorruptStore, .cut = cut, .running = std.mem.eql(u8, running, "1") };
+        const birth_id = std.fmt.parseInt(u64, parts.next() orelse return error.CorruptStore, 10) catch return error.CorruptStore;
+        return .{ .source = Ref.from(source) catch return error.CorruptStore, .birth_id = birth_id, .point = .{ .position = cut, .running = std.mem.eql(u8, running, "1") } };
     }
 };
 
@@ -174,10 +175,8 @@ fn commandValues(comptime base: []const u8, comptime turn: []const u8, comptime 
         .session_ref = "CASE WHEN c.session_ref IS NULL THEN NULL ELSE batch.session END",
         .target = "batch.session",
         .selected_turn_id = selected,
-        .admission_cutoff = "CASE WHEN c.session_ref IS NULL THEN NULL ELSE (SELECT coalesce(max(earlier.admission_id),0) FROM admission earlier " ++
-            "WHERE earlier.session_ref=batch.session AND earlier.admission_position<c.stop_position) END",
-        .action_cutoff = "CASE WHEN c.session_ref IS NULL THEN NULL ELSE (SELECT coalesce(max(acted.action_id),0) FROM action_operation acted " ++
-            "WHERE acted.session_ref=batch.session) END",
+        .admission_cutoff = "CASE WHEN c.session_ref IS NOT NULL THEN 0 END",
+        .action_cutoff = "CASE WHEN c.session_ref IS NOT NULL THEN 0 END",
     };
 }
 
@@ -198,7 +197,7 @@ const open_session = rsql.Write(.{
     .sql = "INSERT INTO session(session_ref,workspace,provider,revision,created_seq,birth_id,workspace_digest,workspace_key,app_lane,compaction_default_derived," ++
         "import_id,import_source_system,import_source_version,import_source_id,import_transcript_version,import_next_ordinal,discover_mcp,follow_defaults) " ++
         "SELECT batch.session,s.workspace,s.provider,s.revision,batch.created_seq,batch.birth_id,s.workspace_digest,s.workspace_key,batch.session,s.compaction_default_derived," ++
-        "batch.import_id,'" ++ history_import.fork_source_system ++ "','1',batch.source_id,1,1,s.discover_mcp,s.follow_defaults " ++
+        "batch.import_id,'rui.fork','1',batch.source_id," ++ history_import.fork_version ++ ",1,s.discover_mcp,s.follow_defaults " ++
         "FROM @rows(?1) batch CROSS JOIN session s WHERE s.session_ref=batch.source",
     .Args = OpeningRows,
     .expect = .{ .counted = .{ .otherwise = error.CorruptStore } },
@@ -248,12 +247,12 @@ const open_stop = rsql.Write(.{
 });
 
 const source_facts = rsql.Read(.{
-    .sql = "SELECT workspace_key," ++ history_import.importOpenSql("session") ++ " AS importing," ++
+    .sql = "SELECT workspace_key,birth_id," ++ history_import.importOpenSql("session") ++ " AS importing," ++
         "(SELECT count(*) FROM session_revision v WHERE v.session_ref=session.session_ref) AS revisions," ++
         "(SELECT count(*) FROM session_model_choice m WHERE m.session_ref=session.session_ref) AS model_choices " ++
         "FROM session WHERE session_ref=?1",
     .Args = struct { session: []const u8 },
-    .Row = struct { workspace_key: rsql.Positive, importing: bool, revisions: u64, model_choices: u64 },
+    .Row = struct { workspace_key: rsql.Positive, birth_id: rsql.Positive, importing: bool, revisions: u64, model_choices: u64 },
     .cardinality = .optional,
 });
 
@@ -320,8 +319,7 @@ pub const Open = struct {
     fn write(t: *Open, r: *transition.Round(Open)) !void {
         const source = t.source.?;
         const fork: []const u8 = &t.reference;
-        const running: u64 = @intFromBool(t.point.running);
-        const next = t.point.position + running + 2;
+        const next = t.point.closing() + 2;
         const head: rsql.SessionHead = .{ .ref = t.reference, .workspace_key = .of(source.workspace_key.get()), .next_position = .of(next) };
         r.created(head, .idle);
 
@@ -333,7 +331,7 @@ pub const Open = struct {
             .source = try Ref.from(t.input.source),
             .cut = t.point.position,
             .prefix = try .from(std.fmt.bufPrint(&prefix, "rui.core/fork/{s}/", .{fork}) catch unreachable),
-            .source_id = try .from(Origin.format(t.input.source, t.point.position, t.point.running, fork, &source_id)),
+            .source_id = try .from(Origin.format(t.input.source, source.birth_id.get(), t.point, fork, &source_id)),
             .command_base = try r.identities(.command_seq, source.revisions),
             .birth_id = try r.identity(.birth_id),
             .created_seq = (try t.publication.at(0)).value,
@@ -352,7 +350,7 @@ pub const Open = struct {
                 .kind = command_replay.codeOf(.session_stop),
                 .digest = @splat(0),
                 .command_seq = try r.identity(.command_seq),
-                .position = t.point.position,
+                .position = t.point.closing() - 1,
             });
         }
     }
@@ -365,7 +363,7 @@ pub const Open = struct {
 const fork_facts = rsql.Read(.{
     .sql = "SELECT " ++ rsql.sessionHeadColumnsOf("session") ++ ",session.import_next_ordinal AS next_position_to_copy,session.import_source_id AS origin " ++
         "FROM session LEFT JOIN session_state session_state ON session_state.session_ref=session.session_ref " ++
-        "WHERE session.session_ref=?1 AND session.import_source_system='" ++ history_import.fork_source_system ++ "' AND session.import_sealed_at IS NULL",
+        "WHERE session.session_ref=?1 AND session.import_transcript_version=" ++ history_import.fork_version ++ " AND session.import_sealed_at IS NULL",
     .Args = struct { session: []const u8 },
     .Row = struct { session: rsql.SessionHead, next_position_to_copy: u64, origin: Bounded(source_id_bytes) },
     .cardinality = .optional,
@@ -408,10 +406,11 @@ const window_calls = "o.session_ref=batch.source AND " ++ inWindow("o.admission_
 const turn_bounds = rsql.Read(.{
     .sql = "SELECT coalesce((SELECT p.turn_id FROM model_call p @index(model_call_admission) WHERE p.session_ref=?1 AND p.admission_position<?2 " ++
         "ORDER BY p.admission_position DESC LIMIT 1),0) AS first_turn,coalesce((SELECT n.turn_id FROM model_call n @index(model_call_admission) " ++
-        "WHERE n.session_ref=?1 AND n.admission_position>=?3 ORDER BY n.admission_position LIMIT 1),9223372036854775807) AS last_turn",
-    .Args = struct { source: []const u8, start: u64, end: u64 },
+        "WHERE n.session_ref=?1 AND n.admission_position>=?3 ORDER BY n.admission_position LIMIT 1),9223372036854775807) AS last_turn " ++
+        "FROM session WHERE session_ref=?1 AND birth_id=?4",
+    .Args = struct { source: []const u8, start: u64, end: u64, birth_id: u64 },
     .Row = struct { first_turn: u64, last_turn: u64 },
-    .cardinality = .one,
+    .cardinality = .optional,
 });
 
 const turns_of_window = "turn st @index(turn_session_latest)";
@@ -436,7 +435,7 @@ const turns_from = turns_of_window ++ " LEFT JOIN turn held @index(turn_outcome_
 
 // MySQL: matching commands by IN scans every command, and each against every call of the Session.
 const interrupting = calls ++ " CROSS JOIN command c ON c.command_key=o.interrupted_by_command_key";
-const interrupts_where = " WHERE " ++ window_calls ++ " AND held.command_seq IS NULL";
+const interrupts_where = " WHERE " ++ window_calls ++ " AND o.admission_position<batch.cut AND held.command_seq IS NULL";
 const interrupts_from = interrupting ++ held_command ++ interrupts_where;
 
 const calls_joins = forkedTurn("ft", "o.turn_id") ++ " LEFT JOIN command ik ON ik.command_key=o.interrupted_by_command_key";
@@ -578,7 +577,7 @@ const copy_interrupts = copy(copying("command", "c", commandValues(
     "interrupt_base",
     "ft.turn_id",
     "NULL",
-    "(SELECT batch.operation_base+count(*) FROM " ++ calls ++ " WHERE " ++ window_calls ++ " AND o.operation_id<c.operation_id)",
+    "CASE WHEN c.operation_id IS NOT NULL THEN (SELECT batch.operation_base+count(*) FROM " ++ calls ++ " WHERE " ++ window_calls ++ " AND o.operation_id<c.operation_id) END",
     "NULL",
 ), "CROSS JOIN " ++ interrupting ++ forkedTurn("ft", "c.turn_id") ++ held_command ++ interrupts_where));
 
@@ -626,6 +625,20 @@ const copy_admissions = copy(copying("admission", "m", .{
 
 const copy_stops = copy(copying("command", "c", commandValues("stop_base", "ft.turn_id", "sel.turn_id", "fc.operation_id", "fx.action_id"), "CROSS JOIN command c @index(command_stop_position)" ++
     stops_joins ++ stops_where));
+
+const renew_stop_selection = rsql.Write(.{
+    .sql = "UPDATE command @index(command_stop_position) SET selected_turn_id=coalesce(command.selected_turn_id," ++
+        "(SELECT m.turn_id FROM model_call m WHERE m.interrupted_by_command_key=command.command_key AND m.session_ref=batch.session))," ++
+        "admission_cutoff=(SELECT coalesce(max(earlier.admission_id),0) FROM admission earlier " ++
+        "WHERE earlier.session_ref=batch.session AND earlier.admission_position<command.stop_position)," ++
+        "action_cutoff=(SELECT coalesce(max(acted.action_id),0) FROM action_operation acted JOIN model_output_item i " ++
+        "ON i.operation_id=acted.parent_operation_id AND i.call_ordinal=acted.call_ordinal " ++
+        "WHERE acted.session_ref=batch.session AND i.session_position<command.stop_position) " ++
+        "FROM @rows(?1) batch WHERE command.target=batch.session AND command.session_ref=batch.session AND command.stop_position>=batch.window_start " ++
+        "AND command.stop_position<CASE WHEN batch.window_end=batch.cut THEN batch.closing ELSE batch.window_end END",
+    .Args = WindowRows,
+    .expect = .{ .at_most = window_positions + 1 },
+});
 
 const copy_entries = copy(copying("conversation_entry", "e", .{
     .turn_id = "ft.turn_id",
@@ -759,19 +772,18 @@ pub const Page = struct {
                 t.input.scratch.origin = try Origin.parse(found.origin.slice());
                 const origin = t.input.scratch.origin;
                 const from = found.next_position_to_copy;
-                if (from >= origin.cut) return .{ .done = .complete };
-                const to = @min(from + t.input.window, origin.cut);
+                const to = @min(from + t.input.window, origin.point.position);
                 t.row = .{
                     .session = found.session.ref,
                     .source = origin.source,
                     .window_start = from,
                     .window_end = to,
-                    .calls_end = to + @intFromBool(origin.running and to == origin.cut),
+                    .calls_end = to + @intFromBool(origin.point.running and to == origin.point.position),
                     .first_turn = 0,
                     .last_turn = 0,
-                    .cut = origin.cut,
-                    .running = origin.running,
-                    .closing = origin.cut + @intFromBool(origin.running),
+                    .cut = origin.point.position,
+                    .running = origin.point.running,
+                    .closing = origin.point.closing(),
                     .prefix = prefix: {
                         var buffer: [prefix_bytes]u8 = undefined;
                         break :prefix try .from(std.fmt.bufPrint(&buffer, "rui.core/fork/{s}/", .{found.session.ref}) catch unreachable);
@@ -785,12 +797,14 @@ pub const Page = struct {
                     .action_base = 0,
                     .lost_content_id = 0,
                 };
-                r.read(turn_bounds, .{ .source = t.input.scratch.origin.source.slice(), .start = from, .end = to }, &t.bounds);
+                r.read(turn_bounds, .{ .source = t.input.scratch.origin.source.slice(), .start = from, .end = to, .birth_id = origin.birth_id }, &t.bounds);
                 return .{ .round = .bounds };
             },
             .bounds => {
-                t.row.first_turn = t.bounds.first_turn;
-                t.row.last_turn = t.bounds.last_turn;
+                const bounds = t.bounds orelse return .{ .done = .gone };
+                if (t.row.window_start >= t.row.cut) return .{ .done = .complete };
+                t.row.first_turn = bounds.first_turn;
+                t.row.last_turn = bounds.last_turn;
                 r.read(count_window, t.bind(), &t.counts);
                 return .{ .round = .counts };
             },
@@ -861,6 +875,7 @@ pub const Page = struct {
         r.writeCount(copy_admission_commands, rows, n.admission_commands);
         r.writeCount(copy_admissions, rows, n.admissions);
         r.writeCount(copy_stops, rows, n.stops);
+        r.write(renew_stop_selection, rows);
         r.writeCount(copy_instructions, rows, n.instructions);
         r.writeCount(copy_skills, rows, n.skills);
         r.writeCount(copy_entries, rows, n.entries);
@@ -942,10 +957,11 @@ const renew_refusal = rsql.Write(.{
 const Counted = struct { turns: u64, calls: u64 };
 
 const sealing_counts = rsql.Read(.{
-    .sql = "SELECT (SELECT count(*) FROM turn t WHERE t.session_ref=?1) AS turns,(SELECT count(*) FROM model_call m WHERE m.session_ref=?1) AS calls",
-    .Args = struct { session: []const u8 },
+    .sql = "SELECT (SELECT count(*) FROM turn t WHERE t.session_ref=?1) AS turns,(SELECT count(*) FROM model_call m WHERE m.session_ref=?1) AS calls " ++
+        "FROM session WHERE session_ref=?2 AND birth_id=?3",
+    .Args = struct { session: []const u8, source: []const u8, birth_id: u64 },
     .Row = Counted,
-    .cardinality = .one,
+    .cardinality = .optional,
 });
 
 const entry_totals = "FROM conversation_entry e " ++ content_domain.Field.joinStored("c", "e.content_id") ++ "WHERE e.session_ref=?1 AND e.entry_kind IN (1,2,4,5)";
@@ -1123,7 +1139,7 @@ pub const Seal = struct {
 
     input: Input,
     found: fork_facts.Result = null,
-    counts: Counted = undefined,
+    counts: sealing_counts.Result = null,
     refused_after: u64 = 0,
 
     pub fn step(t: *Seal, r: *transition.Round(Seal), ran: ?rounds.At) !transition.Next(Seal) {
@@ -1136,20 +1152,21 @@ pub const Seal = struct {
             .facts => {
                 const found = t.found orelse return .{ .done = .not_open };
                 scratch.origin = try Origin.parse(found.origin.slice());
-                if (found.next_position_to_copy < scratch.origin.cut) return .{ .done = .pages_remain };
-                r.read(sealing_counts, .{ .session = t.input.fork }, &t.counts);
+                r.read(sealing_counts, .{ .session = t.input.fork, .source = scratch.origin.source.slice(), .birth_id = scratch.origin.birth_id }, &t.counts);
                 return .{ .round = .counts };
             },
             .counts => {
                 const found = t.found.?;
+                const counts = t.counts orelse return .{ .done = .gone };
+                if (found.next_position_to_copy < scratch.origin.point.position) return .{ .done = .pages_remain };
                 var rows: SealingRows.Slice = .init(&scratch.rows);
                 var prefix: [prefix_bytes]u8 = undefined;
                 rows.add(.{
                     .session = found.session.ref,
                     .prefix = try .from(std.fmt.bufPrint(&prefix, "rui.core/fork/{s}/", .{found.session.ref}) catch unreachable),
                 });
-                r.writeCount(renew_turns, rows.args(), t.counts.turns);
-                r.writeCount(renew_call_inputs, rows.args(), t.counts.calls);
+                r.writeCount(renew_turns, rows.args(), counts.turns);
+                r.writeCount(renew_call_inputs, rows.args(), counts.calls);
                 scratch.settled = .{};
                 scratch.compacted = .{};
                 r.read(history_read, .{ .session = t.input.fork }, &scratch.history);
@@ -1189,7 +1206,7 @@ pub const Seal = struct {
     fn readRefusals(t: *Seal, r: *transition.Round(Seal)) transition.Next(Seal) {
         const scratch = t.input.scratch;
         scratch.refusals = .{};
-        r.readEach(source_refusals, .{ .session = scratch.origin.source.slice(), .cut = scratch.origin.cut, .after = t.refused_after }, Refusals.capacity, &scratch.refusals);
+        r.readEach(source_refusals, .{ .session = scratch.origin.source.slice(), .cut = scratch.origin.point.position, .after = t.refused_after }, Refusals.capacity, &scratch.refusals);
         return .{ .round = .refusals };
     }
 

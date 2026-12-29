@@ -41,7 +41,7 @@ pub const Step = struct {
 
 const next_item = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT EXISTS(SELECT 1 FROM session WHERE session_ref=?1 AND import_id=?2 AND import_next_ordinal=?3 AND import_sealed_at IS NULL AND import_source_system<>'" ++ fork_source_system ++ "') AS fits",
+    .sql = "SELECT EXISTS(SELECT 1 FROM session WHERE session_ref=?1 AND import_id=?2 AND import_next_ordinal=?3 AND import_sealed_at IS NULL AND import_transcript_version<>" ++ fork_version ++ ") AS fits",
     .Args = struct { session: []const u8, import_id: u64, ordinal: u64 },
     .Row = struct { fits: bool },
     .cardinality = .one,
@@ -65,7 +65,7 @@ test "an import step is keyed by import and ordinal, and holds by that key" {
     try std.testing.expectEqual(Step.max_key_bytes, widest.key(&buffer).len);
 }
 
-pub const fork_source_system = "rui.fork";
+pub const fork_version = std.fmt.comptimePrint("{d}", .{std.math.maxInt(@FieldType(Begin.Input, "transcript_version")) + 1});
 
 pub const Source = struct {
     system: []const u8,
@@ -73,7 +73,6 @@ pub const Source = struct {
     id: []const u8,
 
     pub fn valid(source: Source) bool {
-        if (std.mem.eql(u8, source.system, fork_source_system)) return false;
         return between(source.system, limits.max_system_bytes) and between(source.version, limits.max_version_bytes) and between(source.id, limits.max_source_id_bytes);
     }
 
@@ -81,14 +80,6 @@ pub const Source = struct {
         return text.len != 0 and text.len <= max;
     }
 };
-
-test "an import cannot name the source a fork writes" {
-    const source: Source = .{ .system = fork_source_system, .version = "1", .id = "1" };
-    try std.testing.expect(!source.valid());
-    var other = source;
-    other.system = "rui.forks";
-    try std.testing.expect(other.valid());
-}
 
 pub const Refusal = enum {
     session_not_found,
@@ -218,7 +209,7 @@ const seal_facts = rsql.Read(.{
     .sql = "SELECT " ++ rsql.sessionHeadColumnsOf("session") ++ ",import_next_ordinal AS next_ordinal,import_sealed_at IS NOT NULL AS sealed," ++
         "EXISTS(SELECT 1 FROM model_call c @index(model_call_import_ordinal) WHERE c.session_ref=session.session_ref AND c.import_ordinal=session.import_next_ordinal " ++
         "AND (c.resolved_at IS NULL OR EXISTS(SELECT 1 FROM action_operation o WHERE o.session_ref=c.session_ref AND o.parent_operation_id=c.operation_id AND o.resolution_code IS NULL))) AS item_unfinished " ++
-        "FROM session LEFT JOIN session_state session_state ON session_state.session_ref=session.session_ref WHERE import_id=?1 AND import_source_system<>'" ++ fork_source_system ++ "'",
+        "FROM session LEFT JOIN session_state session_state ON session_state.session_ref=session.session_ref WHERE import_id=?1 AND import_transcript_version<>" ++ fork_version,
     .Args = struct { import_id: u64 },
     .Row = struct { session: rsql.SessionHead, next_ordinal: u64, sealed: bool, item_unfinished: bool },
     .cardinality = .optional,

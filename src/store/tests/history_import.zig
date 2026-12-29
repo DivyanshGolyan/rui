@@ -1105,3 +1105,35 @@ fn headsCoverTheMessagesTheirSummaryReplaced(case: *store_testing.Case) !void {
 test "an imported head covers the Messages its summary replaced and keeps the ones above its floor" {
     try store_testing.forEachEngine(headsCoverTheMessagesTheirSummaryReplaced);
 }
+
+test "an existing rui.fork history import resumes after reopen and stays outside fork paging" {
+    const forking = @import("../forking.zig");
+    try store_testing.forEachEngine(struct {
+        fn run(engine: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(engine, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try configure(&storage, "legacy-import");
+            const legacy: history_import.Source = .{ .system = "rui.fork", .version = "1", .id = "arbitrary external source" };
+            const original = try begun(try storage.beginHistoryImport(session.slice(), source, 1, .{}));
+            try store_testing.exec(&storage, "UPDATE session SET import_source_system=?1,import_source_version=?2,import_source_id=?3 WHERE import_id=?4", .{ legacy.system, legacy.version, legacy.id, original.import_id });
+            try storage.close();
+            try store_testing.testingStore(engine, &storage, &tmp, std.testing.io);
+            try std.testing.expectEqual(.not_open, try forking.forkPage(&storage, std.testing.io, session.slice(), 1, .{}));
+            try std.testing.expectEqual(.not_open, try forking.sealFork(&storage, session.slice(), .{}));
+            const resumed = try begun(try storage.beginHistoryImport(session.slice(), legacy, 1, .{}));
+            try std.testing.expectEqual(original, resumed);
+            const step = stepAt(resumed.import_id, resumed.next_ordinal);
+            var key: [history_import.Step.max_key_bytes]u8 = undefined;
+            var item = try importedMessage(&tmp, "legacy-item", step.key(&key), session.slice(), "resumed");
+            defer item.removeTemporaryContent(std.testing.io) catch unreachable;
+            try std.testing.expect((try storage.appendImportedMessage(&item, null, step, .{})) == .accepted);
+            try std.testing.expectEqual(history_import.SealAnswer.sealed, try storage.sealHistoryImport(resumed.import_id, 1, .{}));
+            const sealed = try begun(try storage.beginHistoryImport(session.slice(), legacy, 1, .{}));
+            try std.testing.expect(sealed.sealed);
+            try std.testing.expectEqual(1, sealed.next_ordinal);
+        }
+    }.run);
+}

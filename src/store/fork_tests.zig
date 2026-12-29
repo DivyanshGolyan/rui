@@ -34,6 +34,12 @@ test "a fork at the first message opens empty, takes no input until sealed, and 
 
             const fork = (try forking.openFork(&storage, std.testing.io, source, first_at, .{})).opened;
             const import_id = try store_testing.queryU64(&storage, "SELECT import_id FROM session WHERE session_ref=?1", .{@as([]const u8, &fork)});
+            const step: @import("domain/history_import.zig").Step = .{ .import_id = import_id, .ordinal = 1 };
+            var key: [@TypeOf(step).max_key_bytes]u8 = undefined;
+            var item = try store_testing.completeMessage(step.key(&key), &fork, try tmp.dir.createFile(std.testing.io, "foreign-item", .{ .read = true }), "foreign");
+            defer item.removeTemporaryContent(std.testing.io) catch unreachable;
+            try item.text.file.?.writeStreamingAll(std.testing.io, "foreign");
+            try std.testing.expectEqual(.session_importing, (try storage.appendImportedMessage(&item, null, step, .{})).rejected.code);
             try std.testing.expect((try storage.sealHistoryImport(import_id, 1, .{})) == .import_not_found);
             try std.testing.expectEqual(Sealed.pages_remain, try forking.sealFork(&storage, &fork, .{}));
             try std.testing.expectEqual(Paged.complete, try forking.forkPage(&storage, std.testing.io, &fork, window_positions, .{}));
@@ -493,4 +499,128 @@ test "a fork copies the skill a steered message named when a page ends between t
         }
     };
     try store_testing.forEachEngine(Case.run);
+}
+
+fn expectStoppedActivity(storage: *Store, fork: []const u8, original: AttemptBinding) !void {
+    const pageFor = @import("Store.zig").activityPageForTesting;
+    var request: protocol.ActivityPage = .{ .view = .raw, .kinds = .initMany(&.{ .user, .model_call, .stop, .turn_ended }) };
+    try request.session.set(fork);
+    const page = try pageFor(storage, request);
+    try std.testing.expectEqual(4, page.count);
+    try std.testing.expect(!page.more);
+    try std.testing.expect(page.items[0].value == .user and page.items[1].value == .model_call and page.items[2].value == .stop and page.items[3].value == .turn_ended);
+    const user = page.items[0].value.user;
+    const call = page.items[1].value.model_call;
+    const stop = page.items[2].value.stop;
+    const ended = page.items[3].value.turn_ended;
+    try std.testing.expectEqualStrings("interrupted", call.status.slice());
+    try std.testing.expectEqual(page.items[1].position + 1, page.items[2].position);
+    try std.testing.expectEqual(page.items[2].position + 1, page.items[3].position);
+    try std.testing.expect(page.end >= page.items[3].position);
+    try std.testing.expect(ended.turn != original.turn_id and ended.operation != original.operation_id);
+    try std.testing.expectEqual(ended.operation, call.operation);
+    try std.testing.expectEqual(ended.turn, user.turn.?);
+    try std.testing.expectEqual(user.turn, stop.turn);
+    try std.testing.expectEqual(user.admission, stop.cutoff);
+    try std.testing.expectEqual(.completed, stop.completion);
+    try std.testing.expectEqual(.stopped, ended.ending);
+
+    request.limit = 1;
+    for (page.items[0..page.count], 0..) |*item, i| {
+        const single = try pageFor(storage, request);
+        try std.testing.expectEqual(1, single.count);
+        try std.testing.expectEqual(i + 1 < page.count, single.more);
+        try std.testing.expectEqual(item.position, single.items[0].position);
+        try std.testing.expectEqual(item.ordinal, single.items[0].ordinal);
+        try std.testing.expectEqual(std.meta.activeTag(item.value), std.meta.activeTag(single.items[0].value));
+        const address: protocol.ReadActivityContent = .{ .session = request.session, .position = item.position, .ordinal = item.ordinal };
+        switch (item.value) {
+            .model_call => try std.testing.expectEqual(call.tools.?, (try storage.openActivityBody(&address)).tool_set),
+            .user => _ = try storage.openActivityContent(&address),
+            .stop, .turn_ended => try std.testing.expectError(error.ContentNotFound, storage.openActivityBody(&address)),
+            else => return error.UnexpectedActivity,
+        }
+        request.position = item.position;
+        request.ordinal = item.ordinal;
+    }
+    request.position = 0;
+    request.ordinal = null;
+    request.kinds = .initOne(.stop);
+    request.end = page.items[2].position;
+    const prefix = try pageFor(storage, request);
+    try std.testing.expectEqual(.pending, prefix.items[0].value.stop.completion);
+}
+
+test "a fork gives a running call, its stop and its ending distinct Activity addresses even when the source then stops" {
+    try store_testing.forEachEngine(struct {
+        fn run(engine: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(engine, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const source = try fixtures.configureTestSessionWithMode(&storage, "running-config", "bypass");
+            try store_testing.submitTestMessage(&storage, &tmp, "start", "start", source.slice(), "start");
+            const original = try admit(&storage, source.slice());
+            const running = try forkWhole(&storage, source.slice(), null, 1);
+            try expectStoppedActivity(&storage, &running, original);
+            const opened = (try forking.openFork(&storage, std.testing.io, source.slice(), null, .{})).opened;
+            var stop = try fixtures.completeSessionStop("stop-later", source.slice());
+            try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
+            try std.testing.expectEqual(Paged.complete, try forking.forkPage(&storage, std.testing.io, &opened, window_positions, .{}));
+            try std.testing.expectEqual(Sealed.sealed, try forking.sealFork(&storage, &opened, .{}));
+            try expectStoppedActivity(&storage, &opened, original);
+            try store_testing.expectChecks(&storage);
+        }
+    }.run);
+}
+
+test "a fork preserves the Turn selected by a Session stop across page boundaries" {
+    try store_testing.forEachEngine(struct {
+        fn run(engine: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(engine, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const source = try fixtures.configureTestSessionWithMode(&storage, "stopped-config", "bypass");
+            try store_testing.submitTestMessage(&storage, &tmp, "start", "start", source.slice(), "start");
+            const original = try admit(&storage, source.slice());
+            var stop = try fixtures.completeSessionStop("stop-first", source.slice());
+            try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
+            for ([_]u32{ 1, window_positions }) |window| {
+                const fork = try forkWhole(&storage, source.slice(), null, window);
+                try expectStoppedActivity(&storage, &fork, original);
+            }
+        }
+    }.run);
+}
+
+test "a fork refuses a gone source before the first page, between pages and before sealing" {
+    try store_testing.forEachEngine(struct {
+        fn run(engine: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(engine, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const source = try fixtures.configureTestSessionWithMode(&storage, "gone-config", "bypass");
+            try store_testing.submitTestMessage(&storage, &tmp, "start", "start", source.slice(), "start");
+            try settleText(&storage, &tmp, try admit(&storage, source.slice()));
+            var forks: [3]change_ring.Id = undefined;
+            for (&forks) |*fork| fork.* = (try forking.openFork(&storage, std.testing.io, source.slice(), null, .{})).opened;
+            const first_message = try personMessage(&storage, source.slice(), 0);
+            try std.testing.expectEqual(Paged.more, try forking.forkPage(&storage, std.testing.io, &forks[1], @intCast(first_message), .{}));
+            try std.testing.expect(try rowsOf(&storage, &forks[1]) > 0);
+            try std.testing.expectEqual(Paged.complete, try forking.forkPage(&storage, std.testing.io, &forks[2], window_positions, .{}));
+            try deleteSession(&storage, source.slice());
+            const progress = "SELECT import_next_ordinal FROM session WHERE session_ref=?1 AND import_sealed_at IS NULL";
+            for (&forks) |*fork| {
+                const cursor = try store_testing.queryU64(&storage, progress, .{@as([]const u8, fork)});
+                try std.testing.expectEqual(Paged.gone, try forking.forkPage(&storage, std.testing.io, fork, window_positions, .{}));
+                try std.testing.expectEqual(Sealed.gone, try forking.sealFork(&storage, fork, .{}));
+                try std.testing.expectEqual(cursor, try store_testing.queryU64(&storage, progress, .{@as([]const u8, fork)}));
+            }
+        }
+    }.run);
 }

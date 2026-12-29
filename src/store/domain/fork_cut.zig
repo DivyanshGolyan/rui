@@ -20,7 +20,14 @@ pub const facts = rsql.Read(.{
     .cardinality = .optional,
 });
 
-pub const Point = struct { position: u64, running: bool };
+pub const Point = struct {
+    position: u64,
+    running: bool,
+
+    pub fn closing(point_at: Point) u64 {
+        return if (point_at.running) point_at.position + 2 else point_at.position;
+    }
+};
 
 pub fn point(found: @typeInfo(facts.Result).optional.child, message: ?u64) ?Point {
     if (message != null) return .{ .position = found.opening_start orelse return null, .running = false };
