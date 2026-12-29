@@ -2934,7 +2934,7 @@ fn mcpTurn(case: *store_testing.Case, meter: *RoundMeter, replies: *store_testin
     try meter.stop(.readMcpExecutionInput);
     _ = replies.keep(&input);
     meter.start();
-    try storage.handActionToServer(binding, .{ .server = "docs", .task_id = "budget-task", .ttl_ms = null, .poll_interval_ms = 1000 }, .{});
+    _ = try storage.handActionToServer(binding, .{ .server = "docs", .task_id = "budget-task", .ttl_ms = null, .poll_interval_ms = 1000 }, .{});
     try meter.stop(.handActionToServer);
     var open: [1]@import("domain/action_task.zig").Open = undefined;
     meter.start();

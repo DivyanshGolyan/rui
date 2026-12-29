@@ -6359,7 +6359,7 @@ fn recoverToolWrites(drop: Drop, lose_mcp: bool) !void {
     try std.testing.expectEqual(store_core.TicketState.pending, storage.ticketState(ticket));
     try recoverLoss(lost);
     try core.completion().core_done;
-    try mcp.completion().mcp_hand;
+    const handed_at = try mcp.completion().mcp_hand;
     try std.testing.expectEqual(if (drop == .before_commit) store_core.TicketState.redone else .durable, storage.ticketState(ticket));
     try std.testing.expectEqual(before + 2, storage.commitGeneration());
     try action_tests.expectResolution(&storage, local.action_id, "succeeded", "Found");
@@ -6376,6 +6376,7 @@ fn recoverToolWrites(drop: Drop, lose_mcp: bool) !void {
     try std.testing.expectEqualDeep(remote, page[0].binding);
     try std.testing.expectEqualStrings("docs", page[0].server.slice());
     try std.testing.expectEqualStrings("page-42", page[0].task_id.slice());
+    try std.testing.expectEqual(page[0].handed_at, handed_at);
     try std.testing.expectEqual(@as(?u64, 60000), page[0].ttl_ms);
     try std.testing.expectEqual(@as(?u64, 500), page[0].poll_interval_ms);
     try std.testing.expect(!storage.redoPending() and !storage.isFenced());
