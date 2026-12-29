@@ -2711,13 +2711,18 @@ test "SH-123 report scratch is sealed whole or discarded whole within the shared
 }
 
 test "an app claims a call only on its open line, a retried claim answers the same call, and only the holding handle settles it" {
-    try store_module.testing.forEachEngineWith(.{.success}, exerciseAppReply);
-    try store_module.testing.forEachEngineWith(.{.failure}, exerciseAppReply);
-    try store_module.testing.forEachEngineWith(.{.expired}, exerciseAppReply);
+    try exerciseAppReplies(&.{ .engine = .sqlite });
 }
 
-test "an app claim keeps a safe call's restart until the Line closes after commit" {
-    try store_module.testing.forEachEngineWith(.{.reoffered_failure}, exerciseAppReply);
+test "an app claim on MySQL checks the Line on both sides of commit and lets only the holding handle settle the call" {
+    try onMysql(exerciseAppReplies);
+}
+
+fn exerciseAppReplies(case: *const store_module.testing.Case) !void {
+    try exerciseAppReply(.success, case);
+    try exerciseAppReply(.failure, case);
+    try exerciseAppReply(.expired, case);
+    try exerciseAppReply(.reoffered_failure, case);
 }
 
 fn exerciseAppReply(scenario: enum { success, failure, reoffered_failure, expired }, case: *const store_module.testing.Case) !void {
