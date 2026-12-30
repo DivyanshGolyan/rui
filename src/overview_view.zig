@@ -1909,8 +1909,8 @@ pub const Opening = union(enum) {
                 const discard = self.visible();
                 var decision: Decision = .{
                     .cancel = self.* == .checking,
-                    .clear_return = discard,
-                    .search = if (discard) .abandon else .keep,
+                    .clear_return = discard and (change == .cancel or !facts.switching),
+                    .search = if (discard or change == .cancel) .abandon else .keep,
                 };
                 if (discard) self.* = .draining;
                 if (change == .cancel) return decision;
@@ -2660,8 +2660,6 @@ pub const State = struct {
             };
         }
         var decision = self.opening.step(change, facts);
-        if (change == .request and facts.switching) decision.clear_return = false;
-        if (change == .cancel) decision.search = .abandon;
         switch (decision.search) {
             .keep => {},
             .abandon => self.destinations.request(null),
@@ -7097,7 +7095,7 @@ test "Session confirmation cancellation discards checking and queued choices unt
     const link: Opening.Facts = .{ .return_to = "cccccc".* };
     for (stale_confirmations) |result| for ([_]bool{ false, true }) |queued| {
         var opening: Opening = .idle;
-        try std.testing.expectEqualDeep(Opening.Decision{}, opening.step(.cancel, link));
+        try std.testing.expectEqualDeep(Opening.Decision{ .search = .abandon }, opening.step(.cancel, link));
         try std.testing.expectEqualDeep(Opening.Decision{}, opening.step(.{ .completed = result }, link));
         try std.testing.expectEqualDeep(Opening.Decision{ .action = .{ .start = "aaaaaa".* } }, opening.step(first, link));
         if (queued) try std.testing.expectEqualDeep(Opening.Decision{
@@ -7106,7 +7104,7 @@ test "Session confirmation cancellation discards checking and queued choices unt
             .search = .abandon,
         }, opening.step(next, link));
         try std.testing.expectEqualDeep(Opening.Decision{ .cancel = !queued, .clear_return = true, .search = .abandon }, opening.step(.cancel, link));
-        try std.testing.expectEqualDeep(Opening.Decision{}, opening.step(.cancel, .{}));
+        try std.testing.expectEqualDeep(Opening.Decision{ .search = .abandon }, opening.step(.cancel, .{}));
         try std.testing.expectEqualDeep(Opening.Decision{}, opening.step(.{ .completed = result }, link));
         try std.testing.expectEqualDeep(Opening.Decision{ .action = .{ .start = "bbbbbb".* } }, opening.step(next, .{}));
     };
