@@ -2464,11 +2464,7 @@ fn deliver(self: *Self, outcome: anyerror!void) !?Next {
             self.host.apply(.{ .launched = answer.start_host.launch });
             return next;
         },
-        .host => |ticket| return switch (host_link.takeHostRead(&self.state.link, ticket.?)) {
-            .stale => null,
-            .refresh => self.takeHostRead(answer.host, null),
-            .probe => self.takeHostRead(answer.host, ticket),
-        },
+        .host => |ticket| return self.takeHostRead(answer.host, ticket),
         .dial => |dial| {
             const dialed: host_link.DialOutcome = if (outcome) |_| switch (answer.dialed) {
                 .line => |line| blk: {
@@ -2756,6 +2752,8 @@ fn leaveFinished(self: *Self, left: Left, settled: ?SessionFrontend.Departure, o
 }
 
 fn takeHostRead(self: *Self, read: HostRead, asked: ?host_link.Ticket) !?Next {
+    const admitted = self.state.admitHostRead(asked);
+    if (admitted == .stale) return null;
     self.host.apply(.{ .read = read.observation });
     const routes_changed = if (read.connections) |*latest| self.connections_seen == null or !self.connections_seen.?.sameRoutes(latest) else false;
     self.connections_seen = read.connections;
@@ -2765,7 +2763,7 @@ fn takeHostRead(self: *Self, read: HostRead, asked: ?host_link.Ticket) !?Next {
     }
     if (read.memory) |memory| _ = try self.event(.{ .memory = memory });
     if (try self.event(.{ .host = read.observation.facts() })) |next| return next;
-    const ticket = asked orelse return null;
+    const ticket = admitted.apply orelse return null;
     return self.event(.{ .host_seen = .{
         .ticket = ticket,
         .seen = read.observation.restartSeen(),
