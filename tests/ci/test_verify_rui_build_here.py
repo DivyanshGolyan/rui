@@ -35,7 +35,7 @@ if sys.argv[1:] == ['version']:
     print('fake')
     raise SystemExit
 with open(os.environ['ZIG_CALLS'], 'a') as f:
-    f.write(' '.join(sys.argv[1:]) + '\\n')
+    print(*sys.argv[1:], 'host=' + os.environ.get('VERIFY_RUI_SCREEN_HOST', ''), file=f)
 if os.environ.get('TAG_DURING_BUILD') and sys.argv[1:2] == ['build']:
     subprocess.run(['git', 'tag', 'v1.2.3'], check=True)
 if os.environ.get('MUTATE_DURING_BUILD') and sys.argv[1:2] == ['build']:
@@ -291,6 +291,25 @@ class BuildHereTests(unittest.TestCase):
                 self.assertIn('source changed', result.stderr)
                 self.assertFalse(list((tmp / 'cache/builds').glob('*/manifest.json')))
 
+    def test_disposable_cache_only_applies_to_the_screen_build(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, tmp, env = setup(Path(tmp))
+            command = [sys.executable, str(SCRIPT), 'build', '--here', '--screen-cache-dir']
+            for invalid in ('relative', repo / 'inside'):
+                result = subprocess.run([*command, invalid], cwd=repo, env=env, text=True, capture_output=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('outside the checkout', result.stderr)
+            self.assertFalse((tmp / 'calls').exists())
+            cache = tmp / 'batch'
+            env['RUI_BUILD_JOBS'] = '2'
+            subprocess.run([*command, cache], cwd=repo, env=env, text=True, capture_output=True, check=True)
+            product, screen, actor = (tmp / 'calls').read_text().splitlines()
+            self.assertIn('screen-emulator -j2', screen)
+            self.assertIn(f'--cache-dir {cache} host={os.uname().nodename}', screen)
+            for call in (product, actor):
+                self.assertNotIn('--cache-dir', call)
+                self.assertTrue(call.endswith('host='))
+
     def test_screen_cache_upgrade_and_source_change(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo, tmp, env = setup(Path(tmp))
@@ -305,6 +324,7 @@ class BuildHereTests(unittest.TestCase):
             self.assertEqual(Path(record['binary']).with_name(stale.name).read_text(), 'renderer')
             self.assertIn(stale.name, record['files_sha256'])
             self.assertIn('screen-emulator', (tmp / 'calls').read_text())
+            self.assertNotIn('--cache-dir', (tmp / 'calls').read_text())
         with tempfile.TemporaryDirectory() as tmp:
             repo, tmp, env = setup(Path(tmp))
             env['MUTATE_DURING_BUILD'] = '1'

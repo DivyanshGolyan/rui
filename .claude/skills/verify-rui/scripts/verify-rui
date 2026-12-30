@@ -221,6 +221,9 @@ def cmd_build(args):
         if not sha or not re.fullmatch(r"[0-9a-f]{40}", sha):
             die("build needs a full 40-hex commit SHA or --here")
         source = pathlib.Path(args.source).resolve() if args.source else CACHE / "src" / sha
+    screen_cache = getattr(args, "screen_cache_dir", None)
+    if screen_cache and (not screen_cache.is_absolute() or screen_cache.resolve().is_relative_to(source.resolve())):
+        die("--screen-cache-dir must be an absolute path outside the checkout")
     if (CACHE / "builds").resolve().is_relative_to(source.resolve()):
         die("build cache must be outside the checkout")
     if not here:
@@ -306,8 +309,11 @@ def cmd_build(args):
         result = subprocess.run(["zig", "build", "-Doptimize=ReleaseSafe", f"-j{jobs}", "--summary", "all"], cwd=source,
                                 env=env, stdout=handle, stderr=subprocess.STDOUT)
         if result.returncode == 0 and not args.no_screen:
-            result = subprocess.run(["zig", "build", "screen-emulator", f"-j{jobs}", "--prefix", str(build / "screen"), "--summary", "all"],
-                                    cwd=source, env=env, stdout=handle, stderr=subprocess.STDOUT)
+            screen_command = ["zig", "build", "screen-emulator", f"-j{jobs}", "--prefix", str(build / "screen"), "--summary", "all"]
+            if screen_cache:
+                screen_command.extend(["--cache-dir", str(screen_cache)])
+                env["VERIFY_RUI_SCREEN_HOST"] = os.uname().nodename
+            result = subprocess.run(screen_command, cwd=source, env=env, stdout=handle, stderr=subprocess.STDOUT)
     if result.returncode != 0:
         die(f"zig build failed (rc={result.returncode}); see {log}")
     screen_library = None if args.no_screen else next(path for path in sorted((build / "screen/lib").iterdir()) if not path.is_symlink())
@@ -5371,6 +5377,9 @@ def main(argv=None):
     p.add_argument("--repo"); p.add_argument("--pkg-dir"); p.add_argument("--force", action="store_true")
     p.add_argument("--source", help="existing clean detached worktree of SHA (default: cache worktree)")
     p.add_argument("--no-screen", action="store_true", help="skip the committed-screen observer library")
+    p.add_argument("--screen-cache-dir", type=pathlib.Path, metavar="DIR",
+                   help="reuse the native observer for a batch of trusted builds on one host. "
+                        "Use a private absolute path outside the checkout. Remove it after the batch.")
     p.add_argument("--upgrade", action="store_true", help="also pin the same-source synthetic release actor")
     p.set_defaults(func=cmd_build)
     p = sub.add_parser("new", help="new run: synthetic HOME/Store, fixture provider, Host, Sessions demo(bypass)/approve(ask)")
