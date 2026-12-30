@@ -117,6 +117,19 @@ def group_turns(calls):
             turn_calls = []
 
 
+def earliest_v1_followup_ns(row):
+    deltas = (row['reply_bytes'] + 3) // 4
+    action = row['action']
+    if action:
+        args, done = deltas + 3, deltas + 5
+        event, sleep = args, action['sleep_ns']
+    else:
+        completed, done = deltas + 2, deltas + 3
+        event, sleep = completed, 0
+    first = row['first_ns']
+    return first + event * (row['finish_ns'] - first) // done + sleep
+
+
 def agent_rows(agent, source, horizon):
     offset_ns = round(next(source) * NS)
     total = offset_ns
@@ -130,7 +143,7 @@ def agent_rows(agent, source, horizon):
             action = action_of(call)
             row.update(first_ns=round(call.first_s * NS), finish_ns=round(call.duration_s * NS),
                        reply_bytes=call.reply_bytes, action=action)
-            total += row['finish_ns'] + (action['sleep_ns'] if action else 0)
+            total += earliest_v1_followup_ns(row)
             yield row
         if total >= horizon:
             return
