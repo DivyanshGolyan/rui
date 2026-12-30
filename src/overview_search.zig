@@ -459,18 +459,18 @@ test "overview search waits for an uncovered presentation or handoff, outside pa
         _ = search.step(.{ .key = .enter });
         const page: Page = .{ .rows = &.{row}, .next = null, .catching_up = false };
         try std.testing.expect(search.step(.{ .answered = .{ .work = work, .answer = .{ .ready = page } } }).accepted);
-        var take = take_presented;
-        take.take_target.presented = false;
-        try std.testing.expect(search.step(take).target == null);
-        take.take_target.switching = switching;
-        take.take_target.presented = !switching;
+        var activation_event = take_presented;
+        activation_event.take_target.presented = false;
+        try std.testing.expect(search.step(activation_event).target == null);
+        activation_event.take_target.switching = switching;
+        activation_event.take_target.presented = !switching;
         inline for (.{ "main", "pasting", "upgrading" }) |field| {
-            var blocked = take;
-            @field(blocked.take_target, field) = !@field(take.take_target, field);
+            var blocked = activation_event;
+            @field(blocked.take_target, field) = !@field(activation_event.take_target, field);
             try std.testing.expect(search.step(blocked).target == null);
         }
-        try std.testing.expectEqualDeep(row.destination(), search.step(take).target.?);
-        try std.testing.expect(search.step(take).target == null);
+        try std.testing.expectEqualDeep(row.destination(), search.step(activation_event).target.?);
+        try std.testing.expect(search.step(activation_event).target == null);
         try std.testing.expect(search.step(.take_work).work == null);
     }
 }
