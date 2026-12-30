@@ -472,11 +472,10 @@ fn startTask(self: *Self, purpose: chat_core.Purpose, context: *anyopaque, worke
         chat_core.Read.start(&self.chat, purpose, self.connectionFacts().instance, null);
 }
 
-pub fn wakeFacts(self: *const Self) client_core.Chat {
+pub fn wakeFacts(self: *Self) client_core.Chat {
     return .{
         .state = &self.chat,
-        .busy = self.reader.thread != null or self.app_consent.ready() != null,
-        .held = self.hostHeld(),
+        .turn = self.turnFacts(),
         .demand = self.readDemand(.none),
         .recall = self.input.recall,
         .can_install = !self.chat.status().staged or self.app_hooks.root.canInstall(),

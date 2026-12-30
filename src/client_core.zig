@@ -24,16 +24,15 @@ pub const Connection = overview.State.ChatConnection;
 
 pub const Chat = struct {
     state: *const chat.State,
-    busy: bool,
-    held: bool,
+    turn: chat.Turn.Facts,
     demand: chat.Demand,
     recall: @import("draft_recall.zig").Recall = .{},
     can_install: bool = true,
 
     fn contribute(self: Chat, viewer: *const overview.State, now: Clock, result: *Schedule) void {
-        if (viewer.conversing == null or self.busy or self.held) return;
+        if (viewer.conversing == null) return;
         const feed = self.state.feedState(self.demand, now.awake_ns, viewer.chatReads());
-        if (self.state.readDeadline(feed, self.recall, self.can_install)) |due| result.wake(due -| now.awake_ns);
+        if (chat.Turn.deadline(self.state, self.turn, feed, self.recall, self.can_install)) |due| result.wake(due -| now.awake_ns);
     }
 
     pub fn attach(state: *const overview.State, reader: *chat.State) void {
@@ -356,7 +355,7 @@ pub const Handoff = struct {
 };
 
 fn activeChat(state: *const chat.State) Chat {
-    return .{ .state = state, .busy = false, .held = false, .demand = .{ .viewport = .{ .at_end = true } } };
+    return .{ .state = state, .turn = .{}, .demand = .{ .viewport = .{ .at_end = true } } };
 }
 
 fn testWork(state: *chat.State, original: *Original, offer: u64) void {

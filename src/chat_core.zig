@@ -83,6 +83,22 @@ pub const Turn = struct {
         done: reading.Progress,
     };
 
+    pub fn deadline(state: *const State, facts: Facts, feed: Policy.State, recall: draft_recall.Recall, can_install: bool) ?i96 {
+        var turn: Turn = .{};
+        while (true) switch (turn.next(state, facts)) {
+            .admit => turn.admitted(false),
+            .blocked, .done => return null,
+            .resume_reveal => return if (can_install) feed.now_ns else null,
+            .read => {
+                var asks = state.asks;
+                var draft = recall;
+                if (State.selectRead(&asks, &draft, 0, feed, .defer_margin) != null) return feed.now_ns;
+                return if (feed.scan_due_ns == std.math.maxInt(i96)) null else feed.scan_due_ns;
+            },
+            .quiesce, .settle_upgrade, .reopen, .cancel, .settle, .diagnose, .edit, .command => return feed.now_ns,
+        };
+    }
+
     pub fn admitted(self: *Turn, changed: bool) void {
         std.debug.assert(self.stage == .admitted);
         self.changed = self.changed or changed;
@@ -860,15 +876,6 @@ pub const State = struct {
         };
     }
 
-    pub fn readDeadline(self: *const State, feed: Policy.State, recall: draft_recall.Recall, can_install: bool) ?i96 {
-        if (self.after_upgrade.owes_read) return feed.now_ns;
-        if (self.asks.reveal == .staged) return if (can_install) feed.now_ns else null;
-        var asks = self.asks;
-        var draft = recall;
-        if (selectRead(&asks, &draft, 0, feed, .defer_margin) != null) return feed.now_ns;
-        return if (feed.scan_due_ns == std.math.maxInt(i96)) null else feed.scan_due_ns;
-    }
-
     pub fn next(self: *State, recall: *draft_recall.Recall, revision: u64, feed: Policy.State, prefetch: feed_reads.Prefetch) ?Launch {
         return selectRead(&self.asks, recall, revision, feed, prefetch);
     }
@@ -954,7 +961,7 @@ test "a free reader serves a reveal, then an open, then a sent message, then the
             .choice_open = case.choice_open,
         };
         for ([_]?Tag{ case.first, case.then }) |want| {
-            try std.testing.expectEqual(if (want != null) feed.now_ns else feed.scan_due_ns, state.readDeadline(feed, draft, true).?);
+            try std.testing.expectEqual(if (want != null) feed.now_ns else feed.scan_due_ns, Turn.deadline(&state, .{}, feed, draft, true).?);
             const launch = state.next(&draft, 23, feed, .allow_margin);
             try std.testing.expectEqual(want, if (launch) |got| std.meta.activeTag(got) else null);
             if (launch) |got| switch (got) {
@@ -1127,6 +1134,11 @@ test "chat_core a turn admits, drains a busy reader, gives an edit priority and 
     var state: State = .{};
     var turn: Turn = .{};
     var facts: Turn.Facts = .{ .reader = .running, .edit_queued = true, .command_queued = true };
+    const feed = state.feedState(.{ .viewport = .{ .at_end = true } }, 7, .linked);
+    try std.testing.expect(Turn.deadline(&state, .{ .reader = .running }, feed, .{}, true) == null);
+    try std.testing.expect(Turn.deadline(&state, .{ .host_held = true }, feed, .{}, true) == null);
+    try std.testing.expect(Turn.deadline(&state, .{ .prospective = true }, feed, .{}, true) == null);
+    try std.testing.expectEqual(feed.now_ns, Turn.deadline(&state, facts, feed, .{}, true).?);
     try std.testing.expect(turn.next(&state, facts) == .admit);
     try std.testing.expect(turn.next(&state, facts) == .cancel);
     facts.reader = .done;
@@ -1138,6 +1150,7 @@ test "chat_core a turn admits, drains a busy reader, gives an edit priority and 
     for ([_]bool{ false, true }) |permission| {
         turn = .{};
         facts = .{ .consent_preparing = permission };
+        try std.testing.expectEqual(!permission, Turn.deadline(&state, facts, feed, .{}, true) != null);
         try std.testing.expect(turn.next(&state, facts) == .admit);
         try std.testing.expectEqual(!permission, turn.next(&state, facts) == .read);
     }
