@@ -7467,9 +7467,9 @@ test "Ctrl-R waits for an Action before card adoption and Stop remains available
     try std.testing.expectEqual(@as(usize, 1), overview.stops);
     self.live.work = .idle;
     try std.testing.expectEqual(key.*, self.composeFacts().view().recoverable.?);
-    try self.slashCommand(&ctx, "/recover other");
+    try self.slashCommand(&ctx, "/recover 01234567-89ab-4cde-8012-0123456789ac");
     try std.testing.expect(self.submission.core.retry == null);
-    try std.testing.expect(std.mem.indexOf(u8, self.notice.current(self.nowMs()).?.words, "does not match") != null);
+    try say_text.expectOptional("! Recovery key does not match this original submission; nothing sent.", self.notice.pending());
     try self.slashCommand(&ctx, "/recover " ++ key);
     try std.testing.expectEqual(key.*, self.submission.core.retry.?);
     try std.testing.expectEqualStrings("kept", self.input.composition().bytes);
