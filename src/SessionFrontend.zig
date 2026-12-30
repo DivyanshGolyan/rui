@@ -476,7 +476,7 @@ pub fn wakeFacts(self: *Self) client_core.Chat {
     return .{
         .state = &self.chat,
         .turn = self.turnFacts(),
-        .demand = self.readDemand(.none),
+        .demand = self.readDemand(),
         .recall = self.input.recall,
         .can_install = !self.chat.status().staged or self.app_hooks.root.canInstall(),
     };
@@ -3810,7 +3810,9 @@ fn upgradePhase(self: *const Self) session_upgrade.Phase {
 }
 
 fn readerState(self: *Self) reader_policy.Reader {
-    return if (self.reader.thread == null) .idle else if (self.reader.completed()) .done else .running;
+    if (self.reader.thread == null) return .idle;
+    if (self.reader.completed()) return .done;
+    return if (self.reader.cancellation.stopped.load(.acquire)) .cancelling else .running;
 }
 
 fn turnFacts(self: *Self) chat_core.Turn.Facts {
@@ -4504,13 +4506,12 @@ fn awakeNs(self: *const Self) @FieldType(FeedPolicy.State, "now_ns") {
 }
 
 fn feedStateAt(self: *Self, now_ns: @FieldType(FeedPolicy.State, "now_ns")) FeedPolicy.State {
-    const screen = self.screen;
-    const need = screen.anchor.need(screen.feed.anchored(&screen.anchor, screen.textLayout(), self.app_content.presentation()), screen.height, screen.feed.edges());
-    return self.chat.feedState(self.readDemand(need), now_ns, self.connectionFacts().pacing);
+    return self.chat.feedState(self.readDemand(), now_ns, self.connectionFacts().pacing);
 }
 
-fn readDemand(self: *const Self, need: @FieldType(chat_core.Viewport, "need")) chat_core.Demand {
+fn readDemand(self: *const Self) chat_core.Demand {
     const screen = self.screen;
+    const entries = screen.feed.anchored(&screen.anchor, screen.textLayout(), self.app_content.presentation());
     return .{
         .tools_shown = self.tools.shown(),
         .hint_owed = self.hint.owed(),
@@ -4521,7 +4522,7 @@ fn readDemand(self: *const Self, need: @FieldType(chat_core.Viewport, "need")) c
         .submission = self.submission.facts().view != null,
         .viewport = .{
             .geometry_ready = self.app_content.size.width != 0 and self.app_content.size.height != 0,
-            .need = need,
+            .need = screen.anchor.need(entries, screen.height, screen.feed.edges()),
             .at_end = screen.feed.at_end,
             .low = screen.feed.low,
             .high = screen.feed.high,
@@ -10670,6 +10671,95 @@ test "Thinking ticks without a Host change only while its line is on screen" {
             try std.testing.expect(std.mem.indexOf(u8, try held.shownThroughRoot(), if (case == .tools) "9s" else "Thinking · 9s") != null);
         }
     }
+}
+
+const WakeFixture = struct {
+    const now: client_core.Clock = .{ .wall_ms = 5000, .awake_ns = 10 };
+    const reference = "k7m2qx".*;
+
+    viewer: ArchiveOverview = .{ .state = undefined },
+    feed: FeedFixture = undefined,
+
+    fn init(self: *@This()) !void {
+        try self.viewer.init();
+        errdefer self.viewer.deinit();
+        const viewer = &self.viewer.state;
+        try overview_view.testPolling(viewer, now.wall_ms, .{ .instance = @splat(1), .started_at = 1, .slots = 2, .slots_in_use = 0 });
+        _ = try overview_view.step(viewer, .{ .conversation = reference });
+        const owed = viewer.takeChatRead().?;
+        _ = try overview_view.step(viewer, .{ .conversed = .{ .reference = reference, .work = .idle, .input = .{ .chat_read = .{ .ticket = owed.ticket, .read = true } } } });
+        self.feed = try FeedFixture.createWithDrafts(&reference, null);
+        self.feed.held.pacing = viewer.chatConnection(reference).pacing;
+    }
+
+    fn deinit(self: *@This()) void {
+        self.feed.destroy();
+        self.viewer.deinit();
+    }
+
+    fn due(self: *@This()) bool {
+        return client_core.Schedule.plan(&self.viewer.state, now, self.feed.held.self.wakeFacts()).wait_ns == 0;
+    }
+};
+
+test "SessionFrontend the viewer wakes for an unloaded viewport but not a held selection or blocked edge" {
+    var fixture: WakeFixture = .{};
+    try fixture.init();
+    defer fixture.deinit();
+    const held = fixture.feed.held;
+    const self = &held.self;
+    try fixture.feed.longPage(.opening, 100);
+    _ = try held.draw();
+    try std.testing.expect(!fixture.due());
+    try self.scroll(false, 200);
+    _ = try held.draw();
+    try std.testing.expectEqual(feed_reads.Read.fill_above, FeedPolicy.nextRead(self.feedState(), .defer_margin).?);
+    try std.testing.expect(fixture.due());
+    var ctx = held.context();
+    for ([_]vaxis.Mouse{
+        .{ .col = 0, .row = 1, .button = .left, .mods = .{}, .type = .press },
+        .{ .col = 4, .row = 2, .button = .left, .mods = .{}, .type = .release },
+    }) |mouse| {
+        try self.app_content.widget().handleEvent(&ctx, .{ .mouse = mouse });
+        try std.testing.expectEqual(mouse.type != .release, self.app_content.selectionHeld());
+        try std.testing.expectEqual(mouse.type == .release, fixture.due());
+    }
+    const fill = (try self.nextRead(.defer_margin)).?.feed;
+    try self.launchWith(self.freeze(self.scheduledRead(fill.read, fill.page)), RowWorkers.fail);
+    try self.settleReader();
+    try std.testing.expect(FeedPolicy.nextRead(self.feedState(), .defer_margin) == null);
+    try std.testing.expect(!fixture.due());
+}
+
+test "SessionFrontend the viewer wakes once to cancel a reader and again when it finishes" {
+    const Worker = struct {
+        fn wait(raw: *anyopaque, task: *Task) !void {
+            const gate: *std.Io.Event = @ptrCast(@alignCast(raw));
+            gate.waitUncancelable(task.io);
+            try task.requests().check();
+        }
+    };
+    var fixture: WakeFixture = .{};
+    try fixture.init();
+    defer fixture.deinit();
+    const held = fixture.feed.held;
+    const self = &held.self;
+    var gate: std.Io.Event = .unset;
+    defer gate.set(std.testing.io);
+    const job = self.freeze(self.activityRead());
+    try self.startTask(job.request.read.purpose(), &gate, Worker.wait);
+    try std.testing.expect(!fixture.due());
+    self.pending.queueCommand("/requests");
+    try std.testing.expect(fixture.due());
+    _ = try self.update(.defer_margin);
+    try std.testing.expect(CancelledRead.stopped(&self.reader));
+    for (0..2) |_| try std.testing.expect(!fixture.due());
+    gate.set(std.testing.io);
+    try awaitReader(held);
+    try std.testing.expect(fixture.due());
+    try self.settleReader();
+    try std.testing.expect(fixture.due());
+    try std.testing.expectEqualStrings("/requests", self.pending.command().?);
 }
 
 test "running tools leave time for permissions and viewport history between refreshes" {

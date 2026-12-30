@@ -1141,7 +1141,10 @@ test "chat_core a turn admits, drains a busy reader, gives an edit priority and 
     try std.testing.expectEqual(feed.now_ns, Turn.deadline(&state, facts, feed, .{}, true).?);
     try std.testing.expect(turn.next(&state, facts) == .admit);
     try std.testing.expect(turn.next(&state, facts) == .cancel);
+    facts.reader = .cancelling;
+    try std.testing.expect(Turn.deadline(&state, facts, feed, .{}, true) == null);
     facts.reader = .done;
+    try std.testing.expectEqual(feed.now_ns, Turn.deadline(&state, facts, feed, .{}, true).?);
     try std.testing.expect(turn.next(&state, facts) == .settle);
     facts.reader = .idle;
     try std.testing.expect(turn.next(&state, facts) == .edit);
