@@ -984,16 +984,25 @@ const Click = union(enum) {
     tools,
 };
 
-fn submissionPresentation(self: *const Self, view: ?Submission.View) session_notice.Presentation {
-    const presentation = session_notice.presentation(self.reading.opening.owing(), self.app_consent.asking(), self.failures.original(view));
-    if (presentation.action == .retry and self.composeFacts().waiting()) return .{ .status = self.waitingNotice() };
+fn submissionPresentation(self: *const Self, view: ?Submission.View, stoppable: bool) session_notice.Presentation {
+    var presentation = session_notice.presentation(self.reading.opening.owing(), self.app_consent.asking(), self.failures.original(view));
+    if (presentation.action != .retry or !self.composeFacts().waiting()) return presentation;
+
+    const original = view.?;
+    presentation.action = .status;
+    if (original.kind == .message) presentation.note = .quiet(if (original.state == .not_started) "Not sent · details" else "Not confirmed · details");
+    if (!self.reading.opening.owing()) presentation.status = switch (original.kind) {
+        .message => self.waitingNotice("", stoppable),
+        .decision => if (original.state == .not_started) self.waitingNotice("Decision not sent · ", stoppable) else self.waitingNotice("Decision not confirmed · ", stoppable),
+        .session_retry => if (original.state == .not_started) self.waitingNotice("Retry not sent · ", stoppable) else self.waitingNotice("Retry not confirmed · ", stoppable),
+    };
     return presentation;
 }
 
-fn waitingNotice(self: *const Self) Say {
-    if (self.app_consent.asking()) return session_notice.decision(self.screen.view == .action);
-    if (self.submission.facts().view == null) return Say.quiet("Action needs a decision.");
-    return Say.attention(if (self.live.work.stoppable()) "Decide in another viewer · " ++ session_chrome.stop_key else "Action needs a decision in another viewer.");
+fn waitingNotice(self: *const Self, comptime prefix: []const u8, stoppable: bool) Say {
+    if (self.app_consent.asking()) return if (prefix.len == 0) session_notice.decision(self.screen.view == .action) else .attention(prefix ++ "details");
+    const words = prefix ++ "Decide in another viewer";
+    return .attention(if (stoppable) words ++ " · " ++ session_chrome.stop_key else words);
 }
 
 fn chromeClick(comptime click: Click) *const fn (*anyopaque, *vxfw.EventContext) anyerror!void {
@@ -1003,7 +1012,8 @@ fn chromeClick(comptime click: Click) *const fn (*anyopaque, *vxfw.EventContext)
             if (self.presence != .here) return;
             const original: ?[]const u8 = if (click == .recovery or click == .details) original: {
                 const view = self.submission.facts().view orelse return;
-                const action = self.submissionPresentation(view).action orelse return;
+                const said = self.lender.line(self.lender.context, self.live.work.stoppable());
+                const action = self.submissionPresentation(view, said.stoppable).action orelse return;
                 if (click == .recovery and click.recovery != action) return;
                 break :original self.chrome.recoveryFor(view, action) orelse return;
             } else null;
@@ -1984,7 +1994,8 @@ fn drawAt(self: *Self, ctx: vxfw.DrawContext, now_ms: u64, awake_ns: @FieldType(
     self.app_screen.style = normal;
     self.app_preview.present(.{ .caps = caps, .document = screen.shownPage(), .colour = self.screen.colour });
     const submitted = self.submission.facts();
-    const original_presentation = self.submissionPresentation(submitted.view);
+    const said = self.lender.line(self.lender.context, self.live.work.stoppable());
+    const original_presentation = self.submissionPresentation(submitted.view, said.stoppable);
     const message_note = original_presentation.note;
     const at_latest = screen.view == .feed and screen.anchor.following();
     const presentation = submitted.queueView(self.queue.facts(), at_latest);
@@ -2021,7 +2032,6 @@ fn drawAt(self: *Self, ctx: vxfw.DrawContext, now_ms: u64, awake_ns: @FieldType(
     }
     self.app_info.retireFrame();
     self.app_info.present(self.infoProps(now_ms));
-    const said = self.lender.line(self.lender.context, self.live.work.stoppable());
     const browsing = screen.view != .feed or !screen.anchor.following();
     self.unseen.update(.{ .viewed = .{ .following = screen.anchor.following() } });
     const chrome = &self.chrome;
@@ -3982,7 +3992,7 @@ fn applyComposition(self: *Self, operation: chat_compose.Operation) !void {
         .nothing => {},
         .withdraw => unreachable,
         .preview_limit => self.notice.update(.{ .post = session_notice.preview_limit }),
-        .needs_decision => self.notice.update(.{ .post = self.waitingNotice() }),
+        .needs_decision => self.notice.update(.{ .post = if (self.app_consent.asking()) session_notice.decision(self.screen.view == .action) else Say.quiet("Action needs a decision.") }),
         .upgrade => |phase| self.notice.update(.{ .post = session_upgrade.refusal(phase) }),
         .refresh => self.refreshAcceptedMessage(),
         .recover => |key| _ = try self.submission.send(.{ .recover = key }),
@@ -7456,7 +7466,8 @@ test "Ctrl-R waits for an Action before card adoption and Stop remains available
     try std.testing.expect(!try self.admit());
     try std.testing.expect(self.submission.core.retry == null);
     try std.testing.expect(self.composeFacts().view().recoverable == null);
-    try std.testing.expect(self.submissionPresentation(self.submission.facts().view).action == null);
+    try std.testing.expect(try rowWith(held, "Not confirmed · details") != null);
+    try std.testing.expect(try rowWith(held, keymap.retry_hint) == null);
     try held.keys("\x12");
     var ctx = held.context();
     try self.slashCommand(&ctx, "/recover " ++ key);
@@ -7465,6 +7476,9 @@ test "Ctrl-R waits for an Action before card adoption and Stop remains available
     try std.testing.expect(try rowWith(held, session_chrome.stop_key) != null);
     try held.keys("\x18");
     try std.testing.expectEqual(@as(usize, 1), overview.stops);
+    try std.testing.expect(try rowWith(held, session_chrome.stop_key) == null);
+    try std.testing.expect(try rowWith(held, "another viewer") != null);
+    try std.testing.expect(try rowWith(held, "Not confirmed · details") != null);
     self.live.work = .idle;
     try std.testing.expectEqual(key.*, self.composeFacts().view().recoverable.?);
     try self.slashCommand(&ctx, "/recover 01234567-89ab-4cde-8012-0123456789ac");
@@ -9911,6 +9925,36 @@ test "SessionFrontend footer recovery keeps an unconfirmed Decision ahead of loc
         defer _ = self.submission.join();
         try std.testing.expect(self.submission.facts().running);
     };
+}
+
+test "SessionFrontend footer recovery keeps the unconfirmed Decision and details during approval" {
+    for ([_]u16{ 46, 140 }) |width| {
+        var fixture: ChromeFixture = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        const self = fixture.self;
+        self.submission.core.intent = .{ .decision = .{ .action = 19, .choice = .deny } };
+        self.submission.core.key = @splat('K');
+        self.submission.core.progress.state = .unconfirmed;
+        self.live.work = .{ .state = .{ .approval = .{ .since = 1 } }, .first_action = 17 };
+        ChromeFixture.overview_says = Say.quiet("Overview notice");
+        defer ChromeFixture.overview_says = null;
+        self.notice.update(.{ .show = .{ .say = Say.quiet("Copied 3 lines"), .now_ms = ChromeFixture.now() } });
+        const rows = try fixture.rowsAtWidth(width);
+        try std.testing.expect(ChromeFixture.find(&rows, "! Decision not confirmed") != null);
+        try std.testing.expect(std.mem.indexOf(u8, rows[22], "details") != null);
+        for (rows) |row| {
+            try std.testing.expect(std.mem.indexOf(u8, row, keymap.retry_hint) == null);
+            try std.testing.expect(std.mem.indexOf(u8, row, "Overview notice") == null);
+            try std.testing.expect(std.mem.indexOf(u8, row, "Copied 3 lines") == null);
+        }
+        try std.testing.expect(self.chrome.status.bar.notice == null);
+        const arena = fixture.arena.allocator();
+        const frame = try fixture.widget.draw(.{ .arena = arena, .cell_arena = arena, .min = .{}, .max = .{ .width = width, .height = 24 }, .cell_size = .{} });
+        try clickFooterWord(&fixture.ctx, frame, "details", 22);
+        try std.testing.expectEqual(Screen.ViewKind.details, self.screen.view);
+        try std.testing.expect(!self.submission.facts().running);
+    }
 }
 
 test "SessionFrontend footer recovery never discards a replacement with an identical label" {

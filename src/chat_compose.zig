@@ -256,9 +256,14 @@ test "chat actions apply the same send constraints to displayed and activated of
 test "chat actions retain limited approvals until denial and withdraw on Host loss" {
     for ([_]bool{ false, true }) |complete| {
         var card: ActionConsent = .{};
+        card.apply(.{ .adopt = .{ .action = 17, .complete = true } });
+        try std.testing.expect(card.draw());
         card.apply(.{ .adopt = .{ .action = 19, .complete = complete } });
         const facts: Facts = .{ .approvals = card.offers() };
         const shown = facts.view().approval.?;
+        try std.testing.expect(card.choose(.{ .action = shown.action, .choice = .allow_once }) == null);
+        try std.testing.expect(card.choose(.{ .action = shown.action, .choice = .deny }) == null);
+        try std.testing.expect(card.draw());
         try std.testing.expect(card.choose(.{ .action = 17, .choice = .allow_once }) == null);
         const allow = card.choose(.{ .action = shown.action, .choice = .allow_once }).?;
         if (!complete) {

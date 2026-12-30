@@ -118,12 +118,16 @@ pub fn draw(self: *Self) bool {
     return changed and self.drawn != null;
 }
 
+fn displayed(self: *const Self) ?Request {
+    const request = self.request orelse return null;
+    return if (self.drawn == request.action) request else null;
+}
+
 pub fn handle(self: *Self, input: Input, pasting: bool) ?policy.Outcome {
     const pressed = self.pressed;
     self.pressed = null;
     if (pasting or self.row != .selector) return null;
-    const request = self.request orelse return null;
-    if (self.drawn != request.action) return null;
+    const request = self.displayed() orelse return null;
     const choice: policy.Choice = switch (input) {
         .press => |choice| {
             if (choice) |value| self.pressed = .{ .action = request.action, .choice = value };
@@ -149,7 +153,8 @@ pub fn handle(self: *Self, input: Input, pasting: bool) ?policy.Outcome {
 }
 
 pub fn choose(self: *Self, decision: policy.Decision) ?policy.Outcome {
-    if (self.actionId() != decision.action) return null;
+    const request = self.displayed() orelse return null;
+    if (request.action != decision.action) return null;
     if (decision.choice == .allow_once and self.previewLimited()) return .preview_limit;
     self.apply(.withdraw);
     return .{ .decision = decision };
