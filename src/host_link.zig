@@ -19,7 +19,7 @@ const redial_max_ms = 4_000;
 const list_poll_ms = 1_000;
 const chat_poll_ms = 250;
 
-pub const Slot = enum { line, host_read, target0, target1, target2, target3, target4, target5, target6, target7, target8 };
+pub const Slot = enum { line, host_read, refresh, target0, target1, target2, target3, target4, target5, target6, target7, target8 };
 const target_slots = [max_targets]Slot{ .target0, .target1, .target2, .target3, .target4, .target5, .target6, .target7, .target8 };
 const Ledger = ticket_ledger.LedgerOf(Slot);
 pub const Ticket = Ledger.Ticket;
@@ -91,6 +91,7 @@ pub const Event = union(enum) {
     read_done: Ticket,
     read_failed: Ticket,
     host_read: HostRead,
+    refreshed: [16]u8,
     changed: Target,
     upgrade: enum { holds, released },
     tick,
@@ -381,7 +382,11 @@ pub fn update(state: *State, event: Event, now_ms: u64, active_read: ?Ticket, ou
         .lost => move(state, .lost, now_ms, out),
         .read_done => |ticket| if (admits(state, ticket)) readDone(state, ticket, now_ms),
         .read_failed => |ticket| if (admits(state, ticket)) readFailed(state, ticket, now_ms, out),
-        .host_read => |read| if (admits(state, read.ticket)) onHostRead(state, read, now_ms, out),
+        .host_read => |read| if (admits(state, read.ticket)) onHostRead(state, read.seen, read.instance, read.start_available, now_ms, out),
+        .refreshed => |instance| if (instanceChanged(state, instance)) {
+            move(state, .lost, now_ms, out);
+            onHostRead(state, .up, instance, false, now_ms, out);
+        },
         .changed => |target| if (indexOf(state, target)) |index| state.watched[index].?.on(.changed, now_ms),
         .upgrade => |upgrade| switch (upgrade) {
             .holds => onHolds(state, now_ms, out),
@@ -416,6 +421,19 @@ pub fn view(state: *const State) View {
 
 pub fn admits(state: *const State, ticket: Ticket) bool {
     return state.tickets.admit(ticket, .read) == .apply;
+}
+
+pub fn refreshTicket(state: *State) Ticket {
+    state.tickets.supersede(.refresh);
+    return state.tickets.issue(.refresh);
+}
+
+pub fn takeHostRead(state: *State, ticket: Ticket) enum { stale, refresh, probe } {
+    if (!admits(state, ticket)) return .stale;
+    if (ticket.slot == .host_read) return .probe;
+    std.debug.assert(ticket.slot == .refresh);
+    state.tickets.supersede(.refresh);
+    return .refresh;
 }
 
 pub fn reads(state: *const State) bool {
@@ -521,6 +539,7 @@ fn onFrame(state: *State, frame: line_wire.ServerFrame, now_ms: u64, out: *Effec
             if (instanceChanged(state, hello.instance)) {
                 changedInstance(state, hello.instance, now_ms, out);
             } else {
+                if (state.instance == null) state.tickets.supersede(.refresh);
                 state.instance = hello.instance;
             }
         },
@@ -588,21 +607,21 @@ fn onTick(state: *State, now_ms: u64, out: *Effects) void {
     }
 }
 
-fn onHostRead(state: *State, read: HostRead, now_ms: u64, out: *Effects) void {
+fn onHostRead(state: *State, seen: host_restart.Seen, observed: ?[16]u8, start_available: bool, now_ms: u64, out: *Effects) void {
     state.tickets.supersede(.host_read);
     state.probe = null;
     const decision = host_restart.decide(.{
         .previous = state.seen,
-        .next = read.seen,
+        .next = seen,
         .allowance = state.allowance,
         .upgrade_holds = std.meta.activeTag(state.link) == .held,
-        .start_available = read.start_available,
+        .start_available = start_available,
     });
-    state.seen = read.seen;
+    state.seen = seen;
     state.allowance = decision.allowance;
     if (decision.start) out.push(.start_host);
     var moved = false;
-    if (read.instance) |instance| {
+    if (observed) |instance| {
         moved = instanceChanged(state, instance);
         if (moved) {
             changedInstance(state, instance, now_ms, out);
@@ -611,7 +630,7 @@ fn onHostRead(state: *State, read: HostRead, now_ms: u64, out: *Effects) void {
         }
     }
     move(state, .{ .read_answered = .{
-        .lost = std.meta.activeTag(read.seen) != .up or read.instance == null,
+        .lost = std.meta.activeTag(seen) != .up or observed == null,
         .moved = moved,
     } }, now_ms, out);
 }
@@ -629,6 +648,7 @@ fn readFailed(state: *State, ticket: Ticket, now_ms: u64, out: *Effects) void {
 
 fn changedInstance(state: *State, instance: [16]u8, now_ms: u64, out: *Effects) void {
     state.instance = instance;
+    state.tickets.supersede(.refresh);
     for (target_slots) |slot| state.tickets.supersede(slot);
     eachWatched(state, .reset, now_ms);
     move(state, .watch_reset, now_ms, out);
@@ -935,6 +955,7 @@ test "every event over every link and target phase keeps the invariants" {
             .{ .host_read = .{ .ticket = host, .seen = .{ .stopped = .unasked }, .instance = instance_b, .start_available = true } },
             .{ .host_read = .{ .ticket = host, .seen = .held, .instance = null, .start_available = false } },
             .{ .host_read = .{ .ticket = host, .seen = .{ .stopped = .asked }, .instance = instance_a, .start_available = true } },
+            .{ .refreshed = instance_b },
             .{ .upgrade = .holds },
             .{ .upgrade = .released },
             .tick,
@@ -1021,6 +1042,43 @@ test "an instance change drops every outstanding read and rereads the open chat 
     const fresh = rereadTicket(moved) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(usize, 0), countOf(step(&state, .{ .read_done = old }, 2), .reread));
     try std.testing.expect(state.tickets.admit(fresh, .read) == .apply);
+}
+
+test "Host refreshes yield to a newer hello and obsolete probes cannot spend a restart" {
+    var state: State = .{ .instance = instance_a };
+    const line_ticket = dialTicket(step(&state, .{ .interest = chatInterest(alpha) }, 0)).?;
+    _ = step(&state, .{ .dialed = .{ .ticket = line_ticket, .outcome = .open } }, 0);
+    const old = refreshTicket(&state);
+    _ = step(&state, .{ .frame = .{ .ticket = line_ticket, .frame = .{ .hello = .{ .line = 2, .instance = instance_b } } } }, 1);
+    try std.testing.expect(takeHostRead(&state, old) == .stale);
+    const current = refreshTicket(&state);
+    try std.testing.expect(takeHostRead(&state, current) == .refresh);
+    try std.testing.expect(takeHostRead(&state, current) == .stale);
+    const probe = readHostTicket(step(&state, .lost, 2)).?;
+    try std.testing.expect(takeHostRead(&state, probe) == .probe);
+    _ = step(&state, .{ .refreshed = instance_a }, 3);
+    try std.testing.expect(takeHostRead(&state, probe) == .stale);
+    const stopped = step(&state, .{ .host_read = .{ .ticket = probe, .seen = .{ .stopped = .unasked }, .instance = instance_b, .start_available = true } }, 4);
+    try std.testing.expectEqual(0, stopped.slice().len);
+    try std.testing.expectEqual(host_restart.Allowance.unspent, state.allowance);
+    try std.testing.expectEqual(instance_a, state.instance.?);
+}
+
+test "a periodic Host replacement closes the old line and ignores a late hello" {
+    var state: State = .{ .instance = instance_a, .allowance = .spent };
+    const line_ticket = dialTicket(step(&state, .{ .interest = chatInterest(alpha) }, 0)).?;
+    const old = rereadTicket(step(&state, .{ .dialed = .{ .ticket = line_ticket, .outcome = .open } }, 0)).?;
+    const moved = step(&state, .{ .refreshed = instance_b }, 1);
+    try std.testing.expectEqual(1, moved.slice().len);
+    try std.testing.expectEqual(1, countOf(moved, .close_line));
+    try std.testing.expect(!admits(&state, old));
+    const late = step(&state, .{ .frame = .{ .ticket = line_ticket, .frame = .{ .hello = .{ .line = 1, .instance = instance_a } } } }, 2);
+    try std.testing.expectEqual(0, late.slice().len);
+    try std.testing.expectEqual(instance_b, state.instance.?);
+    try std.testing.expectEqual(host_restart.Allowance.spent, state.allowance);
+    const retry = step(&state, .tick, deadline(&state).?);
+    try std.testing.expectEqual(1, retry.slice().len);
+    try std.testing.expectEqual(instance_b, retry.slice()[0].dial.instance.?);
 }
 
 test "a removed target's answer is dropped, and the slot's next reader is judged by its own epoch" {

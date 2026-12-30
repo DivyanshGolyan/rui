@@ -128,7 +128,7 @@ pub const HostRead = struct {
 };
 
 const Refresh = @import("model_refresh_state.zig");
-const ModelWork = union(enum) { list: model_list.Read, resolve: model_picker.Lookup, refresh: Refresh.Work };
+const ModelWork = view.ModelWork;
 const ModelBody = union(enum) {
     ready: struct { menu: model_picker.Menu },
     refresh: client.ModelRefreshReply,
@@ -214,47 +214,26 @@ const Prospect = struct {
     }
 };
 
-const Job = union(enum) {
-    host: ?host_link.Ticket,
-    start_host: struct { restore: bool = false },
-    dial: host_link.Dial,
-    list,
-    archived: view.ArchivedRead,
-    lines: view.Reads,
-    stop: view.Reference,
-    stop_action: view.ActionStop,
-    archive: view.ArchiveRequest,
-    pin: view.PinRequest,
-    models: ModelWork,
-    defaults: DefaultsEdit,
-    mcp: []const u8,
-    saved_connections,
-    connection_detail: AppSettings.DetailRequest,
-    connection_check: struct { ticket: u64, request: *connection_editor.Request },
-    connection_edit: struct { request: *connection_editor.Request, kind: std.meta.Tag(ConnectionChange), receipt: Receipts.Reservation },
-    sign_out: AppSettings.SignOutTarget,
-    restart,
+const Pending = view.Pending(struct {
+    pub const Defaults = DefaultsEdit;
+    pub const Mcp = []const u8;
+    pub const Detail = AppSettings.DetailRequest;
+    pub const Check = *connection_editor.Request;
+    pub const Edit = struct { request: *connection_editor.Request, kind: std.meta.Tag(ConnectionChange), receipt: Receipts.Reservation };
+    pub const SignOut = AppSettings.SignOutTarget;
+});
+const Commands = Pending.Queue;
+const Job = Pending.Job;
 
-    pub fn coalesce(queued: *Job, later: Job) void {
-        switch (later) {
-            .host => |ticket| if (ticket) |value| {
-                queued.host = value;
-            },
-            .restart => {},
-            else => unreachable,
-        }
+fn freeJob(job: Job, gpa: std.mem.Allocator) void {
+    switch (job) {
+        .mcp => |command| gpa.free(command),
+        .defaults => |edit| edit.deinit(gpa),
+        .connection_edit => |edit| edit.request.destroy(gpa),
+        .connection_check => |check| check.request.destroy(gpa),
+        else => {},
     }
-
-    fn deinit(self: Job, gpa: std.mem.Allocator) void {
-        switch (self) {
-            .mcp => |command| gpa.free(command),
-            .defaults => |edit| edit.deinit(gpa),
-            .connection_edit => |edit| edit.request.destroy(gpa),
-            .connection_check => |check| check.request.destroy(gpa),
-            else => {},
-        }
-    }
-};
+}
 
 const Answer = union(enum) {
     none,
@@ -290,28 +269,6 @@ const Answer = union(enum) {
         self.* = .none;
     }
 };
-
-const Commands = @import("command_queue.zig").Queue(Job, 11 + view.max_requests, .{
-    .host = .{ .class = .read, .coalesces = true },
-    .start_host = .{ .class = .mutation },
-    .dial = .{ .class = .read },
-    .list = .{ .class = .read },
-    .archived = .{ .class = .read },
-    .lines = .{ .class = .read },
-    .stop = .{ .class = .mutation, .urgent = true },
-    .stop_action = .{ .class = .mutation, .urgent = true },
-    .archive = .{ .class = .mutation },
-    .pin = .{ .class = .mutation },
-    .models = .{ .class = .read },
-    .defaults = .{ .class = .mutation, .saves = true },
-    .restart = .{ .class = .mutation, .saves = true, .coalesces = true },
-    .mcp = .{ .class = .mutation, .saves = true },
-    .saved_connections = .{ .class = .read },
-    .connection_detail = .{ .class = .read },
-    .connection_check = .{ .class = .read },
-    .connection_edit = .{ .class = .mutation, .saves = true },
-    .sign_out = .{ .class = .mutation, .saves = true },
-});
 
 const Line = @import("first_line_answer.zig");
 
@@ -2012,8 +1969,7 @@ fn closeMainPresentation(raw: *anyopaque) void {
 }
 
 fn openSignIn(self: *Self, ctx: *vxfw.EventContext) !void {
-    if (self.sign_in.task.thread != null) return error.DefaultsUnavailable;
-    if (!view.admitsDefaultsEdit(&self.state) or self.defaultsSave() == .pending or self.queuedOrRunning(.sign_out) != null) return error.DefaultsUnavailable;
+    if (!self.admits(.sign_in)) return error.DefaultsUnavailable;
     var intent = self.options.selectors;
     intent.store = self.options.store;
     try self.sign_in.open(intent, self.options.store);
@@ -2062,13 +2018,21 @@ fn signedIn(raw: *anyopaque, ctx: *vxfw.EventContext, activation: SignIn.Activat
 }
 
 pub fn saveDefaults(self: *Self, edit: preferences.Edit) !void {
-    if (!view.admitsDefaultsEdit(&self.state) or self.defaultsSave() == .pending or self.commands.full()) return error.DefaultsUnavailable;
+    if (!self.admits(.defaults)) return error.DefaultsUnavailable;
     const owned = try DefaultsEdit.init(self.init.gpa, edit);
     self.queue(.{ .defaults = owned });
 }
 
+fn runningJob(self: *const Self) ?Job {
+    return if (self.worker.thread != null) self.job else null;
+}
+
+fn admits(self: *const Self, intent: Pending.Intent) bool {
+    return Pending.admits(&self.state, &self.commands, self.runningJob(), self.sign_in.task.thread != null, intent);
+}
+
 fn queuedOrRunning(self: *const Self, kind: Commands.Kind) ?Job {
-    return self.commands.custody(if (self.worker.thread != null) self.job else null, kind);
+    return self.commands.custody(self.runningJob(), kind);
 }
 
 fn defaultsSave(self: *const Self) AppSettings.SaveState {
@@ -2139,7 +2103,7 @@ fn settingsBackend(self: *Self) AppSettings.Backend {
         }
         fn mcp(raw: *anyopaque, command: []const u8) !void {
             const overview = owner(raw);
-            if (overview.state.hasLeft()) return error.Closing;
+            if (!overview.admits(.mcp)) return error.Closing;
             try overview.commands.add(.{ .mcp = command });
         }
         fn openLink(raw: *anyopaque, url: []const u8) !void {
@@ -2150,48 +2114,44 @@ fn settingsBackend(self: *Self) AppSettings.Backend {
         fn askConnections(raw: *anyopaque) void {
             const overview = owner(raw);
             overview.queueHost(null);
-            if (platform.resolveClientSelection(overview.options.store) == .mysql or overview.state.hasLeft() or overview.commands.full()) return;
-            if (overview.worker.thread != null and overview.job == .saved_connections) return;
-            if (overview.commands.holds(.saved_connections)) return;
+            if (!overview.admits(.{ .saved_connections = platform.resolveClientSelection(overview.options.store) != .mysql })) return;
             overview.queue(.saved_connections);
         }
         fn connectionDetail(raw: *anyopaque, request: AppSettings.DetailRequest) !void {
             const overview = owner(raw);
-            if (overview.state.hasLeft() or overview.commands.full()) return error.ConnectionSettingsBusy;
+            if (!overview.admits(.connection)) return error.ConnectionSettingsBusy;
             overview.queue(.{ .connection_detail = request });
         }
         fn editConnection(raw: *anyopaque, request: *connection_editor.Request) !void {
             const overview = owner(raw);
-            if (overview.state.hasLeft() or overview.commands.full()) return error.ConnectionSettingsBusy;
+            if (!overview.admits(.connection)) return error.ConnectionSettingsBusy;
             const receipt = try overview.connection_failures.reserve(overview.init.gpa);
             overview.queue(.{ .connection_edit = .{ .request = request, .kind = std.meta.activeTag(request.change.?), .receipt = receipt } });
         }
         fn signOut(raw: *anyopaque, target: AppSettings.SignOutTarget) !void {
             const overview = owner(raw);
-            if (overview.state.hasLeft() or overview.sign_in.task.thread != null or overview.queuedOrRunning(.sign_out) != null) return error.ConnectionSettingsBusy;
+            if (!overview.admits(.sign_out)) return error.ConnectionSettingsBusy;
             try overview.commands.add(.{ .sign_out = target });
         }
         fn checkDraftConnection(raw: *anyopaque, ticket: u64, request: *connection_editor.Request) !void {
             const overview = owner(raw);
-            if (overview.state.hasLeft() or overview.commands.full()) return error.ConnectionSettingsBusy;
+            if (!overview.admits(.connection)) return error.ConnectionSettingsBusy;
             overview.queue(.{ .connection_check = .{ .ticket = ticket, .request = request } });
         }
         fn cancelDraftConnectionCheck(raw: *anyopaque, ticket: u64) void {
             const overview = owner(raw);
-            for (overview.commands.queued(), 0..) |job, index| {
-                if (job != .connection_check or job.connection_check.ticket != ticket) continue;
-                overview.commands.withdraw(index).deinit(overview.init.gpa);
-                return;
+            switch (Pending.cancelCheck(&overview.commands, overview.runningJob(), ticket)) {
+                .release => |job| freeJob(job, overview.init.gpa),
+                .cancel => overview.worker.cancel(),
+                .ignore => {},
             }
-            if (overview.worker.thread != null and overview.job == .connection_check and overview.job.connection_check.ticket == ticket)
-                overview.worker.cancel();
         }
         fn checkConnection(raw: *anyopaque, name: @import("connection_name.zig").Name) void {
             view.checkConnection(&owner(raw).state, name);
         }
         fn restartHost(raw: *anyopaque) void {
             const overview = owner(raw);
-            if (overview.state.hasLeft()) return;
+            if (!overview.admits(.restart)) return;
             overview.commands.add(.restart) catch return;
         }
         fn restartOf(raw: *anyopaque) AppSettings.Restart {
@@ -2221,8 +2181,8 @@ fn destroy(self: *Self) void {
     self.upgrade_job.deinit();
     self.release_watch.deinit();
     self.kept.deinit(self.init.gpa);
-    self.job.deinit(self.init.gpa);
-    for (self.commands.queued()) |job| job.deinit(self.init.gpa);
+    freeJob(self.job, self.init.gpa);
+    for (self.commands.queued()) |job| freeJob(job, self.init.gpa);
     self.closeLine();
     if (self.scratch) |file| file.close(self.init.io);
     self.storage.destroy(self.init.gpa);
@@ -2332,30 +2292,25 @@ fn queue(self: *Self, job: Job) void {
     self.commands.add(job) catch unreachable;
 }
 
-fn dispatch(self: *Self, jobs: enum { all, lent }) !void {
-    const now = std.Io.Clock.Timestamp.now(self.init.io, .awake).raw.nanoseconds;
-    const refresh = self.state.modelRefreshOpportunity(now, !self.commands.empty() or self.worker.thread != null);
-    if (self.worker.thread != null) return;
-    const next: Job = while (self.commands.next(jobs == .lent)) |job| {
-        if (job != .list) break job;
-        var effects: view.Effects = .{};
-        if (self.state.admitListBatch(&effects)) break job;
-        _ = try self.runEffects(effects);
-    } else if (refresh) |value|
-        .{ .models = .{ .refresh = value } }
-    else if (view.lookupModel(&self.state, &self.models_menu, self.modelTarget())) |lookup|
-        .{ .models = .{ .resolve = lookup } }
-    else
-        return;
-    self.job.deinit(self.init.gpa);
+fn dispatch(self: *Self, jobs: Pending.Mode) !void {
+    var observation: Pending.Observation = .{ .poll = .{
+        .at_ns = std.Io.Clock.Timestamp.now(self.init.io, .awake).raw.nanoseconds,
+        .busy = self.worker.thread != null,
+    } };
+    const next = while (true) switch (Pending.dispatch(&self.state, &self.commands, jobs, observation, &self.models_menu)) {
+        .idle => return,
+        .launch => |job| break job,
+        .discard => |effects| {
+            _ = try self.runEffects(effects);
+            observation = .discarded;
+        },
+        .model_target => observation = .{ .model_target = self.modelTarget() },
+    };
+    freeJob(self.job, self.init.gpa);
     self.job = next;
-    self.worker.start(self.init.io, self, work) catch |err| {
-        if (next == .mcp or next == .connection_edit or next == .connection_detail or next == .saved_connections or next == .connection_check or next == .sign_out) {
-            _ = try self.deliver(err);
-            return;
-        }
-        if (std.meta.activeTag(next) != .start_host) return err;
-        self.host.apply(.{ .worker_failed = err });
+    self.worker.start(self.init.io, self, work) catch |err| switch (Commands.rule(next).launch_failure) {
+        .deliver => _ = try self.deliver(err),
+        .propagate => return err,
     };
 }
 
@@ -2470,8 +2425,8 @@ fn flushSaves(self: *Self) !void {
     var origin: client.FailureOrigin = .local;
     const requests: client.ReadContext = .{ .io = self.init.io, .origin = &origin };
     var failure: ?anyerror = null;
-    while (self.commands.nextSave()) |save| {
-        self.job.deinit(self.init.gpa);
+    while (self.commands.next(.leaving)) |save| {
+        freeJob(self.job, self.init.gpa);
         self.job = save;
         _ = self.deliver(self.runJob(requests)) catch |err| {
             if (failure == null) failure = err;
@@ -2686,18 +2641,26 @@ fn service(raw: *anyopaque) !bool {
     return answered;
 }
 
+fn upgradeWork(self: *const Self) Pending.Upgrade {
+    return Pending.quiesce(
+        self.confirmation.task.thread != null,
+        if (self.search_worker) |*worker| worker.task.thread != null else false,
+        if (self.worker.thread != null) std.meta.activeTag(self.job) else null,
+    );
+}
+
 fn quiesceUpgrade(self: *Self) !bool {
-    if (self.confirmation.task.thread != null) return false;
-    if (self.search_worker) |*worker| {
-        worker.cancel();
-        if (worker.task.thread != null) return false;
+    if (self.upgradeWork() == .dispatch) try self.dispatch(.all);
+    switch (self.upgradeWork()) {
+        .wait => return false,
+        .cancel_search => {
+            self.search_worker.?.cancel();
+            return false;
+        },
+        .cancel_read => self.worker.cancel(),
+        .finish, .dispatch => {},
     }
-    if (self.worker.thread == null) try self.dispatch(.all);
     if (self.worker.thread != null) {
-        switch (Commands.rule(self.job).class) {
-            .read => self.worker.cancel(),
-            .mutation, .committed => {},
-        }
         if (self.worker.completed()) {
             if (try self.complete()) |next| switch (next) {
                 .leave => return error.InteractiveInterrupted,
@@ -2715,7 +2678,6 @@ fn memoryValue(raw: *anyopaque) ?view.Memory {
 }
 
 fn modelTarget(self: *const Self) ?model_picker.Target {
-    if (self.state.hasLeft() or self.state.upgrading()) return null;
     if (self.root.input.settingsOpen()) return self.root.settings_page.modelTarget();
     const open = self.app_session orelse return null;
     return (open.frontend orelse return null).modelTarget();
@@ -2733,7 +2695,7 @@ fn chatReads(raw: *anyopaque) view.ChatReads {
 
 fn takeChatRead(raw: *anyopaque) ?host_link.Ticket {
     const self: *Self = @ptrCast(@alignCast(raw));
-    return self.state.takeChatRead();
+    return (self.state.takeChatRead() orelse return null).ticket;
 }
 
 fn askModels(raw: *anyopaque, request: view.ModelRequest) void {
@@ -2790,6 +2752,8 @@ fn leaveFinished(self: *Self, left: Left, settled: ?SessionFrontend.Departure, o
 }
 
 fn takeHostRead(self: *Self, read: HostRead, asked: ?host_link.Ticket) !?Next {
+    const admitted = self.state.admitHostRead(asked);
+    if (admitted == .stale) return null;
     self.host.apply(.{ .read = read.observation });
     const routes_changed = if (read.connections) |*latest| self.connections_seen == null or !self.connections_seen.?.sameRoutes(latest) else false;
     self.connections_seen = read.connections;
@@ -2799,7 +2763,7 @@ fn takeHostRead(self: *Self, read: HostRead, asked: ?host_link.Ticket) !?Next {
     }
     if (read.memory) |memory| _ = try self.event(.{ .memory = memory });
     if (try self.event(.{ .host = read.observation.facts() })) |next| return next;
-    const ticket = asked orelse return null;
+    const ticket = admitted.apply orelse return null;
     return self.event(.{ .host_seen = .{
         .ticket = ticket,
         .seen = read.observation.restartSeen(),
@@ -5274,6 +5238,34 @@ fn readHostOnce(rig: *Rig) !void {
     }
 }
 
+test "a Host change retires a queued probe or periodic result before it can replace the facts" {
+    for ([_]bool{ false, true }) |probe| {
+        const ops = HostRecovery.operations();
+        var cancellation: client.Cancellation = .{};
+        const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, ops, &cancellation);
+        defer rig.close();
+        const overview = rig.overview;
+        _ = try overview.event(.{ .tick = test_now_s * 1000 });
+        try std.testing.expect(try rig.settle() == null);
+        if (probe) {
+            HostRecovery.availability = .stopped;
+            HostRecovery.last_stop = .unasked;
+            _ = try overview.event(.{ .link = .lost });
+        } else overview.queueHost(null);
+        try overview.dispatch(.all);
+        try rig.answered();
+        try std.testing.expect(overview.job == .host);
+        const next: [16]u8 = @splat(2);
+        const replacement: HostRead = .{ .observation = .{ .ready = .{ .facts = .{ .instance = next, .started_at = test_now_s, .slots = 2, .slots_in_use = 0 } } } };
+        _ = try overview.takeHostRead(replacement, null);
+        try std.testing.expect(try overview.complete() == null);
+        try std.testing.expectEqual(next, overview.state.read_instance.?);
+        try std.testing.expectEqual(next, overview.host.observation.ready.facts.instance);
+        try std.testing.expect(overview.commands.empty());
+        try std.testing.expectEqual(0, HostRecovery.starts);
+    }
+}
+
 test "only the Host read host_link asked for answers it; a facts read that says up does not" {
     const ops = HostRecovery.operations();
     var cancellation: client.Cancellation = .{};
@@ -5992,7 +5984,7 @@ test "Overview wheel retires on a tab round trip while the staged roster still c
     try Wheel.expectChat(rig, "m01023");
     _ = try overview.event(.{ .clicked = .{ .target = .archived } });
     _ = try overview.event(.{ .clicked = .{ .target = .sessions } });
-    try std.testing.expect(overview.commands.next(false).? == .list);
+    try std.testing.expect(overview.commands.next(.all).? == .list);
     _ = try overview.event(.{ .list = .{ .page = .{ .rows = &.{}, .answer = .{ .delta = .changed, .since = version } } } });
     try Wheel.deliverTick(rig);
     _ = try rig.settle();
@@ -8689,7 +8681,7 @@ test "Connections keeps staged key cleanup instructions after a failed save on s
         const backend = overview.settingsBackend();
         const name = ConnectionName.parse("edge").?;
         try backend.edit_connections.?.submit(backend.context, try connection_editor.Request.capture(overview.init.gpa, name, .{ .remove = @splat(0) }));
-        overview.job = overview.commands.next(false).?;
+        overview.job = overview.commands.next(.all).?;
         if (leaving) _ = try overview.event(.leave);
         overview.answer = .{ .connection_edit = .{ .saved = null, .result = .{ .answered = .{ .failed = .{
             .cause = error.InputOutput,
@@ -8719,8 +8711,8 @@ test "Connections keeps a cleanup receipt for each of three saves that failed af
     const backend = overview.settingsBackend();
     for ([_][]const u8{ "edge", "core", "spare" }) |name| try backend.edit_connections.?.submit(backend.context, try connection_editor.Request.capture(overview.init.gpa, ConnectionName.parse(name).?, .{ .remove = @splat(0) }));
     for ([_][]const u8{ "/store/first key", "/store/second key", "/store/third key" }) |key_file| {
-        overview.job.deinit(overview.init.gpa);
-        overview.job = overview.commands.next(false).?;
+        freeJob(overview.job, overview.init.gpa);
+        overview.job = overview.commands.next(.all).?;
         overview.answer = .{ .connection_edit = .{ .saved = null, .result = .{ .answered = .{ .failed = .{
             .cause = error.InputOutput,
             .cleanup = .{ .cause = error.AccessDenied, .key_file = try .from(key_file) },
@@ -10007,7 +9999,7 @@ test "Sign-in admission waits for every pending default writer and Host upgrade"
         try std.testing.expectError(error.DefaultsUnavailable, overview.openSignIn(&ctx));
         try std.testing.expect(!overview.root.input.layer.signInOpen());
         try std.testing.expectEqual(@as(usize, 0), ctx.cmds.items.len);
-        if (overview.commands.nextSave()) |held| held.deinit(std.testing.allocator);
+        if (overview.commands.next(.leaving)) |held| freeJob(held, std.testing.allocator);
         overview.state.upgrade = .{};
     }
     try overview.openSignIn(&ctx);
