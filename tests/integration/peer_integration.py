@@ -465,7 +465,9 @@ def stdin_start_contract():
                 assert f"rui host start --store $'{store}'.".encode() in result.stderr, result
 
         failed(invoke("session", "start", "--store", state / "absent", input=b"first"), "store_unavailable", status=6)
-        host = fixture.start_host(store, None)
+        paused = fixture.host_arguments(store, None, "--set", "execution.paused=true",
+            "--set", "providers.codex.endpoint=http://127.0.0.1:1/responses")
+        host, _ = start_ready_process(paused, env=environment, required_fields=host_process.READY_TRANSPORT)
         for args in (("send", "--session", "k7m2qx", "--texts", "input"),
                      ("send", "--session", "k7m2qx", "literal"),
                      ("configure", "--instructions", "input"),
@@ -551,7 +553,9 @@ def stdin_start_contract():
         offline_record = state / "offline-start.json"
         failed(invoke("session", "start", "--store", store, "--record", offline_record, "--key", "offline-start",
             input=b"admit once after reconnect"), "host_not_serving", status=6)
-        host = fixture.start_host(store, None)
+        restart_with_openai = [*paused, "--set", "providers.openai.endpoint=http://127.0.0.1:1/responses",
+            "--set", "providers.openai.unauthenticated=true"]
+        host, _ = start_ready_process(restart_with_openai, env=environment, required_fields=host_process.READY_TRANSPORT)
         assert fixture.command("request", "recover", "--store", store, "--record", record, "--kind", "message") == receipt
         assert record.read_bytes() == saved
         assert fixture.observe(store, "first")["result"]["status"] == "cancelled"
