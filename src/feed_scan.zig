@@ -125,9 +125,9 @@ pub fn Projection(comptime Cursor: type) type {
             return null;
         }
 
-        pub fn restoredGroup(self: *const Self, item: Item) ?Group {
+        pub fn restoredGroup(self: *const Self, item: Item) ?Reveal.Lookup {
             if (!self.revealing or self.plan.view != .raw or self.members != null or !item.step) return null;
-            return .{ .key = item.key, .at = item.source(self.facts).at, .end = self.facts.end };
+            return Reveal.Lookup.group(item.key, item.key, item.source(self.facts).at, self.facts.end);
         }
 
         pub fn consume(self: *Self, entry: Entry, consumed: Consumption) Placement {
@@ -209,45 +209,48 @@ fn startAt(cursor: anytype, from: anytype) void {
     cursor.ordinal = if (from.ordinal != std.math.maxInt(u64)) from.ordinal else if (cursor.direction == .backward) @as(u64, std.math.maxInt(i64)) else null;
 }
 
-pub const Group = struct {
-    key: Address,
-    at: u64,
-    end: u64,
-
-    pub fn neighbors(self: Group, comptime Cursor: type) struct { previous: Cursor, following: Cursor } {
-        const following: Cursor = .{ .view = .grouped, .kinds = read.conversation, .end = self.end, .position = self.key.position, .ordinal = self.key.ordinal, .limit = 1 };
-        var previous = following;
-        previous.direction = .backward;
-        return .{ .previous = previous, .following = following };
-    }
-
-    pub const Edge = struct { key: Address, at: u64, count: u64 };
-
-    pub fn edge(facts: *const activity.Page) ?Edge {
-        if (Row.count(facts) == 0) return null;
-        const row = Row.at(facts, 0);
-        const key = row.boundary(facts.direction);
-        return switch (row) {
-            .steps => |range| .{ .key = key, .at = if (facts.direction == .backward) range.first_at else range.last_at, .count = range.count },
-            .item => |item| if (window.FeedRole.of(&item.value) == .step) .{ .key = key, .at = item.at, .count = 1 } else null,
-        };
-    }
-
-    pub fn members(self: Group, previous: ?Edge, following: ?Edge) ?activity.StepRange {
-        if (previous == null and following == null) return null;
-        const center: Edge = .{ .key = self.key, .at = self.at, .count = 0 };
-        const first = previous orelse center;
-        const last = following orelse center;
-        return .{ .first = first.key, .first_at = first.at, .last = last.key, .last_at = last.at, .count = first.count + 1 + last.count };
-    }
-};
-
 pub const Reveal = union(enum) {
     lookup: Lookup,
     page: Page,
-    landed: struct { key: Address, near: bool, high: ?Address },
     missing,
-    unavailable,
+
+    pub const Outcome = union(enum) {
+        page: Page,
+        landed: struct { key: Address, near: bool, high: ?Address },
+        unavailable,
+    };
+
+    const Neighbor = struct {
+        target: Address,
+        end: u64,
+        direction: window.Window.Direction = .backward,
+        range: activity.StepRange,
+
+        fn extend(self: *Neighbor, facts: *const activity.Page) void {
+            if (Row.count(facts) == 0) return;
+            const row = Row.at(facts, 0);
+            const key = row.boundary(self.direction);
+            const adjacent = switch (row) {
+                .steps => |range| range,
+                .item => |item| if (window.FeedRole.of(&item.value).joinsGroup()) singleton(key, item.at) else return,
+            };
+            self.range.count += adjacent.count;
+            switch (self.direction) {
+                .backward => {
+                    self.range.first = adjacent.first;
+                    self.range.first_at = adjacent.first_at;
+                },
+                .forward => {
+                    self.range.last = adjacent.last;
+                    self.range.last_at = adjacent.last_at;
+                },
+            }
+        }
+
+        fn singleton(key: Address, at: u64) activity.StepRange {
+            return .{ .first = key, .last = key, .first_at = at, .last_at = at, .count = 1 };
+        }
+    };
 
     pub const Lookup = struct {
         asked: Address,
@@ -255,10 +258,24 @@ pub const Reveal = union(enum) {
             exact,
             result: struct { ordinal: u64, end: u64 },
             batch: struct { ordinal: u64, end: u64, position: u64 },
+            neighbor: Neighbor,
         } = .exact,
+
+        fn group(asked: Address, key: Address, at: u64, end: u64) Lookup {
+            return .{ .asked = asked, .kind = .{ .neighbor = .{ .target = key, .end = end, .range = Neighbor.singleton(key, at) } } };
+        }
 
         pub fn cursor(self: Lookup, comptime Cursor: type) Cursor {
             return switch (self.kind) {
+                .neighbor => |neighbor| .{
+                    .view = .grouped,
+                    .kinds = read.conversation,
+                    .end = neighbor.end,
+                    .position = neighbor.target.position,
+                    .ordinal = neighbor.target.ordinal,
+                    .direction = neighbor.direction,
+                    .limit = 1,
+                },
                 .exact => blk: {
                     var request: Cursor = .{ .limit = 1 };
                     if (beforeItem(self.asked)) |from| startAt(&request, from);
@@ -270,66 +287,75 @@ pub const Reveal = union(enum) {
         }
 
         pub fn receive(self: Lookup, facts: *const activity.Page) Reveal {
-            if (facts.count != 1) return if (self.kind == .exact) .missing else earlier(self.asked);
+            if (self.kind == .neighbor) {
+                var neighbor = self.kind.neighbor;
+                neighbor.extend(facts);
+                if (neighbor.direction == .backward) {
+                    neighbor.direction = .forward;
+                    return .{ .lookup = .{ .asked = self.asked, .kind = .{ .neighbor = neighbor } } };
+                }
+                return .{ .page = .{
+                    .asked = self.asked,
+                    .seek = .{ .target = neighbor.target },
+                    .members = if (neighbor.range.count > 1) neighbor.range else null,
+                } };
+            }
+            if (facts.count != 1) return if (self.kind == .exact) .missing else .{ .page = earlier(self.asked) };
             const item = &facts.items[0];
             const key: Address = .{ .position = item.position, .ordinal = item.ordinal };
             const end = switch (self.kind) {
+                .neighbor => unreachable,
                 .exact => blk: {
                     if (!std.meta.eql(key, self.asked)) return .missing;
                     if (item.value == .call) return .{ .lookup = .{ .asked = self.asked, .kind = .{ .result = .{ .ordinal = item.value.call.call_ordinal, .end = facts.end } } } };
                     break :blk facts.end;
                 },
                 .result => |call| blk: {
-                    if (item.value != .tool_result) return earlier(self.asked);
+                    if (item.value != .tool_result) return .{ .page = earlier(self.asked) };
                     const answered = item.value.tool_result.call;
                     if (answered == self.asked.position) break :blk call.end;
-                    if (answered > self.asked.position or call.ordinal == 0) return earlier(self.asked);
+                    if (answered > self.asked.position or call.ordinal == 0) return .{ .page = earlier(self.asked) };
                     return .{ .lookup = .{ .asked = self.asked, .kind = .{ .batch = .{ .ordinal = call.ordinal, .end = call.end, .position = item.position } } } };
                 },
                 .batch => |batch| blk: {
-                    if (item.value != .tool_result or item.value.tool_result.call != self.asked.position) return earlier(self.asked);
+                    if (item.value != .tool_result or item.value.tool_result.call != self.asked.position) return .{ .page = earlier(self.asked) };
                     break :blk batch.end;
                 },
             };
             const role = window.FeedRole.of(&item.value);
-            if (role == .hidden) return earlier(self.asked);
-            return .{ .page = .{ .asked = self.asked, .seek = .{ .target = .{
-                .key = key,
-                .group = if (role == .step) .{ .key = key, .at = item.at, .end = end } else null,
-            } } } };
+            if (role == .hidden) return .{ .page = earlier(self.asked) };
+            if (role.joinsGroup()) return .{ .lookup = group(self.asked, key, item.at, end) };
+            return .{ .page = .{ .asked = self.asked, .seek = .{ .target = key } } };
         }
     };
 
-    fn earlier(asked: Address) Reveal {
-        return .{ .page = .{ .asked = asked, .seek = .{ .before = .{ .from = asked } } } };
+    fn earlier(asked: Address) Page {
+        return .{ .asked = asked, .seek = .{ .before = .{ .from = asked } } };
     }
 
     pub const Page = struct {
         asked: Address,
+        members: ?activity.StepRange = null,
         seek: union(enum) {
-            target: struct { key: Address, group: ?Group },
+            target: Address,
             before: struct { from: Address, high: ?Address = null },
         },
 
         pub fn plan(self: Page, comptime Key: type) feed_reads.Policy(Key).Page {
             switch (self.seek) {
                 .target => |target| {
-                    const start = beforeItem(Key.from(target.key));
+                    const start = beforeItem(Key.from(target));
                     return .{ .direction = .forward, .kinds = .visible, .started_from = start, .from = start };
                 },
                 .before => |prior| return .{ .direction = .backward, .kinds = .visible, .started_from = .from(self.asked), .from = .from(prior.from) },
             }
         }
 
-        pub fn group(self: Page) ?Group {
-            return if (self.seek == .target) self.seek.target.group else null;
-        }
-
-        pub fn receive(self: Page, progress: Progress) Reveal {
+        pub fn receive(self: Page, progress: Progress) Outcome {
             switch (self.seek) {
                 .target => |target| {
-                    const first = progress.first orelse return earlier(self.asked);
-                    if (!std.meta.eql(first, target.key)) return earlier(self.asked);
+                    const first = progress.first orelse return .{ .page = earlier(self.asked) };
+                    if (!std.meta.eql(first, target)) return .{ .page = earlier(self.asked) };
                     return .{ .landed = .{ .key = first, .near = false, .high = progress.high } };
                 },
                 .before => |prior| {
@@ -557,19 +583,24 @@ test "Activity reveal selects the answering batch member, groups both sides and 
     facts.items[0].ordinal = 20;
     try std.testing.expectEqual(TestKey.from(asked), batch.receive(&facts).page.plan(TestKey).from.?);
     facts.items[0].value.tool_result.call = 20;
-    const wanted = batch.receive(&facts).page;
-    const group = wanted.group().?;
+    const previous = batch.receive(&facts).lookup;
     const key: Address = .{ .position = 42, .ordinal = 20 };
-    try std.testing.expectEqual(key, group.key);
-    try std.testing.expectEqual(99, group.neighbors(read.ActivityPage).previous.end.?);
-    try std.testing.expectEqual(99, group.neighbors(read.ActivityPage).following.end.?);
+    const before = previous.cursor(read.ActivityPage);
+    try std.testing.expect(before.direction == .backward and before.view == .grouped and before.limit == 1);
+    try std.testing.expectEqual(99, before.end.?);
+    try std.testing.expectEqual(key.position, before.position);
+    try std.testing.expectEqual(key.ordinal, before.ordinal.?);
     facts.count = 0;
     facts.direction = .backward;
     facts.groups[0] = .{ .first = .{ .position = 42, .ordinal = 1 }, .last = .{ .position = 42, .ordinal = 19 }, .first_at = 1, .last_at = 2, .count = 19 };
-    const earlier = Group.edge(&facts);
+    var after = before;
+    after.direction = .forward;
+    const following = previous.receive(&facts).lookup;
+    try std.testing.expectEqualDeep(after, following.cursor(read.ActivityPage));
     facts.direction = .forward;
     facts.groups[0] = .{ .first = .{ .position = 42, .ordinal = 21 }, .last = .{ .position = 42, .ordinal = 31 }, .first_at = 2, .last_at = 3, .count = 11 };
-    const members = group.members(earlier, Group.edge(&facts)).?;
+    const wanted = following.receive(&facts).page;
+    const members = wanted.members.?;
     const expanded = TestProjection.request(read.ActivityPage, wanted.plan(TestKey), members, null);
     try std.testing.expect(expanded.view == .expanded and expanded.kinds.eql(read.conversation));
     try std.testing.expectEqual(42, expanded.position);
@@ -582,4 +613,5 @@ test "Activity reveal selects the answering batch member, groups both sides and 
 
 test "Activity reveal requests and outcomes are plain values" {
     try @import("plain_value.zig").expectRoundTrip(Reveal);
+    try @import("plain_value.zig").expectRoundTrip(Reveal.Outcome);
 }

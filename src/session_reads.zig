@@ -334,48 +334,41 @@ fn reveal(job: Work, task: *Task, key: Key) !void {
     const requests = task.requests();
     const paths = try requests.resolveActivityRoute(job.env.store, job.env.session, first.cursor(protocol_reply.ActivityCursor));
     const reads = client.SessionReads.bound(requests, &paths, job.env.session);
-    var step: feed_scan.Reveal = .{ .lookup = first };
-    while (true) switch (step) {
-        .lookup => |lookup| {
-            const page = switch (try reads.activityPage(lookup.cursor(protocol_reply.ActivityCursor))) {
-                .page => |page| page,
-                .failure => |failure| return reads.failRead(failure),
-            };
-            step = lookup.receive(&page.facts);
-        },
-        .page => |wanted| {
-            const members = if (wanted.group()) |group| try readGroup(reads, group) else null;
-            job.result.* = .{};
-            step = wanted.receive(try scanAt(job, task, reads, wanted.plan(Key), members));
-        },
-        .landed => |landing| {
-            const result = job.result;
-            result.high = if (landing.high) |high| Key.from(high) else null;
-            result.near = landing.near;
-            const key_at_item = Key.from(landing.key);
-            result.landed = key_at_item;
-            if (result.low) |low| {
-                if (low.item().order(key_at_item) == .eq) result.landed = low;
-            }
-            return;
-        },
-        .missing => return error.ActivityTargetMissing,
-        .unavailable => return,
-    };
+    var wanted = try lookupPage(reads, first);
+    while (true) {
+        job.result.* = .{};
+        const progress = try scanAt(job, task, reads, wanted.plan(Key), wanted.members);
+        switch (wanted.receive(progress)) {
+            .page => |page| wanted = page,
+            .unavailable => return,
+            .landed => |landing| {
+                const result = job.result;
+                result.high = if (landing.high) |high| Key.from(high) else null;
+                result.near = landing.near;
+                const key_at_item = Key.from(landing.key);
+                result.landed = key_at_item;
+                if (result.low) |low| {
+                    if (low.item().order(key_at_item) == .eq) result.landed = low;
+                }
+                return;
+            },
+        }
+    }
 }
 
-fn readGroup(reads: client.SessionReads, group: feed_scan.Group) !?feed_window.StepRange {
-    const neighbors = group.neighbors(protocol_reply.ActivityCursor);
-    const previous = try readEdge(reads, neighbors.previous);
-    const following = try readEdge(reads, neighbors.following);
-    return group.members(previous, following);
-}
-
-fn readEdge(reads: client.SessionReads, cursor: protocol_reply.ActivityCursor) !?feed_scan.Group.Edge {
-    return switch (try reads.activityPage(cursor)) {
-        .page => |*page| feed_scan.Group.edge(&page.facts),
-        .failure => |failure| reads.failRead(failure),
-    };
+fn lookupPage(reads: client.SessionReads, first: feed_scan.Reveal.Lookup) !feed_scan.Reveal.Page {
+    var lookup = first;
+    while (true) {
+        const next = switch (try reads.activityPage(lookup.cursor(protocol_reply.ActivityCursor))) {
+            .page => |*page| lookup.receive(&page.facts),
+            .failure => |failure| return reads.failRead(failure),
+        };
+        switch (next) {
+            .lookup => |more| lookup = more,
+            .page => |page| return page,
+            .missing => return error.ActivityTargetMissing,
+        }
+    }
 }
 
 fn scanPage(job: Work, task: *Task, plan: FeedPolicy.Page, members: ?feed_window.StepRange) !void {
@@ -486,7 +479,7 @@ fn scanAt(job: Work, task: *Task, reads: client.SessionReads, plan: FeedPolicy.P
         }
         if (entry == .item) {
             if (projection.restoredGroup(entry.item)) |group| {
-                row.steps = if (try readGroup(reads, group)) |range| .{ .member = range } else .single;
+                row.steps = if ((try lookupPage(reads, group)).members) |range| .{ .member = range } else .single;
             } else row.steps = stepsFor(&row, page.view, members);
         }
         result.rows[result.row_count] = row;
