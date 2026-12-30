@@ -2,7 +2,16 @@ const std = @import("std");
 
 pub const refresh_seconds = 5;
 
-pub const State = struct { asked_at: ?u64 = null };
+pub const State = struct {
+    asked_at: ?u64 = null,
+
+    pub fn deadline(self: State, now: u64) ?u64 {
+        const asked = self.asked_at orelse return null;
+        if (now < asked) return now;
+        if (asked > std.math.maxInt(u64) - refresh_seconds) return null;
+        return asked + refresh_seconds;
+    }
+};
 
 pub const Event = union(enum) {
     opened: u64,
@@ -15,8 +24,8 @@ pub fn step(state: State, event: Event) Step {
     switch (event) {
         .opened => |now| return .{ .state = .{ .asked_at = now }, .ask = true },
         .tick => |now| {
-            const asked = state.asked_at orelse return .{ .state = state, .ask = false };
-            if (now >= asked and now - asked < refresh_seconds) return .{ .state = state, .ask = false };
+            const due = state.deadline(now) orelse return .{ .state = state, .ask = false };
+            if (now < due) return .{ .state = state, .ask = false };
             return .{ .state = .{ .asked_at = now }, .ask = true };
         },
     }

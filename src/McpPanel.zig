@@ -191,17 +191,28 @@ fn ask(self: *Self, op: Operation) void {
     self.send(op, bytes);
 }
 
+pub fn refresh(self: *const Self) @import("settings_requests.zig").McpRefresh {
+    return .{
+        .ready = self.pending == null and self.notice == null and self.backend != null,
+        .page = switch (self.view) {
+            .detail => .detail,
+            .list => .list,
+            else => .other,
+        },
+        .last_read = self.last_read,
+        .linking = self.link != null,
+    };
+}
+
 pub fn refreshDue(self: *Self, ctx: *vxfw.EventContext, now: u64) void {
     if (self.changed) ctx.redraw = true;
     self.changed = false;
-    if (self.pending != null or self.notice != null or self.backend == null) return;
-    if (self.view != .detail and self.view != .list) return;
-    const last = self.last_read orelse now;
-    if (self.last_read == null) self.last_read = now;
-    if (now -| last < @as(u64, if (self.link != null) 2 else 5)) return;
+    const next = self.refresh().poll(now);
+    if (next == .wait) return;
     self.last_read = now;
+    if (next == .start) return;
     ctx.redraw = true;
-    self.ask(if (self.view == .detail) .get else .list);
+    self.ask(if (next == .get) .get else .list);
 }
 
 pub fn receive(self: *Self, result: anyerror![]const u8) void {

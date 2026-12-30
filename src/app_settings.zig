@@ -726,6 +726,14 @@ fn readConnections(self: *Self) bool {
     return !previous.sameRoutes(held) or (self.shown.connectionsOpen() and connections_refresh.redraw(previous.now, held.now));
 }
 
+pub fn deadline(self: *const Self, now_s: u64) ?u64 {
+    if (self.shown.open == .mcp) return self.mcp.refresh().deadline();
+    if (!self.shown.connectionsOpen()) return null;
+    const backend = self.backend orelse return null;
+    if (backend.ask_connections == null) return null;
+    return self.refresh_state.deadline(now_s);
+}
+
 fn refreshStep(self: *Self, step_event: connections_refresh.Event) void {
     const next = connections_refresh.step(self.refresh_state, step_event);
     self.refresh_state = next.state;

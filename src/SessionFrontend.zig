@@ -51,6 +51,7 @@ const departure = @import("session_departure.zig");
 const ConsentPolicy = @import("session_consent.zig");
 const reader_policy = @import("session_reading.zig");
 const chat_core = @import("chat_core.zig");
+const client_core = @import("client_core.zig");
 const feed_reads = @import("feed_reads.zig");
 const tool_fold = @import("tool_fold.zig");
 const feed_window = @import("feed_window.zig");
@@ -106,6 +107,7 @@ init: std.process.Init,
 home: []const u8 = "",
 store: []const u8,
 session: []const u8,
+address: overview_view.Reference = undefined,
 prospective: ?FirstCreation = null,
 directory: []const u8,
 files: Files,
@@ -259,7 +261,10 @@ fn scheduledRead(self: *Self, read: feed_reads.Read, page: ?FeedPolicy.Page) rea
     return switch (read) {
         .opening, .scan => .{ .activity = .{ .scan = self.scanRead(page.?), .accepted = if (read == .opening) self.submission.facts().queue.openingProbe() else null } },
         .permission => .{ .permission = .{ .scan = self.scanRead(chat_core.Read.scan(&self.chat).page), .opening_owed = self.chat.status().opening_owed } },
-        .fill_above, .fill_below => .{ .fill = .{ .page = page.?, .members = self.screen.feed.pageMembers(read) } },
+        .fill_above, .fill_below => if (self.screen.feed.beforeContinuation(page, self.screen.vx.caps.unicode)) |refresh|
+            .{ .images = refresh }
+        else
+            .{ .fill = .{ .page = page.?, .members = self.screen.feed.pageMembers(read) } },
         .hint => .{ .hint = self.line.firstMessage().? },
     };
 }
@@ -446,14 +451,38 @@ pub fn launchWith(self: *Self, job: *const Job, worker: Task.Run) !void {
     try self.startTask(job.request.read.purpose(), &self.job, worker);
 }
 
-fn readInstance(self: *const Self) ?[16]u8 {
-    return if (self.lender.read_instance) |instance| instance(self.lender.context) else null;
+fn attachedReference(self: *const Self) ?overview_view.Reference {
+    return if (self.session.len == session_id.bytes) self.session[0..session_id.bytes].* else null;
+}
+
+fn chatReference(self: *const Self) overview_view.Reference {
+    return self.attachedReference() orelse @splat(0);
+}
+
+fn reportToOverview(self: *Self, input: overview_view.ConversationInput) !overview_view.IntentAdmission {
+    return self.lender.step(self.lender.context, .{ .work = self.shownWork(), .reference = self.chatReference(), .input = input });
+}
+
+fn connectionFacts(self: *const Self) client_core.Connection {
+    return self.lender.connection(self.lender.context, self.attachedReference());
 }
 
 fn startTask(self: *Self, purpose: chat_core.Purpose, context: *anyopaque, worker: Task.Run) !void {
     try self.reader.start(self.init.io, context, worker);
-    const answers = if (chat_core.Read.answersOwed(&self.chat, purpose)) if (self.lender.take_chat_read) |take| take(self.lender.context) else null else null;
-    self.read = chat_core.Read.start(&self.chat, purpose, self.readInstance(), answers);
+    self.read = if (self.lender.read_started) |started|
+        started(self.lender.context, &self.chat, self.attachedReference(), purpose)
+    else
+        chat_core.Read.start(&self.chat, purpose, self.connectionFacts().instance, null);
+}
+
+pub fn wakeFacts(self: *Self) client_core.Chat {
+    return .{
+        .state = &self.chat,
+        .turn = self.turnFacts(),
+        .demand = self.readDemand(),
+        .recall = self.input.recall,
+        .can_install = !self.chat.status().staged or self.app_hooks.root.canInstall(),
+    };
 }
 
 pub fn heldHistoryImages(self: *const Self) feed_window.Window.HeldImages {
@@ -463,21 +492,18 @@ pub fn heldHistoryImages(self: *const Self) feed_window.Window.HeldImages {
 pub const Lender = struct {
     context: *anyopaque,
     image_directory: []const u8 = "",
-    step: *const fn (context: *anyopaque, work: protocol.session_work.Kind, input: overview_view.ConversationInput) anyerror!overview_view.IntentAdmission,
-    service: *const fn (context: *anyopaque) anyerror!bool,
-    line: *const fn (context: *anyopaque, can_stop: bool) Said,
-    observed: *const fn (context: *anyopaque, snapshot: session_list.Snapshot, opening: bool) anyerror!void,
+    step: *const fn (context: *anyopaque, event: overview_view.Conversed) anyerror!overview_view.IntentAdmission,
+    line: *const fn (context: *anyopaque, reference: overview_view.Reference, can_stop: bool) Said,
+    observed: *const fn (context: *anyopaque, event: overview_view.Observed) anyerror!void,
 
-    upgrade: *const fn (context: *anyopaque) session_upgrade.Upgrade,
-    archive_state: ?*const fn (*anyopaque) ChatInfo.SaveState = null,
-    configure_keys: ?*const fn (*anyopaque, *[overview_view.max_requests]@import("configure_outcome.zig").Original) usize = null,
-    configure_latest: ?*const fn (*anyopaque) ?@import("configure_outcome.zig").Original = null,
+    connection: *const fn (*anyopaque, ?overview_view.Reference) client_core.Connection,
+    archive_state: ?*const fn (*anyopaque, overview_view.Reference) ChatInfo.SaveState = null,
+    configure_keys: ?*const fn (*anyopaque, overview_view.Reference, *[overview_view.max_requests]@import("configure_outcome.zig").Original) usize = null,
+    configure_latest: ?*const fn (*anyopaque, overview_view.Reference) ?@import("configure_outcome.zig").Original = null,
     models: ?*const fn (*anyopaque) ModelChoice.Snapshot = null,
     ask_models: ?*const fn (*anyopaque, overview_view.ModelRequest) void = null,
-    chat_reads: ?*const fn (*anyopaque) overview_view.ChatReads = null,
     image_store: ?*const fn (*anyopaque) ?draft_image_store.Store = null,
-    read_instance: ?*const fn (*anyopaque) ?[16]u8 = null,
-    take_chat_read: ?*const fn (*anyopaque) ?host_link.Ticket = null,
+    read_started: ?*const fn (*anyopaque, *chat_core.State, ?overview_view.Reference, chat_core.Purpose) chat_core.Read = null,
 
     pub const Said = overview_view.Said;
 };
@@ -488,8 +514,12 @@ pub const Outcome = departure.Outcome;
 
 pub fn begin(self: *Self, init: std.process.Init, store: []const u8, session: []const u8, directory: []const u8, files: Files, command: Command, requests: Requests, status: Status, screen: *Screen, interrupted: *client.Cancellation, lender: Lender) void {
     self.* = .{ .init = init, .home = init.environ_map.get("HOME") orelse "", .store = store, .session = session, .directory = directory, .files = files, .command = command, .requests = requests, .status = status, .screen = screen, .interrupted = interrupted, .lender = lender };
+    if (session.len == session_id.bytes) {
+        self.address = session[0..session_id.bytes].*;
+        self.session = &self.address;
+    }
     self.startInput();
-    self.submission = .{ .io = init.io, .store = store, .directory = directory, .image_directory = lender.image_directory, .input = &self.input, .environment = .{ .map = init.environ_map }, .core = .{ .destination = if (session.len == 0) .prospective else .{ .existing = session }, .retain_message = true } };
+    self.submission = .{ .io = init.io, .store = store, .directory = directory, .image_directory = lender.image_directory, .input = &self.input, .environment = .{ .map = init.environ_map }, .core = .{ .destination = if (session.len == 0) .prospective else .{ .existing = self.session }, .retain_message = true } };
     self.app_content = .{ .window = &screen.feed, .anchor = &screen.anchor, .clipboard = &self.app_hooks.clipboard, .handler = .{ .userdata = self, .on_open = appOpen, .on_external = appExternal, .on_copy = appCopyMessage, .on_error_copy = appCopyError, .on_notice = appNotice, .on_scroll = appDragScroll, .on_action = appAction, .on_focus = appFocusFeed, .on_retry = appRetry, .on_image = appImage, .quote = .{ .begin = appQuoteBegin, .insert = appQuoteInsert } } };
     self.app_input = .{ .composer = .{ .editor = self.input.editor() } };
     self.app_document = .{ .clipboard = &self.app_hooks.clipboard, .handler = .{ .userdata = self, .on_open = appOpen, .on_notice = appNotice, .on_scroll = appDragScroll } };
@@ -497,10 +527,13 @@ pub fn begin(self: *Self, init: std.process.Init, store: []const u8, session: []
     self.app_screen = .{ .content = &self.app_body, .input = self.app_input.widget(), .userdata = self, .on_event = appEvent };
 }
 
-pub fn bindVisit(self: *Self, placed: overview_view.Opening.Placement) void {
+pub fn attachVisit(self: *Self, state: *const overview_view.State) void {
+    client_core.Chat.attach(state, &self.chat);
+}
+
+pub fn bindVisit(self: *Self, state: *overview_view.State, links: *@import("session_follow.zig").Follow, placed: overview_view.Opening.Placement) void {
     self.restoring_pin = null;
-    self.chat.update(.{ .bound = .{ .selection = placed.binding.identity() } });
-    if (placed.reveal) |activity| self.revealActivity(feed_window.Key.init(activity.position, activity.ordinal));
+    client_core.Chat.bind(state, &self.chat, links, placed);
 }
 
 pub fn retryOpening(self: *Self) void {
@@ -842,7 +875,7 @@ fn reserveConfigure(self: *Self, intent: []const u8, remember_chat: bool) !overv
     if (remember_chat and self.app_hooks.defaults_revision != null) if (self.line.connectionName()) |connection| {
         reservation.remember = .{ .connection = connection.*, .revision = self.preferencesRevision() };
     };
-    const result = try self.lender.step(self.lender.context, self.shownWork(), .{ .configure = .{ .reserve = reservation } });
+    const result = try self.reportToOverview(.{ .configure = .{ .reserve = reservation } });
     if (result != .reserved) return .refused;
     self.configure_origin = result.reserved;
     return .admitted;
@@ -852,7 +885,7 @@ fn finishConfigure(self: *Self, completion: @import("configure_outcome.zig").Com
     if (self.panel.saveEffect() != .configure) return;
     const origin = self.configure_origin orelse return;
     self.configure_origin = null;
-    _ = try self.lender.step(self.lender.context, self.shownWork(), .{ .configure = .{ .completed = .{ .origin = origin, .completion = completion } } });
+    _ = try self.reportToOverview(.{ .configure = .{ .completed = .{ .origin = origin, .completion = completion } } });
     self.toPanel(.{ .save = .{ .edit_done = completion.settled() } });
 }
 
@@ -934,12 +967,12 @@ pub fn infoProps(self: *Self, now_ms: u64) ChatInfo.Props {
             break :draft creation.settings(if (known) |*names| names else null, self.servedConnections(), self.firstPending(), self.currentModels());
         } else null,
         .save = self.infoSaveState(),
-        .configure_latest = if (self.lender.configure_latest) |latest| latest(self.lender.context) else null,
+        .configure_latest = if (self.lender.configure_latest) |latest| latest(self.lender.context, self.chatReference()) else null,
     };
 }
 
 fn infoSaveState(self: *Self) ChatInfo.SaveState {
-    if (self.panel.saveEffect() == .archive) return if (self.lender.archive_state) |read_state| switch (read_state(self.lender.context)) {
+    if (self.panel.saveEffect() == .archive) return if (self.lender.archive_state) |read_state| switch (read_state(self.lender.context, self.chatReference())) {
         .idle, .pending => .pending,
         .saved => .saved,
         .failed, .unconfirmed => .failed,
@@ -999,7 +1032,7 @@ fn chromeClick(comptime click: Click) *const fn (*anyopaque, *vxfw.EventContext)
             if (self.presence != .here) return;
             const original: ?[]const u8 = if (click == .recovery or click == .details) original: {
                 const view = self.submission.facts().view orelse return;
-                const said = self.lender.line(self.lender.context, self.chat.status().work.stoppable());
+                const said = self.lender.line(self.lender.context, self.chatReference(), self.chat.status().work.stoppable());
                 const action = self.submissionPresentation(view, said.stoppable).action orelse return;
                 if (click == .recovery and click.recovery != action) return;
                 break :original self.chrome.recoveryFor(view, action) orelse return;
@@ -1199,7 +1232,7 @@ fn appCopyError(raw: *anyopaque, ctx: *vxfw.EventContext, copy: View.ErrorCopy) 
 
 fn appCopyMessage(raw: *anyopaque, ctx: *vxfw.EventContext, message: feed_window.MessageCopy) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
-    if (self.hostHeld() or self.upgradeHeld() or self.inspectionQueued() or self.chat.status().inspecting) return appNotice(raw, ctx, "Copy unavailable.");
+    if (!self.composeFacts().view().copy_message) return appNotice(raw, ctx, "Copy unavailable.");
     self.pending.queueCopy(message);
     ctx.redraw = true;
 }
@@ -1259,31 +1292,29 @@ pub fn openPeer(self: *Self, ctx: *vxfw.EventContext, id: []const u8) !void {
 }
 
 fn follow(self: *Self, ctx: *vxfw.EventContext, peer: ?[session_id.bytes]u8) !void {
-    const id = peer orelse return;
-    if (self.presence != .here or !session_id.valid(&id) or std.mem.eql(u8, &id, self.session)) return;
-    if (!(try self.requestLeave(ctx, .follow, &id))) ctx.redraw = true;
+    if (!(try self.requestLeave(ctx, .follow, peer))) ctx.redraw = true;
 }
 
-fn leaveFacts(self: *const Self) departure.Presence.Facts {
-    const action = self.app_consent.asking() or self.chat.status().work.awaited() != null or self.app_consent.ready() != null;
+fn leaveFacts(self: *const Self) client_core.Leaving {
     return .{
-        .held = if (self.submission.facts().view) |submission| submission.state else null,
-        .published = !self.firstPending() and self.submission.facts().published,
-        .draft_empty = self.draftSafeToLeave(),
-        .action = action,
+        .prospective = self.prospective != null,
+        .empty = self.input.draftEmpty(),
+        .keeps_prospect = self.app_hooks.keep_prospect != null,
+        .keeps_session = self.app_hooks.drafts != null,
+        .approval = self.app_consent.asking() or self.chat.status().work.awaited() != null or self.app_consent.ready() != null,
         .command = self.commandActive(),
     };
 }
 
-fn requestLeave(self: *Self, ctx: ?*vxfw.EventContext, ask: departure.Presence.Ask, peer: ?[]const u8) !bool {
-    switch (self.presence.update(ask, self.leaveFacts())) {
+fn requestLeave(self: *Self, ctx: ?*vxfw.EventContext, ask: departure.Presence.Ask, peer: ?overview_view.Reference) !bool {
+    switch (client_core.Leaving.ask(&self.presence, ask, self.session, peer, self.submission.facts(), self.leaveFacts())) {
         .ignored => return false,
         .stay => |why| {
             self.notice.update(.{ .post = Say.quiet(why) });
             return false;
         },
-        .leave => {
-            if (ask == .follow) try self.app_hooks.on_open(self.app_hooks.context, ctx.?, peer.?[0..session_id.bytes]);
+        .leave => |target| {
+            if (target) |id| try self.app_hooks.on_open(self.app_hooks.context, ctx.?, &id);
             return true;
         },
     }
@@ -1928,11 +1959,11 @@ pub fn deinit(self: *Self) void {
 pub fn keepDraft(self: *Self) !void {
     _ = self.blurDraft();
     const kept = self.input.kept();
-    if (self.prospective) |*draft| {
-        if (self.app_hooks.keep_prospect) |save| try save(self.app_hooks.context, draft, kept.snapshot, kept.images);
-        return;
+    switch (self.leaveFacts().keep()) {
+        .none => {},
+        .prospect => try self.app_hooks.keep_prospect.?(self.app_hooks.context, &self.prospective.?, kept.snapshot, kept.images),
+        .session => try self.app_hooks.drafts.?.putDraft(self.init.gpa, self.session, kept.snapshot, kept.images),
     }
-    if (self.app_hooks.drafts) |drafts| try drafts.putDraft(self.init.gpa, self.session, kept.snapshot, kept.images);
 }
 
 fn depart(self: *Self, ctx: *vxfw.EventContext) !void {
@@ -1975,7 +2006,7 @@ fn drawAt(self: *Self, ctx: vxfw.DrawContext, now_ms: u64, awake_ns: @FieldType(
     const submitted = self.submission.facts();
     const at_latest = screen.view == .feed and screen.anchor.following();
     const chat = self.chat.view(submitted, at_latest);
-    const said = self.lender.line(self.lender.context, chat.work.stoppable());
+    const said = self.lender.line(self.lender.context, self.chatReference(), chat.work.stoppable());
     const original_presentation = self.submissionPresentation(submitted.view, said.stoppable);
     const message_note = original_presentation.note;
     const presentation = chat.queue;
@@ -2386,11 +2417,6 @@ test "App Session link click leaves for the peer only where Esc would leave" {
     try std.testing.expectEqual(@as(?Outcome, .returned), held.left);
 }
 
-fn draftSafeToLeave(self: *const Self) bool {
-    if (self.firstPending()) return false;
-    return self.input.draftEmpty() or if (self.prospective != null) self.app_hooks.keep_prospect != null else self.app_hooks.drafts != null;
-}
-
 fn firstPending(self: *const Self) bool {
     return self.prospective != null and self.submission.facts().view != null;
 }
@@ -2401,27 +2427,20 @@ fn startInput(self: *Self) void {
     self.menu.reset(self.init.gpa);
 }
 
-pub const Back = union(enum) {
-    overview: original_state.Recovery,
-    ended: anyerror!Outcome,
-};
+pub const Back = client_core.Back;
 
 pub fn back(self: *Self, room: bool) Back {
     std.debug.assert(self.presence == .leaving and self.presence.leaving.staysInApp());
     const settling = timing.begin();
     const settled = self.settle({});
     timing.end(settling, .departure_settle, 0);
-    const plan = departure.exit(settled, .detached, .{});
-    if (plan.failure) |err| return .{ .ended = err };
-    if (self.chat.status().diagnostic != null) return .{ .ended = .detached };
-    if (self.submission.facts().view) |held| {
-        if (held.state == .rejected) _ = self.submission.send(.discard) catch unreachable;
+    const result = client_core.Leaving.returning(settled, self.submission.facts(), self.chat.status().diagnostic != null, room);
+    if (result.discard) _ = self.submission.send(.discard) catch unreachable;
+    if (result.back == .overview) {
+        self.submission.close();
+        _ = self.submission.send(.dispose) catch unreachable;
     }
-    const recovery: original_state.Recovery = if (self.submission.facts().view != null) self.submission.facts().recovery else .none;
-    if (recovery != .none and !room) return .{ .ended = .detached };
-    self.submission.close();
-    _ = self.submission.send(.dispose) catch unreachable;
-    return .{ .overview = recovery };
+    return result.back;
 }
 
 pub const Departure = departure.Exit;
@@ -3790,16 +3809,19 @@ test "Esc hands an unconfirmed original to the overview while it has room, and r
 }
 
 fn upgradePhase(self: *const Self) session_upgrade.Phase {
-    return self.chat.status().phase(self.lender.upgrade(self.lender.context));
+    return self.chat.status().phase(self.connectionFacts().upgrading);
 }
 
 fn readerState(self: *Self) reader_policy.Reader {
-    return if (self.reader.thread == null) .idle else if (self.reader.completed()) .done else .running;
+    if (self.reader.thread == null) return .idle;
+    if (self.reader.completed()) return .done;
+    self.reader.requests().check() catch return .cancelling;
+    return .running;
 }
 
 fn turnFacts(self: *Self) chat_core.Turn.Facts {
     return .{
-        .upgrading = self.lender.upgrade(self.lender.context),
+        .upgrading = self.connectionFacts().upgrading,
         .prospective = self.prospective != null,
         .reader = self.readerState(),
         .host_held = self.hostHeld(),
@@ -3813,15 +3835,11 @@ fn upgradeHeld(self: *const Self) bool {
     return self.upgradePhase() != .active;
 }
 
-pub fn admitsUpgrade(self: *const Self) bool {
-    return self.busy().admits();
-}
-
 pub fn atRest(self: *const Self) bool {
     return self.busy().atRest();
 }
 
-fn busy(self: *const Self) session_upgrade.Busy {
+pub fn busy(self: *const Self) session_upgrade.Busy {
     return .{
         .queued = self.inspectionQueued(),
         .inspecting = self.chat.status().inspecting,
@@ -3880,7 +3898,7 @@ fn startQueuedCommand(self: *Self) !void {
     switch (job.request.read.inspection) {
         .command => job.request.holdCommand(text),
         .requests => |*requests| if (self.lender.configure_keys) |keys| {
-            requests.configure_count = keys(self.lender.context, &job.request.configure_keys);
+            requests.configure_count = keys(self.lender.context, self.chatReference(), &job.request.configure_keys);
         },
         .edit, .copy_answer, .copy_message => {},
     }
@@ -3899,7 +3917,7 @@ fn update(self: *Self, prefetch: feed_reads.Prefetch) !reader_policy.Progress {
             var writer = self.notice.compose();
             try writer.print("Update stopped: {s}. Select Version in Settings to retry.", .{@errorName(err)});
             self.notice.update(.{ .post = Say.attention(writer.buffered()) });
-            _ = try self.lender.step(self.lender.context, self.shownWork(), .upgrade_failed);
+            _ = try self.reportToOverview(.upgrade_failed);
             return .{ .phase = .retry, .changed = true };
         },
         .blocked => self.notice.update(.{ .offer = session_upgrade.refusal(.blocked) }),
@@ -3908,7 +3926,7 @@ fn update(self: *Self, prefetch: feed_reads.Prefetch) !reader_policy.Progress {
             var writer = self.notice.compose();
             try writer.print("Couldn't reopen this chat after the update: {s}. Select Version in Settings to retry, or open rui in a new terminal.", .{@errorName(err)});
             self.notice.update(.{ .post = Say.attention(writer.buffered()) });
-            _ = try self.lender.step(self.lender.context, self.shownWork(), .upgrade_failed);
+            _ = try self.reportToOverview(.upgrade_failed);
         },
         .reopen => try self.launch(self.freeze(self.activityRead())),
         .admit => turn.admitted(try self.admit()),
@@ -3919,19 +3937,15 @@ fn update(self: *Self, prefetch: feed_reads.Prefetch) !reader_policy.Progress {
         .done => |progress| return progress,
         .edit => try self.startQueuedEdit(),
         .command => try self.startQueuedCommand(),
-        .read => {
-            const scheduled = try self.nextRead(prefetch);
-            if (self.refreshFor(scheduled)) |refresh| {
-                try self.launchRefresh(refresh);
-            } else if (scheduled) |next| switch (next) {
-                .reveal => |key| try self.launch(self.freeze(.{ .reveal = .{ .key = key, .restore = self.restoring_pin != null } })),
-                .open => |request| try self.launch(self.freeze(.{ .tool = request.target })),
-                .recall => |step_back| try self.launch(self.freeze(.{ .recall = step_back })),
-                .feed => |feed| {
-                    const job = self.freeze(self.scheduledRead(feed.read, feed.page));
-                    self.launch(job) catch |err| if (feed.read == .hint) self.hint.update(.unavailable) else return err;
-                },
-            };
+        .read => if (try self.nextRead(prefetch)) |next| switch (next) {
+            .refresh => |refresh| try self.launch(self.freeze(.{ .images = refresh })),
+            .reveal => |key| try self.launch(self.freeze(.{ .reveal = .{ .key = key, .restore = self.restoring_pin != null } })),
+            .open => |request| try self.launch(self.freeze(.{ .tool = request.target })),
+            .recall => |step_back| try self.launch(self.freeze(.{ .recall = step_back })),
+            .feed => |feed| {
+                const job = self.freeze(self.scheduledRead(feed.read, feed.page));
+                self.launch(job) catch |err| if (feed.read == .hint) self.hint.update(.unavailable) else return err;
+            },
         },
     };
 }
@@ -4242,9 +4256,7 @@ fn performFor(self: *Self, action: ConversationAction, original: ?[]const u8) !v
         .latest, .close => unreachable,
         .detach => _ = try self.requestLeave(null, .detach, null),
         .recover => try self.applyComposition(self.composeFacts().step(if (original) |key| .{ .recover = key } else .{ .shortcut = self.app_content.drawnRetryOffer() })),
-        .stop => if (self.chat.status().opening_owed) {
-            self.notice.update(.{ .post = Say.quiet("Session is opening.") });
-        } else try self.converse(.{ .stop = self.chat.status().work.stoppable() }),
+        .stop => try self.converse(.{ .stop = self.chat.status().work.stoppable() }),
         .archive => _ = try self.archive(),
     }
 }
@@ -4252,7 +4264,7 @@ fn performFor(self: *Self, action: ConversationAction, original: ?[]const u8) !v
 fn actionFacts(self: *Self) session_action.Facts {
     return .{
         .upgrade = self.upgradePhase(),
-        .upgrade_takes_escape = self.lender.upgrade(self.lender.context).takesEscape(),
+        .upgrade_takes_escape = self.connectionFacts().upgrading.takesEscape(),
         .draft = slash_commands.draftOf(self.input.composition().bytes),
         .settled = self.settledView(),
     };
@@ -4268,10 +4280,6 @@ fn goBack(self: *Self, going: session_action.Back) !void {
 }
 
 fn archive(self: *Self) !overview_view.IntentAdmission {
-    if (self.chat.status().opening_owed or self.prospective != null) {
-        self.notice.update(.{ .post = Say.quiet("Archive is available once the Session opens.") });
-        return .refused;
-    }
     return self.converseAdmission(.{ .archive = self.line.archive() });
 }
 
@@ -4280,8 +4288,13 @@ fn converse(self: *Self, input: overview_view.ConversationInput) !void {
 }
 
 fn converseAdmission(self: *Self, input: overview_view.ConversationInput) !overview_view.IntentAdmission {
-    switch (overview_view.admitIntent(input, .{ .prospective = self.prospective != null, .host_held = self.hostHeld(), .upgrade = self.upgradePhase() })) {
-        .forward => return self.lender.step(self.lender.context, self.shownWork(), input),
+    switch (overview_view.admitIntent(input, .{
+        .opening = self.chat.status().opening_owed,
+        .prospective = self.prospective != null,
+        .host_held = self.hostHeld(),
+        .upgrade = self.upgradePhase(),
+    })) {
+        .forward => return self.reportToOverview(input),
         .refused => return .refused,
         .said => |said| {
             self.notice.update(.{ .post = said });
@@ -4349,19 +4362,10 @@ fn nextRead(self: *Self, prefetch: feed_reads.Prefetch) !?chat_core.Launch {
     return next;
 }
 
-fn refreshFor(self: *Self, scheduled: ?chat_core.Launch) ?feed_window.Window.RowRefresh {
-    const next = scheduled orelse return self.rowRefresh();
-    if (next != .feed) return null;
-    return self.screen.feed.beforeContinuation(next.feed.page, self.screen.vx.caps.unicode);
-}
-
-fn launchRefresh(self: *Self, refresh: feed_window.Window.RowRefresh) !void {
-    try self.launch(self.freeze(.{ .images = refresh }));
-}
-
-fn rowRefresh(self: *Self) ?feed_window.Window.RowRefresh {
+fn rowRefresh(self: *const Self) ?feed_reads.RowRefresh {
     if (self.screen.view != .feed or self.app_content.selectionHeld()) return null;
-    return self.screen.feed.nextRowRefresh(self.screen.vx.caps.unicode, self.viewCaps().placesImages());
+    const caps = self.viewCaps();
+    return self.screen.feed.nextRowRefresh(caps.measure(), caps.placesImages());
 }
 
 fn dropOpenRequest(self: *Self) void {
@@ -4493,11 +4497,13 @@ fn awakeNs(self: *const Self) @FieldType(FeedPolicy.State, "now_ns") {
 }
 
 fn feedStateAt(self: *Self, now_ns: @FieldType(FeedPolicy.State, "now_ns")) FeedPolicy.State {
+    return self.chat.feedState(self.readDemand(), now_ns, self.connectionFacts().pacing);
+}
+
+fn readDemand(self: *const Self) chat_core.Demand {
     const screen = self.screen;
-    const pacing: feed_reads.Pacing = if (self.lender.chat_reads) |paced| paced(self.lender.context) else .own;
-    return self.chat.feedState(.{
-        .now_ns = now_ns,
-        .pacing = pacing,
+    const entries = screen.feed.anchored(&screen.anchor, screen.textLayout(), self.app_content.presentation());
+    return .{
         .tools_shown = self.tools.shown(),
         .hint_owed = self.hint.owed(),
         .line_known = self.line.moment() != null,
@@ -4507,15 +4513,16 @@ fn feedStateAt(self: *Self, now_ns: @FieldType(FeedPolicy.State, "now_ns")) Feed
         .submission = self.submission.facts().view != null,
         .viewport = .{
             .geometry_ready = self.app_content.size.width != 0 and self.app_content.size.height != 0,
-            .need = screen.anchor.need(screen.feed.anchored(&screen.anchor, screen.textLayout(), self.app_content.presentation()), screen.height, screen.feed.edges()),
+            .need = screen.anchor.need(entries, screen.height, screen.feed.edges()),
             .at_end = screen.feed.at_end,
             .low = screen.feed.low,
             .high = screen.feed.high,
             .high_continues = screen.feed.highContinues(),
             .low_continued = screen.feed.lowContinued(),
             .selection_held = self.app_content.selectionHeld(),
+            .refresh = self.rowRefresh(),
         },
-    });
+    };
 }
 
 fn showLatestPage(self: *Self) !void {
@@ -4678,7 +4685,7 @@ fn watch(self: *const Self, end: ReadEnd) chat_core.Watch {
     const request = &self.job.request;
     return .{
         .page = self.job.result.page,
-        .instance = self.readInstance(),
+        .instance = self.connectionFacts().instance,
         .reply_instance = self.reader.result.activity_instance,
         .same_layout = end != .complete or request.width_method == self.screen.vx.caps.unicode,
         .same_message = end != .complete or std.meta.eql(request.local_message_key, self.watchedMessageKey()),
@@ -4713,7 +4720,7 @@ fn settleReader(self: *Self) !void {
     const end = plan.end;
     self.screen.feed.settleRefreshFailure(request.read.rowRefresh(), end == .failed);
     if (settlement.answer) |ticket| {
-        _ = try self.lender.step(self.lender.context, self.shownWork(), .{ .chat_read = .{ .ticket = ticket, .read = end == .complete } });
+        _ = try self.reportToOverview(.{ .chat_read = .{ .ticket = ticket, .read = end == .complete } });
     }
     if (plan.lose_host) _ = self.hostFailure();
     if (plan.abandon_recall) self.input.abandonStep();
@@ -6017,7 +6024,7 @@ fn testReply(self: *Self, end: ReadEnd) chat_core.Settlement {
     if (purpose == .reveal) {
         self.chat.update(.draft);
         self.revealActivity(self.job.request.read.reveal.key);
-        const feed = self.chat.feedState(.{ .now_ns = 0, .viewport = .{ .at_end = true } });
+        const feed = self.chat.feedState(.{ .viewport = .{ .at_end = true } }, 0, .own);
         const request = self.input.nextRead(&self.chat, feed, .defer_margin).?;
         std.debug.assert(std.meta.eql(request.reveal, self.job.request.read.reveal.key));
     }
@@ -6096,7 +6103,12 @@ fn presentRead(self: *Self, end: ReadEnd, applied: reader_policy.Apply) !void {
     }
     if (result.prepared_action) self.app_consent.apply(.{ .prepared = self.job.result.action });
     if (result.hint) if (self.job.result.hint) |found| self.hint.update(.{ .found = found });
-    if (observed) |resulting| try self.lender.observed(self.lender.context, resulting.snapshot, resulting.opening);
+    if (observed) |resulting| try self.lender.observed(self.lender.context, .{
+        .reference = self.chatReference(),
+        .read_version = resulting.snapshot.read_version,
+        .work = resulting.snapshot.work,
+        .opening = resulting.opening,
+    });
 }
 
 fn settleConfigureObservations(self: *Self, end: ReadEnd) !void {
@@ -6105,7 +6117,7 @@ fn settleConfigureObservations(self: *Self, end: ReadEnd) !void {
     if (resolved.len == 0) return;
     self.toPanel(.{ .save = .receipt_observed });
     for (resolved) |receipt| {
-        _ = try self.lender.step(self.lender.context, self.shownWork(), .{ .configure = .{ .observed = receipt } });
+        _ = try self.reportToOverview(.{ .configure = .{ .observed = receipt } });
         self.app_info.clearUnconfirmed(receipt);
     }
 }
@@ -6245,7 +6257,7 @@ fn showInspection(self: *Self) !void {
     const size = (try self.files.inspection.stat(self.init.io)).size;
     if (self.job.request.read.purpose().phase() == .inspection and self.chat.status().inspection == .command) {
         if (size == 0 and self.job.result.configure.accepted()) {
-            const line = self.lender.line(self.lender.context, false);
+            const line = self.lender.line(self.lender.context, self.chatReference(), false);
             if (line.notice) |notice| if (notice.tone == .attention) {
                 self.notice.update(.withdraw);
                 return;
@@ -6389,6 +6401,7 @@ const HeldFrontend = struct {
     left: ?Outcome = null,
     upgrade: session_upgrade.Upgrade = .{},
     instance: ?[16]u8 = null,
+    pacing: overview_view.ChatReads = .own,
     size: vxfw.MaxSize = .{ .width = 80, .height = 24 },
 
     fn create() !*HeldFrontend {
@@ -6396,7 +6409,11 @@ const HeldFrontend = struct {
     }
 
     fn withEmptySkills() !*HeldFrontend {
-        const held = try create();
+        return withSkillsFor("unused");
+    }
+
+    fn withSkillsFor(id: []const u8) !*HeldFrontend {
+        const held = try createWithDrafts(id, null);
         errdefer held.destroy();
         const ask = held.self.skills.next("", false).?;
         try std.testing.expect(held.self.skills.end(ask, .{ .answered = .{} }, "") == .none);
@@ -6416,8 +6433,7 @@ const HeldFrontend = struct {
         init.environ_map = &held.environ;
         var lender = quiet_overview;
         lender.context = held;
-        lender.upgrade = shownUpgrade;
-        lender.read_instance = shownInstance;
+        lender.connection = shownConnection;
         lender.image_directory = held.directory[0..directory];
         held.self.begin(init, "unused", id, held.directory[0..directory], undefined, undefined, undefined, undefined, screen, &held.interrupted, lender);
         held.self.chat.opening.on(.{ .landed = .opening });
@@ -6457,18 +6473,9 @@ const HeldFrontend = struct {
         try held.tmp.dir.writeFile(std.testing.io, .{ .sub_path = &@import("draft_image_store.zig").fileName(image.digest()), .data = bytes });
     }
 
-    fn linked(_: *anyopaque) overview_view.ChatReads {
-        return .linked;
-    }
-
-    fn shownInstance(raw: *anyopaque) ?[16]u8 {
+    fn shownConnection(raw: *anyopaque, _: ?overview_view.Reference) client_core.Connection {
         const held: *HeldFrontend = @ptrCast(@alignCast(raw));
-        return held.instance;
-    }
-
-    fn shownUpgrade(raw: *anyopaque) session_upgrade.Upgrade {
-        const held: *HeldFrontend = @ptrCast(@alignCast(raw));
-        return held.upgrade;
+        return .{ .upgrading = held.upgrade, .instance = held.instance, .pacing = held.pacing };
     }
 
     fn onCopy(_: *anyopaque, _: std.Io.File, _: u64, _: u64) !void {
@@ -6504,7 +6511,7 @@ const HeldFrontend = struct {
     }
 
     fn observeAction(held: *HeldFrontend, action: ?u64) !void {
-        held.self.lender.chat_reads = linked;
+        held.pacing = .linked;
         const job = held.self.freeze(held.self.activityRead());
         job.result.work.work = held.self.chat.status().work;
         job.result.work.work.first_action = action;
@@ -7302,7 +7309,7 @@ test "SUI-232 a Session frame is requested exactly when input was handled or a w
                 try held.deliver(&scratch, .tick);
             },
             .idle_worker => {
-                held.self.lender.chat_reads = HeldFrontend.linked;
+                held.pacing = .linked;
                 armActivityRead(held);
                 try finishReader(held, &ctx, RowWorkers.ok);
                 try settleFollowUps(held);
@@ -8144,25 +8151,22 @@ test "permission resolved between the activity scan and Current keeps the fronte
 }
 
 const quiet_overview: Lender = .{ .context = undefined, .step = struct {
-    fn step(_: *anyopaque, _: protocol.session_work.Kind, input: overview_view.ConversationInput) !overview_view.IntentAdmission {
+    fn step(_: *anyopaque, event: overview_view.Conversed) !overview_view.IntentAdmission {
+        const input = event.input;
         if (input == .configure and input.configure == .reserve) return .{ .reserved = .{ .serial = 1, .instance = null, .visit = 0 } };
         return .refused;
     }
-}.step, .service = struct {
-    fn service(_: *anyopaque) !bool {
-        return false;
-    }
-}.service, .line = struct {
-    fn line(_: *anyopaque, _: bool) Lender.Said {
+}.step, .line = struct {
+    fn line(_: *anyopaque, _: overview_view.Reference, _: bool) Lender.Said {
         return .{ .stoppable = false };
     }
 }.line, .observed = struct {
-    fn observed(_: *anyopaque, _: session_list.Snapshot, _: bool) !void {}
-}.observed, .upgrade = struct {
-    fn upgrade(_: *anyopaque) session_upgrade.Upgrade {
+    fn observed(_: *anyopaque, _: overview_view.Observed) !void {}
+}.observed, .connection = struct {
+    fn connection(_: *anyopaque, _: ?overview_view.Reference) client_core.Connection {
         return .{};
     }
-}.upgrade };
+}.connection };
 
 fn heldUpgrade(hold: usize, afters: [2]session_upgrade.After) session_upgrade.Upgrade {
     return if (hold == 0) .{ .run = .checking } else .{ .after = afters[hold - 1] };
@@ -8173,7 +8177,9 @@ const FakeOverview = struct {
     stops: usize = 0,
     shown: session_upgrade.Upgrade = .{},
 
-    fn step(raw: *anyopaque, work: protocol.session_work.Kind, input: overview_view.ConversationInput) !overview_view.IntentAdmission {
+    fn step(raw: *anyopaque, event: overview_view.Conversed) !overview_view.IntentAdmission {
+        const input = event.input;
+        const work = event.work;
         const fake: *FakeOverview = @ptrCast(@alignCast(raw));
         if (input != .stop) return .refused;
         if (!fake.stopping and work == .working) {
@@ -8183,22 +8189,18 @@ const FakeOverview = struct {
         return .refused;
     }
 
-    fn service(_: *anyopaque) !bool {
-        return false;
-    }
-
-    fn line(raw: *anyopaque, can_stop: bool) Lender.Said {
+    fn line(raw: *anyopaque, _: overview_view.Reference, can_stop: bool) Lender.Said {
         const fake: *FakeOverview = @ptrCast(@alignCast(raw));
         return .{ .stoppable = can_stop and !fake.stopping };
     }
 
-    fn upgrade(raw: *anyopaque) session_upgrade.Upgrade {
+    fn connection(raw: *anyopaque, _: ?overview_view.Reference) client_core.Connection {
         const fake: *FakeOverview = @ptrCast(@alignCast(raw));
-        return fake.shown;
+        return .{ .upgrading = fake.shown };
     }
 
     fn lender(fake: *FakeOverview) Lender {
-        return .{ .context = fake, .step = FakeOverview.step, .service = FakeOverview.service, .line = FakeOverview.line, .observed = quiet_overview.observed, .upgrade = FakeOverview.upgrade };
+        return .{ .context = fake, .step = FakeOverview.step, .line = FakeOverview.line, .observed = quiet_overview.observed, .connection = FakeOverview.connection };
     }
 };
 
@@ -8680,16 +8682,16 @@ test "app settings starts the overview's run and keeps the original submission; 
     for ([_]session_upgrade.After{ .open, .blocked }) |after| {
         overview.state.upgrade = .{ .after = after };
         self.submission.core.retry = @splat('K');
-        _ = try overview_view.step(&overview.state, .start_upgrade);
+        _ = try overview_view.step(&overview.state, .{ .start_upgrade = .{ .switching = false, .busy = .{} } });
         try std.testing.expect(overview.state.upgrade.run.? == .checking);
         try std.testing.expectEqualStrings("", self.input.composition().bytes);
         try std.testing.expect(self.pending.command() == null);
         try std.testing.expectEqual(session_upgrade.Phase.quiescing, self.upgradePhase());
         try held.settle();
         try std.testing.expect(self.submission.core.retry == null);
-        const said = self.lender.line(self.lender.context, false);
+        const said = self.lender.line(self.lender.context, self.chatReference(), false);
         try std.testing.expect(said.notice == null);
-        _ = try overview_view.step(&overview.state, .start_upgrade);
+        _ = try overview_view.step(&overview.state, .{ .start_upgrade = .{ .switching = false, .busy = .{} } });
         try std.testing.expect(overview.state.upgrade.run.? == .checking);
         try held.keys("keep\x1b");
         try std.testing.expectEqual(@as(usize, 1), overview.cancels);
@@ -8741,7 +8743,7 @@ test "app settings Upgrade admission includes pending typed chat edits and comma
         if (typed) try self.pending.queueEdit(.{ .permission = .ask });
         if (command) self.pending.queueCommand("/requests");
         self.chat.inspection.busy = running;
-        try std.testing.expectEqual(!typed and !command and !running, self.admitsUpgrade());
+        try std.testing.expectEqual(!typed and !command and !running, self.busy().admits());
         try std.testing.expectEqual(typed, self.pending.edit() != null);
         try std.testing.expectEqual(command, self.pending.command() != null);
         try std.testing.expectEqual(running, self.chat.status().inspecting);
@@ -8788,7 +8790,7 @@ test "an Upgrade hold refuses commands without losing their drafts" {
         defer overview.deinit();
         held.self.lender = overview.lender();
         const self = &held.self;
-        _ = try overview_view.step(&overview.state, .start_upgrade);
+        _ = try overview_view.step(&overview.state, .{ .start_upgrade = .{ .switching = false, .busy = .{} } });
         try std.testing.expect(overview.state.upgrading());
         try held.keys(line);
         try held.keys("\r");
@@ -8859,13 +8861,14 @@ const ArchiveOverview = struct {
         self.storage.destroy(std.testing.allocator);
     }
 
-    fn step(raw: *anyopaque, work: protocol.session_work.Kind, input: overview_view.ConversationInput) !overview_view.IntentAdmission {
+    fn step(raw: *anyopaque, event: overview_view.Conversed) !overview_view.IntentAdmission {
+        const input = event.input;
         const self: *ArchiveOverview = @ptrCast(@alignCast(raw));
         switch (input) {
             .other, .configure, .chat_read, .cancel_upgrade, .upgrade_failed => {},
             .stop, .stop_action, .archive, .unarchive, .pin => self.host_inputs += 1,
         }
-        const effects = try overview_view.step(&self.state, .{ .conversed = .{ .reference = "k7m2qx".*, .work = work, .input = input } });
+        const effects = try overview_view.step(&self.state, .{ .conversed = event });
         for (effects.slice()) |effect| switch (effect) {
             .archive => |request| {
                 self.last_origin = request.origin;
@@ -8891,24 +8894,24 @@ const ArchiveOverview = struct {
         return effects.intent_admission;
     }
 
-    fn line(raw: *anyopaque, can_stop: bool) Lender.Said {
+    fn line(raw: *anyopaque, reference: overview_view.Reference, can_stop: bool) Lender.Said {
         const self: *ArchiveOverview = @ptrCast(@alignCast(raw));
-        return overview_view.conversation(&self.state, "k7m2qx".*, can_stop);
+        return overview_view.conversation(&self.state, reference, can_stop);
     }
 
-    fn upgrade(raw: *anyopaque) session_upgrade.Upgrade {
+    fn connection(raw: *anyopaque, _: ?overview_view.Reference) client_core.Connection {
         const self: *ArchiveOverview = @ptrCast(@alignCast(raw));
-        return self.state.upgrade;
+        return .{ .upgrading = self.state.upgrade };
     }
 
-    fn observed(raw: *anyopaque, snapshot: session_list.Snapshot, opening: bool) !void {
+    fn observed(raw: *anyopaque, observed_chat: overview_view.Observed) !void {
         const self: *ArchiveOverview = @ptrCast(@alignCast(raw));
-        const effects = try overview_view.step(&self.state, .{ .observed = .{ .reference = "k7m2qx".*, .read_version = snapshot.read_version, .work = snapshot.work, .opening = opening } });
+        const effects = try overview_view.step(&self.state, .{ .observed = observed_chat });
         try std.testing.expectEqual(@as(usize, 0), effects.len);
     }
 
     fn lender(self: *ArchiveOverview) Lender {
-        return .{ .context = self, .step = ArchiveOverview.step, .line = ArchiveOverview.line, .service = quiet_overview.service, .observed = ArchiveOverview.observed, .upgrade = ArchiveOverview.upgrade };
+        return .{ .context = self, .step = ArchiveOverview.step, .line = ArchiveOverview.line, .observed = ArchiveOverview.observed, .connection = ArchiveOverview.connection };
     }
 };
 
@@ -8957,7 +8960,7 @@ test "one settled stop read updates the chat and its list row without a listing"
     const row = overview.state.find(ref).?;
     try std.testing.expectEqualDeep(stopped.state, overview.state.workOf(row).state);
     try std.testing.expectEqual(stopped.turn, overview.state.workOf(row).turn);
-    try std.testing.expect(!ArchiveOverview.line(&overview, false).stoppable);
+    try std.testing.expect(!ArchiveOverview.line(&overview, "k7m2qx".*, false).stoppable);
     try std.testing.expectEqual(@as(usize, 0), overview.state.summary.counts.working);
 }
 
@@ -8991,7 +8994,7 @@ test "Ctrl-X stops at once beside a typed slash archive, and Enter then archives
 
 test "conversation slash archive archives a busy Session at once and consumes only its submitted command" {
     for ([_]bool{ false, true }) |completion| {
-        const held = try HeldFrontend.withEmptySkills();
+        const held = try HeldFrontend.withSkillsFor("k7m2qx");
         defer held.destroy();
         var overview: ArchiveOverview = .{ .state = undefined };
         try overview.init();
@@ -9024,7 +9027,7 @@ test "conversation slash archive archives a busy Session at once and consumes on
 test "conversation slash archive and restore share one pending or unknown ledger and recovery handle" {
     for ([_]bool{ false, true }) |restore| {
         const unknown = restore;
-        const held = try HeldFrontend.create();
+        const held = try HeldFrontend.createWithDrafts("k7m2qx", null);
         defer held.destroy();
         var overview: ArchiveOverview = .{ .state = undefined };
         try overview.init();
@@ -9109,7 +9112,8 @@ test "SUI-25 archive slash verbs follow observed chat state and preserve command
 
 test "conversation slash archive errors propagate and consume only the submitted line" {
     const Failed = struct {
-        fn step(_: *anyopaque, _: protocol.session_work.Kind, input: overview_view.ConversationInput) !overview_view.IntentAdmission {
+        fn step(_: *anyopaque, event: overview_view.Conversed) !overview_view.IntentAdmission {
+            const input = event.input;
             if (input == .archive or input == .unarchive) return error.TestArchiveDispatchFailed;
             return .refused;
         }
@@ -9409,7 +9413,7 @@ const ChromeFixture = struct {
         const page = fixture.page;
         var lender = quiet_overview;
         lender.line = struct {
-            fn line(_: *anyopaque, can_stop: bool) Lender.Said {
+            fn line(_: *anyopaque, _: overview_view.Reference, can_stop: bool) Lender.Said {
                 return .{ .notice = ChromeFixture.overview_says, .stoppable = can_stop };
             }
         }.line;
@@ -10535,19 +10539,22 @@ const ChatLink = struct {
     reads: bool = true,
     owed: ?host_link.Ticket = null,
 
-    fn chatReads(raw: *anyopaque) overview_view.ChatReads {
+    fn connection(raw: *anyopaque, _: ?overview_view.Reference) client_core.Connection {
         const link: *ChatLink = @ptrCast(@alignCast(raw));
-        if (link.owed != null) return .owed;
-        return if (link.reads) .linked else .own;
+        return .{ .instance = @splat(1), .pacing = if (link.owed != null) .owed else if (link.reads) .linked else .own };
     }
 
-    fn take(raw: *anyopaque) ?host_link.Ticket {
+    fn started(raw: *anyopaque, reader: *chat_core.State, _: ?overview_view.Reference, purpose: chat_core.Purpose) chat_core.Read {
         const link: *ChatLink = @ptrCast(@alignCast(raw));
-        defer link.owed = null;
-        return link.owed;
+        const answers = chat_core.Read.answersOwed(reader, purpose);
+        defer if (answers) {
+            link.owed = null;
+        };
+        return chat_core.Read.start(reader, purpose, @splat(1), if (answers) link.owed else null);
     }
 
-    fn step(raw: *anyopaque, _: protocol.session_work.Kind, input: overview_view.ConversationInput) !overview_view.IntentAdmission {
+    fn step(raw: *anyopaque, event: overview_view.Conversed) !overview_view.IntentAdmission {
+        const input = event.input;
         const link: *ChatLink = @ptrCast(@alignCast(raw));
         if (input == .chat_read) {
             link.count += 1;
@@ -10560,8 +10567,8 @@ const ChatLink = struct {
         var lent = quiet_overview;
         lent.context = link;
         lent.step = ChatLink.step;
-        lent.chat_reads = ChatLink.chatReads;
-        lent.take_chat_read = ChatLink.take;
+        lent.connection = ChatLink.connection;
+        lent.read_started = ChatLink.started;
         return lent;
     }
 };
@@ -10656,6 +10663,136 @@ test "Thinking ticks without a Host change only while its line is on screen" {
             try std.testing.expect(std.mem.indexOf(u8, try held.shownThroughRoot(), if (case == .tools) "9s" else "Thinking · 9s") != null);
         }
     }
+}
+
+const WakeFixture = struct {
+    const now: client_core.Clock = .{ .wall_ms = 5000, .awake_ns = 10 };
+    const reference = "k7m2qx".*;
+
+    viewer: ArchiveOverview = .{ .state = undefined },
+    feed: FeedFixture = undefined,
+
+    fn init(self: *@This()) !void {
+        try self.viewer.init();
+        errdefer self.viewer.deinit();
+        const viewer = &self.viewer.state;
+        try overview_view.testPolling(viewer, now.wall_ms, .{ .instance = @splat(1), .started_at = 1, .slots = 2, .slots_in_use = 0 });
+        _ = try overview_view.step(viewer, .{ .conversation = reference });
+        const owed = viewer.takeChatRead().?;
+        _ = try overview_view.step(viewer, .{ .conversed = .{ .reference = reference, .work = .idle, .input = .{ .chat_read = .{ .ticket = owed.ticket, .read = true } } } });
+        self.feed = try FeedFixture.createWithDrafts(&reference, null);
+        self.feed.held.pacing = viewer.chatConnection(reference).pacing;
+    }
+
+    fn deinit(self: *@This()) void {
+        self.feed.destroy();
+        self.viewer.deinit();
+    }
+
+    fn due(self: *@This()) bool {
+        return client_core.Schedule.plan(&self.viewer.state, now, self.feed.held.self.wakeFacts()).wait_ns == 0;
+    }
+};
+
+test "SessionFrontend the viewer wakes for an unloaded viewport but not a held selection or blocked edge" {
+    var fixture: WakeFixture = .{};
+    try fixture.init();
+    defer fixture.deinit();
+    const held = fixture.feed.held;
+    const self = &held.self;
+    try fixture.feed.longPage(.opening, 100);
+    _ = try held.draw();
+    try std.testing.expect(!fixture.due());
+    try self.scroll(false, 200);
+    _ = try held.draw();
+    try std.testing.expectEqual(feed_reads.Read.fill_above, FeedPolicy.nextRead(self.feedState(), .defer_margin).?);
+    try std.testing.expect(fixture.due());
+    var ctx = held.context();
+    for ([_]vaxis.Mouse{
+        .{ .col = 0, .row = 1, .button = .left, .mods = .{}, .type = .press },
+        .{ .col = 4, .row = 2, .button = .left, .mods = .{}, .type = .release },
+    }) |mouse| {
+        try self.app_content.widget().handleEvent(&ctx, .{ .mouse = mouse });
+        try std.testing.expectEqual(mouse.type != .release, self.app_content.selectionHeld());
+        try std.testing.expectEqual(mouse.type == .release, fixture.due());
+    }
+    const fill = (try self.nextRead(.defer_margin)).?.feed;
+    try self.launchWith(self.freeze(self.scheduledRead(fill.read, fill.page)), RowWorkers.fail);
+    try self.settleReader();
+    try std.testing.expect(FeedPolicy.nextRead(self.feedState(), .defer_margin) == null);
+    try std.testing.expect(!fixture.due());
+}
+
+test "SessionFrontend the viewer wakes for late image support on an idle feed" {
+    try expectRefreshWake(.images);
+}
+
+test "SessionFrontend the viewer wakes for a new text width on an idle feed" {
+    try expectRefreshWake(.width);
+}
+
+fn expectRefreshWake(reason: feed_reads.RowRefresh.Reason) !void {
+    var fixture: WakeFixture = .{};
+    try fixture.init();
+    defer fixture.deinit();
+    const held = fixture.feed.held;
+    const self = &held.self;
+    const key: feed_window.Key = .{ .position = 1 };
+    const window = &held.screen.feed;
+    try window.append(&.{.{ .key = key, .text = .{ .bytes = "[Image 1]\n", .method = held.caps.width }, .images = .{ .mode = .labelled } }});
+    _ = try held.draw();
+    try std.testing.expect(!fixture.due());
+    switch (reason) {
+        .images => held.caps.images = true,
+        .width => held.caps.width = .unicode,
+    }
+    try std.testing.expect(fixture.due());
+    _ = try held.draw();
+    const refresh = self.rowRefresh().?;
+    try std.testing.expectEqual(reason, refresh.reason);
+    try std.testing.expectEqual(key, refresh.key);
+    const point: feed_window.Point = .{ .key = key, .offset = 0 };
+    self.app_content.selection = .{ .press = .{ .row = 0, .col = 0 }, .pointer = .{ .row = 0, .col = 1 }, .size = held.size.size(), .anchor = .{ .start = point, .end = point }, .head = .{ .start = point, .end = point }, .phase = .dragging };
+    try std.testing.expect(!fixture.due());
+    self.app_content.selection = null;
+    for (0..2) |_| try std.testing.expect(fixture.due());
+    const selected = (try self.nextRead(.defer_margin)).?.refresh;
+    try std.testing.expectEqual(refresh, selected);
+    try self.launchWith(self.freeze(.{ .images = selected }), RowWorkers.fail);
+    try self.settleReader();
+    try std.testing.expect(self.rowRefresh() == null);
+    try std.testing.expect(!fixture.due());
+}
+
+test "SessionFrontend the viewer wakes once to cancel a reader and again when it finishes" {
+    const Worker = struct {
+        fn wait(raw: *anyopaque, task: *Task) !void {
+            const gate: *std.Io.Event = @ptrCast(@alignCast(raw));
+            gate.waitUncancelable(task.io);
+            try task.requests().check();
+        }
+    };
+    var fixture: WakeFixture = .{};
+    try fixture.init();
+    defer fixture.deinit();
+    const held = fixture.feed.held;
+    const self = &held.self;
+    var gate: std.Io.Event = .unset;
+    defer gate.set(std.testing.io);
+    const job = self.freeze(self.activityRead());
+    try self.startTask(job.request.read.purpose(), &gate, Worker.wait);
+    try std.testing.expect(!fixture.due());
+    self.pending.queueCommand("/requests");
+    try std.testing.expect(fixture.due());
+    _ = try self.update(.defer_margin);
+    try std.testing.expect(CancelledRead.stopped(&self.reader));
+    for (0..2) |_| try std.testing.expect(!fixture.due());
+    gate.set(std.testing.io);
+    try awaitReader(held);
+    try std.testing.expect(fixture.due());
+    try self.settleReader();
+    try std.testing.expect(fixture.due());
+    try std.testing.expectEqualStrings("/requests", self.pending.command().?);
 }
 
 test "running tools leave time for permissions and viewport history between refreshes" {
@@ -13138,7 +13275,7 @@ test "chat info archive admission refuses full and unresolved ledgers without tr
 
 test "chat info archive owner errors propagate instead of becoming ordinary admission refusals" {
     const Failed = struct {
-        fn step(_: *anyopaque, _: protocol.session_work.Kind, _: overview_view.ConversationInput) !overview_view.IntentAdmission {
+        fn step(_: *anyopaque, _: overview_view.Conversed) !overview_view.IntentAdmission {
             return error.TestArchiveDispatchFailed;
         }
     };
@@ -13277,7 +13414,7 @@ test "SUI-136 Current and Configure receipt stay independent across a later edit
 
 test "SUI-136 an unconfirmed panel save keeps the latest Configure until its receipt" {
     const Latest = struct {
-        fn read(_: *anyopaque) ?@import("configure_outcome.zig").Original {
+        fn read(_: *anyopaque, _: overview_view.Reference) ?@import("configure_outcome.zig").Original {
             return .{ .key = "01234567-89ab-4cde-8012-0123456789ab".*, .store = @import("bounded.zig").Bounded(@import("store_path.zig").max_bytes).from("/store-a") catch unreachable };
         }
     };
@@ -13293,7 +13430,7 @@ test "SUI-136 an unconfirmed panel save keeps the latest Configure until its rec
     self.panel.save = .unconfirmed;
     self.app_info.present(self.infoProps(self.nowMs()));
     try self.app_info.widget().handleEvent(&ctx, .tick);
-    const original = Latest.read(undefined).?;
+    const original = Latest.read(undefined, self.chatReference()).?;
     try std.testing.expectEqual(original.key, self.app_info.rows.unconfirmed[0].?.key);
     try std.testing.expect(self.app_info.standaloneUnconfirmed());
     self.app_info.clearUnconfirmed(.{ .original = original, .accepted = true });
@@ -13404,9 +13541,9 @@ test "confirmed model edits are remembered before any status frame with the effo
         fn revision(_: *anyopaque) !u64 {
             return 14;
         }
-        fn step(raw: *anyopaque, work: protocol.session_work.Kind, input: overview_view.ConversationInput) !overview_view.IntentAdmission {
+        fn step(raw: *anyopaque, event: overview_view.Conversed) !overview_view.IntentAdmission {
             const fixture: *@This() = @ptrCast(@alignCast(raw));
-            const effects = try overview_view.step(&fixture.overview, .{ .conversed = .{ .reference = "k7m2qx".*, .work = work, .input = input } });
+            const effects = try overview_view.step(&fixture.overview, .{ .conversed = event });
             if (effects.remember_chat) |confirmed| {
                 try std.testing.expect(fixture.remembered == null);
                 fixture.remembered = confirmed;
@@ -15030,7 +15167,7 @@ test "new and clear navigate without sending or changing the old chat and reject
 
 test "conversation slash pin and unpin share organization admission without model or command dispatch" {
     for ([_]bool{ false, true }) |pinned| for ([_]bool{ false, true }) |completion| {
-        const held = try HeldFrontend.withEmptySkills();
+        const held = try HeldFrontend.withSkillsFor("k7m2qx");
         defer held.destroy();
         var overview: ArchiveOverview = .{ .state = undefined };
         try overview.init();
@@ -15378,7 +15515,7 @@ test "SUI-248 Enter or a click on a row's stop asks the overview once per tool; 
     defer overview.deinit();
     const Chat = struct {
         fn open(lender: Lender) !*HeldFrontend {
-            const held = try HeldFrontend.create();
+            const held = try HeldFrontend.createWithDrafts("k7m2qx", null);
             errdefer held.destroy();
             held.size = .{ .width = 100, .height = 24 };
             held.self.lender = lender;

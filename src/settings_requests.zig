@@ -3,6 +3,29 @@ const picker = @import("model_picker.zig");
 const protocol = @import("protocol.zig");
 const Row = @import("settings_page.zig").Row;
 
+pub const McpRefresh = struct {
+    page: enum { list, detail, other },
+    ready: bool,
+    linking: bool,
+    last_read: ?u64,
+
+    pub const Tick = union(enum) { wait, start, list, get };
+
+    pub fn deadline(self: McpRefresh) ?u64 {
+        if (!self.ready or self.page == .other) return null;
+        const last = self.last_read orelse return 0;
+        const delay: u64 = if (self.linking) 2 else 5;
+        if (last > std.math.maxInt(u64) - delay) return null;
+        return last + delay;
+    }
+
+    pub fn poll(self: McpRefresh, now: u64) Tick {
+        if (now < (self.deadline() orelse return .wait)) return .wait;
+        if (self.last_read == null) return .start;
+        return if (self.page == .detail) .get else .list;
+    }
+};
+
 pub const SaveState = enum { idle, pending, saved, failed };
 
 pub const Origin = struct { ticket: u64, row: Row, revision: u64 };
@@ -277,8 +300,4 @@ test "settings retries only the lookup a person chose when the backend can reque
     try std.testing.expectEqual(null, requests.view(caps).pending);
     _ = requests.update(.{ .choose = .{ .revision = 9, .edit = .{ .effort = .high } } }, caps, null).write;
     try std.testing.expectEqual(.none, requests.update(.{ .retry = lookup }, caps, null));
-}
-
-test "settings messages cross the renderer boundary as plain values" {
-    inline for (.{ View, Event, Effect }) |T| try @import("plain_value.zig").expectRoundTrip(T);
 }

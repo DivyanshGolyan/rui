@@ -68,10 +68,6 @@ pub const State = struct {
         return .{ .serial = self.serial };
     }
 
-    pub fn acceptsRead(self: *const State, read: Read) bool {
-        return read.serial == self.serial;
-    }
-
     pub fn depart(self: *State) void {
         self.serial +%= 1;
         self.active = null;
@@ -82,6 +78,14 @@ pub const State = struct {
 
     pub fn current(self: *const State, attempt: Attempt, now: i128) bool {
         return self.active != null and self.active.?.serial == attempt.serial and now < attempt.deadline;
+    }
+
+    pub fn deadline(self: *const State, ordinary_queued: bool) ?i128 {
+        if (self.pending != null) return if (ordinary_queued) null else 0;
+        const attempt = self.active orelse return null;
+        if (ordinary_queued or self.issued != null) return attempt.deadline;
+        const waiting = self.waiting orelse return 0;
+        return @min(attempt.deadline, waiting.due);
     }
 
     pub fn opportunity(self: *State, now: i128, ordinary_queued: bool) union(enum) { none, expired, work: Work } {

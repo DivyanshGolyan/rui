@@ -138,14 +138,14 @@ pub const Chat = struct {
         return upgrade.phase(self.owes_read);
     }
 
-    pub const Reader = enum { idle, running, done };
+    pub const Reader = enum { idle, running, cancelling, done };
     pub const Reread = enum { none, settle, read };
 
     pub fn reread(self: Chat, upgrade: Upgrade, reader: Reader) Reread {
         if (self.phase(upgrade) != .reobserving) return .none;
         return switch (reader) {
             .done => .settle,
-            .running => .none,
+            .running, .cancelling => .none,
             .idle => if (self.owes_read) .read else .none,
         };
     }
@@ -240,7 +240,7 @@ test "after an update an addressed chat reads itself once, settling a finished r
         try std.testing.expectEqual(upgrade.phase(addressed), phase);
         const want: Chat.Reread = if (phase != .reobserving) .none else switch (reader) {
             .done => .settle,
-            .running => .none,
+            .running, .cancelling => .none,
             .idle => if (addressed) .read else .none,
         };
         try std.testing.expectEqual(want, chat.reread(upgrade, reader));

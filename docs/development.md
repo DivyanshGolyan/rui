@@ -62,6 +62,25 @@ The latest ZLS release targets Zig 0.16.
 Use `zig fmt`, `zig build` and the selected test targets for compiler feedback.
 Rui does not support the experimental workaround, which needs a forked compiler.
 
+## Work on an interface
+
+Start with the two viewers in [client_core.zig](../src/client_core.zig). They open the same Session and see different retry offers. One leaves while the other stays open. Run their tests and the chat transitions without a terminal.
+
+```sh
+zig build test-logic-dev -Dtest-filter=client_core -Dtest-filter=chat_core
+```
+
+Keep one `overview_view.State` per viewer and one `chat_core.State` per attached chat. A Session ID alone cannot identify a visit. For example, a search hit in the current chat changes which Activity to reveal while a save from the same panel is still pending.
+
+| When | Shared decision | Interface work |
+| --- | --- | --- |
+| Someone selects a result or opens a chat | `Dispatch.update` accepts the displayed selection. `Dispatch.take` yields work and retains the destination. `Handoff.opening` chooses a visit. | Run the effects, prepare the chat and report the visit that finished opening. |
+| A worker finishes or a timer fires | `Service.next` orders completions, timers and dispatch. `Schedule.plan` reports interest and the next wait. | Provide wall and awake clocks, run the requested work and wake on an event or deadline. |
+| The chat needs a page | `chat_core.Turn.next` chooses the next operation. `Chat.started` stamps the read. `Read.complete` checks its origin and `Page.place` chooses the placement. | Read and lay out the requested items. Report installed items and the final snapshot against the same read, or report the interruption. |
+| Someone sends, retries or approves | [chat_compose.zig](../src/chat_compose.zig) checks the choice against the displayed offer and current work. [submission_core.zig](../src/submission_core.zig) owns the attempt and recovery. | Retain the draft, execute the issued attempt and return its result with its original identity. |
+
+Use the action the person saw, even if the Host has since offered another one. Deliver mutation outcomes to their originating viewer after a switch. Let the owner decide which results still apply. Keep drawing, input bindings, layout, storage and worker handles in the interface.
+
 ## Try Rui without a provider account
 
 ```sh
