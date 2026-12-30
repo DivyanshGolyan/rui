@@ -232,12 +232,9 @@ pub const Reveal = union(enum) {
             const key = row.boundary(self.direction);
             const adjacent = switch (row) {
                 .steps => |range| range,
-                .item => |item| if (window.FeedRole.of(&item.value).joinsGroup()) activity.StepRange.one(key, item.at) else return,
+                .item => |item| if (window.FeedRole.of(&item.value).joinsGroup()) window.oneStep(key, item.at) else return,
             };
-            self.range = switch (self.direction) {
-                .backward => activity.StepRange.join(adjacent, self.range),
-                .forward => activity.StepRange.join(self.range, adjacent),
-            };
+            self.range = window.extendSteps(self.range, adjacent, self.direction);
         }
     };
 
@@ -251,7 +248,7 @@ pub const Reveal = union(enum) {
         } = .exact,
 
         fn group(asked: Address, key: Address, at: u64, end: u64) Lookup {
-            return .{ .asked = asked, .kind = .{ .neighbor = .{ .target = key, .end = end, .range = activity.StepRange.one(key, at) } } };
+            return .{ .asked = asked, .kind = .{ .neighbor = .{ .target = key, .end = end, .range = window.oneStep(key, at) } } };
         }
 
         pub fn cursor(self: Lookup, comptime Cursor: type) Cursor {

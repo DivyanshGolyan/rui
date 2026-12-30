@@ -14,6 +14,7 @@ const input_media = @import("input_media.zig");
 const Say = @import("marks.zig").Say;
 
 const activity_facts = @import("activity_facts.zig");
+const activity_window = @import("activity_window.zig");
 pub const StepRange = activity_facts.StepRange;
 
 pub const Key = struct {
@@ -106,7 +107,7 @@ pub const Steps = union(enum) {
         return switch (self) {
             .ordinary, .member => null,
             .collapsed => |range| range,
-            .single => StepRange.one(key.address(), at),
+            .single => activity_window.oneStep(key.address(), at),
         };
     }
 };
@@ -822,7 +823,7 @@ pub const Window = struct {
         if (index == self.open_ranges.items.len) return;
         const open = self.open_ranges.items[index];
         if (last.order(.from(open.last)) == .eq and last.order(.from(next.first)) == .lt) {
-            self.extendMembers(open, StepRange.join(open, next));
+            self.extendMembers(open, activity_window.extendSteps(open, next, .forward));
         }
     }
 
@@ -837,7 +838,7 @@ pub const Window = struct {
         if (edge.key.item().order(entry.key.item()) == .eq) return .separate;
         const existing = self.stepsAt(edge.key);
         const old = if (existing == .member) existing.member else existing.closed(edge.key, edge.at) orelse return .separate;
-        const combined = if (backward) StepRange.join(incoming, old) else StepRange.join(old, incoming);
+        const combined = activity_window.extendSteps(old, incoming, if (backward) .backward else .forward);
         if (existing == .member) {
             self.extendMembers(old, combined);
             return .expand;
@@ -4823,7 +4824,7 @@ test "feed_window an evicted open range grows on a detached scan and survives a 
     var anchor: Feed = .{};
     const old: StepRange = .{ .first = .{ .position = 2, .ordinal = 0 }, .last = .{ .position = 4, .ordinal = 0 }, .count = 2, .first_at = 1, .last_at = 2 };
     const more: StepRange = .{ .first = .{ .position = 6, .ordinal = 1 }, .last = .{ .position = 6, .ordinal = 3 }, .count = 3, .first_at = 3, .last_at = 3 };
-    const all = StepRange.join(old, more);
+    const all = activity_window.extendSteps(old, more, .forward);
     try window.append(&.{ testEntry(1, "before"), .{ .key = .from(old.first), .text = .{ .bytes = "first\n" }, .steps = .{ .member = old } } });
     window.observeTail(old, false);
     window.trim(0, 1);

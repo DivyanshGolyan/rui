@@ -5,8 +5,9 @@ const client = @import("client.zig");
 const protocol_reply = @import("protocol_reply.zig");
 const protocol = @import("protocol.zig");
 const activity_facts = @import("activity_facts.zig");
-const FeedRole = @import("activity_window.zig").FeedRole;
-const ActivityRow = @import("activity_window.zig").Row;
+const activity_window = @import("activity_window.zig");
+const FeedRole = activity_window.FeedRole;
+const ActivityRow = activity_window.Row;
 const content_value = @import("content_value.zig");
 const input_media = @import("input_media.zig");
 const draft_image_store = @import("draft_image_store.zig");
@@ -1446,7 +1447,7 @@ const FakeHost = struct {
             if (kinds.contains(std.meta.activeTag(value.value)) and (view == .raw or FeedRole.of(&value.value) != .hidden)) {
                 if (ActivityRow.count(&facts) == limit) break;
                 if (view == .grouped and FeedRole.of(&value.value).joinsGroup()) {
-                    var range = activity_facts.StepRange.one(.{ .position = value.position, .ordinal = value.ordinal }, value.at);
+                    var range = activity_window.oneStep(.{ .position = value.position, .ordinal = value.ordinal }, value.at);
                     var after = self.step(row, end, direction);
                     while (after) |other| {
                         const neighbor = self.item(other, end);
@@ -1458,8 +1459,8 @@ const FakeHost = struct {
                             .step => {},
                             else => break,
                         }
-                        const one = activity_facts.StepRange.one(.{ .position = neighbor.position, .ordinal = neighbor.ordinal }, neighbor.at);
-                        range = if (direction == .forward) activity_facts.StepRange.join(range, one) else activity_facts.StepRange.join(one, range);
+                        const one = activity_window.oneStep(.{ .position = neighbor.position, .ordinal = neighbor.ordinal }, neighbor.at);
+                        range = activity_window.extendSteps(range, one, direction);
                         after = self.step(other, end, direction);
                     }
                     if (range.count > 1) {
