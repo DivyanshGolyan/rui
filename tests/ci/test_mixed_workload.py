@@ -5,8 +5,8 @@ import unittest
 from itertools import islice
 from pathlib import Path
 
-from mixed_workload import (DRAIN_S, NS, REPLY_LINE, SECONDS, TIMED, TURN_TIMEOUT_S, WARMUP, action_kind,
-                            outcomes, plan, reduce, schedule, trace_view, user_text, write_plan)
+from mixed_workload import (DRAIN_S, NS, REPLY_LINE, SECONDS, TIMED, TURN_TIMEOUT_S, WARMUP, Call, action_kind,
+                            agent_rows, outcomes, plan, reduce, schedule, trace_view, user_text, write_plan)
 
 
 def rows_of(agents, profile):
@@ -85,22 +85,18 @@ class PlanTest(unittest.TestCase):
             if r['action'] is not None:
                 self.assertIn(r['action']['kind'], ('shell', 'skill', 'read_transcript'))
 
-    def test_each_agent_crosses_the_horizon_only_on_its_last_turn(self):
-        horizon = (WARMUP + SECONDS) * NS
-        _, rows = rows_of(3, 'mixed')
-        for agent in range(3):
-            mine = [r for r in rows if r['agent'] == agent]
-            last = mine[-1]['turn']
-            before = mine[0]['offset_ns']
-            during = 0
-            for r in mine:
-                cost = r['finish_ns'] + (r['action']['sleep_ns'] if r['action'] else 0)
-                if r['turn'] == last:
-                    during += cost
-                else:
-                    before += cost
-            self.assertLess(before, horizon)
-            self.assertGreaterEqual(before + during, horizon)
+    def test_only_turns_that_can_start_before_the_horizon_are_planned(self):
+        offset = 2
+        tool = Call(1, 7, 4, 'bash', 1, 1024)
+        answer = Call(1, 5, 4, None, 0, 0)
+        source = (offset, tool, answer, tool, answer)
+        arguments_s, completed_s = 5, 4
+        horizon = (offset + arguments_s + tool.delay + completed_s) * NS
+        at = list(agent_rows(0, iter(source), horizon))
+        after = list(agent_rows(0, iter(source), horizon + 1))
+        self.assertEqual([r['turn'] for r in at], [0, 0])
+        self.assertEqual(after[:len(at)], at)
+        self.assertEqual([r['turn'] for r in after], [0, 0, 1, 1])
 
     def test_agent_zero_rows_are_the_schedule_calls(self):
         _, rows = rows_of(2, 'mixed')
