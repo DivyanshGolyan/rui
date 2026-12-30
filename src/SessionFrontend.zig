@@ -6336,7 +6336,7 @@ const HeldFrontend = struct {
         held.self.chat.opening.on(.{ .landed = .opening });
         screen.feed.at_end = true;
         screen.feed.at_start = true;
-        held.self.chat.pace.next_ns = std.math.maxInt(i96);
+        held.self.chat.pace.update(.hold);
         held.self.submission.environment = .empty;
         const child = held.self.attach(.{ .drafts = drafts, .root = .of(&held.root), .context = held, .leave = onLeave, .copy = onCopy, .on_open = onOpen, .caps = &held.caps, .keep_image = keepImage });
         held.root.session = child.widget;
@@ -6417,6 +6417,7 @@ const HeldFrontend = struct {
         job.result.work.work = held.self.chat.status().work;
         job.result.work.work.first_action = action;
         try held.self.applyReader(.complete);
+        held.self.chat.pace.update(.hold);
     }
 
     fn withdrawAction(held: *HeldFrontend) !void {
@@ -7547,6 +7548,8 @@ test "the Action preview limit blocks Allow once but leaves Deny available" {
         defer held.destroy();
         const file = try held.adoptOversized();
         defer file.close(std.testing.io);
+        const later = held.self.feedStateAt(held.self.awakeNs() + reader_policy.scan_interval_ns);
+        try std.testing.expect(FeedPolicy.nextRead(later, .defer_margin) != .scan);
         const warning = "Action exceeds in-app preview. Approval disabled.";
         try held.keys("\x12");
         try std.testing.expect(try rowWith(held, warning) != null);
