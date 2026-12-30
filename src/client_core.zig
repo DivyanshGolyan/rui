@@ -638,6 +638,7 @@ test "client_core a new visit alone can answer an owed scan and schedules no fur
     state.init(storage, .{ .home = "" });
     const reference: Reference = "k7m2qx".*;
     const instance: [16]u8 = @splat(3);
+    const watch: chat.Watch = .{ .instance = instance };
     const now: Clock = .{ .wall_ms = 5000, .awake_ns = 10 };
     try overview.testPolling(&state, now.wall_ms, .{ .instance = instance, .started_at = 1, .slots = 2, .slots_in_use = 0 });
     var old: chat.State = .{};
@@ -656,18 +657,18 @@ test "client_core a new visit alone can answer an owed scan and schedules no fur
         }
         const late = Chat.started(&state, &old, reference, scan);
         try std.testing.expect(late.answers == null);
-        _ = late.finish(&old, .{ .end = .complete }, instance);
+        _ = late.finish(&old, .{ .end = .complete }, watch);
         const wrong = Chat.started(&state, &fresh, "m3n4p5".*, scan);
         try std.testing.expect(wrong.answers == null);
-        _ = wrong.finish(&fresh, .{ .end = .complete }, instance);
+        _ = wrong.finish(&fresh, .{ .end = .complete }, watch);
         const tool = Chat.started(&state, &fresh, reference, .tool);
         try std.testing.expect(tool.answers == null);
-        _ = tool.finish(&fresh, .{ .end = .complete }, instance);
+        _ = tool.finish(&fresh, .{ .end = .complete }, watch);
         const accepted = Chat.started(&state, &fresh, reference, scan);
         try std.testing.expectEqual(instance, accepted.origin.instance.?);
         try std.testing.expectEqual(.linked, state.chatConnection(reference).pacing);
-        try std.testing.expect(accepted.finish(&fresh, .{ .end = .complete }, instance) == .complete);
-        try std.testing.expect(accepted.finish(&fresh, .{ .end = .complete }, instance) == .absent);
+        try std.testing.expect(accepted.finish(&fresh, .{ .end = .complete }, watch) == .complete);
+        try std.testing.expect(accepted.finish(&fresh, .{ .end = .complete }, watch) == .absent);
         _ = try Dispatch.update(gpa, &state, .{ .conversed = .{ .reference = reference, .work = .idle, .input = .{ .chat_read = .{ .ticket = accepted.answers.?, .read = true } } } });
         try std.testing.expectEqual(.linked, state.chatConnection(reference).pacing);
         const idle = Schedule.plan(&state, now, null);

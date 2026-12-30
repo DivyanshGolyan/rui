@@ -3759,12 +3759,15 @@ test "SessionFrontend Esc ignores a retired transport or fence failure and keeps
             return error.CanonicalStoreFailure;
         }
     };
-    for ([_]Task.Run{ Worker.transport, Worker.fenced, Worker.canonical }, 0..) |worker, index| {
+    const instance: [16]u8 = @splat(1);
+    for ([_]bool{ false, true }) |known| for ([_]Task.Run{ Worker.transport, Worker.fenced, Worker.canonical }, 0..) |worker, index| {
         const held = try HeldFrontend.create();
         defer held.destroy();
         const self = &held.self;
-        held.instance = @splat(1);
-        try self.launchWith(self.freeze(self.activityRead()), worker);
+        held.instance = if (known) instance else null;
+        const job = self.freeze(self.activityRead());
+        if (!known) job.result.instance = instance;
+        try self.launchWith(job, worker);
         held.instance = @splat(2);
         self.presence = .{ .leaving = .returned };
         const went = self.back(true);
@@ -3773,7 +3776,7 @@ test "SessionFrontend Esc ignores a retired transport or fence failure and keeps
         } else {
             try std.testing.expect(went == .overview);
         }
-    }
+    };
 }
 
 test "Esc hands an unconfirmed original to the overview while it has room, and releases a rejected one" {
@@ -5612,7 +5615,7 @@ fn seedFeed(screen: *Screen, bytes: []const u8) !void {
 
 fn joinReader(self: *Self) ReadEnd {
     const report = self.drainReader() orelse return .absent;
-    return self.read.finish(&self.chat, report, self.connectionFacts().instance);
+    return self.read.finish(&self.chat, report, self.watch(report.end));
 }
 
 fn drainReader(self: *Self) ?chat_core.Report {
@@ -10665,7 +10668,7 @@ test "a scan answers the read host_link owes only if it started after host_link 
     try std.testing.expect(link.owed == null);
     _ = self.settle({});
     try std.testing.expectEqual(@as(usize, 1), link.count);
-    try std.testing.expect(self.read.finish(&self.chat, .{ .end = .complete }, self.connectionFacts().instance) == .absent);
+    try std.testing.expect(self.read.finish(&self.chat, .{ .end = .complete }, self.watch(.complete)) == .absent);
     link.reads = false;
     try std.testing.expect(self.feedState().scan_due_ns < std.math.maxInt(i96));
 }
