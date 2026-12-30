@@ -6,6 +6,7 @@ pub const Rule = struct {
     urgent: bool = false,
     coalesces: bool = false,
     saves: bool = false,
+    launch_failure: enum { propagate, deliver } = .propagate,
 };
 
 pub fn Queue(comptime Command: type, comptime capacity: usize, comptime rules: std.enums.EnumFieldStruct(std.meta.Tag(Command), Rule, null)) type {
@@ -54,18 +55,15 @@ pub fn Queue(comptime Command: type, comptime capacity: usize, comptime rules: s
             @atomicStore(usize, &self.len, self.len + 1, .monotonic);
         }
 
-        pub fn next(self: *Self, lent: bool) ?Command {
-            if (lent) for (self.items[0..self.len], 0..) |command, index| {
-                if (rule(std.meta.activeTag(command)).urgent) return self.take(index);
-            };
-            return if (self.len == 0) null else self.take(0);
-        }
+        pub const Mode = enum { all, lent, leaving };
 
-        pub fn nextSave(self: *Self) ?Command {
-            for (self.items[0..self.len], 0..) |command, index| {
-                if (rule(std.meta.activeTag(command)).saves) return self.take(index);
-            }
-            return null;
+        pub fn next(self: *Self, mode: Mode) ?Command {
+            if (mode != .all) for (self.items[0..self.len], 0..) |command, index| {
+                const policy = rule(std.meta.activeTag(command));
+                const eligible = if (mode == .lent) policy.urgent else policy.saves;
+                if (eligible) return self.take(index);
+            };
+            return if (self.empty() or mode == .leaving) null else self.take(0);
         }
 
         pub fn queued(self: *const Self) []const Command {
@@ -117,7 +115,8 @@ test "a Command queue runs the oldest first, an urgent one first while lent, and
         try queue.add(sample(first, 1));
         try queue.add(sample(second, 2));
         const folded = first == second and TestQueue.rule(first).coalesces;
-        const taken = queue.next(lent).?;
+        const mode: TestQueue.Mode = if (lent) .lent else .all;
+        const taken = queue.next(mode).?;
         const urgent_second = lent and !TestQueue.rule(first).urgent and TestQueue.rule(second).urgent;
         try std.testing.expectEqual(if (urgent_second) second else first, std.meta.activeTag(taken));
         if (folded) {
@@ -125,9 +124,9 @@ test "a Command queue runs the oldest first, an urgent one first while lent, and
             try std.testing.expect(queue.empty());
             continue;
         }
-        const rest = queue.next(lent).?;
+        const rest = queue.next(mode).?;
         try std.testing.expectEqual(if (urgent_second) first else second, std.meta.activeTag(rest));
-        try std.testing.expect(queue.next(lent) == null);
+        try std.testing.expect(queue.next(mode) == null);
     };
 }
 
@@ -142,12 +141,12 @@ test "a Command queue refuses past its capacity, and keeps saves for leaving" {
     try queue.add(.{ .host = 5 });
     try std.testing.expect(queue.holds(.host));
 
-    try std.testing.expectEqual(@as(u8, 2), queue.nextSave().?.save);
-    try std.testing.expect(queue.nextSave() == null);
+    try std.testing.expectEqual(@as(u8, 2), queue.next(.leaving).?.save);
+    try std.testing.expect(queue.next(.leaving) == null);
     try std.testing.expectEqual(@as(usize, 3), queue.queued().len);
-    try std.testing.expectEqual(@as(u8, 1), queue.next(false).?.read);
-    try std.testing.expectEqual(@as(?u8, 5), queue.next(false).?.host);
-    try std.testing.expectEqual(@as(u8, 3), queue.next(false).?.stop);
+    try std.testing.expectEqual(@as(u8, 1), queue.next(.all).?.read);
+    try std.testing.expectEqual(@as(?u8, 5), queue.next(.all).?.host);
+    try std.testing.expectEqual(@as(u8, 3), queue.next(.all).?.stop);
     try std.testing.expect(queue.empty());
 }
 
@@ -157,8 +156,8 @@ test "a withdrawn Command leaves the rest in order" {
     try queue.add(.{ .read = 2 });
     try queue.add(.{ .stop = 3 });
     try std.testing.expectEqual(@as(u8, 2), queue.withdraw(1).read);
-    try std.testing.expectEqual(@as(u8, 1), queue.next(false).?.read);
-    try std.testing.expectEqual(@as(u8, 3), queue.next(false).?.stop);
+    try std.testing.expectEqual(@as(u8, 1), queue.next(.all).?.read);
+    try std.testing.expectEqual(@as(u8, 3), queue.next(.all).?.stop);
     try std.testing.expect(queue.empty());
 }
 

@@ -703,8 +703,125 @@ pub fn requestModels(state: *State, request: ModelRequest) ?model_list.Read {
     return if (effects.slice().len > 0) effects.slice()[0].list_models else null;
 }
 
-pub fn lookupModel(state: *State, menu: *const model_picker.Menu, target: ?model_picker.Target) ?model_picker.Lookup {
-    return state.models.selected.request(models(state, menu), target);
+pub const ModelWork = union(enum) { list: model_list.Read, resolve: model_picker.Lookup, refresh: Refresh.Work };
+
+pub fn Pending(comptime Local: type) type {
+    return struct {
+        pub const Job = union(enum) {
+            host: ?host_link.Ticket,
+            start_host: struct { restore: bool = false },
+            dial: host_link.Dial,
+            list,
+            archived: ArchivedRead,
+            lines: Reads,
+            stop: Reference,
+            stop_action: ActionStop,
+            archive: ArchiveRequest,
+            pin: PinRequest,
+            models: ModelWork,
+            defaults: Local.Defaults,
+            mcp: Local.Mcp,
+            saved_connections,
+            connection_detail: Local.Detail,
+            connection_check: struct { ticket: u64, request: Local.Check },
+            connection_edit: Local.Edit,
+            sign_out: Local.SignOut,
+            restart,
+
+            pub fn coalesce(queued: *Job, later: Job) void {
+                switch (later) {
+                    .host => |ticket| if (ticket) |value| {
+                        queued.host = value;
+                    },
+                    .restart => {},
+                    else => unreachable,
+                }
+            }
+        };
+        pub const Queue = @import("command_queue.zig").Queue(Job, 11 + max_requests, .{
+            .host = .{ .class = .read, .coalesces = true },
+            .start_host = .{ .launch_failure = .deliver, .class = .mutation },
+            .dial = .{ .class = .read },
+            .list = .{ .class = .read },
+            .archived = .{ .class = .read },
+            .lines = .{ .class = .read },
+            .stop = .{ .class = .mutation, .urgent = true },
+            .stop_action = .{ .class = .mutation, .urgent = true },
+            .archive = .{ .class = .mutation },
+            .pin = .{ .class = .mutation },
+            .models = .{ .class = .read },
+            .defaults = .{ .class = .mutation, .saves = true },
+            .restart = .{ .class = .mutation, .saves = true, .coalesces = true },
+            .mcp = .{ .launch_failure = .deliver, .class = .mutation, .saves = true },
+            .saved_connections = .{ .launch_failure = .deliver, .class = .read },
+            .connection_detail = .{ .launch_failure = .deliver, .class = .read },
+            .connection_check = .{ .launch_failure = .deliver, .class = .read },
+            .connection_edit = .{ .launch_failure = .deliver, .class = .mutation, .saves = true },
+            .sign_out = .{ .launch_failure = .deliver, .class = .mutation, .saves = true },
+        });
+
+        pub const Intent = union(enum) { sign_in, defaults, saved_connections: bool, connection, sign_out, mcp, restart };
+
+        pub fn admits(state: *const State, queue: *const Queue, running: ?Job, signing_in: bool, intent: Intent) bool {
+            return switch (intent) {
+                .sign_in => !signing_in and admitsDefaultsEdit(state) and queue.custody(running, .defaults) == null and queue.custody(running, .sign_out) == null,
+                .defaults => admitsDefaultsEdit(state) and queue.custody(running, .defaults) == null and !queue.full(),
+                .saved_connections => |supported| supported and !state.hasLeft() and !queue.full() and queue.custody(running, .saved_connections) == null,
+                .connection => !state.hasLeft() and !queue.full(),
+                .sign_out => !state.hasLeft() and !signing_in and queue.custody(running, .sign_out) == null,
+                .mcp, .restart => !state.hasLeft(),
+            };
+        }
+
+        pub const CheckCancellation = union(enum) { ignore, cancel, release: Job };
+
+        pub fn cancelCheck(queue: *Queue, running: ?Job, ticket: u64) CheckCancellation {
+            for (queue.queued(), 0..) |job, index| {
+                if (job == .connection_check and job.connection_check.ticket == ticket) return .{ .release = queue.withdraw(index) };
+            }
+            if (running) |job| if (job == .connection_check and job.connection_check.ticket == ticket) return .cancel;
+            return .ignore;
+        }
+
+        pub const Upgrade = enum { wait, cancel_search, dispatch, cancel_read, finish };
+
+        pub fn quiesce(confirming: bool, searching: bool, running: ?Queue.Kind) Upgrade {
+            if (confirming) return .wait;
+            if (searching) return .cancel_search;
+            const kind = running orelse return .dispatch;
+            return if (Queue.rule(kind).class == .read) .cancel_read else .finish;
+        }
+
+        pub const Mode = enum { all, lent };
+        pub const Observation = union(enum) {
+            poll: struct { now: i128, busy: bool },
+            discarded,
+            model_target: ?model_picker.Target,
+        };
+        pub const Dispatch = union(enum) { idle, launch: Job, discard: Effects, model_target };
+
+        pub fn dispatch(state: *State, queue: *Queue, mode: Mode, observation: Observation, menu: *const model_picker.Menu) Dispatch {
+            if (state.hasLeft()) return .idle;
+            switch (observation) {
+                .poll => |poll| {
+                    const refresh = state.modelRefreshOpportunity(poll.now, poll.busy or !queue.empty());
+                    if (poll.busy) return .idle;
+                    if (refresh) |work| return .{ .launch = .{ .models = .{ .refresh = work } } };
+                },
+                .discarded => {},
+                .model_target => |target| {
+                    const resolution = state.models.selected.request(models(state, menu), target) orelse return .idle;
+                    return .{ .launch = .{ .models = .{ .resolve = resolution } } };
+                },
+            }
+            const command = queue.next(if (mode == .lent) .lent else .all) orelse return if (state.upgrading()) .idle else .model_target;
+            if (command == .list) {
+                var effects: Effects = .{};
+                if (!state.admitListBatch(&effects)) return .{ .discard = effects };
+            }
+            return .{ .launch = command };
+        }
+    };
 }
 
 pub fn models(state: *const State, menu: *const model_picker.Menu) model_picker.Snapshot {
@@ -1200,6 +1317,7 @@ const ReasoningEffort = model_capability.ReasoningEffort;
 pub const Observed = struct { read_version: Token, reference: Reference, work: session_work.Work, opening: bool };
 
 pub const ChatReads = @import("feed_reads.zig").Pacing;
+pub const ChatRead = struct { chat: Reference, ticket: host_link.Ticket, instance: [16]u8 };
 
 pub const ConversationInput = union(enum) {
     other,
@@ -2364,7 +2482,7 @@ pub const State = struct {
     band: Slice = .head,
     older: bool = false,
     newer: bool = false,
-    chat_owed: ?struct { chat: Reference, ticket: host_link.Ticket } = null,
+    chat_owed: ?ChatRead = null,
     read_instance: ?[16]u8 = null,
     notice: ?Notice = null,
     remember_chat_departure_failure: ?RememberChatFailure = null,
@@ -2701,7 +2819,7 @@ pub const State = struct {
                 .list => if (self.walked(.{ .start = read.ticket }, effects).start) |list| {
                     effects.add(.{ .list = list });
                 },
-                .chat => |chat| self.chat_owed = .{ .chat = chat, .ticket = read.ticket },
+                .chat => |chat| self.chat_owed = .{ .chat = chat, .ticket = read.ticket, .instance = read.instance },
                 .command => unreachable,
             },
             .read_host => |ticket| effects.add(.{ .read_host = ticket }),
@@ -2721,16 +2839,16 @@ pub const State = struct {
         return if (host_link.reads(&self.link)) .linked else .own;
     }
 
-    pub fn takeChatRead(self: *State) ?host_link.Ticket {
+    pub fn takeChatRead(self: *State) ?ChatRead {
         defer self.chat_owed = null;
         return self.owedRead();
     }
 
-    fn owedRead(self: *const State) ?host_link.Ticket {
+    fn owedRead(self: *const State) ?ChatRead {
         if (self.left) return null;
         const owed = self.chat_owed orelse return null;
         const open = self.conversing orelse return null;
-        return if (std.mem.eql(u8, &owed.chat, &open)) owed.ticket else null;
+        return if (std.mem.eql(u8, &owed.chat, &open)) owed else null;
     }
 
     fn started(self: *State, event: StartupEvent) void {
@@ -8382,6 +8500,91 @@ test "full and changed metadata supply every provider without replacing newer ac
     };
 }
 
+const TestPending = Pending(struct {
+    pub const Defaults = u64;
+    pub const Mcp = u64;
+    pub const Detail = u64;
+    pub const Check = u64;
+    pub const Edit = u64;
+    pub const SignOut = u64;
+});
+
+test "overview pending operations launch one at a time, favor the lent chat's stop and flush only saves on departure" {
+    var state = try testState();
+    defer testRelease(&state);
+    var queue: TestPending.Queue = .{};
+    const menu: model_picker.Menu = .{};
+    const idle: TestPending.Observation = .{ .poll = .{ .now = 0, .busy = false } };
+    const busy: TestPending.Observation = .{ .poll = .{ .now = 0, .busy = true } };
+    const ref = "aaaaaa".*;
+    try queue.add(.list);
+    try queue.add(.{ .archive = .{ .reference = ref } });
+    try queue.add(.{ .stop = ref });
+    try queue.add(.{ .defaults = 1 });
+    try queue.add(.restart);
+    try queue.add(.restart);
+    try std.testing.expect(TestPending.dispatch(&state, &queue, .lent, busy, &menu) == .idle);
+    const stop = TestPending.dispatch(&state, &queue, .lent, idle, &menu).launch;
+    try std.testing.expectEqualStrings(&ref, &stop.stop);
+    try std.testing.expect(TestPending.dispatch(&state, &queue, .lent, busy, &menu) == .idle);
+    try std.testing.expect(TestPending.dispatch(&state, &queue, .lent, idle, &menu).launch == .list);
+    _ = try step(&state, .leave);
+    try std.testing.expect(TestPending.dispatch(&state, &queue, .all, idle, &menu) == .idle);
+    try std.testing.expectEqual(@as(u64, 1), queue.next(.leaving).?.defaults);
+    try std.testing.expect(queue.next(.leaving).? == .restart);
+    try std.testing.expect(queue.next(.leaving) == null);
+    try std.testing.expectEqualStrings(&ref, &queue.queued()[0].archive.reference);
+}
+
+test "overview pending operations preserve the requested Host ticket at capacity and cancel the exact connection check" {
+    var state = try testState();
+    defer testRelease(&state);
+    var queue: TestPending.Queue = .{};
+    const active: TestPending.Job = .{ .connection_check = .{ .ticket = 7, .request = 11 } };
+    const ticket: host_link.Ticket = .{ .slot = .host_read, .epoch = 9 };
+    try queue.add(.{ .host = null });
+    try queue.add(.{ .connection_check = .{ .ticket = 8, .request = 12 } });
+    while (!queue.full()) try queue.add(.list);
+    try std.testing.expectError(error.CommandQueueFull, queue.add(.{ .stop = "aaaaaa".* }));
+    try std.testing.expect(!TestPending.admits(&state, &queue, active, false, .defaults));
+    try queue.add(.{ .host = ticket });
+    try queue.add(.{ .host = null });
+    try std.testing.expect(TestPending.cancelCheck(&queue, active, 6) == .ignore);
+    try std.testing.expect(TestPending.cancelCheck(&queue, active, 7) == .cancel);
+    try std.testing.expectEqual(@as(u64, 12), TestPending.cancelCheck(&queue, active, 8).release.connection_check.request);
+    try std.testing.expect(TestPending.cancelCheck(&queue, active, 8) == .ignore);
+    try std.testing.expect(TestPending.admits(&state, &queue, active, false, .defaults));
+    try std.testing.expect(!TestPending.admits(&state, &queue, .{ .defaults = 1 }, false, .sign_in));
+    try std.testing.expect(!TestPending.admits(&state, &queue, active, true, .sign_out));
+    try std.testing.expectEqualDeep(ticket, queue.next(.all).?.host.?);
+}
+
+test "overview pending operations drain accepted mutations on upgrade and send launch failures to the right owner" {
+    try std.testing.expect(TestPending.quiesce(true, true, .list) == .wait);
+    try std.testing.expect(TestPending.quiesce(false, true, .list) == .cancel_search);
+    try std.testing.expect(TestPending.quiesce(false, false, null) == .dispatch);
+    try std.testing.expect(TestPending.quiesce(false, false, .list) == .cancel_read);
+    try std.testing.expect(TestPending.quiesce(false, false, .archive) == .finish);
+    try std.testing.expect(TestPending.quiesce(false, false, .stop_action) == .finish);
+    try std.testing.expect(TestPending.Queue.rule(.stop).launch_failure == .propagate);
+    try std.testing.expect(TestPending.Queue.rule(.connection_edit).launch_failure == .deliver);
+    try std.testing.expect(TestPending.Queue.rule(.start_host).launch_failure == .deliver);
+}
+
+test "overview pending operations discard an obsolete list batch before launching the next job" {
+    var state = try testState();
+    defer testRelease(&state);
+    var queue: TestPending.Queue = .{};
+    const menu: model_picker.Menu = .{};
+    try queue.add(.list);
+    try queue.add(.{ .stop = "aaaaaa".* });
+    _ = try step(&state, .{ .host = .{ .instance = @splat(2), .started_at = test_now_s, .slots = 2, .slots_in_use = 0 } });
+    const old = TestPending.dispatch(&state, &queue, .all, .{ .poll = .{ .now = 0, .busy = false } }, &menu);
+    try std.testing.expect(old == .discard);
+    const fresh = TestPending.dispatch(&state, &queue, .all, .discarded, &menu);
+    try std.testing.expectEqualStrings("aaaaaa", &fresh.launch.stop);
+}
+
 test "a replacement Host gets one full listing when its dial and the old page settle in either order" {
     const next: Token = .{ .instance = @splat(2), .generation = 1 };
     const stale = session("xxxxxx", .{ .idle = ago(1) }, .{ .read_version = next, .label = "Old cursor" });
@@ -8397,7 +8600,9 @@ test "a replacement Host gets one full listing when its dial and the old page se
         const old = session("aaaaaa", .{ .idle = ago(3) }, .{ .label = "Original" });
         _ = try step(&state, .{ .list = .{ .page = .{ .rows = &.{old}, .answer = null } } });
         _ = try step(&state, .{ .conversation = "cccccc".* });
-        try std.testing.expect(state.takeChatRead() != null);
+        const old_chat = state.takeChatRead().?;
+        try std.testing.expectEqualStrings("cccccc", &old_chat.chat);
+        try std.testing.expectEqual(testToken(0).instance, old_chat.instance);
         const busy = probeOf(try step(&state, .{ .link = .lost })).?;
         _ = try step(&state, .{ .host = null });
         _ = try step(&state, .{ .host_seen = .{ .ticket = busy, .seen = .held, .instance = null, .start_available = false } });
@@ -8409,9 +8614,16 @@ test "a replacement Host gets one full listing when its dial and the old page se
         const connected: Event = .{ .link = .{ .dialed = .{ .ticket = dial, .outcome = .open } } };
         const delivered: Event = .{ .list = reply };
         const first = try step(&state, if (dial_first) connected else delivered);
-        try std.testing.expectEqual(dial_first, state.takeChatRead() != null);
+        const first_read = state.takeChatRead();
+        try std.testing.expectEqual(dial_first, first_read != null);
         const second = try step(&state, if (dial_first) delivered else connected);
-        try std.testing.expectEqual(!dial_first, state.takeChatRead() != null);
+        const second_read = state.takeChatRead();
+        try std.testing.expectEqual(!dial_first, second_read != null);
+        const replacement = first_read orelse second_read.?;
+        try std.testing.expectEqual(old_chat.chat, replacement.chat);
+        try std.testing.expectEqual(next.instance, replacement.instance);
+        try std.testing.expect(!std.meta.eql(old_chat.ticket, replacement.ticket));
+        try std.testing.expect(state.takeChatRead() == null);
         const request: Effect = .{ .list = .{ .since = null, .archive = .active } };
         const watch: Effect = .{ .link = .{ .send_watch = .all } };
         try expectEffects(if (dial_first) &.{watch} else &.{}, first);
@@ -9561,14 +9773,14 @@ test "the open chat joins host_link's interest: a poll owes it a read, answered 
     const owed = state.takeChatRead().?;
     _ = try step(&state, .{ .tick = start + 100 });
     try std.testing.expectEqual(ChatReads.linked, state.chatReads());
-    _ = try step(&state, .{ .conversed = .{ .reference = ref, .work = .working, .input = .{ .chat_read = .{ .ticket = owed, .read = true } } } });
+    _ = try step(&state, .{ .conversed = .{ .reference = ref, .work = .working, .input = .{ .chat_read = .{ .ticket = owed.ticket, .read = true } } } });
     _ = try step(&state, .{ .tick = start + 200 });
     try std.testing.expectEqual(ChatReads.linked, state.chatReads());
     _ = try step(&state, .{ .tick = start + 250 });
     try std.testing.expectEqual(ChatReads.owed, state.chatReads());
     const next = state.takeChatRead().?;
     _ = try step(&state, .{ .conversation = null });
-    _ = try step(&state, .{ .conversed = .{ .reference = ref, .work = .working, .input = .{ .chat_read = .{ .ticket = next, .read = false } } } });
+    _ = try step(&state, .{ .conversed = .{ .reference = ref, .work = .working, .input = .{ .chat_read = .{ .ticket = next.ticket, .read = false } } } });
     for (0..4) |at| {
         _ = try step(&state, .{ .tick = start + 500 + at * 1000 });
         try std.testing.expectEqual(ChatReads.own, state.chatReads());
@@ -9588,11 +9800,11 @@ test "the open chat joins host_link's interest: a poll owes it a read, answered 
             break :blk state.takeChatRead().?;
         };
         _ = try step(&state, .{ .conversation = null });
-        if (answered) _ = try step(&state, .{ .conversed = .{ .reference = "d5e5f5".*, .work = .working, .input = .{ .chat_read = .{ .ticket = taken, .read = false } } } });
+        if (answered) _ = try step(&state, .{ .conversed = .{ .reference = "d5e5f5".*, .work = .working, .input = .{ .chat_read = .{ .ticket = taken.ticket, .read = false } } } });
         if (ticked) _ = try step(&state, .{ .tick = state.now_ms });
         _ = try step(&state, .{ .conversation = "d5e5f5".* });
         try std.testing.expectEqual(ChatReads.owed, state.chatReads());
-        _ = try step(&state, .{ .conversed = .{ .reference = "d5e5f5".*, .work = .working, .input = .{ .chat_read = .{ .ticket = taken, .read = true } } } });
+        _ = try step(&state, .{ .conversed = .{ .reference = "d5e5f5".*, .work = .working, .input = .{ .chat_read = .{ .ticket = taken.ticket, .read = true } } } });
         try std.testing.expectEqual(ChatReads.owed, state.chatReads());
     };
     _ = try step(&state, .leave);
