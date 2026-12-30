@@ -59,7 +59,7 @@ RETRY_CLICK = native("Ctrl-R and click submit the displayed Session retry offer 
 
 MUTATIONS = (
     Mutation("conversation-cursor", "forward Activity reads remain exclusive at the feed cursor", "3928",
-             "src/session_reads.zig", "cursor.position = from.position;",
+             "src/feed_scan.zig", "cursor.position = from.position;",
              "cursor.position = from.position -| 1;",
              native("session_reads forward request cursor stays exclusive during queue transitions")),
     Mutation("retry-drawn-offer", "a gesture submits the Host offer from the displayed frame", "session-retry",
