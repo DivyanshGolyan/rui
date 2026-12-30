@@ -62,9 +62,9 @@ def climbed(harness, box_kind, directory, choose, top, once=False, say=print, si
     return score
 
 
-def find(harness, box_kind, directory, start=climb.START, top=climb.MAX, **options):
+def find(harness, box_kind, directory, start=climb.START, top=climb.MAX, previous=None, **options):
     def choose(done):
-        levels = climb.next_find(done, start, top)
+        levels = climb.next_find(done, start, top, previous)
         return levels and (climb.FIND_SEED, levels, False)
     return climbed(harness, box_kind, directory, choose, top, once=True, **options)
 
@@ -79,8 +79,8 @@ def hold(harness, box_kind, directory, top=climb.MAX, **options):
     return climbed(harness, box_kind, directory, choose, top, once=True, **options)
 
 
-def climb_all(harness, box_kind, directory, start=climb.START, top=climb.MAX, **options):
-    return climbed(harness, box_kind, directory, lambda done: climb.next_run(done, start, top), top, **options)
+def climb_all(harness, box_kind, directory, start=climb.START, top=climb.MAX, previous=None, **options):
+    return climbed(harness, box_kind, directory, lambda done: climb.next_run(done, start, top, previous), top, **options)
 
 
 def shown_share(calls, ideal):
