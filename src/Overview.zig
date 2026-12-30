@@ -386,7 +386,6 @@ app_session: ?Left = null,
 reader_wake: vxfw.App.Wake = .{},
 confirmation: Confirmation = .{},
 follow: Follow = .{},
-visits: @import("chat_open.zig").Visits = .{},
 retired: std.ArrayList(struct { left: Left, frame: u64 }) = .empty,
 interrupted: *client.Cancellation,
 worker: ClientTask = .{},
@@ -720,7 +719,10 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event, delivery:
             self.root.visit(.{ .restoring = self.search.presentation() != null });
             return;
         },
-        .ctrl_r => if (!delivery.list_origin) return self.retryDestination(ctx),
+        .ctrl_r => if (!delivery.list_origin) {
+            const effect = self.state.retryVisit(self.root.switching.?.handoff.view()) orelse return;
+            return self.selectVisit(ctx, effect);
+        },
         else => {},
     };
     switch (overview_search.route(.{
@@ -768,48 +770,44 @@ pub fn takeSearchWork(self: *Self) ?overview_search.Work {
     return self.searchStep(.take_work).work;
 }
 
-fn selectDestination(self: *Self, ctx: *vxfw.EventContext, opening: view.Opening.Destination) !void {
-    self.state.cancelPendingPosition();
-    if (self.app_session) |current| if (current.frontend) |frontend| {
-        if (std.mem.eql(u8, &current.session, &opening.reference)) {
-            if (opening.landing) |goal| self.visits.request(goal);
-            if (opening.landing != null and opening.landing.? == .match) try self.root.beginSwitch(self.init.gpa, self.attention.vx, current.session);
-            const visit = self.visits.accept(current.session);
-            self.root.visit(.{ .select = visit });
-            return self.bindVisit(ctx, frontend, visit);
-        }
-    };
-    try self.applyOpen(ctx, .{ .request = opening });
+fn selectVisit(self: *Self, ctx: *vxfw.EventContext, effect: view.Opening.SelectionEffect) !void {
+    switch (effect.hold) {
+        .none => {},
+        .chat => try self.root.beginSwitch(self.init.gpa, self.attention.vx, effect.visit.destination()),
+        .list => try self.root.beginSwitch(self.init.gpa, self.attention.vx, null),
+    }
+    self.root.visit(.{ .select = effect.visit });
+    if (effect.bind) {
+        const frontend = self.app_session.?.frontend.?;
+        const placed = self.state.bindVisit(effect.visit, frontend.session, self.root.switching != null) orelse return;
+        try self.bindVisit(ctx, frontend, placed);
+    }
 }
 
-fn bindVisit(self: *Self, ctx: *vxfw.EventContext, frontend: *SessionFrontend, visit: @import("chat_open.zig").Visit) !void {
-    const binding = self.visits.bind(visit, frontend.session) orelse return;
+fn bindVisit(self: *Self, ctx: *vxfw.EventContext, frontend: *SessionFrontend, placed: view.Opening.Placement) !void {
+    if (placed.clear_return) self.follow.return_to = null;
     frontend.cancelReveal();
-    self.root.visit(.{ .bound = binding });
+    self.root.visit(.{ .bound = placed.binding });
     frontend.retryOpening();
-    if (visit.activity()) |activity| frontend.revealActivity(.{ .position = activity.position, .ordinal = activity.ordinal });
-    switch (visit.requestedFocus()) {
-        .chat => if (self.root.switching == null) {
+    if (placed.reveal) |activity| frontend.revealActivity(.{ .position = activity.position, .ordinal = activity.ordinal });
+    switch (placed.focus orelse return) {
+        .chat => {
             try self.root.focusInput(ctx);
-            view.publishChat(&self.state, visit.destination());
+            view.publishChat(&self.state, placed.binding.visit.destination());
         },
         .search => try self.root.focusSearch(ctx),
         .list => _ = try self.root.focusList(ctx),
     }
 }
 
-fn retryDestination(self: *Self, ctx: *vxfw.EventContext) !void {
-    const previous = self.root.switching.?.handoff.view().visit orelse return;
-    const frontend = self.app_session.?.frontend.?;
-    const visit = self.visits.retry(previous);
-    self.root.visit(.{ .select = visit });
-    try self.bindVisit(ctx, frontend, visit);
-}
-
 pub fn takeSearchTarget(self: *Self) ?overview_search.Destination {
-    if (!self.root.input.onMain() or self.root.input.inPaste() or self.state.upgrading()) return null;
-    if (self.root.committed == .none and self.root.switching == null) return null;
-    return self.searchStep(.take_target).target;
+    return self.searchStep(.{ .take_target = .{
+        .main = self.root.input.onMain(),
+        .pasting = self.root.input.inPaste(),
+        .upgrading = self.state.upgrading(),
+        .presented = self.root.committed != .none,
+        .switching = self.root.switching != null,
+    } }).target;
 }
 
 pub fn acceptSearchPage(self: *Self, asked: overview_search.Work, page: overview_search.Page) bool {
@@ -1087,7 +1085,7 @@ fn appNext(self: *Self, ctx: *vxfw.EventContext, next: ?Next) !void {
 
         .open => |opening| {
             if (self.root.session == null or !self.root.input.listFocused()) try self.root.showMain(ctx);
-            try self.selectDestination(ctx, opening);
+            try self.applyOpen(ctx, .{ .request = opening });
         },
     }
 }
@@ -1114,42 +1112,47 @@ fn confirmInitial(self: *Self, reference: view.Reference) view.Opening.Result {
     return .from(outcome, origin == .host_transport);
 }
 
-fn stepOpen(self: *Self, change: view.Opening.Change) view.Opening.Operation {
+fn stepOpen(self: *Self, change: view.Opening.Change) view.Opening.Decision {
     const decision = self.state.stepOpening(change, .{
         .attached = self.root.session != null,
+        .current = if (self.app_session) |current| if (current.frontend != null) current.session else null else null,
+        .switching = self.root.switching != null,
+        .presented = if (self.root.input.onMain()) self.root.committed else .none,
         .peer_pending = self.follow.pending != null,
         .return_to = self.follow.return_to,
     });
     if (decision.cancel) self.confirmation.task.cancel();
-    if (decision.clear_return and !(change == .request and self.root.switching != null)) self.follow.return_to = null;
-    switch (decision.search) {
-        .keep => {},
-        .abandon => self.visits.request(null),
-        .land => |target| self.visits.request(target),
-    }
-    return decision.action;
+    if (decision.clear_return) self.follow.return_to = null;
+    return decision;
 }
 
 fn cancelDestination(self: *Self, ctx: *vxfw.EventContext) !void {
-    const held = if (self.root.switching) |pending| pending.handoff.view() else return self.cancelOpen();
-    const origin = held.destination_on_cancel;
-    if (held.resident) |resident| if (self.app_session) |current| {
-        if (std.mem.eql(u8, &resident, &current.session)) {
-            current.frontend.?.cancelReveal();
+    const held = if (self.root.switching) |pending| pending.handoff.view() else null;
+    const current = if (self.app_session) |attached| attached.session else null;
+    switch (view.Opening.cancelDestination(held, current, self.search.presentation() != null)) {
+        .end => self.cancelOpen(),
+        .resident => |focus| {
+            self.app_session.?.frontend.?.cancelReveal();
             self.cancelOpen();
-            if (self.search.presentation() != null or held.list != .unfocused) return self.root.focusSearch(ctx);
-            return self.root.focusInput(ctx);
-        }
-    };
-    self.follow = .{ .return_to = self.switchOrigin() };
-    if (self.app_session) |left| {
-        if (left.frontend) |frontend| try frontend.cancelOpening(ctx);
-        if (self.app_session != null) return;
-    } else if (origin == .chat) {
-        return self.followNext(ctx, null);
-    } else self.cancelOpen();
-    if (origin == .prospect) try self.openComposer(ctx, .kept);
-    if (self.root.switching == null and (held.list != .unfocused or self.search.presentation() != null)) try self.root.focusSearch(ctx);
+            switch (focus) {
+                .search => try self.root.focusSearch(ctx),
+                .chat => try self.root.focusInput(ctx),
+            }
+        },
+        .restore => |restore| {
+            self.follow = .{ .return_to = restore.return_to };
+            switch (restore.operation) {
+                .detach => {
+                    if (self.app_session.?.frontend) |frontend| try frontend.cancelOpening(ctx);
+                    if (self.app_session != null) return;
+                },
+                .follow => return self.followNext(ctx, null),
+                .close => self.cancelOpen(),
+            }
+            if (restore.composer) try self.openComposer(ctx, .kept);
+            if (restore.focus_search and self.root.switching == null) try self.root.focusSearch(ctx);
+        },
+    }
 }
 
 fn listOrigin(self: *const Self) bool {
@@ -1161,28 +1164,18 @@ fn holdingList(self: *const Self) bool {
     return self.root.holdingList();
 }
 
-fn switchOrigin(self: *Self) ?view.Reference {
-    return switch (self.root.switching.?.handoff.view().destination_on_cancel) {
-        .list, .prospect => null,
-        .chat => |reference| reference,
-    };
-}
-
 fn cancelOpen(self: *Self) void {
-    self.visits.request(null);
     self.root.endSwitch();
-    const action = self.stepOpen(.cancel);
-    std.debug.assert(action == .none);
+    const decision = self.stepOpen(.cancel);
+    std.debug.assert(decision.action == .none);
 }
 
 fn applyOpen(self: *Self, ctx: *vxfw.EventContext, first: view.Opening.Change) !void {
     var change = first;
     while (true) {
-        const action = self.stepOpen(change);
-        if ((change == .request and self.root.session == null) or action == .recover) {
-            if (self.root.committed == .list) try self.root.beginSwitch(self.init.gpa, self.attention.vx, null);
-            if (self.root.switching != null) self.root.visit(.{ .select = self.visits.accept(if (action == .recover) action.recover else change.request.reference) });
-        }
+        const decision = self.stepOpen(change);
+        if (decision.selection) |selection| try self.selectVisit(ctx, selection);
+        const action = decision.action;
         switch (action) {
             .none => return,
             .open_peer => |reference| {
@@ -1407,12 +1400,8 @@ fn attachSession(self: *Self, ctx: *vxfw.EventContext, reference: ?view.Referenc
         return;
     }
     if (reference) |ref| {
-        const active = if (self.root.switching) |pending| pending.handoff.view().visit else null;
-        const visit = active orelse self.visits.accept(ref);
-        if (visit.matches(ref)) {
-            if (visit.activity() != null) _ = self.stepOpen(.search_landed);
-            if (active != null or visit.activity() != null) return self.bindVisit(ctx, frontend, visit);
-        }
+        const held = if (self.root.switching) |pending| pending.handoff.view() else null;
+        if (self.state.attachedVisit(ref, held)) |placed| return self.bindVisit(ctx, frontend, placed);
     }
     if (self.search.presentation() != null and app_input.sideBySide(self.root.size.width)) try self.root.focusSearch(ctx);
 }
@@ -1434,7 +1423,7 @@ fn appSessionLeft(raw: *anyopaque, ctx: *vxfw.EventContext, outcome: SessionFron
             try self.retired.append(self.init.gpa, .{ .left = left.*, .frame = self.frames.count() });
             self.app_session = null;
             _ = try self.event(.{ .conversation = null });
-            const source = if (self.root.switching != null) self.switchOrigin() else from;
+            const source = if (self.root.switching) |pending| view.Opening.returnTo(pending.handoff.view()) else from;
             if (outcome == .returned and (self.follow.pending != null or self.follow.return_to != null)) {
                 if (self.root.committed != .none) try self.root.beginSwitch(self.init.gpa, self.attention.vx, from);
             } else self.root.endSwitch();
@@ -1544,7 +1533,7 @@ fn disposeSession(self: *Self, left: Left) void {
 
 fn settleReads(self: *Self) error{CanonicalStoreFailure}!void {
     self.cancelOpen();
-    const action = if (self.confirmation.task.thread != null) self.stepOpen(.{ .completed = self.confirmation.join() }) else .none;
+    const action = if (self.confirmation.task.thread != null) self.stepOpen(.{ .completed = self.confirmation.join() }).action else .none;
     if (self.search_worker) |*worker| {
         if (worker.task.thread != null) _ = try worker.join().answer();
     }
@@ -7894,7 +7883,7 @@ test "App root navigation shows and focuses the main pane before every Session s
             try overview.root.openSession(ctx, .{ .widget = @This().widget(overview), .readiness = .immediate });
             if (overview.root.switching) |pending| {
                 const target = pending.handoff.view().visit.?;
-                overview.root.visit(.{ .bound = overview.visits.bind(target, &overview.opened).? });
+                overview.root.visit(.{ .bound = overview.state.bindVisit(target, &overview.opened, true).?.binding });
             }
         }
         fn widget(overview: *Self) vxfw.Widget {
@@ -8886,7 +8875,7 @@ const SidebarChat = struct {
         _ = try overview.event(.{ .conversation = overview.opened });
         try overview.root.openSession(ctx, .{ .widget = child.widget(), .readiness = .immediate });
         const target = overview.root.switching.?.handoff.view().visit.?;
-        overview.root.visit(.{ .bound = overview.visits.bind(target, &overview.opened).? });
+        overview.root.visit(.{ .bound = overview.state.bindVisit(target, &overview.opened, true).?.binding });
     }
 };
 
@@ -12211,7 +12200,7 @@ test "Settings defers Search activation while New and Upgrade supersede it" {
             defer uncovered.deinit();
             try std.testing.expectEqualDeep(row.destination(), overview.takeSearchTarget().?);
         }
-        try std.testing.expect(overview.searchStep(.take_target).target == null);
+        try std.testing.expect(overview.searchStep(.{ .take_target = .{ .main = true, .pasting = false, .upgrading = false, .presented = true, .switching = false } }).target == null);
     };
 }
 
