@@ -7442,7 +7442,9 @@ test "Ctrl-R waits for an Action before card adoption and Stop remains available
     const held = try HeldFrontend.create();
     defer held.destroy();
     const self = &held.self;
-    var overview: FakeOverview = .{};
+    var overview: ArchiveOverview = .{ .state = undefined };
+    try overview.init();
+    defer overview.deinit();
     self.lender = overview.lender();
     const key = "01234567-89ab-4cde-8012-0123456789ab";
     self.submission.core.intent = .{ .message = self.input.submitText("original") };
