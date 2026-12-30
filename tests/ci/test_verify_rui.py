@@ -719,6 +719,21 @@ class SubmissionTest(RecordedRun):
                         miss = self.wait(0, "--absent", typed, success=False)
                         self.assertIn("exited before", miss.stderr)
 
+    def test_submission_timeout_identifies_the_missing_message_on_the_last_poll(self):
+        wait = self.module["wait_submission"]
+        before = self.module["SubmissionStart"](frozenset(), 0)
+        for now in (4.75, 5.0):
+            clock = types.SimpleNamespace(monotonic=unittest.mock.Mock(side_effect=[4.5, now]))
+            timeout = subprocess.TimeoutExpired(["rui", "request", "list"], 0.25)
+            with self.subTest(now=now), patch.dict(wait.__globals__, time=clock), \
+                    patch.object(self.run, "rui_cmd", side_effect=timeout) as command:
+                with self.assertRaisesRegex(self.module["FrameFailure"], "timeout.*new Message for a6hzpf"):
+                    wait(self.run, None, "a6hzpf", "hello physical", before, None, 5.0)
+                if now == 5.0:
+                    command.assert_not_called()
+                else:
+                    command.assert_called_once_with("request", "list", timeout=0.25, log=False)
+
     def test_submission_timeout_reports_newest_complete_screen_and_any_record_error(self):
         (self.term / "term.json").write_text(json.dumps({"session": "approve"}))
         self.draw(1, "ready", "hello physical")

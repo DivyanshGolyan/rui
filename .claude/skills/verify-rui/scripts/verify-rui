@@ -1195,7 +1195,7 @@ def macos_version():
 def remaining(deadline):
     seconds = deadline - time.monotonic()
     if seconds <= 0:
-        raise FrameFailure("verification deadline expired")
+        raise DeadlineExpired("verification deadline expired")
     return min(seconds, 30)
 
 
@@ -1203,8 +1203,10 @@ def wait_evidence(observe, description, deadline, *, ready=bool, interval=0.1):
     from host_process import WaitTimeout, wait_for
     try:
         return wait_for(observe, description, deadline=deadline, interval=interval, ready=ready, clock=time)
-    except (WaitTimeout, subprocess.TimeoutExpired) as error:
+    except WaitTimeout as error:
         raise FrameFailure(f"timeout: {error}") from error
+    except (DeadlineExpired, subprocess.TimeoutExpired) as error:
+        raise FrameFailure(f"timeout waiting for {description} ({error})") from error
 
 
 def wait_message(run, key, session, deadline, *, until=None):
@@ -3077,6 +3079,10 @@ def scenario_snapshot(scenario):
 
 
 class FrameFailure(Exception):
+    pass
+
+
+class DeadlineExpired(FrameFailure):
     pass
 
 
