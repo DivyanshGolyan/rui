@@ -49,6 +49,8 @@ pub fn Core(comptime Loan: type) type {
         last_error: ?anyerror = null,
         accepted: ?original_state.Accepted = null,
         retry: ?[36]u8 = null,
+        serial: u64 = 0,
+        active: ?Mode = null,
         retain_message: bool = false,
         queue: queue_lifecycle.State = .{},
         accepted_loan: ?Loan = null,
@@ -101,10 +103,15 @@ pub fn Core(comptime Loan: type) type {
             return original_state.recovery(original, self.accepted);
         }
 
-        pub fn facts(self: *const Self, running: bool) Facts {
+        fn canRecover(self: *const Self) bool {
+            return self.intent != null and original_state.retries(self.progress.state) and !std.mem.allEqual(u8, &self.key, 0);
+        }
+
+        pub fn facts(self: *const Self) Facts {
+            const running = self.active != null;
             const intent_loan = if (self.intent) |intent| intent.ticket() else null;
             const message_key: ?[36]u8 = if (intent_loan != null) self.key else if (self.accepted_loan != null) queue_lifecycle.lastKey(self.queue) else null;
-            const retryable = self.intent != null and original_state.retries(self.progress.state);
+            const retryable = self.canRecover();
             return .{
                 .running = running,
                 .published = !running and self.progress.publication == .published,
@@ -135,12 +142,21 @@ pub fn Core(comptime Loan: type) type {
             quiesce,
             begin: struct { intent: Intent(Loan), before: ?queue_lifecycle.Queue },
             reserved: [36]u8,
-            launched,
+            busy,
+            idle,
             abandon,
+            launch_failed: Attempt,
             joined: Joined,
         };
 
+        pub const Execution = struct {
+            attempt: Attempt,
+            reference: []const u8,
+            intent: Intent(Loan),
+        };
+
         pub const Effect = struct {
+            launch: ?Execution = null,
             release: ?Loan = null,
             retired: bool = false,
             stopped: bool = false,
@@ -149,12 +165,12 @@ pub fn Core(comptime Loan: type) type {
             end: End = .absent,
         };
 
-        pub fn step(self: *Self, event: Event, running: bool) error{ OriginalBindingMismatch, SubmissionUnresolved }!Effect {
+        pub fn step(self: *Self, event: Event) error{ OriginalBindingMismatch, SubmissionUnresolved }!Effect {
             switch (event) {
                 .recover => |requested| {
                     if (self.intent == null) return .{};
                     if (requested) |key| if (!std.mem.eql(u8, key, &self.key)) return error.OriginalBindingMismatch;
-                    self.retry = if (self.facts(running).retryable) self.key else null;
+                    self.retry = if (self.canRecover()) self.key else null;
                     return .{};
                 },
                 .observe => |queue_event| return self.observe(queue_event),
@@ -177,7 +193,7 @@ pub fn Core(comptime Loan: type) type {
                 },
                 .discard => {
                     const intent = self.intent orelse return .{};
-                    if (!original_state.discardable(self.progress.state, running)) return error.SubmissionUnresolved;
+                    if (!original_state.discardable(self.progress.state, self.active != null)) return error.SubmissionUnresolved;
                     if (intent.ticket() != null) self.queue = queue_lifecycle.step(self.queue, .{ .discard = self.key }).state;
                     var effect = self.retire();
                     effect.release = intent.ticket();
@@ -188,7 +204,7 @@ pub fn Core(comptime Loan: type) type {
                     return .{};
                 },
                 .begin => |start| {
-                    std.debug.assert(self.intent == null and !running);
+                    std.debug.assert(self.intent == null and self.active == null);
                     std.debug.assert(start.intent.ticket() == null or self.accepted_loan == null);
                     std.debug.assert((start.intent == .first_message) == (self.destination == .prospective));
                     self.intent = start.intent;
@@ -198,20 +214,57 @@ pub fn Core(comptime Loan: type) type {
                     return .{};
                 },
                 .reserved => |key| {
+                    std.debug.assert(self.active == null);
                     self.key = key;
                     if (self.intent.?.ticket() != null) self.queue = queue_lifecycle.step(self.queue, .{ .reserved = .{ .before = @splat(0), .key = self.key } }).state;
-                    return .{};
-                },
-                .launched => {
                     self.progress.update(.launched);
-                    return .{};
+                    return self.launch(.submit);
                 },
-                .abandon => return if (self.intent.? == .first_message) self.restoreFirst() else .{},
+                .abandon => return self.abandon(),
+                .busy => return .{},
+                .idle => {
+                    if (self.active != null) return .{};
+                    const requested = self.retry orelse return .{};
+                    self.retry = null;
+                    if (!self.canRecover() or !std.mem.eql(u8, &requested, &self.key)) return .{};
+                    return self.launch(.recover);
+                },
+                .launch_failed => |attempt| {
+                    if (!self.finish(attempt)) return .{};
+                    return if (attempt.mode == .submit) self.abandon() else .{};
+                },
                 .joined => |joined| {
+                    if (!self.finish(joined.attempt)) return .{};
+                    switch (joined.capture) {
+                        .untouched => {},
+                        .capturing => self.progress.update(.capturing),
+                        .published => self.progress.update(.published),
+                    }
                     const answered = joined.result catch |err| return self.fail(err, joined.sealed);
                     return self.answer(answered) catch |err| self.fail(err, joined.sealed);
                 },
             }
+        }
+
+        fn launch(self: *Self, mode: Mode) Effect {
+            self.serial += 1;
+            self.active = mode;
+            return .{ .launch = .{
+                .attempt = .{ .serial = self.serial, .key = self.key, .mode = mode },
+                .reference = self.reference(),
+                .intent = self.intent.?,
+            } };
+        }
+
+        fn finish(self: *Self, attempt: Attempt) bool {
+            if (self.active != attempt.mode or self.serial != attempt.serial or !std.mem.eql(u8, &self.key, &attempt.key)) return false;
+            self.active = null;
+            return true;
+        }
+
+        fn abandon(self: *Self) Effect {
+            self.progress.update(.failed);
+            return if (self.intent.? == .first_message) self.restoreFirst() else .{};
         }
 
         fn fail(self: *Self, err: anyerror, sealed: bool) Effect {
@@ -264,6 +317,7 @@ pub fn Core(comptime Loan: type) type {
                 effect.end = .{ .accepted = .{ .kind = kind, .confirmed = confirmed, .admission = admission, .denies = denies, .created = created } };
                 return effect;
             }
+            self.retry = null;
             self.progress.update(.rejected);
             var code: protocol.Bounded(protocol.max_code_bytes) = .{};
             if (reply.result == .rejected) code = reply.result.rejected else try code.set("request conflict");
@@ -325,7 +379,10 @@ pub const End = union(enum) {
 
 pub const Answered = struct { answer: mutation_answer.Answer, session: []const u8, store: protocol.Bounded(protocol.max_store_bytes) };
 
-pub const Joined = struct { result: anyerror!Answered, sealed: bool };
+pub const Mode = enum { submit, recover };
+pub const Attempt = struct { serial: u64, key: [36]u8, mode: Mode };
+pub const Capture = enum { untouched, capturing, published };
+pub const Joined = struct { attempt: Attempt, result: anyerror!Answered, sealed: bool, capture: Capture = .untouched };
 
 pub const Settle = struct { probe: Probe, verdict: Verdict };
 
@@ -356,56 +413,58 @@ test "an intent names its kind and the draft loan it carries" {
 
 test "a send's facts follow its intent, progress and settled message" {
     var core: Core(u64) = .{ .destination = .prospective };
-    try std.testing.expectEqualStrings("", core.facts(false).reference);
-    var facts = core.facts(false);
+    try std.testing.expectEqualStrings("", core.facts().reference);
+    var facts = core.facts();
     try std.testing.expect(facts.view == null and !facts.retryable and facts.held == null and facts.message_key == null and facts.queue.openingProbe() == null);
     core.intent = .{ .message = 7 };
     core.key = @splat('K');
     core.progress.state = .unconfirmed;
-    facts = core.facts(false);
+    facts = core.facts();
     try std.testing.expectEqual(@as(?u64, 7), facts.held);
     try std.testing.expectEqual(@as(?[36]u8, core.key), facts.message_key);
     try std.testing.expect(facts.retryable and facts.unconfirmed);
-    try std.testing.expect(!core.facts(true).unconfirmed);
+    _ = try core.step(.{ .recover = null });
+    const attempt = (try core.step(.idle)).launch.?.attempt;
+    try std.testing.expect(!core.facts().unconfirmed);
+    _ = try core.step(.{ .launch_failed = attempt });
     core.intent = null;
     core.accepted_loan = 8;
     core.queue.message = .{ .key = @splat('S'), .before_newest = null };
-    facts = core.facts(false);
+    facts = core.facts();
     try std.testing.expectEqual(@as(?u64, 8), facts.held);
     try std.testing.expectEqual(@as(?[36]u8, @splat('S')), facts.message_key);
     try std.testing.expect(facts.message_settled and facts.queue.openingProbe() == null and facts.view == null);
     try core.queue.message.?.store.set("store");
-    try std.testing.expectEqualStrings("store", core.facts(false).queue.openingProbe().?.store.slice());
+    try std.testing.expectEqualStrings("store", core.facts().queue.openingProbe().?.store.slice());
     core.destination = .{ .created = @splat('c') };
-    try std.testing.expectEqual(@as(usize, 6), core.facts(false).reference.len);
+    try std.testing.expectEqual(@as(usize, 6), core.facts().reference.len);
 }
 
 test "a send's steps arm retries by key, discard only what may go, and hand back the draft loan" {
     var core: Core(u64) = .{ .destination = .prospective, .intent = .{ .message = 3 }, .key = @splat('K') };
     core.progress.state = .unconfirmed;
-    try std.testing.expectError(error.OriginalBindingMismatch, core.step(.{ .recover = "other" }, false));
-    _ = try core.step(.{ .recover = null }, false);
+    try std.testing.expectError(error.OriginalBindingMismatch, core.step(.{ .recover = "other" }));
+    _ = try core.step(.{ .recover = null });
     try std.testing.expectEqual(@as(?[36]u8, core.key), core.retry);
-    _ = try core.step(.quiesce, false);
+    _ = try core.step(.quiesce);
     try std.testing.expectEqual(@as(?[36]u8, null), core.retry);
-    try std.testing.expectError(error.SubmissionUnresolved, core.step(.discard, false));
+    try std.testing.expectError(error.SubmissionUnresolved, core.step(.discard));
     core.progress.state = .rejected;
-    _ = try core.step(.{ .recover = null }, false);
+    _ = try core.step(.{ .recover = null });
     try std.testing.expectEqual(@as(?[36]u8, null), core.retry);
-    try std.testing.expectError(error.SubmissionUnresolved, core.step(.discard, true));
     try std.testing.expect(core.intent != null);
-    const discarded = try core.step(.discard, false);
+    const discarded = try core.step(.discard);
     try std.testing.expectEqual(@as(?u64, 3), discarded.release);
     try std.testing.expect(discarded.retired and core.intent == null and core.retry == null);
-    try std.testing.expectEqual(Core(u64).Effect{}, try core.step(.discard, false));
+    try std.testing.expectEqual(Core(u64).Effect{}, try core.step(.discard));
 
     core.accepted_loan = 5;
     core.queue.message = .{ .key = @splat('S'), .before_newest = null, .store = try .from("store") };
-    try std.testing.expect(!(try core.step(.{ .settle = .{ .probe = .{ .store = .{}, .key = @splat('X') }, .verdict = .taken } }, false)).settled);
-    try std.testing.expect((try core.step(.{ .settle = .{ .probe = core.facts(false).queue.openingProbe().?, .verdict = .queued } }, false)).settled);
-    try std.testing.expectEqual(@as(?u64, 5), (try core.step(.dispose, false)).release);
+    try std.testing.expect(!(try core.step(.{ .settle = .{ .probe = .{ .store = .{}, .key = @splat('X') }, .verdict = .taken } })).settled);
+    try std.testing.expect((try core.step(.{ .settle = .{ .probe = core.facts().queue.openingProbe().?, .verdict = .queued } })).settled);
+    try std.testing.expectEqual(@as(?u64, 5), (try core.step(.dispose)).release);
     try std.testing.expect(core.accepted_loan == null);
-    try std.testing.expectEqual(@as(?u64, null), (try core.step(.dispose, false)).release);
+    try std.testing.expectEqual(@as(?u64, null), (try core.step(.dispose)).release);
 }
 
 test "a joined send ends accepted, held, rejected or failed, and hands back the loan only when it is done with it" {
@@ -413,25 +472,26 @@ test "a joined send ends accepted, held, rejected or failed, and hands back the 
     const accepted: Answered = .{ .answer = .{ .replayed = false, .result = .{ .accepted = .{ .message = .{ .admission = 37 } } } }, .session = "", .store = .{} };
     for ([_]bool{ false, true }) |retain| {
         var core: Test = .{ .destination = .{ .existing = "k7m2qx" }, .retain_message = retain };
-        _ = try core.step(.{ .begin = .{ .intent = .{ .message = 4 }, .before = null } }, false);
-        _ = try core.step(.{ .reserved = @splat('R') }, false);
+        _ = try core.step(.{ .begin = .{ .intent = .{ .message = 4 }, .before = null } });
+        const work = (try core.step(.{ .reserved = @splat('R') })).launch.?;
         try std.testing.expectEqual(@as([36]u8, @splat('R')), core.key);
         try std.testing.expectEqual(@as([36]u8, @splat('R')), core.queue.message.?.key);
-        _ = try core.step(.launched, false);
-        const effect = try core.step(.{ .joined = .{ .result = accepted, .sealed = true } }, false);
+        const effect = try core.step(.{ .joined = .{ .attempt = work.attempt, .result = accepted, .sealed = true } });
         try std.testing.expectEqual(@as(?u64, 37), effect.end.accepted.admission);
         try std.testing.expect(effect.retired and core.intent == null);
         try std.testing.expectEqual(@as(?u64, if (retain) null else 4), effect.release);
-        try std.testing.expectEqual(retain, core.facts(false).message_settled);
+        try std.testing.expectEqual(retain, core.facts().message_settled);
     }
     var core: Test = .{ .destination = .{ .existing = "k7m2qx" } };
-    _ = try core.step(.{ .begin = .{ .intent = .{ .message = 5 }, .before = null } }, false);
-    const rejected = try core.step(.{ .joined = .{ .result = .{ .answer = .{ .replayed = false, .result = .{ .rejected = .{} } }, .session = "", .store = .{} }, .sealed = true } }, false);
+    _ = try core.step(.{ .begin = .{ .intent = .{ .message = 5 }, .before = null } });
+    const rejected_work = (try core.step(.{ .reserved = @splat('K') })).launch.?;
+    const rejected = try core.step(.{ .joined = .{ .attempt = rejected_work.attempt, .result = .{ .answer = .{ .replayed = false, .result = .{ .rejected = .{} } }, .session = "", .store = .{} }, .sealed = true } });
     try std.testing.expect(rejected.end == .rejected and rejected.release == null and !rejected.retired);
     try std.testing.expectEqual(original_state.State.rejected, core.progress.state);
-    _ = try core.step(.discard, false);
-    _ = try core.step(.{ .begin = .{ .intent = .{ .message = 6 }, .before = null } }, false);
-    const failed = try core.step(.{ .joined = .{ .result = error.ConnectionResetByPeer, .sealed = false } }, false);
+    _ = try core.step(.discard);
+    _ = try core.step(.{ .begin = .{ .intent = .{ .message = 6 }, .before = null } });
+    const failed_work = (try core.step(.{ .reserved = @splat('K') })).launch.?;
+    const failed = try core.step(.{ .joined = .{ .attempt = failed_work.attempt, .result = error.ConnectionResetByPeer, .sealed = false } });
     try std.testing.expectEqual(@as(anyerror, error.ConnectionResetByPeer), failed.end.failed.err);
     try std.testing.expect(!failed.end.failed.first_not_sent and failed.release == null);
     try std.testing.expectEqual(@as(?anyerror, error.ConnectionResetByPeer), core.last_error);
@@ -439,8 +499,9 @@ test "a joined send ends accepted, held, rejected or failed, and hands back the 
     const creation: FirstCreation = .{ .route = .{ .connection = @import("connection.zig").Name.parse("codex").?, .model = .{} }, .workspace = .{}, .preferences = .{ .reasoning_effort = .low } };
     for ([_]bool{ false, true }) |sealed| {
         var first: Test = .{ .destination = .prospective };
-        _ = try first.step(.{ .begin = .{ .intent = .{ .first_message = .{ .ticket = 8, .creation = creation } }, .before = null } }, false);
-        const ended = try first.step(.{ .joined = .{ .result = error.ConnectionResetByPeer, .sealed = sealed } }, false);
+        _ = try first.step(.{ .begin = .{ .intent = .{ .first_message = .{ .ticket = 8, .creation = creation } }, .before = null } });
+        const ended_work = (try first.step(.{ .reserved = @splat('K') })).launch.?;
+        const ended = try first.step(.{ .joined = .{ .attempt = ended_work.attempt, .result = error.ConnectionResetByPeer, .sealed = sealed } });
         try std.testing.expectEqual(!sealed, ended.end.failed.first_not_sent);
         try std.testing.expectEqual(@as(?u64, if (sealed) null else 8), ended.restore);
         try std.testing.expectEqual(sealed, first.intent != null);
@@ -449,51 +510,115 @@ test "a joined send ends accepted, held, rejected or failed, and hands back the 
 
 test "represented sends keep Opening recovery through either receipt order until the first terminal handoff" {
     const key: [36]u8 = @splat('A');
-    const accepted: Joined = .{ .result = .{ .answer = .{ .replayed = false, .result = .{ .accepted = .{ .message = .{ .admission = 7 } } } }, .session = "k7m2qx", .store = try .from("origin") }, .sealed = true };
+    const accepted: Answered = .{ .answer = .{ .replayed = false, .result = .{ .accepted = .{ .message = .{ .admission = 7 } } } }, .session = "k7m2qx", .store = try .from("origin") };
     const queue: queue_lifecycle.Queue = .{ .count = 1, .oldest = 10, .newest = 7, .position = 10, .line_matches = true, .cutoff = 10 };
     for ([_]bool{ false, true }) |receipt_first| for ([_]Verdict{ .taken, .stopped }) |verdict| for ([_]bool{ false, true }) |row_attached| {
         var core: Core(u64) = .{ .destination = .{ .existing = "k7m2qx" }, .retain_message = true };
-        _ = try core.step(.{ .begin = .{ .intent = .{ .message = 4 }, .before = null } }, false);
-        _ = try core.step(.{ .reserved = key }, false);
-        if (receipt_first) try std.testing.expect((try core.step(.{ .joined = accepted }, false)).release == null);
-        _ = try core.step(.{ .observe = .{ .admission = .{ .key = key, .admission = 7, .position = 10, .state = .queued, .end = 10 } } }, false);
-        const snapshot = try core.step(.{ .observe = .{ .snapshot = .{ .queue = queue, .preview = try .from("original") } } }, false);
+        _ = try core.step(.{ .begin = .{ .intent = .{ .message = 4 }, .before = null } });
+        const work = (try core.step(.{ .reserved = key })).launch.?;
+        const receipt: Joined = .{ .attempt = work.attempt, .result = accepted, .sealed = true };
+        if (receipt_first) try std.testing.expect((try core.step(.{ .joined = receipt })).release == null);
+        _ = try core.step(.{ .observe = .{ .admission = .{ .key = key, .admission = 7, .position = 10, .state = .queued, .end = 10 } } });
+        const snapshot = try core.step(.{ .observe = .{ .snapshot = .{ .queue = queue, .preview = try .from("original") } } });
         try std.testing.expectEqual(@as(?u64, if (receipt_first) 4 else null), snapshot.release);
         if (!receipt_first) {
-            try std.testing.expect(core.facts(false).queue.openingProbe() == null);
-            try std.testing.expectEqual(@as(?u64, 4), (try core.step(.{ .joined = accepted }, false)).release);
+            try std.testing.expect(core.facts().queue.openingProbe() == null);
+            try std.testing.expectEqual(@as(?u64, 4), (try core.step(.{ .joined = receipt })).release);
         }
-        const probe = core.facts(false).queue.openingProbe() orelse return error.MissingOpeningProbe;
+        const probe = core.facts().queue.openingProbe() orelse return error.MissingOpeningProbe;
         try std.testing.expectEqualStrings("origin", probe.store.slice());
         try std.testing.expectEqual(key, probe.key);
-        try std.testing.expect(core.facts(false).held == null);
-        _ = try core.step(.{ .observe = .{ .admission = .{ .key = key, .admission = 7, .position = 10, .state = if (verdict == .taken) .applied else .excluded, .end = 12 } } }, false);
-        _ = try core.step(.{ .observe = .{ .snapshot = .{ .queue = null, .preview = null } } }, false);
-        try std.testing.expect(core.facts(false).queueView(null, true).local);
+        try std.testing.expect(core.facts().held == null);
+        _ = try core.step(.{ .observe = .{ .admission = .{ .key = key, .admission = 7, .position = 10, .state = if (verdict == .taken) .applied else .excluded, .end = 12 } } });
+        _ = try core.step(.{ .observe = .{ .snapshot = .{ .queue = null, .preview = null } } });
+        try std.testing.expect(core.facts().queueView(null, true).local);
         const terminal: queue_lifecycle.Event = if (verdict == .taken) .{ .applied = key } else .{ .excluded = key };
-        if (row_attached) try std.testing.expectEqual(verdict == .stopped, (try core.step(.{ .observe = terminal }, false)).stopped);
-        const recovered = try core.step(.{ .settle = .{ .probe = probe, .verdict = verdict } }, false);
+        if (row_attached) try std.testing.expectEqual(verdict == .stopped, (try core.step(.{ .observe = terminal })).stopped);
+        const recovered = try core.step(.{ .settle = .{ .probe = probe, .verdict = verdict } });
         try std.testing.expectEqual(!row_attached, recovered.settled);
         try std.testing.expectEqual(!row_attached and verdict == .stopped, recovered.stopped);
-        try std.testing.expect(recovered.release == null and core.facts(false).queue.openingProbe() == null);
-        try std.testing.expect(!core.facts(false).queueView(null, true).local);
-        try std.testing.expect(!(try core.step(.{ .observe = terminal }, false)).stopped);
+        try std.testing.expect(recovered.release == null and core.facts().queue.openingProbe() == null);
+        try std.testing.expect(!core.facts().queueView(null, true).local);
+        try std.testing.expect(!(try core.step(.{ .observe = terminal })).stopped);
     };
 }
 
 test "an Opening answer cannot settle a different accepted send" {
     var core: Core(u64) = .{ .destination = .{ .existing = "k7m2qx" }, .retain_message = true };
-    const accepted: Joined = .{ .result = .{ .answer = .{ .replayed = false, .result = .{ .accepted = .{ .message = .{ .admission = 7 } } } }, .session = "k7m2qx", .store = try .from("origin") }, .sealed = true };
+    const accepted: Answered = .{ .answer = .{ .replayed = false, .result = .{ .accepted = .{ .message = .{ .admission = 7 } } } }, .session = "k7m2qx", .store = try .from("origin") };
     var previous: ?Probe = null;
     for ([_]u8{ 'A', 'B' }) |byte| {
-        _ = try core.step(.{ .begin = .{ .intent = .{ .message = 3 }, .before = null } }, false);
-        _ = try core.step(.{ .reserved = @splat(byte) }, false);
-        _ = try core.step(.{ .joined = accepted }, false);
-        const probe = core.facts(false).queue.openingProbe().?;
+        _ = try core.step(.{ .begin = .{ .intent = .{ .message = 3 }, .before = null } });
+        const work = (try core.step(.{ .reserved = @splat(byte) })).launch.?;
+        const receipt: Joined = .{ .attempt = work.attempt, .result = accepted, .sealed = true };
+        _ = try core.step(.{ .joined = receipt });
+        const probe = core.facts().queue.openingProbe().?;
         const stale = previous orelse Probe{ .key = probe.key, .store = try .from("elsewhere") };
-        try std.testing.expect(!(try core.step(.{ .settle = .{ .probe = stale, .verdict = .stopped } }, false)).settled);
-        try std.testing.expectEqual(@as(?u64, 3), core.facts(false).held);
-        try std.testing.expectEqual(@as(?u64, 3), (try core.step(.{ .settle = .{ .probe = probe, .verdict = .taken } }, false)).release);
+        try std.testing.expect(!(try core.step(.{ .settle = .{ .probe = stale, .verdict = .stopped } })).settled);
+        try std.testing.expectEqual(@as(?u64, 3), core.facts().held);
+        try std.testing.expectEqual(@as(?u64, 3), (try core.step(.{ .settle = .{ .probe = probe, .verdict = .taken } })).release);
         previous = probe;
+    }
+}
+
+test "submission bounded recovery settles each attempt before consuming a group of gestures" {
+    const key: [36]u8 = @splat('B');
+    const Outcome = enum { accepted, rejected, lost, cancelled };
+    for (std.enums.values(Outcome)) |outcome| {
+        var core: Core(u64) = .{ .destination = .{ .existing = "k7m2qx" } };
+        _ = try core.step(.{ .begin = .{ .intent = .{ .message = 4 }, .before = null } });
+        const original = (try core.step(.{ .reserved = key })).launch.?;
+        try std.testing.expectEqual(Mode.submit, original.attempt.mode);
+        try std.testing.expectError(error.SubmissionUnresolved, core.step(.discard));
+        for (0..2) |_| {
+            try std.testing.expect((try core.step(.{ .recover = &key })).launch == null);
+            try std.testing.expect((try core.step(.busy)).launch == null);
+        }
+        try std.testing.expect((try core.step(.idle)).launch == null);
+        const receipt: Joined = .{ .attempt = original.attempt, .sealed = false, .capture = .published, .result = switch (outcome) {
+            .accepted => .{ .answer = .{ .replayed = false, .result = .{ .accepted = .{ .message = .{ .admission = 37 } } } }, .session = "k7m2qx", .store = .{} },
+            .rejected => .{ .answer = .{ .replayed = false, .result = .{ .rejected = .{} } }, .session = "k7m2qx", .store = .{} },
+            .lost => error.ConnectionResetByPeer,
+            .cancelled => error.Cancelled,
+        } };
+        var wrong = receipt;
+        wrong.attempt.key = @splat('X');
+        try std.testing.expectEqual(Core(u64).Effect{}, try core.step(.{ .joined = wrong }));
+        try std.testing.expect(core.facts().running);
+        const effect = try core.step(.{ .joined = receipt });
+        try std.testing.expect(effect.launch == null);
+        try std.testing.expectEqual(Core(u64).Effect{}, try core.step(.{ .joined = receipt }));
+        const idle = try core.step(.idle);
+        switch (outcome) {
+            .accepted => {
+                try std.testing.expect(idle.launch == null and effect.release.? == 4);
+                try std.testing.expectEqual(key, core.facts().recovery.accepted.key);
+            },
+            .rejected => {
+                try std.testing.expect(idle.launch == null and core.facts().recovery.saved.rejected);
+                try std.testing.expectEqual(@as(?u64, 4), (try core.step(.discard)).release);
+            },
+            .lost, .cancelled => {
+                const recovery = idle.launch.?;
+                try std.testing.expectEqual(Mode.recover, recovery.attempt.mode);
+                try std.testing.expect(recovery.attempt.serial != original.attempt.serial);
+                try std.testing.expectEqual(key, recovery.attempt.key);
+                try std.testing.expectEqual(@as(u64, 4), recovery.intent.message);
+                try std.testing.expectEqualStrings("k7m2qx", recovery.reference);
+                try std.testing.expectEqual(Core(u64).Effect{}, try core.step(.{ .joined = receipt }));
+                try std.testing.expect(core.facts().running);
+                _ = try core.step(.{ .launch_failed = recovery.attempt });
+                try std.testing.expectEqual(key, core.facts().recovery.saved.original.key);
+                try std.testing.expect((try core.step(.idle)).launch == null);
+                _ = try core.step(.{ .recover = &key });
+                const next = (try core.step(.idle)).launch.?;
+                _ = try core.step(.{ .launch_failed = recovery.attempt });
+                try std.testing.expect(core.facts().running);
+                const answer = try core.step(.{ .joined = .{ .attempt = next.attempt, .sealed = false, .result = .{ .answer = .{ .replayed = true, .result = .{ .accepted = .{ .message = .{ .admission = 37 } } } }, .session = "k7m2qx", .store = .{} } } });
+                try std.testing.expect(answer.end.accepted.confirmed and answer.release.? == 4);
+            },
+        }
+        try std.testing.expect((try core.step(.idle)).launch == null);
+        try std.testing.expect(!core.facts().running);
     }
 }
