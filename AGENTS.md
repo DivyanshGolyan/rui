@@ -1,15 +1,12 @@
 # Rui
 
-Rui is a terminal coding agent and an embeddable agent Host, written in Zig 0.17.1. Its checks are Python 3.
-
-- Build with `zig build`.
+- Build with `zig build` using Zig 0.17.1. Use Python 3 for checks.
 - Test what you changed with `zig build test-logic-dev -Dtest-filter='<name>'`, or `test-native-dev` for native and Store tests. Debug skips the HTTP and URL suites, so use `test-logic-only` for those.
 - Test Python tools with `python3 -m pytest -q tests/ci/<file>`.
 - Run `python3 tests/ci/prepush.py` on the committed change before you finish. PR CI runs the suites your change selects.
 
-[CODING_STANDARDS.md](CODING_STANDARDS.md) covers changes to `src/` and code review. [Landing procedures](docs/agents/landing.md) covers opening, reviewing and merging PRs.
-
-Simple means not tangled together; it doesn't mean easy or short. Pass a value instead of storing state. Any new stored state needs a reason it can't be passed in or worked out.
+Before changing `src/` or reviewing code, read the [coding standards](CODING_STANDARDS.md).
+For PRs, follow the [landing procedures](docs/agents/landing.md).
 
 ## Limits
 

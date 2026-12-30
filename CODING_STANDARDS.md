@@ -11,6 +11,7 @@ The plan checks for a nonempty closed sketch in Summary; review answers the appl
 - **Owner reused.** For each behavior that already exists (joining a reader, reporting a failure, editor recovery, a choice), the function the change calls.
   A second path doing an existing job is a finding.
 - **Facts derived.** For each new flag, marker or counter, the committed fact it is derived from instead.
+  Pass values in or derive them. If you need to store new state, explain why neither works.
 - **Growth.** For each list, queue, cache, read or loop the change adds: what makes it grow (chats, chat length, running time), what happens when it gets large, and the test that shows it.
 - **Outcomes whole.** Each result type crossing a boundary and the one function that settles it on completion, cancel and departure; no field is dropped on the way.
 
