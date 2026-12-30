@@ -1385,7 +1385,8 @@ pub const LaunchIntent = enum {
 
 pub const Size = struct { width: u16 = 0, height: u16 = 0 };
 
-const Origin = @import("chat_open.zig").Handoff.Origin;
+const visits = @import("chat_open.zig");
+const Origin = visits.Handoff.Origin;
 pub const Laid = struct {
     size: Size,
     pending_footer: bool = false,
@@ -1692,6 +1693,9 @@ pub const Opening = union(enum) {
     };
     pub const Facts = struct {
         attached: bool = false,
+        current: ?Reference = null,
+        switching: bool = false,
+        presented: visits.Visible = .none,
         peer_pending: bool = false,
         return_to: ?Reference = null,
     };
@@ -1715,9 +1719,54 @@ pub const Opening = union(enum) {
         diagnose_transport: Failure,
         fail: Failure,
     };
+    pub const SelectionEffect = struct {
+        visit: visits.Visit,
+        hold: enum { none, list, chat } = .none,
+        bind: bool = false,
+    };
+    pub const Placement = struct {
+        binding: visits.Binding,
+        reveal: ?@import("overview_search.zig").Activity,
+        focus: ?@FieldType(visits.Visit, "focus"),
+        clear_return: bool = false,
+    };
+    pub const Cancellation = union(enum) {
+        end,
+        resident: enum { chat, search },
+        restore: struct {
+            return_to: ?Reference,
+            operation: enum { detach, follow, close },
+            composer: bool,
+            focus_search: bool,
+        },
+    };
+
+    pub fn returnTo(held: visits.Handoff.View) ?Reference {
+        return switch (held.destination_on_cancel) {
+            .list, .prospect => null,
+            .chat => |reference| reference,
+        };
+    }
+
+    pub fn cancelDestination(held: ?visits.Handoff.View, current: ?Reference, searching: bool) Cancellation {
+        const pending = held orelse return .end;
+        const focus_search = searching or pending.list != .unfocused;
+        if (pending.resident) |resident| if (current) |chat| {
+            if (std.mem.eql(u8, &resident, &chat)) return .{ .resident = if (focus_search) .search else .chat };
+        };
+        const back = returnTo(pending);
+        return .{ .restore = .{
+            .return_to = back,
+            .operation = if (current != null) .detach else if (back != null) .follow else .close,
+            .composer = pending.destination_on_cancel == .prospect,
+            .focus_search = focus_search,
+        } };
+    }
+
     pub const Decision = struct {
         cancel: bool = false,
         clear_return: bool = false,
+        selection: ?SelectionEffect = null,
         search: union(enum) { keep, abandon, land: SearchTarget } = .keep,
         action: Operation = .none,
     };
@@ -1742,8 +1791,8 @@ pub const Opening = union(enum) {
                 const discard = self.visible();
                 var decision: Decision = .{
                     .cancel = self.* == .checking,
-                    .clear_return = discard,
-                    .search = if (discard) .abandon else .keep,
+                    .clear_return = discard and (change == .cancel or !facts.switching),
+                    .search = if (discard or change == .cancel) .abandon else .keep,
                 };
                 if (discard) self.* = .draining;
                 if (change == .cancel) return decision;
@@ -2311,6 +2360,7 @@ pub const State = struct {
 
     conversing: ?Reference = null,
     opening: Opening = .idle,
+    destinations: visits.Visits = .{},
     band: Slice = .head,
     older: bool = false,
     newer: bool = false,
@@ -2478,7 +2528,53 @@ pub const State = struct {
     };
 
     pub fn stepOpening(self: *State, change: Opening.Change, facts: Opening.Facts) Opening.Decision {
-        return self.opening.step(change, facts);
+        if (change == .request) {
+            self.cancelPendingPosition();
+            const goal = change.request;
+            if (facts.current) |chat| if (std.mem.eql(u8, &chat, &goal.reference)) {
+                if (goal.landing) |landing| self.destinations.request(landing);
+                const hold = !facts.switching and facts.presented != .none and goal.landing != null and goal.landing.? == .match;
+                return .{ .selection = .{
+                    .visit = self.destinations.accept(chat),
+                    .hold = if (hold) .chat else .none,
+                    .bind = true,
+                } };
+            };
+        }
+        var decision = self.opening.step(change, facts);
+        switch (decision.search) {
+            .keep => {},
+            .abandon => self.destinations.request(null),
+            .land => |target| self.destinations.request(target),
+        }
+        if ((change == .request and !facts.attached) or decision.action == .recover) {
+            const hold = !facts.switching and facts.presented == .list;
+            if (hold or facts.switching) decision.selection = .{
+                .visit = self.destinations.accept(if (decision.action == .recover) decision.action.recover else change.request.reference),
+                .hold = if (hold) .list else .none,
+            };
+        }
+        return decision;
+    }
+
+    pub fn retryVisit(self: *State, held: visits.Handoff.View) ?Opening.SelectionEffect {
+        const previous = held.visit orelse return null;
+        return .{ .visit = self.destinations.retry(previous), .bind = true };
+    }
+
+    pub fn bindVisit(self: *const State, visit: visits.Visit, actual: []const u8, switching: bool) ?Opening.Placement {
+        const binding = self.destinations.bind(visit, actual) orelse return null;
+        const focus = visit.requestedFocus();
+        return .{ .binding = binding, .reveal = visit.activity(), .focus = if (focus == .chat and switching) null else focus };
+    }
+
+    pub fn attachedVisit(self: *State, reference: Reference, held: ?visits.Handoff.View) ?Opening.Placement {
+        const active = if (held) |pending| pending.visit else null;
+        const visit = active orelse self.destinations.accept(reference);
+        if (active == null and visit.activity() == null) return null;
+        var placed = self.bindVisit(visit, &reference, held != null) orelse return null;
+        if (placed.reveal != null) placed.clear_return = self.opening.step(.search_landed, .{}).clear_return;
+        return placed;
     }
 
     pub fn modelRefreshOpportunity(self: *State, now: i128, ordinary_queued: bool) ?Refresh.Work {
@@ -6880,7 +6976,7 @@ test "Session confirmation cancellation discards checking and queued choices unt
     const link: Opening.Facts = .{ .return_to = "cccccc".* };
     for (stale_confirmations) |result| for ([_]bool{ false, true }) |queued| {
         var opening: Opening = .idle;
-        try std.testing.expectEqualDeep(Opening.Decision{}, opening.step(.cancel, link));
+        try std.testing.expectEqualDeep(Opening.Decision{ .search = .abandon }, opening.step(.cancel, link));
         try std.testing.expectEqualDeep(Opening.Decision{}, opening.step(.{ .completed = result }, link));
         try std.testing.expectEqualDeep(Opening.Decision{ .action = .{ .start = "aaaaaa".* } }, opening.step(first, link));
         if (queued) try std.testing.expectEqualDeep(Opening.Decision{
@@ -6889,7 +6985,7 @@ test "Session confirmation cancellation discards checking and queued choices unt
             .search = .abandon,
         }, opening.step(next, link));
         try std.testing.expectEqualDeep(Opening.Decision{ .cancel = !queued, .clear_return = true, .search = .abandon }, opening.step(.cancel, link));
-        try std.testing.expectEqualDeep(Opening.Decision{}, opening.step(.cancel, .{}));
+        try std.testing.expectEqualDeep(Opening.Decision{ .search = .abandon }, opening.step(.cancel, .{}));
         try std.testing.expectEqualDeep(Opening.Decision{}, opening.step(.{ .completed = result }, link));
         try std.testing.expectEqualDeep(Opening.Decision{ .action = .{ .start = "bbbbbb".* } }, opening.step(next, .{}));
     };
@@ -6964,6 +7060,89 @@ test "Session confirmation recovers a missing link once and reports other failur
     try std.testing.expectEqualDeep(Opening.Decision{ .action = .{ .diagnose_transport = .{ .reference = target, .err = error.ConnectionRefused } } }, opening.step(refused, link));
     const diagnosed: Opening.Change = .{ .failed = .{ .reference = target, .err = error.HostStopping } };
     try std.testing.expectEqualDeep(Opening.Decision{ .search = .abandon, .action = .{ .fail = diagnosed.failed } }, opening.step(diagnosed, link));
+}
+
+test "Session confirmation replaces the same Session without binding a stale visit or its Activity" {
+    const ref = "aaaaaa".*;
+    for (stale_confirmations) |late| for ([_]u64{ 3, 4 }) |ordinal| {
+        var state = try testState();
+        defer testRelease(&state);
+        const first: Opening.SearchTarget = .{ .match = .{ .session = ref, .position = 9, .ordinal = 3 } };
+        const next: Opening.SearchTarget = .{ .match = .{ .session = ref, .position = 9, .ordinal = ordinal } };
+        const started = state.stepOpening(.{ .request = .{ .reference = ref, .landing = first } }, .{ .presented = .list });
+        try std.testing.expectEqualDeep(Opening.Operation{ .start = ref }, started.action);
+        try std.testing.expect(started.selection.?.hold == .list);
+        var held = visits.Handoff.start(.list, true, null, 0).?;
+        held.update(.{ .select = started.selection.?.visit });
+        const pending: Opening.Facts = .{ .switching = true, .return_to = "bbbbbb".* };
+        const reselected = state.stepOpening(.{ .request = .{ .reference = ref, .landing = next } }, pending);
+        try std.testing.expect(reselected.cancel and !reselected.clear_return and reselected.action == .none);
+        try std.testing.expect(state.attachedVisit(ref, held.view()) == null);
+        held.update(.{ .select = reselected.selection.?.visit });
+        const drained = state.stepOpening(.{ .completed = late }, pending);
+        try std.testing.expectEqualDeep(Opening.Operation{ .start = ref }, drained.action);
+        const confirmed = state.stepOpening(.{ .completed = .confirmed }, pending);
+        const installed = state.attachedVisit(confirmed.action.attach.reference, held.view()).?;
+        try std.testing.expectEqualDeep(next.activity(), installed.reveal);
+        try std.testing.expect(installed.clear_return and installed.focus == null);
+        try std.testing.expect(installed.binding.identity() != started.selection.?.visit.identity());
+    };
+}
+
+test "overview visits bind the resident directly, reveal each selected hit, and retry with restored focus" {
+    var state = try testState();
+    defer testRelease(&state);
+    const ref = "aaaaaa".*;
+    const current: Opening.Facts = .{ .attached = true, .current = ref, .presented = .chat };
+    const named = state.stepOpening(.{ .request = .{ .reference = ref, .landing = .{ .session = ref } } }, current);
+    try std.testing.expect(named.action == .none and named.selection.?.bind and named.selection.?.hold == .none);
+    const immediate = state.bindVisit(named.selection.?.visit, &ref, false).?;
+    try std.testing.expect(immediate.focus == .chat and immediate.reveal == null);
+    var held = visits.Handoff.start(.chat, false, ref, 0).?;
+    try std.testing.expect(state.retryVisit(held.view()) == null);
+    for ([_]u64{ 5, 5, 8 }) |at_position| {
+        const goal: Opening.SearchTarget = .{ .match = .{ .session = ref, .position = at_position, .ordinal = 2 } };
+        const picked = state.stepOpening(.{ .request = .{ .reference = ref, .landing = goal } }, current);
+        try std.testing.expect(picked.action == .none and picked.selection.?.hold == .chat and picked.selection.?.bind);
+        const visit = picked.selection.?.visit;
+        if (held.view().visit) |old| try std.testing.expect(state.bindVisit(old, &ref, true) == null);
+        held.update(.{ .select = visit });
+        try std.testing.expect(state.bindVisit(visit, "bbbbbb", true) == null);
+        const bound = state.bindVisit(visit, &ref, true).?;
+        try std.testing.expectEqualDeep(goal.activity(), bound.reveal);
+        try std.testing.expect(bound.focus == null);
+    }
+    const before = held.view().visit.?;
+    held.update(.{ .restoring = true });
+    const retry = state.retryVisit(held.view()).?;
+    try std.testing.expect(state.bindVisit(before, &ref, true) == null);
+    const retried = state.bindVisit(retry.visit, &ref, true).?;
+    try std.testing.expectEqualDeep(before.activity(), retried.reveal);
+    try std.testing.expect(retried.focus == .search);
+    _ = state.stepOpening(.cancel, current);
+    try std.testing.expect(state.bindVisit(retry.visit, &ref, true) == null);
+    const peer = state.stepOpening(.{ .request = .{ .reference = "bbbbbb".* } }, current);
+    try std.testing.expectEqualDeep(Opening.Operation{ .open_peer = "bbbbbb".* }, peer.action);
+    try std.testing.expect(peer.selection == null);
+}
+
+test "overview cancellation chooses the resident, the committed chat, the list or the retained draft" {
+    const ref = "aaaaaa".*;
+    const chat = visits.Handoff.start(.chat, false, ref, 0).?.view();
+    try std.testing.expect(Opening.cancelDestination(chat, ref, false).resident == .chat);
+    try std.testing.expect(Opening.cancelDestination(chat, ref, true).resident == .search);
+    const cold = Opening.cancelDestination(chat, null, false).restore;
+    try std.testing.expect(cold.operation == .follow and !cold.composer);
+    try std.testing.expectEqual(ref, cold.return_to.?);
+    const attached = Opening.cancelDestination(chat, "bbbbbb".*, false).restore;
+    try std.testing.expect(attached.operation == .detach and !attached.focus_search);
+    try std.testing.expectEqual(ref, attached.return_to.?);
+    const list = visits.Handoff.start(.list, false, null, 0).?.view();
+    const browse = Opening.cancelDestination(list, null, false).restore;
+    try std.testing.expect(browse.operation == .close and browse.focus_search and !browse.composer);
+    const draft = visits.Handoff.start(.chat, false, null, 0).?.view();
+    const back = Opening.cancelDestination(draft, "bbbbbb".*, false).restore;
+    try std.testing.expect(back.operation == .detach and back.composer and back.return_to == null);
 }
 
 test "Session confirmation shows a notice and withholds stop only for a visible destination" {

@@ -81,6 +81,18 @@ pub const Presentation = struct {
 
 pub const Action = enum { previous, next, enter, refresh };
 
+pub const ActivationFacts = struct {
+    main: bool,
+    pasting: bool,
+    upgrading: bool,
+    presented: bool,
+    switching: bool,
+
+    fn permitted(self: ActivationFacts) bool {
+        return self.main and !self.pasting and !self.upgrading and (self.presented or self.switching);
+    }
+};
+
 pub const Event = union(enum) {
     open: bool,
     close,
@@ -91,7 +103,7 @@ pub const Event = union(enum) {
     answered: struct { work: Work, answer: Answer, at_ms: u64 = 0, upgrading: bool = false },
     retry,
     take_work,
-    take_target,
+    take_target: ActivationFacts,
     supersede_activation,
     poll: struct { busy: bool, upgrading: bool, at_ms: u64 },
     interrupted,
@@ -257,7 +269,7 @@ pub const Search = struct {
                 self.work = null;
             },
             .supersede_activation => self.activation = .none,
-            .take_target => if (self.activation == .ready) {
+            .take_target => |facts| if (facts.permitted() and self.activation == .ready) {
                 effect.target = self.activation.ready;
                 self.activation = .none;
             },
@@ -434,6 +446,35 @@ fn typedAll(comptime text: []const u8) Event {
     return .{ .typed = .{ .text = text, .cursor = text.len } };
 }
 
+const take_presented: Event = .{ .take_target = .{ .main = true, .pasting = false, .upgrading = false, .presented = true, .switching = false } };
+
+test "overview search waits for an uncovered presentation or handoff, outside paste and upgrade, and consumes once" {
+    const row: Row = .{ .target = .{ .session = "aaaaaa".*, .position = 17, .ordinal = 3 }, .kind = .call, .label = null, .snippet = try .from("needle"), .archived = false };
+    for ([_]bool{ false, true }) |switching| {
+        var search: Search = .{};
+        defer search.deinit(std.testing.allocator);
+        _ = search.step(.{ .open = true });
+        _ = search.step(.{ .typed = .{ .text = "needle", .cursor = 6 } });
+        const work = search.step(.take_work).work.?;
+        _ = search.step(.{ .key = .enter });
+        const page: Page = .{ .rows = &.{row}, .next = null, .catching_up = false };
+        try std.testing.expect(search.step(.{ .answered = .{ .work = work, .answer = .{ .ready = page } } }).accepted);
+        var activation_event = take_presented;
+        activation_event.take_target.presented = false;
+        try std.testing.expect(search.step(activation_event).target == null);
+        activation_event.take_target.switching = switching;
+        activation_event.take_target.presented = !switching;
+        inline for (.{ "main", "pasting", "upgrading" }) |field| {
+            var blocked = activation_event;
+            @field(blocked.take_target, field) = !@field(activation_event.take_target, field);
+            try std.testing.expect(search.step(blocked).target == null);
+        }
+        try std.testing.expectEqualDeep(row.destination(), search.step(activation_event).target.?);
+        try std.testing.expect(search.step(activation_event).target == null);
+        try std.testing.expect(search.step(.take_work).work == null);
+    }
+}
+
 test "overview search says searching until the Host has nothing more, for every page shape" {
     const row: Row = .{ .target = .{ .session = "aaaaaa".*, .position = 1, .ordinal = 0 }, .label = null, .snippet = try Snippet.from("match"), .archived = false };
     const Case = struct { rows: []const Row, more: bool, status: Status, shown: usize, asks: bool };
@@ -593,7 +634,7 @@ test "overview search keeps distinct sessions across pages and caps results" {
         }
     }
     _ = search.step(.{ .key = .enter });
-    try std.testing.expectEqual(first.destination(), search.step(.take_target).target.?);
+    try std.testing.expectEqual(first.destination(), search.step(take_presented).target.?);
     _ = search.step(.{ .key = .refresh });
     try std.testing.expect(search.presentation().?.limited);
     const refreshed = search.step(.take_work).work.?;
@@ -666,7 +707,7 @@ test "overview search holds at a continued boundary and retries a failed page wi
     try std.testing.expect(!search.presentation().?.more_below);
     try std.testing.expectEqual(@as(usize, 3), search.presentation().?.rows.len);
     _ = search.stepWithAllocator(allocator, .{ .key = .enter });
-    try std.testing.expectEqual(second.destination(), search.stepWithAllocator(allocator, .take_target).target.?);
+    try std.testing.expectEqual(second.destination(), search.stepWithAllocator(allocator, take_presented).target.?);
     _ = search.stepWithAllocator(allocator, .close);
     _ = search.stepWithAllocator(allocator, .{ .open = false });
     try std.testing.expectEqual(@as(usize, 0), search.presentation().?.rows.len);
@@ -688,7 +729,7 @@ test "search Enter waits for the first match of this query only, even across emp
         _ = search.step(typedAll("red k"));
         var work = search.step(.take_work).work.?;
         _ = search.step(.{ .key = .enter });
-        try std.testing.expect(search.step(.take_target).target == null);
+        try std.testing.expect(search.step(take_presented).target == null);
         switch (outcome) {
             .match => {},
             .superseded => _ = search.step(.supersede_activation),
@@ -711,7 +752,7 @@ test "search Enter waits for the first match of this query only, even across emp
                     else => unreachable,
                 };
                 _ = search.step(.{ .answered = .{ .work = work, .answer = answer } });
-                try std.testing.expect(search.step(.take_target).target == null);
+                try std.testing.expect(search.step(take_presented).target == null);
                 switch (outcome) {
                     .empty, .unsupported => _ = search.step(.{ .answered = .{ .work = work, .answer = .restart } }),
                     .failed, .building => _ = search.step(.retry),
@@ -721,12 +762,12 @@ test "search Enter waits for the first match of this query only, even across emp
             },
         }
         _ = search.step(.{ .answered = .{ .work = work, .answer = .{ .ready = .{ .rows = &.{fresh}, .next = null, .catching_up = false } } } });
-        const target = search.step(.take_target).target;
+        const target = search.step(take_presented).target;
         switch (outcome) {
             .match, .more, .restart, .building => try std.testing.expectEqualDeep(@as(?Destination, .{ .match = fresh.target }), target),
             else => try std.testing.expect(target == null),
         }
-        try std.testing.expect(search.step(.take_target).target == null);
+        try std.testing.expect(search.step(take_presented).target == null);
     };
 }
 
@@ -743,10 +784,10 @@ test "a click drawn during refinement cannot open a retained row even if it also
     const second = search.step(.take_work).work.?;
     const drawn: Choice = .{ .generation = search.presentation().?.generation, .target = row.target };
     _ = search.step(.{ .choose = drawn });
-    try std.testing.expect(search.step(.take_target).target == null);
+    try std.testing.expect(search.step(take_presented).target == null);
     _ = search.step(.{ .answered = .{ .work = second, .answer = .{ .ready = page } } });
     _ = search.step(.{ .choose = drawn });
-    try std.testing.expect(search.step(.take_target).target == null);
+    try std.testing.expect(search.step(take_presented).target == null);
 }
 
 test "overview search rejects an obsolete drawn result rather than opening a newer witness" {
@@ -763,9 +804,9 @@ test "overview search rejects an obsolete drawn result rather than opening a new
     row.target.position = 2;
     _ = search.step(.{ .answered = .{ .work = second, .answer = .{ .ready = .{ .rows = &.{row}, .next = null, .catching_up = false } } } });
     _ = search.step(.{ .choose = drawn });
-    try std.testing.expect(search.step(.take_target).target == null);
+    try std.testing.expect(search.step(take_presented).target == null);
     _ = search.step(.{ .choose = .{ .generation = second.generation, .target = row.target } });
-    try std.testing.expectEqual(row.destination(), search.step(.take_target).target.?);
+    try std.testing.expectEqual(row.destination(), search.step(take_presented).target.?);
 }
 
 test "overview search arrows only move the highlight; Enter or a click names the hit to open" {
@@ -782,17 +823,17 @@ test "overview search arrows only move the highlight; Enter or a click names the
         const work = search.step(.take_work).work.?;
         _ = search.step(.{ .answered = .{ .work = work, .answer = .{ .ready = .{ .rows = &rows, .next = null, .catching_up = false } } } });
         for (0..moves) |_| _ = search.step(.{ .key = direction });
-        try std.testing.expect(search.step(.take_target).target == null);
+        try std.testing.expect(search.step(take_presented).target == null);
         const at = search.presentation().?.selected.?;
         switch (open) {
-            .none => try std.testing.expect(search.step(.take_target).target == null),
+            .none => try std.testing.expect(search.step(take_presented).target == null),
             .enter => {
                 _ = search.step(.{ .key = .enter });
-                try std.testing.expectEqual(rows[at].destination(), search.step(.take_target).target.?);
+                try std.testing.expectEqual(rows[at].destination(), search.step(take_presented).target.?);
             },
             .click => {
                 _ = search.step(.{ .choose = .{ .generation = work.generation, .target = rows[0].target } });
-                try std.testing.expectEqual(rows[0].destination(), search.step(.take_target).target.?);
+                try std.testing.expectEqual(rows[0].destination(), search.step(take_presented).target.?);
             },
         }
     };
