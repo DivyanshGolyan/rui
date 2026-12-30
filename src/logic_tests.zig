@@ -79,6 +79,7 @@ const per_client = .{
 const plain = .{
     @import("app_input.zig").Input,
     @import("app_input.zig").Effects,
+    @import("chat_core.zig").Demand,
     @import("chat_core.zig").Purpose,
     @import("chat_core.zig").Read,
     @import("chat_core.zig").Watch,

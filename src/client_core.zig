@@ -26,19 +26,14 @@ pub const Chat = struct {
     state: *const chat.State,
     busy: bool,
     held: bool,
-    tools: bool,
+    demand: chat.Demand,
+    recall: @import("draft_recall.zig").Recall = .{},
     can_install: bool = true,
 
     fn contribute(self: Chat, viewer: *const overview.State, now: Clock, result: *Schedule) void {
         if (viewer.conversing == null or self.busy or self.held) return;
-        const status = self.state.status();
-        if (status.staged) {
-            if (self.can_install) result.wake(0);
-            return;
-        }
-        if (status.after.owes_read or status.opening_owed) return result.wake(0);
-        const due = self.state.feedState(.{ .now_ns = now.awake_ns, .pacing = viewer.chatReads(), .tools_shown = self.tools, .viewport = .{ .at_end = true } }).scan_due_ns;
-        if (due != std.math.maxInt(i96)) result.wake(due -| now.awake_ns);
+        const feed = self.state.feedState(self.demand, now.awake_ns, viewer.chatReads());
+        if (self.state.readDeadline(feed, self.recall, self.can_install)) |due| result.wake(due -| now.awake_ns);
     }
 
     pub fn attach(state: *const overview.State, reader: *chat.State) void {
@@ -361,7 +356,7 @@ pub const Handoff = struct {
 };
 
 fn activeChat(state: *const chat.State) Chat {
-    return .{ .state = state, .busy = false, .held = false, .tools = false };
+    return .{ .state = state, .busy = false, .held = false, .demand = .{ .viewport = .{ .at_end = true } } };
 }
 
 fn testWork(state: *chat.State, original: *Original, offer: u64) void {
@@ -540,15 +535,25 @@ test "client_core only the current search target can be bound, staged and instal
     try std.testing.expect(again.destination == null);
     var links: Follow = .{};
     var reader: chat.State = .{};
-    reader.update(.draft);
+    Chat.attach(&viewer, &reader);
+    var original: Original = .{ .destination = .{ .existing = &session } };
+    testWork(&reader, &original, 91);
+    const owed = viewer.takeChatRead().?;
+    _ = try Dispatch.update(std.testing.allocator, &viewer, .{ .conversed = .{ .reference = session, .work = .idle, .input = .{ .chat_read = .{ .ticket = owed.ticket, .read = true } } } });
+    try std.testing.expectEqual(.linked, viewer.chatConnection(session).pacing);
+    try std.testing.expect(Schedule.plan(&viewer, now, activeChat(&reader)).wait_ns.? > 0);
     const change: overview.Opening.Change = .{ .request = target };
     const facts: overview.Opening.Facts = .{ .attached = true, .current = session, .presented = .chat };
     const old = viewer.stepOpening(change, facts).selection.?;
     const current = viewer.stepOpening(change, facts).selection.?;
     try std.testing.expect(viewer.bindVisit(old.visit, &session, true) == null);
     Chat.bind(&viewer, &reader, &links, viewer.bindVisit(current.visit, &session, true).?);
-    var recall: @import("draft_recall.zig").Recall = .{};
-    const launch = reader.next(&recall, 0, reader.feedState(.{ .now_ns = 10, .viewport = .{ .at_end = false } }), .defer_margin).?;
+    var attached = activeChat(&reader);
+    attached.demand.choice_open = true;
+    try std.testing.expectEqualDeep(Schedule.plan(&viewer, now, null), Schedule.plan(&viewer, now, attached));
+    attached.demand.choice_open = false;
+    for (0..2) |_| try std.testing.expectEqual(0, Schedule.plan(&viewer, now, attached).wait_ns.?);
+    const launch = reader.next(&attached.recall, 0, reader.feedState(attached.demand, now.awake_ns, viewer.chatReads()), .defer_margin).?;
     try std.testing.expectEqual(15, launch.reveal.position);
     try std.testing.expectEqual(2, launch.reveal.ordinal);
     const read = chat.Read.start(&reader, .reveal, null, null);
@@ -568,7 +573,6 @@ test "client_core only the current search target can be bound, staged and instal
     _ = layer.framePaste(.finish);
     try std.testing.expect(!Navigation.canInstall(layer, false));
     try std.testing.expect(Navigation.canInstall(layer, true));
-    var attached = activeChat(&reader);
     attached.can_install = false;
     const waiting = Schedule.plan(&viewer, now, attached);
     try std.testing.expect(waiting.wait_ns.? > 0);
@@ -947,6 +951,12 @@ test "client_core Settings and sidebar upgrades require the same current chat an
         const change = try Dispatch.update(gpa, &state, if (sidebar) .{ .clicked = .{ .target = update, .upgrade = request } } else .{ .start_upgrade = request });
         try std.testing.expectEqual(index < 3, change.effects.intent_admission == .refused);
         try std.testing.expectEqual(index >= 3, state.upgrading());
+        if (!state.upgrading()) continue;
+        state.notice = .{ .colour = .attention };
+        const running: overview.Click = .{ .update = .{ .available = null, .run = .checking } };
+        const repeated = try Dispatch.update(gpa, &state, if (sidebar) .{ .clicked = .{ .target = running, .upgrade = request } } else .{ .start_upgrade = request });
+        try std.testing.expect(repeated.effects.intent_admission == .refused);
+        try std.testing.expect(state.upgrade.run.? == .checking and state.notice != null);
     };
 }
 

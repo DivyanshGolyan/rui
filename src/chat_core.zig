@@ -42,8 +42,6 @@ pub const Viewport = struct {
 };
 
 pub const Demand = struct {
-    now_ns: i96,
-    pacing: feed_reads.Pacing = .own,
     tools_shown: bool = false,
     choice_open: bool = false,
     submission: bool = false,
@@ -837,11 +835,11 @@ pub const State = struct {
         return evidence;
     }
 
-    pub fn feedState(self: *const State, facts: Demand) Policy.State {
+    pub fn feedState(self: *const State, facts: Demand, now_ns: i96, pacing: feed_reads.Pacing) Policy.State {
         const viewport = facts.viewport;
         return .{
-            .now_ns = facts.now_ns,
-            .scan_due_ns = self.pace.due(facts.pacing, facts.tools_shown),
+            .now_ns = now_ns,
+            .scan_due_ns = self.pace.due(pacing, facts.tools_shown),
             .opening = self.opening.presentation(),
             .opening_before = self.opening.before(),
             .opening_epoch = self.opening.epoch,
@@ -862,8 +860,21 @@ pub const State = struct {
         };
     }
 
+    pub fn readDeadline(self: *const State, feed: Policy.State, recall: draft_recall.Recall, can_install: bool) ?i96 {
+        if (self.after_upgrade.owes_read) return feed.now_ns;
+        if (self.asks.reveal == .staged) return if (can_install) feed.now_ns else null;
+        var asks = self.asks;
+        var draft = recall;
+        if (selectRead(&asks, &draft, 0, feed, .defer_margin) != null) return feed.now_ns;
+        return if (feed.scan_due_ns == std.math.maxInt(i96)) null else feed.scan_due_ns;
+    }
+
     pub fn next(self: *State, recall: *draft_recall.Recall, revision: u64, feed: Policy.State, prefetch: feed_reads.Prefetch) ?Launch {
-        switch (self.asks.update(.{ .reader_idle = .{ .covered = feed.choice_open or feed.opening != .ready } })) {
+        return selectRead(&self.asks, recall, revision, feed, prefetch);
+    }
+
+    fn selectRead(asks: *Asks, recall: *draft_recall.Recall, revision: u64, feed: Policy.State, prefetch: feed_reads.Prefetch) ?Launch {
+        switch (asks.update(.{ .reader_idle = .{ .covered = feed.choice_open or feed.opening != .ready } })) {
             .reveal => |key| return .{ .reveal = key },
             .launch => |request| return .{ .open = request },
             .none => {},
@@ -943,6 +954,7 @@ test "a free reader serves a reveal, then an open, then a sent message, then the
             .choice_open = case.choice_open,
         };
         for ([_]?Tag{ case.first, case.then }) |want| {
+            try std.testing.expectEqual(if (want != null) feed.now_ns else feed.scan_due_ns, state.readDeadline(feed, draft, true).?);
             const launch = state.next(&draft, 23, feed, .allow_margin);
             try std.testing.expectEqual(want, if (launch) |got| std.meta.activeTag(got) else null);
             if (launch) |got| switch (got) {
@@ -1230,7 +1242,7 @@ test "chat_core a staged reveal is requested again when an upgrade needs the rea
     state.update(.draft);
     var recall: draft_recall.Recall = .{};
     state.update(.{ .reveal = key });
-    const feed = state.feedState(.{ .now_ns = 0, .viewport = .{ .at_end = true } });
+    const feed = state.feedState(.{ .viewport = .{ .at_end = true } }, 0, .own);
     try std.testing.expectEqual(key, state.next(&recall, 0, feed, .defer_margin).?.reveal);
     const read = Read.start(&state, .reveal, instance, null);
     var result = completedScan(instance);
@@ -1281,7 +1293,7 @@ test "chat_core only an opening that still belongs to the current request can pu
         var state: State = .{};
         const opening = Read.start(&state, .{ .feed = .opening }, instance, null);
         var reply = completedScan(instance);
-        const page = Policy.request(.opening, state.feedState(.{ .now_ns = 0, .viewport = .{ .at_end = true } })).?;
+        const page = Policy.request(.opening, state.feedState(.{ .viewport = .{ .at_end = true } }, 0, .own)).?;
         reply.watch.page = page;
         _ = opening.complete(&state, reply).?;
         if (sent) state.update(.accepted_message);
@@ -1340,9 +1352,9 @@ test "chat_core an interrupted fill blocks only until the next scroll toward tha
         state.update(.draft);
         const kind: feed_reads.Read = if (down) .fill_below else .fill_above;
         const window: Policy.Window = .{ .low = .{ .position = 5 }, .high = .{ .position = 8 } };
-        const demand: Demand = .{ .now_ns = 3, .viewport = .{ .at_end = false, .low = window.low, .high = window.high, .need = .{ .viewport = if (down) .below else .above } } };
+        const demand: Demand = .{ .viewport = .{ .at_end = false, .low = window.low, .high = window.high, .need = .{ .viewport = if (down) .below else .above } } };
         const read = Read.start(&state, .{ .feed = kind }, instance, null);
-        const page = Policy.request(kind, state.feedState(demand)).?;
+        const page = Policy.request(kind, state.feedState(demand, 3, .own)).?;
         var reply = completedScan(instance);
         reply.watch.page = page;
         _ = read.complete(&state, reply).?;
@@ -1351,9 +1363,11 @@ test "chat_core an interrupted fill blocks only until the next scroll toward tha
         try std.testing.expect((try plan.place(&state, &rows)) == .stage);
         const interrupted: Event = .{ .interrupted = .{ .source = read, .page = page, .reason = .empty } };
         state.update(interrupted);
-        try std.testing.expect(!state.feedState(demand).fills.allows(state.feedState(demand)));
-        state.update(.{ .scrolled = .{ .has_rows = true, .down = down, .state = state.feedState(demand), .following = false } });
+        const blocked = state.feedState(demand, 3, .own);
+        try std.testing.expect(!blocked.fills.allows(blocked));
+        state.update(.{ .scrolled = .{ .has_rows = true, .down = down, .state = blocked, .following = false } });
         state.update(interrupted);
-        try std.testing.expect(state.feedState(demand).fills.allows(state.feedState(demand)));
+        const resumed = state.feedState(demand, 3, .own);
+        try std.testing.expect(resumed.fills.allows(resumed));
     }
 }

@@ -477,7 +477,8 @@ pub fn wakeFacts(self: *const Self) client_core.Chat {
         .state = &self.chat,
         .busy = self.reader.thread != null or self.app_consent.ready() != null,
         .held = self.hostHeld(),
-        .tools = self.tools.shown(),
+        .demand = self.readDemand(.none),
+        .recall = self.input.recall,
         .can_install = !self.chat.status().staged or self.app_hooks.root.canInstall(),
     };
 }
@@ -4504,10 +4505,13 @@ fn awakeNs(self: *const Self) @FieldType(FeedPolicy.State, "now_ns") {
 
 fn feedStateAt(self: *Self, now_ns: @FieldType(FeedPolicy.State, "now_ns")) FeedPolicy.State {
     const screen = self.screen;
-    const pacing: feed_reads.Pacing = self.connectionFacts().pacing;
-    return self.chat.feedState(.{
-        .now_ns = now_ns,
-        .pacing = pacing,
+    const need = screen.anchor.need(screen.feed.anchored(&screen.anchor, screen.textLayout(), self.app_content.presentation()), screen.height, screen.feed.edges());
+    return self.chat.feedState(self.readDemand(need), now_ns, self.connectionFacts().pacing);
+}
+
+fn readDemand(self: *const Self, need: @FieldType(chat_core.Viewport, "need")) chat_core.Demand {
+    const screen = self.screen;
+    return .{
         .tools_shown = self.tools.shown(),
         .hint_owed = self.hint.owed(),
         .line_known = self.line.moment() != null,
@@ -4517,7 +4521,7 @@ fn feedStateAt(self: *Self, now_ns: @FieldType(FeedPolicy.State, "now_ns")) Feed
         .submission = self.submission.facts().view != null,
         .viewport = .{
             .geometry_ready = self.app_content.size.width != 0 and self.app_content.size.height != 0,
-            .need = screen.anchor.need(screen.feed.anchored(&screen.anchor, screen.textLayout(), self.app_content.presentation()), screen.height, screen.feed.edges()),
+            .need = need,
             .at_end = screen.feed.at_end,
             .low = screen.feed.low,
             .high = screen.feed.high,
@@ -4525,7 +4529,7 @@ fn feedStateAt(self: *Self, now_ns: @FieldType(FeedPolicy.State, "now_ns")) Feed
             .low_continued = screen.feed.lowContinued(),
             .selection_held = self.app_content.selectionHeld(),
         },
-    });
+    };
 }
 
 fn showLatestPage(self: *Self) !void {
@@ -5941,7 +5945,7 @@ fn testReply(self: *Self, end: ReadEnd) chat_core.Settlement {
     if (purpose == .reveal) {
         self.chat.update(.draft);
         self.revealActivity(self.job.request.read.reveal.key);
-        const feed = self.chat.feedState(.{ .now_ns = 0, .viewport = .{ .at_end = true } });
+        const feed = self.chat.feedState(.{ .viewport = .{ .at_end = true } }, 0, .own);
         const request = self.input.nextRead(&self.chat, feed, .defer_margin).?;
         std.debug.assert(std.meta.eql(request.reveal, self.job.request.read.reveal.key));
     }

@@ -5298,8 +5298,9 @@ fn admitHostRequest(state: *State) bool {
 
 fn startUpgrade(state: *State, request: UpgradeRequest, effects: *Effects) void {
     if (state.left or request.switching or !request.busy.admits()) return;
+    if (!state.upgrade.start()) return;
     effects.intent_admission = .admitted;
-    if (state.upgrade.start()) state.notice = null;
+    state.notice = null;
 }
 
 fn listInput(gpa: Allocator, state: *State, delivery: InputDelivery, effects: *Effects) error{OutOfMemory}!void {
