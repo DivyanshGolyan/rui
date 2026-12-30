@@ -814,7 +814,8 @@ pub fn Pending(comptime Local: type) type {
                     return .{ .launch = .{ .models = .{ .resolve = resolution } } };
                 },
             }
-            const command = queue.next(if (mode == .lent) .lent else .all) orelse return if (state.upgrading()) .idle else .model_target;
+            var command = queue.next(if (mode == .lent) .lent else .all) orelse return if (state.upgrading()) .idle else .model_target;
+            if (command == .host and command.host == null) command.host = host_link.refreshTicket(&state.link);
             if (command == .list) {
                 var effects: Effects = .{};
                 if (!state.admitListBatch(&effects)) return .{ .discard = effects };
@@ -2808,7 +2809,9 @@ pub const State = struct {
     fn linked(self: *State, event: host_link.Event, effects: *Effects) void {
         var out: host_link.Effects = .{};
         const active = if (self.walk.phase == .walking) self.walk.phase.walking.ticket else null;
+        const before = self.link.instance;
         host_link.update(&self.link, event, self.now_ms, active, &out);
+        if (!std.meta.eql(before, self.link.instance)) if (self.link.instance) |instance| self.observeInstance(instance, effects);
         if (active) |ticket| if (!self.walk.discarding() and !host_link.admits(&self.link, ticket)) {
             _ = self.walked(.host_changed, effects);
         };
@@ -2823,6 +2826,14 @@ pub const State = struct {
             .read_host => |ticket| effects.add(.{ .read_host = ticket }),
             else => effects.add(.{ .link = effect }),
         };
+    }
+
+    fn observeInstance(self: *State, instance: [16]u8, effects: *Effects) void {
+        if (self.read_instance) |known| if (!std.mem.eql(u8, &known, &instance)) {
+            _ = self.walked(.host_changed, effects);
+            self.archived.restart();
+        };
+        self.read_instance = instance;
     }
 
     fn interest(self: *const State) host_link.Interest {
@@ -3801,11 +3812,8 @@ fn stepEvent(gpa: Allocator, state: *State, event: Event) error{OutOfMemory}!Eff
             if (facts == null) state.started(.host_lost);
             state.host = facts;
             if (facts) |host| {
-                if (state.read_instance) |known| if (!std.mem.eql(u8, &known, &host.instance)) {
-                    _ = state.walked(.host_changed, &effects);
-                    state.archived.restart();
-                };
-                state.read_instance = host.instance;
+                state.observeInstance(host.instance, &effects);
+                state.linked(.{ .refreshed = host.instance }, &effects);
             }
         },
         .host_seen => |read| {
@@ -8589,12 +8597,12 @@ test "a replacement Host gets one full listing when its dial and the old page se
     const next: Token = .{ .instance = @splat(2), .generation = 1 };
     const stale = session("xxxxxx", .{ .idle = ago(1) }, .{ .read_version = next, .label = "Old cursor" });
     const fresh = session("bbbbbb", .{ .idle = ago(2) }, .{ .label = "Replacement" });
-    for ([_]bool{ true, false }) |take_old| for ([_]bool{ true, false }) |dial_first| for ([_]ListReply{
+    for ([_]bool{ true, false }) |periodic| for ([_]bool{ false, true }) |take_old| for ([_]bool{ true, false }) |dial_first| for ([_]ListReply{
         .failed,
         .{ .page = .{ .rows = &.{stale}, .answer = .{ .delta = .full, .since = testToken(1) } } },
         .{ .page = .{ .rows = &.{stale}, .answer = null } },
     }) |reply| {
-        errdefer std.debug.print("dial_first={} reply={any}\n", .{ dial_first, reply });
+        errdefer std.debug.print("periodic={} take_old={} dial_first={} reply={any}\n", .{ periodic, take_old, dial_first, reply });
         var state = try testState();
         defer testRelease(&state);
         const old = session("aaaaaa", .{ .idle = ago(3) }, .{ .label = "Original" });
@@ -8602,13 +8610,15 @@ test "a replacement Host gets one full listing when its dial and the old page se
         _ = try step(&state, .{ .conversation = "cccccc".* });
         try std.testing.expectEqual(ChatReads.owed, state.chatReads());
         const old_chat = if (take_old) state.takeChatRead().? else null;
-        const busy = probeOf(try step(&state, .{ .link = .lost })).?;
-        _ = try step(&state, .{ .host = null });
-        _ = try step(&state, .{ .host_seen = .{ .ticket = busy, .seen = .held, .instance = null, .start_available = false } });
-        const retry = dialOf(try step(&state, .{ .tick = testLinkDue(&state) })).?;
-        const probe = probeOf(try step(&state, .{ .link = .{ .dialed = .{ .ticket = retry, .outcome = .{ .refused = .instance_changed } } } })).?;
+        const asked = if (periodic) null else probe: {
+            const busy = probeOf(try step(&state, .{ .link = .lost })).?;
+            _ = try step(&state, .{ .host = null });
+            _ = try step(&state, .{ .host_seen = .{ .ticket = busy, .seen = .held, .instance = null, .start_available = false } });
+            const retry = dialOf(try step(&state, .{ .tick = testLinkDue(&state) })).?;
+            break :probe probeOf(try step(&state, .{ .link = .{ .dialed = .{ .ticket = retry, .outcome = .{ .refused = .instance_changed } } } })).?;
+        };
         _ = try step(&state, .{ .host = .{ .instance = next.instance, .started_at = test_now_s, .slots = 2, .slots_in_use = 0 } });
-        _ = try step(&state, .{ .host_seen = .{ .ticket = probe, .seen = .up, .instance = next.instance, .start_available = false } });
+        if (asked) |probe| _ = try step(&state, .{ .host_seen = .{ .ticket = probe, .seen = .up, .instance = next.instance, .start_available = false } });
         try std.testing.expect(state.chatReads() != .owed);
         try std.testing.expect(state.takeChatRead() == null);
         const dial = dialOf(try step(&state, .{ .tick = testLinkDue(&state) })).?;
