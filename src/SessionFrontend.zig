@@ -3630,7 +3630,7 @@ test "frontend consumed canonical reader and admission failures survive external
         self.submission = .{ .io = std.testing.io, .store = self.store, .directory = self.directory, .input = &self.input, .environment = .empty, .core = .{ .destination = .{ .existing = self.session } } };
         const failure: anyerror = blk: {
             if (admission) {
-                self.submission.core.intent = .{ .message = self.input.submitText("original B") };
+                try self.submission.prepareTestMessage(self.input.submitText("original B"), @splat('B'), .{});
                 try self.submission.task.start(std.testing.io, &self, Worker.fail);
                 if (self.joinAdmission().failure()) |err| break :blk err;
             } else {
