@@ -3812,7 +3812,8 @@ fn upgradePhase(self: *const Self) session_upgrade.Phase {
 fn readerState(self: *Self) reader_policy.Reader {
     if (self.reader.thread == null) return .idle;
     if (self.reader.completed()) return .done;
-    return if (self.reader.cancellation.stopped.load(.acquire)) .cancelling else .running;
+    self.reader.requests().check() catch return .cancelling;
+    return .running;
 }
 
 fn turnFacts(self: *Self) chat_core.Turn.Facts {
