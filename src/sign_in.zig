@@ -1,4 +1,5 @@
 const std = @import("std");
+const preparation = @import("sign_in_freeze.zig");
 pub const Provider = @import("provider_name.zig").Provider;
 pub const Readinesses = @import("provider_selection.zig").Readinesses;
 pub const Account = enum { subscription, api_key, anthropic, custom };
@@ -112,7 +113,7 @@ pub const Shown = struct {
     focused: ?struct { control: Control, action: Action },
 
     pub fn current(self: Shown, state: State) bool {
-        return self.attempt == state.attempt and self.page == std.meta.activeTag(state.page);
+        return state.matches(self.attempt, self.page);
     }
 
     pub fn focusedAction(self: Shown, state: State) ?Action {
@@ -235,6 +236,55 @@ pub const State = struct {
         switch_method: bool,
     };
 
+    pub const Resources = struct {
+        worker: bool = false,
+        publishing: bool = false,
+        form: bool = false,
+        frozen: ?preparation.Frozen = null,
+    };
+
+    pub const Capture = union(enum) { account: Provider, form, recheck, reuse };
+
+    pub const Choice = union(enum) {
+        stale,
+        publishing,
+        unavailable,
+        ready: struct {
+            next: State,
+            effect: Effect,
+            activation: Activation,
+            replace_form: bool,
+            freeze: ?Capture,
+        },
+    };
+
+    fn matches(self: State, attempt: u64, page: std.meta.Tag(Page)) bool {
+        return attempt == self.attempt and page == std.meta.activeTag(self.page);
+    }
+
+    pub fn choose(self: State, drawn: @FieldType(Input, "activate"), resources: Resources) Choice {
+        if (!self.matches(drawn.attempt, drawn.page)) return .stale;
+        var next = self;
+        var effect = next.step(.{ .activate = drawn });
+        const replace_form = drawn.action == .choose;
+        const activation: Activation = .of(effect, .{
+            .leaves = self.page,
+            .reaches = next.page,
+            .worker = resources.worker,
+            .publishing = resources.publishing,
+            .form = resources.form and !replace_form,
+        });
+        if (activation.refuse_cancel) return .publishing;
+        if (effect == .cancel and !resources.worker) effect = next.step(.cancelled);
+        const freeze: ?Capture = if (effect == .start) switch (preparation.freeze(effect.start, drawn.action, resources.frozen)) {
+            .nothing => return .unavailable,
+            .form => .form,
+            .account => |provider| .{ .account = provider },
+            .again => if (resources.frozen.? == .saved) .recheck else .reuse,
+        } else null;
+        return .{ .ready = .{ .next = next, .effect = effect, .activation = activation, .replace_form = replace_form, .freeze = freeze } };
+    }
+
     pub fn setup(self: State) Setup {
         return .{
             .set_default = self.entry == .onboarding,
@@ -317,6 +367,15 @@ pub const State = struct {
         return .{ .start = attempt };
     }
 
+    pub fn cancellationTarget(self: State) ?Destination {
+        return switch (self.page) {
+            .browser, .device => .method,
+            .saving => |attempt| if (attempt == .key or attempt == .recheck) .account else .method,
+            .stopping => |destination| destination,
+            else => null,
+        };
+    }
+
     pub fn step(self: *State, input: Input) Effect {
         switch (input) {
             .move => |forward| {
@@ -327,7 +386,7 @@ pub const State = struct {
                 return .none;
             },
             .cancelled => {
-                if (self.page == .stopping) switch (self.page.stopping) {
+                if (self.cancellationTarget()) |target| switch (target) {
                     .account => self.show(.account, .chatgpt),
                     .method => self.show(.method, self.controlsForMethod()[0]),
                     .close => {
@@ -355,7 +414,7 @@ pub const State = struct {
                 .model => .model,
             }),
             .activate => |drawn| {
-                if (drawn.attempt != self.attempt or drawn.page != std.meta.activeTag(self.page)) return .none;
+                if (!self.matches(drawn.attempt, drawn.page)) return .none;
                 switch (drawn.action) {
                     .choose => |account| if (self.page == .account) {
                         switch (account) {
@@ -406,7 +465,7 @@ pub const State = struct {
                         .pending => if (drawn.action == .close) return .close else self.show(.account, if (self.destination == .anthropic) .anthropic else .chatgpt),
                         .method, .api, .failed => if (self.entry == .again) return .close else self.show(.account, if (self.destination == .anthropic) .anthropic else .chatgpt),
                         .browser, .device, .saving => {
-                            const destination: Destination = if (drawn.action == .close) .close else if (self.page == .saving and (self.page.saving == .key or self.page.saving == .recheck)) .account else .method;
+                            const destination: Destination = if (drawn.action == .close) .close else self.cancellationTarget().?;
                             self.show(.{ .stopping = destination }, null);
                             return .cancel;
                         },
