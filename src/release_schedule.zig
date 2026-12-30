@@ -15,10 +15,13 @@ pub const Schedule = struct {
     settled: bool = false,
     latest: upgrade_status.Release.Latest = .unknown,
 
+    pub fn deadline(self: Schedule) ?u64 {
+        if (self.reading or self.settled) return null;
+        return self.due_ms orelse 0;
+    }
+
     pub fn startsRead(self: Schedule, now_ms: u64) bool {
-        if (self.reading or self.settled) return false;
-        const due = self.due_ms orelse return true;
-        return now_ms >= due;
+        return now_ms >= (self.deadline() orelse return false);
     }
 
     pub fn release(self: Schedule) upgrade_status.Release {

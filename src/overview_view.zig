@@ -429,6 +429,11 @@ pub const Scene = struct {
     }
 };
 
+pub const UpgradeRequest = struct {
+    switching: bool,
+    busy: session_upgrade.Busy,
+};
+
 pub const Event = union(enum) {
     input: InputDelivery,
     list_entered,
@@ -479,12 +484,13 @@ pub const Event = union(enum) {
     composer_admitted: Reference,
     signed_in: SignedIn,
 
-    start_upgrade,
+    start_upgrade: UpgradeRequest,
+    activate_search: struct { layer: @import("app_input.zig").State, presented: bool, switching: bool },
 
     observed: Observed,
     conversation: ?Reference,
 
-    clicked: struct { target: Click, upgrade_admitted: bool = true },
+    clicked: struct { target: Click, upgrade: ?UpgradeRequest = null },
 
     unconfirmed: Unconfirmed,
 };
@@ -705,6 +711,8 @@ pub fn requestModels(state: *State, request: ModelRequest) ?model_list.Read {
 
 pub const ModelWork = union(enum) { list: model_list.Read, resolve: model_picker.Lookup, refresh: Refresh.Work };
 
+pub const PendingMode = enum { all, lent };
+
 pub fn Pending(comptime Local: type) type {
     return struct {
         pub const Job = union(enum) {
@@ -792,7 +800,7 @@ pub fn Pending(comptime Local: type) type {
             return if (Queue.rule(kind).class == .read) .cancel_read else .finish;
         }
 
-        pub const Mode = enum { all, lent };
+        pub const Mode = PendingMode;
         pub const Observation = union(enum) {
             poll: struct { at_ns: i128, busy: bool },
             discarded,
@@ -976,7 +984,7 @@ const Models = struct {
             .answered => |answer| {
                 const asking = self.asking;
                 self.asking = null;
-                if (asking) |read| if (!self.refresh.acceptsRead(read.ticket)) return;
+                if (asking) |read| if (!std.meta.eql(read.ticket, self.refresh.readTicket())) return;
                 switch (answer.read) {
                     .menu => |menu| if (!answer.left) {
                         installs = menu;
@@ -1424,7 +1432,7 @@ pub const Effect = union(enum) {
     compose: ?Default,
     compose_kept,
     drop_prospect,
-    open: Reference,
+    open: Opening.Destination,
     focus_chat,
     new_session,
     open_settings,
@@ -1540,6 +1548,7 @@ pub fn admitIntent(intent: std.meta.Tag(ConversationInput), holds: IntentHolds) 
 }
 
 pub const Effects = struct {
+    follow_search: bool = false,
     intent_admission: IntentAdmission = .refused,
     archive_answered: ?ArchiveResult = null,
     remember_chat: ?configure_outcome.Confirmed = null,
@@ -2461,7 +2470,7 @@ pub const State = struct {
     login_at: ?u64 = null,
 
     archive: ArchiveFilter = .active,
-    search: ?*const @import("overview_search.zig").Search = null,
+    search: ?*@import("overview_search.zig").Search = null,
 
     rows: Vec(Row) = .{},
     archived: ArchivedWindow = .{},
@@ -2614,6 +2623,13 @@ pub const State = struct {
         if (wheel == .chats and wheel.chats.rows == .active and self.walk.phase != .idle) return null;
         self.pending_wheel = null;
         return wheel;
+    }
+
+    pub fn searchAction(self: *State, allocator: Allocator, change: @import("overview_search.zig").Event) @import("overview_search.zig").Effect {
+        const search = self.search orelse return .{};
+        const effect = search.stepWithAllocator(allocator, change);
+        if (change == .close or effect.follow) self.cancelPendingPosition();
+        return effect;
     }
 
     fn searchPresentation(self: *const State) ?@import("overview_search.zig").Presentation {
@@ -2840,7 +2856,7 @@ pub const State = struct {
         self.read_instance = instance;
     }
 
-    fn interest(self: *const State) host_link.Interest {
+    pub fn interest(self: *const State) host_link.Interest {
         var wanted: host_link.Interest = .{ .list = !self.left };
         if (!self.left) if (self.conversing) |chat| wanted.addChat(chat);
         return wanted;
@@ -2903,6 +2919,7 @@ pub const State = struct {
 
     pub fn wakeAt(self: *const State) ?u64 {
         var at = self.ownWakeAt();
+        if (self.archived.retry) |retry| at = @min(at orelse retry.at_ms, retry.at_ms);
         if (host_link.deadline(&self.link)) |due| at = @min(at orelse due, due);
         if (!self.left) at = @min(at orelse self.facts_due_ms, self.facts_due_ms);
         return at;
@@ -3580,6 +3597,10 @@ pub fn step(state: *State, event: Event) error{OutOfMemory}!Effects {
 }
 
 pub fn stepWithAllocator(gpa: Allocator, state: *State, event: Event) error{OutOfMemory}!Effects {
+    if (event == .clicked and event.clicked.target == .search_result) {
+        const result = state.searchAction(gpa, .{ .choose = event.clicked.target.search_result });
+        return .{ .follow_search = result.follow };
+    }
     const selected_before = state.cursor.selected;
     const upgrading_before = state.upgrading();
     const archived_before = state.archived.empty();
@@ -3592,12 +3613,27 @@ pub fn stepWithAllocator(gpa: Allocator, state: *State, event: Event) error{OutO
 }
 
 fn stepEvent(gpa: Allocator, state: *State, event: Event) error{OutOfMemory}!Effects {
+    const destination: ?Opening.Destination = switch (event) {
+        .open, .follow => |reference| .{ .reference = reference },
+        .activate_search => |surface| blk: {
+            if (state.hasLeft()) return .{};
+            const target = state.searchAction(gpa, .{ .take_target = .{
+                .main = surface.layer.onMain(),
+                .pasting = surface.layer.inPaste(),
+                .upgrading = state.upgrading(),
+                .presented = surface.presented,
+                .switching = surface.switching,
+            } }).target orelse return .{};
+            break :blk .{ .reference = target.chat(), .landing = target };
+        },
+        else => null,
+    };
     switch (event) {
         .mutation, .tick, .list, .host, .host_seen, .link, .memory, .observed, .first_line, .archived, .layout, .launch_size, .launch_poll, .presentation_start, .presentation_presented, .presentation_tick, .list_entered, .current_chat, .list_presence => {},
         else => state.presentation_revision +%= 1,
     }
     switch (event) {
-        .input, .clicked, .open, .follow, .leave => state.started(.attended),
+        .input, .clicked, .open, .follow, .activate_search, .leave => state.started(.attended),
         else => {},
     }
 
@@ -3661,7 +3697,8 @@ fn stepEvent(gpa: Allocator, state: *State, event: Event) error{OutOfMemory}!Eff
                     if (state.find(reference)) |row| state.carry.source = row.archive_state;
                 },
                 .fold => |request| state.carry.pressed = .{ .fold = request },
-                .search, .search_result => {},
+                .search => {},
+                .search_result => unreachable,
                 .pin => |request| pinIntent(state, request, &effects),
                 .new_session => {
                     selectCursor(state, .new_session);
@@ -3669,7 +3706,9 @@ fn stepEvent(gpa: Allocator, state: *State, event: Event) error{OutOfMemory}!Eff
                 },
                 .sessions => try selectView(state, .active, &effects),
                 .archived => try selectView(state, .archived, &effects),
-                .update => |target| if (input.upgrade_admitted and std.meta.eql(target, upgrade_status.Target{ .available = state.availableUpgrade(), .run = state.upgrade.run }) and !state.upgrading()) startUpgrade(state),
+                .update => |target| if (std.meta.eql(target, upgrade_status.Target{ .available = state.availableUpgrade(), .run = state.upgrade.run })) {
+                    if (input.upgrade) |request| startUpgrade(state, request, &effects);
+                },
                 .settings => effects.add(.open_settings),
                 .next_question => try nextQuestion(state, &effects),
             }
@@ -3810,7 +3849,7 @@ fn stepEvent(gpa: Allocator, state: *State, event: Event) error{OutOfMemory}!Eff
                     .wait => state.started(.{ .polled = .wait }),
                     .reopen => |reference| {
                         selectCursor(state, .{ .row = reference });
-                        effects.add(.{ .open = reference });
+                        effects.add(.{ .open = .{ .reference = reference } });
                         state.started(.{ .polled = .reopen });
                     },
                     .compose => {
@@ -3840,9 +3879,10 @@ fn stepEvent(gpa: Allocator, state: *State, event: Event) error{OutOfMemory}!Eff
             try arrange(state);
             selectCursor(state, .{ .conversation = selected_at });
         },
-        .open, .follow => |ref| {
-            if (event == .open) selectCursor(state, .{ .row = ref });
-            effects.add(.{ .open = ref });
+        .open, .follow, .activate_search => {
+            const selected = destination.?;
+            if (event != .follow) selectCursor(state, .{ .row = selected.reference });
+            effects.add(.{ .open = selected });
         },
         .host => |facts| {
             if (!std.meta.eql(state.host, facts)) state.presentation_revision +%= 1;
@@ -3891,7 +3931,7 @@ fn stepEvent(gpa: Allocator, state: *State, event: Event) error{OutOfMemory}!Eff
             if (signed.default_failed) state.say(.failure, "Sign-in saved; couldn't save default", .{});
         },
         .release => |release| state.upgrade.release = release,
-        .start_upgrade => startUpgrade(state),
+        .start_upgrade => |request| startUpgrade(state, request, &effects),
     }
     if (state.multi.busy() and !state.multi.current().pending) drainBulk(state, &effects);
     try archivedReads(state, &effects);
@@ -3900,8 +3940,8 @@ fn stepEvent(gpa: Allocator, state: *State, event: Event) error{OutOfMemory}!Eff
     } else if (state.viewport == null) rosterPages(state, &effects, null);
     for (effects.slice()) |effect| switch (effect) {
         .focus_chat, .compose, .compose_kept, .new_session, .open_search => state.multi.clear(),
-        .open => |reference| {
-            if (state.entryOf(reference)) |entry| state.want(entry, attention.Status.opened(entry.status), false);
+        .open => |selected| {
+            if (state.entryOf(selected.reference)) |entry| state.want(entry, attention.Status.opened(entry.status), false);
             state.askModels(&effects, .list);
         },
         .open_settings => state.askModels(&effects, .list),
@@ -5239,7 +5279,7 @@ fn clickOpen(state: *State, reference: Reference, opening: @FieldType(Pointer, "
         selectCursor(state, .{ .row = reference });
         return enterSelected(state, effects);
     }
-    if (admitHostRequest(state)) effects.add(.{ .open = reference });
+    if (admitHostRequest(state)) effects.add(.{ .open = .{ .reference = reference } });
 }
 
 fn select(state: *State, action: Action) void {
@@ -5254,7 +5294,9 @@ fn admitHostRequest(state: *State) bool {
     return false;
 }
 
-fn startUpgrade(state: *State) void {
+fn startUpgrade(state: *State, request: UpgradeRequest, effects: *Effects) void {
+    if (state.left or request.switching or !request.busy.admits()) return;
+    effects.intent_admission = .admitted;
     if (state.upgrade.start()) state.notice = null;
 }
 
@@ -5383,7 +5425,7 @@ fn activateList(state: *State, intent: ListIntent, effects: *Effects) error{OutO
         .none => {},
         .settings, .sessions, .archived => unreachable,
         .session => if (state.selectedRow()) |row| {
-            effects.add(.{ .open = row.reference });
+            effects.add(.{ .open = .{ .reference = row.reference } });
         },
         .new_session => startNewSession(state, effects),
     }
@@ -6887,7 +6929,7 @@ fn expectEffects(expected: []const Effect, actual: Effects) !void {
                 }
             },
             .read_archived => |read| try std.testing.expect(std.meta.eql(read, got.read_archived)),
-            .open => |ref| try std.testing.expectEqualStrings(&ref, &got.open),
+            .open => |selected| try std.testing.expect(std.meta.eql(selected, got.open)),
             .stop, .stop_action, .pin, .archive => try std.testing.expect(std.meta.eql(want, got)),
             .read_host => |ticket| try std.testing.expectEqual(ticket == null, got.read_host == null),
             .choose_startup_model => |provider| try std.testing.expect(provider.eql(got.choose_startup_model)),
@@ -7662,7 +7704,7 @@ fn creatorFoldCase() !void {
     _ = try step(&state, .{ .input = .{ .key = .{ .action = .collapse_tree } } });
     try expectOrder(&state, &.{"A"});
     const right_effects = try press(&state, .open_session);
-    try expectEffects(&.{ .{ .open = "a1b2c3".* }, .{ .list_models = .list } }, right_effects);
+    try expectEffects(&.{ .{ .open = .{ .reference = "a1b2c3".* } }, .{ .list_models = .list } }, right_effects);
     try expectOrder(&state, &.{"A"});
     try expectEffects(&.{}, try press(&state, .expand_tree));
     try expectOrder(&state, &.{ "A", "Child" });
@@ -7738,7 +7780,7 @@ test "collapsing a parent with the mouse selects it when the highlighted child b
         try expectEffects(&.{}, try step(&state, .{ .pointer = .{ .phase = .released, .over = fold } }));
         const selected = if (std.meta.eql(reference, child.reference)) parent.reference else other.reference;
         try expectSelected(&state, &selected);
-        try expectEffects(&.{ .{ .open = selected }, .{ .list_models = .list } }, try submit(&state));
+        try expectEffects(&.{ .{ .open = .{ .reference = selected } }, .{ .list_models = .list } }, try submit(&state));
         try expectEffects(&.{}, try press(&state, .expand_tree));
         try std.testing.expectEqual(@as(usize, if (std.meta.eql(selected, parent.reference)) 3 else 2), Lines.count(&state));
     }
@@ -7756,7 +7798,7 @@ test "a parent or leaf opens on matching mouse release and only actionable keys 
             try expectEffects(&.{}, try step(&state, .{ .input = input }));
             const released = try step(&state, .{ .pointer = .{ .phase = .released, .over = target } });
             if (input.key == .ignored or input.pasted) {
-                try expectEffects(&.{ .{ .open = reference }, .{ .list_models = .list } }, released);
+                try expectEffects(&.{ .{ .open = .{ .reference = reference } }, .{ .list_models = .list } }, released);
             } else try expectEffects(&.{}, released);
             try expectOrder(&state, &.{ "Parent", "Child" });
         }
@@ -7802,7 +7844,7 @@ test "a parent title release after list refresh opens only the title pressed" {
         try std.testing.expectEqual(expected, over);
         const released = try step(&state, .{ .pointer = .{ .phase = .released, .over = over } });
         if (change == .same_title) {
-            try expectEffects(&.{ .{ .open = initial_parent.reference }, .{ .list_models = .list } }, released);
+            try expectEffects(&.{ .{ .open = .{ .reference = initial_parent.reference } }, .{ .list_models = .list } }, released);
         } else try expectEffects(&.{}, released);
         try expectOrder(&state, switch (change) {
             .same_title => &.{ "Parent renamed", "Child", "Other" },
@@ -8971,7 +9013,7 @@ test "session resume opens its Session through the overview, which then keeps it
     for ([_]bool{ false, true }) |attached_first| {
         var state = try testState();
         defer testRelease(&state);
-        try expectEffects(&.{ .{ .open = "c3d4e5".* }, .{ .list_models = .list } }, try step(&state, .{ .open = "c3d4e5".* }));
+        try expectEffects(&.{ .{ .open = .{ .reference = "c3d4e5".* } }, .{ .list_models = .list } }, try step(&state, .{ .open = "c3d4e5".* }));
         if (attached_first) _ = try step(&state, .{ .conversation = "c3d4e5".* });
         _ = try respond(&state, .full, testToken(1), &mixed);
         try expectSelected(&state, "c3d4e5");
@@ -9098,7 +9140,7 @@ test "the selection stays on its Session when it moves from active to finished" 
     _ = try refresh(&state, .changed, testToken(2), &.{session("e5f6g7", .{ .finished = ago(0) }, .{ .label = "List unused build steps" })});
     try expectSelected(&state, "e5f6g7");
     try std.testing.expectEqual(session_class.Standing.done, classOf(&state, state.find("e5f6g7".*).?).standing);
-    try expectEffects(&.{ .{ .open = "e5f6g7".* }, .{ .list_models = .list } }, try submit(&state));
+    try expectEffects(&.{ .{ .open = .{ .reference = "e5f6g7".* } }, .{ .list_models = .list } }, try submit(&state));
     const text = try screenText(&state, 80, 24, .{});
     defer std.testing.allocator.free(text);
     try std.testing.expect(std.mem.indexOf(u8, text, "   List unused build steps") != null);
@@ -9364,7 +9406,7 @@ test "Overview cursor decides every selection change" {
 test "one click on a row opens it, under Enter's rules" {
     var state = try opened(&mixed);
     defer testRelease(&state);
-    try expectEffects(&.{ .{ .open = "b2c3d4".* }, .{ .list_models = .list } }, try clickRow(&state, "b2c3d4".*));
+    try expectEffects(&.{ .{ .open = .{ .reference = "b2c3d4".* } }, .{ .list_models = .list } }, try clickRow(&state, "b2c3d4".*));
     try expectSelected(&state, "b2c3d4");
     state.upgrade.run = .checking;
     try expectEffects(&.{}, try clickRow(&state, "g7h8j9".*));
@@ -10212,7 +10254,7 @@ test "the status bar says the Upgrade at work, else the newest notice, else an U
     const key: [36]u8 = "01234567-89ab-4cde-8012-0123456789ab".*;
     _ = try step(&state, .{ .unconfirmed = .{ .reference = "k7m2qx".*, .recovery = .{ .saved = .{ .original = .{ .kind = .message, .key = key }, .rejected = false } } } });
     try expectStatus(&state, "! Not confirmed · rui request recover " ++ key, .attention);
-    _ = try step(&state, .start_upgrade);
+    _ = try step(&state, .{ .start_upgrade = .{ .switching = false, .busy = .{} } });
     try expectStatus(&state, "Checking for updates…", .normal);
     _ = try step(&state, .{ .upgrade = .{ .installing = .{ .found = .{ .host = .none } } } });
     try expectStatus(&state, "Preparing Upgrade · no Hosts running · esc cancels", .normal);
@@ -10224,7 +10266,7 @@ test "the status bar says the Upgrade at work, else the newest notice, else an U
     try expectStatus(&state, "! Not confirmed · rui request recover " ++ key, .attention);
     _ = try press(&state, .next);
     try expectStatus(&state, "! Not confirmed · rui request recover " ++ key, .attention);
-    _ = try step(&state, .start_upgrade);
+    _ = try step(&state, .{ .start_upgrade = .{ .switching = false, .busy = .{} } });
     _ = try step(&state, .{ .upgrade = .{ .installing = .{ .found = .{ .host = .none } } } });
     _ = try step(&state, .{ .upgrade = .{ .ended = .{ .how = .{ .incompatible = .{ .schema = 61, .patch = 0 } }, .outcome = .incompatible } } });
     _ = try press(&state, .next);
@@ -10244,7 +10286,7 @@ test "SUI-172 the status rows write the sign from the line's tone: an unconfirme
     try std.testing.expect(!std.mem.startsWith(u8, unconfirmed.say.words, "!"));
     var drawn: [max_status_bytes]u8 = undefined;
     try std.testing.expect(std.mem.startsWith(u8, unconfirmed.drawn(&drawn), state_marks.attention_sign));
-    _ = try step(&state, .start_upgrade);
+    _ = try step(&state, .{ .start_upgrade = .{ .switching = false, .busy = .{} } });
     _ = try step(&state, .{ .upgrade = .{ .installing = .{ .found = .{ .host = .none } } } });
     _ = try step(&state, .{ .upgrade = .{ .ended = .{ .how = .{ .incompatible = .{ .schema = 61, .patch = 0 } }, .outcome = .incompatible } } });
     const holds = statusLine(&state, .{}, &buffer).?;
@@ -10261,7 +10303,7 @@ test "the status rows above the Footer say the status bar's line" {
     _ = try step(&state, .{ .unconfirmed = .{ .reference = "k7m2qx".*, .recovery = .{ .saved = .{ .original = .{ .kind = .message, .key = key }, .rejected = false } } } });
     const unconfirmed = try segmentText(arena.allocator(), (try noticeSegments(arena.allocator(), &state, 120, .{})).?);
     try std.testing.expect(std.mem.startsWith(u8, unconfirmed, " ! Not confirmed · rui request recover " ++ key));
-    _ = try step(&state, .start_upgrade);
+    _ = try step(&state, .{ .start_upgrade = .{ .switching = false, .busy = .{} } });
     _ = try step(&state, .{ .upgrade = .{ .installing = .{ .found = .{ .host = .none } } } });
     const upgrading = try segmentText(arena.allocator(), (try noticeSegments(arena.allocator(), &state, 120, .{ .unicode = false })).?);
     try std.testing.expect(std.mem.startsWith(u8, upgrading, " Preparing Upgrade - no Hosts running - esc cancels"));
@@ -10568,7 +10610,7 @@ test "a list refresh between a row's press and release cannot move the row out f
             .unchanged => _ = try refresh(&state, .not_modified, testToken(2), &.{}),
         }
         try expectOrder(&state, if (landing == .inserts_above) &.{ "A", "B", "C" } else &.{ "A", "B" });
-        try expectEffects(&.{ .{ .open = b.reference }, .{ .list_models = .list } }, try step(&state, .{ .pointer = .{ .over = .{ .open = b.reference }, .phase = .released } }));
+        try expectEffects(&.{ .{ .open = .{ .reference = b.reference } }, .{ .list_models = .list } }, try step(&state, .{ .pointer = .{ .over = .{ .open = b.reference }, .phase = .released } }));
     }
 }
 
@@ -10588,7 +10630,7 @@ test "only a complete click opens a pressed row when a carry ends without a drop
             .key => _ = try step(&state, .{ .input = .{ .key = .{ .action = .select_next } } }),
             .click => _ = try step(&state, .{ .clicked = .{ .target = .new_session } }),
             .released_elsewhere => try expectEffects(&.{}, try step(&state, .{ .pointer = .{ .over = .{ .open = b.reference }, .phase = .released } })),
-            .released_in_row => try expectEffects(&.{ .{ .open = a.reference }, .{ .list_models = .list } }, try step(&state, .{ .pointer = .{ .over = .{ .open = a.reference }, .phase = .released } })),
+            .released_in_row => try expectEffects(&.{ .{ .open = .{ .reference = a.reference } }, .{ .list_models = .list } }, try step(&state, .{ .pointer = .{ .over = .{ .open = a.reference }, .phase = .released } })),
             .no_press => {},
         }
         try std.testing.expect(!state.carry.dragging());
@@ -12083,7 +12125,7 @@ test "an Upgrade's end lists again at once, whatever it leaves Host intents" {
     try testInit(&state, .{ .home = "/h" });
     defer testRelease(&state);
     for ([_]session_upgrade.Outcome{ .unchanged, .incompatible, .unchanged, .compatible }, [_]session_upgrade.After{ .reobserving, .blocked, .blocked, .reobserving }) |outcome, after| {
-        _ = try step(&state, .start_upgrade);
+        _ = try step(&state, .{ .start_upgrade = .{ .switching = false, .busy = .{} } });
         try std.testing.expect(state.link.link == .held);
         _ = try step(&state, .{ .upgrade = .{ .ended = .{ .how = .cancelled, .outcome = outcome } } });
         try std.testing.expect(state.upgrade.after == after and state.link.link != .held);
@@ -12332,7 +12374,7 @@ test "shared model reads are admitted by core openings and deduplicated across f
         defer testRelease(&state);
         const show: Effect = switch (opening) {
             .settings_click, .settings_enter => .open_settings,
-            else => .{ .open = "models".* },
+            else => .{ .open = .{ .reference = "models".* } },
         };
         try expectEffects(&.{ show, .{ .list_models = .list } }, try openModelConsumer(&state, opening));
         try std.testing.expect(!models(&state, &.{}).ready);
@@ -12356,7 +12398,7 @@ test "shared model reads are admitted by core openings and deduplicated across f
         try expectEffects(&.{show}, try openModelConsumer(&state, opening));
         const revision = models(&state, &.{}).revision;
         try expectEffects(&.{}, try step(&state, .leave));
-        try expectEffects(&.{.{ .open = "models".* }}, try step(&state, .{ .open = "models".* }));
+        try expectEffects(&.{.{ .open = .{ .reference = "models".* } }}, try step(&state, .{ .open = "models".* }));
         try std.testing.expect(models(&state, &.{}).revision > revision);
     }
 }
@@ -12374,7 +12416,7 @@ test "shared model reads respect every Upgrade hold for opening and loading retr
             .loading, .complete => _ = try step(&state, .{ .models = .{ .menu = MenuFacts{ .loading = answer == .loading, .entries = answer != .loading } } }),
         }
         if (hold != .active) {
-            try expectEffects(&.{}, try step(&state, .start_upgrade));
+            try expectEffects(&.{}, try step(&state, .{ .start_upgrade = .{ .switching = false, .busy = .{} } }));
             if (hold != .checking) try std.testing.expect(!hasEffect(try step(&state, .{ .upgrade = .{ .ended = .{ .how = .cancelled, .outcome = if (hold == .blocked) .incompatible else .unchanged } } }), .list_models));
         }
         const wanted = hold == .active;
@@ -12609,7 +12651,7 @@ test "archive admission reports only a new ledger request across every surface c
                 try std.testing.expect(state.request(.stop, "other0".*) != null);
             };
             if (hold != .active) {
-                _ = try step(&state, .start_upgrade);
+                _ = try step(&state, .{ .start_upgrade = .{ .switching = false, .busy = .{} } });
                 if (hold != .checking) _ = try step(&state, .{ .upgrade = .{ .ended = .{ .how = .cancelled, .outcome = if (hold == .blocked) .incompatible else .unchanged } } });
             }
             const before = state.request_count;
@@ -12657,7 +12699,7 @@ test "Upgrade runs inline: Esc cancels it before the draft, checking or preparin
     var state = try opened(&.{});
     defer testRelease(&state);
     var buffer: [upgrade_status.max_line_bytes]u8 = undefined;
-    try expectEffects(&.{}, try step(&state, .start_upgrade));
+    try expectEffects(&.{}, try step(&state, .{ .start_upgrade = .{ .switching = false, .busy = .{} } }));
     try std.testing.expectEqualStrings("Checking for updates…", upgrade_status.line(state.upgrade.run.?, &buffer, .unicode).text);
 
     try expectEffects(&.{.cancel_upgrade}, try press(&state, .clear));
@@ -12665,7 +12707,7 @@ test "Upgrade runs inline: Esc cancels it before the draft, checking or preparin
     _ = try step(&state, .{ .upgrade = .{ .ended = .{ .how = .cancelled, .outcome = .unchanged } } });
     try std.testing.expect(state.notice == null);
     try std.testing.expectEqualStrings("Upgrade cancelled; nothing changed", upgrade_status.line(state.upgrade.run.?, &buffer, .unicode).text);
-    try expectEffects(&.{}, try step(&state, .start_upgrade));
+    try expectEffects(&.{}, try step(&state, .{ .start_upgrade = .{ .switching = false, .busy = .{} } }));
     _ = try step(&state, .{ .upgrade = .{ .installing = .{ .found = .{ .host = .none } } } });
 
     try expectEffects(&.{.cancel_upgrade}, try press(&state, .clear));
@@ -12680,23 +12722,23 @@ test "Upgrade runs inline: Esc cancels it before the draft, checking or preparin
 
     try expectEffects(&.{}, try press(&state, .clear));
 
-    _ = try step(&state, .start_upgrade);
+    _ = try step(&state, .{ .start_upgrade = .{ .switching = false, .busy = .{} } });
     _ = try step(&state, .{ .upgrade = .{ .installing = .{ .found = .{ .host = .{ .running = 1 } }, .step = .publishing } } });
     try expectEffects(&.{}, try press(&state, .clear));
     _ = try step(&state, .{ .upgrade = .{ .ended = .{ .how = .{ .incompatible = .{ .schema = 61, .patch = 0 } }, .outcome = .incompatible } } });
     try std.testing.expectEqual(session_upgrade.After.blocked, state.upgrade.after);
     try std.testing.expectEqual(upgrade_status.Lasts.persistent, upgrade_status.line(state.upgrade.run.?, &buffer, .unicode).lasts);
 
-    _ = try step(&state, .start_upgrade);
+    _ = try step(&state, .{ .start_upgrade = .{ .switching = false, .busy = .{} } });
     _ = try step(&state, .{ .upgrade = .{ .ended = .{ .how = .{ .up_to_date = .{ .schema = 61, .patch = 0 } }, .outcome = .unchanged } } });
     try std.testing.expectEqual(session_upgrade.After.blocked, state.upgrade.after);
-    _ = try step(&state, .start_upgrade);
+    _ = try step(&state, .{ .start_upgrade = .{ .switching = false, .busy = .{} } });
     _ = try step(&state, .{ .upgrade = .{ .ended = .{ .how = .{ .up_to_date = .{ .schema = 61, .patch = 0 } }, .outcome = .compatible } } });
     try std.testing.expect(state.upgrade.after == .reobserving);
 
-    _ = try step(&state, .start_upgrade);
+    _ = try step(&state, .{ .start_upgrade = .{ .switching = false, .busy = .{} } });
     _ = try step(&state, .{ .upgrade = .{ .ended = .{ .how = .{ .incompatible = .{ .schema = 61, .patch = 0 } }, .outcome = .incompatible } } });
-    _ = try step(&state, .start_upgrade);
+    _ = try step(&state, .{ .start_upgrade = .{ .switching = false, .busy = .{} } });
     _ = try step(&state, .{ .upgrade = .{ .installing = .{ .found = .{ .host = .{ .running = 0 } } } } });
     _ = try step(&state, .{ .upgrade = .{ .ended = .{ .how = .{ .upgraded = .{ .version = .{ .schema = 61, .patch = 1 }, .restarted = true } }, .outcome = .compatible } } });
     try std.testing.expect(state.upgrade.after == .reobserving);
@@ -12727,7 +12769,7 @@ test "every place an Upgrade run can stand decides the hold, Esc and another Upg
         try expectEffects(if (case.escape) &.{.cancel_upgrade} else &.{}, try press(&state, .clear));
         try std.testing.expectEqual(case.run, state.upgrade.run);
 
-        try expectEffects(&.{}, try step(&state, .start_upgrade));
+        try expectEffects(&.{}, try step(&state, .{ .start_upgrade = .{ .switching = false, .busy = .{} } }));
         if (case.going) try std.testing.expectEqual(case.run, state.upgrade.run) else try std.testing.expect(state.upgrade.run.? == .checking);
         try std.testing.expect(state.holdsHost());
     }
@@ -12737,16 +12779,16 @@ test "another Upgrade while one runs changes nothing: its progress and Esc stay"
     var state = try opened(&.{});
     defer testRelease(&state);
     var buffer: [upgrade_status.max_line_bytes]u8 = undefined;
-    _ = try step(&state, .start_upgrade);
+    _ = try step(&state, .{ .start_upgrade = .{ .switching = false, .busy = .{} } });
     _ = try step(&state, .{ .upgrade = .{ .installing = .{ .found = .{ .host = .none } } } });
     const preparing = try std.testing.allocator.dupe(u8, upgrade_status.line(state.upgrade.run.?, &buffer, .unicode).text);
     defer std.testing.allocator.free(preparing);
-    try expectEffects(&.{}, try step(&state, .start_upgrade));
+    try expectEffects(&.{}, try step(&state, .{ .start_upgrade = .{ .switching = false, .busy = .{} } }));
     try std.testing.expectEqualStrings(preparing, upgrade_status.line(state.upgrade.run.?, &buffer, .unicode).text);
     _ = try step(&state, .{ .upgrade = .{ .installing = .{ .found = .{ .host = .none }, .step = .publishing } } });
     const publishing = try std.testing.allocator.dupe(u8, upgrade_status.line(state.upgrade.run.?, &buffer, .unicode).text);
     defer std.testing.allocator.free(publishing);
-    try expectEffects(&.{}, try step(&state, .start_upgrade));
+    try expectEffects(&.{}, try step(&state, .{ .start_upgrade = .{ .switching = false, .busy = .{} } }));
     try std.testing.expectEqualStrings(publishing, upgrade_status.line(state.upgrade.run.?, &buffer, .unicode).text);
 
     try expectEffects(&.{}, try press(&state, .clear));
@@ -12755,10 +12797,10 @@ test "another Upgrade while one runs changes nothing: its progress and Esc stay"
 test "Upgrade is never refused as a Host request: the status bar shows its run at first, while it runs and after a hold" {
     var state = try opened(&mixed);
     defer testRelease(&state);
-    try expectEffects(&.{}, try step(&state, .start_upgrade));
+    try expectEffects(&.{}, try step(&state, .{ .start_upgrade = .{ .switching = false, .busy = .{} } }));
     try expectStatus(&state, "Checking for updates…", .normal);
 
-    try expectEffects(&.{}, try step(&state, .start_upgrade));
+    try expectEffects(&.{}, try step(&state, .{ .start_upgrade = .{ .switching = false, .busy = .{} } }));
     try expectStatus(&state, "Checking for updates…", .normal);
     _ = try step(&state, .{ .upgrade = .{ .installing = .{ .found = .{ .host = .none } } } });
     _ = try step(&state, .{ .upgrade = .{ .ended = .{ .how = .{ .incompatible = .{ .schema = 61, .patch = 0 } }, .outcome = .incompatible } } });
@@ -12766,7 +12808,7 @@ test "Upgrade is never refused as a Host request: the status bar shows its run a
 
     try expectEffects(&.{}, try submit(&state));
     try say_text.expect(state_marks.attention_sign ++ upgrade_recovery, footerNotice(&state).?);
-    try expectEffects(&.{}, try step(&state, .start_upgrade));
+    try expectEffects(&.{}, try step(&state, .{ .start_upgrade = .{ .switching = false, .busy = .{} } }));
     try expectStatus(&state, "Checking for updates…", .normal);
 }
 
@@ -12791,7 +12833,7 @@ test "every line fits the screen as the terminal measures it" {
 test "Enter opens the selected Session and Settings rather than creating" {
     var state = try opened(&.{session("aaaaaa", .{ .idle = ago(1) }, .{})});
     defer testRelease(&state);
-    try expectEffects(&.{ .{ .open = "aaaaaa".* }, .{ .list_models = .list } }, try submit(&state));
+    try expectEffects(&.{ .{ .open = .{ .reference = "aaaaaa".* } }, .{ .list_models = .list } }, try submit(&state));
     state.cursor.selected = .settings;
     try expectEffects(&.{.open_settings}, try submit(&state));
     try std.testing.expectEqual(@as(usize, 0), state.request_count);
@@ -13096,7 +13138,7 @@ test "Overview list activation resumes same or opens other chat at wide and narr
         for (effects.slice()) |effect| switch (effect) {
             .open => |reference| {
                 opens += 1;
-                try std.testing.expectEqualStrings("g7h8j9", &reference);
+                try std.testing.expectEqualStrings("g7h8j9", &reference.reference);
             },
             .focus_chat => resumes += 1,
             .compose => return error.UnexpectedCreate,
@@ -13158,7 +13200,7 @@ test "a list move only moves the highlight; Enter, Right, a click and Alt+arrows
             .click => try clickRow(&state, "bbbbbb".*),
             .next_session => try press(&state, .next_session),
         };
-        try expectEffects(&.{ .{ .open = "bbbbbb".* }, .{ .list_models = .list } }, effects);
+        try expectEffects(&.{ .{ .open = .{ .reference = "bbbbbb".* } }, .{ .list_models = .list } }, effects);
     }
     for ([_]Input{ .enter, .{ .action = .open_session } }) |key| for ([_]Selection{ .new_session, .settings, .{ .session = "aaaaaa".* } }) |selection| {
         var state = try opened(&rows);
@@ -13275,7 +13317,7 @@ test "Option session navigation opens adjacent projected chats anchored to conve
                 },
                 .open => |actual| {
                     try std.testing.expect(target != at);
-                    try std.testing.expectEqual(reference, actual);
+                    try std.testing.expectEqual(reference, actual.reference);
                     navigations += 1;
                 },
                 .compose, .new_session, .open_settings => return error.UnexpectedNavigation,
@@ -13318,7 +13360,7 @@ test "Option session navigation skips paired New Session Archived and Settings c
         var opens: usize = 0;
         for (effects.slice()) |effect| switch (effect) {
             .open => |reference| {
-                try std.testing.expectEqual(expected, reference);
+                try std.testing.expectEqual(expected, reference.reference);
                 opens += 1;
             },
             .compose, .new_session, .open_settings => return error.UnexpectedNavigation,
@@ -13789,7 +13831,7 @@ test "sidebar update admission binds drawn availability run and frontend readine
         _ = try step(&state, .{ .release = .{ .latest = if (current) |version| .{ .newer = version } else .unknown } });
         state.upgrade.run = current_run;
         const expected = admitted and std.meta.eql(drawn, current) and std.meta.eql(drawn_run, current_run) and (current_run == null or !current_run.?.going());
-        _ = try step(&state, .{ .clicked = .{ .target = .{ .update = .{ .available = drawn, .run = drawn_run } }, .upgrade_admitted = admitted } });
+        _ = try step(&state, .{ .clicked = .{ .target = .{ .update = .{ .available = drawn, .run = drawn_run } }, .upgrade = .{ .switching = !admitted, .busy = .{} } } });
         if (expected) try std.testing.expect(state.upgrade.run.? == .checking) else try std.testing.expect(std.meta.eql(current_run, state.upgrade.run));
     };
 }
@@ -13902,7 +13944,7 @@ test "launch core handles late list after presentation release" {
         } else if (listing == .empty) {
             try expectEffects(&.{.{ .compose = null }}, effects);
         } else {
-            try expectEffects(&.{ .{ .open = "bbbbbb".* }, .{ .list_models = .list } }, effects);
+            try expectEffects(&.{ .{ .open = .{ .reference = "bbbbbb".* } }, .{ .list_models = .list } }, effects);
         }
         try expectEffects(&.{}, try step(&state, .launch_poll));
     };
@@ -13936,7 +13978,7 @@ test "launch core reopens newest active empty Session" {
     _ = try step(&state, .{ .launch_size = .{ .size = .{ .width = 140, .height = 40 }, .wide = true } });
     const held_opened = state.presentation_revision;
     const opened_effect = try step(&state, .launch_poll);
-    try expectEffects(&.{ .{ .open = "bbbbbb".* }, .{ .list_models = .list } }, opened_effect);
+    try expectEffects(&.{ .{ .open = .{ .reference = "bbbbbb".* } }, .{ .list_models = .list } }, opened_effect);
     try std.testing.expect(state.presentation_revision != held_opened);
     try std.testing.expectEqual(@as(usize, 0), state.request_count);
     try std.testing.expect(!state.hidesOverview());
@@ -14021,7 +14063,7 @@ test "bare launch reopens the newest empty Session and named launch composes wit
         const binding = state.default;
         const effects = try step(&state, .launch_poll);
         if (launchReopen(store, intent)) |reference| {
-            try expectEffects(&.{ .{ .open = reference }, .{ .list_models = .list } }, effects);
+            try expectEffects(&.{ .{ .open = .{ .reference = reference } }, .{ .list_models = .list } }, effects);
             try std.testing.expectEqual(@as(usize, 0), state.request_count);
         } else {
             try expectEffects(&.{.{ .compose = binding }}, effects);
@@ -15150,7 +15192,7 @@ test "the model menu owner asks once per unanswered need and counts a revision o
         const asks = prior != .asking;
         const list: Effect = .{ .list = .{ .since = testToken(1), .archive = .active } };
         switch (next) {
-            .open => try expectEffects(if (asks) &.{ .{ .open = "models".* }, .{ .list_models = .list } } else &.{.{ .open = "models".* }}, try step(&state, .{ .open = "models".* })),
+            .open => try expectEffects(if (asks) &.{ .{ .open = .{ .reference = "models".* } }, .{ .list_models = .list } } else &.{.{ .open = .{ .reference = "models".* } }}, try step(&state, .{ .open = "models".* })),
             .tick => try expectEffects(if (prior == .loading) &.{ list, .{ .list_models = .snapshot } } else &.{list}, try tickPast(&state, test_now_s * 1000 + list_interval_ms)),
             .loading_menu, .complete_menu => _ = try step(&state, .{ .models = .{ .menu = MenuFacts{ .loading = next == .loading_menu, .entries = next != .loading_menu } } }),
             .invalid => _ = try step(&state, .{ .models = .invalid }),
@@ -15787,7 +15829,7 @@ test "a click on the list's needs-you edge opens the next chat that needs the pe
     const effects = try step(&state, .{ .clicked = .{ .target = .next_question } });
     try expectSelected(&state, "w4w4w4");
     try std.testing.expect(hasEffect(effects, .open));
-    for (effects.slice()) |effect| if (effect == .open) try std.testing.expectEqualStrings("w4w4w4", &effect.open);
+    for (effects.slice()) |effect| if (effect == .open) try std.testing.expectEqualStrings("w4w4w4", &effect.open.reference);
 }
 
 test "Settings and Sign-in may save defaults only while the overview is here and no Upgrade holds it" {
@@ -16327,7 +16369,7 @@ test "multi-select toggles independent rows, adjusts a range and clears on Escap
     _ = try press(&state, .toggle_row);
     const effects = try clickRow(&state, three);
     try std.testing.expect(state.hasMarks());
-    try std.testing.expectEqual(three, effects.slice()[0].open);
+    try std.testing.expectEqualDeep(Opening.Destination{ .reference = three }, effects.slice()[0].open);
     _ = try step(&state, .{ .layout = .{ .size = state.size, .publishing_chat = true } });
     try std.testing.expect(state.hasMarks() and !state.showsMarks());
     _ = try step(&state, .{ .layout = .{ .size = state.size } });
@@ -16557,7 +16599,7 @@ test "archive drag revalidates scope and admission and Escape leaves marks intac
             .capacity => while (state.request_count < max_requests) {
                 try std.testing.expect(state.request(.stop, late.reference) != null);
             },
-            .upgrade => _ = try step(&state, .start_upgrade),
+            .upgrade => _ = try step(&state, .{ .start_upgrade = .{ .switching = false, .busy = .{} } }),
         }
         if (change != .new_child and change != .pin) try std.testing.expect(dropTarget(&state) == null);
         const effects = try dropOn(&state, .archived);
@@ -16843,7 +16885,7 @@ test "multi-select upgrade preserves unsent requests for departure and resumes a
             inline .archive, .pin, .stop => |issued| .{ .mutation = .{ .origin = issued.origin, .outcome = .completed } },
             else => return error.MissingAction,
         };
-        _ = try step(&state, .start_upgrade);
+        _ = try step(&state, .{ .start_upgrade = .{ .switching = false, .busy = .{} } });
         try std.testing.expect(!hasEffect(try step(&state, reply), std.meta.activeTag(first)));
         const ended = try step(&state, .{ .upgrade = .{ .ended = .{ .how = .{ .upgraded = .{ .version = .{ .schema = 61, .patch = 1 }, .restarted = true } }, .outcome = .compatible } } });
         try std.testing.expect(!hasEffect(ended, std.meta.activeTag(first)));

@@ -14,6 +14,7 @@ const app_input = @import("app_input.zig");
 const tui_settle = @import("tui_settle.zig");
 const ticket_ledger = @import("ticket_ledger.zig");
 const Input = @import("SessionInput.zig");
+const client_core = @import("client_core.zig");
 const Self = @This();
 const focus_place = @import("focus_place.zig");
 
@@ -194,7 +195,7 @@ pub const Link = struct {
 
     pub fn canInstall(self: Link) bool {
         const shown = self.root();
-        return shown.input.onMain() and !shown.input.inPaste() and shown.residentMatches();
+        return client_core.Navigation.canInstall(shown.input, shown.residentMatches());
     }
 
     pub fn listVisible(self: Link) bool {
@@ -336,13 +337,17 @@ pub fn addNamedConnection(self: *Self, ctx: *vxfw.EventContext, choice: @import(
     self.settings_page.addNamed(choice);
 }
 
-pub fn signedIn(self: *Self, ctx: *vxfw.EventContext) !void {
-    if (self.input.settingsOpen()) {
-        self.settings_page.credentialsChanged();
-        return self.closeSignIn(ctx);
+pub fn signedIn(self: *Self, ctx: *vxfw.EventContext, restore: @FieldType(client_core.Activation, "restore")) !void {
+    switch (restore) {
+        .settings => {
+            self.settings_page.credentialsChanged();
+            try self.closeSignIn(ctx);
+        },
+        .main => {
+            self.recordFrame(.none);
+            try self.navigate(ctx, .signed_in);
+        },
     }
-    self.recordFrame(.none);
-    try self.navigate(ctx, .signed_in);
 }
 
 fn navigate(self: *Self, ctx: *vxfw.EventContext, request: app_input.Input) !void {

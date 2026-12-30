@@ -142,6 +142,10 @@ pub const Search = struct {
         self.rows.deinit(allocator);
     }
 
+    pub fn deadline(self: *const Search) ?u64 {
+        return if (self.opened and self.phase == .building) self.retry_at else null;
+    }
+
     pub fn presentation(self: *const Search) ?Presentation {
         if (!self.opened) return null;
         return .{
@@ -293,10 +297,10 @@ pub const Search = struct {
                     self.pending = null;
                     effect.cancel = poll.busy;
                 }
-                if (self.opened and self.phase == .building and poll.at_ms >= self.retry_at) {
+                if (self.deadline()) |at| if (poll.at_ms >= at) {
                     self.phase = self.retry();
                     self.retry_at = poll.at_ms + 1000;
-                }
+                };
                 if (self.pending == null) {
                     self.pending = self.work;
                     self.work = null;
