@@ -78,7 +78,8 @@ pub const Ended = struct {
     end: departure.ReadEnd,
     phase: ReadPhase,
     watch_valid: bool = true,
-    fenced: bool,
+    retired: bool = false,
+    fenced: bool = false,
     transport_failed: bool,
     host_linked: bool,
 
@@ -112,21 +113,31 @@ pub const Settle = struct {
     pub const Then = union(enum) {
         lost,
         reveal: struct { unavailable: bool },
-        show: struct { shows: Shows, command_settled: bool, reload_skills: bool },
+        show: struct { shows: Shows, reload_skills: bool },
     };
 };
 
-pub const Applied = struct {
-    end: departure.ReadEnd,
-    phase: ReadPhase,
-    diagnostic: bool,
-    hint_owed: bool,
-    labelled: bool,
-    first: ?First,
-    hint_first: ?First,
-    status_adopted: bool,
-    open_status: bool,
-    watch_status: bool,
+pub const Application = struct {
+    hint_owed: bool = false,
+    labelled: bool = false,
+    first: ?First = null,
+    hint_first: ?First = null,
+    status_adopted: bool = false,
+    open_status: bool = false,
+    watch_status: bool = false,
+
+    pub fn plan(self: Application, end: departure.ReadEnd, phase: ReadPhase, diagnostic: bool) Apply {
+        if (end.preparationFailure()) return .{ .unavailable = .{ .fill = phase == .fill, .say = !diagnostic } };
+        if (end != .complete) return .none;
+        const adopt = phase == .permission or phase == .activity;
+        return .{ .result = .{
+            .withdraw_notice = phase == .tool,
+            .adopt = adopt,
+            .status = adopt and (self.status_adopted or self.open_status or self.watch_status),
+            .prepared_action = phase == .permission,
+            .hint = phase == .hint and self.hint_owed and !self.labelled and self.first != null and std.meta.eql(self.first, self.hint_first),
+        } };
+    }
 };
 
 pub const Apply = union(enum) {
@@ -135,21 +146,8 @@ pub const Apply = union(enum) {
     result: struct { withdraw_notice: bool, adopt: bool, status: bool, prepared_action: bool, hint: bool },
 };
 
-pub fn apply(read: Applied) Apply {
-    if (read.end.preparationFailure()) return .{ .unavailable = .{ .fill = read.phase == .fill, .say = !read.diagnostic } };
-    if (read.end != .complete) return .none;
-    const adopt = read.phase == .permission or read.phase == .activity;
-    return .{ .result = .{
-        .withdraw_notice = read.phase == .tool,
-        .adopt = adopt,
-        .status = adopt and (read.status_adopted or read.open_status or read.watch_status),
-        .prepared_action = read.phase == .permission,
-        .hint = read.phase == .hint and read.hint_owed and !read.labelled and read.first != null and std.meta.eql(read.first, read.hint_first),
-    } };
-}
-
 pub fn settle(ended: Ended) Settle {
-    const stale = ended.end == .complete and !ended.watch_valid;
+    const stale = ended.retired or (ended.end == .complete and !ended.watch_valid);
     const end: departure.ReadEnd = if (stale) .absent else ended.end;
     const complete = end == .complete;
     return .{
@@ -163,16 +161,15 @@ pub fn settle(ended: Ended) Settle {
             else => .none,
         },
         .settle_open = ended.phase == .tool,
-        .capture_failed = ended.end == .failed and ended.phase.readsFeed() and ended.status_read,
+        .capture_failed = end == .failed and ended.phase.readsFeed() and ended.status_read,
         .failure = if (ended.hostFailure()) null else end.failure(settleMode(ended.quiescing, ended.inspection_queued)),
         .then = if (ended.hostFailure())
             .lost
         else if (ended.reveal and ended.phase == .fill)
-            .{ .reveal = .{ .unavailable = ended.end.preparationFailure() } }
+            .{ .reveal = .{ .unavailable = end.preparationFailure() } }
         else
             .{ .show = .{
                 .shows = if (complete) shows(ended.phase, ended.inspection) else .none,
-                .command_settled = ended.end != .complete or ended.phase == .inspection,
                 .reload_skills = complete and ended.phase == .inspection and ended.inspection == .command and ended.reloads_skills,
             } },
     };
@@ -314,33 +311,33 @@ test "a settled read loses the Host, routes the panel, opens, reveals or shows b
     const cancelled: departure.ReadEnd = .{ .cancelled = .{ .phase = .fill, .rendering = false } };
     const base: Ended = .{ .end = .complete, .phase = .activity, .fenced = false, .transport_failed = false, .host_linked = true, .save = .idle, .configure_job = false, .copied = false, .status_read = false, .reveal = false, .inspection = .other, .reloads_skills = false, .quiescing = false, .inspection_queued = false };
     const Case = struct { name: []const u8, ended: Ended, want: Settle };
-    const shown = Settle{ .end = .complete, .retry = false, .lose_host = false, .abandon_recall = false, .panel = .none, .settle_open = false, .capture_failed = false, .failure = null, .then = Settle.Then{ .show = .{ .shows = .staged, .command_settled = false, .reload_skills = false } } };
+    const shown = Settle{ .end = .complete, .retry = false, .lose_host = false, .abandon_recall = false, .panel = .none, .settle_open = false, .capture_failed = false, .failure = null, .then = Settle.Then{ .show = .{ .shows = .staged, .reload_skills = false } } };
     const cases = [_]Case{
         .{ .name = "a completed scan shows its rows", .ended = base, .want = shown },
         .{ .name = "a lost Host ends the settle", .ended = with(base, .{ .end = failed, .fenced = true }), .want = with(shown, .{ .lose_host = true, .then = @as(Settle.Then, .lost) }) },
         .{ .name = "a lost Host still settles an open", .ended = with(base, .{ .end = failed, .phase = .tool, .fenced = true }), .want = with(shown, .{ .lose_host = true, .settle_open = true, .then = @as(Settle.Then, .lost) }) },
         .{ .name = "a lost recall gives up its step", .ended = with(base, .{ .end = cancelled, .phase = .recall, .fenced = true }), .want = with(shown, .{ .lose_host = true, .abandon_recall = true, .then = @as(Settle.Then, .lost) }) },
-        .{ .name = "a failed scan with no Host lost shows nothing and settles a command", .ended = with(base, .{ .end = failed }), .want = with(shown, .{ .then = Settle.Then{ .show = .{ .shows = .none, .command_settled = true, .reload_skills = false } } }) },
-        .{ .name = "a failed status read captures the failure", .ended = with(base, .{ .end = failed, .phase = .permission, .status_read = true }), .want = with(shown, .{ .capture_failed = true, .then = Settle.Then{ .show = .{ .shows = .none, .command_settled = true, .reload_skills = false } } }) },
-        .{ .name = "a cancelled status read captures nothing", .ended = with(base, .{ .end = cancelled, .status_read = true }), .want = with(shown, .{ .failure = @as(?anyerror, error.Cancelled), .then = Settle.Then{ .show = .{ .shows = .none, .command_settled = true, .reload_skills = false } } }) },
-        .{ .name = "a completed recall fills the draft", .ended = with(base, .{ .phase = .recall }), .want = with(shown, .{ .then = Settle.Then{ .show = .{ .shows = .recalled, .command_settled = false, .reload_skills = false } } }) },
-        .{ .name = "a completed tool opens its output", .ended = with(base, .{ .phase = .tool }), .want = with(shown, .{ .settle_open = true, .then = Settle.Then{ .show = .{ .shows = .tool, .command_settled = false, .reload_skills = false } } }) },
-        .{ .name = "a completed hint shows nothing", .ended = with(base, .{ .phase = .hint }), .want = with(shown, .{ .then = Settle.Then{ .show = .{ .shows = .none, .command_settled = false, .reload_skills = false } } }) },
+        .{ .name = "a failed scan with no Host lost shows nothing", .ended = with(base, .{ .end = failed }), .want = with(shown, .{ .then = Settle.Then{ .show = .{ .shows = .none, .reload_skills = false } } }) },
+        .{ .name = "a failed status read captures the failure", .ended = with(base, .{ .end = failed, .phase = .permission, .status_read = true }), .want = with(shown, .{ .capture_failed = true, .then = Settle.Then{ .show = .{ .shows = .none, .reload_skills = false } } }) },
+        .{ .name = "a cancelled status read captures nothing", .ended = with(base, .{ .end = cancelled, .status_read = true }), .want = with(shown, .{ .failure = @as(?anyerror, error.Cancelled), .then = Settle.Then{ .show = .{ .shows = .none, .reload_skills = false } } }) },
+        .{ .name = "a completed recall fills the draft", .ended = with(base, .{ .phase = .recall }), .want = with(shown, .{ .then = Settle.Then{ .show = .{ .shows = .recalled, .reload_skills = false } } }) },
+        .{ .name = "a completed tool opens its output", .ended = with(base, .{ .phase = .tool }), .want = with(shown, .{ .settle_open = true, .then = Settle.Then{ .show = .{ .shows = .tool, .reload_skills = false } } }) },
+        .{ .name = "a completed hint shows nothing", .ended = with(base, .{ .phase = .hint }), .want = with(shown, .{ .then = Settle.Then{ .show = .{ .shows = .none, .reload_skills = false } } }) },
         .{ .name = "a revealed fill stages it", .ended = with(base, .{ .phase = .fill, .reveal = true }), .want = with(shown, .{ .then = Settle.Then{ .reveal = .{ .unavailable = false } } }) },
         .{ .name = "a reveal that failed preparing is unavailable", .ended = with(base, .{ .end = failed, .phase = .fill, .reveal = true }), .want = with(shown, .{ .then = Settle.Then{ .reveal = .{ .unavailable = true } } }) },
         .{ .name = "a reveal outside a fill is an ordinary read", .ended = with(base, .{ .reveal = true }), .want = shown },
-        .{ .name = "a configure inspection saves", .ended = with(base, .{ .phase = .inspection, .save = .configure, .configure_job = true, .inspection = .command }), .want = with(shown, .{ .panel = @as(Settle.Panel, .configure), .then = Settle.Then{ .show = .{ .shows = .page, .command_settled = true, .reload_skills = false } } }) },
+        .{ .name = "a configure inspection saves", .ended = with(base, .{ .phase = .inspection, .save = .configure, .configure_job = true, .inspection = .command }), .want = with(shown, .{ .panel = @as(Settle.Panel, .configure), .then = Settle.Then{ .show = .{ .shows = .page, .reload_skills = false } } }) },
         .{ .name = "a configure wait outside an inspection does nothing", .ended = with(base, .{ .save = .configure, .configure_job = true }), .want = shown },
-        .{ .name = "a configure wait for another job's inspection does nothing", .ended = with(base, .{ .phase = .inspection, .save = .configure, .inspection = .command }), .want = with(shown, .{ .then = Settle.Then{ .show = .{ .shows = .page, .command_settled = true, .reload_skills = false } } }) },
-        .{ .name = "a save in another state does nothing", .ended = with(base, .{ .phase = .inspection, .save = .saved, .configure_job = true, .copied = true, .inspection = .copy }), .want = with(shown, .{ .then = Settle.Then{ .show = .{ .shows = .copy, .command_settled = true, .reload_skills = false } } }) },
-        .{ .name = "a copy to the clipboard is saved", .ended = with(base, .{ .phase = .inspection, .save = .copy, .copied = true, .inspection = .copy }), .want = with(shown, .{ .panel = Settle.Panel{ .copied = true }, .then = Settle.Then{ .show = .{ .shows = .copy, .command_settled = true, .reload_skills = false } } }) },
+        .{ .name = "a configure wait for another job's inspection does nothing", .ended = with(base, .{ .phase = .inspection, .save = .configure, .inspection = .command }), .want = with(shown, .{ .then = Settle.Then{ .show = .{ .shows = .page, .reload_skills = false } } }) },
+        .{ .name = "a save in another state does nothing", .ended = with(base, .{ .phase = .inspection, .save = .saved, .configure_job = true, .copied = true, .inspection = .copy }), .want = with(shown, .{ .then = Settle.Then{ .show = .{ .shows = .copy, .reload_skills = false } } }) },
+        .{ .name = "a copy to the clipboard is saved", .ended = with(base, .{ .phase = .inspection, .save = .copy, .copied = true, .inspection = .copy }), .want = with(shown, .{ .panel = Settle.Panel{ .copied = true }, .then = Settle.Then{ .show = .{ .shows = .copy, .reload_skills = false } } }) },
         .{ .name = "a copy outside an inspection does nothing", .ended = with(base, .{ .save = .copy, .copied = true, .inspection = .copy }), .want = shown },
-        .{ .name = "a copy that failed is not saved", .ended = with(base, .{ .end = failed, .phase = .inspection, .save = .copy, .copied = true, .inspection = .copy }), .want = with(shown, .{ .panel = Settle.Panel{ .copied = false }, .then = Settle.Then{ .show = .{ .shows = .none, .command_settled = true, .reload_skills = false } } }) },
-        .{ .name = "a command's page shows", .ended = with(base, .{ .phase = .inspection, .inspection = .command }), .want = with(shown, .{ .then = Settle.Then{ .show = .{ .shows = .page, .command_settled = true, .reload_skills = false } } }) },
-        .{ .name = "a /reload-skills page drops the chat's skills", .ended = with(base, .{ .phase = .inspection, .inspection = .command, .reloads_skills = true }), .want = with(shown, .{ .then = Settle.Then{ .show = .{ .shows = .page, .command_settled = true, .reload_skills = true } } }) },
-        .{ .name = "a /reload-skills that failed drops nothing", .ended = with(base, .{ .end = failed, .phase = .inspection, .inspection = .command, .reloads_skills = true }), .want = with(shown, .{ .then = Settle.Then{ .show = .{ .shows = .none, .command_settled = true, .reload_skills = false } } }) },
-        .{ .name = "a command that failed shows nothing", .ended = with(base, .{ .end = failed, .phase = .inspection, .inspection = .command }), .want = with(shown, .{ .then = Settle.Then{ .show = .{ .shows = .none, .command_settled = true, .reload_skills = false } } }) },
-        .{ .name = "another inspection is not a command", .ended = with(base, .{ .phase = .inspection, .inspection = .other }), .want = with(shown, .{ .then = Settle.Then{ .show = .{ .shows = .page, .command_settled = true, .reload_skills = false } } }) },
+        .{ .name = "a copy that failed is not saved", .ended = with(base, .{ .end = failed, .phase = .inspection, .save = .copy, .copied = true, .inspection = .copy }), .want = with(shown, .{ .panel = Settle.Panel{ .copied = false }, .then = Settle.Then{ .show = .{ .shows = .none, .reload_skills = false } } }) },
+        .{ .name = "a command's page shows", .ended = with(base, .{ .phase = .inspection, .inspection = .command }), .want = with(shown, .{ .then = Settle.Then{ .show = .{ .shows = .page, .reload_skills = false } } }) },
+        .{ .name = "a /reload-skills page drops the chat's skills", .ended = with(base, .{ .phase = .inspection, .inspection = .command, .reloads_skills = true }), .want = with(shown, .{ .then = Settle.Then{ .show = .{ .shows = .page, .reload_skills = true } } }) },
+        .{ .name = "a /reload-skills that failed drops nothing", .ended = with(base, .{ .end = failed, .phase = .inspection, .inspection = .command, .reloads_skills = true }), .want = with(shown, .{ .then = Settle.Then{ .show = .{ .shows = .none, .reload_skills = false } } }) },
+        .{ .name = "a command that failed shows nothing", .ended = with(base, .{ .end = failed, .phase = .inspection, .inspection = .command }), .want = with(shown, .{ .then = Settle.Then{ .show = .{ .shows = .none, .reload_skills = false } } }) },
+        .{ .name = "another inspection is not a command", .ended = with(base, .{ .phase = .inspection, .inspection = .other }), .want = with(shown, .{ .then = Settle.Then{ .show = .{ .shows = .page, .reload_skills = false } } }) },
     };
     for (cases) |case| {
         errdefer std.debug.print("case: {s}\n", .{case.name});
@@ -370,7 +367,6 @@ test "stale watched feed reads settle without showing and retry only while stayi
         } else {
             try std.testing.expect(plan.then == .show);
             try std.testing.expect(plan.then.show.shows == .none);
-            try std.testing.expect(!plan.then.show.command_settled);
         }
     };
     const cancelled: departure.ReadEnd = .{ .cancelled = .{ .phase = .activity, .rendering = false } };
@@ -388,35 +384,35 @@ test "a read's result applies only when it completed, and its hint only to the f
     }.at;
     const first: First = .{ .position = 1, .content = .{ .value = .{ .text = .{ .length = 1, .digest = @splat(1) } } } };
     const replaced: First = .{ .position = 2, .content = first.content };
-    const base: Applied = .{ .end = .complete, .phase = .activity, .diagnostic = false, .hint_owed = true, .labelled = false, .first = first, .hint_first = first, .status_adopted = false, .open_status = false, .watch_status = false };
+    const base: Application = .{ .hint_owed = true, .labelled = false, .first = first, .hint_first = first, .status_adopted = false, .open_status = false, .watch_status = false };
     const none: Apply = .{ .result = .{ .withdraw_notice = false, .adopt = false, .status = false, .prepared_action = false, .hint = false } };
-    const Case = struct { name: []const u8, read: Applied, want: Apply };
+    const Case = struct { name: []const u8, read: Application = base, phase: ReadPhase = .activity, end: departure.ReadEnd = .complete, diagnostic: bool = false, want: Apply };
     const cases = [_]Case{
         .{ .name = "a landed scan adopts the chat", .read = base, .want = .{ .result = with(none.result, .{ .adopt = true }) } },
-        .{ .name = "a fill adopts nothing", .read = with(base, .{ .phase = .fill }), .want = none },
-        .{ .name = "a permission read adopts and prepares its action", .read = with(base, .{ .phase = .permission }), .want = .{ .result = with(none.result, .{ .adopt = true, .prepared_action = true }) } },
-        .{ .name = "a tool withdraws the notice", .read = with(base, .{ .phase = .tool }), .want = .{ .result = with(none.result, .{ .withdraw_notice = true }) } },
-        .{ .name = "an owed hint for the same first message applies", .read = with(base, .{ .phase = .hint }), .want = .{ .result = with(none.result, .{ .hint = true }) } },
-        .{ .name = "a hint for a replaced first message does not", .read = with(base, .{ .phase = .hint, .hint_first = replaced }), .want = none },
-        .{ .name = "a hint for a first message with other content does not", .read = with(base, .{ .phase = .hint, .hint_first = First{ .position = 1, .content = .{ .value = .{ .text = .{ .length = 1, .digest = @splat(2) } } } } }), .want = none },
-        .{ .name = "a hint asked with no first message does not", .read = with(base, .{ .phase = .hint, .hint_first = @as(?First, null) }), .want = none },
-        .{ .name = "a hint whose first message is gone does not", .read = with(base, .{ .phase = .hint, .first = @as(?First, null) }), .want = none },
-        .{ .name = "a hint with neither first message does not", .read = with(base, .{ .phase = .hint, .first = @as(?First, null), .hint_first = @as(?First, null) }), .want = none },
-        .{ .name = "a hint for a chat labelled since does not", .read = with(base, .{ .phase = .hint, .labelled = true }), .want = none },
+        .{ .name = "a fill adopts nothing", .phase = .fill, .want = none },
+        .{ .name = "a permission read adopts and prepares its action", .phase = .permission, .want = .{ .result = with(none.result, .{ .adopt = true, .prepared_action = true }) } },
+        .{ .name = "a tool withdraws the notice", .phase = .tool, .want = .{ .result = with(none.result, .{ .withdraw_notice = true }) } },
+        .{ .name = "an owed hint for the same first message applies", .phase = .hint, .want = .{ .result = with(none.result, .{ .hint = true }) } },
+        .{ .name = "a hint for a replaced first message does not", .phase = .hint, .read = with(base, .{ .hint_first = replaced }), .want = none },
+        .{ .name = "a hint for a first message with other content does not", .phase = .hint, .read = with(base, .{ .hint_first = First{ .position = 1, .content = .{ .value = .{ .text = .{ .length = 1, .digest = @splat(2) } } } } }), .want = none },
+        .{ .name = "a hint asked with no first message does not", .phase = .hint, .read = with(base, .{ .hint_first = @as(?First, null) }), .want = none },
+        .{ .name = "a hint whose first message is gone does not", .phase = .hint, .read = with(base, .{ .first = @as(?First, null) }), .want = none },
+        .{ .name = "a hint with neither first message does not", .phase = .hint, .read = with(base, .{ .first = @as(?First, null), .hint_first = @as(?First, null) }), .want = none },
+        .{ .name = "a hint for a chat labelled since does not", .phase = .hint, .read = with(base, .{ .labelled = true }), .want = none },
         .{ .name = "an adopted scan that read the status applies it", .read = with(base, .{ .status_adopted = true }), .want = .{ .result = with(none.result, .{ .adopt = true, .status = true }) } },
         .{ .name = "an adopted read for an open chat info applies the status", .read = with(base, .{ .open_status = true }), .want = .{ .result = with(none.result, .{ .adopt = true, .status = true }) } },
-        .{ .name = "an adopted read for a watched status applies it", .read = with(base, .{ .phase = .permission, .watch_status = true }), .want = .{ .result = with(none.result, .{ .adopt = true, .status = true, .prepared_action = true }) } },
-        .{ .name = "a read that adopts nothing applies no status", .read = with(base, .{ .phase = .fill, .status_adopted = true, .open_status = true, .watch_status = true }), .want = none },
-        .{ .name = "a hint no longer owed does not", .read = with(base, .{ .phase = .hint, .hint_owed = false }), .want = none },
-        .{ .name = "a cancelled read applies nothing", .read = with(base, .{ .end = departure.ReadEnd{ .cancelled = .{ .phase = .hint, .rendering = false } }, .phase = .hint }), .want = .none },
-        .{ .name = "an absent read applies nothing", .read = with(base, .{ .end = departure.ReadEnd.absent }), .want = .none },
-        .{ .name = "a failure while rendering applies nothing", .read = with(base, .{ .end = failed(.fill, true), .phase = .fill }), .want = .none },
-        .{ .name = "a fill that failed preparing stops and says so", .read = with(base, .{ .end = failed(.fill, false), .phase = .fill }), .want = .{ .unavailable = .{ .fill = true, .say = true } } },
-        .{ .name = "a pending diagnostic speaks instead", .read = with(base, .{ .end = failed(.tool, false), .phase = .tool, .diagnostic = true }), .want = .{ .unavailable = .{ .fill = false, .say = false } } },
+        .{ .name = "an adopted read for a watched status applies it", .phase = .permission, .read = with(base, .{ .watch_status = true }), .want = .{ .result = with(none.result, .{ .adopt = true, .status = true, .prepared_action = true }) } },
+        .{ .name = "a read that adopts nothing applies no status", .phase = .fill, .read = with(base, .{ .status_adopted = true, .open_status = true, .watch_status = true }), .want = none },
+        .{ .name = "a hint no longer owed does not", .phase = .hint, .read = with(base, .{ .hint_owed = false }), .want = none },
+        .{ .name = "a cancelled read applies nothing", .end = departure.ReadEnd{ .cancelled = .{ .phase = .hint, .rendering = false } }, .phase = .hint, .want = .none },
+        .{ .name = "an absent read applies nothing", .end = departure.ReadEnd.absent, .want = .none },
+        .{ .name = "a failure while rendering applies nothing", .end = failed(.fill, true), .phase = .fill, .want = .none },
+        .{ .name = "a fill that failed preparing stops and says so", .end = failed(.fill, false), .phase = .fill, .want = .{ .unavailable = .{ .fill = true, .say = true } } },
+        .{ .name = "a pending diagnostic speaks instead", .end = failed(.tool, false), .phase = .tool, .diagnostic = true, .want = .{ .unavailable = .{ .fill = false, .say = false } } },
     };
     for (cases) |case| {
         errdefer std.debug.print("case: {s}\n", .{case.name});
-        try std.testing.expectEqualDeep(case.want, apply(case.read));
+        try std.testing.expectEqualDeep(case.want, case.read.plan(case.end, case.phase, case.diagnostic));
     }
 }
 

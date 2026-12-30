@@ -7,7 +7,20 @@ pub fn Owed(comptime Failure: type) type {
         pending: ?Pending = null,
 
         const Self = @This();
-        pub const Pending = struct { failure: Failure, phase: ReadPhase, recoverable: bool };
+        pub const Pending = struct {
+            failure: Failure,
+            phase: ReadPhase,
+            recoverable: bool,
+
+            pub fn writeNotice(self: *const Pending, inspection: reading.Inspection, out: *std.Io.Writer) !void {
+                try out.writeAll(switch (reading.unavailable(self.phase, inspection)) {
+                    .say => |said| said.words,
+                    .copy => reading.copy_unavailable.words,
+                });
+                try out.writeAll(" ");
+                try self.failure.write(out);
+            }
+        };
         pub const Event = union(enum) { joined: Pending, presented, lost };
 
         pub fn update(self: *Self, event: Event) void {
@@ -35,22 +48,6 @@ pub fn Owed(comptime Failure: type) type {
         pub fn reportsCanonicalFailure(self: *const Self) bool {
             const pending = self.pending orelse return false;
             return pending.failure.err() == error.CanonicalStoreFailure;
-        }
-
-        pub fn writeFailure(self: *const Self, out: *std.Io.Writer) !bool {
-            const pending = self.pending orelse return false;
-            try pending.failure.write(out);
-            return true;
-        }
-
-        pub fn writeNotice(self: *const Self, inspection: reading.Inspection, out: *std.Io.Writer) !void {
-            const pending = self.pending.?;
-            try out.writeAll(switch (reading.unavailable(pending.phase, inspection)) {
-                .say => |said| said.words,
-                .copy => reading.copy_unavailable.words,
-            });
-            try out.writeAll(" ");
-            try pending.failure.write(out);
         }
     };
 }

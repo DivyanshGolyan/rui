@@ -35,6 +35,35 @@ pub const Unseen = struct {
     }
 };
 
+pub const PageKey = struct {
+    position: u64,
+    ordinal: u64 = 0,
+    piece: u32 = 0,
+
+    pub fn init(position: u64, ordinal: u64) PageKey {
+        return .{ .position = position, .ordinal = ordinal };
+    }
+
+    pub fn from(cursor: @import("activity_facts.zig").Search.Cursor) PageKey {
+        return init(cursor.position, cursor.ordinal);
+    }
+
+    pub fn address(key: PageKey) @import("activity_facts.zig").Search.Cursor {
+        return .{ .position = key.position, .ordinal = key.ordinal };
+    }
+
+    pub fn order(a: PageKey, b: PageKey) std.math.Order {
+        const primary = std.math.order(a.position, b.position);
+        if (primary != .eq) return primary;
+        const secondary = std.math.order(a.ordinal, b.ordinal);
+        return if (secondary == .eq) std.math.order(a.piece, b.piece) else secondary;
+    }
+
+    pub fn item(key: PageKey) PageKey {
+        return init(key.position, key.ordinal);
+    }
+};
+
 pub const Read = enum {
     opening,
     scan,
@@ -91,12 +120,6 @@ pub fn Policy(comptime Cursor: type) type {
                 if (read == .opening) return page.opening_epoch == self.epoch;
                 if (!page.opening_fill) return true;
                 return self.phase == .seeking and page.opening_epoch == self.epoch and std.meta.eql(page.started_from, self.before());
-            }
-
-            pub fn accepts(self: *const Opening, phase: ReadPhase, read: Read, page: ?Page, same_message: bool) bool {
-                if (phase != .activity and phase != .fill) return true;
-                const requested_page = page orelse return true;
-                return same_message and self.current(read, requested_page);
             }
 
             pub const Result = union(enum) { ordinary, waiting, replace: Cursor, stale, unavailable };

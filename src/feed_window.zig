@@ -17,30 +17,7 @@ const activity_facts = @import("activity_facts.zig");
 const activity_window = @import("activity_window.zig");
 pub const StepRange = activity_facts.StepRange;
 
-pub const Key = struct {
-    position: u64,
-    ordinal: u64 = 0,
-    piece: u32 = 0,
-
-    pub fn from(cursor: activity_facts.Search.Cursor) Key {
-        return .{ .position = cursor.position, .ordinal = cursor.ordinal };
-    }
-
-    fn address(key: Key) activity_facts.Search.Cursor {
-        return .{ .position = key.position, .ordinal = key.ordinal };
-    }
-
-    pub fn order(a: Key, b: Key) std.math.Order {
-        const primary = std.math.order(a.position, b.position);
-        if (primary != .eq) return primary;
-        const secondary = std.math.order(a.ordinal, b.ordinal);
-        return if (secondary == .eq) std.math.order(a.piece, b.piece) else secondary;
-    }
-
-    pub fn item(key: Key) Key {
-        return .{ .position = key.position, .ordinal = key.ordinal };
-    }
-};
+pub const Key = @import("feed_reads.zig").PageKey;
 pub const MessageCopy = struct { key: Key, tiles: bool, code_line: ?u64 = null, selection_revision: u64 = 0 };
 pub const CodeTarget = struct { key: Key, line: u64 };
 pub const Point = struct { key: Key, offset: usize };
@@ -592,6 +569,12 @@ pub const Window = struct {
 
         reason: Reason = .images,
         const Reason = enum { images, width };
+
+        pub fn accepts(self: RowRefresh, rows: anytype) bool {
+            if (rows.len == 0) return false;
+            const first = rows[0];
+            return first.key.item().order(self.key.item()) == .eq and first.key.piece == self.firstPiece(first.pieces) and rows.len == self.replacementCount(first.pieces);
+        }
 
         pub fn replacementCount(self: RowRefresh, pieces: u32) u32 {
             return if (self.resident == self.pieces) pieces else @min(self.resident, pieces);

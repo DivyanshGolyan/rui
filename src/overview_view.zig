@@ -2846,6 +2846,20 @@ pub const State = struct {
         return wanted;
     }
 
+    pub const ChatConnection = struct {
+        instance: ?[16]u8 = null,
+        pacing: ChatReads = .own,
+        upgrading: @import("session_upgrade.zig").Upgrade = .{},
+    };
+
+    pub fn chatConnection(self: *const State, reference: ?Reference) ChatConnection {
+        return .{
+            .instance = self.read_instance,
+            .pacing = if (reference != null and std.meta.eql(reference, self.conversing)) self.chatReads() else .own,
+            .upgrading = self.upgradeFacts(),
+        };
+    }
+
     pub fn chatReads(self: *const State) ChatReads {
         if (self.left or self.conversing == null) return .own;
         if (self.owedRead() != null) return .owed;

@@ -1,4 +1,6 @@
 const std = @import("std");
+const chat_core = @import("chat_core.zig");
+const feed_reads = @import("feed_reads.zig");
 const vaxis = @import("vaxis");
 const Editor = @import("DraftEditor.zig");
 const keypress = @import("keypress.zig");
@@ -60,7 +62,7 @@ pub const Snapshot = struct {
     rejected: ?keymap.Refusal = null,
 };
 pub const Recalled = draft_recall.Recalled;
-pub const Step = struct { from: ?Recalled, older: bool, revision: u64 };
+pub const Step = draft_recall.Step;
 pub const Found = draft_recall.Found;
 pub const Admits = struct { message: bool, command: bool };
 pub const Landing = union(enum) {
@@ -528,14 +530,14 @@ fn settle(self: *Self) void {
     if (!self.browsing()) self.dropStash();
 }
 
+pub fn nextRead(self: *Self, chat: *chat_core.State, demand: feed_reads.Policy(feed_reads.PageKey).State, prefetch: feed_reads.Prefetch) ?chat_core.Launch {
+    defer self.settle();
+    return chat.next(&self.recall, self.revision, demand, prefetch);
+}
+
 pub fn nextStep(self: *Self) ?Step {
-    const effect = self.recall.update(.poll);
-    self.settle();
-    return switch (effect) {
-        .read => |read| .{ .from = read.from, .older = read.older, .revision = self.revision },
-        .none => null,
-        else => unreachable,
-    };
+    defer self.settle();
+    return self.recall.next(self.revision);
 }
 
 pub fn abandonStep(self: *Self) void {

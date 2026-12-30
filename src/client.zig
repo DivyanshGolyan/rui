@@ -68,11 +68,12 @@ pub const FailureOrigin = enum { local, host_transport };
 pub const ReadContext = struct {
     io: std.Io,
     origin: *FailureOrigin,
+    activity_instance: ?*?protocol.InstanceId = null,
     cancellation: ?*const Cancellation = null,
     read_failure: ?*?protocol_reply.ReadFailure = null,
 
     pub fn requests(self: ReadContext) Requests {
-        return .{ .io = self.io, .cancellation = self.cancellation, .read_failure = self.read_failure, .failure_origin = self.origin };
+        return .{ .io = self.io, .cancellation = self.cancellation, .read_failure = self.read_failure, .failure_origin = self.origin, .activity_instance = self.activity_instance };
     }
 };
 
@@ -125,6 +126,7 @@ pub const Requests = struct {
     cancellation: ?*const Cancellation = null,
     read_failure: ?*?protocol_reply.ReadFailure = null,
     failure_origin: ?*FailureOrigin = null,
+    activity_instance: ?*?protocol.InstanceId = null,
     drop_reply: ?[]const u8 = null,
     mutation_timing: ResponseTiming = .mutation,
 
@@ -475,10 +477,15 @@ pub const Requests = struct {
         };
         var sink: Sink = .{};
         var buffer: ReplyBuffer = .{};
-        return switch (try readReportResponse(self.measured(&read.attempt), read.fd, &sink, &buffer, null)) {
-            .report => .{ .page = try protocol_reply.ActivityPage.parse(sink.buffer.slice(), cursor) },
-            .command => |reply| .{ .failure = try protocol_reply.decodeReadFailure(reply, false) },
+        switch (try readReportResponse(self.measured(&read.attempt), read.fd, &sink, &buffer, null)) {
+            .command => |reply| return .{ .failure = try protocol_reply.decodeReadFailure(reply, false) },
+            .report => {},
+        }
+        const parsed = try protocol_reply.ActivityPage.parse(sink.buffer.slice(), cursor);
+        if (self.activity_instance) |slot| if (slot.* == null) {
+            slot.* = parsed.facts.work.read_version.instance;
         };
+        return .{ .page = parsed };
     }
 
     pub fn manageMcp(self: Requests, gpa: std.mem.Allocator, store_path: []const u8, command: []const u8) ![]u8 {

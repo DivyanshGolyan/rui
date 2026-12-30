@@ -1,5 +1,6 @@
 const std = @import("std");
 const reads = @import("session_read_values.zig");
+const chat_core = @import("chat_core.zig");
 const client = @import("client.zig");
 const status_page = @import("status_page.zig");
 const draft_image_store = @import("draft_image_store.zig");
@@ -119,26 +120,17 @@ pub const Read = union(enum) {
     hint: Line.First,
     inspection: Inspect,
 
-    pub fn phase(self: *const Read) ReadPhase {
+    pub fn purpose(self: *const Read) chat_core.Purpose {
         return switch (self.*) {
-            .activity => .activity,
-            .permission => .permission,
-            .fill, .reveal => .fill,
+            .activity => |activity| .{ .feed = if (activity.scan.page.direction == .backward) .opening else .scan },
+            .permission => .{ .feed = .permission },
+            .fill => |fill| .{ .feed = if (fill.page.direction == .backward) .fill_above else .fill_below },
+            .reveal => .reveal,
             .tool => .tool,
             .images => .images,
             .recall => .recall,
-            .hint => .hint,
+            .hint => .{ .feed = .hint },
             .inspection => .inspection,
-        };
-    }
-
-    pub fn feed(self: *const Read) ?feed_reads.Read {
-        return switch (self.*) {
-            .activity => |activity| if (activity.scan.page.direction == .backward) .opening else .scan,
-            .permission => .scan,
-            .fill => |fill| if (fill.page.direction == .backward) .fill_above else .fill_below,
-            .reveal => .fill_below,
-            .tool, .images, .recall, .hint, .inspection => null,
         };
     }
 
@@ -153,7 +145,7 @@ pub const Read = union(enum) {
     pub fn activityOrIdle(self: *const Read) Asked {
         const scan: Scan = if (self.activityPage()) |asked| asked.* else .{ .page = (FeedPolicy.Cycle{}).page() };
         const opening = switch (self.*) {
-            .activity => self.feed().? == .opening,
+            .activity => self.purpose().pageRead().? == .opening,
             .permission => |permission| permission.opening_owed,
             else => false,
         };
@@ -298,7 +290,7 @@ test "each read gives its phase" {
         .{ .read = .{ .inspection = .{ .command = .{} } }, .phase = .inspection },
     };
     try std.testing.expectEqual(@typeInfo(Read).@"union".field_names.len, cases.len);
-    for (cases) |case| try std.testing.expectEqual(case.phase, case.read.phase());
+    for (cases) |case| try std.testing.expectEqual(case.phase, case.read.purpose().phase());
 }
 
 test "only a typed /reload-skills command reloads skills; other commands and a chat-info edit's text do not" {

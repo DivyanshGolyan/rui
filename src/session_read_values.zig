@@ -101,10 +101,7 @@ pub const Files = struct {
     pieces: ?std.Io.File = null,
 };
 
-pub const Target = union(enum) {
-    group: feed_window.StepRange,
-    tool: struct { key: Key, open: bool, parts: @import("tool_fold.zig").Parts = .{} },
-};
+pub const Target = @import("chat_core.zig").Target;
 
 test "a row shows its first images up to the cap and counts every image it holds" {
     const Row = struct { added: u32, count: u8, last_shown: ?u32 };
