@@ -38,11 +38,14 @@ def parser():
     one.add_argument('--levels', type=levels, required=True)
     one.add_argument('--seed', default=climb.SEEDS[0])
     one.add_argument('--hold', action='store_true', help='measure each level for 15 minutes')
-    finding = commands.add_parser('find', help='grow by half to find the breaking point')
+    finding = commands.add_parser('find', help='find the breaking point with short levels')
     holding = commands.add_parser('hold', help='do the next 15-minute hold')
     every = commands.add_parser('climb', help='find, then hold until the score is known')
     for command in (finding, every):
-        command.add_argument('--start', type=int, default=climb.START)
+        search = command.add_mutually_exclusive_group()
+        search.add_argument('--start', type=int, help=f'first count (default {climb.START})')
+        search.add_argument('--previous', type=int, nargs=2, metavar=('PASS', 'FAIL'),
+                            help='search near the previous score and break at this memory size')
     for command in (one, finding, holding, every):
         command.add_argument('--harness', required=True)
         command.add_argument('--box', required=True, choices=box.KINDS)
@@ -82,8 +85,11 @@ def main(argv=None):
             result = report.run_levels(args.harness, args.seed, args.levels, args.box, args.out, say, hold=args.hold,
                                        **options)
             return {'pass': 0, 'fail': 1, 'invalid': 3}[result['outcome']]
+        if args.command in ('find', 'climb'):
+            start = climb.START if args.start is None else args.start
+            options['previous'] = args.previous
         if args.command == 'find':
-            report.find(args.harness, args.box, args.out, args.start, args.max, say=say, **options)
+            report.find(args.harness, args.box, args.out, start, args.max, say=say, **options)
             finished = bool(climb.finished_find(report.results(args.out, size=args.size)))
         elif args.command == 'hold':
             before = len(report.results(args.out, size=args.size))
@@ -93,7 +99,7 @@ def main(argv=None):
                 say(score['reason'] if score['score'] is None else 'nothing left to hold')
             finished = ran[-1]['outcome'] != 'invalid' if ran else score['score'] is not None
         else:
-            score = report.climb_all(args.harness, args.box, args.out, args.start, args.max, say=say, **options)
+            score = report.climb_all(args.harness, args.box, args.out, start, args.max, say=say, **options)
             finished = score['score'] is not None
         print(report.summary(args.out, args.size, args.max)[-1])
         return 0 if finished else 3

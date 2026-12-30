@@ -23,11 +23,11 @@ def played(seed, levels, hold, limit):
     return result(seed, levels, 'pass', passed, hold=hold)
 
 
-def climbed(limits, find=None, start=100, top=5000):
+def climbed(limits, find=None, start=100, top=5000, previous=None):
     results = []
     find = limits[A] if find is None else find
     for _ in range(1000):
-        move = climb.next_run(results, start, top)
+        move = climb.next_run(results, start, top, previous)
         if not move:
             return results, climb.score(results, top)
         seed, levels, hold = move
@@ -51,6 +51,42 @@ class ClimbTest(unittest.TestCase):
         for start, top in ((0, 5), (6, 5)):
             with self.subTest(start=start, top=top), self.assertRaises(ValueError):
                 climb.find_levels(start, top)
+
+    def test_previous_bounds_one_short_search_even_at_the_edges(self):
+        self.assertEqual(climb.find_levels(previous=(100, 110)), [91, 100, 110, 150, 165])
+        self.assertEqual(climb.find_levels(top=5, previous=(1, 2)), [1, 2, 3, 4])
+        self.assertEqual(climb.find_levels(top=4, previous=(3, 4)), [2, 3, 4])
+        for pair in ((0, 1), (3, 3), (3, 2), (100, 111), (110, 111), (1,), (1, 2.5)):
+            with self.subTest(pair=pair), self.assertRaises(ValueError):
+                climb.find_levels(top=110, previous=pair)
+
+    def test_split_holds_resume_from_fresh_levels_in_either_direction(self):
+        levels = climb.next_find([], previous=(100, 110))
+        for quick, limit, first, second in ((105, 105, 100, 110), (115, 105, 110, 100), (155, 155, 150, 165)):
+            with self.subTest(quick=quick, limit=limit):
+                done = [played(FIND_SEED, levels, False, quick)]
+                low, high = sorted((first, second))
+                for move in ((A, first), (A, second), (B, low), (B, high)):
+                    self.assertIsNone(climb.score(done)['score'])
+                    self.assertEqual(climb.next_hold(done[::-1]), move)
+                    seed, count = move
+                    done.append(played(seed, [count], True, limit))
+                self.assertIsNone(climb.next_hold(done))
+                score = climb.score(done[::-1])
+                self.assertEqual((score['score'], score['broke_at']), (low, high))
+
+    def test_stale_previous_can_miss_every_level_and_seeds_can_disagree(self):
+        for median in (0, 1, 30, 105, 900, 5000):
+            with self.subTest(median=median):
+                results, score = climbed({A: 0, B: 5000, C: median}, find=median, previous=(100, 110))
+                self.assertEqual(len(holds(results)), len(set(holds(results))))
+                self.assertIn((C, score['score'] or 1), holds(results))
+                if median == 5000:
+                    self.assertEqual((score['score'], score['broke_at']), (5000, None))
+                else:
+                    self.assertLessEqual(score['score'], median)
+                    self.assertGreater(score['broke_at'], median)
+                    self.assertLessEqual(score['broke_at'], max(score['score'] + 1, score['score'] * 11 // 10))
 
     def test_holds_start_where_find_passed_close_in_and_settle_both_ends_with_the_second_seed(self):
         results, score = climbed({A: 300, B: 300, C: 300})

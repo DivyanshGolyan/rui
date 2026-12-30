@@ -1,4 +1,5 @@
 import math
+from itertools import pairwise
 
 SEEDS = ('round-1-a', 'round-1-b', 'round-1-c')
 AGREE = 2
@@ -8,12 +9,26 @@ MAX = 5000
 RETRIES = 3
 
 
-def find_levels(start=START, top=MAX):
+def grow_by_half(count):
+    return (3 * count + 1) // 2
+
+
+def find_levels(start=START, top=MAX, previous=None):
+    if previous is not None:
+        passed, failed = previous
+        if type(passed) is not int or type(failed) is not int:
+            raise ValueError('--previous needs two integer counts')
+        if not 1 <= passed < failed <= top or not close_enough(passed, failed):
+            raise ValueError('--previous needs 1 <= PASS < FAIL <= max, within 10% or one agent')
+        below = max(1, min(passed - 1, -(-passed * 10 // 11)))
+        above = min(top, max(failed + 1, grow_by_half(passed)))
+        upper = min(top, max(above + 1, above * 11 // 10))
+        return sorted({below, passed, failed, above, upper})
     if not 1 <= start <= top:
         raise ValueError(f'levels need 1 <= start <= max, not {start} and {top}')
     levels = [start]
     while levels[-1] < top:
-        levels.append(min(top, -(-levels[-1] * 3 // 2)))
+        levels.append(min(top, grow_by_half(levels[-1])))
     return levels
 
 
@@ -33,11 +48,11 @@ def finished_find(results):
     return decided(finds(results))
 
 
-def next_find(results, start=START, top=MAX):
+def next_find(results, start=START, top=MAX, previous=None):
     found = finds(results)
     if decided(found) or len(found) > RETRIES:
         return None
-    return find_levels(start, top)
+    return find_levels(start, top, previous)
 
 
 def by_count(holds):
@@ -65,10 +80,25 @@ def bracket(verdicts):
     return best, ceiling
 
 
+def close_enough(low, high):
+    return high * 10 <= low * 11 or high - low <= 1
+
+
+def short_neighbor(find, best, ceiling, top):
+    for low, high in pairwise(find['levels_planned']):
+        if not (0 < low < high <= top and close_enough(low, high)):
+            continue
+        if ceiling is None and low == best == find['passed'] and high == find['broke_at']:
+            return high
+        if not best and high == ceiling and high <= find['passed']:
+            return low
+    return None
+
+
 def closer(best, ceiling, top):
     if ceiling is None:
         return min(top, -(-best * 6 // 5)) if best < top else None
-    if ceiling * 10 <= best * 11 or ceiling - best <= 1:
+    if close_enough(best, ceiling):
         return None
     if not best:
         return ceiling * 5 // 6
@@ -106,7 +136,7 @@ def hold_state(results, top):
     best, ceiling = bracket(verdicts)
     if not best and ceiling is None:
         return hold(max(1, min(top, find['passed'] or find['broke_at'] * 3 // 4)))
-    if agents := closer(best, ceiling, top):
+    if agents := short_neighbor(find, best, ceiling, top) or closer(best, ceiling, top):
         return hold(agents)
     if agents := next((agents for agents in (best, ceiling) if agents and not verdicts[agents][1]), None):
         return hold(agents)
@@ -119,8 +149,8 @@ def next_hold(results, top=MAX):
     return hold_state(results, top)[0]
 
 
-def next_run(results, start=START, top=MAX):
-    if levels := next_find(results, start, top):
+def next_run(results, start=START, top=MAX, previous=None):
+    if levels := next_find(results, start, top, previous):
         return FIND_SEED, levels, False
     if finished_find(results) and (move := next_hold(results, top)):
         return move[0], [move[1]], True

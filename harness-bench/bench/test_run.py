@@ -1071,6 +1071,34 @@ class LevelsTest(unittest.TestCase):
                 path.write_text(json.dumps({**result, 'embedded': embedded}))
                 self.assertIn(expected, report.summary(path.parent)[0])
 
+    def test_previous_guides_find_and_holds_resume_without_it(self):
+        directory = self.root / 'climb'
+        common = ['--harness', self.harness, '--box', 'none', '--out', str(directory),
+                  '--max', '7', '--bin-dir', str(self.root / 'bin')]
+        fail = [{'delay_s': 2}]
+
+        def run_command(args, levels):
+            (self.root / 'bin/script.json').write_text(json.dumps({'levels': levels}))
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(__main__.main([*args, *common]), 0)
+            return json.loads((directory / 'score.json').read_text())
+
+        score = run_command(['find', '--previous', '5', '6'], [OK, OK, fail])
+        self.assertEqual(report.results(directory)[0]['levels_planned'], [4, 5, 6, 7])
+        for attempt in (OK, fail, OK, fail):
+            self.assertIsNone(score['score'])
+            score = run_command(['hold'], [attempt])
+        self.assertEqual((score['score'], score['broke_at']), (5, 6))
+        self.assertEqual(run_command(['climb', '--previous', '4', '5'], []), score)
+        self.assertEqual(len(report.results(directory)), 5)
+
+    def test_previous_is_an_alternative_to_start_only_for_find_and_climb(self):
+        common = ['--harness', self.harness, '--box', 'none', '--out', str(self.root)]
+        for args in (['find', *common, '--start', '100'], ['climb', *common, '--start', '2'],
+                     ['hold', *common], ['score', str(self.root)]):
+            with self.subTest(args=args), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                __main__.parser().parse_args([*args, '--previous', '100', '110'])
+
     def test_score_and_resume_require_the_size_used_by_find(self):
         (self.root / 'bin/script.json').write_text(json.dumps({'levels': [OK]}))
         directory = self.root / 'large'

@@ -22,15 +22,32 @@ A hold takes about 20 minutes, plus loading the agents' history first.
     python3 -m bench hold --harness rui --box slurm --out /data/rui
     python3 -m bench score /data/rui
 
-`find` uses seed `round-1-find`, adds agents in one run with short levels and grows by half from `--start` (100) to `--max` (5000).
-It only says where to start.
+`find` uses seed `round-1-find` and adds agents in one run with short levels.
+By default it grows by half from `--start` (100) to `--max` (5000).
+For a repeat run, give `find` or `climb` the previous `score` and `broke_at` for the same harness and memory size in place of `--start`.
+Use a fresh output directory.
+
+    python3 -m bench climb --harness rui --box slurm --out /data/rui-next --previous 100 110
+
+Both counts must be positive, increasing, at most `--max` and within 10% or one agent of each other.
+The short search starts one step below the old score, then tries the old score and the count that failed.
+If both pass, it tries 50% above the old score and one more step above that.
+A step is about 10% or one agent at small counts. The search stops at the first failure or `--max`.
+For example, `--previous 100 110` plans 91, 100, 110, 150 and 165.
+This can save holds when capacity stays close to the last score.
+If every short level passes or every level fails, holds continue beyond the short search as needed.
+A stale estimate can cost extra holds.
+Only fresh holds confirm counts. Run `hold` and `score` without `--previous`.
+
 `hold` does the next hold, one per call: one run at one agent count, measured for 15 minutes.
 Call it until it says `nothing left to hold`, which means there is a score.
 If holds of one count were invalid too often, it says so instead and there is no score.
 The holds use seeds `round-1-a`, `round-1-b` and `round-1-c`.
 A count is held when two seeds pass there, and failed when two seeds fail there.
 The first hold is at the count `find` last passed, or three quarters of the count it failed at if it passed none.
-Seed `round-1-a` goes up or down by a factor of 1.2, then between the best count passed and the lowest count failed until they are within 10%.
+Seed `round-1-a` tries the neighboring count from the current short run if it is within 10% or one agent in the direction needed.
+Otherwise it steps up or down by a factor of 1.2.
+Once it has a pass and a failure above it, it narrows the gap to 10% or one agent.
 Seed `round-1-b` then holds the best count, and then the failed count above it.
 Seed `round-1-c` holds a count only when the first two disagree there.
 If a count turns out the other way, the search goes on from it.
