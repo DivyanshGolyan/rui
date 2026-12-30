@@ -2464,7 +2464,11 @@ fn deliver(self: *Self, outcome: anyerror!void) !?Next {
             self.host.apply(.{ .launched = answer.start_host.launch });
             return next;
         },
-        .host => |ticket| return self.takeHostRead(answer.host, ticket),
+        .host => |ticket| return switch (host_link.takeHostRead(&self.state.link, ticket.?)) {
+            .stale => null,
+            .refresh => self.takeHostRead(answer.host, null),
+            .probe => self.takeHostRead(answer.host, ticket),
+        },
         .dial => |dial| {
             const dialed: host_link.DialOutcome = if (outcome) |_| switch (answer.dialed) {
                 .line => |line| blk: {
@@ -5233,6 +5237,34 @@ fn readHostOnce(rig: *Rig) !void {
         try overview.dispatch(.all);
         try rig.answered();
         try std.testing.expect(try rig.next(try overview.complete()) == null);
+    }
+}
+
+test "a Host change retires a queued probe or periodic result before it can replace the facts" {
+    for ([_]bool{ false, true }) |probe| {
+        const ops = HostRecovery.operations();
+        var cancellation: client.Cancellation = .{};
+        const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, ops, &cancellation);
+        defer rig.close();
+        const overview = rig.overview;
+        _ = try overview.event(.{ .tick = test_now_s * 1000 });
+        try std.testing.expect(try rig.settle() == null);
+        if (probe) {
+            HostRecovery.availability = .stopped;
+            HostRecovery.last_stop = .unasked;
+            _ = try overview.event(.{ .link = .lost });
+        } else overview.queueHost(null);
+        try overview.dispatch(.all);
+        try rig.answered();
+        try std.testing.expect(overview.job == .host);
+        const next: [16]u8 = @splat(2);
+        const replacement: HostRead = .{ .observation = .{ .ready = .{ .facts = .{ .instance = next, .started_at = test_now_s, .slots = 2, .slots_in_use = 0 } } } };
+        _ = try overview.takeHostRead(replacement, null);
+        try std.testing.expect(try overview.complete() == null);
+        try std.testing.expectEqual(next, overview.state.read_instance.?);
+        try std.testing.expectEqual(next, overview.host.observation.ready.facts.instance);
+        try std.testing.expect(overview.commands.empty());
+        try std.testing.expectEqual(0, HostRecovery.starts);
     }
 }
 
