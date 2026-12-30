@@ -316,6 +316,14 @@ pub const StepRange = struct {
     first_at: u64,
     last_at: u64,
     count: u64,
+
+    pub fn one(key: Search.Cursor, at: u64) StepRange {
+        return .{ .first = key, .last = key, .first_at = at, .last_at = at, .count = 1 };
+    }
+
+    pub fn join(older: StepRange, newer: StepRange) StepRange {
+        return .{ .first = older.first, .last = newer.last, .first_at = older.first_at, .last_at = newer.last_at, .count = older.count + newer.count };
+    }
 };
 
 pub const Page = struct {

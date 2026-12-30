@@ -102,19 +102,11 @@ pub const Steps = union(enum) {
     collapsed: StepRange,
     member: StepRange,
 
-    pub fn join(older: StepRange, newer: StepRange) StepRange {
-        return .{ .first = older.first, .last = newer.last, .first_at = older.first_at, .last_at = newer.last_at, .count = older.count + newer.count };
-    }
-
-    pub fn one(key: Key, at: u64) StepRange {
-        return .{ .first = key.address(), .last = key.address(), .first_at = at, .last_at = at, .count = 1 };
-    }
-
     pub fn closed(self: Steps, key: Key, at: u64) ?StepRange {
         return switch (self) {
             .ordinary, .member => null,
             .collapsed => |range| range,
-            .single => one(key, at),
+            .single => StepRange.one(key.address(), at),
         };
     }
 };
@@ -830,7 +822,7 @@ pub const Window = struct {
         if (index == self.open_ranges.items.len) return;
         const open = self.open_ranges.items[index];
         if (last.order(.from(open.last)) == .eq and last.order(.from(next.first)) == .lt) {
-            self.extendMembers(open, Steps.join(open, next));
+            self.extendMembers(open, StepRange.join(open, next));
         }
     }
 
@@ -845,7 +837,7 @@ pub const Window = struct {
         if (edge.key.item().order(entry.key.item()) == .eq) return .separate;
         const existing = self.stepsAt(edge.key);
         const old = if (existing == .member) existing.member else existing.closed(edge.key, edge.at) orelse return .separate;
-        const combined = if (backward) Steps.join(incoming, old) else Steps.join(old, incoming);
+        const combined = if (backward) StepRange.join(incoming, old) else StepRange.join(old, incoming);
         if (existing == .member) {
             self.extendMembers(old, combined);
             return .expand;
@@ -4831,7 +4823,7 @@ test "feed_window an evicted open range grows on a detached scan and survives a 
     var anchor: Feed = .{};
     const old: StepRange = .{ .first = .{ .position = 2, .ordinal = 0 }, .last = .{ .position = 4, .ordinal = 0 }, .count = 2, .first_at = 1, .last_at = 2 };
     const more: StepRange = .{ .first = .{ .position = 6, .ordinal = 1 }, .last = .{ .position = 6, .ordinal = 3 }, .count = 3, .first_at = 3, .last_at = 3 };
-    const all = Steps.join(old, more);
+    const all = StepRange.join(old, more);
     try window.append(&.{ testEntry(1, "before"), .{ .key = .from(old.first), .text = .{ .bytes = "first\n" }, .steps = .{ .member = old } } });
     window.observeTail(old, false);
     window.trim(0, 1);

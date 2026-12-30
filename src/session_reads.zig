@@ -1355,7 +1355,7 @@ const FakeHost = struct {
 
     const PageFault = enum { cancel, instance, generation, end };
     const ImageStage = enum { list, first, second };
-    const Tail = struct { value: protocol.ActivityItem.Value, batch_size: u64 = 1, excluded_at: ?u64 = null, applied_at: ?u64 = null };
+    const Tail = struct { value: protocol.ActivityItem.Value, at: u64 = 1, batch_size: u64 = 1, excluded_at: ?u64 = null, applied_at: ?u64 = null };
     const text = "please wait\nfor the build";
 
     fn content() content_value.Reference {
@@ -1426,7 +1426,7 @@ const FakeHost = struct {
             value.admission.turn = 1;
         };
         if (value == .tool_result and row.ordinal > 1) value.tool_result.call += row.ordinal - 1;
-        return .{ .position = position, .ordinal = if (value == .tool_result) @max(row.ordinal, 1) else row.ordinal, .at = 1, .value = value };
+        return .{ .position = position, .ordinal = if (value == .tool_result) @max(row.ordinal, 1) else row.ordinal, .at = tail.at, .value = value };
     }
 
     fn page(self: *const FakeHost, end: u64, position: u64, ordinal: ?u64, direction: @FieldType(protocol.ActivityFacts, "direction"), view: protocol.ActivityPage.View, kinds: protocol.ActivityPage.Kinds, limit: u8) protocol.ActivityFacts {
@@ -1445,8 +1445,8 @@ const FakeHost = struct {
             const value = self.item(row, end);
             if (kinds.contains(std.meta.activeTag(value.value)) and (view == .raw or FeedRole.of(&value.value) != .hidden)) {
                 if (ActivityRow.count(&facts) == limit) break;
-                if (view == .grouped and FeedRole.of(&value.value) == .step) {
-                    var range = feed_window.Steps.one(.{ .position = value.position, .ordinal = value.ordinal }, value.at);
+                if (view == .grouped and FeedRole.of(&value.value).joinsGroup()) {
+                    var range = activity_facts.StepRange.one(.{ .position = value.position, .ordinal = value.ordinal }, value.at);
                     var after = self.step(row, end, direction);
                     while (after) |other| {
                         const neighbor = self.item(other, end);
@@ -1458,8 +1458,8 @@ const FakeHost = struct {
                             .step => {},
                             else => break,
                         }
-                        const one = feed_window.Steps.one(.{ .position = neighbor.position, .ordinal = neighbor.ordinal }, neighbor.at);
-                        range = if (direction == .forward) feed_window.Steps.join(range, one) else feed_window.Steps.join(one, range);
+                        const one = activity_facts.StepRange.one(.{ .position = neighbor.position, .ordinal = neighbor.ordinal }, neighbor.at);
+                        range = if (direction == .forward) activity_facts.StepRange.join(range, one) else activity_facts.StepRange.join(one, range);
                         after = self.step(other, end, direction);
                     }
                     if (range.count > 1) {
@@ -3233,9 +3233,9 @@ test "Activity reveal crosses empty pages to the preceding row and never picks a
 test "Activity reveal opens a middle step with its full range and reads no hidden content" {
     const search = try protocol.ToolLine.plain("Search");
     const tail = [_]FakeHost.Tail{
-        .{ .value = .{ .hosted_call = .{ .presentation = .{ .line = search, .code = .succeeded, .sign = .finished, .publication_position = 1 }, .action = .{ .kind = .search } } } },
-        .{ .value = .{ .hosted_call = .{ .presentation = .{ .line = search, .code = .failed, .sign = .failed, .publication_position = 2 }, .action = .{ .kind = .search } } } },
-        .{ .value = .{ .hosted_call = .{ .presentation = .{ .line = search, .code = .succeeded, .sign = .finished, .publication_position = 3 }, .action = .{ .kind = .search } } } },
+        .{ .at = 11, .value = .{ .hosted_call = .{ .presentation = .{ .line = search, .code = .succeeded, .sign = .finished, .publication_position = 1 }, .action = .{ .kind = .search } } } },
+        .{ .at = 21, .value = .{ .hosted_call = .{ .presentation = .{ .line = search, .code = .failed, .sign = .failed, .publication_position = 2 }, .action = .{ .kind = .search } } } },
+        .{ .at = 31, .value = .{ .hosted_call = .{ .presentation = .{ .line = search, .code = .succeeded, .sign = .finished, .publication_position = 3 }, .action = .{ .kind = .search } } } },
         .{ .value = .{ .assistant = .{ .content = .{ .value = FakeHost.textValue() }, .final = true } } },
     };
     var host: FakeHost = .{ .history = 0, .tail = &tail, .end = tail.len };
@@ -3246,10 +3246,19 @@ test "Activity reveal opens a middle step with its full range and reads no hidde
     try std.testing.expect(!job.result.near);
     try std.testing.expectEqual(2, job.result.row_count);
     try std.testing.expectEqual(0, host.contents);
-    for (job.result.shownRows()) |row| {
-        try std.testing.expectEqual(3, row.steps.member.count);
-        try std.testing.expectEqual(1, row.steps.member.first.position);
-        try std.testing.expectEqual(3, row.steps.member.last.position);
+    try std.testing.expectEqual(4, host.pages);
+    const range: activity_facts.StepRange = .{ .first = .{ .position = 1, .ordinal = 0 }, .last = .{ .position = 3, .ordinal = 0 }, .first_at = 11, .last_at = 31, .count = 3 };
+    for (job.result.shownRows()) |row| try std.testing.expectEqual(range, row.steps.member);
+    for ([_]bool{ true, false }) |backward| {
+        var window: feed_window.Window = .{};
+        defer window.deinit();
+        var anchor: feed_window.Feed = .{};
+        for (0..3) |i| {
+            const position = if (backward) 3 - i else 1 + i;
+            const entry: feed_window.Entry = .{ .key = .{ .position = position }, .text = .{ .bytes = "step\n" }, .at = tail[position - 1].at, .joins_group = true, .steps = .single };
+            if (i == 0) try window.append(&.{entry}) else try std.testing.expectEqual(.joined, try window.extendGroup(entry, backward, &anchor));
+        }
+        try std.testing.expectEqual(job.result.rows[0].steps.member, window.stepsAt(.from(range.first)).collapsed);
     }
     try std.testing.expect(!job.result.at_end);
     for (1..4) |position| {

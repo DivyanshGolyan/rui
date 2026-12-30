@@ -232,23 +232,12 @@ pub const Reveal = union(enum) {
             const key = row.boundary(self.direction);
             const adjacent = switch (row) {
                 .steps => |range| range,
-                .item => |item| if (window.FeedRole.of(&item.value).joinsGroup()) singleton(key, item.at) else return,
+                .item => |item| if (window.FeedRole.of(&item.value).joinsGroup()) activity.StepRange.one(key, item.at) else return,
             };
-            self.range.count += adjacent.count;
-            switch (self.direction) {
-                .backward => {
-                    self.range.first = adjacent.first;
-                    self.range.first_at = adjacent.first_at;
-                },
-                .forward => {
-                    self.range.last = adjacent.last;
-                    self.range.last_at = adjacent.last_at;
-                },
-            }
-        }
-
-        fn singleton(key: Address, at: u64) activity.StepRange {
-            return .{ .first = key, .last = key, .first_at = at, .last_at = at, .count = 1 };
+            self.range = switch (self.direction) {
+                .backward => activity.StepRange.join(adjacent, self.range),
+                .forward => activity.StepRange.join(self.range, adjacent),
+            };
         }
     };
 
@@ -262,7 +251,7 @@ pub const Reveal = union(enum) {
         } = .exact,
 
         fn group(asked: Address, key: Address, at: u64, end: u64) Lookup {
-            return .{ .asked = asked, .kind = .{ .neighbor = .{ .target = key, .end = end, .range = Neighbor.singleton(key, at) } } };
+            return .{ .asked = asked, .kind = .{ .neighbor = .{ .target = key, .end = end, .range = activity.StepRange.one(key, at) } } };
         }
 
         pub fn cursor(self: Lookup, comptime Cursor: type) Cursor {
@@ -605,6 +594,8 @@ test "Activity reveal selects the answering batch member, groups both sides and 
     try std.testing.expect(expanded.view == .expanded and expanded.kinds.eql(read.conversation));
     try std.testing.expectEqual(42, expanded.position);
     try std.testing.expectEqual(19, expanded.ordinal.?);
+    try std.testing.expectEqual(1, members.first_at);
+    try std.testing.expectEqual(3, members.last_at);
     try std.testing.expectEqual(31, members.count);
     try std.testing.expectEqual(1, members.first.ordinal);
     try std.testing.expectEqual(31, members.last.ordinal);

@@ -306,7 +306,7 @@ pub const Projection = struct {
         };
         if (self.pending) |*group| {
             const first, const last = if (self.window.direction == .forward) .{ group.*, range } else .{ range, group.* };
-            group.* = .{ .first = first.first, .first_at = first.first_at, .last = last.last, .last_at = last.last_at, .count = first.count + last.count };
+            group.* = StepRange.join(first, last);
         } else self.pending = range;
         return true;
     }
