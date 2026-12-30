@@ -33,7 +33,6 @@ const status_page = @import("status_page.zig");
 const background_list = @import("background_list.zig");
 const first_line = @import("first_line.zig");
 const ChatInfo = @import("chat_info.zig");
-const activity_read = @import("activity_read.zig");
 const ReadPhase = departure.ReadPhase;
 const feed_reads = @import("feed_reads.zig");
 const feed_window = @import("feed_window.zig");
@@ -316,18 +315,6 @@ pub const CommandRun = struct {
     }
 };
 
-fn pageCursor(plan: FeedPolicy.Page, members: ?feed_window.StepRange, frozen_end: ?u64) protocol_reply.ActivityCursor {
-    var cursor: protocol_reply.ActivityCursor = .{
-        .direction = if (plan.direction == .backward) .backward else .forward,
-        .view = if (members != null) .expanded else plan.view,
-        .limit = plan.limit,
-        .kinds = if (plan.kinds == .all) .full else activity_read.conversation,
-        .end = if (plan.kinds == .all and plan.continuing) frozen_end else null,
-    };
-    if (plan.from) |from| feed_scan.startAt(&cursor, from);
-    return cursor;
-}
-
 fn readTitleHint(job: Work, task: *Task, first: Line.First) !void {
     job.result.hint = .absent;
     const requests = task.requests();
@@ -394,7 +381,7 @@ fn readEdge(reads: client.SessionReads, cursor: protocol_reply.ActivityCursor) !
 fn scanPage(job: Work, task: *Task, plan: FeedPolicy.Page, members: ?feed_window.StepRange) !void {
     const requests = task.requests();
     const activity = job.request.read.activityPage();
-    const paths = try requests.resolveActivityRoute(job.env.store, job.env.session, pageCursor(plan, members, if (activity) |asked| asked.end else null));
+    const paths = try requests.resolveActivityRoute(job.env.store, job.env.session, Projection.request(protocol_reply.ActivityCursor, plan, members, if (activity) |asked| asked.end else null));
     const reads = client.SessionReads.bound(requests, &paths, job.env.session);
     if (job.request.read.activityOrIdle().accepted) |probe| {
         job.result.accepted = try readAccepted(requests, &paths, job.env.session, probe);
@@ -463,7 +450,7 @@ fn previousFailure(reads: client.SessionReads, view: protocol.ActivityPage.View,
 fn scanAt(job: Work, task: *Task, reads: client.SessionReads, plan: FeedPolicy.Page, members: ?feed_window.StepRange) !feed_scan.Progress {
     job.result.page = plan;
     const activity = job.request.read.activityPage();
-    const page = switch (try reads.activityPage(pageCursor(plan, members, if (activity) |asked| asked.end else null))) {
+    const page = switch (try reads.activityPage(Projection.request(protocol_reply.ActivityCursor, plan, members, if (activity) |asked| asked.end else null))) {
         .page => |page| page,
         .failure => |failure| return reads.failRead(failure),
     };
@@ -3042,7 +3029,7 @@ test "session_reads rendered row kinds keep their own text and feed_window draws
 test "session_reads forward request cursor stays exclusive during queue transitions" {
     for ([_]u64{ 0, 1, 7, std.math.maxInt(u64) }) |ordinal| for ([_]bool{ false, true }) |continuing| {
         const key: Key = .{ .position = 40, .ordinal = ordinal };
-        const cursor = pageCursor(.{ .direction = .forward, .kinds = .all, .started_from = key, .from = key, .continuing = continuing }, null, 90);
+        const cursor = Projection.request(protocol_reply.ActivityCursor, .{ .direction = .forward, .kinds = .all, .started_from = key, .from = key, .continuing = continuing }, null, 90);
         try cursor.validate();
         try std.testing.expectEqual(@as(u64, 40), cursor.position);
         try std.testing.expectEqual(if (ordinal == std.math.maxInt(u64)) @as(?u64, null) else ordinal, cursor.ordinal);

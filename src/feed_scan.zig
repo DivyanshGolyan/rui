@@ -65,6 +65,18 @@ pub fn Projection(comptime Cursor: type) type {
         progress: Progress = .{},
         failures: timer_failures.Page = .{},
 
+        pub fn request(comptime Request: type, plan: Policy.Page, members: ?activity.StepRange, frozen_end: ?u64) Request {
+            var cursor: Request = .{
+                .direction = if (plan.direction == .backward) .backward else .forward,
+                .view = if (members != null) .expanded else plan.view,
+                .limit = plan.limit,
+                .kinds = if (plan.kinds == .all) .full else read.conversation,
+                .end = if (plan.kinds == .all and plan.continuing) frozen_end else null,
+            };
+            if (plan.from) |from| startAt(&cursor, from);
+            return cursor;
+        }
+
         pub fn next(self: *Self) ?Entry {
             if (self.partial != null and self.plan.direction == .forward) return null;
             const count = Row.count(self.facts);
@@ -192,7 +204,7 @@ pub fn beforeItem(key: anytype) ?@TypeOf(key) {
     return .{ .position = key.position - 1, .ordinal = std.math.maxInt(u64) };
 }
 
-pub fn startAt(cursor: anytype, from: anytype) void {
+fn startAt(cursor: anytype, from: anytype) void {
     cursor.position = from.position;
     cursor.ordinal = if (from.ordinal != std.math.maxInt(u64)) from.ordinal else if (cursor.direction == .backward) @as(u64, std.math.maxInt(i64)) else null;
 }
@@ -558,6 +570,10 @@ test "Activity reveal selects the answering batch member, groups both sides and 
     facts.direction = .forward;
     facts.groups[0] = .{ .first = .{ .position = 42, .ordinal = 21 }, .last = .{ .position = 42, .ordinal = 31 }, .first_at = 2, .last_at = 3, .count = 11 };
     const members = group.members(earlier, Group.edge(&facts)).?;
+    const expanded = TestProjection.request(read.ActivityPage, wanted.plan(TestKey), members, null);
+    try std.testing.expect(expanded.view == .expanded and expanded.kinds.eql(read.conversation));
+    try std.testing.expectEqual(42, expanded.position);
+    try std.testing.expectEqual(19, expanded.ordinal.?);
     try std.testing.expectEqual(31, members.count);
     try std.testing.expectEqual(1, members.first.ordinal);
     try std.testing.expectEqual(31, members.last.ordinal);
