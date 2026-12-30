@@ -38,6 +38,7 @@ pub const Presentation = struct {
     details_available: bool = false,
     in_flight: bool = false,
     decision_pending: bool = false,
+    repair: bool = false,
 };
 
 const rejection_suffix = " · " ++ keyWords(.discard);
@@ -120,7 +121,10 @@ pub fn presentation(opening: bool, approval: Approval, held: ?Held) Presentation
         };
         if (original.kind == .message) result.note = shown.line else result.status = shown.line;
         result.action = shown.action;
-        if (original.failure) |failure| std.debug.assert(std.mem.endsWith(u8, failure.say.words, keyWords(failure.key)));
+        if (original.failure) |failure| {
+            std.debug.assert(std.mem.endsWith(u8, failure.say.words, keyWords(failure.key)));
+            result.repair = failure.key == .status;
+        }
         result.details = original.state != .submitting;
         result.details_available = true;
         result.in_flight = original.kind != .message and original.state == .submitting;

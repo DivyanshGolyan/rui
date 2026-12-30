@@ -968,7 +968,7 @@ fn showSubmissionFailure(self: *Self) !void {
     try self.init.io.vtable.fileSeekTo(self.init.io.userdata, file, 0);
     var buffer: [4096]u8 = undefined;
     var output = file.writerStreaming(self.init.io, &buffer);
-    try reads.writeSubmission(self.submission.facts().view, if (self.heldFailure()) |failure| failure.page else null, &output.interface);
+    try reads.writeSubmission(self.composeFacts().inspection(), if (self.heldFailure()) |failure| failure.page else null, &output.interface);
     try output.flush();
     _ = try self.screen.show(.{ .details = .{ .file = .{ .io = self.init.io, .file = file } } });
 }
@@ -2073,6 +2073,7 @@ fn drawAt(self: *Self, ctx: vxfw.DrawContext, now_ms: u64, awake_ns: @FieldType(
         .recovery = if (original_presentation.action) |action| .{
             .original = submitted.view.?,
             .action = action,
+            .repair = original_presentation.repair,
         } else null,
         .progress = if (self.upgradePhase() == .reobserving) Say.quiet(session_upgrade.rereading) else send.progress,
         .stoppable = said.stoppable,
@@ -3854,7 +3855,7 @@ fn startQueuedCommand(self: *Self) !void {
     const job = self.freeze(.{ .inspection = switch (kind) {
         .command => .{ .command = .{ .length = text.len, .slash = self.panel.saveEffect() == .configure and slash_route.configures(text) != null } },
         .copy => |copy| .{ .copy_answer = copy },
-        .requests => .{ .requests = .{ .submission = self.submission.facts().view } },
+        .requests => .{ .requests = .{ .submission = self.composeFacts().inspection() } },
     } });
     switch (job.request.read.inspection) {
         .command => job.request.holdCommand(text),
@@ -9914,6 +9915,38 @@ test "SessionFrontend footer recovery keeps an unconfirmed Decision ahead of loc
         defer _ = self.submission.join();
         try std.testing.expect(self.submission.facts().running);
     };
+}
+
+test "SessionFrontend footer recovery keeps copy feedback and clickable Message details during approval" {
+    for ([_]u16{ 46, 140 }) |width| {
+        const held = try HeldFrontend.create();
+        defer held.destroy();
+        held.size = .{ .width = width, .height = 30 };
+        const self = &held.self;
+        self.files.details = try held.tmp.dir.createFile(std.testing.io, "details", .{ .read = true });
+        defer self.files.details.close(std.testing.io);
+        self.submission.core.intent = .{ .message = self.input.submitText("original input") };
+        self.submission.core.key = @splat('K');
+        self.submission.core.progress.state = .unconfirmed;
+        self.submission.core.last_error = error.RequestBindingMismatch;
+        self.live.work = .{ .state = .{ .approval = .{ .since = 1 } }, .first_action = 17 };
+        self.notice.update(.{ .show = .{ .say = Say.quiet("Copied 3 lines"), .now_ms = self.nowMs() } });
+        const frame = try held.draw();
+        const shown = try held.rendered(frame);
+        try std.testing.expect(std.mem.indexOf(u8, shown, "Copied 3 lines") != null);
+        try std.testing.expect(std.mem.indexOf(u8, shown, keymap.retry_hint) == null);
+        const at = FeedView.originIn(frame, self.chrome.details.widget(), 0, 0) orelse return error.MissingRecoveryAction;
+        try held.clickAt(frame, .{ .row = @intCast(at.row), .col = @intCast(at.col) });
+        try std.testing.expectEqual(Screen.ViewKind.details, self.screen.view);
+        const page = self.screen.browsing.text();
+        try std.testing.expect(std.mem.indexOf(u8, page, &self.submission.core.key) != null);
+        try std.testing.expect(std.mem.indexOf(u8, page, "RequestBindingMismatch") != null);
+        try std.testing.expect(std.mem.indexOf(u8, page, "waiting Action") != null);
+        try std.testing.expect(std.mem.indexOf(u8, page, "ctrl+r") == null);
+        self.live.work = .idle;
+        try self.showSubmissionFailure();
+        try std.testing.expect(std.mem.indexOf(u8, self.screen.browsing.text(), "ctrl+r retries this exact original") != null);
+    }
 }
 
 test "SessionFrontend footer recovery keeps the unconfirmed Decision and details during approval" {

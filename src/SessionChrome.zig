@@ -53,6 +53,7 @@ pub const Identity = struct {
 pub const Recovery = struct {
     original: SubmissionView,
     action: session_notice.Key,
+    repair: bool = false,
     placement: enum { normal, promoted, queued } = .normal,
 };
 
@@ -295,13 +296,15 @@ fn drawFooter(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vx
         self.details.label = "";
     }
     const offer = if (self.keys.other_actions) self.offer else null;
-    const promoted = offer != null and offer.?.placement == .promoted;
+    const ordinary_details = offer != null and offer.?.action == .status and !offer.?.repair;
+    const promoted = offer != null and offer.?.placement == .promoted and !ordinary_details;
     const prefix = if (self.list_visible) "─ " else "─ ‹ ";
     const edge_room: usize = @as(usize, ctx.max.width.?) -| ctx.stringWidth(prefix);
     const background_buffer = try ctx.arena.create([chrome.background_bytes]u8);
     const background: []const u8 = if (chrome.backgroundWords(background_buffer, self.facts.identity.current)) |words| if (ctx.stringWidth(words) + 2 <= edge_room) words else "" else "";
-    const repair_details = !promoted and offer != null and offer.?.action == .status and self.details.label.len != 0;
-    if (repair_details) self.status.key.label = "";
+    const details_action = !promoted and offer != null and offer.?.action == .status and self.details.label.len != 0;
+    if (details_action) self.status.key.label = "";
+    const repair_details = details_action and offer.?.repair;
     const notice = if (promoted or repair_details) null else self.status.bar.notice;
     const queued = notice != null and offer != null and offer.?.placement == .queued;
     var lead = if (promoted) "" else if (notice) |text|
@@ -309,7 +312,7 @@ fn drawFooter(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vx
     else
         background;
     const separator = glyphs.get(self.facts.script).separator;
-    const recovery = if (repair_details) &self.details else &self.status.key;
+    const recovery = if (details_action) &self.details else &self.status.key;
     const show_recovery = offer != null and (notice == null or queued) and recovery.label.len != 0;
     const size = ctx.max.size();
     if (show_recovery) {
@@ -450,6 +453,7 @@ fn sampleRecovery(action: session_notice.Key, placement: @FieldType(Recovery, "p
             .status => .not_started,
         }, .last_error = null },
         .action = action,
+        .repair = action == .status,
         .placement = placement,
     };
 }

@@ -105,7 +105,7 @@ pub const Inspect = union(enum) {
     edit: Info,
     copy_answer: @FieldType(slash_route.Inspection, "copy"),
     copy_message: feed_window.MessageCopy,
-    requests: struct { configure_count: usize = 0, submission: ?Submission.View = null },
+    requests: struct { configure_count: usize = 0, submission: ?@import("chat_compose.zig").Inspection = null },
 };
 
 pub const Read = union(enum) {

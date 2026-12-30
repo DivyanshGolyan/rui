@@ -15,6 +15,7 @@ const activity_reply = @import("activity_reply.zig");
 const Input = @import("SessionInput.zig");
 const draft_recall = @import("draft_recall.zig");
 const Submission = @import("SessionSubmission.zig");
+const chat_compose = @import("chat_compose.zig");
 const Task = @import("ClientTask.zig");
 const View = @import("session_view.zig");
 const DraftEditor = @import("DraftEditor.zig");
@@ -876,9 +877,15 @@ fn tool(job: Work, task: *Task, target: Target) !void {
     if (job.result.row_count != 1) return error.ToolRowMissing;
 }
 
-pub fn writeSubmission(view: ?Submission.View, failure: ?[]const u8, out: *std.Io.Writer) !void {
+pub fn writeSubmission(view: ?chat_compose.Inspection, failure: ?[]const u8, out: *std.Io.Writer) !void {
     const submission = view orelse return;
-    try out.print("Original reserved request: {s}\n{s}\n", .{ submission.key, failure orelse if (submission.state == .rejected) "Submission rejected; /discard releases only this original, retaining the next draft." else "Publication/admission may be incomplete; ctrl+r retries this exact original." });
+    const advice = failure orelse switch (submission.guidance) {
+        .discard => "Submission rejected; /discard releases only this original, retaining the next draft.",
+        .retry => "Publication/admission may be incomplete; ctrl+r retries this exact original.",
+        .approval => "Resolve the waiting Action before retrying this original.",
+        .unavailable => "Recovery of this original is currently unavailable.",
+    };
+    try out.print("Original reserved request: {s}\n{s}\n", .{ submission.key, advice });
     if (submission.last_error) |err| try out.print("Last submission error: {s}\n", .{@errorName(err)});
 }
 
@@ -1314,7 +1321,7 @@ test "SUI-137 a canonical Store failure on a configure observation fails the ins
     try host.withHost(&action);
 }
 
-fn inspectPage(job: Work, task: *Task, configure_count: usize, submission: ?Submission.View) !void {
+fn inspectPage(job: Work, task: *Task, configure_count: usize, submission: ?chat_compose.Inspection) !void {
     try job.env.files.inspection.setLength(task.io, 0);
     var buffer: [4096]u8 = undefined;
     var output = job.env.files.inspection.writer(task.io, &buffer);
@@ -4104,6 +4111,34 @@ test "session_reads takes the running tools' rows from the Current report, in ba
     try std.testing.expectEqualStrings("", shown[1].line.slice());
 }
 
+test "the requests page uses the original recovery guidance frozen for the read" {
+    const Listing = struct {
+        fn write(_: std.process.Init, _: client.ReadContext, _: []const u8, _: []const u8, out: *std.Io.Writer, _: *SavedRequests) !void {
+            try out.writeAll("Local handles\n");
+        }
+    };
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const page = try tmp.dir.createFile(io, "inspection", .{ .read = true });
+    defer page.close(io);
+    const key: [36]u8 = @splat('K');
+    var facts: chat_compose.Facts = .{ .original = .{ .kind = .message, .state = .unconfirmed, .key = key, .last_error = error.RequestBindingMismatch }, .awaited = 17 };
+    for ([_]bool{ true, false }) |waiting| {
+        var job: Job = .{ .env = .{ .session = "k7m2qx", .requests = Listing.write, .files = .{ .scratch = page, .action = page, .inspection = page, .details = page, .actions = .{ page, page }, .parts = page } } };
+        job.request.read = .{ .inspection = .{ .requests = .{ .submission = facts.inspection() } } };
+        facts.awaited = null;
+        var task: Task = .{ .io = io };
+        try runRead(&job, &task);
+        var bytes: [512]u8 = undefined;
+        const shown = bytes[0..try page.readPositionalAll(io, &bytes, 0)];
+        try std.testing.expect(std.mem.indexOf(u8, shown, &key) != null);
+        try std.testing.expect(std.mem.indexOf(u8, shown, "RequestBindingMismatch") != null);
+        try std.testing.expectEqual(waiting, std.mem.indexOf(u8, shown, "waiting Action") != null);
+        try std.testing.expectEqual(!waiting, std.mem.indexOf(u8, shown, "ctrl+r retries this exact original") != null);
+    }
+}
+
 test "a repair page names the original's key, then its held failure or what its state lets the person do, then its last error" {
     const key: [36]u8 = @splat('K');
     const incomplete = "Publication/admission may be incomplete; ctrl+r retries this exact original.";
@@ -4119,7 +4154,8 @@ test "a repair page names the original's key, then its held failure or what its 
     for (cases) |case| {
         var buffer: [512]u8 = undefined;
         var out = std.Io.Writer.fixed(&buffer);
-        try writeSubmission(.{ .kind = .message, .state = case.state, .key = key, .last_error = case.last_error }, case.failure, &out);
+        const facts: chat_compose.Facts = .{ .original = .{ .kind = .message, .state = case.state, .key = key, .last_error = case.last_error } };
+        try writeSubmission(facts.inspection(), case.failure, &out);
         try std.testing.expectEqualStrings(case.expected, out.buffered());
     }
     var buffer: [8]u8 = undefined;

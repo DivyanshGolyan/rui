@@ -40,6 +40,12 @@ pub const View = struct {
     approval: ?ActionConsent.Request,
 };
 
+pub const Inspection = struct {
+    key: [36]u8,
+    last_error: ?anyerror,
+    guidance: enum { retry, discard, approval, unavailable },
+};
+
 pub const Facts = struct {
     command_queued: bool = false,
     inspecting: bool = false,
@@ -58,6 +64,19 @@ pub const Facts = struct {
 
     pub fn waiting(self: Facts) bool {
         return self.awaited != null or self.approvals.pending != null or self.approvals.current != null;
+    }
+
+    pub fn inspection(self: Facts) ?Inspection {
+        const original = self.original orelse return null;
+        return .{
+            .key = original.key,
+            .last_error = original.last_error,
+            .guidance = if (original.state == .rejected) .discard else switch (self.recovery(null, null)) {
+                .recover => .retry,
+                .needs_decision, .preview_limit => .approval,
+                else => .unavailable,
+            },
+        };
     }
 
     fn permitsRetry(self: Facts, send: Send) bool {
@@ -221,6 +240,25 @@ test "chat actions wait for an awaited or prepared Action before card adoption" 
         try std.testing.expectEqual(key, facts.view().recoverable.?);
         try std.testing.expectEqualStrings(&key, facts.step(.{ .recover = &key }).recover.?);
     }
+}
+
+test "chat actions offer the inspection retry only when the shortcut would recover" {
+    var facts: Facts = .{};
+    try std.testing.expect(facts.inspection() == null);
+    facts.original = .{ .kind = .decision, .state = .unconfirmed, .key = @splat('D'), .last_error = error.Cancelled };
+    try std.testing.expect(facts.inspection().?.guidance == .retry);
+    facts.approvals.current = .{ .action = 21, .complete = false };
+    try std.testing.expect(facts.inspection().?.guidance == .approval);
+    facts.approvals = .{ .pending = 21 };
+    try std.testing.expect(facts.inspection().?.guidance == .approval);
+    facts.approvals = .{};
+    facts.upgrade = .blocked;
+    try std.testing.expect(facts.inspection().?.guidance == .unavailable);
+    facts.upgrade = .active;
+    facts.host_held = true;
+    try std.testing.expect(facts.inspection().?.guidance == .unavailable);
+    facts.original.?.state = .rejected;
+    try std.testing.expect(facts.inspection().?.guidance == .discard);
 }
 
 test "chat actions apply the same send constraints to displayed and activated offers" {
