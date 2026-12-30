@@ -719,17 +719,18 @@ class SubmissionTest(RecordedRun):
                         miss = self.wait(0, "--absent", typed, success=False)
                         self.assertIn("exited before", miss.stderr)
 
-    def test_submission_timeout_names_the_message_when_request_list_blocks(self):
-        (self.term / "term.json").write_text(json.dumps({"session": "approve"}))
-        self.draw(1, "ready", "hello physical")
-        listing = self.root / "list"
-        listing.unlink()
-        os.mkfifo(listing)
-        miss = self.wait(1, "--submission", "hello physical", '["old"]', "1", "--timeout", "1", success=False)
-        self.assertIn("timeout", miss.stderr)
-        self.assertIn("new Message for a6hzpf", miss.stderr)
-        self.assertIn("request", miss.stderr)
-        self.assertIn("list", miss.stderr)
+    def test_submission_timeout_names_the_message_and_the_expired_command(self):
+        def expired_command(*args, timeout, log):
+            raise subprocess.TimeoutExpired(["rui", *args], timeout)
+
+        run = types.SimpleNamespace(rui_cmd=expired_command)
+        before = self.module["SubmissionStart"](frozenset(), 0)
+        with self.assertRaises(self.module["FrameFailure"]) as failure:
+            self.module["wait_submission"](run, None, "a6hzpf", "hello physical", before, None, time.monotonic() + 30)
+        self.assertIn("timeout", str(failure.exception))
+        self.assertIn("new Message for a6hzpf", str(failure.exception))
+        self.assertIn("request", str(failure.exception))
+        self.assertIn("list", str(failure.exception))
 
     def test_evidence_timeout_names_the_wait_when_the_budget_expires_before_launch(self):
         expired = time.monotonic()
