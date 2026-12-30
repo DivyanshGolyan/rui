@@ -622,3 +622,35 @@ test "submission bounded recovery settles each attempt before consuming a group 
         try std.testing.expect(!core.facts().running);
     }
 }
+
+test "submission bounded initial launch failure restores the first draft or keeps the reserved original" {
+    const Test = Core(u64);
+    const creation: FirstCreation = .{ .route = .{ .connection = @import("connection.zig").Name.parse("codex").?, .model = .{} }, .workspace = .{}, .preferences = .{ .reasoning_effort = .low } };
+    const key: [36]u8 = @splat('K');
+    for ([_]Destination{ .prospective, .{ .existing = "k7m2qx" } }) |destination| {
+        var core: Test = .{ .destination = destination };
+        const first = destination == .prospective;
+        const intent: Intent(u64) = if (first) .first(8, creation, null) else .{ .message = 8 };
+        _ = try core.step(.{ .begin = .{ .intent = intent, .before = null } });
+        const attempt = (try core.step(.{ .reserved = key })).launch.?.attempt;
+        try std.testing.expectEqual(Mode.submit, attempt.mode);
+        const failed = try core.step(.{ .launch_failed = attempt });
+        try std.testing.expectEqual(@as(?u64, if (first) 8 else null), failed.restore);
+        try std.testing.expect(failed.release == null and failed.launch == null);
+        try std.testing.expect(!core.facts().running);
+        try std.testing.expectEqual(Test.Effect{}, try core.step(.{ .launch_failed = attempt }));
+        try std.testing.expectEqual(Test.Effect{}, try core.step(.{ .joined = .{ .attempt = attempt, .sealed = false, .result = error.Cancelled } }));
+        try std.testing.expectEqual(Test.Effect{}, try core.step(.idle));
+        _ = try core.step(.{ .recover = &key });
+        const recovery = try core.step(.idle);
+        if (first) {
+            try std.testing.expectEqual(Test.Effect{}, recovery);
+            try std.testing.expect(core.facts().held == null and core.facts().view == null);
+        } else {
+            const work = recovery.launch.?;
+            try std.testing.expectEqual(Mode.recover, work.attempt.mode);
+            try std.testing.expectEqual(key, work.attempt.key);
+            try std.testing.expectEqual(@as(u64, 8), work.intent.message);
+        }
+    }
+}
