@@ -985,24 +985,13 @@ const Click = union(enum) {
 };
 
 fn submissionPresentation(self: *const Self, view: ?Submission.View, stoppable: bool) session_notice.Presentation {
-    var presentation = session_notice.presentation(self.reading.opening.owing(), self.app_consent.asking(), self.failures.original(view));
-    if (presentation.action != .retry or !self.composeFacts().waiting()) return presentation;
-
-    const original = view.?;
-    presentation.action = .status;
-    if (original.kind == .message) presentation.note = .quiet(if (original.state == .not_started) "Not sent · details" else "Not confirmed · details");
-    if (!self.reading.opening.owing()) presentation.status = switch (original.kind) {
-        .message => self.waitingNotice("", stoppable),
-        .decision => if (original.state == .not_started) self.waitingNotice("Decision not sent · ", stoppable) else self.waitingNotice("Decision not confirmed · ", stoppable),
-        .session_retry => if (original.state == .not_started) self.waitingNotice("Retry not sent · ", stoppable) else self.waitingNotice("Retry not confirmed · ", stoppable),
-    };
-    return presentation;
-}
-
-fn waitingNotice(self: *const Self, comptime prefix: []const u8, stoppable: bool) Say {
-    if (self.app_consent.asking()) return if (prefix.len == 0) session_notice.decision(self.screen.view == .action) else .attention(prefix ++ "details");
-    const words = prefix ++ "Decide in another viewer";
-    return .attention(if (stoppable) words ++ " · " ++ session_chrome.stop_key else words);
+    const approval: session_notice.Approval = if (self.app_consent.asking())
+        .{ .here = .{ .visible = self.screen.view == .action } }
+    else if (self.composeFacts().waiting())
+        .{ .elsewhere = .{ .stoppable = stoppable } }
+    else
+        .none;
+    return session_notice.presentation(self.reading.opening.owing(), approval, self.failures.original(view));
 }
 
 fn chromeClick(comptime click: Click) *const fn (*anyopaque, *vxfw.EventContext) anyerror!void {

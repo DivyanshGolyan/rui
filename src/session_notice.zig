@@ -84,7 +84,22 @@ pub const max_line_bytes = @max(
     too_large.words.len,
 );
 
-pub fn presentation(opening: bool, waiting: bool, held: ?Held) Presentation {
+pub const Approval = union(enum) {
+    none,
+    here: struct { visible: bool },
+    elsewhere: struct { stoppable: bool },
+
+    fn guidance(self: Approval, comptime prefix: []const u8) Say {
+        const words = prefix ++ "Decide in another viewer";
+        return switch (self) {
+            .none => unreachable,
+            .here => |card| if (prefix.len == 0) decision(card.visible) else .attention(prefix ++ comptime keyWords(.status)),
+            .elsewhere => |other| .attention(if (other.stoppable) words ++ " · " ++ @import("session_line.zig").stop_hint else words),
+        };
+    }
+};
+
+pub fn presentation(opening: bool, approval: Approval, held: ?Held) Presentation {
     var result: Presentation = .{};
     if (held) |original| {
         const shown: struct { line: ?Say, action: ?Key } = if (original.failure) |failure|
@@ -114,12 +129,23 @@ pub fn presentation(opening: bool, waiting: bool, held: ?Held) Presentation {
             .not_started, .rejected => false,
         };
     }
+    if (approval != .none and result.action == .retry) {
+        const original = held.?;
+        const unsent = original.state == .not_started;
+        result.action = .status;
+        if (original.kind == .message) result.note = .quiet(if (unsent) "Not sent · " ++ comptime keyWords(.status) else "Not confirmed · " ++ comptime keyWords(.status));
+        result.status = switch (original.kind) {
+            .message => approval.guidance(""),
+            .decision => if (unsent) approval.guidance("Decision not sent · ") else approval.guidance("Decision not confirmed · "),
+            .session_retry => if (unsent) approval.guidance("Retry not sent · ") else approval.guidance("Retry not confirmed · "),
+        };
+    } else if (approval == .here) {
+        result.status = .quiet("");
+        result.in_flight = false;
+    }
     if (opening) {
         result.status = .quiet("Opening…");
         result.in_flight = true;
-    } else if (waiting) {
-        result.status = .quiet("");
-        result.in_flight = false;
     }
     return result;
 }
@@ -176,11 +202,11 @@ pub fn follow(held: ?submission.State, published: bool, draft_empty: bool, actio
 }
 
 test "SUI-14 a held original fixes its slot, action, details and in-flight over every kind and state, and opening or waiting supersedes it" {
-    try std.testing.expectEqualDeep(Presentation{}, presentation(false, false, null));
+    try std.testing.expectEqualDeep(Presentation{}, presentation(false, .none, null));
     for (std.enums.values(submission.Kind)) |kind| {
         for ([_]submission.State{ .not_started, .submitting, .unconfirmed, .rejected }) |state| {
             const held: Held = .{ .kind = kind, .state = state };
-            const shown = presentation(false, false, held);
+            const shown = presentation(false, .none, held);
             try std.testing.expect(shown.details_available);
             try std.testing.expectEqual(state != .submitting, shown.details);
             try std.testing.expectEqual(kind != .message and state == .submitting, shown.in_flight);
@@ -211,17 +237,17 @@ test "SUI-14 a held original fixes its slot, action, details and in-flight over 
             try std.testing.expectEqual(kind == .decision and (state == .submitting or state == .unconfirmed), shown.decision_pending);
         }
         const refused: Held = .{ .kind = kind, .state = .not_started, .failure = .{ .say = too_large, .key = .status } };
-        const shown = presentation(false, false, refused);
+        const shown = presentation(false, .none, refused);
         try say_text.expect(too_large, (if (kind == .message) shown.note else shown.status).?);
         try std.testing.expect(shown.details and shown.details_available);
         try std.testing.expectEqualStrings("details", shown.action.?.words(.compact));
         try std.testing.expectEqual(@as(?Key, .status), shown.action);
         try std.testing.expect(!shown.decision_pending);
-        const opening = presentation(true, true, refused);
+        const opening = presentation(true, .{ .here = .{ .visible = true } }, refused);
         try say_text.expect("Opening…", opening.status.?);
         try std.testing.expect(opening.in_flight);
         if (kind == .message) try say_text.expect(too_large, opening.note.?);
-        const waiting = presentation(false, true, refused);
+        const waiting = presentation(false, .{ .here = .{ .visible = true } }, refused);
         try say_text.expect("", waiting.status.?);
         try std.testing.expect(!waiting.in_flight);
     }
@@ -285,28 +311,30 @@ test "SUI-14 message and decision notices retain their placement during opening 
         held: Held,
         note: ?[]const u8,
         status: ?[]const u8,
+        waiting_note: ?[]const u8 = null,
+        waiting_status: []const u8 = "",
         action: ?Key,
         details: bool,
         in_flight: bool,
     };
     const cases = [_]Case{
-        .{ .held = .{ .kind = .message, .state = .not_started }, .note = "Not sent · ctrl+r retries original", .status = null, .action = .retry, .details = true, .in_flight = false },
+        .{ .held = .{ .kind = .message, .state = .not_started }, .note = "Not sent · ctrl+r retries original", .status = null, .waiting_note = "Not sent · details", .waiting_status = "! Action needs a decision; esc returns to the choice.", .action = .retry, .details = true, .in_flight = false },
         .{ .held = .{ .kind = .message, .state = .submitting }, .note = null, .status = null, .action = null, .details = false, .in_flight = false },
-        .{ .held = .{ .kind = .message, .state = .unconfirmed }, .note = "Not confirmed · ctrl+r retries original", .status = null, .action = .retry, .details = true, .in_flight = false },
+        .{ .held = .{ .kind = .message, .state = .unconfirmed }, .note = "Not confirmed · ctrl+r retries original", .status = null, .waiting_note = "Not confirmed · details", .waiting_status = "! Action needs a decision; esc returns to the choice.", .action = .retry, .details = true, .in_flight = false },
         .{ .held = .{ .kind = .message, .state = .rejected }, .note = "Rejected · /discard", .status = null, .action = .discard, .details = true, .in_flight = false },
-        .{ .held = .{ .kind = .decision, .state = .not_started }, .note = null, .status = "Not sent · ctrl+r retries original", .action = .retry, .details = true, .in_flight = false },
+        .{ .held = .{ .kind = .decision, .state = .not_started }, .note = null, .status = "Not sent · ctrl+r retries original", .waiting_status = "! Decision not sent · details", .action = .retry, .details = true, .in_flight = false },
         .{ .held = .{ .kind = .decision, .state = .submitting }, .note = null, .status = "Sending…", .action = null, .details = false, .in_flight = true },
-        .{ .held = .{ .kind = .decision, .state = .unconfirmed }, .note = null, .status = "! Decision not confirmed · ctrl+r retries original", .action = .retry, .details = true, .in_flight = false },
+        .{ .held = .{ .kind = .decision, .state = .unconfirmed }, .note = null, .status = "! Decision not confirmed · ctrl+r retries original", .waiting_status = "! Decision not confirmed · details", .action = .retry, .details = true, .in_flight = false },
         .{ .held = .{ .kind = .decision, .state = .rejected }, .note = null, .status = "Rejected · /discard", .action = .discard, .details = true, .in_flight = false },
     };
     const checkText = say_text.expectOptional;
     for (cases) |case| {
         for ([_]bool{ false, true }) |opening| {
             for ([_]bool{ false, true }) |waiting| {
-                const shown = presentation(opening, waiting, case.held);
-                try checkText(case.note, shown.note);
-                try checkText(if (opening) "Opening…" else if (waiting) "" else case.status, shown.status);
-                try std.testing.expectEqual(case.action, shown.action);
+                const shown = presentation(opening, if (waiting) .{ .here = .{ .visible = true } } else .none, case.held);
+                try checkText(if (waiting) case.waiting_note orelse case.note else case.note, shown.note);
+                try checkText(if (opening) "Opening…" else if (waiting) case.waiting_status else case.status, shown.status);
+                try std.testing.expectEqual(if (waiting and case.action == .retry) Key.status else case.action, shown.action);
                 if (!opening and !waiting) if (case.action) |action| {
                     try std.testing.expectEqualStrings(if (action == .retry) "ctrl+r retries" else "/discard", action.words(.compact));
                     const line = (if (shown.note) |note| note else shown.status.?).words;
@@ -334,12 +362,12 @@ test "a refused chat Message names its unserved provider and the settings fix" {
 test "SUI-172 a held original's line draws the sign from its tone: a failure or unconfirmed control needs attention" {
     for (std.enums.values(submission.Kind)) |kind| {
         for ([_]submission.State{ .not_started, .submitting, .unconfirmed, .rejected }) |state| {
-            const shown = presentation(false, false, .{ .kind = kind, .state = state });
+            const shown = presentation(false, .none, .{ .kind = kind, .state = state });
             const line = (if (kind == .message) shown.note else shown.status) orelse continue;
             try std.testing.expect(!std.mem.startsWith(u8, line.words, "!"));
             try std.testing.expectEqualStrings(if (kind != .message and state == .unconfirmed) "! " else "", line.sign());
         }
-        const refused = presentation(false, false, .{ .kind = kind, .state = .rejected, .failure = .{ .say = too_large, .key = .status } });
+        const refused = presentation(false, .none, .{ .kind = kind, .state = .rejected, .failure = .{ .say = too_large, .key = .status } });
         const line = (if (kind == .message) refused.note else refused.status).?;
         try std.testing.expect(!std.mem.startsWith(u8, line.words, "!"));
         try std.testing.expectEqualStrings("! ", line.sign());
