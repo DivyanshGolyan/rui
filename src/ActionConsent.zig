@@ -136,9 +136,14 @@ pub fn handle(self: *Self, input: Input, pasting: bool) ?policy.Outcome {
         .enter => self.highlight,
         .other, .cancel => return null,
     };
-    if (choice == .allow_once and self.previewLimited()) return .preview_limit;
+    return self.choose(.{ .action = request.action, .choice = choice });
+}
+
+pub fn choose(self: *Self, decision: policy.Decision) ?policy.Outcome {
+    if (self.actionId() != decision.action) return null;
+    if (decision.choice == .allow_once and self.previewLimited()) return .preview_limit;
     self.apply(.withdraw);
-    return .{ .decision = .{ .action = request.action, .choice = choice } };
+    return .{ .decision = decision };
 }
 
 test "Action consent decides only the request the card drew" {

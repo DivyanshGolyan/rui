@@ -2,26 +2,136 @@ const std = @import("std");
 const Kind = @import("submission_state.zig").Kind;
 const MessageRejection = @import("protocol.zig").MessageRejection;
 
-pub const Ended = union(enum) {
-    absent,
-    accepted: struct { kind: Kind, confirmed: bool, created: bool },
-    rejected: struct { kind: Kind, first: bool, retry_gone: bool, unserved: bool },
-    failed: struct { first_not_sent: bool, too_large: bool },
+const submission = @import("submission_core.zig");
+const Handle = @import("draft_loan.zig").Handle;
+const Send = @import("session_keys.zig").Facts.Send;
+const Retry = @import("session_work.zig").RetryOffer;
+const Phase = @import("session_upgrade.zig").Phase;
+const ActionConsent = @import("ActionConsent.zig");
+const consent = @import("session_consent.zig");
+const slash_route = @import("slash_route.zig");
+
+pub const Intent = submission.Intent(Handle);
+
+pub const Action = union(enum) {
+    message: struct { loan: Handle, first: ?submission.FirstCreation, defaults_revision: ?u64 },
+    retry: u64,
+    recover: []const u8,
+    shortcut: ?u64,
+    approval: consent.Outcome,
 };
 
-pub fn refusedWith(kind: Kind, first: bool, code: []const u8) Ended {
-    return .{ .rejected = .{
-        .kind = kind,
-        .first = first,
-        .retry_gone = std.mem.eql(u8, code, "retry_unavailable"),
-        .unserved = std.mem.eql(u8, code, @tagName(MessageRejection.model_capability_unavailable)),
-    } };
-}
+pub const Operation = union(enum) {
+    nothing,
+    submit: Intent,
+    recover: [36]u8,
+    wrong_original,
+    refresh,
+    withdraw,
+    preview_limit,
+    needs_decision,
+    upgrade: Phase,
+    restore: Handle,
+};
+
+pub const View = struct {
+    send: Send,
+    retry: ?Retry,
+    recoverable: ?[36]u8,
+    approval: ?ActionConsent.Request,
+};
+
+pub const Facts = struct {
+    command_queued: bool = false,
+    inspecting: bool = false,
+    upgrade: Phase = .active,
+    saving: bool = false,
+    host_held: bool = false,
+    opening: bool = false,
+    first_ready: bool = true,
+    prepared: ?u64 = null,
+    reading_permission: bool = false,
+    original: ?submission.View = null,
+    unconfirmed: bool = false,
+    settled: bool = false,
+    approval: ?ActionConsent.Request = null,
+    retry: ?Retry = null,
+
+    pub fn view(self: Facts) View {
+        const send: Send = .{
+            .command_active = self.command_queued or self.inspecting,
+            .upgrade = self.upgrade != .active,
+            .saving = self.saving,
+            .rejected = if (self.original) |held| held.state == .rejected else false,
+            .host_held = self.host_held,
+            .opening = self.opening or !self.first_ready,
+            .preparing = self.prepared != null or self.reading_permission or self.approval != null,
+            .submitting = self.original != null or self.settled,
+        };
+        return .{
+            .send = send,
+            .retry = if (send.allowed()) self.retry else null,
+            .recoverable = if (self.original != null and slash_route.recoverOffered(self.approval != null, self.unconfirmed)) self.original.?.key else null,
+            .approval = self.approval,
+        };
+    }
+
+    pub const Busy = union(enum) { refresh, missing, refused: ?Send.Refusal };
+
+    pub fn busy(self: Facts) Busy {
+        const refusal = self.view().send.refusal();
+        if (refusal == .submitting and self.settled and self.original == null) return .refresh;
+        if (refusal == .opening and !self.first_ready) return .missing;
+        return .{ .refused = refusal };
+    }
+
+    pub fn step(self: Facts, action: Action) Operation {
+        return switch (action) {
+            .message => |draft| if (!self.view().send.allowed())
+                .{ .restore = draft.loan }
+            else
+                .{ .submit = if (draft.first) |first| .first(draft.loan, first, draft.defaults_revision) else .{ .message = draft.loan } },
+            .retry => |offer| self.retryTurn(offer),
+            .recover => |key| self.recovery(key, null),
+            .shortcut => |offer| self.recovery(null, offer),
+            .approval => |answer| if (self.host_held) .withdraw else switch (answer) {
+                .preview_limit => .preview_limit,
+                .decision => |decision| if (self.upgrade != .active) .{ .upgrade = self.upgrade } else .{ .submit = .{ .decision = decision } },
+            },
+        };
+    }
+
+    fn retryTurn(self: Facts, displayed: u64) Operation {
+        if (!self.view().send.allowed()) return .nothing;
+        return .{ .submit = .{ .session_retry = displayed } };
+    }
+
+    fn recovery(self: Facts, key: ?[]const u8, displayed: ?u64) Operation {
+        if (self.upgrade != .active) return .{ .upgrade = self.upgrade };
+        return switch (slash_route.recovery(.{
+            .host_held = self.host_held,
+            .card_waits = self.approval != null,
+            .held_send = self.original != null or key != null,
+            .settled = self.settled,
+            .retry_offered = displayed != null,
+        })) {
+            .nothing => .nothing,
+            .needs_decision => if (self.approval.?.complete) .needs_decision else .preview_limit,
+            .recover => {
+                const original = self.original orelse return .nothing;
+                if (key) |target| if (!std.mem.eql(u8, &original.key, target)) return .wrong_original;
+                return .{ .recover = original.key };
+            },
+            .refresh => .refresh,
+            .retry => self.retryTurn(displayed.?),
+        };
+    }
+};
 
 pub const Show = union(enum) {
     nothing,
     cleared,
-    accepted: struct { attach: bool, confirmed: bool },
+    decision_confirmed,
     first_rejected,
     retry_gone,
     rejection: enum { unserved, code },
@@ -29,45 +139,121 @@ pub const Show = union(enum) {
     too_large,
 };
 
-pub fn ended(end: Ended) Show {
-    return switch (end) {
-        .absent => .nothing,
-        .accepted => |accepted| .{ .accepted = .{ .attach = accepted.created, .confirmed = accepted.confirmed and accepted.kind == .decision } },
-        .rejected => |rejected| if (rejected.first)
-            .first_rejected
-        else if (rejected.kind == .session_retry and rejected.retry_gone)
-            .retry_gone
-        else
-            .{ .rejection = if (rejected.kind == .message and rejected.unserved) .unserved else .code },
-        .failed => |failed| if (failed.first_not_sent) .first_failure else if (failed.too_large) .too_large else .cleared,
-    };
+pub const Consequences = struct {
+    show: Show,
+    discard: bool = false,
+    refresh: bool = false,
+    attach: ?submission.Created = null,
+    follow: Operation = .nothing,
+};
+
+pub fn ended(end: submission.End, phase: Phase) Consequences {
+    switch (end) {
+        .absent => return .{ .show = .nothing },
+        .accepted => |accepted| {
+            var result: Consequences = .{
+                .show = if (accepted.confirmed and accepted.kind == .decision) .decision_confirmed else .cleared,
+                .attach = accepted.created,
+                .refresh = true,
+            };
+            if (accepted.denies) |action| result.follow = if (phase != .active) .{ .upgrade = phase } else .{ .submit = .{ .decision = .{ .action = action, .choice = .deny } } };
+            return result;
+        },
+        .rejected => |rejected| {
+            if (rejected.first_key != null) return .{ .show = .first_rejected };
+            const code = rejected.code.slice();
+            if (rejected.kind == .session_retry and std.mem.eql(u8, code, "retry_unavailable")) return .{ .show = .retry_gone, .discard = true, .refresh = true };
+            const unserved = rejected.kind == .message and std.mem.eql(u8, code, @tagName(MessageRejection.model_capability_unavailable));
+            return .{ .show = .{ .rejection = if (unserved) .unserved else .code } };
+        },
+        .failed => |failed| return .{ .show = if (failed.first_not_sent) .first_failure else if (failed.err == error.EnvironmentTooLarge) .too_large else .cleared },
+    }
 }
 
-test "every way a send ends shows one answer" {
-    const kinds = std.enums.values(Kind);
-    try std.testing.expectEqual(Show.nothing, ended(.absent));
-    for (kinds) |kind| for ([_]bool{ false, true }) |confirmed| for ([_]bool{ false, true }) |created| {
-        try std.testing.expectEqual(Show{ .accepted = .{ .attach = created, .confirmed = confirmed and kind == .decision } }, ended(.{ .accepted = .{ .kind = kind, .confirmed = confirmed, .created = created } }));
-    };
-    for (kinds) |kind| for ([_]bool{ false, true }) |first| for ([_]bool{ false, true }) |retry_gone| for ([_]bool{ false, true }) |unserved| {
-        errdefer std.debug.print("kind={s} first={} retry_gone={} unserved={}\n", .{ @tagName(kind), first, retry_gone, unserved });
-        const want: Show = if (first)
-            .first_rejected
-        else if (kind == .session_retry and retry_gone)
-            .retry_gone
-        else if (kind == .message and unserved)
-            .{ .rejection = .unserved }
-        else
-            .{ .rejection = .code };
-        try std.testing.expectEqual(want, ended(.{ .rejected = .{ .kind = kind, .first = first, .retry_gone = retry_gone, .unserved = unserved } }));
-    };
-    for ([_]bool{ false, true }) |first_not_sent| for ([_]bool{ false, true }) |too_large| {
-        const want: Show = if (first_not_sent) .first_failure else if (too_large) .too_large else .cleared;
-        try std.testing.expectEqual(want, ended(.{ .failed = .{ .first_not_sent = first_not_sent, .too_large = too_large } }));
-    };
+test "chat actions preserve the displayed retry and never substitute an unrelated original" {
+    var facts: Facts = .{ .retry = .{ .turn = 7, .offer = 91 } };
+    const shown = facts.view();
+    for (0..4) |_| try std.testing.expectEqual(shown, facts.view());
+    facts.retry.?.offer = 92;
+    const offer = shown.retry.?.offer;
+    for ([_]Action{ .{ .retry = offer }, .{ .shortcut = offer } }) |gesture| {
+        try std.testing.expectEqual(@as(u64, 91), facts.step(gesture).submit.session_retry);
+    }
+    try std.testing.expect(facts.step(.{ .shortcut = null }) == .nothing);
+    const key: [36]u8 = @splat('B');
+    facts.original = .{ .kind = .message, .state = .unconfirmed, .key = key, .last_error = null };
+    facts.unconfirmed = true;
+    try std.testing.expectEqual(key, facts.view().recoverable.?);
+    try std.testing.expect(facts.step(.{ .retry = offer }) == .nothing);
+    try std.testing.expectEqual(key, facts.step(.{ .shortcut = offer }).recover);
+    try std.testing.expectEqual(key, facts.step(.{ .recover = &key }).recover);
+    try std.testing.expect(facts.step(.{ .recover = "other" }) == .wrong_original);
+    facts.approval = .{ .action = 19, .complete = true };
+    try std.testing.expect(facts.view().recoverable == null);
+    try std.testing.expect(facts.step(.{ .recover = &key }) == .needs_decision);
+    try std.testing.expect(facts.step(.{ .shortcut = offer }) == .needs_decision);
+    facts.original = null;
+    facts.unconfirmed = false;
+    try std.testing.expect(facts.view().retry == null);
+    try std.testing.expect(facts.step(.{ .retry = offer }) == .nothing);
+    facts.approval = null;
+    facts.settled = true;
+    try std.testing.expect(facts.step(.{ .shortcut = offer }) == .refresh);
+    try std.testing.expect(facts.busy() == .refresh);
 }
 
-test "a refused message names the unserved provider and a refused retry is dropped only for their own codes" {
+test "chat actions apply the same send constraints to displayed and activated offers" {
+    const cases = [_]struct { Facts, Send.Refusal }{
+        .{ .{ .command_queued = true }, .command },
+        .{ .{ .inspecting = true }, .command },
+        .{ .{ .upgrade = .reobserving }, .upgrade },
+        .{ .{ .saving = true }, .saving },
+        .{ .{ .original = .{ .kind = .decision, .state = .rejected, .key = @splat('B'), .last_error = null } }, .rejected },
+        .{ .{ .host_held = true }, .host },
+        .{ .{ .opening = true }, .opening },
+        .{ .{ .first_ready = false }, .opening },
+        .{ .{ .prepared = 7 }, .preparing },
+        .{ .{ .reading_permission = true }, .preparing },
+        .{ .{ .approval = .{ .action = 17, .complete = false } }, .preparing },
+        .{ .{ .settled = true }, .submitting },
+    };
+    const loan: Handle = .{ .generation = 4, .serial = 2 };
+    for (cases) |case| {
+        var facts = case[0];
+        facts.retry = .{ .turn = 7, .offer = 92 };
+        try std.testing.expectEqual(case[1], facts.view().send.refusal().?);
+        try std.testing.expect(facts.view().retry == null);
+        try std.testing.expect(facts.step(.{ .retry = 91 }) == .nothing);
+        try std.testing.expectEqual(loan, facts.step(.{ .message = .{ .loan = loan, .first = null, .defaults_revision = null } }).restore);
+    }
+    const first: submission.FirstCreation = .{ .route = .{ .connection = @import("connection.zig").Name.parse("codex").?, .model = .{} }, .workspace = .{}, .preferences = .{ .reasoning_effort = .low } };
+    const intent = (Facts{}).step(.{ .message = .{ .loan = loan, .first = first, .defaults_revision = 42 } }).submit;
+    try std.testing.expectEqual(loan, intent.first_message.ticket);
+    try std.testing.expectEqual(@as(?u64, 42), intent.first_message.creation.defaults_revision);
+}
+
+test "chat actions retain limited approvals until denial and withdraw on Host loss" {
+    for ([_]bool{ false, true }) |complete| {
+        var card: ActionConsent = .{};
+        card.apply(.{ .adopt = .{ .action = 19, .complete = complete } });
+        const facts: Facts = .{ .approval = card.request };
+        const shown = facts.view().approval.?;
+        try std.testing.expect(card.choose(.{ .action = 17, .choice = .allow_once }) == null);
+        const allow = card.choose(.{ .action = shown.action, .choice = .allow_once }).?;
+        if (!complete) {
+            try std.testing.expect(facts.step(.{ .approval = allow }) == .preview_limit);
+            try std.testing.expect(card.asking());
+        }
+        const answer = if (complete) allow else card.choose(.{ .action = shown.action, .choice = .deny }).?;
+        const act: Action = .{ .approval = answer };
+        try std.testing.expectEqual(consent.Decision{ .action = 19, .choice = if (complete) .allow_once else .deny }, facts.step(act).submit.decision);
+        try std.testing.expect((Facts{ .host_held = true }).step(act) == .withdraw);
+        try std.testing.expect((Facts{ .upgrade = .blocked }).step(act) == .upgrade);
+        try std.testing.expect(!card.asking());
+    }
+}
+
+test "a refused chat operation changes only its own retry or provider guidance" {
     const Case = struct { code: []const u8, retry_gone: bool, unserved: bool };
     for ([_]Case{
         .{ .code = "retry_unavailable", .retry_gone = true, .unserved = false },
@@ -75,10 +261,61 @@ test "a refused message names the unserved provider and a refused retry is dropp
         .{ .code = "invalid_request", .retry_gone = false, .unserved = false },
         .{ .code = "", .retry_gone = false, .unserved = false },
     }) |case| for (std.enums.values(Kind)) |kind| for ([_]bool{ false, true }) |first| {
-        errdefer std.debug.print("code={s} kind={s} first={}\n", .{ case.code, @tagName(kind), first });
-        const end = refusedWith(kind, first, case.code);
-        try std.testing.expectEqual(Ended{ .rejected = .{ .kind = kind, .first = first, .retry_gone = case.retry_gone, .unserved = case.unserved } }, end);
+        const result = ended(.{ .rejected = .{ .kind = kind, .first_key = if (first) @splat('K') else null, .code = try .from(case.code) } }, .active);
+        const gone = !first and kind == .session_retry and case.retry_gone;
+        const want: Show = if (first) .first_rejected else if (gone) .retry_gone else .{ .rejection = if (kind == .message and case.unserved) .unserved else .code };
+        try std.testing.expectEqual(want, result.show);
+        try std.testing.expectEqual(gone, result.discard);
+        try std.testing.expectEqual(gone, result.refresh);
+        try std.testing.expect(result.follow == .nothing);
     };
-    try std.testing.expectEqual(Show{ .rejection = .unserved }, ended(refusedWith(.message, false, "model_capability_unavailable")));
-    try std.testing.expectEqual(Show{ .rejection = .code }, ended(refusedWith(.decision, false, "model_capability_unavailable")));
+}
+
+test "chat acceptance refreshes and only an accepted reason can start the next denial" {
+    try std.testing.expect(ended(.absent, .active).show == .nothing);
+    for (std.enums.values(Kind)) |kind| for ([_]bool{ false, true }) |confirmed| {
+        const accepted = ended(.{ .accepted = .{ .kind = kind, .confirmed = confirmed } }, .active);
+        try std.testing.expectEqual(confirmed and kind == .decision, accepted.show == .decision_confirmed);
+        try std.testing.expect(accepted.refresh and accepted.follow == .nothing);
+    };
+    const reason: submission.End = .{ .accepted = .{ .kind = .message, .confirmed = false, .denies = 19 } };
+    try std.testing.expectEqual(consent.Decision{ .action = 19, .choice = .deny }, ended(reason, .active).follow.submit.decision);
+    try std.testing.expect(ended(reason, .quiescing).follow == .upgrade);
+    for ([_]bool{ false, true }) |first| for ([_]bool{ false, true }) |large| {
+        const failed = ended(.{ .failed = .{ .first_not_sent = first, .err = if (large) error.EnvironmentTooLarge else error.Cancelled } }, .active);
+        const want: Show = if (first) .first_failure else if (large) .too_large else .cleared;
+        try std.testing.expectEqual(want, failed.show);
+        try std.testing.expect(failed.follow == .nothing and !failed.refresh);
+    };
+}
+
+test "chat actions recover one captured loan, refresh once and leave the next draft alone" {
+    const loan: Handle = .{ .generation = 5, .serial = 1 };
+    const key: [36]u8 = @splat('K');
+    var core: submission.Core(Handle) = .{ .destination = .{ .existing = "k7m2qx" } };
+    const draft = (Facts{}).step(.{ .message = .{ .loan = loan, .first = null, .defaults_revision = null } });
+    _ = try core.step(.{ .begin = .{ .intent = draft.submit, .before = null } });
+    const original = (try core.step(.{ .reserved = key })).launch.?;
+    for (0..2) |_| {
+        const facts: Facts = .{ .original = core.facts().view };
+        const target = facts.step(.{ .shortcut = 91 }).recover;
+        try std.testing.expectEqual(key, target);
+        _ = try core.step(.{ .recover = &target });
+        try std.testing.expect((try core.step(.busy)).launch == null);
+    }
+    const lost = try core.step(.{ .joined = .{ .attempt = original.attempt, .capture = .published, .sealed = false, .result = error.ConnectionResetByPeer } });
+    try std.testing.expect(lost.release == null and !ended(lost.end, .active).refresh);
+    const retry = (try core.step(.idle)).launch.?;
+    try std.testing.expectEqual(key, retry.attempt.key);
+    try std.testing.expectEqual(loan, retry.intent.message);
+    const receipt: submission.Joined = .{ .attempt = retry.attempt, .sealed = false, .result = .{ .answer = .{ .replayed = true, .result = .{ .accepted = .{ .message = .{ .admission = 8 } } } }, .session = "k7m2qx", .store = .{} } };
+    const accepted = try core.step(.{ .joined = receipt });
+    try std.testing.expectEqual(loan, accepted.release.?);
+    try std.testing.expect(ended(accepted.end, .active).refresh);
+    const duplicate = try core.step(.{ .joined = receipt });
+    try std.testing.expect(duplicate.release == null and !ended(duplicate.end, .active).refresh);
+    try std.testing.expect((try core.step(.idle)).launch == null);
+    const next: Handle = .{ .generation = 5, .serial = 2 };
+    const ready: Facts = .{ .original = core.facts().view, .settled = core.facts().message_settled };
+    try std.testing.expectEqual(next, ready.step(.{ .message = .{ .loan = next, .first = null, .defaults_revision = null } }).submit.message);
 }
