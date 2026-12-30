@@ -47,7 +47,8 @@ pub const Images = struct {
 };
 
 pub const capacity = @import("pending_command.zig").command_capacity;
-pub const Ticket = struct { owner: *const Self, serial: u64 };
+pub const Ticket = draft_loan.Handle;
+var next_generation = std.atomic.Value(u64).init(1);
 pub fn Event(comptime A: type) type {
     return union(enum) { editor: keymap.Outcome(A), message: Ticket, command, busy };
 }
@@ -104,7 +105,7 @@ undo_position: ?Position = null,
 paste: ?Paste = null,
 
 pub fn init(self: *Self) void {
-    self.* = .{};
+    self.* = .{ .drafts = .{ .generation = next_generation.fetchAdd(1, .monotonic) } };
     for (&self.editors, 0..) |*each, bank| each.* = self.empty(@intCast(bank));
 }
 
@@ -354,10 +355,10 @@ pub fn submitText(self: *Self, text: []const u8) Ticket {
 
 fn seal(self: *Self, length: usize, cursor: usize) Ticket {
     const typing = self.drafts.bank();
-    const serial = self.drafts.lend(length, cursor);
+    const ticket = self.drafts.lend(length, cursor);
     self.editors[typing] = self.empty(typing);
     self.restoreStashOrClear();
-    return .{ .owner = self, .serial = serial };
+    return ticket;
 }
 
 pub fn clear(self: *Self) void {
@@ -582,37 +583,27 @@ pub fn fill(self: *Self, io: std.Io, file: std.Io.File, found: Found) !void {
 }
 
 pub fn message(self: *const Self, ticket: Ticket) ![]const u8 {
-    const submitted = try self.checked(ticket);
+    const submitted = try self.drafts.held(ticket);
     return self.banks[submitted.bank][0..submitted.length];
 }
 
 pub fn messageImages(self: *const Self, ticket: Ticket) ![]const Image {
-    return self.attachments[(try self.checked(ticket)).bank].slice();
+    return self.attachments[(try self.drafts.held(ticket)).bank].slice();
 }
 
 pub fn release(self: *Self, ticket: Ticket) !void {
-    try self.owns(ticket);
-    const submitted = try self.drafts.release(ticket.serial);
+    const submitted = try self.drafts.release(ticket);
     self.editors[submitted.bank] = self.empty(submitted.bank);
     self.attachments[submitted.bank].deinit();
 }
 
 pub fn restoreSubmitted(self: *Self, ticket: Ticket) !void {
-    _ = try self.checked(ticket);
+    _ = try self.drafts.held(ticket);
     self.flushPaste();
     if (!self.draftEmpty()) return self.release(ticket);
-    const submitted = try self.drafts.reclaim(ticket.serial);
+    const submitted = try self.drafts.reclaim(ticket);
     self.editors[submitted.bank].restore(self.banks[submitted.bank][0..submitted.length], submitted.cursor, null);
     self.changed();
-}
-
-fn checked(self: *const Self, ticket: Ticket) !draft_loan.Loan {
-    try self.owns(ticket);
-    return self.drafts.held(ticket.serial);
-}
-
-fn owns(self: *const Self, ticket: Ticket) error{SubmissionChanged}!void {
-    if (ticket.owner != self) return error.SubmissionChanged;
 }
 
 pub fn lent(self: *const Self) bool {
@@ -699,6 +690,22 @@ test "SessionInput retained loan and stale tickets cannot consume next compositi
     const next = input.typed("\r").message;
     try std.testing.expectError(error.SubmissionChanged, input.release(ticket));
     try std.testing.expectEqualStrings("new", try input.message(next));
+}
+
+test "SessionInput a recreated editor refuses the previous loan even at the same serial" {
+    var input: Self = undefined;
+    input.init();
+    const old = input.submitText("before");
+    try input.release(old);
+    input.init();
+    const current = input.submitText("after");
+    _ = input.typed("next");
+    try std.testing.expectError(error.SubmissionChanged, input.message(old));
+    try std.testing.expectError(error.SubmissionChanged, input.release(old));
+    try std.testing.expectError(error.SubmissionChanged, input.restoreSubmitted(old));
+    try std.testing.expectEqualStrings("after", try input.message(current));
+    try input.release(current);
+    try std.testing.expectEqualStrings("next", input.composition().bytes);
 }
 
 test "typed slash messages submit verbatim and exact commands dispatch" {

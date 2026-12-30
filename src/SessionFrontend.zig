@@ -974,7 +974,7 @@ fn showSubmissionFailure(self: *Self) !void {
     try self.init.io.vtable.fileSeekTo(self.init.io.userdata, file, 0);
     var buffer: [4096]u8 = undefined;
     var output = file.writerStreaming(self.init.io, &buffer);
-    try reads.writeSubmission(self.submission.facts().view, if (self.heldFailure()) |failure| failure.page else null, &output.interface);
+    try reads.writeSubmission(self.composeFacts().inspection(), if (self.heldFailure()) |failure| failure.page else null, &output.interface);
     try output.flush();
     _ = try self.screen.show(.{ .details = .{ .file = .{ .io = self.init.io, .file = file } } });
 }
@@ -990,8 +990,14 @@ const Click = union(enum) {
     tools,
 };
 
-fn submissionPresentation(self: *const Self, view: ?Submission.View) session_notice.Presentation {
-    return session_notice.presentation(self.reading.opening.owing(), self.app_consent.asking(), self.failures.original(view));
+fn submissionPresentation(self: *const Self, view: ?Submission.View, stoppable: bool) session_notice.Presentation {
+    const approval: session_notice.Approval = if (self.app_consent.asking())
+        .{ .here = .{ .visible = self.screen.view == .action } }
+    else if (self.composeFacts().waiting())
+        .{ .elsewhere = .{ .stoppable = stoppable } }
+    else
+        .none;
+    return session_notice.presentation(self.reading.opening.owing(), approval, self.failures.original(view));
 }
 
 fn chromeClick(comptime click: Click) *const fn (*anyopaque, *vxfw.EventContext) anyerror!void {
@@ -1001,7 +1007,8 @@ fn chromeClick(comptime click: Click) *const fn (*anyopaque, *vxfw.EventContext)
             if (self.presence != .here) return;
             const original: ?[]const u8 = if (click == .recovery or click == .details) original: {
                 const view = self.submission.facts().view orelse return;
-                const action = self.submissionPresentation(view).action orelse return;
+                const said = self.lender.line(self.lender.context, self.live.work.stoppable());
+                const action = self.submissionPresentation(view, said.stoppable).action orelse return;
                 if (click == .recovery and click.recovery != action) return;
                 break :original self.chrome.recoveryFor(view, action) orelse return;
             } else null;
@@ -1080,35 +1087,39 @@ fn admits(self: *const Self, message: bool) Input.Admits {
     return .{ .message = message, .command = self.pending.admitsCommand() };
 }
 
-fn sendFacts(self: *const Self) session_keys.Facts.Send {
-    const held = self.failures.original(self.submission.facts().view);
+fn composeFacts(self: *const Self) chat_compose.Facts {
+    const submitted = self.submission.facts();
     return .{
-        .command_active = !self.pending.admitsCommand() or self.inspection.running(),
-        .upgrade = self.upgradeHeld(),
+        .command_queued = !self.pending.admitsCommand(),
+        .inspecting = self.inspection.running(),
+        .upgrade = self.upgradePhase(),
         .saving = self.pending.edit() != null,
-        .rejected = held != null and held.?.state == .rejected,
         .host_held = self.hostHeld(),
-        .opening = self.reading.opening.owing() or !self.firstReady(),
-        .preparing = self.app_consent.ready() != null or (self.reader.thread != null and self.job.request.read == .permission),
-        .submitting = self.submission.facts().view != null or self.submission.facts().message_settled,
+        .opening = self.reading.opening.owing(),
+        .first_ready = self.firstReady(),
+        .reading_permission = self.reader.thread != null and self.job.request.read == .permission,
+        .original = submitted.view,
+        .unconfirmed = submitted.unconfirmed,
+        .settled = submitted.message_settled,
+        .awaited = self.live.work.awaited(),
+        .approvals = self.app_consent.offers(),
+        .retry = self.live.work.retry(),
     };
 }
 
 fn sayBusy(self: *Self) void {
-    const refusal = self.sendFacts().refusal();
-    if (refusal == .submitting and self.submission.facts().message_settled and self.submission.facts().view == null) {
-        self.refreshAcceptedMessage();
-        return;
-    }
-    if (refusal == .opening and !self.firstReady()) {
-        self.notice.update(.{ .post = Say.attention(missing: {
+    const facts = self.composeFacts();
+    switch (facts.busy()) {
+        .refresh => self.refreshAcceptedMessage(),
+        .missing => {
             const known = self.knownServed();
-            break :missing self.prospective.?.missing(if (known) |*names| names else null);
-        }) });
-        return;
+            self.notice.update(.{ .post = Say.attention(self.prospective.?.missing(if (known) |*names| names else null)) });
+        },
+        .refused => |refusal| {
+            if (refusal == .host) _ = self.hostFailure();
+            self.notice.update(.{ .post = if (refusal == .upgrade) session_upgrade.refusal(facts.upgrade) else session_notice.busy(.{ .refusal = refusal, .held = self.failures.original(facts.original) }) });
+        },
     }
-    if (refusal == .host) _ = self.hostFailure();
-    self.notice.update(.{ .post = if (refusal == .upgrade) session_upgrade.refusal(self.upgradePhase()) else session_notice.busy(.{ .refusal = refusal, .held = self.failures.original(self.submission.facts().view) }) });
 }
 
 pub fn titleName(self: *const Self) []const u8 {
@@ -1332,7 +1343,7 @@ fn appRetry(raw: *anyopaque, ctx: *vxfw.EventContext, offer: u64) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     if (self.presence != .here) return;
     self.notice.update(.dismiss);
-    try self.retrySession(offer);
+    try self.applyComposition(self.composeFacts().step(.{ .retry = offer }));
     ctx.redraw = true;
     try self.afterInput(ctx);
 }
@@ -1354,17 +1365,18 @@ fn appDragScroll(raw: *anyopaque, ctx: *vxfw.EventContext, up: bool) !void {
 
 fn appConsentOutcome(raw: *anyopaque, ctx: *vxfw.EventContext, outcome: ConsentPolicy.Outcome) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
-    if (self.hostHeld()) {
-        self.app_card.withdraw();
-        _ = try self.screen.show(.withdraw_action);
-        return;
-    }
-    const decision = switch (outcome) {
+    const operation = self.composeFacts().step(.{ .approval = outcome });
+    switch (operation) {
+        .withdraw => {
+            self.app_card.withdraw();
+            _ = try self.screen.show(.withdraw_action);
+            return;
+        },
         .preview_limit => return self.showNotice(session_notice.preview_limit),
-        .decision => |chosen| chosen,
-    };
-    _ = try self.screen.show(.feed);
-    _ = try self.beginSubmission(.{ .decision = decision });
+        .submit, .upgrade => _ = try self.screen.show(.feed),
+        else => unreachable,
+    }
+    try self.applyComposition(operation);
     ctx.redraw = true;
     if (landing(self, null) == .ready) try self.app_hooks.root.focusInput(ctx);
 }
@@ -1531,7 +1543,7 @@ fn applyInput(self: *Self, ctx: *vxfw.EventContext, origin: SessionEvent, take: 
         .edit => |edit| {
             self.notice.update(.withdraw);
             switch (self.input.appEvent(conversation_keys, origin.keyboard.event, origin.keyboard.delivery.pasted, self.admits(edit.send))) {
-                .message => |ticket| try self.beginMessage(.{ .message = ticket }),
+                .message => |ticket| try self.beginMessage(ticket),
                 .command => try self.runLine(ctx),
                 .busy => self.sayBusy(),
                 .editor => |outcome| try self.editorOutcome(outcome, facts),
@@ -1575,7 +1587,7 @@ fn keyFacts(self: *Self, quote_held: bool, clear_armed: bool, refreshing: bool, 
         .image_attached = self.input.images().len != 0,
         .caret_at_start = self.input.composition().cursor == 0,
         .insertable = self.input.insertionTarget() != null,
-        .send = self.sendFacts(),
+        .send = self.composeFacts().view().send,
         .tiles = if (tiles_shown == 0) null else .{
             .shown = tiles_shown,
             .selected = self.tiles.selected(tiles_shown),
@@ -1977,7 +1989,8 @@ fn drawAt(self: *Self, ctx: vxfw.DrawContext, now_ms: u64, awake_ns: @FieldType(
     self.app_screen.style = normal;
     self.app_preview.present(.{ .caps = caps, .document = screen.shownPage(), .colour = self.screen.colour });
     const submitted = self.submission.facts();
-    const original_presentation = self.submissionPresentation(submitted.view);
+    const said = self.lender.line(self.lender.context, self.live.work.stoppable());
+    const original_presentation = self.submissionPresentation(submitted.view, said.stoppable);
     const message_note = original_presentation.note;
     const at_latest = screen.view == .feed and screen.anchor.following();
     const presentation = submitted.queueView(self.queue.facts(), at_latest);
@@ -2014,7 +2027,6 @@ fn drawAt(self: *Self, ctx: vxfw.DrawContext, now_ms: u64, awake_ns: @FieldType(
     }
     self.app_info.retireFrame();
     self.app_info.present(self.infoProps(now_ms));
-    const said = self.lender.line(self.lender.context, self.live.work.stoppable());
     const browsing = screen.view != .feed or !screen.anchor.following();
     self.unseen.update(.{ .viewed = .{ .following = screen.anchor.following() } });
     const chrome = &self.chrome;
@@ -2035,7 +2047,7 @@ fn drawAt(self: *Self, ctx: vxfw.DrawContext, now_ms: u64, awake_ns: @FieldType(
         .welcome = !unavailable and (self.prospective != null or (self.line.empty() and self.line.firstMessage() == null)) and self.submission.message() == null,
         .message_note = if (message_note) |note| .{ .key = submitted.message_key.?, .say = note } else null,
         .tail = chrome.activityWidget(),
-        .retry = if (self.canSubmitRetry()) self.live.work.retry() else null,
+        .retry = self.composeFacts().view().retry,
         .colour = self.screen.colour,
         .keys = self.app_hooks.root.input().mainField() == .feed,
         .draft_revision = self.input.revision,
@@ -2067,6 +2079,7 @@ fn drawAt(self: *Self, ctx: vxfw.DrawContext, now_ms: u64, awake_ns: @FieldType(
         .recovery = if (original_presentation.action) |action| .{
             .original = submitted.view.?,
             .action = action,
+            .repair = original_presentation.repair,
         } else null,
         .progress = if (self.upgradePhase() == .reobserving) Say.quiet(session_upgrade.rereading) else send.progress,
         .stoppable = said.stoppable,
@@ -2486,7 +2499,7 @@ fn settle(self: *Self, restored: anyerror!void) Settled {
         if (skills_error == null) skills_error = err;
     };
     var admission = self.submission.join();
-    self.followAdmission(admission) catch |err| {
+    self.presentAdmission(admission) catch |err| {
         admission = .{ .failed = .{ .err = err } };
     };
     if (self.submission.facts().running) admission = self.joinAdmission();
@@ -3185,7 +3198,8 @@ fn slashCommand(self: *Self, ctx: *vxfw.EventContext, text: []const u8) !void {
             };
             if (self.submission.facts().view == null) self.pace.update(.poll_now);
         },
-        .recover => |key| self.recover(key) catch {
+        .recover => |key| self.applyComposition(self.composeFacts().step(.{ .recover = key })) catch |err| {
+            if (err != error.OriginalBindingMismatch) return err;
             self.notice.update(.{ .post = Say.attention("Recovery key does not match this original submission; nothing sent.") });
         },
         .usage => |name| {
@@ -3812,7 +3826,7 @@ fn settleOldWork(self: *Self) !void {
     _ = self.submission.send(.quiesce) catch unreachable;
     const end = try self.submission.advance();
     if (end != .absent) {
-        try self.followAdmission(end);
+        try self.presentAdmission(end);
         if (end.failure()) |err| if (err != error.Cancelled) return err;
     }
     if (self.reader.thread != null) {
@@ -3847,7 +3861,7 @@ fn startQueuedCommand(self: *Self) !void {
     const job = self.freeze(.{ .inspection = switch (kind) {
         .command => .{ .command = .{ .length = text.len, .slash = self.panel.saveEffect() == .configure and slash_route.configures(text) != null } },
         .copy => |copy| .{ .copy_answer = copy },
-        .requests => .{ .requests = .{ .submission = self.submission.facts().view } },
+        .requests => .{ .requests = .{ .submission = self.composeFacts().inspection() } },
     } });
     switch (job.request.read.inspection) {
         .command => job.request.holdCommand(text),
@@ -3965,31 +3979,44 @@ fn acceptingRow(self: *Self, source: slash_menu.Source, how: slash_menu.How) ?sl
 
 fn requestList(self: *Self) ?slash_commands_shared.List {
     if (self.screen.view != .inspection or self.inspection.kind() != .requests) return null;
-    const lead = if (self.recoverable()) |key| slash_commands_shared.recoverEntry(&self.recover_line, &key) else null;
+    const lead = if (self.composeFacts().view().recoverable) |key| slash_commands_shared.recoverEntry(&self.recover_line, &key) else null;
     return self.saved_requests.list(lead);
 }
 
-fn recoverable(self: *const Self) ?[36]u8 {
-    const send = self.submission.facts();
-    return if (slash_route.recoverOffered(self.app_consent.asking(), send.unconfirmed)) send.view.?.key else null;
+fn applyComposition(self: *Self, operation: chat_compose.Operation) !void {
+    switch (operation) {
+        .nothing => {},
+        .withdraw => unreachable,
+        .preview_limit => self.notice.update(.{ .post = session_notice.preview_limit }),
+        .needs_decision => self.notice.update(.{ .post = if (self.app_consent.asking()) session_notice.decision(self.screen.view == .action) else Say.quiet("Action needs a decision.") }),
+        .upgrade => |phase| self.notice.update(.{ .post = session_upgrade.refusal(phase) }),
+        .refresh => self.refreshAcceptedMessage(),
+        .recover => |key| _ = try self.submission.send(.{ .recover = key }),
+        .restore => |loan| {
+            try self.input.restoreSubmitted(loan);
+            self.sayBusy();
+        },
+        .submit => |intent| {
+            const before = if (self.queuedRow() != null) self.queue.facts() else null;
+            self.submission.begin(intent, before) catch |err| {
+                if (intent == .first_message) return self.sayFirstFailure(err);
+                if (intent.ticket() != null) {
+                    try self.jumpToEnd();
+                    self.screen.anchor.follow();
+                }
+                return err;
+            };
+            if (intent.ticket() != null) try self.showSentMessage();
+        },
+    }
 }
 
-fn recover(self: *Self, key: ?[]const u8) !void {
-    const send = self.submission.facts();
-    const offer = self.app_content.drawnRetryOffer();
-    switch (slash_route.recovery(.{
-        .host_held = self.hostHeld(),
-        .card_waits = self.app_consent.asking(),
-        .held_send = send.view != null or key != null,
-        .settled = send.message_settled,
-        .retry_offered = offer != null,
-    })) {
-        .nothing => {},
-        .needs_decision => self.notice.update(.{ .post = if (self.app_consent.previewLimited()) session_notice.preview_limit else session_notice.decision(self.screen.view == .action) }),
-        .recover => _ = try self.submission.send(.{ .recover = key }),
-        .refresh => self.refreshAcceptedMessage(),
-        .retry => try self.retrySession(offer.?),
-    }
+fn showSentMessage(self: *Self) !void {
+    _ = self.asks.update(.message_sent);
+    self.toPanel(.message_sent);
+    self.dropOpenRequest();
+    try self.jumpToEnd();
+    self.screen.anchor.follow();
 }
 
 fn refreshAcceptedMessage(self: *Self) void {
@@ -4010,35 +4037,12 @@ fn settleAccepted(self: *Self, probe: Submission.Probe, verdict: Submission.Verd
     }
 }
 
-fn canSubmitRetry(self: *const Self) bool {
-    return !self.app_consent.asking() and self.sendFacts().allowed();
-}
-
-fn retrySession(self: *Self, offer: u64) !void {
-    if (!self.canSubmitRetry()) return;
-    _ = try self.beginSubmission(.{ .session_retry = offer });
-}
-
-fn beginMessage(self: *Self, message: Submission.Intent) !void {
-    const intent: Submission.Intent = if (self.prospective) |draft| .first(message.ticket().?, draft, self.preferencesRevision()) else message;
-    const begun = self.beginSubmission(intent) catch |err| {
-        if (intent == .first_message) {
-            self.sayFirstFailure(err);
-            return;
-        }
-        try self.jumpToEnd();
-        self.screen.anchor.follow();
-        return err;
-    };
-    if (!begun) {
-        if (intent == .first_message) try self.input.restoreSubmitted(intent.first_message.ticket);
-        return;
-    }
-    _ = self.asks.update(.message_sent);
-    self.toPanel(.message_sent);
-    self.dropOpenRequest();
-    try self.jumpToEnd();
-    self.screen.anchor.follow();
+fn beginMessage(self: *Self, loan: Input.Ticket) !void {
+    try self.applyComposition(self.composeFacts().step(.{ .message = .{
+        .loan = loan,
+        .first = self.prospective,
+        .defaults_revision = if (self.prospective != null) self.preferencesRevision() else null,
+    } }));
 }
 
 test "prospective composer sends again after first admission outcomes" {
@@ -4249,7 +4253,7 @@ fn performFor(self: *Self, action: ConversationAction, original: ?[]const u8) !v
         .new_chat => try self.newChat(),
         .latest, .close => unreachable,
         .detach => _ = try self.requestLeave(null, .detach, null),
-        .recover => try self.recover(original),
+        .recover => try self.applyComposition(self.composeFacts().step(if (original) |key| .{ .recover = key } else .{ .shortcut = self.app_content.drawnRetryOffer() })),
         .stop => if (self.reading.opening.owing()) {
             self.notice.update(.{ .post = Say.quiet("Session is opening.") });
         } else try self.converse(.{ .stop = self.live.work.stoppable() }),
@@ -4600,28 +4604,11 @@ fn refusedNotice(why: keymap.Refusal) Say {
 }
 
 fn admit(self: *Self) !bool {
+    if (self.composeFacts().waiting()) _ = try self.submission.send(.withdraw_recovery);
     const admission = try self.submission.advance();
-    try self.followAdmission(admission);
+    try self.presentAdmission(admission);
     if (admission.failure()) |err| if (err == error.CanonicalStoreFailure) return err;
     return std.meta.activeTag(admission) != .absent;
-}
-
-fn followAdmission(self: *Self, end: AdmissionEnd) !void {
-    try self.presentAdmission(end);
-    if (end == .accepted) if (end.accepted.denies) |action| {
-        _ = try self.beginSubmission(.{ .decision = .{ .action = action, .choice = .deny } });
-    };
-}
-
-fn beginSubmission(self: *Self, intent: Submission.Intent) !bool {
-    const phase = self.upgradePhase();
-    if (phase != .active) {
-        self.notice.update(.{ .post = session_upgrade.refusal(phase) });
-        return false;
-    }
-    const before = if (self.queuedRow() != null) self.queue.facts() else null;
-    try self.submission.begin(intent, before);
-    return true;
 }
 
 fn joinAdmission(self: *Self) AdmissionEnd {
@@ -4633,31 +4620,21 @@ fn joinAdmission(self: *Self) AdmissionEnd {
 }
 
 fn presentAdmission(self: *Self, end: AdmissionEnd) !void {
-    const show = chat_compose.ended(switch (end) {
-        .absent => .absent,
-        .accepted => |accepted| .{ .accepted = .{ .kind = accepted.kind, .confirmed = accepted.confirmed, .created = accepted.created != null } },
-        .rejected => |rejected| chat_compose.refusedWith(rejected.kind, rejected.first_key != null, rejected.code.slice()),
-        .failed => |failed| .{ .failed = .{ .first_not_sent = failed.first_not_sent, .too_large = failed.err == error.EnvironmentTooLarge } },
-    });
-    if (show == .nothing) return;
+    if (end == .absent) return;
+    const result = chat_compose.ended(end, self.upgradePhase());
     self.failures.release();
-    switch (show) {
+    if (result.attach) |created| try self.attachCreated(created);
+    if (result.discard) _ = try self.submission.send(.discard);
+    if (result.refresh) self.pace.update(.poll_now);
+    switch (result.show) {
         .nothing, .cleared => {},
-        .accepted => |accepted| {
-            if (accepted.attach) try self.attachCreated(end.accepted.created.?);
-            self.pace.update(.poll_now);
-            if (accepted.confirmed) self.notice.update(.{ .post = Say.quiet("  • Decision confirmed.") });
-        },
+        .decision_confirmed => self.notice.update(.{ .post = Say.quiet("  • Decision confirmed.") }),
         .first_rejected => {
             var writer = self.notice.compose();
             try writer.print("Input rejected: {s} · request {s}", .{ end.rejected.code.slice(), &end.rejected.first_key.? });
             self.notice.update(.{ .post = Say.attention(writer.buffered()) });
         },
-        .retry_gone => {
-            _ = try self.submission.send(.discard);
-            self.pace.update(.poll_now);
-            self.notice.update(.{ .post = .quiet("Retry no longer available; refreshing chat.") });
-        },
+        .retry_gone => self.notice.update(.{ .post = .quiet("Retry no longer available; refreshing chat.") }),
         .rejection => |why| {
             var writer = self.failures.compose();
             try session_notice.writeRejection(&writer, switch (why) {
@@ -4675,6 +4652,7 @@ fn presentAdmission(self: *Self, end: AdmissionEnd) !void {
             self.holdFailure(.{ .too_large = writer.buffered() });
         },
     }
+    try self.applyComposition(result.follow);
 }
 
 fn preferencesRevision(self: *Self) ?u64 {
@@ -7466,6 +7444,47 @@ fn stepKeys(held: *HeldFrontend, bytes: []const u8) !void {
     try held.deliver(&ctx, .tick);
 }
 
+test "Ctrl-R waits for an Action before card adoption and Stop remains available" {
+    const held = try HeldFrontend.create();
+    defer held.destroy();
+    const self = &held.self;
+    var overview: ArchiveOverview = .{ .state = undefined };
+    try overview.init();
+    defer overview.deinit();
+    self.lender = overview.lender();
+    const key = "01234567-89ab-4cde-8012-0123456789ab";
+    self.submission.core.intent = .{ .message = self.input.submitText("original") };
+    self.submission.core.progress.state = .unconfirmed;
+    self.submission.core.key = key.*;
+    try held.keys("kept\x12");
+    try std.testing.expectEqual(key.*, self.submission.core.retry.?);
+    self.live.work = .{ .state = .{ .approval = .{ .since = 1 } }, .first_action = 17, .actions = .{ .stop = true } };
+    try std.testing.expect(!try self.admit());
+    try std.testing.expect(self.submission.core.retry == null);
+    try std.testing.expect(self.composeFacts().view().recoverable == null);
+    try std.testing.expect(try rowWith(held, "Not confirmed · details") != null);
+    try std.testing.expect(try rowWith(held, keymap.retry_hint) == null);
+    try held.keys("\x12");
+    var ctx = held.context();
+    try self.slashCommand(&ctx, "/recover " ++ key);
+    try std.testing.expect(self.submission.core.retry == null);
+    try std.testing.expect(try rowWith(held, "another viewer") != null);
+    try std.testing.expect(try rowWith(held, session_chrome.stop_key) != null);
+    try held.keys("\x18");
+    try std.testing.expectEqual(@as(usize, 1), overview.stops);
+    try std.testing.expect(try rowWith(held, session_chrome.stop_key) == null);
+    try std.testing.expect(try rowWith(held, "another viewer") != null);
+    try std.testing.expect(try rowWith(held, "Not confirmed · details") != null);
+    self.live.work = .idle;
+    try std.testing.expectEqual(key.*, self.composeFacts().view().recoverable.?);
+    try self.slashCommand(&ctx, "/recover 01234567-89ab-4cde-8012-0123456789ac");
+    try std.testing.expect(self.submission.core.retry == null);
+    try say_text.expectOptional("! Recovery key does not match this original submission; nothing sent.", self.notice.pending());
+    try self.slashCommand(&ctx, "/recover " ++ key);
+    try std.testing.expectEqual(key.*, self.submission.core.retry.?);
+    try std.testing.expectEqualStrings("kept", self.input.composition().bytes);
+}
+
 test "a waiting Action blocks Ctrl-R and /recover for an unconfirmed original" {
     const held = try HeldFrontend.create();
     defer held.destroy();
@@ -7483,10 +7502,10 @@ test "a waiting Action blocks Ctrl-R and /recover for an unconfirmed original" {
     var ctx = held.context();
     try self.slashCommand(&ctx, "/recover " ++ key);
     try std.testing.expect(self.submission.core.retry == null);
-    try std.testing.expect(self.recoverable() == null);
+    try std.testing.expect(self.composeFacts().view().recoverable == null);
     try std.testing.expectEqualStrings("kept", self.input.composition().bytes);
     try held.withdrawAction();
-    try std.testing.expectEqual(key.*, self.recoverable().?);
+    try std.testing.expectEqual(key.*, self.composeFacts().view().recoverable.?);
     try held.keys("\x12");
     try std.testing.expectEqual(key.*, self.submission.core.retry.?);
 }
@@ -8005,7 +8024,7 @@ test "permission resolved between the activity scan and Current keeps the fronte
     try std.testing.expect(held.left == null);
     try std.testing.expect(try rowWith(held, "Allow once") == null);
     try std.testing.expectEqual(@as(u64, 0), try action.length(io));
-    try std.testing.expect(!self.sendFacts().preparing);
+    try std.testing.expect(!self.composeFacts().view().send.preparing);
     try std.testing.expect(self.reading.diagnostic.owing() == null);
     try std.testing.expect(try rowWith(held, "draft retained") != null);
     try self.launch(self.freeze(self.activityRead()));
@@ -9907,6 +9926,68 @@ test "SessionFrontend footer recovery keeps an unconfirmed Decision ahead of loc
         defer _ = self.submission.join();
         try std.testing.expect(self.submission.facts().running);
     };
+}
+
+test "SessionFrontend footer recovery keeps copy feedback and clickable Message details during approval" {
+    for ([_]u16{ 46, 140 }) |width| {
+        const held = try HeldFrontend.create();
+        defer held.destroy();
+        held.size = .{ .width = width, .height = 30 };
+        const self = &held.self;
+        self.files.details = try held.tmp.dir.createFile(std.testing.io, "details", .{ .read = true });
+        defer self.files.details.close(std.testing.io);
+        self.submission.core.intent = .{ .message = self.input.submitText("original input") };
+        self.submission.core.key = @splat('K');
+        self.submission.core.progress.state = .unconfirmed;
+        self.submission.core.last_error = error.RequestBindingMismatch;
+        self.live.work = .{ .state = .{ .approval = .{ .since = 1 } }, .first_action = 17 };
+        self.notice.update(.{ .show = .{ .say = Say.quiet("Copied 3 lines"), .now_ms = self.nowMs() } });
+        const frame = try held.draw();
+        const shown = try held.rendered(frame);
+        try std.testing.expect(std.mem.indexOf(u8, shown, "Copied 3 lines") != null);
+        try std.testing.expect(std.mem.indexOf(u8, shown, keymap.retry_hint) == null);
+        const at = FeedView.originIn(frame, self.chrome.details.widget(), 0, 0) orelse return error.MissingRecoveryAction;
+        try held.clickAt(frame, .{ .row = @intCast(at.row), .col = @intCast(at.col) });
+        try std.testing.expectEqual(Screen.ViewKind.details, self.screen.view);
+        const page = self.screen.browsing.text();
+        try std.testing.expect(std.mem.indexOf(u8, page, &self.submission.core.key) != null);
+        try std.testing.expect(std.mem.indexOf(u8, page, "RequestBindingMismatch") != null);
+        try std.testing.expect(std.mem.indexOf(u8, page, "waiting Action") != null);
+        try std.testing.expect(std.mem.indexOf(u8, page, "ctrl+r") == null);
+        self.live.work = .idle;
+        try self.showSubmissionFailure();
+        try std.testing.expect(std.mem.indexOf(u8, self.screen.browsing.text(), "ctrl+r retries this exact original") != null);
+    }
+}
+
+test "SessionFrontend footer recovery keeps the unconfirmed Decision and details during approval" {
+    for ([_]u16{ 46, 140 }) |width| {
+        var fixture: ChromeFixture = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        const self = fixture.self;
+        self.submission.core.intent = .{ .decision = .{ .action = 19, .choice = .deny } };
+        self.submission.core.key = @splat('K');
+        self.submission.core.progress.state = .unconfirmed;
+        self.live.work = .{ .state = .{ .approval = .{ .since = 1 } }, .first_action = 17 };
+        ChromeFixture.overview_says = Say.quiet("Overview notice");
+        defer ChromeFixture.overview_says = null;
+        self.notice.update(.{ .show = .{ .say = Say.quiet("Copied 3 lines"), .now_ms = ChromeFixture.now() } });
+        const rows = try fixture.rowsAtWidth(width);
+        try std.testing.expect(ChromeFixture.find(&rows, "! Decision not confirmed") != null);
+        try std.testing.expect(std.mem.indexOf(u8, rows[22], "details") != null);
+        for (rows) |row| {
+            try std.testing.expect(std.mem.indexOf(u8, row, keymap.retry_hint) == null);
+            try std.testing.expect(std.mem.indexOf(u8, row, "Overview notice") == null);
+            try std.testing.expect(std.mem.indexOf(u8, row, "Copied 3 lines") == null);
+        }
+        try std.testing.expect(self.chrome.status.bar.notice == null);
+        const arena = fixture.arena.allocator();
+        const frame = try fixture.widget.draw(.{ .arena = arena, .cell_arena = arena, .min = .{}, .max = .{ .width = width, .height = 24 }, .cell_size = .{} });
+        try clickFooterWord(&fixture.ctx, frame, "details", 22);
+        try std.testing.expectEqual(Screen.ViewKind.details, self.screen.view);
+        try std.testing.expect(!self.submission.facts().running);
+    }
 }
 
 test "SessionFrontend footer recovery never discards a replacement with an identical label" {
@@ -12304,7 +12385,7 @@ test "SUI-126 SessionFrontend tool row Enter opens saved output in place, closes
     try std.testing.expectEqualStrings(closed, try held.shown());
     try Step.enter(held, key);
     _ = try self.update(.allow_margin);
-    try self.beginMessage(.{ .message = self.input.submitText("sent while the row was read") });
+    try self.beginMessage(self.input.submitText("sent while the row was read"));
     _ = self.submission.send(.cancel) catch unreachable;
     _ = self.submission.join();
     self.submission.close();
@@ -12548,7 +12629,7 @@ test "a stale Session retry refreshes the chat and releases the draft for sendin
     try self.presentAdmission(.{ .rejected = .{ .kind = .session_retry, .code = code } });
     try std.testing.expectEqual(@as(i96, 0), self.pace.next_ns);
     try std.testing.expect(self.submission.facts().view == null);
-    try std.testing.expect(self.sendFacts().allowed());
+    try std.testing.expect(self.composeFacts().view().send.allowed());
     try std.testing.expectEqualStrings("keep editing", self.input.composition().bytes);
 }
 

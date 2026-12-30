@@ -393,6 +393,7 @@ pub const Request = union(enum) {
     dispose,
     discard,
     quiesce,
+    withdraw_recovery,
     cancel,
 };
 
