@@ -6831,13 +6831,14 @@ const some_ticket: host_link.Ticket = .{ .slot = .host_read, .epoch = 0 };
 fn expectCommand(comptime kind: Mutation, expected: @FieldType(@FieldType(Effect, @tagName(kind)), "target"), actual: Effects) !RequestOrigin {
     try std.testing.expectEqual(@as(usize, 1), actual.len);
     const effect = actual.slice()[0];
+    try std.testing.expectEqualStrings(@tagName(kind), @tagName(effect));
     const issued = switch (kind) {
         .stop => effect.stop,
         .stop_action => effect.stop_action,
         .pin => effect.pin,
         .archive => effect.archive,
     };
-    try std.testing.expectEqualDeep(expected, issued.target);
+    try std.testing.expectEqual(expected, issued.target);
     return issued.origin;
 }
 
@@ -6861,7 +6862,7 @@ fn expectEffects(expected: []const Effect, actual: Effects) !void {
             },
             .read_archived => |read| try std.testing.expect(std.meta.eql(read, got.read_archived)),
             .open => |ref| try std.testing.expectEqualStrings(&ref, &got.open),
-            .stop, .stop_action, .pin, .archive => try std.testing.expectEqualDeep(want, got),
+            .stop, .stop_action, .pin, .archive => try std.testing.expect(std.meta.eql(want, got)),
             .read_host => |ticket| try std.testing.expectEqual(ticket == null, got.read_host == null),
             .choose_startup_model => |provider| try std.testing.expect(provider.eql(got.choose_startup_model)),
             .list_models => |mode| try std.testing.expectEqual(mode, got.list_models),
