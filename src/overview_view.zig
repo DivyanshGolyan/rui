@@ -804,9 +804,9 @@ pub fn Pending(comptime Local: type) type {
             if (state.hasLeft()) return .idle;
             switch (observation) {
                 .poll => |poll| {
-                    const refresh = state.modelRefreshOpportunity(poll.now, poll.busy or !queue.empty());
+                    const opportunity = state.modelRefreshOpportunity(poll.now, poll.busy or !queue.empty());
                     if (poll.busy) return .idle;
-                    if (refresh) |work| return .{ .launch = .{ .models = .{ .refresh = work } } };
+                    if (opportunity) |work| return .{ .launch = .{ .models = .{ .refresh = work } } };
                 },
                 .discarded => {},
                 .model_target => |target| {
@@ -2847,6 +2847,7 @@ pub const State = struct {
     fn owedRead(self: *const State) ?ChatRead {
         if (self.left) return null;
         const owed = self.chat_owed orelse return null;
+        if (!host_link.admits(&self.link, owed.ticket)) return null;
         const open = self.conversing orelse return null;
         return if (std.mem.eql(u8, &owed.chat, &open)) owed else null;
     }
@@ -8589,7 +8590,7 @@ test "a replacement Host gets one full listing when its dial and the old page se
     const next: Token = .{ .instance = @splat(2), .generation = 1 };
     const stale = session("xxxxxx", .{ .idle = ago(1) }, .{ .read_version = next, .label = "Old cursor" });
     const fresh = session("bbbbbb", .{ .idle = ago(2) }, .{ .label = "Replacement" });
-    for ([_]bool{ true, false }) |dial_first| for ([_]ListReply{
+    for ([_]bool{ true, false }) |take_old| for ([_]bool{ true, false }) |dial_first| for ([_]ListReply{
         .failed,
         .{ .page = .{ .rows = &.{stale}, .answer = .{ .delta = .full, .since = testToken(1) } } },
         .{ .page = .{ .rows = &.{stale}, .answer = null } },
@@ -8600,9 +8601,8 @@ test "a replacement Host gets one full listing when its dial and the old page se
         const old = session("aaaaaa", .{ .idle = ago(3) }, .{ .label = "Original" });
         _ = try step(&state, .{ .list = .{ .page = .{ .rows = &.{old}, .answer = null } } });
         _ = try step(&state, .{ .conversation = "cccccc".* });
-        const old_chat = state.takeChatRead().?;
-        try std.testing.expectEqualStrings("cccccc", &old_chat.chat);
-        try std.testing.expectEqual(testToken(0).instance, old_chat.instance);
+        try std.testing.expectEqual(ChatReads.owed, state.chatReads());
+        const old_chat = if (take_old) state.takeChatRead().? else null;
         const busy = probeOf(try step(&state, .{ .link = .lost })).?;
         _ = try step(&state, .{ .host = null });
         _ = try step(&state, .{ .host_seen = .{ .ticket = busy, .seen = .held, .instance = null, .start_available = false } });
@@ -8610,6 +8610,8 @@ test "a replacement Host gets one full listing when its dial and the old page se
         const probe = probeOf(try step(&state, .{ .link = .{ .dialed = .{ .ticket = retry, .outcome = .{ .refused = .instance_changed } } } })).?;
         _ = try step(&state, .{ .host = .{ .instance = next.instance, .started_at = test_now_s, .slots = 2, .slots_in_use = 0 } });
         _ = try step(&state, .{ .host_seen = .{ .ticket = probe, .seen = .up, .instance = next.instance, .start_available = false } });
+        try std.testing.expect(state.chatReads() != .owed);
+        try std.testing.expect(state.takeChatRead() == null);
         const dial = dialOf(try step(&state, .{ .tick = testLinkDue(&state) })).?;
         const connected: Event = .{ .link = .{ .dialed = .{ .ticket = dial, .outcome = .open } } };
         const delivered: Event = .{ .list = reply };
@@ -8619,10 +8621,13 @@ test "a replacement Host gets one full listing when its dial and the old page se
         const second = try step(&state, if (dial_first) delivered else connected);
         const second_read = state.takeChatRead();
         try std.testing.expectEqual(!dial_first, second_read != null);
-        const replacement = first_read orelse second_read.?;
-        try std.testing.expectEqual(old_chat.chat, replacement.chat);
-        try std.testing.expectEqual(next.instance, replacement.instance);
-        try std.testing.expect(!std.meta.eql(old_chat.ticket, replacement.ticket));
+        const new_chat = first_read orelse second_read.?;
+        try std.testing.expectEqualStrings("cccccc", &new_chat.chat);
+        try std.testing.expectEqual(next.instance, new_chat.instance);
+        if (old_chat) |previous| {
+            try std.testing.expectEqual(testToken(0).instance, previous.instance);
+            try std.testing.expect(!std.meta.eql(previous.ticket, new_chat.ticket));
+        }
         try std.testing.expect(state.takeChatRead() == null);
         const request: Effect = .{ .list = .{ .since = null, .archive = .active } };
         const watch: Effect = .{ .link = .{ .send_watch = .all } };
