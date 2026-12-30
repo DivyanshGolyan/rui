@@ -13033,7 +13033,9 @@ test "SUI-136 Current and Configure receipt stay independent across a later edit
     try self.line.model.set("gpt-6.1-terra");
     self.line.effort = .high;
     try held.keys("next draft");
-    self.panel.save = .configure;
+    const backend = self.infoBackend();
+    try backend.configure(backend.context, .{ .effort = .medium });
+    _ = self.pending.takeEdit().?;
     try self.finishConfigure(.{ .outcome = .{ .unconfirmed = .{ .key = key, .store = try .from("/store-a") } } });
     try std.testing.expectEqualStrings("Updating…", self.footerFacts().?.model);
     try std.testing.expect(info_save.awaitingCurrent(self.panel.saveEffect()) and self.panel.status.owed);
@@ -13048,7 +13050,6 @@ test "SUI-136 Current and Configure receipt stay independent across a later edit
     try std.testing.expectEqual(model_capability.ReasoningEffort.medium, self.footerFacts().?.effort.?);
     try std.testing.expectEqual(info_save.Effect.unconfirmed, self.panel.saveEffect());
     try std.testing.expectEqualStrings("next draft", self.input.composition().bytes);
-    const backend = self.infoBackend();
     try backend.configure(backend.context, .{ .effort = .high });
     try std.testing.expectEqual(ChatInfo.Edit{ .effort = .high }, self.pending.edit().?);
     try std.testing.expectEqualStrings("next draft", self.input.composition().bytes);
@@ -13138,9 +13139,10 @@ test "chat info typed configure completion never parses a slash line and retains
         defer held.self.files.inspection.close(std.testing.io);
         held.self.app_hooks.configure = Configure.run;
         held.self.inspection.update(.{ .chose = .command });
-        held.self.panel.save = .configure;
+        const backend = held.self.infoBackend();
+        try backend.configure(backend.context, .{ .permission = .ask });
         Configure.accepted = accepted;
-        const job = held.self.freeze(.{ .inspection = .{ .edit = .of(.{ .permission = .ask }) } });
+        const job = held.self.freeze(.{ .inspection = .{ .edit = .of(held.self.pending.takeEdit().?) } });
         try held.self.launch(job);
         held.self.inspection.update(.launched);
         try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(2)), &held.self, struct {
