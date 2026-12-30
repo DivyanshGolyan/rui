@@ -794,7 +794,7 @@ pub fn Pending(comptime Local: type) type {
 
         pub const Mode = enum { all, lent };
         pub const Observation = union(enum) {
-            poll: struct { now: i128, busy: bool },
+            poll: struct { at_ns: i128, busy: bool },
             discarded,
             model_target: ?model_picker.Target,
         };
@@ -804,7 +804,7 @@ pub fn Pending(comptime Local: type) type {
             if (state.hasLeft()) return .idle;
             switch (observation) {
                 .poll => |poll| {
-                    const opportunity = state.modelRefreshOpportunity(poll.now, poll.busy or !queue.empty());
+                    const opportunity = state.modelRefreshOpportunity(poll.at_ns, poll.busy or !queue.empty());
                     if (poll.busy) return .idle;
                     if (opportunity) |work| return .{ .launch = .{ .models = .{ .refresh = work } } };
                 },
@@ -2482,7 +2482,7 @@ pub const State = struct {
     band: Slice = .head,
     older: bool = false,
     newer: bool = false,
-    chat_owed: ?ChatRead = null,
+    chat_owed: ?@FieldType(host_link.Effect, "reread") = null,
     read_instance: ?[16]u8 = null,
     notice: ?Notice = null,
     remember_chat_departure_failure: ?RememberChatFailure = null,
@@ -2817,7 +2817,7 @@ pub const State = struct {
                 .list => if (self.walked(.{ .start = read.ticket }, effects).start) |list| {
                     effects.add(.{ .list = list });
                 },
-                .chat => |chat| self.chat_owed = .{ .chat = chat, .ticket = read.ticket, .instance = read.instance },
+                .chat => self.chat_owed = read,
                 .command => unreachable,
             },
             .read_host => |ticket| effects.add(.{ .read_host = ticket }),
@@ -2847,7 +2847,8 @@ pub const State = struct {
         const owed = self.chat_owed orelse return null;
         if (!host_link.admits(&self.link, owed.ticket)) return null;
         const open = self.conversing orelse return null;
-        return if (std.mem.eql(u8, &owed.chat, &open)) owed else null;
+        if (!std.mem.eql(u8, &owed.target.chat, &open)) return null;
+        return .{ .chat = open, .ticket = owed.ticket, .instance = owed.instance };
     }
 
     fn started(self: *State, event: StartupEvent) void {
@@ -8513,8 +8514,8 @@ test "overview pending operations launch one at a time, favor the lent chat's st
     defer testRelease(&state);
     var queue: TestPending.Queue = .{};
     const menu: model_picker.Menu = .{};
-    const idle: TestPending.Observation = .{ .poll = .{ .now = 0, .busy = false } };
-    const busy: TestPending.Observation = .{ .poll = .{ .now = 0, .busy = true } };
+    const idle: TestPending.Observation = .{ .poll = .{ .at_ns = 0, .busy = false } };
+    const busy: TestPending.Observation = .{ .poll = .{ .at_ns = 0, .busy = true } };
     const ref = "aaaaaa".*;
     try queue.add(.list);
     try queue.add(.{ .archive = .{ .reference = ref } });
@@ -8578,7 +8579,7 @@ test "overview pending operations discard an obsolete list batch before launchin
     try queue.add(.list);
     try queue.add(.{ .stop = "aaaaaa".* });
     _ = try step(&state, .{ .host = .{ .instance = @splat(2), .started_at = test_now_s, .slots = 2, .slots_in_use = 0 } });
-    const old = TestPending.dispatch(&state, &queue, .all, .{ .poll = .{ .now = 0, .busy = false } }, &menu);
+    const old = TestPending.dispatch(&state, &queue, .all, .{ .poll = .{ .at_ns = 0, .busy = false } }, &menu);
     try std.testing.expect(old == .discard);
     const fresh = TestPending.dispatch(&state, &queue, .all, .discarded, &menu);
     try std.testing.expectEqualStrings("aaaaaa", &fresh.launch.stop);
@@ -9794,7 +9795,7 @@ test "the open chat joins host_link's interest: a poll owes it a read, answered 
     const first = state.chat_owed.?.ticket;
     _ = try step(&state, .{ .conversation = "d5e5f5".* });
     try std.testing.expectEqual(ChatReads.owed, state.chatReads());
-    try std.testing.expectEqualStrings("d5e5f5", &state.chat_owed.?.chat);
+    try std.testing.expectEqualStrings("d5e5f5", &state.owedRead().?.chat);
     _ = try step(&state, .{ .conversed = .{ .reference = ref, .work = .working, .input = .{ .chat_read = .{ .ticket = first, .read = true } } } });
     try std.testing.expectEqual(ChatReads.owed, state.chatReads());
     for ([_]bool{ false, true }) |ticked| for ([_]bool{ false, true }) |answered| {

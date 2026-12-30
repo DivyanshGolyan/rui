@@ -2294,7 +2294,7 @@ fn queue(self: *Self, job: Job) void {
 
 fn dispatch(self: *Self, jobs: Pending.Mode) !void {
     var observation: Pending.Observation = .{ .poll = .{
-        .now = std.Io.Clock.Timestamp.now(self.init.io, .awake).raw.nanoseconds,
+        .at_ns = std.Io.Clock.Timestamp.now(self.init.io, .awake).raw.nanoseconds,
         .busy = self.worker.thread != null,
     } };
     const next = while (true) switch (Pending.dispatch(&self.state, &self.commands, jobs, observation, &self.models_menu)) {
