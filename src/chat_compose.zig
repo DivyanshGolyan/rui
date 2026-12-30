@@ -24,8 +24,7 @@ pub const Action = union(enum) {
 pub const Operation = union(enum) {
     nothing,
     submit: Intent,
-    recover: [36]u8,
-    wrong_original,
+    recover: ?[]const u8,
     refresh,
     withdraw,
     preview_limit,
@@ -53,8 +52,17 @@ pub const Facts = struct {
     original: ?submission.View = null,
     unconfirmed: bool = false,
     settled: bool = false,
+    awaited: ?u64 = null,
     approvals: ActionConsent.Offers = .{},
     retry: ?Retry = null,
+
+    pub fn waiting(self: Facts) bool {
+        return self.awaited != null or self.approvals.pending != null or self.approvals.current != null;
+    }
+
+    fn permitsRetry(self: Facts, send: Send) bool {
+        return !self.waiting() and send.allowed();
+    }
 
     pub fn view(self: Facts) View {
         const send: Send = .{
@@ -69,8 +77,8 @@ pub const Facts = struct {
         };
         return .{
             .send = send,
-            .retry = if (send.allowed()) self.retry else null,
-            .recoverable = if (self.original != null and slash_route.recoverOffered(self.approvals.current != null, self.unconfirmed)) self.original.?.key else null,
+            .retry = if (self.permitsRetry(send)) self.retry else null,
+            .recoverable = if (self.original != null and slash_route.recoverOffered(self.waiting(), self.unconfirmed)) self.original.?.key else null,
             .approval = self.approvals.current,
         };
     }
@@ -101,7 +109,7 @@ pub const Facts = struct {
     }
 
     fn retryTurn(self: Facts, displayed: u64) Operation {
-        if (!self.view().send.allowed()) return .nothing;
+        if (!self.permitsRetry(self.view().send)) return .nothing;
         return .{ .submit = .{ .session_retry = displayed } };
     }
 
@@ -109,18 +117,14 @@ pub const Facts = struct {
         if (self.upgrade != .active) return .{ .upgrade = self.upgrade };
         return switch (slash_route.recovery(.{
             .host_held = self.host_held,
-            .card_waits = self.approvals.current != null,
+            .card_waits = self.waiting(),
             .held_send = self.original != null or key != null,
             .settled = self.settled,
             .retry_offered = displayed != null,
         })) {
             .nothing => .nothing,
-            .needs_decision => if (self.approvals.current.?.complete) .needs_decision else .preview_limit,
-            .recover => {
-                const original = self.original orelse return .nothing;
-                if (key) |target| if (!std.mem.eql(u8, &original.key, target)) return .wrong_original;
-                return .{ .recover = original.key };
-            },
+            .needs_decision => if (self.approvals.current != null and !self.approvals.current.?.complete) .preview_limit else .needs_decision,
+            .recover => if (self.original == null) .nothing else .{ .recover = key },
             .refresh => .refresh,
             .retry => self.retryTurn(displayed.?),
         };
@@ -184,9 +188,8 @@ test "chat actions preserve the displayed retry and never substitute an unrelate
     facts.unconfirmed = true;
     try std.testing.expectEqual(key, facts.view().recoverable.?);
     try std.testing.expect(facts.step(.{ .retry = offer }) == .nothing);
-    try std.testing.expectEqual(key, facts.step(.{ .shortcut = offer }).recover);
-    try std.testing.expectEqual(key, facts.step(.{ .recover = &key }).recover);
-    try std.testing.expect(facts.step(.{ .recover = "other" }) == .wrong_original);
+    try std.testing.expect(facts.step(.{ .shortcut = offer }).recover == null);
+    try std.testing.expectEqualStrings(&key, facts.step(.{ .recover = &key }).recover.?);
     facts.approvals.current = .{ .action = 19, .complete = true };
     try std.testing.expect(facts.view().recoverable == null);
     try std.testing.expect(facts.step(.{ .recover = &key }) == .needs_decision);
@@ -199,6 +202,25 @@ test "chat actions preserve the displayed retry and never substitute an unrelate
     facts.settled = true;
     try std.testing.expect(facts.step(.{ .shortcut = offer }) == .refresh);
     try std.testing.expect(facts.busy() == .refresh);
+}
+
+test "chat actions wait for an awaited or prepared Action before card adoption" {
+    const key: [36]u8 = @splat('B');
+    for ([_]Facts{ .{ .awaited = 17 }, .{ .approvals = .{ .pending = 17 } } }) |pending| {
+        var facts = pending;
+        facts.retry = .{ .turn = 7, .offer = 92 };
+        try std.testing.expect(facts.view().retry == null);
+        try std.testing.expect(facts.step(.{ .retry = 91 }) == .nothing);
+        facts.original = .{ .kind = .message, .state = .unconfirmed, .key = key, .last_error = null };
+        facts.unconfirmed = true;
+        try std.testing.expect(facts.view().recoverable == null);
+        try std.testing.expect(facts.step(.{ .recover = &key }) == .needs_decision);
+        try std.testing.expect(facts.step(.{ .shortcut = 91 }) == .needs_decision);
+        facts.awaited = null;
+        facts.approvals = .{};
+        try std.testing.expectEqual(key, facts.view().recoverable.?);
+        try std.testing.expectEqualStrings(&key, facts.step(.{ .recover = &key }).recover.?);
+    }
 }
 
 test "chat actions apply the same send constraints to displayed and activated offers" {
@@ -295,11 +317,12 @@ test "chat actions recover one captured loan, refresh once and leave the next dr
     const draft = (Facts{}).step(.{ .message = .{ .loan = loan, .first = null, .defaults_revision = null } });
     _ = try core.step(.{ .begin = .{ .intent = draft.submit, .before = null } });
     const original = (try core.step(.{ .reserved = key })).launch.?;
+    const wrong = (Facts{ .original = core.facts().view }).step(.{ .recover = "other" });
+    try std.testing.expectError(error.OriginalBindingMismatch, core.step(.{ .recover = wrong.recover }));
     for (0..2) |_| {
         const facts: Facts = .{ .original = core.facts().view };
         const target = facts.step(.{ .shortcut = 91 }).recover;
-        try std.testing.expectEqual(key, target);
-        _ = try core.step(.{ .recover = &target });
+        _ = try core.step(.{ .recover = target });
         try std.testing.expect((try core.step(.busy)).launch == null);
     }
     const lost = try core.step(.{ .joined = .{ .attempt = original.attempt, .capture = .published, .sealed = false, .result = error.ConnectionResetByPeer } });

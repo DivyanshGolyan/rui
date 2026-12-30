@@ -985,7 +985,15 @@ const Click = union(enum) {
 };
 
 fn submissionPresentation(self: *const Self, view: ?Submission.View) session_notice.Presentation {
-    return session_notice.presentation(self.reading.opening.owing(), self.app_consent.asking(), self.failures.original(view));
+    const presentation = session_notice.presentation(self.reading.opening.owing(), self.app_consent.asking(), self.failures.original(view));
+    if (presentation.action == .retry and self.composeFacts().waiting()) return .{ .status = self.waitingNotice() };
+    return presentation;
+}
+
+fn waitingNotice(self: *const Self) Say {
+    if (self.app_consent.asking()) return session_notice.decision(self.screen.view == .action);
+    if (self.submission.facts().view == null) return Say.quiet("Action needs a decision.");
+    return Say.attention(if (self.live.work.stoppable()) "Decide in another viewer · " ++ session_chrome.stop_key else "Action needs a decision in another viewer.");
 }
 
 fn chromeClick(comptime click: Click) *const fn (*anyopaque, *vxfw.EventContext) anyerror!void {
@@ -1088,6 +1096,7 @@ fn composeFacts(self: *const Self) chat_compose.Facts {
         .original = submitted.view,
         .unconfirmed = submitted.unconfirmed,
         .settled = submitted.message_settled,
+        .awaited = self.live.work.awaited(),
         .approvals = self.app_consent.offers(),
         .retry = self.live.work.retry(),
     };
@@ -3973,11 +3982,10 @@ fn applyComposition(self: *Self, operation: chat_compose.Operation) !void {
         .nothing => {},
         .withdraw => unreachable,
         .preview_limit => self.notice.update(.{ .post = session_notice.preview_limit }),
-        .needs_decision => self.notice.update(.{ .post = session_notice.decision(self.screen.view == .action) }),
+        .needs_decision => self.notice.update(.{ .post = self.waitingNotice() }),
         .upgrade => |phase| self.notice.update(.{ .post = session_upgrade.refusal(phase) }),
         .refresh => self.refreshAcceptedMessage(),
-        .recover => |key| _ = try self.submission.send(.{ .recover = &key }),
-        .wrong_original => return error.OriginalBindingMismatch,
+        .recover => |key| _ = try self.submission.send(.{ .recover = key }),
         .restore => |loan| {
             try self.input.restoreSubmitted(loan);
             self.sayBusy();
@@ -3992,15 +4000,17 @@ fn applyComposition(self: *Self, operation: chat_compose.Operation) !void {
                 }
                 return err;
             };
-            if (intent.ticket() != null) {
-                _ = self.asks.update(.message_sent);
-                self.toPanel(.message_sent);
-                self.dropOpenRequest();
-                try self.jumpToEnd();
-                self.screen.anchor.follow();
-            }
+            if (intent.ticket() != null) try self.showSentMessage();
         },
     }
+}
+
+fn showSentMessage(self: *Self) !void {
+    _ = self.asks.update(.message_sent);
+    self.toPanel(.message_sent);
+    self.dropOpenRequest();
+    try self.jumpToEnd();
+    self.screen.anchor.follow();
 }
 
 fn refreshAcceptedMessage(self: *Self) void {
@@ -4588,6 +4598,7 @@ fn refusedNotice(why: keymap.Refusal) Say {
 }
 
 fn admit(self: *Self) !bool {
+    if (self.composeFacts().waiting()) _ = try self.submission.send(.withdraw_recovery);
     const admission = try self.submission.advance();
     try self.presentAdmission(admission);
     if (admission.failure()) |err| if (err == error.CanonicalStoreFailure) return err;
@@ -7425,6 +7436,41 @@ fn stepKeys(held: *HeldFrontend, bytes: []const u8) !void {
     try held.keys(bytes);
     var ctx = held.context();
     try held.deliver(&ctx, .tick);
+}
+
+test "Ctrl-R waits for an Action before card adoption and Stop remains available" {
+    const held = try HeldFrontend.create();
+    defer held.destroy();
+    const self = &held.self;
+    var overview: FakeOverview = .{};
+    self.lender = overview.lender();
+    const key = "01234567-89ab-4cde-8012-0123456789ab";
+    self.submission.core.intent = .{ .message = self.input.submitText("original") };
+    self.submission.core.progress.state = .unconfirmed;
+    self.submission.core.key = key.*;
+    try held.keys("kept\x12");
+    try std.testing.expectEqual(key.*, self.submission.core.retry.?);
+    self.live.work = .{ .state = .{ .approval = .{ .since = 1 } }, .first_action = 17, .actions = .{ .stop = true } };
+    try std.testing.expect(!try self.admit());
+    try std.testing.expect(self.submission.core.retry == null);
+    try std.testing.expect(self.composeFacts().view().recoverable == null);
+    try std.testing.expect(self.submissionPresentation(self.submission.facts().view).action == null);
+    try held.keys("\x12");
+    var ctx = held.context();
+    try self.slashCommand(&ctx, "/recover " ++ key);
+    try std.testing.expect(self.submission.core.retry == null);
+    try std.testing.expect(try rowWith(held, "another viewer") != null);
+    try std.testing.expect(try rowWith(held, session_chrome.stop_key) != null);
+    try held.keys("\x18");
+    try std.testing.expectEqual(@as(usize, 1), overview.stops);
+    self.live.work = .idle;
+    try std.testing.expectEqual(key.*, self.composeFacts().view().recoverable.?);
+    try self.slashCommand(&ctx, "/recover other");
+    try std.testing.expect(self.submission.core.retry == null);
+    try std.testing.expect(std.mem.indexOf(u8, self.notice.current(self.nowMs()).?.words, "does not match") != null);
+    try self.slashCommand(&ctx, "/recover " ++ key);
+    try std.testing.expectEqual(key.*, self.submission.core.retry.?);
+    try std.testing.expectEqualStrings("kept", self.input.composition().bytes);
 }
 
 test "a waiting Action blocks Ctrl-R and /recover for an unconfirmed original" {

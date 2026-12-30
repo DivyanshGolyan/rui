@@ -87,6 +87,7 @@ pub fn send(self: *Self, request: Request) !Core.Effect {
             return self.stepped(.dispose);
         },
         .discard => return self.stepped(.discard),
+        .withdraw_recovery => return self.stepped(.quiesce),
         .recover => |key| return self.stepped(.{ .recover = key }),
         .observe => |event| return self.stepped(.{ .observe = event }),
         .settle => |settle| return self.stepped(.{ .settle = settle }),
