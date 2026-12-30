@@ -585,6 +585,7 @@ fn showEfforts(self: *Self) void {
     const provider = if (selected) |choice| choice.provider else null;
     const model = settings_page.currentModel(selected);
     if (self.effort_choices.replace(.of(self.stored.values.reasoning_effort, model, models.effortRead(provider, model), null)) or !self.panel.choosing()) {
+        self.choice_revision = self.stored.values.revision();
         self.panel.openChoice(self.effort_choices.slice(), self.effort_choices.current);
     }
 }
@@ -2125,6 +2126,28 @@ test "App settings model and effort choices reflect saved values without assumin
     try press(&page, &ctx, vaxis.Key.enter);
     try std.testing.expectEqual(@as(?usize, null), page.panel.cursor.choice.?.list.current.one);
     page.cancelChoice();
+}
+
+test "App settings Effort takes the revision of the last displayed choice list across a route refresh" {
+    for ([_]bool{ false, true }) |changed| {
+        var fixture: Fixture = .{ .values = .{ .defaults_revision = 71 } };
+        var page: Self = .{ .backend = fixture.backend() };
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+        try page.refresh();
+        page.select(.effort);
+        try press(&page, &ctx, vaxis.Key.enter);
+        _ = try pageText(&page, ctx.alloc, 100, 30);
+        fixture.values.defaults_revision = 72;
+        if (changed) fixture.values.reasoning_effort = .high;
+        page.updateConnections(.routes_changed);
+        _ = try pageText(&page, ctx.alloc, 100, 30);
+        try press(&page, &ctx, vaxis.Key.enter);
+        const effort = fixture.last_edit.?.reasoning_effort;
+        if (changed) try std.testing.expectEqual(.high, effort.set) else try std.testing.expectEqual(.clear, effort);
+        try std.testing.expectEqual(@as(u64, if (changed) 72 else 71), page.requests.view(page.capabilities()).pending.?.revision);
+    }
 }
 
 test "App settings refresh invalidates choices tied to the old saved snapshot" {

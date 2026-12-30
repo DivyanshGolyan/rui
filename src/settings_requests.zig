@@ -45,7 +45,10 @@ pub const Edit = union(enum) {
 
     fn row(self: Edit) Row {
         return switch (self) {
-            inline else => |_, tag| @field(Row, @tagName(tag)),
+            .model => .model,
+            .effort => .effort,
+            .permissions => .permissions,
+            .notifications => .notifications,
         };
     }
 };
