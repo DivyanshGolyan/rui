@@ -6321,6 +6321,7 @@ const HeldFrontend = struct {
     left: ?Outcome = null,
     upgrade: session_upgrade.Upgrade = .{},
     instance: ?[16]u8 = null,
+    pacing: overview_view.ChatReads = .own,
     size: vxfw.MaxSize = .{ .width = 80, .height = 24 },
 
     fn create() !*HeldFrontend {
@@ -6394,7 +6395,7 @@ const HeldFrontend = struct {
 
     fn shownConnection(raw: *anyopaque, _: ?overview_view.Reference) client_core.Connection {
         const held: *HeldFrontend = @ptrCast(@alignCast(raw));
-        return .{ .upgrading = held.upgrade, .instance = held.instance };
+        return .{ .upgrading = held.upgrade, .instance = held.instance, .pacing = held.pacing };
     }
 
     fn onCopy(_: *anyopaque, _: std.Io.File, _: u64, _: u64) !void {
@@ -6430,11 +6431,11 @@ const HeldFrontend = struct {
     }
 
     fn observeAction(held: *HeldFrontend, action: ?u64) !void {
+        held.pacing = .linked;
         const job = held.self.freeze(held.self.activityRead());
         job.result.work.work = held.self.chat.status().work;
         job.result.work.work.first_action = action;
         try held.self.applyReader(.complete);
-        held.self.chat.pace.update(.hold);
     }
 
     fn withdrawAction(held: *HeldFrontend) !void {
@@ -7228,11 +7229,7 @@ test "SUI-232 a Session frame is requested exactly when input was handled or a w
                 try held.deliver(&scratch, .tick);
             },
             .idle_worker => {
-                held.self.lender.connection = struct {
-                    fn linked(_: *anyopaque, _: ?overview_view.Reference) client_core.Connection {
-                        return .{ .pacing = .linked };
-                    }
-                }.linked;
+                held.pacing = .linked;
                 armActivityRead(held);
                 try finishReader(held, &ctx, RowWorkers.ok);
                 try settleFollowUps(held);
