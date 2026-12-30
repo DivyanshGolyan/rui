@@ -223,7 +223,6 @@ pub const Job = struct {
     result: Result = .{},
 
     pub const Result = struct {
-        instance: ?[16]u8 = null,
         work: protocol.PageWork = .{},
         page: ?FeedPolicy.Page = null,
         line: ?Line = null,
