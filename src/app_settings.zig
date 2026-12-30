@@ -33,7 +33,7 @@ const Self = @This();
 const profile = @import("profile.zig");
 const Mcp = @import("McpPanel.zig");
 
-pub const SaveState = enum { idle, pending, saved, failed };
+pub const SaveState = settings_requests.SaveState;
 
 pub const Backend = struct {
     context: *anyopaque,
@@ -130,6 +130,17 @@ connection_info: ?ConnectionInfo = null,
 local_sign_out: LocalSignOut = .idle,
 
 requests: settings_requests.Requests = .{},
+connection_requests: struct {
+    editing: bool = false,
+    check_ticket: u64 = 0,
+    check: ?u64 = null,
+    detail_ticket: u64 = 0,
+    detail: ?u64 = null,
+    close_editor: bool = false,
+} = .{},
+save_target: picker.Target = undefined,
+choice_revision: u64 = 0,
+drawn_revision: u64 = 0,
 refresh_state: connections_refresh.State = .{},
 reference_list: Panel.KeyList = .{},
 stored: settings_read.Stored = .{ .local = .{} },
@@ -183,7 +194,7 @@ pub fn back(self: *Self) void {
         .sign_out => self.connection_info.?.confirm_sign_out = null,
         .editor, .settings_file => {
             self.connection_editor.?.back();
-            if (self.requests.close_editor) self.closeConnectionEditor();
+            if (self.connection_requests.close_editor) self.closeConnectionEditor();
         },
     }
 }
@@ -212,7 +223,7 @@ fn cancelEdit(self: *Self) void {
     self.model_choice.cancel();
     self.closeConnectionEditor();
     self.connection_info = null;
-    self.requests.detail = null;
+    self.connection_requests.detail = null;
 }
 
 fn takesKey(self: *const Self, key: vaxis.Key) bool {
@@ -234,7 +245,7 @@ fn controlsOf(comptime buttons: []const Button, live: u8, out: *[buttons.len]Pan
 fn liveButtons(self: *const Self) u8 {
     const backend = self.backend orelse return 0;
     var live: u8 = 0;
-    if ((backend.sign_in != null or backend.edit_connections != null) and self.requests.detail == null and !self.requests.connection_edit) live |= Button.add.bit();
+    if ((backend.sign_in != null or backend.edit_connections != null) and self.connection_requests.detail == null and !self.connection_requests.editing) live |= Button.add.bit();
     if (backend.restart_host != null and self.restartView() != .running) live |= Button.restart.bit();
     return live;
 }
@@ -267,7 +278,7 @@ fn pressButton(self: *Self, ctx: *vxfw.EventContext, button: Button) !void {
 }
 
 fn openConnection(self: *Self, entry: usize) void {
-    if (self.requests.connection_edit or self.requests.detail != null) return;
+    if (self.connection_requests.editing or self.connection_requests.detail != null) return;
     if (entry >= self.drawn.len) return;
     const target = self.drawn.targets[entry];
     if (self.currentRow(target) == null) return;
@@ -386,24 +397,17 @@ fn readValues(self: *Self) void {
     if (was_failed) self.failures.set(.model, null);
 }
 
-const Selected = @FieldType(provider_selection.Selection, "selected");
-
-fn selection(self: *const Self) ?Selected {
-    const result = provider_selection.resolve(.{
-        .facts = .init(self.stored.local, if (self.fetched.facts) |*snapshot| &snapshot.facts else null),
-        .saved = .{
-            .provider = self.stored.values.provider.slice(),
-            .model = self.stored.values.model.slice(),
-            .reasoning_effort = self.stored.values.reasoning_effort,
-        },
-    }) catch return null;
-    if (result == .chooser) return null;
-    return result.selected;
+fn served(self: *const Self) ?*const protocol.Connections {
+    return if (self.fetched.facts) |*snapshot| &snapshot.facts else null;
 }
 
-fn serves(self: *const Self, provider: connection.Name) bool {
-    const snapshot = if (self.fetched.facts) |*current| current else return true;
-    return snapshot.facts.route(provider.slice()) != .unserved;
+fn selection(self: *const Self) ?settings_page.Selected {
+    return settings_page.selection(&self.stored.values, .init(self.stored.local, self.served()));
+}
+
+fn capabilities(self: *const Self) settings_requests.Capabilities {
+    const backend = self.backend orelse return .{ .backend = false };
+    return .{ .backend = true, .startup_model = backend.pick_startup_model != null, .retry_models = backend.ask_models != null };
 }
 
 pub fn modelTarget(self: *const Self) ?picker.Target {
@@ -416,7 +420,7 @@ fn permissionMode(self: *const Self) protocol.PermissionMode {
     return self.stored.values.permission_mode orelse std.meta.stringToEnum(protocol.PermissionMode, defaults.permission_mode).?;
 }
 
-fn value(self: *const Self, row: Row, selected: ?Selected) []const u8 {
+fn value(self: *const Self, row: Row, selected: ?settings_page.Selected) []const u8 {
     if (row == .keys or row == .memory or row == .connections or row == .mcp) return "";
     if (row == .version) return self.version;
     if (row == .profiling) return self.profile_text;
@@ -524,33 +528,39 @@ fn activate(raw: *anyopaque, ctx: *vxfw.EventContext, index: usize) !void {
         ctx.consumeAndRedraw();
         return;
     }
-    const backend = self.backend orelse {
-        self.failures.set(row, " · settings unavailable");
-        return;
-    };
-    if (self.requests.saving != null) return;
-    self.failures.set(row, null);
-    switch (row) {
-        .version => backend.upgrade(backend.context) catch {
-            self.failures.set(.version, " · couldn't start upgrade");
+    switch (self.requests.view(self.capabilities()).activate(row)) {
+        .unavailable => {
+            self.failures.set(row, " · settings unavailable");
+            return;
         },
-        .memory, .profiling, .keys, .connections, .mcp => unreachable,
-        .model, .effort, .permissions, .notifications => {
+        .busy => return,
+        .local => unreachable,
+        .upgrade => {
+            const backend = self.backend.?;
+            self.failures.set(row, null);
+            backend.upgrade(backend.context) catch {
+                self.failures.set(.version, " · couldn't start upgrade");
+            };
+        },
+        .read => {
+            self.failures.set(row, null);
             try self.refresh();
             if (self.stored.failed) {
                 self.failures.set(row, " · couldn't read settings");
                 return;
             }
+            self.choice_revision = self.stored.values.revision();
         },
     }
     switch (row) {
         .model => {
+            const backend = self.backend.?;
             const selected = self.selection();
-            const served = if (self.fetched.facts) |*snapshot| snapshot.facts.slice() else &.{};
-            const model = if (selected) |choice| choice.model orelse "" else "";
-            const provider = if (selected) |choice| choice.provider else if (served.len != 0) served[0].name else {
-                self.failures.set(.model, if (self.stored.values.provider.len == 0) " · sign-in unavailable" else " · models unavailable");
-                return;
+            const model = settings_page.currentModel(selected);
+            const provider = switch (settings_page.openModel(selected, self.served(), self.stored.values.provider.len != 0)) {
+                .open => |name| name,
+                .sign_in_unavailable => return self.failures.set(.model, " · sign-in unavailable"),
+                .models_unavailable => return self.failures.set(.model, " · models unavailable"),
             };
             if (backend.models) |models|
                 self.model_choice.openSource(.{ .context = backend.context, .read = models }, provider, model)
@@ -561,8 +571,8 @@ fn activate(raw: *anyopaque, ctx: *vxfw.EventContext, index: usize) !void {
         .effort => self.showEfforts(),
         .permissions => self.panel.openChoice(&setting_words.permission_labels, setting_words.permissionChoice(self.permissionMode())),
         .notifications => {
-            const enabled = self.panel.drawnToggle(index) orelse self.stored.values.notifications;
-            try self.save(ctx, row, .{ .notifications = !enabled });
+            const drawn: ?settings_requests.Toggle = if (self.panel.drawnToggle(index)) |enabled| .{ .enabled = enabled, .revision = self.drawn_revision } else null;
+            try self.applyDefaults(ctx, .{ .choose = .toggle(drawn, .{ .enabled = self.stored.values.notifications, .revision = self.choice_revision }) });
         },
         .version, .memory, .profiling, .keys, .connections, .mcp => {},
     }
@@ -574,8 +584,9 @@ fn showEfforts(self: *Self) void {
     const models: ModelChoice.Snapshot = if (backend.models) |read| read(backend.context) else .{};
     const selected = self.selection();
     const provider = if (selected) |choice| choice.provider else null;
-    const model = if (selected) |choice| choice.model orelse "" else "";
+    const model = settings_page.currentModel(selected);
     if (self.effort_choices.replace(.of(self.stored.values.reasoning_effort, model, models.effortRead(provider, model), null)) or !self.panel.choosing()) {
+        self.choice_revision = self.stored.values.revision();
         self.panel.openChoice(self.effort_choices.slice(), self.effort_choices.current);
     }
 }
@@ -587,49 +598,88 @@ fn pick(raw: *anyopaque, ctx: *vxfw.EventContext, field: usize, choice: usize) !
         self.setProfile(@fromBackingInt(@intCast(choice)));
         return ctx.consumeAndRedraw();
     }
-    try self.save(ctx, row, switch (row) {
+    const edit: settings_requests.Edit = switch (row) {
         .effort => switch (self.effort_choices.pick(choice)) {
-            .retry => |drawn| {
-                const backend = self.backend.?;
-                if (backend.ask_models) |ask| ask(backend.context, .{ .retry = drawn });
-                return self.showEfforts();
-            },
-            .choose => |level| .{ .reasoning_effort = if (level) |effort| .{ .set = effort } else .clear },
+            .retry => |drawn| return self.applyDefaults(ctx, .{ .retry = drawn }),
+            .choose => |level| .{ .effort = level },
             .new_session => unreachable,
         },
-        .permissions => .{ .permission_mode = .{ .set = setting_words.permissionAt(choice) } },
+        .permissions => .{ .permissions = setting_words.permissionAt(choice) },
         .model, .notifications, .version, .memory, .profiling, .keys, .connections, .mcp => unreachable,
-    });
+    };
+    try self.applyDefaults(ctx, .{ .choose = .{ .revision = self.choice_revision, .edit = edit } });
 }
 
 fn pickModel(raw: *anyopaque, ctx: *vxfw.EventContext, id: []const u8) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
-    const provider = self.model_choice.pickProvider();
+    const target = picker.Target.init(self.model_choice.pickProvider().*, id).?;
     _ = self.readConnections();
-    if (!self.serves(provider.*)) {
-        self.failures.set(.model, " · connection no longer served");
-        return ctx.consumeAndRedraw();
-    }
-    if (self.model_choice.pickedForStartup()) {
-        const backend = self.backend.?;
-        return backend.pick_startup_model.?(backend.context, ctx, provider.*, id);
-    }
-    try self.save(ctx, .model, .{
-        .provider = .{ .set = provider.slice() },
-        .model = .{ .set = id },
-    });
+    try self.applyDefaults(ctx, .modelPicked(target, self.model_choice.pickedForStartup(), self.choice_revision));
 }
 
-fn save(self: *Self, ctx: *vxfw.EventContext, row: Row, edit: preferences.Edit) !void {
-    const backend = self.backend.?;
-    backend.save(backend.context, edit) catch {
-        self.failures.set(row, " · couldn't save");
-        ctx.redraw = true;
-        return;
+fn preferenceEdit(self: *Self, edit: settings_requests.Edit) preferences.Edit {
+    return switch (edit) {
+        .model => |target| blk: {
+            self.save_target = target;
+            break :blk .{ .provider = .{ .set = self.save_target.provider.slice() }, .model = .{ .set = self.save_target.model.slice() } };
+        },
+        .effort => |level| .{ .reasoning_effort = if (level) |effort| .{ .set = effort } else .clear },
+        .permissions => |mode| .{ .permission_mode = .{ .set = mode } },
+        .notifications => |enabled| .{ .notifications = enabled },
     };
-    self.requests.saving = row;
-    try self.poll();
-    ctx.redraw = true;
+}
+
+fn observeSave(self: *const Self, ticket: u64) settings_requests.Event {
+    const backend = self.backend.?;
+    return .{ .observed = .{ .ticket = ticket, .state = backend.save_state(backend.context), .startup_open = self.startupModelOpen() } };
+}
+
+fn applyDefaults(self: *Self, ctx: *vxfw.EventContext, input: settings_requests.Event) !void {
+    var next = input;
+    while (true) {
+        const effect = self.requests.update(next, self.capabilities(), self.served());
+        switch (effect) {
+            .none => return,
+            .unavailable => |row| {
+                self.failures.set(row, " · settings unavailable");
+                return ctx.consumeAndRedraw();
+            },
+            .removed => {
+                self.failures.set(.model, " · connection no longer served");
+                return ctx.consumeAndRedraw();
+            },
+            .startup_model => |*target| {
+                const backend = self.backend.?;
+                return backend.pick_startup_model.?(backend.context, ctx, target.provider, target.model.slice());
+            },
+            .retry => |lookup| {
+                const backend = self.backend.?;
+                if (lookup) |drawn| backend.ask_models.?(backend.context, .{ .retry = drawn });
+                return self.showEfforts();
+            },
+            .write => |*write| {
+                const backend = self.backend.?;
+                ctx.redraw = true;
+                backend.save(backend.context, self.preferenceEdit(write.edit)) catch {
+                    next = .{ .rejected = write.origin.ticket };
+                    continue;
+                };
+                next = self.observeSave(write.origin.ticket);
+            },
+            .refresh => |reload| {
+                if (!reload.keep_startup) self.cancelEdit();
+                self.readValues();
+                next = .{ .refreshed = .{ .ticket = reload.origin.ticket, .failed = self.stored.failed } };
+            },
+            .result => |result| {
+                self.failures.set(result.origin.row, if (result.failure) |failure| switch (failure) {
+                    .write => " · couldn't save",
+                    .read => " · couldn't read settings",
+                } else null);
+                return;
+            },
+        }
+    }
 }
 
 fn readNotes(self: *const Self, facts: []const protocol.ConnectionFact, into: *[connection.max_served]Note) []const Note {
@@ -689,20 +739,6 @@ fn clock(self: *const Self) u64 {
     return if (backend.seconds) |seconds| seconds(backend.context) else 0;
 }
 
-fn poll(self: *Self) !void {
-    const backend = self.backend orelse return;
-    const row = self.requests.saving orelse return;
-    const state = backend.save_state(backend.context);
-    switch (state) {
-        .idle, .pending => return,
-        .saved, .failed => {},
-    }
-    if (!self.startupModelOpen() or (row == .model and state == .saved)) self.cancelEdit();
-    self.readValues();
-    self.failures.set(row, if (state == .failed) " · couldn't save" else if (self.stored.failed) " · couldn't read settings" else null);
-    self.requests.saving = null;
-}
-
 pub fn openMcp(self: *Self) void {
     self.select(.mcp);
     self.shown.update(.{ .opened = .mcp });
@@ -714,7 +750,7 @@ pub fn closeReference(self: *Self) void {
     if (self.shown.open == .mcp) self.mcp.close();
     self.shown.update(.closed);
     self.connection_info = null;
-    self.requests.detail = null;
+    self.connection_requests.detail = null;
     self.closeConnectionEditor();
 }
 
@@ -736,8 +772,8 @@ pub fn updateConnections(self: *Self, update: ConnectionUpdate) void {
         .mcp => |reply| return self.mcp.receive(reply),
         .saved => |saved| self.showSavedConnections(saved),
         .detail => |detail| changed: {
-            if (self.requests.detail != detail.request.ticket) break :changed false;
-            self.requests.detail = null;
+            if (self.connection_requests.detail != detail.request.ticket) break :changed false;
+            self.connection_requests.detail = null;
             self.connectionDetail(detail.request, detail.result);
             break :changed true;
         },
@@ -791,7 +827,7 @@ fn connectionDetail(self: *Self, request: DetailRequest, result: DetailRead) voi
 }
 
 fn connectionEdited(self: *Self, kind: std.meta.Tag(host_settings.ConnectionChange), result: connection_edit_job.Result) void {
-    self.requests.connection_edit = false;
+    self.connection_requests.editing = false;
     self.connection_notice = switch (result) {
         .answered => |answer| switch (answer) {
             .committed => switch (kind) {
@@ -910,36 +946,36 @@ fn freeConnectionName(raw: *anyopaque, name: connection.Name) bool {
 fn closeConnectionEditor(self: *Self) void {
     if (self.connection_editor) |editor| editor.destroy(self.backend.?.edit_connections.?.allocator);
     self.connection_editor = null;
-    self.requests.close_editor = false;
+    self.connection_requests.close_editor = false;
 }
 
 fn submitConnection(raw: *anyopaque, request: *connection_edit_job.Request) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     const backend = self.backend.?;
     try backend.edit_connections.?.submit(backend.context, request);
-    self.requests.connection_edit = true;
+    self.connection_requests.editing = true;
 }
 
 fn submitConnectionCheck(raw: *anyopaque, request: *connection_edit_job.Request) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     const backend = self.backend.?;
-    const ticket = self.requests.check_ticket +% 1;
+    const ticket = self.connection_requests.check_ticket +% 1;
     try backend.edit_connections.?.check.?.submit(backend.context, ticket, request);
-    self.requests.check_ticket = ticket;
-    self.requests.check = ticket;
+    self.connection_requests.check_ticket = ticket;
+    self.connection_requests.check = ticket;
 }
 
 fn cancelConnectionCheck(raw: *anyopaque) void {
     const self: *Self = @ptrCast(@alignCast(raw));
-    const ticket = self.requests.check orelse return;
-    self.requests.check = null;
+    const ticket = self.connection_requests.check orelse return;
+    self.connection_requests.check = null;
     const backend = self.backend.?;
     backend.edit_connections.?.check.?.cancel(backend.context, ticket);
 }
 
 fn connectionDraftChecked(self: *Self, ticket: u64, result: anyerror!DraftCheckOutcome) bool {
-    if (self.requests.check != ticket) return false;
-    self.requests.check = null;
+    if (self.connection_requests.check != ticket) return false;
+    self.connection_requests.check = null;
     const form = self.connection_editor orelse return false;
     if (result) |answer| {
         if (answer == .observed and answer.observed.count != 0) {
@@ -971,7 +1007,7 @@ fn draftCheckWords(result: anyerror!DraftCheckOutcome) ?[]const u8 {
 
 fn cancelConnection(raw: *anyopaque) void {
     const self: *Self = @ptrCast(@alignCast(raw));
-    self.requests.close_editor = true;
+    self.connection_requests.close_editor = true;
 }
 
 const EditorAction = union(enum) { add: @import("sign_in.zig").Named, edit: host_settings.SavedConnection };
@@ -979,20 +1015,20 @@ const EditorAction = union(enum) { add: @import("sign_in.zig").Named, edit: host
 fn editorAction(self: *Self, action: EditorAction) void {
     const backend = self.backend orelse return;
     const edit = backend.edit_connections orelse return;
-    if (self.requests.connection_edit or self.requests.detail != null) return;
+    if (self.connection_requests.editing or self.connection_requests.detail != null) return;
     if (action == .add) return self.openConnectionEditor(switch (action.add) {
         .custom => .add,
         .anthropic => .anthropic,
     });
     const saved = action.edit;
     const target: @import("connection_form.zig").Target = .{ .name = saved.name, .label = saved.label, .revision = saved.revision };
-    self.requests.detail_ticket +%= 1;
-    const request: DetailRequest = .{ .ticket = self.requests.detail_ticket, .target = target };
+    self.connection_requests.detail_ticket +%= 1;
+    const request: DetailRequest = .{ .ticket = self.connection_requests.detail_ticket, .target = target };
     edit.detail(backend.context, request) catch {
         self.connection_notice = "Could not open the connection editor.";
         return;
     };
-    self.requests.detail = request.ticket;
+    self.connection_requests.detail = request.ticket;
     self.connection_notice = null;
 }
 
@@ -1137,7 +1173,7 @@ fn offeredSignOut(self: *const Self, info: *const ConnectionInfo) ?SignOutTarget
 
 fn removable(self: *const Self, info: *const ConnectionInfo) ?host_settings.SavedConnection {
     const backend = self.backend orelse return null;
-    if (backend.edit_connections == null or self.requests.connection_edit or self.requests.detail != null or self.connection_editor != null) return null;
+    if (backend.edit_connections == null or self.connection_requests.editing or self.connection_requests.detail != null or self.connection_editor != null) return null;
     return if (info.target == .saved) info.target.saved else null;
 }
 
@@ -1231,9 +1267,10 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
             self.fetched.changed = false;
             ctx.redraw = true;
         }
-        const was_saving = self.requests.saving != null;
-        try self.poll();
-        if (was_saving) ctx.redraw = true;
+        if (self.requests.view(self.capabilities()).pending) |origin| {
+            if (self.backend != null) try self.applyDefaults(ctx, self.observeSave(origin.ticket));
+            ctx.redraw = true;
+        }
         if (self.readConnections()) ctx.redraw = true;
         if (self.shown.connectionsOpen()) {
             const now = self.clock();
@@ -1255,7 +1292,7 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
             editor.reject(.init(.settings_invalid, "Could not queue the connection save. Try again."));
             return ctx.consumeAndRedraw();
         };
-        if (self.requests.close_editor) self.closeConnectionEditor();
+        if (self.connection_requests.close_editor) self.closeConnectionEditor();
         return;
     }
     if (self.connection_info) |*info| {
@@ -1325,6 +1362,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     self.fields[@backingInt(Row.memory)].value = text;
     self.fields[@backingInt(Row.memory)].visible = text.len != 0 and !self.startupModelOpen();
     const surface = try self.panel.widget().draw(ctx);
+    self.drawn_revision = self.stored.values.revision();
     const children = try ctx.arena.alloc(vxfw.SubSurface, 1);
     children[0] = .{ .origin = .{ .row = 0, .col = 0 }, .surface = surface };
     return .{ .widget = self.widget(), .size = surface.size, .buffer = &.{}, .children = children, .cursor = surface.cursor };
@@ -1369,9 +1407,9 @@ fn drawReference(self: *Self, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxf
     const backend = self.backend;
     const offers_add = backend != null and (backend.?.sign_in != null or backend.?.edit_connections != null);
     const offers_restart = backend != null and backend.?.restart_host != null;
-    const notice = if (self.requests.detail != null)
+    const notice = if (self.connection_requests.detail != null)
         glyphs.text(caps.unicode, "Reading saved connection…")
-    else if (self.requests.connection_edit)
+    else if (self.connection_requests.editing)
         glyphs.text(caps.unicode, "Saving to Host settings…")
     else if (self.local_sign_out == .pending)
         pendingSignOut(self.local_sign_out.pending)
@@ -1618,6 +1656,8 @@ test "App settings choices submit typed edits and show saved values after the ba
     try page.widget().handleEvent(&ctx, .tick);
     try std.testing.expectEqual(@as(?Row, .model), page.requests.saving);
     try std.testing.expectEqualStrings(defaults.recommended_model, page.selection().?.model.?);
+    try std.testing.expectEqualStrings("codex", fixture.last_edit.?.provider.set);
+    try std.testing.expectEqualStrings(chosen_model, fixture.last_edit.?.model.set);
     fixture.save_status = .saved;
     try page.widget().handleEvent(&ctx, .tick);
     try std.testing.expectEqualStrings(chosen_model, page.selection().?.model.?);
@@ -1655,6 +1695,10 @@ test "App settings choices submit typed edits and show saved values after the ba
     fixture.save_status = .saved;
     try page.widget().handleEvent(&ctx, .tick);
     try std.testing.expect(!page.stored.values.notifications);
+
+    try std.testing.expectEqual(4, fixture.save_calls);
+    try std.testing.expectEqual(9, fixture.read_calls);
+    try std.testing.expectEqual(0, fixture.connection_asks);
 
     page.select(.version);
     try press(&page, &ctx, vaxis.Key.enter);
@@ -1766,6 +1810,10 @@ test "App settings completion uses the backend outcome and reports read failures
             fixture.fail_read = fail_read;
             try page.widget().handleEvent(&ctx, .tick);
             try std.testing.expectEqual(@as(?Row, null), page.requests.saving);
+            try page.widget().handleEvent(&ctx, .tick);
+            try std.testing.expectEqual(1, fixture.save_calls);
+            try std.testing.expectEqual(3, fixture.read_calls);
+            try std.testing.expectEqual(0, fixture.connection_asks);
             try std.testing.expectEqual(fail_read, page.stored.failed);
             try std.testing.expect(page.stored.values.notifications);
             const failure: ?[]const u8 = if (state == .failed) " · couldn't save" else if (fail_read) " · couldn't read settings" else null;
@@ -2080,6 +2128,28 @@ test "App settings model and effort choices reflect saved values without assumin
     page.cancelChoice();
 }
 
+test "App settings Effort takes the revision of the last displayed choice list across a route refresh" {
+    for ([_]bool{ false, true }) |changed| {
+        var fixture: Fixture = .{ .values = .{ .defaults_revision = 71 } };
+        var page: Self = .{ .backend = fixture.backend() };
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+        try page.refresh();
+        page.select(.effort);
+        try press(&page, &ctx, vaxis.Key.enter);
+        _ = try pageText(&page, ctx.alloc, 100, 30);
+        fixture.values.defaults_revision = 72;
+        if (changed) fixture.values.reasoning_effort = .high;
+        page.updateConnections(.routes_changed);
+        _ = try pageText(&page, ctx.alloc, 100, 30);
+        try press(&page, &ctx, vaxis.Key.enter);
+        const effort = fixture.last_edit.?.reasoning_effort;
+        if (changed) try std.testing.expectEqual(.high, effort.set) else try std.testing.expectEqual(.clear, effort);
+        try std.testing.expectEqual(@as(u64, if (changed) 72 else 71), page.requests.view(page.capabilities()).pending.?.revision);
+    }
+}
+
 test "App settings refresh invalidates choices tied to the old saved snapshot" {
     var fixture: Fixture = .{};
     var page: Self = .{ .backend = fixture.backend() };
@@ -2189,9 +2259,15 @@ test "App settings Model shares the provider list at full width and preserves ma
     }
     page.cancelChoice();
     try std.testing.expectEqual(@as(?preferences.Edit, null), fixture.last_edit);
+    fixture.values.defaults_revision = 71;
     try press(&page, &ctx, vaxis.Key.enter);
+    fixture.values.defaults_revision = 72;
+    try fixture.values.provider.set("openai");
+    page.updateConnections(.routes_changed);
     try press(&page, &ctx, vaxis.Key.enter);
     try std.testing.expectEqualStrings("future-chat", fixture.last_edit.?.model.set);
+    try std.testing.expectEqualStrings("codex", fixture.last_edit.?.provider.set);
+    try std.testing.expectEqual(71, page.requests.view(page.capabilities()).pending.?.revision);
 }
 
 test "App settings shared ASCII capability reaches the panel and model choice tails" {
@@ -3343,11 +3419,11 @@ test "Connections Sign out keeps the browser action available after warnings and
 }
 
 test "Connection draft Test settlement preserves the current form ticket" {
-    var page: Self = .{ .requests = .{ .check = 2 } };
+    var page: Self = .{ .connection_requests = .{ .check = 2 } };
     page.updateConnections(.{ .checked = .{ .ticket = 1, .result = .{ .observed = .{ .listing = .available } } } });
-    try std.testing.expectEqual(@as(?u64, 2), page.requests.check);
+    try std.testing.expectEqual(@as(?u64, 2), page.connection_requests.check);
     page.updateConnections(.{ .checked = .{ .ticket = 2, .result = error.Cancelled } });
-    try std.testing.expectEqual(@as(?u64, null), page.requests.check);
+    try std.testing.expectEqual(@as(?u64, null), page.connection_requests.check);
 }
 
 test "Connection draft Test reports unavailable listings and setup failures" {
