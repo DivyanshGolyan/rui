@@ -147,6 +147,17 @@ pub const FeedRole = enum {
     pub const setting: @import("session_settings.zig").SessionField = .provider;
     pub const published_tool: FeedRole = .step;
 
+    pub fn visible(self: FeedRole) bool {
+        return switch (self) {
+            .hidden, .watched => false,
+            .row, .step => true,
+        };
+    }
+
+    pub fn joinsGroup(self: FeedRole) bool {
+        return self == .step;
+    }
+
     pub fn input(source: @import("source_kind.zig").SourceKind, delivered: bool) FeedRole {
         if (!source.personFacing()) return .hidden;
         if (delivered) return if (source == .person) .row else .hidden;
