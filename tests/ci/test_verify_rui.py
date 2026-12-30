@@ -603,9 +603,13 @@ class SubmissionTest(RecordedRun):
         self.assertTrue(passed, facts)
         self.assertEqual(facts["gen"], 4)
 
+    def link_renderer(self):
+        renderer = Path(os.environ["RUI_TEST_VERIFY_RENDER"]).resolve(strict=True)
+        self.run.rui.with_name("rui-verify-render").symlink_to(renderer)
+
     @unittest.skipUnless(os.environ.get("RUI_TEST_VERIFY_RENDER"), "screen renderer not selected")
     def test_complete_draft_follows_visual_rows_at_each_width(self):
-        self.run.rui.with_name("rui-verify-render").symlink_to(os.environ["RUI_TEST_VERIFY_RENDER"])
+        self.link_renderer()
         text = "  hello\n\n" + "a" * 43 + " "
         wrapped = "  hello\n\n" + "a" * 40 + "\naaa "
         self.draw(1, "", wrapped, width=44, caret=3)
@@ -618,7 +622,7 @@ class SubmissionTest(RecordedRun):
 
     @unittest.skipUnless(os.environ.get("RUI_TEST_VERIFY_RENDER"), "screen renderer not selected")
     def test_rendered_prompt_and_echo_both_require_their_own_content(self):
-        self.run.rui.with_name("rui-verify-render").symlink_to(os.environ["RUI_TEST_VERIFY_RENDER"])
+        self.link_renderer()
         text = "Fix `main.py`"
         self.record["text"]["value"] = text
         self.answer = 'Fixture answer 8: received "Fix `main.py`"'
