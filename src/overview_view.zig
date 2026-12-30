@@ -6831,8 +6831,12 @@ const some_ticket: host_link.Ticket = .{ .slot = .host_read, .epoch = 0 };
 fn expectCommand(comptime kind: Mutation, expected: @FieldType(@FieldType(Effect, @tagName(kind)), "target"), actual: Effects) !RequestOrigin {
     try std.testing.expectEqual(@as(usize, 1), actual.len);
     const effect = actual.slice()[0];
-    try std.testing.expectEqual(@field(std.meta.Tag(Effect), @tagName(kind)), std.meta.activeTag(effect));
-    const issued = @field(effect, @tagName(kind));
+    const issued = switch (kind) {
+        .stop => effect.stop,
+        .stop_action => effect.stop_action,
+        .pin => effect.pin,
+        .archive => effect.archive,
+    };
     try std.testing.expectEqualDeep(expected, issued.target);
     return issued.origin;
 }
@@ -12588,7 +12592,7 @@ test "archive admission reports only a new ledger request across every surface c
             for (effects.slice()) |effect| if (effect == .archive) {
                 requests += 1;
                 try std.testing.expectEqual(ref, effect.archive.target.reference);
-                try std.testing.expectEqual(!case.restore, effect.archive.archived);
+                try std.testing.expectEqual(!case.restore, effect.archive.target.archived);
             };
             try std.testing.expectEqual(@as(usize, @intFromBool(admitted)), requests);
             try std.testing.expectEqual(before + @intFromBool(admitted), state.request_count);
