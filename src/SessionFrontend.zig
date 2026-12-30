@@ -6370,6 +6370,10 @@ const HeldFrontend = struct {
         try held.tmp.dir.writeFile(std.testing.io, .{ .sub_path = &@import("draft_image_store.zig").fileName(image.digest()), .data = bytes });
     }
 
+    fn linked(_: *anyopaque) overview_view.ChatReads {
+        return .linked;
+    }
+
     fn shownInstance(raw: *anyopaque) ?[16]u8 {
         const held: *HeldFrontend = @ptrCast(@alignCast(raw));
         return held.instance;
@@ -6413,11 +6417,11 @@ const HeldFrontend = struct {
     }
 
     fn observeAction(held: *HeldFrontend, action: ?u64) !void {
+        held.self.lender.chat_reads = linked;
         const job = held.self.freeze(held.self.activityRead());
         job.result.work.work = held.self.chat.status().work;
         job.result.work.work.first_action = action;
         try held.self.applyReader(.complete);
-        held.self.chat.pace.update(.hold);
     }
 
     fn withdrawAction(held: *HeldFrontend) !void {
@@ -7211,11 +7215,7 @@ test "SUI-232 a Session frame is requested exactly when input was handled or a w
                 try held.deliver(&scratch, .tick);
             },
             .idle_worker => {
-                held.self.lender.chat_reads = struct {
-                    fn linked(_: *anyopaque) overview_view.ChatReads {
-                        return .linked;
-                    }
-                }.linked;
+                held.self.lender.chat_reads = HeldFrontend.linked;
                 armActivityRead(held);
                 try finishReader(held, &ctx, RowWorkers.ok);
                 try settleFollowUps(held);
