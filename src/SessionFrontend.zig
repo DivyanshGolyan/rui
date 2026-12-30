@@ -1229,7 +1229,7 @@ fn appCopyError(raw: *anyopaque, ctx: *vxfw.EventContext, copy: View.ErrorCopy) 
 
 fn appCopyMessage(raw: *anyopaque, ctx: *vxfw.EventContext, message: feed_window.MessageCopy) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
-    if (self.hostHeld() or self.upgradeHeld() or self.inspectionQueued() or self.chat.status().inspecting) return appNotice(raw, ctx, "Copy unavailable.");
+    if (!self.composeFacts().view().copy_message) return appNotice(raw, ctx, "Copy unavailable.");
     self.pending.queueCopy(message);
     ctx.redraw = true;
 }
@@ -4250,9 +4250,7 @@ fn performFor(self: *Self, action: ConversationAction, original: ?[]const u8) !v
         .latest, .close => unreachable,
         .detach => _ = try self.requestLeave(null, .detach, null),
         .recover => try self.applyComposition(self.composeFacts().step(if (original) |key| .{ .recover = key } else .{ .shortcut = self.app_content.drawnRetryOffer() })),
-        .stop => if (self.chat.status().opening_owed) {
-            self.notice.update(.{ .post = Say.quiet("Session is opening.") });
-        } else try self.converse(.{ .stop = self.chat.status().work.stoppable() }),
+        .stop => try self.converse(.{ .stop = self.chat.status().work.stoppable() }),
         .archive => _ = try self.archive(),
     }
 }
@@ -4276,10 +4274,6 @@ fn goBack(self: *Self, going: session_action.Back) !void {
 }
 
 fn archive(self: *Self) !overview_view.IntentAdmission {
-    if (self.chat.status().opening_owed or self.prospective != null) {
-        self.notice.update(.{ .post = Say.quiet("Archive is available once the Session opens.") });
-        return .refused;
-    }
     return self.converseAdmission(.{ .archive = self.line.archive() });
 }
 
@@ -4288,7 +4282,12 @@ fn converse(self: *Self, input: overview_view.ConversationInput) !void {
 }
 
 fn converseAdmission(self: *Self, input: overview_view.ConversationInput) !overview_view.IntentAdmission {
-    switch (overview_view.admitIntent(input, .{ .prospective = self.prospective != null, .host_held = self.hostHeld(), .upgrade = self.upgradePhase() })) {
+    switch (overview_view.admitIntent(input, .{
+        .opening = self.chat.status().opening_owed,
+        .prospective = self.prospective != null,
+        .host_held = self.hostHeld(),
+        .upgrade = self.upgradePhase(),
+    })) {
         .forward => return self.reportToOverview(input),
         .refused => return .refused,
         .said => |said| {

@@ -1529,6 +1529,7 @@ pub const SignedIn = struct { at_s: u64, binding: ?Default, default_failed: bool
 pub const IntentAdmission = union(enum) { admitted, refused, reserved: RequestOrigin };
 
 pub const IntentHolds = struct {
+    opening: bool,
     prospective: bool = false,
     host_held: bool = false,
     upgrade: session_upgrade.Phase = .active,
@@ -1537,11 +1538,12 @@ pub const IntentHolds = struct {
 pub const HeldAdmission = union(enum) { forward, refused, said: state_marks.Say };
 
 pub fn admitIntent(intent: std.meta.Tag(ConversationInput), holds: IntentHolds) HeldAdmission {
-    const host_intent = switch (intent) {
-        .other, .configure, .chat_read, .cancel_upgrade, .upgrade_failed => false,
-        .stop, .stop_action, .archive, .unarchive, .pin => true,
-    };
-    if (!host_intent) return .forward;
+    switch (intent) {
+        .other, .configure, .chat_read, .cancel_upgrade, .upgrade_failed => return .forward,
+        .stop => if (holds.opening) return .{ .said = state_marks.Say.quiet("Session is opening.") },
+        .archive => if (holds.opening or holds.prospective) return .{ .said = state_marks.Say.quiet("Archive is available once the Session opens.") },
+        .stop_action, .unarchive, .pin => {},
+    }
     if (holds.prospective or holds.host_held) return .refused;
     if (holds.upgrade != .active) return .{ .said = session_upgrade.refusal(holds.upgrade) };
     return .forward;
@@ -16039,8 +16041,13 @@ test "SUI-138 Archived membership follows whichever Host read is newer, the wind
 
 test "holds refuse every intent that reaches the Host, an Upgrade saying why, and let the chat's own intents through" {
     const Tag = std.meta.Tag(ConversationInput);
-    for (std.enums.values(Tag)) |intent| for (std.enums.values(session_upgrade.Phase)) |upgrade| for (0..4) |bits| {
-        const holds: IntentHolds = .{ .prospective = bits & 1 != 0, .host_held = bits & 2 != 0, .upgrade = upgrade };
+    for (std.enums.values(Tag)) |intent| for (std.enums.values(session_upgrade.Phase)) |upgrade| for (0..8) |bits| {
+        const holds: IntentHolds = .{
+            .opening = bits & 1 != 0,
+            .prospective = bits & 2 != 0,
+            .host_held = bits & 4 != 0,
+            .upgrade = upgrade,
+        };
         errdefer std.debug.print("intent={s} holds={any}\n", .{ @tagName(intent), holds });
         const host_intent = switch (intent) {
             .stop, .stop_action, .archive, .unarchive, .pin => true,
@@ -16048,7 +16055,11 @@ test "holds refuse every intent that reaches the Host, an Upgrade saying why, an
         };
         const want: HeldAdmission = if (!host_intent)
             .forward
-        else if (bits != 0)
+        else if (intent == .stop and holds.opening)
+            .{ .said = .{ .words = "Session is opening." } }
+        else if (intent == .archive and (holds.opening or holds.prospective))
+            .{ .said = .{ .words = "Archive is available once the Session opens." } }
+        else if (holds.prospective or holds.host_held)
             .refused
         else if (upgrade != .active)
             .{ .said = session_upgrade.refusal(upgrade) }

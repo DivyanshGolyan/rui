@@ -35,6 +35,7 @@ pub const Operation = union(enum) {
 
 pub const View = struct {
     send: Send,
+    copy_message: bool,
     retry: ?Retry,
     recoverable: ?[36]u8,
     approval: ?ActionConsent.Request,
@@ -96,6 +97,7 @@ pub const Facts = struct {
         };
         return .{
             .send = send,
+            .copy_message = !send.host_held and !send.upgrade and !send.saving and !send.command_active,
             .retry = if (self.permitsRetry(send)) self.retry else null,
             .recoverable = if (self.original != null and slash_route.recoverOffered(self.waiting(), self.unconfirmed)) self.original.?.key else null,
             .approval = self.approvals.current,
@@ -280,11 +282,20 @@ test "chat actions apply the same send constraints to displayed and activated of
     for (cases) |case| {
         var facts = case[0];
         facts.retry = .{ .turn = 7, .offer = 92 };
-        try std.testing.expectEqual(case[1], facts.view().send.refusal().?);
-        try std.testing.expect(facts.view().retry == null);
+        const view = facts.view();
+        try std.testing.expectEqual(case[1], view.send.refusal().?);
+        try std.testing.expect(view.retry == null);
+        const can_copy = switch (case[1]) {
+            .command, .upgrade, .saving, .host => false,
+            .rejected, .opening, .preparing, .submitting => true,
+        };
+        try std.testing.expectEqual(can_copy, view.copy_message);
         try std.testing.expect(facts.step(.{ .retry = 91 }) == .nothing);
         try std.testing.expectEqual(loan, facts.step(.{ .message = .{ .loan = loan, .first = null, .defaults_revision = null } }).restore);
+        facts.host_held = true;
+        try std.testing.expect(!facts.view().copy_message);
     }
+    try std.testing.expect((Facts{}).view().copy_message);
     const first: submission.FirstCreation = .{ .route = .{ .connection = @import("connection.zig").Name.parse("codex").?, .model = .{} }, .workspace = .{}, .preferences = .{ .reasoning_effort = .low } };
     const intent = (Facts{}).step(.{ .message = .{ .loan = loan, .first = first, .defaults_revision = 42 } }).submit;
     try std.testing.expectEqual(loan, intent.first_message.ticket);
