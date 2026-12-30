@@ -7195,10 +7195,10 @@ test "Session confirmation replaces the same Session without binding a stale vis
         var held = visits.Handoff.start(.list, true, null, 0).?;
         held.update(.{ .select = started.selection.?.visit });
         const pending: Opening.Facts = .{ .switching = true, .return_to = "bbbbbb".* };
-        const replacement = state.stepOpening(.{ .request = .{ .reference = ref, .landing = next } }, pending);
-        try std.testing.expect(replacement.cancel and !replacement.clear_return and replacement.action == .none);
+        const reselected = state.stepOpening(.{ .request = .{ .reference = ref, .landing = next } }, pending);
+        try std.testing.expect(reselected.cancel and !reselected.clear_return and reselected.action == .none);
         try std.testing.expect(state.attachedVisit(ref, held.view()) == null);
-        held.update(.{ .select = replacement.selection.?.visit });
+        held.update(.{ .select = reselected.selection.?.visit });
         const drained = state.stepOpening(.{ .completed = late }, pending);
         try std.testing.expectEqualDeep(Opening.Operation{ .start = ref }, drained.action);
         const confirmed = state.stepOpening(.{ .completed = .confirmed }, pending);
@@ -7220,8 +7220,8 @@ test "overview visits bind the resident directly, reveal each selected hit, and 
     try std.testing.expect(immediate.focus == .chat and immediate.reveal == null);
     var held = visits.Handoff.start(.chat, false, ref, 0).?;
     try std.testing.expect(state.retryVisit(held.view()) == null);
-    for ([_]u64{ 5, 5, 8 }) |position| {
-        const goal: Opening.SearchTarget = .{ .match = .{ .session = ref, .position = position, .ordinal = 2 } };
+    for ([_]u64{ 5, 5, 8 }) |at_position| {
+        const goal: Opening.SearchTarget = .{ .match = .{ .session = ref, .position = at_position, .ordinal = 2 } };
         const picked = state.stepOpening(.{ .request = .{ .reference = ref, .landing = goal } }, current);
         try std.testing.expect(picked.action == .none and picked.selection.?.hold == .chat and picked.selection.?.bind);
         const visit = picked.selection.?.visit;
