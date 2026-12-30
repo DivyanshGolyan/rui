@@ -4112,7 +4112,7 @@
           "mouse": {"at": "› × Fail with an excerpt", "do": "click"}
         },
         {
-          "wait": "  usage: example"
+          "wait": "▾ × Fail with an excerpt"
         },
         {
           "gone": "Opening tool output\u2026"
@@ -4121,6 +4121,9 @@
           "keys": [
             "PgDn"
           ]
+        },
+        {
+          "wait": "  usage: example"
         },
         {
           "wait": "  unknown option --help"
@@ -4177,7 +4180,7 @@
           "mouse": {"at": "› × Fail with an excerpt", "do": "click"}
         },
         {
-          "wait": "  usage: example"
+          "wait": "▾ × Fail with an excerpt"
         },
         {
           "gone": "Opening tool output\u2026"
@@ -4186,6 +4189,9 @@
           "keys": [
             "PgDn"
           ]
+        },
+        {
+          "wait": "  usage: example"
         },
         {
           "wait": "  unknown option --help"
@@ -4773,7 +4779,7 @@
           "mouse": {"at": "› × Fail with an excerpt", "do": "click"}
         },
         {
-          "wait": "  usage: example"
+          "wait": "▾ × Fail with an excerpt"
         },
         {
           "gone": "Opening tool output\u2026"
@@ -4782,6 +4788,9 @@
           "keys": [
             "PgDn"
           ]
+        },
+        {
+          "wait": "  usage: example"
         },
         {
           "wait": "  unknown option --help"
