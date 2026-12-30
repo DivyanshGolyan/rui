@@ -3766,8 +3766,9 @@ test "SessionFrontend Esc ignores a retired transport or fence failure and keeps
         const self = &held.self;
         held.instance = if (known) instance else null;
         const job = self.freeze(self.activityRead());
-        if (!known) job.result.instance = instance;
         try self.launchWith(job, worker);
+        try awaitReader(held);
+        if (!known) self.reader.result.activity_instance = instance;
         held.instance = @splat(2);
         self.presence = .{ .leaving = .returned };
         const went = self.back(true);
@@ -4692,7 +4693,7 @@ fn watch(self: *const Self, end: ReadEnd) chat_core.Watch {
     return .{
         .page = self.job.result.page,
         .instance = self.connectionFacts().instance,
-        .reply_instance = self.job.result.instance,
+        .reply_instance = self.reader.result.activity_instance,
         .same_layout = end != .complete or request.width_method == self.screen.vx.caps.unicode,
         .same_message = end != .complete or std.meta.eql(request.local_message_key, self.watchedMessageKey()),
     };
@@ -5724,6 +5725,92 @@ test "a read lost to the Host's transport or its fence loses the Host and keeps 
     host.link(held);
     try std.testing.expectError(error.AccessDenied, held.read(held.self.activityRead(), Worker.local));
     try std.testing.expectEqual(0, host.lost);
+}
+
+test "a replacement Host after an Activity reply survives a later failure on settle or Esc" {
+    const wire = @import("testing/fake_host.zig");
+    const Failure = error{ TruncatedResponse, HostInvocationFailed, CanonicalStoreFailure };
+    const Case = struct {
+        operation: enum { recall, reveal, message, answer },
+        failure: Failure,
+        on_exit: bool,
+        calls: usize = 0,
+
+        pub fn answer(case: *@This(), fd: std.posix.fd_t) !void {
+            var buffer: [8192]u8 = undefined;
+            const request = try wire.readRequest(fd, &buffer) orelse return;
+            case.calls += 1;
+            if (case.calls == 1) {
+                if (!request.is("/v1/activity-page")) return error.UnexpectedRequest;
+                const backward = case.operation == .recall or case.operation == .answer;
+                var page: protocol.ActivityFacts = .{ .end = 1, .count = 1, .direction = if (backward) .backward else .forward, .work = .{ .revision = 1, .work = .{ .state = .{ .idle = .{ .since = 1 } } } } };
+                if (!backward) page.aggregates = .{ .as_of = 1 };
+                try page.work.workspace.set("/w");
+                page.work.read_version.instance = @splat(1);
+                const value: content_value.Value = .{ .text = .{ .length = 4, .digest = protocol.contentDigest("body") } };
+                page.items[0] = .{ .position = 1, .at = 1, .value = if (case.operation == .recall)
+                    .{ .admission = .{ .admission = 1, .key = .{}, .turn = null, .state = .queued, .content = .{ .value = value }, .admitted_at = 1 } }
+                else
+                    .{ .assistant = .{ .content = .{ .value = value }, .final = true } } };
+                var out = std.Io.Writer.fixed(&buffer);
+                try activity_reply.writePage(&out, &page);
+                return wire.respond(fd, "200 OK", "application/json", "", out.buffered());
+            }
+            switch (case.failure) {
+                error.TruncatedResponse => return,
+                error.HostInvocationFailed => wire.respond(fd, "503 Service Unavailable", "application/json", "", "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"host_unavailable\",\"code\":\"dispatch_fenced\"}"),
+                error.CanonicalStoreFailure => wire.respond(fd, "500 Internal Server Error", "application/json", "", "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"invocation_error\",\"code\":\"canonical_store_failure\"}"),
+            }
+        }
+
+        pub fn run(case: *@This(), _: *@This(), _: std.Io.Dir, root: []const u8) !void {
+            const fixture = try FeedFixture.createWithDrafts("k7m2qx", null);
+            defer fixture.destroy();
+            const held = fixture.held;
+            const self = &held.self;
+            self.store = root;
+            var host: HostLink = .{};
+            host.link(held);
+            const key: feed_window.Key = .{ .position = 1 };
+            const copy = case.operation == .message or case.operation == .answer;
+            if (copy) self.chat.update(.{ .inspect = .{ .copy = .answer } });
+            const read: reads.Read = switch (case.operation) {
+                .recall => .{ .recall = .{ .older = true, .revision = 0, .from = null } },
+                .reveal => blk: {
+                    self.revealActivity(key);
+                    break :blk .{ .reveal = .{ .key = (try self.nextRead(.allow_margin)).?.reveal } };
+                },
+                .message => .{ .inspection = .{ .copy_message = .{ .key = key, .tiles = false } } },
+                .answer => .{ .inspection = .{ .copy_answer = .answer } },
+            };
+            try self.launch(self.freeze(read));
+            try awaitReader(held);
+            held.instance = @splat(2);
+            const canonical = case.failure == error.CanonicalStoreFailure;
+            try std.testing.expectError(case.failure, self.reader.result.outcome.?);
+            if (case.on_exit) {
+                self.presence = .{ .leaving = .returned };
+                const went = self.back(true);
+                if (canonical) try std.testing.expectError(case.failure, went.ended) else try std.testing.expect(went == .overview);
+            } else if (canonical) {
+                try std.testing.expectError(case.failure, self.settleReader());
+            } else {
+                try self.settleReader();
+                if (copy) {
+                    var ctx = held.context();
+                    self.presentState(&ctx);
+                    try std.testing.expect(try rowWith(held, "Copy unavailable.") != null);
+                }
+            }
+            try std.testing.expectEqual(0, host.lost);
+        }
+    };
+    for (std.enums.values(@FieldType(Case, "operation"))) |operation| for ([_]Failure{ error.TruncatedResponse, error.HostInvocationFailed, error.CanonicalStoreFailure }) |failure| for ([_]bool{ false, true }) |on_exit| {
+        errdefer std.debug.print("{t} {t} on_exit={}\n", .{ operation, failure, on_exit });
+        var case: Case = .{ .operation = operation, .failure = failure, .on_exit = on_exit };
+        try wire.withHost(&case, &case);
+        try std.testing.expectEqual(2, case.calls);
+    };
 }
 
 test "reader failure provenance keeps transport loss separate from local copy failures, reachable or held" {
@@ -10881,11 +10968,12 @@ test "SessionFrontend a delayed scan from another visit or Host cannot advance t
         });
         const before = self.chat.view(self.submission.facts(), true);
         const job = self.freeze(self.activityRead());
-        job.result.instance = if (change == .reply) @splat(2) else fixture.held.instance;
         job.result.page = job.request.read.activity.scan.page;
         job.result.cursor = .{ .position = 99 };
         job.result.queue_cutoff = 99;
         try self.launchWith(job, RowWorkers.ok);
+        try awaitReader(fixture.held);
+        self.reader.result.activity_instance = if (change == .reply) @splat(2) else fixture.held.instance;
         switch (change) {
             .visit => self.chat.update(.{ .bound = .{ .resident = 2 } }),
             .host => fixture.held.instance = @splat(2),

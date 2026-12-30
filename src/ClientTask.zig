@@ -23,6 +23,7 @@ result: struct {
     finished: u64 = 0,
     outcome: ?anyerror!void = null,
     failure_origin: client.FailureOrigin = .local,
+    activity_instance: ?[16]u8 = null,
 } = .{},
 read_failure: ?protocol_reply.ReadFailure = null,
 
@@ -52,7 +53,7 @@ pub fn requests(self: *Self) client.Requests {
 }
 
 pub fn readContext(self: *Self) client.ReadContext {
-    return .{ .io = self.io, .cancellation = &self.cancellation, .read_failure = &self.read_failure, .origin = &self.result.failure_origin };
+    return .{ .io = self.io, .cancellation = &self.cancellation, .read_failure = &self.read_failure, .origin = &self.result.failure_origin, .activity_instance = &self.result.activity_instance };
 }
 
 pub fn completed(self: *Self) bool {
@@ -169,6 +170,7 @@ test "ClientTask read context binds the joined result and resets origin for each
             const borrower = read.requests();
             try std.testing.expect(borrower.failure_origin.? == &task.result.failure_origin);
             read.origin.* = .host_transport;
+            borrower.activity_instance.?.* = @splat(1);
             return error.HostStopping;
         }
         fn done(_: *anyopaque, task: *Self) !void {
@@ -180,8 +182,10 @@ test "ClientTask read context binds the joined result and resets origin for each
     try task.start(std.testing.io, &context, Worker.failed);
     try std.testing.expectError(error.HostStopping, task.join());
     try std.testing.expectEqual(client.FailureOrigin.host_transport, task.result.failure_origin);
+    try std.testing.expectEqual(@as([16]u8, @splat(1)), task.result.activity_instance.?);
     try task.start(std.testing.io, &context, Worker.done);
     try task.join();
+    try std.testing.expect(task.result.activity_instance == null);
     try std.testing.expectEqual(client.FailureOrigin.local, task.result.failure_origin);
 }
 
