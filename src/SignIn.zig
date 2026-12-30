@@ -423,7 +423,7 @@ fn deliver(self: *Self, presentation: Presentation, event_: landing.Event) !void
     ctx.redraw = true;
 }
 
-fn freeze(self: *Self, plan: core.State.Capture) !bool {
+fn freeze(self: *Self, plan: landing.Capture) !bool {
     switch (plan) {
         .recheck => {
             self.run.frozen.?.setup = .recheck;
@@ -471,7 +471,7 @@ fn activateDrawn(self: *Self, ctx: *vxfw.EventContext, action: core.Action) !voi
     return self.activateDrawnWithFault(ctx, action, null);
 }
 fn activateDrawnWithFault(self: *Self, ctx: *vxfw.EventContext, action: core.Action, form_fault: ?FormFault) !void {
-    const choice = switch (self.state.choose(.{
+    const choice = switch (landing.choose(self.state, .{
         .attempt = self.layout.drawn.attempt,
         .page = self.layout.drawn.page,
         .action = action,
@@ -1859,14 +1859,14 @@ test "Sign-in scoped retry keeps admitted model and Store instead of old selecto
         .run = .{ .frozen = .{ .intent = .{ .store = "/selected-store", .provider = "openai", .model = "custom-model" }, .setup = .recheck }, .saved = .{ .connection = .{ .committed = testingReceipt() } } },
     };
     page.state = .{ .page = .{ .failed = .{ .failure = .host, .retry = .existing } } };
-    const retry = page.state.choose(.{ .attempt = 0, .page = .failed, .action = .retry }, .{ .frozen = page.run.authority() });
+    const retry = landing.choose(page.state, .{ .attempt = 0, .page = .failed, .action = .retry }, .{ .frozen = page.run.authority() });
     try std.testing.expect(try page.freeze(retry.ready.freeze.?));
     try std.testing.expectEqualStrings("/selected-store", page.run.frozen.?.intent.store.?);
     try std.testing.expectEqualStrings("openai", page.run.frozen.?.intent.provider.?);
     try std.testing.expectEqualStrings("custom-model", page.run.frozen.?.intent.model.?);
     try std.testing.expect(page.run.frozen.?.setup == .recheck);
     page.state = .{ .page = .method };
-    const reuse = page.state.choose(.{ .attempt = 0, .page = .method, .action = .{ .reuse = .codex } }, .{ .frozen = page.run.authority() });
+    const reuse = landing.choose(page.state, .{ .attempt = 0, .page = .method, .action = .{ .reuse = .codex } }, .{ .frozen = page.run.authority() });
     try std.testing.expect(try page.freeze(reuse.ready.freeze.?));
     try std.testing.expectEqual(core.Provider.codex, page.run.frozen.?.setup.account);
 }

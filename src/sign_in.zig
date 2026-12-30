@@ -1,5 +1,4 @@
 const std = @import("std");
-const preparation = @import("sign_in_freeze.zig");
 pub const Provider = @import("provider_name.zig").Provider;
 pub const Readinesses = @import("provider_selection.zig").Readinesses;
 pub const Account = enum { subscription, api_key, anthropic, custom };
@@ -236,53 +235,8 @@ pub const State = struct {
         switch_method: bool,
     };
 
-    pub const Resources = struct {
-        worker: bool = false,
-        publishing: bool = false,
-        form: bool = false,
-        frozen: ?preparation.Frozen = null,
-    };
-
-    pub const Capture = union(enum) { account: Provider, form, recheck, reuse };
-
-    pub const Choice = union(enum) {
-        stale,
-        publishing,
-        unavailable,
-        ready: struct {
-            next: State,
-            effect: Effect,
-            activation: Activation,
-            replace_form: bool,
-            freeze: ?Capture,
-        },
-    };
-
-    fn matches(self: State, attempt: u64, page: std.meta.Tag(Page)) bool {
+    pub fn matches(self: State, attempt: u64, page: std.meta.Tag(Page)) bool {
         return attempt == self.attempt and page == std.meta.activeTag(self.page);
-    }
-
-    pub fn choose(self: State, drawn: @FieldType(Input, "activate"), resources: Resources) Choice {
-        if (!self.matches(drawn.attempt, drawn.page)) return .stale;
-        var next = self;
-        var effect = next.step(.{ .activate = drawn });
-        const replace_form = drawn.action == .choose;
-        const activation: Activation = .of(effect, .{
-            .leaves = self.page,
-            .reaches = next.page,
-            .worker = resources.worker,
-            .publishing = resources.publishing,
-            .form = resources.form and !replace_form,
-        });
-        if (activation.refuse_cancel) return .publishing;
-        if (effect == .cancel and !resources.worker) effect = next.step(.cancelled);
-        const freeze: ?Capture = if (effect == .start) switch (preparation.freeze(effect.start, drawn.action, resources.frozen)) {
-            .nothing => return .unavailable,
-            .form => .form,
-            .account => |provider| .{ .account = provider },
-            .again => if (resources.frozen.? == .saved) .recheck else .reuse,
-        } else null;
-        return .{ .ready = .{ .next = next, .effect = effect, .activation = activation, .replace_form = replace_form, .freeze = freeze } };
     }
 
     pub fn setup(self: State) Setup {

@@ -1,5 +1,6 @@
 const std = @import("std");
 const core = @import("sign_in.zig");
+const preparation = @import("sign_in_freeze.zig");
 const Failure = core.Failure;
 const Input = core.Input;
 
@@ -7,8 +8,53 @@ pub const Connection = enum { saved, uncertain, failed, failed_uncleaned };
 pub const Host = enum { failed, active };
 pub const Facts = struct { connection: ?Connection, default_failed: bool, host: Host, saved: bool };
 
+pub const Resources = struct {
+    worker: bool = false,
+    publishing: bool = false,
+    form: bool = false,
+    frozen: ?preparation.Frozen = null,
+};
+
+pub const Capture = union(enum) { account: core.Provider, form, recheck, reuse };
+
+pub const Choice = union(enum) {
+    stale,
+    publishing,
+    unavailable,
+    ready: struct {
+        next: core.State,
+        effect: core.Effect,
+        activation: core.Activation,
+        replace_form: bool,
+        freeze: ?Capture,
+    },
+};
+
+pub fn choose(state: core.State, drawn: @FieldType(Input, "activate"), resources: Resources) Choice {
+    if (!state.matches(drawn.attempt, drawn.page)) return .stale;
+    var next = state;
+    var effect = next.step(.{ .activate = drawn });
+    const replace_form = drawn.action == .choose;
+    const activation: core.Activation = .of(effect, .{
+        .leaves = state.page,
+        .reaches = next.page,
+        .worker = resources.worker,
+        .publishing = resources.publishing,
+        .form = resources.form and !replace_form,
+    });
+    if (activation.refuse_cancel) return .publishing;
+    if (effect == .cancel and !resources.worker) effect = next.step(.cancelled);
+    const freeze: ?Capture = if (effect == .start) switch (preparation.freeze(effect.start, drawn.action, resources.frozen)) {
+        .nothing => return .unavailable,
+        .form => .form,
+        .account => |provider| .{ .account = provider },
+        .again => if (resources.frozen.? == .saved) .recheck else .reuse,
+    } else null;
+    return .{ .ready = .{ .next = next, .effect = effect, .activation = activation, .replace_form = replace_form, .freeze = freeze } };
+}
+
 pub const Launch = struct {
-    source: std.meta.Tag(@import("sign_in_freeze.zig").Setup),
+    source: std.meta.Tag(preparation.Setup),
     connection: ?Connection,
     set_default: bool,
     default_saved: bool,
@@ -137,8 +183,8 @@ test "a published sign-in keeps a saved or unconfirmed connection, fails on an u
     }
 }
 
-fn choose(state: *core.State, action: core.Action, resources: core.State.Resources) core.State.Choice {
-    const choice = state.choose(.{ .attempt = state.attemptNumber(), .page = state.current(), .action = action }, resources);
+fn act(state: *core.State, action: core.Action, resources: Resources) Choice {
+    const choice = choose(state.*, .{ .attempt = state.attemptNumber(), .page = state.current(), .action = action }, resources);
     if (choice == .ready) state.* = choice.ready.next;
     return choice;
 }
@@ -148,21 +194,21 @@ fn complete(state: *core.State, attempt: u64, outcome: Outcome) Decision {
 }
 
 test "Sign-in keeps the selected method on cancellation and delivers a publication only once to its own attempt" {
-    const worker: core.State.Resources = .{ .worker = true };
+    const worker: Resources = .{ .worker = true };
     const active: Outcome = .{ .published = .{ .connection = null, .host = .active, .default_failed = true, .saved = false } };
     for (std.enums.values(core.Method)) |method| {
         var state: core.State = .init(.{ .again = method });
-        const start = choose(&state, .{ .method = method }, .{}).ready;
+        const start = act(&state, .{ .method = method }, .{}).ready;
         try std.testing.expectEqual(if (method == .browser) core.Attempt.browser else .device, start.effect.start);
-        try std.testing.expectEqual(core.Effect.cancel, choose(&state, .back, worker).ready.effect);
-        try std.testing.expectEqual(core.Effect.none, choose(&state, .back, worker).ready.effect);
+        try std.testing.expectEqual(core.Effect.cancel, act(&state, .back, worker).ready.effect);
+        try std.testing.expectEqual(core.Effect.none, act(&state, .back, worker).ready.effect);
         try std.testing.expect(complete(&state, start.next.attempt, .cancelled).present.action == .none);
         try std.testing.expectEqual(if (method == .browser) core.Control.browser else .device, state.focused().?);
-        const retry = choose(&state, .{ .method = method }, .{}).ready;
+        const retry = act(&state, .{ .method = method }, .{}).ready;
         try std.testing.expect(retry.effect == .start and retry.next.attempt != start.next.attempt);
         try std.testing.expect(complete(&state, start.next.attempt, active) == .retain);
-        try std.testing.expect(choose(&state, .back, .{ .worker = true, .publishing = true }) == .publishing);
-        try std.testing.expectEqual(core.Effect.cancel, choose(&state, .switch_method, worker).ready.effect);
+        try std.testing.expect(act(&state, .back, .{ .worker = true, .publishing = true }) == .publishing);
+        try std.testing.expectEqual(core.Effect.cancel, act(&state, .switch_method, worker).ready.effect);
         try std.testing.expect(complete(&state, retry.next.attempt, active).present.action.activate.default_failed);
         try std.testing.expect(state.current() == .connected);
         try std.testing.expect(complete(&state, retry.next.attempt, active) == .retain);
@@ -170,12 +216,12 @@ test "Sign-in keeps the selected method on cancellation and delivers a publicati
 }
 
 test "Sign-in does not use an uncertain connection before a matching recheck and drops superseded authority" {
-    const saved: core.State.Resources = .{ .form = true, .frozen = .saved };
+    const saved: Resources = .{ .form = true, .frozen = .saved };
     const pending: Outcome = .{ .published = .{ .connection = .uncertain, .default_failed = false, .host = .active, .saved = false } };
     const confirmed: Outcome = .{ .published = .{ .connection = .saved, .default_failed = false, .host = .active, .saved = true } };
     var state: core.State = .{};
-    try std.testing.expect(choose(&state, .{ .choose = .api_key }, .{}).ready.activation.open_form);
-    const start = choose(&state, .connect, .{ .form = true }).ready;
+    try std.testing.expect(act(&state, .{ .choose = .api_key }, .{}).ready.activation.open_form);
+    const start = act(&state, .connect, .{ .form = true }).ready;
     try std.testing.expect(start.freeze.? == .form and start.effect.start == .key);
     var cancelled = state;
     try std.testing.expect(complete(&cancelled, start.next.attempt, .cancelled).present.action == .none);
@@ -183,16 +229,16 @@ test "Sign-in does not use an uncertain connection before a matching recheck and
     try std.testing.expect(complete(&cancelled, start.next.attempt, confirmed) == .retain);
     const result = complete(&state, start.next.attempt, pending).present;
     try std.testing.expect(result.receipt == .keep and result.action == .none and state.current() == .pending);
-    try std.testing.expect(choose(&state, .recheck, .{}) == .unavailable);
-    const recheck = choose(&state, .recheck, saved).ready;
+    try std.testing.expect(act(&state, .recheck, .{}) == .unavailable);
+    const recheck = act(&state, .recheck, saved).ready;
     try std.testing.expect(recheck.activation.stage_receipt and recheck.freeze.? == .recheck and recheck.effect.start == .recheck);
     try std.testing.expect(complete(&state, start.next.attempt, confirmed) == .retain);
     try std.testing.expect(complete(&state, recheck.next.attempt, .{ .failed = .settings }).present.receipt == .unchanged);
-    const retry = choose(&state, .retry, saved).ready;
+    const retry = act(&state, .retry, saved).ready;
     try std.testing.expect(retry.freeze.? == .recheck and retry.effect.start == .recheck);
     var replaced = state;
     try std.testing.expect(complete(&replaced, retry.next.attempt, .{ .failed = .superseded }).present.receipt == .discard);
-    const reload = choose(&replaced, .retry, .{}).ready;
+    const reload = act(&replaced, .retry, .{}).ready;
     try std.testing.expect(reload.activation.open_form and reload.effect == .none);
     try std.testing.expect(complete(&state, retry.next.attempt, confirmed).present.action == .activate);
     try std.testing.expect(complete(&state, retry.next.attempt, confirmed) == .retain);
@@ -200,9 +246,9 @@ test "Sign-in does not use an uncertain connection before a matching recheck and
 
 test "Sign-in departure reports the original result without reopening the dialog or activating its Host" {
     var state: core.State = .init(.{ .add = .{ .named = true } });
-    _ = choose(&state, .{ .choose = .subscription }, .{});
-    const start = choose(&state, .{ .method = .device }, .{}).ready;
-    try std.testing.expectEqual(core.Effect.cancel, choose(&state, .close, .{ .worker = true }).ready.effect);
+    _ = act(&state, .{ .choose = .subscription }, .{});
+    const start = act(&state, .{ .method = .device }, .{}).ready;
+    try std.testing.expectEqual(core.Effect.cancel, act(&state, .close, .{ .worker = true }).ready.effect);
     var dismissed = state;
     try std.testing.expect(complete(&dismissed, start.next.attempt, .cancelled).present.action == .close);
     try std.testing.expect(settle(&state, .departure) == .report);
