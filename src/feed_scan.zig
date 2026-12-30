@@ -181,7 +181,7 @@ pub fn queuedPreview(queued: activity.Queued, shown: u64) error{InvalidActivityP
 pub fn messageContent(item: *const activity.Item) content.Available {
     return switch (item.value) {
         .user, .received => |*message| message.content,
-        .assistant => |*answer| answer.content,
+        .assistant => |*assistant| assistant.content,
         else => .unavailable,
     };
 }
