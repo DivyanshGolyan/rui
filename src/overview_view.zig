@@ -361,8 +361,8 @@ pub const RequestOrigin = struct {
     visit: u64,
 };
 
-fn Issued(comptime Target: type) type {
-    return struct { origin: RequestOrigin, target: Target };
+fn Issued(comptime Payload: type) type {
+    return struct { origin: RequestOrigin, target: Payload };
 }
 
 pub const Mutation = enum { stop, stop_action, pin, archive };
@@ -3662,13 +3662,14 @@ fn stepEvent(gpa: Allocator, state: *State, event: Event) error{OutOfMemory}!Eff
                 .pin => |pinned| pinIntent(state, .{ .reference = input.reference, .pinned = pinned }, &effects),
                 .configure => |configure_event| switch (configure_event) {
                     .reserve => |intent| {
-                        if (intent.text.len > max_configure_intent_bytes or !std.unicode.utf8ValidateSlice(intent.text)) return effects;
-                        if (requestStatus(state, .configure, input.reference) == .pending) return effects;
-                        const origin = state.request(.configure, input.reference) orelse return effects;
-                        const request = &state.requests[state.request_count - 1];
-                        request.configure_intent.set(intent.text) catch unreachable;
-                        request.configure_remember = intent.remember;
-                        effects.intent_admission = .{ .reserved = origin };
+                        if (intent.text.len <= max_configure_intent_bytes and std.unicode.utf8ValidateSlice(intent.text) and requestStatus(state, .configure, input.reference) != .pending) {
+                            if (state.request(.configure, input.reference)) |origin| {
+                                const request = &state.requests[state.request_count - 1];
+                                request.configure_intent.set(intent.text) catch unreachable;
+                                request.configure_remember = intent.remember;
+                                effects.intent_admission = .{ .reserved = origin };
+                            }
+                        }
                     },
                     .completed => |result| {
                         const at = state.pendingOrigin(result.origin) orelse return effects;
