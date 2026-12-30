@@ -261,7 +261,10 @@ fn scheduledRead(self: *Self, read: feed_reads.Read, page: ?FeedPolicy.Page) rea
     return switch (read) {
         .opening, .scan => .{ .activity = .{ .scan = self.scanRead(page.?), .accepted = if (read == .opening) self.submission.facts().queue.openingProbe() else null } },
         .permission => .{ .permission = .{ .scan = self.scanRead(chat_core.Read.scan(&self.chat).page), .opening_owed = self.chat.status().opening_owed } },
-        .fill_above, .fill_below => .{ .fill = .{ .page = page.?, .members = self.screen.feed.pageMembers(read) } },
+        .fill_above, .fill_below => if (self.screen.feed.beforeContinuation(page, self.screen.vx.caps.unicode)) |refresh|
+            .{ .images = refresh }
+        else
+            .{ .fill = .{ .page = page.?, .members = self.screen.feed.pageMembers(read) } },
         .hint => .{ .hint = self.line.firstMessage().? },
     };
 }
@@ -3934,19 +3937,15 @@ fn update(self: *Self, prefetch: feed_reads.Prefetch) !reader_policy.Progress {
         .done => |progress| return progress,
         .edit => try self.startQueuedEdit(),
         .command => try self.startQueuedCommand(),
-        .read => {
-            const scheduled = try self.nextRead(prefetch);
-            if (self.refreshFor(scheduled)) |refresh| {
-                try self.launchRefresh(refresh);
-            } else if (scheduled) |next| switch (next) {
-                .reveal => |key| try self.launch(self.freeze(.{ .reveal = .{ .key = key, .restore = self.restoring_pin != null } })),
-                .open => |request| try self.launch(self.freeze(.{ .tool = request.target })),
-                .recall => |step_back| try self.launch(self.freeze(.{ .recall = step_back })),
-                .feed => |feed| {
-                    const job = self.freeze(self.scheduledRead(feed.read, feed.page));
-                    self.launch(job) catch |err| if (feed.read == .hint) self.hint.update(.unavailable) else return err;
-                },
-            };
+        .read => if (try self.nextRead(prefetch)) |next| switch (next) {
+            .refresh => |refresh| try self.launch(self.freeze(.{ .images = refresh })),
+            .reveal => |key| try self.launch(self.freeze(.{ .reveal = .{ .key = key, .restore = self.restoring_pin != null } })),
+            .open => |request| try self.launch(self.freeze(.{ .tool = request.target })),
+            .recall => |step_back| try self.launch(self.freeze(.{ .recall = step_back })),
+            .feed => |feed| {
+                const job = self.freeze(self.scheduledRead(feed.read, feed.page));
+                self.launch(job) catch |err| if (feed.read == .hint) self.hint.update(.unavailable) else return err;
+            },
         },
     };
 }
@@ -4363,19 +4362,10 @@ fn nextRead(self: *Self, prefetch: feed_reads.Prefetch) !?chat_core.Launch {
     return next;
 }
 
-fn refreshFor(self: *Self, scheduled: ?chat_core.Launch) ?feed_window.Window.RowRefresh {
-    const next = scheduled orelse return self.rowRefresh();
-    if (next != .feed) return null;
-    return self.screen.feed.beforeContinuation(next.feed.page, self.screen.vx.caps.unicode);
-}
-
-fn launchRefresh(self: *Self, refresh: feed_window.Window.RowRefresh) !void {
-    try self.launch(self.freeze(.{ .images = refresh }));
-}
-
-fn rowRefresh(self: *Self) ?feed_window.Window.RowRefresh {
+fn rowRefresh(self: *const Self) ?feed_reads.RowRefresh {
     if (self.screen.view != .feed or self.app_content.selectionHeld()) return null;
-    return self.screen.feed.nextRowRefresh(self.screen.vx.caps.unicode, self.viewCaps().placesImages());
+    const caps = self.viewCaps();
+    return self.screen.feed.nextRowRefresh(caps.measure(), caps.placesImages());
 }
 
 fn dropOpenRequest(self: *Self) void {
@@ -4530,6 +4520,7 @@ fn readDemand(self: *const Self) chat_core.Demand {
             .high_continues = screen.feed.highContinues(),
             .low_continued = screen.feed.lowContinued(),
             .selection_held = self.app_content.selectionHeld(),
+            .refresh = self.rowRefresh(),
         },
     };
 }
@@ -10729,6 +10720,47 @@ test "SessionFrontend the viewer wakes for an unloaded viewport but not a held s
     try self.launchWith(self.freeze(self.scheduledRead(fill.read, fill.page)), RowWorkers.fail);
     try self.settleReader();
     try std.testing.expect(FeedPolicy.nextRead(self.feedState(), .defer_margin) == null);
+    try std.testing.expect(!fixture.due());
+}
+
+test "SessionFrontend the viewer wakes for late image support on an idle feed" {
+    try expectRefreshWake(.images);
+}
+
+test "SessionFrontend the viewer wakes for a new text width on an idle feed" {
+    try expectRefreshWake(.width);
+}
+
+fn expectRefreshWake(reason: feed_reads.RowRefresh.Reason) !void {
+    var fixture: WakeFixture = .{};
+    try fixture.init();
+    defer fixture.deinit();
+    const held = fixture.feed.held;
+    const self = &held.self;
+    const key: feed_window.Key = .{ .position = 1 };
+    const window = &held.screen.feed;
+    try window.append(&.{.{ .key = key, .text = .{ .bytes = "[Image 1]\n", .method = held.caps.width }, .images = .{ .mode = .labelled } }});
+    _ = try held.draw();
+    try std.testing.expect(!fixture.due());
+    switch (reason) {
+        .images => held.caps.images = true,
+        .width => held.caps.width = .unicode,
+    }
+    try std.testing.expect(fixture.due());
+    _ = try held.draw();
+    const refresh = self.rowRefresh().?;
+    try std.testing.expectEqual(reason, refresh.reason);
+    try std.testing.expectEqual(key, refresh.key);
+    const point: feed_window.Point = .{ .key = key, .offset = 0 };
+    self.app_content.selection = .{ .press = .{ .row = 0, .col = 0 }, .pointer = .{ .row = 0, .col = 1 }, .size = held.size.size(), .anchor = .{ .start = point, .end = point }, .head = .{ .start = point, .end = point }, .phase = .dragging };
+    try std.testing.expect(!fixture.due());
+    self.app_content.selection = null;
+    for (0..2) |_| try std.testing.expect(fixture.due());
+    const selected = (try self.nextRead(.defer_margin)).?.refresh;
+    try std.testing.expectEqual(refresh, selected);
+    try self.launchWith(self.freeze(.{ .images = selected }), RowWorkers.fail);
+    try self.settleReader();
+    try std.testing.expect(self.rowRefresh() == null);
     try std.testing.expect(!fixture.due());
 }
 

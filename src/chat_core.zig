@@ -28,6 +28,7 @@ pub const Launch = union(enum) {
     open: Asks.Request,
     recall: draft_recall.Step,
     feed: struct { read: feed_reads.Read, page: ?Policy.Page },
+    refresh: feed_reads.RowRefresh,
 };
 
 pub const Viewport = struct {
@@ -39,6 +40,7 @@ pub const Viewport = struct {
     high_continues: bool = false,
     low_continued: bool = false,
     selection_held: bool = false,
+    refresh: ?feed_reads.RowRefresh = null,
 };
 
 pub const Demand = struct {
@@ -869,6 +871,7 @@ pub const State = struct {
             .high_continues = viewport.high_continues,
             .low_continued = viewport.low_continued,
             .selection_held = viewport.selection_held,
+            .refresh = viewport.refresh,
             .fills = self.fills,
             .choice_open = facts.choice_open,
             .action_named = self.live.work.awaited() != null,
@@ -888,8 +891,9 @@ pub const State = struct {
             else => unreachable,
         }
         if (feed.opening == .ready) if (recall.next(revision)) |step| return .{ .recall = step };
-        const read = Policy.nextRead(feed, prefetch) orelse return null;
-        return .{ .feed = .{ .read = read, .page = Policy.request(read, feed) } };
+        if (Policy.nextRead(feed, prefetch)) |read| return .{ .feed = .{ .read = read, .page = Policy.request(read, feed) } };
+        if (feed.selection_held) return null;
+        return .{ .refresh = feed.refresh orelse return null };
     }
 };
 
@@ -926,9 +930,11 @@ test "a free reader serves a reveal, then an open, then a sent message, then the
     const Want = enum { reveal, open, older, newer_nothing_shown };
     const Feed = enum { quiet, opening, scan };
     const Tag = std.meta.Tag(Launch);
-    const Case = struct { wants: []const Want, choice_open: bool = false, feed: Feed, first: ?Tag, then: ?Tag, pending: i32 = 0 };
+    const Case = struct { wants: []const Want, choice_open: bool = false, feed: Feed, first: ?Tag, then: ?Tag, pending: i32 = 0, refresh: bool = false };
     const cases = [_]Case{
         .{ .wants = &.{}, .feed = .quiet, .first = null, .then = null },
+        .{ .wants = &.{.older}, .feed = .quiet, .refresh = true, .first = .recall, .then = .refresh },
+        .{ .wants = &.{}, .feed = .scan, .refresh = true, .first = .feed, .then = .feed },
         .{ .wants = &.{.reveal}, .feed = .quiet, .first = .reveal, .then = null },
         .{ .wants = &.{ .reveal, .open }, .feed = .quiet, .first = .reveal, .then = .open },
         .{ .wants = &.{ .reveal, .open }, .choice_open = true, .feed = .quiet, .first = .open, .then = null },
@@ -959,6 +965,7 @@ test "a free reader serves a reveal, then an open, then a sent message, then the
             .scan_due_ns = if (case.feed == .scan or case.feed == .opening) 0 else 1,
             .at_end = true,
             .choice_open = case.choice_open,
+            .refresh = if (case.refresh) .{ .key = key, .inserted = 91 } else null,
         };
         for ([_]?Tag{ case.first, case.then }) |want| {
             try std.testing.expectEqual(if (want != null) feed.now_ns else feed.scan_due_ns, Turn.deadline(&state, .{}, feed, draft, true).?);
@@ -966,6 +973,7 @@ test "a free reader serves a reveal, then an open, then a sent message, then the
             try std.testing.expectEqual(want, if (launch) |got| std.meta.activeTag(got) else null);
             if (launch) |got| switch (got) {
                 .reveal => |revealed| try std.testing.expectEqual(key, revealed),
+                .refresh => |row_refresh| try std.testing.expectEqual(feed.refresh.?, row_refresh),
                 .open => |opened| try std.testing.expectEqual(request, opened),
                 .recall => |read| try std.testing.expectEqual(draft_recall.Step{ .from = shown, .older = true, .revision = 23 }, read),
                 .feed => |read| {

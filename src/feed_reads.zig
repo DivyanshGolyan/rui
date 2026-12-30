@@ -64,6 +64,32 @@ pub const PageKey = struct {
     }
 };
 
+pub const RowRefresh = struct {
+    key: PageKey,
+    inserted: u64,
+    resident: u32 = 1,
+    pieces: u32 = 1,
+
+    reason: Reason = .images,
+    pub const Reason = enum { images, width };
+
+    pub fn accepts(self: RowRefresh, rows: anytype) bool {
+        if (rows.len == 0) return false;
+        const first = rows[0];
+        return first.key.item().order(self.key.item()) == .eq and first.key.piece == self.firstPiece(first.pieces) and rows.len == self.replacementCount(first.pieces);
+    }
+
+    pub fn replacementCount(self: RowRefresh, pieces: u32) u32 {
+        return if (self.resident == self.pieces) pieces else @min(self.resident, pieces);
+    }
+
+    pub fn firstPiece(self: RowRefresh, pieces: u32) u32 {
+        const last_start = pieces - self.replacementCount(pieces);
+        if (self.key.piece + self.resident == self.pieces) return last_start;
+        return @min(self.key.piece, last_start);
+    }
+};
+
 pub const Read = enum {
     opening,
     scan,
@@ -241,6 +267,7 @@ pub fn Policy(comptime Cursor: type) type {
             high_continues: bool = false,
             low_continued: bool = false,
             selection_held: bool = false,
+            refresh: ?RowRefresh = null,
             action_named: bool = false,
             choice_open: bool = false,
             submission: bool = false,
