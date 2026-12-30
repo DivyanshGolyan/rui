@@ -345,7 +345,6 @@ pub const MutationOutcome = union(enum) {
 };
 
 pub const PinRequest = struct { reference: Reference, pinned: bool };
-pub const PinResult = struct { request: PinRequest, outcome: MutationOutcome };
 
 pub const ArchiveRequest = struct {
     reference: Reference,
@@ -354,13 +353,17 @@ pub const ArchiveRequest = struct {
 
 pub const ArchiveResult = struct { request: ArchiveRequest, outcome: MutationOutcome };
 
-pub const StopResult = struct {
-    reference: Reference,
-    outcome: MutationOutcome,
+pub const ActionStop = struct { reference: Reference, action: u64 };
+
+pub const RequestOrigin = struct {
+    serial: u64,
+    instance: ?[16]u8,
+    visit: u64,
 };
 
-pub const ActionStop = struct { reference: Reference, action: u64 };
-pub const ActionStopResult = struct { request: ActionStop, outcome: MutationOutcome };
+fn Issued(comptime Payload: type) type {
+    return struct { origin: RequestOrigin, target: Payload };
+}
 
 pub const Mutation = enum { stop, stop_action, pin, archive };
 
@@ -448,10 +451,7 @@ pub const Event = union(enum) {
     list: ListReply,
     archived: ArchivedAnswer,
     first_line: FirstLine,
-    stop: StopResult,
-    stop_action: ActionStopResult,
-    archive: ArchiveResult,
-    pin: PinResult,
+    mutation: struct { origin: RequestOrigin, outcome: MutationOutcome },
 
     leave,
 
@@ -714,10 +714,10 @@ pub fn Pending(comptime Local: type) type {
             list,
             archived: ArchivedRead,
             lines: Reads,
-            stop: Reference,
-            stop_action: ActionStop,
-            archive: ArchiveRequest,
-            pin: PinRequest,
+            stop: Issued(Reference),
+            stop_action: Issued(ActionStop),
+            archive: Issued(ArchiveRequest),
+            pin: Issued(PinRequest),
             models: ModelWork,
             defaults: Local.Defaults,
             mcp: Local.Mcp,
@@ -1329,7 +1329,7 @@ pub const ConversationInput = union(enum) {
     pin: bool,
     configure: union(enum) {
         reserve: configure_outcome.Intent,
-        completed: configure_outcome.Completion,
+        completed: struct { origin: RequestOrigin, completion: configure_outcome.Completion },
         observed: configure_outcome.Resolved,
     },
     chat_read: struct { ticket: host_link.Ticket, read: bool },
@@ -1431,10 +1431,10 @@ pub const Effect = union(enum) {
     open_search,
     choose_startup_model: Provider,
 
-    stop: Reference,
-    stop_action: ActionStop,
-    archive: ArchiveRequest,
-    pin: PinRequest,
+    stop: Issued(Reference),
+    stop_action: Issued(ActionStop),
+    archive: Issued(ArchiveRequest),
+    pin: Issued(PinRequest),
 
     list_models: model_list.Read,
 
@@ -1518,7 +1518,7 @@ pub const Laid = struct {
 
 pub const SignedIn = struct { at_s: u64, binding: ?Default, default_failed: bool };
 
-pub const IntentAdmission = enum { admitted, refused };
+pub const IntentAdmission = union(enum) { admitted, refused, reserved: RequestOrigin };
 
 pub const IntentHolds = struct {
     prospective: bool = false,
@@ -1541,6 +1541,7 @@ pub fn admitIntent(intent: std.meta.Tag(ConversationInput), holds: IntentHolds) 
 
 pub const Effects = struct {
     intent_admission: IntentAdmission = .refused,
+    archive_answered: ?ArchiveResult = null,
     remember_chat: ?configure_outcome.Confirmed = null,
     items: [8]Effect = undefined,
     len: usize = 0,
@@ -1608,6 +1609,7 @@ pub const RequestStatus = enum {
 };
 
 pub const Request = struct {
+    origin: ?RequestOrigin = null,
     bulk: bool = false,
     kind: RequestKind,
 
@@ -2478,6 +2480,7 @@ pub const State = struct {
     drawn_top: ?ListTop = null,
 
     conversing: ?Reference = null,
+    resident_visit: u64 = 0,
     opening: Opening = .idle,
     destinations: visits.Visits = .{},
     band: Slice = .head,
@@ -2490,6 +2493,7 @@ pub const State = struct {
 
     requests: [max_requests]Request = undefined,
     request_count: usize = 0,
+    request_serial: u64 = 0,
 
     left: bool = false,
 
@@ -3052,10 +3056,10 @@ pub const State = struct {
         return held.status != .not_sent and held.stop_overlay;
     }
 
-    fn pendingAt(self: *const State, kind: @FieldType(Request, "kind"), ref: ?Reference) ?usize {
+    fn pendingOrigin(self: *const State, origin: RequestOrigin) ?usize {
         for (self.requests[0..self.request_count], 0..) |*held, at| {
-            if (held.kind != kind or held.status != .pending) continue;
-            if (ref == null or std.mem.eql(u8, &held.session.?, &ref.?)) return at;
+            if (held.status != .pending) continue;
+            if (std.meta.eql(held.origin orelse continue, origin)) return at;
         }
         return null;
     }
@@ -3067,14 +3071,16 @@ pub const State = struct {
         return null;
     }
 
-    fn request(self: *State, kind: @FieldType(Request, "kind"), ref: ?Reference) bool {
+    fn request(self: *State, kind: RequestKind, ref: Reference) ?RequestOrigin {
         if (self.request_count == max_requests) {
             self.say(.attention, "Busy; try again shortly.", .{});
-            return false;
+            return null;
         }
-        self.requests[self.request_count] = .{ .kind = kind, .session = ref };
+        self.request_serial += 1;
+        const origin: RequestOrigin = .{ .serial = self.request_serial, .instance = self.read_instance, .visit = self.resident_visit };
+        self.requests[self.request_count] = .{ .kind = kind, .session = ref, .origin = origin };
         self.request_count += 1;
-        return true;
+        return origin;
     }
 
     fn answer(self: *State, at: usize, status: @FieldType(Request, "status"), text: []const u8) void {
@@ -3573,7 +3579,7 @@ pub fn stepWithAllocator(gpa: Allocator, state: *State, event: Event) error{OutO
 
 fn stepEvent(gpa: Allocator, state: *State, event: Event) error{OutOfMemory}!Effects {
     switch (event) {
-        .tick, .list, .host, .host_seen, .link, .memory, .observed, .first_line, .archived, .layout, .launch_size, .launch_poll, .presentation_start, .presentation_presented, .presentation_tick, .list_entered, .current_chat, .list_presence => {},
+        .mutation, .tick, .list, .host, .host_seen, .link, .memory, .observed, .first_line, .archived, .layout, .launch_size, .launch_poll, .presentation_start, .presentation_presented, .presentation_tick, .list_entered, .current_chat, .list_presence => {},
         else => state.presentation_revision +%= 1,
     }
     switch (event) {
@@ -3671,29 +3677,33 @@ fn stepEvent(gpa: Allocator, state: *State, event: Event) error{OutOfMemory}!Eff
                 .pin => |pinned| pinIntent(state, .{ .reference = input.reference, .pinned = pinned }, &effects),
                 .configure => |configure_event| switch (configure_event) {
                     .reserve => |intent| {
-                        if (intent.text.len <= max_configure_intent_bytes and std.unicode.utf8ValidateSlice(intent.text) and state.pendingAt(.configure, input.reference) == null and state.request(.configure, input.reference)) {
-                            const request = &state.requests[state.request_count - 1];
-                            request.configure_intent.set(intent.text) catch unreachable;
-                            request.configure_remember = intent.remember;
-                            effects.intent_admission = .admitted;
+                        if (intent.text.len <= max_configure_intent_bytes and std.unicode.utf8ValidateSlice(intent.text) and requestStatus(state, .configure, input.reference) != .pending) {
+                            if (state.request(.configure, input.reference)) |origin| {
+                                const request = &state.requests[state.request_count - 1];
+                                request.configure_intent.set(intent.text) catch unreachable;
+                                request.configure_remember = intent.remember;
+                                effects.intent_admission = .{ .reserved = origin };
+                            }
                         }
                     },
-                    .completed => |completion| {
-                        if (state.pendingAt(.configure, input.reference)) |at| {
-                            switch (completion.outcome) {
-                                .accepted => |accepted| {
-                                    if (accepted) |receipt| if (state.requests[at].configure_remember) |remember| {
-                                        effects.remember_chat = remember.confirmed(receipt, completion.default_effort);
-                                    };
-                                    state.answer(at, .done, "");
-                                },
-                                .rejected, .not_sent => state.answer(at, .done, ""),
-                                .unconfirmed => |original| {
-                                    state.requests[at].configure_default_effort = completion.default_effort;
-                                    state.requests[at].configure_store = original.store;
-                                    state.answer(at, .unknown, &original.key);
-                                },
-                            }
+                    .completed => |result| {
+                        const at = state.pendingOrigin(result.origin) orelse return effects;
+                        const request = &state.requests[at];
+                        if (request.kind != .configure or !std.mem.eql(u8, &request.session.?, &input.reference)) return effects;
+                        const completion = result.completion;
+                        switch (completion.outcome) {
+                            .accepted => |accepted| {
+                                if (accepted) |receipt| if (request.configure_remember) |remember| {
+                                    effects.remember_chat = remember.confirmed(receipt, completion.default_effort);
+                                };
+                                state.answer(at, .done, "");
+                            },
+                            .rejected, .not_sent => state.answer(at, .done, ""),
+                            .unconfirmed => |original| {
+                                request.configure_default_effort = completion.default_effort;
+                                request.configure_store = original.store;
+                                state.answer(at, .unknown, &original.key);
+                            },
                         }
                     },
                     .observed => |resolved| {
@@ -3717,21 +3727,24 @@ fn stepEvent(gpa: Allocator, state: *State, event: Event) error{OutOfMemory}!Eff
                 },
             }
         },
-        .pin => |result| {
-            const kind: RequestKind = if (result.request.pinned) .pin else .unpin;
-            state.answerMutation(state.pendingAt(kind, result.request.reference).?, result.outcome);
-            state.listSoon(&effects);
+        .mutation => |result| {
+            const at = state.pendingOrigin(result.origin) orelse return effects;
+            const request = &state.requests[at];
+            const kind = request.kind;
+            switch (kind) {
+                .configure, .send => return effects,
+                .archive, .unarchive => if (!state.left and result.origin.visit == state.resident_visit) {
+                    effects.archive_answered = .{
+                        .request = .{ .reference = request.session.?, .archived = kind == .archive },
+                        .outcome = result.outcome,
+                    };
+                },
+                .stop, .stop_action, .pin, .unpin => {},
+            }
+            state.presentation_revision +%= 1;
+            state.answerMutation(at, result.outcome);
+            if (kind != .stop_action) state.listSoon(&effects);
         },
-        .archive => |result| {
-            const kind: RequestKind = if (result.request.archived) .archive else .unarchive;
-            state.answerMutation(state.pendingAt(kind, result.request.reference).?, result.outcome);
-            state.listSoon(&effects);
-        },
-        .stop => |result| {
-            state.answerMutation(state.pendingAt(.stop, result.reference).?, result.outcome);
-            state.listSoon(&effects);
-        },
-        .stop_action => |result| state.answerMutation(state.pendingAction(result.request).?, result.outcome),
         .leave => {
             state.left = true;
             state.models.apply(.release);
@@ -3807,6 +3820,7 @@ fn stepEvent(gpa: Allocator, state: *State, event: Event) error{OutOfMemory}!Eff
             }
             const selected_at = if (state.cursor.selected == .session) position(state, state.cursor.selected.session) else null;
             state.conversing = ref;
+            state.resident_visit +%= 1;
             state.linked(.{ .interest = state.interest() }, &effects);
             try retainRows(state);
             try arrange(state);
@@ -5162,9 +5176,10 @@ fn firstLine(state: *State, result: FirstLine) error{OutOfMemory}!void {
 }
 
 fn stopAction(state: *State, stop: ActionStop, effects: *Effects) void {
-    if (state.pendingAction(stop) != null or !state.request(.stop_action, stop.reference)) return;
+    if (state.pendingAction(stop) != null) return;
+    const origin = state.request(.stop_action, stop.reference) orelse return;
     state.requests[state.request_count - 1].action = stop.action;
-    effects.add(.{ .stop_action = stop });
+    effects.add(.{ .stop_action = .{ .origin = origin, .target = stop } });
     effects.intent_admission = .admitted;
 }
 
@@ -5180,11 +5195,11 @@ fn stopKey(state: *State, exact: ?StopTarget, effects: *Effects) void {
     const ref = target.reference;
     const kind = session_class.withStop(target.work, state.stopOverlays(ref));
     if (!target.can_stop or state.openStop(ref) != null) return refuseStop(state, ref, kind);
-    if (state.request(.stop, ref)) {
+    if (state.request(.stop, ref)) |origin| {
         if (state.find(ref)) |row| if (row.read_version) |version| {
             if (state.accepts(version)) state.requests[state.request_count - 1].stop_baseline = .{ .version = version, .work = row.work() };
         };
-        effects.add(.{ .stop = ref });
+        effects.add(.{ .stop = .{ .origin = origin, .target = ref } });
     }
 }
 
@@ -5497,8 +5512,8 @@ fn archiveBlock(state: *const State, ref: Reference, source: ArchiveState, archi
 fn pinIntent(state: *State, request: PinRequest, effects: *Effects) void {
     if (!admitHostRequest(state)) return;
     if (organizationHold(state, request.reference)) |held| return state.reportHold(held);
-    if (state.request(if (request.pinned) .pin else .unpin, request.reference)) {
-        effects.add(.{ .pin = request });
+    if (state.request(if (request.pinned) .pin else .unpin, request.reference)) |origin| {
+        effects.add(.{ .pin = .{ .origin = origin, .target = request } });
         effects.intent_admission = .admitted;
     }
 }
@@ -5509,8 +5524,8 @@ fn archiveSession(state: *State, request: ArchiveRequest, source: ArchiveState, 
         if (reason != .changed) reason.report(state);
         return .refused;
     }
-    if (state.request(if (request.archived) .archive else .unarchive, request.reference)) {
-        effects.add(.{ .archive = request });
+    if (state.request(if (request.archived) .archive else .unarchive, request.reference)) |origin| {
+        effects.add(.{ .archive = .{ .origin = origin, .target = request } });
         return .admitted;
     }
     return .refused;
@@ -6825,6 +6840,20 @@ fn tickPast(state: *State, now_ms: u64) !Effects {
 
 const some_ticket: host_link.Ticket = .{ .slot = .host_read, .epoch = 0 };
 
+fn expectCommand(comptime kind: Mutation, expected: @FieldType(@FieldType(Effect, @tagName(kind)), "target"), actual: Effects) !RequestOrigin {
+    try std.testing.expectEqual(@as(usize, 1), actual.len);
+    const effect = actual.slice()[0];
+    try std.testing.expectEqualStrings(@tagName(kind), @tagName(effect));
+    const issued = switch (kind) {
+        .stop => effect.stop,
+        .stop_action => effect.stop_action,
+        .pin => effect.pin,
+        .archive => effect.archive,
+    };
+    try std.testing.expectEqual(expected, issued.target);
+    return issued.origin;
+}
+
 fn expectEffects(expected: []const Effect, actual: Effects) !void {
     const effects = actual.slice();
     try std.testing.expectEqual(expected.len, effects.len);
@@ -6845,16 +6874,7 @@ fn expectEffects(expected: []const Effect, actual: Effects) !void {
             },
             .read_archived => |read| try std.testing.expect(std.meta.eql(read, got.read_archived)),
             .open => |ref| try std.testing.expectEqualStrings(&ref, &got.open),
-            .stop => |ref| try std.testing.expectEqualStrings(&ref, &got.stop),
-            .stop_action => |request| try std.testing.expect(std.meta.eql(request, got.stop_action)),
-            .pin => |request| {
-                try std.testing.expectEqualStrings(&request.reference, &got.pin.reference);
-                try std.testing.expectEqual(request.pinned, got.pin.pinned);
-            },
-            .archive => |request| {
-                try std.testing.expectEqualStrings(&request.reference, &got.archive.reference);
-                try std.testing.expectEqual(request.archived, got.archive.archived);
-            },
+            .stop, .stop_action, .pin, .archive => try std.testing.expect(std.meta.eql(want, got)),
             .read_host => |ticket| try std.testing.expectEqual(ticket == null, got.read_host == null),
             .choose_startup_model => |provider| try std.testing.expect(provider.eql(got.choose_startup_model)),
             .list_models => |mode| try std.testing.expectEqual(mode, got.list_models),
@@ -7293,7 +7313,7 @@ test "Session confirmation shows a notice and withholds stop only for a visible 
     }
     _ = state.stepOpening(.cancel, .{});
     try std.testing.expect(footerNotice(&state) == null);
-    try expectEffects(&.{.{ .stop = listed.reference }}, try press(&state, .stop));
+    _ = try expectCommand(.stop, listed.reference, try press(&state, .stop));
 }
 
 test "SUI-21 opening a Session records its outcome as seen from the work state alone" {
@@ -7823,7 +7843,7 @@ test "crossing a row disclosure cancels activation and an archive drag must star
         try expectEffects(&.{}, try step(&state, .{ .pointer = .{ .phase = .held, .over = .archived } }));
         const released = try step(&state, .{ .pointer = .{ .phase = .released, .over = .archived } });
         if (target == .open) {
-            try expectEffects(&.{.{ .archive = .{ .reference = parent.reference } }}, released);
+            _ = try expectCommand(.archive, .{ .reference = parent.reference }, released);
         } else try expectEffects(&.{}, released);
     }
 }
@@ -8241,7 +8261,7 @@ test "OVM-4 stop gestures follow the work state" {
             try expectNotice(&state, expected);
             continue;
         }
-        try expectEffects(&.{.{ .stop = "k7m2qx".* }}, try press(&state, .stop));
+        const origin = try expectCommand(.stop, "k7m2qx".*, try press(&state, .stop));
         try expectNotice(&state, null);
         const text = try screenText(&state, 80, 24, .{});
         defer std.testing.allocator.free(text);
@@ -8249,7 +8269,7 @@ test "OVM-4 stop gestures follow the work state" {
         try std.testing.expect(std.mem.indexOf(u8, text, "ctrl+x yes") == null);
         try expectEffects(&.{}, try press(&state, .stop));
         try expectNotice(&state, "k7m2qx: Stopping");
-        try expectEffects(&.{.{ .list = .{ .since = testToken(1), .archive = .active } }}, try step(&state, .{ .stop = .{ .reference = "k7m2qx".*, .outcome = .completed } }));
+        try expectEffects(&.{.{ .list = .{ .since = testToken(1), .archive = .active } }}, try step(&state, .{ .mutation = .{ .origin = origin, .outcome = .completed } }));
     };
 }
 
@@ -8296,13 +8316,13 @@ fn stopCase1() !void {
     const ref = "k7m2qx".*;
     const ctrl_x: Conversed = .{ .reference = ref, .work = .working, .input = .{ .stop = true } };
     try expectSaid(null, true, conversation(&state, ref, true));
-    try expectEffects(&.{.{ .stop = ref }}, try step(&state, .{ .conversed = ctrl_x }));
+    const origin = try expectCommand(.stop, ref, try step(&state, .{ .conversed = ctrl_x }));
     try std.testing.expect(!conversation(&state, ref, true).stoppable);
     try expectEffects(&.{}, try step(&state, .{ .conversed = ctrl_x }));
     try expectNotice(&state, "k7m2qx: Stopping");
     try expectSaid("k7m2qx: Stopping", false, conversation(&state, ref, true));
     try expectEffects(&.{}, try step(&state, .{ .conversed = .{ .reference = ref, .work = .working, .input = .other } }));
-    try expectOnlyListing(try step(&state, .{ .stop = .{ .reference = ref, .outcome = .{ .failed = "session_not_found" } } }));
+    try expectOnlyListing(try step(&state, .{ .mutation = .{ .origin = origin, .outcome = .{ .failed = "session_not_found" } } }));
     try expectNotice(&state, "! k7m2qx not stopped: session_not_found");
     try std.testing.expect(conversation(&state, ref, true).stoppable and !conversation(&state, ref, false).stoppable);
     try expectEffects(&.{}, try step(&state, .{ .conversed = .{ .reference = ref, .work = .finished, .input = .{ .stop = false } } }));
@@ -8517,6 +8537,8 @@ test "full and changed metadata supply every provider without replacing newer ac
     };
 }
 
+const test_origin: RequestOrigin = .{ .serial = 1, .instance = null, .visit = 0 };
+
 const TestPending = Pending(struct {
     pub const Defaults = u64;
     pub const Mcp = u64;
@@ -8535,14 +8557,14 @@ test "overview pending operations launch one at a time, favor the lent chat's st
     const busy: TestPending.Observation = .{ .poll = .{ .at_ns = 0, .busy = true } };
     const ref = "aaaaaa".*;
     try queue.add(.list);
-    try queue.add(.{ .archive = .{ .reference = ref } });
-    try queue.add(.{ .stop = ref });
+    try queue.add(.{ .archive = .{ .origin = test_origin, .target = .{ .reference = ref } } });
+    try queue.add(.{ .stop = .{ .origin = test_origin, .target = ref } });
     try queue.add(.{ .defaults = 1 });
     try queue.add(.restart);
     try queue.add(.restart);
     try std.testing.expect(TestPending.dispatch(&state, &queue, .lent, busy, &menu) == .idle);
     const stop = TestPending.dispatch(&state, &queue, .lent, idle, &menu).launch;
-    try std.testing.expectEqualStrings(&ref, &stop.stop);
+    try std.testing.expectEqualStrings(&ref, &stop.stop.target);
     try std.testing.expect(TestPending.dispatch(&state, &queue, .lent, busy, &menu) == .idle);
     try std.testing.expect(TestPending.dispatch(&state, &queue, .lent, idle, &menu).launch == .list);
     _ = try step(&state, .leave);
@@ -8550,7 +8572,7 @@ test "overview pending operations launch one at a time, favor the lent chat's st
     try std.testing.expectEqual(@as(u64, 1), queue.next(.leaving).?.defaults);
     try std.testing.expect(queue.next(.leaving).? == .restart);
     try std.testing.expect(queue.next(.leaving) == null);
-    try std.testing.expectEqualStrings(&ref, &queue.queued()[0].archive.reference);
+    try std.testing.expectEqualStrings(&ref, &queue.queued()[0].archive.target.reference);
 }
 
 test "overview pending operations preserve the requested Host ticket at capacity and cancel the exact connection check" {
@@ -8562,7 +8584,7 @@ test "overview pending operations preserve the requested Host ticket at capacity
     try queue.add(.{ .host = null });
     try queue.add(.{ .connection_check = .{ .ticket = 8, .request = 12 } });
     while (!queue.full()) try queue.add(.list);
-    try std.testing.expectError(error.CommandQueueFull, queue.add(.{ .stop = "aaaaaa".* }));
+    try std.testing.expectError(error.CommandQueueFull, queue.add(.{ .stop = .{ .origin = test_origin, .target = "aaaaaa".* } }));
     try std.testing.expect(!TestPending.admits(&state, &queue, active, false, .defaults));
     try queue.add(.{ .host = ticket });
     try queue.add(.{ .host = null });
@@ -8594,12 +8616,12 @@ test "overview pending operations discard an obsolete list batch before launchin
     var queue: TestPending.Queue = .{};
     const menu: model_picker.Menu = .{};
     try queue.add(.list);
-    try queue.add(.{ .stop = "aaaaaa".* });
+    try queue.add(.{ .stop = .{ .origin = test_origin, .target = "aaaaaa".* } });
     _ = try step(&state, .{ .host = .{ .instance = @splat(2), .started_at = test_now_s, .slots = 2, .slots_in_use = 0 } });
     const old = TestPending.dispatch(&state, &queue, .all, .{ .poll = .{ .at_ns = 0, .busy = false } }, &menu);
     try std.testing.expect(old == .discard);
     const fresh = TestPending.dispatch(&state, &queue, .all, .discarded, &menu);
-    try std.testing.expectEqualStrings("aaaaaa", &fresh.launch.stop);
+    try std.testing.expectEqualStrings("aaaaaa", &fresh.launch.stop.target);
 }
 
 test "a replacement Host gets one full listing when its dial and the old page settle in either order" {
@@ -8696,12 +8718,12 @@ test "SUI-135 Configure ledger retains each unknown through later edits and Sess
         var state = try opened(&.{session(&ref, .{ .idle = ago(0) }, .{})});
         defer testRelease(&state);
         const first = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .reserve = .{ .text = "effort medium" } } } } });
-        try std.testing.expectEqual(IntentAdmission.admitted, first.intent_admission);
-        _ = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .completed = .{ .outcome = .{ .unconfirmed = .{ .key = a, .store = store } } } } } } });
+        try std.testing.expect(first.intent_admission == .reserved);
+        _ = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .completed = .{ .origin = first.intent_admission.reserved, .completion = .{ .outcome = .{ .unconfirmed = .{ .key = a, .store = store } } } } } } } });
         const next = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .reserve = .{ .text = "effort high" } } } } });
-        try std.testing.expectEqual(IntentAdmission.admitted, next.intent_admission);
+        try std.testing.expect(next.intent_admission == .reserved);
         const second: configure_outcome.Outcome = if (second_unknown) .{ .unconfirmed = .{ .key = b, .store = store } } else .{ .accepted = null };
-        _ = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .completed = .{ .outcome = second } } } } });
+        _ = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .completed = .{ .origin = next.intent_admission.reserved, .completion = .{ .outcome = second } } } } } });
         _ = try step(&state, .{ .conversation = null });
         _ = try step(&state, .{ .conversation = ref });
         try std.testing.expectEqual(@as(usize, if (second_unknown) 2 else 1), state.request_count);
@@ -8735,18 +8757,18 @@ test "SUI-135 Configure ledger capacity is released only by the matching observe
         key[35] = '0' + @as(u8, @intCast(at));
         if (at == 0) first = key;
         const reserved = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .reserve = .{ .text = "effort: high" } } } } });
-        try std.testing.expectEqual(IntentAdmission.admitted, reserved.intent_admission);
-        _ = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .completed = .{ .outcome = .{ .unconfirmed = .{ .key = key, .store = store } } } } } } });
+        try std.testing.expect(reserved.intent_admission == .reserved);
+        _ = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .completed = .{ .origin = reserved.intent_admission.reserved, .completion = .{ .outcome = .{ .unconfirmed = .{ .key = key, .store = store } } } } } } } });
     }
     const refused = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .reserve = .{ .text = "effort: low" } } } } });
-    try std.testing.expectEqual(IntentAdmission.refused, refused.intent_admission);
+    try std.testing.expect(refused.intent_admission == .refused);
     const unrelated: [36]u8 = "01234567-89ab-4cde-8012-0123456789af".*;
     _ = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .observed = .{ .original = .{ .key = unrelated, .store = store }, .accepted = true } } } } });
     try std.testing.expectEqual(@as(usize, max_requests), state.request_count);
     _ = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .observed = .{ .original = .{ .key = first, .store = store }, .accepted = true } } } } });
     try std.testing.expectEqual(@as(usize, max_requests - 1), state.request_count);
     const next = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .reserve = .{ .text = "effort: low" } } } } });
-    try std.testing.expectEqual(IntentAdmission.admitted, next.intent_admission);
+    try std.testing.expect(next.intent_admission == .reserved);
 }
 
 test "a conflicting Configure cannot reuse the earlier edit's receipt to change the default effort" {
@@ -8763,9 +8785,9 @@ test "a conflicting Configure cannot reuse the earlier edit's receipt to change 
     for (edits, 7..) |edit, revision| {
         const intent: configure_outcome.Intent = .{ .text = edit.text, .remember = .{ .connection = provider, .revision = revision } };
         const reserved = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .reserve = intent } } } });
-        try std.testing.expectEqual(IntentAdmission.admitted, reserved.intent_admission);
+        try std.testing.expect(reserved.intent_admission == .reserved);
         const completion: configure_outcome.Completion = .{ .outcome = edit.outcome, .default_effort = .{ .set = edit.effort } };
-        const completed = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .completed = completion } } } });
+        const completed = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .completed = .{ .origin = reserved.intent_admission.reserved, .completion = completion } } } } });
         try std.testing.expect(completed.remember_chat == null);
         const pending = latestUnknownConfigure(&state, ref);
         const observed = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .observed = receipt } } } });
@@ -8790,8 +8812,8 @@ test "SUI-135 identical Configure keys in different Stores retire independently"
     const provider = connection.Name.parse("codex").?;
     for ([_]Original{ a, b }, [_]configure_outcome.EffortEdit{ .{ .set = .medium }, .clear }, 7..) |original, effort, revision| {
         const reserved = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .reserve = .{ .text = "effort: medium", .remember = .{ .connection = provider, .revision = revision } } } } } });
-        try std.testing.expectEqual(IntentAdmission.admitted, reserved.intent_admission);
-        _ = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .completed = .{ .outcome = .{ .unconfirmed = original }, .default_effort = effort } } } } });
+        try std.testing.expect(reserved.intent_admission == .reserved);
+        _ = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .completed = .{ .origin = reserved.intent_admission.reserved, .completion = .{ .outcome = .{ .unconfirmed = original }, .default_effort = effort } } } } } });
     }
     var snapshot: [max_requests]Original = undefined;
     try std.testing.expectEqual(@as(usize, 2), unknownConfigureKeys(&state, ref, &snapshot));
@@ -8897,8 +8919,8 @@ fn stopCase2() !void {
         const handle = try std.fmt.bufPrint(&bytes, "stop-handle-{d}", .{n});
         var notice: [128]u8 = undefined;
         const recover = try std.fmt.bufPrint(&notice, "! {s} stop unconfirmed · details on exit", .{ref});
-        try expectEffects(&.{.{ .stop = ref.* }}, try press(&state, .stop));
-        try expectOnlyListing(try step(&state, .{ .stop = .{ .reference = ref.*, .outcome = .{ .unconfirmed = handle } } }));
+        const origin = try expectCommand(.stop, ref.*, try press(&state, .stop));
+        try expectOnlyListing(try step(&state, .{ .mutation = .{ .origin = origin, .outcome = .{ .unconfirmed = handle } } }));
         try expectNotice(&state, recover);
         try std.testing.expectEqual(Kind.stopping, classOf(&state, state.find(ref.*).?).kind);
         state.notice = null;
@@ -9464,8 +9486,8 @@ test "stopping or archiving a selection waits until the opening walk has every c
         if (failed) _ = try refresh(&state, .full, testToken(1), &rows) else _ = try step(&state, .{ .list = .{ .page = .{ .rows = rows[max_page_rows..], .answer = .{ .delta = .full, .since = testToken(1) } } } });
         _ = try press(&state, .collapse_tree);
         const target = switch ((try press(&state, case[0])).slice()[0]) {
-            .stop => |reference| reference,
-            .archive => |request| request.reference,
+            .stop => |issued| issued.target,
+            .archive => |issued| issued.target.reference,
             else => return error.UnexpectedEffect,
         };
         try std.testing.expectEqualStrings(&rows[max_page_rows].reference, &target);
@@ -9506,7 +9528,7 @@ test "pinning and unpinning a selection work while the opening walk loads" {
         _ = try step(&state, .{ .list = .{ .page = .{ .rows = &rows, .answer = null } } });
         state.cursor.selected = .{ .session = rows[0].reference };
         _ = try press(&state, .toggle_row);
-        try expectEffects(&.{.{ .pin = .{ .reference = rows[0].reference, .pinned = !pinned } }}, try press(&state, .bulk_pin));
+        _ = try expectCommand(.pin, .{ .reference = rows[0].reference, .pinned = !pinned }, try press(&state, .bulk_pin));
     }
 }
 
@@ -9759,7 +9781,7 @@ fn activeRosterDuplicates() !void {
         _ = try press(&state, .next);
     }
     try expectSelected(&state, "cccccc");
-    try expectEffects(&.{.{ .stop = "cccccc".* }}, try press(&state, .stop));
+    _ = try expectCommand(.stop, "cccccc".*, try press(&state, .stop));
 
     var rows: [10]Listed = undefined;
     for (&rows, 0..) |*row, n| row.* = session(&[6]u8{ 'r', 'r', 'r', 'r', 'r', '0' + @as(u8, @intCast(n)) }, .{ .idle = ago(n) }, .{ .label = "R" });
@@ -10484,10 +10506,9 @@ test "a pressed chat dropped on the other tab archives or restores it, and no ot
         try std.testing.expectEqual(target, dropTarget(&state).?);
         const takes = over != null and std.meta.eql(over.?, target);
         const effects = try step(&state, .{ .pointer = .{ .over = over, .phase = .released } });
-        if (takes)
-            try expectEffects(&.{.{ .archive = .{ .reference = a.reference, .archived = !archived_row } }}, effects)
-        else
-            try expectEffects(&.{}, effects);
+        if (takes) {
+            _ = try expectCommand(.archive, .{ .reference = a.reference, .archived = !archived_row }, effects);
+        } else try expectEffects(&.{}, effects);
         try std.testing.expectEqual(Carry{}, state.carry);
     };
 }
@@ -11837,11 +11858,11 @@ test "archive failure and unconfirmed requests stay visible and surface recovera
     const archive: Event = .{ .conversed = .{ .reference = row.reference, .work = .idle, .input = .{ .archive = .active } } };
     var effects = try step(&state, archive);
     try std.testing.expectEqual(@as(usize, 1), state.rows.items.len);
-    _ = try step(&state, .{ .archive = .{ .request = .{ .reference = row.reference }, .outcome = .{ .failed = "archive_pending" } } });
+    _ = try step(&state, .{ .mutation = .{ .origin = effects.slice()[0].archive.origin, .outcome = .{ .failed = "archive_pending" } } });
     try std.testing.expect(std.mem.indexOf(u8, state.notice.?.text(), "not archived: archive_pending") != null);
     try std.testing.expectEqual(@as(usize, 1), state.rows.items.len);
     effects = try step(&state, archive);
-    _ = try step(&state, .{ .archive = .{ .request = .{ .reference = row.reference }, .outcome = .{ .unconfirmed = "saved-handle" } } });
+    _ = try step(&state, .{ .mutation = .{ .origin = effects.slice()[0].archive.origin, .outcome = .{ .unconfirmed = "saved-handle" } } });
     try expectNotice(&state, "! aaaaaa archive unconfirmed · details on exit");
     try std.testing.expectEqual(@as(usize, 1), state.rows.items.len);
     effects = try step(&state, archive);
@@ -11887,16 +11908,115 @@ test "archive tab switches keep an unanswered not_modified roster walk" {
     try std.testing.expectEqual(testToken(2), state.walk.token().?);
 }
 
+test "overview mutations settle once by origin across duplicate delivery and replacement" {
+    const ref = "k7m2qx".*;
+    for ([_]struct { input: ConversationInput, kind: RequestKind }{
+        .{ .input = .{ .pin = true }, .kind = .pin },
+        .{ .input = .{ .pin = false }, .kind = .unpin },
+        .{ .input = .{ .archive = .active }, .kind = .archive },
+        .{ .input = .unarchive, .kind = .unarchive },
+        .{ .input = .{ .stop = true }, .kind = .stop },
+        .{ .input = .{ .stop_action = 9 }, .kind = .stop_action },
+    }) |case| {
+        var state = try testState();
+        defer testRelease(&state);
+        _ = try step(&state, .{ .conversation = ref });
+        const ask: Event = .{ .conversed = .{ .reference = ref, .work = .working, .input = case.input } };
+        var previous: ?Event = null;
+        for (0..2) |_| {
+            const issued = (try step(&state, ask)).slice()[0];
+            const origin = switch (issued) {
+                inline .pin, .archive, .stop, .stop_action => |command| command.origin,
+                else => return error.MissingAction,
+            };
+            try std.testing.expectEqual(testToken(0).instance, origin.instance.?);
+            try std.testing.expectEqual(@as(u64, 1), origin.visit);
+            var other_host = origin;
+            other_host.instance = @splat(2);
+            var other_visit = origin;
+            other_visit.visit += 1;
+            for ([_]RequestOrigin{ other_host, other_visit }) |wrong| {
+                const skipped = try step(&state, .{ .mutation = .{ .origin = wrong, .outcome = .{ .failed = "wrong" } } });
+                try expectEffects(&.{}, skipped);
+                try std.testing.expect(skipped.archive_answered == null and state.noticeShown() == null);
+            }
+            if (previous) |old| {
+                try std.testing.expect(old.mutation.origin.serial != origin.serial);
+                const skipped = try step(&state, old);
+                try expectEffects(&.{}, skipped);
+                try std.testing.expect(skipped.archive_answered == null);
+            }
+            try std.testing.expect(requestStatus(&state, case.kind, ref) == .pending);
+            const result: Event = .{ .mutation = .{ .origin = origin, .outcome = .completed } };
+            const settled = try step(&state, result);
+            try std.testing.expectEqual(issued == .archive, settled.archive_answered != null);
+            try std.testing.expect(requestStatus(&state, case.kind, ref) == null);
+            const twice = try step(&state, result);
+            try expectEffects(&.{}, twice);
+            try std.testing.expect(twice.archive_answered == null);
+            previous = result;
+        }
+    }
+}
+
+test "an admitted archive keeps its origin through a new Host, a new visit and departure" {
+    const ref = "k7m2qx".*;
+    for ([_]bool{ false, true }) |left| {
+        var state = try testState();
+        defer testRelease(&state);
+        _ = try step(&state, .{ .composer_admitted = ref });
+        const ask: Event = .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .archive = .active } } };
+        const origin = try expectCommand(.archive, .{ .reference = ref }, try step(&state, ask));
+        try std.testing.expectEqual(@as(u64, 1), origin.visit);
+        _ = try step(&state, .{ .host = .{ .instance = @splat(2), .started_at = test_now_s, .slots = 2, .slots_in_use = 0 } });
+        _ = try step(&state, .{ .conversation = null });
+        _ = try step(&state, .{ .conversation = ref });
+        try std.testing.expect(state.resident_visit != origin.visit);
+        if (left) _ = try step(&state, .leave);
+        const result: Event = .{ .mutation = .{ .origin = origin, .outcome = .{ .accepted = "archive-receipt" } } };
+        const settled = try step(&state, result);
+        try std.testing.expect(settled.archive_answered == null);
+        try std.testing.expectEqual(if (left) @as(?RequestStatus, .accepted) else null, requestStatus(&state, .archive, ref));
+        try expectEffects(&.{}, try step(&state, .{ .mutation = .{ .origin = origin, .outcome = .{ .failed = "duplicate" } } }));
+        if (left) {
+            var receipt: std.Io.Writer.Allocating = .init(std.testing.allocator);
+            defer receipt.deinit();
+            try writeDeparture(&state, null, &receipt.writer);
+            try std.testing.expectEqualStrings("rui: Archive for k7m2qx was accepted and is pending. Check with rui request inspect archive-receipt\n", receipt.written());
+        }
+    }
+}
+
+test "configure completion only settles its own reservation and remembers that choice once" {
+    var state = try testState();
+    defer testRelease(&state);
+    const ref = "k7m2qx".*;
+    const provider = connection.Name.parse("codex").?;
+    const reserve: Event = .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .reserve = .{ .text = "effort: high", .remember = .{ .connection = provider, .revision = 8 } } } } } };
+    const first = (try step(&state, reserve)).intent_admission.reserved;
+    var result: Event = .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .completed = .{ .origin = first, .completion = .{ .outcome = .{ .accepted = .{ .store = try .from("/store-a"), .choice = .{ .connection = provider, .model = try .from("example"), .effort = .high } } } } } } } } };
+    try std.testing.expect((try step(&state, result)).remember_chat != null);
+    const second = (try step(&state, reserve)).intent_admission.reserved;
+    try std.testing.expect((try step(&state, result)).remember_chat == null);
+    _ = try step(&state, .{ .mutation = .{ .origin = second, .outcome = .completed } });
+    try std.testing.expect(requestStatus(&state, .configure, ref) == .pending);
+    result.conversed.input.configure.completed.origin = second;
+    _ = try step(&state, .leave);
+    try std.testing.expect((try step(&state, result)).remember_chat != null);
+    try std.testing.expect((try step(&state, result)).remember_chat == null);
+    try std.testing.expect(requestStatus(&state, .configure, ref) == .done);
+}
+
 test "conversation archive uses exact unlisted Session at once and shares guards and ledger" {
     const ref = "k7m2qx".*;
     for ([_]Kind{ .idle, .working, .approval }) |work| {
         var state = try testState();
         defer testRelease(&state);
         const archive: Event = .{ .conversed = .{ .reference = ref, .work = work, .input = .{ .archive = .active } } };
-        try expectEffects(&.{.{ .archive = .{ .reference = ref } }}, try step(&state, archive));
+        const origin = try expectCommand(.archive, .{ .reference = ref }, try step(&state, archive));
         try expectEffects(&.{}, try step(&state, archive));
         try std.testing.expectEqual(@as(usize, 1), state.request_count);
-        _ = try step(&state, .{ .archive = .{ .request = .{ .reference = ref }, .outcome = .{ .unconfirmed = "saved-handle" } } });
+        _ = try step(&state, .{ .mutation = .{ .origin = origin, .outcome = .{ .unconfirmed = "saved-handle" } } });
         try expectEffects(&.{}, try step(&state, archive));
         try std.testing.expectEqual(@as(usize, 1), state.request_count);
     }
@@ -11922,13 +12042,10 @@ test "upgrade holds settle accepted archive restore and stop completions without
         for ([_]RequestKind{ .archive, .unarchive, .stop }) |kind| for (cases) |case| {
             var state = try testState();
             defer testRelease(&state);
-            try std.testing.expect(state.request(kind, ref));
+            const origin = state.request(kind, ref).?;
             state.left = left;
             state.upgrade.after = if (blocked) .blocked else .reobserving;
-            try expectEffects(&.{}, try step(&state, if (kind == .stop)
-                .{ .stop = .{ .reference = ref, .outcome = case.outcome } }
-            else
-                .{ .archive = .{ .request = .{ .reference = ref, .archived = kind == .archive }, .outcome = case.outcome } }));
+            try expectEffects(&.{}, try step(&state, .{ .mutation = .{ .origin = origin, .outcome = case.outcome } }));
             const retained = left or case.outcome == .unconfirmed or case.outcome == .not_sent;
             try std.testing.expectEqual(@as(usize, @intFromBool(retained)), state.request_count);
             if (retained) {
@@ -12110,8 +12227,8 @@ test "overview quiet rows: a chat never written in recedes unless it needs you, 
         if (stop != .none) {
             if (!stoppable_kind) continue;
             state.cursor.selected = .{ .session = listed.reference };
-            try expectEffects(&.{.{ .stop = listed.reference }}, try press(&state, .stop));
-            if (stop == .unconfirmed) _ = try step(&state, .{ .stop = .{ .reference = listed.reference, .outcome = .{ .unconfirmed = "stop-handle" } } });
+            const origin = try expectCommand(.stop, listed.reference, try press(&state, .stop));
+            if (stop == .unconfirmed) _ = try step(&state, .{ .mutation = .{ .origin = origin, .outcome = .{ .unconfirmed = "stop-handle" } } });
             try std.testing.expect(state.openStop(listed.reference) != null);
         }
         state.cursor.selected = if (selected) .{ .session = listed.reference } else .new_session;
@@ -12362,7 +12479,7 @@ test "New chat obeys Host holds and does not reserve a request ledger slot" {
         defer testRelease(&state);
         if (full) {
             while (state.request_count < max_requests) {
-                try std.testing.expect(state.request(.stop, "aaaaaa".*));
+                try std.testing.expect(state.request(.stop, "aaaaaa".*) != null);
             }
             try expectEffects(&.{.{ .compose = null }}, try submit(&state));
         } else {
@@ -12391,12 +12508,12 @@ test "a busy Session archives at once, asking nothing, and never hides before se
     var state = try opened(&.{row});
     defer testRelease(&state);
     const effects = try step(&state, .{ .conversed = .{ .reference = row.reference, .work = .working, .input = .{ .archive = .active } } });
-    try expectEffects(&.{.{ .archive = .{ .reference = row.reference } }}, effects);
+    const origin = try expectCommand(.archive, .{ .reference = row.reference }, effects);
     const asked = try screenText(&state, 100, 24, .{});
     defer std.testing.allocator.free(asked);
     try std.testing.expect(std.mem.indexOf(u8, asked, "Stop and archive") == null);
     try std.testing.expectEqual(ArchiveState.active, state.find(row.reference).?.archive_state);
-    _ = try step(&state, .{ .archive = .{ .request = .{ .reference = row.reference }, .outcome = .{ .accepted = "archive-handle" } } });
+    _ = try step(&state, .{ .mutation = .{ .origin = origin, .outcome = .{ .accepted = "archive-handle" } } });
     try std.testing.expectEqual(@as(usize, 1), state.rows.items.len);
     row.archive_state = .archiving;
     row.state = .{ .stopping = ago(0) };
@@ -12420,9 +12537,9 @@ test "a chat's archive input archives its row at once, busy or not, without a co
         var state = try opened(&.{ a, b });
         defer testRelease(&state);
         state.cursor.selected = .{ .session = ref };
-        try expectEffects(&.{.{ .archive = .{ .reference = ref } }}, try step(&state, .{ .conversed = .{ .reference = ref, .work = case.work, .input = .{ .archive = .active } } }));
+        const origin = try expectCommand(.archive, .{ .reference = ref }, try step(&state, .{ .conversed = .{ .reference = ref, .work = case.work, .input = .{ .archive = .active } } }));
         try std.testing.expectEqual(ArchiveState.active, state.find(ref).?.archive_state);
-        _ = try step(&state, .{ .archive = .{ .request = .{ .reference = ref }, .outcome = .{ .failed = "archive_pending" } } });
+        _ = try step(&state, .{ .mutation = .{ .origin = origin, .outcome = .{ .failed = "archive_pending" } } });
         try std.testing.expect(state.find(ref) != null);
     }
 }
@@ -12442,7 +12559,7 @@ fn stopCase4() !void {
             try std.testing.expectEqual(@as(usize, 0), state.request_count);
             try say_text.expect(state_marks.attention_sign ++ upgrade_recovery, state.notice.?.said());
             state.upgrade.after = .open;
-            try expectEffects(&.{.{ .stop = ref }}, try step(&state, event));
+            _ = try expectCommand(.stop, ref, try step(&state, event));
         }
     }
 }
@@ -12471,11 +12588,11 @@ test "archive admission reports only a new ledger request across every surface c
                 state.cursor.selected = .{ .session = ref };
             } else _ = try respond(&state, .full, testToken(1), &.{session(&ref, .{ .working = ago(1) }, .{ .archive_state = archive })});
             if (held != .none) {
-                try std.testing.expect(state.request(if (case.restore) .archive else .unarchive, ref));
+                try std.testing.expect(state.request(if (case.restore) .archive else .unarchive, ref) != null);
                 if (held != .pending) state.answer(0, if (held == .unknown) .unknown else .not_sent, "01234567-89ab-4cde-8012-0123456789ab");
             }
             if (full) while (state.request_count < max_requests) {
-                try std.testing.expect(state.request(.stop, "other0".*));
+                try std.testing.expect(state.request(.stop, "other0".*) != null);
             };
             if (hold != .active) {
                 _ = try step(&state, .start_upgrade);
@@ -12485,12 +12602,12 @@ test "archive admission reports only a new ledger request across every surface c
             const retained = state.requests;
             const effects = try step(&state, case.event);
             const admitted = hold == .active and !full and held == .none and (case.restore or archive == .active);
-            try std.testing.expectEqual(if (admitted) IntentAdmission.admitted else .refused, effects.intent_admission);
+            try std.testing.expectEqual(admitted, effects.intent_admission == .admitted);
             var requests: usize = 0;
             for (effects.slice()) |effect| if (effect == .archive) {
                 requests += 1;
-                try std.testing.expectEqual(ref, effect.archive.reference);
-                try std.testing.expectEqual(!case.restore, effect.archive.archived);
+                try std.testing.expectEqual(ref, effect.archive.target.reference);
+                try std.testing.expectEqual(!case.restore, effect.archive.target.archived);
             };
             try std.testing.expectEqual(@as(usize, @intFromBool(admitted)), requests);
             try std.testing.expectEqual(before + @intFromBool(admitted), state.request_count);
@@ -12517,7 +12634,7 @@ test "archive admission reports only a new ledger request across every surface c
             } else if (full) {
                 try say_text.expect("! Busy; try again shortly.", state.notice.?.said());
             }
-            try std.testing.expectEqual(IntentAdmission.refused, (try step(&state, .{ .layout = .{ .size = .{ .width = 46, .height = 18 } } })).intent_admission);
+            try std.testing.expect(((try step(&state, .{ .layout = .{ .size = .{ .width = 46, .height = 18 } } })).intent_admission) == .refused);
         }
     };
 }
@@ -13263,14 +13380,14 @@ test "Session pin captured intent changes no selection or conversation and await
     try std.testing.expect(row.pin_order == null);
     state.cursor.selected = .settings;
     const effects = try step(&state, .{ .clicked = .{ .target = captured } });
-    try expectEffects(&.{.{ .pin = .{ .reference = target, .pinned = true } }}, effects);
-    try std.testing.expectEqual(IntentAdmission.admitted, effects.intent_admission);
+    const origin = try expectCommand(.pin, .{ .reference = target, .pinned = true }, effects);
+    try std.testing.expect(effects.intent_admission == .admitted);
     try std.testing.expectEqual(Selection.settings, state.cursor.selected);
     try std.testing.expectEqual(mixed[1].reference, state.conversing.?);
     try std.testing.expect(state.find(target).?.pin_order == null);
-    try std.testing.expectEqual(IntentAdmission.refused, (try step(&state, .{ .clicked = .{ .target = captured } })).intent_admission);
-    _ = try step(&state, .{ .pin = .{ .request = captured.pin, .outcome = .{ .unconfirmed = "pin-handle" } } });
-    try std.testing.expectEqual(IntentAdmission.refused, (try step(&state, .{ .conversed = .{ .reference = target, .work = .idle, .input = .{ .pin = false } } })).intent_admission);
+    try std.testing.expect(((try step(&state, .{ .clicked = .{ .target = captured } })).intent_admission) == .refused);
+    _ = try step(&state, .{ .mutation = .{ .origin = origin, .outcome = .{ .unconfirmed = "pin-handle" } } });
+    try std.testing.expect(((try step(&state, .{ .conversed = .{ .reference = target, .work = .idle, .input = .{ .pin = false } } })).intent_admission) == .refused);
     try std.testing.expect(state.find(target).?.pin_order == null);
     state.cursor.selected = selected;
 }
@@ -14745,8 +14862,8 @@ fn stopLaterObservationCase() !void {
     for (cases) |case| for ([_]u16{ 46, 80 }) |width| {
         var state = try opened(&.{session(&ref, .{ .working = ago(10) }, .{ .label = "Later work", .turn = 7 })});
         defer testRelease(&state);
-        try expectEffects(&.{.{ .stop = ref }}, try press(&state, .stop));
-        _ = try step(&state, .{ .stop = .{ .reference = ref, .outcome = .{ .unconfirmed = "original-stop-key" } } });
+        const origin = try expectCommand(.stop, ref, try press(&state, .stop));
+        _ = try step(&state, .{ .mutation = .{ .origin = origin, .outcome = .{ .unconfirmed = "original-stop-key" } } });
         var later = session(&ref, case.work, .{ .label = "Later work", .turn = 8, .first_action = case.action });
         later.read_version = testToken(2);
         _ = try refresh(&state, .changed, testToken(2), &.{later});
@@ -14766,8 +14883,8 @@ fn stopObservationFreshnessCase() !void {
         var state = try opened(&.{session(&ref, .{ .working = ago(10) }, .{ .label = "Later work", .turn = 7, .read_version = testToken(10) })});
         defer testRelease(&state);
         _ = try step(&state, .{ .conversation = ref });
-        try expectEffects(&.{.{ .stop = ref }}, try press(&state, .stop));
-        if (unconfirmed) _ = try step(&state, .{ .stop = .{ .reference = ref, .outcome = .{ .unconfirmed = "original-stop-key" } } });
+        const origin = try expectCommand(.stop, ref, try press(&state, .stop));
+        if (unconfirmed) _ = try step(&state, .{ .mutation = .{ .origin = origin, .outcome = .{ .unconfirmed = "original-stop-key" } } });
         var foreign = testToken(12);
         foreign.instance = @splat(0xcd);
         _ = try step(&state, .{ .observed = .{
@@ -14816,8 +14933,8 @@ fn stopHostReplacementCase() !void {
     var state = try opened(&.{session(&ref, .{ .working = ago(10) }, .{ .label = "Later work", .turn = 7 })});
     defer testRelease(&state);
     _ = try step(&state, .{ .conversation = ref });
-    try expectEffects(&.{.{ .stop = ref }}, try press(&state, .stop));
-    _ = try step(&state, .{ .stop = .{ .reference = ref, .outcome = .{ .unconfirmed = "original-stop-key" } } });
+    const origin = try expectCommand(.stop, ref, try press(&state, .stop));
+    _ = try step(&state, .{ .mutation = .{ .origin = origin, .outcome = .{ .unconfirmed = "original-stop-key" } } });
     const instance: [16]u8 = @splat(0x11);
     _ = try step(&state, .{ .host = .{ .instance = instance, .started_at = test_now_s + 1, .slots = 2, .slots_in_use = 0 } });
     _ = try step(&state, .{ .observed = .{
@@ -14862,8 +14979,8 @@ fn stopUnlistedConversationCase() !void {
         .work = fixtureWork(.{ .state = .{ .working = ago(10) }, .turn = 7 }),
         .opening = false,
     } });
-    try expectEffects(&.{.{ .stop = ref }}, try step(&state, .{ .conversed = .{ .reference = ref, .work = .working, .input = .{ .stop = true } } }));
-    _ = try step(&state, .{ .stop = .{ .reference = ref, .outcome = .{ .unconfirmed = "original-stop-key" } } });
+    const origin = try expectCommand(.stop, ref, try step(&state, .{ .conversed = .{ .reference = ref, .work = .working, .input = .{ .stop = true } } }));
+    _ = try step(&state, .{ .mutation = .{ .origin = origin, .outcome = .{ .unconfirmed = "original-stop-key" } } });
     _ = try step(&state, .{ .observed = .{
         .reference = ref,
         .read_version = testToken(3),
@@ -14888,8 +15005,8 @@ fn stopRestoredRowCase() !void {
         const original = session(&ref, .{ .working = ago(10) }, .{ .label = "Later work", .turn = 7 });
         var state = try opened(&.{original});
         defer testRelease(&state);
-        try expectEffects(&.{.{ .stop = ref }}, try press(&state, .stop));
-        _ = try step(&state, .{ .stop = .{ .reference = ref, .outcome = .{ .unconfirmed = "original-stop-key" } } });
+        const origin = try expectCommand(.stop, ref, try press(&state, .stop));
+        _ = try step(&state, .{ .mutation = .{ .origin = origin, .outcome = .{ .unconfirmed = "original-stop-key" } } });
         if (open) _ = try step(&state, .{ .conversation = ref });
         var archived = original;
         archived.archive_state = .archived;
@@ -15076,18 +15193,18 @@ test "a tool stop is sent once per tool while it is out, and its answer settles 
         }
     }.of;
     var effects = try step(&state, ask(7));
-    try expectEffects(&.{.{ .stop_action = .{ .reference = ref, .action = 7 } }}, effects);
-    try std.testing.expectEqual(IntentAdmission.admitted, effects.intent_admission);
+    const seven = try expectCommand(.stop_action, .{ .reference = ref, .action = 7 }, effects);
+    try std.testing.expect(effects.intent_admission == .admitted);
     effects = try step(&state, ask(7));
     try expectEffects(&.{}, effects);
-    try std.testing.expectEqual(IntentAdmission.refused, effects.intent_admission);
-    try expectEffects(&.{.{ .stop_action = .{ .reference = ref, .action = 9 } }}, try step(&state, ask(9)));
-    _ = try step(&state, .{ .stop_action = .{ .request = .{ .reference = ref, .action = 7 }, .outcome = .completed } });
-    _ = try step(&state, .{ .stop_action = .{ .request = .{ .reference = ref, .action = 9 }, .outcome = .{ .failed = "action_finished" } } });
+    try std.testing.expect(effects.intent_admission == .refused);
+    const nine = try expectCommand(.stop_action, .{ .reference = ref, .action = 9 }, try step(&state, ask(9)));
+    _ = try step(&state, .{ .mutation = .{ .origin = seven, .outcome = .completed } });
+    _ = try step(&state, .{ .mutation = .{ .origin = nine, .outcome = .{ .failed = "action_finished" } } });
     try say_text.expect("! k7m2qx tool not stopped: action_finished", state.notice.?.said());
     try std.testing.expectEqual(@as(usize, 0), state.request_count);
-    _ = try step(&state, ask(7));
-    _ = try step(&state, .{ .stop_action = .{ .request = .{ .reference = ref, .action = 7 }, .outcome = .{ .unconfirmed = "stop-handle" } } });
+    const retried = (try step(&state, ask(7))).slice()[0].stop_action.origin;
+    _ = try step(&state, .{ .mutation = .{ .origin = retried, .outcome = .{ .unconfirmed = "stop-handle" } } });
     try say_text.expect("! k7m2qx tool stop unconfirmed · details on exit", state.notice.?.said());
     var departure: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer departure.deinit();
@@ -15119,28 +15236,30 @@ test "request status is the newest request of the kind made for the Session" {
     }) |case| {
         var state = try testState();
         defer testRelease(&state);
-        for (case.made) |made| {
+        var origins: [max_requests]RequestOrigin = undefined;
+        for (case.made, 0..) |made, i| {
             const input: ConversationInput = switch (made.kind) {
                 .archive => .{ .archive = .active },
                 .stop => .{ .stop = true },
                 .unarchive => .unarchive,
             };
             const before = state.request_count;
-            _ = try step(&state, .{ .conversed = .{ .reference = made.session, .work = .working, .input = input } });
+            const issued = try step(&state, .{ .conversed = .{ .reference = made.session, .work = .working, .input = input } });
+            origins[i] = switch (issued.slice()[0]) {
+                inline .stop, .archive => |command| command.origin,
+                else => return error.MissingAction,
+            };
             try std.testing.expectEqual(before + 1, state.request_count);
         }
         if (case.left) _ = try step(&state, .leave);
-        for (case.made) |made| {
+        for (case.made, 0..) |made, i| {
             const outcome: MutationOutcome = switch (made.outcome) {
                 .none => continue,
                 .completed => .completed,
                 .failed => .{ .failed = "refused" },
                 .unconfirmed => .{ .unconfirmed = "saved-handle" },
             };
-            _ = try step(&state, switch (made.kind) {
-                .stop => .{ .stop = .{ .reference = made.session, .outcome = outcome } },
-                else => .{ .archive = .{ .request = .{ .reference = made.session, .archived = made.kind == .archive }, .outcome = outcome } },
-            });
+            _ = try step(&state, .{ .mutation = .{ .origin = origins[i], .outcome = outcome } });
         }
         for (kinds, case.expected) |kind, expected| {
             try std.testing.expectEqual(expected, requestStatus(&state, switch (kind) {
@@ -15625,8 +15744,8 @@ test "a stop that never reached the Host keeps its capture without showing work 
     var state = try opened(&.{session(&ref, .{ .working = ago(10) }, .{})});
     defer testRelease(&state);
     state.cursor.selected = .{ .session = ref };
-    try expectEffects(&.{.{ .stop = ref }}, try press(&state, .stop));
-    _ = try step(&state, .{ .stop = .{ .reference = ref, .outcome = .{ .not_sent = "saved-stop" } } });
+    const origin = try expectCommand(.stop, ref, try press(&state, .stop));
+    _ = try step(&state, .{ .mutation = .{ .origin = origin, .outcome = .{ .not_sent = "saved-stop" } } });
     try std.testing.expectEqual(Kind.working, classOf(&state, state.find(ref).?).kind);
     try expectEffects(&.{}, try press(&state, .stop));
     try expectNotice(&state, "! k7m2qx stop not sent · details on exit");
@@ -15637,7 +15756,7 @@ test "a stop left in the queue on departure was not sent and has no handle" {
     var state = try opened(&.{session(&ref, .{ .working = ago(10) }, .{})});
     defer testRelease(&state);
     state.cursor.selected = .{ .session = ref };
-    try expectEffects(&.{.{ .stop = ref }}, try press(&state, .stop));
+    _ = try expectCommand(.stop, ref, try press(&state, .stop));
     var departure: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer departure.deinit();
     try writeDeparture(&state, null, &departure.writer);
@@ -15807,12 +15926,12 @@ fn expectFoldedRequests(state: *State, action: Action, expected: []const Referen
             issued.add(effect);
         };
         if (action == .bulk_stop) {
-            try expectEffects(&.{.{ .stop = ref }}, issued);
-            effects = try step(state, .{ .stop = .{ .reference = ref, .outcome = .completed } });
+            const origin = try expectCommand(.stop, ref, issued);
+            effects = try step(state, .{ .mutation = .{ .origin = origin, .outcome = .completed } });
         } else {
             const request: ArchiveRequest = .{ .reference = ref };
-            try expectEffects(&.{.{ .archive = request }}, issued);
-            effects = try step(state, .{ .archive = .{ .request = request, .outcome = .completed } });
+            const origin = try expectCommand(.archive, request, issued);
+            effects = try step(state, .{ .mutation = .{ .origin = origin, .outcome = .completed } });
         }
     }
     try std.testing.expect(!hasEffect(effects, .stop) and !hasEffect(effects, .archive));
@@ -16295,9 +16414,9 @@ test "multi-select pin clicks keep the drawn direction while the key follows the
         const effects = try step(&state, click);
         if (changed) {
             try expectEffects(&.{}, effects);
-            try expectEffects(&.{.{ .pin = .{ .reference = row.reference, .pinned = pinned } }}, try press(&state, .bulk_pin));
+            _ = try expectCommand(.pin, .{ .reference = row.reference, .pinned = pinned }, try press(&state, .bulk_pin));
         } else {
-            try expectEffects(&.{.{ .pin = .{ .reference = row.reference, .pinned = !pinned } }}, effects);
+            _ = try expectCommand(.pin, .{ .reference = row.reference, .pinned = !pinned }, effects);
         }
     };
 }
@@ -16310,14 +16429,14 @@ test "multi-select mixed pin skips pinned rows and a rejected request keeps only
     for (rows) |row| _ = try step(&state, .{ .clicked = .{ .target = .{ .mark = .{ .reference = row.reference } } } });
     try std.testing.expectEqual(.pin, state.pinOperation());
     const first = (try press(&state, .bulk_pin)).slice()[0].pin;
-    try std.testing.expect(first.pinned and !std.meta.eql(first.reference, rows[0].reference));
-    const next = try step(&state, .{ .pin = .{ .request = first, .outcome = .{ .failed = "denied" } } });
+    try std.testing.expect(first.target.pinned and !std.meta.eql(first.target.reference, rows[0].reference));
+    const next = try step(&state, .{ .mutation = .{ .origin = first.origin, .outcome = .{ .failed = "denied" } } });
     const second = for (next.slice()) |effect| {
         if (effect == .pin) break effect.pin;
     } else return error.MissingPin;
-    try std.testing.expect(second.pinned and !std.meta.eql(second.reference, rows[0].reference));
-    _ = try step(&state, .{ .pin = .{ .request = second, .outcome = .completed } });
-    try std.testing.expect(state.marked(first.reference) and !state.marked(second.reference) and !state.marked(rows[0].reference));
+    try std.testing.expect(second.target.pinned and !std.meta.eql(second.target.reference, rows[0].reference));
+    _ = try step(&state, .{ .mutation = .{ .origin = second.origin, .outcome = .completed } });
+    try std.testing.expect(state.marked(first.target.reference) and !state.marked(second.target.reference) and !state.marked(rows[0].reference));
     try std.testing.expect(state.noticeShown() != null);
 }
 
@@ -16359,16 +16478,16 @@ test "archive scope follows marked roots and folded visual ancestry across keys 
             const request = for (effects.slice()) |effect| {
                 if (effect == .archive) break effect.archive;
             } else break;
-            try std.testing.expect(request.archived);
-            if (std.meta.eql(pin.reference, request.reference)) {
+            try std.testing.expect(request.target.archived);
+            if (std.meta.eql(pin.reference, request.target.reference)) {
                 try std.testing.expect(want_pin);
                 want_pin = false;
             } else {
                 try std.testing.expect(path.len != 0);
-                try std.testing.expectEqual(path[0], request.reference);
+                try std.testing.expectEqual(path[0], request.target.reference);
                 path = path[1..];
             }
-            effects = try step(&state, .{ .archive = .{ .request = request, .outcome = .completed } });
+            effects = try step(&state, .{ .mutation = .{ .origin = request.origin, .outcome = .completed } });
         }
         try std.testing.expect(!want_pin and path.len == 0);
         try std.testing.expectEqual(via == .unmarked, state.marked(pin.reference));
@@ -16418,11 +16537,11 @@ test "archive drag revalidates scope and admission and Escape leaves marks intac
                 _ = try refresh(&state, .changed, testToken(2), &.{changed});
             },
             .held, .unknown => {
-                try std.testing.expect(state.request(.pin, child.reference));
+                try std.testing.expect(state.request(.pin, child.reference) != null);
                 if (change == .unknown) state.answer(0, .unknown, "handle");
             },
             .capacity => while (state.request_count < max_requests) {
-                try std.testing.expect(state.request(.stop, late.reference));
+                try std.testing.expect(state.request(.stop, late.reference) != null);
             },
             .upgrade => _ = try step(&state, .start_upgrade),
         }
@@ -16449,11 +16568,11 @@ test "archive drag failure retries only its original branch without consuming a 
     state.cursor.selected = .{ .session = marked.reference };
     _ = try press(&state, .toggle_row);
     const selected = (try press(&state, .bulk_archive)).slice()[0].archive;
-    _ = try step(&state, .{ .archive = .{ .request = selected, .outcome = .{ .failed = "busy" } } });
+    _ = try step(&state, .{ .mutation = .{ .origin = selected.origin, .outcome = .{ .failed = "busy" } } });
     try holdRow(&state, root.reference, .archived);
     const first = (try dropOn(&state, .archived)).slice()[0].archive;
-    try std.testing.expectEqual(child.reference, first.reference);
-    const failed = try step(&state, .{ .archive = .{ .request = first, .outcome = .{ .failed = "busy" } } });
+    try std.testing.expectEqual(child.reference, first.target.reference);
+    const failed = try step(&state, .{ .mutation = .{ .origin = first.origin, .outcome = .{ .failed = "busy" } } });
     for (failed.slice()) |effect| try std.testing.expect(effect != .archive);
     _ = try refresh(&state, .changed, testToken(2), &.{late});
     try holdRow(&state, root.reference, .archived);
@@ -16462,12 +16581,12 @@ test "archive drag failure retries only its original branch without consuming a 
         const request = for (retry.slice()) |effect| {
             if (effect == .archive) break effect.archive;
         } else return error.MissingArchive;
-        try std.testing.expectEqual(ref, request.reference);
-        retry = try step(&state, .{ .archive = .{ .request = request, .outcome = .completed } });
+        try std.testing.expectEqual(ref, request.target.reference);
+        retry = try step(&state, .{ .mutation = .{ .origin = request.origin, .outcome = .completed } });
     }
     for (retry.slice()) |effect| try std.testing.expect(effect != .archive);
     try std.testing.expect(state.marked(marked.reference));
-    try std.testing.expectEqual(selected, (try press(&state, .bulk_archive)).slice()[0].archive);
+    try std.testing.expectEqual(selected.target, (try press(&state, .bulk_archive)).slice()[0].archive.target);
 }
 
 test "restore key and drawn button target one archived chat and reject stale targets" {
@@ -16487,7 +16606,7 @@ test "restore key and drawn button target one archived chat and reject stale tar
         try expectEffects(&.{}, try step(&state, click));
         state.cursor.selected = .{ .session = a.reference };
         const restored = if (keyboard) try press(&state, .restore) else try step(&state, click);
-        try expectEffects(&.{.{ .archive = .{ .reference = a.reference, .archived = false } }}, restored);
+        _ = try expectCommand(.archive, .{ .reference = a.reference, .archived = false }, restored);
         try std.testing.expect(restoreTarget(&state) == null);
         try expectEffects(&.{}, try step(&state, click));
     }
@@ -16520,19 +16639,19 @@ test "multi-select folded archive includes unloaded descendants and excludes sep
     try std.testing.expect(!state.marked(rows[total - 1].reference));
     try std.testing.expect(state.marked(rows[1].reference));
     const unpin = (try press(&state, .bulk_pin)).slice()[0].pin;
-    try std.testing.expect(!unpin.pinned and std.meta.eql(unpin.reference, rows[1].reference));
-    const unpinned = try step(&state, .{ .pin = .{ .request = unpin, .outcome = .completed } });
+    try std.testing.expect(!unpin.target.pinned and std.meta.eql(unpin.target.reference, rows[1].reference));
+    const unpinned = try step(&state, .{ .mutation = .{ .origin = unpin.origin, .outcome = .completed } });
     for (unpinned.slice()) |effect| try std.testing.expect(effect != .pin);
     _ = try press(&state, .toggle_row);
     const child = (try press(&state, .bulk_archive)).slice()[0].archive;
-    try std.testing.expectEqual(rows[total - 1].reference, child.reference);
+    try std.testing.expectEqual(rows[total - 1].reference, child.target.reference);
     _ = try press(&state, .expand_tree);
-    const reply = try step(&state, .{ .archive = .{ .request = child, .outcome = .completed } });
+    const reply = try step(&state, .{ .mutation = .{ .origin = child.origin, .outcome = .completed } });
     const parent = for (reply.slice()) |effect| {
         if (effect == .archive) break effect.archive;
     } else return error.MissingArchive;
-    try std.testing.expectEqual(rows[0].reference, parent.reference);
-    const last = try step(&state, .{ .archive = .{ .request = parent, .outcome = .completed } });
+    try std.testing.expectEqual(rows[0].reference, parent.target.reference);
+    const last = try step(&state, .{ .mutation = .{ .origin = parent.origin, .outcome = .completed } });
     for (last.slice()) |effect| try std.testing.expect(effect != .archive);
     try std.testing.expect(!state.hasMarks());
 }
@@ -16554,8 +16673,8 @@ test "multi-select retries only the failed path even after a stale range click a
     _ = try press(&state, .collapse_tree);
     try std.testing.expect(!state.marked(leaf.reference) and state.marked(root.reference));
     const first = (try press(&state, .bulk_archive)).slice()[0].archive;
-    try std.testing.expectEqual(leaf.reference, first.reference);
-    const refused = try step(&state, .{ .archive = .{ .request = first, .outcome = .{ .failed = "busy" } } });
+    try std.testing.expectEqual(leaf.reference, first.target.reference);
+    const refused = try step(&state, .{ .mutation = .{ .origin = first.origin, .outcome = .{ .failed = "busy" } } });
     for (refused.slice()) |effect| try std.testing.expect(effect != .archive);
     try std.testing.expect(state.marked(root.reference) and state.noticeShown() != null);
     const late = session("d4e5f6", .{ .working = ago(0) }, .{ .creator = root.reference });
@@ -16567,8 +16686,8 @@ test "multi-select retries only the failed path even after a stale range click a
         const request = for (effects.slice()) |effect| {
             if (effect == .archive) break effect.archive;
         } else return error.MissingArchive;
-        try std.testing.expectEqual(ref, request.reference);
-        effects = try step(&state, .{ .archive = .{ .request = request, .outcome = .completed } });
+        try std.testing.expectEqual(ref, request.target.reference);
+        effects = try step(&state, .{ .mutation = .{ .origin = request.origin, .outcome = .completed } });
     }
     for (effects.slice()) |effect| try std.testing.expect(effect != .archive);
     try std.testing.expect(!state.hasMarks());
@@ -16580,9 +16699,9 @@ test "multi-select removes an accepted stop from the selection even if it is sti
     defer testRelease(&state);
     state.cursor.selected = .{ .session = ref };
     _ = try press(&state, .toggle_row);
-    try expectEffects(&.{.{ .stop = ref }}, try press(&state, .bulk_stop));
+    const origin = try expectCommand(.stop, ref, try press(&state, .bulk_stop));
     _ = try step(&state, .leave);
-    _ = try step(&state, .{ .stop = .{ .reference = ref, .outcome = .{ .accepted = "saved-stop" } } });
+    _ = try step(&state, .{ .mutation = .{ .origin = origin, .outcome = .{ .accepted = "saved-stop" } } });
     try std.testing.expect(!state.hasMarks());
     var bytes: [max_departure_bytes]u8 = undefined;
     var out = std.Io.Writer.fixed(&bytes);
@@ -16597,14 +16716,14 @@ test "multi-select stop on expanded parent targets just that chat and preserves 
     defer testRelease(&state);
     state.cursor.selected = .{ .session = root.reference };
     _ = try press(&state, .toggle_row);
-    try expectEffects(&.{.{ .stop = root.reference }}, try press(&state, .bulk_stop));
+    const origin = try expectCommand(.stop, root.reference, try press(&state, .bulk_stop));
     _ = try press(&state, .clear);
     _ = try press(&state, .toggle_row);
-    const reply = try step(&state, .{ .stop = .{ .reference = root.reference, .outcome = .completed } });
+    const reply = try step(&state, .{ .mutation = .{ .origin = origin, .outcome = .completed } });
     for (reply.slice()) |effect| try std.testing.expect(effect != .stop);
     try std.testing.expect(state.marked(root.reference));
     _ = try press(&state, .collapse_tree);
-    try expectEffects(&.{.{ .stop = child.reference }}, try press(&state, .bulk_stop));
+    _ = try expectCommand(.stop, child.reference, try press(&state, .bulk_stop));
     _ = try step(&state, .leave);
     var bytes: [max_departure_bytes]u8 = undefined;
     var out = std.Io.Writer.fixed(&bytes);
@@ -16621,12 +16740,12 @@ test "multi-select retry after expanding no longer includes hidden targets" {
     _ = try press(&state, .toggle_row);
     _ = try press(&state, .collapse_tree);
     const first = (try press(&state, .bulk_archive)).slice()[0].archive;
-    try std.testing.expectEqual(child.reference, first.reference);
-    _ = try step(&state, .{ .archive = .{ .request = first, .outcome = .{ .failed = "busy" } } });
+    try std.testing.expectEqual(child.reference, first.target.reference);
+    _ = try step(&state, .{ .mutation = .{ .origin = first.origin, .outcome = .{ .failed = "busy" } } });
     _ = try press(&state, .expand_tree);
     const second = (try press(&state, .bulk_archive)).slice()[0].archive;
-    try std.testing.expectEqual(root.reference, second.reference);
-    const reply = try step(&state, .{ .archive = .{ .request = second, .outcome = .completed } });
+    try std.testing.expectEqual(root.reference, second.target.reference);
+    const reply = try step(&state, .{ .mutation = .{ .origin = second.origin, .outcome = .completed } });
     for (reply.slice()) |effect| try std.testing.expect(effect != .archive);
 }
 
@@ -16657,8 +16776,8 @@ test "multi-select all pinned shows Unpin and compact controls retain distinct h
         }
     }
     const pin = (try press(&state, .bulk_pin)).slice()[0].pin;
-    try std.testing.expect(!pin.pinned and std.meta.eql(pin.reference, root.reference));
-    const reply = try step(&state, .{ .pin = .{ .request = pin, .outcome = .completed } });
+    try std.testing.expect(!pin.target.pinned and std.meta.eql(pin.target.reference, root.reference));
+    const reply = try step(&state, .{ .mutation = .{ .origin = pin.origin, .outcome = .completed } });
     for (reply.slice()) |effect| try std.testing.expect(effect != .pin);
 }
 
@@ -16673,20 +16792,20 @@ test "multi-select retry excludes newly pinned failed leaves and newly pinned br
         _ = try press(&state, .collapse_tree);
         _ = try press(&state, .toggle_row);
         const first = (try press(&state, .bulk_archive)).slice()[0].archive;
-        try std.testing.expectEqual(leaf.reference, first.reference);
-        _ = try step(&state, .{ .archive = .{ .request = first, .outcome = .{ .failed = "busy" } } });
+        try std.testing.expectEqual(leaf.reference, first.target.reference);
+        _ = try step(&state, .{ .mutation = .{ .origin = first.origin, .outcome = .{ .failed = "busy" } } });
         var pinned = if (pin_parent) child else leaf;
         pinned.pin_order = 9;
         _ = try refresh(&state, .changed, testToken(2), &.{pinned});
         const retry = (try press(&state, .bulk_archive)).slice()[0].archive;
-        try std.testing.expectEqual(if (pin_parent) root.reference else child.reference, retry.reference);
-        var reply = try step(&state, .{ .archive = .{ .request = retry, .outcome = .completed } });
+        try std.testing.expectEqual(if (pin_parent) root.reference else child.reference, retry.target.reference);
+        var reply = try step(&state, .{ .mutation = .{ .origin = retry.origin, .outcome = .completed } });
         if (!pin_parent) {
             const last = for (reply.slice()) |effect| {
                 if (effect == .archive) break effect.archive;
             } else return error.MissingArchive;
-            try std.testing.expectEqual(root.reference, last.reference);
-            reply = try step(&state, .{ .archive = .{ .request = last, .outcome = .completed } });
+            try std.testing.expectEqual(root.reference, last.target.reference);
+            reply = try step(&state, .{ .mutation = .{ .origin = last.origin, .outcome = .completed } });
         }
         for (reply.slice()) |effect| try std.testing.expect(effect != .archive);
         try std.testing.expect(!state.hasMarks());
@@ -16707,9 +16826,7 @@ test "multi-select upgrade preserves unsent requests for departure and resumes a
         }
         const first = (try press(&state, action)).slice()[0];
         const reply: Event = switch (first) {
-            .archive => |request| .{ .archive = .{ .request = request, .outcome = .completed } },
-            .pin => |request| .{ .pin = .{ .request = request, .outcome = .completed } },
-            .stop => |ref| .{ .stop = .{ .reference = ref, .outcome = .completed } },
+            inline .archive, .pin, .stop => |issued| .{ .mutation = .{ .origin = issued.origin, .outcome = .completed } },
             else => return error.MissingAction,
         };
         _ = try step(&state, .start_upgrade);
@@ -16753,7 +16870,7 @@ test "multi-select retains evicted roots and descendants across delta and full w
         try std.testing.expect(state.marked(ref));
         _ = try refresh(&state, .full, testToken(3), rows);
         try std.testing.expect(state.find(ref) == null);
-        try std.testing.expectEqual(ref, (try press(&state, .bulk_archive)).slice()[0].archive.reference);
+        try std.testing.expectEqual(ref, (try press(&state, .bulk_archive)).slice()[0].archive.target.reference);
     }
 }
 

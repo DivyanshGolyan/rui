@@ -2231,6 +2231,9 @@ fn eventResult(self: *Self, value: view.Event) !EventResult {
 
 fn runEffects(self: *Self, effects: view.Effects) !EventResult {
     if (effects.remember_chat) |remember| try self.rememberConfirmed(remember);
+    if (effects.archive_answered) |result| {
+        if (self.app_session) |attached| if (attached.frontend) |frontend| frontend.archiveAnswered(result);
+    }
     return self.runQueued(effects);
 }
 
@@ -2360,19 +2363,22 @@ fn runJob(self: *Self, context: client.ReadContext) !void {
             for (reads.slice(), self.answer.lines[0..reads.len]) |read, *line|
                 try line.record(try self.ops.first_line(self, requests, &read.reference, read.position, read.content, &line.bytes));
         },
-        .stop => |*reference| {
+        .stop => |*issued| {
             self.answer = .{ .reply = .refused(view.unanswered(.stop)) };
-            try self.ops.stop(self, requests, .{ .store = self.options.store, .session = reference }, &self.answer.reply);
+            try self.ops.stop(self, requests, .{ .store = self.options.store, .session = &issued.target }, &self.answer.reply);
         },
-        .stop_action => |*request| {
+        .stop_action => |*issued| {
+            const request = &issued.target;
             self.answer = .{ .reply = .refused(view.unanswered(.stop_action)) };
             try self.ops.stop_action(self, requests, .{ .store = self.options.store, .session = &request.reference, .action_id = request.action }, &self.answer.reply);
         },
-        .pin => |*request| {
+        .pin => |*issued| {
+            const request = &issued.target;
             self.answer = .{ .reply = .refused(view.unanswered(.pin)) };
             try self.ops.pin(self, requests, .{ .store = self.options.store, .session = &request.reference, .pinned = request.pinned }, &self.answer.reply);
         },
-        .archive => |*request| {
+        .archive => |*issued| {
+            const request = &issued.target;
             self.answer = .{ .reply = .refused(view.unanswered(.archive)) };
             try self.ops.archive(self, requests, .{ .store = self.options.store, .session = &request.reference, .archived = request.archived }, &self.answer.reply);
         },
@@ -2485,16 +2491,10 @@ fn deliver(self: *Self, outcome: anyerror!void) !?Next {
         .lines => |reads| for (reads.slice(), answer.lines[0..reads.len]) |read, *line| {
             if (try self.event(.{ .first_line = line.firstLine(read) })) |next| return next;
         },
-        .stop => |reference| return self.event(.{ .stop = .{ .reference = reference, .outcome = answer.reply.result() } }),
-        .stop_action => |request| {
-            return self.event(.{ .stop_action = .{ .request = request, .outcome = answer.reply.result() } });
-        },
-        .pin => |request| return self.event(.{ .pin = .{ .request = request, .outcome = answer.reply.result() } }),
-        .archive => |request| {
-            const result: view.ArchiveResult = .{ .request = request, .outcome = answer.reply.result() };
-            if (self.app_session) |attached| if (attached.frontend) |frontend| frontend.archiveAnswered(result);
-            return self.event(.{ .archive = result });
-        },
+        inline .stop, .stop_action, .pin, .archive => |issued| return self.event(.{ .mutation = .{
+            .origin = issued.origin,
+            .outcome = answer.reply.result(),
+        } }),
 
         .models => |model_job| switch (model_job) {
             .resolve => |lookup| return self.event(.{ .model_resolved = lookup.complete(if (outcome) |_| &answer.menu.value else |err| err) }),
@@ -6634,8 +6634,8 @@ test "pending model discovery yields to queued Session work and list reads" {
     Stub.requests = 0;
     Stub.overtook = false;
     const overview = rig.overview;
-    _ = try overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .reserve = .{ .text = "account" } } } } });
-    _ = try overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .completed = .{ .outcome = .{ .accepted = null } } } } } });
+    const reservation = try overview.eventResult(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .reserve = .{ .text = "account" } } } } });
+    _ = try overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .completed = .{ .origin = reservation.intent_admission.reserved, .completion = .{ .outcome = .{ .accepted = null } } } } } } });
     view.checkConnection(&overview.state, @import("connection_name.zig").Name.parse("work").?);
     try overview.dispatch(.all);
     try rig.answered();
@@ -6755,8 +6755,8 @@ test "model refresh worker installs a successful reply" {
     defer rig.close();
     const overview = rig.overview;
     _ = try overview.menuRead(try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .catalog_provider = "openai", .list = .{ .live = .{ .bytes = "old\n" } } }}));
-    _ = try overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .reserve = .{ .text = "account" } } } } });
-    _ = try overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .completed = .{ .outcome = .{ .accepted = null } } } } } });
+    const reservation = try overview.eventResult(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .reserve = .{ .text = "account" } } } } });
+    _ = try overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .completed = .{ .origin = reservation.intent_admission.reserved, .completion = .{ .outcome = .{ .accepted = null } } } } } } });
     view.checkConnection(&overview.state, @import("connection_name.zig").Name.parse("work").?);
     try overview.dispatch(.all);
     try rig.answered();
@@ -9693,7 +9693,7 @@ test "chat info Archive runs the archive through the real Overview lender and re
         frontend.reading.opening.on(.{ .landed = .opening });
         frontend.line.archive_state = .active;
         const backend = frontend.app_info.backend;
-        try std.testing.expectEqual(view.IntentAdmission.admitted, try backend.archive(backend.context));
+        try std.testing.expect((try backend.archive(backend.context)) == .admitted);
         try std.testing.expectEqual(@import("chat_info.zig").SaveState.pending, frontend.infoProps(0).save);
         try std.testing.expect(try rig.settle() == null);
         try std.testing.expectEqual(@as(usize, 1), Seen.now.archives);
@@ -11592,7 +11592,7 @@ test "Session pin worker retains captured target and settles organization withou
     for ([_]bool{ true, false }) |pinned| {
         const request: view.PinRequest = .{ .reference = "b4n8wd".*, .pinned = pinned };
         const result = try overview.eventResult(.{ .clicked = .{ .target = .{ .pin = request } } });
-        try std.testing.expectEqual(view.IntentAdmission.admitted, result.intent_admission);
+        try std.testing.expect(result.intent_admission == .admitted);
         try std.testing.expectEqual(@as(?Next, null), result.next);
         try std.testing.expect(try rig.settle() == null);
         try std.testing.expectEqualStrings(&request.reference, &Seen.now.pin_session);
@@ -12828,11 +12828,11 @@ fn expectMarkedArchive(state: *view.State, refs: [3]view.Reference, expected: [3
             if (effect == .archive) break effect.archive;
         } else break;
         const index = for (refs, 0..) |ref, i| {
-            if (std.meta.eql(ref, request.reference)) break i;
+            if (std.meta.eql(ref, request.target.reference)) break i;
         } else return error.UnexpectedArchive;
-        try std.testing.expect(request.archived and !archived[index]);
+        try std.testing.expect(request.target.archived and !archived[index]);
         archived[index] = true;
-        effects = try view.step(state, .{ .archive = .{ .request = request, .outcome = .completed } });
+        effects = try view.step(state, .{ .mutation = .{ .origin = request.origin, .outcome = .completed } });
     }
     try std.testing.expectEqual(expected, archived);
 }

@@ -151,6 +151,7 @@ skill_job: SkillJob = .{},
 skill_read: SkillRead = clientSkills,
 after_upgrade: session_upgrade.Chat = .{},
 job: Job = .{},
+configure_origin: ?overview_view.RequestOrigin = null,
 pieces: reads.Env.Pieces = .{},
 pace: FeedPolicy.Pace = .{},
 answering_read: ?host_link.Ticket = null,
@@ -849,12 +850,17 @@ fn reserveConfigure(self: *Self, intent: []const u8, remember_chat: bool) !overv
     if (remember_chat and self.app_hooks.defaults_revision != null) if (self.line.connectionName()) |connection| {
         reservation.remember = .{ .connection = connection.*, .revision = self.preferencesRevision() };
     };
-    return self.lender.step(self.lender.context, self.shownWork(), .{ .configure = .{ .reserve = reservation } });
+    const result = try self.lender.step(self.lender.context, self.shownWork(), .{ .configure = .{ .reserve = reservation } });
+    if (result != .reserved) return .refused;
+    self.configure_origin = result.reserved;
+    return .admitted;
 }
 
 fn finishConfigure(self: *Self, completion: @import("configure_outcome.zig").Completion) !void {
     if (self.panel.saveEffect() != .configure) return;
-    _ = try self.lender.step(self.lender.context, self.shownWork(), .{ .configure = .{ .completed = completion } });
+    const origin = self.configure_origin orelse return;
+    self.configure_origin = null;
+    _ = try self.lender.step(self.lender.context, self.shownWork(), .{ .configure = .{ .completed = .{ .origin = origin, .completion = completion } } });
     self.toPanel(.{ .save = .{ .edit_done = completion.settled() } });
 }
 
@@ -8018,7 +8024,8 @@ test "permission resolved between the activity scan and Current keeps the fronte
 
 const quiet_overview: Lender = .{ .context = undefined, .step = struct {
     fn step(_: *anyopaque, _: protocol.session_work.Kind, input: overview_view.ConversationInput) !overview_view.IntentAdmission {
-        return if (input == .configure) .admitted else .refused;
+        if (input == .configure and input.configure == .reserve) return .{ .reserved = .{ .serial = 1, .instance = null, .visit = 0 } };
+        return .refused;
     }
 }.step, .service = struct {
     fn service(_: *anyopaque) !bool {
@@ -8711,6 +8718,7 @@ const ArchiveOverview = struct {
     state: overview_view.State,
     storage: *overview_view.Storage = undefined,
     archives: usize = 0,
+    last_origin: overview_view.RequestOrigin = undefined,
     pins: usize = 0,
     pin_requested: ?bool = null,
     stops: usize = 0,
@@ -8739,19 +8747,22 @@ const ArchiveOverview = struct {
         const effects = try overview_view.step(&self.state, .{ .conversed = .{ .reference = "k7m2qx".*, .work = work, .input = input } });
         for (effects.slice()) |effect| switch (effect) {
             .archive => |request| {
+                self.last_origin = request.origin;
                 self.archives += 1;
-                self.archived = request.reference;
-                self.requested = request.archived;
+                self.archived = request.target.reference;
+                self.requested = request.target.archived;
             },
             .pin => |request| {
-                try std.testing.expectEqualStrings("k7m2qx", &request.reference);
+                try std.testing.expectEqualStrings("k7m2qx", &request.target.reference);
+                self.last_origin = request.origin;
                 self.pins += 1;
-                self.pin_requested = request.pinned;
+                self.pin_requested = request.target.pinned;
             },
             .stop => self.stops += 1,
             .stop_action => |request| {
+                self.last_origin = request.origin;
                 self.action_stops += 1;
-                self.stopped_action = request.action;
+                self.stopped_action = request.target.action;
             },
             .cancel_upgrade => self.cancels += 1,
             else => return error.TestUnexpectedEffect,
@@ -8907,7 +8918,7 @@ test "conversation slash archive and restore share one pending or unknown ledger
         try std.testing.expectEqual(!restore, overview.requested);
         try std.testing.expectEqualStrings("k7m2qx", &overview.archived.?);
         try std.testing.expectEqualStrings("", held.self.input.composition().bytes);
-        if (unknown) _ = try overview_view.step(&overview.state, .{ .archive = .{ .request = .{ .reference = "k7m2qx".*, .archived = !restore }, .outcome = .{ .unconfirmed = "saved-archive-handle" } } });
+        if (unknown) _ = try overview_view.step(&overview.state, .{ .mutation = .{ .origin = overview.last_origin, .outcome = .{ .unconfirmed = "saved-archive-handle" } } });
         held.self.line.archive_state = if (restore) .active else .archived;
         try held.keys(if (restore) "/archive\r" else "/unarchive\r");
         try std.testing.expectEqual(@as(usize, 1), overview.archives);
@@ -12988,7 +12999,7 @@ test "chat info Configure and Copy admission either owns work or refuses before 
         const result = if (effect == edits.len) backend.copy_last_answer(backend.context, &ctx) else backend.configure(backend.context, edits[effect]);
         if (hold != .none) {
             try std.testing.expectError(error.Busy, result);
-            try std.testing.expectEqual(overview_view.IntentAdmission.refused, try backend.archive(backend.context));
+            try std.testing.expect((try backend.archive(backend.context)) == .refused);
             try std.testing.expectEqual(before_effect, self.panel.saveEffect());
             try std.testing.expectEqualDeep(before_edit, self.pending.edit());
             try std.testing.expectEqualDeep(before_command, self.pending.command());
@@ -13022,7 +13033,9 @@ test "SUI-136 Current and Configure receipt stay independent across a later edit
     try self.line.model.set("gpt-6.1-terra");
     self.line.effort = .high;
     try held.keys("next draft");
-    self.panel.save = .configure;
+    const backend = self.infoBackend();
+    try backend.configure(backend.context, .{ .effort = .medium });
+    _ = self.pending.takeEdit().?;
     try self.finishConfigure(.{ .outcome = .{ .unconfirmed = .{ .key = key, .store = try .from("/store-a") } } });
     try std.testing.expectEqualStrings("Updating…", self.footerFacts().?.model);
     try std.testing.expect(info_save.awaitingCurrent(self.panel.saveEffect()) and self.panel.status.owed);
@@ -13037,7 +13050,6 @@ test "SUI-136 Current and Configure receipt stay independent across a later edit
     try std.testing.expectEqual(model_capability.ReasoningEffort.medium, self.footerFacts().?.effort.?);
     try std.testing.expectEqual(info_save.Effect.unconfirmed, self.panel.saveEffect());
     try std.testing.expectEqualStrings("next draft", self.input.composition().bytes);
-    const backend = self.infoBackend();
     try backend.configure(backend.context, .{ .effort = .high });
     try std.testing.expectEqual(ChatInfo.Edit{ .effort = .high }, self.pending.edit().?);
     try std.testing.expectEqualStrings("next draft", self.input.composition().bytes);
@@ -13127,9 +13139,10 @@ test "chat info typed configure completion never parses a slash line and retains
         defer held.self.files.inspection.close(std.testing.io);
         held.self.app_hooks.configure = Configure.run;
         held.self.inspection.update(.{ .chose = .command });
-        held.self.panel.save = .configure;
+        const backend = held.self.infoBackend();
+        try backend.configure(backend.context, .{ .permission = .ask });
         Configure.accepted = accepted;
-        const job = held.self.freeze(.{ .inspection = .{ .edit = .of(.{ .permission = .ask }) } });
+        const job = held.self.freeze(.{ .inspection = .{ .edit = .of(held.self.pending.takeEdit().?) } });
         try held.self.launch(job);
         held.self.inspection.update(.launched);
         try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(2)), &held.self, struct {
@@ -14817,7 +14830,7 @@ test "conversation slash pin and unpin share organization admission without mode
         try std.testing.expect(held.self.pending.command() == null);
         try std.testing.expect(held.self.submission.facts().view == null);
         try std.testing.expectEqual(@as(usize, 0), UnusedArchiveCommand.calls);
-        _ = try overview_view.step(&overview.state, .{ .pin = .{ .request = .{ .reference = "k7m2qx".*, .pinned = pinned }, .outcome = .{ .unconfirmed = "saved-pin-handle" } } });
+        _ = try overview_view.step(&overview.state, .{ .mutation = .{ .origin = overview.last_origin, .outcome = .{ .unconfirmed = "saved-pin-handle" } } });
         try held.keys(if (pinned) "/unpin\r" else "/pin\r");
         try std.testing.expectEqual(@as(usize, 1), overview.pins);
         try std.testing.expectEqual(@as(usize, 1), overview.state.request_count);
@@ -15183,6 +15196,7 @@ test "SUI-248 Enter or a click on a row's stop asks the overview once per tool; 
     std.testing.allocator.free(offered);
     try std.testing.expect(std.mem.indexOf(u8, try held.shown(), "stopping") != null);
     var ctx = held.context();
+    const first_stop = overview.last_origin;
     const click = held.self.app_tools.stops[0];
     try held.self.app_tools.widget().handleEvent(&ctx, .{ .mouse = .{ .col = @intCast(click.rect.col), .row = @intCast(click.rect.row), .button = .left, .type = .press, .mods = .{} } });
     try std.testing.expectEqual(@as(usize, 2), overview.action_stops);
@@ -15194,11 +15208,11 @@ test "SUI-248 Enter or a click on a row's stop asks the overview once per tool; 
     std.testing.allocator.free(offered);
     try again.keys("\r");
     try std.testing.expectEqual(@as(usize, 2), overview.action_stops);
-    _ = try overview_view.step(&overview.state, .{ .stop_action = .{ .request = .{ .reference = "k7m2qx".*, .action = 9 }, .outcome = .{ .failed = "action_finished" } } });
+    _ = try overview_view.step(&overview.state, .{ .mutation = .{ .origin = overview.last_origin, .outcome = .{ .failed = "action_finished" } } });
     offered = try Chat.offered(held);
     try std.testing.expectEqualSlices(u64, &.{9}, offered);
     std.testing.allocator.free(offered);
-    _ = try overview_view.step(&overview.state, .{ .stop_action = .{ .request = .{ .reference = "k7m2qx".*, .action = 7 }, .outcome = .{ .unconfirmed = "stop-handle" } } });
+    _ = try overview_view.step(&overview.state, .{ .mutation = .{ .origin = first_stop, .outcome = .{ .unconfirmed = "stop-handle" } } });
     offered = try Chat.offered(held);
     try std.testing.expectEqualSlices(u64, &.{ 7, 9 }, offered);
     std.testing.allocator.free(offered);
