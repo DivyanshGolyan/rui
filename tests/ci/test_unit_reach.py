@@ -281,6 +281,17 @@ class LegEnvironmentTest(unittest.TestCase):
 
 
 class RunRootTest(unittest.TestCase):
+    def test_touched_builds_only_the_roots_it_runs(self):
+        native, store = "a.test.alpha runs", "store.s.test.x"
+        cases = [([], [], []),
+                 ([native], ["test-native"], ["-Dunit-binary=native"]),
+                 ([store], ["test-store"], ["-Dunit-binary=store"]),
+                 ([store, native], ["test-native", "test-store"], [])]
+        for names, targets, options in cases:
+            with self.subTest(names=names):
+                self.assertEqual(unit_reach.roots(names), targets)
+                self.assertEqual(unit_reach.binary_options(names), options)
+
     def test_each_root_leaves_the_deadline_to_store_shards(self):
         for target, (binary, mode) in unit_reach.ROOTS.items():
             with self.subTest(target):

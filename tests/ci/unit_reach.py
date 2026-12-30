@@ -271,6 +271,11 @@ def roots(names):
                                           ("test-store", any(name.startswith("store.") for name in names))) if wanted]
 
 
+def binary_options(names):
+    targets = roots(names)
+    return [f"-Dunit-binary={targets[0].removeprefix('test-')}"] if len(targets) == 1 else []
+
+
 def names_file(names):
     encoded = [name.encode("utf-8", "surrogateescape") for name in names]
     return b"".join(struct.pack("<I", len(name)) + name for name in encoded)
@@ -302,7 +307,7 @@ def touched(base, environ, root=ROOT):
     if not chosen["sqlite"]:
         return 0
     with tempfile.TemporaryDirectory(prefix="rui-unit-binaries-") as prefix:
-        binaries = install(prefix, root)
+        binaries = install(prefix, root, *binary_options(chosen["sqlite"]))
         if status := run_named(binaries, chosen["sqlite"], leg_environment("sqlite", environ), root):
             return status
         if not chosen["mysql"]:

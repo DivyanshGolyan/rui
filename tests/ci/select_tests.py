@@ -320,10 +320,14 @@ def source_strings(source):
 
 
 def fixture_literals_of(graph, read):
-    return {target: {text for script in graph.scripts(scripts)
-                     if Path(script).suffix in {".py", ".sh"} and read(script) is not None
-                     for literal in script_literals(read(script), Path(script).suffix)
-                     if (text := fixture_text(literal))}
+    @cache
+    def script_texts(script):
+        suffix = Path(script).suffix
+        if suffix not in {".py", ".sh"} or (source := read(script)) is None:
+            return set()
+        return {text for literal in script_literals(source, suffix) if (text := fixture_text(literal))}
+
+    return {target: {text for script in graph.scripts(scripts) for text in script_texts(script)}
             for target, (scripts, _, _) in FIXTURES.items()}
 
 
