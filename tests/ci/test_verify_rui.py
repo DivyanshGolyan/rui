@@ -719,20 +719,22 @@ class SubmissionTest(RecordedRun):
                         miss = self.wait(0, "--absent", typed, success=False)
                         self.assertIn("exited before", miss.stderr)
 
-    def test_submission_timeout_identifies_the_missing_message_on_the_last_poll(self):
-        wait = self.module["wait_submission"]
-        before = self.module["SubmissionStart"](frozenset(), 0)
-        for now in (4.75, 5.0):
-            clock = types.SimpleNamespace(monotonic=unittest.mock.Mock(side_effect=[4.5, now]))
-            timeout = subprocess.TimeoutExpired(["rui", "request", "list"], 0.25)
-            with self.subTest(now=now), patch.dict(wait.__globals__, time=clock), \
-                    patch.object(self.run, "rui_cmd", side_effect=timeout) as command:
-                with self.assertRaisesRegex(self.module["FrameFailure"], "timeout.*new Message for a6hzpf"):
-                    wait(self.run, None, "a6hzpf", "hello physical", before, None, 5.0)
-                if now == 5.0:
-                    command.assert_not_called()
-                else:
-                    command.assert_called_once_with("request", "list", timeout=0.25, log=False)
+    def test_submission_timeout_names_the_message_when_request_list_blocks(self):
+        (self.term / "term.json").write_text(json.dumps({"session": "approve"}))
+        self.draw(1, "ready", "hello physical")
+        listing = self.root / "list"
+        listing.unlink()
+        os.mkfifo(listing)
+        miss = self.wait(1, "--submission", "hello physical", '["old"]', "1", "--timeout", "1", success=False)
+        self.assertIn("timeout", miss.stderr)
+        self.assertIn("new Message for a6hzpf", miss.stderr)
+        self.assertIn("request", miss.stderr)
+        self.assertIn("list", miss.stderr)
+
+    def test_evidence_timeout_names_the_wait_when_the_budget_expires_before_launch(self):
+        expired = time.monotonic()
+        with self.assertRaisesRegex(self.module["FrameFailure"], "timeout.*new Message.*deadline expired"):
+            self.module["wait_evidence"](lambda: self.module["remaining"](expired), "new Message", expired + 30)
 
     def test_submission_timeout_reports_newest_complete_screen_and_any_record_error(self):
         (self.term / "term.json").write_text(json.dumps({"session": "approve"}))
