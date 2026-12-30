@@ -4614,8 +4614,8 @@ fn joinAdmission(self: *Self) AdmissionEnd {
 }
 
 fn presentAdmission(self: *Self, end: AdmissionEnd) !void {
+    if (end == .absent) return;
     const result = chat_compose.ended(end, self.upgradePhase());
-    if (result.show == .nothing) return;
     self.failures.release();
     if (result.attach) |created| try self.attachCreated(created);
     if (result.discard) _ = try self.submission.send(.discard);
