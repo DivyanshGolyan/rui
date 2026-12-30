@@ -147,6 +147,17 @@ pub const FeedRole = enum {
     pub const setting: @import("session_settings.zig").SessionField = .provider;
     pub const published_tool: FeedRole = .step;
 
+    pub fn visible(self: FeedRole) bool {
+        return switch (self) {
+            .hidden, .watched => false,
+            .row, .step => true,
+        };
+    }
+
+    pub fn joinsGroup(self: FeedRole) bool {
+        return self == .step;
+    }
+
     pub fn input(source: @import("source_kind.zig").SourceKind, delivered: bool) FeedRole {
         if (!source.personFacing()) return .hidden;
         if (delivered) return if (source == .person) .row else .hidden;
@@ -183,6 +194,15 @@ pub const FeedRole = enum {
         };
     }
 };
+
+pub fn oneStep(key: Cursor, at: u64) StepRange {
+    return .{ .first = key, .last = key, .first_at = at, .last_at = at, .count = 1 };
+}
+
+pub fn extendSteps(current: StepRange, incoming: StepRange, direction: Window.Direction) StepRange {
+    const first, const last = if (direction == .forward) .{ current, incoming } else .{ incoming, current };
+    return .{ .first = first.first, .last = last.last, .first_at = first.first_at, .last_at = last.last_at, .count = first.count + last.count };
+}
 
 pub const Row = union(enum) {
     item: *const activity_facts.Item,
@@ -294,8 +314,7 @@ pub const Projection = struct {
             .count = fact.steps,
         };
         if (self.pending) |*group| {
-            const first, const last = if (self.window.direction == .forward) .{ group.*, range } else .{ range, group.* };
-            group.* = .{ .first = first.first, .first_at = first.first_at, .last = last.last, .last_at = last.last_at, .count = first.count + last.count };
+            group.* = extendSteps(group.*, range, self.window.direction);
         } else self.pending = range;
         return true;
     }

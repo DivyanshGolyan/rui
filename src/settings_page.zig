@@ -1,8 +1,38 @@
 const std = @import("std");
+const providers = @import("provider_selection.zig");
+const Values = @import("preference_document.zig").Values;
+const protocol = @import("protocol.zig");
+const connection = @import("connection.zig");
 
 pub const Reference = enum { keys, connections, mcp };
 
 pub const Row = enum { model, effort, permissions, notifications, version, memory, profiling, keys, connections, mcp };
+
+pub const Selected = @FieldType(providers.Selection, "selected");
+
+pub fn selection(values: *const Values, facts: providers.Facts) ?Selected {
+    const resolved = providers.resolve(.{
+        .facts = facts,
+        .saved = .{
+            .provider = values.provider.slice(),
+            .model = values.model.slice(),
+            .reasoning_effort = values.reasoning_effort,
+        },
+    }) catch return null;
+    return if (resolved == .selected) resolved.selected else null;
+}
+
+pub const Model = union(enum) { open: connection.Name, sign_in_unavailable, models_unavailable };
+
+pub fn openModel(selected: ?Selected, served: ?*const protocol.Connections, has_saved_provider: bool) Model {
+    if (selected) |chosen| return .{ .open = chosen.provider };
+    if (served) |host| if (host.slice().len != 0) return .{ .open = host.slice()[0].name };
+    return if (has_saved_provider) .models_unavailable else .sign_in_unavailable;
+}
+
+pub fn currentModel(selected: ?Selected) []const u8 {
+    return if (selected) |choice| choice.model orelse "" else "";
+}
 
 pub const State = struct {
     open: ?Reference = null,
@@ -98,4 +128,21 @@ test "Tab walks the live buttons in order and back to the list; Shift+Tab walks 
     var state: State = .{ .open = .connections, .button = 2 };
     state.update(.closed);
     try std.testing.expectEqual(@as(?usize, null), state.button);
+}
+
+test "settings resolves saved defaults against current connections and offers a served fallback without carrying the old model" {
+    const host = protocol.connectionsOfRoutes(.{ .codex = .chatgpt_device, .chatgpt = .unserved, .openai = .unserved });
+    const changed = protocol.connectionsOfRoutes(.{ .codex = .unserved, .chatgpt = .unserved, .openai = .endpoint });
+    const empty: protocol.Connections = .{};
+    var values: Values = .{};
+    try values.provider.set("codex");
+    try values.model.set("saved-model");
+    const selected = selection(&values, .init(.{}, &host));
+    try std.testing.expectEqualStrings("codex", openModel(selected, &host, true).open.slice());
+    try std.testing.expectEqualStrings("saved-model", currentModel(selected));
+    const unavailable = selection(&values, .init(.{}, &changed));
+    try std.testing.expectEqualStrings("openai", openModel(unavailable, &changed, true).open.slice());
+    try std.testing.expectEqualStrings("", currentModel(unavailable));
+    try std.testing.expectEqual(.models_unavailable, openModel(null, &empty, true));
+    try std.testing.expectEqual(.sign_in_unavailable, openModel(null, null, false));
 }
