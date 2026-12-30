@@ -2055,7 +2055,7 @@ const FeedActivity = union(enum) {
         return switch (value.*) {
             .tool_result => |*result| .{ .result = result },
             .hosted_call => |*hosted| .{ .hosted = &hosted.presentation },
-            .received => |*received| if (role == .step) .{ .peer = received } else null,
+            .received => |*received| if (role.joinsGroup()) .{ .peer = received } else null,
             else => null,
         };
     }
@@ -2389,7 +2389,7 @@ const Projection = struct {
                     else => false,
                 },
                 .error_copy = error_copy,
-                .joins_group = role == .step,
+                .joins_group = role.joinsGroup(),
             },
         };
     }
@@ -2413,7 +2413,7 @@ pub fn renderWith(reads: client.SessionReads, scratch: std.Io.File, provider: ?@
     const format: Format = .{ .captures = captures, .colour = colour, .home = home, .destination = destination };
     const projection = Projection.from(&item.value, reads.sessionId());
     const row = projection.row;
-    if (projection.role == .hidden or projection.role == .watched) return row;
+    if (!projection.role.visible()) return row;
     if (projection.activity) |activity| {
         try activity.write(reads, scratch, &item, sink, format, fold, tiles, row.error_copy);
         return row;

@@ -90,12 +90,12 @@ pub fn Projection(comptime Cursor: type) type {
                 };
                 const previous = self.failures.observe(item);
                 const role = window.FeedRole.of(&item.value);
-                if (role == .hidden or role == .watched) continue;
+                if (!role.visible()) continue;
                 if (self.only) |only| if (only.order(key) != .eq) continue;
                 return .{ .item = .{
                     .key = address,
                     .index = index,
-                    .step = role == .step,
+                    .step = role.joinsGroup(),
                     .previous_failure = previous,
                     .message_key = switch (item.value) {
                         .admission, .received, .user => |*message| if (message.key.slice().len == 36) message.key.slice()[0..36].* else null,

@@ -2801,6 +2801,36 @@ const TestRowSink = struct {
     pub fn excluding(_: *@This(), _: u64) void {}
 };
 
+test "session_reads terminal and headless readers agree on visibility and grouping for each feed role" {
+    const cases = [_]struct { value: protocol.ActivityItem.Value, visible: bool, grouped: bool }{
+        .{ .value = .{ .instruction = .{ .turn = null, .revision = null, .content = .unavailable } }, .visible = false, .grouped = false },
+        .{ .value = FakeHost.message(2), .visible = false, .grouped = false },
+        .{ .value = .{ .assistant = .{ .content = .unavailable } }, .visible = true, .grouped = false },
+        .{ .value = .{ .tool_result = .{
+            .content = .unavailable,
+            .presentation = .{ .line = try protocol.ToolLine.plain("Read file"), .code = .succeeded, .sign = .finished, .publication_position = 4 },
+            .call = 1,
+            .input = .unavailable,
+        } }, .visible = true, .grouped = true },
+    };
+    const reads = client.SessionReads.selected(.{ .io = std.testing.io }, "/nonexistent-rui-root", "k7m2qx");
+    for (cases, 1..) |case, position| {
+        var facts: activity_facts.Page = .{ .end = position, .count = 1 };
+        facts.items[0] = .{ .position = position, .at = 1, .value = case.value };
+        var scan: Projection = .{ .facts = &facts, .plan = forward_scan };
+        const entry = scan.next();
+        try std.testing.expectEqual(case.visible, entry != null);
+        if (entry) |shown| try std.testing.expectEqual(case.grouped, shown.item.step);
+
+        var buffer: [512]u8 = undefined;
+        var writer = std.Io.Writer.fixed(&buffer);
+        var sink: TestRowSink = .{ .out = &writer };
+        const rendered = try View.renderWith(reads, undefined, null, facts.items[0], false, &sink, false, "", .{ .viewport = .wcwidth }, .closed, false, null);
+        try std.testing.expectEqual(case.visible, writer.buffered().len != 0);
+        try std.testing.expectEqual(case.grouped, rendered.joins_group);
+    }
+}
+
 test "SUI-126 closed tool headings defer missing, truncated and corrupt output until expansion or plain rendering" {
     const Failure = enum { missing, truncated, corrupt };
     const padding: [8192]u8 = @splat('x');
