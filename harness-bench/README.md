@@ -30,7 +30,10 @@ Use a fresh output directory.
     python3 -m bench climb --harness rui --box slurm --out /data/rui-next --previous 100 110
 
 Both counts must be positive, increasing, at most `--max` and within 10% or one agent of each other.
-The short search includes both counts, up to two steps below and four above, spaced about 10% apart.
+The short search starts one step below the old score, then tries the old score and the count that failed.
+If both pass, it tries 50% above the old score and one more step above that.
+A step is about 10% or one agent at small counts. The search stops at the first failure or `--max`.
+For example, `--previous 100 110` plans 91, 100, 110, 150 and 165.
 This can save holds when capacity stays close to the last score.
 If every short level passes or every level fails, holds continue beyond the short search as needed.
 A stale estimate can cost extra holds.

@@ -53,19 +53,20 @@ class ClimbTest(unittest.TestCase):
                 climb.find_levels(start, top)
 
     def test_previous_bounds_one_short_search_even_at_the_edges(self):
-        self.assertEqual(climb.find_levels(previous=(100, 110)), [83, 91, 100, 110, 121, 133, 146, 160])
-        self.assertEqual(climb.find_levels(top=5, previous=(1, 2)), [1, 2, 3, 4, 5])
-        self.assertEqual(climb.find_levels(top=4, previous=(3, 4)), [1, 2, 3, 4])
+        self.assertEqual(climb.find_levels(previous=(100, 110)), [91, 100, 110, 150, 165])
+        self.assertEqual(climb.find_levels(top=5, previous=(1, 2)), [1, 2, 3, 4])
+        self.assertEqual(climb.find_levels(top=4, previous=(3, 4)), [2, 3, 4])
         for pair in ((0, 1), (3, 3), (3, 2), (100, 111), (110, 111), (1,), (1, 2.5)):
             with self.subTest(pair=pair), self.assertRaises(ValueError):
                 climb.find_levels(top=110, previous=pair)
 
     def test_split_holds_resume_from_fresh_levels_in_either_direction(self):
         levels = climb.next_find([], previous=(100, 110))
-        for limit, low, high in ((115, 110, 121), (105, 100, 110)):
-            with self.subTest(limit=limit):
-                done = [played(FIND_SEED, levels, False, 115)]
-                for move in ((A, 110), (A, high if limit >= 110 else low), (B, low), (B, high)):
+        for quick, limit, first, second in ((105, 105, 100, 110), (115, 105, 110, 100), (155, 155, 150, 165)):
+            with self.subTest(quick=quick, limit=limit):
+                done = [played(FIND_SEED, levels, False, quick)]
+                low, high = sorted((first, second))
+                for move in ((A, first), (A, second), (B, low), (B, high)):
                     self.assertIsNone(climb.score(done)['score'])
                     self.assertEqual(climb.next_hold(done[::-1]), move)
                     seed, count = move

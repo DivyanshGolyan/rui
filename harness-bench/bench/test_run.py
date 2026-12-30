@@ -1083,8 +1083,8 @@ class LevelsTest(unittest.TestCase):
                 self.assertEqual(__main__.main([*args, *common]), 0)
             return json.loads((directory / 'score.json').read_text())
 
-        score = run_command(['find', '--previous', '5', '6'], [OK, OK, OK, fail])
-        self.assertEqual(report.results(directory)[0]['levels_planned'], [3, 4, 5, 6, 7])
+        score = run_command(['find', '--previous', '5', '6'], [OK, OK, fail])
+        self.assertEqual(report.results(directory)[0]['levels_planned'], [4, 5, 6, 7])
         for attempt in (OK, fail, OK, fail):
             self.assertIsNone(score['score'])
             score = run_command(['hold'], [attempt])

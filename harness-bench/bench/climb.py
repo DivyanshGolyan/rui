@@ -9,6 +9,10 @@ MAX = 5000
 RETRIES = 3
 
 
+def grow_by_half(count):
+    return (3 * count + 1) // 2
+
+
 def find_levels(start=START, top=MAX, previous=None):
     if previous is not None:
         passed, failed = previous
@@ -16,21 +20,15 @@ def find_levels(start=START, top=MAX, previous=None):
             raise ValueError('--previous needs two integer counts')
         if not 1 <= passed < failed <= top or not close_enough(passed, failed):
             raise ValueError('--previous needs 1 <= PASS < FAIL <= max, within 10% or one agent')
-        levels = [passed, failed]
-        for _ in range(2):
-            if levels[0] == 1:
-                break
-            levels.insert(0, min(levels[0] - 1, -(-levels[0] * 10 // 11)))
-        for _ in range(4):
-            if levels[-1] == top:
-                break
-            levels.append(min(top, max(levels[-1] + 1, levels[-1] * 11 // 10)))
-        return levels
+        below = max(1, min(passed - 1, -(-passed * 10 // 11)))
+        above = min(top, max(failed + 1, grow_by_half(passed)))
+        upper = min(top, max(above + 1, above * 11 // 10))
+        return sorted({below, passed, failed, above, upper})
     if not 1 <= start <= top:
         raise ValueError(f'levels need 1 <= start <= max, not {start} and {top}')
     levels = [start]
     while levels[-1] < top:
-        levels.append(min(top, -(-levels[-1] * 3 // 2)))
+        levels.append(min(top, grow_by_half(levels[-1])))
     return levels
 
 
