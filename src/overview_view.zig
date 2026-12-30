@@ -2870,6 +2870,15 @@ pub const State = struct {
         self.linked(.{ .changed = .list }, effects);
     }
 
+    pub fn admitHostRead(self: *State, asked: ?host_link.Ticket) union(enum) { stale, apply: ?host_link.Ticket } {
+        const ticket = asked orelse return .{ .apply = null };
+        return switch (host_link.takeHostRead(&self.link, ticket)) {
+            .stale => .stale,
+            .refresh => .{ .apply = null },
+            .probe => .{ .apply = ticket },
+        };
+    }
+
     pub fn hostLost(self: *State, effects: *Effects) void {
         self.linked(.lost, effects);
     }
