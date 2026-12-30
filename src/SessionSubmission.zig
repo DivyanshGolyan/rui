@@ -1,4 +1,5 @@
 const std = @import("std");
+const chat_core = @import("chat_core.zig");
 const host_endpoint = @import("host_endpoint.zig");
 const client = @import("client.zig");
 const protocol_reply = @import("protocol_reply.zig");
@@ -101,12 +102,22 @@ fn stepCore(self: *Self, event: Core.Event) !void {
 fn stepped(self: *Self, event: Core.Event) !Core.Effect {
     const effect = try self.core.step(event);
     if (effect.restore) |ticket| self.input.restoreSubmitted(ticket) catch unreachable;
-    if (effect.release) |ticket| self.input.release(ticket) catch unreachable;
+    self.release(effect.release);
     if (effect.retired) {
         self.close();
         self.creation_seal = null;
     }
     return effect;
+}
+
+pub fn receive(self: *Self, chat: *chat_core.State, source: chat_core.Read, delivery: chat_core.Delivery) chat_core.Evidence {
+    const evidence = chat.receive(&self.core, source, delivery);
+    self.release(evidence.release);
+    return evidence;
+}
+
+fn release(self: *Self, loan: ?Input.Ticket) void {
+    if (loan) |ticket| self.input.release(ticket) catch unreachable;
 }
 
 pub fn advance(self: *Self) !End {

@@ -743,10 +743,8 @@ fn selectVisit(self: *Self, ctx: *vxfw.EventContext, effect: view.Opening.Select
 
 fn bindVisit(self: *Self, ctx: *vxfw.EventContext, frontend: *SessionFrontend, placed: view.Opening.Placement) !void {
     if (placed.clear_return) self.follow.return_to = null;
-    frontend.cancelReveal();
+    frontend.bindVisit(placed);
     self.root.visit(.{ .bound = placed.binding });
-    frontend.retryOpening();
-    if (placed.reveal) |activity| frontend.revealActivity(.{ .position = activity.position, .ordinal = activity.ordinal });
     switch (placed.focus orelse return) {
         .chat => {
             try self.root.focusInput(ctx);
@@ -1335,7 +1333,7 @@ fn attachSession(self: *Self, ctx: *vxfw.EventContext, reference: ?view.Referenc
     }
     const files: SessionFrontend.Files = .{ .scratch = opened[0], .action = opened[1], .inspection = opened[2], .details = opened[3], .actions = opened[4..6].*, .parts = opened[6], .pieces = opened[7] };
     const frontend = try self.init.gpa.create(SessionFrontend);
-    const lender: SessionFrontend.Lender = .{ .context = self, .image_directory = self.images.directory(), .image_store = storedImageStore, .step = conversed, .service = service, .line = conversationLine, .observed = observed, .upgrade = upgradeValue, .archive_state = archiveState, .configure_keys = configureKeys, .configure_latest = configureLatest, .models = modelsSnapshot, .ask_models = askModels, .chat_reads = chatReads, .take_chat_read = takeChatRead };
+    const lender: SessionFrontend.Lender = .{ .context = self, .image_directory = self.images.directory(), .image_store = storedImageStore, .step = conversed, .service = service, .line = conversationLine, .observed = observed, .upgrade = upgradeValue, .archive_state = archiveState, .configure_keys = configureKeys, .configure_latest = configureLatest, .models = modelsSnapshot, .ask_models = askModels, .chat_reads = chatReads, .read_instance = readInstance, .take_chat_read = takeChatRead };
     frontend.begin(self.init, self.options.store, if (reference != null) &self.opened else "", self.options.directory, files, self.hooks.command, self.hooks.requests, self.hooks.status, screen, self.interrupted, lender);
     frontend.reader.on_complete = .{ .context = &self.reader_wake, .notify = notifyReader };
     if (creation) |draft| {
@@ -2686,6 +2684,11 @@ fn modelTarget(self: *const Self) ?model_picker.Target {
 fn modelsSnapshot(raw: *anyopaque) @import("model_choice.zig").Snapshot {
     const self: *Self = @ptrCast(@alignCast(raw));
     return view.models(&self.state, &self.models_menu);
+}
+
+fn readInstance(raw: *anyopaque) ?[16]u8 {
+    const self: *Self = @ptrCast(@alignCast(raw));
+    return self.state.chatConnection(self.opened).instance;
 }
 
 fn chatReads(raw: *anyopaque) view.ChatReads {
@@ -5039,10 +5042,10 @@ test "Host recovery availability is independent of admission pause for the whole
             overview.disposeSession(overview.app_session.?);
             overview.app_session = null;
         }
-        frontend.reading.opening.on(.{ .landed = .opening });
-        frontend.pace.update(.hold);
-        frontend.live.work = .{ .state = .{ .bash = .{ .since = 1, .call = 0, .description = null, .running = 1, .approvals = 1 } }, .turn = 1, .operation = 2, .first_action = 0xa };
-        frontend.queue.queued = .{ .count = 1, .oldest_position = 30, .newest_admission = 9, .newest_position = 30 };
+        frontend.chat.opening.on(.{ .landed = .opening });
+        frontend.chat.pace.update(.hold);
+        frontend.chat.live.work = .{ .state = .{ .bash = .{ .since = 1, .call = 0, .description = null, .running = 1, .approvals = 1 } }, .turn = 1, .operation = 2, .first_action = 0xa };
+        frontend.chat.queue.queued = .{ .count = 1, .oldest_position = 30, .newest_admission = 9, .newest_position = 30 };
         try frontend.files.action.writePositionalAll(std.testing.io, "pending permission\n", 0);
         frontend.app_consent.apply(.{ .prepared = 0xa });
         overview.queue(.{ .host = null });
@@ -5059,28 +5062,28 @@ test "Host recovery availability is independent of admission pause for the whole
         try std.testing.expectEqual(!reachable, hostHeld(overview));
         try child.handleEvent(&ctx, .tick);
         try std.testing.expectEqual(if (reachable) @as(?u64, 0xa) else null, frontend.app_consent.actionId());
-        try std.testing.expectEqual(@as(u64, 1), frontend.queue.queued.count);
-        try std.testing.expectEqual(@as(u64, 1), frontend.live.work.state.bash.running);
+        try std.testing.expectEqual(@as(u64, 1), frontend.chat.queue.queued.count);
+        try std.testing.expectEqual(@as(u64, 1), frontend.chat.live.work.state.bash.running);
         try std.testing.expectEqual(reachable, frontend.reader.thread != null);
         frontend.reader.cancel();
         frontend.reader.join() catch {};
-        frontend.pace.update(.poll_now);
+        frontend.chat.pace.update(.poll_now);
         try child.handleEvent(&ctx, .tick);
         try std.testing.expectEqual(reachable, frontend.reader.thread != null);
         frontend.reader.cancel();
         frontend.reader.join() catch {};
         frontend.pending.queueCommand("/requests");
-        frontend.pace.update(.hold);
+        frontend.chat.pace.update(.hold);
         try child.handleEvent(&ctx, .tick);
-        try std.testing.expectEqual(reachable, frontend.inspection.running());
+        try std.testing.expectEqual(reachable, frontend.chat.inspection.running());
         try std.testing.expectEqual(!reachable, frontend.pending.command() != null);
         frontend.reader.cancel();
         frontend.reader.join() catch {};
-        frontend.inspection.busy = false;
+        frontend.chat.inspection.busy = false;
         _ = frontend.pending.takeCommand();
         frontend.app_consent.apply(.withdraw);
         _ = try rig.screen.show(.withdraw_action);
-        frontend.live.work.first_action = null;
+        frontend.chat.live.work.first_action = null;
         try app_events.send(&ctx, "another Message\r", overview.root.widget(), child);
         try std.testing.expectEqual(reachable, frontend.submission.core.intent != null);
         try std.testing.expectEqualStrings(if (reachable) "" else "another Message", frontend.input.composition().bytes);
@@ -6586,13 +6589,13 @@ test "a conversation's Upgrade waits for the conversation's running read, though
         if (!typed and !queued and !running) continue;
         if (typed) try frontend.pending.queueEdit(.{ .permission = .ask });
         if (queued) frontend.pending.queueCommand("/requests");
-        frontend.inspection.busy = running;
+        frontend.chat.inspection.busy = running;
         try std.testing.expectError(error.UpgradeUnavailable, backend.upgrade(backend.context));
         try std.testing.expect(!overview.state.upgrading());
         if (typed) try std.testing.expectEqual(@as(@FieldType(@import("status_page.zig").Session, "permission"), .ask), frontend.pending.edit().?.permission);
         if (queued) try std.testing.expectEqualStrings("/requests", frontend.pending.takeCommand().?);
         _ = frontend.pending.takeEdit();
-        frontend.inspection.busy = false;
+        frontend.chat.inspection.busy = false;
     };
     try frontend.reader.start(std.testing.io, frontend, Worker.read);
     try overview.startUpgrade();
@@ -7164,7 +7167,7 @@ test "Session confirmation lands the latest search match when it replaces a pend
     try std.testing.expectEqualSlices(view.Reference, &.{ "b4n8wd".*, target.session }, Gate.calls[0..Gate.count]);
     const frontend = overview.app_session.?.frontend.?;
     try std.testing.expectEqualStrings(&target.session, frontend.session);
-    try std.testing.expectEqualDeep(@as(?feed_window.Key, .{ .position = target.position, .ordinal = target.ordinal }), frontend.asks.reveal.queued);
+    try std.testing.expectEqualDeep(@as(?feed_window.Key, .{ .position = target.position, .ordinal = target.ordinal }), frontend.chat.asks.reveal.queued);
     try std.testing.expect(overview.follow.return_to == null);
 }
 
@@ -7942,7 +7945,7 @@ test "App root navigation shows and focuses the main pane before every Session s
                         const frontend = if (overview.app_session) |left| left.frontend else null;
                         const same = retained and std.mem.eql(u8, &target, "k7m2qx");
                         if (frontend) |held| {
-                            held.reading.opening.on(.{ .landed = .opening });
+                            held.chat.opening.on(.{ .landed = .opening });
                             switch (guard) {
                                 .allowed => {},
                                 .pending => {
@@ -7950,7 +7953,7 @@ test "App root navigation shows and focuses the main pane before every Session s
                                     held.submission.core.progress.state = .submitting;
                                 },
                                 .action => held.app_consent.apply(.{ .prepared = 42 }),
-                                .command => held.inspection.busy = true,
+                                .command => held.chat.inspection.busy = true,
                             }
                         }
                         var ctx = rig.context();
@@ -8012,7 +8015,7 @@ test "App root navigation shows and focuses the main pane before every Session s
                                     try std.testing.expectEqualStrings("pending message", try held.input.message(held.submission.core.intent.?.message));
                                 },
                                 .action => try std.testing.expectEqual(@as(?u64, 42), held.app_consent.ready()),
-                                .command => try std.testing.expect(held.inspection.running()),
+                                .command => try std.testing.expect(held.chat.inspection.running()),
                             }
                             if (notice) |reason| {
                                 var shown = try rig.shown(width, 24);
@@ -8963,7 +8966,7 @@ fn sidebarLateListing() !void {
         overview.retired.deinit(std.testing.allocator);
         overview.retired = .empty;
     }
-    overview.app_session.?.frontend.?.reading.opening.on(.{ .landed = .opening });
+    overview.app_session.?.frontend.?.chat.opening.on(.{ .landed = .opening });
     for ([_]bool{ false, true }) |listed| {
         if (listed) {
             Seen.now.listed = listed_references.len;
@@ -9646,7 +9649,7 @@ test "chat info Archive receives its worker answer after the ordinary ledger ent
         }
         try std.testing.expect(try rig.settle() == null);
         const frontend = overview.app_session.?.frontend.?;
-        frontend.reading.opening.on(.{ .landed = .opening });
+        frontend.chat.opening.on(.{ .landed = .opening });
         const backend = frontend.app_info.backend;
         _ = try backend.archive(backend.context);
         try std.testing.expectEqual(@import("chat_info.zig").SaveState.pending, frontend.infoProps(0).save);
@@ -9690,7 +9693,7 @@ test "chat info Archive runs the archive through the real Overview lender and re
         }
         try std.testing.expect(try rig.settle() == null);
         const frontend = overview.app_session.?.frontend.?;
-        frontend.reading.opening.on(.{ .landed = .opening });
+        frontend.chat.opening.on(.{ .landed = .opening });
         frontend.line.archive_state = .active;
         const backend = frontend.app_info.backend;
         try std.testing.expect((try backend.archive(backend.context)) == .admitted);
@@ -10058,7 +10061,7 @@ test "Sign-in Esc at the choice leaves unless the first-run screen has no defaul
             overview.hooks.scratch = Nav.scratch;
             overview.ops.open = openSession;
             try std.testing.expect(try rig.next(.{ .open = .{ .reference = "k7m2qx".* } }) == null);
-            overview.app_session.?.frontend.?.reading.opening.on(.{ .landed = .opening });
+            overview.app_session.?.frontend.?.chat.opening.on(.{ .landed = .opening });
         }
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
@@ -10288,8 +10291,8 @@ test "new and clear retire the old chat through the lender and open a prospectiv
         }
         try std.testing.expect(try rig.settle() == null);
         const frontend = overview.app_session.?.frontend.?;
-        frontend.reading.opening.on(.{ .landed = .opening });
-        frontend.pace.update(.hold);
+        frontend.chat.opening.on(.{ .landed = .opening });
+        frontend.chat.pace.update(.hold);
         var ctx = rig.context();
         defer ctx.cmds.deinit(std.testing.allocator);
         try app_events.send(&ctx, keys, overview.root.widget(), frontend.widget());
@@ -10462,7 +10465,7 @@ const EmptySessionOwner = struct {
         defer overview.host.observation = observation;
         try self.tick();
         try std.testing.expect(self.frontend().reader.thread == null);
-        self.frontend().pace.update(.hold);
+        self.frontend().chat.pace.update(.hold);
     }
 
     fn readCurrent(self: *EmptySessionOwner) !void {
@@ -10501,10 +10504,10 @@ const EmptySessionOwner = struct {
                 .at_end = true,
             },
         };
-        chat.reading.opening.on(.{ .landed = .opening });
+        chat.chat.opening.on(.{ .landed = .opening });
         chat.screen.feed.at_start = true;
         chat.screen.feed.at_end = true;
-        try chat.reader.start(std.testing.io, &chat.job, answer);
+        try chat.launchWith(&chat.job, answer);
         try self.joinRead();
         chat.app_info.refresh();
     }
@@ -10547,7 +10550,7 @@ const EmptySessionOwner = struct {
         try std.testing.expect(try self.rig.press("\r") == null);
         try std.testing.expect(self.frontend().pending.edit() != null);
         try std.testing.expectEqualStrings("gpt-5.5", self.frontend().pending.edit().?.model);
-        self.frontend().pace.update(.hold);
+        self.frontend().chat.pace.update(.hold);
         try self.tick();
         try self.joinRead();
         try std.testing.expectEqualStrings("gpt-5.5", canonical(self.frontend().session).model.slice());
@@ -10685,7 +10688,7 @@ test "accepted chat preference failures reach the terminal on completion and dep
                 },
                 .configure => {
                     try std.testing.expect(try rig.press("\r") == null);
-                    frontend.pace.update(.hold);
+                    frontend.chat.pace.update(.hold);
                     try fixture.tick();
                     try EmptySessionOwner.wait(&frontend.reader);
                 },
@@ -10731,7 +10734,7 @@ test "Overview reader wake settles only the open Session and preserves sidebar f
     _ = try fixture.resumeHistoricalEmpty();
     const overview = fixture.rig.overview;
     const old = fixture.frontend();
-    try old.reader.start(std.testing.io, &old.job, EmptySessionOwner.answer);
+    try old.launchWith(&old.job, EmptySessionOwner.answer);
     try EmptySessionOwner.wait(&old.reader);
     try fixture.leave();
     _ = try fixture.resumeHistoricalEmpty();
@@ -10739,7 +10742,7 @@ test "Overview reader wake settles only the open Session and preserves sidebar f
     const current = fixture.frontend();
     var ctx = fixture.rig.context();
     defer ctx.cmds.deinit(std.testing.allocator);
-    current.pace.update(.poll_now);
+    current.chat.pace.update(.poll_now);
     ctx.redraw = false;
     try appReaderWake(overview, &ctx);
     try std.testing.expect(current.reader.thread == null);
@@ -10751,12 +10754,12 @@ test "Overview reader wake settles only the open Session and preserves sidebar f
     ctx.redraw = false;
     _ = current.input.append("Retained draft");
     current.input.editor().setCursor(4);
-    current.pace.update(.hold);
+    current.chat.pace.update(.hold);
     current.job.request.read = .{ .permission = .{ .scan = .{ .page = (@import("feed_reads.zig").Policy(@import("feed_window.zig").Key).Cycle{}).page() } } };
     current.job.result.work.work.first_action = 17;
     current.job.result.action = 17;
     try current.files.action.writePositionalAll(std.testing.io, "$ echo safe\n", 0);
-    try current.reader.start(std.testing.io, &current.job, EmptySessionOwner.answer);
+    try current.launchWith(&current.job, EmptySessionOwner.answer);
     try EmptySessionOwner.wait(&current.reader);
     try appReaderWake(overview, &ctx);
     try std.testing.expectEqual(@as(?u64, 17), current.app_consent.actionId());
@@ -11291,8 +11294,8 @@ test "list switch keeps the range and cursor until a chat is published" {
         const last = shownRow(rig, 2);
         try std.testing.expect(try rig.next(.{ .open = .{ .reference = source } }) == null);
         const chat = overview.app_session.?.frontend.?;
-        chat.reading.opening.on(.{ .landed = .opening });
-        chat.pace.update(.hold);
+        chat.chat.opening.on(.{ .landed = .opening });
+        chat.chat.pace.update(.hold);
         var shown = try rig.shown(width, 30);
         defer shown.deinit();
         var ctx = rig.context();
@@ -11330,7 +11333,7 @@ test "list switch keeps the range and cursor until a chat is published" {
         }
         if (outcome == .replace) try overview.appNext(&ctx, .{ .open = .{ .reference = last } });
         try rig.finishOpen(&ctx);
-        if (outcome == .unavailable) overview.app_session.?.frontend.?.reading.opening.on(.failed);
+        if (outcome == .unavailable) overview.app_session.?.frontend.?.chat.opening.on(.failed);
         var pending = try rig.shown(width, 30);
         defer pending.deinit();
         const state = &overview.state;
@@ -11353,8 +11356,8 @@ test "list switch keeps the range and cursor until a chat is published" {
         }
         const opened = overview.app_session.?.frontend.?;
         try std.testing.expectEqualStrings(if (cancel) &source else &target, opened.session);
-        opened.reading.opening.on(.{ .landed = .opening });
-        opened.pace.update(.hold);
+        opened.chat.opening.on(.{ .landed = .opening });
+        opened.chat.pace.update(.hold);
         if (outcome == .redrawn) {
             var first = try rig.shown(width, 30);
             first.deinit();
@@ -11391,8 +11394,8 @@ test "keyboard pane cancellation keeps the compact overview over the original dr
     const target = shownRow(rig, 1);
     try std.testing.expect(try rig.next(.{ .open = .{ .reference = source } }) == null);
     const chat = overview.app_session.?.frontend.?;
-    chat.reading.opening.on(.{ .landed = .opening });
-    chat.pace.update(.hold);
+    chat.chat.opening.on(.{ .landed = .opening });
+    chat.chat.pace.update(.hold);
     var shown = try rig.shown(80, 30);
     defer shown.deinit();
     var ctx = rig.context();
@@ -11411,8 +11414,8 @@ test "keyboard pane cancellation keeps the compact overview over the original dr
     try rig.finishOpen(&ctx);
     const restored = overview.app_session.?.frontend.?;
     try std.testing.expectEqualStrings(&source, restored.session);
-    restored.reading.opening.on(.{ .landed = .opening });
-    restored.pace.update(.hold);
+    restored.chat.opening.on(.{ .landed = .opening });
+    restored.chat.pace.update(.hold);
     var ready = try rig.shown(80, 30);
     defer ready.deinit();
     try std.testing.expect(overview.root.switching == null and overview.root.input.listFocused());
@@ -11440,8 +11443,8 @@ test "keyboard pane travel selects the resident chat, opens the highlighted neig
             .{ .text = "", .enter = "\x1b[17~", .move = "\x1b[B", .from = first, .to = second, .saved = "xyz", .cursor = 0 },
         }) |case| {
             const chat = overview.app_session.?.frontend.?;
-            chat.reading.opening.on(.{ .landed = .opening });
-            chat.pace.update(.hold);
+            chat.chat.opening.on(.{ .landed = .opening });
+            chat.chat.pace.update(.hold);
             var shown = try rig.shown(width, 30);
             defer shown.deinit();
             try app_events.send(&ctx, case.text, overview.root.widget(), chat.widget());
@@ -11482,8 +11485,8 @@ test "narrow Option switch then Left opens the list at the start of an empty or 
         defer ctx.cmds.deinit(std.testing.allocator);
         for ([_]view.Reference{ source, target }, 0..) |reference, step| {
             const chat = overview.app_session.?.frontend.?;
-            chat.reading.opening.on(.{ .landed = .opening });
-            chat.pace.update(.hold);
+            chat.chat.opening.on(.{ .landed = .opening });
+            chat.chat.pace.update(.hold);
             var shown = try rig.shown(46, 30);
             defer shown.deinit();
             try std.testing.expect(overview.root.switching == null);
@@ -11562,8 +11565,8 @@ test "Option session navigation switches immediately and restores each sessions 
             .{ .text = "", .chord = "\x1b[1;3B", .destination = second, .restored = "second", .cursor = 5 },
         }) |case| {
             const frontend = overview.app_session.?.frontend.?;
-            frontend.reading.opening.on(.{ .landed = .opening });
-            frontend.pace.update(.hold);
+            frontend.chat.opening.on(.{ .landed = .opening });
+            frontend.chat.pace.update(.hold);
             try app_events.send(&ctx, case.text, overview.root.widget(), frontend.widget());
             ctx.cmds.clearRetainingCapacity();
             try app_events.send(&ctx, case.chord, overview.root.widget(), frontend.widget());
@@ -11919,8 +11922,8 @@ test "SUI-43 overview rows survive chat exit animation and resize" {
     try std.testing.expect(try rig.press("\x1b[H\r") == null);
     try std.testing.expect(try rig.settle() == null);
     const frontend = overview.app_session.?.frontend.?;
-    frontend.reading.opening.on(.{ .landed = .opening });
-    frontend.pace.update(.hold);
+    frontend.chat.opening.on(.{ .landed = .opening });
+    frontend.chat.pace.update(.hold);
     frontend.line.read = .{ .revision = 1, .end = 0 };
     frontend.line.folder = .{};
     try frontend.line.folder.?.set("/work");
@@ -12474,17 +12477,17 @@ test "search opens a chat name or exact Activity and preserves a prospective com
         try std.testing.expect(!opened.isDraft());
         try std.testing.expectEqualStrings(&reference, opened.session);
         if (name) {
-            try std.testing.expect(opened.asks.reveal == .none);
+            try std.testing.expect(opened.chat.asks.reveal == .none);
         } else {
-            try std.testing.expectEqualDeep(@as(?@import("feed_window.zig").Key, .{ .position = target.position, .ordinal = target.ordinal }), opened.asks.reveal.queued);
+            try std.testing.expectEqualDeep(@as(?@import("feed_window.zig").Key, .{ .position = target.position, .ordinal = target.ordinal }), opened.chat.asks.reveal.queued);
         }
         try std.testing.expect(try rig.press("blocked") == null);
         try std.testing.expectEqualStrings("", opened.input.composition().bytes);
-        opened.reading.opening.on(.{ .landed = .opening });
+        opened.chat.opening.on(.{ .landed = .opening });
         if (!name) {
-            try std.testing.expect(opened.asks.update(.{ .reader_idle = .{ .covered = false } }) == .reveal);
-            const accepted = opened.asks.update(.{ .reveal_settled = .{ .read = opened.asks.reveal.reading, .completed = opened.asks.asked(.feed) } }).show_reveal;
-            _ = opened.asks.update(.{ .installed = accepted });
+            try std.testing.expect(opened.chat.asks.update(.{ .reader_idle = .{ .covered = false } }) == .reveal);
+            const accepted = opened.chat.asks.update(.{ .reveal_settled = .{ .read = opened.chat.asks.reveal.reading, .completed = opened.chat.asks.asked(.feed) } }).show_reveal;
+            _ = opened.chat.asks.update(.{ .installed = accepted });
         }
         var ready = try rig.shown(width, 30);
         defer ready.deinit();
@@ -12526,7 +12529,7 @@ test "searching for the current chat by name returns to its input without a reve
     var ctx = rig.context();
     defer ctx.cmds.deinit(std.testing.allocator);
     try overview.pumpSearch(&ctx);
-    try std.testing.expect(fixture.frontend().asks.reveal == .none);
+    try std.testing.expect(fixture.frontend().chat.asks.reveal == .none);
     try std.testing.expect(try rig.press("reply") == null);
     try std.testing.expectEqualStrings("reply", fixture.frontend().input.composition().bytes);
     try std.testing.expectEqualStrings("needle", overview.search.presentation().?.query);
@@ -12590,7 +12593,7 @@ test "navigation protects the pending origin behind Settings and during brackete
         if (phase != .confirm) try rig.finishOpen(&ctx);
         if (phase == .reveal) {
             const chat = fixture.frontend();
-            chat.reading.opening.on(.{ .landed = .opening });
+            chat.chat.opening.on(.{ .landed = .opening });
             chat.revealActivity(.{ .position = 17, .ordinal = 2 });
         }
         try std.testing.expect(root.switching != null);
@@ -12628,11 +12631,11 @@ test "navigation protects the pending origin behind Settings and during brackete
             try std.testing.expect(ctx.consume_event);
         }
         const chat = fixture.frontend();
-        chat.reading.opening.on(.{ .landed = .opening });
+        chat.chat.opening.on(.{ .landed = .opening });
         if (phase == .reveal) {
-            try std.testing.expect(chat.asks.update(.{ .reader_idle = .{ .covered = false } }) == .reveal);
-            const accepted = chat.asks.update(.{ .reveal_settled = .{ .read = chat.asks.reveal.reading, .completed = chat.asks.asked(.feed) } }).show_reveal;
-            _ = chat.asks.update(.{ .installed = accepted });
+            try std.testing.expect(chat.chat.asks.update(.{ .reader_idle = .{ .covered = false } }) == .reveal);
+            const accepted = chat.chat.asks.update(.{ .reveal_settled = .{ .read = chat.chat.asks.reveal.reading, .completed = chat.chat.asks.asked(.feed) } }).show_reveal;
+            _ = chat.chat.asks.update(.{ .installed = accepted });
         }
         var held = try rig.shown(140, 30);
         defer held.deinit();
@@ -12667,21 +12670,21 @@ test "navigation protects a draft while a historical hit in the same chat is pen
         var ctx = rig.context();
         defer ctx.cmds.deinit(std.testing.allocator);
         try overview.pumpSearch(&ctx);
-        try std.testing.expect(chat.asks.reveal == .queued);
+        try std.testing.expect(chat.chat.asks.reveal == .queued);
         var held = try rig.shown(width, 28);
         defer held.deinit();
         const retained = std.mem.indexOf(u8, try held.text(), "historicalneedle") != null;
         try std.testing.expect(try rig.press("IGNORED") == null);
         try std.testing.expect(retained);
         try std.testing.expectEqualStrings("LEFT", chat.input.composition().bytes);
-        try std.testing.expect(chat.asks.update(.{ .reader_idle = .{ .covered = false } }) == .reveal);
-        const before_escape = chat.asks.reveal.reading;
+        try std.testing.expect(chat.chat.asks.update(.{ .reader_idle = .{ .covered = false } }) == .reveal);
+        const before_escape = chat.chat.asks.reveal.reading;
         try std.testing.expect(try rig.press("\x1b") == null);
-        try std.testing.expect(chat.asks.update(.{ .reveal_settled = .{ .read = before_escape, .completed = before_escape.request } }) == .none);
+        try std.testing.expect(chat.chat.asks.update(.{ .reveal_settled = .{ .read = before_escape, .completed = before_escape.request } }) == .none);
         var cancelled = try rig.shown(width, 28);
         defer cancelled.deinit();
         try std.testing.expect(overview.root.switching == null);
-        try std.testing.expect(chat.asks.reveal == .none);
+        try std.testing.expect(chat.chat.asks.reveal == .none);
         try std.testing.expect(try rig.press("EDIT") == null);
         try std.testing.expectEqualStrings("needleEDIT", overview.search.presentation().?.query);
         try std.testing.expectEqualStrings("LEFT", chat.input.composition().bytes);
@@ -12718,7 +12721,7 @@ test "navigation restores Search after a cold reattachment and keeps typing away
         defer pending.deinit();
         try std.testing.expect(overview.root.listVisible());
         try std.testing.expect(try rig.press("Q") == null);
-        restored.reading.opening.on(.{ .landed = .opening });
+        restored.chat.opening.on(.{ .landed = .opening });
         var landed = try rig.shown(width, 28);
         defer landed.deinit();
         try std.testing.expect(overview.root.switching == null);
@@ -12745,7 +12748,7 @@ test "navigation upgrade entry cannot expose a pending destination" {
         try rig.finishOpen(&ctx);
         const chat = fixture.frontend();
         if (reveal) {
-            chat.reading.opening.on(.{ .landed = .opening });
+            chat.chat.opening.on(.{ .landed = .opening });
             chat.revealActivity(.{ .position = 17, .ordinal = 0 });
         }
         try std.testing.expect(overview.root.switching != null);

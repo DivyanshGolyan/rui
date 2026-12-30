@@ -449,6 +449,7 @@ fn scanAt(job: Work, task: *Task, reads: client.SessionReads, plan: FeedPolicy.P
         .page => |page| page,
         .failure => |failure| return reads.failRead(failure),
     };
+    job.result.instance = page.facts.work.read_version.instance;
     if (plan.kinds == .all) {
         if (activity) |asked| try readPageFacts(job, task, reads, &page.facts, asked);
         job.result.watched_admission = feed_scan.watchedAdmission(&page.facts, job.request.local_message_key);

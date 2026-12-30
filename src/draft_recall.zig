@@ -5,6 +5,8 @@ const capacity = @import("pending_command.zig").command_capacity;
 
 pub const Recalled = struct { position: u64, end: u64 };
 
+pub const Step = struct { from: ?Recalled, older: bool, revision: u64 };
+
 pub const Found = struct { at: Recalled, length: usize };
 
 pub const Page = struct { end: ?u64, position: u64, direction: @FieldType(protocol.ActivityPage, "direction") };
@@ -54,6 +56,14 @@ pub const Recall = struct {
         oldest,
         emptied,
     };
+
+    pub fn next(self: *Recall, revision: u64) ?Step {
+        return switch (self.update(.poll)) {
+            .read => |read| .{ .from = read.from, .older = read.older, .revision = revision },
+            .none => null,
+            else => unreachable,
+        };
+    }
 
     pub fn browsing(self: *const Recall) bool {
         return self.shown != null or self.pending != 0 or self.reader == .current;
