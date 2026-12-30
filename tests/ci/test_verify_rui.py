@@ -719,6 +719,24 @@ class SubmissionTest(RecordedRun):
                         miss = self.wait(0, "--absent", typed, success=False)
                         self.assertIn("exited before", miss.stderr)
 
+    def test_submission_timeout_names_the_message_and_the_expired_command(self):
+        def expired_command(*args, timeout, log):
+            raise subprocess.TimeoutExpired(["rui", *args], timeout)
+
+        run = types.SimpleNamespace(rui_cmd=expired_command)
+        before = self.module["SubmissionStart"](frozenset(), 0)
+        with self.assertRaises(self.module["FrameFailure"]) as failure:
+            self.module["wait_submission"](run, None, "a6hzpf", "hello physical", before, None, time.monotonic() + 30)
+        self.assertIn("timeout", str(failure.exception))
+        self.assertIn("new Message for a6hzpf", str(failure.exception))
+        self.assertIn("request", str(failure.exception))
+        self.assertIn("list", str(failure.exception))
+
+    def test_evidence_timeout_names_the_wait_when_the_budget_expires_before_launch(self):
+        expired = time.monotonic()
+        with self.assertRaisesRegex(self.module["FrameFailure"], "timeout.*new Message.*deadline expired"):
+            self.module["wait_evidence"](lambda: self.module["remaining"](expired), "new Message", expired + 30)
+
     def test_submission_timeout_reports_newest_complete_screen_and_any_record_error(self):
         (self.term / "term.json").write_text(json.dumps({"session": "approve"}))
         self.draw(1, "ready", "hello physical")
