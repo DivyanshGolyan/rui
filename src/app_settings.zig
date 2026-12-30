@@ -138,6 +138,7 @@ connection_requests: struct {
     detail: ?u64 = null,
     close_editor: bool = false,
 } = .{},
+save_target: picker.Target = undefined,
 choice_revision: u64 = 0,
 drawn_revision: u64 = 0,
 refresh_state: connections_refresh.State = .{},
@@ -616,9 +617,12 @@ fn pickModel(raw: *anyopaque, ctx: *vxfw.EventContext, id: []const u8) !void {
     try self.applyDefaults(ctx, .modelPicked(target, self.model_choice.pickedForStartup(), self.choice_revision));
 }
 
-fn preferenceEdit(edit: *const settings_requests.Edit) preferences.Edit {
-    return switch (edit.*) {
-        .model => |*target| .{ .provider = .{ .set = target.provider.slice() }, .model = .{ .set = target.model.slice() } },
+fn preferenceEdit(self: *Self, edit: settings_requests.Edit) preferences.Edit {
+    return switch (edit) {
+        .model => |target| blk: {
+            self.save_target = target;
+            break :blk .{ .provider = .{ .set = self.save_target.provider.slice() }, .model = .{ .set = self.save_target.model.slice() } };
+        },
         .effort => |level| .{ .reasoning_effort = if (level) |effort| .{ .set = effort } else .clear },
         .permissions => |mode| .{ .permission_mode = .{ .set = mode } },
         .notifications => |enabled| .{ .notifications = enabled },
@@ -656,7 +660,7 @@ fn applyDefaults(self: *Self, ctx: *vxfw.EventContext, input: settings_requests.
             .write => |*write| {
                 const backend = self.backend.?;
                 ctx.redraw = true;
-                backend.save(backend.context, preferenceEdit(&write.edit)) catch {
+                backend.save(backend.context, self.preferenceEdit(write.edit)) catch {
                     next = .{ .rejected = write.origin.ticket };
                     continue;
                 };
@@ -1474,7 +1478,6 @@ const Fixture = struct {
     removed: ?struct { name: connection.Name, revision: host_settings.SavedRevision } = null,
     clock: u64 = 0,
     last_edit: ?preferences.Edit = null,
-    last_target: ?picker.Target = null,
     model_menu: ?*const picker.Menu = null,
     startup_provider: ?connection.Name = null,
     startup_model: protocol.Bounded(capability.max_model_bytes) = .{},
@@ -1553,11 +1556,6 @@ const Fixture = struct {
         self.save_calls += 1;
         if (self.fail_save) return error.AccessDenied;
         self.last_edit = edit;
-        if (edit.model == .set) {
-            self.last_target = picker.Target.init(connection.Name.parse(edit.provider.set), edit.model.set).?;
-            self.last_edit.?.provider.set = self.last_target.?.provider.slice();
-            self.last_edit.?.model.set = self.last_target.?.model.slice();
-        }
         if (self.home) |home| {
             self.values = try preferences.update(home, edit, &.initFill(.configured));
             self.save_status = .saved;
@@ -1658,6 +1656,8 @@ test "App settings choices submit typed edits and show saved values after the ba
     try page.widget().handleEvent(&ctx, .tick);
     try std.testing.expectEqual(@as(?Row, .model), page.requests.saving);
     try std.testing.expectEqualStrings(defaults.recommended_model, page.selection().?.model.?);
+    try std.testing.expectEqualStrings("codex", fixture.last_edit.?.provider.set);
+    try std.testing.expectEqualStrings(chosen_model, fixture.last_edit.?.model.set);
     fixture.save_status = .saved;
     try page.widget().handleEvent(&ctx, .tick);
     try std.testing.expectEqualStrings(chosen_model, page.selection().?.model.?);
