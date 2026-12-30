@@ -272,8 +272,8 @@ pub const Read = struct {
         return .current;
     }
 
-    pub fn finish(read: Read, self: *State, report: Report, instance: ?[16]u8) departure.ReadEnd {
-        return switch (read.consume(self, report, .{ .instance = instance }) orelse return .absent) {
+    pub fn finish(read: Read, self: *State, report: Report, watch: Watch) departure.ReadEnd {
+        return switch (read.consume(self, report, watch) orelse return .absent) {
             .retired => .absent,
             .current => report.end,
         };
@@ -1021,17 +1021,19 @@ test "chat_core only a current read can offer adoption, and answers each Host ti
         try std.testing.expect(read.complete(&state, reply) == null);
         const next = Read.start(&state, .{ .feed = .scan }, instance, null);
         try std.testing.expect(read.complete(&state, reply) == null);
-        try std.testing.expect(next.finish(&state, reply.report, instance) == .complete);
+        try std.testing.expect(next.finish(&state, reply.report, reply.watch) == .complete);
         try std.testing.expect(next.complete(&state, reply) == null);
     }
 }
 
 test "chat_core a retired Host cannot disconnect its replacement or hide a canonical failure" {
     const instance: [16]u8 = @splat(1);
-    for ([_]bool{ false, true }) |new_visit| for ([_]anyerror{ error.ConnectionResetByPeer, error.HostInvocationFailed, error.CanonicalStoreFailure }) |failure| {
+    for ([_]bool{ false, true }) |known| for ([_]bool{ false, true }) |new_visit| for ([_]anyerror{ error.ConnectionResetByPeer, error.HostInvocationFailed, error.CanonicalStoreFailure }) |failure| {
         var state: State = .{};
-        const read = Read.start(&state, .{ .feed = .scan }, instance, null);
+        const launch = if (known) instance else null;
+        const read = Read.start(&state, .{ .feed = .scan }, launch, null);
         var reply = completedScan(@splat(2));
+        if (!known) reply.watch.reply_instance = instance;
         if (new_visit) state.update(.{ .bound = .{ .resident = 2 } });
         reply.report.end = .{ .failed = .{ .err = failure, .progress = .{ .phase = .activity, .rendering = false } } };
         reply.status_read = true;
@@ -1044,8 +1046,8 @@ test "chat_core a retired Host cannot disconnect its replacement or hide a canon
         try std.testing.expect(!settlement.plan.lose_host and settlement.applied == .none);
         try std.testing.expectEqual(@as(?anyerror, if (failure == error.CanonicalStoreFailure) failure else null), settlement.plan.failure);
         try std.testing.expect(state.diagnostic.owing() == null);
-        const leaving = Read.start(&state, .{ .feed = .scan }, instance, null);
-        const joined = leaving.finish(&state, reply.report, reply.watch.instance);
+        const leaving = Read.start(&state, .{ .feed = .scan }, launch, null);
+        const joined = leaving.finish(&state, reply.report, reply.watch);
         try std.testing.expectEqual(failure == error.CanonicalStoreFailure, joined == .failed);
         try std.testing.expect(state.diagnostic.owing() == null);
     };
@@ -1062,12 +1064,12 @@ test "chat_core a late reply cannot consume a replacement reader's first ticket"
         const next = Read.start(&current, .{ .feed = .opening }, instance, null);
         const reply = completedScan(instance);
         if (departing) {
-            try std.testing.expect(old.finish(&current, reply.report, instance) == .absent);
+            try std.testing.expect(old.finish(&current, reply.report, reply.watch) == .absent);
         } else {
             try std.testing.expect(old.complete(&current, reply) == null);
         }
         try std.testing.expect(next.complete(&current, reply).?.applied == .result);
-        try std.testing.expect(old.finish(&previous, reply.report, instance) == .complete);
+        try std.testing.expect(old.finish(&previous, reply.report, reply.watch) == .complete);
     }
 }
 
