@@ -18,7 +18,6 @@ pub const Frozen = struct {
     setup: @import("sign_in_freeze.zig").Setup,
 };
 pub const Host = union(landing.Host) { failed: anyerror, active: Activation };
-pub const Settled = struct { landing: landing.Landing, connected: ?Activation };
 pub const Receipt = struct {
     check: host_start.PublicationCheck,
     model: protocol.Bounded(protocol.max_model_bytes),
@@ -31,6 +30,14 @@ pub const Publication = union(enum) {
     committed: Receipt,
     unconfirmed: struct { receipt: Receipt, cause: anyerror },
     failed: host_start.ConnectionFailure,
+
+    fn status(self: *const Publication) landing.Connection {
+        return switch (self.*) {
+            .committed => .saved,
+            .unconfirmed => .uncertain,
+            .failed => |failure| if (failure.cleanup == null) .failed else .failed_uncleaned,
+        };
+    }
 
     pub fn fromHost(result: host_start.ConnectionPublication, model: protocol.Bounded(protocol.max_model_bytes)) !Publication {
         return switch (result) {
@@ -75,27 +82,15 @@ pub const Published = struct {
         return .{ .active = activation };
     }
 
-    pub fn settled(self: *const Published, saved: bool) Settled {
-        const facts = self.landed(saved);
-        const judged: landing.Landing = .of(facts);
-        const connected: ?Activation = if (judged.input != .connected) null else switch (self.host()) {
-            .active => |active| with_default: {
-                var activation = active;
-                activation.default_failed = facts.default_failed;
-                break :with_default activation;
-            },
-            .failed => null,
-        };
-        return .{ .landing = judged, .connected = connected };
+    pub fn connected(self: *const Published, default_failed: bool) Activation {
+        var activation = self.host().active;
+        activation.default_failed = default_failed;
+        return activation;
     }
 
     fn landed(self: *const Published, saved: bool) landing.Facts {
         return .{
-            .connection = if (self.connection) |connection| switch (connection) {
-                .committed => .saved,
-                .unconfirmed => .uncertain,
-                .failed => |failure| if (failure.cleanup == null) .failed else .failed_uncleaned,
-            } else null,
+            .connection = if (self.connection) |*connection| connection.status() else null,
             .default_failed = self.defaultError() != null,
             .host = std.meta.activeTag(self.host()),
             .saved = saved,
@@ -106,6 +101,25 @@ pub const Outcome = union(enum) {
     cancelled,
     failed: struct { cause: anyerror, shown: ?core.Failure = null },
     published: Published,
+
+    pub fn failureKind(failure: @FieldType(Outcome, "failed"), attempt: core.Attempt) core.Failure {
+        return switch (failure.cause) {
+            error.AnthropicListingFailed => .anthropic_listing,
+            error.Reported => failure.shown orelse .login,
+            error.LoginExpired => .expired,
+            error.LoginDenied => .denied,
+            error.ConnectionSuperseded => .superseded,
+            else => if (attempt == .key or attempt == .recheck) .settings else .login,
+        };
+    }
+
+    pub fn facts(self: *const Outcome, attempt: core.Attempt, saved: bool) landing.Outcome {
+        return switch (self.*) {
+            .cancelled => .cancelled,
+            .failed => |failure| .{ .failed = failureKind(failure, attempt) },
+            .published => |*published| .{ .published = published.landed(saved) },
+        };
+    }
 
     pub fn ended(attempt: anyerror!Published, cancelled: bool) Outcome {
         const published = attempt catch |err| return if (err == error.LoginInterrupted and cancelled) .cancelled else .{ .failed = .{ .cause = err } };
@@ -118,9 +132,19 @@ pub const Activate = struct {
     defaults: union(enum) { keep, provider: core.Provider, named: *const Receipt } = .keep,
 };
 
+serial: u64 = 0,
 frozen: ?Frozen = null,
 saved: ?Saved = null,
 outcome: ?Outcome = null,
+
+pub fn authority(self: *const @This()) ?@import("sign_in_freeze.zig").Frozen {
+    const last = self.frozen orelse return null;
+    return switch (last.setup) {
+        .account => |provider| .{ .account = provider },
+        .reuse => .reusable,
+        .save, .recheck => if (self.savedReceipt() != null) .saved else null,
+    };
+}
 
 pub fn savedReceipt(self: *const @This()) ?*const Receipt {
     const publication = if (self.saved) |*last| &last.connection else return null;
@@ -132,24 +156,24 @@ pub fn savedReceipt(self: *const @This()) ?*const Receipt {
 }
 
 pub fn activationPlan(self: *const @This(), connection: *const ?Publication, frozen_: Frozen) ?Activate {
-    const committed = if (connection.*) |*publication| switch (publication.*) {
-        .committed => &publication.committed,
-        .unconfirmed, .failed => return null,
-    } else null;
+    const launch: landing.Launch = .{
+        .source = frozen_.setup,
+        .connection = if (connection.*) |*publication| publication.status() else null,
+        .set_default = frozen_.set_default,
+        .default_saved = if (self.saved) |*saved_| !saved_.needsDefaults() else false,
+    };
+    const defaults = launch.activation() orelse return null;
     var plan: Activate = .{ .intent = frozen_.intent };
-    switch (frozen_.setup) {
-        .account => |provider| {
-            if (committed != null) return null;
-            if (frozen_.set_default) plan.defaults = .{ .provider = provider };
-        },
-        .reuse => if (committed != null) return null,
-        .save, .recheck => {
-            const receipt = committed orelse return null;
-            plan.intent.provider = receipt.check.name.slice();
-            plan.intent.model = receipt.model.slice();
-            if (frozen_.set_default and (self.saved == null or self.saved.?.needsDefaults())) plan.defaults = .{ .named = receipt };
-        },
+    if (connection.*) |*publication| {
+        const receipt = &publication.committed;
+        plan.intent.provider = receipt.check.name.slice();
+        plan.intent.model = receipt.model.slice();
     }
+    plan.defaults = switch (defaults) {
+        .keep => .keep,
+        .provider => .{ .provider = frozen_.setup.account },
+        .named => .{ .named = &connection.*.?.committed },
+    };
     return plan;
 }
 
@@ -245,10 +269,12 @@ test "a published sign-in hands on the active Host's activation, marked with the
         .{ .published = .{ .defaults = {}, .activation = error.HostReadinessUnconfirmed }, .connected = false },
     };
     for (&rows) |*row| {
-        const settled = row.published.settled(false);
-        try std.testing.expectEqual(row.connected, settled.landing.input == .connected);
-        if (settled.connected) |activation| {
+        var state: core.State = .{ .page = .{ .saving = .existing } };
+        const decision = landing.settle(&state, .{ .screen = .{ .attempt = 0, .outcome = .{ .published = row.published.landed(false) } } });
+        try std.testing.expectEqual(row.connected, state.page == .connected);
+        if (decision.present.action == .activate) {
             try std.testing.expect(row.connected);
+            const activation = row.published.connected(decision.present.action.activate.default_failed);
             try std.testing.expectEqual(row.default_failed, activation.default_failed);
             try std.testing.expectEqual(row.launched, activation.launch != null);
         } else try std.testing.expect(!row.connected);
@@ -274,7 +300,7 @@ test "Anthropic sign-in activates only confirmed publications and rechecks witho
     try std.testing.expect(run.activationPlan(&pending, named) == null);
     try std.testing.expect(Outcome.ended(error.LoginInterrupted, true) == .cancelled);
     const outcome = Outcome.ended(.{ .connection = pending, .defaults = null, .activation = error.ConnectionNotActive }, true);
-    try std.testing.expect(outcome.published.settled(false).landing.keep_connection);
+    try std.testing.expect(landing.Landing.of(outcome.published.landed(false)).keep_connection);
     run.saved = outcome.published.receipt(null);
     try std.testing.expectEqualStrings("claude-local", run.savedReceipt().?.model.slice());
     try std.testing.expect(run.activationPlan(&committed, named).?.defaults == .named);
@@ -287,9 +313,9 @@ test "Anthropic sign-in activates only confirmed publications and rechecks witho
                 const first: Published = .{ .connection = committed, .defaults = defaults, .activation = activation };
                 run.saved = first.receipt(null);
                 const recheck: Published = .{ .connection = publication, .defaults = null, .activation = activation };
-                const settled = recheck.settled(true);
-                try std.testing.expect(settled.landing.keep_connection);
-                try std.testing.expectEqual(publication.? == .committed and recheck.host() == .active, settled.connected != null);
+                const settled = landing.Landing.of(recheck.landed(true));
+                try std.testing.expect(settled.keep_connection);
+                try std.testing.expectEqual(publication.? == .committed and recheck.host() == .active, settled.input == .connected);
                 run.saved = recheck.receipt(run.saved);
                 try std.testing.expectEqual(defaults, run.saved.?.defaults);
                 try std.testing.expectEqual(retry, run.activationPlan(&committed, named).?.defaults == .named);
