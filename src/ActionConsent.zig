@@ -85,6 +85,15 @@ pub fn focus(self: *const Self) policy.Row {
     return self.row;
 }
 
+pub const Offers = struct {
+    pending: ?u64 = null,
+    current: ?Request = null,
+};
+
+pub fn offers(self: *const Self) Offers {
+    return .{ .pending = self.prepared, .current = self.request };
+}
+
 pub fn actionId(self: *const Self) ?u64 {
     return if (self.request) |request| request.action else null;
 }

@@ -49,12 +49,11 @@ pub const Facts = struct {
     host_held: bool = false,
     opening: bool = false,
     first_ready: bool = true,
-    prepared: ?u64 = null,
     reading_permission: bool = false,
     original: ?submission.View = null,
     unconfirmed: bool = false,
     settled: bool = false,
-    approval: ?ActionConsent.Request = null,
+    approvals: ActionConsent.Offers = .{},
     retry: ?Retry = null,
 
     pub fn view(self: Facts) View {
@@ -65,14 +64,14 @@ pub const Facts = struct {
             .rejected = if (self.original) |held| held.state == .rejected else false,
             .host_held = self.host_held,
             .opening = self.opening or !self.first_ready,
-            .preparing = self.prepared != null or self.reading_permission or self.approval != null,
+            .preparing = self.approvals.pending != null or self.reading_permission or self.approvals.current != null,
             .submitting = self.original != null or self.settled,
         };
         return .{
             .send = send,
             .retry = if (send.allowed()) self.retry else null,
-            .recoverable = if (self.original != null and slash_route.recoverOffered(self.approval != null, self.unconfirmed)) self.original.?.key else null,
-            .approval = self.approval,
+            .recoverable = if (self.original != null and slash_route.recoverOffered(self.approvals.current != null, self.unconfirmed)) self.original.?.key else null,
+            .approval = self.approvals.current,
         };
     }
 
@@ -110,13 +109,13 @@ pub const Facts = struct {
         if (self.upgrade != .active) return .{ .upgrade = self.upgrade };
         return switch (slash_route.recovery(.{
             .host_held = self.host_held,
-            .card_waits = self.approval != null,
+            .card_waits = self.approvals.current != null,
             .held_send = self.original != null or key != null,
             .settled = self.settled,
             .retry_offered = displayed != null,
         })) {
             .nothing => .nothing,
-            .needs_decision => if (self.approval.?.complete) .needs_decision else .preview_limit,
+            .needs_decision => if (self.approvals.current.?.complete) .needs_decision else .preview_limit,
             .recover => {
                 const original = self.original orelse return .nothing;
                 if (key) |target| if (!std.mem.eql(u8, &original.key, target)) return .wrong_original;
@@ -188,7 +187,7 @@ test "chat actions preserve the displayed retry and never substitute an unrelate
     try std.testing.expectEqual(key, facts.step(.{ .shortcut = offer }).recover);
     try std.testing.expectEqual(key, facts.step(.{ .recover = &key }).recover);
     try std.testing.expect(facts.step(.{ .recover = "other" }) == .wrong_original);
-    facts.approval = .{ .action = 19, .complete = true };
+    facts.approvals.current = .{ .action = 19, .complete = true };
     try std.testing.expect(facts.view().recoverable == null);
     try std.testing.expect(facts.step(.{ .recover = &key }) == .needs_decision);
     try std.testing.expect(facts.step(.{ .shortcut = offer }) == .needs_decision);
@@ -196,7 +195,7 @@ test "chat actions preserve the displayed retry and never substitute an unrelate
     facts.unconfirmed = false;
     try std.testing.expect(facts.view().retry == null);
     try std.testing.expect(facts.step(.{ .retry = offer }) == .nothing);
-    facts.approval = null;
+    facts.approvals.current = null;
     facts.settled = true;
     try std.testing.expect(facts.step(.{ .shortcut = offer }) == .refresh);
     try std.testing.expect(facts.busy() == .refresh);
@@ -212,9 +211,9 @@ test "chat actions apply the same send constraints to displayed and activated of
         .{ .{ .host_held = true }, .host },
         .{ .{ .opening = true }, .opening },
         .{ .{ .first_ready = false }, .opening },
-        .{ .{ .prepared = 7 }, .preparing },
+        .{ .{ .approvals = .{ .pending = 7 } }, .preparing },
         .{ .{ .reading_permission = true }, .preparing },
-        .{ .{ .approval = .{ .action = 17, .complete = false } }, .preparing },
+        .{ .{ .approvals = .{ .current = .{ .action = 17, .complete = false } } }, .preparing },
         .{ .{ .settled = true }, .submitting },
     };
     const loan: Handle = .{ .generation = 4, .serial = 2 };
@@ -236,7 +235,7 @@ test "chat actions retain limited approvals until denial and withdraw on Host lo
     for ([_]bool{ false, true }) |complete| {
         var card: ActionConsent = .{};
         card.apply(.{ .adopt = .{ .action = 19, .complete = complete } });
-        const facts: Facts = .{ .approval = card.request };
+        const facts: Facts = .{ .approvals = card.offers() };
         const shown = facts.view().approval.?;
         try std.testing.expect(card.choose(.{ .action = 17, .choice = .allow_once }) == null);
         const allow = card.choose(.{ .action = shown.action, .choice = .allow_once }).?;

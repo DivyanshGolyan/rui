@@ -1084,12 +1084,11 @@ fn composeFacts(self: *const Self) chat_compose.Facts {
         .host_held = self.hostHeld(),
         .opening = self.reading.opening.owing(),
         .first_ready = self.firstReady(),
-        .prepared = self.app_consent.ready(),
         .reading_permission = self.reader.thread != null and self.job.request.read == .permission,
         .original = submitted.view,
         .unconfirmed = submitted.unconfirmed,
         .settled = submitted.message_settled,
-        .approval = self.app_consent.request,
+        .approvals = self.app_consent.offers(),
         .retry = self.live.work.retry(),
     };
 }
