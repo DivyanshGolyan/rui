@@ -1,151 +1,309 @@
 const std = @import("std");
-const activity_read = @import("activity_read.zig");
+const activity = @import("activity_facts.zig");
+const window = @import("activity_window.zig");
+const content = @import("content_value.zig");
 const feed_reads = @import("feed_reads.zig");
+const queue = @import("queue_lifecycle.zig");
+const timer_failures = @import("timer_failures.zig");
 
-pub const Order = @FieldType(activity_read.ActivityPage, "direction");
+const Address = activity.Search.Cursor;
+const Row = window.Row;
 
-pub fn readingIndex(order: Order, count: usize, index: usize) usize {
-    return switch (order) {
-        .forward => index,
-        .backward => count - index - 1,
+pub const Item = struct {
+    key: Address,
+    index: usize,
+    step: bool,
+    previous_failure: ?u64,
+    message_key: ?queue.Key,
+    queue_terminal: bool,
+
+    pub fn source(self: Item, facts: *const activity.Page) *const activity.Item {
+        return Row.at(facts, self.index).item;
+    }
+};
+
+pub const Entry = union(enum) {
+    item: Item,
+    steps: activity.StepRange,
+
+    pub fn address(self: Entry) Address {
+        return switch (self) {
+            .item => |item| item.key,
+            .steps => |range| range.first,
+        };
+    }
+};
+
+pub const Consumption = enum { empty, whole, partial };
+pub const Placement = enum { skip, append, restart };
+
+pub const Progress = struct {
+    low: ?Address = null,
+    high: ?Address = null,
+    at_start: bool = false,
+    at_end: bool = false,
+    new_rows: usize = 0,
+    cursor: union(enum) { unchanged, tail: u64, continuation, partial: Address } = .unchanged,
+};
+
+pub fn Projection(comptime Cursor: type) type {
+    return struct {
+        const Self = @This();
+        const Policy = feed_reads.Policy(Cursor);
+
+        plan: Policy.Page,
+        facts: *const activity.Page,
+        members: ?activity.StepRange = null,
+        only: ?Cursor = null,
+        revealing: bool = false,
+        index: usize = 0,
+        clipped: bool = false,
+        first: ?Address = null,
+        partial: ?Address = null,
+        progress: Progress = .{},
+        failures: timer_failures.Page = .{},
+
+        pub fn next(self: *Self) ?Entry {
+            if (self.partial != null and self.plan.direction == .forward) return null;
+            const count = Row.count(self.facts);
+            while (self.index < count) {
+                if (self.revealing and self.plan.direction == .forward and self.progress.low != null and self.first == null) return null;
+                const index = switch (self.facts.direction) {
+                    .forward => self.index,
+                    .backward => count - self.index - 1,
+                };
+                self.index += 1;
+                const row = Row.at(self.facts, index);
+                const address = row.boundary(.backward);
+                const key = Cursor.from(address);
+                if (self.members) |range| {
+                    if (key.order(.from(range.first)) == .lt or key.order(.from(range.last)) == .gt) {
+                        self.clipped = true;
+                        continue;
+                    }
+                }
+                if (self.progress.low == null) self.progress.low = address;
+                self.progress.high = row.boundary(.forward);
+                const item = switch (row) {
+                    .steps => |range| return .{ .steps = range },
+                    .item => |item| item,
+                };
+                const previous = self.failures.observe(item);
+                const role = window.FeedRole.of(&item.value);
+                if (!role.visible()) continue;
+                if (self.only) |only| if (only.order(key) != .eq) continue;
+                return .{ .item = .{
+                    .key = address,
+                    .index = index,
+                    .step = role.joinsGroup(),
+                    .previous_failure = previous,
+                    .message_key = switch (item.value) {
+                        .admission, .received, .user => |*message| if (message.key.slice().len == 36) message.key.slice()[0..36].* else null,
+                        else => null,
+                    },
+                    .queue_terminal = switch (item.value) {
+                        .user => |*message| message.origin == .person and message.state == .applied,
+                        .stop => true,
+                        else => false,
+                    },
+                } };
+            }
+            return null;
+        }
+
+        pub fn consume(self: *Self, entry: Entry, consumed: Consumption) Placement {
+            if (consumed == .empty) return .skip;
+            const key = entry.address();
+            const restart = consumed == .partial and self.plan.direction == .backward;
+            if (consumed == .partial) self.partial = key;
+            if (restart) {
+                self.progress.low = key;
+                self.progress.new_rows = 0;
+            }
+            if (restart or self.first == null) self.first = key;
+            if (Policy.isNew(self.plan, .from(key))) self.progress.new_rows += 1;
+            return if (restart) .restart else .append;
+        }
+
+        pub fn finish(self: *const Self) Progress {
+            var result = self.progress;
+            const backward = self.plan.direction == .backward;
+            const complete = !self.facts.more and !self.clipped and self.partial == null;
+            result.at_start = backward and complete;
+            result.at_end = if (backward) self.plan.from == null else complete;
+            const end = self.facts.end;
+            if (result.at_end) result.high = if (end == 0) null else .{ .position = end, .ordinal = std.math.maxInt(u64) };
+            if (self.plan.kinds == .all) {
+                result.cursor = if (backward)
+                    .{ .tail = end }
+                else if (self.partial) |key|
+                    .{ .partial = key }
+                else if (self.facts.more)
+                    .continuation
+                else
+                    .{ .tail = end };
+            }
+            return result;
+        }
     };
 }
 
-pub fn keeps(length: u64) bool {
-    return length != 0;
+pub fn watchedAdmission(page: *const activity.Page, watched: ?queue.Key) ?queue.WatchedAdmission {
+    const key = watched orelse return null;
+    for (page.items[0..page.count]) |*item| {
+        const message = switch (item.value) {
+            .admission => |*message| message,
+            else => continue,
+        };
+        if (!std.mem.eql(u8, message.key.slice(), &key)) continue;
+        return .{ .key = key, .admission = message.admission, .position = item.position, .state = switch (message.state) {
+            .queued => .queued,
+            .applied => .applied,
+            .excluded => .excluded,
+        }, .end = page.end };
+    }
+    return null;
 }
 
-pub fn Scan(comptime Cursor: type) type {
-    return struct {
-        const Policy = feed_reads.Policy(Cursor);
-        pub const Page = Policy.Page;
+pub fn queuedPreview(queued: activity.Queued, shown: u64) error{InvalidActivityPage}!?content.Available {
+    if (queued.count == 0 or queued.newest_admission == shown) return null;
+    return queued.newest_content orelse return error.InvalidActivityPage;
+}
 
-        pub fn considers(shown: bool, toggled: anytype, key: Cursor) bool {
-            if (!shown) return false;
-            const only = toggled orelse return true;
-            return only.key.order(key) == .eq;
-        }
-
-        pub const Placement = struct { restarts: bool, stops: bool, ends_page: bool, new_row: bool };
-
-        pub fn restarts(page: Page, pieces: u32) bool {
-            return pieces > 1 and page.direction == .backward;
-        }
-
-        pub fn place(page: Page, key: Cursor, pieces: u32, length: u64) Placement {
-            const pieced = pieces > 1;
-            return .{
-                .restarts = restarts(page, pieces),
-                .stops = pieced,
-                .ends_page = pieced and page.direction == .forward,
-                .new_row = length != 0 and Policy.isNew(page, key),
-            };
-        }
-
-        pub const Edges = struct { at_start: bool, at_end: bool };
-
-        pub fn edges(page: Page, more: bool, stopped: bool) Edges {
-            return .{
-                .at_start = page.direction == .backward and !more and !stopped,
-                .at_end = switch (page.direction) {
-                    .backward => page.from == null,
-                    .forward => !more and !stopped,
-                },
-            };
-        }
+pub fn messageContent(item: *const activity.Item) content.Available {
+    return switch (item.value) {
+        .user, .received => |*message| message.content,
+        .assistant => |*assistant| assistant.content,
+        else => .unavailable,
     };
 }
 
 const TestKey = struct {
     position: u64,
+    ordinal: u64 = 0,
+
+    pub fn from(address: Address) TestKey {
+        return .{ .position = address.position, .ordinal = address.ordinal };
+    }
 
     pub fn order(a: TestKey, b: TestKey) std.math.Order {
-        return std.math.order(a.position, b.position);
+        if (a.position != b.position) return std.math.order(a.position, b.position);
+        return std.math.order(a.ordinal, b.ordinal);
     }
 };
-const TestScan = Scan(TestKey);
+const TestProjection = Projection(TestKey);
 
-test "a backward page's items are read last to first, a forward page's first to last" {
-    const Case = struct { order: Order, count: usize, index: usize, want: usize };
-    const cases = [_]Case{
-        .{ .order = .forward, .count = 1, .index = 0, .want = 0 },
-        .{ .order = .forward, .count = 3, .index = 0, .want = 0 },
-        .{ .order = .forward, .count = 3, .index = 2, .want = 2 },
-        .{ .order = .backward, .count = 1, .index = 0, .want = 0 },
-        .{ .order = .backward, .count = 3, .index = 0, .want = 2 },
-        .{ .order = .backward, .count = 3, .index = 1, .want = 1 },
-        .{ .order = .backward, .count = 3, .index = 2, .want = 0 },
-    };
-    for (cases) |case| try std.testing.expectEqual(case.want, readingIndex(case.order, case.count, case.index));
+fn answer(position: u64) activity.Item {
+    return .{ .position = position, .at = position, .value = .{ .assistant = .{ .content = .{ .value = .{ .text = .{ .length = 41, .digest = @splat(5) } } } } } };
 }
 
-test "a scan considers a shown item, and only the toggled tool's row when one is toggled" {
-    const Toggled = struct { key: TestKey, open: bool };
-    const Case = struct { shown: bool, toggled: ?Toggled, key: u64, want: bool };
-    const cases = [_]Case{
-        .{ .shown = true, .toggled = null, .key = 5, .want = true },
-        .{ .shown = false, .toggled = null, .key = 5, .want = false },
-        .{ .shown = true, .toggled = .{ .key = .{ .position = 5 }, .open = true }, .key = 5, .want = true },
-        .{ .shown = true, .toggled = .{ .key = .{ .position = 5 }, .open = false }, .key = 5, .want = true },
-        .{ .shown = true, .toggled = .{ .key = .{ .position = 4 }, .open = true }, .key = 5, .want = false },
-        .{ .shown = true, .toggled = .{ .key = .{ .position = 6 }, .open = false }, .key = 5, .want = false },
-        .{ .shown = false, .toggled = .{ .key = .{ .position = 5 }, .open = true }, .key = 5, .want = false },
-    };
-    for (cases) |case| try std.testing.expectEqual(case.want, TestScan.considers(case.shown, case.toggled, .{ .position = case.key }));
-}
-
-test "only rows that drew text are kept" {
-    try std.testing.expect(!keeps(0));
-    try std.testing.expect(keeps(1));
-}
-
-test "a row in pieces stops the scan: forward it ends the page, backward it restarts the window at its last piece" {
-    const Want = TestScan.Placement;
-    const Case = struct { direction: @FieldType(TestScan.Page, "direction"), novelty_after: ?u64, key: u64, pieces: u32, length: u64, want: Want };
-    const cases = [_]Case{
-        .{ .direction = .forward, .novelty_after = null, .key = 5, .pieces = 1, .length = 3, .want = .{ .restarts = false, .stops = false, .ends_page = false, .new_row = true } },
-        .{ .direction = .forward, .novelty_after = null, .key = 5, .pieces = 0, .length = 0, .want = .{ .restarts = false, .stops = false, .ends_page = false, .new_row = false } },
-        .{ .direction = .forward, .novelty_after = null, .key = 5, .pieces = 2, .length = 3, .want = .{ .restarts = false, .stops = true, .ends_page = true, .new_row = true } },
-        .{ .direction = .backward, .novelty_after = null, .key = 5, .pieces = 1, .length = 3, .want = .{ .restarts = false, .stops = false, .ends_page = false, .new_row = true } },
-        .{ .direction = .backward, .novelty_after = null, .key = 5, .pieces = 2, .length = 3, .want = .{ .restarts = true, .stops = true, .ends_page = false, .new_row = true } },
-        .{ .direction = .backward, .novelty_after = null, .key = 5, .pieces = 9, .length = 0, .want = .{ .restarts = true, .stops = true, .ends_page = false, .new_row = false } },
-        .{ .direction = .forward, .novelty_after = 5, .key = 5, .pieces = 1, .length = 3, .want = .{ .restarts = false, .stops = false, .ends_page = false, .new_row = false } },
-        .{ .direction = .forward, .novelty_after = 4, .key = 5, .pieces = 1, .length = 3, .want = .{ .restarts = false, .stops = false, .ends_page = false, .new_row = true } },
-        .{ .direction = .forward, .novelty_after = 6, .key = 5, .pieces = 2, .length = 3, .want = .{ .restarts = false, .stops = true, .ends_page = true, .new_row = false } },
-    };
-    for (cases) |case| {
-        const page: TestScan.Page = .{
-            .direction = case.direction,
-            .kinds = .all,
-            .started_from = null,
-            .from = null,
-            .novelty_after = if (case.novelty_after) |position| .{ .position = position } else null,
-        };
-        try std.testing.expectEqual(case.want, TestScan.place(page, .{ .position = case.key }, case.pieces, case.length));
-        try std.testing.expectEqual(case.want.restarts, TestScan.restarts(page, case.pieces));
+test "feed_scan orders Activities and folded ranges, retaining the same cursor through empty and partial consumption" {
+    var facts: activity.Page = .{ .end = 11, .count = 4, .more = true };
+    facts.items[0] = answer(1);
+    facts.items[1] = .{ .position = 2, .at = 2, .value = .{ .instruction = .{ .turn = null, .revision = null, .content = .unavailable } } };
+    facts.groups[2] = .{ .first = .{ .position = 3, .ordinal = 1 }, .last = .{ .position = 3, .ordinal = 9 }, .count = 9, .first_at = 3, .last_at = 4 };
+    facts.items[2] = answer(5);
+    facts.items[3] = answer(6);
+    for ([_]Consumption{ .partial, .whole }) |consumed| {
+        var scan: TestProjection = .{ .facts = &facts, .plan = .{ .direction = .forward, .kinds = .all, .started_from = null, .from = null, .novelty_after = .{ .position = 3, .ordinal = 1 } } };
+        const empty = scan.next().?;
+        try std.testing.expectEqual(1, empty.address().position);
+        try std.testing.expectEqual(.skip, scan.consume(empty, .empty));
+        const folded = scan.next().?;
+        try std.testing.expectEqual(facts.groups[2].?, folded.steps);
+        try std.testing.expectEqual(.append, scan.consume(folded, .whole));
+        try std.testing.expectEqual(folded.steps.last, scan.finish().high.?);
+        const item = scan.next().?;
+        try std.testing.expectEqual(5, item.address().position);
+        try std.testing.expectEqual(41, messageContent(item.item.source(&facts)).value.text.length);
+        try std.testing.expectEqual(.append, scan.consume(item, consumed));
+        if (consumed == .whole) {
+            const tail = scan.next().?;
+            try std.testing.expectEqual(6, tail.address().position);
+            try std.testing.expectEqual(.append, scan.consume(tail, .whole));
+        }
+        try std.testing.expect(scan.next() == null);
+        const result = scan.finish();
+        try std.testing.expectEqual(1, result.low.?.position);
+        try std.testing.expect(!result.at_start and !result.at_end);
+        if (consumed == .partial) {
+            try std.testing.expectEqual(item.address(), result.cursor.partial);
+            try std.testing.expectEqual(5, result.high.?.position);
+            try std.testing.expectEqual(1, result.new_rows);
+        } else {
+            try std.testing.expect(result.cursor == .continuation);
+            try std.testing.expectEqual(6, result.high.?.position);
+            try std.testing.expectEqual(2, result.new_rows);
+        }
     }
 }
 
-test "feed_scan only backward pages from the tail and completed forward pages cover the end" {
-    const Want = TestScan.Edges;
-    const Case = struct { direction: @FieldType(TestScan.Page, "direction"), more: bool, stopped: bool, want: Want };
-    const cases = [_]Case{
-        .{ .direction = .backward, .more = false, .stopped = false, .want = .{ .at_start = true, .at_end = true } },
-        .{ .direction = .backward, .more = true, .stopped = false, .want = .{ .at_start = false, .at_end = true } },
-        .{ .direction = .backward, .more = false, .stopped = true, .want = .{ .at_start = false, .at_end = true } },
-        .{ .direction = .backward, .more = true, .stopped = true, .want = .{ .at_start = false, .at_end = true } },
-        .{ .direction = .forward, .more = false, .stopped = false, .want = .{ .at_start = false, .at_end = true } },
-        .{ .direction = .forward, .more = true, .stopped = false, .want = .{ .at_start = false, .at_end = false } },
-        .{ .direction = .forward, .more = false, .stopped = true, .want = .{ .at_start = false, .at_end = false } },
-        .{ .direction = .forward, .more = true, .stopped = true, .want = .{ .at_start = false, .at_end = false } },
-    };
-    for (cases) |case| {
-        const page: TestScan.Page = .{ .direction = case.direction, .kinds = .all, .started_from = null, .from = null };
-        try std.testing.expectEqual(case.want, TestScan.edges(page, case.more, case.stopped));
-        var interior = page;
-        interior.from = .{ .position = 5 };
-        var expected = case.want;
-        if (page.direction == .backward) expected.at_end = false;
-        try std.testing.expectEqual(expected, TestScan.edges(interior, case.more, case.stopped));
+test "feed_scan reads backward in chronological order and restarts at a partial item without losing the tail" {
+    var facts: activity.Page = .{ .end = 4, .direction = .backward, .count = 4 };
+    for (0..4) |i| facts.items[i] = answer(4 - i);
+    for ([_]bool{ false, true }) |split| {
+        var scan: TestProjection = .{ .facts = &facts, .plan = .{ .direction = .backward, .kinds = .all, .started_from = null, .from = null } };
+        for (1..5) |position| {
+            const entry = scan.next().?;
+            try std.testing.expectEqual(position, entry.address().position);
+            if (split and position == 3) {
+                try std.testing.expectEqual(.restart, scan.consume(entry, .partial));
+            } else try std.testing.expectEqual(.append, scan.consume(entry, .whole));
+        }
+        try std.testing.expect(scan.next() == null);
+        const result = scan.finish();
+        try std.testing.expectEqual(!split, result.at_start);
+        try std.testing.expect(result.at_end);
+        try std.testing.expectEqual(@as(u64, if (split) 3 else 1), result.low.?.position);
+        try std.testing.expectEqual(@as(usize, if (split) 2 else 4), result.new_rows);
+        try std.testing.expectEqual(Address{ .position = 4, .ordinal = std.math.maxInt(u64) }, result.high.?);
+        try std.testing.expectEqual(4, result.cursor.tail);
     }
+}
+
+test "feed_scan clips expanded members, restricts a toggle and keeps missing content addressable" {
+    var facts: activity.Page = .{ .end = 1, .count = 4 };
+    for (0..4) |i| {
+        facts.items[i] = answer(1);
+        facts.items[i].ordinal = i + 1;
+    }
+    facts.items[2].value.assistant.content = .unavailable;
+    var scan: TestProjection = .{
+        .facts = &facts,
+        .plan = .{ .direction = .forward, .kinds = .visible, .started_from = null, .from = null },
+        .members = .{ .first = .{ .position = 1, .ordinal = 2 }, .last = .{ .position = 1, .ordinal = 3 }, .count = 2, .first_at = 1, .last_at = 1 },
+        .only = .{ .position = 1, .ordinal = 3 },
+    };
+    const item = scan.next().?;
+    try std.testing.expectEqual(3, item.address().ordinal);
+    try std.testing.expect(messageContent(item.item.source(&facts)) == .unavailable);
+    try std.testing.expectEqual(.append, scan.consume(item, .whole));
+    try std.testing.expect(scan.next() == null);
+    const result = scan.finish();
+    try std.testing.expectEqual(2, result.low.?.ordinal);
+    try std.testing.expectEqual(3, result.high.?.ordinal);
+    try std.testing.expect(!result.at_end and result.cursor == .unchanged);
+}
+
+test "feed_scan a watched admission remains evidence beyond a partial item and never adds a row" {
+    const key: queue.Key = @splat('K');
+    var facts: activity.Page = .{ .end = 17, .count = 2 };
+    facts.items[0] = answer(1);
+    var message: activity.Item.Message = .{ .admission = 7, .key = .{}, .turn = null, .state = .excluded, .content = .unavailable, .admitted_at = 1 };
+    try message.key.set(&key);
+    facts.items[1] = .{ .position = 12, .at = 12, .value = .{ .admission = message } };
+    for ([_]Consumption{ .partial, .whole }) |consumed| {
+        var scan: TestProjection = .{ .facts = &facts, .plan = .{ .direction = .forward, .kinds = .all, .started_from = null, .from = null } };
+        const first = scan.next().?;
+        _ = scan.consume(first, consumed);
+        try std.testing.expect(scan.next() == null);
+        try std.testing.expectEqual(1, scan.finish().new_rows);
+        try std.testing.expectEqual(queue.WatchedAdmission{ .key = key, .admission = 7, .position = 12, .state = .excluded, .end = 17 }, watchedAdmission(&facts, key).?);
+    }
+}
+
+test "feed_scan page messages are plain values" {
+    const plain = @import("plain_value.zig");
+    try plain.expectRoundTrip(Entry);
+    try plain.expectRoundTrip(Progress);
 }

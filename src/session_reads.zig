@@ -40,7 +40,7 @@ const feed_window = @import("feed_window.zig");
 const Key = feed_window.Key;
 const FeedPolicy = feed_reads.Policy(Key);
 const feed_scan = @import("feed_scan.zig");
-const FeedScan = feed_scan.Scan(Key);
+const Projection = feed_scan.Projection(Key);
 
 const values = @import("session_read_values.zig");
 pub const RenderedRow = values.RenderedRow;
@@ -515,82 +515,57 @@ fn scanAt(job: Work, task: *Task, reads: client.SessionReads, plan: FeedPolicy.P
     };
     if (plan.kinds == .all) {
         if (activity) |asked| try readPageFacts(job, task, reads, &page.facts, asked);
-        job.result.watched_admission = watchedAdmission(&page.facts, job.request.local_message_key);
+        job.result.watched_admission = feed_scan.watchedAdmission(&page.facts, job.request.local_message_key);
     }
     try job.env.files.inspection.setLength(task.io, 0);
     const toggled = toggledTool(job.request.read);
-    const holds_queue = page.facts.work.work.state.holdsQueue();
     var captures: View.Captures = .{ .allocator = job.env.init.gpa, .page = &page.facts, .filtered = page.view != .raw or !page.kinds.contains(.skill) };
-    var failures: @import("timer_failures.zig").Page = .{};
-    var scan_page: PageScan = .{ .result = job.result, .plan = plan, .page = &page, .members = members };
-    const revealing = job.request.read == .reveal;
-    while (scan_page.next(revealing)) |item| {
-        const previous_failure = failures.observe(item);
-        var row = try scanItem(job, task, reads, &captures, holds_queue, item, job.result.output_length, toggled) orelse continue;
-        if (row.error_copy) |*copy| copy.previous_failure = try previousFailure(reads, page.view, previous_failure, item.position);
-        if (FeedScan.restarts(plan, row.pieces)) {
-            const room = job.env.pieces.?;
-            row = try room.cache.copy(task.io, room.file, row.pieces - 1, job.env.files.inspection, row.offset);
+    var projection: Projection = .{
+        .plan = plan,
+        .facts = &page.facts,
+        .members = members,
+        .only = if (toggled) |tool_target| tool_target.key else null,
+        .revealing = job.request.read == .reveal,
+    };
+    const result = job.result;
+    while (projection.next()) |entry| {
+        var row: RenderedRow = switch (entry) {
+            .steps => |range| .{ .key = .from(range.first), .offset = result.output_length, .length = 0, .at = range.last_at, .tight = true, .joins_group = true, .steps = .{ .collapsed = range } },
+            .item => |item| try scanItem(job, task, reads, &captures, item, page.view, toggled),
+        };
+        const consumed: feed_scan.Consumption = if (entry == .item and row.length == 0) .empty else if (row.pieces > 1) .partial else .whole;
+        switch (projection.consume(entry, consumed)) {
+            .skip => continue,
+            .append => {},
+            .restart => {
+                const room = job.env.pieces.?;
+                row = try room.cache.copy(task.io, room.file, row.pieces - 1, job.env.files.inspection, row.offset);
+                result.row_count = 0;
+            },
         }
-        if (revealing and page.view == .raw and row.joins_group) {
-            row.steps = if (try stepAt(reads, row.key.item(), &page.facts)) |range| .{ .member = range } else .single;
-        } else row.steps = stepsFor(&row, page.view, members);
-        if (scan_page.place(row)) break;
-    }
-    closePage(job.result, plan, &page, scan_page.stopped, scan_page.clipped);
-}
-
-const PageScan = struct {
-    result: *Job.Result,
-    plan: FeedPolicy.Page,
-    page: *const protocol_reply.ActivityPage,
-    members: ?feed_window.StepRange,
-    index: usize = 0,
-    clipped: bool = false,
-    stopped: ?Key = null,
-
-    fn next(self: *PageScan, revealing: bool) ?*const activity_facts.Item {
-        if (revealing and self.plan.direction == .forward and self.index != 0 and self.result.row_count == 0) return null;
-        const facts = &self.page.facts;
-        const count = ActivityRow.count(facts);
-        while (self.index < count) {
-            const fact = ActivityRow.at(facts, feed_scan.readingIndex(facts.direction, count, self.index));
-            self.index += 1;
-            const key = Key.from(fact.boundary(.backward));
-            if (self.members) |range| {
-                if (key.order(.from(range.first)) == .lt or key.order(.from(range.last)) == .gt) {
-                    self.clipped = true;
-                    continue;
-                }
-            }
-            if (self.result.low == null) self.result.low = key;
-            self.result.high = .from(fact.boundary(.forward));
-            switch (fact) {
-                .item => |item| return item,
-                .steps => |range| _ = self.place(.{ .key = key, .offset = self.result.output_length, .length = 0, .at = range.last_at, .tight = true, .joins_group = true, .steps = .{ .collapsed = range } }),
-            }
-        }
-        return null;
-    }
-
-    fn place(self: *PageScan, row: RenderedRow) bool {
-        const key = row.key.item();
-        const length = if (row.steps == .collapsed) 1 else row.length;
-        const placement = FeedScan.place(self.plan, key, row.pieces, length);
-        const result = self.result;
-        if (placement.restarts) {
-            result.row_count = 0;
-            result.new_rows = 0;
-            result.low = row.key;
+        if (entry == .item) {
+            if (projection.revealing and page.view == .raw and row.joins_group) {
+                row.steps = if (try stepAt(reads, row.key.item(), &page.facts)) |range| .{ .member = range } else .single;
+            } else row.steps = stepsFor(&row, page.view, members);
         }
         result.rows[result.row_count] = row;
         result.row_count += 1;
         result.output_length = row.offset + row.length;
-        if (placement.new_row) result.new_rows += 1;
-        if (placement.stops) self.stopped = key;
-        return placement.ends_page;
     }
-};
+    const progress = projection.finish();
+    result.at_start = progress.at_start;
+    result.at_end = progress.at_end;
+    result.new_rows = progress.new_rows;
+    result.low = if (progress.low) |key| Key.from(key) else null;
+    if (result.row_count != 0 and result.rows[0].key.piece != 0) result.low = result.rows[0].key;
+    result.high = if (progress.high) |key| Key.from(key) else null;
+    result.cursor = switch (progress.cursor) {
+        .unchanged => result.cursor,
+        .tail => |end| .{ .position = end },
+        .continuation => page.continuation().?,
+        .partial => |key| .{ .end = page.facts.end, .position = key.position, .ordinal = key.ordinal, .direction = page.facts.direction, .kinds = page.kinds, .limit = page.limit },
+    };
+}
 
 fn stepsFor(row: *const RenderedRow, view: protocol.ActivityPage.View, members: ?feed_window.StepRange) feed_window.Steps {
     if (members) |range| return .{ .member = range };
@@ -673,21 +648,6 @@ fn refreshRows(job: Work, task: *Task, refresh: feed_window.Window.RowRefresh) !
     job.result.output_length = offset;
 }
 
-fn closePage(result: *@FieldType(Job, "result"), plan: FeedPolicy.Page, page: *const protocol_reply.ActivityPage, stopped: ?Key, clipped: bool) void {
-    const edges = FeedScan.edges(plan, page.facts.more or clipped, stopped != null);
-    result.at_start = edges.at_start;
-    result.at_end = edges.at_end;
-    if (result.at_end) result.high = if (page.facts.end == 0) null else .{ .position = page.facts.end, .ordinal = std.math.maxInt(u64) };
-    if (plan.kinds == .all) {
-        result.cursor = if (plan.direction == .backward)
-            .{ .position = page.facts.end }
-        else if (stopped) |key|
-            .{ .end = page.facts.end, .position = key.position, .ordinal = key.ordinal, .direction = page.facts.direction, .kinds = page.kinds, .limit = page.limit }
-        else
-            page.continuation() orelse .{ .position = page.facts.end };
-    }
-}
-
 fn toggledTool(read: Read) ?@FieldType(Target, "tool") {
     return if (read == .tool and read.tool == .tool) read.tool.tool else null;
 }
@@ -701,24 +661,17 @@ fn readPageFacts(job: Work, task: *Task, reads: client.SessionReads, facts: *con
         .read_tools = asked_by.read_tools,
     };
     if (feed_reads.CurrentTake.of(asked)) |take| try readCurrentFacts(job, task, reads, facts, take);
-    if (try takeAggregates(job.result, facts, asked_by.queued_line)) |value| {
-        const queued = job.result.queued;
-        job.result.queued_line = .{ .admission = queued.newest_admission, .line = (try readFirstLine(reads, job, queued.newest_position, value, .fails)).? };
-    }
-}
-
-fn takeAggregates(result: *Job.Result, facts: *const activity_facts.Page, shown: u64) !?content_value.Value {
     const aggregates = facts.aggregates orelse return error.InvalidActivityPage;
-    result.calls = aggregates.call_activity;
-    result.queued = aggregates.queued;
-    result.queue_cutoff = aggregates.as_of;
+    job.result.calls = aggregates.call_activity;
     const queued = aggregates.queued;
-    if (queued.count == 0 or queued.newest_admission == shown) return null;
-    switch (queued.newest_content orelse return error.InvalidActivityPage) {
-        .value => |value| return value,
-        .unavailable => result.queued_line = .{ .admission = queued.newest_admission, .line = plain(session_line.max_line_bytes, View.unavailable_words) },
+    job.result.queued = queued;
+    job.result.queue_cutoff = aggregates.as_of;
+    if (try feed_scan.queuedPreview(queued, asked_by.queued_line)) |preview| {
+        job.result.queued_line = .{ .admission = queued.newest_admission, .line = switch (preview) {
+            .value => |value| (try readFirstLine(reads, job, queued.newest_position, value, .fails)).?,
+            .unavailable => plain(session_line.max_line_bytes, View.unavailable_words),
+        } };
     }
-    return null;
 }
 
 fn readCurrentFacts(job: Work, task: *Task, reads: client.SessionReads, facts: *const activity_facts.Page, take: feed_reads.CurrentTake) !void {
@@ -735,27 +688,26 @@ fn readCurrentFacts(job: Work, task: *Task, reads: client.SessionReads, facts: *
     }
 }
 
-fn watchedAdmission(page: *const activity_facts.Page, watched: ?[36]u8) ?@import("queue_lifecycle.zig").WatchedAdmission {
-    const key = watched orelse return null;
-    for (page.items[0..page.count]) |item| {
-        const message = switch (item.value) {
-            .admission => |message| message,
-            else => continue,
-        };
-        if (!std.mem.eql(u8, message.key.slice(), &key)) continue;
-        return .{ .key = key, .admission = message.admission, .position = item.position, .state = switch (message.state) {
-            .queued => .queued,
-            .applied => .applied,
-            .excluded => .excluded,
-        }, .end = page.end };
-    }
-    return null;
-}
-
-fn scanItem(job: Work, task: *Task, reads: client.SessionReads, captures: *View.Captures, holds_queue: bool, item: *const activity_facts.Item, offset: u64, toggled: ?@FieldType(Target, "tool")) !?RenderedRow {
-    const key: Key = .{ .position = item.position, .ordinal = item.ordinal };
-    if (!FeedScan.considers(FeedRole.of(&item.value) != .hidden, toggled, key)) return null;
-    var row = rowOf(item.*, key, offset, job.env.session);
+fn scanItem(job: Work, task: *Task, reads: client.SessionReads, captures: *View.Captures, projected: feed_scan.Item, view: protocol.ActivityPage.View, toggled: ?@FieldType(Target, "tool")) !RenderedRow {
+    const item = projected.source(captures.page);
+    const offset = job.result.output_length;
+    const holds_queue = captures.page.work.work.state.holdsQueue();
+    const key = Key.from(projected.key);
+    var row: RenderedRow = .{
+        .key = key,
+        .offset = offset,
+        .length = 0,
+        .tight = false,
+        .at = item.at,
+        .has_source = feed_scan.messageContent(item) == .value,
+        .ended_turn = switch (item.value) {
+            .turn_ended => |*ended| if (std.mem.eql(u8, ended.session.slice(), job.env.session)) ended.turn else null,
+            else => null,
+        },
+        .message_key = projected.message_key,
+        .queue_terminal = projected.queue_terminal,
+        .joins_group = projected.step,
+    };
     const fold = foldOf(job.request, toggled, key);
     var capture: RowCapture = .{
         .task = task,
@@ -770,41 +722,13 @@ fn scanItem(job: Work, task: *Task, reads: client.SessionReads, captures: *View.
     const rendered = try View.renderWith(reads, job.env.files.parts, job.sessionProvider(), item.*, holds_queue, &capture, job.request.colour, job.env.home, .{ .viewport = job.request.width_method }, fold, job.request.tiles, captures);
     row.error_copy = rendered.error_copy;
     row.tight = rendered.tight;
-    row.joins_group = rendered.joins_group;
-    row.message_key = messageKeyOf(item);
-    if (feed_scan.keeps(capture.length)) try storeImages(job, task, reads, &row.images);
+    if (capture.length != 0) try storeImages(job, task, reads, &row.images);
     try capture.finish();
     row.length = capture.length;
-    if (!feed_scan.keeps(row.length)) return null;
+    if (row.error_copy) |*copy| {
+        if (row.length != 0) copy.previous_failure = try previousFailure(reads, view, projected.previous_failure, item.position);
+    }
     return row;
-}
-
-fn messageContent(item: *const activity_facts.Item) content_value.Available {
-    return switch (item.value) {
-        .user, .received => |message| message.content,
-        .assistant => |answer| answer.content,
-        else => .unavailable,
-    };
-}
-
-fn rowOf(item: activity_facts.Item, key: Key, offset: u64, session: []const u8) RenderedRow {
-    return .{
-        .key = key,
-        .offset = offset,
-        .length = 0,
-        .tight = false,
-        .at = item.at,
-        .has_source = messageContent(&item) == .value,
-        .ended_turn = switch (item.value) {
-            .turn_ended => |ended| if (std.mem.eql(u8, ended.session.slice(), session)) ended.turn else null,
-            else => null,
-        },
-        .queue_terminal = switch (item.value) {
-            .user => |message| message.origin == .person and message.state == .applied,
-            .stop => true,
-            else => false,
-        },
-    };
 }
 
 fn drawnOf(job: Work, key: Key, fold: View.Fold) Env.Drawn {
@@ -815,13 +739,6 @@ fn foldOf(request: anytype, toggled: ?@FieldType(Target, "tool"), key: Key) View
     if (toggled) |one| return if (one.open) .{ .open = one.parts } else .closed;
     const shown = request.expansions.shown(key);
     return if (shown.open) .{ .open = shown.parts } else .closed;
-}
-
-fn messageKeyOf(item: *const activity_facts.Item) ?[36]u8 {
-    return switch (item.value) {
-        .admission, .received, .user => |message| if (message.key.slice().len == 36) message.key.slice()[0..36].* else null,
-        else => null,
-    };
 }
 
 fn storeImages(job: Work, task: *Task, reads: client.SessionReads, images: *RowImages) !void {
@@ -1092,7 +1009,7 @@ fn copyMessage(job: Work, task: *Task, message: feed_window.MessageCopy) !void {
     if (page.facts.count != 1) return error.ActivityTargetMissing;
     const item = &page.facts.items[0];
     if (item.position != key.position or item.ordinal != key.ordinal) return error.ActivityTargetMissing;
-    const source = messageContent(item);
+    const source = feed_scan.messageContent(item);
     if (source == .unavailable) return error.ActivityTargetMissing;
     const display = switch (try value_reads.Display.open(requests, job.env.store, job.env.session, .{ .position = key.position, .ordinal = key.ordinal }, source.value, message.tiles, job.env.files.parts)) {
         .display => |display| display,
@@ -2820,8 +2737,8 @@ test "watched admission retains its state and page cutoff" {
         message.state = state;
         page.items[0] = .{ .position = 12, .at = 1, .value = .{ .admission = message } };
         page.items[1] = .{ .position = 13, .at = 1, .value = .{ .user = message } };
-        const found = watchedAdmission(&page, key).?;
-        try std.testing.expect(watchedAdmission(&page, @splat('J')) == null);
+        const found = feed_scan.watchedAdmission(&page, key).?;
+        try std.testing.expect(feed_scan.watchedAdmission(&page, @splat('J')) == null);
         try std.testing.expectEqual(key, found.key);
         try std.testing.expectEqual(@as(u64, 7), found.admission);
         try std.testing.expectEqual(@as(u64, 12), found.position);
@@ -2883,6 +2800,36 @@ const TestRowSink = struct {
 
     pub fn excluding(_: *@This(), _: u64) void {}
 };
+
+test "session_reads terminal and headless readers agree on visibility and grouping for each feed role" {
+    const cases = [_]struct { value: protocol.ActivityItem.Value, visible: bool, grouped: bool }{
+        .{ .value = .{ .instruction = .{ .turn = null, .revision = null, .content = .unavailable } }, .visible = false, .grouped = false },
+        .{ .value = FakeHost.message(2), .visible = false, .grouped = false },
+        .{ .value = .{ .assistant = .{ .content = .unavailable } }, .visible = true, .grouped = false },
+        .{ .value = .{ .tool_result = .{
+            .content = .unavailable,
+            .presentation = .{ .line = try protocol.ToolLine.plain("Read file"), .code = .succeeded, .sign = .finished, .publication_position = 4 },
+            .call = 1,
+            .input = .unavailable,
+        } }, .visible = true, .grouped = true },
+    };
+    const reads = client.SessionReads.selected(.{ .io = std.testing.io }, "/nonexistent-rui-root", "k7m2qx");
+    for (cases, 1..) |case, position| {
+        var facts: activity_facts.Page = .{ .end = position, .count = 1 };
+        facts.items[0] = .{ .position = position, .at = 1, .value = case.value };
+        var scan: Projection = .{ .facts = &facts, .plan = forward_scan };
+        const entry = scan.next();
+        try std.testing.expectEqual(case.visible, entry != null);
+        if (entry) |shown| try std.testing.expectEqual(case.grouped, shown.item.step);
+
+        var buffer: [512]u8 = undefined;
+        var writer = std.Io.Writer.fixed(&buffer);
+        var sink: TestRowSink = .{ .out = &writer };
+        const rendered = try View.renderWith(reads, undefined, null, facts.items[0], false, &sink, false, "", .{ .viewport = .wcwidth }, .closed, false, null);
+        try std.testing.expectEqual(case.visible, writer.buffered().len != 0);
+        try std.testing.expectEqual(case.grouped, rendered.joins_group);
+    }
+}
 
 test "SUI-126 closed tool headings defer missing, truncated and corrupt output until expansion or plain rendering" {
     const Failure = enum { missing, truncated, corrupt };
@@ -3235,20 +3182,36 @@ test "SUI-52 visible fills leave live read state unchanged" {
 }
 
 test "session_reads long Session opening and visible fill each cost one page of content reads" {
-    var host: FakeHost = .{ .history = 10_000, .history_users = true, .tail = &.{}, .end = 10_000 };
-    var job: Job = .{ .request = .{ .read = pageOf(opening_page, 10_000) } };
-    try host.read(&job);
-    try std.testing.expectEqual(@as(usize, 1), host.pages);
-    try std.testing.expectEqual(@as(usize, 16), host.contents);
-    try std.testing.expectEqual(@as(usize, 16), job.result.row_count);
-    try std.testing.expect(!job.result.at_start and job.result.at_end);
-    const low = job.result.low;
-    job.request.read = .{ .fill = .{ .page = .{ .direction = .backward, .kinds = .visible, .started_from = low, .from = low } } };
-    job.result = .{};
-    try host.read(&job);
-    try std.testing.expectEqual(@as(usize, 32), host.contents);
-    try std.testing.expectEqual(@as(usize, 16), job.result.row_count);
-    try std.testing.expectEqual(@as(usize, 2), host.pages);
+    for ([_]u64{ 32, 10_000 }) |end| {
+        var host: FakeHost = .{ .history = end, .history_users = true, .tail = &.{}, .end = end };
+        var job: Job = .{ .request = .{ .read = pageOf(opening_page, end) } };
+        try host.read(&job);
+        try std.testing.expectEqual(1, host.pages);
+        try std.testing.expectEqual(16, host.contents);
+        try std.testing.expectEqual(16, job.result.row_count);
+        try std.testing.expect(!job.result.at_start and job.result.at_end);
+
+        const facts = host.page(end, 0, null, .backward, .grouped, .full, 16);
+        var headless: Projection = .{ .facts = &facts, .plan = opening_page };
+        for (job.result.shownRows(), 0..) |row, i| {
+            const entry = headless.next().?;
+            try std.testing.expectEqual(end - 15 + i, entry.address().position);
+            try std.testing.expectEqual(Key.from(entry.address()), row.key);
+            try std.testing.expectEqual(.append, headless.consume(entry, .whole));
+        }
+        try std.testing.expect(headless.next() == null);
+        const progress = headless.finish();
+        try std.testing.expectEqual(progress.cursor.tail, job.result.cursor.position);
+        try std.testing.expectEqual(Key.from(progress.low.?), job.result.low.?);
+        try std.testing.expectEqual(Key.from(progress.high.?), job.result.high.?);
+        const low = job.result.low;
+        job.request.read = .{ .fill = .{ .page = .{ .direction = .backward, .kinds = .visible, .started_from = low, .from = low } } };
+        job.result = .{};
+        try host.read(&job);
+        try std.testing.expectEqual(32, host.contents);
+        try std.testing.expectEqual(16, job.result.row_count);
+        try std.testing.expectEqual(2, host.pages);
+    }
 }
 
 test "Activity reveal seeks a bounded window and requires the exact identity" {
