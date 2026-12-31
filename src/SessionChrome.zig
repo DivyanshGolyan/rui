@@ -53,7 +53,6 @@ pub const Identity = struct {
 pub const Recovery = struct {
     original: SubmissionView,
     action: session_notice.Key,
-    repair: bool = false,
     placement: enum { normal, promoted, queued } = .normal,
 };
 
@@ -296,7 +295,7 @@ fn drawFooter(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vx
         self.details.label = "";
     }
     const offer = if (self.keys.other_actions) self.offer else null;
-    const ordinary_details = offer != null and offer.?.action == .status and !offer.?.repair;
+    const ordinary_details = offer != null and offer.?.action == .status;
     const promoted = offer != null and offer.?.placement == .promoted and !ordinary_details;
     const prefix = if (self.list_visible) "─ " else "─ ‹ ";
     const edge_room: usize = @as(usize, ctx.max.width.?) -| ctx.stringWidth(prefix);
@@ -304,8 +303,7 @@ fn drawFooter(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vx
     const background: []const u8 = if (chrome.backgroundWords(background_buffer, self.facts.identity.current)) |words| if (ctx.stringWidth(words) + 2 <= edge_room) words else "" else "";
     const details_action = !promoted and offer != null and offer.?.action == .status and self.details.label.len != 0;
     if (details_action) self.status.key.label = "";
-    const repair_details = details_action and offer.?.repair;
-    const notice = if (promoted or repair_details) null else self.status.bar.notice;
+    const notice = if (promoted) null else self.status.bar.notice;
     const queued = notice != null and offer != null and offer.?.placement == .queued;
     var lead = if (promoted) "" else if (notice) |text|
         try chrome.noticeLine(ctx.arena, if (queued) withoutKey(text, offer.?.action.words(.full)) else text, self.facts.script)
@@ -332,7 +330,7 @@ fn drawFooter(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vx
         &.{ primary, secondary }
     else
         &.{ &self.details, &self.status.key, &self.status.stop };
-    if (!repair_details and keysWidth(ctx, keys, self.facts.script) > key_room) {
+    if (keysWidth(ctx, keys, self.facts.script) > key_room) {
         if (keys[0] == &self.details) keys = keys[1..];
         if (queued) keys = keys[0..1];
     }
@@ -453,7 +451,6 @@ fn sampleRecovery(action: session_notice.Key, placement: @FieldType(Recovery, "p
             .status => .not_started,
         }, .last_error = null },
         .action = action,
-        .repair = action == .status,
         .placement = placement,
     };
 }
@@ -725,7 +722,7 @@ test "SUI-162 recovery notice priority follows the current view" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 80, .height = 1 }, .cell_size = .{} };
-    var view: View = .{ .caps = .{ .width = .unicode }, .width = 80, .recovery = sampleRecovery(.status, .normal), .details = true, .notice = chrome.Say.quiet("ctrl+r retries") };
+    var view: View = .{ .caps = .{ .width = .unicode }, .width = 80, .recovery = sampleRecovery(.status, .normal), .details = true, .notice = chrome.Say.quiet("Copied 12 lines") };
     var events: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
     for ([_]bool{ false, true, false }) |recovery| {
         view.recovery = if (recovery) sampleRecovery(.retry, .promoted) else sampleRecovery(.status, .normal);
@@ -734,6 +731,7 @@ test "SUI-162 recovery notice priority follows the current view" {
         var text: std.Io.Writer.Allocating = .init(arena.allocator());
         for (footer.buffer) |cell| if (cell.char.width != 0) try text.writer.writeAll(cell.char.grapheme);
         try std.testing.expectEqual(recovery, std.mem.indexOf(u8, text.written(), "ctrl+r retries") != null);
+        try std.testing.expectEqual(!recovery, std.mem.indexOf(u8, text.written(), "Copied 12 lines") != null);
         const action: Recorder.Action = if (recovery) .retry else .status;
         const before = recorder.clicked.get(action);
         try clickAt(footer, arena.allocator(), &events, 0, footer.size.width - 2);
@@ -745,7 +743,7 @@ test "SUI-162 recovery notice priority follows the current view" {
     const footer = try input.facts.draw(ctx);
     var text: std.Io.Writer.Allocating = .init(arena.allocator());
     for (footer.buffer) |cell| if (cell.char.width != 0) try text.writer.writeAll(cell.char.grapheme);
-    try std.testing.expect(std.mem.indexOf(u8, text.written(), "ctrl+r retries") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text.written(), "Copied 12 lines") != null);
     const labels: Footer = .{ .left = "Chat", .right = "esc ", .left_inset = 2, .style = widget_style.of(view.caps, .{ .colour = .quiet }) };
     view.info_footer = labels.widget();
     for ([_]bool{ false, true }) |keyboard| for ([_]bool{ true, false }) |recovery| {
@@ -875,18 +873,18 @@ test "SUI-248 SessionChrome recovery footer drops whole controls to fit beside t
     defer arena.deinit();
     for ([_]bool{ true, false }) |unicode| for ([_]bool{ false, true }) |stoppable| for ([_]bool{ false, true }) |list_visible| for ([_]u64{ 0, 3 }) |background| for ([_]u16{ 26, 30, 36, 84 }) |width| {
         const caps: Caps = .{ .unicode = unicode, .width = .unicode };
-        self.place(&screen, &input, .{ .caps = caps, .width = width, .recovery = sampleRecovery(.status, .normal), .details = true, .notice = chrome.Say.quiet("ctrl+r retries"), .facts = .{ .current = .{ .model = "model", .effort = .high, .background = background } }, .list_visible = list_visible, .stoppable = stoppable });
+        self.place(&screen, &input, .{ .caps = caps, .width = width, .recovery = sampleRecovery(.status, .normal), .details = true, .facts = .{ .current = .{ .model = "model", .effort = .high, .background = background } }, .list_visible = list_visible, .stoppable = stoppable });
         const footer = try input.facts.draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 1 }, .cell_size = .{} });
         var text: std.Io.Writer.Allocating = .init(arena.allocator());
         for (footer.buffer) |cell| if (cell.char.width != 0) try text.writer.writeAll(cell.char.grapheme);
         const shown = text.written();
         const stop_word = if (unicode) "▪ stop" else "# stop";
         const key_room = width - @as(u16, if (list_visible) 2 else 4) - @as(u16, if (background != 0) 6 else 0);
-        const stop_shown = stoppable and session_line.cells("details · ▪ stop", .unicode) + 2 <= key_room;
-        try std.testing.expect(std.mem.indexOf(u8, shown, "details") != null);
-        try std.testing.expectEqual(stop_shown, std.mem.indexOf(u8, shown, stop_word) != null);
-        if (!stop_shown) try std.testing.expect(std.mem.indexOf(u8, shown, "stop") == null);
-        try std.testing.expectEqual(background != 0, std.mem.indexOf(u8, shown, if (unicode) "& 3 · details" else "& 3 - details") != null);
+        const details_shown = !stoppable or session_line.cells("details · ▪ stop", .unicode) + 2 <= key_room;
+        try std.testing.expectEqual(details_shown, std.mem.indexOf(u8, shown, "details") != null);
+        try std.testing.expectEqual(stoppable, std.mem.indexOf(u8, shown, stop_word) != null);
+        if (!stoppable) try std.testing.expect(std.mem.indexOf(u8, shown, "stop") == null);
+        try std.testing.expectEqual(background != 0, std.mem.indexOf(u8, shown, if (unicode) "& 3 · " else "& 3 - ") != null);
         try std.testing.expect(std.mem.indexOf(u8, shown, "ctrl+r retries") == null);
         try std.testing.expect(std.mem.startsWith(u8, shown, if (list_visible) "─ " else "─ ‹ ") or !unicode);
         try std.testing.expect(session_line.cells(shown, .unicode) <= width);
@@ -1299,13 +1297,13 @@ test "SessionChrome choice footer controls sit on the text the footer paints at 
     };
 }
 
-test "SessionChrome empty chat footer preserves model effort folder at both widths" {
+test "SessionChrome empty chat footer preserves model and effort at both widths" {
     for ([_]u16{ 46, 140 }) |width| for ([_]bool{ false, true }) |visible| {
         var recorder: Recorder = .{};
         var self: Self = .init(recorder.actions());
         self.list_visible = visible;
         self.keys = chrome.footerKeys(.closed);
-        self.facts.identity = .{ .current = .{ .model = "gpt-6.1-sol", .effort = .low, .folder = "/home/u/code/rui", .home = "/home/u" } };
+        self.facts.identity = .{ .current = .{ .model = "gpt-6.1-sol", .effort = .low } };
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         const footer = try drawFooter(&self, .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 1 }, .cell_size = .{} });
@@ -1313,21 +1311,19 @@ test "SessionChrome empty chat footer preserves model effort folder at both widt
         for (0..width) |col| try text.appendSlice(arena.allocator(), footer.readCell(col, 0).char.grapheme);
         const trimmed = trimFill(text.items);
         try std.testing.expect(std.mem.indexOf(u8, trimmed, "gpt-6.1-sol · low") != null);
-        try std.testing.expect(std.mem.endsWith(u8, trimmed, "~/code/rui"));
+        try std.testing.expect(std.mem.endsWith(u8, trimmed, "low"));
         try std.testing.expect(std.mem.indexOf(u8, trimmed, "reference") == null);
     };
 }
 
-test "SessionChrome footer folder yields to the whole model and effort, never squeezing them" {
-    const long = "/tmp/rui-upgrade-dg0b1bqu/startup-resume-unreadable-no-credentials-implicit";
-    const folder_cells = long.len + 2;
+test "SessionChrome footer preserves the whole model and effort when they fit" {
     for (40..141) |columns| for ([_]?@import("model_capability.zig").ReasoningEffort{ null, .low }) |effort| for ([_]bool{ false, true }) |visible| for ([_]@import("protocol.zig").SessionArchiveState{ .active, .archived }) |archive| {
         const width: u16 = @intCast(columns);
         var recorder: Recorder = .{};
         var self: Self = .init(recorder.actions());
         self.list_visible = visible;
         self.keys = chrome.footerKeys(.closed);
-        self.facts.identity = .{ .current = .{ .model = "gpt-6-terra", .effort = effort, .folder = long, .home = "/home/u" }, .archive = archive };
+        self.facts.identity = .{ .current = .{ .model = "gpt-6-terra", .effort = effort }, .archive = archive };
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         const footer = try drawFooter(&self, .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 1 }, .cell_size = .{} });
@@ -1339,7 +1335,6 @@ test "SessionChrome footer folder yields to the whole model and effort, never sq
         const prefix: usize = if (visible) 2 else 4;
         const identity_cells = std.unicode.utf8CountCodepoints(identity) catch unreachable;
         if (columns >= prefix + identity_cells) try std.testing.expect(std.mem.indexOf(u8, trimmed, identity) != null);
-        try std.testing.expectEqual(columns >= prefix + identity_cells + 1 + folder_cells, std.mem.indexOf(u8, trimmed, long) != null);
     };
 }
 

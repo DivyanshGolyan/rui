@@ -89,8 +89,6 @@ pub const Facts = struct {
     choose_settings: bool = true,
     show_default_effort: bool = false,
     model: []const u8,
-    folder: ?[]const u8 = null,
-    home: []const u8 = "",
     effort: ?ReasoningEffort = null,
     context: ?Context = null,
     background: u64 = 0,
@@ -106,8 +104,6 @@ fn draftFacts(draft: Line.Draft, at: Line.Footer) Facts {
         .model = if (draft.model.len == 0) "Choose model" else draft.model,
         .effort = draft.effort,
         .show_default_effort = ready and draft.show_default_effort,
-        .folder = draft.folder,
-        .home = at.home,
     };
 }
 
@@ -152,7 +148,6 @@ pub const Line = struct {
     read: ?Moment = null,
     label: ?Bounded(protocol.max_label_bytes) = null,
     first: ?First = null,
-    folder: ?Bounded(protocol.max_workspace_bytes) = null,
     model: Bounded(protocol.max_model_bytes) = .{},
     provider: ?connection.Name = null,
     effort: ?protocol.ReasoningEffort = null,
@@ -187,7 +182,7 @@ pub const Line = struct {
     }
 
     pub fn empty(self: *const Line) bool {
-        return self.read != null and self.folder != null;
+        return self.read != null and self.first == null;
     }
 
     pub fn archive(self: *const Line) protocol.SessionArchiveState {
@@ -213,16 +208,15 @@ pub const Line = struct {
         model: []const u8,
         effort: ?ReasoningEffort,
         show_default_effort: bool,
-        folder: []const u8,
         pending: bool,
         ready: bool,
     };
 
-    pub const Footer = struct { home: []const u8, served: *const connection_names.NameSet, updating: bool, draft: ?Draft = null };
+    pub const Footer = struct { served: *const connection_names.NameSet, updating: bool, draft: ?Draft = null };
 
     pub fn footer(self: *const Line, at: Footer) ?Facts {
         if (at.draft) |draft| return draftFacts(draft, at);
-        var shown = self.facts(at.home) orelse if (self.provider != null) Facts{ .model = self.model.slice(), .effort = self.effort } else return null;
+        var shown = self.facts() orelse if (self.provider != null) Facts{ .model = self.model.slice(), .effort = self.effort } else return null;
         if (self.provider) |provider| if (namesConnection(at.served, provider)) {
             shown.connection = connection_display.title(&self.provider.?);
         };
@@ -233,12 +227,10 @@ pub const Line = struct {
         return shown;
     }
 
-    pub fn facts(self: *const Line, home: []const u8) ?Facts {
+    pub fn facts(self: *const Line) ?Facts {
         if (self.read == null) return null;
         return .{
             .model = self.model.slice(),
-            .folder = if (self.folder) |*folder| folder.slice() else null,
-            .home = home,
             .effort = self.effort,
             .context = self.context,
             .background = self.background,
@@ -251,11 +243,9 @@ test "a chat's line takes a created route, then each read whole, and says what i
     try model.set("gpt");
     const provider = connection.Name.parse("codex").?;
     const created: Line.Event = .{ .created = .{ .connection = provider, .model = model, .effort = .high } };
-    var folder: Bounded(protocol.max_workspace_bytes) = .{};
-    try folder.set("/w");
     var label: Bounded(protocol.max_label_bytes) = .{};
     try label.set("Fix CI");
-    const empty_read: Line = .{ .read = .{ .revision = 1, .end = 2 }, .folder = folder, .archive_state = .archived };
+    const empty_read: Line = .{ .read = .{ .revision = 1, .end = 2 }, .archive_state = .archived };
     const labelled_read: Line = .{ .read = .{ .revision = 2, .end = 3 }, .label = label, .first = .{ .position = 1, .content = .unavailable } };
     const Case = struct { events: []const Line.Event, moment: ?Moment, empty: bool, labelled: bool, first: bool, model: []const u8, provider: bool, archive: protocol.SessionArchiveState, title: []const u8 };
     const cases = [_]Case{
@@ -400,18 +390,18 @@ test "a draft's footer offers choices until its creation is under way, and shows
     const codex = connection.Name.parse("codex").?;
     const Case = struct { model: []const u8, names: bool, effort: ?ReasoningEffort, pending: bool, ready: bool, facts: Facts };
     const cases = [_]Case{
-        .{ .model = "", .names = false, .effort = null, .pending = false, .ready = false, .facts = .{ .model = "Choose model", .folder = "/w", .home = "/h" } },
-        .{ .model = "custom", .names = false, .effort = .high, .pending = false, .ready = false, .facts = .{ .model = "custom", .folder = "/w", .home = "/h" } },
-        .{ .model = efforts, .names = false, .effort = .high, .pending = false, .ready = true, .facts = .{ .model = efforts, .effort = .high, .show_default_effort = true, .folder = "/w", .home = "/h" } },
-        .{ .model = efforts, .names = true, .effort = .low, .pending = true, .ready = false, .facts = .{ .connection = connection_display.title(&codex), .choose_settings = false, .model = efforts, .effort = .low, .show_default_effort = true, .folder = "/w", .home = "/h" } },
-        .{ .model = "custom", .names = true, .effort = null, .pending = false, .ready = false, .facts = .{ .connection = connection_display.title(&codex), .choose_connection = true, .model = "custom", .folder = "/w", .home = "/h" } },
-        .{ .model = no_efforts, .names = false, .effort = .low, .pending = false, .ready = true, .facts = .{ .model = no_efforts, .effort = .low, .folder = "/w", .home = "/h" } },
+        .{ .model = "", .names = false, .effort = null, .pending = false, .ready = false, .facts = .{ .model = "Choose model" } },
+        .{ .model = "custom", .names = false, .effort = .high, .pending = false, .ready = false, .facts = .{ .model = "custom" } },
+        .{ .model = efforts, .names = false, .effort = .high, .pending = false, .ready = true, .facts = .{ .model = efforts, .effort = .high, .show_default_effort = true } },
+        .{ .model = efforts, .names = true, .effort = .low, .pending = true, .ready = false, .facts = .{ .connection = connection_display.title(&codex), .choose_settings = false, .model = efforts, .effort = .low, .show_default_effort = true } },
+        .{ .model = "custom", .names = true, .effort = null, .pending = false, .ready = false, .facts = .{ .connection = connection_display.title(&codex), .choose_connection = true, .model = "custom" } },
+        .{ .model = no_efforts, .names = false, .effort = .low, .pending = false, .ready = true, .facts = .{ .model = no_efforts, .effort = .low } },
     };
     for (cases, 0..) |case, row| {
         errdefer std.debug.print("row {d}\n", .{row});
         const served: connection_names.NameSet = if (case.names) .of(&.{connection.Name.parse("claude").?}) else .{};
         const line: Line = .{};
-        const shown = line.footer(.{ .home = "/h", .served = &served, .updating = false, .draft = .{ .connection = &codex, .model = case.model, .show_default_effort = !std.mem.eql(u8, case.model, no_efforts), .effort = if (case.pending or case.ready) case.effort else null, .folder = "/w", .pending = case.pending, .ready = case.ready } }).?;
+        const shown = line.footer(.{ .served = &served, .updating = false, .draft = .{ .connection = &codex, .model = case.model, .show_default_effort = !std.mem.eql(u8, case.model, no_efforts), .effort = if (case.pending or case.ready) case.effort else null, .pending = case.pending, .ready = case.ready } }).?;
         try std.testing.expectEqualDeep(case.facts, shown);
     }
 }
@@ -434,7 +424,7 @@ test "the footer names a connection when more than one is served or the served o
         try model.set("gpt");
         var line: Line = .{};
         line.update(.{ .created = .{ .connection = codex, .model = model, .effort = .high } });
-        const shown = line.footer(.{ .home = "/h", .served = &served, .updating = false }).?;
+        const shown = line.footer(.{ .served = &served, .updating = false }).?;
         try std.testing.expectEqualStrings("gpt", shown.model);
         try std.testing.expectEqual(@as(?ReasoningEffort, .high), shown.effort);
         if (case.named) try std.testing.expectEqualStrings(connection_display.title(&codex), shown.connection.?) else try std.testing.expectEqual(@as(?[]const u8, null), shown.connection);
@@ -444,12 +434,12 @@ test "the footer names a connection when more than one is served or the served o
 test "a created chat's footer waits for its route, and says Updating while a saved change is unread" {
     const served: connection_names.NameSet = .{};
     const unnamed: Line = .{};
-    try std.testing.expectEqual(@as(?Facts, null), unnamed.footer(.{ .home = "/h", .served = &served, .updating = false }));
+    try std.testing.expectEqual(@as(?Facts, null), unnamed.footer(.{ .served = &served, .updating = false }));
     var model: Bounded(protocol.max_model_bytes) = .{};
     try model.set("gpt");
     var line: Line = .{};
     line.update(.{ .created = .{ .connection = connection.Name.parse("codex").?, .model = model, .effort = .high } });
-    const updating = line.footer(.{ .home = "/h", .served = &served, .updating = true }).?;
+    const updating = line.footer(.{ .served = &served, .updating = true }).?;
     try std.testing.expectEqualStrings("Updating…", updating.model);
     try std.testing.expectEqual(@as(?ReasoningEffort, null), updating.effort);
 }

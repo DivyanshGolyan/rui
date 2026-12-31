@@ -406,7 +406,7 @@ test "an intent names its kind and the draft loan it carries" {
     try std.testing.expectEqual(@as(?u64, 4), (Test{ .message_then_deny = .{ .ticket = 4, .action = 9 } }).ticket());
     try std.testing.expectEqual(original_state.Kind.session_retry, (Test{ .session_retry = 1 }).kind());
     try std.testing.expectEqual(@as(?u64, null), (Test{ .session_retry = 1 }).ticket());
-    const draft: FirstCreation = .{ .route = .{ .connection = @import("connection.zig").Name.parse("codex").?, .model = .{} }, .workspace = .{}, .preferences = .{ .reasoning_effort = .low } };
+    const draft: FirstCreation = .{ .route = .{ .connection = @import("connection.zig").Name.parse("codex").?, .model = .{} }, .preferences = .{ .reasoning_effort = .low } };
     const first = Test.first(6, draft, 12);
     try std.testing.expectEqual(@as(?u64, 6), first.ticket());
     try std.testing.expectEqual(@as(?u64, 12), first.first_message.creation.defaults_revision);
@@ -497,7 +497,7 @@ test "a joined send ends accepted, held, rejected or failed, and hands back the 
     try std.testing.expect(!failed.end.failed.first_not_sent and failed.release == null);
     try std.testing.expectEqual(@as(?anyerror, error.ConnectionResetByPeer), core.last_error);
 
-    const creation: FirstCreation = .{ .route = .{ .connection = @import("connection.zig").Name.parse("codex").?, .model = .{} }, .workspace = .{}, .preferences = .{ .reasoning_effort = .low } };
+    const creation: FirstCreation = .{ .route = .{ .connection = @import("connection.zig").Name.parse("codex").?, .model = .{} }, .preferences = .{ .reasoning_effort = .low } };
     for ([_]bool{ false, true }) |sealed| {
         var first: Test = .{ .destination = .prospective };
         _ = try first.step(.{ .begin = .{ .intent = .{ .first_message = .{ .ticket = 8, .creation = creation } }, .before = null } });
@@ -626,7 +626,7 @@ test "submission bounded recovery settles each attempt before consuming a group 
 
 test "submission bounded initial launch failure restores the first draft or keeps the reserved original" {
     const Test = Core(u64);
-    const creation: FirstCreation = .{ .route = .{ .connection = @import("connection.zig").Name.parse("codex").?, .model = .{} }, .workspace = .{}, .preferences = .{ .reasoning_effort = .low } };
+    const creation: FirstCreation = .{ .route = .{ .connection = @import("connection.zig").Name.parse("codex").?, .model = .{} }, .preferences = .{ .reasoning_effort = .low } };
     const key: [36]u8 = @splat('K');
     for ([_]Destination{ .prospective, .{ .existing = "k7m2qx" } }) |destination| {
         var core: Test = .{ .destination = destination };

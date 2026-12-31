@@ -13,6 +13,7 @@ pub const Description = Bounded(max_bytes);
 
 pub const Call = union(enum) {
     bash: []const u8,
+    shell: []const u8,
     curr_time,
     find_tools,
     configure_mcp_server,
@@ -53,6 +54,7 @@ pub fn of(facts: Facts) tool_presentation.Line.Error!?tool_presentation.Line {
     const words = saved_label.callWords(facts.label orelse "");
     const call: Call = switch (tool orelse .web_search) {
         .bash => .{ .bash = words.slice() },
+        .shell => .{ .shell = words.slice() },
         .curr_time => if (facts.label) |label| return tool_presentation.Line.ofSaved(label) else .curr_time,
         .find_tools => .find_tools,
         .configure_mcp_server => .configure_mcp_server,
@@ -79,7 +81,7 @@ fn served(tool: ?std.meta.Tag(Call), facts: Facts) bool {
     const rejected = facts.rejection != null;
     return switch (tool orelse .web_search) {
         .web_search, .search_sessions => facts.label != null,
-        .bash => facts.label != null or !rejected,
+        .bash, .shell => facts.label != null or !rejected,
         .message_agent => facts.subject != null or !rejected,
         .find_tools, .read_transcript, .skill => true,
         .curr_time, .configure_mcp_server, .list_mcp_servers, .list_models, .start_agent, .stop_action => facts.rejection != .unknown_tool,
@@ -90,7 +92,7 @@ fn served(tool: ?std.meta.Tag(Call), facts: Facts) bool {
 fn lineOf(call: Call) tool_presentation.Line.Error!tool_presentation.Line {
     const Line = tool_presentation.Line;
     return switch (call) {
-        .bash, .search_sessions => |label| Line.plain(label),
+        .bash, .shell, .search_sessions => |label| Line.plain(label),
         .message_agent => |id| if (id.len == 0) Line.plain("Message an agent") else Line.linked("Message ", id, ""),
         .curr_time => Line.plain("Read UTC time"),
         .find_tools => Line.plain("Find tools"),
@@ -251,6 +253,7 @@ test "TPR-4 a saved call's line is derived from its tool, label and subject, and
     const long_subject: [session_id.bytes + 1]u8 = @splat('x');
     const Case = struct { facts: Facts, plain: ?[]const u8, peer: ?[]const u8 = null };
     const cases = [_]Case{
+        .{ .facts = .{ .name = "shell", .label = "Open shell" }, .plain = "Open shell" },
         .{ .facts = .{ .name = "bash", .label = "Run parser tests" }, .plain = "Run parser tests" },
         .{ .facts = .{ .name = "bash", .label = "  Run\nparser   tests " }, .plain = "Run parser tests" },
         .{ .facts = .{ .name = "bash", .label = &long_label }, .plain = &long_label },
@@ -338,6 +341,7 @@ test "TPR-4 every tool decides over its whole domain whether a saved call serves
     };
     const rules = [_]struct { name: []const u8, rule: Rule }{
         .{ .name = "bash", .rule = .with_a_label_or_no_rejection },
+        .{ .name = "shell", .rule = .with_a_label_or_no_rejection },
         .{ .name = "curr_time", .rule = .unless_the_tool_was_unknown },
         .{ .name = "find_tools", .rule = .always },
         .{ .name = "configure_mcp_server", .rule = .unless_the_tool_was_unknown },

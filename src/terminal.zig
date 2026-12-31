@@ -114,10 +114,9 @@ const known = [_]Known{
 
 pub const OutputFrame = struct {
     input: u64 = 0,
-    skills: u64 = 0,
 
     pub fn pending(self: OutputFrame) bool {
-        return self.input != 0 or self.skills != 0;
+        return self.input != 0;
     }
 };
 

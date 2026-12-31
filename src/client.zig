@@ -20,8 +20,6 @@ const ConfigureInput = configure_input.ConfigureInput;
 const OptionalPolicy = configure_input.OptionalPolicy;
 const OptionalText = configure_input.OptionalText;
 const OptionalFile = configure_input.OptionalFile;
-const environment_rule = @import("environment.zig");
-const TerminalText = @import("TerminalText.zig");
 const ResponseTiming = @import("ResponseTiming.zig");
 const test_poll = @import("test_poll");
 pub const protocol_reply = @import("protocol_reply.zig");
@@ -200,7 +198,7 @@ pub const Requests = struct {
         var body: protocol.FixedJsonBuffer(protocol.max_host_info_request_bytes) = .{};
         try body.appendShape(protocol.host_info_request, .{store});
         var header_buffer: [512]u8 = undefined;
-        const header = try requestHead(&header_buffer, .{ .route = "/v1/host-info", .attempt = if (self.attempt) |a| a.id else 0, .length = body.len, .environment_bytes = null, .instance = null, .drop_reply = null });
+        const header = try requestHead(&header_buffer, .{ .route = "/v1/host-info", .attempt = if (self.attempt) |a| a.id else 0, .length = body.len, .instance = null, .drop_reply = null });
         try writeAllRequest(self, fd, header, until);
         const envelope = try self.finishHostInfo(fd, body.slice(), until);
         if (!envelope.wire_matches and mode == .strict) return error.WrongWireVersion;
@@ -223,14 +221,12 @@ pub const Requests = struct {
         return readResponseEnvelopeUntil(self, fd, .{}, until, parseResponseEnvelope);
     }
 
-    pub fn sendCaptured(self: Requests, captured: *CapturedRecord, environment: Environment, reply_buffer: *ReplyBuffer) Stepped(MutationSendError, protocol_reply.MutationReply) {
+    pub fn sendCaptured(self: Requests, captured: *CapturedRecord, reply_buffer: *ReplyBuffer) Stepped(MutationSendError, protocol_reply.MutationReply) {
         reply_buffer.len = 0;
         self.check() catch |err| return .fail(null, err);
-        const carried: ?Environment = if (captured.target == .message) environment else null;
-        if (carried) |value| if (value.bytes() > protocol.max_environment_bytes) return .fail(null, error.EnvironmentTooLarge);
         const paths = captured.resolvePaths(self.io) catch |err| return .fail(.store, err);
         captured.paths = paths;
-        const reply = switch (sendSource(self, &paths, std.meta.activeTag(captured.target).route(), self.mutation_timing, captured.length, &captured.file, null, null, carried, reply_buffer, null)) {
+        const reply = switch (sendSource(self, &paths, std.meta.activeTag(captured.target).route(), self.mutation_timing, captured.length, &captured.file, null, null, reply_buffer, null)) {
             .done => |reply| reply,
             .failed => |failure| return .fail(failure.step, failure.err),
         };
@@ -255,7 +251,7 @@ pub const Requests = struct {
             try body.appendShape(request.all, .{ store, key, @as(?[]const u8, token.format(&token_buffer)) })
         else
             try body.appendShape(request.head ++ request.tail, .{ store, key });
-        const reply = try sendSource(self, paths, "/v1/observe-command", .{}, body.len, null, body.slice(), instance, null, reply_buffer, until).get();
+        const reply = try sendSource(self, paths, "/v1/observe-command", .{}, body.len, null, body.slice(), instance, reply_buffer, until).get();
         return protocol_reply.ObservationReply.parse(reply, key, since);
     }
 
@@ -323,21 +319,17 @@ pub const Requests = struct {
         return .{ .report = .{ .bytes = head.content_length } };
     }
 
-    pub fn listSessions(self: Requests, store_path: []const u8, workspace: ?[]const u8, cursor: protocol_reply.SessionListCursor, sink: anytype, reply_buffer: *ReplyBuffer) !protocol_reply.ReportReply {
-        return self.listSessionsFiltered(store_path, workspace, .active, cursor, sink, reply_buffer);
+    pub fn listSessions(self: Requests, store_path: []const u8, cursor: protocol_reply.SessionListCursor, sink: anytype, reply_buffer: *ReplyBuffer) !protocol_reply.ReportReply {
+        return self.listSessionsFiltered(store_path, .active, cursor, sink, reply_buffer);
     }
 
-    pub fn listSessionsFiltered(self: Requests, store_path: []const u8, workspace: ?[]const u8, archive: protocol.SessionArchiveFilter, cursor: protocol_reply.SessionListCursor, sink: anytype, reply_buffer: *ReplyBuffer) !protocol_reply.ReportReply {
+    pub fn listSessionsFiltered(self: Requests, store_path: []const u8, archive: protocol.SessionArchiveFilter, cursor: protocol_reply.SessionListCursor, sink: anytype, reply_buffer: *ReplyBuffer) !protocol_reply.ReportReply {
         reply_buffer.len = 0;
         try self.check();
-        if (workspace) |value| {
-            if (value.len == 0 or value.len > protocol.max_workspace_bytes or
-                !std.unicode.utf8ValidateSlice(value)) return error.InvalidWorkspace;
-        }
         try cursor.validate();
         const paths = try resolveClientPaths(self.io, store_path);
         var body: protocol.RequestBuffer = .{};
-        try appendListSessions(&body, paths.store_identity.slice(), workspace, archive, cursor);
+        try appendListSessions(&body, paths.store_identity.slice(), archive, cursor);
         var read = try openRead(self, &paths, "/v1/list-sessions", body.slice(), null);
         defer read.close(self.io);
         return readReportResponse(self.measured(&read.attempt), read.fd, sink, reply_buffer, null);
@@ -408,7 +400,7 @@ pub const Requests = struct {
         var text: [session_list.archived_cursor_text_bytes]u8 = undefined;
         const request = protocol.list_sessions_request;
         try body.appendShape(request.head ++ request.archived_archive ++ request.cursor ++ request.window ++ request.tail, .{
-            paths.store_identity.slice(), @as(?[]const u8, null), @as(u64, 0), session_list.formatArchivedCursor(window.cursor, &text), @as(u64, window.rows),
+            paths.store_identity.slice(), @as(u64, 0), session_list.formatArchivedCursor(window.cursor, &text), @as(u64, window.rows),
         });
         var read = try openRead(self, &paths, "/v1/list-sessions", body.slice(), null);
         defer read.close(self.io);
@@ -563,45 +555,6 @@ pub const Requests = struct {
         const response = try readReportBody(self.measured(&read.attempt), read.fd, gpa, modelListRefusal, deadline);
         defer gpa.free(response);
         return protocol_reply.modelRefresh(gpa, response, ticket);
-    }
-
-    pub fn skillSuggestions(self: Requests, gpa: std.mem.Allocator, store_path: []const u8, scope: @import("skill_suggestions.zig").Scope, prefix: []const u8) !@import("skill_suggestions.zig").Page {
-        try self.check();
-        if (prefix.len > 64 or !std.unicode.utf8ValidateSlice(prefix)) return error.InvalidPrefix;
-        switch (scope) {
-            .session => |session| try protocol_reply.validateIdentityInputs("", session),
-            .workspace => |workspace| if (workspace.len == 0 or workspace.len > protocol.max_workspace_bytes or !std.unicode.utf8ValidateSlice(workspace)) return error.InvalidWorkspace,
-        }
-        const paths = try resolveClientPaths(self.io, store_path);
-        const body = try gpa.create(protocol.RequestBuffer);
-        defer gpa.destroy(body);
-        body.len = 0;
-        switch (scope) {
-            .session => |session| {
-                try body.appendShape(protocol.skill_suggestions_session_request, .{ paths.store_identity.slice(), session, prefix });
-            },
-            .workspace => |workspace| {
-                try body.appendShape(protocol.skill_suggestions_workspace_request, .{ paths.store_identity.slice(), workspace, prefix });
-            },
-        }
-        var read = try openRead(self, &paths, "/v1/skill-suggestions", body.slice(), null);
-        defer read.close(self.io);
-        const Sink = struct {
-            bytes: std.ArrayList(u8) = .empty,
-            gpa: std.mem.Allocator,
-            pub fn feed(s: *@This(), bytes: []const u8) !void {
-                if (bytes.len > protocol.skill_suggestions_reply.max_bytes - s.bytes.items.len) return error.ResponseTooLarge;
-                try s.bytes.appendSlice(s.gpa, bytes);
-            }
-        };
-        var sink: Sink = .{ .gpa = gpa };
-        defer sink.bytes.deinit(gpa);
-        var buffer: ReplyBuffer = .{};
-        switch (try readReportResponse(self.measured(&read.attempt), read.fd, &sink, &buffer, null)) {
-            .report => {},
-            .command => |reply| return self.failRead(try self.captureReadFailure(reply)),
-        }
-        return protocol_reply.decodeSkillSuggestions(gpa, sink.bytes.items, prefix);
     }
 
     pub fn readPublicParts(self: Requests, route: Route, session: []const u8, owner: content_value.Owner, sink: anytype, reply_buffer: *ReplyBuffer) !protocol_reply.ReportReply {
@@ -878,7 +831,7 @@ pub fn stopHost(io: std.Io, input: HostStopInput, reply_buffer: *ReplyBuffer) !H
         try body.appendShape(protocol.host_drain_request, .{ paths.store_identity.slice(), seconds })
     else
         try body.appendShape(protocol.host_stop_request, .{paths.store_identity.slice()});
-    const reply = sendSource(.{ .io = io, .drop_reply = input.drop_reply }, &paths, "/v1/control/host-stop", ResponseTiming.mutation, body.len, null, body.slice(), &input.instance, null, reply_buffer, null).get();
+    const reply = sendSource(.{ .io = io, .drop_reply = input.drop_reply }, &paths, "/v1/control/host-stop", ResponseTiming.mutation, body.len, null, body.slice(), &input.instance, reply_buffer, null).get();
     const result = reply catch |err| return if (err == error.FileNotFound or err == error.ConnectionRefused)
         .unavailable
     else
@@ -1587,7 +1540,7 @@ test "SH-99 upgrade Host observation reads the current wire in one exchange and 
             const response_wire = responseWire(self.mode);
             const body_wire = if (self.mode == .body_mismatch or self.mode == .activation_body_version) protocol.wire_version else response_wire;
             var body_buffer: [1024]u8 = undefined;
-            const host_body = try std.fmt.bufPrint(&body_buffer, "{{\"version\":\"{s}\",\"type\":\"host_info\",\"store\":\"{s}\",\"instance\":\"000102030405060708090a0b0c0d0e0f\",\"active_capacity\":\"17\",\"intake_capacity\":\"10\",\"descriptor_limit\":\"256\",\"started_at\":\"1792918800\",\"custody_occupied\":\"3\",\"paused\":true,\"capabilities\":{{\"bash\":true,\"connections\":[{{\"name\":\"codex\",\"label\":\"ChatGPT (device code)\",\"route\":\"endpoint\"}}]}}}}", .{ body_wire, if (self.mode == .activation_wrong_store) "/wrong-store" else self.store });
+            const host_body = try std.fmt.bufPrint(&body_buffer, "{{\"version\":\"{s}\",\"type\":\"host_info\",\"store\":\"{s}\",\"instance\":\"000102030405060708090a0b0c0d0e0f\",\"active_capacity\":\"17\",\"intake_capacity\":\"10\",\"descriptor_limit\":\"256\",\"started_at\":\"1792918800\",\"custody_occupied\":\"3\",\"paused\":true,\"capabilities\":{{\"connections\":[{{\"name\":\"codex\",\"label\":\"ChatGPT (device code)\",\"route\":\"endpoint\"}}]}}}}", .{ body_wire, if (self.mode == .activation_wrong_store) "/wrong-store" else self.store });
             var error_buffer: [256]u8 = undefined;
             const body: []const u8 = switch (self.mode) {
                 .activation_400, .activation_bad_rejection, .activation_500, .activation_503, .strict_503 => try std.fmt.bufPrint(&error_buffer, "{{\"version\":\"{s}\",\"type\":\"invocation_error\",\"code\":\"{s}\"}}", .{ response_wire, if (self.mode == .activation_bad_rejection) "SomeOtherFailure" else "WrongWireVersion" }),
@@ -2070,30 +2023,28 @@ pub fn captureModelInterruption(io: std.Io, input: ModelInterruptionInput, targe
 pub fn listSessions(
     io: std.Io,
     store_path: []const u8,
-    workspace: ?[]const u8,
     cursor: protocol_reply.SessionListCursor,
     destination: std.Io.File,
     reply_buffer: *ReplyBuffer,
 ) !protocol_reply.ReportReply {
-    return (Requests{ .io = io }).listSessions(store_path, workspace, cursor, destination, reply_buffer);
+    return (Requests{ .io = io }).listSessions(store_path, cursor, destination, reply_buffer);
 }
 
 pub fn listSessionsFiltered(
     io: std.Io,
     store_path: []const u8,
-    workspace: ?[]const u8,
     archive: protocol.SessionArchiveFilter,
     cursor: protocol_reply.SessionListCursor,
     destination: std.Io.File,
     reply_buffer: *ReplyBuffer,
 ) !protocol_reply.ReportReply {
-    return (Requests{ .io = io }).listSessionsFiltered(store_path, workspace, archive, cursor, destination, reply_buffer);
+    return (Requests{ .io = io }).listSessionsFiltered(store_path, archive, cursor, destination, reply_buffer);
 }
 
-fn appendListSessions(body: anytype, store: []const u8, workspace: ?[]const u8, archive: protocol.SessionArchiveFilter, cursor: protocol_reply.SessionListCursor) !void {
+fn appendListSessions(body: anytype, store: []const u8, archive: protocol.SessionArchiveFilter, cursor: protocol_reply.SessionListCursor) !void {
     const request = protocol.list_sessions_request;
     const first = request.head ++ request.archive ++ request.cursor;
-    const listed = .{ store, workspace, archive, cursor.before };
+    const listed = .{ store, archive, cursor.before };
     var token: [protocol.SinceToken.max_bytes]u8 = undefined;
     const since = if (cursor.since) |since| since.format(&token) else return body.appendShape(first ++ request.tail, listed);
     if (cursor.changed) |*changed|
@@ -2653,7 +2604,8 @@ fn capturedIdentity(prefix: []const u8, handle: []const u8) !protocol_reply.Muta
     };
     const parsed = try std.json.parseFromSlice(Fields, std.heap.c_allocator, head[0 .. kind_marker + 1], .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
-    if (!std.mem.eql(u8, parsed.value.version, protocol.wire_version) or !std.mem.eql(u8, parsed.value.key, handle)) return error.InvalidRequestRecord;
+    _ = hex_value.decodeLowerExact(protocol.wire_version.len / 2, parsed.value.version) catch return error.InvalidRequestRecord;
+    if (!std.mem.eql(u8, parsed.value.key, handle)) return error.InvalidRequestRecord;
     var store: @FieldType(protocol_reply.MutationIdentity, "store") = .{};
     try store.set(parsed.value.store);
     var key: @FieldType(protocol_reply.MutationIdentity, "key") = .{};
@@ -2700,7 +2652,6 @@ fn writeConfigureCapture(io: std.Io, paths: *const platform.Paths, input: Config
 fn writeConfigureRequest(capture: *Capture, store: []const u8, key: []const u8, session: []const u8, input: ConfigureInput) !void {
     try capture.writeRequest(protocol.configure_request.head, .{ store, key, session });
     try capture.writeConfiguration(input);
-    if (input.reload_skills) try capture.writeRequest(protocol.configure_request.reload_skills, .{});
     if (input.require_model) try capture.writeRequest(protocol.configure_request.require_model, .{});
     if (input.preset.present) try capture.writeRequest(protocol.configure_request.preset, .{input.preset.value});
     try capture.writeRequest(protocol.configure_request.tail, .{});
@@ -3361,81 +3312,14 @@ fn openRead(requests: Requests, paths: *const platform.Paths, comptime route: []
     const fd = try connectRequest(requests, address, until);
     errdefer closeSocket(requests.io, fd);
     var header_buffer: [512]u8 = undefined;
-    const header = try requestHead(&header_buffer, .{ .attempt = attempt.id, .memory = attempt.memory, .route = route, .length = body.len, .environment_bytes = null, .instance = null, .drop_reply = null });
+    const header = try requestHead(&header_buffer, .{ .attempt = attempt.id, .memory = attempt.memory, .route = route, .length = body.len, .instance = null, .drop_reply = null });
     try writeAllRequest(requests, fd, header, until);
     try writeAllRequest(requests, fd, body, until);
     return .{ .fd = fd, .attempt = attempt };
 }
 
 pub const SendError = ErrorOf(std.Io.net.UnixAddress.init) || ErrorOf(connectRequest) || ErrorOf(uploadRequest) || ErrorOf(readCommandResponse);
-pub const MutationSendError = SendError || ErrorOf(CapturedRecord.resolvePaths) || error{ Cancelled, EnvironmentTooLarge, RequestBindingMismatch };
-
-pub const Environment = struct {
-    map: *const std.process.Environ.Map,
-
-    pub const empty: Environment = .{ .map = &empty_map };
-    const empty_map: std.process.Environ.Map = .{ .array_hash_map = .empty, .allocator = undefined };
-
-    pub fn bytes(self: Environment) u64 {
-        var total: u64 = 0;
-        for (self.map.keys(), self.map.values()) |name, value| {
-            if (environment_rule.forwards(name, value)) total += environment_rule.entryBytes(name, value);
-        }
-        return total;
-    }
-
-    pub fn largest(self: Environment) [3]?[]const u8 {
-        var names: [3]?[]const u8 = @splat(null);
-        var sizes: [3]usize = @splat(0);
-        for (self.map.keys(), self.map.values()) |name, value| {
-            if (!environment_rule.forwards(name, value)) continue;
-            var size = environment_rule.entryBytes(name, value);
-            var held: ?[]const u8 = name;
-            for (&names, &sizes) |*slot_name, *slot_size| {
-                if (held == null or size <= slot_size.*) continue;
-                std.mem.swap(?[]const u8, slot_name, &held);
-                std.mem.swap(usize, slot_size, &size);
-            }
-        }
-        return names;
-    }
-
-    const shown_name_bytes = 32;
-    const too_large_head = "this shell's environment is {d} bytes, over the {d} a Message carries for Bash; nothing was sent. Largest variables:";
-    pub const too_large_bytes = too_large_head.len + 2 * 20 + 3 * (", ".len + TerminalText.max_bytes_per_byte * shown_name_bytes) + ".".len;
-
-    pub fn describeTooLarge(self: Environment, writer: *std.Io.Writer) !void {
-        try writer.print(too_large_head, .{ self.bytes(), protocol.max_environment_bytes });
-        for (self.largest(), 0..) |name, index| if (name) |value| {
-            try writer.writeAll(if (index == 0) " " else ", ");
-            var text: TerminalText = .{ .mode = .line };
-            try text.feed(writer, value[0..@min(value.len, shown_name_bytes)]);
-            try text.finish(writer);
-        };
-        try writer.writeAll(".");
-    }
-
-    fn upload(self: Environment, requests: Requests, fd: std.posix.fd_t, buffer: []u8, until: ?i128) !void {
-        var used: usize = 0;
-        for (self.map.keys(), self.map.values()) |name, value| {
-            if (!environment_rule.forwards(name, value)) continue;
-            for ([_][]const u8{ name, "=", value, "\x00" }) |piece| {
-                var rest = piece;
-                while (rest.len != 0) {
-                    const take = @min(rest.len, buffer.len - used);
-                    @memcpy(buffer[used..][0..take], rest[0..take]);
-                    used += take;
-                    rest = rest[take..];
-                    if (used == buffer.len) {
-                        try writeAllRequest(requests, fd, buffer, until);
-                        used = 0;
-                    }
-                }
-            }
-        }
-        try writeAllRequest(requests, fd, buffer[0..used], until);
-    }
-};
+pub const MutationSendError = SendError || ErrorOf(CapturedRecord.resolvePaths) || error{ Cancelled, RequestBindingMismatch };
 
 fn sendSource(
     requests: Requests,
@@ -3446,7 +3330,6 @@ fn sendSource(
     file: ?*std.Io.File,
     bytes: ?[]const u8,
     instance: ?*const protocol.InstanceId,
-    environment: ?Environment,
     reply_buffer: anytype,
     until: ?i128,
 ) Stepped(SendError, protocol_reply.CommandReply) {
@@ -3455,7 +3338,7 @@ fn sendSource(
     const address = std.Io.net.UnixAddress.init(paths.socket.slice()) catch |err| return .fail(.endpoint, err);
     const fd = connectRequest(requests, address, until) catch |err| return .fail(.connect, err);
     defer closeSocket(requests.io, fd);
-    uploadRequest(requests.measured(&attempt), fd, route, timing, length, file, bytes, instance, environment, until) catch |err| return .fail(.upload, err);
+    uploadRequest(requests.measured(&attempt), fd, route, timing, length, file, bytes, instance, until) catch |err| return .fail(.upload, err);
     const reply = readCommandResponseRequest(requests.measured(&attempt), fd, reply_buffer, timing, until) catch |err| return .fail(.admission_response, err);
     return .{ .done = reply };
 }
@@ -3465,25 +3348,22 @@ const RequestHeadFields = struct {
     attempt: u64 = 0,
     route: []const u8,
     length: u64,
-    environment_bytes: ?u64,
     instance: ?*const protocol.InstanceId,
     drop_reply: ?[]const u8,
 };
 
 fn requestHead(buffer: []u8, fields: RequestHeadFields) error{NoSpaceLeft}![]const u8 {
     var out = std.Io.Writer.fixed(buffer);
-    const environment_bytes = fields.environment_bytes orelse 0;
-    out.print("POST {s} HTTP/1.1\r\nHost: local\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\nX-Rui-Wire-Version: " ++ protocol.wire_version ++ "\r\n", .{ fields.route, environment_bytes + fields.length }) catch return error.NoSpaceLeft;
+    out.print("POST {s} HTTP/1.1\r\nHost: local\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\nX-Rui-Wire-Version: " ++ protocol.wire_version ++ "\r\n", .{ fields.route, fields.length }) catch return error.NoSpaceLeft;
     if (fields.attempt != 0) out.print(profile_header.name ++ ": {d}\r\n", .{fields.attempt}) catch return error.NoSpaceLeft;
     if (fields.memory) out.writeAll(@import("profile_memory.zig").header ++ ": 1\r\n") catch return error.NoSpaceLeft;
-    if (fields.environment_bytes) |bytes| out.print("X-Rui-Environment-Bytes: {d}\r\n", .{bytes}) catch return error.NoSpaceLeft;
     if (fields.instance) |id| out.print("X-Rui-Host-Instance: {s}\r\n", .{std.fmt.bytesToHex(id.*, .lower)}) catch return error.NoSpaceLeft;
     if (fields.drop_reply) |drop| out.print("X-Rui-Test-Drop-Reply: {s}\r\n", .{drop}) catch return error.NoSpaceLeft;
     out.writeAll("\r\n") catch return error.NoSpaceLeft;
     return out.buffered();
 }
 
-test "a request head carries the environment, Host instance and test drop headers only when given" {
+test "a request head carries Host instance and test drop headers only when given" {
     const prefix = "POST /r HTTP/1.1\r\nHost: local\r\nContent-Type: application/json\r\nContent-Length: ";
     const wire = "\r\nConnection: close\r\nX-Rui-Wire-Version: " ++ protocol.wire_version ++ "\r\n";
     const id: protocol.InstanceId = @splat(0xab);
@@ -3491,15 +3371,14 @@ test "a request head carries the environment, Host instance and test drop header
     const Row = struct { fields: RequestHeadFields, want: []const u8 };
     var buffer: [512]u8 = undefined;
     for ([_]Row{
-        .{ .fields = .{ .route = "/r", .length = 7, .environment_bytes = null, .instance = null, .drop_reply = null }, .want = prefix ++ "7" ++ wire ++ "\r\n" },
-        .{ .fields = .{ .route = "/r", .length = 7, .environment_bytes = 3, .instance = null, .drop_reply = null }, .want = prefix ++ "10" ++ wire ++ "X-Rui-Environment-Bytes: 3\r\n\r\n" },
-        .{ .fields = .{ .route = "/r", .length = 0, .environment_bytes = 0, .instance = null, .drop_reply = null }, .want = prefix ++ "0" ++ wire ++ "X-Rui-Environment-Bytes: 0\r\n\r\n" },
-        .{ .fields = .{ .route = "/r", .length = 7, .environment_bytes = null, .instance = &id, .drop_reply = null }, .want = prefix ++ "7" ++ wire ++ "X-Rui-Host-Instance: " ++ hex ++ "\r\n\r\n" },
-        .{ .fields = .{ .route = "/r", .length = 7, .environment_bytes = null, .instance = null, .drop_reply = "after" }, .want = prefix ++ "7" ++ wire ++ "X-Rui-Test-Drop-Reply: after\r\n\r\n" },
-        .{ .fields = .{ .route = "/r", .length = 7, .environment_bytes = 3, .instance = &id, .drop_reply = "after" }, .want = prefix ++ "10" ++ wire ++ "X-Rui-Environment-Bytes: 3\r\nX-Rui-Host-Instance: " ++ hex ++ "\r\nX-Rui-Test-Drop-Reply: after\r\n\r\n" },
+        .{ .fields = .{ .route = "/r", .length = 7, .instance = null, .drop_reply = null }, .want = prefix ++ "7" ++ wire ++ "\r\n" },
+        .{ .fields = .{ .route = "/r", .length = 0, .instance = null, .drop_reply = null }, .want = prefix ++ "0" ++ wire ++ "\r\n" },
+        .{ .fields = .{ .route = "/r", .length = 7, .instance = &id, .drop_reply = null }, .want = prefix ++ "7" ++ wire ++ "X-Rui-Host-Instance: " ++ hex ++ "\r\n\r\n" },
+        .{ .fields = .{ .route = "/r", .length = 7, .instance = null, .drop_reply = "after" }, .want = prefix ++ "7" ++ wire ++ "X-Rui-Test-Drop-Reply: after\r\n\r\n" },
+        .{ .fields = .{ .route = "/r", .length = 7, .instance = &id, .drop_reply = "after" }, .want = prefix ++ "7" ++ wire ++ "X-Rui-Host-Instance: " ++ hex ++ "\r\nX-Rui-Test-Drop-Reply: after\r\n\r\n" },
     }) |row| try std.testing.expectEqualStrings(row.want, try requestHead(&buffer, row.fields));
     var small: [16]u8 = undefined;
-    try std.testing.expectError(error.NoSpaceLeft, requestHead(&small, .{ .route = "/r", .length = 7, .environment_bytes = null, .instance = null, .drop_reply = null }));
+    try std.testing.expectError(error.NoSpaceLeft, requestHead(&small, .{ .route = "/r", .length = 7, .instance = null, .drop_reply = null }));
 }
 
 fn uploadRequest(
@@ -3511,7 +3390,6 @@ fn uploadRequest(
     file: ?*std.Io.File,
     bytes: ?[]const u8,
     instance: ?*const protocol.InstanceId,
-    environment: ?Environment,
     until: ?i128,
 ) !void {
     var header_buffer: [512]u8 = undefined;
@@ -3519,7 +3397,6 @@ fn uploadRequest(
     const head = try requestHead(&header_buffer, .{
         .route = route,
         .length = length,
-        .environment_bytes = if (environment) |value| value.bytes() else null,
         .instance = instance,
         .drop_reply = requests.drop_reply,
         .attempt = if (requests.attempt) |a| a.id else 0,
@@ -3527,7 +3404,6 @@ fn uploadRequest(
     });
     try writeAllRequest(requests, fd, head, until);
     var buffer: [protocol.content_window_bytes]u8 = undefined;
-    if (environment) |value| try value.upload(requests, fd, &buffer, until);
     const source = file orelse return writeAllRequest(requests, fd, bytes.?, until);
     var sent: u64 = 0;
     while (sent < length) {
@@ -4737,7 +4613,7 @@ test "client activity peer boundary rejects noncanonical IDs and owns canonical 
         var body: protocol.RequestBuffer = .{};
         try body.append("{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"activity_page\",\"delta\":\"full\",\"since\":null,\"end\":\"1\",\"direction\":\"forward\",\"items\":[{\"position\":\"1\",\"ordinal\":\"0\",\"at\":\"1\",\"value\":{\"received\":{\"admission\":\"1\",\"key\":\"key\\u0000雪\",\"turn\":null,\"state\":\"queued\",\"admitted_at\":\"1\",\"content\":{\"type\":\"text\",\"bytes\":\"3\",\"sha256\":\"abababababababababababababababababababababababababababababababab\"},\"origin\":{\"peer\":{\"session\":");
         try body.appendJsonString(session);
-        try body.append("}}}}}],\"more\":false,\"aggregates\":{\"as_of\":\"1\",\"call_activity\":{\"total\":\"0\",\"entries\":[]},\"queued\":{\"count\":\"0\",\"oldest_position\":\"0\",\"newest_admission\":\"0\",\"newest_position\":\"0\",\"newest_content\":null}},\"work\":{\"creator\":null,\"read_version\":\"00000000000000000000000000000000.0\",\"state\":{\"kind\":\"idle\",\"since\":\"1\"},\"turn\":null,\"operation\":null,\"first_action\":null,\"actions\":{\"stop\":false,\"interrupt\":null,\"decide\":null},\"revision\":\"1\",\"workspace\":\"/w\"}}");
+        try body.append("}}}}}],\"more\":false,\"aggregates\":{\"as_of\":\"1\",\"call_activity\":{\"total\":\"0\",\"entries\":[]},\"queued\":{\"count\":\"0\",\"oldest_position\":\"0\",\"newest_admission\":\"0\",\"newest_position\":\"0\",\"newest_content\":null}},\"work\":{\"creator\":null,\"read_version\":\"00000000000000000000000000000000.0\",\"state\":{\"kind\":\"idle\",\"since\":\"1\"},\"turn\":null,\"operation\":null,\"first_action\":null,\"actions\":{\"stop\":false,\"interrupt\":null,\"decide\":null},\"revision\":\"1\"}}");
         if (index < 2) {
             const page = try protocol_reply.ActivityPage.parse(body.slice(), .{});
             @memset(body.bytes[0..body.len], 'x');
@@ -4758,7 +4634,7 @@ test "client activity sender labels are canonical or refused" {
         try body.appendJsonString("k7m2qx");
         try body.append(",\"label\":");
         try body.appendJsonString(case.label);
-        try body.append("}}}}}],\"more\":false,\"aggregates\":{\"as_of\":\"1\",\"call_activity\":{\"total\":\"0\",\"entries\":[]},\"queued\":{\"count\":\"0\",\"oldest_position\":\"0\",\"newest_admission\":\"0\",\"newest_position\":\"0\",\"newest_content\":null}},\"work\":{\"creator\":null,\"read_version\":\"00000000000000000000000000000000.0\",\"state\":{\"kind\":\"idle\",\"since\":\"1\"},\"turn\":null,\"operation\":null,\"first_action\":null,\"actions\":{\"stop\":false,\"interrupt\":null,\"decide\":null},\"revision\":\"1\",\"workspace\":\"/w\"}}");
+        try body.append("}}}}}],\"more\":false,\"aggregates\":{\"as_of\":\"1\",\"call_activity\":{\"total\":\"0\",\"entries\":[]},\"queued\":{\"count\":\"0\",\"oldest_position\":\"0\",\"newest_admission\":\"0\",\"newest_position\":\"0\",\"newest_content\":null}},\"work\":{\"creator\":null,\"read_version\":\"00000000000000000000000000000000.0\",\"state\":{\"kind\":\"idle\",\"since\":\"1\"},\"turn\":null,\"operation\":null,\"first_action\":null,\"actions\":{\"stop\":false,\"interrupt\":null,\"decide\":null},\"revision\":\"1\"}}");
         if (case.ok) {
             const page = try protocol_reply.ActivityPage.parse(body.slice(), .{});
             @memset(body.bytes[0..body.len], 'x');
@@ -4915,7 +4791,9 @@ fn checkCreatingMessageCapture() !void {
         defer parsed.deinit();
         const object = parsed.value.object;
         try std.testing.expectEqualStrings("", object.get("session").?.string);
-        try std.testing.expectEqualStrings("custom", object.get("configuration").?.object.get("model").?.string);
+        const configuration = object.get("configuration").?.object;
+        try std.testing.expect(!configuration.contains("workspace"));
+        try std.testing.expectEqualStrings("custom", configuration.get("model").?.string);
         try std.testing.expectEqualStrings("hello", object.get("text").?.object.get("value").?.string);
         try std.testing.expectEqual(require_model, object.contains("require_model"));
         if (require_model) try std.testing.expect(object.get("require_model").?.bool);
@@ -4986,6 +4864,7 @@ fn checkCreatingConfigureCapture() !void {
         try std.testing.expectEqualStrings("", parsed.value.object.get("session").?.string);
         try std.testing.expect(parsed.value.object.get("require_model").?.bool);
         const settings = parsed.value.object.get("configuration").?.object;
+        try std.testing.expect(!settings.contains("workspace"));
         try std.testing.expectEqual(case.effort.present, settings.contains("effort"));
         if (case.effort.present) {
             if (case.effort.value) |_| try std.testing.expectEqualStrings("high", settings.get("effort").?.string) else try std.testing.expect(settings.get("effort").? == .null);
@@ -5037,7 +4916,7 @@ fn testResend(io: std.Io, saved: SavedRecord) !protocol_reply.MutationReply {
     var record = try openCaptured(io, saved);
     defer record.close(io);
     var reply: ReplyBuffer = .{};
-    return (Requests{ .io = io }).sendCaptured(&record, .empty, &reply).get();
+    return (Requests{ .io = io }).sendCaptured(&record, &reply).get();
 }
 
 test "retry and generated recovery select captured mutations by kind" {
@@ -5127,7 +5006,7 @@ test "capture returns original identity before send and preserves empty explicit
         try std.testing.expectEqualStrings("k7m2qx", saved.session.slice());
         try std.testing.expectEqual(protocol.CommandKind.message, saved.kind);
         var reply: ReplyBuffer = .{};
-        try std.testing.expectError(error.FileNotFound, (Requests{ .io = io }).sendCaptured(&generated, .empty, &reply).get());
+        try std.testing.expectError(error.FileNotFound, (Requests{ .io = io }).sendCaptured(&generated, &reply).get());
         try std.testing.expectEqualStrings(saved.key.slice(), generated.identity().key.slice());
         try std.testing.expectEqualStrings(root, generated.identity().store.slice());
     }
@@ -5190,11 +5069,11 @@ test "capture and send name the step a failure stopped in" {
     var captured = try captureMessage(io, .{ .store = root, .session = "k7m2qx", .text_path = "", .text = "x" }, .{ .generated = root }).get();
     defer captured.close(io);
     var reply: ReplyBuffer = .{};
-    const failure = (Requests{ .io = io }).sendCaptured(&captured, .empty, &reply).failed;
+    const failure = (Requests{ .io = io }).sendCaptured(&captured, &reply).failed;
     try std.testing.expectEqual(@as(?Step, .connect), failure.step);
     try std.testing.expect(!failure.step.?.mayHaveReachedHost());
     const stop: Cancellation = .{ .stopped = .init(true) };
-    const cancelled = (Requests{ .io = io, .cancellation = &stop }).sendCaptured(&captured, .empty, &reply).failed;
+    const cancelled = (Requests{ .io = io, .cancellation = &stop }).sendCaptured(&captured, &reply).failed;
     try std.testing.expectEqual(@as(?Step, null), cancelled.step);
     try std.testing.expectEqual(error.Cancelled, cancelled.err);
 }
@@ -5223,6 +5102,7 @@ test "capture retransmits complete original bytes after a lost reply" {
                 used += 1;
             }
             try std.testing.expect(std.mem.startsWith(u8, head[0..used], "POST /v1/message HTTP/1.1\r\n"));
+            try std.testing.expect(std.mem.indexOf(u8, head[0..used], "X-Rui-Environment-Bytes:") == null);
             var length_buffer: [64]u8 = undefined;
             const length = try std.fmt.bufPrint(&length_buffer, "Content-Length: {d}\r\n", .{expected.len});
             try std.testing.expect(std.mem.indexOf(u8, head[0..used], length) != null);
@@ -5271,7 +5151,7 @@ test "capture retransmits complete original bytes after a lost reply" {
         const peer = try std.Thread.spawn(.{}, Peer.serve, .{ sockets[1], expected, response });
         var buffer: ReplyBuffer = .{};
         const timing: ResponseTiming = if (response == .silent) .{ .inactivity_ms = 200, .wait_for_first_byte = false } else .mutation;
-        const sent = (Requests{ .io = connected_io, .mutation_timing = timing }).sendCaptured(&captured, .empty, &buffer);
+        const sent = (Requests{ .io = connected_io, .mutation_timing = timing }).sendCaptured(&captured, &buffer);
         const result = sent.get();
         peer.join();
         if (Peer.failure) |err| return err;
@@ -5286,122 +5166,6 @@ test "capture retransmits complete original bytes after a lost reply" {
         }
         try std.testing.expectEqualStrings("owned-key", captured.identity().key.slice());
     }
-}
-
-test "a Message uploads its environment ahead of the unchanged record and other mutations carry none" {
-    const Peer = struct {
-        var client_fd: std.posix.fd_t = undefined;
-        var connects: usize = 0;
-        var head: [512]u8 = undefined;
-        var head_len: usize = 0;
-        var body: [8192]u8 = undefined;
-        var body_len: usize = 0;
-        var failure: ?anyerror = null;
-        fn connect(_: ?*anyopaque, _: *const std.Io.net.UnixAddress) std.Io.net.UnixAddress.ConnectError!std.Io.net.Socket.Handle {
-            connects += 1;
-            return client_fd;
-        }
-        fn serve(fd: std.posix.fd_t) void {
-            exchange(fd) catch |err| {
-                failure = err;
-            };
-        }
-        fn exchange(fd: std.posix.fd_t) !void {
-            defer closeTestDescriptor(fd);
-            head_len = 0;
-            while (!std.mem.endsWith(u8, head[0..head_len], "\r\n\r\n")) {
-                if (head_len == head.len) return error.TestRequestHeadTooLarge;
-                if (std.posix.system.read(fd, head[head_len..].ptr, 1) != 1) return error.TestRequestTruncated;
-                head_len += 1;
-            }
-            const marker = "Content-Length: ";
-            const start = (std.mem.indexOf(u8, head[0..head_len], marker) orelse return error.TestMissingLength) + marker.len;
-            const length = try std.fmt.parseInt(usize, head[start..std.mem.indexOfScalarPos(u8, head[0..head_len], start, '\r').?], 10);
-            if (length > body.len) return error.TestRequestTooLarge;
-            body_len = 0;
-            while (body_len < length) {
-                const n = std.posix.system.read(fd, body[body_len..length].ptr, length - body_len);
-                if (n <= 0) return error.TestRequestTruncated;
-                body_len += @intCast(n);
-            }
-            try writeAll(fd, empty_test_response);
-        }
-        fn send(io: std.Io, captured: *CapturedRecord, environment: Environment) !Stepped(MutationSendError, protocol_reply.MutationReply) {
-            const sockets = try socketPair();
-            client_fd = sockets[0];
-            failure = null;
-            const peer = try std.Thread.spawn(.{}, serve, .{sockets[1]});
-            var buffer: ReplyBuffer = .{};
-            const sent = (Requests{ .io = io }).sendCaptured(captured, environment, &buffer);
-            peer.join();
-            if (failure) |err| return err;
-            return sent;
-        }
-    };
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-    try tmp.dir.setPermissions(io, .fromMode(0o700));
-    var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const root = root_buffer[0..try tmp.dir.realPath(io, &root_buffer)];
-    var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buffer, "{s}/message", .{root});
-    var vtable = io.vtable.*;
-    vtable.netConnectUnix = Peer.connect;
-    const connected_io: std.Io = .{ .userdata = io.userdata, .vtable = &vtable };
-
-    var map = std.process.Environ.Map.init(std.testing.allocator);
-    defer map.deinit();
-    try map.put("CLIENT_MARK", "distinctive-7f3a\xe9");
-    try map.put("RUI_STORE", "/elsewhere");
-    try map.put("B", "x=y");
-    const environment: Environment = .{ .map = &map };
-    const entries = "CLIENT_MARK=distinctive-7f3a\xe9\x00B=x=y\x00";
-    try std.testing.expectEqual(@as(u64, entries.len), environment.bytes());
-
-    var captured = try captureMessage(io, .{ .store = root, .session = "k7m2qx", .text_path = "", .text = "run it" }, .{ .explicit = .{ .record = path, .key = "environment-key" } }).get();
-    defer captured.close(io);
-    const record = try tmp.dir.readFileAlloc(io, "message", std.testing.allocator, .unlimited);
-    defer std.testing.allocator.free(record);
-    _ = (try Peer.send(connected_io, &captured, environment)).get() catch {};
-    var expected_head: [128]u8 = undefined;
-    try std.testing.expect(std.mem.indexOf(u8, Peer.head[0..Peer.head_len], try std.fmt.bufPrint(&expected_head, "Content-Length: {d}\r\n", .{entries.len + record.len})) != null);
-    try std.testing.expect(std.mem.indexOf(u8, Peer.head[0..Peer.head_len], try std.fmt.bufPrint(&expected_head, "X-Rui-Environment-Bytes: {d}\r\n", .{entries.len})) != null);
-    try std.testing.expectEqualStrings(entries, Peer.body[0..entries.len]);
-    try std.testing.expectEqualSlices(u8, record, Peer.body[entries.len..Peer.body_len]);
-    const saved = try tmp.dir.readFileAlloc(io, "message", std.testing.allocator, .unlimited);
-    defer std.testing.allocator.free(saved);
-    try std.testing.expectEqualSlices(u8, record, saved);
-    try std.testing.expect(std.mem.indexOf(u8, saved, "distinctive-7f3a") == null);
-
-    const large = try std.testing.allocator.alloc(u8, protocol.max_environment_bytes);
-    defer std.testing.allocator.free(large);
-    @memset(large, 'v');
-    try map.put("LARGE", large);
-    try map.put("MIDDLE", large[0..300]);
-    try map.put("SMALL", large[0..200]);
-    const connects = Peer.connects;
-    var buffer: ReplyBuffer = .{};
-    const refused = (Requests{ .io = connected_io }).sendCaptured(&captured, environment, &buffer).failed;
-    try std.testing.expectEqual(error.EnvironmentTooLarge, refused.err);
-    try std.testing.expectEqual(@as(?Step, null), refused.step);
-    try std.testing.expectEqual(connects, Peer.connects);
-    const largest = environment.largest();
-    try std.testing.expectEqualStrings("LARGE", largest[0].?);
-    try std.testing.expectEqualStrings("MIDDLE", largest[1].?);
-    try std.testing.expectEqualStrings("SMALL", largest[2].?);
-    var described: [Environment.too_large_bytes]u8 = undefined;
-    var described_writer = std.Io.Writer.fixed(&described);
-    try environment.describeTooLarge(&described_writer);
-    try std.testing.expect(std.mem.endsWith(u8, described_writer.buffered(), "Largest variables: LARGE, MIDDLE, SMALL."));
-    try std.testing.expect(std.mem.indexOf(u8, described_writer.buffered(), "over the 65536 a Message carries") != null);
-
-    var stop = try captureSessionStop(io, .{ .store = root, .session = "k7m2qx" }, .{ .generated = root });
-    defer stop.close(io);
-    _ = (try Peer.send(connected_io, &stop, environment)).get() catch {};
-    try std.testing.expect(std.mem.startsWith(u8, Peer.head[0..Peer.head_len], "POST /v1/control/session-stop HTTP/1.1\r\n"));
-    try std.testing.expect(std.mem.indexOf(u8, Peer.head[0..Peer.head_len], "X-Rui-Environment") == null);
-    try std.testing.expectEqual(@as(u64, Peer.body_len), stop.length);
 }
 
 test "capture publication transfers original inode across pathname replacement" {
@@ -5864,9 +5628,9 @@ test "Session list client renders each cursor's request exactly" {
     };
     inline for (comptime std.meta.tags(protocol.SessionArchiveFilter)) |archive| inline for (cases) |case| {
         var body: protocol.RequestBuffer = .{};
-        try appendListSessions(&body, "/store", null, archive, case[0]);
+        try appendListSessions(&body, "/store", archive, case[0]);
         var expected: [512]u8 = undefined;
-        try std.testing.expectEqualStrings(try std.fmt.bufPrint(&expected, "{{\"version\":\"" ++ protocol.wire_version ++ "\",\"kind\":\"list_sessions\",\"store\":\"/store\",\"workspace\":null,\"archive\":\"{s}\",\"before\":\"{d}\"{s}}}", .{ @tagName(archive), case[0].before, case[1] }), body.slice());
+        try std.testing.expectEqualStrings(try std.fmt.bufPrint(&expected, "{{\"version\":\"" ++ protocol.wire_version ++ "\",\"kind\":\"list_sessions\",\"store\":\"/store\",\"archive\":\"{s}\",\"before\":\"{d}\"{s}}}", .{ @tagName(archive), case[0].before, case[1] }), body.slice());
     };
 }
 
@@ -6351,13 +6115,13 @@ test "transport cancellation preserves caller capture and rejects before path ac
     var captured: CapturedRecord = .{ .file = .{ .handle = -1, .flags = .{ .nonblocking = false } }, .length = 0, .saved = .{ .kind = .configure }, .target = .configure, .replay = .generated, .routing = .{} };
     try captured.saved.store.set("/never-open");
     var buffer: ReplyBuffer = .{};
-    try std.testing.expectError(error.Cancelled, requests.sendCaptured(&captured, .empty, &buffer).get());
+    try std.testing.expectError(error.Cancelled, requests.sendCaptured(&captured, &buffer).get());
     try std.testing.expectEqual(@as(std.posix.fd_t, -1), captured.file.handle);
     const file = captured.file;
     const address = try protocol_reply.MessageAddress.init("/never-open", "k7m2qx", "k");
     try std.testing.expectError(error.Cancelled, requests.observeMessage(null, &address));
     try std.testing.expectError(error.Cancelled, requests.inspectSession(.{ .selected = "/never-open" }, "s", .current, file, &buffer));
-    try std.testing.expectError(error.Cancelled, requests.listSessions("/never-open", null, .{}, file, &buffer));
+    try std.testing.expectError(error.Cancelled, requests.listSessions("/never-open", .{}, file, &buffer));
     try std.testing.expectError(error.Cancelled, requests.readAction("/never-open", "s", 1, 0, 0, file, &buffer));
     try std.testing.expectEqual(@as(usize, 0), buffer.len);
     std.debug.print("transport metadata: Requests={d} Cancellation={d}; existing window={d}; no transport heap/worker/queue\n", .{
@@ -6373,7 +6137,7 @@ test "transport cancellation returns before silent peer release and retains pinn
         done: std.atomic.Value(bool) = .init(false),
         fn run(self: *@This()) void {
             var reply: ReplyBuffer = .{};
-            _ = self.requests.sendCaptured(self.captured, .empty, &reply).get() catch |err| {
+            _ = self.requests.sendCaptured(self.captured, &reply).get() catch |err| {
                 self.failure = err;
             };
             self.done.store(true, .release);
@@ -6516,7 +6280,7 @@ test "transport cancellation retains synchronous sink loans and respects deliver
                     const reply = if (self.kind == .inspect)
                         try self.requests.inspectSession(.{ .selected = self.root }, "k7m2qx", .current, &self.sink, &buffer)
                     else
-                        try self.requests.listSessions(self.root, null, .{}, &self.sink, &buffer);
+                        try self.requests.listSessions(self.root, .{}, &self.sink, &buffer);
                     self.bytes = switch (reply) {
                         .report => |report| report.bytes,
                         .command => return error.ExpectedReport,
@@ -6734,24 +6498,6 @@ test "a stopped Host's socket fails requests only in ways hostUnreachable names"
     try std.testing.expect(!hostUnreachable(error.AccessDenied));
 }
 
-test "a refused environment's reason fits its bound with the longest escaped names" {
-    var map = std.process.Environ.Map.init(std.testing.allocator);
-    defer map.deinit();
-    const value = try std.testing.allocator.alloc(u8, protocol.max_environment_bytes);
-    defer std.testing.allocator.free(value);
-    @memset(value, 'v');
-    const names = [_][]const u8{ &@as([40]u8, @splat(1)), &@as([40]u8, @splat(2)), &@as([40]u8, @splat(3)), "SMALLEST" };
-    for (names, 0..) |name, index| try map.put(name, value[0 .. value.len - index]);
-    const environment: Environment = .{ .map = &map };
-    var buffer: [Environment.too_large_bytes]u8 = undefined;
-    var writer = std.Io.Writer.fixed(&buffer);
-    try environment.describeTooLarge(&writer);
-    const text = writer.buffered();
-    try std.testing.expect(std.mem.indexOfAny(u8, text, "\x01\x02\x03") == null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "SMALLEST") == null);
-    try std.testing.expect(std.mem.endsWith(u8, text, "\\x03."));
-}
-
 test "capture loaded tools uses the tools comma-list grammar" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -6759,11 +6505,11 @@ test "capture loaded tools uses the tools comma-list grammar" {
     try tmp.dir.setPermissions(io, .fromMode(0o700));
     var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const root = root_buffer[0..try tmp.dir.realPath(io, &root_buffer)];
-    for ([_][]const u8{ "web_search,bash", "none" }) |names| {
+    for ([_][]const u8{ "web_search,shell", "none" }) |names| {
         var captured = try captureConfigure(io, .{
             .store = root,
             .session = .create,
-            .tools = .{ .cli = "bash,web_search" },
+            .tools = .{ .cli = "shell,web_search" },
             .loaded_tools = .{ .cli = names },
         }, .{ .generated = root }).get();
         defer captured.close(io);
@@ -6776,7 +6522,7 @@ test "capture loaded tools uses the tools comma-list grammar" {
             try std.testing.expectEqual(@as(usize, 0), chosen.len);
         } else {
             try std.testing.expectEqual(@as(usize, 2), chosen.len);
-            try std.testing.expectEqualStrings("bash", chosen[0].string);
+            try std.testing.expectEqualStrings("shell", chosen[0].string);
             try std.testing.expectEqualStrings("web_search", chosen[1].string);
         }
     }
@@ -6852,6 +6598,7 @@ test "recovery checks command fields before applying defaults" {
         prefix ++ "\"require_model\":false," ++ stop,
         prefix ++ "\"session\":\"k7m2qx\"," ++ stop,
         prefix ++ "\"other\":true," ++ stop,
+        prefix ++ "\"kind\":\"configure\",\"configuration\":{},\"reload_skills\":true}",
         prefix ++ "\"kind\":\"configure\",\"configuration\":{},\"reload_skills\":null}",
     };
     for (cases) |body| {
@@ -6898,7 +6645,7 @@ test "archive recovery preserves the protocol default and refuses ambiguous or m
     }
 }
 
-test "skills typed captures preserve reload intent" {
+test "Configure captures preserve explicit model requirements without skill reloads" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -6906,30 +6653,20 @@ test "skills typed captures preserve reload intent" {
     var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const root = root_buffer[0..try tmp.dir.realPath(io, &root_buffer)];
     var bytes: [4096]u8 = undefined;
-    for ([_]bool{ false, true }) |reload_skills| {
-        for ([_]bool{ false, true }) |require_model| {
-            var captured = try captureConfigure(io, .{ .store = root, .session = .{ .named = "k7m2qx" }, .reload_skills = reload_skills, .require_model = require_model }, .{ .generated = root }).get();
-            defer captured.close(io);
-            _ = try readCapturedBinding(io, &captured.file);
-            const length = try captured.file.readPositionalAll(io, &bytes, 0);
-            var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, bytes[0..length], .{});
-            defer parsed.deinit();
-            try std.testing.expectEqual(reload_skills, parsed.value.object.contains("reload_skills"));
-            try std.testing.expectEqual(require_model, parsed.value.object.contains("require_model"));
-            if (reload_skills) try std.testing.expect(parsed.value.object.get("reload_skills").?.bool);
-            if (require_model) try std.testing.expect(parsed.value.object.get("require_model").?.bool);
-        }
+    for ([_]bool{ false, true }) |require_model| {
+        var captured = try captureConfigure(io, .{ .store = root, .session = .{ .named = "k7m2qx" }, .require_model = require_model }, .{ .generated = root }).get();
+        defer captured.close(io);
+        _ = try readCapturedBinding(io, &captured.file);
+        const length = try captured.file.readPositionalAll(io, &bytes, 0);
+        var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, bytes[0..length], .{});
+        defer parsed.deinit();
+        try std.testing.expect(!parsed.value.object.contains("reload_skills"));
+        try std.testing.expectEqual(require_model, parsed.value.object.contains("require_model"));
+        if (require_model) try std.testing.expect(parsed.value.object.get("require_model").?.bool);
     }
 }
 
-test "inline skills native suggestion read rejects invalid scope before Store discovery" {
-    const requests: Requests = .{ .io = std.testing.io };
-    try std.testing.expectError(error.InvalidSession, requests.skillSuggestions(std.testing.allocator, "/never-open", .{ .session = "invalid" }, ""));
-    try std.testing.expectError(error.InvalidWorkspace, requests.skillSuggestions(std.testing.allocator, "/never-open", .{ .workspace = "" }, ""));
-    try std.testing.expectError(error.InvalidPrefix, requests.skillSuggestions(std.testing.allocator, "/never-open", .{ .session = "k7m2qx" }, &@as([65]u8, @splat('x'))));
-}
-
-test "inline skills Message records keep /name words as exact text and refuse a skills field" {
+test "Message records keep /name words as exact text and refuse a skills field" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     try tmp.dir.setPermissions(std.testing.io, .fromMode(0o700));
@@ -6968,12 +6705,11 @@ test "Session settings client writes every setting and the Host parser preserves
     var captured = try captureConfigure(io, .{
         .store = root,
         .session = .create,
-        .workspace = .{ .present = true, .value = root },
         .provider = .{ .present = true, .value = "openai" },
         .model = .{ .present = true, .value = "gpt-5" },
         .instructions = .{ .state = .value, .path = try std.fmt.bufPrint(&instructions_path, "{s}/instructions.txt", .{root}) },
-        .tools = .{ .cli = "bash,find_tools" },
-        .loaded_tools = .{ .cli = "bash" },
+        .tools = .{ .cli = "shell,find_tools" },
+        .loaded_tools = .{ .cli = "shell" },
         .permission_mode = .{ .present = true, .value = "ask" },
         .output_schema = .{ .state = .value, .path = try std.fmt.bufPrint(&schema_path, "{s}/schema.json", .{root}) },
         .compaction_trigger = .{ .present = true, .value = "1000" },
@@ -7002,11 +6738,10 @@ test "Session settings client writes every setting and the Host parser preserves
             try missing.print("{s}: ConfigureInput fixture / client.Capture.writeConfiguration / Host Parser\n", .{entry.field});
     }
     try std.testing.expectEqualStrings("", missing.buffered());
-    try std.testing.expectEqualStrings(root, configuration.workspace.value.slice());
     try std.testing.expectEqualStrings("openai", configuration.provider.value.slice());
     try std.testing.expectEqualStrings("gpt-5", configuration.model.value.slice());
-    try std.testing.expectEqualStrings("bash find_tools", configuration.tools.names.slice());
-    try std.testing.expectEqualStrings("bash", configuration.loaded_tools.names.slice());
+    try std.testing.expectEqualStrings("find_tools shell", configuration.tools.names.slice());
+    try std.testing.expectEqualStrings("shell", configuration.loaded_tools.names.slice());
     try std.testing.expectEqualStrings("ask", configuration.permission_mode.value.slice());
     try std.testing.expectEqualStrings("1000", configuration.compaction_trigger.value.slice());
     try std.testing.expectEqualStrings("20", configuration.output_reservation.value.slice());
@@ -7016,7 +6751,7 @@ test "Session settings client writes every setting and the Host parser preserves
     try std.testing.expectEqualSlices(u8, &protocol.contentDigest("{}"), &configuration.output_schema.digest);
 }
 
-test "saved request wire mismatch refuses recovery before returning a captured owner" {
+test "saved request wire mismatch permits identity inspection but refuses recovery before routing" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -7024,8 +6759,18 @@ test "saved request wire mismatch refuses recovery before returning a captured o
     var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const root = root_buffer[0..try tmp.dir.realPath(io, &root_buffer)];
     const handle = "01234567-89ab-4cde-8012-3456789abcde";
-    try tmp.dir.writeFile(io, .{ .sub_path = handle ++ ".json", .data = "{\"version\":\"" ++ protocol.other_wire_version ++ "\",\"kind\":\"configure\",\"store\":\"unused\",\"key\":\"" ++ handle ++ "\",\"session\":\"k7m2qx\",\"configuration\":{}}" });
-    try std.testing.expectError(error.SavedRequestWireVersionMismatch, openCaptured(io, .{ .generated = .{ .directory = root, .handle = handle } }));
+    const foreign = if (comptime std.mem.eql(u8, protocol.wire_version, "1234abcd")) "2345bcde" else "1234abcd";
+    const header = "{\"version\":\"" ++ foreign ++ "\",\"store\":\"unused\",\"key\":\"" ++ handle ++ "\",\"session\":\"k7m2qx\",";
+    for ([_][]const u8{
+        header ++ "\"kind\":\"configure\",\"configuration\":{\"workspace\":\"/old\"},\"reload_skills\":true}",
+        header ++ "\"kind\":\"message\",\"text\":{\"state\":\"value\",\"value\":\"original\"}}",
+    }) |body| {
+        try tmp.dir.writeFile(io, .{ .sub_path = handle ++ ".json", .data = body });
+        try std.testing.expectError(error.SavedRequestWireVersionMismatch, openCaptured(io, .{ .generated = .{ .directory = root, .handle = handle } }));
+        const identity = try inspectCaptured(io, root, handle);
+        try std.testing.expectEqualStrings(handle, identity.key.slice());
+        try std.testing.expectEqualStrings("k7m2qx", identity.session.slice());
+    }
 }
 
 test "schema file capture writes an object and refuses invalid input before publication" {
@@ -7681,8 +7426,8 @@ fn checkSemanticToolsCapture() !void {
         .{ .input = .{ .cli = "none" }, .want = &.{} },
         .{ .input = .{ .names = &.{} }, .want = &.{} },
         .{ .input = .{ .names = &.{"none"} }, .want = &.{"none"} },
-        .{ .input = .{ .names = &.{ "none", "lookup", "bash" } }, .want = &.{ "bash", "lookup", "none" } },
-        .{ .input = .{ .cli = "none,bash" }, .want = &.{ "bash", "none" } },
+        .{ .input = .{ .names = &.{ "none", "lookup", "shell" } }, .want = &.{ "lookup", "none", "shell" } },
+        .{ .input = .{ .cli = "none,shell" }, .want = &.{ "none", "shell" } },
     };
     for (cases) |case| {
         var captured = try captureConfigure(io, .{
@@ -7703,7 +7448,7 @@ fn checkSemanticToolsCapture() !void {
             for (case.want, names) |expected, actual| try std.testing.expectEqualStrings(expected, actual.string);
         }
     }
-    for ([_]ToolInput{ .{ .cli = "bash,bash" }, .{ .names = &.{ "bash", "bash" } } }) |input| {
+    for ([_]ToolInput{ .{ .cli = "shell,shell" }, .{ .names = &.{ "shell", "shell" } } }) |input| {
         try std.testing.expectError(error.DuplicateToolName, captureConfigure(io, .{ .store = root, .session = .create, .tools = input }, .{ .generated = root }).get());
     }
     for ([_]ToolInput{ .{ .cli = "" }, .{ .names = &.{""} }, .{ .names = &.{"invalid,name"} } }) |input| {
@@ -7720,16 +7465,15 @@ fn checkParentCapture() !void {
     var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const root = root_buffer[0..try tmp.dir.realPath(io, &root_buffer)];
     for ([_]bool{ false, true }) |creating_message| {
-        for ([_]bool{ false, true }) |explicit_overrides| {
+        for ([_]bool{ false, true }) |explicit_provider| {
             const input: ConfigureInput = .{
                 .store = root,
                 .session = .create,
                 .parent = .{ .present = true, .value = "k7m2qx" },
-                .provider = if (explicit_overrides) .{ .present = true, .value = "codex" } else .{},
-                .workspace = if (explicit_overrides) .{ .present = true, .value = root } else .{},
+                .provider = if (explicit_provider) .{ .present = true, .value = "codex" } else .{},
                 .model = .{ .present = true, .value = "unlisted-model" },
-                .tools = .{ .cli = "bash,find_tools" },
-                .loaded_tools = .{ .cli = "bash" },
+                .tools = .{ .cli = "shell,find_tools" },
+                .loaded_tools = .{ .cli = "shell" },
                 .permission_mode = .{ .present = true, .value = "ask" },
                 .compaction_trigger = .{ .present = true, .value = "1000" },
                 .reasoning_effort = .{ .present = true, .value = "low" },
@@ -7754,17 +7498,15 @@ fn checkParentCapture() !void {
             const configuration = if (creating_message) &request.message.configuration.? else &request.configure.configuration;
             try std.testing.expectEqualStrings("k7m2qx", configuration.parent.value.slice());
             try std.testing.expectEqualStrings("unlisted-model", configuration.model.value.slice());
-            try std.testing.expectEqualStrings("bash find_tools", configuration.tools.names.slice());
-            try std.testing.expectEqualStrings("bash", configuration.loaded_tools.names.slice());
+            try std.testing.expectEqualStrings("find_tools shell", configuration.tools.names.slice());
+            try std.testing.expectEqualStrings("shell", configuration.loaded_tools.names.slice());
             try std.testing.expectEqualStrings("ask", configuration.permission_mode.value.slice());
             try std.testing.expectEqualStrings("1000", configuration.compaction_trigger.value.slice());
             try std.testing.expectEqualStrings("low", configuration.reasoning_effort.value.slice());
-            if (explicit_overrides) {
+            if (explicit_provider) {
                 try std.testing.expectEqualStrings("codex", configuration.provider.value.slice());
-                try std.testing.expectEqualStrings(root, configuration.workspace.value.slice());
             } else {
                 try std.testing.expect(configuration.provider.state == .omitted);
-                try std.testing.expect(configuration.workspace.state == .omitted);
             }
         }
     }
@@ -7793,7 +7535,6 @@ fn checkPresetCapture() !void {
     const request = try ingress.finish();
     defer request.removeTemporaryContent(io) catch unreachable;
     try std.testing.expectEqualStrings("restricted", request.configure.preset.?.slice());
-    try std.testing.expect(request.configure.configuration.workspace.state == .omitted);
     try std.testing.expect(request.configure.configuration.tools.state == .value);
     try std.testing.expectEqualStrings("", request.configure.configuration.tools.names.slice());
     try std.testing.expect(request.configure.configuration.reasoning_effort.state == .explicit_null);

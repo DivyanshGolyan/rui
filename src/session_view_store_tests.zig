@@ -48,13 +48,12 @@ fn pendingApproval(storage: *store.Store, tmp: *std.testing.TmpDir, session: []c
     try scratch.setLength(std.testing.io, 0);
     try scratch.writePositionalAll(std.testing.io, arguments[0..count], 0);
     var card: Approval = .{ .action = action, .tool = tool };
-    try View.renderPermissionArguments(std.testing.io, scratch, &card, false, true, &tool, "/w");
+    try View.renderPermissionArguments(std.testing.io, scratch, &card, false, true, &tool);
     return card;
 }
 
 fn mcpSession(storage: *store.Store, tmp: *std.testing.TmpDir, mode: []const u8) !protocol.Bounded(protocol.max_session_bytes) {
-    var workspace: [protocol.max_workspace_bytes]u8 = undefined;
-    var config = try store.testingCompleteConfiguration("config", "", try store.testingCanonicalCwd(std.testing.io, &workspace), "model-a");
+    var config = try store.testingCompleteConfiguration("config", "", "model-a");
     config.configuration.tools = try .of(&.{ "configure_mcp_server", "list_mcp_servers" });
     config.configuration.permission_mode.state = .value;
     try config.configuration.permission_mode.value.set(mode);
@@ -154,7 +153,6 @@ test "MCP ask approval uses the frozen server after its Session offer changes" {
     const hostToolRecordsWith = store.testing.hostToolRecordsWith;
     const submitTestMessage = store.testingSubmitMessage;
     const settleCallsForTesting = store.settleCallsForTesting;
-    const canonicalCwd = store.testingCanonicalCwd;
     const completeConfiguration = store.testingCompleteConfiguration;
     const tools = tool_defs;
     const records = comptime hostToolRecordsWith(&.{.{
@@ -176,8 +174,7 @@ test "MCP ask approval uses the frozen server after its Session offer changes" {
     var storage: Store = undefined;
     try testingStoreToolSet(&storage, &tmp, std.testing.io, &host_tool_set);
     defer storage.close() catch unreachable;
-    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    var command = try completeConfiguration("approval-mcp", "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
+    var command = try completeConfiguration("approval-mcp", "", "model-a");
     command.configuration.tools = try .of(&.{"fetch_page"});
     command.configuration.permission_mode.state = .value;
     try command.configuration.permission_mode.value.set("ask");
@@ -189,7 +186,7 @@ test "MCP ask approval uses the frozen server after its Session offer changes" {
     var update: wire_request.ConfigureCommand = .{};
     try update.key.set("approval-remove");
     update.session = session;
-    update.configuration.tools = try .of(&.{"bash"});
+    update.configuration.tools = try .of(&.{"shell"});
     try std.testing.expect(try storage.configure(&update, .{}) == .accepted);
     try settleCallsForTesting(&storage, &tmp, model, "approval-calls", &.{
         .{ .item_id = "item", .name = "fetch_page", .encoded_call_id = "call", .decoded_call_id = "call", .encoded_arguments = "{}", .decoded_arguments = "{}" },
@@ -199,7 +196,6 @@ test "MCP ask approval uses the frozen server after its Session offer changes" {
     try std.testing.expect(try storage.configure(&update, .{}) == .busy);
     const card = (try pendingApproval(&storage, &tmp, session.slice(), "{}")).?;
     const action = card.action;
-    try std.testing.expect(try card.tool.runner() == .mcp);
     try std.testing.expectEqualStrings("fetch_page", card.tool.name.slice());
     try std.testing.expectEqualStrings("docs", card.tool.server.?.slice());
     try std.testing.expectEqualStrings("\n● fetch_page\n  Tool: fetch_page\n  Server: docs\n  Arguments:\n  │ {}\n", card.text());
@@ -226,10 +222,10 @@ test "Current facts traverse every attention row and preserve metadata with fixe
     var buffer: [protocol.content_window_bytes]u8 = undefined;
     var output = file.writerStreaming(io, &buffer);
     const writer = &output.interface;
-    try writer.writeAll("{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_report\",\"delta\":\"full\",\"since\":null,\"profile\":\"current\",\"archive_state\":\"active\",\"session\":{\"reference\":\"k7m2qx\",\"parent\":null,\"workspace\":\"/w\",\"connection\":\"codex\",\"model\":\"m\",\"revision\":\"17\",\"tools\":[\"bash\"],\"loaded_tools\":[\"bash\"],\"app_tools\":[],\"permission_mode\":\"ask\",\"instructions\":{\"type\":\"text\",\"bytes\":\"0\",\"sha256\":\"" ++ @as([64]u8, @splat('0')) ++ "\"},\"output_schema\":null,\"reasoning_effort\":null,\"reasoning_effort_override\":null,\"compaction_trigger\":null,\"output_reservation\":\"0\",\"compaction_trigger_override\":null,\"output_reservation_override\":null,\"label\":null,\"created_at\":\"1\"},\"pending_messages\":\"0\",\"work\":{\"state\":{\"kind\":\"approval\",\"since\":\"1792925300\"},\"turn\":\"7\",\"operation\":\"19\",\"first_action\":\"31\",\"actions\":{\"stop\":false,\"interrupt\":null,\"decide\":null},\"latest_outcome\":null},\"peers\":{\"from_person_at\":null},\"selected_message\":\"k\\n\",\"recent_messages\":[],\"actions\":{\"count\":\"515\",\"unresolved\":[");
+    try writer.writeAll("{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_report\",\"delta\":\"full\",\"since\":null,\"profile\":\"current\",\"archive_state\":\"active\",\"session\":{\"reference\":\"k7m2qx\",\"parent\":null,\"connection\":\"codex\",\"model\":\"m\",\"revision\":\"17\",\"tools\":[\"shell\"],\"loaded_tools\":[\"shell\"],\"app_tools\":[],\"permission_mode\":\"ask\",\"instructions\":{\"type\":\"text\",\"bytes\":\"0\",\"sha256\":\"" ++ @as([64]u8, @splat('0')) ++ "\"},\"output_schema\":null,\"reasoning_effort\":null,\"reasoning_effort_override\":null,\"compaction_trigger\":null,\"output_reservation\":\"0\",\"compaction_trigger_override\":null,\"output_reservation_override\":null,\"label\":null,\"created_at\":\"1\"},\"pending_messages\":\"0\",\"work\":{\"state\":{\"kind\":\"approval\",\"since\":\"1792925300\"},\"turn\":\"7\",\"operation\":\"19\",\"first_action\":\"31\",\"actions\":{\"stop\":false,\"interrupt\":null,\"decide\":null},\"latest_outcome\":null},\"peers\":{\"from_person_at\":null},\"selected_message\":\"k\\n\",\"recent_messages\":[],\"actions\":{\"count\":\"515\",\"unresolved\":[");
     for (0..257) |i| {
         if (i != 0) try writer.writeAll(",");
-        try writer.print("{{\"action\":\"{d}\",\"parent_operation\":\"19\",\"call_ordinal\":\"{d}\",\"tool\":\"{s}\",{s}\"permission_revision\":\"23\",\"authorization\":\"pending\",\"call_id\":", .{ i + 31, i, if (i == 0) "fetch_page" else "bash", if (i == 0) "\"server\":\"docs\"," else "" });
+        try writer.print("{{\"action\":\"{d}\",\"parent_operation\":\"19\",\"call_ordinal\":\"{d}\",\"tool\":\"{s}\",{s}\"permission_revision\":\"23\",\"authorization\":\"pending\",\"call_id\":", .{ i + 31, i, if (i == 0) "fetch_page" else "shell", if (i == 0) "\"server\":\"docs\"," else "" });
         try writer.writeAll(reference ++ ",\"arguments\":" ++ reference ++ ",\"presentation\":{\"line\":{\"before\":\"");
         try writer.writeAll(if (i == 0) &@as([200]u8, @splat('a')) else "Run parser tests");
         try writer.writeAll("\",\"peer\":null,\"after\":null},\"code\":\"pending_permission\",\"sign\":\"needs_you\",\"publication_position\":null}}");
@@ -252,7 +248,7 @@ test "Current facts traverse every attention row and preserve metadata with fixe
         try writer.print("{{\"action\":\"{d}\",\"permission_revision\":\"23\"}}", .{i + 31});
     }
     try writer.writeAll("],\"background_actions\":[");
-    try writer.print("{{\"action\":\"2001\",\"tool\":\"bash\",\"presentation\":{{\"line\":{{\"before\":\"Run parser tests\",\"peer\":null,\"after\":null}},\"code\":\"background\",\"sign\":\"finished\",\"publication_position\":null}},\"attempted_at\":\"1792925400\",\"background_at\":\"1792925300\",\"values\":\"2\",\"latest_value\":{{\"ordinal\":\"2\",\"published_at\":\"1792925450\",\"text\":{s},\"line\":\"watching\"}}}},", .{reference});
+    try writer.print("{{\"action\":\"2001\",\"tool\":\"shell\",\"presentation\":{{\"line\":{{\"before\":\"Run parser tests\",\"peer\":null,\"after\":null}},\"code\":\"background\",\"sign\":\"finished\",\"publication_position\":null}},\"attempted_at\":\"1792925400\",\"background_at\":\"1792925300\",\"values\":\"2\",\"latest_value\":{{\"ordinal\":\"2\",\"published_at\":\"1792925450\",\"text\":{s},\"line\":\"watching\"}}}},", .{reference});
     try writer.writeAll("{\"action\":\"2002\",\"tool\":\"fetch_page\",\"server\":\"docs\",\"presentation\":{\"line\":{\"before\":\"Run parser tests\",\"peer\":null,\"after\":null},\"code\":\"background\",\"sign\":\"finished\",\"publication_position\":null},\"attempted_at\":null,\"background_at\":\"1792925310\",\"values\":\"0\",\"latest_value\":null}");
     try writer.writeAll("],\"execution\":{\"status\":\"partial\",\"dispatch_fenced\":false,\"custody_occupied\":\"3\",\"scratch_used_bytes\":\"987\",\"unavailable\":[\"structured_output\"]}}");
     try output.flush();
@@ -332,8 +328,8 @@ test "Current facts traverse every attention row and preserve metadata with fixe
     try std.testing.expectEqualStrings("fetch_page", mcp.name.slice());
     try std.testing.expectEqualStrings("docs", mcp.server.?.slice());
     try std.testing.expectEqualStrings(&@as([200]u8, @splat('a')), mcp.description.slice());
-    const bash = (try view.actionToolFromCapture(&roundtrip.current, io, rendered, 32)).?;
-    try std.testing.expectEqualStrings("Run parser tests", bash.description.slice());
+    const shell = (try view.actionToolFromCapture(&roundtrip.current, io, rendered, 32)).?;
+    try std.testing.expectEqualStrings("Run parser tests", shell.description.slice());
     try std.testing.expectEqual(null, try view.actionToolFromCapture(&roundtrip.current, io, rendered, 1001));
     const Failing = struct {
         pub fn visit(_: @This(), _: protocol_reply.Current.Attention) !void {
@@ -346,9 +342,9 @@ test "Current facts traverse every attention row and preserve metadata with fixe
     try std.testing.expectEqual(prefix.len, try file.readPositionalAll(io, &prefix, 0));
     inline for (.{
         .{ "\"version\":\"" ++ protocol.wire_version ++ "\"", "\"version\":\"" ++ protocol.other_wire_version ++ "\"" },
-        .{ "\"tools\":[\"bash\"]", "\"tools\":[\"ba.h\"]" },
-        .{ "\"tool\":\"bash\"", "\"tool\":\"ba.h\"" },
-        .{ "\"loaded_tools\":[\"bash\"]", "\"loaded_tools\":[\"ba.h\"]" },
+        .{ "\"tools\":[\"shell\"]", "\"tools\":[\"sh.ll\"]" },
+        .{ "\"tool\":\"shell\"", "\"tool\":\"sh.ll\"" },
+        .{ "\"loaded_tools\":[\"shell\"]", "\"loaded_tools\":[\"sh.ll\"]" },
         .{ "\"turn\":\"7\"", "\"turn\":\"0\"" },
         .{ "\"operation\":\"19\"", "\"operation\":\"00\"" },
         .{ "\"selected_message\"", "\"ignored__message\"" },

@@ -28,10 +28,6 @@ pub fn switched(interval: @import("chat_open.zig").Handoff.Interval, outcome: en
     }, 0);
 }
 
-pub fn skills(start: u64) void {
-    if (waiting.skills == 0) waiting.skills = start;
-}
-
 pub fn drew(start: u64) void {
     painted = waiting;
     waiting = .{};
@@ -51,7 +47,6 @@ pub fn wrote(start: u64, frame: Frame) void {
     const now = profile.begin();
     if (frame.pending() or now -| start >= slow) profile.span(start, .write, 0, now -| start);
     if (frame.input != 0) profile.span(frame.input, .input_to_write, 0, now -| frame.input);
-    if (frame.skills != 0) profile.span(frame.skills, .skills_to_write, 0, now -| frame.skills);
 }
 
 test "TUI profile follows a coalesced frame past earlier queued output and ignores idle frames" {
@@ -66,7 +61,6 @@ test "TUI profile follows a coalesced frame past earlier queued output and ignor
     const first = profile.begin();
     routed(first, true);
     routed(profile.begin(), true);
-    skills(profile.begin());
     try std.testing.expect(!take().pending());
     drew(profile.begin());
     var queue: terminal.ImageTransfer = .{};
@@ -82,5 +76,4 @@ test "TUI profile follows a coalesced frame past earlier queued output and ignor
     try std.testing.expectEqual(1, profile.testCount(.paint));
     try std.testing.expectEqual(1, profile.testCount(.write));
     try std.testing.expectEqual(1, profile.testCount(.input_to_write));
-    try std.testing.expectEqual(1, profile.testCount(.skills_to_write));
 }

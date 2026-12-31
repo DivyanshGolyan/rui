@@ -75,9 +75,7 @@ const reads = @import("session_reads.zig");
 const session_line = @import("session_line.zig");
 const slash_commands_shared = @import("slash_commands.zig");
 const slash_route = @import("slash_route.zig");
-const skill_completion = @import("skill_completion.zig");
 const slash_menu = @import("slash_menu.zig");
-const skill_suggestions = @import("skill_suggestions.zig");
 const slash_commands = slash_commands_shared.conversation;
 const model_capability = @import("model_capability.zig");
 const work_line = @import("work_line.zig");
@@ -89,6 +87,7 @@ const screen_view = @import("screen_view.zig");
 const chat_compose = @import("chat_compose.zig");
 const chat_panel = @import("chat_panel.zig");
 const ChatInfo = @import("chat_info.zig");
+const InfoFocus = @import("chat_info_focus.zig").Focus;
 const info_save = @import("chat_info_save.zig");
 const ModelChoice = @import("model_choice.zig");
 pub const Command = reads.Command;
@@ -144,11 +143,7 @@ submission: Submission = undefined,
 saved_requests: reads.SavedRequests = .{},
 recover_line: [slash_commands_shared.recover_line_bytes]u8 = undefined,
 reader: Task = .{},
-skills: skill_completion.Reads = .{},
 menu: slash_menu.Menu = .{},
-skill_task: Task = .{},
-skill_job: SkillJob = .{},
-skill_read: SkillRead = clientSkills,
 chat: chat_core.State = .{},
 read: chat_core.Read = undefined,
 job: Job = .{},
@@ -161,16 +156,11 @@ presence: departure.Presence = .here,
 clock_frames: @import("overview_frames.zig") = .{},
 notice: session_chrome.Board(notice_capacity) = .{},
 clear_arm: session_keys.ClearArm = .{},
-failures: held_failure.Hold(failure_capacity) = .{},
+failures: held_failure.Hold(session_notice.max_line_bytes) = .{},
 chrome: SessionChrome = undefined,
 line: reads.Line = .{},
 hint: session_line.Hint = .{},
 
-const too_large_advice = "\nUnset or shorten them in another shell, then run rui request recover there.";
-const failure_capacity = @max(
-    session_notice.max_line_bytes,
-    "! ".len + client.Environment.too_large_bytes + too_large_advice.len,
-);
 const notice_capacity = 2048;
 
 test "a read freezes the screen's width method, borrows HOME and asks for history tiles as the caps say" {
@@ -186,7 +176,7 @@ test "a read freezes the screen's width method, borrows HOME and asks for histor
     self.app_hooks.caps = &caps;
     self.init.io = std.testing.io;
     self.app_content = .{ .window = &screen.feed, .anchor = &screen.anchor };
-    self.submission = .{ .io = std.testing.io, .store = "unused", .directory = "unused", .input = &self.input, .environment = .empty, .core = .{ .destination = .{ .existing = "unused" } } };
+    self.submission = .{ .io = std.testing.io, .store = "unused", .directory = "unused", .input = &self.input, .core = .{ .destination = .{ .existing = "unused" } } };
     screen.setWidth(.no_zwj);
     const job = self.freeze(readOf(&self, .tool));
     self.home = "/changed-after-freeze";
@@ -205,9 +195,9 @@ test "an opened chat of any tool profile, active or archived, in ask mode starts
     };
     const profiles = [_]struct { allowed: []const []const u8, loaded: []const []const u8 }{
         .{ .allowed = &.{}, .loaded = &.{} },
-        .{ .allowed = &.{"bash"}, .loaded = &.{"bash"} },
-        .{ .allowed = &.{ "bash", "web_search" }, .loaded = &.{ "bash", "web_search" } },
-        .{ .allowed = &.{ "bash", "find_tools" }, .loaded = &.{"find_tools"} },
+        .{ .allowed = &.{"shell"}, .loaded = &.{"shell"} },
+        .{ .allowed = &.{ "shell", "web_search" }, .loaded = &.{ "shell", "web_search" } },
+        .{ .allowed = &.{ "find_tools", "shell" }, .loaded = &.{"find_tools"} },
     };
     for (profiles) |profile| for ([_]@import("session_archive.zig").State{ .active, .archived }) |archive_state| {
         const held = try HeldFrontend.create();
@@ -366,82 +356,6 @@ test "Enter on a peer's collapsed message opens it in place instead of following
     try std.testing.expectEqualDeep(reads.Target{ .tool = .{ .key = .{ .position = 70 }, .open = true } }, held.self.chat.asks.queued.ready.target);
 }
 
-pub const SkillRead = *const fn (client.ReadContext, std.mem.Allocator, []const u8, skill_suggestions.Scope, []const u8) anyerror!skill_suggestions.Page;
-
-fn clientSkills(read: client.ReadContext, gpa: std.mem.Allocator, store: []const u8, scope: skill_suggestions.Scope, prefix: []const u8) !skill_suggestions.Page {
-    return read.requests().skillSuggestions(gpa, store, scope, prefix);
-}
-
-const SkillJob = struct {
-    run: SkillRead = clientSkills,
-    gpa: std.mem.Allocator = undefined,
-    store: []const u8 = "",
-    scope: skill_suggestions.Scope = undefined,
-    ask: skill_completion.Ask = .{ .read = 0, .prefix = .{} },
-    page: ?skill_suggestions.Page = null,
-
-    fn work(raw: *anyopaque, task: *Task) !void {
-        const job: *SkillJob = @ptrCast(@alignCast(raw));
-        job.page = try job.run(task.readContext(), job.gpa, job.store, job.scope, job.ask.name());
-    }
-};
-
-fn serviceSkills(self: *Self) !bool {
-    var changed = false;
-    if (self.skill_task.thread != null) {
-        if (!self.skill_task.completed()) return false;
-        const outcome = self.skill_task.join();
-        const started = self.skill_task.result.started;
-        timing.end(started, .skills_wait, 0);
-        const applying = timing.begin();
-        defer timing.end(applying, .task_apply, 0);
-        const job = &self.skill_job;
-        const ended: skill_completion.Reads.Ended = if (outcome) |_| .{ .answered = job.page.? } else |err| .{ .failed = .{
-            .cancelled = err == error.Cancelled,
-            .transport = self.skill_task.result.failure_origin == .host_transport,
-            .host_linked = self.app_hooks.host != null,
-        } };
-        job.page = null;
-        const draft = self.input.composition();
-        const word = skill_completion.skillWordAt(draft.bytes, draft.cursor);
-        switch (self.skills.end(job.ask, ended, if (word) |at| at.name(draft.bytes) else null)) {
-            .none => {},
-            .free => |unheld| {
-                var freed = unheld;
-                freed.deinit(self.init.gpa);
-            },
-            .host_lost => _ = self.hostFailure(),
-        }
-        outcome catch |err| if (err == error.CanonicalStoreFailure) return err;
-        if (self.skills.accepted(job.ask)) frames.skills(started);
-        changed = true;
-    }
-    const draft = self.input.composition();
-    const word = skill_completion.skillWordAt(draft.bytes, draft.cursor);
-    const ask = self.skills.next(if (word) |at| at.name(draft.bytes) else null, self.upgradeHeld() or self.hostHeld()) orelse return changed;
-    const scope: skill_suggestions.Scope = if (self.prospective) |*draft_session| .{ .workspace = draft_session.workspacePath() } else .{ .session = self.session };
-    self.skill_job = .{ .run = self.skill_read, .gpa = self.init.gpa, .store = self.store, .scope = scope, .ask = ask };
-    self.skill_task.start(self.init.io, &self.skill_job, SkillJob.work) catch |err| {
-        _ = self.skills.end(ask, .{ .failed = .{} }, null);
-        return err;
-    };
-    return changed;
-}
-
-fn dropSkills(self: *Self) ?anyerror {
-    self.menu.reset(self.init.gpa);
-    self.skill_task.cancel();
-    const ended = self.skill_task.join();
-    if (self.skill_job.page) |*page| page.deinit(self.init.gpa);
-    self.skill_job.page = null;
-    if (self.skills.reset()) |page| {
-        var held = page;
-        held.deinit(self.init.gpa);
-    }
-    ended catch |err| if (err == error.CanonicalStoreFailure) return err;
-    return null;
-}
-
 fn launch(self: *Self, job: *const Job) !void {
     try self.launchWith(job, reads.run);
 }
@@ -519,7 +433,7 @@ pub fn begin(self: *Self, init: std.process.Init, store: []const u8, session: []
         self.session = &self.address;
     }
     self.startInput();
-    self.submission = .{ .io = init.io, .store = store, .directory = directory, .image_directory = lender.image_directory, .input = &self.input, .environment = .{ .map = init.environ_map }, .core = .{ .destination = if (session.len == 0) .prospective else .{ .existing = self.session }, .retain_message = true } };
+    self.submission = .{ .io = init.io, .store = store, .directory = directory, .image_directory = lender.image_directory, .input = &self.input, .core = .{ .destination = if (session.len == 0) .prospective else .{ .existing = self.session }, .retain_message = true } };
     self.app_content = .{ .window = &screen.feed, .anchor = &screen.anchor, .clipboard = &self.app_hooks.clipboard, .handler = .{ .userdata = self, .on_open = appOpen, .on_external = appExternal, .on_copy = appCopyMessage, .on_error_copy = appCopyError, .on_notice = appNotice, .on_scroll = appDragScroll, .on_action = appAction, .on_focus = appFocusFeed, .on_retry = appRetry, .on_image = appImage, .quote = .{ .begin = appQuoteBegin, .insert = appQuoteInsert } } };
     self.app_input = .{ .composer = .{ .editor = self.input.editor() } };
     self.app_document = .{ .clipboard = &self.app_hooks.clipboard, .handler = .{ .userdata = self, .on_open = appOpen, .on_notice = appNotice, .on_scroll = appDragScroll } };
@@ -701,7 +615,7 @@ fn modalFocus(raw: *anyopaque) bool {
 fn acceptsTab(raw: *anyopaque) bool {
     const self: *Self = @ptrCast(@alignCast(raw));
     const source = self.menuSource();
-    const row = self.menu.refreshing(source) or if (self.drawnRow(source)) |offer| offer == .accepted else false;
+    const row = if (self.drawnRow(source)) |offer| offer == .accepted else false;
     return (slash_menu.Tab{ .row = row, .typed = self.input.textTyped(), .asking = self.app_consent.asking() }).takes();
 }
 
@@ -729,7 +643,7 @@ pub fn attach(self: *Self, hooks: AppHooks) Root.Attachment {
     self.app_hooks = hooks;
     if (hooks.notice) |said| self.notice.update(.{ .post = said }) else self.notice.update(.withdraw);
     hooks.root.ownSessionFocus(.{ .context = self, .changed = focusChanged, .cancel_footer_choice = cancelFooterChoice, .hidden_frame = hiddenFrame, .cancel_pointer = cancelPointerSelection, .accepts_tab = acceptsTab, .modal = modalFocus, .cover = imageCover, .candidates = focusCandidates, .permission_selector = permissionSelector, .clipboard = .{ .target = clipboardTarget, .paste = pasteClipboard } });
-    self.app_info = .{ .backend = self.infoBackend(), .home = self.home };
+    self.app_info = .{ .backend = self.infoBackend() };
     if (self.prospective == null) if (hooks.drafts) |drafts| if (drafts.take(self.init.gpa, self.session)) |draft| {
         defer self.init.gpa.free(draft.snapshot.bytes);
         self.input.restoreWithImages(draft.snapshot, draft.images);
@@ -853,9 +767,9 @@ fn footerFacts(self: *const Self) ?@import("session_line.zig").Facts {
     const served = self.servedConnections();
     if (self.prospective) |*draft| {
         const known = self.knownServed();
-        return self.line.footer(.{ .home = self.home, .served = &served, .updating = false, .draft = draft.footer(if (known) |*names| names else null, self.firstPending(), self.currentModels()) });
+        return self.line.footer(.{ .served = &served, .updating = false, .draft = draft.footer(if (known) |*names| names else null, self.firstPending(), self.currentModels()) });
     }
-    return self.line.footer(.{ .home = self.home, .served = &served, .updating = self.panel.currentUnknown() });
+    return self.line.footer(.{ .served = &served, .updating = self.panel.currentUnknown() });
 }
 
 fn configureIntent(buffer: []u8, edit: ChatInfo.Edit) []const u8 {
@@ -999,7 +913,7 @@ fn showSubmissionFailure(self: *Self) !void {
     try self.init.io.vtable.fileSeekTo(self.init.io.userdata, file, 0);
     var buffer: [4096]u8 = undefined;
     var output = file.writerStreaming(self.init.io, &buffer);
-    try reads.writeSubmission(self.composeFacts().inspection(), if (self.heldFailure()) |failure| failure.page else null, &output.interface);
+    try reads.writeSubmission(self.composeFacts().inspection(), &output.interface);
     try output.flush();
     _ = try self.screen.show(.{ .details = .{ .file = .{ .io = self.init.io, .file = file } } });
 }
@@ -1456,7 +1370,7 @@ fn dispatchInput(self: *Self, ctx: *vxfw.EventContext, action: SessionEvent) any
         .intent => |intent| if (intent == .next) self.drawnRow(source) else null,
         else => null,
     };
-    const facts = self.keyFacts(quote_held, clear_armed, self.menu.refreshing(source), row, tiles_shown);
+    const facts = self.keyFacts(quote_held, clear_armed, row, tiles_shown);
     const take = session_keys.step(.{ .footer = &self.footer, .focus = self.app_hooks.root.input(), .consent = consent }, facts, input);
     switch (take) {
         .tile_enter => {
@@ -1578,10 +1492,9 @@ fn followConsentFocus(self: *Self, ctx: *vxfw.EventContext, previous: @import("s
     try ctx.requestFocus(if (self.app_consent.focus() == .selector) self.app_card.widget() else self.app_input.composer.widget());
 }
 
-fn keyFacts(self: *Self, quote_held: bool, clear_armed: bool, refreshing: bool, row: ?slash_menu.Row, tiles_shown: usize) session_keys.Facts {
+fn keyFacts(self: *Self, quote_held: bool, clear_armed: bool, row: ?slash_menu.Row, tiles_shown: usize) session_keys.Facts {
     return .{
         .row = row,
-        .refreshing = refreshing,
         .quote_held = quote_held,
         .tools_open = self.tools.shown(),
         .info_open = self.panel.shown(),
@@ -1595,7 +1508,7 @@ fn keyFacts(self: *Self, quote_held: bool, clear_armed: bool, refreshing: bool, 
         .browsing = self.input.browsing(),
         .settled = self.settledView(),
         .clear_armed = clear_armed,
-        .menu_open = self.menu.drawnPick() != null or refreshing,
+        .menu_open = self.menu.drawnPick() != null,
         .pasting = self.input.isPasting(),
         .host_startable = if (self.app_hooks.host) |host| host.startable(host.context) else false,
         .first_pending = self.firstPending(),
@@ -1946,13 +1859,12 @@ fn presentState(self: *Self, ctx: *vxfw.EventContext) void {
 
 fn afterInput(self: *Self, ctx: *vxfw.EventContext) !void {
     self.presentState(ctx);
-    if (self.presence == .here and try self.serviceSkills()) ctx.redraw = true;
     try self.screen.prepare();
     try self.depart(ctx);
 }
 
 pub fn deinit(self: *Self) void {
-    self.menu.reset(self.init.gpa);
+    self.menu = .{};
     self.input.deinit();
 }
 
@@ -2034,7 +1946,7 @@ fn drawAt(self: *Self, ctx: vxfw.DrawContext, now_ms: u64, awake_ns: @FieldType(
         .title = session_chrome.name(&name_buffer, self.titleName()),
         .placeholder = if (self.prospective != null or self.line.empty()) "What shall we work on?" else "",
         .editor = self.input.editor(),
-        .known_word = self.skills.knownWord(self.input.composition().bytes, self.menu.listed()),
+        .known_word = slash_commands_shared.knownWord(self.input.composition().bytes, if (menu_source == .draft) menu_source.draft.context else .{}),
     });
     var palette: ?vxfw.Widget = null;
     if (menu_frame) |frame| {
@@ -2094,7 +2006,6 @@ fn drawAt(self: *Self, ctx: vxfw.DrawContext, now_ms: u64, awake_ns: @FieldType(
         .recovery = if (original_presentation.action) |action| .{
             .original = submitted.view.?,
             .action = action,
-            .repair = original_presentation.repair,
         } else null,
         .progress = if (self.upgradePhase() == .reobserving) Say.quiet(session_upgrade.rereading) else send.progress,
         .stoppable = said.stoppable,
@@ -2132,7 +2043,6 @@ fn drawAt(self: *Self, ctx: vxfw.DrawContext, now_ms: u64, awake_ns: @FieldType(
         chrome.place(&self.app_screen, &self.app_input, chrome_view);
         surface = try self.drawScreen(ctx);
     }
-    try self.menu.remember(self.init.gpa, menu_source);
     if (screen.view == .feed) self.app_content.findOnScreen(surface);
     self.clock_frames.dueAt(self.nextClockFrame(surface));
     const size = if (self.app_consent.asking()) self.app_preview.size else if (screen.view == .feed) self.app_content.size else self.app_document.size;
@@ -2424,7 +2334,7 @@ fn firstPending(self: *const Self) bool {
 fn startInput(self: *Self) void {
     self.footer = .{};
     self.input.init();
-    self.menu.reset(self.init.gpa);
+    self.menu = .{};
 }
 
 pub const Back = client_core.Back;
@@ -2491,25 +2401,25 @@ pub fn writeDeparture(self: *Self, result: Departure) void {
 pub fn stop(self: *Self) void {
     if (self.chat.status().inspecting) self.interrupted.requestStop();
     self.reader.cancel();
-    self.skill_task.cancel();
     _ = self.submission.send(.cancel) catch unreachable;
 }
 
 fn settle(self: *Self, restored: anyerror!void) Settled {
-    var skills_error = self.dropSkills();
+    self.menu = .{};
+    var cleanup_error: ?anyerror = null;
     const reader = self.joinReader();
     self.finishConfigure(if (reader != .absent and self.job.request.read.purpose().phase().readsConfigure(self.configureJob())) self.job.result.configure else .{}) catch |err| {
-        if (skills_error == null) skills_error = err;
+        if (cleanup_error == null) cleanup_error = err;
     };
     self.settleConfigureObservations(reader) catch |err| {
-        if (skills_error == null) skills_error = err;
+        if (cleanup_error == null) cleanup_error = err;
     };
     var admission = self.submission.join();
     self.presentAdmission(admission) catch |err| {
         admission = .{ .failed = .{ .err = err } };
     };
     if (self.submission.facts().running) admission = self.joinAdmission();
-    return .{ .restored = restored, .reader = reader, .admission_error = admission.failure(), .skills_error = skills_error };
+    return .{ .restored = restored, .reader = reader, .admission_error = admission.failure(), .cleanup_error = cleanup_error };
 }
 
 test "still image formats offered by the terminal paste as labelled originals" {
@@ -3173,7 +3083,7 @@ test "frontend exit guidance names the held original, not an accepted one, from 
     const key = "01234567-89ab-4cde-8012-0123456789ab";
     var self: Self = .{ .init = undefined, .store = "unused", .session = "unused", .directory = "unused", .files = undefined, .command = undefined };
     self.input.init();
-    self.submission = .{ .io = std.testing.io, .store = self.store, .directory = self.directory, .input = &self.input, .environment = .empty, .core = .{ .destination = .{ .existing = self.session }, .accepted = .{ .kind = .message, .key = key.* } } };
+    self.submission = .{ .io = std.testing.io, .store = self.store, .directory = self.directory, .input = &self.input, .core = .{ .destination = .{ .existing = self.session }, .accepted = .{ .kind = .message, .key = key.* } } };
     self.submission.close();
     self.submission.core.intent = .{ .message = self.input.submitText("new original") };
     var bytes: [512]u8 = undefined;
@@ -3238,7 +3148,7 @@ fn unknownCommand(self: *Self, text: []const u8) void {
 test "frontend answers local and unknown commands in place and keeps Host commands for inspection" {
     var self: Self = .{ .init = undefined, .store = "unused", .session = "unused", .directory = "unused", .files = undefined, .command = undefined };
     self.input.init();
-    self.submission = .{ .io = std.testing.io, .store = self.store, .directory = self.directory, .input = &self.input, .environment = .empty, .core = .{ .destination = .{ .existing = self.session } } };
+    self.submission = .{ .io = std.testing.io, .store = self.store, .directory = self.directory, .input = &self.input, .core = .{ .destination = .{ .existing = self.session } } };
     const cases = .{
         .{ "/foo bar", "! Unknown command /foo" },
         .{ "/result", "! Usage: /result KEY" },
@@ -3258,70 +3168,6 @@ test "frontend answers local and unknown commands in place and keeps Host comman
     }
 }
 
-test "prospective composer lists workspace skills and attachment reads the Session catalog for the same draft" {
-    const Fake = struct {
-        const WorkspaceRead = enum { cached, unjoined, failed };
-        const workspace = "/draft/workspace";
-        const reference = "k7m2qx";
-        var workspace_read: WorkspaceRead = undefined;
-
-        fn read(_: client.ReadContext, gpa: std.mem.Allocator, _: []const u8, scope: skill_suggestions.Scope, prefix: []const u8) !skill_suggestions.Page {
-            try std.testing.expectEqualStrings("", prefix);
-            const name = switch (scope) {
-                .workspace => |folder| name: {
-                    try std.testing.expectEqualStrings(workspace, folder);
-                    if (workspace_read == .failed) return error.InvalidResponse;
-                    break :name "workspace-skill";
-                },
-                .session => |session| name: {
-                    try std.testing.expectEqualStrings(reference, session);
-                    break :name "session-skill";
-                },
-            };
-            const entries = try gpa.alloc(skill_suggestions.Entry, 1);
-            errdefer gpa.free(entries);
-            entries[0] = .{ .name = try gpa.dupe(u8, name), .description = "" };
-            return .{ .entries = entries, .total = 1 };
-        }
-
-        fn answered(self: *Self) !void {
-            try std.testing.expect(self.skill_task.thread != null);
-            const io = std.testing.io;
-            try test_poll.waitUntil(io, test_poll.after(io, .fromSeconds(10)), &self.skill_task, Task.completed);
-            return self.skill_task.result.outcome.?;
-        }
-    };
-    for (std.enums.values(Fake.WorkspaceRead)) |workspace_read| {
-        const held = try HeldFrontend.createWithDrafts("", null);
-        defer held.destroy();
-        const self = &held.self;
-        const route: @FieldType(FirstCreation, "route") = .{ .connection = @import("provider_route.zig").nameOf(.codex), .model = try .from("gpt-5.5") };
-        self.openDraft(.{ .route = route, .workspace = try .from(Fake.workspace), .preferences = .{} }, null);
-        self.skill_read = Fake.read;
-        Fake.workspace_read = workspace_read;
-
-        try held.keys("please /");
-        if (workspace_read == .failed) {
-            try std.testing.expectError(error.InvalidResponse, Fake.answered(self));
-        } else try Fake.answered(self);
-        if (workspace_read != .unjoined) try held.settle();
-        try std.testing.expectEqual(workspace_read == .cached, std.mem.indexOf(u8, try held.shown(), "/workspace-skill") != null);
-        try std.testing.expect(self.isDraft() and self.submission.facts().view == null);
-
-        self.submission.core.destination = .{ .created = Fake.reference.* };
-        try self.attachCreated(.{ .reference = Fake.reference.*, .store = .{}, .route = route });
-        try std.testing.expect(std.mem.indexOf(u8, try held.shown(), "/workspace-skill") == null);
-        var ctx = held.context();
-        try held.deliver(&ctx, .focus_in);
-        try Fake.answered(self);
-        try held.deliver(&ctx, .focus_in);
-        const shown = try held.shown();
-        try std.testing.expect(std.mem.indexOf(u8, shown, "/session-skill") != null);
-        try std.testing.expect(std.mem.indexOf(u8, shown, "/workspace-skill") == null);
-        try std.testing.expectEqualStrings("please /", self.input.composition().bytes);
-    }
-}
-
 fn highlightSlash(held: *HeldFrontend, label: []const u8) !void {
     for (0..slash_commands_shared.List.capacity) |_| {
         const frame = try held.draw();
@@ -3334,202 +3180,7 @@ fn highlightSlash(held: *HeldFrontend, label: []const u8) !void {
     return error.MissingSlashHighlight;
 }
 
-test "a Session lists the skills it saved for the caret's /word, and Enter on a drawn skill replaces the name" {
-    const Fake = struct {
-        var calls: usize = 0;
-        var session: [6]u8 = undefined;
-        fn read(_: client.ReadContext, gpa: std.mem.Allocator, _: []const u8, scope: skill_suggestions.Scope, prefix: []const u8) !skill_suggestions.Page {
-            calls += 1;
-            try std.testing.expect(scope == .session);
-            @memcpy(&session, scope.session);
-            const entries = try gpa.alloc(skill_suggestions.Entry, 2);
-            entries[0] = .{ .name = try gpa.dupe(u8, "recap"), .description = try gpa.dupe(u8, "Summarise") };
-            entries[1] = .{ .name = try gpa.dupe(u8, "review"), .description = try gpa.dupe(u8, "Review a change") };
-            try std.testing.expectEqualStrings("", prefix);
-            return .{ .entries = entries, .total = 2 };
-        }
-        fn answered(held: *HeldFrontend) !void {
-            try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(10)), &held.self, struct {
-                fn done(self: *Self) bool {
-                    return self.skill_task.completed();
-                }
-            }.done);
-            try held.settle();
-            try std.testing.expect(held.self.skill_task.thread == null);
-        }
-    };
-    Fake.calls = 0;
-    const held = try HeldFrontend.create();
-    defer held.destroy();
-    held.self.session = "k7m2qx";
-    held.self.skill_read = Fake.read;
-    try held.keys("/");
-    try Fake.answered(held);
-    try held.keys("re");
-    try highlightSlash(held, "/recap");
-    try held.keys("\r");
-    try std.testing.expectEqualStrings("/recap ", held.self.input.composition().bytes);
-    try std.testing.expect(held.self.submission.facts().view == null);
-    try held.keys("\x15");
-    const image = try Input.Image.validate(@embedFile("codecs/fixtures/image-input/pixel.png"));
-    try held.self.input.addImage(image);
-    held.self.app_hooks.thumbnails = fakeThumbnails;
-    try held.keys("please /re");
-    try Fake.answered(held);
-    try held.keys(" now\x1b[D\x1b[D\x1b[D\x1b[D");
-    try held.settle();
-    try std.testing.expectEqual(@as(usize, 1), Fake.calls);
-    try std.testing.expectEqualStrings("k7m2qx", &Fake.session);
-    var shown = try held.shown();
-    try std.testing.expect(std.mem.indexOf(u8, shown, "[Image 1]") != null);
-    try expectDraftThumbnail(held);
-    try std.testing.expect(std.mem.indexOf(u8, shown, "/recap") != null);
-    try std.testing.expect(std.mem.indexOf(u8, shown, "Review a change") != null);
-    try held.keys("v");
-    try held.settle();
-    try std.testing.expectEqual(@as(usize, 1), Fake.calls);
-    shown = try held.shown();
-    try std.testing.expect(std.mem.indexOf(u8, shown, "/recap") == null);
-    try std.testing.expect(std.mem.indexOf(u8, shown, "Review a change") != null);
-    try held.keys("\r");
-    try std.testing.expectEqualStrings("please /review now", held.self.input.composition().bytes);
-    try std.testing.expect((try rowWith(held, "[Image 1]")) != null);
-    try expectDraftThumbnail(held);
-    try std.testing.expectEqual("please /review".len, held.self.input.composition().cursor);
-    try held.keys("\x1b[F and /");
-    try held.settle();
-    try highlightSlash(held, "/recap");
-    try held.keys("\r");
-    try std.testing.expectEqualStrings("please /review now and /recap ", held.self.input.composition().bytes);
-    try std.testing.expect(held.self.submission.facts().view == null);
-    try std.testing.expectEqual(@as(usize, 1), Fake.calls);
-    try held.keys("\x15/review this change\r");
-    try std.testing.expect(held.self.submission.core.intent.? == .message);
-    try std.testing.expectEqualStrings("/review this change", try held.self.input.message(held.self.submission.core.intent.?.message));
-    const images = try held.self.input.messageImages(held.self.submission.core.intent.?.message);
-    try std.testing.expectEqual(1, images.len);
-    try std.testing.expectEqual(image.digest(), images[0].digest());
-    try held.keys("/review another change\r");
-    try std.testing.expectEqualStrings("/review another change", held.self.input.composition().bytes);
-    try std.testing.expectEqualStrings("/review this change", try held.self.input.message(held.self.submission.core.intent.?.message));
-}
-
-test "slash preview keeps its rows and exposes no picks while a capped page cannot answer" {
-    const Entry = skill_suggestions.Entry;
-    const first = [_]Entry{
-        .{ .name = "arc-first", .description = "First capture" },
-        .{ .name = "ar-second", .description = "Second capture" },
-        .{ .name = "ar-third", .description = "Third capture" },
-    };
-    const answer = [_]Entry{
-        .{ .name = "arc-first", .description = "First capture" },
-        .{ .name = "arc-new", .description = "New capture" },
-    };
-    for ([_]vxfw.MaxSize{ .{ .width = 46, .height = 30 }, .{ .width = 140, .height = 40 } }) |size| for ([_]bool{ false, true }) |unicode| {
-        const held = try HeldFrontend.create();
-        defer held.destroy();
-        held.size = size;
-        held.caps.unicode = unicode;
-        const self = &held.self;
-        var stage: []const u8 = "first reply";
-        errdefer std.debug.print("slash preview width={d} stage={s}\n", .{ size.width.?, stage });
-        defer _ = self.skills.reset();
-        _ = self.input.append("use /ar");
-        const initial = self.skills.next("ar", false).?;
-        try std.testing.expect(self.skills.end(initial, .{ .answered = .{ .entries = &first, .total = first.len + 1 } }, "ar") == .none);
-        stage = "ranked frame";
-        const before = try held.draw();
-        const origin = FeedView.originIn(before, self.app_input.widget(), 0, 0).?;
-        const point = screenTextPoint(before, "/arc-first", 0, 0) orelse return error.MissingSkill;
-        stage = "edited draft";
-        _ = self.input.append("c");
-        const read = self.skills.next("arc", false).?;
-        try expectPreviewInert(held, before, point);
-        stage = "waiting frame";
-        const waiting = try held.draw();
-        try std.testing.expectEqual(origin, FeedView.originIn(waiting, self.app_input.widget(), 0, 0).?);
-        const text = try held.rendered(waiting);
-        errdefer std.debug.print("waiting frame:\n{s}\n", .{text});
-        try std.testing.expect(std.mem.indexOf(u8, text, "use /arc") != null);
-        try std.testing.expect(std.mem.indexOf(u8, text, "Loading skills") == null);
-        try std.testing.expect(std.mem.indexOf(u8, text, "/arc-first") != null);
-        try expectPreviewInert(held, waiting, point);
-        stage = "settled reply";
-        try std.testing.expect(self.skills.end(read, .{ .answered = .{ .entries = &answer, .total = answer.len } }, "arc") != .none);
-        try expectPreviewInert(held, waiting, point);
-        stage = "settled frame";
-        const frame = try held.draw();
-        const settled = try held.rendered(frame);
-        errdefer std.debug.print("settled frame:\n{s}\n", .{settled});
-        try std.testing.expect(std.mem.indexOf(u8, settled, "/arc-new") != null);
-        try std.testing.expect(std.mem.indexOf(u8, settled, "Loading skills") == null);
-        const fresh = screenTextPoint(frame, "/arc-new", 0, 0) orelse return error.MissingSkill;
-        try held.clickAt(frame, fresh);
-        try std.testing.expectEqualStrings("use /arc-new ", self.input.composition().bytes);
-    };
-}
-
-fn expectPreviewInert(held: *HeldFrontend, frame: vxfw.Surface, point: ScreenPoint) !void {
-    const self = &held.self;
-    try held.clickAt(frame, point);
-    try std.testing.expectEqualStrings("use /arc", self.input.composition().bytes);
-    try std.testing.expect(self.submission.facts().view == null);
-    for ([_][]const u8{ "\t", "\r" }) |key| {
-        try held.keys(key);
-        try std.testing.expectEqualStrings("use /arc", self.input.composition().bytes);
-        try std.testing.expect(self.submission.core.intent == null);
-    }
-}
-
-test "slash preview survives held and superseded reads until cancellation, failure or empty results" {
-    const entries = [_]skill_suggestions.Entry{.{ .name = "stage", .description = "First capture" }};
-    const outcome = enum { cancelled, failed, empty, closed };
-    for (std.enums.values(outcome)) |result| {
-        const held = try HeldFrontend.create();
-        defer held.destroy();
-        const self = &held.self;
-        defer _ = self.skills.reset();
-        _ = self.input.append("use /");
-        try std.testing.expect(std.mem.indexOf(u8, try held.shown(), "Loading skills") != null);
-        const initial = self.skills.next("", false).?;
-        const page: skill_suggestions.Page = .{ .entries = &entries, .total = 25 };
-        _ = self.skills.end(initial, .{ .answered = page }, "");
-        const ranked = try held.draw();
-        const point = screenTextPoint(ranked, "/stage", 0, 0) orelse return error.MissingSkill;
-        _ = self.input.append("s");
-        try std.testing.expect(self.skills.next("s", true) == null);
-        try std.testing.expect(std.mem.indexOf(u8, try held.shown(), "/stage") != null);
-        const older = self.skills.next("s", false).?;
-        for ([_][]const u8{ "t", "a", "\x7f" }) |edit| {
-            try held.keys(edit);
-            const frame = try held.shown();
-            try std.testing.expect(std.mem.indexOf(u8, frame, "/stage") != null);
-            try std.testing.expect(std.mem.indexOf(u8, frame, "Loading skills") == null);
-            try std.testing.expect(self.menu.drawnPick() == null);
-        }
-        try std.testing.expectEqualStrings("use /st", self.input.composition().bytes);
-        try std.testing.expect(self.skills.end(older, .{ .answered = page }, "st") == .free);
-        const preview = try held.draw();
-        try std.testing.expectEqual(point, screenTextPoint(preview, "/stage", 0, 0).?);
-        const current = self.skills.next("st", false).?;
-        try held.clickAt(preview, point);
-        try std.testing.expectEqualStrings("use /st", self.input.composition().bytes);
-        if (result == .closed) try held.keys("\x1b");
-        _ = self.skills.end(current, switch (result) {
-            .cancelled, .failed => .{ .failed = .{ .cancelled = result == .cancelled } },
-            .empty => .{ .answered = .{} },
-            .closed => .{ .answered = page },
-        }, "st");
-        const settled = try held.shown();
-        try std.testing.expect(std.mem.indexOf(u8, settled, "/stage") == null);
-        try std.testing.expect(std.mem.indexOf(u8, settled, "Loading skills") == null);
-        try std.testing.expect(self.menu.drawnPick() == null);
-        try std.testing.expect(self.submission.core.intent == null);
-    }
-}
-
 test "Enter and Esc read every draft as the grammar does, with and without a drawn list" {
-    const entries = [_]skill_suggestions.Entry{.{ .name = "review", .description = "Review a change" }};
     const Enter = union(enum) {
         draft: []const u8,
         message: []const u8,
@@ -3547,14 +3198,15 @@ test "Enter and Esc read every draft as the grammar does, with and without a dra
         .{ .text = "/copy", .list = true, .cancel_takes = true, .plain = .command, .row = .command },
         .{ .text = "/effort", .list = true, .cancel_takes = true, .plain = .command, .row = .{ .draft = "/effort " } },
         .{ .text = "/discard", .plain = .command },
+        .{ .text = "/reload-skills", .plain = .command },
         .{ .text = "/new extra", .plain = .command },
         .{ .text = "/re", .list = true, .cancel_takes = true, .plain = .{ .message = "/re" }, .row = .command },
-        .{ .text = "/review", .list = true, .cancel_takes = true, .plain = .{ .message = "/review" }, .row = .{ .draft = "/review " } },
-        .{ .text = "/review this change", .caret = "/review".len, .list = true, .plain = .{ .message = "/review this change" }, .row = .{ .draft = "/review this change" } },
+        .{ .text = "/review", .plain = .{ .message = "/review" } },
+        .{ .text = "/review this change", .caret = "/review".len, .plain = .{ .message = "/review this change" } },
         .{ .text = "/review this change", .plain = .{ .message = "/review this change" } },
         .{ .text = "/genuinely-unknown", .plain = .{ .message = "/genuinely-unknown" } },
         .{ .text = "/genuinely-unknown this change", .plain = .{ .message = "/genuinely-unknown this change" } },
-        .{ .text = "please /review now", .caret = "please /review".len, .list = true, .plain = .{ .message = "please /review now" }, .row = .{ .draft = "please /review now" } },
+        .{ .text = "please /review now", .caret = "please /review".len, .plain = .{ .message = "please /review now" } },
         .{ .text = "plain text", .plain = .{ .message = "plain text" } },
         .{ .text = "//copy", .plain = .{ .message = "//copy" } },
         .{ .text = "", .plain = .{ .draft = "" } },
@@ -3566,8 +3218,6 @@ test "Enter and Esc read every draft as the grammar does, with and without a dra
                 defer held.destroy();
                 const self = &held.self;
                 errdefer std.debug.print("draft domain: key={any} drawn={} draft={s}\n", .{ key, drawn, case.text });
-                defer _ = self.skills.reset();
-                try std.testing.expect(self.skills.end(self.skills.next("", false).?, .{ .answered = .{ .entries = @constCast(&entries), .total = entries.len } }, "") == .none);
                 _ = self.input.append(case.text);
                 self.input.editor().setCursor(case.caret orelse case.text.len);
                 if (drawn) _ = try held.draw();
@@ -3597,52 +3247,6 @@ test "Enter and Esc read every draft as the grammar does, with and without a dra
     }
 }
 
-test "a Session's /reload-skills drops the skills it listed, and the next read lists the reloaded catalog" {
-    const Fake = struct {
-        var reloaded = false;
-        var calls: usize = 0;
-        fn read(_: client.ReadContext, gpa: std.mem.Allocator, _: []const u8, _: skill_suggestions.Scope, _: []const u8) !skill_suggestions.Page {
-            calls += 1;
-            const entries = try gpa.alloc(skill_suggestions.Entry, 1);
-            entries[0] = .{ .name = try gpa.dupe(u8, if (reloaded) "release" else "recap"), .description = try gpa.dupe(u8, "") };
-            return .{ .entries = entries, .total = 1 };
-        }
-        fn done(self: *Self) bool {
-            return self.skill_task.completed();
-        }
-        fn command(_: *anyopaque, _: *Task) !void {}
-    };
-    Fake.reloaded = false;
-    Fake.calls = 0;
-    const io = std.testing.io;
-    const held = try HeldFrontend.create();
-    defer held.destroy();
-    held.self.skill_read = Fake.read;
-    try held.keys("use /r");
-    try test_poll.waitUntil(io, test_poll.after(io, .fromSeconds(10)), &held.self, Fake.done);
-    try held.settle();
-    try std.testing.expect(std.mem.indexOf(u8, try held.shown(), "/recap") != null);
-    Fake.reloaded = true;
-    const reply = try held.tmp.dir.createFile(io, "reloaded", .{ .read = true });
-    defer reply.close(io);
-    try reply.writePositionalAll(io, "Skills reloaded.\n", 0);
-    held.self.files.inspection = reply;
-    held.self.chat.inspection.update(.{ .chose = .command });
-    held.self.chat.inspection.update(.launched);
-    held.self.job.request.read = .{ .inspection = .{ .command = .{ .length = "/reload-skills".len } } };
-    held.self.job.request.holdCommand("/reload-skills");
-    try held.self.launchWith(&held.self.job, Fake.command);
-    while (!held.self.reader.completed()) std.Thread.yield() catch {};
-    try held.self.settleReader();
-    try held.settle();
-    try test_poll.waitUntil(io, test_poll.after(io, .fromSeconds(10)), &held.self, Fake.done);
-    try held.settle();
-    try std.testing.expectEqual(@as(usize, 2), Fake.calls);
-    const shown = try held.shown();
-    try std.testing.expect(std.mem.indexOf(u8, shown, "/release") != null);
-    try std.testing.expect(std.mem.indexOf(u8, shown, "/recap") == null);
-}
-
 test "frontend consumed canonical reader and admission failures survive external interruption" {
     const Worker = struct {
         fn fail(_: *anyopaque, _: *Task) !void {
@@ -3668,32 +3272,10 @@ test "frontend consumed canonical reader and admission failures survive external
     }
 }
 
-test "a skills read's canonical failure survives leaving the Session" {
+test "TUI profile departure settlement includes receipt of the old reader and excludes a delayed new reader" {
     const Worker = struct {
-        fn fail(_: *anyopaque, _: *Task) !void {
-            return error.CanonicalStoreFailure;
-        }
-    };
-    var self: Self = .{ .init = undefined, .store = "unused", .session = "unused", .directory = "unused", .files = undefined, .command = undefined, .presence = .{ .leaving = .returned } };
-    self.init.io = std.testing.io;
-    self.init.gpa = std.testing.allocator;
-    self.input.init();
-    self.submission = .{ .io = std.testing.io, .store = self.store, .directory = self.directory, .input = &self.input, .environment = .empty, .core = .{ .destination = .{ .existing = self.session } } };
-    try self.skill_task.start(std.testing.io, &self.skill_job, Worker.fail);
-    while (!self.skill_task.completed()) std.Thread.yield() catch {};
-    self.stop();
-    const failure: ?anyerror = switch (self.back(true)) {
-        .overview => null,
-        .ended => |ending| if (ending) |_| error.TestUnexpectedResult else |err| err,
-    };
-    try std.testing.expectEqual(@as(?anyerror, error.CanonicalStoreFailure), failure);
-}
-
-test "TUI profile departure settlement includes the held old reader and excludes a delayed new reader" {
-    const Worker = struct {
-        fn waitForCancellation(raw: *anyopaque, task: *Task) !void {
-            const gate: *Task = @ptrCast(@alignCast(raw));
-            try test_poll.waitUntil(task.io, test_poll.after(task.io, .fromSeconds(10)), &gate.cancellation.stopped, test_poll.isSet);
+        fn waitForCancellation(_: *anyopaque, task: *Task) !void {
+            try test_poll.waitUntil(task.io, test_poll.after(task.io, .fromSeconds(10)), &task.cancellation.stopped, test_poll.isSet);
             return error.Cancelled;
         }
     };
@@ -3704,15 +3286,18 @@ test "TUI profile departure settlement includes the held old reader and excludes
     timing.testStart();
     defer timing.testStop();
     old.self.presence = .{ .leaving = .returned };
-    try old.self.startTask(.{ .feed = .scan }, &old.self.skill_task, Worker.waitForCancellation);
+    try old.self.startTask(.{ .feed = .scan }, &old.self.reader, Worker.waitForCancellation);
     try std.testing.expect(!old.self.reader.completed());
+    old.self.stop();
     try std.testing.expect(old.self.back(true) == .overview);
     const recorded = timing.testRecord(.departure_settle) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(0, recorded.attempt);
     try std.testing.expect(recorded.start_ns >= old.self.reader.result.started);
-    try std.testing.expect(recorded.start_ns <= old.self.reader.result.finished);
+    const receipt = timing.testRecord(.task_receipt) orelse return error.TestUnexpectedResult;
+    const received = receipt.start_ns + receipt.duration_ns;
     const ended = recorded.start_ns + recorded.duration_ns;
-    try std.testing.expect(ended >= old.self.reader.result.finished);
+    try std.testing.expectEqual(old.self.reader.result.finished, receipt.start_ns);
+    try std.testing.expect(recorded.start_ns <= received and received <= ended);
 
     const reader = &next.self.reader;
     try reader.start(std.testing.io, reader, Worker.waitForCancellation);
@@ -3738,7 +3323,7 @@ test "Esc goes back to the overview only when the joined reader leaves nothing t
         var self: Self = .{ .init = undefined, .store = "unused", .session = "unused", .directory = "unused", .files = undefined, .command = undefined, .presence = .{ .leaving = .returned } };
         self.init.io = std.testing.io;
         self.input.init();
-        self.submission = .{ .io = std.testing.io, .store = self.store, .directory = self.directory, .input = &self.input, .environment = .empty, .core = .{ .destination = .{ .existing = self.session } } };
+        self.submission = .{ .io = std.testing.io, .store = self.store, .directory = self.directory, .input = &self.input, .core = .{ .destination = .{ .existing = self.session } } };
         try self.launchWith(&self.job, case[0]);
         self.stop();
         const failure: ?anyerror = switch (self.back(true)) {
@@ -3795,7 +3380,7 @@ test "Esc hands an unconfirmed original to the overview while it has room, and r
         var self: Self = .{ .init = undefined, .store = "unused", .session = "unused", .directory = "unused", .files = undefined, .command = undefined, .presence = .{ .leaving = .returned } };
         self.init.io = std.testing.io;
         self.input.init();
-        self.submission = .{ .io = std.testing.io, .store = self.store, .directory = self.directory, .input = &self.input, .environment = .empty, .core = .{ .destination = .{ .existing = self.session }, .intent = .{ .message = self.input.submitText("original A") }, .key = key, .progress = .{ .state = case.state, .publication = .published } } };
+        self.submission = .{ .io = std.testing.io, .store = self.store, .directory = self.directory, .input = &self.input, .core = .{ .destination = .{ .existing = self.session }, .intent = .{ .message = self.input.submitText("original A") }, .key = key, .progress = .{ .state = case.state, .publication = .published } } };
         const went = self.back(case.room);
         if (case.state == .rejected) {
             try std.testing.expectEqual(original_state.Recovery.none, went.overview);
@@ -3845,7 +3430,6 @@ pub fn busy(self: *const Self) session_upgrade.Busy {
         .inspecting = self.chat.status().inspecting,
         .reading = self.reader.thread != null,
         .sending = self.submission.facts().running,
-        .loading_skills = self.skill_task.thread != null,
     };
 }
 
@@ -3868,7 +3452,6 @@ fn settleOldWork(self: *Self) !void {
         if (self.reader.completed()) try self.settleReader();
     }
     if (self.chat.status().diagnostic != null and self.reader.thread == null) try self.presentReadDiagnostic();
-    if (self.dropSkills()) |err| return err;
 }
 
 fn startQueuedEdit(self: *Self) !void {
@@ -3966,7 +3549,7 @@ fn menuSource(self: *Self) slash_menu.Source {
         .offered_efforts = if (model != null and slash_commands_shared.needsEfforts(draft.bytes)) self.currentModels().efforts(provider, model.?) else null,
         .archive_state = self.commandArchiveState(),
     };
-    if (draft.bytes.len != 0) return .{ .draft = .{ .bytes = draft.bytes, .caret = draft.cursor, .revision = self.input.revision, .context = context, .skills = &self.skills } };
+    if (draft.bytes.len != 0) return .{ .draft = .{ .bytes = draft.bytes, .caret = draft.cursor, .revision = self.input.revision, .context = context } };
     if (!self.input.draftEmpty()) return .none;
     const rows = self.requestList() orelse return .none;
     return .{ .requests = .{ .revision = self.input.revision, .source = rows.identity(), .list = rows } };
@@ -4060,7 +3643,6 @@ test "prospective composer sends again after first admission outcomes" {
         const config: replies.CreationConfiguration = .{
             .connection = @import("provider_route.zig").nameOf(.codex),
             .model = @FieldType(replies.CreationConfiguration, "model").from("gpt-5.5") catch unreachable,
-            .workspace = @FieldType(replies.CreationConfiguration, "workspace").from("/workspace") catch unreachable,
             .tools = .{},
             .loaded_tools = .{},
             .reasoning_effort = .low,
@@ -4106,7 +3688,6 @@ test "prospective composer sends again after first admission outcomes" {
             self.submission.store = store;
             self.openDraft(.{
                 .route = .{ .connection = config.connection, .model = config.model, .effort = config.reasoning_effort },
-                .workspace = config.workspace,
                 .preferences = .{ .permission_mode = .ask },
             }, null);
             held.screen.feed.at_end = false;
@@ -4185,7 +3766,6 @@ test "prospective composer sends again after first admission outcomes" {
             try std.testing.expectEqualStrings(creation.route.connection.slice(), waiting.route.connection.slice());
             try std.testing.expectEqualStrings(creation.route.model.slice(), waiting.route.model.slice());
             try std.testing.expectEqual(creation.route.effort, waiting.route.effort);
-            try std.testing.expectEqualStrings(creation.workspace.slice(), waiting.workspace.slice());
             try std.testing.expectEqual(creation.preferences, waiting.preferences);
             try std.testing.expectEqual(creation.defaults_revision, waiting.defaults_revision);
         }
@@ -4571,7 +4151,7 @@ fn runLine(self: *Self, ctx: *vxfw.EventContext) !void {
 
 fn takeRow(self: *Self, ctx: *vxfw.EventContext, shown: *const slash_commands_shared.Shown) !void {
     const draft = self.input.composition();
-    const refused = switch (skill_completion.enter(draft.bytes, draft.cursor, shown)) {
+    const refused = switch (slash_commands_shared.enter(draft.bytes, shown)) {
         .run => |change| {
             if (!self.pending.admitsCommand()) return self.sayBusy();
             switch (self.input.replace(.{ .start = change.start, .end = change.end, .text = change.text })) {
@@ -4635,16 +4215,9 @@ fn presentAdmission(self: *Self, end: AdmissionEnd) !void {
                 .unserved => .{ .unserved = if (self.line.connectionName()) |name| name.* else null },
                 .code => .{ .code = .{ .kind = end.rejected.kind, .code = end.rejected.code.slice() } },
             });
-            self.holdFailure(.{ .refused = writer.buffered() });
+            self.holdFailure(writer.buffered());
         },
         .first_failure => self.sayFirstFailure(end.failed.err),
-        .too_large => {
-            var writer = self.failures.compose();
-            try writer.writeAll("! ");
-            try self.submission.environment.describeTooLarge(&writer);
-            try writer.writeAll(too_large_advice);
-            self.holdFailure(.{ .too_large = writer.buffered() });
-        },
     }
     try self.applyComposition(result.follow);
 }
@@ -4656,13 +4229,12 @@ fn preferencesRevision(self: *Self) ?u64 {
 
 fn attachCreated(self: *Self, created: Created) !void {
     std.debug.assert(self.prospective != null and self.session.len == 0 and self.reader.thread == null);
-    const skills_error = self.dropSkills();
+    self.menu = .{};
     self.session = self.submission.facts().reference;
     self.prospective = null;
     self.chat.update(.created);
     self.line.update(.{ .created = created.route });
     if (self.app_hooks.created) |attach_session| try attach_session(self.app_hooks.context, created);
-    if (skills_error) |err| return err;
 }
 
 fn sayFirstFailure(self: *Self, err: anyerror) void {
@@ -4671,14 +4243,9 @@ fn sayFirstFailure(self: *Self, err: anyerror) void {
     self.notice.update(.{ .post = Say.attention(writer.buffered()) });
 }
 
-fn holdFailure(self: *Self, failure: @import("held_failure.zig").Failure) void {
+fn holdFailure(self: *Self, failure: []const u8) void {
     const held = self.submission.facts().view orelse return;
     self.failures.hold(held.key, held.state, failure);
-}
-
-fn heldFailure(self: *const Self) ?@TypeOf(self.failures).Kept {
-    const held = self.submission.facts().view orelse return null;
-    return self.failures.current(held.key, held.state);
 }
 
 fn watch(self: *const Self, end: ReadEnd) chat_core.Watch {
@@ -4705,7 +4272,6 @@ fn settleReader(self: *Self) !void {
         .copied = self.job.result.copied == .clipboard,
         .status_read = request.read.activityOrIdle().reads_status,
         .inspection = self.readInspection(),
-        .reloads_skills = request.reloadsSkills(),
         .quiescing = self.upgradePhase() == .quiescing,
         .inspection_queued = self.inspectionQueued(),
         .watch = self.watch(report.end),
@@ -4740,7 +4306,7 @@ fn settleReader(self: *Self) !void {
             .install => |accepted| _ = try self.resumeReveal(accepted),
         },
         .show => |show| {
-            switch (show.shows) {
+            switch (show) {
                 .none => {},
                 .tool => if (settlement.opened) |shown| switch (shown.target) {
                     .tool => |one| try self.showTool(one.key, one.open, one.parts),
@@ -4753,7 +4319,6 @@ fn settleReader(self: *Self) !void {
                 .page => try self.showInspection(),
             }
             if (settlement.acknowledge) |ticket| self.chat.update(.{ .presented = ticket });
-            if (show.reload_skills) if (self.dropSkills()) |err| return err;
             try self.presentRead(end, settlement.applied);
         },
     }
@@ -5738,7 +5303,6 @@ test "a replacement Host after an Activity reply survives a later failure on set
                 const backward = case.operation == .recall or case.operation == .answer;
                 var page: protocol.ActivityFacts = .{ .end = 1, .count = 1, .direction = if (backward) .backward else .forward, .work = .{ .revision = 1, .work = .{ .state = .{ .idle = .{ .since = 1 } } } } };
                 if (!backward) page.aggregates = .{ .as_of = 1 };
-                try page.work.workspace.set("/w");
                 page.work.read_version.instance = @splat(1);
                 const value: content_value.Value = .{ .text = .{ .length = 4, .digest = protocol.contentDigest("body") } };
                 page.items[0] = .{ .position = 1, .at = 1, .value = if (case.operation == .recall)
@@ -5880,7 +5444,6 @@ test "reader failure provenance keeps transport loss separate from local copy fa
                 self.pages += 1;
                 if (self.mode == .read_disconnect or self.mode == .command_disconnect) return;
                 var facts: protocol.ActivityFacts = .{ .end = 1, .direction = .backward, .work = .{ .revision = 1, .work = .{ .state = .{ .idle = .{ .since = 1 } } } } };
-                try facts.work.workspace.set("/");
                 facts.items[0] = .{ .position = 1, .ordinal = 0, .at = 1, .value = .{ .assistant = .{ .content = .{ .value = .{ .text = .{ .length = answer.len, .digest = protocol.contentDigest(answer) } } }, .final = true } } };
                 facts.count = 1;
                 var bytes: [4096]u8 = undefined;
@@ -6039,7 +5602,7 @@ fn testReply(self: *Self, end: ReadEnd) chat_core.Settlement {
 
 fn applyReader(self: *Self, end: ReadEnd) !void {
     const result = self.testReply(end);
-    if (result.plan.then == .show and result.plan.then.show.shows == .staged) try self.showStaged();
+    if (result.plan.then == .show and result.plan.then.show == .staged) try self.showStaged();
     try self.presentRead(result.plan.end, result.applied);
 }
 
@@ -6123,7 +5686,7 @@ fn settleConfigureObservations(self: *Self, end: ReadEnd) !void {
 }
 
 test "draft edits resize a following feed without measuring resident history again" {
-    const held = try HeldFrontend.withEmptySkills();
+    const held = try HeldFrontend.create();
     defer held.destroy();
     const page = try std.testing.allocator.alloc(feed_window.Entry, feed_window.entry_capacity);
     defer std.testing.allocator.free(page);
@@ -6239,7 +5802,7 @@ fn queuedProjection() !void {
             .directory = "unused",
             .files = undefined,
             .command = undefined,
-            .submission = .{ .io = undefined, .store = "unused", .directory = "unused", .input = undefined, .environment = .empty, .core = .{ .destination = .{ .existing = "unused" } } },
+            .submission = .{ .io = undefined, .store = "unused", .directory = "unused", .input = undefined, .core = .{ .destination = .{ .existing = "unused" } } },
             .chat = .{ .live = .{ .work = .{ .state = case.state } }, .queue = .{ .queued = case.queued, .line = if (case.line) |admission| .{ .admission = admission, .line = line } else null } },
         };
         const row = self.queuedRow() orelse {
@@ -6408,18 +5971,6 @@ const HeldFrontend = struct {
         return createWithDrafts("unused", null);
     }
 
-    fn withEmptySkills() !*HeldFrontend {
-        return withSkillsFor("unused");
-    }
-
-    fn withSkillsFor(id: []const u8) !*HeldFrontend {
-        const held = try createWithDrafts(id, null);
-        errdefer held.destroy();
-        const ask = held.self.skills.next("", false).?;
-        try std.testing.expect(held.self.skills.end(ask, .{ .answered = .{} }, "") == .none);
-        return held;
-    }
-
     fn createWithDrafts(id: []const u8, drafts: ?*session_drafts.Drafts) !*HeldFrontend {
         const held = try std.testing.allocator.create(HeldFrontend);
         errdefer std.testing.allocator.destroy(held);
@@ -6440,7 +5991,6 @@ const HeldFrontend = struct {
         screen.feed.at_end = true;
         screen.feed.at_start = true;
         held.self.chat.pace.update(.hold);
-        held.self.submission.environment = .empty;
         const child = held.self.attach(.{ .drafts = drafts, .root = .of(&held.root), .context = held, .leave = onLeave, .copy = onCopy, .on_open = onOpen, .caps = &held.caps, .keep_image = keepImage });
         held.root.session = child.widget;
         held.root.session_keys = child.keys;
@@ -6449,7 +5999,6 @@ const HeldFrontend = struct {
     }
 
     fn destroy(held: *HeldFrontend) void {
-        _ = held.self.dropSkills();
         held.self.stop();
         _ = held.self.joinReader();
         _ = held.self.submission.join();
@@ -6699,7 +6248,7 @@ test "App Session draws with the width method its Overview currently reports, no
 test "App Session binds the hover role to every widget it owns with a hover style at every depth" {
     for ([_]Caps.Depth{ .direct, .indexed, .none }) |depth| {
         errdefer std.debug.print("depth={s}\n", .{@tagName(depth)});
-        const held = try HeldFrontend.withEmptySkills();
+        const held = try HeldFrontend.create();
         defer held.destroy();
         held.caps = .{ .depth = depth };
         try held.keys("/c");
@@ -7224,7 +6773,6 @@ test "SUI-232 a Session frame is requested exactly when input was handled or a w
         reader_pending,
         idle_worker,
         admission_settled,
-        skill_result,
         focus_loss_with_selection,
     };
     const today = std.EnumArray(Row, bool).init(.{
@@ -7243,7 +6791,6 @@ test "SUI-232 a Session frame is requested exactly when input was handled or a w
         .reader_pending = false,
         .idle_worker = false,
         .admission_settled = true,
-        .skill_result = true,
         .focus_loss_with_selection = true,
     });
     for (std.enums.values(Row)) |row| {
@@ -7324,15 +6871,6 @@ test "SUI-232 a Session frame is requested exactly when input was handled or a w
                     }
                 }.done);
                 ctx.redraw = false;
-                try held.deliver(&ctx, .tick);
-            },
-            .skill_result => {
-                try held.self.skill_task.start(std.testing.io, &held.self.skill_job, RowWorkers.fail);
-                try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(10)), &held.self.skill_task, struct {
-                    fn done(task: *Task) bool {
-                        return task.completed();
-                    }
-                }.done);
                 try held.deliver(&ctx, .tick);
             },
             .focus_loss_with_selection => {
@@ -7688,7 +7226,7 @@ test "Ctrl-D on the consent card detaches only with an empty draft while Ctrl-C 
 }
 
 test "MCP panel opens from /mcp without submitting a message" {
-    const held = try HeldFrontend.withEmptySkills();
+    const held = try HeldFrontend.create();
     defer held.destroy();
     try held.keys("/mcp\r");
     try std.testing.expect(held.root.input.settingsOpen());
@@ -7698,7 +7236,7 @@ test "MCP panel opens from /mcp without submitting a message" {
 }
 
 test "dismissing a slash menu or running a built-in command keeps the composer attachment" {
-    const held = try HeldFrontend.withEmptySkills();
+    const held = try HeldFrontend.create();
     defer held.destroy();
     const self = &held.self;
     const image = try Input.Image.validate(@embedFile("codecs/fixtures/image-input/pixel.png"));
@@ -7780,12 +7318,13 @@ test "Tab accepts the drawn slash row exactly as Enter without submitting a Mess
     };
     const cases = [_]Case{
         .{ .text = "/eff", .draft = "/effort " },
-        .{ .text = "/r", .down = true, .draft = "", .command = "/reload-tools" },
+        .{ .text = "/r", .draft = "", .command = "/reload-tools" },
+        .{ .text = "/r", .down = true, .draft = "/rename " },
         .{ .text = "/set", .draft = "", .command = "/setup" },
         .{ .text = "/eff later", .caret = "/eff".len, .cursor = "/effort".len, .draft = "/effort later" },
     };
     for (cases) |case| for ([_][]const u8{ "\r", "\t" }) |key| {
-        const held = try HeldFrontend.withEmptySkills();
+        const held = try HeldFrontend.create();
         defer held.destroy();
         const self = &held.self;
         errdefer std.debug.print("row acceptance: text={s} key={any}\n", .{ case.text, key });
@@ -7810,7 +7349,7 @@ test "Tab accepts the drawn slash row exactly as Enter without submitting a Mess
 }
 
 test "Tab beside a drawn row of a rejected draft takes no row and moves to the footer, keeping the draft" {
-    const held = try HeldFrontend.withEmptySkills();
+    const held = try HeldFrontend.create();
     defer held.destroy();
     const self = &held.self;
     _ = self.input.append("/eff");
@@ -7825,7 +7364,7 @@ test "Tab beside a drawn row of a rejected draft takes no row and moves to the f
 }
 
 test "a key before a new Session's first frame finds no list the previous Session drew" {
-    const held = try HeldFrontend.withEmptySkills();
+    const held = try HeldFrontend.create();
     defer held.destroy();
     const self = &held.self;
     try held.settle();
@@ -7968,101 +7507,11 @@ test "a pending decision, or a Message that carries one, has no /recover row, an
     }
 }
 
-test "TUI profile links skills to the result frame after the loading frame" {
-    const Fake = struct {
-        fn read(_: client.ReadContext, _: std.mem.Allocator, _: []const u8, _: skill_suggestions.Scope, _: []const u8) !skill_suggestions.Page {
-            return .{};
-        }
-        fn done(self: *Self) bool {
-            return self.skill_task.completed();
-        }
-    };
+test "Enter on a rejected draft clears it even while a command list shows" {
     const held = try HeldFrontend.create();
     defer held.destroy();
-    const self = &held.self;
-    self.skill_read = Fake.read;
-    timing.testStart();
-    defer timing.testStop();
-    frames.reset();
-    defer frames.reset();
-    try held.keys("use /");
-    try held.frame();
-    frames.wrote(timing.begin(), frames.take());
-    try std.testing.expect(timing.testCount(.input_route) > 0);
-    try std.testing.expectEqual(1, timing.testCount(.input_to_write));
-    try std.testing.expectEqual(0, timing.testCount(.skills_to_write));
-    const io = std.testing.io;
-    try test_poll.waitUntil(io, test_poll.after(io, .fromSeconds(10)), self, Fake.done);
-    try std.testing.expect(try self.serviceSkills());
-    try std.testing.expectEqual(1, timing.testCount(.skills_wait));
-    try std.testing.expectEqual(1, timing.testCount(.task_apply));
-    try held.frame();
-    frames.wrote(timing.begin(), frames.take());
-    try std.testing.expectEqual(1, timing.testCount(.skills_to_write));
-}
-
-test "TUI profile attributes a skill write only to the read accepted over an older page" {
-    const Fake = struct {
-        fn read(_: client.ReadContext, _: std.mem.Allocator, _: []const u8, _: skill_suggestions.Scope, prefix: []const u8) !skill_suggestions.Page {
-            if (std.mem.eql(u8, prefix, "fail")) return error.FileNotFound;
-            return .{};
-        }
-        fn done(self: *Self) bool {
-            return self.skill_task.completed();
-        }
-    };
-    const Case = struct { request: []const u8, current: []const u8, accepted: bool };
-    for ([_]Case{
-        .{ .request = "use /new", .current = "use /old", .accepted = false },
-        .{ .request = "use /new", .current = "use", .accepted = false },
-        .{ .request = "use /fail", .current = "use /fail", .accepted = false },
-        .{ .request = "use /new", .current = "use /new", .accepted = true },
-    }) |case| {
-        const held = try HeldFrontend.create();
-        defer held.destroy();
-        const self = &held.self;
-        self.skill_read = Fake.read;
-        const old = self.skills.next("old", false).?;
-        try std.testing.expect(self.skills.end(old, .{ .answered = .{} }, "old") == .none);
-        timing.testStart();
-        defer timing.testStop();
-        frames.reset();
-        defer frames.reset();
-        _ = self.input.replace(.{ .start = 0, .end = 0, .text = case.request });
-        _ = try self.serviceSkills();
-        const requested = self.skill_job.ask.read;
-        const io = std.testing.io;
-        try test_poll.waitUntil(io, test_poll.after(io, .fromSeconds(10)), self, Fake.done);
-        _ = self.input.replace(.{ .start = 0, .end = case.request.len, .text = case.current });
-        try std.testing.expect(try self.serviceSkills());
-        try std.testing.expectEqual(if (case.accepted) requested else old.read, self.skills.held.?.read);
-        try held.frame();
-        frames.wrote(timing.begin(), frames.take());
-        try std.testing.expectEqual(1, timing.testCount(.skills_wait));
-        try std.testing.expectEqual(1, timing.testCount(.task_apply));
-        try std.testing.expectEqual(@as(usize, @intFromBool(case.accepted)), timing.testCount(.skills_to_write));
-    }
-}
-
-test "Enter on a rejected draft clears it even while a skill list shows" {
-    const Fake = struct {
-        fn read(_: client.ReadContext, gpa: std.mem.Allocator, _: []const u8, _: skill_suggestions.Scope, _: []const u8) !skill_suggestions.Page {
-            const entries = try gpa.alloc(skill_suggestions.Entry, 1);
-            entries[0] = .{ .name = try gpa.dupe(u8, "recap"), .description = try gpa.dupe(u8, "") };
-            return .{ .entries = entries, .total = 1 };
-        }
-        fn done(self: *Self) bool {
-            return self.skill_task.completed();
-        }
-    };
-    const io = std.testing.io;
-    const held = try HeldFrontend.create();
-    defer held.destroy();
-    held.self.skill_read = Fake.read;
-    try held.keys("use /re");
-    try test_poll.waitUntil(io, test_poll.after(io, .fromSeconds(10)), &held.self, Fake.done);
-    try held.settle();
-    try std.testing.expect(std.mem.indexOf(u8, try held.shown(), "/recap") != null);
+    try held.keys("/re");
+    try std.testing.expect(std.mem.indexOf(u8, try held.shown(), "/rename") != null);
     try held.keys("\xff");
     try held.keys("\r");
     try std.testing.expectEqualStrings("", held.self.input.composition().bytes);
@@ -8084,7 +7533,7 @@ test "End on an empty draft stays at latest and never leaves the conversation" {
 }
 
 const idleCurrentForTest =
-    "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_report\",\"delta\":\"full\",\"since\":null,\"profile\":\"current\",\"session\":{\"reference\":\"k7m2qx\",\"parent\":null,\"workspace\":\"/w\",\"connection\":\"codex\",\"model\":\"gpt-5.5\",\"revision\":\"1\",\"tools\":[],\"loaded_tools\":[],\"app_tools\":[],\"permission_mode\":\"ask\",\"instructions\":{\"type\":\"text\",\"bytes\":\"0\",\"sha256\":\"0000000000000000000000000000000000000000000000000000000000000000\"},\"output_schema\":null,\"reasoning_effort\":null,\"reasoning_effort_override\":null,\"compaction_trigger\":null,\"context_estimate\":null,\"output_reservation\":\"0\",\"compaction_trigger_override\":null,\"output_reservation_override\":null,\"label\":null,\"created_at\":\"1\"},\"archive_state\":\"active\",\"pending_messages\":\"0\",\"work\":{\"state\":{\"kind\":\"idle\",\"since\":\"1\"},\"turn\":null,\"operation\":null,\"first_action\":null,\"actions\":{\"stop\":false,\"interrupt\":null,\"decide\":null},\"latest_outcome\":null},\"peers\":{\"from_person_at\":null},\"first_message\":null,\"selected_message\":null,\"recent_messages\":[],\"actions\":{\"count\":\"0\",\"unresolved\":[],\"resolved\":[]},\"rejected_calls\":{\"count\":\"0\",\"items\":[]},\"actionable_permissions\":[],\"background_actions\":[],\"execution\":{\"status\":\"partial\",\"dispatch_fenced\":false,\"custody_occupied\":\"0\",\"scratch_used_bytes\":\"0\",\"unavailable\":[\"structured_output\"]}}";
+    "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_report\",\"delta\":\"full\",\"since\":null,\"profile\":\"current\",\"session\":{\"reference\":\"k7m2qx\",\"parent\":null,\"connection\":\"codex\",\"model\":\"gpt-5.5\",\"revision\":\"1\",\"tools\":[],\"loaded_tools\":[],\"app_tools\":[],\"permission_mode\":\"ask\",\"instructions\":{\"type\":\"text\",\"bytes\":\"0\",\"sha256\":\"0000000000000000000000000000000000000000000000000000000000000000\"},\"output_schema\":null,\"reasoning_effort\":null,\"reasoning_effort_override\":null,\"compaction_trigger\":null,\"context_estimate\":null,\"output_reservation\":\"0\",\"compaction_trigger_override\":null,\"output_reservation_override\":null,\"label\":null,\"created_at\":\"1\"},\"archive_state\":\"active\",\"pending_messages\":\"0\",\"work\":{\"state\":{\"kind\":\"idle\",\"since\":\"1\"},\"turn\":null,\"operation\":null,\"first_action\":null,\"actions\":{\"stop\":false,\"interrupt\":null,\"decide\":null},\"latest_outcome\":null},\"peers\":{\"from_person_at\":null},\"first_message\":null,\"selected_message\":null,\"recent_messages\":[],\"actions\":{\"count\":\"0\",\"unresolved\":[],\"resolved\":[]},\"rejected_calls\":{\"count\":\"0\",\"items\":[]},\"actionable_permissions\":[],\"background_actions\":[],\"execution\":{\"status\":\"partial\",\"dispatch_fenced\":false,\"custody_occupied\":\"0\",\"scratch_used_bytes\":\"0\",\"unavailable\":[\"structured_output\"]}}";
 
 test "permission resolved between the activity scan and Current keeps the frontend open without approval" {
     const io = std.testing.io;
@@ -8122,7 +7571,6 @@ test "permission resolved between the activity scan and Current keeps the fronte
     }
     try self.launch(self.freeze(self.scheduledRead(.permission, null)));
     var facts: protocol.ActivityFacts = .{ .end = 0, .aggregates = .{ .as_of = 0 }, .work = .{ .revision = 1, .work = .{ .state = .{ .approval = .{ .since = 1 } }, .turn = 1, .operation = 1, .first_action = 7 } } };
-    try facts.work.workspace.set("/w");
     var page_buffer: [4096]u8 = undefined;
     var page = std.Io.Writer.fixed(&page_buffer);
     try activity_reply.writePage(&page, &facts);
@@ -8246,7 +7694,7 @@ fn captureInfo(held: *HeldFrontend, label: []const u8) !void {
     const self = &held.self;
     const session = self.panel.status.taking().page;
     status_page.sample(session);
-    session.tools = try @import("command_input.zig").ToolsField.of(&.{"bash"});
+    session.tools = try @import("command_input.zig").ToolsField.of(&.{"shell"});
     try session.model.set("gpt-5.5");
     try session.label.set(label);
     self.job.env.status_taken = session;
@@ -8266,7 +7714,6 @@ test "Chat info opens from the accepted opening Current and preserves its fields
             if (request.is("/v1/inspect-session")) return wire.respond(fd, "200 OK", "application/json", "", host.report);
             if (!request.is("/v1/activity-page")) return error.UnexpectedRequest;
             var page: protocol.ActivityFacts = .{ .direction = .backward, .end = 0, .aggregates = .{ .as_of = 0 }, .work = .{ .revision = 1, .work = .{ .state = .{ .idle = .{ .since = 1 } } } } };
-            try page.work.workspace.set("/w");
             var out = std.Io.Writer.fixed(&buffer);
             try activity_reply.writePage(&out, &page);
             wire.respond(fd, "200 OK", "application/json", "", out.buffered());
@@ -8351,7 +7798,7 @@ test "chat info opens from the chat line above the input at 140 and 46 columns a
         try std.testing.expect(panel.surface.size.height > 0);
         try std.testing.expectEqual(input.surface.children[1].origin.row - 2, panel.surface.size.height);
         try std.testing.expect((try rowWith(held, "Fix retry deadline")) != null);
-        try std.testing.expect((try rowWith(held, "Folder")) != null);
+        try std.testing.expect((try rowWith(held, "Folder")) == null);
         try std.testing.expect((try rowWith(held, "alt+i info")) == null);
         try std.testing.expect((try rowWith(held, "esc")) != null);
         try held.keys("\r");
@@ -8466,7 +7913,7 @@ test "chat footer background click and the status click share natural panel open
         const keyed_panel = try held.drawnPanel(keyed.children[0].surface);
         try std.testing.expectEqual(panel.origin, keyed_panel.origin);
         try std.testing.expectEqual(panel.surface.size, keyed_panel.surface.size);
-        held.self.app_info.panel.cursor.selected = 4;
+        held.self.app_info.panel.cursor.selected = @backingInt(InfoFocus.model);
         held.self.app_info.model_choice.open(&menu, provider_route.nameOf(.codex), "model-2");
         const expanded_frame = try held.draw();
         const expanded_input = try held.drawnInput(expanded_frame.children[0].surface);
@@ -8514,8 +7961,8 @@ test "chat info owns typed keys before Host restart across every modal editor an
             .rows, .effort => 0,
             .permissions => 1,
             .tools => 2,
-            .model => 4,
-            .rename => 7,
+            .model => @backingInt(InfoFocus.model),
+            .rename => @backingInt(InfoFocus.rename),
         };
         if (mode != .rows) try held.keys("\r");
         const selected = page.panel.cursor.selected;
@@ -8994,7 +8441,7 @@ test "Ctrl-X stops at once beside a typed slash archive, and Enter then archives
 
 test "conversation slash archive archives a busy Session at once and consumes only its submitted command" {
     for ([_]bool{ false, true }) |completion| {
-        const held = try HeldFrontend.withSkillsFor("k7m2qx");
+        const held = try HeldFrontend.createWithDrafts("k7m2qx", null);
         defer held.destroy();
         var overview: ArchiveOverview = .{ .state = undefined };
         try overview.init();
@@ -9063,7 +8510,7 @@ test "conversation slash archive and restore share one pending or unknown ledger
 
 test "SUI-25 archive slash verbs follow observed chat state and preserve command custody" {
     {
-        const held = try HeldFrontend.withEmptySkills();
+        const held = try HeldFrontend.create();
         defer held.destroy();
         var overview: ArchiveOverview = .{ .state = undefined };
         try overview.init();
@@ -9079,7 +8526,7 @@ test "SUI-25 archive slash verbs follow observed chat state and preserve command
 
     const InputPath = enum { tab, click, enter };
     for (std.enums.values(InputPath)) |path| {
-        const held = try HeldFrontend.withEmptySkills();
+        const held = try HeldFrontend.create();
         defer held.destroy();
         var overview: ArchiveOverview = .{ .state = undefined };
         try overview.init();
@@ -9165,7 +8612,7 @@ test "upgrade holds refuse slash archive commands without consuming custody" {
 
 test "upgrade reobservation retains a refused archive command from the completion list" {
     for ([_][]const u8{"/arch"}) |line| {
-        const held = try HeldFrontend.withEmptySkills();
+        const held = try HeldFrontend.create();
         defer held.destroy();
         var overview: ArchiveOverview = .{ .state = undefined };
         try overview.init();
@@ -9240,7 +8687,7 @@ test "a card taller than the screen stays scrollable without instruction lines" 
 }
 
 test "required read adapter contexts cannot omit provenance" {
-    inline for (.{ Command, Requests, SkillRead }, .{ 1, 1, 0 }) |Callback, index| {
+    inline for (.{ Command, Requests }, .{ 1, 1 }) |Callback, index| {
         const signature = @typeInfo(@typeInfo(Callback).pointer.child).@"fn";
         try std.testing.expect(signature.param_types[index].? == client.ReadContext);
     }
@@ -9251,118 +8698,6 @@ test "required read adapter contexts cannot omit provenance" {
             try std.testing.expect(attrs.default_value_ptr == null);
         }
     }
-}
-
-test "skills transport recovery retains the held page and retries the same prefix after reobservation" {
-    const Discovery = struct {
-        unavailable: bool = false,
-        losses: usize = 0,
-        fn held(raw: *anyopaque) bool {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            return self.unavailable;
-        }
-        fn lost(raw: *anyopaque) void {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            self.losses += 1;
-            self.unavailable = true;
-        }
-        fn start(_: *anyopaque, _: *vxfw.EventContext) !bool {
-            return false;
-        }
-        fn notice(_: *anyopaque) ?vxfw.Widget {
-            return null;
-        }
-        fn completed(task: *Task) bool {
-            return task.completed();
-        }
-    };
-    const Peer = struct {
-        listener: *std.Io.net.Server,
-        stopping: std.atomic.Value(bool) = .init(false),
-        result: anyerror!void = {},
-        fn run(self: *@This()) void {
-            self.result = self.serve();
-        }
-        fn serve(self: *@This()) !void {
-            const stream = try self.listener.accept(std.testing.io);
-            defer stream.close(std.testing.io);
-            if (self.stopping.load(.acquire)) return error.Cancelled;
-            var bytes: [4096]u8 = undefined;
-            var used: usize = 0;
-            while (true) {
-                const count = try std.posix.read(stream.socket.handle, bytes[used..]);
-                if (count == 0) return error.UnexpectedEof;
-                used += count;
-                if (std.mem.indexOf(u8, bytes[0..used], "\r\n\r\n")) |end| {
-                    const start = std.mem.indexOf(u8, bytes[0..end], "Content-Length: ").? + "Content-Length: ".len;
-                    const finish = std.mem.indexOf(u8, bytes[start..end], "\r\n").? + start;
-                    if (used == end + 4 + try std.fmt.parseInt(usize, bytes[start..finish], 10)) break;
-                }
-            }
-            try std.testing.expectStringStartsWith(bytes[0..used], "POST /v1/skill-suggestions HTTP/1.1\r\n");
-            try std.testing.expect(std.mem.indexOf(u8, bytes[0..used], "\"prefix\":\"re\"") != null);
-            const body = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"skill_suggestions\",\"revision\":\"2\",\"total\":\"1\",\"entries\":[{\"name\":\"recap\",\"description\":\"Summarise\"}]}";
-            var header: [256]u8 = undefined;
-            var out = stream.writer(std.testing.io, &.{});
-            try out.interface.writeAll(try std.fmt.bufPrint(&header, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\nX-Rui-Wire-Version: " ++ protocol.wire_version ++ "\r\n\r\n", .{body.len}));
-            try out.interface.writeAll(body);
-        }
-    };
-    var fixture: ChromeFixture = undefined;
-    try fixture.init();
-    defer fixture.deinit();
-    const self = fixture.self;
-    defer if (self.dropSkills()) |err| std.debug.panic("skills cleanup failed: {}", .{err});
-    const io = std.testing.io;
-    var directory = try @import("socket_fixture.zig").Directory.init();
-    defer directory.cleanup();
-    const root = directory.root[0..directory.root_len];
-    var lease = try @import("platform.zig").StoreLease.acquire(io, root);
-    defer lease.release();
-    try lease.prepareForServing(false);
-    self.store = root;
-    var discovery: Discovery = .{};
-    self.app_hooks.host = .{ .context = &discovery, .held = Discovery.held, .lost = Discovery.lost, .startable = TestHost.never, .start = Discovery.start, .notice = Discovery.notice };
-    const old = self.skills.next("old", false).?;
-    try std.testing.expect(self.skills.end(old, .{ .answered = .{} }, "old") == .none);
-    _ = self.input.replace(.{ .start = 0, .end = 0, .text = "please /re" });
-    _ = try self.serviceSkills();
-    const first = self.skill_job.ask.read;
-    try test_poll.waitUntil(io, test_poll.after(io, .fromSeconds(10)), &self.skill_task, Discovery.completed);
-    _ = try self.serviceSkills();
-    try std.testing.expectError(error.FileNotFound, self.skill_task.result.outcome.?);
-    try std.testing.expectEqual(client.FailureOrigin.host_transport, self.skill_task.result.failure_origin);
-    try std.testing.expectEqual(@as(usize, 1), discovery.losses);
-    try std.testing.expect(self.skill_task.thread == null and self.skills.failed == null and self.skills.pending == null);
-    try std.testing.expectEqual(old.read, self.skills.held.?.read);
-    _ = try self.serviceSkills();
-    try std.testing.expectEqual(first, self.skill_job.ask.read);
-    var endpoint = try host_endpoint.claim(io, try .init(std.fs.path.dirname(lease.paths.socket.slice()).?));
-    defer endpoint.retire() catch @panic("unable to retire fixture endpoint");
-    var listener = try endpoint.listen(.{});
-    defer listener.deinit(io);
-    var peer: Peer = .{ .listener = &listener };
-    const thread = try std.Thread.spawn(.{}, Peer.run, .{&peer});
-    var joined = false;
-    defer if (!joined) {
-        peer.stopping.store(true, .release);
-        if ((std.Io.net.UnixAddress.init(lease.paths.socket.slice()) catch unreachable).connect(io)) |wake| wake.close(io) else |_| {}
-        thread.join();
-    };
-    defer self.stop();
-    discovery.unavailable = false;
-    _ = try self.serviceSkills();
-    try test_poll.waitUntil(io, test_poll.after(io, .fromSeconds(10)), &self.skill_task, Discovery.completed);
-    _ = try self.serviceSkills();
-    thread.join();
-    joined = true;
-    try peer.result;
-    try std.testing.expect(self.skill_job.ask.read > first);
-    try std.testing.expectEqual(client.FailureOrigin.local, self.skill_task.result.failure_origin);
-    try std.testing.expectEqual(@as(usize, 1), discovery.losses);
-    try std.testing.expectEqualStrings("recap", self.skills.held.?.page.entries[0].name);
-    try std.testing.expectEqualStrings("please /re", self.input.composition().bytes);
-    try std.testing.expect(self.skill_task.thread == null and self.presence == .here);
 }
 
 const faded_tag = "(faded) ";
@@ -9669,8 +9004,8 @@ fn optimisticInputRows() !void {
         const self = fixture.self;
         const idle = try fixture.rowsAtWidth(width);
         const original = self.input.submitText("original model input");
-        self.submission = .{ .io = std.testing.io, .store = self.store, .directory = self.directory, .input = &self.input, .environment = .empty, .core = .{ .destination = .{ .existing = self.session }, .intent = .{ .message = original }, .key = @splat('K'), .progress = .{ .state = .submitting } } };
-        defer self.submission = .{ .io = std.testing.io, .store = self.store, .directory = self.directory, .input = &self.input, .environment = .empty, .core = .{ .destination = .{ .existing = self.session } } };
+        self.submission = .{ .io = std.testing.io, .store = self.store, .directory = self.directory, .input = &self.input, .core = .{ .destination = .{ .existing = self.session }, .intent = .{ .message = original }, .key = @splat('K'), .progress = .{ .state = .submitting } } };
+        defer self.submission = .{ .io = std.testing.io, .store = self.store, .directory = self.directory, .input = &self.input, .core = .{ .destination = .{ .existing = self.session } } };
         const pending = try fixture.rowsAtWidth(width);
         try std.testing.expect(ChromeFixture.find(&pending, "(faded) original model input") != null);
         var messages: usize = 0;
@@ -9898,8 +9233,8 @@ test "App Session retains Permission Decision state past a key and five seconds"
     try fixture.init();
     defer fixture.deinit();
     const self = fixture.self;
-    self.submission = .{ .io = std.testing.io, .store = self.store, .directory = self.directory, .input = &self.input, .environment = .empty, .core = .{ .destination = .{ .existing = self.session }, .intent = .{ .decision = .{ .action = 19, .choice = .allow_once } }, .key = @splat('K'), .progress = .{ .state = .submitting } } };
-    defer self.submission = .{ .io = std.testing.io, .store = self.store, .directory = self.directory, .input = &self.input, .environment = .empty, .core = .{ .destination = .{ .existing = self.session } } };
+    self.submission = .{ .io = std.testing.io, .store = self.store, .directory = self.directory, .input = &self.input, .core = .{ .destination = .{ .existing = self.session }, .intent = .{ .decision = .{ .action = 19, .choice = .allow_once } }, .key = @splat('K'), .progress = .{ .state = .submitting } } };
+    defer self.submission = .{ .io = std.testing.io, .store = self.store, .directory = self.directory, .input = &self.input, .core = .{ .destination = .{ .existing = self.session } } };
     try std.testing.expect(ChromeFixture.findEnding(&try fixture.rows(), "Sending… ─╯") != null);
     self.submission.core.progress.state = .unconfirmed;
     self.notice.update(.{ .show = .{ .say = Say.quiet("Copied 3 lines"), .now_ms = ChromeFixture.now() - 6_000 } });
@@ -9921,8 +9256,8 @@ test "SessionFrontend names the unserved provider when the Host refuses a chat M
     defer fixture.deinit();
     const self = fixture.self;
     const original = self.input.submitText("original model input");
-    self.submission = .{ .io = std.testing.io, .store = self.store, .directory = self.directory, .input = &self.input, .environment = .empty, .core = .{ .destination = .{ .existing = self.session }, .intent = .{ .message = original }, .key = @splat('K'), .progress = .{ .state = .rejected } } };
-    defer self.submission = .{ .io = std.testing.io, .store = self.store, .directory = self.directory, .input = &self.input, .environment = .empty, .core = .{ .destination = .{ .existing = self.session } } };
+    self.submission = .{ .io = std.testing.io, .store = self.store, .directory = self.directory, .input = &self.input, .core = .{ .destination = .{ .existing = self.session }, .intent = .{ .message = original }, .key = @splat('K'), .progress = .{ .state = .rejected } } };
+    defer self.submission = .{ .io = std.testing.io, .store = self.store, .directory = self.directory, .input = &self.input, .core = .{ .destination = .{ .existing = self.session } } };
     self.line.provider = @import("connection_name.zig").Name.parse("openai");
     var code: protocol.Bounded(protocol.max_code_bytes) = .{};
     try code.set("model_capability_unavailable");
@@ -9939,8 +9274,8 @@ test "SessionFrontend attached rejection keeps its code until discard past a key
     defer fixture.deinit();
     const self = fixture.self;
     const original = self.input.submitText("original model input");
-    self.submission = .{ .io = std.testing.io, .store = self.store, .directory = self.directory, .input = &self.input, .environment = .empty, .core = .{ .destination = .{ .existing = self.session }, .intent = .{ .message = original }, .key = @splat('K'), .progress = .{ .state = .rejected } } };
-    defer self.submission = .{ .io = std.testing.io, .store = self.store, .directory = self.directory, .input = &self.input, .environment = .empty, .core = .{ .destination = .{ .existing = self.session } } };
+    self.submission = .{ .io = std.testing.io, .store = self.store, .directory = self.directory, .input = &self.input, .core = .{ .destination = .{ .existing = self.session }, .intent = .{ .message = original }, .key = @splat('K'), .progress = .{ .state = .rejected } } };
+    defer self.submission = .{ .io = std.testing.io, .store = self.store, .directory = self.directory, .input = &self.input, .core = .{ .destination = .{ .existing = self.session } } };
     var code: protocol.Bounded(protocol.max_code_bytes) = .{};
     try code.set("message_too_long");
     try self.presentAdmission(.{ .rejected = .{ .kind = .message, .code = code } });
@@ -9983,7 +9318,6 @@ test "SessionFrontend footer recovery acts on the Message whose note is outside 
         self.submission.core.intent = .{ .message = self.input.submitText("original input") };
         self.submission.core.key = @splat('K');
         self.submission.core.progress.state = state;
-        if (state == .not_started) try self.presentAdmission(.{ .failed = .{ .err = error.EnvironmentTooLarge } });
         switch (mode) {
             .browsing => {
                 try seedFeed(held.screen, "earlier\n" ++ @as([48]u8, @splat(10)) ++ "earlier\n");
@@ -10001,16 +9335,16 @@ test "SessionFrontend footer recovery acts on the Message whose note is outside 
         const word = switch (state) {
             .unconfirmed => keymap.retry_hint,
             .rejected => "/discard",
-            .not_started => "details",
+            .not_started => keymap.retry_hint,
             .submitting => unreachable,
         };
         var ctx = held.context();
         try clickFooterWord(&ctx, try held.draw(), word, held.size.height.? - 1);
         try std.testing.expect(!self.panel.shown());
         _ = try self.submission.advance();
-        try std.testing.expectEqual(state == .unconfirmed, self.submission.facts().running);
+        try std.testing.expectEqual(state != .rejected, self.submission.facts().running);
         try std.testing.expectEqual(state == .rejected, !self.input.lent());
-        try std.testing.expectEqual(state == .not_started, self.screen.view == .details);
+        try std.testing.expect(self.screen.view != .details);
     };
 }
 
@@ -10124,38 +9458,13 @@ test "SessionFrontend footer recovery never discards a replacement with an ident
     }
 }
 
-test "SessionFrontend footer recovery ignores details pressed before the repair action changed" {
-    for ([_]bool{ false, true }) |redraw| {
-        const held = try HeldFrontend.create();
-        defer held.destroy();
-        const self = &held.self;
-        self.files.details = try held.tmp.dir.createFile(std.testing.io, "details", .{ .read = true });
-        defer self.files.details.close(std.testing.io);
-        self.submission.core.intent = .{ .message = self.input.submitText("original input") };
-        self.submission.core.key = @splat('K');
-        self.submission.core.progress.state = .not_started;
-        try self.presentAdmission(.{ .failed = .{ .err = error.EnvironmentTooLarge } });
-        const frame = try held.draw();
-        const at = FeedView.originIn(frame, self.chrome.details.widget(), 0, 0) orelse return error.MissingRecoveryAction;
-        var ctx = held.context();
-        const mouse = @import("testing/app_events.zig").mouse;
-        try mouse(&ctx, frame, .{ .row = @intCast(at.row), .col = @intCast(at.col), .button = .left, .type = .press, .mods = .{} });
-        self.failures.release();
-        try mouse(&ctx, if (redraw) try held.draw() else frame, .{ .row = @intCast(at.row), .col = @intCast(at.col), .button = .left, .type = .release, .mods = .{} });
-        try std.testing.expectEqual(Screen.ViewKind.feed, self.screen.view);
-        try std.testing.expect(!self.panel.shown());
-        try held.clickDetails();
-        try std.testing.expectEqual(Screen.ViewKind.details, self.screen.view);
-    }
-}
-
 test "SessionFrontend recovery chip does only what it drew when the held Decision changes before the click" {
     var fixture: ChromeFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
     const self = fixture.self;
-    self.submission = .{ .io = std.testing.io, .store = self.store, .directory = self.directory, .input = &self.input, .environment = .empty, .core = .{ .destination = .{ .existing = self.session }, .intent = .{ .decision = .{ .action = 19, .choice = .allow_once } }, .key = @splat('K'), .progress = .{ .state = .unconfirmed } } };
-    defer self.submission = .{ .io = std.testing.io, .store = self.store, .directory = self.directory, .input = &self.input, .environment = .empty, .core = .{ .destination = .{ .existing = self.session } } };
+    self.submission = .{ .io = std.testing.io, .store = self.store, .directory = self.directory, .input = &self.input, .core = .{ .destination = .{ .existing = self.session }, .intent = .{ .decision = .{ .action = 19, .choice = .allow_once } }, .key = @splat('K'), .progress = .{ .state = .unconfirmed } } };
+    defer self.submission = .{ .io = std.testing.io, .store = self.store, .directory = self.directory, .input = &self.input, .core = .{ .destination = .{ .existing = self.session } } };
     const chip = self.chrome.status.key.widget();
     const press: vaxis.Mouse = .{ .col = 0, .row = 0, .button = .left, .mods = .{}, .type = .press };
     var release = press;
@@ -10173,136 +9482,6 @@ test "SessionFrontend recovery chip does only what it drew when the held Decisio
     try chip.handleEvent(&fixture.ctx, .{ .mouse = press });
     try chip.handleEvent(&fixture.ctx, .{ .mouse = release });
     try std.testing.expect(self.submission.facts().view == null);
-}
-
-test "SessionFrontend actionable repair details remain drawn beside a folder at both widths" {
-    const Locate = struct {
-        const Point = struct { row: i16, col: i16 };
-
-        fn widget(surface: vxfw.Surface, target: vxfw.Widget) ?Point {
-            if (surface.widget.eql(target) and surface.size.width != 0 and surface.size.height != 0)
-                return .{ .row = 0, .col = 0 };
-            for (surface.children) |child| {
-                if (@This().widget(child.surface, target)) |point| return .{
-                    .row = point.row + @as(i16, @intCast(child.origin.row)),
-                    .col = point.col + @as(i16, @intCast(child.origin.col)),
-                };
-            }
-            return null;
-        }
-    };
-    for ([_]struct { u16, Submission.Kind }{ .{ 46, .message }, .{ 140, .decision } }) |case| {
-        const width, const kind = case;
-        const held = try HeldFrontend.create();
-        defer held.destroy();
-        held.size = .{ .width = width, .height = 30 };
-        const self = &held.self;
-        self.files.details = try held.tmp.dir.createFile(std.testing.io, "folder-repair-details", .{ .read = true });
-        defer self.files.details.close(std.testing.io);
-        self.line.read = .{ .revision = 1, .end = 0 };
-        try self.line.model.set("gpt-5.5");
-        self.line.effort = .high;
-        self.line.folder = .{};
-        try self.line.folder.?.set("/work/project");
-        self.hint.update(.unavailable);
-        var environ: std.process.Environ.Map = .init(std.testing.allocator);
-        defer environ.deinit();
-        const big: [200]u8 = @splat('x');
-        try environ.put("BIG_TOKEN", &big);
-        self.submission.environment = .{ .map = &environ };
-        defer self.submission.environment = .empty;
-        const original = if (kind == .message) self.input.submitText("original model input") else null;
-        self.submission.core.intent = if (original) |ticket|
-            .{ .message = ticket }
-        else
-            .{ .decision = .{ .action = 19, .choice = .allow_once } };
-        self.submission.core.key = @splat('K');
-        self.submission.core.progress.state = .not_started;
-        try self.presentAdmission(.{ .failed = .{ .err = error.EnvironmentTooLarge } });
-        try held.keys("kept draft\x1b[D");
-        const cursor = self.input.composition().cursor;
-        const shown = try held.shown();
-        try std.testing.expect(std.mem.indexOf(u8, shown, "details") != null);
-        if (kind == .message) {
-            try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, shown, "original model input"));
-            try std.testing.expect(std.mem.indexOf(u8, shown, "Environment too large") != null);
-            try std.testing.expect(std.mem.indexOf(u8, shown, "ctrl+r") == null);
-            try std.testing.expectEqualStrings("", self.chrome.status.bar.left.words);
-        } else {
-            try std.testing.expect(std.mem.indexOf(u8, shown, "Environment too large") != null);
-        }
-        const draw_ctx: vxfw.DrawContext = .{
-            .arena = held.arena.allocator(),
-            .cell_arena = held.arena.allocator(),
-            .min = .{},
-            .max = held.size,
-            .cell_size = .{},
-        };
-        const frame = try held.root.widget().draw(draw_ctx);
-        const at = Locate.widget(frame, self.chrome.details.widget());
-        try std.testing.expect(at != null);
-        var ctx = held.context();
-        for ([_]vaxis.Mouse.Type{ .press, .release }) |mouse_type| {
-            try @import("testing/app_events.zig").mouse(&ctx, frame, .{
-                .row = at.?.row,
-                .col = at.?.col,
-                .button = .left,
-                .type = mouse_type,
-                .mods = .{},
-            });
-        }
-        try std.testing.expectEqual(Screen.ViewKind.details, self.screen.view);
-        const repair = try held.arena.allocator().dupe(u8, self.screen.browsing.text());
-        try std.testing.expect(std.mem.indexOf(u8, repair, &self.submission.core.key) != null);
-        if (kind == .message) {
-            try std.testing.expect(std.mem.indexOf(u8, repair, "BIG_TOKEN") != null);
-            try std.testing.expect(std.mem.indexOf(u8, repair, "Unset or shorten them in another shell") != null);
-            try std.testing.expect(std.mem.indexOf(u8, repair, "rui request recover") != null);
-            try std.testing.expect(std.mem.indexOf(u8, repair, "ctrl+r retries this exact original") == null);
-            try std.testing.expectEqualStrings("original model input", try self.input.message(original.?));
-        }
-        try std.testing.expectEqualStrings("kept draft", self.input.composition().bytes);
-        try std.testing.expectEqual(cursor, self.input.composition().cursor);
-        _ = try held.root.widget().draw(draw_ctx);
-        try held.keys("\x1b");
-        try std.testing.expectEqual(Screen.ViewKind.feed, self.screen.view);
-        try held.clickDetails();
-        try std.testing.expectEqual(Screen.ViewKind.details, self.screen.view);
-        try std.testing.expectEqualStrings(repair, self.screen.browsing.text());
-        try std.testing.expectEqualStrings("kept draft", self.input.composition().bytes);
-        try std.testing.expectEqual(cursor, self.input.composition().cursor);
-    }
-}
-
-test "SessionFrontend keeps refused environment diagnosis attached and repair details separate from chat info" {
-    const held = try HeldFrontend.create();
-    defer held.destroy();
-    held.self.files.details = try held.tmp.dir.createFile(std.testing.io, "details", .{ .read = true });
-    defer held.self.files.details.close(std.testing.io);
-    var environ: std.process.Environ.Map = .init(std.testing.allocator);
-    defer environ.deinit();
-    const big: [200]u8 = @splat('x');
-    try environ.put("BIG_TOKEN", &big);
-    held.self.submission.environment = .{ .map = &environ };
-    defer held.self.submission.environment = .empty;
-    const original = held.self.input.submitText("original model input");
-    held.self.submission.core.intent = .{ .message = original };
-    held.self.submission.core.progress.state = .not_started;
-    held.self.submission.core.key = @splat('K');
-    try held.self.presentAdmission(.{ .failed = .{ .err = error.EnvironmentTooLarge } });
-    const attached = try rowWith(held, "Environment too large");
-    try std.testing.expect(attached != null);
-    try std.testing.expectEqualStrings("   ! Environment too large; nothing sent · details", attached.?);
-    try std.testing.expectEqualStrings("", held.self.chrome.status.bar.left.words);
-    try std.testing.expect(std.mem.indexOf(u8, try held.shown(), "original model input") != null);
-    try std.testing.expect(std.mem.indexOf(u8, try held.shown(), "details") != null);
-    try std.testing.expect(std.mem.indexOf(u8, try held.shown(), "ctrl+r") == null);
-    try held.self.showSubmissionFailure();
-    for (0..4) |_| try held.keys("\x1b[6~");
-    try held.settle();
-    try std.testing.expect((try rowWith(held, "BIG_TOKEN")) != null);
-    try std.testing.expectEqualStrings(" Unset or shorten them in another shell, then run rui request recover there.", (try rowWith(held, "rui request recover")).?);
-    try std.testing.expect((try rowWith(held, "ctrl+r retries this exact original")) == null);
 }
 
 test "App Session shows a command's two-line result as a page, both lines whole" {
@@ -10335,19 +9514,18 @@ test "App Session info opens while commands wait and refused originals keep thei
     try std.testing.expectEqualStrings("/effort low", self.input.composition().bytes);
     try std.testing.expect(ChromeFixture.findEnding(&try fixture.rows(), "! Command still running. ─╯") != null);
     const original = self.input.submitText("original model input");
-    self.submission = .{ .io = std.testing.io, .store = self.store, .directory = self.directory, .input = &self.input, .environment = .empty, .core = .{ .destination = .{ .existing = self.session }, .intent = .{ .message = original }, .key = @splat('K'), .progress = .{ .state = .rejected } } };
-    defer self.submission = .{ .io = std.testing.io, .store = self.store, .directory = self.directory, .input = &self.input, .environment = .empty, .core = .{ .destination = .{ .existing = self.session } } };
+    self.submission = .{ .io = std.testing.io, .store = self.store, .directory = self.directory, .input = &self.input, .core = .{ .destination = .{ .existing = self.session }, .intent = .{ .message = original }, .key = @splat('K'), .progress = .{ .state = .rejected } } };
+    defer self.submission = .{ .io = std.testing.io, .store = self.store, .directory = self.directory, .input = &self.input, .core = .{ .destination = .{ .existing = self.session } } };
     _ = try fixture.rows();
     try self.chrome.status.key.on_click(self.chrome.status.key.userdata, &fixture.ctx);
     try std.testing.expectEqualStrings("/requests", self.pending.command().?);
     try std.testing.expectEqual(Submission.State.rejected, self.submission.facts().view.?.state);
     _ = self.pending.takeCommand();
     self.submission.core.progress.state = .not_started;
-    self.holdFailure(.{ .too_large = null });
     self.files.details = try fixture.tmp.dir.createFile(std.testing.io, "repair-details", .{ .read = true });
     defer self.files.details.close(std.testing.io);
     _ = try fixture.rows();
-    try self.chrome.status.key.on_click(self.chrome.status.key.userdata, &fixture.ctx);
+    try self.chrome.details.on_click(self.chrome.details.userdata, &fixture.ctx);
     try std.testing.expect(self.pending.command() == null);
     try std.testing.expectEqual(Screen.ViewKind.details, self.screen.view);
     try std.testing.expectEqual(Submission.State.not_started, self.submission.facts().view.?.state);
@@ -10586,7 +9764,7 @@ test "Thinking ticks without a Host change only while its line is on screen" {
     for (std.enums.values(Case)) |case| {
         errdefer std.debug.print("{s}\n", .{@tagName(case)});
         Clock.ms = 8_000;
-        const held = try HeldFrontend.withEmptySkills();
+        const held = try HeldFrontend.create();
         defer held.destroy();
         var link: ChatLink = .{};
         const self = &held.self;
@@ -12392,7 +11570,6 @@ test "Session reader wake requests the next history page while draw is gated" {
         const more = position == 99;
         var facts: protocol.ActivityFacts = .{ .end = 115, .direction = .backward, .more = more, .count = if (more) page_items else 1, .work = .{ .revision = 1 } };
         facts.work.work.state = .{ .idle = .{ .since = 1 } };
-        try facts.work.workspace.set("/");
         facts.items[0] = .{ .position = position, .at = 1, .value = .{ .assistant = .{ .content = .{ .value = .{ .text = .{ .length = text.len, .digest = protocol.contentDigest(text) } } }, .final = true } } };
         for (facts.items[1..facts.count], 1..) |*item, index| {
             item.* = .{ .position = position - index, .at = 1, .value = .{ .session_changed = .{ .revision = position - index, .field = .label } } };
@@ -12574,7 +11751,6 @@ test "SUI-126 SessionFrontend tool row Enter opens saved output in place, closes
     const answer = "Listed.";
     const description = try protocol.ToolLine.plain("List project files");
     var facts: protocol.ActivityFacts = .{ .end = 2, .aggregates = .{ .as_of = 2 }, .direction = .backward, .work = .{ .revision = 1, .work = .{ .state = .{ .idle = .{ .since = 1 } } } } };
-    try facts.work.workspace.set("/");
     const tool: protocol.ActivityItem = .{ .position = 1, .ordinal = 1, .at = 1, .value = .{ .tool_result = .{ .content = .{ .value = .{ .text = .{ .length = saved.len, .digest = protocol.contentDigest(saved) } } }, .presentation = .{ .line = description, .code = .failed, .sign = .failed, .publication_position = 1 }, .call = 1, .input = .unavailable } } };
     facts.items[0] = .{ .position = 2, .ordinal = 0, .at = 1, .value = .{ .assistant = .{ .content = .{ .value = .{ .text = .{ .length = answer.len, .digest = protocol.contentDigest(answer) } } }, .final = true } } };
     facts.items[1] = tool;
@@ -12665,7 +11841,7 @@ test "SUI-126 SessionFrontend tool row Enter opens saved output in place, closes
     _ = self.submission.send(.cancel) catch unreachable;
     _ = self.submission.join();
     self.submission.close();
-    self.submission = .{ .io = io, .store = "unused", .directory = self.directory, .input = &self.input, .environment = .empty, .core = .{ .destination = .{ .existing = "unused" } } };
+    self.submission = .{ .io = io, .store = "unused", .directory = self.directory, .input = &self.input, .core = .{ .destination = .{ .existing = "unused" } } };
     self.input.init();
     try FakeHost.respond(&listener, "/v1/activity-page", "application/json", "", row.buffered());
     try FakeHost.respond(&listener, "/v1/activity-content", "application/octet-stream", saved_extra, saved);
@@ -12991,7 +12167,6 @@ test "SessionFrontend huge person source keeps the following short answer bottom
     const person_reference: content_value.Value = .{ .text = .{ .length = person.len, .digest = protocol.contentDigest(person) } };
     const answer_reference: content_value.Reference = .{ .length = answer.len, .digest = protocol.contentDigest(answer) };
     var facts: protocol.ActivityFacts = .{ .end = 2, .aggregates = .{ .as_of = 2 }, .direction = .backward, .count = 2, .work = .{ .revision = 1, .work = .{ .state = .{ .idle = .{ .since = 1 } } } } };
-    try facts.work.workspace.set("/");
     facts.items[0] = .{ .position = 2, .ordinal = 0, .at = 1, .value = .{ .assistant = .{ .content = .{ .value = .{ .text = answer_reference } }, .final = true } } };
     facts.items[1] = .{ .position = 1, .ordinal = 0, .at = 1, .value = .{ .user = .{ .admission = 1, .key = .{}, .turn = 1, .state = .applied, .content = .{ .value = person_reference }, .admitted_at = 1 } } };
     var buffer: [4096]u8 = undefined;
@@ -13177,10 +12352,10 @@ test "chat info Archive delegates once and settles only its exact Session answer
         try held.keys("draft");
         try held.clickStatus();
         _ = try held.draw();
-        held.self.app_info.panel.cursor.selected = 8;
+        held.self.app_info.panel.cursor.selected = @backingInt(InfoFocus.archive);
         try held.keys("\r");
         try std.testing.expectEqual(@as(usize, 1), overview.archives);
-        try std.testing.expectEqual(@as(?usize, 8), held.self.app_info.rows.saving);
+        try std.testing.expectEqual(@as(?usize, @backingInt(InfoFocus.archive)), held.self.app_info.rows.saving);
         const result: overview_view.ArchiveResult = .{ .request = .{ .reference = "k7m2qx".* }, .outcome = switch (ending) {
             0 => .{ .accepted = "archive-handle" },
             1 => .{ .failed = "refused" },
@@ -13196,7 +12371,7 @@ test "chat info Archive delegates once and settles only its exact Session answer
         held.self.app_info.present(held.self.infoProps(held.self.nowMs()));
         try held.self.app_info.widget().handleEvent(&ctx, .tick);
         try std.testing.expect(held.self.app_info.rows.saving == null);
-        try std.testing.expectEqual(ending != 0, held.self.app_info.rows.notes[8] != null);
+        try std.testing.expectEqual(ending != 0, held.self.app_info.rows.notes[@backingInt(InfoFocus.archive)] != null);
         try std.testing.expectEqualStrings("draft", held.self.input.composition().bytes);
         try std.testing.expect(held.self.pending.command() == null);
     }
@@ -13234,26 +12409,26 @@ test "chat info archive admission refuses full and unresolved ledgers without tr
         try held.keys("kept draft");
         try held.clickStatus();
         _ = try held.draw();
-        held.self.app_info.panel.cursor.selected = 8;
+        held.self.app_info.panel.cursor.selected = @backingInt(InfoFocus.archive);
         try held.keys("\r");
         try std.testing.expectEqual(@as(usize, @intFromBool(!refused)), overview.archives);
         try std.testing.expectEqual(before + @intFromBool(!refused), overview.state.request_count);
-        try std.testing.expectEqual(@as(?usize, if (refused) null else 8), held.self.app_info.rows.saving);
-        try std.testing.expectEqual(refused, held.self.app_info.rows.notes[8] != null);
+        try std.testing.expectEqual(@as(?usize, if (refused) null else @backingInt(InfoFocus.archive)), held.self.app_info.rows.saving);
+        try std.testing.expectEqual(refused, held.self.app_info.rows.notes[@backingInt(InfoFocus.archive)] != null);
         try std.testing.expectEqual(@as(@TypeOf(held.self.panel.saveEffect()), if (refused) .idle else .archive), held.self.panel.saveEffect());
         try held.keys("\x1b");
         try held.clickStatus();
         _ = try held.draw();
         if (refused) {
-            held.self.app_info.panel.cursor.selected = 7;
+            held.self.app_info.panel.cursor.selected = @backingInt(InfoFocus.rename);
             try held.keys("\r");
             try std.testing.expect(held.self.app_info.editing.isRenaming());
             try held.keys("\x1b");
             overview.state.request_count = 0;
-            held.self.app_info.panel.cursor.selected = 8;
+            held.self.app_info.panel.cursor.selected = @backingInt(InfoFocus.archive);
             try held.keys("\r");
             try std.testing.expectEqual(@as(usize, 1), overview.archives);
-            try std.testing.expectEqual(@as(?usize, 8), held.self.app_info.rows.saving);
+            try std.testing.expectEqual(@as(?usize, @backingInt(InfoFocus.archive)), held.self.app_info.rows.saving);
         }
         try held.keys("\x1b");
         const result: overview_view.ArchiveResult = .{ .request = .{ .reference = "k7m2qx".* }, .outcome = .completed };
@@ -13263,12 +12438,12 @@ test "chat info archive admission refuses full and unresolved ledgers without tr
         var ctx = held.context();
         held.self.app_info.present(held.self.infoProps(held.self.nowMs()));
         try held.self.app_info.widget().handleEvent(&ctx, .tick);
-        try std.testing.expectEqual(@as(?usize, 8), held.self.app_info.rows.saving);
+        try std.testing.expectEqual(@as(?usize, @backingInt(InfoFocus.archive)), held.self.app_info.rows.saving);
         held.self.archiveAnswered(result);
         held.self.app_info.present(held.self.infoProps(held.self.nowMs()));
         try held.self.app_info.widget().handleEvent(&ctx, .tick);
         try std.testing.expect(held.self.app_info.rows.saving == null);
-        try std.testing.expect(held.self.app_info.rows.notes[8] == null);
+        try std.testing.expect(held.self.app_info.rows.notes[@backingInt(InfoFocus.archive)] == null);
         try std.testing.expectEqualStrings("kept draft", held.self.input.composition().bytes);
     }
 }
@@ -13286,10 +12461,10 @@ test "chat info archive owner errors propagate instead of becoming ordinary admi
     try held.clickStatus();
     _ = try held.draw();
     held.self.lender.step = Failed.step;
-    held.self.app_info.panel.cursor.selected = 8;
+    held.self.app_info.panel.cursor.selected = @backingInt(InfoFocus.archive);
     try std.testing.expectError(error.TestArchiveDispatchFailed, held.keys("\r"));
     try std.testing.expect(held.self.app_info.rows.saving == null);
-    try std.testing.expect(held.self.app_info.rows.notes[8] == null);
+    try std.testing.expect(held.self.app_info.rows.notes[@backingInt(InfoFocus.archive)] == null);
     try std.testing.expectEqual(.idle, held.self.panel.saveEffect());
     try std.testing.expectEqualStrings("kept draft", held.self.input.composition().bytes);
 }
@@ -13709,16 +12884,10 @@ test "chat info typed configure supersedes every cancellable read without making
 
 test "repair details rewrite from byte zero on first repeated and changed held failures" {
     const Entry = enum { owner, details_control };
-    const long_page = comptime page: {
-        const line = "Changed environment guidance. Shorten these variables before recovery.\n";
-        var bytes: [line.len * 80]u8 = undefined;
-        for (0..80) |i| @memcpy(bytes[i * line.len ..][0..line.len], line);
-        break :page bytes;
-    };
-    const cases = [_]struct { key: u8, state: Submission.State, page: ?[]const u8, body: []const u8, last_error: ?anyerror = null, error_line: []const u8 = "", replace_failure: bool = true }{
-        .{ .key = 'K', .state = .not_started, .page = null, .body = "Publication/admission may be incomplete; ctrl+r retries this exact original." },
-        .{ .key = 'K', .state = .not_started, .page = &long_page, .body = &long_page },
-        .{ .key = 'K', .state = .rejected, .page = null, .body = "Submission rejected; /discard releases only this original, retaining the next draft.", .replace_failure = false },
+    const cases = [_]struct { key: u8, state: Submission.State, body: []const u8, last_error: ?anyerror = null, error_line: []const u8 = "" }{
+        .{ .key = 'K', .state = .not_started, .body = "Publication/admission may be incomplete; ctrl+r retries this exact original." },
+        .{ .key = 'K', .state = .unconfirmed, .body = "Publication/admission may be incomplete; ctrl+r retries this exact original.", .last_error = error.RequestBindingMismatch, .error_line = "Last submission error: RequestBindingMismatch\n" },
+        .{ .key = 'K', .state = .rejected, .body = "Submission rejected; /discard releases only this original, retaining the next draft." },
     };
     for (std.enums.values(Entry)) |entry| {
         const held = try HeldFrontend.create();
@@ -13734,7 +12903,6 @@ test "repair details rewrite from byte zero on first repeated and changed held f
             self.submission.core.key = @splat(case.key);
             self.submission.core.progress.state = case.state;
             self.submission.core.last_error = case.last_error;
-            if (case.replace_failure) self.holdFailure(.{ .too_large = case.page });
             const expected = try std.fmt.allocPrint(std.testing.allocator, "Original reserved request: {s}\n{s}\n{s}", .{ self.submission.core.key, case.body, case.error_line });
             defer std.testing.allocator.free(expected);
             const bytes = try std.testing.allocator.alloc(u8, expected.len);
@@ -13812,7 +12980,7 @@ test "repair details own their page identity and one Escape returns without inhe
 
 test "repair details keep explicit command cancellation and return to the adopted Action" {
     for ([_]bool{ false, true }) |action| {
-        const held = try HeldFrontend.withEmptySkills();
+        const held = try HeldFrontend.create();
         defer held.destroy();
         const self = &held.self;
         self.files.details = try held.tmp.dir.createFile(std.testing.io, "repair-details", .{ .read = true });
@@ -13997,7 +13165,7 @@ test "chat info supplies the one bottom footer after the input and both dividers
 }
 
 test "App Session Escape closes drawn command list before leaving chat" {
-    const held = try HeldFrontend.withEmptySkills();
+    const held = try HeldFrontend.create();
     defer held.destroy();
     try held.frame();
     try held.keys("/ne");
@@ -14028,10 +13196,10 @@ test "App Session palette total budget stays between input rules and reserves fe
         }
     };
     for ([_]struct { width: u16, height: u16, more: []const u8 }{
-        .{ .width = 140, .height = 40, .more = "3 more" },
-        .{ .width = 46, .height = 30, .more = "6 more" },
+        .{ .width = 140, .height = 40, .more = "2 more" },
+        .{ .width = 46, .height = 30, .more = "5 more" },
     }) |case| {
-        const held = try HeldFrontend.withEmptySkills();
+        const held = try HeldFrontend.create();
         defer held.destroy();
         held.size = .{ .width = case.width, .height = case.height };
         const before = try held.draw();
@@ -14074,7 +13242,7 @@ test "App Session palette total budget stays between input rules and reserves fe
         try std.testing.expectEqualStrings("", held.self.input.composition().bytes);
         try std.testing.expect(std.mem.indexOf(u8, try held.shown(), "/new") == null);
     }
-    const held = try HeldFrontend.withEmptySkills();
+    const held = try HeldFrontend.create();
     defer held.destroy();
     const before = try held.draw();
     const input_before = Find.widget(before, held.self.app_input.widget()).?;
@@ -14115,7 +13283,7 @@ test "App Session palette clicks follow Enter for command words options and valu
         .{ .draft = "/effort ", .word = "low", .after = "", .queued = "/effort low" },
     }) |case| {
         errdefer std.debug.print("draft={s}, word={s}\n", .{ case.draft, case.word });
-        const held = try HeldFrontend.withEmptySkills();
+        const held = try HeldFrontend.create();
         defer held.destroy();
         try captureInfo(held, "Palette");
         held.self.line.read = .{ .revision = 1, .end = 1 };
@@ -14164,7 +13332,7 @@ test "App Session palette clicks follow Enter for command words options and valu
 }
 
 test "App Session palette refuses clicks on stale drafts closed lists and during paste or approval" {
-    const held = try HeldFrontend.withEmptySkills();
+    const held = try HeldFrontend.create();
     defer held.destroy();
     try held.keys("/r");
     _ = try held.draw();
@@ -14205,7 +13373,7 @@ test "App Session rejected editor clicks retain Enter refusal effects" {
         .{ .reason = .edit_rejected, .clears = false, .notice = "! Input rejected; nothing sent. Enter plain text or paste again." },
     };
     for (cases) |case| for ([_]bool{ false, true }) |pointer| {
-        const held = try HeldFrontend.withEmptySkills();
+        const held = try HeldFrontend.create();
         defer held.destroy();
         const self = &held.self;
         _ = self.input.append("/eff");
@@ -14250,35 +13418,6 @@ test "App Session palette ignores replaced Requests and takes a newly drawn row 
     try clickOtherRow(held, older, "");
     try std.testing.expectEqualStrings("/result " ++ older, held.self.pending.command().?);
     try std.testing.expectEqualStrings("", held.self.input.composition().bytes);
-}
-
-test "Tab, Enter and a click on a drawn skill replace only the caret word without sending" {
-    const entries = [_]skill_suggestions.Entry{
-        .{ .name = "read", .description = "Read a file" },
-        .{ .name = "recap", .description = "Summarise" },
-        .{ .name = "review", .description = "Review a change" },
-    };
-    const Select = enum { tab, enter, click };
-    for (std.enums.values(Select)) |select| {
-        const held = try HeldFrontend.create();
-        defer held.destroy();
-        const self = &held.self;
-        defer _ = self.skills.reset();
-        const ask = self.skills.next("", false).?;
-        _ = self.skills.end(ask, .{ .answered = .{ .entries = &entries, .total = entries.len } }, "");
-        try held.keys("please /re now\x1b[D\x1b[D\x1b[D\x1b[D");
-        switch (select) {
-            .tab, .enter => {
-                try highlightSlash(held, "/review");
-                try held.keys(if (select == .tab) "\t" else "\r");
-            },
-            .click => try clickOtherRow(held, "/review", "please /re now"),
-        }
-        try std.testing.expectEqualStrings("please /review now", self.input.composition().bytes);
-        try std.testing.expectEqual("please /review".len, self.input.composition().cursor);
-        try std.testing.expectEqual(null, self.pending.command());
-        try std.testing.expectEqual(null, self.submission.facts().view);
-    }
 }
 
 test "chat footer Tab focuses the model word without moving the draft, Enter opens its choice, and typing returns to the draft at its caret" {
@@ -14340,7 +13479,7 @@ test "chat footer drawn model and effort clicks configure only this Session afte
         self.app_info.present(self.infoProps(self.nowMs()));
         try self.app_info.widget().handleEvent(&ctx, .tick);
         try std.testing.expect(self.app_info.standaloneOpen());
-        try std.testing.expect(self.app_info.rows.notes[if (field == .model) @as(usize, 4) else 0] != null);
+        try std.testing.expect(self.app_info.rows.notes[@field(ChatInfo.Row, @tagName(field)).index()] != null);
         try held.keys("\x1b");
         try std.testing.expect(!self.app_info.standaloneOpen());
         try std.testing.expectEqualStrings("draft", self.input.composition().bytes);
@@ -14407,7 +13546,7 @@ test "chat footer pending save retains the original choice owner when another wo
     try self.app_info.widget().handleEvent(&ctx, .tick);
     try std.testing.expect(self.app_info.standaloneOpen());
     try std.testing.expect(self.app_info.rows.notes[0] != null);
-    try std.testing.expect(self.app_info.rows.notes[4] == null);
+    try std.testing.expect(self.app_info.rows.notes[@backingInt(InfoFocus.model)] == null);
 }
 
 test "a deferred footer choice opens when the footer settles it, and Escape cancels it without touching the draft" {
@@ -14565,13 +13704,13 @@ test "chat footer facts and title follow the current line, never a cached inspec
     try self.line.model.set("model");
     self.line.effort = .low;
     self.line.context = session_line.Context.atLeft(62);
-    const facts = self.line.facts(self.home).?;
+    const facts = self.line.facts().?;
     try std.testing.expectEqualStrings("Chat", self.titleName());
     try std.testing.expectEqualStrings("model", facts.model);
     try std.testing.expectEqual(@as(?model_capability.ReasoningEffort, .low), facts.effort);
     try std.testing.expectEqual(@as(?u8, 62), if (facts.context) |reading| reading.left() else null);
     self.line.read = null;
-    try std.testing.expect(self.line.facts(self.home) == null);
+    try std.testing.expect(self.line.facts() == null);
     try std.testing.expectEqualStrings(self.session, self.titleName());
     const focus = @import("app_input.zig");
     try held.frame();
@@ -14861,46 +14000,21 @@ test "App Session Left at the draft's start focuses the list in both layouts, wh
     }
 }
 
-test "empty chat footer folder comes from current line with frontend home" {
-    var self: Self = undefined;
-    self.home = "/home/u";
-    self.session = "ref";
-    self.hint.update(.unavailable);
-    self.line = .{ .read = .{ .revision = 1, .end = 0 } };
-    try self.line.model.set("gpt-6.1-sol");
-    self.line.effort = .low;
-    self.line.folder = .{};
-    try self.line.folder.?.set("/home/u/code/rui");
-    for ([_]usize{ 46, 140 }) |width| {
-        var buffer: [session_chrome.facts_bytes]u8 = undefined;
-        try std.testing.expectEqualStrings("gpt-6.1-sol · low", session_chrome.factsRow(&buffer, self.line.facts(self.home), null, width, .unicode, .unicode));
-        var right: [session_chrome.facts_right_bytes]u8 = undefined;
-        try std.testing.expectEqualStrings("~/code/rui", session_chrome.factsRight(&right, self.line.facts(self.home)).?);
-    }
-    self.line.folder = null;
-    try std.testing.expect(self.line.facts(self.home).?.folder == null);
-    self.line.read = null;
-    try std.testing.expect(self.line.facts(self.home) == null);
-}
-
 test "empty chat composer placeholder follows current no-message facts" {
     var fixture: ChromeFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
     fixture.self.line.read = .{ .revision = 1, .end = 0 };
-    fixture.self.line.folder = .{};
-    try fixture.self.line.folder.?.set("/work");
     for ([_]u16{ 46, 140 }) |width| {
         const ctx: vxfw.DrawContext = .{ .arena = fixture.arena.allocator(), .cell_arena = fixture.arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 24 }, .cell_size = .{} };
         _ = try fixture.widget.draw(ctx);
         const shown = try composerPromptRow(fixture.arena.allocator(), &fixture.self.app_input.composer, width);
         try std.testing.expect(std.mem.indexOf(u8, shown, "What shall we work on?") != null);
-        fixture.self.line.folder = null;
+        fixture.self.line.first = .{ .position = 1, .content = .unavailable };
         _ = try fixture.widget.draw(ctx);
         const hidden = try composerPromptRow(fixture.arena.allocator(), &fixture.self.app_input.composer, width);
         try std.testing.expect(std.mem.indexOf(u8, hidden, "What shall we work on?") == null);
-        fixture.self.line.folder = .{};
-        try fixture.self.line.folder.?.set("/work");
+        fixture.self.line.first = null;
     }
     fixture.self.line.read = null;
     _ = try fixture.draw();
@@ -14919,8 +14033,6 @@ test "App Session Tab projection visits only drawn input and chrome controls at 
         try held.self.line.model.set("gpt-5.5");
         held.self.line.effort = .high;
         held.self.hint.update(.unavailable);
-        held.self.line.folder = .{};
-        try held.self.line.folder.?.set("/work");
         _ = held.self.input.append("draft");
         const ctx: vxfw.DrawContext = .{ .arena = held.arena.allocator(), .cell_arena = held.arena.allocator(), .min = .{}, .max = held.size, .cell_size = .{} };
         _ = try held.root.widget().draw(ctx);
@@ -14984,8 +14096,6 @@ test "App Session composer click recovers submission from every drawn focus targ
             try held.self.line.model.set("gpt-5.5");
             held.self.line.effort = .high;
             held.self.hint.update(.unavailable);
-            held.self.line.folder = .{};
-            try held.self.line.folder.?.set("/work");
             _ = held.self.input.append("click recovered draft");
             const draw_ctx: vxfw.DrawContext = .{ .arena = held.arena.allocator(), .cell_arena = held.arena.allocator(), .min = .{}, .max = held.size, .cell_size = .{} };
             _ = try held.root.widget().draw(draw_ctx);
@@ -15050,7 +14160,6 @@ test "App Session composer click recovers submission from every drawn focus targ
 }
 
 test "App Session Tab and Shift-Tab beside no row they accept keep the draft and its caret" {
-    const entries = [_]skill_suggestions.Entry{.{ .name = "review", .description = "Review a change" }};
     for ([_]struct { text: []const u8, key: []const u8 }{
         .{ .text = "plain text", .key = "\t" },
         .{ .text = "/review", .key = "\x1b[Z" },
@@ -15058,9 +14167,7 @@ test "App Session Tab and Shift-Tab beside no row they accept keep the draft and
         const held = try HeldFrontend.create();
         defer held.destroy();
         const self = &held.self;
-        defer _ = self.skills.reset();
         errdefer std.debug.print("Tab: key={any} draft={s}\n", .{ case.key, case.text });
-        try std.testing.expect(self.skills.end(self.skills.next("", false).?, .{ .answered = .{ .entries = @constCast(&entries), .total = entries.len } }, "") == .none);
         _ = self.input.append(case.text);
         try held.frame();
         try held.keys(case.key);
@@ -15071,18 +14178,15 @@ test "App Session Tab and Shift-Tab beside no row they accept keep the draft and
     }
 }
 
-test "App Session bracketed paste keeps Tab literal with drawn command and skill rows" {
-    const entries = [_]skill_suggestions.Entry{.{ .name = "review", .description = "Review a change" }};
+test "App Session bracketed paste keeps Tab literal with drawn command rows" {
     const held = try HeldFrontend.create();
     defer held.destroy();
     const self = &held.self;
-    defer _ = self.skills.reset();
-    try std.testing.expect(self.skills.end(self.skills.next("", false).?, .{ .answered = .{ .entries = @constCast(&entries), .total = entries.len } }, "") == .none);
-    _ = self.input.append("/review");
+    _ = self.input.append("/rename");
     self.input.editor().setCursor("/re".len);
     try held.frame();
     try held.keys("\x1b[200~a\tb\n/review\x1b[201~");
-    try std.testing.expectEqualStrings("/rea\tb\n/reviewview", self.input.composition().bytes);
+    try std.testing.expectEqualStrings("/rea\tb\n/reviewname", self.input.composition().bytes);
     try std.testing.expectEqual("/rea\tb\n/review".len, self.input.composition().cursor);
     try std.testing.expect(!held.root.input.inPaste() and !self.input.editor().pasting());
     try std.testing.expect(self.submission.core.intent == null and !self.input.lent());
@@ -15167,7 +14271,7 @@ test "new and clear navigate without sending or changing the old chat and reject
 
 test "conversation slash pin and unpin share organization admission without model or command dispatch" {
     for ([_]bool{ false, true }) |pinned| for ([_]bool{ false, true }) |completion| {
-        const held = try HeldFrontend.withSkillsFor("k7m2qx");
+        const held = try HeldFrontend.createWithDrafts("k7m2qx", null);
         defer held.destroy();
         var overview: ArchiveOverview = .{ .state = undefined };
         try overview.init();
@@ -15373,8 +14477,7 @@ test "SUI-44 empty chat welcome is centred until the first message" {
         held.caps.depth = .direct;
         const subtitle = if (unicode) "cotton · light enough to carry far" else "cotton - light enough to carry far";
         try std.testing.expect(std.mem.indexOf(u8, try held.shown(), "cotton") == null);
-        held.self.line = .{ .read = .{ .revision = 1, .end = 0 }, .folder = .{} };
-        try held.self.line.folder.?.set("/work");
+        held.self.line = .{ .read = .{ .revision = 1, .end = 0 } };
         const welcome = try held.shown();
         for ([_][]const u8{ "Permission:", "Bash runs without", "Bash commands can run without asking you" }) |absent|
             try std.testing.expect(std.mem.indexOf(u8, welcome, absent) == null);
@@ -15407,7 +14510,6 @@ test "SUI-44 empty chat welcome is centred until the first message" {
         try std.testing.expect(std.mem.indexOf(u8, try held.shown(), subtitle) == null);
         held.self.submission.core.intent = null;
         held.self.line.first = .{ .position = 1, .content = .{ .value = .{ .text = .{ .length = 0, .digest = protocol.contentDigest("") } } } };
-        held.self.line.folder = null;
         try std.testing.expect(std.mem.indexOf(u8, try held.shown(), subtitle) == null);
     };
 }

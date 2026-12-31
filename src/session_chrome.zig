@@ -323,7 +323,7 @@ pub fn send(status: ?Say, in_flight: bool) Send {
 
 pub const facts_bytes = @import("model_capability.zig").max_model_bytes + connection_display.max_bytes + text_cut.max_mark_bytes + session_line.max_effort_bytes + 3 * glyphs.get(.unicode).separator.len + @import("session_archive.zig").State.longest_badge;
 
-pub const facts_right_bytes = @max(session_line.Context.footer_bytes, @import("protocol.zig").max_workspace_bytes + 1);
+pub const facts_right_bytes = session_line.Context.footer_bytes;
 
 const stop_mark_unicode = marks.marks.get(.stopped).unicode;
 const stop_mark_ascii = marks.marks.get(.stopped).ascii;
@@ -350,10 +350,8 @@ test "SUI-248 the bottom edge counts running background Actions as & N and shows
 
 pub fn factsRight(buffer: *[facts_right_bytes]u8, facts: ?session_line.Facts) ?[]const u8 {
     const value = facts orelse return null;
-    if (value.context) |context| if (context.footerWords(buffer[0..session_line.Context.footer_bytes])) |words| return words;
-    const path = value.folder orelse return null;
-    const short = @import("home_path.zig").shortPath(value.home, path);
-    return std.fmt.bufPrint(buffer, "{s}{s}", .{ short.prefix, short.rest }) catch unreachable;
+    const context = value.context orelse return null;
+    return context.footerWords(buffer);
 }
 
 test "SUI-174 the facts row's room holds the widest model, effort and archive badge" {
@@ -823,10 +821,10 @@ test "copy success shares short reply next-key replacement and expiry owner" {
     try std.testing.expect(!notice.showsPanelCopy(10 + notice_ms));
 }
 
-test "empty chat facts fit model and effort on the left; the folder moves to the bottom edge's right side" {
-    const facts: session_line.Facts = .{ .model = "gpt-6.1-sol", .effort = .low, .folder = "/home/u/code/rui", .home = "/home/u", .context = session_line.Context.atLeft(100) };
+test "empty chat facts fit model and effort without a directory" {
+    const facts: session_line.Facts = .{ .model = "gpt-6.1-sol", .effort = .low, .context = session_line.Context.atLeft(100) };
     var right_buffer: [facts_right_bytes]u8 = undefined;
-    try std.testing.expectEqualStrings("~/code/rui", factsRight(&right_buffer, facts).?);
+    try std.testing.expect(factsRight(&right_buffer, facts) == null);
     for ([_]usize{ 33, 46, 140 }) |width| {
         var buffer: [facts_bytes]u8 = undefined;
         const shown = factsSpans(&buffer, facts, null, width, .unicode, .unicode);

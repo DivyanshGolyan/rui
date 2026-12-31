@@ -93,11 +93,11 @@ pub const Command = enum {
 
     fn definitionValue(self: Command) Definition {
         return switch (self) {
-            .session_start => .{ .resource = .session, .name = "start", .description = "Compose the first Message from stdin and ordered --text, --text-file and --image operands, atomically create a Session and admit that Message. Print a JSON mutation receipt with the new ID in .context.session, the request handle in .context.key and the resolved configuration, not a completed answer. Fresh Sessions allow and load every built-in tool; set instructions separately with session configure --instructions -. Recover the original request as kind message after lost output.", .details = label_help ++ parent_help ++ message_help, .options = destination ++ capture ++ parent ++ binding ++ start_settings ++ message_operands, .mutation = true },
-            .session_configure => .{ .resource = .session, .name = "configure", .description = "Capture settings, including the Session's Label (its name or title), then admit configuration only. Omit the Session selector to create a fresh address with concrete defaults or a named preset; addressed changes preserve omitted settings. --reload-skills only rescans this Session catalog, appends changed catalog instructions, and acknowledges without starting model work. Do not combine it with settings.", .details = compaction_help, .options = destination ++ session ++ capture ++ parent ++ preset ++ binding ++ settings ++ &[_]Option{flag("reload-skills")}, .conflicts = settings_conflicts, .mutation = true },
-            .session_send => .{ .resource = .session, .name = "send", .description = "Compose a Message from stdin and ordered --text, --text-file and --image operands and admit it to --session ID, exactly six lowercase Crockford characters (for example k7m2qx). Peers use their sender's Store and reject a conflicting --store. Without a sender, --store or saved Store defaults apply. Returns an admission receipt, before the recipient completes. Each /name word in the text that names one of the recipient's advertised skills appends that skill's complete SKILL.md and absolute path to what the model reads; the text itself is saved as written. An empty composition sends nothing.", .details = message_help, .options = destination ++ session ++ capture ++ message_operands, .mutation = true, .requires = need_session },
+            .session_start => .{ .resource = .session, .name = "start", .description = "Compose the first Message from stdin and ordered --text, --text-file and --image operands, atomically create a Session and admit that Message. Print a JSON mutation receipt with the new ID in .context.session, the request handle in .context.key and the resolved configuration, not a completed answer. Set instructions separately with session configure --instructions -. Recover the original request as kind message after lost output.", .details = label_help ++ parent_help ++ tools_help ++ message_help, .options = destination ++ capture ++ parent ++ binding ++ start_settings ++ message_operands, .mutation = true },
+            .session_configure => .{ .resource = .session, .name = "configure", .description = "Capture settings, including the Session's Label (its name or title), then admit configuration only. Omit the Session selector to create a fresh address with concrete defaults or a named preset; addressed changes preserve omitted settings.", .details = compaction_help, .options = destination ++ session ++ capture ++ parent ++ preset ++ binding ++ settings, .conflicts = settings_conflicts, .mutation = true },
+            .session_send => .{ .resource = .session, .name = "send", .description = "Compose a Message from stdin and ordered --text, --text-file and --image operands and admit it to --session ID, exactly six lowercase Crockford characters (for example k7m2qx). Peers use their sender's Store and reject a conflicting --store. Without a sender, --store or saved Store defaults apply. Returns an admission receipt, before the recipient completes. An empty composition sends nothing.", .details = message_help, .options = destination ++ session ++ capture ++ message_operands, .mutation = true, .requires = need_session },
             .session_inspect => .{ .resource = .session, .name = "inspect", .description = "Read saved Session settings and work as JSON, or export exact retained failed-response bytes. Inspection never admits work.", .details = "--failed-response body|metadata requires --operation ID and --attempt N, excludes --profile, and writes only that stored byte stream to stdout. Redirect body output to a file; it can contain binary or private data. Missing records or omitted bodies fail on stderr. Partial bodies export their retained prefix; inspect metadata for status. No Host is started and no provider is contacted.\n", .options = destination ++ session ++ &[_]Option{ choice("profile", cli_value.ReportProfile), choice("failed-response", cli_value.FailedResponsePart), value("operation", "ID"), value("attempt", "N") }, .conflicts = &.{.{ .code = .profile_excludes_failed_response, .a = "profile", .b = "failed-response" }}, .requires = need_session },
-            .session_list => .{ .resource = .session, .name = "list", .description = "List active Sessions in the current Workspace, or all Workspaces with --all, as one JSON value. --archived lists only archived Sessions; --include-archived includes both. --since TOKEN, the since of an earlier listing, lists only the Sessions that may have changed since it (delta changed), nothing (not_modified), or every Session (full).", .options = destination ++ &[_]Option{ flag("all"), flag("archived"), flag("include-archived"), value("since", "TOKEN") }, .conflicts = &.{.{ .code = .archive_visibility_conflict, .a = "archived", .b = "include-archived" }} },
+            .session_list => .{ .resource = .session, .name = "list", .description = "List active Sessions in the selected Store as one JSON value. --archived lists only archived Sessions; --include-archived includes both. --since TOKEN, the since of an earlier listing, lists only the Sessions that may have changed since it (delta changed), nothing (not_modified), or every Session (full).", .options = destination ++ &[_]Option{ flag("archived"), flag("include-archived"), value("since", "TOKEN") }, .conflicts = &.{.{ .code = .archive_visibility_conflict, .a = "archived", .b = "include-archived" }} },
             .diagnostics_show => .{
                 .resource = .diagnostics,
                 .name = "show",
@@ -126,7 +126,7 @@ pub const Command = enum {
                     .{ .code = .invocation_invalid, .a = "cursor", .b = "limit" },
                 },
             },
-            .session_stop => .{ .resource = .session, .name = "stop", .description = "Admit a stop for selected Session work. The stop is saved, so a restarted Host does not resume that work. The address remains reusable by later input; acknowledgment is not physical retirement. --all stops every Session in the Store that is pending, working, retrying, running Bash or awaiting approval, as overview ctrl+x would, each as its own recoverable request with one JSON reply line and a recovery handle on stderr; it needs a running Host.", .options = destination ++ session ++ capture ++ &[_]Option{flag("all")}, .conflicts = &.{ .{ .code = .all_excludes_session, .a = "all", .b = "session" }, .{ .code = .all_excludes_record, .a = "all", .b = "record" }, .{ .code = .all_excludes_key, .a = "all", .b = "key" }, .{ .code = .all_excludes_key, .a = "all", .b = "key-hex" } }, .mutation = true, .requires = &.{&.{ "session", "all" }} },
+            .session_stop => .{ .resource = .session, .name = "stop", .description = "Admit a stop for selected Session work. The stop is saved, so a restarted Host does not resume that work. The address remains reusable by later input; acknowledgment is not physical retirement. --all stops every Session in the Store that is pending, working, retrying, running a tool or awaiting approval, as overview ctrl+x would, each as its own recoverable request with one JSON reply line and a recovery handle on stderr; it needs a running Host.", .options = destination ++ session ++ capture ++ &[_]Option{flag("all")}, .conflicts = &.{ .{ .code = .all_excludes_session, .a = "all", .b = "session" }, .{ .code = .all_excludes_record, .a = "all", .b = "record" }, .{ .code = .all_excludes_key, .a = "all", .b = "key" }, .{ .code = .all_excludes_key, .a = "all", .b = "key-hex" } }, .mutation = true, .requires = &.{&.{ "session", "all" }} },
             .session_archive => .{ .resource = .session, .name = "archive", .description = "Stop current and queued work, then archive once it has settled. The saved intent survives Host restart. Pending archival rejects new Messages; a later Message to an archived Session restores it. The receipt reports pending or completed archival.", .options = destination ++ session ++ capture, .mutation = true, .requires = need_session },
             .session_unarchive => .{ .resource = .session, .name = "unarchive", .description = "Restore an archived Session to active lists without resuming stopped work. Refused while archival is still settling.", .options = destination ++ session ++ capture, .mutation = true, .requires = need_session },
             .session_pin => .{ .resource = .session, .name = "pin", .description = "Pin a Session above unpinned Sessions. Repeated pinning preserves its position. Refused for archiving or archived Sessions.", .options = destination ++ session ++ capture, .mutation = true, .requires = need_session },
@@ -138,8 +138,8 @@ pub const Command = enum {
             .session_resume => .{ .resource = .session, .name = "resume", .description = "Open an existing Session in the live terminal frontend. Requires terminal input/output; starts or attaches to a managed Host.", .options = destination ++ session, .positional = "ID", .positional_conflicts = &.{.{ .code = .session_selector_repeated, .option = "session" }}, .requires = &.{&.{ "", "session" }} },
             .request_inspect => .{ .resource = .request, .name = "inspect", .description = "Observe the original submitted command once. HANDLE loads its saved identity; --store and --key address it explicitly. Never transmits captured intent.", .options = destination ++ key, .positional = "HANDLE", .positional_conflicts = saved_identity, .requires = &.{&.{ "", "key", "key-hex" }} },
             .request_wait => .{ .resource = .request, .name = "wait", .description = "Wait for the original request to end or need permission. Prints the latest request inspect JSON, never an answer or token. Follows the request on at most one background live line, polling when refused, holds no capture, and never starts, resumes or retargets work. --timeout-seconds defaults to 300 (1..86400). Exits 0 when ended or waiting for permission, 5 on timeout or signal while pending, 4 if absent: rui request recover HANDLE.", .options = destination ++ key ++ &[_]Option{numeric("timeout-seconds", "N", 1, @import("request_wait.zig").max_timeout_seconds, .count_malformed)}, .positional = "HANDLE", .positional_conflicts = saved_identity, .requires = &.{&.{ "", "key", "key-hex" }} },
-            .request_recover => .{ .resource = .request, .name = "recover", .description = "Retransmit the original saved command and inputs. This may first admit work if the original never committed. Use HANDLE, or --store PATH --record FILE --kind KIND.", .options = destination ++ &[_]Option{ value("record", "FILE"), choice("kind", cli_value.RecoveryKind) }, .positional = "HANDLE", .positional_conflicts = &.{ .{ .code = .handle_names_store_record_and_kind, .option = "store" }, .{ .code = .handle_names_store_record_and_kind, .option = "store-hex" }, .{ .code = .handle_names_store_record_and_kind, .option = "record" }, .{ .code = .handle_names_store_record_and_kind, .option = "kind" } }, .mutation = true, .requires = &.{&.{ "", "record" }} },
-            .request_read_result => .{ .resource = .request, .name = "read-result", .description = "Stream the originally bound saved answer, skill refusal or reload acknowledgement, without waiting or substituting newer Session work. Use HANDLE or --store and --key.", .options = destination ++ key, .positional = "HANDLE", .positional_conflicts = saved_identity, .requires = &.{&.{ "", "key", "key-hex" }} },
+            .request_recover => .{ .resource = .request, .name = "recover", .description = "Retransmit the original saved command and inputs only if the wire version matches. Use request inspect to check an incompatible record. Recovery may first admit work if the original never committed. Use HANDLE, or --store PATH --record FILE --kind KIND.", .options = destination ++ &[_]Option{ value("record", "FILE"), choice("kind", cli_value.RecoveryKind) }, .positional = "HANDLE", .positional_conflicts = &.{ .{ .code = .handle_names_store_record_and_kind, .option = "store" }, .{ .code = .handle_names_store_record_and_kind, .option = "store-hex" }, .{ .code = .handle_names_store_record_and_kind, .option = "record" }, .{ .code = .handle_names_store_record_and_kind, .option = "kind" } }, .mutation = true, .requires = &.{&.{ "", "record" }} },
+            .request_read_result => .{ .resource = .request, .name = "read-result", .description = "Stream the original saved result without waiting or substituting newer Session work. Use HANDLE or --store and --key.", .options = destination ++ key, .positional = "HANDLE", .positional_conflicts = saved_identity, .requires = &.{&.{ "", "key", "key-hex" }} },
             .request_list => .{ .resource = .request, .name = "list", .description = "Enumerate local generated captures as JSON. This is not Store history or guaranteed correlation after all output from concurrent calls is lost." },
             .action_inspect => .{ .resource = .action, .name = "inspect", .description = "Read the exact saved Action proposal before allowing or denying it. Inspection grants nothing.", .options = destination ++ session ++ action, .requires = need_action },
             .action_publish => .{ .resource = .action, .name = "publish", .description = "Publish a progress value from inside the running Action. Pipe exact UTF-8 text to stdin and use a distinct --key for each new value.", .options = &.{value("key", "KEY")}, .requires = &.{&.{"key"}} },
@@ -183,7 +183,7 @@ pub const Command = enum {
             .mcp_sign_out => mcpNamed("sign-out", "End the sign-in to HTTP MCP server NAME through the running Host or locally when offline. Rui requests revocation and keeps the app registration for the next sign-in."),
             .mcp_reload => .{ .resource = .mcp, .name = "reload", .description = "Ask the running Host to list the MCP server NAME, or every configured server with no NAME, again, and wait until each list lands. Prints one JSON line with each server's outcome (listed or failed), tool count (tools) and number left out (left_out). If polling fails or the wait exceeds 60 seconds, exits nonzero and marks unfinished servers unresolved without counts.", .options = destination, .positional = "NAME" },
             .defaults_inspect => .{ .resource = .defaults, .name = "inspect", .description = "Read future-Session defaults without writing preferences or changing Sessions." },
-            .defaults_configure => .{ .resource = .defaults, .name = "configure", .description = "Save explicit future-Session defaults and the notification choice. Existing Sessions are unchanged. --store sets the global default Store for commands without --store (saved requests keep their recorded Store), and stderr names it. --clear-model removes only the saved model. --notifications on|off chooses whether an open overview or conversation sends a desktop notification, while its terminal is out of focus, when a Session finishes, fails or needs approval; on by default. --permission-mode ask|bypass saves how new Sessions approve Bash commands; an explicit Session flag wins. --reasoning-effort sets the effort new Sessions start at when their model offers it, as /effort LEVEL in a conversation does; default uses the client product choice.", .options = destination ++ binding ++ &[_]Option{ flag("clear-model"), notifications, settingOption("reasoning_effort"), settingOption("permission_mode") }, .conflicts = &.{.{ .code = .model_excludes_clear_model, .a = "model", .b = "clear-model" }}, .requires = &.{&.{ "store", "store-hex", session_settings.cliName("provider"), session_settings.cliName("model"), "clear-model", "notifications", session_settings.cliName("reasoning_effort"), session_settings.cliName("permission_mode") }} },
+            .defaults_configure => .{ .resource = .defaults, .name = "configure", .description = "Save explicit future-Session defaults and the notification choice. Existing Sessions are unchanged. --store sets the global default Store for commands without --store (saved requests keep their recorded Store), and stderr names it. --clear-model removes only the saved model. --notifications on|off chooses whether an open overview or conversation sends a desktop notification, while its terminal is out of focus, when a Session finishes, fails or needs approval; on by default. --permission-mode ask|bypass sets the approval policy for new Sessions; an explicit Session flag wins. --reasoning-effort sets the effort new Sessions start at when their model offers it, as /effort LEVEL in a conversation does; default uses the client product choice.", .options = destination ++ binding ++ &[_]Option{ flag("clear-model"), notifications, settingOption("reasoning_effort"), settingOption("permission_mode") }, .conflicts = &.{.{ .code = .model_excludes_clear_model, .a = "model", .b = "clear-model" }}, .requires = &.{&.{ "store", "store-hex", session_settings.cliName("provider"), session_settings.cliName("model"), "clear-model", "notifications", session_settings.cliName("reasoning_effort"), session_settings.cliName("permission_mode") }} },
             .store_schema => .{ .resource = .store, .name = "schema", .description = "Print this build's MySQL DDL for a new Store, or with --from N print every forward migration from format N to this build. The current format prints nothing. The Host never changes MySQL tables.", .options = &.{ value("engine", "mysql"), numeric("from", "N", 0, std.math.maxInt(u64), .count_malformed) }, .requires = &.{&.{"engine"}} },
             .store_check => .{ .resource = .store, .name = "check", .description = "Count the rows of a SQLite Store that break a rule its schema holds: one line per broken column rule, cross-column rule or reference, with the number of rows. Reads the Store file without changing it, needs the Host stopped, and refuses a Store of another format. Exit 0 means no row breaks a rule. With --engine mysql no Store is opened and --store is ignored: it prints this build's check statements, one per rule and reference under a comment naming it, for a database team to run read-only through its own client.", .options = destination ++ &[_]Option{value("engine", "mysql")} },
             .auth_login => .{ .resource = .auth, .name = "login", .description = "Explicit operator sign-in: rui auth login chatgpt signs in with ChatGPT in your browser, so Rui uses your ChatGPT plan: it prints a link to open, and on a machine whose browser cannot reach back, you paste the address the browser ends on; add --device-code to sign in with a code instead (for SSH or machines without a browser); add --connection NAME to keep this sign-in as its own account under that name, in its own file, leaving the default sign-ins and the default for new Sessions alone; rui auth login openai saves an OpenAI API key read from stdin. Either ChatGPT sign-in replaces the other as the default for new Sessions; Sessions already open keep theirs. Ordinary peer calls never sign in or prompt.", .options = plan_fixture ++ &[_]Option{ flag("device-code"), value("connection", "NAME") }, .positional = "PROVIDER", .requires = &.{&.{""}} },
@@ -229,11 +229,15 @@ pub const reasoning_help =
 ;
 
 const parent_help =
-    \\--parent ID creates an attached Session. Choose its model and connection independently.
-    \\Omit --workspace. The child uses the parent's Workspace and saved Bash environment.
-    \\Tools must be within the parent's configured set. If the parent asks, the child must ask.
-    \\The start receipt names the parent and shows a null connection. Inspect the child for the actual connection.
+    \\--parent ID creates an attached Session. Choose its own --connection and --model or use the usual defaults.
+    \\The child's tools and permissions cannot exceed the parent's. If the parent asks for approval, the child must ask too.
     \\Existing Sessions cannot change parent.
+    \\
+;
+
+const tools_help =
+    \\--tools takes a comma-separated list of tools offered by the Host. Use --tools none for a conversation without tools.
+    \\--loaded-tools selects which of those tools to load initially.
     \\
 ;
 
@@ -244,7 +248,7 @@ const preset_help =
     \\
 ;
 
-const compaction_help = label_help ++ parent_help ++ preset_help ++ reasoning_help ++ compaction_policy ++
+const compaction_help = label_help ++ parent_help ++ tools_help ++ preset_help ++ reasoning_help ++ compaction_policy ++
     \\ Inspect settings with rui session inspect.
     \\Omit --session to allocate a new six-character ID. --session ID updates only an existing Session; unknown IDs never create one.
     \\
@@ -304,7 +308,6 @@ const saved_identity = &[_]PositionalConflict{
     .{ .code = .handle_names_store_and_key, .option = "key" },
     .{ .code = .handle_names_store_and_key, .option = "key-hex" },
 };
-const tool_choices = product_defaults.tools ++ "|none";
 const settings = settingOptions(.settings, false);
 const start_settings = settingOptions(.settings, true);
 
@@ -324,9 +327,9 @@ fn settingOption(comptime field: []const u8) Option {
         if (!std.mem.eql(u8, entry.field, field)) continue;
         const cli = entry.cli orelse @compileError("setting has no CLI option: " ++ field);
         return switch (entry.kind) {
-            .text => value(cli.name, if (std.mem.eql(u8, field, "workspace")) "PATH" else if (std.mem.eql(u8, field, "model")) "MODEL" else "TEXT"),
+            .text => value(cli.name, if (std.mem.eql(u8, field, "model")) "MODEL" else "TEXT"),
             .content => value(cli.name, if (entry.nullable) "FILE|-" else "-"),
-            .tools => value(cli.name, if (std.mem.eql(u8, field, "tools")) tool_choices else "a,b|none"),
+            .tools => value(cli.name, "a,b|none"),
             .decimal_policy => value(cli.name, "TOKENS|default"),
             .app_tools => @compileError("app_tools has no CLI option"),
             .choice => if (std.mem.eql(u8, field, "provider")) value(cli.name, "NAME") else if (std.mem.eql(u8, field, "permission_mode")) choice(cli.name, cli_value.PermissionMode) else if (std.mem.eql(u8, field, "reasoning_effort")) choice(cli.name, cli_value.ReasoningChoice) else @compileError("choose CLI values for " ++ field),
@@ -337,7 +340,7 @@ fn settingOption(comptime field: []const u8) Option {
 
 const settings_conflicts = &[_]Conflict{.{ .code = .output_schema_excludes_text_output, .a = "output-schema", .b = "text-output" }};
 pub const fresh_session: Definition = .{ .resource = .session, .name = "", .description = "", .options = &.{ value("store", "PATH"), settingOption("provider"), settingOption("model") } };
-pub const live_configure: Definition = .{ .resource = .session, .name = "/configure", .description = "", .options = binding ++ settings ++ &[_]Option{flag("reload-skills")}, .conflicts = settings_conflicts };
+pub const live_configure: Definition = .{ .resource = .session, .name = "/configure", .description = "", .options = binding ++ settings, .conflicts = settings_conflicts };
 pub const live_setup: Definition = .{ .resource = .defaults, .name = "/setup", .description = "", .options = &.{ value("store", "PATH"), settingOption("provider"), settingOption("model"), flag("clear-model"), notifications, settingOption("reasoning_effort"), settingOption("permission_mode") }, .conflicts = &.{.{ .code = .model_excludes_clear_model, .a = "model", .b = "clear-model" }} };
 
 const option_names = blk: {
@@ -627,10 +630,10 @@ test "store schema --from parses formats and requires an explicit engine" {
 test "loaded tools are accepted beside tools on configure and start" {
     inline for (.{ Command.session_configure.definition(), Command.session_start.definition(), live_configure }) |grammar| {
         var storage: [256]u8 = undefined;
-        const parsed = try testParse(grammar, &.{ "--tools", "bash,web_search", "--loaded-tools", "bash" }, &storage);
-        try std.testing.expectEqualStrings("bash,web_search", parsed.get("tools").?);
-        try std.testing.expectEqualStrings("bash", parsed.get("loaded-tools").?);
-        try std.testing.expectError(error.DuplicateArgument, testParse(grammar, &.{ "--loaded-tools", "none", "--loaded-tools", "bash" }, &storage));
+        const parsed = try testParse(grammar, &.{ "--tools", "shell,web_search", "--loaded-tools", "shell" }, &storage);
+        try std.testing.expectEqualStrings("shell,web_search", parsed.get("tools").?);
+        try std.testing.expectEqualStrings("shell", parsed.get("loaded-tools").?);
+        try std.testing.expectError(error.DuplicateArgument, testParse(grammar, &.{ "--loaded-tools", "none", "--loaded-tools", "shell" }, &storage));
     }
 }
 
@@ -896,16 +899,26 @@ test "archive commands require a Session and retain capture recovery options" {
     }
 }
 
-test "archive list visibility is independent of all Workspaces" {
-    try expectValidation(.session_list, &.{ "--all", "--archived" }, false);
-    try expectValidation(.session_list, &.{ "--all", "--include-archived" }, false);
+test "retired Session options fail during argument parsing" {
+    var storage: [1024]u8 = undefined;
+    for ([_]Definition{ Command.session_start.definition(), Command.session_configure.definition(), live_configure }) |grammar| {
+        try std.testing.expectError(error.UnknownArgument, testParse(grammar, &.{ "--workspace", "/work" }, &storage));
+        try std.testing.expectError(error.UnknownArgument, testParse(grammar, &.{"--reload-skills"}, &storage));
+    }
+    try expectValidation(.session_list, &.{"--all"}, error.UnknownArgument);
+    try expectValidation(.session_stop, &.{"--all"}, false);
+}
+
+test "archive visibility filters the selected Store" {
+    try expectValidation(.session_list, &.{"--archived"}, false);
+    try expectValidation(.session_list, &.{"--include-archived"}, false);
     _ = try expectRefusal(.session_list, &.{ "--archived", "--include-archived" }, .archive_visibility_conflict, "archived");
 }
 
 test "Session settings CLI membership and order preserve configure and start" {
     inline for (.{
-        .{ settings, &[_][]const u8{ "workspace", "instructions", "tools", "loaded-tools", "permission-mode", "output-schema", "text-output", "compaction-trigger", "output-reservation", "reasoning-effort", "label", "compaction-instructions" } },
-        .{ start_settings, &[_][]const u8{ "workspace", "tools", "loaded-tools", "permission-mode", "compaction-trigger", "output-reservation", "reasoning-effort", "label" } },
+        .{ settings, &[_][]const u8{ "instructions", "tools", "loaded-tools", "permission-mode", "output-schema", "text-output", "compaction-trigger", "output-reservation", "reasoning-effort", "label", "compaction-instructions" } },
+        .{ start_settings, &[_][]const u8{ "tools", "loaded-tools", "permission-mode", "compaction-trigger", "output-reservation", "reasoning-effort", "label" } },
         .{ binding, &[_][]const u8{ "connection", "model" } },
     }) |case| {
         try std.testing.expectEqual(case[1].len, case[0].len);
@@ -913,12 +926,12 @@ test "Session settings CLI membership and order preserve configure and start" {
     }
 }
 
-test "tool help lists every built-in including skill in name order" {
+test "tool help accepts Host tool names and explicit empty selections" {
     for ([_]Command{ .session_configure, .session_start }) |command| {
         var help: std.Io.Writer.Allocating = .init(std.testing.allocator);
         defer help.deinit();
         try command.definition().help(&help.writer);
-        try std.testing.expect(std.mem.indexOf(u8, help.written(), "--tools " ++ product_defaults.tools ++ "|none") != null);
+        try std.testing.expect(std.mem.indexOf(u8, help.written(), "--tools a,b|none") != null);
     }
 }
 
@@ -1014,10 +1027,9 @@ test "Host settings modes and generic overrides share the start grammar" {
 test "parent relation reaches only creating command grammars without hiding canonical refusals" {
     for ([_]Command{ .session_start, .session_configure }) |command| {
         var storage: [1024]u8 = undefined;
-        const parsed = try testParse(command.definition(), &.{ "--parent", "k7m2qx", "--connection", "codex", "--workspace", "/same" }, &storage);
+        const parsed = try testParse(command.definition(), &.{ "--parent", "k7m2qx", "--connection", "codex" }, &storage);
         try std.testing.expectEqualStrings("k7m2qx", parsed.getNamed("parent").?);
         try std.testing.expectEqualStrings("codex", parsed.getNamed("connection").?);
-        try std.testing.expectEqualStrings("/same", parsed.getNamed("workspace").?);
         try expectValidation(command, &.{ "--parent", "k7m2qx", "--parent", "k7m2qx" }, error.DuplicateArgument);
         try expectValidation(command, &.{"--parent"}, error.MissingArgumentValue);
     }

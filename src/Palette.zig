@@ -21,7 +21,7 @@ style: vaxis.Style = .{},
 quiet: vaxis.Style = .{ .dim = true },
 matched: vaxis.Style = .{ .bold = true },
 max_height: u16 = std.math.maxInt(u16),
-frame: ?slash_menu.Frame = null,
+frame: ?*commands.Shown = null,
 hover_style: vaxis.Style = .{ .ul_style = .single },
 userdata: ?*anyopaque = null,
 on_select: ?*const fn (*anyopaque, *vxfw.EventContext, commands.Shown.Pick) anyerror!void = null,
@@ -31,12 +31,12 @@ first: usize = 0,
 pub const Presentation = struct {
     caps: Caps,
     max_height: u16 = std.math.maxInt(u16),
-    frame: slash_menu.Frame,
+    frame: *commands.Shown,
 };
 
 pub fn present(self: *Self, frame: Presentation) void {
     self.hover.targets = &.{};
-    if (frame.frame == .ranked) self.menu.drew(0, frame.frame);
+    self.menu.drew(0);
     const caps = frame.caps;
     self.caps = caps;
     self.max_height = frame.max_height;
@@ -91,15 +91,12 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     self.hover.targets = &.{};
     const frame = self.frame.?;
     const surface = try self.paint(ctx, frame);
-    self.menu.drew(surface.size.height, frame);
+    self.menu.drew(surface.size.height);
     return surface;
 }
 
-fn paint(self: *Self, ctx: vxfw.DrawContext, frame: slash_menu.Frame) std.mem.Allocator.Error!vxfw.Surface {
-    const rows = switch (frame) {
-        .ranked => |shown| shown.rows(),
-        .waiting => |pending| pending.rows,
-    };
+fn paint(self: *Self, ctx: vxfw.DrawContext, frame: *commands.Shown) std.mem.Allocator.Error!vxfw.Surface {
+    const rows = frame.rows();
     const width = ctx.max.width.?;
     const bounds = RowInset.bounds(width);
     const height: u16 = if (bounds.width() == 0) 0 else @intCast(@min(rows, self.max_height, ctx.max.height.?));
@@ -109,15 +106,9 @@ fn paint(self: *Self, ctx: vxfw.DrawContext, frame: slash_menu.Frame) std.mem.Al
     var screen: vaxis.Screen = undefined;
     const window = surface.window(ctx.withWidthMethod(self.caps.width), &screen);
     const content = window.child(.{ .x_off = bounds.start, .width = bounds.width() });
-    const list, const highlight = switch (frame) {
-        .ranked => |shown| .{ @as(*const commands.List, &shown.list), shown.highlight },
-        .waiting => |pending| if (pending.preview) |preview| .{ &preview.list, preview.highlight } else {
-            const text = glyphs.text(self.caps.unicode, "Loading skills…");
-            _ = content.child(.{ .height = 1 }).printSegment(.{ .text = text, .style = self.quiet }, .{ .wrap = .none });
-            return surface;
-        },
-    };
-    const interactive = frame == .ranked and self.on_select != null;
+    const list = &frame.list;
+    const highlight = frame.highlight;
+    const interactive = self.on_select != null;
     const count = commands.named(list.count, height);
     const first = list.firstShown(highlight, height);
     const targets = try ctx.arena.alloc(Hover.Rect, if (interactive) count else 0);
@@ -240,7 +231,7 @@ test "Palette offers a choice only with visible ink and restores it after regrow
         var menu: slash_menu.Menu = .{};
         var selected: Selection = .{};
         var palette: Self = .{ .menu = &menu, .userdata = &selected, .on_select = Selection.select };
-        const shown = menu.frame(source).?.ranked;
+        const shown = menu.frame(source).?;
         shown.highlight = 1;
         const pick = shown.pick(1);
         for ([_]u16{ 40, 5, 4, 3, 2, 1, 0, 3, 4, 5, 40 }) |width| {
@@ -280,8 +271,8 @@ test "Palette retires the previous choice when the composer skips a draw" {
     const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 40, .height = 4 }, .cell_size = .{} };
     var events: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
     const first = menu.frame(source).?;
-    first.ranked.highlight = 1;
-    const pick = first.ranked.pick(1);
+    first.highlight = 1;
+    const pick = first.pick(1);
     palette.present(.{ .caps = .{}, .frame = first });
     _ = try palette.widget().draw(ctx);
     try std.testing.expectEqual(pick, (try selected.press(palette.widget(), &events, 0, 1)).?);
@@ -307,7 +298,7 @@ test "Palette hover leaves the selection alone and only interactive rows point a
     var menu: slash_menu.Menu = .{ .shown = commands.Shown.next(null, 7, commands.conversation.listedForTests()) };
     const shown = &menu.shown.?;
     const plain: vaxis.Style = .{ .fg = .{ .index = 3 } };
-    var palette: Self = .{ .menu = &menu, .frame = .{ .ranked = shown }, .userdata = &selected, .on_select = Selection.select, .style = plain };
+    var palette: Self = .{ .menu = &menu, .frame = shown, .userdata = &selected, .on_select = Selection.select, .style = plain };
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const draw_ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 80, .height = 5 }, .cell_size = .{} };
@@ -356,7 +347,7 @@ test "SUI-246 the command list lights rows by lit.row" {
     var menu: slash_menu.Menu = .{ .shown = commands.Shown.next(null, 7, commands.conversation.listedForTests()) };
     const shown = &menu.shown.?;
     const plain: vaxis.Style = .{ .fg = .{ .index = 3 } };
-    var palette: Self = .{ .menu = &menu, .frame = .{ .ranked = shown }, .userdata = &selected, .on_select = Selection.select, .style = plain };
+    var palette: Self = .{ .menu = &menu, .frame = shown, .userdata = &selected, .on_select = Selection.select, .style = plain };
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 80, .height = 4 }, .cell_size = .{} };
@@ -389,7 +380,7 @@ test "Palette selection uses the shared ink wash for plain and matching cells in
             var menu: slash_menu.Menu = .{ .shown = commands.Shown.next(null, 1, list) };
             var selected: Selection = .{};
             var palette: Self = .{ .menu = &menu, .userdata = &selected, .on_select = Selection.select };
-            palette.present(.{ .caps = caps, .frame = .{ .ranked = &menu.shown.? } });
+            palette.present(.{ .caps = caps, .frame = &menu.shown.? });
             var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
             defer arena.deinit();
             const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 80, .height = 3 }, .cell_size = .{} };
@@ -421,7 +412,7 @@ test "Palette renders every listed command with its description aligned in the s
     var room: usize = 2 * column;
     for (list.shown()) |entry| room = @max(room, column + entry.description.len);
     var menu: slash_menu.Menu = .{ .shown = commands.Shown.next(null, 1, list) };
-    var palette: Self = .{ .menu = &menu, .frame = .{ .ranked = &menu.shown.? } };
+    var palette: Self = .{ .menu = &menu, .frame = &menu.shown.? };
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = @intCast(RowInset.left + room + RowInset.right), .height = @intCast(list.count) }, .cell_size = .{} };
@@ -464,7 +455,7 @@ test "Palette description clipping ends with the list row ellipsis at every widt
                 var menu: slash_menu.Menu = .{ .shown = commands.Shown.next(null, 1, list) };
                 menu.shown.?.highlight = selected;
                 var palette: Self = .{ .menu = &menu };
-                palette.present(.{ .caps = caps, .frame = .{ .ranked = &menu.shown.? } });
+                palette.present(.{ .caps = caps, .frame = &menu.shown.? });
                 var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
                 defer arena.deinit();
                 const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = @intCast(width), .height = @intCast(list.count) }, .cell_size = .{} };
@@ -509,11 +500,11 @@ test "Palette description fitting keeps whole wide and combining clusters" {
             var list = sampleList(&.{"/orchard"});
             const entry = &list.entries[0];
             entry.description = case.text;
-            if (case.query) |query| entry.matches = @import("skill_completion.zig").match(query, entry.word, case.text).?.spans;
+            if (case.query) |query| entry.matches = commands.match(query, entry.word, case.text).?.spans;
             const column = RowInset.left + entry.shown.len + 2;
             const width: u16 = @intCast(column + case.room + RowInset.right);
             var menu: slash_menu.Menu = .{ .shown = commands.Shown.next(null, 1, list) };
-            var palette: Self = .{ .menu = &menu, .frame = .{ .ranked = &menu.shown.? }, .caps = .{ .unicode = case.unicode, .width = method } };
+            var palette: Self = .{ .menu = &menu, .frame = &menu.shown.?, .caps = .{ .unicode = case.unicode, .width = method } };
             var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
             defer arena.deinit();
             const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 1 }, .cell_size = .{} };
@@ -542,7 +533,7 @@ test "Palette panel keeps the selected command visible and clickable within both
                 var menu: slash_menu.Menu = .{ .shown = commands.Shown.next(null, 7, list) };
                 const shown = &menu.shown.?;
                 var palette: Self = .{ .menu = &menu, .userdata = &selected, .on_select = Selection.select };
-                palette.present(.{ .caps = caps, .max_height = @intCast(budget), .frame = .{ .ranked = shown } });
+                palette.present(.{ .caps = caps, .max_height = @intCast(budget), .frame = shown });
                 for (list.shown(), 0..) |entry, index| {
                     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
                     defer arena.deinit();
@@ -596,7 +587,7 @@ test "Palette full-width clicks and Tab keep the drawn commands while Enter foll
             var selected: Selection = .{};
             var menu: slash_menu.Menu = .{};
             const frame = menu.frame(source).?;
-            frame.ranked.highlight = index;
+            frame.highlight = index;
             var palette: Self = .{ .menu = &menu, .userdata = &selected, .on_select = Selection.select };
             palette.present(.{ .caps = caps, .frame = frame });
             var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -607,9 +598,9 @@ test "Palette full-width clicks and Tab keep the drawn commands while Enter foll
             try palette.widget().handleEvent(&events, .{ .mouse = .{ .button = if (index == 0) .wheel_down else .wheel_up, .type = .press, .mods = .{}, .row = 0, .col = 0 } });
             const next = if (index == 0) index + 1 else index - 1;
             const drawn = menu.drawnPick().?;
-            try std.testing.expectEqual(frame.ranked.pick(index), drawn);
+            try std.testing.expectEqual(frame.pick(index), drawn);
             try std.testing.expectEqual(drawn, menu.accepting(source, .{ .pick = drawn }).?.pick);
-            try std.testing.expectEqual(frame.ranked.pick(next), menu.accepting(source, .enter).?.pick);
+            try std.testing.expectEqual(frame.pick(next), menu.accepting(source, .enter).?.pick);
             const first = list.firstShown(index, height);
             const count = commands.named(list.count, height);
             for (0..height) |row| {
@@ -626,11 +617,11 @@ test "Palette full-width clicks and Tab keep the drawn commands while Enter foll
                     const pressed = try selected.press(palette.widget(), &events, col, row);
                     const shape = events.cmds.items[events.cmds.items.len - 1].set_mouse_shape;
                     try std.testing.expectEqual(if (named) vaxis.Mouse.Shape.pointer else .default, shape);
-                    if (named) try std.testing.expectEqual(frame.ranked.pick(first + row), pressed.?) else try std.testing.expectEqual(null, pressed);
+                    if (named) try std.testing.expectEqual(frame.pick(first + row), pressed.?) else try std.testing.expectEqual(null, pressed);
                 }
             }
             _ = try palette.widget().draw(ctx);
-            try std.testing.expectEqual(frame.ranked.pick(next), menu.drawnPick().?);
+            try std.testing.expectEqual(frame.pick(next), menu.drawnPick().?);
             menu = .{};
             try std.testing.expectEqual(null, try selected.press(palette.widget(), &events, 0, 0));
         };

@@ -1,6 +1,6 @@
 const std = @import("std");
 
-pub const Focus = enum(usize) { effort = 0, permissions = 1, tools = 2, model = 4, account = 5, rename = 7, archive = 8, copy = 9 };
+pub const Focus = enum(usize) { effort = 0, permissions = 1, tools = 2, model = 3, account = 4, rename = 6, archive = 7, copy = 8 };
 pub const Move = enum { up, down, left, right };
 pub const Layout = enum { horizontal, stacked };
 const with_account = std.enums.values(Focus);

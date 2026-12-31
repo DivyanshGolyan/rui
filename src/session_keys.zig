@@ -100,7 +100,6 @@ pub const Facts = struct {
     clear_armed: bool = false,
     host_startable: bool = false,
     row: ?slash_menu.Row = null,
-    refreshing: bool = false,
     first_pending: bool = false,
     image_attached: bool = false,
     caret_at_start: bool = true,
@@ -232,7 +231,7 @@ fn tileRoute(focus: *const @import("app_input.zig").State, facts: Facts, input: 
 }
 
 pub fn step(state: State, facts: Facts, input: Input) Take {
-    if (input.key == .pick and (facts.row == null or facts.refreshing or facts.pasting or input.pasted or state.consent != null)) return .ignored;
+    if (input.key == .pick and (facts.row == null or facts.pasting or input.pasted or state.consent != null)) return .ignored;
     if (facts.tools_open and input.pasted) return .ignored;
     if (facts.quote_held and input.key == .intent and input.key.intent == .escape) return .quote_ended;
     if (facts.tools_open) switch (input.key) {
@@ -268,7 +267,6 @@ pub fn step(state: State, facts: Facts, input: Input) Take {
     if (!input.pasted) {
         const tab = state.focus.field == .input and input.key == .intent and input.key.intent == .next;
         const confirm = input.key == .enter or input.key == .pick;
-        if (facts.refreshing and state.consent == null and (tab or confirm)) return .ignored;
         if (facts.row) |row| {
             const completion: slash_menu.Tab = .{ .row = row == .accepted, .typed = facts.text_typed, .asking = state.consent != null };
             if ((confirm and state.consent == null) or (tab and completion.takes())) return .{ .take_row = row };
@@ -768,7 +766,6 @@ test "a palette pick takes only a live row and never activates the keyboard owne
     const Case = struct { facts: Facts, asking: bool = false, expected: Take = .ignored };
     for ([_]Case{
         .{ .facts = .{} },
-        .{ .facts = .{ .row = drawn_row, .refreshing = true } },
         .{ .facts = .{ .row = drawn_row, .pasting = true } },
         .{ .facts = .{ .row = drawn_row, .tools_open = true } },
         .{ .facts = .{ .row = drawn_row, .info_open = true } },
@@ -870,7 +867,7 @@ test "a footer choice waiting to open is dropped by the next key, Escape doing n
         input: Input,
         take: Take,
         focus: session_chrome.FooterFocus = .input,
-        menu: enum { none, drawn, refreshing } = .none,
+        menu: enum { none, drawn } = .none,
     };
     const send: Take = .{ .edit = .{ .send = true } };
     const cases = [_]Case{
@@ -885,8 +882,6 @@ test "a footer choice waiting to open is dropped by the next key, Escape doing n
         .{ .input = namedKey(.next, null), .menu = .drawn, .take = .{ .take_row = drawn_row } },
         .{ .input = .{ .key = .enter }, .menu = .drawn, .take = .{ .take_row = drawn_row } },
         .{ .input = .{ .key = .pick }, .menu = .drawn, .take = .{ .take_row = drawn_row } },
-        .{ .input = namedKey(.next, null), .menu = .refreshing, .take = .ignored },
-        .{ .input = .{ .key = .enter }, .menu = .refreshing, .take = .ignored },
     };
     for (cases) |case| {
         var focus: @import("app_input.zig").State = .{ .field = .input };
@@ -897,7 +892,6 @@ test "a footer choice waiting to open is dropped by the next key, Escape doing n
             .draft_empty = case.menu == .none,
             .text_typed = case.menu != .none,
             .row = if (case.menu == .drawn) drawn_row else null,
-            .refreshing = case.menu == .refreshing,
         }, case.input);
         try std.testing.expectEqual(case.take, take);
         try std.testing.expectEqual(case.focus, focus.field);

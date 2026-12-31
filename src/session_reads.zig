@@ -65,7 +65,6 @@ pub fn takeStatus(taken: *status_page.Session, current: *const protocol_reply.Cu
     try taken.session.set(settings.reference.slice());
     taken.label.len = 0;
     if (settings.label) |label| try taken.label.set(label.slice());
-    try taken.workspace.set(settings.workspace.slice());
     taken.provider = @import("connection.zig").Name.parse(settings.connection.value.slice()) orelse return error.InvalidSession;
     try taken.model.set(settings.model.slice());
     taken.effort = if (settings.reasoning_effort) |effort| effort.value else null;
@@ -130,7 +129,6 @@ fn takeLine(line: *?Line, current: *const protocol_reply.Current, moment: Moment
         .read = moment,
         .label = if (settings.label) |label| plain(protocol.max_label_bytes, label.slice()) else null,
         .first = if (first) |message| .{ .position = message.value.position, .content = message.value.content, .sender = message.value.sender } else null,
-        .folder = if (first == null) plain(protocol.max_workspace_bytes, settings.workspace.slice()) else null,
         .model = plain(protocol.max_model_bytes, settings.model.slice()),
         .provider = @import("connection.zig").Name.parse(settings.connection.value.slice()),
         .effort = if (settings.reasoning_effort) |effort| effort.value else null,
@@ -385,7 +383,7 @@ fn scanPage(job: Work, task: *Task, plan: FeedPolicy.Page, members: ?feed_window
     if (job.request.read == .permission) if (job.result.work.work.first_action) |action| {
         try job.env.files.action.setLength(task.io, 0);
         var output: DisplayCapture = .{ .task = task, .file = job.env.files.action };
-        if (!try View.permissionWith(reads, action, job.env.files.scratch, &output, job.request.colour, job.request.unicode_script, job.result.work.workspace.slice())) return;
+        if (!try View.permissionWith(reads, action, job.env.files.scratch, &output, job.request.colour, job.request.unicode_script)) return;
         job.result.action = action;
     };
 }
@@ -724,9 +722,9 @@ fn tool(job: Work, task: *Task, target: Target) !void {
     if (job.result.row_count != 1) return error.ToolRowMissing;
 }
 
-pub fn writeSubmission(view: ?chat_compose.Inspection, failure: ?[]const u8, out: *std.Io.Writer) !void {
+pub fn writeSubmission(view: ?chat_compose.Inspection, out: *std.Io.Writer) !void {
     const submission = view orelse return;
-    const advice = failure orelse switch (submission.guidance) {
+    const advice = switch (submission.guidance) {
         .discard => "Submission rejected; /discard releases only this original, retaining the next draft.",
         .retry => "Publication/admission may be incomplete; ctrl+r retries this exact original.",
         .approval => "Resolve the waiting Action before retrying this original.",
@@ -1199,7 +1197,7 @@ fn inspectPage(job: Work, task: *Task, configure_count: usize, submission: ?chat
         }
     }
     if (unable) try output.interface.writeAll("Some original Stores differ or receipts could not be checked; their keys remain unconfirmed.\n");
-    try writeSubmission(submission, null, &output.interface);
+    try writeSubmission(submission, &output.interface);
     try output.flush();
 }
 
@@ -1248,7 +1246,7 @@ test "session_reads the Session line takes archive and other facts from Current 
     const reference = "{\"type\":\"text\",\"bytes\":\"7\",\"sha256\":\"" ++ @as([64]u8, @splat('a')) ++ "\"}";
     const reference_format = "{{\"type\":\"text\",\"bytes\":\"7\",\"sha256\":\"" ++ @as([64]u8, @splat('a')) ++ "\"}}";
     var line: ?Line = null;
-    try std.testing.expect((Line{}).facts("") == null);
+    try std.testing.expect((Line{}).facts() == null);
     try std.testing.expectEqualStrings("k7m2qx", (Line{}).title(null, "k7m2qx"));
     const moment: Moment = .{ .revision = 3, .end = 40 };
     var page: protocol.ActivityFacts = .{ .end = 40, .work = .{ .revision = 3 } };
@@ -1262,7 +1260,7 @@ test "session_reads the Session line takes archive and other facts from Current 
     }) |case| {
         for ([_]protocol.SessionArchiveState{ .active, .archiving, .archived }) |archive| {
             var bytes: [4096]u8 = undefined;
-            const report = try std.fmt.bufPrint(&bytes, "{{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_report\",\"delta\":\"full\",\"since\":null,\"profile\":\"current\",\"session\":{{\"reference\":\"k7m2qx\",\"parent\":null,\"workspace\":\"/w\",\"connection\":\"codex\",\"model\":\"gpt\\u0001x\",\"revision\":\"3\",\"tools\":[],\"loaded_tools\":[],\"app_tools\":[],\"permission_mode\":\"{s}\",\"instructions\":" ++ reference_format ++ ",\"output_schema\":null,\"reasoning_effort\":{s},\"reasoning_effort_override\":null,\"compaction_trigger\":{s},\"context_estimate\":{s},\"output_reservation\":\"0\",\"compaction_trigger_override\":null,\"output_reservation_override\":null,\"label\":{s},\"created_at\":\"1\"}},\"archive_state\":\"{s}\",\"pending_messages\":\"0\",\"work\":{{\"state\":{{\"kind\":\"idle\",\"since\":\"1\"}},\"turn\":null,\"operation\":null,\"first_action\":null,\"actions\":{{\"stop\":false,\"interrupt\":null,\"decide\":null}},\"latest_outcome\":null}},\"peers\":{{\"from_person_at\":null}},\"first_message\":{s},\"selected_message\":null,\"recent_messages\":[],\"actions\":{{\"count\":\"0\",\"unresolved\":[],\"resolved\":[]}},\"rejected_calls\":{{\"count\":\"0\",\"items\":[]}},\"actionable_permissions\":[],\"background_actions\":[],\"execution\":{{\"status\":\"partial\",\"dispatch_fenced\":false,\"custody_occupied\":\"0\",\"scratch_used_bytes\":\"0\",\"unavailable\":[\"structured_output\"]}}}}", .{ case.mode, case.effort, case.trigger, case.estimate, case.label, @tagName(archive), case.first });
+            const report = try std.fmt.bufPrint(&bytes, "{{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_report\",\"delta\":\"full\",\"since\":null,\"profile\":\"current\",\"session\":{{\"reference\":\"k7m2qx\",\"parent\":null,\"connection\":\"codex\",\"model\":\"gpt\\u0001x\",\"revision\":\"3\",\"tools\":[],\"loaded_tools\":[],\"app_tools\":[],\"permission_mode\":\"{s}\",\"instructions\":" ++ reference_format ++ ",\"output_schema\":null,\"reasoning_effort\":{s},\"reasoning_effort_override\":null,\"compaction_trigger\":{s},\"context_estimate\":{s},\"output_reservation\":\"0\",\"compaction_trigger_override\":null,\"output_reservation_override\":null,\"label\":{s},\"created_at\":\"1\"}},\"archive_state\":\"{s}\",\"pending_messages\":\"0\",\"work\":{{\"state\":{{\"kind\":\"idle\",\"since\":\"1\"}},\"turn\":null,\"operation\":null,\"first_action\":null,\"actions\":{{\"stop\":false,\"interrupt\":null,\"decide\":null}},\"latest_outcome\":null}},\"peers\":{{\"from_person_at\":null}},\"first_message\":{s},\"selected_message\":null,\"recent_messages\":[],\"actions\":{{\"count\":\"0\",\"unresolved\":[],\"resolved\":[]}},\"rejected_calls\":{{\"count\":\"0\",\"items\":[]}},\"actionable_permissions\":[],\"background_actions\":[],\"execution\":{{\"status\":\"partial\",\"dispatch_fenced\":false,\"custody_occupied\":\"0\",\"scratch_used_bytes\":\"0\",\"unavailable\":[\"structured_output\"]}}}}", .{ case.mode, case.effort, case.trigger, case.estimate, case.label, @tagName(archive), case.first });
             try file.setLength(io, 0);
             try file.writePositionalAll(io, report, 0);
             const reply = protocol_reply.CurrentReply.decode(io, file, "k7m2qx", .{ .report = .{ .bytes = report.len } }) catch |err| {
@@ -1283,12 +1281,9 @@ test "session_reads the Session line takes archive and other facts from Current 
             }
             try std.testing.expectEqual(archive, line.?.archive_state);
             try std.testing.expect(!lineStale(line.?.read, &page));
-            const facts = line.?.facts("/home/u").?;
+            const facts = line.?.facts().?;
             try std.testing.expectEqualStrings(case.name, line.?.title(null, "k7m2qx"));
-            try std.testing.expectEqualStrings("/home/u", facts.home);
-            if (std.mem.eql(u8, case.first, "null")) {
-                try std.testing.expectEqualStrings("/w", facts.folder.?);
-            } else try std.testing.expect(facts.folder == null);
+            try std.testing.expectEqual(std.mem.eql(u8, case.first, "null"), line.?.empty());
             try std.testing.expectEqualStrings("gpt\\x01x", facts.model);
             try std.testing.expectEqual(case.left, if (facts.context) |context| context.left() else null);
             try std.testing.expectEqual(!std.mem.eql(u8, case.effort, "null"), facts.effort != null);
@@ -1496,7 +1491,6 @@ const FakeHost = struct {
         }
         if (kinds.eql(.full)) facts.aggregates = aggregates;
         facts.work = .{ .work = if (self.work_state) |state| .{ .state = state, .turn = 1, .operation = 1 } else if (self.held) .{ .state = .{ .working = .{ .since = 1 } }, .turn = 1, .operation = 1 } else .{ .state = .{ .idle = .{ .since = 1 } } }, .revision = 1 };
-        facts.work.workspace.set("/") catch unreachable;
         return facts;
     }
 
@@ -1871,12 +1865,8 @@ test "CLI-35 an Activity read keeps its resolved Store across alias retarget" {
             } else {
                 try std.testing.expectEqualSlices(u8, self.first[0..self.first_len], request.body);
             }
-            var storage: [2048]u8 = undefined;
-            var arena = std.heap.FixedBufferAllocator.init(&storage);
-            const body = try std.json.parseFromSliceLeaky(struct { store: []const u8 }, arena.allocator(), request.body, .{ .ignore_unknown_fields = true });
             const fixture: FakeHost = .{ .history = 50, .tail = &.{}, .end = 50 };
-            var page = fixture.page(50, 25, null, .backward, .raw, .full, 7);
-            try page.work.workspace.set(body.store);
+            const page = fixture.page(50, 25, null, .backward, .raw, .full, 7);
             var output = std.Io.Writer.Allocating.init(std.testing.allocator);
             defer output.deinit();
             try activity_reply.writePage(&output.writer, &page);
@@ -1900,17 +1890,18 @@ test "CLI-35 an Activity read keeps its resolved Store across alias retarget" {
             try std.testing.expectError(error.Cancelled, (client.Requests{ .io = io, .cancellation = &cancelled }).activityPage(.{ .bound = &paths }, "k7m2qx", cursor));
             const initial = try requests.activityPage(.{ .selected = alias }, "k7m2qx", cursor);
             try std.testing.expect(initial == .page);
-            try std.testing.expectEqualStrings(paths.store_identity.slice(), initial.page.facts.work.workspace.slice());
+            var storage: [2048]u8 = undefined;
+            var arena = std.heap.FixedBufferAllocator.init(&storage);
+            const body = try std.json.parseFromSliceLeaky(struct { store: []const u8 }, arena.allocator(), host.first[0..host.first_len], .{ .ignore_unknown_fields = true });
+            try std.testing.expectEqualStrings(paths.store_identity.slice(), body.store);
             try dir.deleteFile(io, "alias");
             try dir.symLink(io, "other", "alias", .{ .is_directory = true });
             const retargeted = try client.resolveClientPaths(io, alias);
             try std.testing.expect(!paths.store_identity.eql(retargeted.store_identity.slice()));
             const reply = try requests.activityPage(.{ .bound = &paths }, "k7m2qx", cursor);
             try std.testing.expect(reply == .page);
-            try std.testing.expectEqualStrings(paths.store_identity.slice(), reply.page.facts.work.workspace.slice());
             try std.testing.expectEqualDeep(initial.page.continuation(), reply.page.continuation());
             try std.testing.expectEqual(@as(u64, 18), reply.page.continuation().?.position);
-            _ = host;
         }
     };
     var host: Host = .{};
@@ -1920,8 +1911,9 @@ test "CLI-35 an Activity read keeps its resolved Store across alias retarget" {
 
 test "CLI-36 one Session scan and permission retain their resolved Store route" {
     const current = "{\"version\":\"" ++ protocol.wire_version ++ "\"," ++
-        \\"type":"session_report","delta":"full","since":null,"profile":"current","session":{"reference":"k7m2qx","parent":null,"workspace":"/w","connection":"codex","model":"model-a","compaction_trigger":"115200","context_estimate":"56","output_reservation":"0","compaction_trigger_override":"115200","output_reservation_override":null,"reasoning_effort":"low","reasoning_effort_override":"low","revision":"1","tools":["bash","web_search"],"loaded_tools":["bash","web_search"],"app_tools":[],"permission_mode":"ask","instructions":{"type":"text","bytes":"0","sha256":"11fba2ec1cfcbd2a4453bc49eb07258f9742a754a795c7c3dba4fd05416f4528"},"output_schema":null,"label":null,"created_at":"1"},"archive_state":"active","pending_messages":"0","work":{"state":{"kind":"approval","since":"1"},"turn":"2","operation":"2","first_action":"2","actions":{"stop":true,"interrupt":null,"decide":"2"},"latest_outcome":null},"peers":{"from_person_at":"1"},"first_message":{"position":"1","admission":"1","admitted_at":"1","sender":null,"content":{"type":"text","bytes":"5","sha256":"295e577a7a0c2608c470cb327496d5b7f60b8f53b5ebf48f6878d2cdd614e333"}},"selected_message":"golden-mixed-key","recent_messages":[{"turn":"1","message":"golden-answer-key","outcome":"completed"}],"actions":{"count":"2","unresolved":[{"action":"2","parent_operation":"2","call_ordinal":"1","tool":"bash","permission_revision":"1","authorization":"pending","call_id":{"type":"text","bytes":"3","sha256":"8e86e6644aa2b109430eaa8ca07939190490ac61a33862f788b398d49d2e35a5"},"arguments":{"type":"text","bytes":"52","sha256":"7ef3f0e0b68ea2d333b93093dbe1261a18c901ad73ef684361bf94d12056045c"},"presentation":{"line":{"before":"Run","peer":null,"after":null},"code":"pending_permission","sign":"needs_you","publication_position":null}}],"resolved":[{"action":"1","parent_operation":"2","call_ordinal":"0","code":"denied","acceptance_position":"13","result":{"type":"text","bytes":"18","sha256":"a251e0c566a1f73bb2338367bf1cd6e75d2ebc1e0b6d0657a7debe776a3bd881"},"presentation":{"line":{"before":"Run","peer":null,"after":null},"code":"denied","sign":"stopped","publication_position":null}}]},"rejected_calls":{"count":"1","items":[{"parent_operation":"2","call_ordinal":"2","code":"unknown_tool","acceptance_position":"12","result":{"type":"text","bytes":"20","sha256":"e64dbe3bb67e66a800ef3ea2b21801b5f5d5025f4ba2d7a088788e6b4e0d23a7"},"name":{"type":"text","bytes":"5","sha256":"f23807757d15c3493a5f622898047eee4f2949fc3ae4d5d05afa1185dcbd240b"},"call_id":{"type":"text","bytes":"5","sha256":"3decf9438cc4009dec87c0e881fc714a1ad6abdd7fb6f231e1b5996e7aa26932"},"arguments":{"type":"text","bytes":"2","sha256":"de16d1a68a8e3c9eea4e69185cb547810c9ac3a2999dec7e76dbf073dac34663"},"presentation":{"line":null,"code":"unknown_tool","sign":"failed","publication_position":null}}]},"actionable_permissions":[{"action":"2","permission_revision":"1"}],"background_actions":[],"execution":{"status":"partial","dispatch_fenced":false,"custody_occupied":"0","scratch_used_bytes":"0","unavailable":["structured_output"]}}
+        \\"type":"session_report","delta":"full","since":null,"profile":"current","session":{"reference":"k7m2qx","parent":null,"connection":"codex","model":"model-a","compaction_trigger":"115200","context_estimate":"56","output_reservation":"0","compaction_trigger_override":"115200","output_reservation_override":null,"reasoning_effort":"low","reasoning_effort_override":"low","revision":"1","tools":["shell","web_search"],"loaded_tools":["shell","web_search"],"app_tools":[],"permission_mode":"ask","instructions":{"type":"text","bytes":"0","sha256":"11fba2ec1cfcbd2a4453bc49eb07258f9742a754a795c7c3dba4fd05416f4528"},"output_schema":null,"label":null,"created_at":"1"},"archive_state":"active","pending_messages":"0","work":{"state":{"kind":"approval","since":"1"},"turn":"2","operation":"2","first_action":"2","actions":{"stop":true,"interrupt":null,"decide":"2"},"latest_outcome":null},"peers":{"from_person_at":"1"},"first_message":{"position":"1","admission":"1","admitted_at":"1","sender":null,"content":{"type":"text","bytes":"5","sha256":"295e577a7a0c2608c470cb327496d5b7f60b8f53b5ebf48f6878d2cdd614e333"}},"selected_message":"golden-mixed-key","recent_messages":[{"turn":"1","message":"golden-answer-key","outcome":"completed"}],"actions":{"count":"2","unresolved":[{"action":"2","parent_operation":"2","call_ordinal":"1","tool":"shell","permission_revision":"1","authorization":"pending","call_id":{"type":"text","bytes":"3","sha256":"8e86e6644aa2b109430eaa8ca07939190490ac61a33862f788b398d49d2e35a5"},"arguments":{"type":"text","bytes":"110","sha256":"86042b9faeef5301f24bfc60b8b1d0f31ded66b391368da420a2700110665c54"},"presentation":{"line":{"before":"Run","peer":null,"after":null},"code":"pending_permission","sign":"needs_you","publication_position":null}}],"resolved":[{"action":"1","parent_operation":"2","call_ordinal":"0","code":"denied","acceptance_position":"13","result":{"type":"text","bytes":"18","sha256":"a251e0c566a1f73bb2338367bf1cd6e75d2ebc1e0b6d0657a7debe776a3bd881"},"presentation":{"line":{"before":"Run","peer":null,"after":null},"code":"denied","sign":"stopped","publication_position":null}}]},"rejected_calls":{"count":"1","items":[{"parent_operation":"2","call_ordinal":"2","code":"unknown_tool","acceptance_position":"12","result":{"type":"text","bytes":"20","sha256":"e64dbe3bb67e66a800ef3ea2b21801b5f5d5025f4ba2d7a088788e6b4e0d23a7"},"name":{"type":"text","bytes":"5","sha256":"f23807757d15c3493a5f622898047eee4f2949fc3ae4d5d05afa1185dcbd240b"},"call_id":{"type":"text","bytes":"5","sha256":"3decf9438cc4009dec87c0e881fc714a1ad6abdd7fb6f231e1b5996e7aa26932"},"arguments":{"type":"text","bytes":"2","sha256":"de16d1a68a8e3c9eea4e69185cb547810c9ac3a2999dec7e76dbf073dac34663"},"presentation":{"line":null,"code":"unknown_tool","sign":"failed","publication_position":null}}]},"actionable_permissions":[{"action":"2","permission_revision":"1"}],"background_actions":[],"execution":{"status":"partial","dispatch_fenced":false,"custody_occupied":"0","scratch_used_bytes":"0","unavailable":["structured_output"]}}
     ;
+    const arguments = "{\"description\":\"Run\",\"cmd\":\"true\",\"timeout_ms\":null,\"operation\":\"run\",\"id\":\"00000000000000000000000000000001\"}";
     const Mode = enum { queued, stop, permission };
     const Host = struct {
         mode: Mode,
@@ -1957,7 +1949,6 @@ test "CLI-36 one Session scan and permission retain their resolved Store route" 
                 var page: protocol.ActivityFacts = undefined;
                 if (self.mode == .permission) {
                     page = .{ .end = 2, .aggregates = .{ .as_of = 2 }, .direction = .forward, .work = .{ .revision = 1, .work = .{ .state = .{ .approval = .{ .since = 1 } }, .turn = 2, .operation = 2, .first_action = 2, .actions = .{ .stop = true, .decide = 2 } } } };
-                    try page.work.workspace.set("/w");
                 } else {
                     const admission = FakeHost.message(1);
                     const tails = [_]FakeHost.Tail{
@@ -1995,7 +1986,7 @@ test "CLI-36 one Session scan and permission retain their resolved Store route" 
             if (request.is("/v1/read-action-arguments")) {
                 self.arguments_count += 1;
                 try std.testing.expectEqualStrings("2", wire.action.?);
-                fake_host.respond(fd, "200 OK", "text/plain; charset=utf-8", "", "{\"description\":\"Run\",\"cmd\":\"true\",\"timeout_ms\":null}");
+                fake_host.respond(fd, "200 OK", "text/plain; charset=utf-8", "", arguments);
                 return;
             }
             return error.UnexpectedRequest;
@@ -2040,9 +2031,10 @@ test "CLI-36 one Session scan and permission retain their resolved Store route" 
                 try std.testing.expectEqual(@as(usize, 1), host.content_count);
             } else {
                 try std.testing.expectEqual(@as(?u64, 2), job.result.action);
-                var card: [128]u8 = undefined;
+                var card: [512]u8 = undefined;
                 const drawn = try files[2].readPositionalAll(io, &card, 0);
-                try std.testing.expect(std.mem.indexOf(u8, card[0..drawn], "\n  in /w\n") != null);
+                try std.testing.expect(std.mem.indexOf(u8, card[0..drawn], "Tool: shell") != null);
+                try std.testing.expect(std.mem.indexOf(u8, card[0..drawn], arguments) != null);
                 try std.testing.expectEqual(@as(usize, 1), host.current_count);
                 try std.testing.expectEqual(@as(usize, 0), host.content_count);
                 try std.testing.expectEqual(@as(usize, 1), host.arguments_count);
@@ -2698,7 +2690,7 @@ test "queued admissions stay out of rows in every work state" {
         .{ .working = .{ .since = 1 } },
         .{ .working = .{ .since = 1, .compaction = true } },
         .{ .retrying = .{ .since = 1, .due_at_ms = 2000, .cause = code, .attempt = 1 } },
-        .{ .bash = .{ .since = 1, .call = 1, .description = null, .running = 1, .approvals = 0 } },
+        .{ .tool = .{ .since = 1, .call = 1, .description = null, .running = 1, .approvals = 0 } },
         .{ .approval = .{ .since = 1 } },
         .{ .stopping = .{ .since = 1 } },
         .{ .finished = .{ .since = 1 } },
@@ -3655,7 +3647,7 @@ test "chat info worker owns semantic tool edits across source reuse" {
     const job = try std.testing.allocator.create(Job);
     defer std.testing.allocator.destroy(job);
     var edit: ChatInfo.Edit = .{ .tools = .{
-        .allowed = try .of(&.{ "bash", "none" }),
+        .allowed = try .of(&.{ "none", "shell" }),
         .loaded = try .of(&.{"none"}),
     } };
     try stageEdit(&job.request, edit);
@@ -3663,7 +3655,7 @@ test "chat info worker owns semantic tool edits across source reuse" {
     @memset(edit.tools.loaded.names.bytes[0..edit.tools.loaded.names.len], 'y');
     edit.tools.allowed.names.len = 0;
     edit.tools.loaded.names.len = 0;
-    try std.testing.expectEqualStrings("bash none", job.request.infoEdit().?.tools.allowed.names.slice());
+    try std.testing.expectEqualStrings("none shell", job.request.infoEdit().?.tools.allowed.names.slice());
     try std.testing.expectEqualStrings("none", job.request.infoEdit().?.tools.loaded.names.slice());
 }
 
@@ -4026,8 +4018,8 @@ test "session_reads takes the running tools' rows from the Current report, in ba
     const text = "{\"type\":\"text\",\"bytes\":\"7\",\"sha256\":\"" ++ @as([64]u8, @splat('a')) ++ "\"}";
     const presentation = "{\"line\":{\"before\":\"Watch the release\",\"peer\":null,\"after\":null},\"code\":\"background\",\"sign\":\"finished\",\"publication_position\":null}";
     const fetch = "{\"line\":{\"before\":\"Read the docs page\",\"peer\":null,\"after\":null},\"code\":\"background\",\"sign\":\"finished\",\"publication_position\":null}";
-    const report = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_report\",\"delta\":\"full\",\"since\":null,\"profile\":\"current\",\"archive_state\":\"active\",\"session\":{\"reference\":\"k7m2qx\",\"parent\":null,\"workspace\":\"/w\",\"connection\":\"codex\",\"model\":\"m\",\"revision\":\"1\",\"tools\":[],\"loaded_tools\":[],\"app_tools\":[],\"permission_mode\":\"ask\",\"instructions\":" ++ text ++ ",\"output_schema\":null,\"reasoning_effort\":null,\"reasoning_effort_override\":null,\"compaction_trigger\":null,\"output_reservation\":\"0\",\"compaction_trigger_override\":null,\"output_reservation_override\":null,\"label\":null,\"created_at\":\"1\"},\"pending_messages\":\"0\",\"work\":{\"state\":{\"kind\":\"idle\",\"since\":\"1\"},\"turn\":null,\"operation\":null,\"first_action\":null,\"actions\":{\"stop\":false,\"interrupt\":null,\"decide\":null,\"retry_offer\":null},\"latest_outcome\":null},\"peers\":{\"from_person_at\":null},\"selected_message\":null,\"recent_messages\":[],\"actions\":{\"count\":\"0\",\"unresolved\":[],\"resolved\":[]},\"rejected_calls\":{\"count\":\"0\",\"items\":[]},\"actionable_permissions\":[],\"background_actions\":[" ++
-        "{\"action\":\"2001\",\"tool\":\"bash\",\"presentation\":" ++ presentation ++ ",\"attempted_at\":null,\"background_at\":\"1792925300\",\"values\":\"1\",\"latest_value\":{\"ordinal\":\"1\",\"published_at\":\"1792925450\",\"text\":" ++ text ++ ",\"line\":\"3 of 10 built\"}}," ++
+    const report = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_report\",\"delta\":\"full\",\"since\":null,\"profile\":\"current\",\"archive_state\":\"active\",\"session\":{\"reference\":\"k7m2qx\",\"parent\":null,\"connection\":\"codex\",\"model\":\"m\",\"revision\":\"1\",\"tools\":[],\"loaded_tools\":[],\"app_tools\":[],\"permission_mode\":\"ask\",\"instructions\":" ++ text ++ ",\"output_schema\":null,\"reasoning_effort\":null,\"reasoning_effort_override\":null,\"compaction_trigger\":null,\"output_reservation\":\"0\",\"compaction_trigger_override\":null,\"output_reservation_override\":null,\"label\":null,\"created_at\":\"1\"},\"pending_messages\":\"0\",\"work\":{\"state\":{\"kind\":\"idle\",\"since\":\"1\"},\"turn\":null,\"operation\":null,\"first_action\":null,\"actions\":{\"stop\":false,\"interrupt\":null,\"decide\":null,\"retry_offer\":null},\"latest_outcome\":null},\"peers\":{\"from_person_at\":null},\"selected_message\":null,\"recent_messages\":[],\"actions\":{\"count\":\"0\",\"unresolved\":[],\"resolved\":[]},\"rejected_calls\":{\"count\":\"0\",\"items\":[]},\"actionable_permissions\":[],\"background_actions\":[" ++
+        "{\"action\":\"2001\",\"tool\":\"shell\",\"presentation\":" ++ presentation ++ ",\"attempted_at\":null,\"background_at\":\"1792925300\",\"values\":\"1\",\"latest_value\":{\"ordinal\":\"1\",\"published_at\":\"1792925450\",\"text\":" ++ text ++ ",\"line\":\"3 of 10 built\"}}," ++
         "{\"action\":\"2002\",\"tool\":\"fetch_page\",\"server\":\"docs\",\"presentation\":" ++ fetch ++ ",\"attempted_at\":null,\"background_at\":\"1792925310\",\"values\":\"0\",\"latest_value\":null}" ++
         "],\"execution\":{\"status\":\"partial\",\"dispatch_fenced\":false,\"custody_occupied\":\"0\",\"scratch_used_bytes\":\"0\",\"unavailable\":[\"structured_output\"]}}";
     try file.writePositionalAll(io, report, 0);
@@ -4070,28 +4062,27 @@ test "the requests page uses the original recovery guidance frozen for the read"
     }
 }
 
-test "a repair page names the original's key, then its held failure or what its state lets the person do, then its last error" {
+test "a repair page names the original's key, then what its state lets the person do, then its last error" {
     const key: [36]u8 = @splat('K');
     const incomplete = "Publication/admission may be incomplete; ctrl+r retries this exact original.";
     const rejected = "Submission rejected; /discard releases only this original, retaining the next draft.";
-    const Case = struct { state: Submission.State, failure: ?[]const u8 = null, last_error: ?anyerror = null, expected: []const u8 };
+    const Case = struct { state: Submission.State, last_error: ?anyerror = null, expected: []const u8 };
     const cases = [_]Case{
         .{ .state = .not_started, .expected = "Original reserved request: " ++ key ++ "\n" ++ incomplete ++ "\n" },
         .{ .state = .unconfirmed, .expected = "Original reserved request: " ++ key ++ "\n" ++ incomplete ++ "\n" },
         .{ .state = .rejected, .expected = "Original reserved request: " ++ key ++ "\n" ++ rejected ++ "\n" },
-        .{ .state = .rejected, .failure = "Changed refusal.", .expected = "Original reserved request: " ++ key ++ "\nChanged refusal.\n" },
-        .{ .state = .not_started, .failure = "Shorten these variables.", .last_error = error.RequestBindingMismatch, .expected = "Original reserved request: " ++ key ++ "\nShorten these variables.\nLast submission error: RequestBindingMismatch\n" },
+        .{ .state = .not_started, .last_error = error.RequestBindingMismatch, .expected = "Original reserved request: " ++ key ++ "\n" ++ incomplete ++ "\nLast submission error: RequestBindingMismatch\n" },
     };
     for (cases) |case| {
         var buffer: [512]u8 = undefined;
         var out = std.Io.Writer.fixed(&buffer);
         const facts: chat_compose.Facts = .{ .original = .{ .kind = .message, .state = case.state, .key = key, .last_error = case.last_error } };
-        try writeSubmission(facts.inspection(), case.failure, &out);
+        try writeSubmission(facts.inspection(), &out);
         try std.testing.expectEqualStrings(case.expected, out.buffered());
     }
     var buffer: [8]u8 = undefined;
     var out = std.Io.Writer.fixed(&buffer);
-    try writeSubmission(null, "ignored", &out);
+    try writeSubmission(null, &out);
     try std.testing.expectEqualStrings("", out.buffered());
 }
 

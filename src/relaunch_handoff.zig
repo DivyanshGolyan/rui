@@ -32,7 +32,6 @@ pub const Prospect = struct {
     connection: []const u8,
     model: []const u8,
     effort: ?protocol.ReasoningEffort,
-    workspace: []const u8,
     preferred_effort: ?protocol.ReasoningEffort,
     permission: ?protocol.PermissionMode,
     snapshot: Input.Snapshot,
@@ -174,8 +173,7 @@ fn validate(gpa: std.mem.Allocator, payload: Payload, store: []const u8) !void {
         if (prospect.active and payload.open != null) return error.InvalidHandoffSession;
         if (@import("connection.zig").Name.parse(prospect.connection) == null or
             (prospect.model.len != 0 and !@import("model_capability.zig").validModelSyntax(prospect.model)) or
-            prospect.workspace.len > protocol.max_workspace_bytes or !std.fs.path.isAbsolute(prospect.workspace) or
-            !std.unicode.utf8ValidateSlice(prospect.workspace) or prospect.snapshot.anchor != null) return error.InvalidHandoffDraft;
+            prospect.snapshot.anchor != null) return error.InvalidHandoffDraft;
         try validateSnapshot(prospect.snapshot);
         try validateImages(payload, prospect.images);
     }

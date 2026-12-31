@@ -12,7 +12,6 @@ const feed_window = @import("feed_window.zig");
 const Input = @import("SessionInput.zig");
 const Submission = @import("SessionSubmission.zig");
 const ChatInfo = @import("chat_info.zig");
-const slash_commands = @import("slash_commands.zig").conversation;
 const background_list = @import("background_list.zig");
 const session_line = @import("session_line.zig");
 const queued_line = @import("queued_line.zig");
@@ -189,19 +188,6 @@ pub const Request = struct {
         _ = try edit.copiedInto(&self.text);
     }
 
-    pub fn reloadsSkills(self: *const Request) bool {
-        const length = switch (self.read) {
-            .inspection => |inspection| if (inspection == .command) inspection.command.length else return false,
-            else => return false,
-        };
-        const line = self.text[0..length];
-        if (line.len == 0 or line[0] != '/') return false;
-        return switch (slash_commands.parse(line)) {
-            .command => |command| command.name == .@"reload-skills",
-            else => false,
-        };
-    }
-
     pub fn infoEdit(self: *const Request) ?ChatInfo.Edit {
         const info = switch (self.read) {
             .inspection => |inspection| if (inspection == .edit) inspection.edit else return null,
@@ -291,23 +277,4 @@ test "each read gives its phase" {
     };
     try std.testing.expectEqual(@typeInfo(Read).@"union".field_names.len, cases.len);
     for (cases) |case| try std.testing.expectEqual(case.phase, case.read.purpose().phase());
-}
-
-test "only a typed /reload-skills command reloads skills; other commands and a chat-info edit's text do not" {
-    const Case = struct { text: []const u8, info: bool, reloads: bool };
-    for ([_]Case{
-        .{ .text = "/reload-skills", .info = false, .reloads = true },
-        .{ .text = "/reload-tools", .info = false, .reloads = false },
-        .{ .text = "reload-skills", .info = false, .reloads = false },
-        .{ .text = "", .info = false, .reloads = false },
-        .{ .text = "/reload-skills", .info = true, .reloads = false },
-    }) |case| {
-        const request = try std.testing.allocator.create(Request);
-        defer std.testing.allocator.destroy(request);
-        request.* = .{};
-        const edit: ChatInfo.Edit = .{ .label = case.text };
-        request.read = .{ .inspection = if (case.info) .{ .edit = .of(edit) } else .{ .command = .{ .length = case.text.len } } };
-        if (case.info) try request.holdEdit(edit) else request.holdCommand(case.text);
-        try std.testing.expectEqual(case.reloads, request.reloadsSkills());
-    }
 }

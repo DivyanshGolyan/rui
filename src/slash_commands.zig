@@ -2,7 +2,6 @@ const std = @import("std");
 const fuzzy = @import("fuzzy_match.zig");
 const model_catalog = @import("model_catalog.zig");
 const cli_args = @import("cli_args.zig");
-const skill_suggestions = @import("skill_suggestions.zig");
 const model_capability = @import("model_capability.zig");
 const model_effort = @import("model_effort.zig");
 const TerminalText = @import("TerminalText.zig");
@@ -87,7 +86,6 @@ const ConversationName = enum {
     new,
     pin,
     recover,
-    @"reload-skills",
     @"reload-tools",
     rename,
     requests,
@@ -108,7 +106,6 @@ pub const conversation = Commands(ConversationName, .{
     .new = .{ .description = "start a new chat" },
     .pin = .{ .description = "" },
     .recover = .{ .argument = .{ .required = "KEY" }, .listed = false },
-    .@"reload-skills" = .{ .description = "" },
     .@"reload-tools" = .{ .description = "" },
     .rename = .{ .description = "", .argument = .{ .required = "NAME" } },
     .requests = .{ .description = "recover a lost request" },
@@ -124,6 +121,11 @@ pub fn conversationArchiveEligible(name: conversation.Name, state: ?ArchiveState
         .unarchive => state != null and state.? == .archived,
         else => true,
     };
+}
+
+pub fn retired(text: []const u8) bool {
+    const end = std.mem.indexOfScalar(u8, text, ' ') orelse text.len;
+    return std.mem.eql(u8, text[0..end], "/reload-skills");
 }
 
 fn slashed(text: []const u8) bool {
@@ -233,6 +235,7 @@ pub fn Commands(comptime N: type, comptime commands: std.enums.EnumFieldStruct(N
 
         pub fn draftOf(text: []const u8) Draft {
             if (!slashed(text)) return .message;
+            if (retired(text)) return .command;
             const end = std.mem.indexOfScalar(u8, text, ' ') orelse text.len;
             if (nameOf(text[1..end]) != null) return .command;
             return if (std.mem.indexOfAny(u8, text, " \t\n") == null) .word else .message;
@@ -338,21 +341,17 @@ pub const Entry = struct {
 pub const Span = struct { start: usize, len: usize };
 pub const MatchSpans = struct { name: fuzzy.Marked = .empty, description: ?Span = null };
 
+const requests_limit = 39;
+
 pub const List = struct {
     typed: []const u8,
     entries: [capacity]Entry = undefined,
     count: usize = 0,
-    exact: ?usize = null,
-    source_word: ?Span = null,
 
     column: ?usize = null,
+    target: enum { command, suffix } = .suffix,
 
-    pub const capacity = conversation.listed_count + skill_suggestions.capacity;
-
-    pub fn exactWord(self: *const List) ?Span {
-        _ = self.exact orelse return null;
-        return self.source_word;
-    }
+    pub const capacity = @max(conversation.listed_count, requests_limit + 1);
 
     fn add(self: *List, entry: Entry) void {
         std.debug.assert(std.mem.startsWith(u8, entry.word, self.typed));
@@ -474,7 +473,7 @@ pub fn Requests(comptime max_key_bytes: usize) type {
         count: usize = 0,
 
         const Self = @This();
-        pub const capacity = List.capacity - 1;
+        pub const capacity = requests_limit;
         const result_command = "/" ++ @tagName(ConversationName.result);
         const line_bytes = result_command.len + " ".len + max_key_bytes;
         const description = "read this Message's saved answer";
@@ -602,7 +601,7 @@ test "a /requests list takes only keys the parser reads back as one word the lis
 }
 
 test "a draft is a command line, one unfinished slash word, or a Message, by the whole grammar" {
-    const names = [_][]const u8{ "archive", "clear", "copy", "discard", "effort", "mcp", "model", "new", "pin", "recover", "reload-skills", "reload-tools", "rename", "requests", "result", "setup", "unarchive", "unpin" };
+    const names = [_][]const u8{ "archive", "clear", "copy", "discard", "effort", "mcp", "model", "new", "pin", "recover", "reload-tools", "rename", "requests", "result", "setup", "unarchive", "unpin" };
     try std.testing.expectEqual(std.enums.values(conversation.Name).len, names.len);
     const Draft = conversation.Draft;
     for (names) |name| {
@@ -636,6 +635,8 @@ test "a draft is a command line, one unfinished slash word, or a Message, by the
         .{ "plain text", .message },
         .{ "/", .word },
         .{ "//", .message },
+        .{ "/reload-skills", .command },
+        .{ "/reload-skills extra", .command },
         .{ "/review", .word },
         .{ "/review this change", .message },
         .{ "/review\tthis", .message },
@@ -700,7 +701,6 @@ test "a command's list names the choices its word starts, and Tab puts the highl
         .{ .draft = "/copy f", .shown = &.{"file"}, .first = "ile" },
         .{ .draft = "/copy file ", .shown = null },
         .{ .draft = "/rename ", .shown = null },
-        .{ .draft = "/reload-skills ", .shown = null },
         .{ .draft = "/reload-tools ", .shown = null },
         .{ .draft = "/status ", .shown = null },
         .{ .draft = "/nope ", .shown = null },
@@ -784,7 +784,6 @@ test "the list order is the names' order and usage retains argument shapes" {
     try std.testing.expectEqualStrings("/copy [code|file]", conversation.usage.get(.copy));
     try std.testing.expectEqualStrings("/rename NAME", conversation.usage.get(.rename));
     try std.testing.expectEqualStrings("/effort LEVEL", conversation.usage.get(.effort));
-    try std.testing.expectEqualStrings("/reload-skills", conversation.usage.get(.@"reload-skills"));
     try std.testing.expectEqualStrings("/reload-tools", conversation.usage.get(.@"reload-tools"));
 }
 
@@ -916,7 +915,7 @@ test "SUI-131 the first-word catalogue and exact archive eligibility agree" {
         .{ .state = .archiving },
         .{ .state = .archived, .unarchive = true },
     };
-    const inventory = [_][]const u8{ "archive", "clear", "copy ", "effort ", "mcp", "model", "new", "pin", "reload-skills", "reload-tools", "rename ", "requests", "result ", "setup ", "unarchive", "unpin" };
+    const inventory = [_][]const u8{ "archive", "clear", "copy ", "effort ", "mcp", "model", "new", "pin", "reload-tools", "rename ", "requests", "result ", "setup ", "unarchive", "unpin" };
     for (cases) |case| {
         try std.testing.expectEqual(case.archive, conversationArchiveEligible(.archive, case.state));
         try std.testing.expectEqual(case.unarchive, conversationArchiveEligible(.unarchive, case.state));
@@ -928,7 +927,7 @@ test "SUI-131 the first-word catalogue and exact archive eligibility agree" {
             try std.testing.expect(index < list.count);
             const entry = list.shown()[index];
             try std.testing.expectEqualStrings(word, entry.word);
-            if (std.mem.eql(u8, word, "reload-skills") or std.mem.eql(u8, word, "reload-tools")) try std.testing.expect(entry.runs);
+            if (std.mem.eql(u8, word, "reload-tools")) try std.testing.expect(entry.runs);
             index += 1;
         }
         try std.testing.expectEqual(index, list.count);
@@ -947,5 +946,146 @@ test "Enter on a /setup row adds an option that still needs a value and runs a l
         const taken = conversation.suggest(case.draft, .{}).?.enter(0);
         try std.testing.expectEqualStrings(case.rest, taken.rest);
         try std.testing.expectEqual(case.runs, taken.runs);
+    }
+}
+
+pub const Rank = enum { exact, prefix, inside, description };
+
+pub const Match = struct { rank: Rank, score: i32 = 0, spans: MatchSpans };
+
+pub fn match(typed: []const u8, name: []const u8, description: []const u8) ?Match {
+    const by_name = fuzzy.match(typed, name);
+    const description_at = std.ascii.findIgnoreCase(description, typed);
+    const rank: Rank = if (by_name != null)
+        (if (std.ascii.eqlIgnoreCase(name, typed)) .exact else if (std.ascii.startsWithIgnoreCase(name, typed)) .prefix else .inside)
+    else if (description_at != null) .description else return null;
+    var marked: fuzzy.Marked = .empty;
+    if (by_name) |hit| {
+        var spans = hit.spans();
+        while (spans.next()) |span| marked.setRangeValue(.{ .start = 1 + span.start, .end = 1 + span.start + span.len }, true);
+    }
+    return .{ .rank = rank, .score = if (by_name) |hit| hit.score else 0, .spans = .{
+        .name = marked,
+        .description = if (description_at) |at| .{ .start = at, .len = typed.len } else null,
+    } };
+}
+
+fn firstWord(draft: []const u8) ?[]const u8 {
+    if (!slashed(draft)) return null;
+    const prefix = draft[0..@min(draft.len, fuzzy.max_word_bytes + 2)];
+    const end = std.mem.indexOfAny(u8, prefix, " \n\t.,;:!?)") orelse draft.len;
+    if (end > fuzzy.max_word_bytes + 1) return null;
+    const word = draft[1..end];
+    for (word) |byte| if (!std.ascii.isLower(byte) and !std.ascii.isDigit(byte) and byte != '-') return null;
+    return word;
+}
+
+pub fn knownWord(draft: []const u8, context: Context) ?Span {
+    const word = firstWord(draft) orelse return null;
+    const name = conversation.nameOf(word) orelse return null;
+    if (!conversation.table.get(name).listed or !conversationArchiveEligible(name, context.archive_state)) return null;
+    return .{ .start = 0, .len = word.len + 1 };
+}
+
+fn ranked(typed: []const u8, context: Context) ?List {
+    if (conversation.nameOf(typed)) |name| if (!conversationArchiveEligible(name, context.archive_state)) return null;
+    const choices = conversation.listedFor(context);
+    var list: List = .{ .typed = typed, .column = choices.column, .target = .command };
+    var scores: [List.capacity]Match = undefined;
+    for (choices.shown()) |entry| {
+        const hit = match(typed, entry.shown[1..], entry.description) orelse continue;
+        var at = list.count;
+        while (at > 0) : (at -= 1) {
+            const prior = scores[at - 1];
+            if (@backingInt(prior.rank) < @backingInt(hit.rank) or (prior.rank == hit.rank and prior.score >= hit.score)) break;
+            list.entries[at] = list.entries[at - 1];
+            scores[at] = prior;
+        }
+        list.entries[at] = entry;
+        list.entries[at].matches = hit.spans;
+        scores[at] = hit;
+        list.count += 1;
+    }
+    return list;
+}
+
+pub fn shownFor(draft: []const u8, caret: usize, revision: u64, context: Context, previous: ?Shown) ?Shown {
+    if (firstWord(draft)) |typed| {
+        const end = typed.len + 1;
+        if (end == draft.len or (caret > 0 and caret <= end)) {
+            const source = std.hash.Wyhash.hash(1, if (context.archive_state) |state| @tagName(state) else "unavailable");
+            return Shown.nextOf(previous, revision, source, ranked(typed, context));
+        }
+    }
+    var source = if (context.model) |model| std.hash.Wyhash.hash(0, model) else 0;
+    if (context.provider) |provider| source = std.hash.Wyhash.hash(source, provider.slice());
+    if (context.offered_efforts) |efforts| source = std.hash.Wyhash.hash(source, std.mem.asBytes(&efforts.bits.mask));
+    if (context.effort) |effort| source = std.hash.Wyhash.hash(source, @tagName(effort));
+    return Shown.nextOf(previous, revision, source, conversation.suggest(draft, context));
+}
+
+const Replacement = struct { start: usize, end: usize, text: []const u8 };
+const Taken = union(enum) { run: Replacement, edit: Replacement };
+
+pub fn enter(draft: []const u8, shown: *const Shown) Taken {
+    const entry = shown.list.entries[shown.highlight];
+    if (shown.list.target == .command) {
+        const end = 1 + shown.list.typed.len;
+        const run = entry.runs and end == draft.len;
+        const text = if (run or end != draft.len) std.mem.trimEnd(u8, entry.word, " ") else entry.word;
+        const change: Replacement = .{ .start = 1, .end = end, .text = text };
+        return if (run) .{ .run = change } else .{ .edit = change };
+    }
+    const taken = shown.list.enter(shown.highlight);
+    const change: Replacement = .{ .start = draft.len, .end = draft.len, .text = taken.rest };
+    return if (taken.runs) .{ .run = change } else .{ .edit = change };
+}
+
+test "slash commands complete only at the start and leave following text intact" {
+    for ([_][]const u8{ "please /copy", "/review", "/reload-skills", "/path/to/file", "//copy" }) |draft| {
+        try std.testing.expect(shownFor(draft, draft.len, 1, .{}, null) == null);
+        try std.testing.expect(knownWord(draft, .{}) == null);
+    }
+    const draft = "/arch this change";
+    var offered = shownFor(draft, 5, 1, .{ .archive_state = .active }, null).?;
+    offered.list.column = null;
+    try std.testing.expectEqualDeep(Replacement{ .start = 1, .end = 5, .text = "archive" }, enter(draft, &offered).edit);
+    offered.drew(true);
+    try std.testing.expect(shownFor("/archive", 8, 1, .{ .archive_state = .archived }, offered) == null);
+    const changed = shownFor("/arch", 5, 1, .{ .archive_state = .archived }, offered).?;
+    try std.testing.expectEqual(.hidden, changed.seen);
+    try std.testing.expectEqualStrings("unarchive", enter("/arch", &changed).run.text);
+    const choice = shownFor("/copy c", 7, 2, .{}, null).?;
+    try std.testing.expectEqualDeep(Replacement{ .start = 7, .end = 7, .text = "ode" }, enter("/copy c", &choice).run);
+}
+
+fn markedBytes(buffer: []u8, text: []const u8, marked: fuzzy.Marked) []const u8 {
+    var len: usize = 0;
+    for (text, 0..) |byte, at| if (marked.isSet(at)) {
+        buffer[len] = byte;
+        len += 1;
+    };
+    return buffer[0..len];
+}
+
+test "a name matches by its letters in order, bolding each matched letter, and a description by the typed text" {
+    const Case = struct { typed: []const u8, name: []const u8, description: []const u8 = "", rank: ?Rank, bold: []const u8 = "" };
+    for ([_]Case{
+        .{ .typed = "rt", .name = "reload-tools", .rank = .inside, .bold = "rt" },
+        .{ .typed = "RelT", .name = "reload-tools", .rank = .inside, .bold = "relt" },
+        .{ .typed = "rel", .name = "reload-tools", .rank = .prefix, .bold = "rel" },
+        .{ .typed = "Help", .name = "help", .rank = .exact, .bold = "help" },
+        .{ .typed = "rt", .name = "result", .rank = null },
+        .{ .typed = "rt", .name = "result", .description = "Show a part", .rank = .description },
+        .{ .typed = "-", .name = "reload-tools", .rank = null },
+        .{ .typed = "-", .name = "help", .description = "a-b", .rank = .description },
+    }) |case| {
+        errdefer std.debug.print("typed={s} name={s}\n", .{ case.typed, case.name });
+        const found = match(case.typed, case.name, case.description);
+        try std.testing.expectEqual(case.rank, if (found) |hit| hit.rank else null);
+        var shown_bytes: [65]u8 = undefined;
+        const shown = std.fmt.bufPrint(&shown_bytes, "/{s}", .{case.name}) catch unreachable;
+        var marks: [64]u8 = undefined;
+        if (found) |hit| try std.testing.expectEqualStrings(case.bold, markedBytes(&marks, shown, hit.spans.name));
     }
 }

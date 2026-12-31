@@ -160,7 +160,6 @@ pub const Show = union(enum) {
     retry_gone,
     rejection: enum { unserved, code },
     first_failure,
-    too_large,
 };
 
 pub const Consequences = struct {
@@ -190,7 +189,7 @@ pub fn ended(end: submission.End, phase: Phase) Consequences {
             const unserved = rejected.kind == .message and std.mem.eql(u8, code, @tagName(MessageRejection.model_capability_unavailable));
             return .{ .show = .{ .rejection = if (unserved) .unserved else .code } };
         },
-        .failed => |failed| return .{ .show = if (failed.first_not_sent) .first_failure else if (failed.err == error.EnvironmentTooLarge) .too_large else .cleared },
+        .failed => |failed| return .{ .show = if (failed.first_not_sent) .first_failure else .cleared },
     }
 }
 
@@ -296,7 +295,7 @@ test "chat actions apply the same send constraints to displayed and activated of
         try std.testing.expect(!facts.view().copy_message);
     }
     try std.testing.expect((Facts{}).view().copy_message);
-    const first: submission.FirstCreation = .{ .route = .{ .connection = @import("connection.zig").Name.parse("codex").?, .model = .{} }, .workspace = .{}, .preferences = .{ .reasoning_effort = .low } };
+    const first: submission.FirstCreation = .{ .route = .{ .connection = @import("connection.zig").Name.parse("codex").?, .model = .{} }, .preferences = .{ .reasoning_effort = .low } };
     const intent = (Facts{}).step(.{ .message = .{ .loan = loan, .first = first, .defaults_revision = 42 } }).submit;
     try std.testing.expectEqual(loan, intent.first_message.ticket);
     try std.testing.expectEqual(@as(?u64, 42), intent.first_message.creation.defaults_revision);
@@ -356,12 +355,12 @@ test "chat acceptance refreshes and only an accepted reason can start the next d
     const reason: submission.End = .{ .accepted = .{ .kind = .message, .confirmed = false, .denies = 19 } };
     try std.testing.expectEqual(consent.Decision{ .action = 19, .choice = .deny }, ended(reason, .active).follow.submit.decision);
     try std.testing.expect(ended(reason, .quiescing).follow == .upgrade);
-    for ([_]bool{ false, true }) |first| for ([_]bool{ false, true }) |large| {
-        const failed = ended(.{ .failed = .{ .first_not_sent = first, .err = if (large) error.EnvironmentTooLarge else error.Cancelled } }, .active);
-        const want: Show = if (first) .first_failure else if (large) .too_large else .cleared;
+    for ([_]bool{ false, true }) |first| {
+        const failed = ended(.{ .failed = .{ .first_not_sent = first, .err = error.Cancelled } }, .active);
+        const want: Show = if (first) .first_failure else .cleared;
         try std.testing.expectEqual(want, failed.show);
         try std.testing.expect(failed.follow == .nothing and !failed.refresh);
-    };
+    }
 }
 
 test "chat actions recover one captured loan, refresh once and leave the next draft alone" {

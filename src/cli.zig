@@ -197,10 +197,7 @@ fn run(init: std.process.Init) !void {
         .dispatch => |route| {
             failure_held.resource = @tagName(route.parsed.definition.resource);
             failure_held.operation = route.parsed.definition.name;
-            dispatch(init, route.command, &route.parsed, args) catch |err| {
-                if (err == error.EnvironmentTooLarge) reportEnvironmentTooLarge(.{ .map = init.environ_map });
-                return err;
-            };
+            try dispatch(init, route.command, &route.parsed, args);
             try postCommandHold(init);
             return;
         },
@@ -235,16 +232,6 @@ noinline fn printHelp(io: std.Io, topic: union(enum) { resource: cli_args.Resour
     return writer.flush();
 }
 
-noinline fn reportEnvironmentTooLarge(environment: client.Environment) void {
-    const advice = " Unset or shorten them, then recover the saved request with rui request recover.\n";
-    var buffer: ["rui: ".len + client.Environment.too_large_bytes + advice.len]u8 = undefined;
-    var writer: std.Io.Writer = .fixed(&buffer);
-    writer.writeAll("rui: ") catch unreachable;
-    environment.describeTooLarge(&writer) catch unreachable;
-    writer.writeAll(advice) catch unreachable;
-    stderr.diagnostic("{s}", .{writer.buffered()});
-}
-
 noinline fn reportParseProblem(problem: cli_args.Refusal, resource: ?[]const u8, operation: ?[]const u8, unchanged: ?[]const u8) void {
     var buffer: [4096]u8 = undefined;
     var writer: std.Io.Writer = .fixed(&buffer);
@@ -272,7 +259,7 @@ noinline fn clientCommand(init: std.process.Init, command: cli_args.Command, par
     switch (command) {
         .session_start => _ = try configure(init, .{ .io = init.io }, parsed, null, true, null),
         .session_configure => _ = try configure(init, .{ .io = init.io }, parsed, null, false, null),
-        .session_send => try message(init, parsed, null, null),
+        .session_send => try message(init, parsed, null),
         .session_inspect => try inspect(init, parsed),
         .session_list => try sessions(init, parsed),
         .session_search => try searchSessions(init, parsed),
@@ -2466,7 +2453,6 @@ fn newSession(init: std.process.Init, args: []const []const u8) !void {
     const selectors: new_session_selection.Intent = .{ .store = options.store, .provider = options.provider, .model = options.model };
     return openOverview(init, .{
         .store = entry.store.slice(),
-        .workspace = entry.workspace_buffer[0..entry.workspace_len],
         .home = entry.home,
         .directory = undefined,
         .default = Overview.Options.chatDefault(entry.binding),
@@ -2674,7 +2660,7 @@ test "relaunch replacement failure retains departure and deletes the handoff wit
         .handoff = "handoff",
         .fallback = .{ .receipt = "Installed receipt\n", .open = "k7m2qx".* },
     };
-    const options: Overview.Options = .{ .store = "/canonical/store", .home = home, .directory = "", .workspace = "", .selectors = .{ .store = "./original store" } };
+    const options: Overview.Options = .{ .store = "/canonical/store", .home = home, .directory = "", .selectors = .{ .store = "./original store" } };
     const output = try tmp.dir.createFile(io, "departure", .{ .read = true });
     defer output.close(io);
     {
@@ -2698,8 +2684,6 @@ test "relaunch replacement failure retains departure and deletes the handoff wit
 
 const OverviewEntry = struct {
     store: protocol.Bounded(protocol.max_store_bytes) = .{},
-    workspace_buffer: [protocol.max_workspace_bytes]u8,
-    workspace_len: usize,
     home: []const u8,
     binding: ?new_session_selection.Binding,
     launch: ?HostLaunchResult = null,
@@ -2726,9 +2710,6 @@ const OverviewLaunch = struct {
 fn prepareOverview(init: std.process.Init, options: NewSessionOptions, entry: *OverviewEntry, ops: OverviewLaunch) !void {
     if (options.model) |model| try admitModel(model);
     const intent: new_session_selection.Intent = .{ .store = options.store, .provider = options.provider, .model = options.model };
-    var cwd = try std.Io.Dir.cwd().openDir(init.io, ".", .{});
-    defer cwd.close(init.io);
-    entry.workspace_len = try cwd.realPath(init.io, &entry.workspace_buffer);
     const home = init.environ_map.get("HOME") orelse return homeRequired("a new Session reads saved defaults and request captures under HOME");
     entry.home = home;
     const snapshot: new_session_selection.Snapshot = .{ .intent = intent, .defaults = if (intent.needsPreferences()) try preferences.load(home) else .{} };
@@ -3300,35 +3281,22 @@ fn configure(init: std.process.Init, requester: client.Requests, parsed: *const 
     if (input.model.present) try admitModel(input.model.value);
     if (parsed.get("label")) |text| input.label = try labelArgument(text);
     var binding: new_session_selection.Binding = .{};
-    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
     var store_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    var operands: ?[]const client.MessageOperand = null;
     if (input.creation()) |creation| {
         const intent: new_session_selection.Intent = .{ .provider = creation.provider, .model = creation.model };
         const snapshot: new_session_selection.Snapshot = .{ .intent = intent, .defaults = if (creation.preferences) blk: {
             const home = init.environ_map.get("HOME") orelse return homeRequired("fresh configuration with omitted defaults reads saved preferences");
             break :blk preferences.load(home) catch |err| return preferenceFailure(err);
         } else .{} };
-        if (start and !creation.binding) operands = try messageOperands(init, parsed);
-        input.store = selectedStoreWithDefaults(init, parsed.get("store"), &store_buffer, if (creation.preferences) &snapshot.defaults else null) catch |err| {
-            return if (creation.binding) err else storeFailure(err);
-        };
-        if (creation.binding) {
-            const readiness = overviewProviderReady(init, input.store);
-            const status: protocol_reply.HostStatus = if (intent.model == null or intent.provider == null) client.hostStatus(io, .{ .selected = input.store }, null) else .unavailable;
-            binding = try snapshot.headless(.init(readiness, if (status == .ready) &status.ready.capabilities.connections else null));
-            input.bind(binding.provider.slice(), binding.model.slice());
-        }
+        input.store = try selectedStoreWithDefaults(init, parsed.get("store"), &store_buffer, if (creation.preferences) &snapshot.defaults else null);
+        const readiness = overviewProviderReady(init, input.store);
+        const status: protocol_reply.HostStatus = if (intent.model == null or intent.provider == null) client.hostStatus(io, .{ .selected = input.store }, null) else .unavailable;
+        binding = try snapshot.headless(.init(readiness, if (status == .ready) &status.ready.capabilities.connections else null));
+        input.bind(binding.provider.slice(), binding.model.slice());
         input.applySavedCreation(creation.savedEffort(snapshot.defaults.reasoning_effort), snapshot.defaults.permission_mode);
-        if (creation.workspace_from_cwd) {
-            var cwd = try std.Io.Dir.cwd().openDir(io, ".", .{});
-            defer cwd.close(io);
-            const length = try cwd.realPath(io, &workspace_buffer);
-            input.workspace = .{ .present = true, .value = workspace_buffer[0..length] };
-        }
     }
     if (start) {
-        try message(init, parsed, input, operands);
+        try message(init, parsed, input);
         return false;
     }
     var step: ?client.Step = .store;
@@ -3355,7 +3323,7 @@ fn configureCaptured(init: std.process.Init, requester: client.Requests, parsed:
     const reply = blk: {
         defer captured.close(io);
         if (!interactive) try announceCapture(io, &captured);
-        break :blk takeReply(step, sender.sendCaptured(&captured, .{ .map = init.environ_map }, &reply_buffer), &captured);
+        break :blk takeReply(step, sender.sendCaptured(&captured, &reply_buffer), &captured);
     } catch |err| {
         if (observed) |outcome| outcome.* = configure_outcome.failed(.{ .key = saved.key.slice()[0..36].*, .store = saved.store }, if (step.*) |where| where.mayHaveReachedHost() else false);
         if (telling.failure(err, saved.key.slice())) |report| reportConfigurationFailure(report);
@@ -3378,12 +3346,8 @@ fn reportConfigurationFailure(report: configure_outcome.FailureReport) void {
     stderr.diagnostic("{f}", .{report});
 }
 
-fn messageOperands(init: std.process.Init, parsed: *const cli_args.Parsed) ![]const client.MessageOperand {
-    return @import("message_operands.zig").ofOptions(init.arena.allocator(), parsed);
-}
-
-fn message(init: std.process.Init, parsed: *const cli_args.Parsed, configuration: ?configure_input.ConfigureInput, operands: ?[]const client.MessageOperand) !void {
-    const input_operands = operands orelse try messageOperands(init, parsed);
+fn message(init: std.process.Init, parsed: *const cli_args.Parsed, configuration: ?configure_input.ConfigureInput) !void {
+    const input_operands = try @import("message_operands.zig").ofOptions(init.arena.allocator(), parsed);
     var step: ?client.Step = .store;
     return messageWithStep(init, parsed, configuration, input_operands, &step) catch |err| {
         return if (step == .store) storeFailure(err) else err;
@@ -3400,11 +3364,11 @@ fn messageWithStep(init: std.process.Init, parsed: *const cli_args.Parsed, confi
     const target = try captureTarget(init, parsed, &directory_buffer);
     var captured = try takeCapture(step, client.captureMessage(io, input, target));
     const sender: client.Requests = .{ .io = io, .drop_reply = parsed.get("test-drop-reply") };
-    if (configuration == null) return sendCapturedMutation(sender, &captured, .{ .map = init.environ_map }, step, .json);
+    if (configuration == null) return sendCapturedMutation(sender, &captured, step, .json);
     defer captured.close(io);
     try announceCapture(io, &captured);
     var reply_buffer: client.ReplyBuffer = .{};
-    const reply = try takeReply(step, sender.sendCaptured(&captured, .{ .map = init.environ_map }, &reply_buffer), &captured);
+    const reply = try takeReply(step, sender.sendCaptured(&captured, &reply_buffer), &captured);
     if (!reply.isAccepted()) return writeMutationReply(io, reply, .json, captured.replay);
     const admitted = (try reply.answer).result.accepted.message.configuration orelse return error.InvalidResponse;
     const receipt = StartConfiguration.observed(configuration.?, &admitted);
@@ -3540,7 +3504,6 @@ pub fn sessionStatus(io: std.Io, current: *const protocol_reply.Current, rows: s
 comptime {
     std.debug.assert(status_page.max_session_bytes == protocol.max_session_bytes);
     std.debug.assert(status_page.max_label_bytes == protocol.max_label_bytes);
-    std.debug.assert(status_page.max_path_bytes >= protocol.max_workspace_bytes and status_page.max_path_bytes >= std.Io.Dir.max_path_bytes);
     std.debug.assert(status_page.max_model_bytes == protocol.max_model_bytes);
     std.debug.assert(status_page.max_key_bytes == protocol.max_key_bytes);
     std.debug.assert(status_page.max_outcome_bytes == protocol.max_code_bytes);
@@ -3555,7 +3518,7 @@ test "chat info inspection takes Session facts from Current and detects changes"
     defer file.close(io);
     const listed = try tmp.dir.createFile(io, "actions", .{ .read = true });
     defer listed.close(io);
-    const report = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_report\",\"delta\":\"full\",\"since\":null,\"profile\":\"current\",\"archive_state\":\"active\",\"session\":{\"reference\":\"k7m2qx\",\"parent\":null,\"workspace\":\"/home/d/w\",\"connection\":\"openai\",\"model\":\"gpt-6.1-sol\",\"revision\":\"3\",\"tools\":[\"bash\",\"find_tools\",\"lookup\",\"none\"],\"loaded_tools\":[\"find_tools\",\"none\"],\"app_tools\":[],\"permission_mode\":\"ask\",\"instructions\":{\"type\":\"text\",\"bytes\":\"0\",\"sha256\":\"" ++ @as([64]u8, @splat('a')) ++ "\"},\"output_schema\":null,\"reasoning_effort\":\"high\",\"reasoning_effort_override\":\"high\",\"compaction_trigger\":\"1000\",\"context_estimate\":\"310\",\"output_reservation\":\"0\",\"compaction_trigger_override\":null,\"output_reservation_override\":null,\"label\":\"lane four\",\"created_at\":\"1\"},\"pending_messages\":\"0\",\"work\":{\"state\":{\"kind\":\"finished\",\"since\":\"1\"},\"turn\":null,\"operation\":null,\"first_action\":null,\"actions\":{\"stop\":false,\"interrupt\":null,\"decide\":null},\"latest_outcome\":null},\"peers\":{\"from_person_at\":null},\"first_message\":null,\"selected_message\":\"m1\",\"recent_messages\":[{\"turn\":\"1\",\"message\":\"m1\",\"outcome\":\"completed\"}],\"actions\":{\"count\":\"0\",\"unresolved\":[],\"resolved\":[]},\"rejected_calls\":{\"count\":\"0\",\"items\":[]},\"actionable_permissions\":[],\"background_actions\":[],\"execution\":{\"status\":\"partial\",\"dispatch_fenced\":false,\"custody_occupied\":\"0\",\"scratch_used_bytes\":\"0\",\"unavailable\":[\"structured_output\"]}}";
+    const report = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_report\",\"delta\":\"full\",\"since\":null,\"profile\":\"current\",\"archive_state\":\"active\",\"session\":{\"reference\":\"k7m2qx\",\"parent\":null,\"connection\":\"openai\",\"model\":\"gpt-6.1-sol\",\"revision\":\"3\",\"tools\":[\"find_tools\",\"lookup\",\"none\",\"shell\"],\"loaded_tools\":[\"find_tools\",\"none\"],\"app_tools\":[],\"permission_mode\":\"ask\",\"instructions\":{\"type\":\"text\",\"bytes\":\"0\",\"sha256\":\"" ++ @as([64]u8, @splat('a')) ++ "\"},\"output_schema\":null,\"reasoning_effort\":\"high\",\"reasoning_effort_override\":\"high\",\"compaction_trigger\":\"1000\",\"context_estimate\":\"310\",\"output_reservation\":\"0\",\"compaction_trigger_override\":null,\"output_reservation_override\":null,\"label\":\"lane four\",\"created_at\":\"1\"},\"pending_messages\":\"0\",\"work\":{\"state\":{\"kind\":\"finished\",\"since\":\"1\"},\"turn\":null,\"operation\":null,\"first_action\":null,\"actions\":{\"stop\":false,\"interrupt\":null,\"decide\":null},\"latest_outcome\":null},\"peers\":{\"from_person_at\":null},\"first_message\":null,\"selected_message\":\"m1\",\"recent_messages\":[{\"turn\":\"1\",\"message\":\"m1\",\"outcome\":\"completed\"}],\"actions\":{\"count\":\"0\",\"unresolved\":[],\"resolved\":[]},\"rejected_calls\":{\"count\":\"0\",\"items\":[]},\"actionable_permissions\":[],\"background_actions\":[],\"execution\":{\"status\":\"partial\",\"dispatch_fenced\":false,\"custody_occupied\":\"0\",\"scratch_used_bytes\":\"0\",\"unavailable\":[\"structured_output\"]}}";
     try file.writePositionalAll(io, report, 0);
     var reply = try protocol_reply.CurrentReply.decode(io, file, "k7m2qx", .{ .report = .{ .bytes = report.len } });
     const taken = try std.testing.allocator.create([2]status_page.Session);
@@ -3563,10 +3526,9 @@ test "chat info inspection takes Session facts from Current and detects changes"
     taken[0].archive_state = .active;
     taken[1].archive_state = .active;
     try std.testing.expect(try sessionStatus(io, &reply.current, file, &taken[0], null, listed));
-    try std.testing.expectEqualStrings("bash find_tools lookup none", taken[0].tools.names.slice());
+    try std.testing.expectEqualStrings("find_tools lookup none shell", taken[0].tools.names.slice());
     try std.testing.expectEqualStrings("find_tools none", taken[0].loaded_tools.names.slice());
     try std.testing.expectEqualStrings("lane four", taken[0].label.slice());
-    try std.testing.expectEqualStrings("/home/d/w", taken[0].workspace.slice());
     try std.testing.expectEqualStrings("gpt-6.1-sol", taken[0].model.slice());
     try std.testing.expectEqual(@as(?model_capability.ReasoningEffort, .high), taken[0].effort);
     try std.testing.expect(taken[0].effort_override and taken[0].permission == .ask);
@@ -3635,16 +3597,10 @@ fn openExistingOverview(init: std.process.Init, destination: []const u8, open: ?
         if (err == error.SessionNotConfigured) stderr.diagnostic("rui: configure this Session before entering it\n", .{});
         return Overview.printFailure(err, destination, reference, null);
     };
-    var cwd = try std.Io.Dir.cwd().openDir(init.io, ".", .{});
-    defer cwd.close(init.io);
-    const workspace_buffer = try init.gpa.create([protocol.max_workspace_bytes]u8);
-    defer init.gpa.destroy(workspace_buffer);
-    const workspace = workspace_buffer[0..try cwd.realPath(init.io, workspace_buffer)];
     const home = init.environ_map.get("HOME");
     const binding = existingOverviewBinding(init, destination, selectors, &facts);
     return openOverview(init, .{
         .store = destination,
-        .workspace = workspace,
         .home = home orelse "",
         .directory = undefined,
         .default = Overview.Options.chatDefault(binding),
@@ -3752,9 +3708,6 @@ fn sessionCommandWithOutcome(init: std.process.Init, read: client.ReadContext, d
                 if (err == error.CanonicalStoreFailure) return err;
                 stderr.diagnostic("rui: result: {s}\n", .{@tagName(caller_error.of(err))});
             };
-        },
-        .@"reload-skills" => {
-            _ = try liveConfigure(init, requests_context, live, &.{"--reload-skills"}, "Usage: /reload-skills\n", observed);
         },
         .@"reload-tools" => try reloadToolsNotice(init, requests_context, destination),
         .effort, .rename => {
@@ -4265,7 +4218,7 @@ fn archiveSession(init: std.process.Init, parsed: *const cli_args.Parsed, archiv
     var directory_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const target = try captureTarget(init, parsed, &directory_buffer);
     var captured = try client.captureSessionArchive(init.io, .{ .store = store, .session = session, .archived = archived }, target);
-    try sendCapturedMutation(.{ .io = init.io, .drop_reply = parsed.get("test-drop-reply") }, &captured, .{ .map = init.environ_map }, null, .json);
+    try sendCapturedMutation(.{ .io = init.io, .drop_reply = parsed.get("test-drop-reply") }, &captured, null, .json);
 }
 
 fn pinSession(init: std.process.Init, parsed: *const cli_args.Parsed, pinned: bool) !void {
@@ -4275,12 +4228,12 @@ fn pinSession(init: std.process.Init, parsed: *const cli_args.Parsed, pinned: bo
     var directory_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const target = try captureTarget(init, parsed, &directory_buffer);
     var captured = try client.captureSessionPin(init.io, .{ .store = store, .session = session, .pinned = pinned }, target);
-    try sendCapturedMutation(.{ .io = init.io, .drop_reply = parsed.get("test-drop-reply") }, &captured, .{ .map = init.environ_map }, null, .json);
+    try sendCapturedMutation(.{ .io = init.io, .drop_reply = parsed.get("test-drop-reply") }, &captured, null, .json);
 }
 
 fn sendSessionStop(init: std.process.Init, parsed: *const cli_args.Parsed, input: client.SessionStopInput, target: client.CaptureTarget) !void {
     var captured = try client.captureSessionStop(init.io, input, target);
-    try sendCapturedMutation(.{ .io = init.io, .drop_reply = parsed.get("test-drop-reply") }, &captured, .{ .map = init.environ_map }, null, .json);
+    try sendCapturedMutation(.{ .io = init.io, .drop_reply = parsed.get("test-drop-reply") }, &captured, null, .json);
 }
 
 fn stopAllSessions(init: std.process.Init, parsed: *const cli_args.Parsed) !void {
@@ -4294,7 +4247,7 @@ fn stopAllSessions(init: std.process.Init, parsed: *const cli_args.Parsed) !void
     var damaged: usize = 0;
 
     while (true) {
-        const page = readSessionPage(init, store, null, .active, traversal.cursor) catch |err| {
+        const page = readSessionPage(init, store, .active, traversal.cursor) catch |err| {
             if (asked != 0) stderr.diagnostic("rui: the Session listing failed after {d} stops ({s}); Sessions it had not listed yet were not stopped.\n", .{ asked, @tagName(caller_error.of(err)) });
             return err;
         };
@@ -4363,10 +4316,10 @@ fn interruptModel(init: std.process.Init, parsed: *const cli_args.Parsed) !void 
     var directory_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const target = try captureTarget(init, parsed, &directory_buffer);
     var captured = try client.captureModelInterruption(io, input, target);
-    try sendCapturedMutation(.{ .io = io, .drop_reply = parsed.get("test-drop-reply") }, &captured, .{ .map = init.environ_map }, null, .json);
+    try sendCapturedMutation(.{ .io = io, .drop_reply = parsed.get("test-drop-reply") }, &captured, null, .json);
 }
 
-fn sendCapturedMutation(sender: client.Requests, captured: *client.CapturedRecord, environment: client.Environment, reported: ?*?client.Step, presentation: MutationPresentation) !void {
+fn sendCapturedMutation(sender: client.Requests, captured: *client.CapturedRecord, reported: ?*?client.Step, presentation: MutationPresentation) !void {
     const io = sender.io;
     var unreported: ?client.Step = null;
     const step = reported orelse &unreported;
@@ -4375,7 +4328,7 @@ fn sendCapturedMutation(sender: client.Requests, captured: *client.CapturedRecor
     const reply = blk: {
         defer captured.close(io);
         try announceCapture(io, captured);
-        break :blk try takeReply(step, sender.sendCaptured(captured, environment, &reply_buffer), captured);
+        break :blk try takeReply(step, sender.sendCaptured(captured, &reply_buffer), captured);
     };
     try writeMutationReply(io, reply, presentation, replay);
 }
@@ -4483,7 +4436,7 @@ fn backgroundAction(init: std.process.Init, parsed: *const cli_args.Parsed) !voi
     var directory_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const target = try captureTarget(init, parsed, &directory_buffer);
     var captured = try client.captureActionBackground(init.io, input, target);
-    try sendCapturedMutation(.{ .io = init.io, .drop_reply = parsed.get("test-drop-reply") }, &captured, .{ .map = init.environ_map }, null, .json);
+    try sendCapturedMutation(.{ .io = init.io, .drop_reply = parsed.get("test-drop-reply") }, &captured, null, .json);
 }
 
 fn requestActionStop(init: std.process.Init, parsed: *const cli_args.Parsed) !void {
@@ -4496,7 +4449,7 @@ fn requestActionStop(init: std.process.Init, parsed: *const cli_args.Parsed) !vo
     var directory_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const target = try captureTarget(init, parsed, &directory_buffer);
     var captured = try client.captureActionStop(init.io, input, target);
-    try sendCapturedMutation(.{ .io = init.io, .drop_reply = parsed.get("test-drop-reply") }, &captured, .{ .map = init.environ_map }, null, .json);
+    try sendCapturedMutation(.{ .io = init.io, .drop_reply = parsed.get("test-drop-reply") }, &captured, null, .json);
 }
 
 fn decideAction(init: std.process.Init, parsed: *const cli_args.Parsed, decision: @FieldType(client.PermissionDecisionInput, "decision")) !void {
@@ -4513,7 +4466,7 @@ fn decideAction(init: std.process.Init, parsed: *const cli_args.Parsed, decision
     var directory_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const target = try captureTarget(init, parsed, &directory_buffer);
     var captured = try client.capturePermissionDecision(io, input, target);
-    try sendCapturedMutation(.{ .io = io, .drop_reply = parsed.get("test-drop-reply") }, &captured, .{ .map = init.environ_map }, null, .json);
+    try sendCapturedMutation(.{ .io = io, .drop_reply = parsed.get("test-drop-reply") }, &captured, null, .json);
 }
 
 fn observe(init: std.process.Init, parsed: *const cli_args.Parsed) !void {
@@ -4996,7 +4949,9 @@ fn reportUnconfirmed(context: protocol_reply.MutationIdentity, replay: client.Re
 }
 
 fn writeUnconfirmed(notice: *std.Io.Writer, context: protocol_reply.MutationIdentity, replay: client.Replay, err: anyerror) !void {
-    try notice.print("rui: admission not confirmed ({s}); do not replace uncertain work. Recover it with rui request recover ", .{@tagName(caller_error.of(err))});
+    const code = caller_error.of(err);
+    if (code == .host_incompatible) try caller_error.writeLine(notice, code, .{ .not_sent = false });
+    try notice.print("rui: admission not confirmed ({s}); do not replace uncertain work. Recover it with rui request recover ", .{@tagName(code)});
     switch (replay) {
         .generated => try notice.writeAll(context.key.slice()),
         .explicit => |record| {
@@ -5085,9 +5040,7 @@ fn presentMutationReply(writer: *std.Io.Writer, reply: protocol_reply.MutationRe
         try writer.writeByte('\n');
     }
     if (answer.result == .accepted) switch (answer.result.accepted) {
-        .configure => |value| {
-            if (value.skills) |status| try writer.print("skills: {s}\n", .{@tagName(status)}) else try writer.print("revision: {d}; created: {}\n", .{ value.revision, value.created });
-        },
+        .configure => |value| try writer.print("revision: {d}; created: {}\n", .{ value.revision, value.created }),
         .message => |value| try writer.print("queue admission: {d}\n", .{value.admission}),
         .session_stop => |value| {
             if (value.turn) |turn| try writer.print("selected Turn: {d}\n", .{turn}) else try writeMutationField(writer, "selected Turn: ", "none");
@@ -5106,7 +5059,7 @@ fn presentMutationReply(writer: *std.Io.Writer, reply: protocol_reply.MutationRe
 }
 
 const StartConfiguration = struct {
-    provider: ?[]const u8,
+    provider: []const u8,
     parent: ?[]const u8 = null,
     model: []const u8,
     reasoning_effort: ?[]const u8,
@@ -5115,7 +5068,7 @@ const StartConfiguration = struct {
     fn observed(input: configure_input.ConfigureInput, admitted: *const @import("creation_receipt.zig").Configuration) StartConfiguration {
         const effort = admitted.reasoning_effort;
         return .{
-            .provider = if (input.parent.present) null else admitted.connection.slice(),
+            .provider = admitted.connection.slice(),
             .parent = if (input.parent.present) input.parent.value else null,
             .model = admitted.model.slice(),
             .reasoning_effort = if (effort) |value| @tagName(value) else null,
@@ -5205,7 +5158,7 @@ test "mutation JSON preserves Host outcomes for every command" {
 }
 
 test "CLI-6 start_receipt_configuration" {
-    const config = ",\"configuration\":{\"connection\":\"codex\",\"model\":\"gpt-5.5\",\"reasoning_effort\":\"high\",\"workspace\":\"/workspace\",\"tools\":[\"bash\"],\"loaded_tools\":[\"bash\"],\"permission_mode\":\"ask\",\"compaction_trigger\":\"100\"}";
+    const config = ",\"configuration\":{\"connection\":\"codex\",\"model\":\"gpt-5.5\",\"reasoning_effort\":\"high\",\"tools\":[\"shell\"],\"loaded_tools\":[\"shell\"],\"permission_mode\":\"ask\",\"compaction_trigger\":\"100\"}";
     const body = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"message_reply\",\"answer\":{\"status\":\"accepted\",\"replayed\":true,\"session\":\"k7m2qx\",\"admission\":\"7\"" ++ config ++ "},\"input\":{\"type\":\"text\",\"bytes\":\"3\",\"sha256\":\"" ++ @as([64]u8, @splat('0')) ++ "\"},\"queue\":{\"status\":\"queued\",\"admission\":\"7\"},\"execution\":{\"status\":\"queued\"}}";
     const target: protocol_reply.MutationTarget = .{ .message = .{ .bytes = 3, .digest = @splat(0), .creates_session = true } };
     const reply = protocol_reply.decodeMutationReply(.{ .status = 200, .body = body }, "", target);
@@ -5234,8 +5187,13 @@ test "CLI-6 start_receipt_configuration" {
     var attached = input;
     attached.parent = .{ .present = true, .value = "k7m2qx" };
     const child = StartConfiguration.observed(attached, &admitted);
-    try std.testing.expect(child.provider == null);
-    try std.testing.expectEqualStrings("k7m2qx", child.parent.?);
+    writer = .fixed(&bytes);
+    try writeMutationJson(&writer, reply, child);
+    const child_json = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, writer.buffered(), .{});
+    defer child_json.deinit();
+    const child_receipt = child_json.value.object.get("configuration").?.object;
+    try std.testing.expectEqualStrings("codex", child_receipt.get("connection").?.string);
+    try std.testing.expectEqualStrings("k7m2qx", child_receipt.get("parent").?.string);
 
     const Effort = model_capability.ReasoningEffort;
     const Case = struct {
@@ -5396,6 +5354,12 @@ test "unconfirmed guidance names the generated handle or the quoted explicit rec
     explicit = std.Io.Writer.fixed(&buffer);
     try writeUnconfirmed(&explicit, context, replay, error.TruncatedResponse);
     try std.testing.expectEqualStrings(prefix ++ "--store $'/selected-host' --record $'stop.json' --kind session-stop" ++ suffix, explicit.buffered());
+    generated = std.Io.Writer.fixed(&buffer);
+    try writeUnconfirmed(&generated, context, .generated, error.WrongWireVersion);
+    try std.testing.expect(std.mem.indexOf(u8, generated.buffered(), "different Rui version") != null);
+    try std.testing.expect(std.mem.indexOf(u8, generated.buffered(), "Nothing was captured or sent") == null);
+    try std.testing.expect(std.mem.indexOf(u8, generated.buffered(), "admission not confirmed (host_incompatible)") != null);
+    try std.testing.expect(std.mem.endsWith(u8, generated.buffered(), "0f8fad5b-d9cb-469f-a165-70867728950e" ++ suffix));
 }
 
 const SavedRequest = protocol_reply.MutationIdentity;
@@ -5422,8 +5386,8 @@ fn requestIdentity(init: std.process.Init, parsed: *const cli_args.Parsed) !Requ
     return identity;
 }
 
-fn sessionPage(init: std.process.Init, store: []const u8, workspace: ?[]const u8, archive: protocol.SessionArchiveFilter, traversal: *protocol_reply.SessionTraversal, rows: *std.Io.File.Writer) !bool {
-    const page = &try readSessionPage(init, store, workspace, archive, traversal.cursor);
+fn sessionPage(init: std.process.Init, store: []const u8, archive: protocol.SessionArchiveFilter, traversal: *protocol_reply.SessionTraversal, rows: *std.Io.File.Writer) !bool {
+    const page = &try readSessionPage(init, store, archive, traversal.cursor);
     if (traversal.restarts(page)) {
         try rows.seekTo(0);
         try rows.end();
@@ -5434,12 +5398,12 @@ fn sessionPage(init: std.process.Init, store: []const u8, workspace: ?[]const u8
     return traversal.advance(page);
 }
 
-fn readSessionPage(init: std.process.Init, store: []const u8, workspace: ?[]const u8, archive: protocol.SessionArchiveFilter, cursor: protocol_reply.SessionListCursor) !protocol_reply.SessionListPage {
+fn readSessionPage(init: std.process.Init, store: []const u8, archive: protocol.SessionArchiveFilter, cursor: protocol_reply.SessionListCursor) !protocol_reply.SessionListPage {
     const file = try renderScratch(init);
     defer file.close(init.io);
     var buffer: client.ReplyBuffer = .{};
-    const reply = client.listSessionsFiltered(init.io, store, workspace, archive, cursor, file, &buffer) catch |err| return readTransportFailure(init.io, store, err);
-    return switch (try protocol_reply.SessionListReply.decode(init.io, file, workspace, cursor, reply)) {
+    const reply = client.listSessionsFiltered(init.io, store, archive, cursor, file, &buffer) catch |err| return readTransportFailure(init.io, store, err);
+    return switch (try protocol_reply.SessionListReply.decode(init.io, file, cursor, reply)) {
         .page => |page| page,
         .failure => |failure| {
             var bytes: [256]u8 = undefined;
@@ -5571,20 +5535,13 @@ fn sessions(init: std.process.Init, parsed: *const cli_args.Parsed) !void {
     const since = if (parsed.get("since")) |text| try sinceArgument(text) else null;
     var selected_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const store = try selectedStore(init, parsed.get("store"), &selected_buffer);
-    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    const workspace: ?[]const u8 = if (parsed.has("all")) null else blk: {
-        var directory = try std.Io.Dir.cwd().openDir(init.io, ".", .{});
-        defer directory.close(init.io);
-        const length = try directory.realPath(init.io, &workspace_buffer);
-        break :blk workspace_buffer[0..length];
-    };
     var traversal = protocol_reply.SessionTraversal.init(since);
     const scratch = try renderScratch(init);
     defer scratch.close(init.io);
     var rows_buffer: [protocol.content_window_bytes]u8 = undefined;
     var rows = scratch.writer(init.io, &rows_buffer);
     const archive: protocol.SessionArchiveFilter = if (parsed.has("archived")) .archived else if (parsed.has("include-archived")) .all else .active;
-    while (try sessionPage(init, store, workspace, archive, &traversal, &rows)) {}
+    while (try sessionPage(init, store, archive, &traversal, &rows)) {}
     try rows.end();
     var output: JsonOutput = undefined;
     const writer = output.init(init.io, .stdout);
@@ -5641,7 +5598,7 @@ fn recover(init: std.process.Init, parsed: *const cli_args.Parsed) !void {
     const reply = blk: {
         defer captured.close(init.io);
         var step: ?client.Step = null;
-        break :blk try takeReply(&step, (client.Requests{ .io = init.io }).sendCaptured(&captured, .{ .map = init.environ_map }, &buffer), &captured);
+        break :blk try takeReply(&step, (client.Requests{ .io = init.io }).sendCaptured(&captured, &buffer), &captured);
     };
     try writeMutationReply(init.io, reply, .json, replay);
 }
@@ -5883,8 +5840,7 @@ const resource_list = blk: {
 const usage_text =
     \\usage:
     \\  rui [--store PATH] [--connection chatgpt] [--model MODEL]
-    \\    Create a fresh live terminal conversation in the current directory. Bash runs
-    \\    without asking by default. Enter Message text in the terminal editor.
+    \\    Open a terminal conversation. Enter Message text in the terminal editor.
     \\    Open Settings > Keys for the key list.
     \\  rui RESOURCE --help
     \\
@@ -6029,7 +5985,7 @@ const LaunchFixture = struct {
         if (!ready) return if (self.scenario == .competitor_died and self.launches != 0 and self.reads == 1) .owned_unavailable else .unavailable;
         var store = paths.store_identity;
         if (self.store_identity) |value| store.set(value) catch unreachable;
-        return .{ .ready = .{ .store = store, .instance = @splat(1), .active_capacity = 4, .started_at = 1, .custody_occupied = 0, .paused = false, .capabilities = .{ .bash = true, .connections = protocol.connectionsOfRoutes(.{ .codex = self.codex_route, .openai = if (self.openai and (self.launches != 0 or self.scenario == .already_ready)) .key_file else .unserved, .chatgpt = if (self.chatgpt) .chatgpt_plan else .unserved }) } } };
+        return .{ .ready = .{ .store = store, .instance = @splat(1), .active_capacity = 4, .started_at = 1, .custody_occupied = 0, .paused = false, .capabilities = .{ .connections = protocol.connectionsOfRoutes(.{ .codex = self.codex_route, .openai = if (self.openai and (self.launches != 0 or self.scenario == .already_ready)) .key_file else .unserved, .chatgpt = if (self.chatgpt) .chatgpt_plan else .unserved }) } } };
     }
     fn verify(raw: ?*anyopaque, _: std.Io, _: *const platform.Paths, pid: c_int, started: u64, _: []const u8, _: ?i128, _: *protocol_reply.HostInfoFacts) bool {
         return cast(raw).exact_identity and cast(raw).scenario != .competitor and pid == 42 and started == 12;
@@ -6204,7 +6160,7 @@ test "Host launch owner returns one result for terminal and screen across its wh
             switch (surface) {
                 .owner => {
                     var result: HostLaunchResult = .failed(.setup, error.HostLaunchFailed);
-                    launchHost(init, .{ .dir = store, .assignments = &.{"tools.bash.timeoutMs=1000"} }, fixture.ops(), null, &result);
+                    launchHost(init, .{ .dir = store, .assignments = &.{"execution.backgroundAfterMs=1000"} }, fixture.ops(), null, &result);
                     summary = result.summary();
                     if (case.typed) {
                         try std.testing.expectEqual(.store_locked, result.outcome.failed.detail.refusal.code);
@@ -6231,7 +6187,7 @@ test "Host launch owner returns one result for terminal and screen across its wh
                     if (case.scenario == .success) try std.testing.expectEqualStrings(LaunchFixture.note, result.startup());
                 },
                 .screen => summary = startOverviewHostUsing(init, store, fixture.ops()),
-                .terminal, .quiet => if (startHostRequest(init, .{ .dir = store, .assignments = &.{"tools.bash.timeoutMs=1000"} }, surface == .quiet, fixture.ops())) |facts| {
+                .terminal, .quiet => if (startHostRequest(init, .{ .dir = store, .assignments = &.{"execution.backgroundAfterMs=1000"} }, surface == .quiet, fixture.ops())) |facts| {
                     try std.testing.expectEqualStrings(store, facts.store.slice());
                 } else |err| {
                     terminal_error = err;
@@ -6347,7 +6303,7 @@ test "native promotion saved refusals keep their catalog code and refused exit" 
 test "saved CLI rejection goldens preserve JSON and explain permission and missing settings" {
     const cases = [_]struct { code: []const u8, session: []const u8, missing: []const u8 = "null", json_missing: []const u8 = "", line: []const u8 }{
         .{ .code = "unsupported_permission_mode", .session = "k7m2qx", .line = "rui session configure: --permission-mode: Rui has no such permission mode. Accepted: ask, bypass. Next: Use one of the accepted values. This rejection was saved and replays as saved; a resend needs a new key. [unsupported_permission_mode]\n" },
-        .{ .code = "missing_settings", .session = "", .missing = "[\"workspace\",\"connection\"]", .json_missing = ",\"missing\":[\"workspace\",\"connection\"]", .line = "rui session configure: --workspace, --connection: A new Session is missing a Workspace and a connection. Accepted: a model, a Workspace or parent, and a connection when the Host serves several. Next: Supply each missing setting with its option, a preset or a parent. This rejection was saved and replays as saved; a resend needs a new key. [missing_settings]\n" },
+        .{ .code = "missing_settings", .session = "", .missing = "[\"model\",\"connection\"]", .json_missing = ",\"missing\":[\"model\",\"connection\"]", .line = "rui session configure: --model, --connection: A new Session is missing a model and a connection. Accepted: a model and a connection when the Host serves several. Next: Use --model and --connection or a preset for a new Session. This rejection was saved and replays as saved; a resend needs a new key. [missing_settings]\n" },
     };
     for (cases) |case| {
         var wire: [1024]u8 = undefined;
@@ -6434,6 +6390,7 @@ test "CLI boundary classifies local failures with repair lines and exits" {
         .{ .err = error.HostNotServing, .code = .host_not_serving, .exit = 6, .phrase = "No Host serves this Store." },
         .{ .err = error.HostStopping, .code = .host_stopping, .exit = 5, .phrase = "The Host for this Store is shutting down and no longer accepts requests." },
         .{ .err = error.IncompatibleHost, .code = .host_incompatible, .exit = 6, .phrase = "Run rui host restart --all" },
+        .{ .err = error.WrongWireVersion, .code = .host_incompatible, .exit = 6, .phrase = "different Rui version" },
         .{ .err = error.InvalidStorePath, .code = .store_path_malformed, .exit = 2, .phrase = "Supply --store PATH" },
         .{ .err = error.InvalidStore, .code = .store_path_malformed, .exit = 2, .phrase = "canonical form is at most 492 bytes" },
         .{ .err = error.StoreUnavailable, .code = .store_unavailable, .exit = 6, .phrase = "permissions to 0700" },
@@ -6457,7 +6414,6 @@ test "CLI boundary classifies local failures with repair lines and exits" {
         .{ .err = error.InvalidModel, .code = .model_id_malformed, .exit = 2, .phrase = "1-256 printable non-space ASCII bytes" },
         .{ .err = error.InteractiveTerminalRequired, .code = .terminal_required, .exit = 2, .phrase = "terminal input and output with cursor addressing" },
         .{ .err = error.EmptyMessageInput, .code = .message_empty, .exit = 2, .phrase = "Provide nonempty Message text or an image" },
-        .{ .err = error.EnvironmentTooLarge, .code = .environment_too_large, .exit = 2, .phrase = "Unset or shorten the largest variables" },
         .{ .err = error.Unexpected, .code = .internal_unexpected, .exit = 1, .phrase = "report this code with the command" },
         .{ .err = error.CrossStorePeerSend, .code = .internal_unexpected, .exit = 1, .phrase = "internal fault" },
     };
@@ -6788,15 +6744,15 @@ test "chat info edits produce sparse typed Session configuration without slash p
         const permission = try infoConfiguration("/store", "k7m2qx", &.{ .permission = mode }, &tools_buffer);
         try std.testing.expect(permission.permission_mode.present);
         try std.testing.expectEqualStrings(@tagName(mode), permission.permission_mode.value);
-        try std.testing.expect(!permission.model.present and !permission.provider.present and !permission.workspace.present and !permission.label.present and !permission.reasoning_effort.present);
+        try std.testing.expect(!permission.model.present and !permission.provider.present and !permission.label.present and !permission.reasoning_effort.present);
     }
     const none = try infoConfiguration("/store", "k7m2qx", &.{ .tools = .{} }, &tools_buffer);
     try std.testing.expectEqual(@as(usize, 0), none.tools.?.names.len);
     try std.testing.expectEqual(@as(usize, 0), none.loaded_tools.?.names.len);
-    const selected_edit: ChatInfo.Edit = .{ .tools = .{ .allowed = try protocol.ToolsField.of(&.{ "bash", "skill", "web_search" }) } };
+    const selected_edit: ChatInfo.Edit = .{ .tools = .{ .allowed = try protocol.ToolsField.of(&.{ "read_image", "shell", "web_search" }) } };
     const selected = try infoConfiguration("/store", "k7m2qx", &selected_edit, &tools_buffer);
-    try std.testing.expectEqualStrings("bash", selected.tools.?.names[0]);
-    try std.testing.expectEqualStrings("skill", selected.tools.?.names[1]);
+    try std.testing.expectEqualStrings("read_image", selected.tools.?.names[0]);
+    try std.testing.expectEqualStrings("shell", selected.tools.?.names[1]);
     try std.testing.expectEqualStrings("web_search", selected.tools.?.names[2]);
     const mcp_edit: ChatInfo.Edit = .{ .tools = .{ .allowed = try .of(&.{"none"}), .loaded = try .of(&.{"none"}) } };
     const mcp = try infoConfiguration("/store", "k7m2qx", &mcp_edit, &tools_buffer);

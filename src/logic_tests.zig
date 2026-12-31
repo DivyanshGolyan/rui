@@ -145,7 +145,6 @@ const cores = .{
     .{ "background_list.zig", @import("background_list.zig") },
     .{ "bash_action_text.zig", @import("bash_action_text.zig") },
     .{ "bash_display.zig", @import("bash_display.zig") },
-    .{ "bash_paths.zig", @import("bash_paths.zig") },
     .{ "BashLifecycle.zig", @import("BashLifecycle.zig") },
     .{ "bounded.zig", @import("bounded.zig") },
     .{ "built_in_tool.zig", @import("built_in_tool.zig") },
@@ -460,10 +459,7 @@ const cores = .{
     .{ "sign_in_freeze.zig", @import("sign_in_freeze.zig") },
     .{ "sign_in_keys.zig", @import("sign_in_keys.zig") },
     .{ "sign_in_landing.zig", @import("sign_in_landing.zig") },
-    .{ "skill_catalog_head.zig", @import("skill_catalog_head.zig") },
-    .{ "skill_completion.zig", @import("skill_completion.zig") },
     .{ "skill_reference.zig", @import("skill_reference.zig") },
-    .{ "skill_suggestions.zig", @import("skill_suggestions.zig") },
     .{ "slash_commands.zig", @import("slash_commands.zig") },
     .{ "slash_menu.zig", @import("slash_menu.zig") },
     .{ "slash_route.zig", @import("slash_route.zig") },
@@ -766,13 +762,11 @@ test "the overview core reads session list pages as the client decodes them" {
     var page: protocol_reply.SessionListPage = .{ .count = 2, .delta = .changed, .since = .{ .instance = @splat(7), .generation = 42 }, .next = .{ .since = null, .changed = .{ .through = 41, .after_reference = "r4t9vw".* } } };
     page.rows[0] = .{ .read_version = page.since, .work = .{ .state = .{ .approval = .{ .since = 1_792_925_300 } } }, .peers = .{ .from_person_at = 1_792_925_001 } };
     try page.rows[0].reference.set("k7m2qx");
-    try page.rows[0].workspace.set("/home/d/code/rui");
     page.rows[0].label = .{};
     try page.rows[0].label.?.set("Review PR 412");
     page.rows[0].first_message = .{ .position = 1, .admission = 4, .admitted_at = 1_792_925_001, .sender = null, .content = .{ .value = .{ .text = .{ .length = 5, .digest = @splat(0xaa) } } } };
     page.rows[1] = .{ .read_version = page.since, .work = .{ .state = .{ .stopped = .{ .since = 1_792_925_400, .cause = .stop } } } };
     try page.rows[1].reference.set("r4t9vw");
-    try page.rows[1].workspace.set("/srv/work");
     page.rows[1].first_message = .{ .position = 1, .admission = 9, .admitted_at = 1_792_925_002, .sender = .{ .session = .{} }, .content = .unavailable };
     try page.rows[1].first_message.?.sender.?.session.set("k7m2qx");
 
@@ -865,7 +859,7 @@ fn benchmarkRows(rows: []overview_view.Listed, now_s: u64, shift: u64) void {
             .pending => .{ .pending = .{ .since = since } },
             .working => .{ .working = .{ .since = since } },
             .retrying => .{ .retrying = .{ .since = since, .due_at_ms = (now_s + 30) * 1000, .cause = .{}, .attempt = 1 } },
-            .bash => .{ .bash = .{ .since = since, .call = 0, .description = null, .running = 1, .approvals = 0 } },
+            .tool => .{ .tool = .{ .since = since, .call = 0, .description = null, .running = 1, .approvals = 0 } },
             .approval => .{ .approval = .{ .since = since } },
             .stopping => .{ .stopping = .{ .since = since } },
             .finished => .{ .finished = .{ .since = since } },

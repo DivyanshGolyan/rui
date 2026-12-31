@@ -1,5 +1,4 @@
 const std = @import("std");
-const duration_text = @import("duration_text.zig");
 const more_lines = @import("more_lines.zig");
 const Caps = @import("terminal.zig").Caps;
 const tool_fold = @import("tool_fold.zig");
@@ -16,8 +15,6 @@ const Text = @import("TerminalText.zig");
 const row_text = @import("testing/row_text.zig");
 const Renderer = @import("AnswerRenderer.zig");
 pub const Destination = Renderer.Destination;
-const tools = @import("tools.zig");
-const tool_record = @import("tool_record.zig");
 const failure_class = @import("failure_class.zig");
 const marks = @import("marks.zig");
 const tool_presentation = @import("tool_presentation.zig");
@@ -892,28 +889,12 @@ test "hanging indentation survives split windows and trusted styles" {
     }
 }
 
-fn writeTimeLimit(out: anytype, milliseconds: u64) !void {
-    var buffer: [duration_text.max_exact_bytes]u8 = undefined;
-    return out.feed(duration_text.exactMs(&buffer, milliseconds));
-}
-
 pub const content_mark = Text.quoted_leader_on ++ "│" ++ Text.leader_off ++ " ";
-const command_mark = Text.quoted_leader_on ++ "$" ++ Text.leader_off ++ " ";
 
 pub const ActionTool = struct {
     name: protocol.Bounded(protocol.max_tool_name_bytes),
     description: protocol.Bounded(protocol.max_tool_description_bytes),
     server: ?protocol.Bounded(64) = null,
-
-    pub fn runner(self: *const ActionTool) !?tools.Runner {
-        if (!protocol.validToolName(self.name.slice())) return error.InvalidObservation;
-        if (self.server) |server| {
-            if (!protocol.validToolName(server.slice())) return error.InvalidObservation;
-            return .mcp;
-        }
-        if (tool_record.builtIn(self.name.slice()) == null) return null;
-        return tool_record.storedRunner(self.name.slice());
-    }
 };
 
 pub fn actionToolFromCapture(observed: *const protocol_reply.Current, io: std.Io, scratch: std.Io.File, action: u64) !?ActionTool {
@@ -951,17 +932,17 @@ fn actionToolWith(reads: client.SessionReads, action: u64, scratch: std.Io.File)
     return actionToolFromCapture(&observed, reads.io(), scratch, action);
 }
 
-pub fn permission(requests: client.Requests, store: []const u8, session: []const u8, action: u64, scratch: std.Io.File, sink: anytype, colour: bool, unicode_script: bool, workspace: []const u8) !bool {
-    return permissionWith(client.SessionReads.selected(requests, store, session), action, scratch, sink, colour, unicode_script, workspace);
+pub fn permission(requests: client.Requests, store: []const u8, session: []const u8, action: u64, scratch: std.Io.File, sink: anytype, colour: bool, unicode_script: bool) !bool {
+    return permissionWith(client.SessionReads.selected(requests, store, session), action, scratch, sink, colour, unicode_script);
 }
 
-pub fn permissionWith(reads: client.SessionReads, action: u64, scratch: std.Io.File, sink: anytype, colour: bool, unicode_script: bool, workspace: []const u8) !bool {
+pub fn permissionWith(reads: client.SessionReads, action: u64, scratch: std.Io.File, sink: anytype, colour: bool, unicode_script: bool) !bool {
     const tool = try actionToolWith(reads, action, scratch) orelse return false;
-    try permissionForToolWith(reads, action, scratch, sink, colour, unicode_script, &tool, workspace);
+    try permissionForToolWith(reads, action, scratch, sink, colour, unicode_script, &tool);
     return true;
 }
 
-fn permissionForToolWith(reads: client.SessionReads, action: u64, scratch: std.Io.File, sink: anytype, colour: bool, unicode_script: bool, tool: *const ActionTool, workspace: []const u8) !void {
+fn permissionForToolWith(reads: client.SessionReads, action: u64, scratch: std.Io.File, sink: anytype, colour: bool, unicode_script: bool, tool: *const ActionTool) !void {
     const io = reads.io();
     try io.vtable.fileSeekTo(io.userdata, scratch, 0);
     try scratch.setLength(io, 0);
@@ -975,52 +956,7 @@ fn permissionForToolWith(reads: client.SessionReads, action: u64, scratch: std.I
         if (failure.err() == error.CanonicalStoreFailure) return error.CanonicalStoreFailure;
         return error.ActionReadFailed;
     }
-    return renderPermissionArguments(io, scratch, sink, colour, unicode_script, tool, workspace);
-}
-
-const ArgumentSource = struct {
-    reader: *std.Io.Reader,
-    pub fn peek(self: *@This()) !?u8 {
-        return self.reader.peekByte() catch |err| switch (err) {
-            error.EndOfStream => null,
-            else => return err,
-        };
-    }
-    pub fn take(self: *@This()) !u8 {
-        return self.reader.takeByte();
-    }
-};
-
-pub fn renderPermissionArguments(io: std.Io, scratch: std.Io.File, sink: anytype, colour: bool, unicode_script: bool, tool: *const ActionTool, workspace: []const u8) !void {
-    if (try tool.runner()) |runner| switch (runner) {
-        .bash => return request(io, scratch, sink, colour, unicode_script, workspace),
-        .core => if (tool_record.storedAsksFirst(tool.name.slice()) != true) return error.InvalidObservation,
-        .mcp, .read_image, .github_pr_watch, .timer, .app => {},
-        .provider, .imported => return error.InvalidObservation,
-    };
-    return toolRequest(io, scratch, sink, colour, unicode_script, tool);
-}
-
-pub fn bashCommand(io: std.Io, scratch: std.Io.File, tool: *const ActionTool, buffer: []u8) !?[]const u8 {
-    if (try tool.runner() != .bash) return null;
-    var read_buffer: [4096]u8 = undefined;
-    var reader = scratch.reader(io, &read_buffer);
-    var source: ArgumentSource = .{ .reader = &reader.interface };
-    const Leading = struct {
-        bytes: []u8,
-        len: usize = 0,
-        pub fn writeAll(sink: *@This(), bytes: []const u8) !void {
-            const kept = @min(sink.bytes.len - sink.len, bytes.len);
-            @memcpy(sink.bytes[sink.len..][0..kept], bytes[0..kept]);
-            sink.len += kept;
-        }
-    };
-    var leading: Leading = .{ .bytes = buffer };
-    const shown = tools.writeBashCommand(&source, &leading) catch |err| {
-        if (tools.isBashDescriptorError(err)) return null;
-        return err;
-    };
-    return if (shown) buffer[0..leading.len] else null;
+    return renderPermissionArguments(io, scratch, sink, colour, unicode_script, tool);
 }
 
 fn permissionMark(sink: anytype, colour: bool, unicode_script: bool) !void {
@@ -1028,7 +964,9 @@ fn permissionMark(sink: anytype, colour: bool, unicode_script: bool) !void {
     try leader(sink, .needs_you, if (unicode_script) mark.unicode else mark.ascii, colour);
 }
 
-fn toolRequest(io: std.Io, scratch: std.Io.File, sink: anytype, colour: bool, unicode_script: bool, tool: *const ActionTool) !void {
+pub fn renderPermissionArguments(io: std.Io, scratch: std.Io.File, sink: anytype, colour: bool, unicode_script: bool, tool: *const ActionTool) !void {
+    if (!protocol.validToolName(tool.name.slice())) return error.InvalidObservation;
+    if (tool.server) |server| if (!protocol.validToolName(server.slice())) return error.InvalidObservation;
     var buffer: [4096]u8 = undefined;
     var reader = scratch.reader(io, &buffer);
     try sink.feed("\n");
@@ -1063,49 +1001,7 @@ fn toolRequest(io: std.Io, scratch: std.Io.File, sink: anytype, colour: bool, un
     try indented.finish();
 }
 
-fn request(io: std.Io, scratch: std.Io.File, sink: anytype, colour: bool, unicode_script: bool, workspace: []const u8) !void {
-    var buffer: [4096]u8 = undefined;
-    var reader = scratch.reader(io, &buffer);
-    var source: ArgumentSource = .{ .reader = &reader.interface };
-    const arguments = try tools.inspectBashArguments(&source) orelse return error.InvalidBashArguments;
-    try reader.seekTo(0);
-    try sink.feed("\n");
-    try permissionMark(sink, colour, unicode_script);
-    var indented: Indented(@TypeOf(sink)) = .{ .sink = sink };
-    if (arguments.description.len != 0) {
-        try indented.feed(" ");
-        var label: Escaped(@TypeOf(&indented)) = .{ .sink = &indented, .text = .{ .mode = .label } };
-        try label.feed(arguments.description.slice());
-        try label.finish();
-    }
-    try indented.feed("\nin ");
-    var folder: Escaped(@TypeOf(&indented)) = .{ .sink = &indented, .text = .{ .mode = .label } };
-    try folder.feed(workspace);
-    try folder.finish();
-    try indented.feed("\n" ++ command_mark);
-    var command: Indented(*Indented(@TypeOf(sink))) = .{ .sink = &indented, .prefix = content_mark, .marks_empty = true };
-    var escaped: Escaped(@TypeOf(&command)) = .{ .sink = &command, .text = .{ .mode = .multiline } };
-    if (!try tools.writeBashCommand(&source, &escaped)) return error.InvalidBashArguments;
-    try escaped.finish();
-    try command.finish();
-    if (arguments.timeout_ms) |timeout| {
-        try indented.feed("\nTime limit: ");
-        try writeTimeLimit(&indented, timeout);
-    }
-    if (arguments.stdin_present) {
-        try reader.seekTo(0);
-        try indented.feed("\nstdin:\n");
-        var lines: Indented(*Indented(@TypeOf(sink))) = .{ .sink = &indented, .prefix = content_mark, .marks_empty = true, .line_start = true };
-        var input: Escaped(@TypeOf(&lines)) = .{ .sink = &lines, .text = .{ .mode = .multiline } };
-        if (!try tools.writeBashStdin(&source, &input)) return error.InvalidBashArguments;
-        try input.finish();
-        try lines.finish();
-    }
-    try indented.feed("\n");
-    try indented.finish();
-}
-
-test "permission cards reject non-asking built-ins, providers and malformed names before drawing" {
+test "permission cards refuse malformed tool names before drawing" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const scratch = try tmp.dir.createFile(std.testing.io, "arguments", .{ .read = true });
@@ -1116,9 +1012,9 @@ test "permission cards reject non-asking built-ins, providers and malformed name
             return error.UnexpectedCard;
         }
     };
-    for ([_][]const u8{ "list_mcp_servers", "list_models", "web_search", "invalid/name" }) |name| {
+    for ([_][]const u8{ "", "bad name", "\x1b[2J" }) |name| {
         const tool: ActionTool = .{ .name = try .from(name), .description = .{} };
-        try std.testing.expectError(error.InvalidObservation, renderPermissionArguments(std.testing.io, scratch, NoOutput{}, false, true, &tool, "/w"));
+        try std.testing.expectError(error.InvalidObservation, renderPermissionArguments(std.testing.io, scratch, NoOutput{}, false, true, &tool));
     }
 }
 
@@ -1137,7 +1033,8 @@ test "APPROVAL-1 permission headings use the shared glyph and tone in both scrip
     };
     const Case = struct { name: []const u8, server: ?[]const u8 = null, arguments: []const u8 };
     for ([_]Case{
-        .{ .name = "bash", .arguments = "{\"description\":\"Probe\",\"cmd\":\"true\",\"stdin\":null,\"timeout_ms\":null}" },
+        .{ .name = "shell", .arguments = "{\"operation\":\"run\",\"id\":\"00112233445566778899aabbccddeeff\",\"cmd\":\"pwd\"}" },
+        .{ .name = "unknown_tool", .arguments = "{\"text\":\"keep me\"}" },
         .{ .name = "read_image", .arguments = "{\"path\":\"image.png\"}" },
         .{ .name = "configure_mcp_server", .arguments = "{}" },
         .{ .name = "unknown_tool", .arguments = "{}" },
@@ -1152,89 +1049,22 @@ test "APPROVAL-1 permission headings use the shared glyph and tone in both scrip
         if (case.server) |server| {
             tool.server = .{};
             try tool.server.?.set(server);
-            try std.testing.expect(try tool.runner() == .mcp);
         }
         try scratch.setLength(std.testing.io, 0);
         try scratch.writePositionalAll(std.testing.io, case.arguments, 0);
         var sink: Sink = .{};
-        try renderPermissionArguments(std.testing.io, scratch, &sink, colour, unicode_script, &tool, "/w");
+        try renderPermissionArguments(std.testing.io, scratch, &sink, colour, unicode_script, &tool);
         var expected: [64]u8 = undefined;
         const prefix = try std.fmt.bufPrint(&expected, "\n{s}{s}{s} Probe\n", .{
             if (colour) "\x1b[33m" else "",
             if (unicode_script) "●" else "?",
             if (colour) "\x1b[39m" else "",
         });
-        try std.testing.expect(std.mem.startsWith(u8, row_text.visible(sink.bytes[0..sink.len]), prefix));
+        const visible = row_text.visible(sink.bytes[0..sink.len]);
+        try std.testing.expect(std.mem.startsWith(u8, visible, prefix));
+        try std.testing.expect(std.mem.indexOf(u8, visible, case.name) != null);
+        try std.testing.expect(std.mem.indexOf(u8, visible, case.arguments) != null);
     };
-}
-
-test "an Action's command and stdin lines carry the content mark, so neither can pass for a field" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const scratch = try tmp.dir.createFile(std.testing.io, "arguments", .{ .read = true });
-    defer scratch.close(std.testing.io);
-    const Sink = struct {
-        bytes: [512]u8 = undefined,
-        length: usize = 0,
-        pub fn feed(self: *@This(), bytes: []const u8) !void {
-            @memcpy(self.bytes[self.length..][0..bytes.len], bytes);
-            self.length += bytes.len;
-        }
-    };
-    const Case = struct { arguments: []const u8, expected: []const u8 };
-    for ([_]Case{
-        .{
-            .arguments = "{\"description\":\"Probe\",\"cmd\":\"echo a\\nTime limit: 1 min\\n\\nstdin:\",\"stdin\":null,\"timeout_ms\":null}",
-            .expected = "\n● Probe\n  in /w\n  $ echo a\n  │ Time limit: 1 min\n  │\n  │ stdin:\n",
-        },
-        .{
-            .arguments = "{\"description\":\"Probe\",\"cmd\":\"cat\",\"stdin\":\"Time limit: 1 min\\nx\",\"timeout_ms\":5000}",
-            .expected = "\n● Probe\n  in /w\n  $ cat\n  Time limit: 5s\n  stdin:\n  │ Time limit: 1 min\n  │ x\n",
-        },
-        .{
-            .arguments = "{\"description\":\"Probe\",\"cmd\":\"cat\",\"stdin\":\"x\\n\",\"timeout_ms\":null}",
-            .expected = "\n● Probe\n  in /w\n  $ cat\n  stdin:\n  │ x\n  │\n",
-        },
-        .{
-            .arguments = "{\"cmd\":\"true\"}",
-            .expected = "\n●\n  in /w\n  $ true\n",
-        },
-        .{
-            .arguments = "{\"description\":\" \\n \",\"cmd\":\"true\"}",
-            .expected = "\n●\n  in /w\n  $ true\n",
-        },
-    }) |case| {
-        try scratch.setLength(std.testing.io, 0);
-        try scratch.writePositionalAll(std.testing.io, case.arguments, 0);
-        var sink: Sink = .{};
-        _ = try request(std.testing.io, scratch, &sink, false, true, "/w");
-        try std.testing.expectEqualStrings(case.expected, row_text.visible(sink.bytes[0..sink.length]));
-    }
-}
-
-test "an Action's card shows the Session's exact Workspace above the command" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const scratch = try tmp.dir.createFile(std.testing.io, "arguments", .{ .read = true });
-    defer scratch.close(std.testing.io);
-    try scratch.writePositionalAll(std.testing.io, "{\"description\":\"Probe\",\"cmd\":\"zig build\"}", 0);
-    const Sink = struct {
-        bytes: [512]u8 = undefined,
-        length: usize = 0,
-        pub fn feed(self: *@This(), bytes: []const u8) !void {
-            @memcpy(self.bytes[self.length..][0..bytes.len], bytes);
-            self.length += bytes.len;
-        }
-    };
-    const Case = struct { workspace: []const u8, expected: []const u8 };
-    for ([_]Case{
-        .{ .workspace = "/home/d/code/rui", .expected = "\n● Probe\n  in /home/d/code/rui\n  $ zig build\n" },
-        .{ .workspace = "/w \"x\"\x1b[2J", .expected = "\n● Probe\n  in /w \"x\"\\x1b[2J\n  $ zig build\n" },
-    }) |case| {
-        var sink: Sink = .{};
-        try request(std.testing.io, scratch, &sink, false, true, case.workspace);
-        try std.testing.expectEqualStrings(case.expected, row_text.visible(sink.bytes[0..sink.length]));
-    }
 }
 
 pub fn current(requests: client.Requests, store: []const u8, session: []const u8, scratch: std.Io.File) !protocol_reply.Current {
@@ -2552,7 +2382,7 @@ test "read_image and GitHub watch approvals display the exact arguments without 
         var tool: ActionTool = .{ .name = .{}, .description = .{}, .server = null };
         try tool.name.set(case.name);
         try tool.description.set(case.description);
-        try renderPermissionArguments(std.testing.io, scratch, &sink, false, true, &tool, "/w");
+        try renderPermissionArguments(std.testing.io, scratch, &sink, false, true, &tool);
         const rendered = sink.bytes[0..sink.length];
         try std.testing.expect(std.mem.indexOf(u8, rendered, "Tool: ") != null);
         try std.testing.expect(std.mem.indexOf(u8, rendered, case.name) != null);
@@ -2592,7 +2422,7 @@ test "MCP approval uses the saved description and renders exact arguments" {
         try scratch.writePositionalAll(std.testing.io, case.arguments, 0);
         try action.setLength(std.testing.io, 0);
         var sink: Sink = .{ .file = action };
-        try renderPermissionArguments(std.testing.io, scratch, &sink, false, true, &tool, "/w");
+        try renderPermissionArguments(std.testing.io, scratch, &sink, false, true, &tool);
         var rendered: [2048]u8 = undefined;
         const count = try action.readPositionalAll(std.testing.io, &rendered, 0);
         var heading: [256]u8 = undefined;
@@ -2602,31 +2432,6 @@ test "MCP approval uses the saved description and renders exact arguments" {
         try std.testing.expect(std.mem.indexOf(u8, visible, case.arguments) != null);
         try std.testing.expect(std.mem.indexOf(u8, visible, "\n  $ ") == null);
     }
-}
-
-test "only a Bash Action names a command for its row, whatever another tool's arguments look like" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const scratch = try tmp.dir.createFile(std.testing.io, "arguments", .{ .read = true });
-    defer scratch.close(std.testing.io);
-    var bash: ActionTool = .{ .name = .{}, .description = .{} };
-    try bash.name.set("bash");
-    var mcp: ActionTool = .{ .name = .{}, .description = .{}, .server = .{} };
-    try mcp.name.set("run");
-    try mcp.server.?.set("shell");
-    var other: ActionTool = .{ .name = .{}, .description = .{} };
-    try other.name.set("web_search");
-    const arguments = "{\"cmd\":\"rm -rf build\\nzig build\",\"description\":\"Clean and build\"}";
-    try scratch.writePositionalAll(std.testing.io, arguments, 0);
-    var buffer: [8]u8 = undefined;
-    try std.testing.expectEqualStrings("rm -rf b", (try bashCommand(std.testing.io, scratch, &bash, &buffer)).?);
-    var wide: [64]u8 = undefined;
-    try std.testing.expectEqualStrings("rm -rf build\nzig build", (try bashCommand(std.testing.io, scratch, &bash, &wide)).?);
-    try std.testing.expectEqual(null, try bashCommand(std.testing.io, scratch, &mcp, &wide));
-    try std.testing.expectEqual(null, try bashCommand(std.testing.io, scratch, &other, &wide));
-    try scratch.setLength(std.testing.io, 0);
-    try scratch.writePositionalAll(std.testing.io, "{\"description\":\"No command\"}", 0);
-    try std.testing.expectEqual(null, try bashCommand(std.testing.io, scratch, &bash, &wide));
 }
 
 test "MCP approval marks argument lines and escapes controls beyond a viewport" {
@@ -2657,7 +2462,7 @@ test "MCP approval marks argument lines and escapes controls beyond a viewport" 
     while (at < Viewport.capacity + 4096) : (at += fill.len) try scratch.writePositionalAll(std.testing.io, &fill, at);
     try scratch.writePositionalAll(std.testing.io, "\"\n}", at);
     var sink: Sink = .{ .file = action };
-    try renderPermissionArguments(std.testing.io, scratch, &sink, false, true, &tool, "/w");
+    try renderPermissionArguments(std.testing.io, scratch, &sink, false, true, &tool);
     var beginning: [512]u8 = undefined;
     const count = try action.readPositionalAll(std.testing.io, &beginning, 0);
     const shown = row_text.visible(beginning[0..count]);
@@ -2731,10 +2536,10 @@ test "SUI-176 every row that starts with a glyph tags it, and only a row that as
         try std.testing.expect(std.mem.startsWith(u8, raw.written(), Text.leader_on ++ "◌" ++ Text.leader_off));
         try std.testing.expectEqualStrings("◌ not sent\n", row_text.visible(raw.written()));
     }
-    inline for (.{ content_mark, command_mark }) |mark| {
+    {
         var document: Document = .{ .quotes = true };
         var sink: Sink = .{ .document = &document };
-        try sink.feed(mark ++ words);
+        try sink.feed(content_mark ++ words);
         try Check.wraps(&document, true, "command text");
     }
 }

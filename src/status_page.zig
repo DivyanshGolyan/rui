@@ -12,7 +12,6 @@ const indent = "   ";
 
 pub const max_session_bytes = 128;
 pub const max_label_bytes = 100;
-pub const max_path_bytes = 4096;
 pub const max_model_bytes = model_capability.max_model_bytes;
 pub const max_key_bytes = 128;
 pub const max_outcome_bytes = 96;
@@ -31,7 +30,6 @@ pub const Session = struct {
     revision: u64 = 0,
     session: Bounded(max_session_bytes),
     label: Bounded(max_label_bytes),
-    workspace: Bounded(max_path_bytes),
     provider: Provider,
     model: Bounded(max_model_bytes),
     effort: ?ReasoningEffort,
@@ -101,13 +99,12 @@ pub fn sample(session: *Session) void {
     session.* = .{
         .session = .{ .len = 0 },
         .label = .{ .len = 0 },
-        .workspace = .{ .len = 0 },
         .provider = @import("connection.zig").Name.parse("codex").?,
         .model = .{ .len = 0 },
         .effort = .high,
         .effort_override = false,
         .permission = .bypass,
-        .tools = @import("command_input.zig").ToolsField.of(&.{ "bash", "web_search" }) catch unreachable,
+        .tools = @import("command_input.zig").ToolsField.of(&.{ "shell", "web_search" }) catch unreachable,
         .instructions = true,
         .compaction_trigger = 245_000,
         .compaction_override = false,
@@ -118,7 +115,6 @@ pub fn sample(session: *Session) void {
     };
     session.session.set("k7m2qx") catch unreachable;
     session.label.set("fix-safari-export") catch unreachable;
-    session.workspace.set("/home/d/code/rui") catch unreachable;
     session.model.set(product_defaults.recommended_model) catch unreachable;
 }
 
@@ -156,6 +152,6 @@ test "status compares tool intent without unused capacity and detects loaded-onl
     @memset(first.loaded_tools.names.bytes[first.loaded_tools.names.len..], 'c');
     @memset(second.loaded_tools.names.bytes[second.loaded_tools.names.len..], 'd');
     try std.testing.expect(first.eql(&second));
-    try second.loaded_tools.append("bash");
+    try second.loaded_tools.append("shell");
     try std.testing.expect(!first.eql(&second));
 }

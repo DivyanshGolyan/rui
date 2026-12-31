@@ -38,11 +38,9 @@ pub const Presentation = struct {
     details_available: bool = false,
     in_flight: bool = false,
     decision_pending: bool = false,
-    repair: bool = false,
 };
 
 const rejection_suffix = " · " ++ keyWords(.discard);
-pub const too_large: Say = .attention("Environment too large; nothing sent · " ++ keyWords(.status));
 
 pub const Rejection = union(enum) {
     unserved: ?@import("connection.zig").Name,
@@ -82,7 +80,6 @@ pub const unserved_capacity = blk: {
 pub const max_line_bytes = @max(
     "Decision rejected: ".len + 4 * protocol.max_code_bytes + rejection_suffix.len,
     unserved_capacity + rejection_suffix.len,
-    too_large.words.len,
 );
 
 pub const Approval = union(enum) {
@@ -123,7 +120,6 @@ pub fn presentation(opening: bool, approval: Approval, held: ?Held) Presentation
         result.action = shown.action;
         if (original.failure) |failure| {
             std.debug.assert(std.mem.endsWith(u8, failure.say.words, keyWords(failure.key)));
-            result.repair = failure.key == .status;
         }
         result.details = original.state != .submitting;
         result.details_available = true;
@@ -240,17 +236,18 @@ test "SUI-14 a held original fixes its slot, action, details and in-flight over 
             try std.testing.expectEqual(action, shown.action);
             try std.testing.expectEqual(kind == .decision and (state == .submitting or state == .unconfirmed), shown.decision_pending);
         }
-        const refused: Held = .{ .kind = kind, .state = .not_started, .failure = .{ .say = too_large, .key = .status } };
+        const rejection = Say.attention("Input rejected · /discard");
+        const refused: Held = .{ .kind = kind, .state = .rejected, .failure = .{ .say = rejection, .key = .discard } };
         const shown = presentation(false, .none, refused);
-        try say_text.expect(too_large, (if (kind == .message) shown.note else shown.status).?);
+        try say_text.expect(rejection, (if (kind == .message) shown.note else shown.status).?);
         try std.testing.expect(shown.details and shown.details_available);
-        try std.testing.expectEqualStrings("details", shown.action.?.words(.compact));
-        try std.testing.expectEqual(@as(?Key, .status), shown.action);
+        try std.testing.expectEqualStrings("/discard", shown.action.?.words(.compact));
+        try std.testing.expectEqual(@as(?Key, .discard), shown.action);
         try std.testing.expect(!shown.decision_pending);
         const opening = presentation(true, .{ .here = .{ .visible = true } }, refused);
         try say_text.expect("Opening…", opening.status.?);
         try std.testing.expect(opening.in_flight);
-        if (kind == .message) try say_text.expect(too_large, opening.note.?);
+        if (kind == .message) try say_text.expect(rejection, opening.note.?);
         const waiting = presentation(false, .{ .here = .{ .visible = true } }, refused);
         try say_text.expect("", waiting.status.?);
         try std.testing.expect(!waiting.in_flight);
@@ -371,7 +368,7 @@ test "SUI-172 a held original's line draws the sign from its tone: a failure or 
             try std.testing.expect(!std.mem.startsWith(u8, line.words, "!"));
             try std.testing.expectEqualStrings(if (kind != .message and state == .unconfirmed) "! " else "", line.sign());
         }
-        const refused = presentation(false, .none, .{ .kind = kind, .state = .rejected, .failure = .{ .say = too_large, .key = .status } });
+        const refused = presentation(false, .none, .{ .kind = kind, .state = .rejected, .failure = .{ .say = .attention("Input rejected · /discard"), .key = .discard } });
         const line = (if (kind == .message) refused.note else refused.status).?;
         try std.testing.expect(!std.mem.startsWith(u8, line.words, "!"));
         try std.testing.expectEqualStrings("! ", line.sign());

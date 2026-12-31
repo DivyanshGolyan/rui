@@ -134,9 +134,9 @@ test "MCP server actions list without approval, require ask for changes and reco
         var storage: store.Store = undefined;
         try testing.testingSqliteStore(&storage, &tmp, io);
         defer storage.close() catch unreachable;
-        var root_buffer: [protocol.max_workspace_bytes]u8 = undefined;
+        var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
         const root = root_buffer[0..try tmp.dir.realPath(io, &root_buffer)];
-        var config = try testing.completeConfiguration("mcp-config", "", root, "model-a");
+        var config = try testing.completeConfiguration("mcp-config", "", "model-a");
         config.configuration.tools = try .of(&.{ "configure_mcp_server", "list_mcp_servers" });
         config.configuration.permission_mode.state = .value;
         try config.configuration.permission_mode.value.set(mode);
@@ -268,10 +268,8 @@ fn pendingManagement(ending: enum { shutdown, cancel }) !void {
     var storage: store.Store = undefined;
     try testing.testingSqliteStore(&storage, &tmp, io);
     defer storage.close() catch unreachable;
-    var root_buffer: [@import("protocol.zig").max_workspace_bytes]u8 = undefined;
-    const root = root_buffer[0..try tmp.dir.realPath(io, &root_buffer)];
     inline for (.{ "first", "second" }) |key| {
-        var config = try testing.completeConfiguration(key, "", root, "model-a");
+        var config = try testing.completeConfiguration(key, "", "model-a");
         config.configuration.tools = try .of(&.{"list_mcp_servers"});
         const session = (try storage.configure(&config, .{})).accepted.session;
         try testing.submitTestMessage(&storage, &tmp, key ++ "-input", key ++ "-message", session.slice(), "List servers.");

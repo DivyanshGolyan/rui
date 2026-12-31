@@ -21,7 +21,6 @@ pub const Saved = struct {
     connection: []const u8,
     model: []const u8,
     effort: ?session_line.ReasoningEffort,
-    workspace: []const u8,
     preferred_effort: ?session_line.ReasoningEffort,
     permission: @FieldType(ConfigureInput.Preferences, "permission_mode"),
 
@@ -30,7 +29,6 @@ pub const Saved = struct {
             .connection = draft.route.connection.slice(),
             .model = draft.route.model.slice(),
             .effort = draft.route.effort,
-            .workspace = draft.workspacePath(),
             .preferred_effort = draft.preferences.reasoning_effort,
             .permission = draft.preferences.permission_mode,
         };
@@ -43,7 +41,6 @@ pub const Saved = struct {
                 .model = try .from(self.model),
                 .effort = self.effort,
             },
-            .workspace = try .from(self.workspace),
             .preferences = .{ .reasoning_effort = self.preferred_effort, .permission_mode = self.permission },
         };
     }
@@ -51,16 +48,14 @@ pub const Saved = struct {
 
 pub const FirstCreation = struct {
     route: Choice,
-    workspace: protocol.Bounded(protocol.max_workspace_bytes),
     preferences: ConfigureInput.Preferences,
     defaults_revision: ?u64 = null,
 
-    pub fn first(connection: Connection, model: @FieldType(Choice, "model"), saved: *const @import("preference_document.zig").Values, store: ?[]const u8, workspace: []const u8) error{ ValueTooLong, InvalidUtf8 }!FirstCreation {
+    pub fn first(connection: Connection, model: @FieldType(Choice, "model"), saved: *const @import("preference_document.zig").Values, store: ?[]const u8) FirstCreation {
         const last = if (store) |identity| saved.lastChat(identity) else null;
         const remembered = if (last) |chat| (if (chat.connection.eql(connection) and chat.model.eql(model.slice())) chat else null) else null;
         return .{
             .route = .{ .connection = connection, .model = model, .effort = if (remembered) |chat| chat.effort else null },
-            .workspace = try .from(workspace),
             .preferences = .{ .reasoning_effort = if (remembered == null) saved.reasoning_effort else null, .permission_mode = saved.permission_mode },
         };
     }
@@ -73,10 +68,6 @@ pub const FirstCreation = struct {
 
     pub fn target(self: *const FirstCreation) ?@import("model_picker.zig").Target {
         return .init(self.route.connection, self.route.model.slice());
-    }
-
-    pub fn workspacePath(self: *const FirstCreation) []const u8 {
-        return self.workspace.slice();
     }
 
     pub fn ready(self: *const FirstCreation, served: ?*const NameSet) bool {
@@ -110,7 +101,6 @@ pub const FirstCreation = struct {
             .model = self.route.model.slice(),
             .effort = self.shownEffort(served, pending, efforts),
             .show_default_effort = read == .failed or efforts.count() != 0,
-            .folder = self.workspacePath(),
             .pending = pending,
             .ready = self.ready(served),
         };
@@ -150,7 +140,6 @@ pub const FirstCreation = struct {
         return .{
             .store = store,
             .session = .create,
-            .workspace = .{ .present = true, .value = self.workspacePath() },
             .provider = .{ .present = true, .value = self.route.connection.slice() },
             .model = .{ .present = true, .value = self.route.model.slice() },
             .reasoning_effort = if (self.route.effort) |effort| .{ .present = true, .value = @tagName(effort) } else .{},
@@ -173,7 +162,7 @@ test "a draft is ready once a model is chosen and its connection is served, and 
     };
     for (cases, 0..) |case, row| {
         errdefer std.debug.print("row {d}\n", .{row});
-        var draft: FirstCreation = .{ .route = .{ .connection = codex, .model = .{} }, .workspace = .{}, .preferences = .{ .reasoning_effort = .low } };
+        var draft: FirstCreation = .{ .route = .{ .connection = codex, .model = .{} }, .preferences = .{ .reasoning_effort = .low } };
         try draft.route.model.set(case.model);
         const names: ?NameSet = if (case.served) |served| .of(served) else null;
         const served: ?*const NameSet = if (names) |*set| set else null;
@@ -204,7 +193,7 @@ test "a draft's settings and footer show one effort once creation can go ahead" 
     };
     for (cases, 0..) |case, row| {
         errdefer std.debug.print("row {d}\n", .{row});
-        var draft: FirstCreation = .{ .route = .{ .connection = codex, .model = .{}, .effort = case.effort }, .workspace = .{}, .preferences = .{ .reasoning_effort = case.saved } };
+        var draft: FirstCreation = .{ .route = .{ .connection = codex, .model = .{}, .effort = case.effort }, .preferences = .{ .reasoning_effort = case.saved } };
         try draft.route.model.set(case.model);
         const served: NameSet = .of(&.{case.served});
         const settings = draft.settings(&served, served, case.pending, .{});
@@ -223,7 +212,7 @@ test "a draft shows the saved effort only on the connection which offers it" {
         .{ .provider = work, .efforts = .init(.{ .low = true }) },
         .{ .provider = home },
     } }} } };
-    var draft: FirstCreation = .{ .route = .{ .connection = work, .model = try .from("shared") }, .workspace = .{}, .preferences = .{ .reasoning_effort = .low } };
+    var draft: FirstCreation = .{ .route = .{ .connection = work, .model = try .from("shared") }, .preferences = .{ .reasoning_effort = .low } };
     for ([_]Connection{ work, home }) |name| {
         _ = try draft.chooseConnection(name, &served);
         try draft.chooseModel("shared", &served);
@@ -243,7 +232,7 @@ test "a draft previews a saved effort only if the selected offer permits it outs
     try menu.sources.set(name, .live);
     var current: picker.Selection = .{};
     const snapshot: Models = .{ .menu = &menu, .selected = &current };
-    var draft: FirstCreation = .{ .route = .{ .connection = name, .model = .{} }, .workspace = .{}, .preferences = .{ .reasoning_effort = .low } };
+    var draft: FirstCreation = .{ .route = .{ .connection = name, .model = .{} }, .preferences = .{ .reasoning_effort = .low } };
     for ([_][]const u8{ "gpt-4.1", "unlisted-custom" }, [_]bool{ false, true }) |id, supported| {
         try draft.chooseModel(id, &served);
         const first = current.request(snapshot, draft.target()).?;
@@ -267,7 +256,7 @@ test "a draft's choices refuse an unserved connection, clear what a new pick out
     const codex = Connection.parse("codex").?;
     const claude = Connection.parse("claude").?;
     const only_codex: NameSet = .of(&.{codex});
-    var draft: FirstCreation = .{ .route = .{ .connection = codex, .model = .{} }, .workspace = .{}, .preferences = .{ .reasoning_effort = .low } };
+    var draft: FirstCreation = .{ .route = .{ .connection = codex, .model = .{} }, .preferences = .{ .reasoning_effort = .low } };
 
     try std.testing.expectError(error.ModelRequired, draft.chooseEffort(.high, &only_codex));
     try std.testing.expectError(error.ConnectionUnavailable, draft.chooseConnection(claude, &only_codex));
@@ -307,25 +296,22 @@ test "a new chat takes the effort last used on its own route in its Store, else 
     }) |case| {
         var model: @FieldType(Choice, "model") = .{};
         try model.set(case.model);
-        const creation = try FirstCreation.first(case.connection, model, case.saved, case.store, "/work");
+        const creation = FirstCreation.first(case.connection, model, case.saved, case.store);
         try std.testing.expectEqual(case.effort, creation.route.effort);
         try std.testing.expectEqual(case.preferred, creation.preferences.reasoning_effort);
         try std.testing.expectEqual(case.saved.permission_mode, creation.preferences.permission_mode);
-        try std.testing.expectEqualStrings("/work", creation.workspace.slice());
     }
 }
 
-test "a saved draft restores the same route, folder and preferences, and refuses a malformed connection name" {
+test "a saved draft restores the same route and preferences, and refuses a malformed connection name" {
     var draft: FirstCreation = .{
         .route = .{ .connection = Connection.parse("claude").?, .model = try .from("opus"), .effort = .high },
-        .workspace = try .from("/work"),
         .preferences = .{ .reasoning_effort = .low, .permission_mode = .bypass },
     };
     const back = try Saved.of(&draft).restore();
     try std.testing.expect(back.route.connection.eql(draft.route.connection));
     try std.testing.expectEqualStrings("opus", back.route.model.slice());
     try std.testing.expectEqual(draft.route.effort, back.route.effort);
-    try std.testing.expectEqualStrings("/work", back.workspace.slice());
     try std.testing.expectEqual(draft.preferences, back.preferences);
     draft.route.effort = null;
     var invalid: Saved = .of(&draft);

@@ -7,7 +7,6 @@ const HostLaunch = @import("host_facts.zig").Launch;
 const Self = @This();
 
 store: []const u8,
-workspace: []const u8,
 home: []const u8,
 directory: []const u8,
 default: ?view.Default = null,
@@ -45,7 +44,6 @@ test "launch intent maps the command line to one launch choice" {
     for ([_]bool{ false, true }) |open| for ([_]bool{ false, true }) |restore| for (selector_cases) |case| {
         const options: Self = .{
             .store = "/store",
-            .workspace = "/work",
             .home = "/home",
             .directory = "/requests",
             .selectors = .{ .provider = case.provider, .model = case.model },

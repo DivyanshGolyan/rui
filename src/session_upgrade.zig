@@ -60,14 +60,13 @@ pub const Busy = struct {
     inspecting: bool = false,
     reading: bool = false,
     sending: bool = false,
-    loading_skills: bool = false,
 
     pub fn admits(self: Busy) bool {
         return !self.queued and !self.inspecting;
     }
 
     pub fn atRest(self: Busy) bool {
-        return !self.reading and !self.sending and !self.loading_skills;
+        return !self.reading and !self.sending;
     }
 };
 
@@ -251,16 +250,15 @@ test "after an update an addressed chat reads itself once, settling a finished r
 }
 
 test "an Upgrade starts only with no typed work, and waits for every worker to be joined" {
-    for (0..32) |bits| {
+    for (0..16) |bits| {
         const busy: Busy = .{
             .queued = bits & 1 != 0,
             .inspecting = bits & 2 != 0,
             .reading = bits & 4 != 0,
             .sending = bits & 8 != 0,
-            .loading_skills = bits & 16 != 0,
         };
         errdefer std.debug.print("busy={any}\n", .{busy});
         try std.testing.expectEqual(bits & 3 == 0, busy.admits());
-        try std.testing.expectEqual(bits & 28 == 0, busy.atRest());
+        try std.testing.expectEqual(bits & 12 == 0, busy.atRest());
     }
 }

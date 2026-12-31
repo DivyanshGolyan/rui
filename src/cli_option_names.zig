@@ -55,7 +55,6 @@ pub const names = [_][]const u8{
     "connection",
     "reasoning-effort",
     "record",
-    "reload-skills",
     "session",
     "settings",
     @import("host_settings_handoff.zig").input_option,
@@ -96,7 +95,6 @@ pub const names = [_][]const u8{
     "timeout-seconds",
     "tools",
     "turn",
-    "workspace",
 } ++ if (@import("build_options").test_pauses) [_][]const u8{ "test-pause-fd", "test-github-api-origin" } else [_][]const u8{};
 
 pub fn contains(name: []const u8) bool {

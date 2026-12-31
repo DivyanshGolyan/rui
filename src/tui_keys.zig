@@ -340,6 +340,7 @@ test "every keys reference row names its input including non-table input" {
             if (std.mem.eql(u8, expected.key, row.key)) break at;
         } else return error.MissingReferenceRow;
         try std.testing.expectEqual(expected.input, keymap.list[index].keys[0]);
+        if (expected.input == .slash) try std.testing.expectEqualStrings("commands", keymap.list[index].meaning);
         const duplicate = keymap.list ++ .{keymap.list[index]};
         try std.testing.expectEqual(@as(?ListError, .duplicate_key), referenceError(&duplicate, .{bindable}));
     }

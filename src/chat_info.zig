@@ -1,7 +1,6 @@
 const connection_display = @import("connection_display.zig");
 const std = @import("std");
 const glyphs = @import("widgets/glyphs.zig");
-const text_cut = @import("text_cut.zig");
 const Caps = @import("terminal.zig").Caps;
 const card_box = @import("card_box.zig");
 const connection_names = @import("connection_names.zig");
@@ -24,7 +23,6 @@ const keypress = @import("keypress.zig");
 const Editor = @import("DraftEditor.zig");
 const panel_editor = @import("panel_editor.zig");
 const TerminalText = @import("TerminalText.zig");
-const shortPath = @import("home_path.zig").shortPath;
 const view = @import("overview_view.zig");
 const widget_style = @import("widget_style.zig");
 const Self = @This();
@@ -97,7 +95,6 @@ pub const Row = enum {
 rows: info_rows.State = .{},
 props: Props = .{},
 backend: Backend,
-home: []const u8 = "",
 read: ChatRead = .{},
 panel: Panel = .{ .props = .{ .title = "Chat", .action_gap = 1, .bottom_gap = true, .top_rule = false } },
 fields: [rename_row]Panel.Field = undefined,
@@ -261,7 +258,6 @@ fn bind(self: *Self) void {
         .{ .label = "Effort", .value = if (draft == null and !self.read.ready) "unavailable" else setting_words.effort(self.shownEffort()), .tail = info_rows.tail(self.rows, 0) },
         .{ .label = "Permissions", .value = if (!self.read.ready) "unavailable" else setting_words.permission(self.read.session.permission), .tail = info_rows.tail(self.rows, 1) },
         .{ .label = "Allowed tools", .value = "", .tail = info_rows.tail(self.rows, 2) },
-        .{ .label = "Folder", .value = if (self.read.ready) self.read.session.workspace.slice() else "unavailable", .selectable = false },
         .{ .label = "Model", .value = if (draft) |choice| choice.model else if (self.read.ready) self.read.session.model.slice() else "unavailable", .tail = info_rows.tail(self.rows, model_row) },
         .{ .label = "Connection", .value = if (self.props.draft) |*choice| connection_display.title(&choice.connection) else "", .tail = info_rows.tail(self.rows, account_row), .visible = draft != null },
         .{ .label = "Context", .value = "", .selectable = false, .visible = self.read.ready and self.contextReading() != null },
@@ -592,13 +588,6 @@ fn drawBodyMode(self: *Self, ctx: vxfw.DrawContext, show_title: bool) std.mem.Al
     };
 }
 
-fn folderValue(self: *const Self, ctx: vxfw.DrawContext, room: u16) ![]const u8 {
-    const path = shortPath(self.home, self.read.session.workspace.slice());
-    const shortened = try std.fmt.allocPrint(ctx.arena, "{s}{s}", .{ path.prefix, path.rest });
-    const text = try Panel.displayText(ctx.arena, try safe(ctx.arena, shortened), self.panel.props.unicode);
-    return text_cut.fitPath(text, room, .of(self.panel.props.unicode), ctx.widthMethod()).text(ctx.arena);
-}
-
 fn drawBodyContents(self: *Self, ctx: vxfw.DrawContext, show_title: bool) !vxfw.Surface {
     self.retireFrame();
     self.bind();
@@ -634,7 +623,6 @@ fn drawBodyContents(self: *Self, ctx: vxfw.DrawContext, show_title: bool) !vxfw.
     const tool_room = Panel.valueWidth(size.width) -| @as(u16, @intCast(@min(ctx.stringWidth(tail), std.math.maxInt(u16))));
     self.fields[2].value = (try view.fitted(ctx.arena, self.props.caps, self.fields[2].value, tool_room, .head)).bytes;
     if (self.read.ready) {
-        self.fields[3].value = try self.folderValue(ctx, Panel.valueWidth(size.width));
         self.fields[model_row].value = try safe(ctx.arena, self.read.session.model.slice());
         if (self.contextReading()) |reading| {
             var context: std.Io.Writer.Allocating = .init(ctx.arena);
@@ -735,7 +723,7 @@ const Fixture = struct {
         status.sample(&self.session);
         self.session.label.set("Fix retry deadline") catch unreachable;
         self.session.effort_override = true;
-        self.session.tools = @import("command_input.zig").ToolsField.of(&.{ "bash", "skill", "web_search" }) catch unreachable;
+        self.session.tools = @import("command_input.zig").ToolsField.of(&.{ "shell", "web_search" }) catch unreachable;
         self.session.model.set("gpt-6.1-sol") catch unreachable;
         self.session.compaction_trigger = 244_800;
         self.session.context_estimate = 18;
@@ -838,7 +826,6 @@ test "Chat info draws standalone ground and facts at 99 and 46 columns" {
     var fixture: Fixture = .{};
     fixture.init();
     var page = fixture.page();
-    page.home = "/home/d";
     page.refresh();
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
@@ -847,8 +834,8 @@ test "Chat info draws standalone ground and facts at 99 and 46 columns" {
         try std.testing.expect(std.mem.indexOf(u8, text, " Fix retry deadline\n") != null);
         try std.testing.expect(std.mem.indexOf(u8, text, "   Effort          high\n") != null);
         try std.testing.expect(std.mem.indexOf(u8, text, "   Permissions     run without asking\n") != null);
-        try std.testing.expect(std.mem.indexOf(u8, text, "   Allowed tools   bash, skill, web search\n") != null);
-        try std.testing.expect(std.mem.indexOf(u8, text, "   Folder          ~/code/rui\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, text, "   Allowed tools   shell, web search\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, text, "Folder") == null);
         try std.testing.expect(std.mem.indexOf(u8, text, "   Context         18 of 244,800\n") != null);
         try std.testing.expect(std.mem.indexOf(u8, text, "   Rename     Archive     Copy last answer\n") != null);
         try std.testing.expect(std.mem.indexOf(u8, text, "Fix retry deadline") != null);
@@ -858,7 +845,7 @@ test "Chat info draws standalone ground and facts at 99 and 46 columns" {
         const panel = drawn.children[0].surface;
         try std.testing.expect(panel.readCell(1, 0).style.bold);
         try std.testing.expectEqual(page.panel.style().selection.bg, panel.readCell(0, 1).style.bg);
-        try std.testing.expectEqual(page.panel.style().ground.bg, panel.readCell(0, 9).style.bg);
+        try std.testing.expectEqual(page.panel.style().ground.bg, panel.readCell(0, panel.size.height - 1).style.bg);
     }
     for (0..10) |width| for (0..8) |height| {
         _ = try page.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = @intCast(width), .height = @intCast(height) }, .cell_size = .{} });
@@ -896,7 +883,7 @@ test "Chat info effort permissions and tools choices pick and cancel typed edits
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
-    for ([_]usize{ 0, 1, 2, 4 }) |row| {
+    for ([_]usize{ 0, 1, 2, model_row }) |row| {
         page.panel.cursor.selected = row;
         try press(&page, &ctx, vaxis.Key.enter);
         try std.testing.expect(page.hasChoice());
@@ -935,16 +922,17 @@ test "Chat info effort permissions and tools choices pick and cancel typed edits
     var offers_web_search = false;
     for (page.panel.cursor.choice.?.list.labels) |label| offers_web_search = offers_web_search or std.mem.indexOf(u8, label, "web search") != null;
     try std.testing.expect(offers_web_search);
+    try moveToTool(&page, &ctx, .shell);
     try press(&page, &ctx, ' ');
-    try std.testing.expect(!page.editing.chosen().?.contains(.bash));
-    try std.testing.expect(page.read.session.tools.contains("bash"));
+    try std.testing.expect(!page.editing.chosen().?.contains(.shell));
+    try std.testing.expect(page.read.session.tools.contains("shell"));
     try press(&page, &ctx, vaxis.Key.escape);
-    try std.testing.expect(page.read.session.tools.contains("bash"));
+    try std.testing.expect(page.read.session.tools.contains("shell"));
     try press(&page, &ctx, vaxis.Key.enter);
+    try moveToTool(&page, &ctx, .shell);
     try press(&page, &ctx, ' ');
     try press(&page, &ctx, vaxis.Key.enter);
-    try std.testing.expect(!fixture.edit.?.tools.allowed.contains("bash"));
-    try std.testing.expect(fixture.edit.?.tools.allowed.contains("skill"));
+    try std.testing.expect(!fixture.edit.?.tools.allowed.contains("shell"));
     try std.testing.expect(fixture.edit.?.tools.allowed.contains("web_search"));
 }
 
@@ -969,7 +957,7 @@ fn expectMarkOnly(surface: vxfw.Surface, row: u16, current: bool) !void {
 test "Chat info Allowed tools marks checked tools in the column Effort uses and a pick moves only its row" {
     var fixture: Fixture = .{};
     fixture.init();
-    fixture.session.tools = try .of(&.{ "bash", "skill", "web_search" });
+    fixture.session.tools = try .of(&.{ "shell", "web_search" });
     fixture.session.effort_override = false;
     var page = fixture.page();
     page.refresh();
@@ -989,7 +977,7 @@ test "Chat info Allowed tools marks checked tools in the column Effort uses and 
     for (std.enums.values(tools.BuiltInTool)) |tool| {
         const row = labelRow(drawn.children[0].surface, tools.shown(tool)) orelse return error.TestUnexpectedResult;
         const on = switch (tool) {
-            .bash, .skill, .web_search => true,
+            .shell, .web_search => true,
             else => false,
         };
         try expectMarkOnly(drawn.children[0].surface, row, on);
@@ -1003,7 +991,7 @@ test "Chat info Allowed tools marks checked tools in the column Effort uses and 
     for (std.enums.values(tools.BuiltInTool)) |tool| {
         const row = labelRow(picked.children[0].surface, tools.shown(tool)) orelse return error.TestUnexpectedResult;
         const on = switch (tool) {
-            .bash, .skill, .web_search, .find_tools => true,
+            .shell, .web_search, .find_tools => true,
             else => false,
         };
         try expectMarkOnly(picked.children[0].surface, row, on);
@@ -1018,17 +1006,17 @@ test "Chat info read-only rows are skipped by arrows and never activated" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
-    const forward = [_]usize{ 1, 2, 4, 7, 7 };
+    const forward = [_]usize{ 1, 2, model_row, rename_row, rename_row };
     for (forward) |wanted| {
         try press(&page, &ctx, vaxis.Key.down);
         try std.testing.expectEqual(wanted, page.panel.cursor.selected);
     }
-    const backward = [_]usize{ 4, 2, 1, 0, 0 };
+    const backward = [_]usize{ model_row, 2, 1, 0, 0 };
     for (backward) |wanted| {
         try press(&page, &ctx, vaxis.Key.up);
         try std.testing.expectEqual(wanted, page.panel.cursor.selected);
     }
-    for ([_]usize{ 3, 5 }) |row| {
+    for ([_]usize{ context_row, account_row }) |row| {
         page.panel.cursor.selected = row;
         try press(&page, &ctx, vaxis.Key.enter);
         try std.testing.expect(!page.hasChoice());
@@ -1088,7 +1076,7 @@ test "Chat info rename edits title saves label and Escape cancels only edit" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
-    page.panel.cursor.selected = 7;
+    page.panel.cursor.selected = rename_row;
     try press(&page, &ctx, vaxis.Key.enter);
     try std.testing.expect(page.editing.isRenaming());
     try typeText(&page, &ctx, " revised");
@@ -1118,7 +1106,7 @@ test "Chat info failures remain on their row and recover from backend answers" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
-    for ([_]usize{ 0, 1, 2, 7, 8, 9 }) |row| {
+    for ([_]usize{ 0, 1, 2, rename_row, archive_row, copy_row }) |row| {
         page.panel.cursor.selected = row;
         fixture.fail_submit = true;
         try press(&page, &ctx, vaxis.Key.enter);
@@ -1145,18 +1133,18 @@ test "Chat info failures remain on their row and recover from backend answers" {
     fixture.state_value = .saved;
     try tick(&page, &fixture, &ctx);
     try std.testing.expectEqual(@as(?[]const u8, null), page.rows.notes[1]);
-    page.panel.cursor.selected = 8;
+    page.panel.cursor.selected = archive_row;
     try press(&page, &ctx, vaxis.Key.enter);
     try std.testing.expectEqual(@as(usize, 1), fixture.archives);
     fixture.state_value = .saved;
     try tick(&page, &fixture, &ctx);
-    page.panel.cursor.selected = 9;
+    page.panel.cursor.selected = copy_row;
     try press(&page, &ctx, vaxis.Key.enter);
     try std.testing.expectEqual(@as(usize, 1), fixture.copies);
     fixture.fail_read = true;
     fixture.state_value = .saved;
     try tick(&page, &fixture, &ctx);
-    try std.testing.expectEqualStrings(" · couldn't read chat", page.rows.notes[9].?);
+    try std.testing.expectEqualStrings(" · couldn't read chat", page.rows.notes[copy_row].?);
     fixture.fail_read = false;
     page.panel.cursor.selected = 1;
     try press(&page, &ctx, vaxis.Key.enter);
@@ -1178,7 +1166,7 @@ test "Chat info completion reports every backend outcome and read failure on edi
             try press(&page, &ctx, vaxis.Key.enter);
             try press(&page, &ctx, vaxis.Key.enter);
             try std.testing.expectEqual(@as(?usize, 1), page.rows.saving);
-            page.panel.cursor.selected = 8;
+            page.panel.cursor.selected = archive_row;
             try press(&page, &ctx, vaxis.Key.enter);
             try std.testing.expectEqual(@as(usize, 0), fixture.archives);
             try std.testing.expectEqual(@as(?usize, 1), page.rows.saving);
@@ -1205,7 +1193,7 @@ test "Chat info rename rejects oversized multiline input and preserves cancelled
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
-    page.panel.cursor.selected = 7;
+    page.panel.cursor.selected = rename_row;
     try press(&page, &ctx, vaxis.Key.enter);
     try typeText(&page, &ctx, &(@as([status.max_label_bytes + 1]u8, @splat('a'))));
     try press(&page, &ctx, vaxis.Key.enter);
@@ -1231,7 +1219,7 @@ test "Chat info model choice is a full-width field and saves a typed model" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
-    page.panel.cursor.selected = 4;
+    page.panel.cursor.selected = model_row;
     try press(&page, &ctx, vaxis.Key.enter);
     try std.testing.expect(page.model_choice.state.active);
     for ([_]u16{ 99, 46 }) |width| {
@@ -1241,8 +1229,8 @@ test "Chat info model choice is a full-width field and saves a typed model" {
         try std.testing.expectEqual(@as(i17, 0), child.origin.col);
         try std.testing.expectEqual(width, child.surface.size.width);
         try std.testing.expectEqual(@as(u16, 19), surface.cursor.?.col);
-        try std.testing.expectEqual(@as(u16, 5), surface.cursor.?.row);
-        try std.testing.expectEqualStrings("C", surface.children[0].surface.readCell(3, 6 + page.panel.custom_height).char.grapheme);
+        try std.testing.expectEqual(@as(u16, model_row + 1), surface.cursor.?.row);
+        try std.testing.expectEqualStrings("C", surface.children[0].surface.readCell(3, @as(u16, model_row + 2) + page.panel.custom_height).char.grapheme);
         try std.testing.expect(std.mem.indexOf(u8, try dump(&page, arena.allocator(), width, 20), "Filter:") == null);
     }
     try typeText(&page, &ctx, "5.5");
@@ -1252,9 +1240,9 @@ test "Chat info model choice is a full-width field and saves a typed model" {
         try surface.render(.{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = width, .height = 20, .screen = &screen }, page.widget());
         try std.testing.expect(screen.cursor_vis);
         try std.testing.expectEqual(@as(u16, 22), screen.cursor.col);
-        try std.testing.expectEqual(@as(u16, 5), screen.cursor.row);
-        try std.testing.expectEqualStrings("5", screen.readCell(19, 5).?.char.grapheme);
-        try std.testing.expectEqualStrings("C", screen.readCell(3, 6 + page.panel.custom_height).?.char.grapheme);
+        try std.testing.expectEqual(@as(u16, model_row + 1), screen.cursor.row);
+        try std.testing.expectEqualStrings("5", screen.readCell(19, model_row + 1).?.char.grapheme);
+        try std.testing.expectEqualStrings("C", screen.readCell(3, @as(u16, model_row + 2) + page.panel.custom_height).?.char.grapheme);
     }
     const id = page.model_choice.menu.entries[page.model_choice.state.focus.selected().?].id;
     try press(&page, &ctx, vaxis.Key.enter);
@@ -1262,7 +1250,7 @@ test "Chat info model choice is a full-width field and saves a typed model" {
     try std.testing.expect(!page.hasChoice());
     fixture.state_value = .failed;
     try tick(&page, &fixture, &ctx);
-    try std.testing.expectEqualStrings(" · couldn't save", page.rows.notes[4].?);
+    try std.testing.expectEqualStrings(" · couldn't save", page.rows.notes[model_row].?);
 }
 
 test "Chat info pasted keys never approve a field choice" {
@@ -1273,7 +1261,7 @@ test "Chat info pasted keys never approve a field choice" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
-    for ([_]usize{ 0, 1, 2, 4 }) |row| {
+    for ([_]usize{ 0, 1, 2, model_row }) |row| {
         page.panel.cursor.selected = row;
         try press(&page, &ctx, vaxis.Key.enter);
         try page.widget().handleEvent(&ctx, .paste_start);
@@ -1297,7 +1285,7 @@ test "Chat info rename failure words remain visible beside long editable names" 
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
-        page.panel.cursor.selected = 7;
+        page.panel.cursor.selected = rename_row;
         try press(&page, &ctx, vaxis.Key.enter);
         switch (failure) {
             0 => fixture.fail_submit = true,
@@ -1365,7 +1353,7 @@ test "Chat info static title keeps late and cancelled rename failures visible fo
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
-        page.panel.cursor.selected = 7;
+        page.panel.cursor.selected = rename_row;
         try press(&page, &ctx, vaxis.Key.enter);
         fixture.fail_submit = outcome == 2;
         try press(&page, &ctx, vaxis.Key.enter);
@@ -1403,7 +1391,7 @@ test "Chat info shared ASCII capability reaches tools model rename failures and 
                 page.panel.cursor.selected = switch (state) {
                     1 => 0,
                     2 => 2,
-                    else => 4,
+                    else => model_row,
                 };
                 try press(&page, &ctx, vaxis.Key.enter);
                 if (state == 4) page.model_choice.state.no_match = true;
@@ -1412,7 +1400,7 @@ test "Chat info shared ASCII capability reaches tools model rename failures and 
             for (text) |byte| try std.testing.expect(byte < 0x80);
             try std.testing.expect(!page.panel.props.unicode and !page.model_choice.props.unicode);
             try std.testing.expect(std.mem.indexOf(u8, text, "Fix retry deadline") != null);
-            if (state == 2) try std.testing.expect(std.mem.indexOf(u8, text, "+ bash") != null);
+            if (state == 2) try std.testing.expect(std.mem.indexOf(u8, text, "+ shell") != null);
             if (state >= 3) {
                 try std.testing.expect(std.mem.indexOf(u8, text, "Filter:") == null);
                 if (state == 4) try std.testing.expect(std.mem.indexOf(u8, text, "- no matches") != null);
@@ -1507,7 +1495,6 @@ test "Chat info hosted body excludes its independent single-row footer" {
     var fixture: Fixture = .{};
     fixture.init();
     var page = fixture.page();
-    page.home = "/home/d";
     page.refresh();
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
@@ -1606,21 +1593,21 @@ test "Chat info hidden Context preserves action IDs failures and the blank actio
         fixture.session.context_estimate = estimate;
         page.refresh();
         _ = try dumpWidget(page.bodyWidget(), arena.allocator(), width, 15);
-        page.panel.cursor.selected = 4;
-        for ([_]usize{ 7, 8, 9 }) |selected| {
-            try press(&page, &ctx, if (selected == 7) vaxis.Key.down else vaxis.Key.right);
+        page.panel.cursor.selected = model_row;
+        for ([_]usize{ rename_row, archive_row, copy_row }) |selected| {
+            try press(&page, &ctx, if (selected == rename_row) vaxis.Key.down else vaxis.Key.right);
             try std.testing.expectEqual(selected, page.panel.cursor.selected);
         }
-        for ([_]usize{ 8, 7, 4 }) |selected| {
-            try press(&page, &ctx, if (selected == 4) vaxis.Key.up else vaxis.Key.left);
+        for ([_]usize{ archive_row, rename_row, model_row }) |selected| {
+            try press(&page, &ctx, if (selected == model_row) vaxis.Key.up else vaxis.Key.left);
             try std.testing.expectEqual(selected, page.panel.cursor.selected);
         }
         page.rows.notes[archive_row] = " · couldn't archive";
-        page.rows.saving = 9;
+        page.rows.saving = copy_row;
         fixture.state_value = .pending;
         const text = try dumpWidget(page.bodyWidget(), arena.allocator(), width, 15);
-        try std.testing.expectEqual(@as(usize, 7), page.panel.props.fields.len);
-        try std.testing.expectEqual(@as(?usize, 9), page.rows.saving);
+        try std.testing.expectEqual(@as(usize, rename_row), page.panel.props.fields.len);
+        try std.testing.expectEqual(@as(?usize, copy_row), page.rows.saving);
         try std.testing.expectEqual(@as(u16, 1), page.panel.props.action_gap);
         try std.testing.expect(std.mem.indexOf(u8, text, "\n\n   Rename") != null);
         try std.testing.expect(std.mem.indexOf(u8, text, "Archive: couldn't archive") != null);
@@ -1638,75 +1625,6 @@ test "Chat info hidden Context preserves action IDs failures and the blank actio
         page.rows.notes[archive_row] = null;
         page.rows.notes[copy_row] = null;
     };
-}
-
-test "Chat info Folder prefers whole components then a grapheme-aligned basename suffix" {
-    var fixture: Fixture = .{};
-    fixture.init();
-    var page = fixture.page();
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    const cases = [_]struct { home: []const u8 = "/home/d", path: []const u8, room: u16, unicode: bool = true, expected: []const u8 }{
-        .{ .path = "/home/d", .room = 1, .expected = "~" },
-        .{ .path = "/home/d/code/rui", .room = 10, .expected = "~/code/rui" },
-        .{ .path = "/home/d/code/rui", .room = 9, .expected = "…/rui" },
-        .{ .path = "/home/d/code/rui", .room = 5, .expected = "…/rui" },
-        .{ .path = "/home/d/code/rui", .room = 4, .expected = "…rui" },
-        .{ .path = "/home/d/code/rui", .room = 1, .expected = "…" },
-        .{ .path = "/home/d/code/rui", .room = 0, .expected = "" },
-        .{ .path = "/home/dx/code/rui", .room = 17, .expected = "/home/dx/code/rui" },
-        .{ .path = "/home/dx/code/rui", .room = 10, .expected = "…/code/rui" },
-        .{ .home = "/", .path = "/code/rui", .room = 9, .expected = "/code/rui" },
-        .{ .home = "", .path = "code/rui", .room = 8, .expected = "code/rui" },
-        .{ .home = "", .path = "code/rui", .room = 7, .expected = "…/rui" },
-        .{ .path = "/home/d/code/rui", .room = 7, .unicode = false, .expected = ".../rui" },
-        .{ .path = "/home/d/code/rui", .room = 6, .unicode = false, .expected = "...rui" },
-        .{ .path = "/home/d/code/rui", .room = 2, .unicode = false, .expected = ".." },
-        .{ .path = "/home/d/code/界界", .room = 6, .expected = "…/界界" },
-        .{ .path = "/home/d/code/界界", .room = 6, .unicode = false, .expected = ".../??" },
-        .{ .path = "/home/d/code/界界", .room = 4, .expected = "…界" },
-        .{ .path = "/home/d/code/界界", .room = 2, .expected = "…" },
-        .{ .path = "/home/d/code/界界", .room = 4, .unicode = false, .expected = "...?" },
-        .{ .path = "/home/d/code/abce\u{301}界", .room = 4, .expected = "…e\u{301}界" },
-        .{ .path = "/home/d/code/abce\u{301}界", .room = 3, .expected = "…界" },
-        .{ .path = "/home/d/code/abce\u{301}界", .room = 2, .expected = "…" },
-        .{ .path = "/home/d/code/abce\u{301}界", .room = 5, .unicode = false, .expected = "...??" },
-        .{ .path = "/home/d/very-long-parent/full-basename", .room = 15, .expected = "…/full-basename" },
-        .{ .path = "/home/d/full-basename", .room = 12, .expected = "…ll-basename" },
-        .{ .home = "", .path = "full-basename", .room = 13, .expected = "full-basename" },
-        .{ .home = "", .path = "full-basename", .room = 12, .expected = "…ll-basename" },
-    };
-    for (cases) |case| {
-        errdefer std.debug.print("Folder path={s} room={d} unicode={}\n", .{ case.path, case.room, case.unicode });
-        fixture.unicode = case.unicode;
-        page.present(fixture.props());
-        fixture.session.workspace.set(case.path) catch unreachable;
-        page.home = case.home;
-        page.refresh();
-        page.bind();
-        const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = case.room + 21, .height = 14 }, .cell_size = .{} };
-        const value = try page.folderValue(ctx, case.room);
-        try std.testing.expectEqualStrings(case.expected, value);
-        try std.testing.expect(ctx.stringWidth(value) <= case.room);
-        _ = try page.bodyWidget().draw(ctx);
-        try std.testing.expectEqualStrings(case.expected, page.fields[3].value);
-        const text = try dumpWidget(page.bodyWidget(), arena.allocator(), case.room + 21, 14);
-        if (case.expected.len > 0) try std.testing.expect(std.mem.indexOf(u8, text, case.expected) != null);
-        if (!case.unicode) for (text) |byte| try std.testing.expect(byte < 0x80);
-        _ = arena.reset(.retain_capacity);
-    }
-    const basename = "a-basename-too-long-for-this-view";
-    try fixture.session.workspace.set("/home/d/parent/" ++ basename);
-    page.home = "/home/d";
-    fixture.unicode = true;
-    page.present(fixture.props());
-    page.refresh();
-    page.bind();
-    for (0..basename.len + 2) |room| {
-        const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = @intCast(room + 19), .height = 14 }, .cell_size = .{} };
-        const expected = if (room == 0) "" else try std.fmt.allocPrint(arena.allocator(), "…{s}", .{basename[basename.len - (room - 1) ..]});
-        try std.testing.expectEqualStrings(expected, try page.folderValue(ctx, @intCast(room)));
-    }
 }
 
 fn expectSurfaceBounds(surface: vxfw.Surface) !void {
@@ -1753,7 +1671,7 @@ test "Chat info Rename recovers refused input without reopening its field" {
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
-        page.panel.cursor.selected = 7;
+        page.panel.cursor.selected = rename_row;
         try press(&page, &ctx, vaxis.Key.enter);
         try press(&page, &ctx, vaxis.Key.left);
         const spaces = @as([status.max_label_bytes + 1]u8, @splat(' '));
@@ -1831,7 +1749,7 @@ test "Chat info natural body matches the mock grows by actual Model rows and shr
         defer arena.deinit();
         var events: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
         const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 40 }, .cell_size = .{} };
-        const base_height: u16 = if (context) 9 else 8;
+        const base_height: u16 = if (context) 8 else 7;
         const body = try page.bodyWidget().draw(ctx);
         try std.testing.expectEqual(base_height, body.size.height);
         const complete = try page.widget().draw(ctx);
@@ -1839,19 +1757,19 @@ test "Chat info natural body matches the mock grows by actual Model rows and shr
         try std.testing.expectEqual(@as(i17, base_height + 1), complete.children[1].origin.row);
         const text = try dumpWidget(page.bodyWidget(), arena.allocator(), width, 40);
         try std.testing.expect(std.mem.endsWith(u8, text, "   Rename     Archive     Copy last answer\n\n"));
-        page.panel.cursor.selected = 4;
+        page.panel.cursor.selected = model_row;
         page.model_choice.open(&menu, provider_route.nameOf(.codex), "model-0");
         const all = try page.bodyWidget().draw(ctx);
         try std.testing.expectEqual(base_height + 8, all.size.height);
         try std.testing.expectEqual(@as(u16, 8), page.panel.custom_height);
-        try std.testing.expectEqual(@as(u16, 4), all.cursor.?.row);
+        try std.testing.expectEqual(@as(u16, model_row), all.cursor.?.row);
         try std.testing.expectEqual(@as(usize, 7), page.model_choice.hits.len);
         try typeText(&page, &events, "9");
         const narrowed = try page.bodyWidget().draw(ctx);
         try std.testing.expectEqual(base_height + 1, narrowed.size.height);
         try std.testing.expectEqual(@as(u16, 1), page.panel.custom_height);
         try std.testing.expectEqual(@as(usize, 1), page.model_choice.hits.len);
-        try std.testing.expectEqual(@as(u16, 4), narrowed.cursor.?.row);
+        try std.testing.expectEqual(@as(u16, model_row), narrowed.cursor.?.row);
         try std.testing.expectEqual(@as(u16, 20), narrowed.cursor.?.col);
         const narrowed_text = try dumpWidget(page.bodyWidget(), arena.allocator(), width, 40);
         try std.testing.expect(std.mem.indexOf(u8, narrowed_text, "model-9") != null);
@@ -1906,7 +1824,7 @@ test "Chat info hover follows editable fields and action click regions without c
         for (0..page.fields.len) |index| {
             if (!page.fields[index].visible) continue;
             defer shown += 1;
-            const selectable = index != 3 and index != context_row;
+            const selectable = index != context_row;
             const mouse: vaxis.Mouse = .{ .col = @intCast(width - 1), .row = @intCast(1 + shown), .button = .none, .type = .motion, .mods = .{} };
             try page.widget().handleEvent(&events, .{ .mouse = mouse });
             const drawn = try page.widget().draw(draw_ctx);
@@ -1916,9 +1834,9 @@ test "Chat info hover follows editable fields and action click regions without c
             try std.testing.expectEqual(@as(?Edit, null), fixture.edit);
         }
         for ([_]u16{ 3, 14, 26 }) |col| {
-            try page.widget().handleEvent(&events, .{ .mouse = .{ .col = @intCast(col), .row = 8, .button = .none, .type = .motion, .mods = .{} } });
+            try page.widget().handleEvent(&events, .{ .mouse = .{ .col = @intCast(col), .row = @intCast(shown + 2), .button = .none, .type = .motion, .mods = .{} } });
             const drawn = try page.widget().draw(draw_ctx);
-            try std.testing.expectEqual(page.panel.style().hover, drawn.children[0].surface.readCell(col, 8).style);
+            try std.testing.expectEqual(page.panel.style().hover, drawn.children[0].surface.readCell(col, @intCast(shown + 2)).style);
             try std.testing.expect(page.panel.hover.pointing);
             try std.testing.expectEqual(@as(usize, 0), page.panel.cursor.selected);
         }
@@ -2208,7 +2126,7 @@ test "Chat info standalone Model and Effort retry read and save failures by draw
         var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
         const draw_ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 20 }, .cell_size = .{} };
         const click: vaxis.Mouse = .{ .col = 1, .row = 1, .button = .left, .type = .press, .mods = .{} };
-        const index: usize = if (field == .model) 4 else 0;
+        const index: usize = field.index();
         try page.openStandaloneChoice(&ctx, field);
         if (failure != .read) {
             fixture.fail_submit = failure == .publication;
@@ -2279,7 +2197,7 @@ test "Chat info standalone lifetime domain closes every phase without cancelling
             defer arena.deinit();
             var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
             const row: Row = if (case.field == .model) .model else .effort;
-            const index: usize = if (row == .model) 4 else 0;
+            const index: usize = row.index();
             try page.openStandaloneChoice(&ctx, row);
             if (case.phase == .pending or case.phase == .save_failed) {
                 try press(&page, &ctx, vaxis.Key.enter);
@@ -2341,9 +2259,9 @@ test "Chat info copy label follows successful short reply dismissal replacement 
     defer arena.deinit();
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
     for ([_]u16{ 140, 46 }) |width| {
-        page.panel.cursor.selected = 9;
+        page.panel.cursor.selected = copy_row;
         try press(&page, &ctx, vaxis.Key.enter);
-        try std.testing.expectEqual(@as(?usize, 9), page.rows.saving);
+        try std.testing.expectEqual(@as(?usize, copy_row), page.rows.saving);
         try std.testing.expect(std.mem.indexOf(u8, try dump(&page, arena.allocator(), width, 15), "Sent to clipboard") == null);
         fixture.copy_notice.showCopy(0, .panel_copy);
         page.present(fixture.props());
@@ -2365,7 +2283,7 @@ test "Chat info copy label follows successful short reply dismissal replacement 
         fixture.copy_notice.show(@import("marks.zig").Say.quiet("another reply"), 0);
         page.present(fixture.props());
         try std.testing.expect(std.mem.indexOf(u8, try dump(&page, arena.allocator(), width, 15), "Sent to clipboard") == null);
-        page.panel.cursor.selected = 9;
+        page.panel.cursor.selected = copy_row;
         try press(&page, &ctx, vaxis.Key.enter);
         fixture.state_value = .failed;
         try tick(&page, &fixture, &ctx);
@@ -2387,15 +2305,15 @@ test "Chat info routes horizontal and forward reverse Tab without opening choice
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
-    page.panel.cursor.selected = 4;
+    page.panel.cursor.selected = model_row;
     try press(&page, &ctx, vaxis.Key.down);
     try press(&page, &ctx, vaxis.Key.right);
-    try std.testing.expectEqual(@as(usize, 8), page.panel.cursor.selected);
+    try std.testing.expectEqual(@as(usize, archive_row), page.panel.cursor.selected);
     _ = try dumpWidget(page.bodyWidget(), arena.allocator(), 99, 20);
     try press(&page, &ctx, vaxis.Key.tab);
-    try std.testing.expectEqual(@as(usize, 9), page.panel.cursor.selected);
+    try std.testing.expectEqual(@as(usize, copy_row), page.panel.cursor.selected);
     try page.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.tab, .mods = .{ .shift = true } } });
-    try std.testing.expectEqual(@as(usize, 8), page.panel.cursor.selected);
+    try std.testing.expectEqual(@as(usize, archive_row), page.panel.cursor.selected);
     try std.testing.expect(!page.hasChoice());
 }
 
@@ -2439,25 +2357,25 @@ test "Chat info focus consumes drawn action layout across pending failures and C
         var page = fixture.page();
         page.refresh();
         page.rows.notes[archive_row] = if (archive_failed) " · couldn't archive" else null;
-        page.rows.saving = if (copy_pending) 9 else null;
+        page.rows.saving = if (copy_pending) copy_row else null;
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
         _ = try dumpWidget(page.bodyWidget(), arena.allocator(), width, 20);
         const stacked = page.panel.props.stacked_actions;
         try std.testing.expectEqual(width == 46 and archive_failed, stacked);
-        page.panel.cursor.selected = 7;
+        page.panel.cursor.selected = rename_row;
         try press(&page, &ctx, vaxis.Key.down);
-        try std.testing.expectEqual(@as(usize, if (stacked) 8 else 7), page.panel.cursor.selected);
-        page.panel.cursor.selected = 7;
+        try std.testing.expectEqual(@as(usize, if (stacked) archive_row else rename_row), page.panel.cursor.selected);
+        page.panel.cursor.selected = rename_row;
         try press(&page, &ctx, vaxis.Key.right);
-        try std.testing.expectEqual(@as(usize, if (stacked) 7 else 8), page.panel.cursor.selected);
-        page.panel.cursor.selected = 9;
+        try std.testing.expectEqual(@as(usize, if (stacked) rename_row else archive_row), page.panel.cursor.selected);
+        page.panel.cursor.selected = copy_row;
         try press(&page, &ctx, vaxis.Key.up);
-        try std.testing.expectEqual(@as(usize, if (stacked) 8 else 4), page.panel.cursor.selected);
-        page.panel.cursor.selected = 4;
+        try std.testing.expectEqual(@as(usize, if (stacked) archive_row else model_row), page.panel.cursor.selected);
+        page.panel.cursor.selected = model_row;
         try press(&page, &ctx, vaxis.Key.tab);
-        try std.testing.expectEqual(@as(usize, 7), page.panel.cursor.selected);
+        try std.testing.expectEqual(@as(usize, rename_row), page.panel.cursor.selected);
     };
 }
 
@@ -2474,7 +2392,7 @@ test "Chat info contains only chat settings and never an app Memory row" {
         try std.testing.expect(std.mem.indexOf(u8, text, "Memory") == null);
         try std.testing.expect(std.mem.indexOf(u8, text, "Permissions") != null);
         try std.testing.expect(std.mem.indexOf(u8, text, "Copy last answer") != null);
-        try std.testing.expectEqual(@as(usize, 7), page.fields.len);
+        try std.testing.expectEqual(@as(usize, rename_row), page.fields.len);
         _ = arena.reset(.retain_capacity);
     };
 }
@@ -2489,10 +2407,10 @@ fn moveToTool(page: *Self, ctx: *vxfw.EventContext, tool: tools.BuiltInTool) !vo
 }
 
 test "Chat info allowed picker retains MCP names on no-op cancellation and built-in edits" {
-    for ([_]u16{ 140, 46 }) |width| for ([_]enum { noop, cancel, remove_bash, add_message_agent }{ .noop, .cancel, .remove_bash, .add_message_agent }) |mode| {
+    for ([_]u16{ 140, 46 }) |width| for ([_]enum { noop, cancel, remove_shell, add_message_agent }{ .noop, .cancel, .remove_shell, .add_message_agent }) |mode| {
         var fixture: Fixture = .{};
         fixture.init();
-        fixture.session.tools = try .of(&.{ "bash", "find_tools", "lookup", "none" });
+        fixture.session.tools = try .of(&.{ "find_tools", "lookup", "none", "shell" });
         fixture.session.loaded_tools = try .of(&.{ "find_tools", "none" });
         var page = fixture.page();
         page.refresh();
@@ -2501,21 +2419,22 @@ test "Chat info allowed picker retains MCP names on no-op cancellation and built
         var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
         _ = try page.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 30 }, .cell_size = .{} });
         try std.testing.expectEqualStrings("Allowed tools", page.fields[2].label);
-        try std.testing.expectEqualStrings(if (width == 140) "bash, find_tools, lookup, none" else "bash, find_tools, lookup…", page.fields[2].value);
+        try std.testing.expectEqualStrings(if (width == 140) "find_tools, lookup, none, shell" else "find_tools, lookup, none…", page.fields[2].value);
         page.panel.cursor.selected = 2;
         try press(&page, &ctx, vaxis.Key.enter);
         if (mode == .add_message_agent) try moveToTool(&page, &ctx, .message_agent);
+        if (mode == .remove_shell or mode == .cancel) try moveToTool(&page, &ctx, .shell);
         if (mode != .noop) try press(&page, &ctx, ' ');
         try press(&page, &ctx, if (mode == .cancel) vaxis.Key.escape else vaxis.Key.enter);
-        try std.testing.expectEqualStrings("bash find_tools lookup none", page.read.session.tools.names.slice());
+        try std.testing.expectEqualStrings("find_tools lookup none shell", page.read.session.tools.names.slice());
         try std.testing.expectEqualStrings("find_tools none", page.read.session.loaded_tools.names.slice());
         if (mode == .cancel) {
             try std.testing.expect(fixture.edit == null);
         } else {
             const expected = switch (mode) {
-                .noop => "bash find_tools lookup none",
-                .remove_bash => "find_tools lookup none",
-                .add_message_agent => "bash find_tools lookup message_agent none",
+                .noop => "find_tools lookup none shell",
+                .remove_shell => "find_tools lookup none",
+                .add_message_agent => "find_tools lookup message_agent none shell",
                 .cancel => unreachable,
             };
             try std.testing.expectEqualStrings(expected, fixture.edit.?.tools.allowed.names.slice());
@@ -2541,7 +2460,7 @@ test "Chat info distinguishes empty allowed intent from an MCP tool named none" 
 test "Chat info explains invalid loaded membership on the allowed tools row" {
     var fixture: Fixture = .{};
     fixture.init();
-    fixture.session.tools = try .of(&.{"bash"});
+    fixture.session.tools = try .of(&.{"shell"});
     fixture.session.loaded_tools = try .of(&.{"web_search"});
     var page = fixture.page();
     page.refresh();
@@ -2565,9 +2484,9 @@ test "SUI-4 Chat info tools rejection reopens saved intent and accepts retry at 
         saved_allowed: []const u8,
         saved_loaded: []const u8,
     }{
-        .{ .allowed = &.{ "bash", "find_tools", "lookup" }, .loaded = &.{ "bash", "find_tools" }, .tool = .find_tools, .rejected_allowed = "bash lookup", .rejected_loaded = "bash", .saved_allowed = "bash find_tools lookup", .saved_loaded = "bash find_tools" },
-        .{ .allowed = &.{"bash"}, .loaded = &.{"bash"}, .tool = .message_agent, .rejected_allowed = "bash message_agent", .rejected_loaded = "bash", .saved_allowed = "bash", .saved_loaded = "bash" },
-        .{ .allowed = &.{}, .loaded = &.{}, .tool = .bash, .rejected_allowed = "bash", .rejected_loaded = "", .saved_allowed = "", .saved_loaded = "" },
+        .{ .allowed = &.{ "find_tools", "lookup", "shell" }, .loaded = &.{ "find_tools", "shell" }, .tool = .find_tools, .rejected_allowed = "lookup shell", .rejected_loaded = "shell", .saved_allowed = "find_tools lookup shell", .saved_loaded = "find_tools shell" },
+        .{ .allowed = &.{"shell"}, .loaded = &.{"shell"}, .tool = .message_agent, .rejected_allowed = "message_agent shell", .rejected_loaded = "shell", .saved_allowed = "shell", .saved_loaded = "shell" },
+        .{ .allowed = &.{}, .loaded = &.{}, .tool = .shell, .rejected_allowed = "shell", .rejected_loaded = "", .saved_allowed = "", .saved_loaded = "" },
     };
     for ([_]u16{ 140, 46 }) |width| for (cases) |case| {
         var fixture: Fixture = .{};
@@ -2618,9 +2537,9 @@ test "SUI-4 Chat info tools rejection reopens saved intent and accepts retry at 
 test "Chat info saves nothing while it reads, draws, ticks and opens then cancels the tools checklist of any tool profile" {
     const profiles = [_]struct { allowed: []const []const u8, loaded: []const []const u8 }{
         .{ .allowed = &.{}, .loaded = &.{} },
-        .{ .allowed = &.{"bash"}, .loaded = &.{"bash"} },
-        .{ .allowed = &.{ "bash", "web_search" }, .loaded = &.{ "bash", "web_search" } },
-        .{ .allowed = &.{ "bash", "find_tools" }, .loaded = &.{"find_tools"} },
+        .{ .allowed = &.{"shell"}, .loaded = &.{"shell"} },
+        .{ .allowed = &.{ "shell", "web_search" }, .loaded = &.{ "shell", "web_search" } },
+        .{ .allowed = &.{ "find_tools", "shell" }, .loaded = &.{"find_tools"} },
     };
     for ([_]u16{ 140, 46 }) |width| for (profiles) |profile| {
         var fixture: Fixture = .{};
@@ -2649,10 +2568,10 @@ test "Chat info saves nothing while it reads, draws, ticks and opens then cancel
 }
 
 test "SUI-4 Chat info saves explicit empty restricted and singleton MCP tools" {
-    const cases = [_]struct { allowed: []const []const u8, loaded: []const []const u8, remove_bash: bool, expected: []const u8 }{
-        .{ .allowed = &.{}, .loaded = &.{}, .remove_bash = false, .expected = "" },
-        .{ .allowed = &.{"bash"}, .loaded = &.{"bash"}, .remove_bash = false, .expected = "bash" },
-        .{ .allowed = &.{ "bash", "none" }, .loaded = &.{ "bash", "none" }, .remove_bash = true, .expected = "none" },
+    const cases = [_]struct { allowed: []const []const u8, loaded: []const []const u8, remove_shell: bool, expected: []const u8 }{
+        .{ .allowed = &.{}, .loaded = &.{}, .remove_shell = false, .expected = "" },
+        .{ .allowed = &.{"shell"}, .loaded = &.{"shell"}, .remove_shell = false, .expected = "shell" },
+        .{ .allowed = &.{ "none", "shell" }, .loaded = &.{ "none", "shell" }, .remove_shell = true, .expected = "none" },
     };
     for ([_]u16{ 140, 46 }) |width| for (cases) |case| {
         var fixture: Fixture = .{};
@@ -2667,7 +2586,10 @@ test "SUI-4 Chat info saves explicit empty restricted and singleton MCP tools" {
         _ = try dump(&page, arena.allocator(), width, 30);
         page.panel.cursor.selected = 2;
         try press(&page, &ctx, vaxis.Key.enter);
-        if (case.remove_bash) try press(&page, &ctx, ' ');
+        if (case.remove_shell) {
+            try moveToTool(&page, &ctx, .shell);
+            try press(&page, &ctx, ' ');
+        }
         try press(&page, &ctx, vaxis.Key.enter);
         try std.testing.expectEqual(@as(usize, 1), fixture.save_calls);
         try std.testing.expectEqualStrings(case.expected, fixture.edit.?.tools.allowed.names.slice());
@@ -2676,7 +2598,7 @@ test "SUI-4 Chat info saves explicit empty restricted and singleton MCP tools" {
 }
 
 test "SUI-4 Chat info permission wording follows mode across tool sets" {
-    const sets = [_][]const []const u8{ &.{}, &.{"bash"}, &.{"web_search"}, &.{ "bash", "web_search" } };
+    const sets = [_][]const []const u8{ &.{}, &.{"shell"}, &.{"web_search"}, &.{ "shell", "web_search" } };
     for ([_]u16{ 140, 46 }) |width| for ([_]@FieldType(status.Session, "permission"){ .ask, .bypass }) |mode| for (sets) |set| {
         var fixture: Fixture = .{};
         fixture.init();
