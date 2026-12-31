@@ -272,8 +272,12 @@ def attached_creation(binary, directory, root, env, *, scalar=None):
         assert grant["permission_mode"] == "ask" and grant["tools"] == ["bash"], grant
         for flag, setting, code in (("--tools", "bash,find_tools", "tools_not_in_parent"),
                                     ("--permission-mode", "bypass", "permission_mode_wider_than_parent")):
-            refused = value("session", "configure", "--store", directory, "--session", limited, flag, setting, expect=3)
-            assert refused["answer"]["code"] == code, refused
+            refused = invoke("session", "configure", "--store", directory, "--session", limited, flag, setting, expect=3)
+            handle = announced(refused)
+            for result in (refused, invoke("request", "recover", handle, expect=3)):
+                assert json.loads(result.stdout)["answer"]["code"] == code, result
+                assert "initial" in result.stderr and "Nothing was changed." in result.stderr, result
+                assert "parent" not in result.stderr.split("[")[0] and "created" not in result.stderr, result
             assert configuration(limited) == grant
         assert configuration(parent) == saved_parent
         invoke("session", "configure", "--store", directory, "--session", parent, "--permission-mode", "ask")
@@ -304,6 +308,8 @@ def attached_creation(binary, directory, root, env, *, scalar=None):
             assert answer["status"] == "rejected" and answer["code"] == code and not answer["replayed"], (name, rejected)
             replay = value("request", "recover", handle, expect=3)["answer"]
             assert replay["status"] == "rejected" and replay["code"] == code and replay["replayed"], replay
+            if name in ("tools", "permission"):
+                assert "parent" in rejected.stderr and "Nothing was created." in rejected.stderr, rejected
             if name == "connection":
                 assert answer["missing"] == replay["missing"] == ["connection"], (answer, replay)
             assert session_refs() == before

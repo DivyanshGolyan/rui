@@ -371,6 +371,15 @@ pub const ParentFailure = struct {
         };
     }
 
+    pub fn forConfigure(failure: ParentFailure, buffer: []u8, creating: bool) []const u8 {
+        if (creating) return failure.text(buffer, "created");
+        return switch (failure.code) {
+            .tools_not_in_parent => std.fmt.bufPrint(buffer, "spec.tools: {s}. " ++ session_settings.child_tool_limit, .{failure.tool.?}) catch unreachable,
+            .permission_mode_wider_than_parent => "spec.permissionMode: " ++ session_settings.child_permission_limit,
+            else => unreachable,
+        };
+    }
+
     pub fn text(failure: ParentFailure, buffer: []u8, comptime effect: []const u8) []const u8 {
         return switch (failure.code) {
             .tools_not_in_parent => std.fmt.bufPrint(buffer, "spec.tools: {s} is not one of your tools. Nothing was " ++ effect ++ ".", .{failure.tool.?}) catch unreachable,
