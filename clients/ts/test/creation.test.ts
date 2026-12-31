@@ -7,8 +7,8 @@ import { Sessions, type AgentSpec, type Link, type SessionCreate } from "../src/
 import { WIRE_VERSION } from "../src/transport.ts";
 
 const fields = [
-	["tools", ["web_search", "bash", "bash"], ["bash", "web_search"]],
-	["loadedTools", ["web_search", "bash", "web_search"], ["bash", "web_search"]],
+	["tools", ["web_search", "shell", "shell"], ["shell", "web_search"]],
+	["loadedTools", ["web_search", "shell", "web_search"], ["shell", "web_search"]],
 	["permissionMode", "ask", "ask"],
 	["effort", "low", "low"],
 	["compactAt", 100000, 100000],
@@ -18,8 +18,8 @@ const fields = [
 async function checkCreationCombinations() {
 	for (let mask = 0; mask < 1 << fields.length; mask++) {
 		const chosen = fields.filter((_, index) => (mask & (1 << index)) !== 0);
-		const spec: AgentSpec & { workspace: string } = { workspace: "/caller", model: "gpt-6.1-sol", ...Object.fromEntries(chosen.map(([name, value]) => [name, value])) };
-		const expected = { workspace: "/caller", model: "gpt-6.1-sol", ...Object.fromEntries(chosen.map(([name, , value]) => [name, value])) };
+		const spec: AgentSpec = { model: "gpt-6.1-sol", ...Object.fromEntries(chosen.map(([name, value]) => [name, value])) };
+		const expected = { model: "gpt-6.1-sol", ...Object.fromEntries(chosen.map(([name, , value]) => [name, value])) };
 		const before = structuredClone(spec);
 		const idempotencyKey = `chosen:${mask}`;
 		const link: Link = {
@@ -44,7 +44,7 @@ async function checkCreationCombinations() {
 }
 
 async function checkEmptyAndNull() {
-	const spec = { workspace: "/caller", model: "custom-model", tools: [], loadedTools: [], effort: null, compactAt: null } satisfies AgentSpec;
+	const spec = { model: "custom-model", tools: [], loadedTools: [], effort: null, compactAt: null } satisfies AgentSpec;
 	const sessions = new Sessions({
 		async exchange(path, build) {
 			assert.equal(path, "/v1/configure");
@@ -100,11 +100,11 @@ async function checkParent() {
 async function checkEmptyPreferences() {
 	const sessions = new Sessions({
 		async exchange(_path, build) {
-			assert.deepEqual(JSON.parse(build("/store")).configuration, { workspace: "/caller", model: "gpt-6.1-sol", preferences: {} });
+			assert.deepEqual(JSON.parse(build("/store")).configuration, { model: "gpt-6.1-sol", preferences: {} });
 			return Buffer.from(JSON.stringify(configured("")));
 		},
 	});
-	await sessions.create({ workspace: "/caller", model: "gpt-6.1-sol", preferences: {} }, { idempotencyKey: "chosen:preferences" });
+	await sessions.create({ model: "gpt-6.1-sol", preferences: {} }, { idempotencyKey: "chosen:preferences" });
 }
 
 test("TS-8 creation_intent", async () => {
@@ -118,7 +118,7 @@ test("TS-8 creation_intent", async () => {
 
 test("Sessions and agent presets serialize the same persistent effort and preference", async () => {
 	const spec = {
-		workspace: "/caller", model: "gpt-6.3-astra", effort: "persistent", preferences: { reasoningEffort: "persistent" },
+		model: "gpt-6.3-astra", effort: "persistent", preferences: { reasoningEffort: "persistent" },
 	} satisfies AgentSpec;
 	const expected = { ...spec, preferences: { reasoning_effort: "persistent" } };
 	const sessions = new Sessions({

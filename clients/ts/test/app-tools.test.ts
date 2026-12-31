@@ -33,7 +33,7 @@ test("TS-16 app_tools_request_shape sends appTools in the configure request with
 			return Buffer.from(JSON.stringify(configured(request.session)));
 		},
 	};
-	await new Sessions(link).create({ workspace: "/caller", model: "gpt-6.1-sol", appTools: [alpha, beta] }, { idempotencyKey: "app-tools:create" });
+	await new Sessions(link).create({ model: "gpt-6.1-sol", appTools: [alpha, beta] }, { idempotencyKey: "app-tools:create" });
 	await new Session(link, "abc123").update({ appTools: [] }, { idempotencyKey: "app-tools:clear" });
 	assert.deepEqual(bodies[0]!.configuration.appTools, [
 		{ name: "alpha", description: alpha.description, input_schema: alpha.inputSchema, replay: "safe", restart_limit: 2, wait_ms: 5000 },
@@ -63,7 +63,7 @@ test("TS-16 app_tools_round_trip declares, replaces, clears and refuses a child 
 			providers: { codex: { endpoint: `http://127.0.0.1:${address.port}/responses`, unauthenticated: true } },
 		}, { binary: binary ?? "rui" });
 		const session = await rui.sessions.create({
-			workspace: root, connection: "codex", model: "gpt-6-sol", effort: "low", compactAt: 100000, tools: ["bash"], permissionMode: "ask", appTools: [alpha, beta],
+			connection: "codex", model: "gpt-6-sol", effort: "low", compactAt: 100000, tools: ["shell"], permissionMode: "ask", appTools: [alpha, beta],
 		}, { idempotencyKey: "app-tools:root" });
 		assert.deepEqual((await session.status()).appTools, ["alpha", "beta"]);
 
@@ -73,7 +73,7 @@ test("TS-16 app_tools_round_trip declares, replaces, clears and refuses a child 
 		await session.update({ appTools: [] }, { idempotencyKey: "app-tools:clear" });
 		assert.deepEqual((await session.status()).appTools, []);
 
-		const spec = { parent: session.id, model: "gpt-6-sol", tools: ["bash"], permissionMode: "ask" } as const;
+		const spec = { parent: session.id, model: "gpt-6-sol", tools: ["shell"], permissionMode: "ask" } as const;
 		const child = await rui.sessions.create(spec, { idempotencyKey: "app-tools:child" });
 		assert.equal((await child.status()).parent, session.id);
 		for (const appTools of [[], [alpha]]) {

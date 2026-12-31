@@ -433,7 +433,7 @@ test("TS-7 feed parts entries", async () => {
 	];
 	let failParts = false;
 	let onPart: (() => void) | undefined;
-	const link: Link = { async exchange(path, build, _environment, limits) {
+	const link: Link = { async exchange(path, build, limits) {
 		const body = JSON.parse(build("store"));
 		requests.push({ path, body, limits });
 		if (path === "/v1/activity-page") return Buffer.from(JSON.stringify({ work: { actions: { stop: false, interrupt: null, decide: null } }, delta: "full", since: null, items: rows, more: false, end: "3" }));

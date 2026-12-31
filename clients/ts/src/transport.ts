@@ -31,7 +31,6 @@ export interface Post {
 	path: string;
 	body: string;
 	instance?: string;
-	environment?: Buffer;
 	limits?: ReplyLimits;
 	signal?: AbortSignal;
 }
@@ -58,15 +57,13 @@ export class HostFenceReply extends RuiRequestError {
 
 export function post(call: Post): Promise<Buffer> {
 	if (call.signal?.aborted) return Promise.reject(call.signal.reason);
-	const json = Buffer.from(call.body);
-	const payload = call.environment ? Buffer.concat([call.environment, json]) : json;
+	const payload = Buffer.from(call.body);
 	const headers: Record<string, string> = {
 		"Content-Type": "application/json",
 		"Content-Length": String(payload.length),
 		"X-Rui-Wire-Version": WIRE_VERSION,
 	};
 	if (call.instance !== undefined) headers["X-Rui-Host-Instance"] = call.instance;
-	if (call.environment !== undefined) headers["X-Rui-Environment-Bytes"] = String(call.environment.length);
 	if (call.attempt) headers["X-Rui-Profile"] = call.attempt.id;
 	let timings: string[] | undefined;
 	const result = new Promise<Buffer>((resolve, reject) => {

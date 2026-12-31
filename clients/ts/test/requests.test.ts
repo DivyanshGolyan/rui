@@ -18,14 +18,14 @@ test("configuration preserves omitted, null and value states and normalizes tool
 		},
 	};
 	const session = new Session(link, "session");
-	await session.update({ tools: ["write", "bash", "write"], compactAt: 0, effort: null, label: 'a"\nlabel' });
+	await session.update({ tools: ["write", "shell", "write"], compactAt: 0, effort: null, label: 'a"\nlabel' });
 	await session.update({ compactAt: 2000, effort: "none", label: null });
 	await session.update({});
 	const [first, second, third] = requests;
 	assert.ok(first && second && third);
 	assert.equal(first.version, WIRE_VERSION);
 	assert.deepEqual(first.configuration, {
-        tools: ["bash", "write"], compactAt: 0, effort: null, label: 'a"\nlabel',
+        tools: ["shell", "write"], compactAt: 0, effort: null, label: 'a"\nlabel',
     });
     assert.equal(second.configuration.compactAt, 2000);
     assert.equal(second.configuration.effort, "none");
@@ -47,8 +47,8 @@ function report(work: CurrentReport["work"], parent: string | null = null): Curr
 	return {
 		version: WIRE_VERSION, type: "session_report", delta: "full", since: null, profile: "current", archive_state: "active",
 		session: {
-			reference: "abc123", parent, workspace: "/work", connection: "openai", model: "model-a", revision: "1",
-			tools: ["bash"], loaded_tools: ["bash"], app_tools: [], permission_mode: "ask", label: "Review", created_at: "1",
+			reference: "abc123", parent, connection: "openai", model: "model-a", revision: "1",
+			tools: ["shell"], loaded_tools: ["shell"], app_tools: [], permission_mode: "ask", label: "Review", created_at: "1",
 			instructions: { type: "text", bytes: "0", sha256: "0".repeat(64) }, output_schema: null, compaction_instructions: null, metadata: null,
 			compaction_trigger: "100000", context_estimate: null, output_reservation: "0",
 			compaction_trigger_override: null, output_reservation_override: null,
@@ -110,7 +110,7 @@ test("status requests the Current profile and maps reported facts and parent los
 		};
 		assert.deepEqual(await new Session(link, 'session"\n').status(), {
 			archiveState, state: "idle", since: "9007199254740993", turn: null, operation: null, canStop: false, decide: null, interruptTarget: null, retryOffer: null, pendingMessages: "9007199254740993",
-			parent, label: "Review", model: "model-a", effort: "high", tools: ["bash"], loadedTools: ["bash"], appTools: [], permissionMode: "ask", latestOutcome,
+			parent, label: "Review", model: "model-a", effort: "high", tools: ["shell"], loadedTools: ["shell"], appTools: [], permissionMode: "ask", latestOutcome,
 		});
 	}
 });
@@ -145,10 +145,10 @@ async function servedCase1() {
 
 test("status preserves configured and loaded tool intent from each Current report", async () => {
 	const configurations = [
-		{ tools: ["bash", "find_tools", "lookup", "none"], loaded_tools: ["find_tools", "none"] },
-		{ tools: ["bash", "find_tools", "lookup", "none"], loaded_tools: ["find_tools", "lookup", "none"] },
-		{ tools: ["bash", "find_tools"], loaded_tools: ["find_tools"] },
-		{ tools: ["bash"], loaded_tools: ["bash"] },
+		{ tools: ["find_tools", "lookup", "none", "shell"], loaded_tools: ["find_tools", "none"] },
+		{ tools: ["find_tools", "lookup", "none", "shell"], loaded_tools: ["find_tools", "lookup", "none"] },
+		{ tools: ["find_tools", "shell"], loaded_tools: ["find_tools"] },
+		{ tools: ["shell"], loaded_tools: ["shell"] },
 		{ tools: [], loaded_tools: [] },
 	];
 	let reads = 0;
@@ -254,7 +254,7 @@ test("interrupt treats only resolved or mismatched targets as no effect", async 
 
 
 test("creation sends explicit settings without Host client defaults", async () => {
-	const spec = { workspace: "/caller", model: "custom-model", effort: null, compactAt: 1234, tools: [] as readonly string[], permissionMode: "ask" } satisfies SessionSpec;
+	const spec = { model: "custom-model", effort: null, compactAt: 1234, tools: [] as readonly string[], permissionMode: "ask" } satisfies SessionSpec;
 	const link: Link = {
 		async exchange(_path, build) {
 			const request = JSON.parse(build("store"));
@@ -265,7 +265,7 @@ test("creation sends explicit settings without Host client defaults", async () =
 			assert.deepEqual(request.configuration.tools, []);
 			assert.deepEqual(request.configuration.permissionMode, "ask");
 			assert.deepEqual(request.configuration.connection, undefined);
-			assert.equal(request.configuration.workspace, "/caller");
+			assert.ok(!Object.hasOwn(request.configuration, "workspace"));
 			return Buffer.from(JSON.stringify(configured("")));
 		},
 	};
@@ -340,26 +340,28 @@ test("creation can name a preset without inventing missing fields", async () => 
 	await new Sessions(link).create({ preset: "review", effort: null, outputSchema: null }, { idempotencyKey: "preset" });
 });
 
-function presetTypeContract(sessions: Sessions): void {
+function presetTypeContract(sessions: Sessions, session: Session): void {
 	void sessions.create({ preset: "review" }, { idempotencyKey: "preset" });
-	void sessions.create({ preset: "review", workspace: "/caller" }, { idempotencyKey: "preset-workspace" });
-	void sessions.create({ workspace: "/caller", model: "gpt-6.1-sol" }, { idempotencyKey: "empty-settings" });
-	void sessions.create({ workspace: "/caller", model: "gpt-6.1-sol", instructions: "Do this" }, { idempotencyKey: "partial" });
+	void sessions.create({ model: "gpt-6.1-sol" }, { idempotencyKey: "empty-settings" });
+	void sessions.create({ model: "gpt-6.1-sol", instructions: "Do this" }, { idempotencyKey: "partial" });
 	void sessions.create({ parent: "p4rent", model: "gpt-6.1-sol" }, { idempotencyKey: "child" });
 	void sessions.create({ parent: "p4rent", preset: "review", connection: "openai" }, { idempotencyKey: "child-preset" });
 	// @ts-expect-error a root needs a model unless a preset supplies it
-	void sessions.create({ workspace: "/caller" }, { idempotencyKey: "missing-root-model" });
+	void sessions.create({}, { idempotencyKey: "missing-root-model" });
 	// @ts-expect-error a child needs a model unless a preset supplies it
 	void sessions.create({ parent: "p4rent" }, { idempotencyKey: "missing-child-model" });
-	// @ts-expect-error root creation always carries the caller's Workspace
-	void sessions.create({}, { idempotencyKey: "empty" });
-	// @ts-expect-error disabling Bash does not make the root Workspace optional
 	void sessions.create({ model: "gpt-6.1-sol", tools: [] }, { idempotencyKey: "no-tools" });
-	// @ts-expect-error a child inherits its Workspace
+	// @ts-expect-error a Session has no directory
+	void sessions.create({ model: "gpt-6.1-sol", workspace: "/caller" }, { idempotencyKey: "root-workspace" });
+	// @ts-expect-error a preset override has no directory
+	void sessions.create({ preset: "review", workspace: "/caller" }, { idempotencyKey: "preset-workspace" });
+	// @ts-expect-error a child has no directory
 	void sessions.create({ parent: "p4rent", model: "gpt-6.1-sol", workspace: "/caller" }, { idempotencyKey: "child-workspace" });
+	// @ts-expect-error a Message has no environment
+	void session.send("message", { idempotencyKey: "message", env: {} });
 	void sessions.create({ parent: "p4rent", model: "gpt-6.1-sol", connection: "openai" }, { idempotencyKey: "child-provider" });
 	// @ts-expect-error an explicit null model is never valid
-	void sessions.create({ workspace: "/caller", model: null }, { idempotencyKey: "null-model" });
+	void sessions.create({ model: null }, { idempotencyKey: "null-model" });
 	// @ts-expect-error a preset name is never null
 	void sessions.create({ preset: null }, { idempotencyKey: "null" });
 	// @ts-expect-error presets only seed creation
@@ -374,7 +376,7 @@ test("unknown tool refusals preserve MCP advisory detail through request errors"
 		const detail = code === "mcp_server_unavailable" ? message : "spec.tools: lookup is not a known tool";
 		const link: Link = { exchange: async () => Buffer.from(JSON.stringify({ answer: { status: "rejected", code, message: detail } })) };
 		const session = new Session(link, "abc123");
-		const spec = { workspace: "/caller", model: "model-a", effort: null, compactAt: 1000, tools: ["lookup"], permissionMode: "ask" } satisfies SessionSpec;
+		const spec = { model: "model-a", effort: null, compactAt: 1000, tools: ["lookup"], permissionMode: "ask" } satisfies SessionSpec;
 		for (const request of [
 			() => new Sessions(link).create(spec, { idempotencyKey: "create" }),
 			() => session.update({ tools: ["lookup"] }),
@@ -409,8 +411,8 @@ test("create parent is a create-only relation in the shared wire spec", async ()
         return Buffer.from(JSON.stringify(configured("")));
     } };
     const sessions = new Sessions(link);
-    await sessions.create({ parent: "p4rent", model: "model-a", tools: ["bash"], permissionMode: "ask", effort: null, compactAt: 1000 }, { idempotencyKey: "child" });
-    assert.deepEqual(requests[0]?.configuration, { parent: "p4rent", model: "model-a", tools: ["bash"], permissionMode: "ask", effort: null, compactAt: 1000 });
+    await sessions.create({ parent: "p4rent", connection: "other", model: "model-a", tools: ["shell"], permissionMode: "ask", effort: null, compactAt: 1000 }, { idempotencyKey: "child" });
+    assert.deepEqual(requests[0]?.configuration, { parent: "p4rent", connection: "other", model: "model-a", tools: ["shell"], permissionMode: "ask", effort: null, compactAt: 1000 });
     // @ts-expect-error parent cannot change on an existing Session
     const invalid: SessionUpdate = { parent: "p4rent" };
     void invalid;

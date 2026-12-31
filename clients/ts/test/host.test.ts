@@ -373,7 +373,7 @@ test("connect waits for a missing socket and checks the child's instance when it
 	const { dir, executable } = startupFixture(t, receiptOnly);
 	const path = join(dir, "rui.sock");
 	writeFileSync(path, "");
-	const server = createServer((_request, reply) => reply.end(JSON.stringify({ instance: receiptInstance, store: "fixture" })));
+	const server = createServer((_request, reply) => reply.end(JSON.stringify({ version: WIRE_VERSION, instance: receiptInstance, store: "fixture" })));
 	const connections = channel("net.client.socket");
 	function removeBeforeConnect(message: unknown) {
 		if (!message || typeof message !== "object" || !("socket" in message) || !(message.socket instanceof Socket)) return;
@@ -456,27 +456,32 @@ test("without its child's readiness receipt connect never probes an existing soc
 	}
 });
 
-test("a child's receipt must match the socket's instance before adoption", { timeout: 10_000 }, async (t) => {
-	const { dir: root, executable } = startupFixture(t, receiptOnly);
-	const seen: (string | string[] | undefined)[] = [];
-	const existing = createServer((request, reply) => {
-		seen.push(request.headers["x-rui-host-instance"]);
-		reply.end(JSON.stringify({ instance: "b".repeat(32), store: "/existing-store" }));
+for (const [reason, instance, version] of [
+	["readiness instance", "b".repeat(32), WIRE_VERSION],
+	["wire version", receiptInstance, WIRE_VERSION === "00000000" ? "00000001" : "00000000"],
+] as const) {
+	test(`connect verifies the ${reason} before adoption`, { timeout: 10_000 }, async (t) => {
+		const { dir: root, executable } = startupFixture(t, receiptOnly);
+		const seen: unknown[] = [];
+		const existing = createServer((request, reply) => {
+			seen.push([request.url, request.headers["x-rui-host-instance"], request.headers["x-rui-wire-version"]]);
+			reply.end(JSON.stringify({ version, instance, store: "/existing-store" }));
+		});
+		existing.listen(join(root, "rui.sock"));
+		let adopted: Rui | undefined;
+		try {
+			await once(existing, "listening");
+			await assert.rejects(async () => {
+				adopted = await connect(newStore(), { interface: { dir: root } }, { binary: executable });
+			}, (error: unknown) => error instanceof RuiUnavailableError && error.message.includes(reason));
+			assert.deepEqual(seen, [["/v1/host-info", receiptInstance, WIRE_VERSION]]);
+		} finally {
+			await adopted?.close();
+			existing.closeAllConnections();
+			await new Promise<void>((resolve, reject) => existing.close((error) => error ? reject(error) : resolve()));
+		}
 	});
-	existing.listen(join(root, "rui.sock"));
-	let adopted: Rui | undefined;
-	try {
-		await once(existing, "listening");
-		await assert.rejects(async () => {
-			adopted = await connect(newStore(), { interface: { dir: root } }, { binary: executable });
-		}, (error: unknown) => error instanceof RuiUnavailableError && /readiness instance/.test(error.message));
-		assert.deepEqual(seen, [receiptInstance]);
-	} finally {
-		await adopted?.close();
-		existing.closeAllConnections();
-		await new Promise<void>((resolve, reject) => existing.close((error) => error ? reject(error) : resolve()));
-	}
-});
+}
 
 test("an explicitly named OpenAI environment source reaches the child, not the document", { skip }, async () => {
 	const name = "RUI_TS_OPENAI_SOURCE";
@@ -539,7 +544,7 @@ test("pause holds queued work from the start of a replacement Host", { skip }, a
 		rmSync(root, { recursive: true, force: true });
 	});
 	await rui.pause();
-	const session = await rui.sessions.create({ workspace: root, connection: "openai", model: "model-a" }, { idempotencyKey: "create" });
+	const session = await rui.sessions.create({ connection: "openai", model: "model-a" }, { idempotencyKey: "create" });
 	await session.send("queued", { idempotencyKey: "send" });
 	const exited = waitForUnreferencedHostExit(t, rui);
 	process.kill(rui.pid!, "SIGKILL");
@@ -1149,7 +1154,7 @@ process.stdin.on("data", chunk => {
       if (Buffer.byteLength(input.slice(end + 4)) < length) return;
       const request = JSON.parse(input.slice(end + 4));
       if (request.store !== "" && request.store !== id) process.exit(3);
-      const body = JSON.stringify({version:${JSON.stringify(WIRE_VERSION)},type:"host_info",store:id,instance:String(attempt).padStart(32, "0"),active_capacity:"2",intake_capacity:"100",descriptor_limit:"1024",started_at:"1792918800",custody_occupied:"0",paused:false,innodb_doublewrite:"OFF",capabilities:{bash:true,providers:{codex:"unserved",openai:"key_file"}}});
+      const body = JSON.stringify({version:${JSON.stringify(WIRE_VERSION)},type:"host_info",store:id,instance:String(attempt).padStart(32, "0"),active_capacity:"2",intake_capacity:"100",descriptor_limit:"1024",started_at:"1792918800",custody_occupied:"0",paused:false,innodb_doublewrite:"OFF",capabilities:{connections:[{name:"openai",route:"key_file"}]}});
       socket.end("HTTP/1.1 200 OK\r\nContent-Length: " + Buffer.byteLength(body) + "\r\n\r\n" + body);
     });
   }).listen(require("node:path").join(frame.interface.dir, "rui.sock"), () => {
@@ -1273,7 +1278,7 @@ test("collection search finds a queued Message in each Session and opens its exa
 	try {
 		const texts = new Map<string, string>();
 		for (const label of ["clipboard", "parser"]) {
-			const session = await rui.sessions.create({ workspace: root, model: "model-a", connection: "openai", label }, { idempotencyKey: `create:${label}` });
+			const session = await rui.sessions.create({ model: "model-a", connection: "openai", label }, { idempotencyKey: `create:${label}` });
 			const text = `Review the ${label} regression`;
 			await session.send(text, { idempotencyKey: `send:${label}` });
 			texts.set(session.id, text);

@@ -105,7 +105,7 @@ export async function readDiagnostics(link: Link, session: string, selector: Dia
 	if (!isCursor(cursor)) throw new TypeError("Invalid diagnostic cursor");
 	const bytes = await link.exchange("/v1/diagnostics", store =>
 		JSON.stringify({ version: WIRE_VERSION, kind: "diagnostics", store, session, ...(subject ?? { cursor }) } satisfies Schemas["DiagnosticsRequest"]),
-		undefined, { max: 64 * 1024 }, signal);
+		{ max: 64 * 1024 }, signal);
 	if (!isUtf8(bytes)) invalid();
 	let reply: unknown;
 	try { reply = JSON.parse(bytes.toString("utf8")); } catch { invalid(); }

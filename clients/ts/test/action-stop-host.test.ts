@@ -24,7 +24,7 @@ test("stopAction reaches the native owner and recovers its original answer", { s
 	t.after(() => rmSync(root, { recursive: true, force: true }));
 	const provider = await ScriptedProvider.start();
 	provider.queue(
-		{ toolCalls: [{ name: "bash", arguments: { cmd: "exit 99", description: "Await approval" }, callId: "held-call" }] },
+		{ toolCalls: [{ name: "shell", arguments: { operation: "open", directory: root }, callId: "held-call" }] },
 		{ text: "done" },
 	);
 	let rui: Rui | undefined;
@@ -33,7 +33,7 @@ test("stopAction reaches the native owner and recovers its original answer", { s
 			store: { sqlite: { dir: join(root, "store") } },
 			...provider.settings,
 		}, { binary: binary ?? "rui" });
-		const spec = { workspace: root, connection: "openai", model: SCRIPTED_MODEL, effort: null, compactAt: 100000, tools: ["bash"], permissionMode: "ask" } satisfies Parameters<typeof rui.sessions.create>[0];
+		const spec = { connection: "openai", model: SCRIPTED_MODEL, effort: null, compactAt: 100000, tools: ["shell"], permissionMode: "ask" } satisfies Parameters<typeof rui.sessions.create>[0];
 		const session = await rui.sessions.create(spec, { idempotencyKey: "session" });
 		await session.send("run", { idempotencyKey: "message" });
 		let action: string | undefined;

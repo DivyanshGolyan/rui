@@ -21,7 +21,7 @@ const hit = {
 test("collection search returns one addressable page and keeps its cursor opaque", async () => {
 	const signal = new AbortController().signal;
 	const bodies: unknown[] = [];
-	const sessions = new Sessions({ exchange: async (path, body, _env, limits, forwarded) => {
+	const sessions = new Sessions({ exchange: async (path, body, limits, forwarded) => {
 		assert.equal(path, "/v1/session-search");
 		assert.equal(forwarded, signal);
 		assert.equal(limits?.max, 256 * 1024);

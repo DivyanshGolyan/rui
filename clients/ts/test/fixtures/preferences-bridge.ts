@@ -3,12 +3,12 @@ import { RuiRequestError, type HostSettings } from "../../src/index.ts";
 import { WIRE_VERSION } from "../../src/transport.ts";
 import { configureWitness } from "./configure-witness.ts";
 
-await configureWitness<{ binary: string; settings: HostSettings; workspace: string }>(async (rui, { workspace }) => {
+await configureWitness<{ binary: string; settings: HostSettings }>(async (rui) => {
 	const preferences = { reasoningEffort: "max", permissionMode: "bypass" } as const;
 	const cases = [
-		{ workspace, connection: "openai", model: "gpt-5.5", preferences },
-		{ workspace, connection: "openai", model: "gpt-6.1-sol", preferences },
-		{ workspace, connection: "openai", model: "gpt-5.5", preferences, effort: "high", permissionMode: "ask" },
+		{ connection: "openai", model: "gpt-5.5", preferences },
+		{ connection: "openai", model: "gpt-6.1-sol", preferences },
+		{ connection: "openai", model: "gpt-5.5", preferences, effort: "high", permissionMode: "ask" },
 	] as const;
 	const reports: unknown[] = [];
 	for (const [index, spec] of cases.entries()) {
@@ -43,7 +43,7 @@ await configureWitness<{ binary: string; settings: HostSettings; workspace: stri
 			assert.equal(retained.session.permission_mode, "ask");
 		}
 	}
-	const parent = await rui.sessions.create({ workspace, connection: "openai", model: "gpt-5.5", permissionMode: "ask" },
+	const parent = await rui.sessions.create({ connection: "openai", model: "gpt-5.5", permissionMode: "ask" },
 		{ idempotencyKey: "preferences:parent" });
 	await assert.rejects(
 		rui.sessions.create({ parent: parent.id, model: "gpt-6.1-sol", permissionMode: "bypass" },
@@ -62,13 +62,13 @@ await configureWitness<{ binary: string; settings: HostSettings; workspace: stri
 		}))).toString("utf8"));
 		assert.equal(report.session.parent, parent.id);
 		assert.equal(report.session.connection, "openai");
-		assert.equal(report.session.workspace, workspace);
+		assert.ok(!Object.hasOwn(report.session, "workspace"));
 		assert.equal(report.session.model, model);
 		assert.equal(report.session.reasoning_effort, effort);
 		assert.equal(report.session.permission_mode, "ask");
 	}
 	await assert.rejects(
-		rui.sessions.create({ workspace, connection: "openai", model: "gpt-6.1-sol", preferences, effort: "max" },
+		rui.sessions.create({ connection: "openai", model: "gpt-6.1-sol", preferences, effort: "max" },
 			{ idempotencyKey: "preferences:unsupported-explicit" }),
 		(error: unknown) => error instanceof RuiRequestError && error.code === "unsupported_reasoning_effort",
 	);

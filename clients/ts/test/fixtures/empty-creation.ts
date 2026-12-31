@@ -3,7 +3,7 @@ import { WIRE_VERSION } from "../../src/transport.ts";
 import { configureWitness } from "./configure-witness.ts";
 
 await configureWitness<{
-	binary: string; settings: HostSettings; binding: AgentSpec & { workspace: string; model: string };
+	binary: string; settings: HostSettings; binding: AgentSpec;
 }>(async (rui, { binding }) => {
 	const session = await rui.sessions.create(binding, { idempotencyKey: "empty-creation:typescript:0" });
 	const report = await rui.call("/v1/inspect-session", JSON.stringify({

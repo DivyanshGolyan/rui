@@ -24,7 +24,7 @@ async function connect(settings: Partial<HostSettings> = {}): Promise<Rui> {
 	}, { binary: binary ?? "rui" });
 }
 
-const spec = { workspace: tmpdir(), connection: "openai", model: "gpt-6.1-sol", effort: "low", compactAt: 100000, tools: ["bash" as const], permissionMode: "ask" as const, label: "first" } satisfies AgentSpec;
+const spec = { connection: "openai", model: "gpt-6.1-sol", effort: "low", compactAt: 100000, tools: ["shell" as const], permissionMode: "ask" as const, label: "first" } satisfies AgentSpec;
 
 test("create, list, send, update, interrupt and stop a Session", { skip }, async () => {
 	const rui = await connect();
@@ -42,7 +42,7 @@ test("create, list, send, update, interrupt and stop a Session", { skip }, async
 		const listed = await rui.sessions.list();
 		assert.deepEqual(listed.map((each) => [each.id, each.label, each.parent]), [[session.id, "first", null]]);
 
-		const receipt = await session.send("hello", { idempotencyKey: "msg:1", env: { PATH: "/usr/bin" } });
+		const receipt = await session.send("hello", { idempotencyKey: "msg:1" });
 		assert.match(receipt.messageId, /^[0-9]+$/);
 		assert.equal((await session.send("hello", { idempotencyKey: "msg:1" })).messageId, receipt.messageId);
 
@@ -93,7 +93,7 @@ test("status reflects an idle Session and paused queued work", { skip }, async (
 		assert.deepEqual(idle, {
 			archiveState: "active", state: "idle", since: idle.since, turn: null, operation: null, interruptTarget: null, retryOffer: null, pendingMessages: "0",
 			canStop: false, decide: null,
-			parent: null, label: "first", model: spec.model, effort: "low", tools: ["bash"], loadedTools: ["bash"], appTools: [], permissionMode: "ask", latestOutcome: null,
+			parent: null, label: "first", model: spec.model, effort: "low", tools: ["shell"], loadedTools: ["shell"], appTools: [], permissionMode: "ask", latestOutcome: null,
 		});
 		assert.match(idle.since, /^[1-9][0-9]*$/);
 		await session.send("queued", { idempotencyKey: "status:message" });
@@ -122,8 +122,8 @@ test("status agrees with native and CLI inspection for configured and loaded too
 	const rui = await connect({ store: { sqlite: { dir: storeDirectory } }, interface: interfaceSettings, execution: { paused: true } });
 	try {
 		const configurations = [
-			{ tools: ["bash", "find_tools"], loadedTools: ["find_tools"] },
-			{ tools: ["bash"], loadedTools: ["bash"] },
+			{ tools: ["find_tools", "shell"], loadedTools: ["find_tools"] },
+			{ tools: ["shell"], loadedTools: ["shell"] },
 			{ tools: [], loadedTools: [] },
 		];
 		const session = await rui.sessions.create({ ...spec, ...configurations[0] }, { idempotencyKey: "chat:tool-intent" });
@@ -260,7 +260,7 @@ test("an attached child accepts an explicit connection and refuses wider authori
 	try {
 		await rui.pause();
 		const parent = await rui.sessions.create(spec, { idempotencyKey: "parent:root" });
-		const childSpec = { parent: parent.id, connection: spec.connection, model: spec.model, effort: spec.effort, compactAt: spec.compactAt, tools: ["bash"], permissionMode: "ask" as const };
+		const childSpec = { parent: parent.id, connection: spec.connection, model: spec.model, effort: spec.effort, compactAt: spec.compactAt, tools: ["shell"], permissionMode: "ask" as const };
 		const child = await rui.sessions.create(childSpec, { idempotencyKey: "parent:child" });
 		assert.equal((await child.status()).parent, parent.id);
 		assert.equal((await child.status()).pendingMessages, "0");
@@ -269,10 +269,9 @@ test("an attached child accepts an explicit connection and refuses wider authori
 		for (const [overrides, code] of [
 			[{ tools: ["web_search"] }, "tools_not_in_parent"],
 			[{ permissionMode: "bypass" as const }, "permission_mode_wider_than_parent"],
-			[{ workspace: tmpdir() }, "parent_workspace_forbidden"],
 			[{ parent: "zzzzzz" }, "unknown_session"],
 		] as const) {
-			await assert.rejects(rui.sessions.create({ ...childSpec, ...overrides } as never, { idempotencyKey: `parent:${code}` }),
+			await assert.rejects(rui.sessions.create({ ...childSpec, ...overrides }, { idempotencyKey: `parent:${code}` }),
 				(error: unknown) => error instanceof RuiRequestError && error.code === code);
 		}
 	} finally {
@@ -308,7 +307,7 @@ test("replaying an interruption cannot cut a later model call", { skip, timeout:
 			providers: { codex: { endpoint: `http://127.0.0.1:${address.port}/responses`, unauthenticated: true } },
 		}, { binary: binary ?? "rui" });
 		const session = await rui.sessions.create({ connection: "codex", model: "gpt-6-sol", effort: "low", compactAt: 100000,
-			workspace: root, tools: [], permissionMode: "ask" }, { idempotencyKey: "session" });
+			tools: [], permissionMode: "ask" }, { idempotencyKey: "session" });
 		await session.send("first", { idempotencyKey: "first" });
 		await until(async () => responses.length >= 1 && (await session.status()).interruptTarget !== null);
 		const first = (await session.status()).interruptTarget;

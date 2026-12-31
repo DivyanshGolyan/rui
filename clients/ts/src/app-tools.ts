@@ -137,11 +137,11 @@ export function serveAppTools(link: ServeLink, lane: string, tools: readonly App
 
 		let changedDuringClaim = false;
 		const statusLink: Link = {
-			async exchange(path, build, environment, limits) {
+			async exchange(path, build, limits) {
 				for (let attempt = 0; ; attempt++) {
 					signal.throwIfAborted();
 					try {
-						return await link.exchange(path, build, environment, limits, signal);
+						return await link.exchange(path, build, limits, signal);
 					} catch (error) {
 						if (signal.aborted || !retryStatusRead(error, attempt)) throw error;
 						await pause(Math.min(REOPEN_MS * 2 ** attempt, MAX_RETRY_MS), signal);
@@ -181,7 +181,7 @@ export function serveAppTools(link: ServeLink, lane: string, tools: readonly App
 				if (!tool) throw new Error(`no app tool named ${call.name} is served here`);
 				const argumentsText = (await link.exchange("/v1/read-action-arguments", (store) => JSON.stringify({
 					version: WIRE_VERSION, kind: "read_action_arguments", store, session: call.session, action: call.action,
-				} satisfies Schemas["ReadActionArgumentsRequest"]), undefined, undefined, running)).toString("utf8");
+				} satisfies Schemas["ReadActionArgumentsRequest"]), undefined, running)).toString("utf8");
 				do await status.pending; while (status.pending);
 				if (running.aborted) return;
 				const result = await tool.run(JSON.parse(argumentsText), {
@@ -191,7 +191,7 @@ export function serveAppTools(link: ServeLink, lane: string, tools: readonly App
 					publish: async (key, value) => {
 						await link.exchange("/v1/action-publish", (store) => JSON.stringify({
 							version: WIRE_VERSION, kind: "action_publish", store, handle: call.handle, key, value,
-						} satisfies Schemas["ActionPublishRequest"]), undefined, undefined, running);
+						} satisfies Schemas["ActionPublishRequest"]), undefined, running);
 					},
 				});
 				text = typeof result === "string" ? result : result.text;
@@ -219,7 +219,7 @@ export function serveAppTools(link: ServeLink, lane: string, tools: readonly App
 				try {
 					reply = JSON.parse((await link.exchange("/v1/app-call-claim", (store) => JSON.stringify({
 						version: WIRE_VERSION, kind: "app_call_claim", store, lane, line: under, claim, served,
-					} satisfies Schemas["AppCallClaimRequest"]), undefined, undefined, signal)).toString("utf8"));
+					} satisfies Schemas["AppCallClaimRequest"]), undefined, signal)).toString("utf8"));
 				} catch (error) {
 					if (signal.aborted && !isLatchedStoreFailure(error)) return;
 					if (error instanceof RuiStoreFailedError) throw error;

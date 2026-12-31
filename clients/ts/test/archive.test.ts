@@ -45,7 +45,7 @@ test("archive refusals preserve server errors and start no work", async () => {
 
 test("session lists keep archive visibility across pages and expose independent metadata", async () => {
 	for (const archive of [undefined, "active", "archived", "all"] as const) {
-		const requests: { archive: string; workspace: null; before: string }[] = [];
+		const requests: unknown[] = [];
 		const sessions = new Sessions({ exchange: async (path, build) => {
 			assert.equal(path, "/v1/list-sessions");
 			requests.push(JSON.parse(build("/store")));
@@ -57,10 +57,9 @@ test("session lists keep archive visibility across pages and expose independent 
 		} });
 		const options: ListSessionsOptions | undefined = archive === undefined ? undefined : { archive };
 		assert.deepEqual(await sessions.list(options), ["k7m2qx", "09azvw"].map((id) => ({ id, label: null, parent: null, creator: null, state: "idle", canStop: false, decide: null, interruptTarget: null, retryOffer: null, archiveState: "archived", stateChangeAt: "1", subtreeStateChangeAt: "1", descendantCount: "0", descendantNeedsYouCount: "0" })));
-		assert.deepEqual(requests.map(({ archive, workspace, before }) => ({ archive, workspace, before })), [
-			{ archive: archive ?? "active", workspace: null, before: "0" },
-			{ archive: archive ?? "active", workspace: null, before: "8" },
-		]);
+		assert.deepEqual(requests, ["0", "8"].map(before => ({
+			version: WIRE_VERSION, kind: "list_sessions", store: "/store", archive: archive ?? "active", before,
+		})));
 	}
 });
 

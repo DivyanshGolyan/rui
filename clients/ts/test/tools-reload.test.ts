@@ -52,7 +52,7 @@ function fakeLink(asked: Asks, statuses: Poll[], reloadInstance = HOST, statusIn
 	const bodies: { path: string; body: unknown }[] = [];
 	let polls = 0;
 	const link: Link = {
-		exchange: async (path, build, _environment, _limits, signal) => {
+		exchange: async (path, build, _limits, signal) => {
 			const body = JSON.parse(build('store"\n'));
 			bodies.push({ path, body });
 			if (path === "/v1/control/tools-reload") {

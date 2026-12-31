@@ -53,7 +53,7 @@ function scripted(options: { intercept?: (path: string, signal?: AbortSignal) =>
 	};
 	let current: Line | undefined;
 	const link: ServeLink = {
-		async exchange(path, build, _environment, _limits, signal) {
+		async exchange(path, build, _limits, signal) {
 			const request = JSON.parse(build("/store")) as Record<string, unknown>;
 			requests.push({ path, ...request });
 			const intercepted = options.intercept?.(path, signal);

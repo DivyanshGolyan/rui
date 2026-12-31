@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -9,12 +9,13 @@ import { SCRIPTED_MODEL, ScriptedProvider } from "ruicode/testing";
 
 const binary = process.env.RUI_BINARY;
 
-test("a scripted tool call then a final answer, read back from the second request", { skip: binary ? false : "set RUI_BINARY to a built rui", timeout: 60_000 }, async (t) => {
+test("only an explicit shell open returns directory guidance to the model", { skip: binary ? false : "set RUI_BINARY to a built rui", timeout: 60_000 }, async (t) => {
 	const root = realpathSync(mkdtempSync(join(tmpdir(), "rui-ts-scripted-")));
 	t.after(() => rmSync(root, { recursive: true, force: true }));
 	const provider = await ScriptedProvider.start();
+	writeFileSync(join(root, "AGENTS.md"), "scripted-guidance");
 	provider.queue(
-		{ toolCalls: [{ name: "bash", arguments: { cmd: "echo scripted-output", description: "Print a marker" }, callId: "call-1" }] },
+		{ toolCalls: [{ name: "shell", arguments: { operation: "open", directory: root }, callId: "call-1" }] },
 		{ text: "done" },
 	);
 	const rui = await Rui.connect({ store: { sqlite: { dir: join(root, "store") } }, ...provider.settings }, { binary: binary ?? "rui" });
@@ -24,9 +25,9 @@ test("a scripted tool call then a final answer, read back from the second reques
 	});
 	const session = await rui.sessions.create({
 		connection: "openai", model: SCRIPTED_MODEL, effort: null, compactAt: 100000,
-		workspace: root, tools: ["bash"], loadedTools: ["bash"], permissionMode: "bypass",
+		tools: ["shell"], loadedTools: ["shell"], permissionMode: "bypass",
 	}, { idempotencyKey: "scripted:session" });
-	await session.send("run the marker", { idempotencyKey: "scripted:message" });
+	await session.send("open the shell", { idempotencyKey: "scripted:message" });
 	let answer: string | undefined;
 	for await (const entry of session.listActivity({ follow: true, signal: AbortSignal.any([t.signal, AbortSignal.timeout(45_000)]) })) {
 		if (entry.kind === "assistant") answer = entry.text ?? "";
@@ -37,14 +38,18 @@ test("a scripted tool call then a final answer, read back from the second reques
 	}
 	assert.equal(answer, "done");
 	assert.equal(provider.requests.length, 2);
-	const [first, second] = provider.requests as [ScriptedProvider["requests"][number], ScriptedProvider["requests"][number]];
+	const [first, second] = provider.requests;
+	assert.ok(first && second);
 	assert.equal(first.model, SCRIPTED_MODEL);
-	assert.match(JSON.stringify([first.tools, first.input]), /"name":"bash"/);
-	const call = second.input.find((item) => (item as { type?: string }).type === "function_call") as { call_id: string; name: string } | undefined;
-	assert.deepEqual({ call_id: call?.call_id, name: call?.name }, { call_id: "call-1", name: "bash" });
-	const output = second.input.find((item) => (item as { type?: string }).type === "function_call_output") as { call_id: string; output: unknown } | undefined;
-	assert.equal(output?.call_id, "call-1");
-	assert.match(JSON.stringify(output?.output), /scripted-output/);
+	assert.match(JSON.stringify([first.tools, first.input]), /"name":"shell"/);
+	assert.doesNotMatch(JSON.stringify(first), /scripted-guidance/);
+	assert.ok(!JSON.stringify(first).includes(root));
+	const output = second.input.find((item) => item !== null && typeof item === "object" && "type" in item && item.type === "function_call_output");
+	assert.ok(output && typeof output === "object" && "call_id" in output && "output" in output);
+	assert.equal(output.call_id, "call-1");
+	assert.ok(typeof output.output === "string");
+	assert.match(output.output, /scripted-guidance/);
+	assert.ok(output.output.includes(root));
 });
 
 test("a scripted context overflow ends the Turn without an answer", { skip: binary ? false : "set RUI_BINARY to a built rui", timeout: 60_000 }, async (t) => {
@@ -58,7 +63,7 @@ test("a scripted context overflow ends the Turn without an answer", { skip: bina
 		await provider.close();
 	});
 	const session = await rui.sessions.create({
-		connection: "openai", model: SCRIPTED_MODEL, effort: null, compactAt: 100000, workspace: root, tools: [], permissionMode: "ask",
+		connection: "openai", model: SCRIPTED_MODEL, effort: null, compactAt: 100000, tools: [], permissionMode: "ask",
 	}, { idempotencyKey: "scripted:overflow" });
 	await session.send("hello", { idempotencyKey: "scripted:overflow-message" });
 	for await (const entry of session.listActivity({ follow: true, signal: AbortSignal.any([t.signal, AbortSignal.timeout(45_000)]) })) {
@@ -82,7 +87,7 @@ test("the transcript holds readable reasoning and each call's offered tool defin
 	});
 	const session = await rui.sessions.create({
 		connection: "openai", model: SCRIPTED_MODEL, effort: null, compactAt: 100000,
-		workspace: root, tools: ["bash"], loadedTools: ["bash"], permissionMode: "bypass",
+		tools: ["shell"], loadedTools: ["shell"], permissionMode: "bypass",
 	}, { idempotencyKey: "scripted:transcript" });
 	await session.send("think first", { idempotencyKey: "scripted:transcript-message" });
 	for await (const entry of session.listActivity({ follow: true, signal: AbortSignal.any([t.signal, AbortSignal.timeout(45_000)]) })) {
@@ -96,7 +101,7 @@ test("the transcript holds readable reasoning and each call's offered tool defin
 	assert.ok(call?.kind === "model_call" && call.tools !== null, JSON.stringify(call));
 	const tools = JSON.parse(await session.readContent(call)) as { name: string; server: string | null; description: string; input_schema: unknown }[];
 	assert.equal(tools.length, Number(call.tools.count));
-	const bash = tools.find((tool) => tool.name === "bash");
-	assert.ok(bash !== undefined && bash.server === null && bash.description.length > 0 && typeof bash.input_schema === "object", JSON.stringify(tools));
-	assert.match(JSON.stringify([provider.requests[0]?.tools, provider.requests[0]?.input]), /"name":"bash"/);
+	const shell = tools.find((tool) => tool.name === "shell");
+	assert.ok(shell !== undefined && shell.server === null && shell.description.length > 0 && typeof shell.input_schema === "object", JSON.stringify(tools));
+	assert.match(JSON.stringify([provider.requests[0]?.tools, provider.requests[0]?.input]), /"name":"shell"/);
 });

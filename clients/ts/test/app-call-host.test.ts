@@ -45,7 +45,7 @@ async function connect(provider: ScriptedProvider, root: string): Promise<Rui> {
 
 async function startSession(rui: Rui, root: string, tools: readonly AppTool[]): Promise<Session> {
 	const session = await rui.sessions.create({
-		workspace: root, connection: "openai", model: SCRIPTED_MODEL, effort: null, compactAt: 100000, tools: [], permissionMode: "bypass", appTools: tools,
+		connection: "openai", model: SCRIPTED_MODEL, effort: null, compactAt: 100000, tools: [], permissionMode: "bypass", appTools: tools,
 	}, { idempotencyKey: "session" });
 	await session.send("call the tool", { idempotencyKey: "message" });
 	return session;
@@ -130,7 +130,7 @@ test("an invalid served name rejects done after one claim", { skip, timeout: 15_
 	try {
 		rui = await connect(provider, root);
 		const session = await rui.sessions.create({
-			workspace: root, connection: "openai", model: SCRIPTED_MODEL, tools: [], appTools: [lookup],
+			connection: "openai", model: SCRIPTED_MODEL, tools: [], appTools: [lookup],
 		}, { idempotencyKey: "invalid-served-name" });
 		const exchange = t.mock.method(rui, "exchange");
 		const server = rui.tools.serve(session.id, [lookup, { ...lookup, name: "bad.name" }], { signal: t.signal });

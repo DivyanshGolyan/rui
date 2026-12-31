@@ -36,9 +36,12 @@ There is no HTTP installer endpoint or background update polling; update the app
 
 ## Host settings and migration
 
-The breaking signature is `Rui.connect(settings: HostSettings, options?: ClientOptions)`.
+Start a Host with `Rui.connect(settings: HostSettings, options?: ClientOptions)`.
+Remove `workspace` from Session settings, presets, Pi import plans, and list options. Remove `env` from `session.send` options.
+JavaScript callers that still pass these fields get a `TypeError` before the SDK sends a request.
+Host launch settings and named MCP server settings remain independent of Session messages.
 `HostSettings` is derived recursively from the generated settings schema, not a second list of supported Host options.
-Every configured Adapter is available, including `providers.codex`, `providers.chatgpt`, `tools.bash`, `network`, `execution` and either Store.
+Configure providers, network access, execution, tools, and the Store here. `tools.bash` sets the bundled shell interpreter and timeout. It does not grant a Session the `shell` tool.
 For example, `providers: { codex: {} }` uses the Codex Adapter's saved sign-in.
 Likewise, `providers: { chatgpt: {} }` uses the ChatGPT Adapter's saved sign-in (not an API key).
 To select another private saved sign-in file, use `providers: { chatgpt: { credentialFile: "/private/chatgpt.json" } }`.
@@ -51,10 +54,10 @@ const rui = await Rui.connect({
 	tools: { mcp: { drift: { url: "http://127.0.0.1:3000/mcp" } } },
 	presets: { drift: {
 		connection: "chatgpt", model: "gpt-6.1-sol", effort: "low", compactAt: 100000,
-		workspace: "/workspace", tools: ["drift_tool"], permissionMode: "bypass",
+		tools: ["drift_tool"], permissionMode: "bypass",
 	} },
 });
-const session = await rui.sessions.create({ preset: "drift" });
+const session = await rui.sessions.create({ preset: "drift" }, { idempotencyKey: "drift:1" });
 ```
 
 The client defaults omitted or null `interface.dir` to its private temporary directory and omitted `interface.lifetime` to `"stdin"`; an explicit non-null directory or `"stdin"`/`"detached"` lifetime wins.
@@ -112,7 +115,7 @@ MySQL TCP connections require TLS and verify the certificate chain and host by d
 If a managed cluster cannot present a matching certificate, `?ssl-mode=encrypted-only` still requires TLS but skips both certificate chain and host verification. An active attacker can impersonate the database and read credentials and Store data. Use this mode only if you trust the network path. Rui never retries in plaintext. Choose at most one query option. Unix socket URLs accept neither.
 The MySQL database must already contain the DDL from `rui store schema --engine mysql`.
 
-The client waits for both the settings write and its own child's readiness receipt. It verifies that exact instance over the socket before adopting a Host.
+The client waits for both the settings write and its own child's readiness receipt. It checks the exact instance and wire version over the socket before adopting a Host.
 An existing Host in a caller-supplied interface directory is never substituted.
 Only a missing socket (`ENOENT`) makes the client poll again. An inaccessible path fails startup immediately.
 If the Host drops or refuses the readiness connection, the client waits up to 15 s for the child to exit and report a refusal.
@@ -276,13 +279,14 @@ const rui = await Rui.connect({ store: { sqlite: { dir: "/tmp/app" } }, provider
 const run = await importAll(rui, storage, {
 	namespace: "maps",
 	context: BACKGROUND_CONTEXT,
-	session: { workspace: "/srv/app", connection: "openai", model: "gpt-5.1", effort: null, compactAt: 100000, tools: ["bash"], permissionMode: "ask" },
+	session: { connection: "openai", model: "gpt-5.1", tools: [] },
 });
 run.conversations; // each conversation's Session, what landed, and what it left behind
 run.failed; // conversations that failed and their errors
 ```
 
 Keep the same `session` spec when you retry an import. A changed spec fails with `idempotency_key_conflict`.
+If the old plan used `workspace`, resume a previously created Session with `session: "existing"`. This looks up the original creation key without submitting a changed spec.
 Older Hosts recorded `appTools`, `compactionInstructions` and `metadata` without distinct field labels. After a Host upgrade, even the original spec can conflict if it included one or two of those settings.
 
 If the original spec conflicts after an upgrade, keep the same Store, namespace, conversation ID and source snapshot. Pass `session: "existing"` in place of the spec to resume with the saved Session and its settings. Use the `conversationId` from the affected entry in `run.failed`.
@@ -327,14 +331,21 @@ import { Rui } from "ruicode";
 import { SCRIPTED_MODEL, ScriptedProvider } from "ruicode/testing";
 
 const provider = await ScriptedProvider.start();
-provider.queue(
-	{ toolCalls: [{ name: "bash", arguments: { cmd: "echo hi", description: "Say hi" } }] },
-	{ text: "done" },
-);
+provider.queue({ text: "done" });
 const rui = await Rui.connect({ store: { sqlite: { dir: "/tmp/app-test" } }, ...provider.settings });
-const session = await rui.sessions.create({ connection: "openai", model: SCRIPTED_MODEL, effort: null, compactAt: 100000, workspace: "/tmp", tools: ["bash"], loadedTools: ["bash"], permissionMode: "bypass" }, { idempotencyKey: "test" });
-// ... send a message and follow the feed to the Turn's end, then:
-provider.requests[1]!.input; // the history the second request carried, including the bash output
+try {
+	const session = await rui.sessions.create({
+		connection: "openai", model: SCRIPTED_MODEL, tools: [],
+	}, { idempotencyKey: crypto.randomUUID() });
+	await session.send("hello", { idempotencyKey: crypto.randomUUID() });
+	for await (const entry of session.watch()) {
+		if (entry.kind === "assistant") console.log(entry.text);
+		if (entry.kind === "turn_ended") break;
+	}
+} finally {
+	await rui.close();
+	await provider.close();
+}
 ```
 
 A reply is `{ text }`, `{ toolCalls }`, `{ failure: { status, body? } }` or `{ contextOverflow: true }`. A request with no reply queued gets an HTTP 500.
@@ -364,32 +375,33 @@ The settings process test also runs on MySQL when `RUI_TEST_MYSQL_SOCKET`, `RUI_
 ## Session settings
 
 Creation requires a `model`, supplied directly or by a named preset.
-Root creation also carries the caller's `workspace`, supplied directly or by the preset.
-Within that Workspace, the Host fills omitted `effort`, `compactAt`, `tools`, `loadedTools` and `permissionMode` settings.
-An explicit `tools: []` allows no tools.
+The Host fills omitted `effort`, `compactAt`, `tools`, `loadedTools`, and `permissionMode` settings.
+An explicit `tools: []` selects no Host tools. App tools are declared separately.
 You can omit `connection` when the Host serves one connection.
-When it serves several, choose a connection directly or through a preset for each Session, including attached children.
-Set `parent` to create an attached child. Omit `workspace` because the child inherits the parent's Workspace and saved Bash environment.
+Set `parent` to create an attached child. Choose its connection directly, through a preset, or through the Host default.
 The child must stay within the parent's tool and permission limits.
 `effort: null` and `compactAt: null` request the Host defaults for the selected model.
 Updates preserve omitted settings. A model or connection change takes effect on the next model request.
 A request already sent finishes in its original API format.
 If tools are still running when you switch formats, the request that sends their results uses the new format, even within the same reply.
 The destination must support the Session's tools and any client clock used for persistent reasoning.
-The SDK rejects `workspace`, `parent`, `preferences` and `preset` on an update before sending the request. A local rejection leaves the key unused by that attempt.
+The SDK rejects `parent`, `preferences`, and `preset` on an update before sending the request. A local rejection leaves the key unused by that attempt.
 
 ```ts
 const session = await rui.sessions.create({
 	model: "gpt-6.1-sol",
 	effort: "high",
 	compactAt: 244800,
-	tools: ["bash"],
+	tools: ["shell"],
 	permissionMode: "ask",
-	workspace: "/work/project",
 }, { idempotencyKey: "project:1" });
 await session.update({ compactAt: 200000 });
 await session.update({ model: "gpt-5.5" });
 ```
+
+On a Host with the shell installed, the model opens a shell with an explicit absolute directory.
+It waits for the returned ID before it can run a command in that shell. Opening a shell can return directory guidance as tool output.
+A new Session starts without a shell. After a Host restart the model must open a new one.
 
 `await session.status()` reads the Current report: work `state` and `since`, `turn`, `operation`, `pendingMessages`, `parent`, `label`, `model`, `effort`, `tools`, `appTools`, `permissionMode`, `latestOutcome` and `archiveState`.
 Counts, times and Turn/Operation IDs stay decimal strings; absent targets, parents and outcomes are `null`.
@@ -405,14 +417,13 @@ if (interruptTarget) await session.interrupt(interruptTarget, { key: "interrupt:
 
 Presets supply a model and may omit the other agent settings; they are passed at connect and kept only in Host memory.
 Creation copies the preset, with every supplied field (including `null`) overriding it, then the Host resolves omitted settings.
-A root creation must resolve a Workspace from the preset or its overrides.
 
 ```ts
 const rui = await Rui.connect({
 	store: { sqlite: { dir: "/var/lib/myapp/rui-store" } },
 	providers: { openai: { endpoint: "https://api.openai.com/v1/responses", key: process.env.OPENAI_API_KEY! } },
 	presets: {
-		review: { workspace: "/work/project", model: "gpt-6.1-sol", instructions: "Review patches", tools: [], permissionMode: "ask" },
+		review: { model: "gpt-6.1-sol", instructions: "Review patches", tools: [], permissionMode: "ask" },
 	},
 });
 const review = await rui.sessions.create({ preset: "review", instructions: "Review this patch" }, { idempotencyKey: "review:1" });
@@ -439,7 +450,7 @@ const appTools = [appTool({
 	},
 })];
 const session = await rui.sessions.create({
-	workspace: process.cwd(), connection: "openai", model: "gpt-6.1-sol",
+	connection: "openai", model: "gpt-6.1-sol",
 	tools: [], permissionMode: "bypass", appTools,
 }, { idempotencyKey: crypto.randomUUID() });
 const server = rui.tools.serve(session.id, appTools);

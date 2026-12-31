@@ -13,7 +13,7 @@ import type { components } from "./wire.ts";
 
 export interface Link {
 	readonly follows?: Follows;
-	exchange(path: string, build: (store: string) => string, environment?: Buffer, limits?: ReplyLimits, signal?: AbortSignal): Promise<Buffer>;
+	exchange(path: string, build: (store: string) => string, limits?: ReplyLimits, signal?: AbortSignal): Promise<Buffer>;
 }
 
 type Schemas = components["schemas"];
@@ -39,8 +39,6 @@ export interface AppToolSpec {
 
 /** Session settings. The Host resolves omitted creation settings. */
 export interface SessionSpec {
-	/** The Session Workspace, fixed for its life. Root creation requires it; children inherit it. */
-	workspace?: string;
 	/** A served connection name. Switching API formats is allowed if the connection supports the Session's tools and any persistent reasoning client clock. */
 	connection?: NonNullable<Schemas["AgentSpec"]["connection"]>;
 	/** Creation requires a model, supplied directly or by a preset. May change later; a new connection must offer the Session's tools. */
@@ -48,7 +46,7 @@ export interface SessionSpec {
 	instructions?: string;
 	/** JSON output schema object; `null` clears it. */
 	outputSchema?: Record<string, unknown> | null;
-	/** Configured allowed tool names, such as `bash` and `web_search`. */
+	/** Configured allowed tool names, such as `shell` and `web_search`. */
 	tools?: readonly string[];
 	/** Loaded tool intent within `tools`; each Operation freezes its effective model offer. */
 	loadedTools?: readonly string[];
@@ -76,14 +74,12 @@ export type AgentSpec = SessionSpec;
 
 type CreationSettings = (SessionSpec & { preset?: never }) | (Partial<SessionSpec> & { preset: string });
 
-/** Creation needs a model, directly or from a preset. Roots carry a Workspace; children inherit it. */
+/** Creation needs a model, directly or from a preset. */
 export type SessionCreate = CreationSettings & (
-	| { workspace: string; parent?: never }
-	| { preset: string; parent?: never }
+	| { parent?: never }
 	| {
 		/** Create an attached child within the parent's tool and permission limits. */
 		parent: string;
-		workspace?: never;
 		appTools?: never;
 	}
 );
@@ -92,7 +88,6 @@ export type SessionCreate = CreationSettings & (
 export type SessionUpdate = Partial<Pick<SessionSpec, typeof SESSION_UPDATE_FIELDS[number]>>;
 
 const creationOnly = {
-	workspace: "workspace_is_immutable",
 	parent: "parent_on_update",
 	preferences: "preferences_on_update",
 } satisfies Record<Exclude<keyof Schemas["Configuration"], keyof SessionUpdate>, RequestRejectionCode>;
@@ -106,8 +101,6 @@ export interface WriteOptions {
 
 export interface SendOptions {
 	idempotencyKey: string;
-	/** The environment Bash runs in. Defaults to empty: the caller's own never reaches Bash (D121). */
-	env?: Record<string, string>;
 }
 
 export type SessionArchiveState = CurrentReport["archive_state"];
@@ -199,8 +192,8 @@ function appToolRecord(tool: AppToolSpec): NonNullable<Schemas["Configuration"][
 }
 
 export function agentSpec(spec: Partial<SessionSpec>): Schemas["Configuration"] {
+	if ("workspace" in spec) throw new TypeError("Session settings no longer accept workspace");
 	return {
-		...(spec.workspace === undefined ? {} : { workspace: spec.workspace }),
 		...(spec.connection === undefined ? {} : { connection: spec.connection }),
 		...(spec.model === undefined ? {} : { model: spec.model }),
 		...(spec.instructions === undefined ? {} : { instructions: spec.instructions }),
@@ -239,13 +232,6 @@ function key(options: WriteOptions | undefined): string {
 
 function parse<T>(reply: Buffer): T {
 	return JSON.parse(reply.toString("utf8")) as T;
-}
-
-export function environmentBytes(env: Record<string, string> | undefined): Buffer {
-	const forwarded = Object.entries(env ?? {}).filter(
-		([name, entry]) => name !== "" && !name.startsWith("RUI_") && !/[=\0]/.test(name) && !entry.includes("\0"),
-	);
-	return Buffer.from(forwarded.map(([name, entry]) => `${name}=${entry}\0`).join(""), "utf8");
 }
 
 export class Session {
@@ -335,10 +321,11 @@ export class Session {
 	}
 
 	/** Sends a Message. The receipt is its admission number; the answer arrives in the feed (D8). */
-	async send(text: string, { idempotencyKey, env }: SendOptions): Promise<{ messageId: string }> {
+	async send(text: string, options: SendOptions): Promise<{ messageId: string }> {
+		if ("env" in options) throw new TypeError("Session.send no longer accepts env");
 		return mutate(this.#link, {
-			kind: "message", key: idempotencyKey, session: this.id, text: { state: "value", value: text },
-		}, environmentBytes(env));
+			kind: "message", key: options.idempotencyKey, session: this.id, text: { state: "value", value: text },
+		});
 	}
 
 	/** Changes settings. Omitted fields stay as they are. Resolves once the Host accepted the change (D7). */
@@ -460,6 +447,7 @@ export class Sessions {
 
 	/** Configured Sessions, newest first; archived Sessions are hidden by default. */
 	async list(options?: ListSessionsOptions): Promise<SessionSummary[]> {
+		if (options && "workspace" in options) throw new TypeError("Sessions.list no longer accepts workspace");
 		const archive = options?.archive ?? "active";
 		const summaries: SessionSummary[] = [];
 		let before = "0";
@@ -472,7 +460,6 @@ export class Sessions {
 						version: WIRE_VERSION,
 						kind: "list_sessions",
 						store,
-						workspace: null,
 						archive,
 						before: wireBefore,
 					} satisfies Schemas["ListSessionsRequest"]),
@@ -565,7 +552,7 @@ export async function readToolsStatus(link: Link, signal?: AbortSignal): Promise
 				version: WIRE_VERSION,
 				kind: "tools_status",
 				store,
-			} satisfies Schemas["ToolsStatusRequest"]), undefined, undefined, signal),
+			} satisfies Schemas["ToolsStatusRequest"]), undefined, signal),
 		);
 	} catch (error) {
 		if (error instanceof RuiRequestError && error.type === "busy") return undefined;

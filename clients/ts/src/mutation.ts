@@ -47,7 +47,7 @@ function decode(bytes: Buffer): Record<string, unknown> {
 export async function createdSessionId(link: Link, key: string, signal?: AbortSignal): Promise<string | undefined> {
 	const reply = decode(await link.exchange("/v1/observe-command", store => JSON.stringify({
 		version: WIRE_VERSION, kind: "observe_command", store, key,
-	} satisfies Schemas["ObserveCommandRequest"]), undefined, undefined, signal));
+	} satisfies Schemas["ObserveCommandRequest"]), undefined, signal));
 	if (reply.version !== WIRE_VERSION || reply.type !== "command_observation" || reply.key !== key || reply.delta !== "full") invalid();
 	const observation = record(reply.observation);
 	if (observation.status !== "accepted" || observation.kind !== "configure" || observation.created !== true) return undefined;
@@ -55,10 +55,10 @@ export async function createdSessionId(link: Link, key: string, signal?: AbortSi
 	return observation.target;
 }
 
-export function mutate<R extends Request>(link: Link, request: R, environment?: Buffer): Promise<Results[R["kind"]]>;
-export async function mutate(link: Link, request: Request, environment?: Buffer): Promise<Results[Request["kind"]]> {
+export function mutate<R extends Request>(link: Link, request: R): Promise<Results[R["kind"]]>;
+export async function mutate(link: Link, request: Request): Promise<Results[Request["kind"]]> {
 	const [path, type] = routes[request.kind];
-	const reply = decode(await link.exchange(path, store => JSON.stringify({ version: WIRE_VERSION, store, ...request }), environment));
+	const reply = decode(await link.exchange(path, store => JSON.stringify({ version: WIRE_VERSION, store, ...request })));
 	const answer = record(reply.answer);
 	if (answer.status !== "accepted") {
 		if ((answer.status !== "rejected" && answer.status !== "conflict") || typeof answer.code !== "string") invalid();

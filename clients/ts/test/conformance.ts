@@ -371,7 +371,7 @@ export async function withHost(t: TestContext, run: (host: ConformanceHost, prov
 		await run({
 			rui,
 			session: {
-				workspace: root, connection: "openai", model: SCRIPTED_MODEL, effort: null, compactAt: 100_000,
+				connection: "openai", model: SCRIPTED_MODEL, effort: null, compactAt: 100_000,
 				tools: [], permissionMode: "bypass",
 			},
 		}, provider);

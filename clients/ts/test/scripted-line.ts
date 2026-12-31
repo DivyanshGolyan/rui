@@ -38,8 +38,8 @@ interface PageExchange {
 export function gatedPages(watchdog: AbortSignal, exchange?: Exchange) {
 	const reads: PageExchange[] = [];
 	const entered = new EventEmitter<{ page: [] }>();
-	const line = scriptedLink((path, build, environment, limits, signal) => {
-		if (exchange && path !== "/v1/activity-page") return exchange(path, build, environment, limits, signal);
+	const line = scriptedLink((path, build, limits, signal) => {
+		if (exchange && path !== "/v1/activity-page") return exchange(path, build, limits, signal);
 		assert.equal(path, "/v1/activity-page");
 		return new Promise((resolve, reject) => {
 			reads.push({
@@ -67,7 +67,7 @@ export function activityPage(end: string, items: Page["items"], { more = false, 
 		version: WIRE_VERSION, type: "activity_page", delta: "full", direction: "forward", end, items, more, since,
 		aggregates: null,
 		work: {
-			creator: null, read_version: "1", revision: "1", workspace: "/work", turn: null, operation: null, first_action: null,
+			creator: null, read_version: "1", revision: "1", turn: null, operation: null, first_action: null,
 			actions: { stop: false, interrupt: null, decide: null, retry_offer: null }, state: { kind: "idle", since: "1" },
 		},
 	};

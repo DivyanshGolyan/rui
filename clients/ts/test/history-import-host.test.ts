@@ -83,7 +83,7 @@ async function connect(provider: ScriptedProvider, root: string): Promise<Rui> {
 
 async function freshSession(rui: Rui, root: string): Promise<Session> {
 	return rui.sessions.create({
-		workspace: root, connection: "openai", model: SCRIPTED_MODEL, effort: null, compactAt: 100000,
+		connection: "openai", model: SCRIPTED_MODEL, effort: null, compactAt: 100000,
 		tools: [], permissionMode: "bypass",
 	}, { idempotencyKey: "session" });
 }

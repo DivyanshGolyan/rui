@@ -10,7 +10,7 @@ export function configured(session: string, id = "abc123") {
 		answer: {
 			status: "accepted", replayed: false, session: session || id, revision: "1", created: !session,
 			...(!session && { configuration: {
-				connection: "local", model: "model", reasoning_effort: null, workspace: "/caller",
+				connection: "local", model: "model", reasoning_effort: null,
 				tools: [], loaded_tools: [], permission_mode: "ask", compaction_trigger: null,
 			} }),
 		},

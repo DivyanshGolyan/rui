@@ -7,7 +7,7 @@ import { Rui, type HostSettings } from "../src/index.ts";
 import { WIRE_VERSION } from "../src/transport.ts";
 
 export type Step =
-	| { kind: "reply"; status: number; body: string }
+	| { kind: "reply"; status: number; body: string; expect?: { path: string; body: unknown } }
 	| { kind: "reply_then_exit"; status: number; body: string }
 	| { kind: "reply_then_fence"; status: number; body: string }
 	| { kind: "hold"; status: number; body: string; receipt?: string; partial?: boolean }
@@ -174,9 +174,20 @@ process.stdin.on("data", chunk => {
         if (steps[0]?.kind === "dispatch_fenced") {
           return respond(socket, 503, ${JSON.stringify(dispatched)}, steps[0].storeFailed ? fenceAndExit : () => exit(1));
         }
-        return respond(socket, 200, JSON.stringify({ version: ${JSON.stringify(WIRE_VERSION)}, instance, store, active_capacity: "2", intake_capacity: "100", descriptor_limit: "1024", started_at: "1", custody_occupied: "0", paused: false, innodb_doublewrite: "OFF", capabilities: { bash: true, providers: { openai: "key_file" } } }));
+        return respond(socket, 200, JSON.stringify({ version: ${JSON.stringify(WIRE_VERSION)}, instance, store, active_capacity: "2", intake_capacity: "100", descriptor_limit: "1024", started_at: "1", custody_occupied: "0", paused: false, innodb_doublewrite: "OFF", capabilities: { connections: [{ name: "openai", route: "key_file" }] } }));
       }
       const step = steps.shift() ?? { kind: "reply", status: 200, body: "{}" };
+      if (step.expect) {
+        const assert = require("node:assert/strict");
+        const headers = input.slice(0, end);
+        const body = input.slice(end + 4);
+        assert.ok(headers.startsWith("POST " + step.expect.path + " "));
+        assert.equal(/x-rui-host-instance: (\w+)/i.exec(headers)?.[1], instance);
+        assert.equal(/x-rui-wire-version: (\w+)/i.exec(headers)?.[1], ${JSON.stringify(WIRE_VERSION)});
+        assert.doesNotMatch(headers, /x-rui-environment-bytes:/i);
+        assert.equal(Buffer.byteLength(body), length);
+        assert.deepEqual(JSON.parse(body), step.expect.body);
+      }
       if (step.kind === "fence") return fenceAndExit();
       if (step.kind === "exit") return exit(1);
       if (step.kind === "late_fence") { socket.destroy(); server.close(); return setTimeout(fenceAndExit, 3000); }

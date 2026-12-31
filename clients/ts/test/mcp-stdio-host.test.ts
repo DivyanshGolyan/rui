@@ -217,7 +217,7 @@ test("the native Host shares one modern stdio connection across lists, subscript
 		assert.equal((await observed("tools/list")).socket, started.socket);
 		const listen = await observed("subscriptions/listen");
 		async function begin(name: string, marker: string) {
-			const session = await host.sessions.create({ connection: "codex", model: "gpt-6.1-sol", effort: "low", compactAt: 100_000, workspace: root, tools: [name], permissionMode: "bypass" }, { idempotencyKey: randomUUID() });
+			const session = await host.sessions.create({ connection: "codex", model: "gpt-6.1-sol", effort: "low", compactAt: 100_000, tools: [name], permissionMode: "bypass" }, { idempotencyKey: randomUUID() });
 			await session.send(`${name} ${marker}`, { idempotencyKey: randomUUID() });
 			return session;
 		}

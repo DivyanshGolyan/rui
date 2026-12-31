@@ -14,7 +14,7 @@ export type Part =
 export async function listParts(link: Link, session: string, owner: PartOwner, signal?: AbortSignal): Promise<Part[]> {
 	const reply: Schemas["PublicPartsReply"] = JSON.parse((await link.exchange("/v1/public-parts", (store) => JSON.stringify({
 		version: WIRE_VERSION, kind: "public_parts", store, session, owner,
-	} satisfies Schemas["PublicPartsRequest"]), undefined, undefined, signal)).toString("utf8"));
+	} satisfies Schemas["PublicPartsRequest"]), undefined, signal)).toString("utf8"));
 	return reply.parts.map((part): Part => {
 		const ordinal = Number(part.ordinal);
 		if (part.type === "text") return { ordinal, type: "text", bytes: part.bytes, sha256: part.sha256 };
@@ -26,5 +26,5 @@ export async function readPartBytes(link: Link, session: string, owner: PartOwne
 	if (!Number.isSafeInteger(ordinal) || ordinal < 0) throw new RangeError("part ordinal must be a non-negative safe integer");
 	return link.exchange("/v1/public-part-content", (store) => JSON.stringify({
 		version: WIRE_VERSION, kind: "public_part_content", store, session, owner, part: String(ordinal), start: "0", stream: true,
-	} satisfies Schemas["PublicPartContentRequest"]), undefined, options?.prefix === undefined ? { max: 1024 * 1024 * 1024 } : { prefix: options.prefix }, signal);
+	} satisfies Schemas["PublicPartContentRequest"]), options?.prefix === undefined ? { max: 1024 * 1024 * 1024 } : { prefix: options.prefix }, signal);
 }

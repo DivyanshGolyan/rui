@@ -93,7 +93,7 @@ test("Activity rejects malformed Turn fields independently of diagnostics", asyn
 
 test("diagnostic lists are Session scoped and forward cancellation", async () => {
 	const signal = new AbortController().signal;
-	const session = new Session({ exchange: async (path, build, _env, _limits, forwarded) => {
+	const session = new Session({ exchange: async (path, build, _limits, forwarded) => {
 		assert.equal(path, "/v1/diagnostics");
 		assert.equal(forwarded, signal);
 		assert.deepEqual(JSON.parse(build("/store")), { version: WIRE_VERSION, kind: "diagnostics", store: "/store", session: "k7m2qx", cursor: null });
@@ -133,7 +133,7 @@ test("diagnostics preserve Host refusals and reject malformed envelopes", async 
 		server.closeAllConnections();
 		rmSync(directory, { recursive: true, force: true });
 	});
-	const session = new Session({ exchange: (path, build, _env, limits) => post({ path, socketPath, body: build("/store"), ...(limits && { limits }) }) }, "k7m2qx");
+	const session = new Session({ exchange: (path, build, limits) => post({ path, socketPath, body: build("/store"), ...(limits && { limits }) }) }, "k7m2qx");
 	for (const [http, type, code, fence] of [
 		[503, "host_unavailable", "multi_lane_dispatch_unavailable", false],
 		[500, "observation_error", "NewReadError", false],

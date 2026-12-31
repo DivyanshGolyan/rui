@@ -81,7 +81,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Sends a Message to a Session, or creates the Session when `session` is empty. Retried by its key. Each `/name` word in the text that names a skill in the recipient's catalog appends that skill to what the model reads; the text is saved as written. Only an empty `session` carries (and requires) `configuration`; `require_model` refuses the Message unless the Session's provider, or the new Session's, is served. The body starts with the client environment, `X-Rui-Environment-Bytes` long, before the JSON. */
+        /** Sends a Message to a Session, or creates the Session when `session` is empty. Retried by its key. Only an empty `session` carries (and requires) `configuration`; `require_model` refuses the Message unless the Session's provider, or the new Session's, is served. */
         post: operations["message"];
         delete?: never;
         options?: never;
@@ -438,7 +438,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** One page of Sessions, newest first, or what changed since a token. `through` and `after_reference` appear together, only with `since`; a full walk starts with zero `before`, and token reads keep it zero. `window` reads one page of Archived Sessions, newest archive first, in one round: only with `archive` = `archived`, no `workspace`, no `since`, and zero `before`. */
+        /** One page of Sessions, newest first, or what changed since a token. `through` and `after_reference` appear together, only with `since`. A full walk starts with zero `before`, and token reads keep it zero. `window` reads one page of Archived Sessions, newest archive first. It requires `archive` = `archived`, no `since`, and zero `before`. */
         post: operations["listSessions"];
         delete?: never;
         options?: never;
@@ -559,23 +559,6 @@ export interface paths {
         put?: never;
         /** The content of one activity row. */
         post: operations["activityContent"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/skill-suggestions": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Bounded skill metadata from a Session catalog or prospective Workspace discovery. */
-        post: operations["skillSuggestions"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1137,7 +1120,6 @@ export interface components {
                 permission_mode?: "ask" | "bypass";
             };
             connection?: string;
-            workspace?: string;
         };
         Aggregates: {
             as_of: components["schemas"]["Decimal"];
@@ -1246,7 +1228,6 @@ export interface components {
             name: string;
         };
         Configuration: {
-            workspace?: string;
             connection?: string;
             model?: string;
             /** @description Text of any length, saved as content. */
@@ -1335,7 +1316,6 @@ export interface components {
                     model: string;
                     /** @enum {unknown} */
                     reasoning_effort: "none" | "low" | "medium" | "high" | "xhigh" | "max" | "persistent" | null;
-                    workspace: string;
                     /** @description None repeated; the names' bytes total at most x-rui-max-bytes. Each must be a tool the Host offers. */
                     tools: string[];
                     /** @description None repeated; the names' bytes total at most x-rui-max-bytes. Each must be a tool the Host offers. */
@@ -1358,13 +1338,25 @@ export interface components {
             answer: {
                 /** @constant */
                 status: "accepted";
-                replayed: boolean;
+                /** @constant */
+                replayed: true;
                 session: string;
                 revision: components["schemas"]["Decimal"];
-                /** @constant */
-                created: false;
-                /** @enum {string} */
-                skills: "reloaded" | "unchanged";
+                created: boolean;
+                configuration: {
+                    connection: string;
+                    model: string;
+                    /** @enum {unknown} */
+                    reasoning_effort: "none" | "low" | "medium" | "high" | "xhigh" | "max" | "persistent" | null;
+                    workspace: string;
+                    /** @description None repeated; the names' bytes total at most x-rui-max-bytes. Each must be a tool the Host offers. */
+                    tools: string[];
+                    /** @description None repeated; the names' bytes total at most x-rui-max-bytes. Each must be a tool the Host offers. */
+                    loaded_tools: string[];
+                    /** @enum {string} */
+                    permission_mode: "ask" | "bypass";
+                    compaction_trigger: components["schemas"]["Decimal"] | null;
+                };
             };
             execution: {
                 /** @constant */
@@ -1421,8 +1413,6 @@ export interface components {
             key: string;
             session: string;
             configuration: components["schemas"]["Configuration"];
-            /** @constant */
-            reload_skills?: true;
             /** @constant */
             require_model?: true;
             preset?: string;
@@ -1692,8 +1682,6 @@ export interface components {
             innodb_doublewrite?: string;
             settings_digest?: string;
             capabilities: {
-                /** @constant */
-                bash: true;
                 connections: components["schemas"]["ConnectionEntry"][];
             };
         };
@@ -1797,7 +1785,7 @@ export interface components {
             };
             /** @description The tool Adapters offered to Sessions. */
             tools?: {
-                /** @description The built-in Bash tool. */
+                /** @description The shell tool’s Bash process settings. */
                 bash?: {
                     path?: (string | {
                         hex: string;
@@ -2111,7 +2099,6 @@ export interface components {
             /** @constant */
             kind: "list_sessions";
             store: string;
-            workspace: string | null;
             /** @enum {string} */
             archive?: "active" | "archived" | "all";
             before: components["schemas"]["Decimal"];
@@ -2123,7 +2110,6 @@ export interface components {
             /** @constant */
             kind: "list_sessions";
             store: string;
-            workspace: string | null;
             /** @constant */
             archive: "archived";
             before: components["schemas"]["Decimal"];
@@ -2330,6 +2316,41 @@ export interface components {
                 /** @constant */
                 status: "accepted";
                 replayed: boolean;
+                session: string;
+                admission: components["schemas"]["Decimal"];
+                configuration: {
+                    connection: string;
+                    model: string;
+                    /** @enum {unknown} */
+                    reasoning_effort: "none" | "low" | "medium" | "high" | "xhigh" | "max" | "persistent" | null;
+                    /** @description None repeated; the names' bytes total at most x-rui-max-bytes. Each must be a tool the Host offers. */
+                    tools: string[];
+                    /** @description None repeated; the names' bytes total at most x-rui-max-bytes. Each must be a tool the Host offers. */
+                    loaded_tools: string[];
+                    /** @enum {string} */
+                    permission_mode: "ask" | "bypass";
+                    compaction_trigger: components["schemas"]["Decimal"] | null;
+                };
+            };
+            input: components["schemas"]["MessageInput"];
+            queue: {
+                /** @constant */
+                status: "queued";
+                admission: components["schemas"]["Decimal"];
+            };
+            execution: {
+                /** @constant */
+                status: "queued";
+            };
+        } | {
+            version: components["schemas"]["WireVersion"];
+            /** @constant */
+            type: "message_reply";
+            answer: {
+                /** @constant */
+                status: "accepted";
+                /** @constant */
+                replayed: true;
                 session: string;
                 admission: components["schemas"]["Decimal"];
                 configuration: {
@@ -3424,7 +3445,6 @@ export interface components {
             first_action: components["schemas"]["Decimal"] | null;
             actions: components["schemas"]["WorkActionsJson"];
             revision: components["schemas"]["Decimal"];
-            workspace: string;
         };
         PartOwner: {
             message: components["schemas"]["Decimal"];
@@ -3847,7 +3867,6 @@ export interface components {
             pin_order: components["schemas"]["Decimal"] | null;
             reference: string;
             archive_seq: components["schemas"]["Decimal"] | null;
-            workspace: string;
             connection: string;
             model: string;
             /** @description None repeated; the names' bytes total at most x-rui-max-bytes. Each must be a tool the Host offers. */
@@ -3964,32 +3983,6 @@ export interface components {
             first_action: components["schemas"]["Decimal"] | null;
             actions: components["schemas"]["WorkActionsJson"];
         };
-        SkillSuggestionsReply: {
-            version: components["schemas"]["WireVersion"];
-            /** @constant */
-            type: "skill_suggestions";
-            revision: components["schemas"]["Decimal"];
-            total: components["schemas"]["Decimal"];
-            entries: {
-                name: string;
-                description: string;
-            }[];
-        };
-        SkillSuggestionsRequest: {
-            version: components["schemas"]["WireVersion"];
-            /** @constant */
-            kind: "skill_suggestions";
-            store: string;
-            session: string;
-            prefix: string;
-        } | {
-            version: components["schemas"]["WireVersion"];
-            /** @constant */
-            kind: "skill_suggestions";
-            store: string;
-            workspace: string;
-            prefix: string;
-        };
         StartError: {
             rui_start_error: {
                 /** @enum {string} */
@@ -4102,7 +4095,7 @@ export interface components {
             attempt: components["schemas"]["Decimal"];
         } | {
             /** @constant */
-            kind: "bash";
+            kind: "tool";
             since: components["schemas"]["Decimal"];
             call: components["schemas"]["Decimal"];
             description: string | null;
@@ -4110,7 +4103,7 @@ export interface components {
             approvals: components["schemas"]["Decimal"];
         } | {
             /** @constant */
-            kind: "bash";
+            kind: "tool";
             since: components["schemas"]["Decimal"];
             description: string | null;
             running: components["schemas"]["Decimal"];
@@ -4208,7 +4201,6 @@ export interface components {
         domainreportCurrentJsonSettings: {
             reference: string;
             parent: string | null;
-            workspace: string;
             connection: string;
             model: string;
             compaction_trigger: components["schemas"]["Decimal"] | null;
@@ -4414,7 +4406,6 @@ export interface components {
         domainreport_full_shapeFullRevision: {
             revision: components["schemas"]["Decimal"];
             command_key: string;
-            workspace: string;
             connection: string;
             model: string;
             compaction_trigger: components["schemas"]["Decimal"] | null;
@@ -4493,8 +4484,6 @@ export interface components {
         HostInstance: string;
         /** @description The Host instance (from host-info) the request is meant for; a different instance refuses it, and a request without it is refused. */
         HostInstanceRequired: string;
-        /** @description How many bytes of client environment start the body, before the JSON request. */
-        EnvironmentBytes: string;
     };
     requestBodies: never;
     headers: never;
@@ -4671,8 +4660,6 @@ export interface operations {
                 "X-Rui-Wire-Version": components["parameters"]["WireVersion"];
                 /** @description The Host instance (from host-info) the request is meant for; a different instance refuses it. */
                 "X-Rui-Host-Instance"?: components["parameters"]["HostInstance"];
-                /** @description How many bytes of client environment start the body, before the JSON request. */
-                "X-Rui-Environment-Bytes": components["parameters"]["EnvironmentBytes"];
             };
             path?: never;
             cookie?: never;
@@ -5844,44 +5831,6 @@ export interface operations {
                 };
                 content: {
                     "application/octet-stream": string;
-                };
-            };
-            /** @description A refusal or failure. */
-            default: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorReply"];
-                };
-            };
-        };
-    };
-    skillSuggestions: {
-        parameters: {
-            query?: never;
-            header: {
-                /** @description The Host's wire version. Any other version is refused. */
-                "X-Rui-Wire-Version": components["parameters"]["WireVersion"];
-                /** @description The Host instance (from host-info) the request is meant for; a different instance refuses it. */
-                "X-Rui-Host-Instance"?: components["parameters"]["HostInstance"];
-            };
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["SkillSuggestionsRequest"];
-            };
-        };
-        responses: {
-            /** @description The reply. */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["SkillSuggestionsReply"];
                 };
             };
             /** @description A refusal or failure. */

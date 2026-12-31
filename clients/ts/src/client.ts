@@ -143,7 +143,7 @@ export class Rui extends EventEmitter<{ exit: [ExitEvent] }> {
 	readonly tools = {
 		serve: (lane: string, tools: readonly AppTool[], options?: ServeOptions): AppToolServer => serveAppTools({
 			stopped: this.#stopServing.signal,
-			exchange: (path, build, environment, limits, signal) => this.exchange(path, build, environment, limits, signal),
+			exchange: (path, build, limits, signal) => this.exchange(path, build, limits, signal),
 			openLine: async (handler, signal) => {
 				const host = await this.#ready(signal);
 				return this.#requestLine(host, handler, signal);
@@ -233,7 +233,7 @@ export class Rui extends EventEmitter<{ exit: [ExitEvent] }> {
 	 */
 	importHistory(options: ImportHistoryOptions): Promise<ImportedHistory> {
 		const { signal } = options;
-		return importHistory((path, build, retry) => this.#exchange(path, build, retry, undefined, undefined, signal), options);
+		return importHistory((path, build, retry) => this.#exchange(path, build, retry, undefined, signal), options);
 	}
 
 	/**
@@ -288,15 +288,16 @@ export class Rui extends EventEmitter<{ exit: [ExitEvent] }> {
 		if (this.#launch.detached) child.kill("SIGTERM");
 	}
 
-	call(path: string, body: string, environment?: Buffer, limits?: ReplyLimits): Promise<Buffer> {
-		return this.exchange(path, () => body, environment, limits);
+	call(path: string, body: string, limits?: ReplyLimits): Promise<Buffer> {
+		return this.exchange(path, () => body, limits);
 	}
 
-	exchange(path: string, build: (store: string) => string, environment?: Buffer, limits?: ReplyLimits, signal?: AbortSignal): Promise<Buffer> {
-		return this.#exchange(path, build, true, environment, limits, signal);
+	exchange(path: string, build: (store: string) => string, limits?: ReplyLimits, signal?: AbortSignal): Promise<Buffer> {
+		if (ArrayBuffer.isView(limits)) return Promise.reject(new TypeError("Rui requests no longer accept environment bytes"));
+		return this.#exchange(path, build, true, limits, signal);
 	}
 
-	#exchange(path: string, build: (store: string) => string, retry: boolean, environment?: Buffer, limits?: ReplyLimits, signal?: AbortSignal): Promise<Buffer> {
+	#exchange(path: string, build: (store: string) => string, retry: boolean, limits?: ReplyLimits, signal?: AbortSignal): Promise<Buffer> {
 		if (this.#storeFailed) return Promise.reject(this.#storeFailed);
 		if (signal?.aborted) return Promise.reject(signal.reason);
 		return new Promise((resolve, reject) => {
@@ -313,13 +314,13 @@ export class Rui extends EventEmitter<{ exit: [ExitEvent] }> {
 			};
 			const abort = signal && addAbortListener(signal, () => fail(signal.reason));
 			this.#exchanges.add(fail);
-			void this.#runExchange(path, build, retry, environment, limits, cancellation.signal).then((reply) => {
+			void this.#runExchange(path, build, retry, limits, cancellation.signal).then((reply) => {
 				if (finish()) resolve(reply);
 			}, fail);
 		});
 	}
 
-	async #runExchange(path: string, build: (store: string) => string, retry: boolean, environment: Buffer | undefined, limits: ReplyLimits | undefined, signal: AbortSignal): Promise<Buffer> {
+	async #runExchange(path: string, build: (store: string) => string, retry: boolean, limits: ReplyLimits | undefined, signal: AbortSignal): Promise<Buffer> {
 		let body: string | undefined;
 		let retryStart = 0n;
 		for (let canRetry = retry; ; canRetry = false) {
@@ -334,7 +335,6 @@ export class Rui extends EventEmitter<{ exit: [ExitEvent] }> {
 					body,
 					instance: host.instance,
 					signal,
-					...(environment ? { environment } : {}),
 					...(limits ? { limits } : {}),
 				});
 			} catch (error) {
@@ -787,6 +787,7 @@ async function probe(launch: Launch, instance: string, signal: AbortSignal): Pro
 	if (reply === undefined) return undefined;
 	const info = JSON.parse(reply.toString("utf8")) as HostInfo;
 	if (info.instance !== instance) throw new RuiUnavailableError("the Host socket did not match the started child's readiness instance");
+	if (info.version !== WIRE_VERSION) throw new RuiUnavailableError("The Host wire version does not match this client. Use a matching Rui binary.");
 	return info;
 }
 

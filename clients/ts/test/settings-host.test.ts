@@ -19,9 +19,19 @@ const password = process.env.RUI_TEST_MYSQL_ROOT_PASSWORD;
 const admin = process.env.RUI_TEST_MYSQL_ADMIN;
 const mysqlRequired = (process.env.RUI_TEST_REQUIRE_ENGINES ?? "").split(",").includes("mysql");
 
-function response(index: number): string {
+function shellId(request: string): string {
+	const { input } = JSON.parse(request);
+	const result = input.find((item: { call_id?: string; type?: string }) => item.type === "function_call_output" && item.call_id === "open-call");
+	const id = /"id"\s*:\s*"([a-f0-9]{32})"/.exec(result?.output)?.[1];
+	assert.ok(id, JSON.stringify(result));
+	return id;
+}
+
+function response(index: number, directory: string, request: string): string {
 	const output = index === 1 ? [
-		{ type: "function_call", id: "bash-item", call_id: "bash-call", name: "bash", arguments: JSON.stringify({ cmd: "sleep 5", description: "Observe the configured Bash timeout" }) },
+		{ type: "function_call", id: "open-item", call_id: "open-call", name: "shell", arguments: JSON.stringify({ operation: "open", directory }) },
+	] : index === 2 ? [
+		{ type: "function_call", id: "run-item", call_id: "run-call", name: "shell", arguments: JSON.stringify({ operation: "run", id: shellId(request), cmd: "sleep 5", description: "Observe the configured Bash timeout" }) },
 		{ type: "function_call", id: "mcp-item", call_id: "mcp-call", name: "settings_echo", arguments: "{}" },
 	] : [
 		{ type: "message", id: "answer-item", status: "completed", role: "assistant", phase: "final_answer", content: [{ type: "output_text", text: "settings verified", annotations: [] }] },
@@ -50,7 +60,7 @@ for (const [engine, adapter] of [["sqlite", "codex"], ["mysql", "codex"], ["mysq
 		let modelCalls = 0;
 		const providerAuth: unknown[] = [];
 		const providerRequests: string[] = [];
-		function answer(method: string | undefined, path: string | undefined, authorization: unknown) {
+		function answer(method: string | undefined, path: string | undefined, authorization: unknown, request: string) {
 			providerRequests.push(`${method} ${path}`);
 			assert.equal(method, path === "/v1/models" ? "GET" : "POST");
 			providerAuth.push(authorization);
@@ -59,13 +69,15 @@ for (const [engine, adapter] of [["sqlite", "codex"], ["mysql", "codex"], ["mysq
 				body: JSON.stringify(adapter === "chatgpt" ? { models: [{ slug: "gpt-6.1-sol", display_name: "Fixture Sol", visibility: "list" }] } : { object: "list", data: [] }),
 			};
 			assert.equal(path, "/v1/responses");
-			return { type: "text/event-stream", body: response(++modelCalls) };
+			return { type: "text/event-stream", body: response(++modelCalls, root, request) };
 		}
 		const provider = adapter === "chatgpt" ? createH2Server() : createSecureServer({ key: readFileSync(key), cert: readFileSync(cert) });
 		provider.on("stream", (stream, headers) => {
-			stream.resume();
+			let request = "";
+			stream.setEncoding("utf8");
+			stream.on("data", chunk => { request += chunk; });
 			stream.on("end", () => {
-				const result = answer(headers[":method"], headers[":path"], headers.authorization);
+				const result = answer(headers[":method"], headers[":path"], headers.authorization, request);
 				stream.respond({ ":status": 200, "content-type": result.type });
 				stream.end(result.body);
 			});
@@ -120,7 +132,7 @@ for (const [engine, adapter] of [["sqlite", "codex"], ["mysql", "codex"], ["mysq
 			}
 			const spec = {
 				connection: adapter, model: "gpt-6.1-sol", effort: "low" as const, compactAt: 100000,
-				workspace: root, tools: ["bash", "settings_echo"], permissionMode: "bypass" as const,
+				tools: ["shell", "settings_echo"], permissionMode: "bypass" as const,
 			};
 			rui = await Rui.connect({
 				store,
@@ -139,7 +151,7 @@ for (const [engine, adapter] of [["sqlite", "codex"], ["mysql", "codex"], ["mysq
 					deadline.throwIfAborted();
 					const bytes = await rui.exchange("/v1/model-list", (canonicalStore) => JSON.stringify({
 						version: WIRE_VERSION, kind: "model_list", store: canonicalStore,
-					}), undefined, { idleMs: 1000 });
+					}), { idleMs: 1000 });
 					const reply = JSON.parse(bytes.toString("utf8")) as components["schemas"]["ModelListReply"];
 					const current = reply.connections.find((entry) => entry.connection === "chatgpt");
 					if (current?.source === "live" && current.models.some((model) => model.id === "gpt-6.1-sol")) break;
@@ -165,7 +177,7 @@ for (const [engine, adapter] of [["sqlite", "codex"], ["mysql", "codex"], ["mysq
 			assert.ok(authorizations.every((value) => value === "Bearer settings-token"));
 			assert.ok(providerAuth.length >= 2);
 			assert.ok(providerAuth.every((value) => value === (adapter === "chatgpt" ? `Bearer ${token}` : undefined)), "the selected Adapter must use exactly its sign-in or unauthenticated fixture");
-			assert.equal(modelCalls, 2);
+			assert.equal(modelCalls, 3);
 		} finally {
 			try {
 				await rui?.close();

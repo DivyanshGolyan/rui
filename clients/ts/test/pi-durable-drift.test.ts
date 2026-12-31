@@ -47,7 +47,7 @@ test("a fork counts its inherited prefix and its own entries across pages", asyn
 	}, BACKGROUND_CONTEXT);
 	const read = readConversation(storage, fork, {
 		namespace: "fork", context: BACKGROUND_CONTEXT, pageSize: 1,
-		session: { workspace: "/w", connection: "openai", model: "gpt-6-sol", effort: null, compactAt: 1000, tools: [], permissionMode: "bypass" },
+		session: { connection: "openai", model: "gpt-6-sol", effort: null, compactAt: 1000, tools: [], permissionMode: "bypass" },
 	});
 	const items = [];
 	for await (const item of read.items) items.push(item);

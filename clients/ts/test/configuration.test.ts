@@ -27,7 +27,7 @@ test("each changeable setting can be sent on its own", async () => {
 });
 
 for (const [key, value, code] of [
-	["workspace", "/another", "workspace_is_immutable"], ["parent", "abc123", "parent_on_update"],
+	["parent", "abc123", "parent_on_update"],
 	["preferences", {}, "preferences_on_update"], ["preset", "review", "preset_on_update"],
 ] as const) {
 	test(`a wider update object carrying ${key} fails before dispatch`, async () => {
@@ -69,7 +69,7 @@ test("the Host accepts connection-only switches within and across API formats", 
 	rui = await Rui.connect({
 		store: { sqlite: { dir: join(root, "store") } }, providers: {}, connections, execution: { paused: true },
 	}, { binary: binary ?? "rui" });
-	const session = await rui.sessions.create({ workspace: root, connection: "first", model: "model-a", tools: [] }, { idempotencyKey: "root" });
+	const session = await rui.sessions.create({ connection: "first", model: "model-a", tools: [] }, { idempotencyKey: "root" });
 	await assert.rejects(rui.sessions.create({ parent: session.id, model: "model-a", tools: [] }, { idempotencyKey: "ambiguous" }),
 		{ code: "missing_settings", missing: ["connection"] });
 	const child = await rui.sessions.create({ parent: session.id, connection: "second", model: "model-a", tools: [] }, { idempotencyKey: "child" });

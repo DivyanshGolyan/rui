@@ -192,7 +192,7 @@ const MAX_CONTENT_BYTES = 1024 * 1024 * 1024;
 
 export async function readContentBytes(link: Link, session: string, entry: { position: string; ordinal: string }, options: ContentOptions = {}): Promise<Buffer> {
 	try {
-		return await link.exchange("/v1/activity-content", (store) => contentBody(store, session, entry, options), undefined, { max: MAX_CONTENT_BYTES });
+		return await link.exchange("/v1/activity-content", (store) => contentBody(store, session, entry, options), { max: MAX_CONTENT_BYTES });
 	} catch (error) {
 		if (error instanceof RuiRequestError && error.code === "ContentIsParts") throw new ContentIsPartsError();
 		throw error;
@@ -212,7 +212,7 @@ export interface PageRequest {
 }
 
 export async function readPage(link: Link, session: string, request: PageRequest, signal?: AbortSignal): Promise<RawReply> {
-	const reply = await link.exchange("/v1/activity-page", (store) => activityBody(store, session, request), undefined, undefined, signal);
+	const reply = await link.exchange("/v1/activity-page", (store) => activityBody(store, session, request), undefined, signal);
 	const page = JSON.parse(reply.toString("utf8")) as RawReply;
 	if (page.delta === "full") {
 		for (const item of page.items) {
@@ -253,7 +253,7 @@ async function* entriesOf(link: Link, session: string, items: readonly Row[], si
 			} else if (Number(reference.bytes) > INLINE_TEXT_BYTES) {
 				entry.truncated = true;
 			} else {
-				const prefix = await link.exchange("/v1/activity-content", (store) => contentBody(store, session, row), undefined, { prefix: INLINE_TEXT_BYTES }, signal);
+				const prefix = await link.exchange("/v1/activity-content", (store) => contentBody(store, session, row), { prefix: INLINE_TEXT_BYTES }, signal);
 				entry.text = prefix.toString("utf8");
 			}
 		}
@@ -336,7 +336,7 @@ export async function* searchActivity(link: Link, session: string, query: string
 			const page = JSON.parse((await link.exchange("/v1/activity-search", (store) => JSON.stringify({
 				version: WIRE_VERSION, kind: "activity_search", store, session, query, kinds: [...kinds],
 				before_position: before?.position ?? null, before_ordinal: before?.ordinal ?? null, limit: String(limit),
-			} satisfies Schemas["ActivitySearchRequest"]), undefined, undefined, options.signal)).toString("utf8")) as Schemas["ActivitySearchReply"];
+			} satisfies Schemas["ActivitySearchRequest"]), undefined, options.signal)).toString("utf8")) as Schemas["ActivitySearchReply"];
 			for (const item of page.items) {
 				if (options.signal?.aborted) return;
 				yield { ...item, cursor: encodeCursor(item.position, item.ordinal) };

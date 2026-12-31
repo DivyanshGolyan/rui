@@ -140,7 +140,7 @@ export async function searchSessions(link: Link, request: SessionSearchRequest, 
 	const fields = searchFields(request);
 	const bytes = await link.exchange("/v1/session-search", store => JSON.stringify({
 		version: WIRE_VERSION, kind: "session_search", store, ...fields,
-	} satisfies Schemas["SessionSearchRequest"]), undefined, { max: maxPageBytes }, signal);
+	} satisfies Schemas["SessionSearchRequest"]), { max: maxPageBytes }, signal);
 	try {
 		return page(bytes);
 	} catch (error) {

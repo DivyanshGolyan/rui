@@ -44,7 +44,7 @@ const stop = success("session_stop_reply", { session, selection: { turn: null, a
 check("stop", s => s.stop(options), stop, { completion: { ...stop, ...unavailable } });
 
 const created = configured("", session);
-check("create", (_, link) => new Sessions(link).create({ workspace: "/caller", model: "model" }, options), created, {
+check("create", (_, link) => new Sessions(link).create({ model: "model" }, options), created, {
 	mode: configured(session), session: configured("", "bad"),
 	configuration: { ...created, answer: { ...created.answer, configuration: undefined } },
 });

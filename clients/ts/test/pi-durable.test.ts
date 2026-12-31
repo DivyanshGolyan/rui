@@ -431,7 +431,7 @@ test("PID-1 a leading reset leaves an earlier call without its late result", () 
 
 const OPTIONS: PiImportOptions = {
 	namespace: "maps", context: "the caller's context", pageSize: 2,
-	session: { workspace: "/w", connection: "openai", model: "gpt-6-sol", effort: null, compactAt: 1000, tools: [], permissionMode: "bypass" },
+	session: { connection: "openai", model: "gpt-6-sol", effort: null, compactAt: 1000, tools: [], permissionMode: "bypass" },
 };
 
 test("PID-3 a conversation reads through Storage's own paged scans, ascending, with the caller's context", async () => {

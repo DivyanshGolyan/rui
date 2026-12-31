@@ -11,7 +11,7 @@ import { pipeSettings, type HostSettings } from "../src/settings.ts";
 import { TRANSPORT_ENVIRONMENT } from "../src/host-environment.ts";
 import { RuiStartError } from "../src/errors.ts";
 import { FEED_KINDS, listActivity } from "../src/feed.ts";
-import { environmentBytes, Sessions, type Link } from "../src/sessions.ts";
+import { Sessions, type Link } from "../src/sessions.ts";
 import { ConnectionError, post, WIRE_VERSION } from "../src/transport.ts";
 
 function documentFor(settings: HostSettings) {
@@ -462,7 +462,7 @@ test("non-UTF-8 environment names refuse without selecting a lossy replacement",
 });
 
 test("presets preserve creation fields and use the existing spec writer", () => {
-	const spec = { model: "custom", effort: null, compactAt: 1000, tools: ["bash"] as const, permissionMode: "ask" as const, connection: "openai" as const, workspace: "/w", outputSchema: { type: "object" } };
+	const spec = { model: "custom", effort: null, compactAt: 1000, tools: ["shell"] as const, permissionMode: "ask" as const, connection: "openai" as const, outputSchema: { type: "object" } };
 	assert.deepEqual(documentFor({ presets: { review: spec } }).presets, { review: spec });
 	for (const text of ["[]", "false", "not JSON"]) {
 		// @ts-expect-error The runtime Host also refuses non-object schemas.
@@ -505,11 +505,6 @@ test("the refusal line becomes a RuiStartError", () => {
 	for (const code of ["runtime_dir_unusable", "proxy_unusable", "invalid_preset"] satisfies RuiStartError["code"][]) {
 		assert.equal(startError(JSON.stringify({ rui_start_error: { code, message: "refused" } }))?.code, code);
 	}
-});
-
-test("environment entries the Host would refuse are left out, never split", () => {
-	const bytes = environmentBytes({ SAFE: "ok\0OTHER=value", "A=B": "x", "": "y", RUI_X: "z", GOOD: "1", ALSO: "two" });
-	assert.equal(bytes.toString("utf8"), "GOOD=1\0ALSO=two\0");
 });
 
 function pageOf(rows: number): Buffer {
@@ -690,7 +685,7 @@ test("approval and ending feed entries expose the child sessionId", async () => 
 });
 
 test("presets and configure encode one spec including loaded tools and output reservation", async () => {
-	const spec = { workspace: "/caller", model: "custom", effort: null, compactAt: 1000, tools: ["web_search", "find_tools"], loadedTools: ["find_tools"], outputReservation: 42, permissionMode: "ask" as const, instructions: "rules", outputSchema: { type: "object" } };
+	const spec = { model: "custom", effort: null, compactAt: 1000, tools: ["web_search", "find_tools"], loadedTools: ["find_tools"], outputReservation: 42, permissionMode: "ask" as const, instructions: "rules", outputSchema: { type: "object" } };
 	const options = { presets: { review: spec } };
 	let configuration: unknown;
 	const sessions = new Sessions({ async exchange(_path, build) {

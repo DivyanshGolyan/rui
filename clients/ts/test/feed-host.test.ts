@@ -70,7 +70,7 @@ async function openFixture(root: string): Promise<Fixture> {
 	}, { binary: binary ?? "rui" });
 	const session = await rui.sessions.create({
 		connection: "openai", model: "model-a", effort: null, compactAt: 100000,
-		workspace: tmpdir(), tools: [], permissionMode: "ask",
+		tools: [], permissionMode: "ask",
 	}, { idempotencyKey: "feed:session" });
 	return {
 		rui, session, requests, paths,
