@@ -234,7 +234,7 @@ pub const StartAgent = struct {
     instructions: ?[]const u8 = null,
     output_schema: ?[]const u8 = null,
     attached: bool,
-    explicit_model: bool = false,
+    explicit_connection: bool = false,
     configuration: wire_request.Configuration,
 
     pub fn requestedModel(self: *const StartAgent) []const u8 {
@@ -302,7 +302,7 @@ pub fn checkStartAgentWithPresets(arena: std.mem.Allocator, bytes: []const u8, p
         .bool => |value| value,
         else => return refused("attached must be true or false"),
     };
-    out.explicit_model = false;
+    out.explicit_connection = false;
     var spec: std.json.ObjectMap = .empty;
     if (top.get("preset")) |value| {
         const name = switch (value) {
@@ -320,7 +320,7 @@ pub fn checkStartAgentWithPresets(arena: std.mem.Allocator, bytes: []const u8, p
             .object => |object| object,
             else => return refused("spec must be an object"),
         };
-        out.explicit_model = overrides.contains("model");
+        out.explicit_connection = overrides.contains("connection");
         var fields = overrides.iterator();
         while (fields.next()) |entry| {
             if (std.mem.eql(u8, entry.key_ptr.*, "label")) {
@@ -683,7 +683,7 @@ test "core_tools sparse specs preserve every omitted explicit and defaulted Host
                 continue;
             }
             try std.testing.expect(result == .accepted);
-            try std.testing.expectEqual(!preset, start.explicit_model);
+            try std.testing.expect(!start.explicit_connection);
             selector = combination / 2;
             const model_state: protocol.FieldState = if (model_present) .value else .omitted;
             try std.testing.expectEqual(model_state, configuration.model.state);
@@ -1019,7 +1019,7 @@ test "presets resolve start_agent overrides including explicit null before check
         \\{"task":"read","attached":true,"preset":"review","spec":{"model":"model-b","connection":"codex","effort":null,"tools":[],"outputSchema":null,"label":null}}
     , &presets, start);
     try std.testing.expect(checked == .accepted);
-    try std.testing.expect(start.explicit_model);
+    try std.testing.expect(start.explicit_connection);
     try std.testing.expectEqualStrings("codex", start.configuration.provider.value.slice());
     try std.testing.expectEqualStrings("model-b", start.configuration.model.value.slice());
     try std.testing.expectEqualStrings("1000", start.configuration.compaction_trigger.value.slice());
@@ -1029,11 +1029,23 @@ test "presets resolve start_agent overrides including explicit null before check
     try std.testing.expectEqual(protocol.FieldState.explicit_null, start.configuration.reasoning_effort.state);
     try std.testing.expectEqual(protocol.FieldState.explicit_null, start.configuration.output_schema.state);
     try std.testing.expectEqual(protocol.FieldState.explicit_null, start.configuration.label.state);
+    const connection_only = try checkStartAgentWithPresets(arena,
+        \\{"task":"read","attached":true,"preset":"review","spec":{"connection":"codex"}}
+    , &presets, start);
+    try std.testing.expect(connection_only == .accepted);
+    try std.testing.expect(start.explicit_connection);
+    try std.testing.expectEqualStrings("model-a", start.requestedModel());
+    const model_only = try checkStartAgentWithPresets(arena,
+        \\{"task":"read","attached":true,"preset":"review","spec":{"model":"model-b"}}
+    , &presets, start);
+    try std.testing.expect(model_only == .accepted);
+    try std.testing.expect(!start.explicit_connection);
+    try std.testing.expectEqualStrings("openai", start.configuration.provider.value.slice());
     const inherited = try checkStartAgentWithPresets(arena,
         \\{"task":"read","attached":false,"preset":"review"}
     , &presets, start);
     try std.testing.expect(inherited == .accepted);
-    try std.testing.expect(!start.explicit_model);
+    try std.testing.expect(!start.explicit_connection);
     try std.testing.expectEqualStrings("openai", start.configuration.provider.value.slice());
     try std.testing.expectEqualStrings("model-a", start.configuration.model.value.slice());
     try std.testing.expectEqual(@as(u8, 1), start.configuration.tools.count);

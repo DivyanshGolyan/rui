@@ -371,6 +371,15 @@ pub const ParentFailure = struct {
         };
     }
 
+    pub fn forConfigure(failure: ParentFailure, buffer: []u8, creating: bool) []const u8 {
+        if (creating) return failure.text(buffer, "created");
+        return switch (failure.code) {
+            .tools_not_in_parent => std.fmt.bufPrint(buffer, "spec.tools: {s}. " ++ session_settings.child_tool_limit, .{failure.tool.?}) catch unreachable,
+            .permission_mode_wider_than_parent => "spec.permissionMode: " ++ session_settings.child_permission_limit,
+            else => unreachable,
+        };
+    }
+
     pub fn text(failure: ParentFailure, buffer: []u8, comptime effect: []const u8) []const u8 {
         return switch (failure.code) {
             .tools_not_in_parent => std.fmt.bufPrint(buffer, "spec.tools: {s} is not one of your tools. Nothing was " ++ effect ++ ".", .{failure.tool.?}) catch unreachable,
@@ -1421,7 +1430,7 @@ pub const Creation = struct {
         insertSession(a, session, creation, sequence);
         if (creation.origin) |origin| {
             if (origin.workspace_key == 0 or origin.workspace_key > sequence.value) return error.CorruptStore;
-            a.write(session_origin.insert, .{ .birth_id = creation.birth.seq, .workspace = origin.workspace.slice(), .digest = origin.workspace_digest, .workspace_key = origin.workspace_key });
+            a.write(session_origin.insert, .{ .birth_id = creation.birth.seq, .created_seq = sequence.value, .workspace = origin.workspace.slice(), .digest = origin.workspace_digest, .workspace_key = origin.workspace_key });
         }
         writeCompactionChoice(a, session, null, creation.compaction_choice);
         if (creation.catalog) |*entry| try entry.insert(a, session, 1);

@@ -2267,7 +2267,7 @@ pub const Configure = struct {
 
     fn refuse(t: *Configure, r: *transition.Round(Configure), code: configuration_admission.Rejection, diagnostic: ?[]const u8) !transition.Next(Configure) {
         t.rejection = code;
-        const bytes = diagnostic orelse if (t.reads.parent_failure) |parent| parent.text(&t.parent_text, "created") else return t.reject(r, null);
+        const bytes = diagnostic orelse if (t.reads.parent_failure) |parent| parent.forConfigure(&t.parent_text, t.input.command.session.len == 0) else return t.reject(r, null);
         t.later = .{ .failure = .{ .bytes = bytes } };
         t.later.failure.lookup(r);
         return .{ .round = .failure };

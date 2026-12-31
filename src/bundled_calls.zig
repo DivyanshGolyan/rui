@@ -174,7 +174,7 @@ pub fn Bind(comptime Run: type, comptime NativeTurn: type, comptime Home: type) 
                             try tools.core_tools.checkStartAgentWithPresets(arena, bytes, run.settings.presets, &spawn.args);
                         if (check == .rejected) return call.refuseStart(run, unit, check.rejected);
                         const args = &spawn.args;
-                        if (args.namedProvider()) |name| return call.chooseModel(run, unit, if (args.explicit_model) .{ .explicit = name } else .{ .preset = name });
+                        if (args.namedProvider()) |name| return call.chooseModel(run, unit, if (args.explicit_connection) .{ .explicit = name } else .{ .preset = name });
                         spawn.choice = .{ .query = .{ .choice = .{ .session = call.input.session.slice(), .model = args.requestedModel() } } };
                         try call.lend(run, unit.lane, &spawn.choice.loan, call.input.session.slice());
                     },

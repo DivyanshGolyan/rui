@@ -7,6 +7,8 @@ pub const Cli = struct {
     group: enum { binding, settings } = .settings,
     on_start: bool = true,
 };
+pub const child_tool_limit = "A requested tool is outside this child Session's initial grant. Nothing was changed.";
+pub const child_permission_limit = "This child Session's initial grant requires approval. Nothing was changed.";
 pub const loaded_tools_label = "rui/core/configure/loaded-tools/v1";
 pub const Entry = struct {
     field: []const u8,

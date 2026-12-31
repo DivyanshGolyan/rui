@@ -1590,15 +1590,21 @@ pub fn renderRejections(gpa: std.mem.Allocator) ![]u8 {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     var sentences: ObjectMap = .empty;
+    var updates: ObjectMap = .empty;
     inline for (caller_rejection.rejection_enums) |E| inline for (comptime std.meta.tags(E)) |tag| {
-        try sentences.put(arena.allocator(), @tagName(tag), .{ .string = caller_error.facts(caller_rejection.fromProtocol(tag)).says });
+        const code = caller_rejection.fromProtocol(tag);
+        try sentences.put(arena.allocator(), @tagName(tag), .{ .string = caller_error.facts(code).says });
+        if (caller_error.updateFacts(code)) |edit| try updates.put(arena.allocator(), @tagName(tag), .{ .string = edit.says });
     };
     sentences.sort(SortKeys{ .keys = sentences.keys() });
+    updates.sort(SortKeys{ .keys = updates.keys() });
     var out: std.Io.Writer.Allocating = .init(gpa);
     errdefer out.deinit();
     try out.writer.writeAll("// Generated from src/caller_error.zig and src/protocol.zig by `zig build openapi`. Do not edit.\n" ++
         "export const REJECTION_SENTENCES: Readonly<Record<string, string>> = ");
     try std.json.Stringify.value(Value{ .object = sentences }, .{ .whitespace = .indent_tab }, &out.writer);
+    try out.writer.writeAll(";\n\nexport const UPDATE_REJECTION_SENTENCES: Readonly<Record<string, string>> = ");
+    try std.json.Stringify.value(Value{ .object = updates }, .{ .whitespace = .indent_tab }, &out.writer);
     try out.writer.writeAll(";\n\nexport const ERROR_TYPES = [\n");
     for (std.meta.tags(protocol.ErrorType)) |kind| {
         try out.writer.print("\t\"{s}\",\n", .{@tagName(kind)});

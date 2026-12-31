@@ -418,6 +418,14 @@ pub const Facts = struct {
     next: []const u8,
 };
 
+pub fn updateFacts(code: Code) ?Facts {
+    return switch (code) {
+        .tools_not_in_parent => .{ .act = .fix, .input = .tools, .accepted = .{ .grammar = "a subset of the tools granted at creation" }, .says = session_settings.child_tool_limit, .next = "Remove tools the child did not have at creation." },
+        .permission_mode_wider_than_parent => .{ .act = .fix, .input = .permission_mode, .accepted = .{ .grammar = "ask" }, .says = session_settings.child_permission_limit, .next = "Use permissionMode ask." },
+        else => null,
+    };
+}
+
 pub fn facts(code: Code) Facts {
     return switch (code) {
         .model_id_malformed => .{ .act = .fix, .input = .model, .accepted = .{ .grammar = "a model ID of 1-256 printable non-space ASCII bytes" }, .says = "The model ID has invalid syntax.", .next = "Supply --model MODEL using a supported ID or a valid unlisted ID with default limits." },
@@ -594,6 +602,7 @@ pub const Held = struct {
     unchanged: ?[]const u8 = null,
     store: ?[]const u8 = null,
     not_sent: bool = true,
+    configuration_update: bool = false,
     missing: ?required_settings.Missing = null,
 };
 
@@ -630,7 +639,7 @@ pub fn writeLine(out: *std.Io.Writer, code: Code, held: Held) error{WriteFailed}
 }
 
 pub fn writeSavedLine(out: *std.Io.Writer, code: Code, held: Held) error{WriteFailed}!void {
-    return renderLine(out, code, .{ .resource = held.resource, .operation = held.operation, .missing = held.missing }, true);
+    return renderLine(out, code, .{ .resource = held.resource, .operation = held.operation, .missing = held.missing, .configuration_update = held.configuration_update }, true);
 }
 
 fn writeMissing(out: *std.Io.Writer, missing: required_settings.Missing) error{WriteFailed}!void {
@@ -661,7 +670,7 @@ fn writeMissing(out: *std.Io.Writer, missing: required_settings.Missing) error{W
 }
 
 fn renderLine(out: *std.Io.Writer, code: Code, held: Held, saved: bool) error{WriteFailed}!void {
-    const f = facts(code);
+    const f = if (held.configuration_update) updateFacts(code) orelse facts(code) else facts(code);
     try out.writeAll("rui");
     if (held.resource) |resource| {
         try out.writeByte(' ');

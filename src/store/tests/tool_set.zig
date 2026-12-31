@@ -2276,7 +2276,28 @@ test "SH-165 a child offers only the app tools explicitly granted" {
             try load.key.set("sh165-only-find");
             load.configuration.loaded_tools = try .of(&.{"find_tools"});
             try std.testing.expect((try storage.configure(&load, .{})) == .accepted);
-            try expectFrozenToolNames(&storage, try admitMessage(&storage, &tmp, "sh165-subset-message", limited), &.{"find_tools"});
+            const first = try admitMessage(&storage, &tmp, "sh165-subset-message", limited);
+            try expectFrozenToolNames(&storage, first, &.{"find_tools"});
+            const frozen = try store_testing.queryU64(&storage, "SELECT tool_set_id FROM model_call WHERE operation_id=?1", .{first.operation_id});
+            try settleCallsForTesting(&storage, &tmp, first, "sh165-discover", &.{.{
+                .item_id = "find",
+                .name = "find_tools",
+                .encoded_call_id = "find",
+                .decoded_call_id = "find",
+                .encoded_arguments = "{\\\"words\\\":\\\"ask other\\\"}",
+                .decoded_arguments = "{\"words\":\"ask other\"}",
+            }});
+            const find = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
+            try std.testing.expect(find.tool == .find_tools);
+            var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+            defer arena.deinit();
+            var words: @import("../../find_tools_words.zig").FindTools = .{ .count = 2 };
+            words.words[0] = "ask";
+            words.words[1] = "other";
+            try storage.findTools(find.binding, arena.allocator(), &words, null, .{});
+            const next = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            try expectFrozenToolNames(&storage, next, &.{ "ask", "find_tools" });
+            try std.testing.expectEqual(frozen, try store_testing.queryU64(&storage, "SELECT tool_set_id FROM model_call WHERE operation_id=?1", .{first.operation_id}));
         }
     }.run);
 }

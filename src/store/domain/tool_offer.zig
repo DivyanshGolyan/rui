@@ -23,10 +23,11 @@ const projected = rsql.Read(.{
         " OR " ++ tool_set.discoveredSql("intended", "?4") ++ ") AND intended.owner<>'app' AND " ++ tools.sql.offered("intended.owner") ++ " AND NOT " ++ tools.sql.retired("intended.owner", "intended.name") ++ " " ++
         "AND (tool.owner<>'mcp' OR " ++ eligibleExternalSql("?1", "tool") ++ ") " ++
         "UNION ALL SELECT tool.name,tool.remote_name,tool.owner,tool.server,tool.replay,tool.restart_limit,tool.wait_ms,input_schema.digest AS input_schema," ++
-        content.Field.textColumns("description", "tool.description_content_id") ++ ",member.tool_set_id AS source,1 AS loaded " ++
+        content.Field.textColumns("description", "tool.description_content_id") ++ ",member.tool_set_id AS source," ++
+        "(?2=0 OR " ++ appLoadedSql("tool", "?5", "?2") ++ " OR " ++ tool_set.missingDiscoverySql("?2", "(SELECT host_tool_set_id FROM store WHERE slot=1)") ++ ") AS loaded " ++
         "FROM tool_set_member member JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id " ++
         content.Field.join("description", "tool.description_content_id") ++ content.Field.join("input_schema", "tool.input_schema_content_id") ++
-        "WHERE member.tool_set_id=?3 AND tool.owner='app' AND " ++ eligibleAppSql("?1", "tool", "?5", "coalesce(nullif(?2,0),?1)") ++ " ORDER BY name",
+        "WHERE member.tool_set_id=?3 AND tool.owner='app' AND " ++ eligibleAppSql("?1", "tool", "?5") ++ " ORDER BY name",
     .Args = struct { allowed: u64, loaded: u64, app: u64, discover: u64, mode: u64 },
     .Row = struct {
         name: Bounded(tools.max_name_bytes),
@@ -108,9 +109,12 @@ fn hostShadowsSql(comptime alias: []const u8) []const u8 {
         "JOIN tool_record host_t ON host_t.tool_record_id=host_m.tool_record_id WHERE host_s.slot=1 AND host_t.name=" ++ alias ++ ".name)";
 }
 
-fn eligibleAppSql(comptime allowed: []const u8, comptime tool: []const u8, comptime mode: []const u8, comptime loaded: []const u8) []const u8 {
-    return "((" ++ mode ++ "=" ++ tool_set.child_mode_sql ++ " AND " ++ tool ++ ".tool_record_id IN (SELECT loaded_app.tool_record_id FROM tool_set_member loaded_app WHERE loaded_app.tool_set_id=" ++ loaded ++ ")" ++
-        " AND " ++ tool ++ ".tool_record_id IN (SELECT granted.tool_record_id FROM tool_set_member granted WHERE granted.tool_set_id=" ++ allowed ++ ")) OR (" ++
+fn appLoadedSql(comptime tool: []const u8, comptime mode: []const u8, comptime loaded: []const u8) []const u8 {
+    return "(" ++ mode ++ "<>" ++ tool_set.child_mode_sql ++ " OR " ++ tool ++ ".tool_record_id IN (SELECT loaded_app.tool_record_id FROM tool_set_member loaded_app WHERE loaded_app.tool_set_id=" ++ loaded ++ "))";
+}
+
+fn eligibleAppSql(comptime allowed: []const u8, comptime tool: []const u8, comptime mode: []const u8) []const u8 {
+    return "((" ++ mode ++ "=" ++ tool_set.child_mode_sql ++ " AND " ++ tool ++ ".tool_record_id IN (SELECT granted.tool_record_id FROM tool_set_member granted WHERE granted.tool_set_id=" ++ allowed ++ ")) OR (" ++
         mode ++ "<>" ++ tool_set.child_mode_sql ++ " AND (NOT EXISTS(" ++ appNamesSql(allowed) ++ ") OR " ++ tool ++ ".name IN (" ++ appNamesSql(allowed) ++ ")))) AND NOT " ++ hostShadowsSql(tool) ++
         " AND " ++ eligibleExternalSql(allowed, tool);
 }
@@ -125,8 +129,13 @@ const obsolete_record_sql = "EXISTS(SELECT 1 FROM tool_set_member tm JOIN tool_r
     " OR (tool.owner='app' AND tm.tool_record_id NOT IN " ++
     "(SELECT am.tool_record_id FROM tool_set_member am WHERE am.tool_set_id=offer_head.app_tool_set_id))))";
 
+fn offeredToModelSql(comptime session: []const u8, comptime head: []const u8, comptime tool: []const u8) []const u8 {
+    const mode = tool_set.modeSql(session);
+    return eligibleAppSql(head ++ ".tool_set_id", tool, mode) ++ " AND " ++ appLoadedSql(tool, mode, tool_set.offeredSetSql(head));
+}
+
 const lane_mismatch_sql = "EXISTS(SELECT 1 FROM tool_set_member lm JOIN tool_record lt ON lt.tool_record_id=lm.tool_record_id " ++
-    "WHERE lm.tool_set_id=offer_head.app_tool_set_id AND lt.owner='app' AND (" ++ eligibleAppSql("head.tool_set_id", "lt", tool_set.modeSql("s"), offered) ++ ") <> " ++
+    "WHERE lm.tool_set_id=offer_head.app_tool_set_id AND lt.owner='app' AND (" ++ offeredToModelSql("s", "head", "lt") ++ ") <> " ++
     "(lm.tool_record_id IN (SELECT om.tool_record_id FROM tool_set_member om WHERE om.tool_set_id=" ++ offered ++ ")))";
 
 const changed_defaults_sql = "(coalesce(s.follow_defaults,0)=1 AND EXISTS(SELECT 1 FROM tool_set_member member JOIN tool_record def ON def.tool_record_id=member.tool_record_id " ++
@@ -142,7 +151,7 @@ fn offeredAppSql(comptime set: []const u8) []const u8 {
 
 fn expectedAppSql(comptime session_alias: []const u8, comptime head_alias: []const u8) []const u8 {
     return "SELECT e_member.tool_record_id FROM tool_set_member e_member JOIN tool_record e_tool ON e_tool.tool_record_id=e_member.tool_record_id " ++
-        "WHERE e_member.tool_set_id=" ++ laneAppSetSql(session_alias) ++ " AND e_tool.owner='app' AND " ++ eligibleAppSql(head_alias ++ ".tool_set_id", "e_tool", tool_set.modeSql(session_alias), tool_set.offeredSetSql(head_alias));
+        "WHERE e_member.tool_set_id=" ++ laneAppSetSql(session_alias) ++ " AND e_tool.owner='app' AND " ++ offeredToModelSql(session_alias, head_alias, "e_tool");
 }
 
 pub const stale_oracle_sql = "EXISTS(SELECT 1 FROM tool_set_member rm JOIN tool_record rt ON rt.tool_record_id=rm.tool_record_id " ++
