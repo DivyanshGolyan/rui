@@ -3,6 +3,43 @@ const protocol = @import("protocol.zig");
 const protocol_reply = @import("protocol_reply.zig");
 const store = @import("store.zig");
 
+test "Session reply Workspace preserves a legacy origin and its absence" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: store.Store = undefined;
+    try store.testing.testingSqliteStore(&storage, &tmp, io);
+    defer storage.close() catch unreachable;
+    const source = try store.testing.configureTestSession(&storage, "legacy");
+    const session = source.slice();
+    const file = try tmp.dir.createFile(io, "reply", .{ .read = true });
+    defer file.close(io);
+    var path: [protocol.max_workspace_bytes]u8 = undefined;
+    const legacy = try store.testingCanonicalCwd(io, &path);
+    const activity = try std.testing.allocator.create(protocol_reply.ActivityPage);
+    defer std.testing.allocator.destroy(activity);
+    for ([_][]const u8{ legacy, "" }) |expected| {
+        if (expected.len == 0) try store.testing.exec(&storage, "DELETE FROM session_origin WHERE birth_id=(SELECT birth_id FROM session WHERE session_ref=?1)", .{session});
+        var used = std.atomic.Value(u64).init(0);
+        const listed = try store.testingSessionList(&storage, &tmp, .{}, &used, 1);
+        defer std.testing.allocator.free(listed);
+        try file.writePositionalAll(io, listed, 0);
+        const list = try protocol_reply.SessionListPage.read(io, file, listed.len, null, .{});
+        try std.testing.expectEqual(1, list.count);
+        try std.testing.expectEqualStrings(session, list.rows[0].reference.slice());
+        try std.testing.expectEqualStrings(expected, list.rows[0].workspace.slice());
+        const report = try store.testingSessionReportWithProfile(&storage, &tmp, session, 1024 * 1024, .current);
+        defer std.testing.allocator.free(report);
+        try file.writePositionalAll(io, report, 0);
+        const current = try protocol_reply.CurrentReply.decode(io, file, session, .{ .report = .{ .bytes = report.len } });
+        try std.testing.expectEqualStrings(expected, current.current.settings.workspace.slice());
+        var request: protocol.ActivityPage = .{};
+        try request.session.set(session);
+        try readNativeActivity(&storage, &request, activity);
+        try std.testing.expectEqualStrings(expected, activity.facts.work.workspace.slice());
+    }
+}
+
 test "a Session with message_agent keeps it through its list row and report, as the client reads them" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});

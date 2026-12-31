@@ -30,6 +30,10 @@ const JsonArray = wire_field.JsonArray;
 pub const OmittableJson = wire_field.OmittableJson;
 pub const decimalId = wire_field.decimalId;
 
+fn validReplyWorkspace(workspace: []const u8) bool {
+    return workspace.len == 0 or std.fs.path.isAbsolute(workspace);
+}
+
 pub const ActivityCursor = struct {
     end: ?u64 = null,
     position: u64 = 0,
@@ -317,7 +321,7 @@ pub const ActivityPage = struct {
         }
         facts.read_version = protocol.SinceToken.parse(wire.work.read_version.slice()) catch return error.InvalidActivityPage;
         facts.revision = try id(wire.work.revision, false);
-        if (!std.fs.path.isAbsolute(wire.work.workspace.slice())) return error.InvalidActivityPage;
+        if (!validReplyWorkspace(wire.work.workspace.slice())) return error.InvalidActivityPage;
         facts.workspace.set(wire.work.workspace.slice()) catch return error.InvalidActivityPage;
         return page;
     }
@@ -1278,7 +1282,7 @@ pub const Current = struct {
                 wire.rejected_calls.value != null or wire.actionable_permissions.value != null or wire.background_actions.value != null) return error.InvalidObservation;
             return .unconfigured;
         };
-        if (!protocol.validSessionId(settings.reference.slice()) or !settings.reference.eql(session) or !std.fs.path.isAbsolute(settings.workspace.slice()) or settings.model.slice().len == 0 or
+        if (!protocol.validSessionId(settings.reference.slice()) or !settings.reference.eql(session) or !validReplyWorkspace(settings.workspace.slice()) or settings.model.slice().len == 0 or
             (if (settings.parent) |parent| !protocol.validSessionId(parent.slice()) or parent.eql(session) else false) or
             (if (settings.label) |label| !protocol.validLabel(label.slice()) else false) or
             (if (settings.context_estimate.value) |estimate| estimate != null and settings.compaction_trigger == null else false) or
@@ -1623,6 +1627,7 @@ pub const SessionListPage = struct {
         };
         for (result.rows[0..result.count], wire.sessions.slice()) |*row, json| row.* = json.value;
         for (result.rows[0..result.count], 0..) |*row, index| {
+            if (!validReplyWorkspace(row.workspace.slice())) return error.InvalidSessionPage;
             if (workspace) |scope| if (!row.workspace.eql(scope)) return error.InvalidSessionPage;
             for (result.rows[0..index]) |*previous| if (previous.reference.eql(row.reference.slice())) return error.InvalidSessionPage;
         }
@@ -3742,6 +3747,39 @@ test "Session list byte range validates junk inside and ignores junk outside the
     try file.writePositionalAll(io, wire ++ " \n\r", 0);
     const spaced = try SessionListReply.decode(io, file, null, .{}, .{ .report = .{ .bytes = wire.len + 3 } });
     try std.testing.expectEqual(@as(usize, 0), spaced.page.count);
+}
+
+test "Session reply Workspace in Activity allows absence and rejects relative paths" {
+    var facts: protocol.ActivityFacts = .{ .end = 0, .aggregates = .{ .as_of = 0 }, .work = .{ .revision = 1, .work = .{ .state = .{ .idle = .{ .since = 1 } } } } };
+    try facts.work.workspace.set("relative");
+    var buffer: [4096]u8 = undefined;
+    var out = std.Io.Writer.fixed(&buffer);
+    try activity_reply.writePage(&out, &facts);
+    try std.testing.expectError(error.InvalidActivityPage, ActivityPage.parse(out.buffered(), .{}));
+    try facts.work.workspace.set("");
+    out = std.Io.Writer.fixed(&buffer);
+    try activity_reply.writePage(&out, &facts);
+    const page = try ActivityPage.parse(out.buffered(), .{});
+    try std.testing.expectEqualStrings("", page.facts.work.workspace.slice());
+}
+
+test "Session reply Workspace rejects relative paths across Current and list" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io, "reply", .{ .read = true });
+    defer file.close(io);
+    const current = backgroundReport("");
+    try file.writePositionalAll(io, current, 0);
+    _ = try CurrentReply.decode(io, file, "k7m2qx", .{ .report = .{ .bytes = current.len } });
+    try file.writePositionalAll(io, ".", std.mem.indexOf(u8, current, "/w").?);
+    try std.testing.expectError(error.InvalidObservation, CurrentReply.decode(io, file, "k7m2qx", .{ .report = .{ .bytes = current.len } }));
+
+    const list = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_list\",\"sessions\":[{\"reference\":\"k7m2qx\",\"archive_seq\":null,\"workspace\":\"relative\",\"connection\":\"codex\",\"model\":\"m\",\"tools\":[],\"permission_mode\":\"ask\"" ++ testing_row_facts ++ "}" ++ testing_list_facts ++ "null}";
+    try file.writePositionalAll(io, list, 0);
+    if (SessionListPage.read(io, file, list.len, null, .{})) |_| {
+        return error.AcceptedRelativeWorkspace;
+    } else |err| try std.testing.expectEqual(error.InvalidSessionPage, err);
 }
 
 fn listValidationCase1() !void {
