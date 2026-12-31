@@ -6183,7 +6183,7 @@ test "Bash admission maps lanes only for the ready demand, and a lane that canno
         refused: []const u8,
         reserved: [store_module.cohort_max]bool = @splat(false),
 
-        fn reserve(memory: *@This(), lane: u8) bool {
+        pub fn reserve(memory: *@This(), lane: u8) bool {
             if (lane != 0 and std.mem.indexOfScalar(u8, memory.refused, lane) != null) return false;
             memory.reserved[lane] = true;
             return true;

@@ -2260,8 +2260,8 @@ test "a prepared request carries the Responses codec's headers with its Session'
 
 const DrainedRequest = struct { bytes: []u8, length: u64, digest: [32]u8 };
 
-const bash_tool_json = "{\"type\":\"function\",\"name\":\"bash\",\"description\":\"" ++ tools.bash_record.description ++
-    "\",\"strict\":false,\"parameters\":" ++ tools.bash_record.input_schema ++ "}";
+const bash_tool_json = "{\"type\":\"function\",\"name\":\"bash\",\"description\":\"" ++ tools.catalog.bash_record.description ++
+    "\",\"strict\":false,\"parameters\":" ++ tools.catalog.bash_record.input_schema ++ "}";
 const declared_bash_json = "{\"type\":\"additional_tools\",\"role\":\"developer\",\"tools\":[" ++ bash_tool_json ++ "]}";
 const default_top_tools_json = "{\"type\":\"web_search\",\"external_web_access\":true}";
 

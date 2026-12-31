@@ -2522,11 +2522,11 @@ fn sh110_each_store_entry_point_takes_its_round(case: *store_testing.Case) !void
     meter.start();
     try storage.readToolPrefixes(prefixes, &rows);
     try meter.stop(.readToolPrefixes);
-    var text: [tool_defs.catalog.bash_record.description.len]u8 = undefined;
+    var text: [tool_defs.bash_record.description.len]u8 = undefined;
     meter.start();
     try storage.readHostToolSetText(rows[0].description_ref.get(), &text);
     try meter.stop(.readHostToolSetText);
-    try std.testing.expectEqualStrings(tool_defs.catalog.bash_record.description, &text);
+    try std.testing.expectEqualStrings(tool_defs.bash_record.description, &text);
     try plainTurn(&storage, &tmp, &meter, &replies);
     try toolTurn(&storage, &tmp, &meter, &replies);
     try compoundTurn(&storage, &tmp, &meter, &replies);

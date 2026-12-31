@@ -101,11 +101,11 @@ pub fn Bind(comptime Host: type) type {
                 unreachable;
             }
 
-            fn head(memory: *BashLaneMemory, lane: u8) ?*store_module.ArgumentsHead {
+            pub fn head(memory: *BashLaneMemory, lane: u8) ?*store_module.ArgumentsHead {
                 return if (lane == 0) memory.base_head else &memory.mapped[lane - 1].?.arguments_head;
             }
 
-            fn reserve(memory: *BashLaneMemory, lane: u8) bool {
+            pub fn reserve(memory: *BashLaneMemory, lane: u8) bool {
                 if (lane == 0) {
                     if (memory.base_head == null) memory.base_head = if (pages.Mapped(store_module.ArgumentsHead).map()) |fresh| fresh.value else |_| null;
                     return true;
@@ -116,7 +116,7 @@ pub fn Bind(comptime Host: type) type {
                 return true;
             }
 
-            fn release(memory: *BashLaneMemory, lanes: []const u8) void {
+            pub fn release(memory: *BashLaneMemory, lanes: []const u8) void {
                 for (lanes) |lane| {
                     if (lane == 0) {
                         const held = memory.base_head orelse continue;

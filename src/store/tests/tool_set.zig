@@ -596,7 +596,7 @@ test "Host installation refreshes a saved built-in description without losing it
             try expectOfferStale(&storage, session.slice(), true);
             const next = try admitMessage(&storage, &tmp, "after-upgrade", session.slice());
             try expectFrozenToolNames(&storage, next, &.{"find_tools"});
-            try expectFrozenDescription(&storage, next, "find_tools", tool_record.find_tools_description);
+            try expectFrozenDescription(&storage, next, "find_tools", tool_record.catalog.find_tools_description);
             const historical = try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call o JOIN tool_set_member m ON m.tool_set_id=o.tool_set_id " ++
                 "JOIN tool_record t ON t.tool_record_id=m.tool_record_id JOIN content c ON c.content_id=t.description_content_id " ++
                 "WHERE o.operation_id=?1 AND t.name='find_tools' AND c.digest=?2", .{ first.operation_id, store_testing.Blob{ .bytes = &protocol.contentDigest("Earlier discovery.") } });

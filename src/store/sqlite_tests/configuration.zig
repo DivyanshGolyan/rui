@@ -345,7 +345,7 @@ test "a Session's tools are saved once and read back as saved, not as today's bu
     try std.testing.expectEqualStrings("bash", tool.name.slice());
     try std.testing.expectEqual(tool_defs.Owner.rui, tool.owner);
     try std.testing.expectEqual(protocol.contentDigest(reworded), tool.description.digest);
-    try std.testing.expectEqual(protocol.contentDigest(tool_defs.catalog.bash_record.input_schema), tool.input_schema.digest);
+    try std.testing.expectEqual(protocol.contentDigest(tool_defs.bash_record.input_schema), tool.input_schema.digest);
     try std.testing.expect(try view.nextTool(&tool));
     try std.testing.expectEqualStrings("web_search", tool.name.slice());
     try std.testing.expectEqual(tool_defs.Owner.provider, tool.owner);

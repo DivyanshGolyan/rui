@@ -687,7 +687,7 @@ test "core tool table routes every built-in and promotion excludes the full core
             const records = @import("../../tool_record.zig");
             for (std.enums.values(records.Tool)) |tool| {
                 errdefer std.debug.print("table routing failed for {s}\n", .{@tagName(tool)});
-                const row = records.built_in_rows.get(tool);
+                const row = records.activeRow(@tagName(tool)).?;
                 const expected: records.Runner = switch (tool) {
                     .bash => .bash,
                     .read_image => .read_image,
