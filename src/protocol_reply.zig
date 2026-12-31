@@ -1,4 +1,5 @@
 const std = @import("std");
+const workspace_path = @import("workspace_path.zig");
 const hex_value = @import("hex_value.zig");
 const first_line = @import("first_line.zig");
 const activity_facts = @import("activity_facts.zig");
@@ -29,10 +30,6 @@ pub const JsonEnum = wire_field.JsonEnum;
 const JsonArray = wire_field.JsonArray;
 pub const OmittableJson = wire_field.OmittableJson;
 pub const decimalId = wire_field.decimalId;
-
-fn validReplyWorkspace(workspace: []const u8) bool {
-    return workspace.len == 0 or std.fs.path.isAbsolute(workspace);
-}
 
 pub const ActivityCursor = struct {
     end: ?u64 = null,
@@ -321,7 +318,7 @@ pub const ActivityPage = struct {
         }
         facts.read_version = protocol.SinceToken.parse(wire.work.read_version.slice()) catch return error.InvalidActivityPage;
         facts.revision = try id(wire.work.revision, false);
-        if (!validReplyWorkspace(wire.work.workspace.slice())) return error.InvalidActivityPage;
+        if (!workspace_path.validOrigin(wire.work.workspace.slice())) return error.InvalidActivityPage;
         facts.workspace.set(wire.work.workspace.slice()) catch return error.InvalidActivityPage;
         return page;
     }
@@ -1282,7 +1279,7 @@ pub const Current = struct {
                 wire.rejected_calls.value != null or wire.actionable_permissions.value != null or wire.background_actions.value != null) return error.InvalidObservation;
             return .unconfigured;
         };
-        if (!protocol.validSessionId(settings.reference.slice()) or !settings.reference.eql(session) or !validReplyWorkspace(settings.workspace.slice()) or settings.model.slice().len == 0 or
+        if (!protocol.validSessionId(settings.reference.slice()) or !settings.reference.eql(session) or !workspace_path.validOrigin(settings.workspace.slice()) or settings.model.slice().len == 0 or
             (if (settings.parent) |parent| !protocol.validSessionId(parent.slice()) or parent.eql(session) else false) or
             (if (settings.label) |label| !protocol.validLabel(label.slice()) else false) or
             (if (settings.context_estimate.value) |estimate| estimate != null and settings.compaction_trigger == null else false) or
@@ -1627,7 +1624,6 @@ pub const SessionListPage = struct {
         };
         for (result.rows[0..result.count], wire.sessions.slice()) |*row, json| row.* = json.value;
         for (result.rows[0..result.count], 0..) |*row, index| {
-            if (!validReplyWorkspace(row.workspace.slice())) return error.InvalidSessionPage;
             if (workspace) |scope| if (!row.workspace.eql(scope)) return error.InvalidSessionPage;
             for (result.rows[0..index]) |*previous| if (previous.reference.eql(row.reference.slice())) return error.InvalidSessionPage;
         }
