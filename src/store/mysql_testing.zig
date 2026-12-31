@@ -2246,9 +2246,9 @@ test "Store target MySQL tail failure releases the connection and ownership lock
     if (!try available()) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const empty_tool_set: @import("../tool_record.zig").HostToolSet = .{ .records = &.{}, .digests = &.{} };
+    const malformed: @import("../tool_record.zig").HostToolSet = .{ .records = &.{}, .digests = &.{@splat(0)} };
     var refused: Store = undefined;
-    try std.testing.expectError(error.InvalidHostToolSet, testing.openMysql(&refused, &tmp, std.testing.io, .{ .host_tool_set = &empty_tool_set }));
+    try std.testing.expectError(error.InvalidHostToolSet, testing.openMysql(&refused, &tmp, std.testing.io, .{ .host_tool_set = &malformed }));
     var storage: Store = undefined;
     try openLive(&storage, &tmp);
     defer storage.close() catch unreachable;
