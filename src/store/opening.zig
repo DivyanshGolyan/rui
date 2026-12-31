@@ -197,7 +197,9 @@ test "the Action runner follows the frozen offer across a built-in catalog addit
             try std.testing.expectEqualStrings(external.server, selected.server.slice());
 
             try create.key.set("builtin-session");
-            const second = (try storage.configure(&create, .{})).accepted.session;
+            const configured = try storage.configure(&create, .{});
+            if (!@import("build_options").bundled_tools) return std.testing.expectEqual(protocol.ConfigurationRejection.unknown_tool, configured.rejected.code);
+            const second = configured.accepted.session;
             try testing.submitTestMessage(&storage, &tmp, "new-input", "new-input", second.slice(), "Read the public transcript");
             const current = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
             call.encoded_arguments = if (builtin == .search_sessions) "{\\\"query\\\":\\\"parser\\\"}" else "{}";
@@ -235,6 +237,7 @@ test "the Action runner follows the frozen offer across a built-in catalog addit
 }
 
 test "dispatch requires the frozen local record even when an installed name still matches" {
+    if (!@import("build_options").bundled_tools) return error.SkipZigTest;
     const testing = @import("testing.zig");
     const fixtures = @import("tests.zig");
     const Scenario = enum { changed, uninstalled, alias, interrupted };

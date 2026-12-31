@@ -173,6 +173,7 @@ test "call classification uses the proposing Operation frozen tool set" {
 }
 
 test "a frozen local call cannot launch inline after the installation is withdrawn during retry" {
+    if (!@import("build_options").bundled_tools) return error.SkipZigTest;
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
@@ -210,23 +211,29 @@ test "a frozen local with a changed or unregistered identity leaves its sibling 
             for ([_][]const u8{ "bash", "former_tool" }) |name| {
                 var tmp = std.testing.tmpDir(.{});
                 defer tmp.cleanup();
-                var digests: [shared_fixtures.membership_records.len][32]u8 = undefined;
-                const host = shared_fixtures.membershipToolSet(&digests);
+                const tool_record = @import("../../tool_record.zig");
+                const records = store_testing.hostToolRecordsWith(&.{
+                    .{ .name = "fetch_page", .owner = .mcp, .server = "docs", .description = "Read a page.", .input_schema = "{\"type\":\"object\"}" },
+                    .{ .name = "inspect_page", .owner = .mcp, .server = "docs", .description = "Read a page.", .input_schema = "{\"type\":\"object\"}" },
+                });
+                var digests: [records.len][32]u8 = undefined;
+                for (&records, &digests) |*record, *digest| digest.* = tool_record.recordDigest(record);
+                const host: tool_record.HostToolSet = .{ .records = &records, .digests = &digests };
                 var storage: Store = undefined;
                 try store_testing.testingStoreWith(case, &storage, &tmp, std.testing.io, .{ .host_tool_set = &host });
                 defer storage.close() catch unreachable;
                 var cwd: [protocol.max_workspace_bytes]u8 = undefined;
                 var command = try completeConfiguration("old-config", "", try canonicalCwd(std.testing.io, &cwd), "model-a");
-                command.configuration.tools = try .of(&.{ "fetch_page", "read_transcript" });
+                command.configuration.tools = try .of(&.{ "fetch_page", "inspect_page" });
                 const session = (try storage.configure(&command, .{})).accepted.session;
                 try submitTestMessage(&storage, &tmp, "old-input", "old-message", session.slice(), "classify");
                 const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
                 try store_testing.exec(&storage, "UPDATE tool_record SET name=?1,owner='rui',server='' WHERE name='fetch_page'", .{name});
                 var detail: [128]u8 = undefined;
-                try store_testing.exec(&storage, "UPDATE tool_set SET detail=?1 WHERE tool_set_id=(SELECT tool_set_id FROM model_call WHERE operation_id=?2)", .{ try std.fmt.bufPrint(&detail, "{{\"rui\":[\"{s}\",\"read_transcript\"]}}", .{name}), model.operation_id });
+                try store_testing.exec(&storage, "UPDATE tool_set SET detail=?1 WHERE tool_set_id=(SELECT tool_set_id FROM model_call WHERE operation_id=?2)", .{ try std.fmt.bufPrint(&detail, "{{\"rui\":[\"{s}\"],\"mcp\":[\"inspect_page\"]}}", .{name}), model.operation_id });
                 const calls = [_]TestingCall{
                     .{ .item_id = "old-item", .name = name, .encoded_call_id = "old", .decoded_call_id = "old", .encoded_arguments = "{\\\"cmd\\\":\\\"true\\\"}", .decoded_arguments = "{\"cmd\":\"true\"}" },
-                    .{ .item_id = "valid-item", .name = "read_transcript", .encoded_call_id = "valid", .decoded_call_id = "valid", .encoded_arguments = "{}", .decoded_arguments = "{}" },
+                    .{ .item_id = "valid-item", .name = "inspect_page", .encoded_call_id = "valid", .decoded_call_id = "valid", .encoded_arguments = "{}", .decoded_arguments = "{}" },
                 };
                 try settleCallsForTesting(&storage, &tmp, model, "old-output", &calls);
                 try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_item item JOIN content refusal ON refusal.content_id=item.rejection_content_id WHERE item.call_ordinal=0 AND item.rejection_code='unknown_tool' AND refusal.digest=?1", .{store_testing.Blob{ .bytes = &protocol.contentDigest(@import("../../call_classification.zig").removed_tool_result) }}));

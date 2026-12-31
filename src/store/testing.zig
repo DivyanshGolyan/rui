@@ -1780,7 +1780,7 @@ pub fn completeConfiguration(key: []const u8, session_ref: []const u8, workspace
     command.configuration.model.state = .value;
     try command.configuration.model.value.set(model);
     if (session_ref.len == 0) {
-        command.configuration.tools = try .of(&.{ "bash", "web_search" });
+        command.configuration.tools = try .of(if (@import("build_options").bundled_tools) &.{ "bash", "web_search" } else &.{"web_search"});
         command.configuration.permission_mode.state = .value;
         try command.configuration.permission_mode.value.set("bypass");
         command.configuration.compaction_trigger.state = .value;

@@ -301,5 +301,6 @@ test "core runners use the shared settlement boundary" {
 }
 
 test "find_tools loads saved name and description matches once in one revision and settles newly loaded tools" {
+    if (!@import("build_options").bundled_tools) return error.SkipZigTest;
     try @import("find_tools_tests.zig").checkNewlyLoadedTool(@import("server_execution.zig").testing_parts.runCoreAction);
 }

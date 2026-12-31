@@ -487,7 +487,7 @@ pub const testing_parts = if (@import("builtin").is_test) struct {
             .limits = host.limits,
             .providers = host.providers,
             .presets = host.presets,
-            .bash_facts = host.bash_facts,
+            .bash_facts = if (bundled) host.bash_facts else {},
             .mcp_servers = host.mcp_servers,
         };
     }
@@ -2396,6 +2396,7 @@ test "model settlement offers Bash only for one call with credit, a free Bash la
     defer custody.releaseUnused(provider_token) catch unreachable;
     try std.testing.expect(run.settlementBashCapacity(0) == .bash_not_single);
     try std.testing.expect(run.settlementBashCapacity(2) == .bash_not_single);
+    if (!bundled) return std.testing.expect(run.settlementBashCapacity(1) == .bash_preparation_busy);
     try std.testing.expect(run.settlementBashCapacity(1).offer.free_credit == .one);
     const token = custody.reserve().?;
     try std.testing.expect(run.settlementBashCapacity(1) == .bash_no_credit);
