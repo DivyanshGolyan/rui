@@ -130,8 +130,11 @@ fn safeAppSql(comptime action: []const u8, comptime operation: []const u8, compt
         ".session_ref AND tool.owner='app' AND tool.replay='safe' AND " ++ action ++ ".app_restarts_left IS NOT NULL";
 }
 
-const claimed_app_sql = "(pending.app_wait_ms IS NOT NULL AND (pending.attempt_ordinal<>0 OR EXISTS(" ++
-    safeAppSql("pending", "source_operation", "@ordered 1") ++ " AND tool.restart_limit>pending.app_restarts_left)))";
+fn reofferedAppSql(comptime action: []const u8, comptime operation: []const u8) []const u8 {
+    return "EXISTS(" ++ safeAppSql(action, operation, "@ordered 1") ++ " AND tool.restart_limit>" ++ action ++ ".app_restarts_left)";
+}
+
+const claimed_app_sql = "(pending.app_wait_ms IS NOT NULL AND (pending.attempt_ordinal<>0 OR " ++ reofferedAppSql("pending", "source_operation") ++ "))";
 
 fn pendingSql(comptime session: []const u8, comptime before: ?[]const u8) []const u8 {
     const open_index_range = if (before) |id| " AND pending.action_id<" ++ id else "";
@@ -223,6 +226,7 @@ pub fn eligible(comptime action: []const u8, comptime operation: []const u8, com
 
 const unstarted_sql = "action.authorized=1 AND " ++ action_read.unstarted("action") ++ " AND " ++ rules.render(eligible("action", "operation", "active"));
 pub const ready_sql = unstarted_sql ++ " AND " ++ admission_sql;
+pub const claimable_app_sql = unstarted_sql ++ " AND (" ++ admission_sql ++ " OR " ++ reofferedAppSql("action", "operation") ++ ")";
 
 fn runnerIs(comptime runner: tool_defs.Runner) []const u8 {
     return executors.action.runnerTest(runner) orelse "0";

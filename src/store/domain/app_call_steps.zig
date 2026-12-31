@@ -164,7 +164,7 @@ const offered = rsql.Read(.{
         action.callOfferJoinsSql("operation") ++ "AND " ++ action.offered_name_sql ++ " AND tool.owner='app' " ++
         content.Field.join("description", "tool.description_content_id") ++ content.Field.join("input_schema", "tool.input_schema_content_id") ++
         "JOIN session_state state ON state.session_ref=s.session_ref WHERE s.app_lane=?1 " ++
-        "AND action.app_wait_until>?2 AND " ++ action.ready_sql ++ " " ++
+        "AND action.app_wait_until>?2 AND " ++ action.claimable_app_sql ++ " " ++
         "ORDER BY action.action_id",
     .Args = struct { lane: []const u8, now_ms: u64 },
     .Row = struct {
@@ -187,7 +187,7 @@ const claim_facts = rsql.Read(.{
     .loop_debt = true,
     .sql = "SELECT action.parent_operation_id,operation.turn_id," ++ rsql.session_head_columns ++ " FROM action_operation action " ++
         "JOIN model_call operation ON operation.operation_id=action.parent_operation_id JOIN turn active ON active.turn_id=operation.turn_id " ++
-        "JOIN session s ON s.session_ref=action.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref WHERE action.action_id=?1 AND " ++ action.ready_sql,
+        "JOIN session s ON s.session_ref=action.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref WHERE action.action_id=?1 AND " ++ action.claimable_app_sql,
     .Args = struct { action_id: u64 },
     .Row = struct { parent_operation_id: rsql.Positive, turn_id: rsql.Positive, session: rsql.SessionHead },
     .cardinality = .optional,
