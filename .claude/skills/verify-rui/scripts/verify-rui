@@ -554,7 +554,6 @@ def fixture_main(args):
             try:
                 identities = [fixture.shell_id(request, item["call_id"]) for item in opened]
             except (ValueError, KeyError, TypeError, AssertionError):
-                # A denied or failed setup ends the turn without a run.
                 identities = []
             else:
                 tool_results = [item for item in tool_results if not item["call_id"].startswith("open-")]

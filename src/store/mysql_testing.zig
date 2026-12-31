@@ -4012,7 +4012,10 @@ test "store.mysql independent lane proves or replaces a ticket on either side of
         try std.testing.expect(unit.held());
         const ticket = unit.retained.ticket.?;
         engineOf(unit.lane).mysql.state.testing_drop = drop;
-        var second = settleLaneItem(binding, "uncertain");
+        const streamed = if (poison) try std.testing.allocator.alloc(u8, wire.batch_bytes + 1) else null;
+        defer if (streamed) |bytes| std.testing.allocator.free(bytes);
+        if (streamed) |bytes| @memset(bytes, 'a');
+        var second = settleLaneItem(binding, streamed orelse "uncertain");
         if (poison) second.faults.before_commit = true;
         try unit.settleAction(second, false);
         const state = engineOf(unit.lane).mysql.state;
