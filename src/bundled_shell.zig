@@ -594,6 +594,8 @@ pub fn Bind(comptime Host: type) type {
                 },
             }
             run.slots.startBash(run.shared.lifecycle, slot, created, run.shell.ready);
+            const unit = if (run.homes.len == 0) null else &run.homeOf(&action_binding.session).unit;
+            slot.bash.attempt.acknowledge(unit) catch |err| run.storeFailure("Bash handoff", err);
             run.shared.probes.traceAction("bash_handoff_committed", action_binding);
             const deadline_ns = slot.bash.execution.deadlineNs();
             run.shared.probes.traceActionDeadline("bash_deadline_established", deadline_ns, false, action_binding);

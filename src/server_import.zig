@@ -336,9 +336,9 @@ pub const ItemFlow = struct {
                 inline .message, .configure => |answer| return switch (answer) {
                     .accepted => .{ .answered = .{ .dropped_reasoning = 0 } },
                     .rejected => |rejected| .{ .refused = if (rejected.code == .session_importing) @tagName(store_module.ImportOpen.Refusal.not_next) else @tagName(rejected.code) },
-                    .conflict => .{ .refused = @tagName(Refusal.conflict) },
                     .session_damaged => error.SessionDamaged,
                     .infrastructure_failure => error.CanonicalStoreFailure,
+                    else => .{ .refused = @tagName(Refusal.conflict) },
                 },
                 .import_route => {
                     if (try flow.route(doors)) |answer| return answer;

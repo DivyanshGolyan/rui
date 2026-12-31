@@ -813,7 +813,8 @@ fn SettleFacts(comptime offered: bool) type {
             "coalesce(head.permission_mode,0) AS permission_mode,s.revision," ++
             (if (offered) legacy.pathForBirth("s.birth_id") ++ " AS workspace," ++
                 action_domain.messageCutoffSql("s.session_ref") ++ " AS message_cutoff," ++
-                rules.render(action_domain.turnStopped(rules.of("s.session_ref", .{}), rules.of("o.turn_id", .{}))) ++ " AS stopped," else "'' AS workspace,0 AS message_cutoff,0 AS stopped,") ++
+                rules.render(action_domain.turnStopped(rules.of("s.session_ref", .{}), rules.of("o.turn_id", .{}))) ++ " AS stopped," ++
+                "EXISTS(" ++ action_domain.firstAdmissionSql("s.session_ref") ++ ") AS blocked," else "'' AS workspace,0 AS message_cutoff,0 AS stopped,0 AS blocked,") ++
             "coalesce((SELECT max(e.entry_ordinal) FROM conversation_entry e WHERE e.session_ref=o.session_ref),0) AS entry_base," ++
             "o.import_ordinal IS NOT NULL AS imported_call,r.compaction_instructions_content_id IS NOT NULL AS compaction_instructions," ++
             "o.history_floor AS floor,r.provider AS call_provider,r.codec AS call_codec,coalesce(r.model,'') AS call_model,coalesce(s_state.context,'') AS context," ++
@@ -853,6 +854,7 @@ const SettleFactsRow = struct {
     workspace: *BashWorkspace,
     message_cutoff: u64 = 0,
     stopped: bool = false,
+    blocked: bool = false,
     entry_base: u64 = 0,
     imported_call: bool = false,
     compaction_instructions: bool = false,
@@ -1676,7 +1678,7 @@ pub const SettleSuccess = struct {
         const first_item_position = try positions.take(output.item_count);
         t.input.scratch.* = .{ .output = .{} };
         t.settlement = .{
-            .bash = if (row.turn_open and !row.compaction and !row.imported_call and !row.stopped) t.offer() else null,
+            .bash = if (row.turn_open and !row.compaction and !row.imported_call and !row.stopped and !row.blocked) t.offer() else null,
             .message_cutoff = row.message_cutoff,
             .pages = &t.input.scratch.output,
             .io = io,
@@ -2076,7 +2078,7 @@ const Settlement = struct {
                 .turn_id = s.binding.turn_id,
                 .parent_operation_id = s.binding.operation_id,
                 .action_id = action_id,
-            }, arguments, call.content_ids[2] orelse return error.CorruptOutputMetadata, call.arguments_form, action.timeout_ms, bash.timeout_ms, s.message_cutoff);
+            }, arguments, call.content_ids[2] orelse return error.CorruptOutputMetadata, call.arguments_form, action.timeout_ms, bash.timeout_ms, s.message_cutoff, !s.permission_mode);
             s.admission = try bash.fill(try action_domain.BashOffer.sender(s.io), s.session.ref, launch);
         }
         a.write(insert_action, .{

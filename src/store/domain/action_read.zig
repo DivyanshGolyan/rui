@@ -17,6 +17,11 @@ pub fn inFlight(comptime alias: []const u8) []const u8 {
     return "(" ++ prefix ++ "attempt_ordinal<>0 OR " ++ prefix ++ "peer_outbox_id IS NOT NULL)";
 }
 
+pub fn orderedSql(comptime action: []const u8) []const u8 {
+    return "EXISTS(SELECT 1 FROM session_revision permission_policy WHERE permission_policy.session_ref=" ++ action ++
+        ".session_ref AND permission_policy.revision=" ++ action ++ ".permission_revision AND permission_policy.permission_mode=0)";
+}
+
 pub const metadata = rsql.Read(.{
     .loop_debt = true,
     .sql = "SELECT action.authorized," ++ inFlight("action") ++ " AS in_flight,action.acceptance_position,action.resolution_code," ++ content.Field.columns("final", "action.resolution_content_id") ++

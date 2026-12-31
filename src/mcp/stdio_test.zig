@@ -515,7 +515,9 @@ test "MCP shared call settles unsent stop, partial stop, and a reply already rec
     var definite: Running = undefined;
     try definite.start(testing.allocator, runningInput(connection, "{}"), 0);
     defer definite.deinit();
-    try testing.expectEqual(Running.Step.progress, definite.step(0, .write));
+    try testing.expect(definite.step(0, .write).accepted());
+    try testing.expect(!definite.mayWrite());
+    try testing.expect(definite.step(0, .write) == .waiting);
     try expectReply(connection, try connection.queue(.{ .list = null }), "{\"tools\":[]}");
     const answered = definite.step(0, .stop).ended.answer.ended;
     try testing.expectEqual(result_text.Code.succeeded, result_text.classify(answered));
@@ -524,10 +526,34 @@ test "MCP shared call settles unsent stop, partial stop, and a reply already rec
     var partial: Running = undefined;
     try partial.start(testing.allocator, runningInput(connection, large_call_args), 0);
     defer partial.deinit();
-    try testing.expectEqual(Running.Step.progress, partial.step(0, .write));
+    const prefix = partial.step(0, .write);
+    try testing.expect(!prefix.accepted());
+    try testing.expectEqual(.partial, prefix.progress);
     try testing.expectEqualDeep(Running.Ended{ .stopped = true }, partial.step(0, .stop).ended);
     try testing.expectEqualDeep(Connection.State{ .closed = .partial_cancel }, connection.state());
     try testing.expect(!connection.hasTickets());
+}
+
+test "MCP shared call loses a pipe before or after a prefix without claiming acceptance" {
+    for ([_]bool{ false, true }) |partial| {
+        const connection = try begin(if (partial) probe_script ++ "wc -c >/dev/null\n" else read_probe ++ "exec 0<&-\n" ++ discover_response ++ "while :; do :; done\n", null, 1);
+        defer connection.deinit();
+        try ready(connection);
+        var running: Running = undefined;
+        try running.start(testing.allocator, runningInput(connection, large_call_args), 0);
+        defer running.deinit();
+        const first = running.step(0, .write);
+        try testing.expect(!first.accepted());
+        const terminal = if (partial) blk: {
+            try testing.expectEqual(.partial, first.progress);
+            connection.shutdown(1);
+            break :blk running.step(1, .observe);
+        } else first;
+        try testing.expect(!terminal.accepted());
+        const failure = terminal.ended.answer.ended;
+        try testing.expectEqual(if (partial) result_text.Code.indeterminate else .spawn_failed, result_text.classify(failure));
+        try testing.expect(running.step(2, .observe) == .waiting);
+    }
 }
 
 test "MCP shared call distinguishes stdio deadlines by delivery evidence" {
@@ -544,7 +570,7 @@ test "MCP shared call distinguishes stdio deadlines by delivery evidence" {
         var running: Running = undefined;
         try running.start(testing.allocator, runningInput(connection, "{}"), 0);
         defer running.deinit();
-        if (sent) try testing.expectEqual(Running.Step.progress, running.step(0, .write));
+        if (sent) try testing.expect(running.step(0, .write).accepted());
         try testing.expectEqual(Running.Step.waiting, running.step(running.deadlineMs() - 1, .observe));
         const expired = running.step(running.deadlineMs(), .observe).ended.answer.ended;
         try testing.expectEqualDeep(result_text.Ending{ .timed_out = .{ .after_ms = 10_000, .sent = sent } }, expired);

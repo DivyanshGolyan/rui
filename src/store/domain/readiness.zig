@@ -33,10 +33,7 @@ fn columnsSql(comptime session: []const u8) []const u8 {
         model_admission.openTurnMessageSql(session) ++ " AS open_turn_message," ++
         model_admission.readyContinuationSql(session) ++ " AS continuation," ++
         action_domain.readyDeclineSql(session) ++ " AS declined," ++
-        action_domain.readyCallSql(session, .core) ++ " AS core," ++
-        action_domain.readyCallSql(session, .local) ++ " AS local," ++
-        action_domain.readyCallSql(session, .mcp) ++ " AS mcp," ++
-        action_domain.readyCallSql(session, .bash) ++ " AS bash," ++
+        "calls.core,calls.local,calls.mcp,calls.bash," ++
         model_admission.retryingSql(session) ++ " AS retrying," ++
         model_admission.retryWaitSql("operation_id", session) ++ " AS retry_operation," ++
         model_admission.retryWaitSql("retry_due_at_ms", session) ++ " AS retry_due_at_ms";
@@ -60,10 +57,13 @@ const Row = struct {
 
 const readiness = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT " ++ columnsSql("s.session_ref") ++ " FROM session s JOIN session_state state ON state.session_ref=s.session_ref WHERE s.session_ref>=?1 AND (?2=1 OR s.session_ref IN (" ++
+    .sql = "WITH chosen AS (SELECT s.session_ref,s.provider,(" ++ action_domain.firstAdmissionSql("s.session_ref") ++ ") AS head_action " ++
+        "FROM session s JOIN session_state state ON state.session_ref=s.session_ref WHERE s.session_ref>=?1 AND (?2=1 OR s.session_ref IN (" ++
         "SELECT session_ref FROM turn WHERE outcome_at IS NULL UNION " ++
         "SELECT session_ref FROM admission WHERE turn_id IS NULL UNION " ++
-        "SELECT session_ref FROM action_operation WHERE resolved_at IS NULL)) ORDER BY s.session_ref LIMIT ?3",
+        "SELECT session_ref FROM action_operation WHERE resolved_at IS NULL)) ORDER BY s.session_ref LIMIT ?3)," ++
+        "calls AS (" ++ action_domain.ready_calls_sql ++ ") SELECT " ++ columnsSql("s.session_ref") ++
+        " FROM chosen s LEFT JOIN calls ON calls.session_ref=s.session_ref ORDER BY s.session_ref",
     .Args = struct { from: []const u8, every: bool, limit: u64 },
     .Row = Row,
     .cardinality = .each,
@@ -84,7 +84,7 @@ const unstarted_calls = rsql.Read(.{
         action_stops_selected ++ ",target.action_id IS NOT NULL AND target.resolution_code IS NULL AS waits " ++
         action_domain.ready_call_from_sql ++ action_stops_joins ++
         "LEFT JOIN action_stop waiting ON waiting.source_action_id=action.action_id LEFT JOIN action_operation target ON target.action_id=waiting.target_action_id " ++
-        "WHERE action.session_ref" ++ in_batch ++ " AND action.resolved_at IS NULL AND action.authorized=1 AND " ++ action_read.unstarted("action") ++ " AND " ++ action_domain.offered_name_sql,
+        "WHERE action.session_ref" ++ in_batch ++ " AND action.resolved_at IS NULL AND action.authorized=1 AND " ++ action_read.unstarted("action") ++ " AND " ++ action_domain.admission_sql ++ " AND " ++ action_domain.offered_name_sql,
     .Args = Named,
     .Row = CallRow,
     .cardinality = .each,

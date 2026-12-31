@@ -2119,6 +2119,14 @@ pub const Store = struct {
         });
     }
 
+    pub fn acknowledgeAction(self: *Store, binding: ActionAttemptBinding, faults: Faults) !void {
+        return self.queue().write(acknowledgeActionHeld, self.bindTo(&binding.session), .{ binding, faults });
+    }
+
+    fn acknowledgeActionHeld(lane: *Lane, binding: ActionAttemptBinding, faults: Faults) !void {
+        return transition.apply(lane, @import("domain/action_handoff.zig").Acknowledge, .{ .binding = binding }, faults);
+    }
+
     pub fn revokeActionSender(self: *Store, binding: ActionAttemptBinding) !void {
         return self.queue().write(revokeActionSenderHeld, self.bindTo(&binding.session), .{binding});
     }

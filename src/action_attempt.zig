@@ -96,7 +96,7 @@ pub fn attachSettled(parts: Parts, token: execution.CustodyToken, labels: Labels
         parts.lifecycle.fenceDispatch(labels.custody, err);
         return null;
     };
-    return .{ .parts = parts, .token = token, .labels = labels, .binding = binding, .admission = admission.watch, .background_after_ms = parts.background_after_ms };
+    return .{ .parts = parts, .token = token, .labels = labels, .binding = binding, .admission = admission.watch, .ordered = admission.ordered, .background_after_ms = parts.background_after_ms };
 }
 
 pub const Attempt = struct {
@@ -106,9 +106,17 @@ pub const Attempt = struct {
     binding: store.ActionAttemptBinding,
     background_after_ms: ?u64,
     admission: ?store.MessageCutoff = null,
+    ordered: bool = false,
     stage: Stage = .admitted,
 
     const Stage = enum { admitted, opened, began };
+
+    pub fn acknowledge(self: *const Attempt, unit: ?*store.LaneUnit) !void {
+        if (!self.ordered) return;
+        if (unit) |u| {
+            _ = try u.submit(.{ .handoff = .{ .binding = self.binding, .faults = .{} } });
+        } else try self.parts.store.acknowledgeAction(self.binding, .{});
+    }
 
     pub fn retryLaunch(self: *const Attempt, err: anyerror) bool {
         return self.parts.lifecycle.retryLaunch(err);
@@ -152,23 +160,36 @@ pub const Attempt = struct {
         return .started;
     }
 
-    pub fn dispatch(self: *Attempt, context: anytype, comptime send: anytype) !void {
+    pub fn dispatch(self: *Attempt, context: anytype, comptime send: anytype) !@TypeOf(send(context)) {
         std.debug.assert(self.stage == .opened);
+        const Write = struct {
+            lifecycle: *server_host.Lifecycle,
+            result: @TypeOf(send(context)) = undefined,
+            input: @TypeOf(context),
+
+            fn run(write: *@This()) !void {
+                write.result = send(write.input);
+            }
+
+            fn takeCustody(write: *@This()) !bool {
+                try write.run();
+                return write.result != .waiting;
+            }
+
+            fn handoff(write: *@This()) !void {
+                try write.lifecycle.withEffectLaunch(write, run);
+            }
+        };
+        var write: Write = .{ .lifecycle = self.parts.lifecycle, .input = context };
         if (self.parts.store.independentHome(&self.binding.session)) {
             try self.parts.lifecycle.tryLaunch();
             defer self.parts.lifecycle.endLaunch();
             try self.parts.custody.checkAttached(self.token, .{ .action = self.binding });
-            return self.parts.store.dispatchChannel(self.binding, context, send);
+            try self.parts.store.dispatchChannel(self.binding, &write, Write.takeCustody);
+        } else {
+            try self.parts.store.withActionDispatchHandoff(self.binding, &write, Write.handoff);
         }
-        try self.parts.store.withActionDispatchHandoff(self.binding, .{ .lifecycle = self.parts.lifecycle, .context = context }, struct {
-            fn handoff(handoff_context: anytype) !void {
-                try handoff_context.lifecycle.withEffectLaunch(handoff_context.context, struct {
-                    fn write(c: anytype) !void {
-                        _ = try send(c);
-                    }
-                }.write);
-            }
-        }.handoff);
+        return write.result;
     }
 
     pub fn fence(self: *const Attempt, phase: []const u8, fault: result_fault.Failure) Delivered {
@@ -406,9 +427,11 @@ fn beginStart(starts: *Starts) !void {
     if (starts.fail) return error.BeginRefused;
 }
 
-fn sendOnThird(writes: *usize) !bool {
-    writes.* += 1;
-    return writes.* == 3;
+const TestWrite = enum { waiting, partial, complete, failed };
+
+fn sendForTesting(write: anytype) TestWrite {
+    write.count.* += 1;
+    return write.result;
 }
 
 test "EXR-96 launch spends authority once and distinguishes a failed handoff from a spent permit" {
@@ -464,30 +487,36 @@ test "EXR-96 a stopping Host or a Session stop prevents both effect and channel 
     }
 }
 
-test "EXR-96 an open channel stays pending until a write succeeds and cannot write after Host stop" {
-    for ([_]bool{ false, true }) |stop| {
-        var fx: Fixture = undefined;
-        try fx.open();
-        defer fx.close();
-        var attempt = (try fx.admit()).?;
-        defer fx.release(&attempt);
-        const ticket = try fx.storage.durableTicketFor(&attempt.binding.session, false);
-        var starts: Starts = .{};
-        try std.testing.expectEqual(Launch.started, attempt.launchDurable(.channel, chosen, ticket, &starts, beginStart));
-        try std.testing.expectEqual(1, starts.begun);
-        var writes: usize = 0;
-        if (stop) {
-            fx.fence();
-            try std.testing.expectError(error.HostDispatchSuppressed, attempt.dispatch(&writes, sendOnThird));
-            try std.testing.expectEqual(0, writes);
-            fx.detach();
-            try fx.expectPending();
-        } else {
-            for (1..4) |round| {
-                try attempt.dispatch(&writes, sendOnThird);
-                try std.testing.expectEqual(round, writes);
-                try std.testing.expectEqual(round < 3, fx.unit.lane.pendingLaunch(fx.session.slice()) != null);
+test "EXR-96 an open channel returns each write outcome and protects a partial send from supersession" {
+    for ([_]bool{ false, true }) |served| {
+        for ([_]TestWrite{ .waiting, .complete, .failed }) |last| {
+            var fx: Fixture = undefined;
+            try fx.open();
+            defer fx.close();
+            var attempt = (try fx.admit()).?;
+            defer fx.release(&attempt);
+            const ticket = try fx.storage.durableTicketFor(&attempt.binding.session, false);
+            var starts: Starts = .{};
+            try std.testing.expectEqual(Launch.started, attempt.launchDurable(.channel, chosen, ticket, &starts, beginStart));
+            try std.testing.expectEqual(1, starts.begun);
+            if (!served) fx.detach();
+            var writes: usize = 0;
+            const pending = .{ .count = &writes, .result = TestWrite.waiting };
+            try std.testing.expectEqual(.waiting, try attempt.dispatch(pending, sendForTesting));
+            if (served) try std.testing.expect(fx.unit.lane.pendingLaunch(fx.session.slice()) != null);
+            if (last == .waiting) {
+                fx.fence();
+                try std.testing.expectError(error.HostDispatchSuppressed, attempt.dispatch(pending, sendForTesting));
+                try std.testing.expectEqual(1, writes);
+                if (served) fx.detach();
+                try fx.expectPending();
+                continue;
             }
+            for ([_]TestWrite{ .partial, last }) |result| {
+                try std.testing.expectEqual(result, try attempt.dispatch(.{ .count = &writes, .result = result }, sendForTesting));
+                if (served) try std.testing.expect(fx.unit.lane.pendingLaunch(fx.session.slice()) == null);
+            }
+            try std.testing.expectEqual(3, writes);
         }
     }
 }

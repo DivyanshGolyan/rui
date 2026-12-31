@@ -83,7 +83,15 @@ const Ticket = struct { connection: *Connection, id: Connection.Ticket };
 const Trigger = enum { observe, write, stop };
 const Cause = enum { arrival, timeout, stop };
 pub const Ended = union(enum) { answer: result_text.Ended, stopped: bool };
-pub const Step = union(enum) { waiting, progress, ended: Ended };
+pub const Step = union(enum) {
+    waiting,
+    progress: enum { partial, accepted },
+    ended: Ended,
+
+    pub fn accepted(self: *const Step) bool {
+        return self.* == .progress and self.progress == .accepted;
+    }
+};
 
 pub fn start(self: *Running, gpa: Allocator, input: Input, now_ms: u64) error{OutOfMemory}!void {
     var arena = std.heap.ArenaAllocator.init(gpa);
@@ -211,11 +219,6 @@ fn ready(descriptor: std.posix.pollfd) bool {
     return (std.posix.poll(&fds, 0) catch 0) != 0;
 }
 
-pub fn dispatch(self: *Running, now_ms: u64, outcome: *Step) bool {
-    outcome.* = self.step(now_ms, .write);
-    return outcome.* != .waiting or (self.channel == .http and self.channel.http.launched());
-}
-
 pub fn mayWrite(self: *const Running) bool {
     if (self.state != .active or self.task != null) return false;
     return switch (self.channel) {
@@ -243,10 +246,15 @@ pub fn step(self: *Running, now_ms: u64, trigger: Trigger) Step {
     switch (self.channel) {
         .http => |*http| {
             const may_send = trigger == .write or self.task != null;
-            if (cause == .arrival and !may_send and !http.launched()) return .waiting;
+            const launching = cause == .arrival and !http.launched();
+            if (launching and !may_send) return .waiting;
             const next = if (cause == .arrival) http.advance() else http.takeReceived();
             const answer = next catch |err| return self.httpFailure(cause, err);
-            const evidence = answer orelse return if (cause == .arrival) .waiting else self.httpFailure(cause, error.ConnectionLost);
+            const evidence = answer orelse {
+                if (cause != .arrival) return self.httpFailure(cause, error.ConnectionLost);
+                if (launching and self.task == null and http.launched()) return .{ .progress = .accepted };
+                return .waiting;
+            };
             if (evidence.interruption != null) return self.interrupted(evidence, cause);
             return self.finishReply(evidence, .complete);
         },
@@ -256,12 +264,15 @@ pub fn step(self: *Running, now_ms: u64, trigger: Trigger) Step {
                 stream.connection.cancel(stream.id, now_ms);
                 return self.stdioCompletion(stream.connection.take(stream.id).?, cause);
             }
-            const progress: Connection.WriteProgress = if (trigger == .write and cause == .arrival)
-                stream.connection.advanceCall(stream.id, now_ms)
-            else
-                .blocked;
+            if (trigger != .write or !stream.connection.mayAdvanceCall(stream.id)) return .waiting;
+            const progress = stream.connection.advanceCall(stream.id, now_ms);
             if (stream.connection.take(stream.id)) |completion| return self.stdioCompletion(completion, .arrival);
-            return if (progress == .blocked) .waiting else .progress;
+            return switch (progress) {
+                .blocked => .waiting,
+                .pending => .{ .progress = .partial },
+                .sent => .{ .progress = .accepted },
+                .ended => self.deliveryLoss(.arrival, true, error.StdioConnectionLost),
+            };
         },
     }
 }
@@ -368,6 +379,10 @@ test "EXR-118 a call dropped while active is released: the peer sees it close an
     {
         try running.start(gpa, testInput(transport, script.port), 0);
         defer running.deinit();
+        try std.testing.expect(running.step(1, .observe) == .waiting);
+        try std.testing.expect(running.step(1, .write).accepted());
+        try std.testing.expect(!running.mayWrite());
+        try std.testing.expect(running.step(1, .write) == .waiting);
         try waitForSend(running, &script);
     }
     try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(10)), &script.connection_closed, test_poll.isSet);
@@ -532,7 +547,9 @@ test "Running records request preparation failures for the service path" {
     input.request.call.caller.session_id = huge;
     try running.start(gpa, input, 0);
     defer running.deinit();
-    const ended = running.poll(0).?.ended;
+    const outcome = running.step(0, .write);
+    try std.testing.expect(!outcome.accepted());
+    const ended = outcome.ended.answer.ended;
     try std.testing.expectEqual(error.NoRoom, ended.not_sent);
     try std.testing.expectEqual(result_text.Code.spawn_failed, result_text.classify(ended));
 }

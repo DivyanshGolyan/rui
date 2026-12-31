@@ -1932,7 +1932,7 @@ fn configureChild(storage: *Store, key: []const u8, parent: []const u8, tools: ?
     return switch (reply) {
         .accepted => |accepted| .{ .accepted = copyRef(buffer, accepted.session.slice()) },
         .rejected => |refused| .{ .rejected = refused.code },
-        .conflict, .session_damaged, .infrastructure_failure => error.TestUnexpectedResult,
+        .conflict, .session_damaged, .infrastructure_failure, .busy => error.TestUnexpectedResult,
     };
 }
 
@@ -4327,6 +4327,61 @@ test "model requests follow product defaults across Host restart within child an
             try expectReportedToolNames(full.get("model_operations").?.array.items[0].object.get("offered_tools").?, &.{"find_tools"});
             try expectFrozenToolNames(&storage, try admitMessage(&storage, &tmp, "defaults-explicit", restricted.slice()), &.{"bash"});
             try expectFrozenToolNames(&storage, try admitMessage(&storage, &tmp, "defaults-unknown", legacy), &.{ "bash", "find_tools" });
+        }
+    }.run);
+}
+
+test "admission holds the next app wait until a valid claim and never rewinds on safe reoffer" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            var clock = std.testing.io.vtable.*;
+            clock.now = appTime(10_000);
+            try store_testing.testingStore(case, &storage, &tmp, .{ .userdata = std.testing.io.userdata, .vtable = &clock });
+            defer storage.close() catch unreachable;
+            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
+            var create = try completeConfiguration("pair-root", "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
+            create.configuration.tools = .{};
+            try create.configuration.permission_mode.value.set("ask");
+            declareAppTools(&create.configuration, safe_ask_tool);
+            const root = (try storage.configure(&create, .{})).accepted.session;
+            const operation = try admitMessage(&storage, &tmp, "pair-message", root.slice());
+            try settleCallsForTesting(&storage, &tmp, operation, "pair-calls", &.{
+                .{ .item_id = "first", .name = "ask", .encoded_call_id = "first", .decoded_call_id = "first", .encoded_arguments = "{}", .decoded_arguments = "{}" },
+                .{ .item_id = "second", .name = "ask", .encoded_call_id = "second", .decoded_call_id = "second", .encoded_arguments = "{}", .decoded_arguments = "{}" },
+            });
+            const first = try store_testing.queryU64(&storage, "SELECT min(action_id) FROM action_operation", .{});
+            const second = try store_testing.queryU64(&storage, "SELECT max(action_id) FROM action_operation", .{});
+            var allow: protocol.PermissionDecisionCommand = .{ .session = root, .action_id = first, .decision = .allow_once };
+            try allow.key.set("allow-first");
+            try std.testing.expect(storage.decidePermission(&allow, .{}) == .accepted);
+            var clear: wire_request.ConfigureCommand = .{ .session = root };
+            try clear.key.set("clear-app-tools");
+            declareAppTools(&clear.configuration, "[]");
+            try std.testing.expect(try storage.configure(&clear, .{}) == .busy);
+            var later = allow;
+            later.action_id = second;
+            try later.key.set("too-early");
+            const early = storage.decidePermission(&later, .{});
+            try std.testing.expect(early == .rejected and early.rejected.code == .action_not_pending);
+            try std.testing.expectEqual(null, try waitUntil(&storage, second));
+            const claimant = storage.appClaimant(1);
+            const served = [_]app_tools.Served{servedSafeAsk()};
+            const closed: app_call_domain.OpenLine = .{ .context = &storage, .contains = noAppLines };
+            try std.testing.expectEqual(first, (try storage.claimAppCall(root.slice(), &served, &claimant.handle(1), 10_000, .{})).claimed.binding.action_id);
+            try std.testing.expectEqual(second, (try store_core.activityPageForTesting(&storage, .{ .session = root })).work.work.first_action.?);
+            try std.testing.expect(try storage.cutOffAppCall(closed));
+            try std.testing.expect(storage.decidePermission(&allow, .{}).accepted.replayed);
+            clock.now = appTime(40_000);
+            try later.key.set("allow-next");
+            try std.testing.expect(storage.decidePermission(&later, .{}) == .accepted);
+            try std.testing.expectEqual(40_000 + tool_record.default_app_wait_ms, (try waitUntil(&storage, second)).?);
+            try std.testing.expectEqual(first, (try storage.claimAppCall(root.slice(), &served, &claimant.handle(2), 40_000, .{})).claimed.binding.action_id);
+            try std.testing.expectEqual(second, (try storage.claimAppCall(root.slice(), &served, &claimant.handle(3), 40_000, .{})).claimed.binding.action_id);
+            const applied = try storage.configure(&clear, .{});
+            try std.testing.expect(applied == .accepted and !applied.accepted.replayed);
         }
     }.run);
 }

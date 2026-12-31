@@ -729,6 +729,7 @@ pub const Unit = struct {
         hosted_admit: Job(action.AdmitSelected),
         mcp_input: Job(action.McpInput),
         hosted_check: Job(action.CheckDispatch),
+        handoff: Job(@import("domain/action_handoff.zig").Acknowledge),
         mcp_hand: Job(task.HandToServer),
         mcp_tasks: Job(task.OpenPage),
         pick_core: struct { t: Pick, scratch: Pick.Scratch, run: transition.Run(Pick) },
@@ -878,6 +879,7 @@ pub const Unit = struct {
         publish: value.Publish.Input,
         mcp_input: struct { binding: action.ActionAttemptBinding, out: *action.ActionExecutionInput, bytes: ?*McpBytes },
         hosted_check: action.ActionAttemptBinding,
+        handoff: struct { binding: action.ActionAttemptBinding, faults: core.Faults },
         mcp_hand: struct { input: task.HandToServer.Input, faults: core.Faults },
         mcp_tasks: struct { after: u64, out: []task.Open, decoded: *task.open_tasks.Row },
         pick_core: action.Capacity,
@@ -976,6 +978,12 @@ pub const Unit = struct {
                 u.select(.hosted_admit);
                 u.work.hosted_admit.t = .{ .input = .{ .io = lane.host.io, .selected = input.selected, .timeout_ms = input.timeout_ms, .local = input.local } };
                 u.beginWrite(&u.work.hosted_admit, input.faults, false);
+            },
+            .handoff => |input| {
+                assert(u.lane.homes(&input.binding.session));
+                u.select(.handoff);
+                u.work.handoff.t = .{ .input = .{ .binding = input.binding } };
+                u.beginWrite(&u.work.handoff, input.faults, false);
             },
             .mcp_hand => |input| {
                 assert(u.lane.homes(&input.input.binding.session));
@@ -1161,6 +1169,7 @@ pub const Unit = struct {
         hosted_admit: anyerror!?action.ActionAttemptAdmission,
         mcp_input: anyerror!void,
         hosted_check: anyerror!@import("../attempt.zig").MessageCutoff,
+        handoff: anyerror!void,
         mcp_hand: anyerror!task.HandToServer.Result,
         mcp_tasks: anyerror!usize,
         core_pick: anyerror!?action.CoreWork,
@@ -1268,7 +1277,7 @@ pub const Unit = struct {
                 u.lane.finishAttempt(.of(m.t.input.binding), null);
                 break :answer handed_at;
             } else |err| err },
-            inline .mcp_refuse, .mcp_input, .hosted_check, .mcp_tasks => |*job, tag| @unionInit(Result, @tagName(tag), job.run.provenAnswer(u.lost())),
+            inline .handoff, .mcp_refuse, .mcp_input, .hosted_check, .mcp_tasks => |*job, tag| @unionInit(Result, @tagName(tag), job.run.provenAnswer(u.lost())),
             .pick_core => |*job| .{ .core_pick = if (job.t.orLeftOut(job.run.answer)) |picked| picked orelse null else |err| err },
             .skill_context => |*job| answer: {
                 defer job.t.reading.deinit();
@@ -1712,6 +1721,7 @@ pub const Unit = struct {
             .failure => "model failure save",
             .failure_floor => "overflow floor preparation",
             .pick_core => "core tool selection",
+            .handoff => "Action handoff",
             .publish => "action value publication",
             .unavailable => "unavailable call arguments",
             .decline => "Message approval decline",
@@ -2041,7 +2051,7 @@ pub const Unit = struct {
                 u.startMail(hop);
             },
             .catalog_source => _ = try u.submit(.catalog_source),
-            inline .catalog_save, .expire, .cut_off, .mcp_catalog, .mcp_refuse, .hosted_admit, .mcp_hand, .stop, .decline, .resolve_core, .find_tools, .settle_skill, .unavailable, .publish => |*job, tag| {
+            inline .catalog_save, .expire, .cut_off, .mcp_catalog, .mcp_refuse, .hosted_admit, .handoff, .mcp_hand, .stop, .decline, .resolve_core, .find_tools, .settle_skill, .unavailable, .publish => |*job, tag| {
                 job.t = if (tag == .publish) .atHome(job.t.input) else .{ .input = job.t.input };
                 u.beginWrite(job, job.run.core.faults, false);
             },

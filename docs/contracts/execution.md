@@ -44,9 +44,30 @@ The Host does not repeat interrupted watches. Recovery marks their outcome indet
 Existing Sessions need an explicit grant for `watch_github` if their saved set only included `watch_github_pr`.
 
 Permission Mode persists per Session across client disconnect, Host restart and reuse until explicitly changed.
-Concurrent multi-client use of one Session is not an intended V1 pattern and has no coordination guarantee or per-client grant, so authority never couples to connection lifetime.
 Server access never implies bypass.
-No Workspace isolation, global Action serialization or writer coordination is promised.
+
+In `ask` mode the Host admits Actions in the order the source Session saved their proposals, including background work.
+All viewers share that order.
+Only the first Action still awaiting admission can take a decision, and only if it needs one.
+A forwarded request names the same Action in the source Session.
+Rui checks for replay of the original key before evaluating a fresh decision.
+A fresh decision for a later or resolved Action returns `action_not_pending`.
+
+Deny settles just that Action.
+Allow once permits preparation.
+Reserving a worker or recording an Attempt does not count as handoff.
+Later decisions and automatic calls wait until the tool accepts the invocation or the Action settles.
+For example, an app accepts a call when its claim commits.
+Opening an MCP connection alone does not deliver a call.
+An independent call can then finish first.
+A call that needs a result must wait for it.
+If delivery is uncertain, Rui resolves custody before advancing and never repeats an unsafe effect on that evidence.
+Reoffering an explicitly replay-safe app call does not reopen its permission decision.
+
+During this wait a direct edit to allowed tools, loaded tools, app tools or permission mode returns HTTP 503 with `tool_configuration_busy`.
+Rui neither applies the edit nor queues it.
+Stop and interruption remain available, and other Sessions can proceed.
+
 An authorized Bash command runs as the user with the user's files, network and credentials; the authorization protocol is not a sandbox.
 
 #### Exact Edit
@@ -98,7 +119,7 @@ MCP image results follow the [MCP result contract](model-io.md#operations-and-fr
 The shell keeps every rule across items and events; the codec answers each event with one value and keeps a small stream state the shell stores.
 Transport and tools cannot resend or relaunch an Operation behind core's retry accounting.
 An `app` call waits in its Action's `app_wait_*` columns, holding no custody and no Active Capacity credit.
-Its frozen record's `wait_ms` runs from when the call is ready: written authorized, or allowed later in ask mode.
+Its frozen record's `wait_ms` starts when the call becomes eligible for a claim, after authorization and any earlier required handoff.
 An app claims the oldest ready call in its lane whose frozen record digest it serves; the first claim wins and writes the call's Attempt with the claimant's handle as its sender, so only that claimant's answer settles it.
 A handle is the Host instance, the claimant line and the claim, so a closed line's claims, or every claim a Host start finds from another instance, end `indeterminate` as one range.
 At its limit an unclaimed call settles `failed` and a claimed one `indeterminate`, each with text naming the stage and the limit; the Host rereads the next limit only after a transaction changes a wait.

@@ -24,10 +24,11 @@ pub fn renderActivitySearch(out: protocol.JsonOut, page: *const protocol.Activit
 }
 
 pub fn httpStatus(result: anytype) u16 {
+    if (@hasField(@TypeOf(result), "busy") and result == .busy) return 503;
     return switch (result) {
         .accepted, .rejected => 200,
         .conflict => 409,
-        .session_damaged, .infrastructure_failure => 500,
+        else => 500,
     };
 }
 
@@ -44,6 +45,7 @@ pub fn renderConfigureReply(
             response.appendShape(shapes.accepted_choice, .{ value.replayed, value.session.slice(), value.revision, protocol.ChatChoiceJson{ .value = value.choice.? } })
         else
             response.appendShape(shapes.accepted, .{ value.replayed, value.session.slice(), value.revision, value.created }),
+        .busy => renderStatic(response, .busy, "tool_configuration_busy"),
         .rejected => |value| renderToolRejection(response, session, value, shapes.rejected),
         .conflict => response.appendShape(shapes.conflict, .{session}),
         .session_damaged => renderStatic(response, .observation_error, "SessionDamaged"),
@@ -364,6 +366,7 @@ test "a mutation's outcome decides its HTTP status" {
     try std.testing.expectEqual(@as(u16, 200), httpStatus(command_reply.PermissionDecisionReply{ .accepted = .{ .replayed = true } }));
     try std.testing.expectEqual(@as(u16, 409), httpStatus(command_reply.SessionStopReply.conflict));
     try std.testing.expectEqual(@as(u16, 500), httpStatus(command_reply.ConfigureReply.infrastructure_failure));
+    try std.testing.expectEqual(@as(u16, 503), httpStatus(command_reply.ConfigureReply.busy));
 }
 
 const Worst = struct {

@@ -107,15 +107,17 @@ test "a stale Action settlement leaves the Store byte-identical" {
     try submitTestMessage(&storage, &tmp, "stale-message", "stale-message", session.slice(), "propose");
     const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
     try settleTwoActionsForTesting(&storage, &tmp, binding, "stale-metadata");
-    for ([_][]const u8{ "stale-allow-first", "stale-allow-second" }, [_][]const u8{ "min", "max" }) |key, end| {
+    var attempts: [2]ActionAttemptBinding = undefined;
+    for ([_][]const u8{ "stale-allow-first", "stale-allow-second" }, [_][]const u8{ "min", "max" }, &attempts, 0..) |key, end, *attempt, i| {
         var sql: [64]u8 = undefined;
         var allow: protocol.PermissionDecisionCommand = .{ .action_id = try store_testing.sqliteQueryU64(storage.sqliteDatabase(), try std.fmt.bufPrintSentinel(&sql, "SELECT {s}(action_id) FROM action_operation", .{end}, 0), .{}), .decision = .allow_once };
         try allow.key.set(key);
         try allow.session.set(session.slice());
         try std.testing.expect(storage.decidePermission(&allow, .{}) == .accepted);
+        attempt.* = (try storage.admitNextActionAttempt(.fromFree(1, true), 300_000, .{})).?.permit.binding;
+        if (i == 0) try storage.acknowledgeAction(attempt.*, .{});
     }
-    const settled = (try storage.admitNextActionAttempt(.{ .free_credit = .one, .mcp_open = true }, 300_000, .{})).?.permit.binding;
-    const open = (try storage.admitNextActionAttempt(.{ .free_credit = .one, .mcp_open = true }, 300_000, .{})).?.permit.binding;
+    const settled, const open = attempts;
     try std.testing.expectEqual(ActionSettlement.Outcome.effect, (try storage.settleActionAttempt(settled, .succeeded, "Bash succeeded.", .{})).outcome);
 
     const Snapshot = struct {

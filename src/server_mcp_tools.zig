@@ -126,8 +126,8 @@ test "MCP server actions list without approval, require ask for changes and reco
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     const reply = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"" ++ protocol.mcp_manage.reply_type ++ "\",\"servers\":[]}";
-    for ([_]enum { ask, bypass, unavailable }{ .ask, .bypass, .unavailable }) |scenario| {
-        const ask = scenario == .ask;
+    for ([_]enum { ask, ask_interrupted, bypass, unavailable }{ .ask, .ask_interrupted, .bypass, .unavailable }) |scenario| {
+        const ask = scenario == .ask or scenario == .ask_interrupted;
         const mode = if (ask) "ask" else "bypass";
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
@@ -178,7 +178,7 @@ test "MCP server actions list without approval, require ask for changes and reco
             }
             const input = (try storage.nextCoreWork(capacity)).?.action;
             try std.testing.expectEqual(tool, input.tool);
-            const interrupted = reload and !ask;
+            const interrupted = reload and (scenario == .bypass or scenario == .ask_interrupted);
             var home: Local = .{};
             run_action: {
                 const arguments = try arena.allocator().alloc(u8, @intCast(input.arguments.reference.length));
@@ -212,6 +212,10 @@ test "MCP server actions list without approval, require ask for changes and reco
                         if (self.lane.idle()) _ = try self.local.start(self.lane, self.attempts, self.output, .now(io, .awake));
                         if (self.lane.idle() or !self.lane.advance()) return false;
                         const completed = self.lane.completion();
+                        if (completed == .handoff) {
+                            try completed.handoff;
+                            return false;
+                        }
                         try self.local.finish(self.lane, &completed, self.attempts, self.output, &.{}, false);
                         return completed == self.target;
                     }
@@ -224,6 +228,10 @@ test "MCP server actions list without approval, require ask for changes and reco
                 try std.testing.expect(custody.nextBackgroundDue(poll.after(io, .fromSeconds(31))) == null);
                 if (interrupted) {
                     _ = lifecycle.advance(.stopping);
+                    if (!unit.idle()) {
+                        unit.settleForTesting();
+                        try unit.completion().handoff;
+                    }
                 } else {
                     drive.target = .action;
                     try poll.waitUntil(io, poll.after(io, .fromSeconds(10)), &drive, Driver.step);

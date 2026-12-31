@@ -618,10 +618,12 @@ test "a list row and an Activity page serve the oldest awaiting approval through
             try allow.key.set("last-line-allow-older");
             try allow.session.set(session.slice());
             try std.testing.expect(storage.decidePermission(&allow, .{}) == .accepted);
-            try expect(&storage, &tmp, session.slice(), middle_action);
+            try expect(&storage, &tmp, session.slice(), null);
 
             const running = (try storage.admitNextActionAttempt(.{ .free_credit = .one, .mcp_open = true }, 300_000, .{})).?.permit.binding;
             try std.testing.expectEqual(oldest_action, running.action_id);
+            try expect(&storage, &tmp, session.slice(), null);
+            try storage.acknowledgeAction(running, .{});
             try expect(&storage, &tmp, session.slice(), middle_action);
             {
                 var mixed = try testingListRow(&storage, &tmp, session.slice());
@@ -1476,6 +1478,8 @@ test "SL-3: Session list dates meaningful work transitions" {
             try std.testing.expect(store.decidePermission(&allow, .{}) == .accepted);
             try store_testing.exec(&store, "UPDATE action_operation SET decided_at=300 WHERE action_id=?1", .{first});
             try expectClock(&store, &tmp, session.slice(), 200);
+            const action = (try store.admitNextActionAttempt(.{ .free_credit = .one, .mcp_open = true }, 300_000, .{})).?.permit.binding;
+            try store.acknowledgeAction(action, .{});
             allow.action_id = second;
             allow.decision = if (deny_last) .deny else .allow_once;
             try allow.key.set("sl3-second-decision");
@@ -1487,7 +1491,6 @@ test "SL-3: Session list dates meaningful work transitions" {
                 try store_testing.exec(&store, "UPDATE action_operation SET decided_at=400 WHERE action_id=?1", .{second});
             }
             try expectClock(&store, &tmp, session.slice(), 400);
-            const action = (try store.admitNextActionAttempt(.{ .free_credit = .one, .mcp_open = true }, 300_000, .{})).?.permit.binding;
             _ = try store.settleActionAttempt(action, .succeeded, "done", .{});
             try store_testing.exec(&store, "UPDATE action_operation SET resolved_at=500 WHERE action_id=?1", .{first});
             try expectClock(&store, &tmp, session.slice(), 400);

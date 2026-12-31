@@ -125,16 +125,38 @@ pub fn externalDecisionEligible(comptime action: []const u8, comptime turn: []co
     });
 }
 
-pub fn firstApprovalSql(comptime session: []const u8) []const u8 {
-    return "SELECT approval.action_id FROM action_operation approval @index(action_operation_open) " ++
-        "JOIN model_call source_operation ON source_operation.operation_id=approval.parent_operation_id " ++
-        "JOIN turn source_turn ON source_turn.turn_id=source_operation.turn_id " ++
-        "WHERE approval.session_ref=" ++ session ++ " AND " ++
-        rules.render(externalDecisionEligible("approval", "source_turn")) ++ " AND " ++
-        "CASE WHEN " ++ rules.render(directStop("approval")) ++ " THEN 0 " ++
-        "WHEN source_turn.first_admission_id<=coalesce(" ++ rules.render(command_domain.newestStopCutoff(rules.of("approval.session_ref", .{}))) ++
-        ",0) THEN NOT " ++ rules.render(selectedBySessionStop("approval", "source_operation")) ++ " ELSE 1 END ORDER BY approval.action_id LIMIT 1";
+fn safeAppSql(comptime action: []const u8, comptime operation: []const u8, comptime selected: []const u8) []const u8 {
+    return offeredCallSelectSql(action, operation, selected) ++ " AND tool_call.session_ref=" ++ action ++
+        ".session_ref AND tool.owner='app' AND tool.replay='safe' AND " ++ action ++ ".app_restarts_left IS NOT NULL";
 }
+
+const claimed_app_sql = "(pending.app_wait_ms IS NOT NULL AND (pending.attempt_ordinal<>0 OR EXISTS(" ++
+    safeAppSql("pending", "source_operation", "@ordered 1") ++ " AND tool.restart_limit>pending.app_restarts_left)))";
+
+fn pendingSql(comptime session: []const u8, comptime before: ?[]const u8) []const u8 {
+    const open_index_range = if (before) |id| " AND pending.action_id<" ++ id else "";
+    return "SELECT pending.action_id FROM action_operation pending @index(action_operation_handoff) " ++
+        "JOIN model_call source_operation ON source_operation.operation_id=pending.parent_operation_id " ++
+        "JOIN turn source_turn ON source_turn.turn_id=source_operation.turn_id " ++
+        "WHERE pending.session_ref=" ++ session ++ open_index_range ++ " AND pending.resolved_at IS NULL AND " ++ action_read.orderedSql("pending") ++
+        " AND pending.handed_off=0 AND pending.peer_outbox_id IS NULL AND pending.task_handed_at IS NULL " ++
+        "AND 0=EXISTS(SELECT 1 FROM action_stop requested WHERE requested.source_action_id=pending.action_id) " ++
+        "AND NOT " ++ claimed_app_sql ++ " AND ((pending.authorized=1 AND (source_turn.outcome_code IS NULL OR pending.background_position IS NOT NULL)) OR " ++
+        rules.render(externalDecisionEligible("pending", "source_turn")) ++ ") " ++
+        "AND CASE WHEN pending.attempt_ordinal<>0 THEN 1 WHEN " ++ rules.render(directStop("pending")) ++ " THEN 0 " ++
+        "WHEN source_turn.first_admission_id<=coalesce(" ++ rules.render(command_domain.newestStopCutoff(rules.of("pending.session_ref", .{}))) ++
+        ",0) THEN NOT " ++ rules.render(selectedBySessionStop("pending", "source_operation")) ++ " ELSE 1 END";
+}
+
+pub fn firstAdmissionSql(comptime session: []const u8) []const u8 {
+    return pendingSql(session, null) ++ " ORDER BY pending.action_id LIMIT 1";
+}
+
+pub fn firstApprovalSql(comptime session: []const u8) []const u8 {
+    return "SELECT approval.action_id FROM action_operation approval WHERE approval.action_id=(" ++ firstAdmissionSql(session) ++ ") AND approval.authorized=0";
+}
+
+pub const admission_sql = "0=EXISTS(" ++ pendingSql("action.session_ref", "action.action_id") ++ ")";
 
 test "approval rules render the text the approval statements were built from" {
     const latest = "coalesce((SELECT m.admission_position FROM admission m @index(admission_activity) WHERE m.session_ref=a.session_ref AND m.source_kind=";
@@ -199,7 +221,8 @@ pub fn eligible(comptime action: []const u8, comptime operation: []const u8, com
     });
 }
 
-pub const ready_sql = "action.authorized=1 AND " ++ action_read.unstarted("action") ++ " AND " ++ rules.render(eligible("action", "operation", "active"));
+const unstarted_sql = "action.authorized=1 AND " ++ action_read.unstarted("action") ++ " AND " ++ rules.render(eligible("action", "operation", "active"));
+pub const ready_sql = unstarted_sql ++ " AND " ++ admission_sql;
 
 fn runnerIs(comptime runner: tool_defs.Runner) []const u8 {
     return executors.action.runnerTest(runner) orelse "0";
@@ -227,10 +250,13 @@ pub fn unpackCall(packed_call: u64) ready_set.Action {
     return .{ .key = packed_call >> 1, .gone = packed_call & 1 == 1 };
 }
 
-pub fn readyCallSql(comptime session: []const u8, comptime lane: ready_set.Lane) []const u8 {
-    return "(SELECT min(" ++ packed_call_sql ++ ") " ++ ready_call_from_sql ++
-        "WHERE action.session_ref=" ++ session ++ " AND " ++ ready_sql ++ " AND " ++ offered_name_sql ++ " AND " ++ laneSql(lane) ++ ")";
+fn firstInLane(comptime lane: ready_set.Lane) []const u8 {
+    return "min(CASE WHEN " ++ laneSql(lane) ++ " THEN " ++ packed_call_sql ++ " END) AS " ++ @tagName(lane);
 }
+
+pub const ready_calls_sql = "SELECT action.session_ref," ++ firstInLane(.core) ++ "," ++ firstInLane(.local) ++ "," ++ firstInLane(.mcp) ++ "," ++ firstInLane(.bash) ++ " " ++
+    ready_call_from_sql ++ "JOIN chosen ON chosen.session_ref=action.session_ref " ++
+    "WHERE " ++ unstarted_sql ++ " AND action.action_id<=coalesce(chosen.head_action,action.action_id) AND " ++ offered_name_sql ++ " GROUP BY action.session_ref";
 
 pub const ready_call_from_sql = "FROM action_operation action @index(action_operation_open) JOIN model_call operation ON operation.operation_id=action.parent_operation_id AND operation.session_ref=action.session_ref " ++
     "JOIN turn active ON active.turn_id=operation.turn_id " ++
@@ -272,7 +298,7 @@ const BashReadyRow = struct {
     turn_id: rsql.Positive,
     head: rsql.SessionHead,
     bash_timeout_override_ms: ?rsql.Positive,
-    permitted: bool,
+    ordered: ?bool,
     workspace: *Bounded(workspace_path.max_bytes),
     message_cutoff: u64,
     arguments_content: ?rsql.Positive,
@@ -489,6 +515,7 @@ pub const SupersedingControl = struct {
 };
 
 pub const ActionAttemptAdmission = struct {
+    ordered: bool,
     permit: ActionDispatchPermit,
     watch: ?attempt.MessageCutoff = null,
 };
@@ -673,6 +700,7 @@ pub const BashLaunch = struct {
     content: u64,
     timeout_ms: u64,
     cutoff: u64,
+    ordered: bool,
 
     pub fn of(
         binding: ActionAttemptBinding,
@@ -682,6 +710,7 @@ pub const BashLaunch = struct {
         override: ?u64,
         default_timeout_ms: u64,
         cutoff: u64,
+        ordered: bool,
     ) error{CorruptStore}!BashLaunch {
         if (form != @backingInt(@import("../../input_parts.zig").Form.bytes)) return error.CorruptStore;
         return .{
@@ -690,6 +719,7 @@ pub const BashLaunch = struct {
             .content = content,
             .timeout_ms = override orelse default_timeout_ms,
             .cutoff = cutoff,
+            .ordered = ordered,
         };
     }
 
@@ -703,13 +733,13 @@ test "a Bash action launch requires bytes and preserves the certified arguments 
     const binding: ActionAttemptBinding = .{ .session = "abcdef".*, .turn_id = 3, .parent_operation_id = 5, .action_id = 7 };
     const arguments: activity_read.ProposalFieldReference = .{ .length = 11, .digest = @splat(17) };
     for ([_]?u64{ null, 23 }) |override| {
-        const launch = try BashLaunch.of(binding, arguments, 13, 0, override, 19, 29);
+        const launch = try BashLaunch.of(binding, arguments, 13, 0, override, 19, 29, true);
         try std.testing.expectEqualDeep(binding, launch.binding);
         try std.testing.expectEqualDeep(ContentReference{ .length = arguments.length, .digest = arguments.digest }, launch.arguments);
         try std.testing.expectEqual(13, launch.content);
         try std.testing.expectEqual(override orelse 19, launch.timeout_ms);
         try std.testing.expectEqual(29, launch.cutoff);
-        for ([_]?u8{ null, 1, 255 }) |form| try std.testing.expectError(error.CorruptStore, BashLaunch.of(binding, arguments, 13, form, override, 19, 29));
+        for ([_]?u8{ null, 1, 255 }) |form| try std.testing.expectError(error.CorruptStore, BashLaunch.of(binding, arguments, 13, form, override, 19, 29, true));
     }
 }
 
@@ -750,11 +780,11 @@ pub const BashOffer = struct {
         out.arguments = launch.arguments;
         out.timeout_ms = launch.timeout_ms;
         out.runner.bash.arguments = .{ .content_id = launch.content, .reference = launch.arguments };
-        return .{ .watch = .{ .cutoff = launch.cutoff, .session = session }, .permit = .{ .binding = launch.binding } };
+        return .{ .ordered = launch.ordered, .watch = .{ .cutoff = launch.cutoff, .session = session }, .permit = .{ .binding = launch.binding } };
     }
 };
 
-const bash_fields = "action.bash_timeout_override_ms,permission.revision IS NOT NULL AS permitted," ++ legacy.pathForBirth("s.birth_id") ++ " AS workspace," ++ message_cutoff_sql ++ " AS message_cutoff,arguments.content_id AS arguments_content,arguments.form AS arguments_form," ++
+const bash_fields = "action.bash_timeout_override_ms,permission.permission_mode=0 AS ordered," ++ legacy.pathForBirth("s.birth_id") ++ " AS workspace," ++ message_cutoff_sql ++ " AS message_cutoff,arguments.content_id AS arguments_content,arguments.form AS arguments_form," ++
     reads_domain.certificationColumns("tool_call", "operation", "active", "action", .{ "name", "call_id", "arguments" });
 const bash_offer = content_domain.Field.joinStored("name", "tool_call.name_content_id") ++
     permission_join ++
@@ -805,7 +835,7 @@ pub const AdmitNextBash = struct {
     pub fn decide(row: *const Read.Row, input: Input, found: ?rsql.HeadsRead.Found) transition.Plan(@This()).Decision {
         const work = input.capacity.workInput();
         if (!work.hasCredit() or !work.bash_open) return .declined;
-        if (!row.permitted) return .{ .failed = error.CorruptStore };
+        const ordered = row.ordered orelse return .{ .failed = error.CorruptStore };
         const content = row.arguments_content orelse return .gone;
         const fields = reads_domain.certifiedFields(row) catch |err| return .{ .failed = err };
         const arguments = fields[@backingInt(tool_proposal.Field.arguments)] orelse return .{ .failed = error.CorruptStore };
@@ -814,7 +844,7 @@ pub const AdmitNextBash = struct {
             .turn_id = row.turn_id.get(),
             .parent_operation_id = row.parent_operation_id.get(),
             .action_id = row.id,
-        }, arguments, content.get(), row.arguments_form, rsql.Positive.optional(row.bash_timeout_override_ms), input.timeout_ms, row.message_cutoff) catch |err| return .{ .failed = err };
+        }, arguments, content.get(), row.arguments_form, rsql.Positive.optional(row.bash_timeout_override_ms), input.timeout_ms, row.message_cutoff, ordered) catch |err| return .{ .failed = err };
         var positions = store_access.Positions.of(row.head, found);
         positions.event(.action_attempted);
         return .{ .proceed = .{
@@ -904,7 +934,7 @@ fn CoreFacts(comptime with_birth: bool) type {
             "JOIN session s ON s.session_ref=action.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
             "JOIN model_output_item tool_call ON tool_call.operation_id=action.parent_operation_id AND tool_call.call_ordinal=action.call_ordinal " ++ callOfferJoinsSql("operation") ++
             "WHERE action.action_id=?1 AND action.parent_operation_id=?2 AND operation.turn_id=?3 AND action.session_ref=?4 " ++
-            "AND action.authorized=1 AND " ++ action_read.unstarted("action") ++ " AND action.resolution_code IS NULL AND " ++ offered_name_sql ++ " AND " ++ runnerIs(.core),
+            "AND action.authorized=1 AND " ++ action_read.unstarted("action") ++ " AND action.resolution_code IS NULL AND " ++ admission_sql ++ " AND " ++ offered_name_sql ++ " AND " ++ runnerIs(.core),
         .Args = Call,
         .Row = if (with_birth) struct { session: rsql.SessionHead, birth_id: u64, background: bool, stopped: bool, tool: CoreTool } else struct { session: rsql.SessionHead, background: bool, stopped: bool, tool: CoreTool },
         .cardinality = .optional,
@@ -978,8 +1008,7 @@ const facts_writer = @import("diagnostic.zig");
 pub const known_generation = "(action.app_restarts_left IS NULL OR (frozen.restart_limit IS NOT NULL AND frozen.restart_limit>=action.app_restarts_left))";
 const fact_joins = " JOIN session s ON s.session_ref=action.session_ref " ++
     "JOIN model_call operation ON operation.operation_id=action.parent_operation_id AND operation.session_ref=action.session_ref " ++ frozen_join;
-pub const frozen_join = "LEFT JOIN tool_record frozen ON frozen.tool_record_id=(" ++ offeredCallSelectSql("action", "operation", "tool.tool_record_id") ++
-    " AND tool_call.session_ref=action.session_ref AND tool.owner='app' AND tool.replay='safe' AND action.app_restarts_left IS NOT NULL) ";
+pub const frozen_join = "LEFT JOIN tool_record frozen ON frozen.tool_record_id=(" ++ safeAppSql("action", "operation", "tool.tool_record_id") ++ ") ";
 
 pub fn edgeSql() []const u8 {
     return std.fmt.comptimePrint("CASE WHEN " ++ known_generation ++ " THEN CASE WHEN " ++ action_read.inFlight("action") ++ " THEN {d} ELSE {d} END ELSE {d} END", .{ @backingInt(ActionEdge.attempted), @backingInt(ActionEdge.unattempted), @backingInt(ActionEdge.legacy_terminal) });
@@ -1708,10 +1737,10 @@ pub const RecoverUncertain = struct {
     }
 };
 
-const ready_facts_sql = "SELECT action.action_id," ++ message_cutoff_sql ++ " AS message_cutoff,action.parent_operation_id,operation.turn_id," ++ rsql.session_head_columns ++ ",action.background_position IS NOT NULL AS background " ++
+const ready_facts_sql = "SELECT action.action_id," ++ action_read.orderedSql("action") ++ " AS ordered," ++ message_cutoff_sql ++ " AS message_cutoff,action.parent_operation_id,operation.turn_id," ++ rsql.session_head_columns ++ ",action.background_position IS NOT NULL AS background " ++
     "FROM action_operation action JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
     "JOIN turn active ON active.turn_id=operation.turn_id JOIN session s ON s.session_ref=action.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref ";
-const ReadyFacts = struct { action_id: rsql.Positive, message_cutoff: u64, parent_operation_id: rsql.Positive, turn_id: rsql.Positive, session: rsql.SessionHead, background: bool };
+const ReadyFacts = struct { action_id: rsql.Positive, ordered: bool, message_cutoff: u64, parent_operation_id: rsql.Positive, turn_id: rsql.Positive, session: rsql.SessionHead, background: bool };
 
 fn readyFacts(comptime runner: tool_defs.Runner) type {
     return rsql.Read(.{
@@ -1934,7 +1963,7 @@ pub const AdmitSelected = struct {
 
     pub fn committed(t: *const AdmitSelected) Result {
         const found = t.facts orelse return null;
-        return .{ .permit = .{ .binding = t.binding(found) } };
+        return .{ .ordered = found.ordered, .permit = .{ .binding = t.binding(found) } };
     }
 
     pub fn watch(t: *const AdmitSelected) attempt.MessageCutoff {

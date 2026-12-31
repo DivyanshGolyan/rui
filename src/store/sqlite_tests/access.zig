@@ -165,14 +165,14 @@ test "a rolled-back transaction's identities are handed out again, a committed o
     defer storage.close() catch unreachable;
     const second_session = try configureTestSessionAsk(&storage, "identity-later");
     try store_testing.attach(&storage, before.parent.slice(), second_session.slice());
-    try submitTestMessage(&storage, &tmp, "identity-later-message", "identity-later-message", second_session.slice(), "propose again");
-    try settleTwoActionsForTesting(&storage, &tmp, (try storage.admitNextModelAttempt(.{})).?.permit.binding, "identity-second");
-    try store_testing.drainPeerMail(&storage);
     var tools: wire_request.ConfigureCommand = .{};
     try tools.key.set("identity-later-tools");
     tools.session = second_session;
     tools.configuration.tools = try .of(&.{ "bash", "test_tool" });
     try std.testing.expect(try storage.configure(&tools, .{}) == .accepted);
+    try submitTestMessage(&storage, &tmp, "identity-later-message", "identity-later-message", second_session.slice(), "propose again");
+    try settleTwoActionsForTesting(&storage, &tmp, (try storage.admitNextModelAttempt(.{})).?.permit.binding, "identity-second");
+    try store_testing.drainPeerMail(&storage);
     const leaf = try configureTestSession(&storage, "identity-leaf");
     try store_testing.attach(&storage, second_session.slice(), leaf.slice());
     var stop = try completeSessionStop("identity-later-stop", second_session.slice());

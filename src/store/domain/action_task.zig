@@ -3,10 +3,9 @@ const Bounded = @import("../../bounded.zig").Bounded;
 const action_receipt = @import("../../action_receipt.zig");
 const tool_defs = @import("../../tool_record.zig");
 const limits = @import("../../mcp_task_limits.zig");
-const attempt = @import("../../attempt.zig");
+const handoff = @import("action_handoff.zig");
 const stored_json = @import("../../stored_json.zig");
 const rsql = @import("../rsql.zig");
-const rules = @import("../rules/rule.zig");
 const transition = @import("../transition.zig");
 const store_core = @import("../Store.zig");
 const action = @import("action.zig");
@@ -32,21 +31,6 @@ pub const Handle = struct {
     ttl_ms: ?u64,
     poll_interval_ms: ?u64,
 };
-
-const attempted_sql = std.fmt.comptimePrint("action.attempt_ordinal={d}", .{attempt.action_attempt_ordinal});
-
-const hand_facts = rsql.Read(.{
-    .loop_debt = true,
-    .sql = "SELECT " ++ rsql.session_head_columns ++ ",operation.turn_id,action.background_position IS NOT NULL AS background," ++
-        rules.render(action.actionStopped("action", "operation")) ++ " AS stopped " ++
-        "FROM action_operation action JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
-        "JOIN session s ON s.session_ref=action.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
-        "WHERE action.action_id=?1 AND action.parent_operation_id=?2 AND action.session_ref=?3 AND " ++ attempted_sql ++ " AND action.resolution_code IS NULL " ++
-        "AND action.task_handed_at IS NULL",
-    .Args = struct { action_id: u64, parent_operation_id: u64, session: []const u8 },
-    .Row = struct { session: rsql.SessionHead, turn_id: rsql.Positive, background: bool, stopped: bool },
-    .cardinality = .optional,
-});
 
 const insert = rsql.Write(.{
     .sql = "UPDATE action_operation SET task=?2,task_handed_at=@now " ++
@@ -74,7 +58,7 @@ pub const HandToServer = struct {
     pub const Declined = error{};
 
     input: Input,
-    facts: hand_facts.Result = undefined,
+    facts: handoff.pending.Result = undefined,
     handed_at: u64 = undefined,
     receipt: content.Import = undefined,
     receipt_bytes: action_receipt.Bytes = undefined,
@@ -83,14 +67,13 @@ pub const HandToServer = struct {
     pub fn step(t: *HandToServer, r: *transition.Round(HandToServer), ran: ?rounds.At) !transition.Next(HandToServer) {
         const binding = t.input.binding;
         if (ran == null) {
-            r.read(hand_facts, .{ .action_id = binding.action_id, .parent_operation_id = binding.parent_operation_id, .session = &t.input.binding.session }, &t.facts);
+            handoff.read(r, &t.input.binding, &t.facts);
             t.text = action_receipt.format(binding.action_id, &t.receipt_bytes);
             t.receipt = .ofBytes(t.text, false);
             content.lookup(r, &t.receipt);
             return .{ .round = .facts };
         }
         const found = t.facts orelse return error.StaleActionAttemptBinding;
-        if (found.turn_id.get() != binding.turn_id) return error.StaleActionAttemptBinding;
         if (found.stopped) return error.SupersededByControl;
         const handle = t.input.handle;
         const task = stored_json.encode(Stored{ .v = stored_json.version, .server = handle.server, .id = handle.task_id, .ttl_ms = handle.ttl_ms, .poll_ms = handle.poll_interval_ms }, try r.declarationArena().create([max_stored_bytes]u8));
@@ -119,7 +102,7 @@ pub const open_tasks = rsql.Read(.{
         "action.task_handed_at AS handed_at " ++
         "FROM action_operation action JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
         "JOIN session_state state ON state.session_ref=action.session_ref " ++
-        "WHERE action.action_id>?1 AND action.task_handed_at IS NOT NULL AND action.resolution_code IS NULL AND " ++ attempted_sql ++ " ORDER BY action.action_id",
+        "WHERE action.action_id>?1 AND action.task_handed_at IS NOT NULL AND action.resolution_code IS NULL AND " ++ handoff.attempted_sql ++ " ORDER BY action.action_id",
     .Args = struct { after: u64 },
     .Row = struct {
         session_ref: @import("../../change_ring.zig").Id,

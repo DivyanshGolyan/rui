@@ -3251,6 +3251,9 @@ fn toolTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, repli
     try storage.withActionDispatchHandoff(action, {}, Launch.run);
     try meter.stop(.withActionDispatchHandoff);
     meter.start();
+    try storage.acknowledgeAction(action, .{});
+    try meter.stop(.acknowledgeAction);
+    meter.start();
     _ = try replies.keep(storage.messageAfterActionLaunch(action, 0));
     try meter.stop(.messageAfterActionLaunch);
     meter.start();

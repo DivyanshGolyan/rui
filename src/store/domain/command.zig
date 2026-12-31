@@ -1940,6 +1940,13 @@ pub const StartAgent = struct {
     }
 };
 
+const pending_invocation = rsql.Read(.{
+    .sql = action_domain.firstAdmissionSql("?1"),
+    .Args = struct { session: []const u8 },
+    .Row = struct { action_id: rsql.Positive },
+    .cardinality = .optional,
+});
+
 pub const Configure = struct {
     pub const client_operation = .configure;
     pub const path: transition.Path = .edge;
@@ -2002,6 +2009,7 @@ pub const Configure = struct {
     input: Input,
     reads: *configuration_domain.ConfigurationReads = undefined,
     state: *ConfigureState = undefined,
+    pending: pending_invocation.Result = null,
     target: target_session.Result = null,
     import_next: history_import_domain.Step.Next = .{ .fits = false },
     applied: ?*const configuration_domain.Applied = null,
@@ -2070,6 +2078,10 @@ pub const Configure = struct {
         try configuration_domain.prepareConfiguration(r, command.session.slice(), &command.configuration, t.reads, t.input.tools, t.input.plan != null, LegacyCreation.missingSettings(t.input.legacy_creation));
         if (command.session.len != 0) {
             readTarget(r, command.session.slice(), &t.target);
+            const edit = &command.configuration;
+            if (edit.tools.state != .omitted or edit.loaded_tools.state != .omitted or edit.app_tools.state != .omitted or edit.permission_mode.state != .omitted) {
+                r.read(pending_invocation, .{ .session = command.session.slice() }, &t.pending);
+            }
             if (t.input.import_step) |own| own.queueNext(r, command.session.slice(), &t.import_next);
         }
         return .{ .round = .facts };
@@ -2112,6 +2124,7 @@ pub const Configure = struct {
                 return .{ .round = .missing };
             },
         }
+        if (t.pending != null) return t.done(.busy);
         switch (configure_gate.of(.{
             .import_refused = import == .refused,
             .preset = if (t.input.preset) |decision| decision.rejection else null,

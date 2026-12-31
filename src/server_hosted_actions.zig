@@ -315,6 +315,7 @@ pub const Local = struct {
                     };
                     call.releaseArguments(results.allocator);
                     call.apply(.{ .began = failure });
+                    if (failure == null) try attempt.acknowledge(unit);
                 }
             },
             .publish => |answer| {
@@ -385,6 +386,12 @@ const TestHome = struct {
     unit: store.LaneUnit,
 
     fn open(self: *TestHome, engine: *const testing.Case, tool: []const u8, arguments: []const u8) !void {
+        return self.openWithMode(engine, tool, arguments, .bypass);
+    }
+
+    const Mode = enum { ask, bypass };
+
+    fn openWithMode(self: *TestHome, engine: *const testing.Case, tool: []const u8, arguments: []const u8, mode: Mode) !void {
         self.tmp = std.testing.tmpDir(.{});
         errdefer self.tmp.cleanup();
         try testing.testingStoreLanes(engine, &self.storage, &self.tmp, io);
@@ -393,7 +400,7 @@ const TestHome = struct {
         var config = try testing.completeConfiguration("config", "", root, "gpt-6.2-sol");
         config.configuration.tools = try .of(&.{tool});
         config.configuration.permission_mode.state = .value;
-        try config.configuration.permission_mode.value.set("bypass");
+        try config.configuration.permission_mode.value.set(@tagName(mode));
         self.session = (try self.storage.configure(&config, .{})).accepted.session;
         try testing.submitTestMessage(&self.storage, &self.tmp, "message", "input", self.session.slice(), "Run the tool.");
         const model = (try self.storage.admitNextModelAttempt(.{})).?.permit.binding;
@@ -407,6 +414,15 @@ const TestHome = struct {
             .encoded_arguments = encoded[1 .. encoded.len - 1],
             .decoded_arguments = arguments,
         }});
+        if (mode == .ask) {
+            var allow: @import("protocol.zig").PermissionDecisionCommand = .{
+                .session = self.session,
+                .action_id = try testing.queryU64(&self.storage, "SELECT action_id FROM action_operation WHERE authorized=0", .{}),
+                .decision = .allow_once,
+            };
+            try allow.key.set("allow-hosted");
+            try std.testing.expect(self.storage.decidePermission(&allow, .{}) == .accepted);
+        }
         self.selected = switch ((try self.storage.nextCoreWork(.fromFree(1, true))).?) {
             .timer, .read_image, .github_pr_watch => |selected| selected,
             else => return error.UnexpectedTool,
@@ -469,6 +485,10 @@ const TestHome = struct {
         const completed = self.unit.completion();
         try std.testing.expectEqual(1, self.custody.occupied());
         try self.local.finish(&self.unit, &completed, self.parts(), output, &self.watch_config, false);
+        if (!self.unit.idle()) {
+            self.unit.settleForTesting();
+            try self.unit.completion().handoff;
+        }
         return completed;
     }
 
@@ -586,9 +606,9 @@ test "hosted home proves timer publications and image and watch results before r
         .{ .tool = "read_image", .arguments = "{\"path\":\"pixel.png\"}", .code = "succeeded" },
         .{ .tool = "read_image", .arguments = "{\"path\":\"missing.png\"}", .code = "failed" },
         .{ .tool = "watch_github", .arguments = "{\"describe\":{\"event\":\"check_run\"}}", .code = "succeeded" },
-    }) |case| {
+    }) |case| for ([_]TestHome.Mode{ .bypass, .ask }) |mode| {
         var home: TestHome = undefined;
-        home.open(&.{ .engine = .mysql }, case.tool, case.arguments) catch |err| switch (err) {
+        home.openWithMode(&.{ .engine = .mysql }, case.tool, case.arguments, mode) catch |err| switch (err) {
             error.MysqlRequired => return error.SkipZigTest,
             else => return err,
         };
@@ -637,7 +657,7 @@ test "hosted home proves timer publications and image and watch results before r
         }
         try home.expectResolution(case.code);
         if (home.selected.runner == .timer and !case.stop) try home.expectValue(0, "timer/1");
-    }
+    };
 }
 
 fn onMysql(comptime run: anytype) !void {

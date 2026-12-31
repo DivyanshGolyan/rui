@@ -1264,7 +1264,6 @@ test "parent authority refuses explicit widening across Configure Message and st
                     const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
                     try settleCallsForTesting(&storage, &tmp, model, "default-parent-calls", &.{
                         .{ .item_id = "default-item-one", .name = "start_agent", .encoded_call_id = "default-call-one", .decoded_call_id = "default-call-one", .encoded_arguments = "{}", .decoded_arguments = "{}" },
-                        .{ .item_id = "default-item-two", .name = "start_agent", .encoded_call_id = "default-call-two", .decoded_call_id = "default-call-two", .encoded_arguments = "{}", .decoded_arguments = "{}" },
                     });
                     const first = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
                     try std.testing.expect(try storage.startAgent(first.binding, parent.slice(), "read", true, &child.configuration, null, .{}) == .failed);
@@ -1276,6 +1275,10 @@ test "parent authority refuses explicit widening across Configure Message and st
                     try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM session WHERE parent_ref=?1", .{parent.slice()}));
                     try widen(&storage, parent);
                     try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation a JOIN content c ON c.content_id=a.resolution_content_id WHERE a.action_id=?1 AND a.resolution_code='failed' AND c.digest=?2", .{ first.binding.action_id, store_testing.Blob{ .bytes = &protocol.contentDigest(reason) } }));
+                    const continuation = (try storage.admitModelAttempt(.tool_continuation, .{})).?.permit.binding;
+                    try settleCallsForTesting(&storage, &tmp, continuation, "default-parent-retry", &.{
+                        .{ .item_id = "default-item-two", .name = "start_agent", .encoded_call_id = "default-call-two", .decoded_call_id = "default-call-two", .encoded_arguments = "{}", .decoded_arguments = "{}" },
+                    });
                     const second = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
                     try std.testing.expect(try storage.startAgent(second.binding, parent.slice(), "read", true, &child.configuration, null, .{}) == .started);
                 } else {
@@ -1662,6 +1665,10 @@ fn expectClaimCounts(storage: *Store, session: []const u8, open: u64, unstarted:
 test "Message claims hold direct and Session stop open across cancellation pages" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
+            for ([_][]const u8{ "bypass", "ask" }) |mode| try exercise(case, mode);
+        }
+
+        fn exercise(case: *store_testing.Case, mode: []const u8) !void {
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;
@@ -1670,6 +1677,7 @@ test "Message claims hold direct and Session stop open across cancellation pages
             var workspace: [protocol.max_workspace_bytes]u8 = undefined;
             var create = try completeConfiguration("stop-claim", "", try canonicalCwd(std.testing.io, &workspace), "model-a");
             create.configuration.tools = try .of(&.{ "message_agent", "stop_action" });
+            try create.configuration.permission_mode.value.set(mode);
             const session = (try storage.configure(&create, .{})).accepted.session;
             try submitTestMessage(&storage, &tmp, "stop-claim-input", "stop-claim-key", session.slice(), "Send messages");
             const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;

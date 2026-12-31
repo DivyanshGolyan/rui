@@ -123,7 +123,10 @@ Preset creation is not available on `session start`.
 
 ## Approve Actions
 
-If a request needs approval, inspect the reported Action first:
+Read `actionable_permissions` in `rui session inspect` for the Session that proposed the Action.
+Use `.actionable_permissions[0].action` in place of `ACTION_ID`.
+If the list is empty, there is no decision to make.
+Inspect the Action before deciding.
 
 ```sh
 rui action inspect --store "$STORE" --session "$SESSION" --action ACTION_ID
@@ -136,6 +139,10 @@ rui action allow --store "$STORE" --session "$SESSION" --action ACTION_ID
 ```
 
 To reject it, run `rui action deny` with the same options.
+A decision on a later Action returns `action_not_pending`, even if you can see its proposal.
+After an approval, the next decision waits for [handoff or settlement](contracts/execution.md#authorizing-exact-actions).
+If a tool or permission edit returns `tool_configuration_busy`, check the Session again before retrying.
+Rui did not queue the edit.
 
 ## Read an Action
 

@@ -787,3 +787,22 @@ test "schema 200 moves the exact Workspace with its birth when publication order
         }
     }.run);
 }
+
+test "Action handoff migration leaves earlier approvals and attempts unconfirmed" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            const forms: []const bool = if (case.engine == .sqlite) &.{ false, true } else &.{false};
+            for (forms) |kept_constraints| {
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var storage: store_core.Store = undefined;
+                try openAt(case, &storage, &tmp, std.testing.io, &.{ .format = 200, .kept_constraints = kept_constraints, .sql = FormatSql.neutral(
+                    "UPDATE action_operation SET attempt_ordinal=1,attempt_at=1793781721,attempt_timeout_ms=1000 WHERE action_id=1",
+                ) });
+                defer storage.close() catch unreachable;
+                try std.testing.expectEqual(2, try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE handed_off=0 AND resolved_at IS NULL", .{}));
+                try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE authorized=1 AND attempt_ordinal=1 AND attempt_at=1793781721", .{}));
+            }
+        }
+    }.run);
+}

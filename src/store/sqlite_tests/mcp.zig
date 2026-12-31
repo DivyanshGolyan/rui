@@ -219,14 +219,7 @@ test "MCP permission and core authorization coexist in one Turn" {
     try std.testing.expect(std.mem.indexOf(u8, report, "\"tool\":\"fetch_page\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, report, "\"tool\":\"message_agent\",\"permission_revision\":\"1\",\"authorization\":\"core\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, report, "\"tool\":\"start_agent\",\"permission_revision\":\"1\",\"authorization\":\"core\"") != null);
-    const message = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
-    try std.testing.expect(message.tool == .message_agent);
-    try std.testing.expect(try store_testing.sendMessage(&storage, message.binding, recipient.slice(), null));
-    const start = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
-    try std.testing.expect(start.tool == .start_agent);
-    try std.testing.expect(try storage.failCoreCall(start.binding, "Nothing was started.", .{}));
-    try std.testing.expect((try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })) == null);
-    try std.testing.expect((try storage.admitNextModelAttempt(.{})) == null);
+    try std.testing.expect((try storage.nextCoreWork(.fromFree(1, true))) == null);
     const action_id = try store_testing.queryU64(&storage, "SELECT action_id FROM action_operation WHERE call_ordinal=0", .{});
     var allow: protocol.PermissionDecisionCommand = .{ .action_id = action_id, .decision = .allow_once };
     try allow.key.set("mixed-allow");
@@ -235,7 +228,19 @@ test "MCP permission and core authorization coexist in one Turn" {
     const mcp = (try storage.nextAction(.mcp, .{ .free_credit = .one, .mcp_open = true })).?;
     try std.testing.expectEqual(action_id, mcp.action_id);
     try std.testing.expect((try storage.admitNextActionAttempt(.{ .free_credit = .one, .mcp_open = true }, 300_000, .{})) == null);
-    try storage.resolveAction(mcp, .spawn_failed, "Failed, not run: this Host does not run MCP tool calls yet.", .{});
+    const admission = (try storage.admitActionAttempt(mcp, 30_000, .{})).?;
+    try std.testing.expect(admission.ordered);
+    try std.testing.expect((try storage.nextCoreWork(.fromFree(1, true))) == null);
+    try storage.acknowledgeAction(admission.permit.binding, .{});
+    const message = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
+    try std.testing.expect(message.tool == .message_agent);
+    try std.testing.expect(try store_testing.sendMessage(&storage, message.binding, recipient.slice(), null));
+    const start = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
+    try std.testing.expect(start.tool == .start_agent);
+    try std.testing.expect(try storage.failCoreCall(start.binding, "Nothing was started.", .{}));
+    try std.testing.expect((try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })) == null);
+    try std.testing.expect((try storage.admitNextModelAttempt(.{})) == null);
+    _ = try storage.settleActionAttempt(admission.permit.binding, .succeeded, "done", .{});
     const continuation = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
     try std.testing.expectEqual(model.turn_id, continuation.turn_id);
 }

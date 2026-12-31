@@ -4087,4 +4087,17 @@ pub const steps = [_]Step{
             "SET @rui_drop=NULL",
         },
     },
+    .{
+        .sqlite = &.{
+            "ALTER TABLE action_operation ADD COLUMN handed_off INTEGER NOT NULL DEFAULT 0 CHECK(handed_off IN (0,1))",
+            "CREATE INDEX action_operation_handoff ON action_operation(session_ref,resolved_at,handed_off,action_id)",
+        },
+        .mysql = &.{
+            "SET @rui_add=(SELECT IF(COUNT(*)=0,CONCAT('ALTER TABLE action_operation ADD COLUMN handed_off TINYINT NOT NULL DEFAULT 0, ADD INDEX action_operation_handoff(session_ref,resolved_at,handed_off,action_id)',IF(EXISTS(SELECT 1 FROM information_schema.TABLE_CONSTRAINTS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='action_operation' AND CONSTRAINT_TYPE='CHECK'),', ADD CHECK(handed_off IN (0,1))','')),'DO 0') FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='action_operation' AND COLUMN_NAME='handed_off')",
+            "PREPARE rui_add FROM @rui_add",
+            "EXECUTE rui_add",
+            "DEALLOCATE PREPARE rui_add",
+            "SET @rui_add=NULL",
+        },
+    },
 };
