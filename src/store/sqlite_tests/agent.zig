@@ -391,7 +391,7 @@ test "a stop that selects a message_agent call's Turn cancels it before it runs"
     try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{caller.slice()}));
 }
 
-test "child creation inherits ordered parent tools and permission across scans" {
+test "child creation keeps its own loaded tools and permission across reversed scans" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
@@ -401,23 +401,26 @@ test "child creation inherits ordered parent tools and permission across scans" 
     var create = try store_testing.completeConfiguration("inherit-parent", "", try store_testing.canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
     create.configuration.tools = try .of(&.{ "bash", "find_tools", "start_agent" });
     create.configuration.loaded_tools = try .of(&.{ "find_tools", "start_agent" });
-    try create.configuration.permission_mode.value.set("ask");
+    try create.configuration.permission_mode.value.set("bypass");
     const parent = (try storage.configure(&create, .{})).accepted.session;
     try store_testing.sqlite_only.exec(&storage, "PRAGMA reverse_unordered_selects=ON", .{});
     try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, store_testing.head_settings ++ "SELECT (SELECT group_concat(tool.name) FROM tool_set_member member JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id WHERE member.tool_set_id=parent.tool_set_id)='start_agent,find_tools,bash' AND " ++
         "(SELECT group_concat(tool.name) FROM tool_set_member member JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id WHERE member.tool_set_id=parent.loaded_tool_set_id)='start_agent,find_tools' FROM head_settings parent WHERE parent.session_ref=?1", .{parent.slice()}));
     var child: wire_request.ConfigureCommand = .{};
     try child.key.set("inherit-child");
+    child.configuration.provider.state = .value;
+    try child.configuration.provider.value.set("codex");
     child.configuration.parent.state = .value;
     try child.configuration.parent.value.set(parent.slice());
     child.configuration.model.state = .value;
-    try child.configuration.model.value.set("model-a");
+    try child.configuration.model.value.set("model-b");
     const result = try storage.configure(&child, .{});
     try std.testing.expect(result == .accepted);
     const reference = result.accepted.session;
-    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, store_testing.head_settings ++ "SELECT count(*) FROM head_settings child JOIN head_settings parent ON parent.session_ref=child.parent_ref WHERE child.session_ref=?1 AND child.tool_set_id=parent.tool_set_id AND child.loaded_tool_set_id=parent.loaded_tool_set_id AND child.permission_mode=parent.permission_mode", .{reference.slice()}));
+    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, store_testing.head_settings ++ "SELECT count(*) FROM head_settings child JOIN head_settings parent ON parent.session_ref=child.parent_ref WHERE child.session_ref=?1 AND child.tool_set_id=parent.tool_set_id AND child.loaded_tool_set_id IS NULL AND child.permission_mode=0 AND parent.permission_mode=1 AND child.model='model-b' AND parent.model='model-a'", .{reference.slice()}));
     try child.key.set("inherit-reachable-child");
     child.configuration.tools = try .of(&.{ "bash", "find_tools" });
+    child.configuration.loaded_tools = try .of(&.{"find_tools"});
     const reachable = (try storage.configure(&child, .{})).accepted.session;
     const reachable_settings = try storage.inspectSessionForTesting(reachable.slice());
     try tests.expectToolSetNames(&storage, reachable_settings.tool_set_id, &.{ "bash", "find_tools" });
@@ -426,6 +429,7 @@ test "child creation inherits ordered parent tools and permission across scans" 
 
     try child.key.set("inherit-narrowed-child");
     child.configuration.tools = try .of(&.{ "bash", "start_agent" });
+    child.configuration.loaded_tools = .{};
     const narrowed = (try storage.configure(&child, .{})).accepted.session;
     const narrowed_settings = try storage.inspectSessionForTesting(narrowed.slice());
     try tests.expectToolSetNames(&storage, narrowed_settings.tool_set_id, &.{ "bash", "start_agent" });

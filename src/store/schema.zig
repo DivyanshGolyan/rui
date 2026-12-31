@@ -3356,7 +3356,8 @@ test "the format 101 MySQL step drops the constraints of every table the strict 
             };
             var later = false;
             for (migrations[101 - migration_baseline + 1 ..]) |step| for (step.mysql) |statement| {
-                later = later or std.mem.startsWith(u8, statement, "CREATE TABLE " ++ name ++ "(");
+                later = later or std.mem.startsWith(u8, statement, "CREATE TABLE " ++ name ++ "(") or
+                    std.mem.startsWith(u8, statement, "CREATE TABLE IF NOT EXISTS " ++ name ++ "(");
             };
             if (later) continue;
             var seen = false;
