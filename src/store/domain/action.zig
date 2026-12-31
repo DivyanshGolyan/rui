@@ -696,15 +696,17 @@ pub fn validateTimeout(timeout_ms: u64) error{InvalidActionTimeout}!void {
 }
 
 pub const BashLaunch = struct {
-    binding: ActionAttemptBinding,
+    ids: Ids,
     arguments: ContentReference,
     content: u64,
     timeout_ms: u64,
     cutoff: u64,
     ordered: bool,
 
+    const Ids = struct { turn_id: u64, parent_operation_id: u64, action_id: u64 };
+
     pub fn of(
-        binding: ActionAttemptBinding,
+        ids: Ids,
         arguments: activity_read.ProposalFieldReference,
         content: u64,
         form: ?u8,
@@ -715,7 +717,7 @@ pub const BashLaunch = struct {
     ) error{CorruptStore}!BashLaunch {
         if (form != @backingInt(@import("../../input_parts.zig").Form.bytes)) return error.CorruptStore;
         return .{
-            .binding = binding,
+            .ids = ids,
             .arguments = .{ .length = arguments.length, .digest = arguments.digest },
             .content = content,
             .timeout_ms = override orelse default_timeout_ms,
@@ -732,15 +734,27 @@ pub const BashLaunch = struct {
 
 test "a Bash action launch requires bytes and preserves the certified arguments and cutoff" {
     const binding: ActionAttemptBinding = .{ .session = "abcdef".*, .turn_id = 3, .parent_operation_id = 5, .action_id = 7 };
+    const ids: BashLaunch.Ids = .{ .turn_id = binding.turn_id, .parent_operation_id = binding.parent_operation_id, .action_id = binding.action_id };
     const arguments: activity_read.ProposalFieldReference = .{ .length = 11, .digest = @splat(17) };
+    const handle: [32]u8 = @splat('a');
     for ([_]?u64{ null, 23 }) |override| {
-        const launch = try BashLaunch.of(binding, arguments, 13, 0, override, 19, 29, true);
-        try std.testing.expectEqualDeep(binding, launch.binding);
-        try std.testing.expectEqualDeep(ContentReference{ .length = arguments.length, .digest = arguments.digest }, launch.arguments);
-        try std.testing.expectEqual(13, launch.content);
-        try std.testing.expectEqual(override orelse 19, launch.timeout_ms);
-        try std.testing.expectEqual(29, launch.cutoff);
-        for ([_]?u8{ null, 1, 255 }) |form| try std.testing.expectError(error.CorruptStore, BashLaunch.of(binding, arguments, 13, form, override, 19, 29, true));
+        for ([_]bool{ false, true }) |ordered| {
+            const launch = try BashLaunch.of(ids, arguments, 13, 0, override, 19, 29, ordered);
+            var input: ActionExecutionInput = undefined;
+            const offer: BashOffer = .{ .timeout_ms = 19, .out = &input };
+            _ = offer.workspace();
+            const admission = try offer.fill(handle, binding.session, launch);
+            try std.testing.expectEqualDeep(binding, admission.permit.binding);
+            try std.testing.expectEqual(ordered, admission.ordered);
+            try std.testing.expectEqual(29, admission.watch.?.cutoff);
+            try std.testing.expectEqual(binding.session, admission.watch.?.session);
+            try std.testing.expectEqualDeep(binding, input.binding);
+            try std.testing.expectEqualStrings(&handle, input.sender_handle.slice());
+            try std.testing.expectEqual(override orelse 19, input.timeout_ms);
+            try std.testing.expectEqualDeep(ContentReference{ .length = arguments.length, .digest = arguments.digest }, input.arguments);
+            try std.testing.expectEqualDeep(content_domain.StoredContent{ .content_id = 13, .reference = input.arguments }, input.runner.bash.arguments);
+        }
+        for ([_]?u8{ null, 1, 255 }) |form| try std.testing.expectError(error.CorruptStore, BashLaunch.of(ids, arguments, 13, form, override, 19, 29, true));
     }
 }
 
@@ -775,13 +789,18 @@ pub const BashOffer = struct {
 
     pub fn fill(offer: BashOffer, handle: [32]u8, session: change_ring.Id, launch: BashLaunch) !ActionAttemptAdmission {
         const out = offer.out;
-        out.binding = launch.binding;
+        out.binding = .{
+            .session = session,
+            .turn_id = launch.ids.turn_id,
+            .parent_operation_id = launch.ids.parent_operation_id,
+            .action_id = launch.ids.action_id,
+        };
         try out.session.set(&session);
         try out.sender_handle.set(&handle);
         out.arguments = launch.arguments;
         out.timeout_ms = launch.timeout_ms;
         out.runner.bash.arguments = .{ .content_id = launch.content, .reference = launch.arguments };
-        return .{ .ordered = launch.ordered, .watch = .{ .cutoff = launch.cutoff, .session = session }, .permit = .{ .binding = launch.binding } };
+        return .{ .ordered = launch.ordered, .watch = .{ .cutoff = launch.cutoff, .session = session }, .permit = .{ .binding = out.binding } };
     }
 };
 
@@ -841,7 +860,6 @@ pub const AdmitNextBash = struct {
         const fields = reads_domain.certifiedFields(row) catch |err| return .{ .failed = err };
         const arguments = fields[@backingInt(tool_proposal.Field.arguments)] orelse return .{ .failed = error.CorruptStore };
         const launch = BashLaunch.of(.{
-            .session = row.head.ref,
             .turn_id = row.turn_id.get(),
             .parent_operation_id = row.parent_operation_id.get(),
             .action_id = row.id,

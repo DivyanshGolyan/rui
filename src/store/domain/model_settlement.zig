@@ -2074,7 +2074,6 @@ const Settlement = struct {
         if (offer) |bash| {
             const arguments = FieldCertificate.read(&call.field_metadata, @backingInt(tool_proposal.Field.arguments));
             const launch = try action_domain.BashLaunch.of(.{
-                .session = s.binding.session,
                 .turn_id = s.binding.turn_id,
                 .parent_operation_id = s.binding.operation_id,
                 .action_id = action_id,
