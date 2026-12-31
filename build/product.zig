@@ -15,16 +15,21 @@ pub fn configurePauses(b: *std.Build, compile: *std.Build.Step.Compile, enabled:
     configureOptions(b, compile, enabled, "");
 }
 
+fn packOptions(b: *std.Build) *std.Build.Step.Options {
+    const options = b.addOptions();
+    options.addOption(bool, "bundled_tools", bundled_tools);
+    return options;
+}
+
 fn configureOptions(b: *std.Build, compile: *std.Build.Step.Compile, enabled: bool, reach_prefix: []const u8) void {
     const diagrams = b.dependency("pele", .{
         .target = compile.root_module.resolved_target.?,
         .optimize = compile.root_module.optimize.?,
     });
     compile.root_module.addImport("pele", diagrams.module("pele"));
-    const options = b.addOptions();
+    const options = packOptions(b);
     options.addOption([]const u8, "pele_hash", diagrams.builder.pkg_hash);
     options.addOption(bool, "test_pauses", enabled);
-    options.addOption(bool, "bundled_tools", bundled_tools);
     compile.root_module.addImport("product", compile.root_module);
     if (metrics_prefix == null) metrics_prefix = b.option([]const u8, "store-metrics-prefix", "Absolute path prefix for per-process MySQL benchmark counters") orelse "";
     const prefix = metrics_prefix.?;
@@ -526,6 +531,7 @@ pub fn addClientReader(b: *std.Build, target: std.Build.ResolvedTarget) *std.Bui
 }
 
 pub fn configureSettingsImports(b: *std.Build, module: *std.Build.Module) void {
+    module.addOptions("build_options", packOptions(b));
     module.addImport("url", addUrl(b));
     module.addImport("mysql_limits", addMysqlLimits(b));
     module.addImport("http1", addHttp1(b));
