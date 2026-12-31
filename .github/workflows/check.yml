@@ -749,6 +749,8 @@ jobs:
     outputs:
       artifact: ${{ steps.publish.outputs.artifact-id }}
     steps:
+      - name: Reserve three minutes for a build cache save
+        run: echo "RUI_CACHE_BUILD_SAVE_BEFORE=$((EPOCHSECONDS + (15 - 3) * 60))" >> "$GITHUB_ENV"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.plan.outputs.candidate_ref }}
@@ -763,13 +765,6 @@ jobs:
         env:
           TARGETS: ${{ needs.plan.outputs.linux_compile_targets }}
         run: python3 -B tests/ci/build_artifact.py build "$TARGETS" --part unit
-      - name: Save reusable caches even after failure
-        if: ${{ always() }}
-        uses: ./.github/actions/setup/caches
-        with:
-          save-only: 'true'
-          setup-outcome: ${{ steps.setup.outcome }}
-          work-outcome: ${{ steps.compile.outcome }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         id: publish
         with:
@@ -778,6 +773,13 @@ jobs:
           compression-level: 0
           if-no-files-found: error
           retention-days: 1
+      - name: Save reusable caches even after failure
+        if: ${{ always() }}
+        uses: ./.github/actions/setup/caches
+        with:
+          save-only: 'true'
+          setup-outcome: ${{ steps.setup.outcome }}
+          work-outcome: ${{ steps.compile.outcome }}
   linux_fallback:
     needs: [plan, linux_archive, linux_build]
     if: ${{ !cancelled() && needs.linux_build.result == 'success' && inputs.release-version != '' && (needs.linux_archive.result != 'success' || needs.linux_archive.outputs.artifact == '') }}

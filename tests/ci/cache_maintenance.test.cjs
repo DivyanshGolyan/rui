@@ -857,6 +857,38 @@ function publisherEnv(work = 'success') {
   };
 }
 
+test('the Linux unit producer hands off its artifact before the optional build cache', t => {
+  const source = readFileSync(`${__dirname}/../../.github/workflows/check.yml`, 'utf8');
+  const unit = workflowJobs(source).linux_build_unit;
+  const steps = workflowSteps(unit);
+  const artifact = steps.findIndex(step => step.includes('name: compiled-linux-unit-'));
+  const save = steps.findIndex(step => step.includes("save-only: 'true'"));
+  assert.ok(artifact >= 0 && artifact < save, 'do not put the cache upload ahead of the unit binaries');
+  const budget = Number(unit.match(/^    timeout-minutes: (\d+)$/m)[1]);
+  const reserve = Number(source.match(/^# save-reserve-minutes: (\d+)$/m)[1]);
+  const script = steps[0].match(/^        run: (.+)$/m)[1];
+  const directory = mkdtempSync(join(tmpdir(), 'rui-unit-cache-'));
+  t.after(() => rmSync(directory, {recursive: true, force: true}));
+  const env = {PATH: process.env.PATH, GITHUB_ENV: join(directory, 'env')};
+  execFileSync('bash', ['-c', `unset EPOCHSECONDS; EPOCHSECONDS=1000; ${script}`], {env});
+  assert.equal(readFileSync(env.GITHUB_ENV, 'utf8').trim(), `RUI_CACHE_BUILD_SAVE_BEFORE=${1000 + (budget - reserve) * 60}`);
+});
+
+test('only the build snapshot is declined when the cache save window closes', t => {
+  const env = publisherEnv();
+  env.RUI_CACHE_BUILD_KEY = env.RUI_CACHE_BUILD_KEY.replace('v4', 'v5').replace('-compiled.', '-compiled-unit.');
+  const prepared = [];
+  const prepare = key => { prepared.push(key); return {key}; };
+  const saved = publicationKeys(env, HEAD, prepare);
+  assert.equal(saved.build, env.RUI_CACHE_BUILD_KEY);
+  const limited = {...env, RUI_CACHE_BUILD_SAVE_BEFORE: '1720'};
+  const clock = t.mock.method(Date, 'now', () => 1719999);
+  assert.deepEqual(publicationKeys(limited, HEAD, prepare), saved);
+  clock.mock.mockImplementation(() => 1720000);
+  assert.deepEqual(publicationKeys(limited, HEAD, prepare), {...saved, build: ''});
+  assert.equal(prepared.length, 2, 'decline before auditing the cache');
+});
+
 test('only a main run whose checkout is its own commit publishes any cache', () => {
   const env = {...publisherEnv(), RUI_CACHE_SCREEN_KEY: 'screen', RUI_CACHE_SCREEN_PUBLISH: 'true'};
   const saved = {compiler: 'compiler', build: env.RUI_CACHE_BUILD_KEY, packages: 'packages', runner: 'runner', screen: 'screen'};
