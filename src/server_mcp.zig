@@ -55,9 +55,9 @@ pub const Active = struct {
     }
 
     fn dispatch(self: *Active, now: u64, outcome: *Running.Step) !void {
-        try self.attempt.dispatch(.{ .running = &self.running.?, .now = now, .outcome = outcome }, struct {
-            fn send(context: anytype) !bool {
-                return context.running.dispatch(context.now, context.outcome);
+        outcome.* = try self.attempt.dispatch(.{ .running = &self.running.?, .now = now }, struct {
+            fn send(context: anytype) Running.Step {
+                return context.running.step(context.now, .write);
             }
         }.send);
     }
@@ -294,7 +294,13 @@ pub const Home = struct {
             }
             switch (outcome) {
                 .waiting => {},
-                .progress => moved = true,
+                .progress => {
+                    if (outcome.accepted() and active.attempt.ordered) {
+                        try active.attempt.acknowledge(u);
+                        return true;
+                    }
+                    moved = true;
+                },
                 .ended => |ended| {
                     h.current = h.calls.entries.swapRemove(i);
                     try h.end(u, parts, results, ended);

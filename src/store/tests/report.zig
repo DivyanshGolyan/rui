@@ -851,14 +851,17 @@ test "Current, activity pages and Message progress report one work through an ap
             var mixed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, after, .{});
             defer mixed.deinit();
             try std.testing.expectEqualStrings("pending", mixed.value.object.get("work").?.object.get("state").?.object.get("kind").?.string);
-            try std.testing.expectEqual(@as(usize, 1), mixed.value.object.get("actionable_permissions").?.array.items.len);
+            try std.testing.expectEqual(@as(usize, 0), mixed.value.object.get("actionable_permissions").?.array.items.len);
             var message = (try store_testing.observeCommandForTesting(&storage, "mixed-message")).kind.message.?;
             try std.testing.expectEqualStrings("processing", @tagName(message.queue.?.state));
             try std.testing.expectEqual(protocol.MessageProgressStatus.runnable, message.work.?.state.progress().?);
-            try std.testing.expectEqual(action_id + 1, message.work.?.first_action.?);
-            try pageWorkAgrees(&storage, mixed.value, action_id + 1);
+            try std.testing.expectEqual(null, message.work.?.first_action);
+            try pageWorkAgrees(&storage, mixed.value, null);
 
-            _ = (try storage.admitNextActionAttempt(.{ .free_credit = .one, .mcp_open = true }, 300_000, .{})).?;
+            const admission = (try storage.admitNextActionAttempt(.{ .free_credit = .one, .mcp_open = true }, 300_000, .{})).?;
+            try std.testing.expect(admission.ordered);
+            try std.testing.expectEqual(null, (try store_core.activityPageForTesting(&storage, .{ .session = session })).work.work.first_action);
+            try storage.acknowledgeAction(admission.permit.binding, .{});
             const running = try testingSessionReport(&storage, &tmp, session.slice(), 1024 * 1024);
             defer std.testing.allocator.free(running);
             var bash = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, running, .{});
@@ -876,7 +879,7 @@ test "Current, activity pages and Message progress report one work through an ap
     }.run);
 }
 
-fn pageWorkAgrees(store: *Store, report: std.json.Value, first_action: u64) !void {
+fn pageWorkAgrees(store: *Store, report: std.json.Value, first_action: ?u64) !void {
     var request: protocol.ActivityPage = .{};
     try request.session.set(report.object.get("session").?.object.get("reference").?.string);
     const page = try store_core.activityPageForTesting(store, request);
@@ -890,7 +893,7 @@ fn pageWorkAgrees(store: *Store, report: std.json.Value, first_action: u64) !voi
     try std.testing.expectEqualStrings(writer.buffered(), page_writer.buffered());
     try std.testing.expectEqual(try std.fmt.parseInt(u64, work.get("turn").?.string, 10), page.work.work.turn.?);
     try std.testing.expectEqual(try std.fmt.parseInt(u64, work.get("operation").?.string, 10), page.work.work.operation.?);
-    try std.testing.expectEqual(first_action, page.work.work.first_action.?);
+    try std.testing.expectEqual(first_action, page.work.work.first_action);
     const session = report.object.get("session").?.object;
     try std.testing.expectEqual(try std.fmt.parseInt(u64, session.get("revision").?.string, 10), page.work.revision);
     try std.testing.expectEqualStrings(session.get("workspace").?.string, page.work.workspace.slice());

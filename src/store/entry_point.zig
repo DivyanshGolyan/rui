@@ -59,6 +59,7 @@ pub const EntryPoint = enum {
     readLocalExecutionInput,
     admitActionAttempt,
     readMcpExecutionInput,
+    acknowledgeAction,
     revokeActionSender,
     nextCoreWork,
     nextAction,

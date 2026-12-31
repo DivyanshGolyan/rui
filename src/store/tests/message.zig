@@ -1100,6 +1100,8 @@ test "INS-12 every public reader projects parts with their owner" {
             try background.session.set(action_session.slice());
             try background.key.set("compound-action-background");
             try std.testing.expect(storage.backgroundAction(.{ .command = &background }, .{}) == .accepted);
+            const launched = (try storage.admitNextActionAttempt(.fromFree(1, true), 30_000, .{})).?.permit.binding;
+            try storage.acknowledgeAction(launched, .{});
             var deny: protocol.PermissionDecisionCommand = .{ .session = action_session, .action_id = resolved_action, .decision = .deny };
             try deny.key.set("compound-action-deny");
             try std.testing.expect(storage.decidePermission(&deny, .{}) == .accepted);

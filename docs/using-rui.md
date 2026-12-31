@@ -133,8 +133,14 @@ An environment-too-large notice also has clickable **details**.
 By default, Bash runs without asking (`bypass`).
 To review each command first, click the Session footer line to open chat info, select **Permissions**, press Enter and choose **ask first** before your first request in each new Session.
 
-Review the command and choose **Allow once** or **Deny**. If you were drafting when the request arrived, press Esc to show the choice.
-Your draft stays intact and typing does not authorize the command.
+Review the proposed action and choose **Allow once** or **Deny**.
+If you were drafting when the request arrived, press Esc to show the choice.
+Your draft stays intact and typing does not authorize the action.
+
+All viewers see the same next decision for a Session.
+After you allow a call, the next decision waits until the tool takes the call or the Action ends.
+The first call can still be running when the next one starts.
+Deny affects only the selected Action.
 
 ## Long-running Bash commands
 

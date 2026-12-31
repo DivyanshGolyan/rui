@@ -215,6 +215,10 @@ pub const Stream = extern struct {
         return recordConst(self).flags.request_sent;
     }
 
+    pub fn requestSubmitted(self: *const Stream) bool {
+        return recordConst(self).flags.body_done;
+    }
+
     pub fn openedConnection(self: *const Stream) bool {
         return recordConst(self).flags.opened_connection;
     }

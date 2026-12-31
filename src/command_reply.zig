@@ -39,6 +39,7 @@ pub const RejectedConfiguration = struct {
 pub const ConfigureReply = union(enum) {
     accepted: AcceptedConfiguration,
     rejected: RejectedConfiguration,
+    busy,
     conflict,
     session_damaged,
     infrastructure_failure,

@@ -85,6 +85,13 @@ test "MCP ask approval skips already allowed and withdrawn Actions without retar
     var allow: protocol.PermissionDecisionCommand = .{ .session = session, .action_id = first, .decision = .allow_once };
     try allow.key.set("allow");
     try std.testing.expect(storage.decidePermission(&allow, .{}) == .accepted);
+    const preparing = try captureCurrent(&storage, &tmp, session.slice(), scratch);
+    try std.testing.expectEqual(2, preparing.action_total);
+    try std.testing.expectEqual(0, preparing.actionable_count);
+    try std.testing.expectEqual(null, preparing.first_action);
+    const pending = (try storage.nextCoreWork(.fromFree(1, true))).?.action;
+    try std.testing.expectEqual(first, pending.binding.action_id);
+    try std.testing.expect(try storage.succeedCoreCall(pending.binding, "Reloaded", .{}));
     const after = try captureCurrent(&storage, &tmp, session.slice(), scratch);
     try std.testing.expectEqual(1, after.actionable_count);
     const next = after.first_action.?;
@@ -112,12 +119,16 @@ test "MCP ask approval binds both choices to the saved configuration Action and 
             .{ .item_id = "list", .name = "list_mcp_servers", .encoded_call_id = "list", .decoded_call_id = "list", .encoded_arguments = "{}", .decoded_arguments = "{}" },
             .{ .item_id = "reload", .name = "configure_mcp_server", .encoded_call_id = "reload", .decoded_call_id = "reload", .encoded_arguments = "{ \\\"operation\\\" : \\\"reload\\\" }", .decoded_arguments = reload },
         });
+        try std.testing.expect(try pendingApproval(&storage, &tmp, session.slice(), reload) == null);
+        const listing = (try storage.nextCoreWork(.fromFree(1, true))).?.action;
+        try std.testing.expectEqual(.list_mcp_servers, listing.tool);
+        try std.testing.expect(try storage.succeedCoreCall(listing.binding, "No servers", .{}));
         const pending = try pendingApproval(&storage, &tmp, session.slice(), reload);
         const expected = choice orelse {
             try std.testing.expect(pending == null);
             continue;
         };
-        const card = pending.?;
+        const card = pending orelse return error.MissingApproval;
         try std.testing.expectEqualStrings("\n● Configure an MCP server\n  Tool: configure_mcp_server\n  Arguments:\n  │ " ++ reload ++ "\n", card.text());
         var consent: @import("ActionConsent.zig") = .{};
         consent.apply(.{ .adopt = .{ .action = card.action, .complete = true } });
@@ -175,14 +186,17 @@ test "MCP ask approval uses the frozen server after its Session offer changes" {
     const session = configured.accepted.session;
     try submitTestMessage(&storage, &tmp, "approval-input", "approval-input", session.slice(), "fetch");
     const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-    try settleCallsForTesting(&storage, &tmp, model, "approval-calls", &.{
-        .{ .item_id = "item", .name = "fetch_page", .encoded_call_id = "call", .decoded_call_id = "call", .encoded_arguments = "{}", .decoded_arguments = "{}" },
-    });
     var update: wire_request.ConfigureCommand = .{};
     try update.key.set("approval-remove");
     update.session = session;
     update.configuration.tools = try .of(&.{"bash"});
     try std.testing.expect(try storage.configure(&update, .{}) == .accepted);
+    try settleCallsForTesting(&storage, &tmp, model, "approval-calls", &.{
+        .{ .item_id = "item", .name = "fetch_page", .encoded_call_id = "call", .decoded_call_id = "call", .encoded_arguments = "{}", .decoded_arguments = "{}" },
+    });
+    try std.testing.expect((try storage.configure(&update, .{})).accepted.replayed);
+    try update.key.set("approval-busy");
+    try std.testing.expect(try storage.configure(&update, .{}) == .busy);
     const card = (try pendingApproval(&storage, &tmp, session.slice(), "{}")).?;
     const action = card.action;
     try std.testing.expect(try card.tool.runner() == .mcp);

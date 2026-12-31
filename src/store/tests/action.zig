@@ -53,6 +53,11 @@ test "only the first approval accepts a decision from competing direct and forwa
         };
 
         fn run(case: *store_testing.Case) !void {
+            try exercise(case, .deny);
+            try exercise(case, .allow_once);
+        }
+
+        fn exercise(case: *store_testing.Case, decision: protocol.PermissionDecision) !void {
             for ([_]bool{ false, true }) |forwarded| {
                 var tmp = std.testing.tmpDir(.{});
                 defer tmp.cleanup();
@@ -78,9 +83,18 @@ test "only the first approval accepts a decision from competing direct and forwa
                 const early_deny = storage.decidePermission(&early, .{});
                 try std.testing.expect(early_deny == .rejected and early_deny.rejected.code == .action_not_pending);
 
-                var deny: protocol.PermissionDecisionCommand = .{ .session = viewer, .action_id = first, .decision = .deny };
-                try deny.key.set("deny-first");
-                try std.testing.expect(storage.decidePermission(&deny, .{}) == .accepted);
+                var initial: protocol.PermissionDecisionCommand = .{ .session = viewer, .action_id = first, .decision = decision };
+                try initial.key.set("decide-first");
+                try std.testing.expect(storage.decidePermission(&initial, .{}) == .accepted);
+                if (decision == .allow_once) {
+                    const pending = (try storage.admitNextActionAttempt(.fromFree(1, true), 30_000, .{})).?;
+                    try std.testing.expectEqual(first, pending.permit.binding.action_id);
+                    try early.key.set("deny-during-preparation");
+                    const result = storage.decidePermission(&early, .{});
+                    try std.testing.expect(result == .rejected and result.rejected.code == .action_not_pending);
+                    try std.testing.expect(storage.decidePermission(&initial, .{}).accepted.replayed);
+                    try storage.acknowledgeAction(pending.permit.binding, .{});
+                }
                 try std.testing.expect(storage.decidePermission(&early, .{}).rejected.replayed);
                 try std.testing.expectEqual(second, (try store_core.activityPageForTesting(&storage, .{ .session = source })).work.work.first_action.?);
 
@@ -103,7 +117,7 @@ test "only the first approval accepts a decision from competing direct and forwa
     }.run);
 }
 
-test "allow once survives mode changes and reopen without granting another Attempt" {
+test "allow once survives a conflicting mode change and reopen without granting another Attempt" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
@@ -142,7 +156,7 @@ test "allow once survives mode changes and reopen without granting another Attem
             try update.session.set(session.slice());
             update.configuration.permission_mode.state = .value;
             try update.configuration.permission_mode.value.set("bypass");
-            try std.testing.expect(try storage.configure(&update, .{}) == .accepted);
+            try std.testing.expect(try storage.configure(&update, .{}) == .busy);
             for (0..2) |pass| {
                 if (pass == 1) {
                     try storage.close();
@@ -164,6 +178,13 @@ test "allow once survives mode changes and reopen without granting another Attem
             try std.testing.expectEqual(action_id, action.action_id);
             try std.testing.expect(storage.decidePermission(&allow, .{}).accepted.replayed);
             try std.testing.expect((try storage.admitNextActionAttempt(.{ .free_credit = .one, .mcp_open = true }, 300_000, .{})) == null);
+            var stop: @import("../../command_input.zig").ActionStopCommand = .{ .session = session, .action_id = action_id };
+            try stop.key.set("stop-first");
+            try std.testing.expect(storage.requestActionStop(&stop, .{}).accepted.resolution == null);
+            try storage.acknowledgeAction(action, .{});
+            try std.testing.expect((try store_core.activityPageForTesting(&storage, .{ .session = session })).work.work.first_action == null);
+            try std.testing.expect(!(try storage.settleActionAttempt(action, .succeeded, "late", .{})).kept);
+            try std.testing.expectEqual(sibling_id, (try store_core.activityPageForTesting(&storage, .{ .session = session })).work.work.first_action.?);
         }
     }.run);
 }
@@ -899,7 +920,7 @@ test "Bash proposals retain exact order permission provenance denial and stop te
             try permission_update.session.set(session.slice());
             permission_update.configuration.permission_mode.state = .value;
             try permission_update.configuration.permission_mode.value.set("bypass");
-            try std.testing.expect(try storage.configure(&permission_update, .{}) == .accepted);
+            try std.testing.expect(try storage.configure(&permission_update, .{}) == .busy);
             const second_action_id = second: {
                 const report_bytes = try testingSessionReport(&storage, &tmp, session.slice(), 1024 * 1024);
                 defer std.testing.allocator.free(report_bytes);
@@ -988,6 +1009,8 @@ test "Bash proposals retain exact order permission provenance denial and stop te
             try std.testing.expectEqualStrings("allow_once", decisions[1].object.get("decision").?.string);
             try std.testing.expectEqualStrings("rejected", decisions[1].object.get("status").?.string);
 
+            const retried = try storage.configure(&permission_update, .{});
+            try std.testing.expect(retried == .accepted and !retried.accepted.replayed);
             try submitTestMessage(&storage, &tmp, "bypass-message", "bypass-message", session.slice(), "bypass proposal");
             const bypass_binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
             try settleTwoActionsForTesting(&storage, &tmp, bypass_binding, "bypass-metadata");
@@ -1425,7 +1448,7 @@ test "read_image exact permission frozen workspace capacity background and stop 
                 update.configuration.tools = try .of(&.{});
                 update.configuration.permission_mode.state = .value;
                 try update.configuration.permission_mode.value.set("bypass");
-                try std.testing.expect((try storage.configure(&update, .{})) == .accepted);
+                try std.testing.expect((try storage.configure(&update, .{})) == .busy);
                 try storage.close();
                 opened = false;
                 try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
@@ -1445,7 +1468,13 @@ test "read_image exact permission frozen workspace capacity background and stop 
                     try std.testing.expect((try storage.admitNextActionAttempt(.fromFree(1, mcp_open), 1234, .{})) == null);
                 }
                 const selected = (try storage.nextAction(.read_image, .fromFree(1, false))).?;
-                const binding = (try storage.admitActionAttempt(selected, 1234, .{})).?.permit.binding;
+                const admitted = (try storage.admitActionAttempt(selected, 1234, .{})).?;
+                try std.testing.expect(admitted.ordered);
+                const binding = admitted.permit.binding;
+                try std.testing.expect(try storage.configure(&update, .{}) == .busy);
+                try storage.acknowledgeAction(binding, .{});
+                const applied = try storage.configure(&update, .{});
+                try std.testing.expect(applied == .accepted and !applied.accepted.replayed);
                 try storage.readActionExecutionInput(.read_image, binding, &input);
                 try std.testing.expectEqualStrings(workspace, input.runner.read_image.workspace.slice());
                 var wrong = binding;
@@ -3631,6 +3660,7 @@ test "direct and deferred Bash admissions preserve the same input and never rela
                     }
                 }
                 const admission = direct orelse (try storage.admitNextBash(available, 1234, .{}, &input)).?;
+                try std.testing.expect(!admission.ordered);
                 try std.testing.expectEqualDeep(admission.permit.binding, input.binding);
                 try std.testing.expectEqual(model.turn_id, input.binding.turn_id);
                 try std.testing.expectEqual(model.operation_id, input.binding.parent_operation_id);
@@ -4639,6 +4669,60 @@ test "a Store call waits while another thread's call drives its lane" {
                     try std.testing.expect(try db.nextAction(.bash, .{ .free_credit = .one, .mcp_open = false }) == null);
                 }
             }.call, &storage);
+        }
+    }.run);
+}
+
+test "admission holds later automatic and manual calls until the earlier invocation ends" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            var create = try shared_fixtures.bashSessionConfiguration("ordered", "ask");
+            create.configuration.tools = try .of(&.{ "bash", "read_transcript" });
+            const session = (try storage.configure(&create, .{})).accepted.session;
+            try submitTestMessage(&storage, &tmp, "ordered-input", "ordered-input", session.slice(), "propose");
+            const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            try settleCallsForTesting(&storage, &tmp, model, "ordered-calls", &.{
+                .{ .item_id = "shell", .name = "bash", .encoded_call_id = "a", .decoded_call_id = "a", .encoded_arguments = "{\\\"cmd\\\":\\\"true\\\"}", .decoded_arguments = "{\"cmd\":\"true\"}" },
+                .{ .item_id = "read", .name = "read_transcript", .encoded_call_id = "b", .decoded_call_id = "b", .encoded_arguments = "{}", .decoded_arguments = "{}" },
+                .{ .item_id = "last", .name = "bash", .encoded_call_id = "c", .decoded_call_id = "c", .encoded_arguments = "{\\\"cmd\\\":\\\"true\\\"}", .decoded_arguments = "{\"cmd\":\"true\"}" },
+            });
+            const first = try store_testing.queryU64(&storage, "SELECT min(action_id) FROM action_operation", .{});
+            const last = try store_testing.queryU64(&storage, "SELECT max(action_id) FROM action_operation", .{});
+            const capacity = action_domain.Capacity.fromFree(2, true);
+            const blocked: action_domain.ActionAttemptBinding = .{
+                .session = model.session,
+                .parent_operation_id = model.operation_id,
+                .turn_id = model.turn_id,
+                .action_id = try store_testing.queryU64(&storage, "SELECT action_id FROM action_operation WHERE call_ordinal=1", .{}),
+            };
+            try std.testing.expect((try storage.nextCoreWork(capacity)) == null);
+            try std.testing.expectError(error.StaleActionAttemptBinding, storage.succeedCoreCall(blocked, "early", .{}));
+            var allow: protocol.PermissionDecisionCommand = .{ .session = session, .action_id = first, .decision = .allow_once };
+            try allow.key.set("allow-first");
+            try std.testing.expect(storage.decidePermission(&allow, .{}) == .accepted);
+            try std.testing.expect((try store_core.activityPageForTesting(&storage, .{ .session = session })).work.work.first_action == null);
+            try std.testing.expect(!(try storage.dispatchWork(false, capacity)).core);
+            const binding = (try storage.admitNextActionAttempt(capacity, 30_000, .{})).?.permit.binding;
+            try std.testing.expectEqual(first, binding.action_id);
+            try std.testing.expect((try storage.nextCoreWork(capacity)) == null);
+            try std.testing.expect((try storage.admitActionAttempt(.{ .runner = .core, .session = model.session, .action_id = blocked.action_id }, 30_000, .{})) == null);
+            var deny: protocol.PermissionDecisionCommand = .{ .session = session, .action_id = last, .decision = .deny };
+            try deny.key.set("deny-early");
+            const early = storage.decidePermission(&deny, .{});
+            try std.testing.expect(early == .rejected and early.rejected.code == .action_not_pending);
+            try std.testing.expect((try storage.settleActionAttempt(binding, .spawn_failed, "did not start", .{})).kept);
+            const core = (try storage.nextCoreWork(capacity)).?.action;
+            try std.testing.expect((try store_core.activityPageForTesting(&storage, .{ .session = session })).work.work.first_action == null);
+            try std.testing.expect(try storage.succeedCoreCall(core.binding, "done", .{}));
+            try std.testing.expectEqual(last, (try store_core.activityPageForTesting(&storage, .{ .session = session })).work.work.first_action.?);
+            try std.testing.expect(storage.decidePermission(&deny, .{}).rejected.replayed);
+            try deny.key.set("deny-now");
+            try std.testing.expect(storage.decidePermission(&deny, .{}) == .accepted);
         }
     }.run);
 }

@@ -177,6 +177,7 @@ test {
     _ = @import("store/neighbours.zig");
     _ = @import("store/tests/access_rules.zig");
     _ = @import("store/tests/action.zig");
+    _ = @import("store/tests/action_handoff.zig");
     _ = @import("store/tests/action_parts.zig");
     _ = @import("store/tests/activity.zig");
     _ = @import("store/tests/agent.zig");

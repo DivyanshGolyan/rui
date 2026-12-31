@@ -2119,6 +2119,14 @@ pub const Store = struct {
         });
     }
 
+    pub fn acknowledgeAction(self: *Store, binding: ActionAttemptBinding, faults: Faults) !void {
+        return self.queue().write(acknowledgeActionHeld, self.bindTo(&binding.session), .{ binding, faults });
+    }
+
+    fn acknowledgeActionHeld(lane: *Lane, binding: ActionAttemptBinding, faults: Faults) !void {
+        return transition.apply(lane, @import("domain/action_handoff.zig").Acknowledge, .{ .binding = binding }, faults);
+    }
+
     pub fn revokeActionSender(self: *Store, binding: ActionAttemptBinding) !void {
         return self.queue().write(revokeActionSenderHeld, self.bindTo(&binding.session), .{binding});
     }
@@ -2442,6 +2450,15 @@ pub const Store = struct {
         var access: EdgeReadAccess = .open(&entry);
         defer access.deinit();
         return entry.finish(Ordinary.none, action_task_domain.readOpen(&access, after, out));
+    }
+
+    pub fn restoreAppWaits(self: *Store, last_suspended: u64) void {
+        self.identities().last_suspended_app = last_suspended;
+    }
+
+    pub fn suspendedAppAfter(self: *const Store, predecessor: u64) ?u64 {
+        const last = self.identities().last_suspended_app;
+        return if (predecessor < last) last else null;
     }
 
     pub fn appCallWaits(self: *const Store) u64 {
@@ -6039,6 +6056,7 @@ pub const HostTools = struct {
 const HostValues = struct {
     next: std.EnumArray(Identity, u64),
     app_call_waits: std.atomic.Value(u64) = .init(1),
+    last_suspended_app: u64 = 0,
 };
 
 const Survey = struct {

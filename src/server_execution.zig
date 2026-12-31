@@ -1318,7 +1318,8 @@ const Home = struct {
         };
     }
 
-    fn answerOwner(facts: struct { draining: bool, core_call: bool, local_pending: bool }) enum { dropped_core, local, home } {
+    fn answerOwner(facts: struct { handoff: bool, draining: bool, core_call: bool, local_pending: bool }) enum { handoff, dropped_core, local, home } {
+        if (facts.handoff) return .handoff;
         if (facts.draining and facts.core_call) return .dropped_core;
         return if (facts.local_pending) .local else .home;
     }
@@ -1448,7 +1449,8 @@ const Home = struct {
             return survival(unit.lost());
         }
         const completed = unit.completion();
-        switch (answerOwner(.{ .draining = draining, .core_call = home.core_call != null, .local_pending = bundled and home.link.local.pending != null })) {
+        switch (answerOwner(.{ .handoff = completed == .handoff, .draining = draining, .core_call = home.core_call != null, .local_pending = bundled and home.link.local.pending != null })) {
+            .handoff => return completed.handoff,
             .dropped_core => return home.clearCore(),
             .local => return if (bundled) home.link.local.finish(unit, &completed, native.attempts, toolResults(run), &native.watch_config, draining) else error.CorruptStore,
             .home => {},
@@ -1523,7 +1525,7 @@ const Home = struct {
         }
         const kept = survival(unit.lost());
         switch (completed) {
-            .survey, .client, .arguments, .standing, .promote, .failure, .claim, .preparation, .recovery => unreachable,
+            .survey, .client, .arguments, .standing, .promote, .failure, .claim, .preparation, .recovery, .handoff => unreachable,
             .admission => |slot| {
                 const saved = slot.saved;
                 for (saved) |*answer| std.debug.assert(lane.homes(&answer.permit.binding.session));
@@ -7359,6 +7361,7 @@ test "MCP list freshness follows new turns and fences only on Store failure" {
     const other = try testing.configureTestSession(storage, "ttl-other");
     try testing.submitTestMessage(storage, &host.tmp, "other", "other", other.slice(), "open");
     try admitLive(run, host.work.value, lane_zero, .message);
+    try std.testing.expect(!try testing.hasHostTool(storage, "delta"));
     testing.failCommits(storage, true);
     defer testing.failCommits(storage, false);
     try test_poll.waitUntil(io, test_poll.after(io, .fromSeconds(30)), run, Dispatch.finished);

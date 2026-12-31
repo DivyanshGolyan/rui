@@ -442,7 +442,7 @@ const BashFixture = struct {
         }
         if (answer.verdict == .committed) {
             const launch = answer.verdict.committed;
-            try std.testing.expectEqual(input.id, launch.binding.action_id);
+            try std.testing.expectEqual(input.id, launch.ids.action_id);
             try std.testing.expectEqual(if (input.id == seed.override_id) @as(u64, 12_345) else input.timeout_ms, launch.timeout_ms);
             const index = std.mem.indexOfScalar(u64, seed.actions[0..plan_width], input.id).?;
             try std.testing.expectEqual(seed.arguments[index], launch.content);
@@ -3250,6 +3250,9 @@ fn toolTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, repli
     meter.start();
     try storage.withActionDispatchHandoff(action, {}, Launch.run);
     try meter.stop(.withActionDispatchHandoff);
+    meter.start();
+    try storage.acknowledgeAction(action, .{});
+    try meter.stop(.acknowledgeAction);
     meter.start();
     _ = try replies.keep(storage.messageAfterActionLaunch(action, 0));
     try meter.stop(.messageAfterActionLaunch);

@@ -128,7 +128,8 @@ const start_wait = rsql.Write(.{
 });
 
 pub fn allowed(a: anytype, action_id: u64, session: rsql.SessionHead) !void {
-    a.write(start_wait, .{ .action_id = action_id, .session = session, .now_ms = try a.milliseconds() });
+    const now = if (comptime @hasDecl(@TypeOf(a.*), "milliseconds")) try a.milliseconds() else try a.lane.transactionMilliseconds();
+    a.write(start_wait, .{ .action_id = action_id, .session = session, .now_ms = now });
     noteWaits(a);
 }
 

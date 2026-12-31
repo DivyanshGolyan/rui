@@ -1084,6 +1084,7 @@ const written_tables = blk: {
                 .{ .name = "task_handed_at", .type = .int, .nullable = true, .sqlite_added = true, .range = .{ .min = 1 }, .role = .clock },
                 .{ .name = "peer_outbox_id", .type = .int, .nullable = true, .range = .{ .min = 1 }, .after_stamps = true },
                 .{ .name = "task", .text_role = .content, .type = .{ .text = .{ .min = 1, .max = @import("../mcp_task_limits.zig").max_stored_task_bytes } }, .nullable = true, .after_stamps = true },
+                .{ .name = "handed_off", .type = .flag, .default = "0", .after_stamps = true },
             },
             .primary_key = &.{"action_id"},
             .uniques = &.{&.{ "parent_operation_id", "call_ordinal" }},
@@ -1344,6 +1345,7 @@ pub const copies = .{
         .task_handed_at = .clear,
         .peer_outbox_id = .clear,
         .task = .clear,
+        .handed_off = .keep,
     },
     .action_value = .{
         .action_id = .new_action,
@@ -1450,6 +1452,7 @@ const written_indexes = [_]Index{
     .{ .name = "action_operation_acceptance", .table = "action_operation", .columns = &.{ "session_ref", "acceptance_position" } },
     .{ .name = "action_operation_session_results", .table = "action_operation", .columns = &.{ "session_ref", "parent_operation_id", "acceptance_position" } },
     .{ .name = "action_operation_approval", .table = "action_operation", .columns = &.{ "session_ref", "approval_position" } },
+    .{ .name = "action_operation_handoff", .table = "action_operation", .columns = &.{ "session_ref", "resolved_at", "handed_off", "action_id" } },
     .{ .name = "action_operation_open", .table = "action_operation", .columns = &.{ "resolved_at", "session_ref", "authorized", "action_id" } },
     .{ .name = "action_operation_ready", .table = "action_operation", .columns = &.{ "resolved_at", "attempt_ordinal", "authorized", "action_id" } },
     .{ .name = "action_operation_indeterminate", .table = "action_operation", .columns = &.{ "session_ref", "resolution_code", "parent_operation_id", "call_ordinal" } },

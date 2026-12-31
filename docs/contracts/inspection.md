@@ -29,7 +29,10 @@ A part read is indexed by (owner, ordinal) without re-certifying the manifest, a
 
 ### Tool Call proposals
 
-Proposal metadata grants no authorization: an approval binds the freshly inspected exact pending Action through the decision route.
+A proposal or `approval_requested` entry records what was requested.
+The source Session's current `actionable_permissions` names at most one Action, even when several proposals remain visible.
+Only a fresh decision on that exact target can authorize it.
+See [Authorizing exact actions](execution.md#authorizing-exact-actions).
 
 ### Public Session activity
 
@@ -112,7 +115,7 @@ Adapter Session waits select the active Turn, otherwise the oldest queued admiss
 Waits add no Host thread or resident waiter, and the line holds no waiter or saved fact.
 Timeout or interruption leaves work unchanged and prints the latest full observation, never the opaque `since`.
 Attention does not create a Session phase or imply that progressing siblings are blocked.
-On permission return, an adapter caller reads every actionable ID through a separate bounded-memory Current snapshot.
+On permission return, an adapter caller checks the actionable ID in a separate bounded-memory Current snapshot.
 Only a decision revalidated against the Host's exact target authorizes an Action.
 Inspection shows the unselected pending-message count beside the current state or latest outcome; pending input is normal state, not an abandoned-input warning.
 

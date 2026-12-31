@@ -126,7 +126,7 @@ pub const testing = if (@import("builtin").is_test) struct {
     pub fn checkOwnedActions(comptime runCoreAction: RunCoreAction) !void {
         try storage.testing.forEachEngine(struct {
             fn check(case: *storage.testing.Case) !void {
-                for ([_]enum { running, restart, ended, waiting }{ .running, .restart, .ended, .waiting }) |mode| {
+                for ([_]enum { running, restart, ended, waiting, queued }{ .running, .restart, .ended, .waiting, .queued }) |mode| {
                     var tmp = std.testing.tmpDir(.{});
                     defer tmp.cleanup();
                     var database: storage.Store = undefined;
@@ -149,12 +149,23 @@ pub const testing = if (@import("builtin").is_test) struct {
                     var background: @import("command_input.zig").ActionBackgroundCommand = .{ .session = session, .action_id = target };
                     try background.key.set("stop-background");
                     try std.testing.expect(database.backgroundAction(.{ .command = &background }, .{}) == .accepted);
-                    const effect = if (mode != .waiting) (try database.admitNextActionAttempt(.fromFree(2, true), 30_000, .{})).?.permit.binding else null;
+                    const effect = if (mode != .waiting and mode != .queued) (try database.admitNextActionAttempt(.fromFree(2, true), 30_000, .{})).?.permit.binding else null;
                     if (mode == .ended) _ = try database.settleActionAttempt(effect.?, .succeeded, "finished before stop", .{});
                     const second = (try database.admitNextModelAttempt(.{})).?.permit.binding;
                     const args = try std.fmt.allocPrint(arena, "{{\"action\":\"{d}\"}}", .{target});
                     try queueCallsForTesting(&database, &tmp, arena, second, "stop", "stop_action", &.{args});
-                    const stop = try runCoreAction(&database, session.slice());
+                    const bash_busy: @import("execution.zig").DispatchCapacity = .{ .free_credit = .multiple, .mcp_open = true, .bash_open = false };
+                    if (mode == .waiting) {
+                        try std.testing.expect(try database.nextCoreWork(bash_busy) == null);
+                        var cancel: @import("command_input.zig").ActionStopCommand = .{ .session = session, .action_id = target };
+                        try cancel.key.set("stop-waiting");
+                        try std.testing.expect(database.requestActionStop(&cancel, .{}) == .accepted);
+                    }
+                    const stop = if (mode == .queued) blk: {
+                        const selected = (try database.nextCoreWork(bash_busy)).?.action;
+                        try std.testing.expect(try database.stopAction(selected.binding, target, .{}) == .selected);
+                        break :blk selected;
+                    } else try runCoreAction(&database, session.slice());
                     try std.testing.expect(stop.tool == .stop_action);
                     if (mode == .running) {
                         try std.testing.expect((try database.actionSupersededByStop(effect.?)) != null);
@@ -164,7 +175,7 @@ pub const testing = if (@import("builtin").is_test) struct {
                         try storage.testing.testingStore(case, &database, &tmp, std.testing.io);
                         try storage.testing.recoverOnRestart(&database);
                     }
-                    if (mode != .ended) {
+                    if (mode != .ended and mode != .waiting) {
                         const resumed = try runCoreAction(&database, session.slice());
                         try std.testing.expectEqual(stop.binding.action_id, resumed.binding.action_id);
                     }
