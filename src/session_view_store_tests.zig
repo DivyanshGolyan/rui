@@ -79,7 +79,8 @@ test "MCP ask approval skips already allowed and withdrawn Actions without retar
     const scratch = try tmp.dir.createFile(std.testing.io, "current", .{ .read = true });
     defer scratch.close(std.testing.io);
     const before = try captureCurrent(&storage, &tmp, session.slice(), scratch);
-    try std.testing.expectEqual(2, before.actionable_count);
+    try std.testing.expectEqual(2, before.action_total);
+    try std.testing.expectEqual(1, before.actionable_count);
     const first = before.first_action.?;
     var allow: protocol.PermissionDecisionCommand = .{ .session = session, .action_id = first, .decision = .allow_once };
     try allow.key.set("allow");
