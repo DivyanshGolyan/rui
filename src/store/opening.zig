@@ -3,7 +3,6 @@ const store_core = @import("Store.zig");
 const tool_record = @import("../tool_record.zig");
 const tool_set_domain = @import("domain/tool_set.zig");
 const SaveHostToolSet = tool_set_domain.SaveHostToolSet;
-const Catalog = @import("lane_unit.zig").Unit.Catalog;
 const transition = @import("transition.zig");
 const change_ring = @import("../change_ring.zig");
 const rsql = @import("rsql.zig");
@@ -85,13 +84,8 @@ fn deriveSelectedHeld(lane: *store_core.Lane, selected: []const rsql.SessionHead
 }
 
 pub fn saveHostToolSet(self: *Store, offered: *const tool_record.HostToolSet) !void {
-    const catalog = try Catalog.init(offered.*);
-    try catalog.save(self);
-}
-
-pub fn saveCatalog(self: *Store, catalog: *const Catalog) !void {
-    var host = catalog.host;
-    _ = try persist(self, .{ .offered = &catalog.offered, .digest = &catalog.digest }, &host);
+    var host = try hostSummary(offered);
+    _ = try saveToolSet(self, offered, &host);
 }
 
 pub fn hostSummary(offered: *const tool_record.HostToolSet) !store_core.HostTools {
@@ -130,7 +124,7 @@ fn saveToolSet(self: *Store, offered: *const tool_record.HostToolSet, host: ?*st
     return persist(self, .{ .offered = offered, .digest = &digest, .point = host != null }, host);
 }
 
-fn persist(self: *Store, prepared: SaveHostToolSet.Input, host: ?*store_core.HostTools) !u64 {
+pub fn persist(self: *Store, prepared: SaveHostToolSet.Input, host: ?*store_core.HostTools) !u64 {
     var input = prepared;
     while (true) switch (try self.queue().write(saveToolSetHeld, self.bind(), .{ self, input, host })) {
         .more => |start| input.start = start,

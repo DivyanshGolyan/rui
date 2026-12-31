@@ -463,6 +463,7 @@ pub const Relist = struct {
             } else _ = std.posix.poll(polled, if (http_client != null) 5 else 100) catch {};
         }
         if (stop) |cancel| if (cancel.load(.acquire)) return error.Stopped;
+        if (self.servers.len == 0 and store.hostTools().set_id != 0) return;
         _ = try self.publish(store, saved, null);
         const now_ms = server_mcp_settings.nowMs(io);
         for (0..self.servers.len) |index| if (self.rows[index].held) self.settle(index, .listed, now_ms);

@@ -1015,10 +1015,6 @@ const SavedCatalog = struct {
 };
 
 noinline fn offerMcpTools(io: std.Io, scratch: std.mem.Allocator, storage: *store_module.Store, relist_owner: *server_mcp_relist.Relist, stop: ?*const std.atomic.Value(bool)) !void {
-    if (relist_owner.servers.len == 0) {
-        if (stop) |cancel| if (cancel.load(.acquire)) return error.EffectAwareShutdown;
-        return;
-    }
     var arena: std.heap.ArenaAllocator = .init(scratch);
     defer arena.deinit();
     var window: [8192]u8 = undefined;

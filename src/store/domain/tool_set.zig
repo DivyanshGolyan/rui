@@ -652,7 +652,7 @@ const retained_defaults = blk: {
     break :blk names;
 };
 
-pub fn uninstalledSql(comptime record: []const u8, comptime host: []const u8) []const u8 {
+fn uninstalledSql(comptime record: []const u8, comptime host: []const u8) []const u8 {
     return "(" ++ record ++ ".owner IN ('rui','provider') AND NOT " ++ tool_record.sql.privateRead(record ++ ".owner", record ++ ".name") ++
         " AND " ++ record ++ ".tool_record_id NOT IN (SELECT installed.tool_record_id FROM tool_set_member installed WHERE installed.tool_set_id=" ++ host ++ "))";
 }

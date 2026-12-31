@@ -113,8 +113,7 @@ pub const lane_join_sql = rsql.headRevisionSql("s", "head") ++ "LEFT JOIN sessio
 const offered = tool_set.offeredSetSql("head");
 const obsolete_record_sql = "EXISTS(SELECT 1 FROM tool_set_member tm JOIN tool_record tool ON tool.tool_record_id=tm.tool_record_id " ++
     "WHERE tm.tool_set_id=" ++ offered ++ " AND (" ++ tools.sql.retired("tool.owner", "tool.name") ++
-    " OR " ++ tool_set.uninstalledSql("tool", "(SELECT host_tool_set_id FROM store WHERE slot=1)") ++
-    " OR (tool.owner='mcp' AND tm.tool_record_id NOT IN " ++
+    " OR (tool.owner IN ('rui','provider','mcp') AND NOT " ++ tools.sql.privateRead("tool.owner", "tool.name") ++ " AND tm.tool_record_id NOT IN " ++
     "(SELECT hm.tool_record_id FROM store host JOIN tool_set_member hm ON hm.tool_set_id=host.host_tool_set_id WHERE host.slot=1))" ++
     " OR (tool.owner='app' AND tm.tool_record_id NOT IN " ++
     "(SELECT am.tool_record_id FROM tool_set_member am WHERE am.tool_set_id=offer_head.app_tool_set_id))))";
@@ -140,10 +139,9 @@ fn expectedAppSql(comptime session_alias: []const u8, comptime head_alias: []con
 }
 
 pub const stale_oracle_sql = "EXISTS(SELECT 1 FROM tool_set_member rm JOIN tool_record rt ON rt.tool_record_id=rm.tool_record_id " ++
-    "WHERE rm.tool_set_id=" ++ tool_set.offeredSetSql("head") ++ " AND (" ++ tools.sql.retired("rt.owner", "rt.name") ++ " OR " ++
-    tool_set.uninstalledSql("rt", "(SELECT host_tool_set_id FROM store WHERE slot=1)") ++ ")) OR " ++
+    "WHERE rm.tool_set_id=" ++ tool_set.offeredSetSql("head") ++ " AND " ++ tools.sql.retired("rt.owner", "rt.name") ++ ") OR " ++
     "EXISTS(SELECT 1 FROM tool_set_member tm JOIN tool_record tool ON tool.tool_record_id=tm.tool_record_id " ++
-    "WHERE tm.tool_set_id=" ++ tool_set.offeredSetSql("head") ++ " AND tool.owner='mcp' AND tm.tool_record_id NOT IN " ++
+    "WHERE tm.tool_set_id=" ++ tool_set.offeredSetSql("head") ++ " AND tool.owner IN ('rui','provider','mcp') AND NOT " ++ tools.sql.privateRead("tool.owner", "tool.name") ++ " AND tm.tool_record_id NOT IN " ++
     "(SELECT hm.tool_record_id FROM store host JOIN tool_set_member hm ON hm.tool_set_id=host.host_tool_set_id WHERE host.slot=1)) OR " ++
     "EXISTS(" ++ offeredAppSql(tool_set.offeredSetSql("head")) ++ " AND o_member.tool_record_id NOT IN (" ++ expectedAppSql("s", "head") ++ ")) OR " ++
     "EXISTS(" ++ expectedAppSql("s", "head") ++ " AND e_member.tool_record_id NOT IN (" ++ offeredAppSql(tool_set.offeredSetSql("head")) ++ "))";
