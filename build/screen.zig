@@ -18,16 +18,48 @@ pub fn addScreenEmulator(b: *std.Build, ci: CiArtifacts, baseline: bool, cached:
         const library = copy.addOutputFileArg(name);
         return .{ .library = library, .name = name, .child = copy };
     }
-    const child = b.addSystemCommand(&.{ b.graph.zig_exe, "build", "install", "--summary", "none", "--build-file" });
-    child.addFileArg(b.path("screen-emulator/build.zig"));
-    child.addFileInput(b.path("screen-emulator/build.zig.zon"));
+    const script = "screen-emulator/build.zig";
+    const host = if (baseline) null else b.graph.environ_map.get("VERIFY_RUI_SCREEN_HOST");
+    // Zig: ghostty's path dependencies are refused from a package directory outside screen-emulator.
+    const child = if (host != null)
+        b.addSystemCommand(&.{ "env", "-u", "ZIG_LOCAL_PKG_DIR", b.graph.zig_exe })
+    else
+        b.addSystemCommand(&.{b.graph.zig_exe});
+    child.addArgs(&.{ "build", "install", "--summary", "none", "--build-file" });
+    if (host) |hostname| {
+        child.setCwd(b.path("."));
+        child.addArg(script);
+        child.addFileInput(std.Build.LazyPath.zig_exe);
+        const inputs = b.addWriteFiles();
+        const target = std.Target.Query.fromTarget(&b.graph.host.result);
+        child.addFileInput(inputs.add("native", b.fmt("{s}\n{s}\n{s}", .{
+            hostname,
+            target.zigTriple(b.allocator) catch @panic("OOM"),
+            target.serializeCpuAlloc(b.allocator) catch @panic("OOM"),
+        })));
+        // Zig 0.17.1: identical files with new inodes miss the Run cache. WriteFile gives each input stable storage.
+        for ([_][]const u8{
+            script,
+            script ++ ".zon",
+            "build/screen.zig",
+            "src/fetch_screen_dependencies.sh",
+            "src/fetch_dependencies.sh",
+        }) |path| {
+            b.dependOnFileContents(b.path(path));
+            const content = b.root.root_dir.handle.readFileAlloc(b.graph.io, b.pathJoin(&.{ b.root.sub_path, path }), b.allocator, .limited(1024 * 1024)) catch
+                std.debug.panic("cannot read {s}", .{path});
+            child.addFileInput(inputs.add(path, content));
+        }
+    } else {
+        child.addFileArg(b.path(script));
+        child.addFileInput(b.path(script ++ ".zon"));
+        child.removeEnvironmentVariable("ZIG_LOCAL_PKG_DIR");
+    }
     if (baseline) child.addArg("-Dcpu=baseline");
     child.addArg("--cache-dir");
     child.addDirectoryArg(std.Build.LazyPath.cache_root);
     child.addArg("--prefix");
     const prefix = child.addOutputDirectoryArg("screen");
-    // Zig: ghostty's path dependencies are refused from a package directory outside screen-emulator.
-    child.removeEnvironmentVariable("ZIG_LOCAL_PKG_DIR");
     return .{ .library = prefix.path(b, b.pathJoin(&.{ "lib", name })), .name = name, .child = child };
 }
 
