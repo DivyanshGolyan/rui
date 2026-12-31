@@ -49,7 +49,10 @@ fn render(allocator: Allocator, file: File) ![]const u8 {
 fn readGoverning(arena: Allocator, io: std.Io, directory: []const u8) !?File {
     const file_path = try std.fs.path.join(arena, &.{ directory, file_name });
     const fd = std.posix.openat(std.posix.AT.FDCWD, file_path, .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .CLOEXEC = true }, 0) catch |err| switch (err) {
-        error.FileNotFound => return null,
+        error.FileNotFound => {
+            try repository.confirmAbsent(io, file_path);
+            return null;
+        },
         else => return err,
     };
     const file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
@@ -335,6 +338,9 @@ test "agents md lookup failures are not missing files" {
     const arena = memory.allocator();
     const io = std.testing.io;
     const root = try fixturePath(arena, tmp.dir);
+    try tmp.dir.symLink(io, "missing", ".git", .{});
+    try std.testing.expectError(error.FileNotFound, guidance(arena, io, root, 4096));
+    try tmp.dir.deleteFile(io, ".git");
     try tmp.dir.symLink(io, ".git", ".git", .{});
     try std.testing.expectError(error.SymLinkLoop, guidance(arena, io, root, 4096));
     try tmp.dir.deleteFile(io, ".git");

@@ -590,6 +590,25 @@ test "explicit shell cancellation removes queued work and active Stop bypasses t
     }
 }
 
+test "explicit shell keeps its directory on a dangling guidance link and accepts a missing entry" {
+    var fixture: ShellFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const io = std.testing.io;
+    const shell = try fixture.open("alpha");
+    const next = try fixture.path("next");
+    const configure: Operation = .{ .configure = .{ .id = shell.id, .directory = next } };
+    const arena = fixture.memory.allocator();
+    try fixture.tmp.dir.symLink(io, "deleted", "next/AGENTS.md", .{});
+    try std.testing.expectError(error.FileNotFound, fixture.owner.setupForTesting(try fixture.accept(configure), arena));
+    try fixture.run(shell.id, "printf '%s' \"$PWD\"", shell.directory);
+    try std.testing.expectError(error.FileNotFound, fixture.open("next"));
+    try fixture.tmp.dir.deleteFile(io, "next/AGENTS.md");
+    const moved = try fixture.owner.setupForTesting(try fixture.accept(configure), arena);
+    try std.testing.expectEqualStrings("", moved.guidance);
+    try fixture.run(shell.id, "printf '%s' \"$PWD\"", next);
+}
+
 test "explicit shell distinguishes absent guidance from an unreadable or changing file before publication" {
     const Fault = struct {
         fn denied(_: ?*anyopaque, _: std.Io.File, _: []const []u8, _: u64) std.Io.File.ReadPositionalError!usize {

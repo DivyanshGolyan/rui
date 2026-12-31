@@ -212,11 +212,20 @@ def main(placement="default"):
         broken = state / "broken"
         broken.mkdir()
         (broken / "AGENTS.md").symlink_to("AGENTS.md")
-        for key, directory in (("bad-directory", state / "absent"), ("bad-rules", broken)):
+        dangling = state / "dangling"
+        dangling.mkdir()
+        link = dangling / "AGENTS.md"
+        link.symlink_to("missing")
+        for key, directory in (("bad-directory", state / "absent"), ("bad-rules", broken), ("missing-target", dangling)):
             failed, = send(b, session, key, [change(key, left, directory)])
             assert "Shell setup failed" in failed and str(directory) not in failed, failed
         output, = send(b, session, "unchanged", [fixture.shell_run("still-a", left, SHOW)])
         assert check(output, alpha) == path
+        link.unlink()
+        empty, = send(b, session, "missing-entry", [change("no-rules", left, dangling)])
+        assert json.loads(empty) == {"id": left, "directory": str(dangling), "guidance": ""}, empty
+        output, = send(b, session, "without-rules", [fixture.shell_run("no-rules-pwd", left, SHOW)])
+        assert check(output, dangling) == path
         moved, = send(b, session, "change", [change("change-a", left, beta)])
         changed = json.loads(moved)
         assert changed["id"] == left and changed["directory"] == str(beta) and "guidance-beta-only" in changed["guidance"], moved
