@@ -160,7 +160,7 @@
     "test_double": 17
   },
   "tests/ci/test_tool_profile_fixture.py": {
-    "test_double": 20
+    "test_double": 19
   },
   "tests/ci/test_unit_test_names.py": {
     "test_double": 5
