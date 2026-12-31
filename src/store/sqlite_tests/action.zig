@@ -17,7 +17,6 @@ const c = sqlite.c;
 const ActionAttemptBinding = action_domain.ActionAttemptBinding;
 const ActionSettlement = action_domain.ActionSettlement;
 const ActionExecutionInput = action_domain.ActionExecutionInput;
-const canonicalCwd = store_testing.canonicalCwd;
 const completeConfiguration = store_testing.completeConfiguration;
 const configureTestSession = store_testing.configureTestSession;
 const submitTestMessage = store_testing.submitTestMessage;
@@ -54,11 +53,11 @@ test "Action settlement atomically yields to an earlier Session stop" {
     const model_binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
     const calls = [_]TestingCall{.{
         .item_id = "settlement-stop-item",
-        .name = "bash",
+        .name = "shell",
         .encoded_call_id = "settlement-stop-call",
         .decoded_call_id = "settlement-stop-call",
-        .encoded_arguments = "{\\\"description\\\":\\\"Run no-op command\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":null}",
-        .decoded_arguments = "{\"description\":\"Run no-op command\",\"cmd\":\"true\",\"timeout_ms\":null}",
+        .encoded_arguments = "{\\\"operation\\\":\\\"run\\\",\\\"id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"description\\\":\\\"Run no-op command\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":null}",
+        .decoded_arguments = "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Run no-op command\",\"cmd\":\"true\",\"timeout_ms\":null}",
     }};
     try settleCallsForTesting(&storage, &tmp, model_binding, "settlement-stop-metadata", &calls);
     const action_id = try store_testing.sqlite_only.queryU64(&storage, "SELECT action_id FROM action_operation", .{});
@@ -189,8 +188,7 @@ test "a stale Action settlement leaves the Store byte-identical" {
         defer entry.release();
         var saving = try @import("../domain/content_parts.zig").Saving.init(.{ .text = .{ .slice = "A result the guard refuses." } });
         var stopped: @import("../domain/content_parts.zig").Saving = undefined;
-        var captures: @import("../domain/agents_md.zig").Saving = .{};
-        var interposed: Interposed = .{ .inner = .{ .input = .{ .binding = open, .code = .failed, .result = "A result the guard refuses.", .saving = &saving, .stopped = &stopped, .captures = &captures, .io = storage.io } }, .storage = &storage };
+        var interposed: Interposed = .{ .inner = .{ .input = .{ .binding = open, .code = .failed, .result = "A result the guard refuses.", .saving = &saving, .stopped = &stopped, .io = storage.io } }, .storage = &storage };
         try std.testing.expectError(error.StaleActionAttemptBinding, entry.finishTransaction(error{StaleActionAttemptBinding}, .{}, transition.run(&entry, Interposed, &interposed, .{})));
     }
     try std.testing.expect(!storage.isFenced());
@@ -266,10 +264,9 @@ test "local Action execution validates descriptors before runner binding" {
                 try testingStore(&storage, &tmp, std.testing.io);
                 defer storage.close() catch unreachable;
 
-                var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-                var configuration = try completeConfiguration("local-descriptor", "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
-                const tool = if (runner == .bash) "bash" else "read_image";
-                const arguments = if (runner == .bash) "{\"cmd\":\"true\",\"description\":\"Run\"}" else "{\"path\":\"image.png\"}";
+                var configuration = try completeConfiguration("local-descriptor", "", "model-a");
+                const tool = if (runner == .bash) "shell" else "read_image";
+                const arguments = if (runner == .bash) "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"cmd\":\"true\",\"description\":\"Run\"}" else "{\"path\":\"/repo/image.png\"}";
                 const encoded = try std.json.Stringify.valueAlloc(std.testing.allocator, arguments, .{});
                 defer std.testing.allocator.free(encoded);
                 configuration.configuration.tools = try .of(&.{tool});
@@ -438,9 +435,8 @@ test "direct Bash settlement leaves an earlier ready Bash first" {
 }
 
 fn admitOneBashAfter(storage: *Store, tmp: *std.testing.TmpDir, input: *ActionExecutionInput, message_first: bool) !action_domain.ActionAttemptAdmission {
-    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    var configuration = try completeConfiguration("launch-facts", "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
-    configuration.configuration.tools = try .of(&.{"bash"});
+    var configuration = try completeConfiguration("launch-facts", "", "model-a");
+    configuration.configuration.tools = try .of(&.{"shell"});
     configuration.configuration.permission_mode.state = .value;
     try configuration.configuration.permission_mode.value.set("bypass");
     const configured = try storage.configure(&configuration, .{});
@@ -450,11 +446,11 @@ fn admitOneBashAfter(storage: *Store, tmp: *std.testing.TmpDir, input: *ActionEx
     const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
     try settleCallsForTesting(storage, tmp, model, "launch-facts-calls", &.{.{
         .item_id = "launch-item",
-        .name = "bash",
+        .name = "shell",
         .encoded_call_id = "launch-call",
         .decoded_call_id = "launch-call",
-        .encoded_arguments = "{\\\"description\\\":\\\"Run\\\",\\\"cmd\\\":\\\"true\\\"}",
-        .decoded_arguments = "{\"description\":\"Run\",\"cmd\":\"true\"}",
+        .encoded_arguments = "{\\\"operation\\\":\\\"run\\\",\\\"id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"description\\\":\\\"Run\\\",\\\"cmd\\\":\\\"true\\\"}",
+        .decoded_arguments = "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Run\",\"cmd\":\"true\"}",
     }});
     if (message_first) try submitTestMessage(storage, tmp, "launch-facts-early-input", "launch-facts-early", session.slice(), "early");
     return (try storage.admitNextBash(.fromFree(1, false), 300_000, .{}, input)).?;
@@ -601,7 +597,7 @@ test "foreground Bash admission requires approval and an open Turn without a sto
         try testingStoreToolSet(&storage, &tmp, std.testing.io, &mcp_tool_set);
         defer storage.close() catch unreachable;
         const session = try tests.configureTestSessionWithMode(&storage, "bash-matrix", "bypass");
-        const id = try tests.proposeBash(&storage, &tmp, session.slice(), "{\"description\":\"Run\",\"cmd\":\"true\"}");
+        const id = try tests.proposeBash(&storage, &tmp, session.slice(), "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Run\",\"cmd\":\"true\"}");
         switch (case) {
             .ready => {},
             .unauthorized => try store_testing.sqlite_only.exec(&storage, "UPDATE action_operation SET authorized=0,decided_at=NULL", .{}),

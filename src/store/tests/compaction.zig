@@ -3,7 +3,6 @@ const shared_fixtures = @import("../tests.zig");
 const std = @import("std");
 const protocol = @import("../../protocol.zig");
 const wire_request = @import("../../wire_request.zig");
-const model_catalog = @import("../../model_catalog.zig");
 const model_capability = @import("../../model_capability.zig");
 const product_defaults = @import("../../product_defaults.zig");
 const store_core = @import("../Store.zig");
@@ -19,7 +18,6 @@ const HistoricalSettings = historical_domain.HistoricalSettings;
 const TestingPage = store_testing.TestingPage;
 const ModelFailure = model_settlement_domain.ModelFailure;
 const ModelOperationKind = historical_domain.ModelOperationKind;
-const canonicalCwd = store_testing.canonicalCwd;
 const completeConfiguration = store_testing.completeConfiguration;
 const configureTestSession = store_testing.configureTestSession;
 const settleCompactionForTesting = store_testing.settleCompactionForTesting;
@@ -282,9 +280,7 @@ test "explicit compaction thresholds and frozen retry survive reopen" {
                 var storage: Store = undefined;
                 try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
                 defer storage.close() catch unreachable;
-                var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-                const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-                var configure = try completeConfiguration("config", "", workspace, model);
+                var configure = try completeConfiguration("config", "", model);
                 const expected: ?u64 = model_capability.limits(model_capability.default_facts, model).context_window * product_defaults.compaction_trigger_percent / 100;
                 var threshold: [20]u8 = undefined;
                 try configure.configuration.compaction_trigger.value.set(try std.fmt.bufPrint(&threshold, "{d}", .{expected.?}));
@@ -992,9 +988,7 @@ test "each compaction that succeeds is one compacted row, with the entries its f
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-            var create = try completeConfiguration("compacted-create", "", workspace, "model-a");
+            var create = try completeConfiguration("compacted-create", "", "model-a");
             const session = (try storage.configure(&create, .{})).accepted.session;
             var request: protocol.ActivityPage = .{ .kinds = .initOne(.compacted) };
             try request.session.set(session.slice());
@@ -1141,9 +1135,11 @@ test "a compacted row carries a Host summary that opens, reads unavailable once 
     }.run);
 }
 
-test "built-in instructions contribute to unanchored pressure but not eligible usage" {
+test "the neutral frame counts once without eligible usage across model switches" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
+            const frame = "You are Rui.\nThis Session's ID is 000000.\n\nAlways end with a non-empty final answer. Continue the current task after context compaction.\n\nSession instructions:\n";
+            const unanchored = ("seed".len + frame.len) / 4;
             const cases = .{
                 .{ "model-a", "model-a" },
                 .{ "gpt-6-luna", "gpt-6-luna" },
@@ -1160,10 +1156,8 @@ test "built-in instructions contribute to unanchored pressure but not eligible u
                     var storage: Store = undefined;
                     try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
                     defer storage.close() catch unreachable;
-                    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-                    const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-                    var initial = try completeConfiguration("config", "", workspace, models[0]);
-                    try initial.configuration.compaction_trigger.value.set("1000");
+                    var initial = try completeConfiguration("config", "", models[0]);
+                    try initial.configuration.compaction_trigger.value.set(std.fmt.comptimePrint("{d}", .{unanchored}));
                     const created = try storage.configure(&initial, .{});
                     try std.testing.expect(created == .accepted);
                     const session = created.accepted.session;
@@ -1182,10 +1176,10 @@ test "built-in instructions contribute to unanchored pressure but not eligible u
                         try std.testing.expect(try storage.configure(&patch, .{}) == .accepted);
                     }
                     const anchored = usage and std.mem.eql(u8, models[0], models[1]);
-                    const expected: u64 = if (anchored) 0 else (4 + model_catalog.builtinInstructions(models[1]).bytes().len) / 4;
+                    const expected: u64 = if (anchored) 0 else unanchored;
                     try std.testing.expectEqual(@as(?u64, expected), try testingContextEstimate(&storage, &tmp, session.slice()));
                     const next = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-                    try std.testing.expectEqual(if (expected >= 1000) ModelOperationKind.compaction else ModelOperationKind.assistant_response, try storage.modelOperationKind(next));
+                    try std.testing.expectEqual(if (anchored) ModelOperationKind.assistant_response else ModelOperationKind.compaction, try storage.modelOperationKind(next));
                 }
             }
         }
@@ -1370,12 +1364,7 @@ test "after a compaction base without usage, deferred admission weighs the curre
                     try update.removeTemporaryContent(std.testing.io);
                     try std.testing.expect(reply == .accepted);
                 },
-                .agents_md => {
-                    var reload: wire_request.ConfigureCommand = .{ .session = session, .reload_skills = true };
-                    try reload.key.set("reload");
-                    const capture: @import("../domain/skills.zig").Capture = .{ .reload = .{ .catalog = .{ .entries = &.{} }, .agents_md = &.{.{ .directory = "/repo", .text = &large }} } };
-                    try std.testing.expect(try storage.configureWithCapturedSkills(&reload, null, null, &capture, std.testing.allocator, .{}) == .accepted);
-                },
+                .agents_md => try store_testing.captureAgentsMd(storage, session.slice(), "/repo", &large),
                 .message => try submitTestMessage(storage, tmp, "later", "later", session.slice(), &large),
             }
             const expected = if (change == .unchanged) before else before + large.len / 4;
@@ -1592,11 +1581,11 @@ test "compound Action Resolution pressure counts Text bytes and images through u
                 const first = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
                 const calls = [_]TestingCall{.{
                     .item_id = "result-item",
-                    .name = "bash",
+                    .name = "shell",
                     .encoded_call_id = "result-call",
                     .decoded_call_id = "result-call",
-                    .encoded_arguments = "{\\\"cmd\\\":\\\"one\\\",\\\"description\\\":\\\"Run command\\\"}",
-                    .decoded_arguments = "{\"cmd\":\"one\",\"description\":\"Run command\"}",
+                    .encoded_arguments = "{\\\"operation\\\":\\\"open\\\",\\\"directory\\\":\\\"/example\\\"}",
+                    .decoded_arguments = "{\"operation\":\"open\",\"directory\":\"/example\"}",
                 }};
                 try settleCallsForTestingWithFaults(&storage, &tmp, first, "result-pressure-output", &calls, .{}, "{\"input_tokens\":990,\"output_tokens\":0}");
                 const action = (try storage.admitNextActionAttempt(.fromFree(1, true), 30_000, .{})).?.permit.binding;
@@ -1641,12 +1630,10 @@ test "known image costs affect uncovered context pressure" {
                 var storage: Store = undefined;
                 try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
                 defer storage.close() catch unreachable;
-                var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-                const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
                 const gateway = @import("configuration.zig").catalogPolicy("openai", "openai");
                 const configured_routes = [_]connection.Connections.Entry{.{ .value = gateway, .document = .empty }};
                 if (choice.gateway) storage.servedSet().configured = &configured_routes;
-                var patch = try completeConfiguration("image-cost-session", "", workspace, choice.model);
+                var patch = try completeConfiguration("image-cost-session", "", choice.model);
                 try patch.configuration.provider.value.set("openai");
                 patch.configuration.compaction_trigger.state = .value;
                 try patch.configuration.compaction_trigger.value.set("1000");

@@ -12,7 +12,6 @@ const server_reply = @import("server_reply.zig");
 const server_replies = @import("server_replies.zig");
 const server_execution = @import("server_execution.zig");
 const execution_owner = @import("execution_owner.zig");
-const SessionEnvironments = @import("SessionEnvironments.zig");
 const HostDiagnostics = @import("HostDiagnostics.zig");
 const store_module = @import("store.zig");
 
@@ -189,20 +188,14 @@ fn catchUp(storage: *Store) !void {
     while (try storage.catchUpCorpus()) {}
 }
 
-fn configure(storage: *Store, key: []const u8, tools: []const []const u8, mode: []const u8, skills: bool) !Id {
-    var buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    const workspace = try testing.canonicalCwd(io, &buffer);
-    var command = try testing.completeConfiguration(key, "", workspace, "model-a");
-    command.configuration.tools = if (tools.len == 3) try .of(&.{ "bash", "message_agent", "read_transcript" }) else try .of(&.{"bash"});
+fn configure(storage: *Store, key: []const u8, tools: []const []const u8, mode: []const u8) !Id {
+    var command = try testing.completeConfiguration(key, "", "model-a");
+    command.configuration.tools = try .of(tools);
     command.configuration.permission_mode.state = .value;
     try command.configuration.permission_mode.value.set(mode);
     command.configuration.label.state = .value;
     try command.configuration.label.value.set(key);
-    const catalog: store_module.InitialSkills = .{ .ready = .{
-        .encoded = "{\"entries\":[{\"name\":\"audit\",\"description\":\"Audit a change\",\"path\":\"/skills/audit/SKILL.md\"}]}",
-        .instruction = "Available skills: audit with skillword at /skills/audit/SKILL.md",
-    } };
-    const reply = try storage.configureWithInitialSkills(&command, null, if (skills) &catalog else null, .{});
+    const reply = try storage.configure(&command, .{});
     try std.testing.expect(reply == .accepted);
     return reply.accepted.session;
 }
@@ -215,11 +208,10 @@ fn answer(storage: *Store, tmp: *std.testing.TmpDir, binding: store_module.Attem
     try testing.settleAnswerTestTurn(storage, tmp, binding, name, &.{.{ .encoded = text, .decoded = text }});
 }
 
-const run_arguments = "{\"description\":\"Run\",\"cmd\":\"true\"}";
-const run_encoded = "{\\\"description\\\":\\\"Run\\\",\\\"cmd\\\":\\\"true\\\"}";
-
-fn bashCall(comptime id: []const u8) store_module.TestingCall {
-    return .{ .item_id = id, .name = "bash", .encoded_call_id = id, .decoded_call_id = id, .encoded_arguments = run_encoded, .decoded_arguments = run_arguments };
+fn shellCall(comptime id: []const u8) store_module.TestingCall {
+    const arguments = "{\"operation\":\"open\",\"directory\":\"/tmp\"}";
+    const encoded = "{\\\"operation\\\":\\\"open\\\",\\\"directory\\\":\\\"/tmp\\\"}";
+    return .{ .item_id = id, .name = "shell", .encoded_call_id = id, .decoded_call_id = id, .encoded_arguments = encoded, .decoded_arguments = arguments };
 }
 
 fn longText(arena: Allocator, first: []const u8, last: []const u8) ![]u8 {
@@ -236,9 +228,9 @@ fn seed(arena: Allocator, tmp: *std.testing.TmpDir, path: []const u8, variant: V
     var closed = false;
     defer if (!closed) storage.close() catch {};
     const database = storage.sqliteDatabase();
-    const all_tools: []const []const u8 = &.{ "bash", "message_agent", "read_transcript" };
+    const all_tools: []const []const u8 = &.{ "message_agent", "read_transcript", "shell" };
 
-    const healthy = try configure(&storage, "healthy", &.{"bash"}, "bypass", false);
+    const healthy = try configure(&storage, "healthy", &.{"shell"}, "bypass");
     try testing.submitTestMessage(&storage, tmp, "h1", "h1", healthy.slice(), "healthy heron asks");
     try answer(&storage, tmp, try admit(&storage), "h1a", "healthy heron answered");
     try catchUp(&storage);
@@ -250,7 +242,7 @@ fn seed(arena: Allocator, tmp: *std.testing.TmpDir, path: []const u8, variant: V
         try before.put(arena, try std.fmt.allocPrint(arena, "{s}|{s}", .{ table.name, key }), {});
 
     var victims: std.ArrayList(Id) = .empty;
-    const victim = try configure(&storage, "victim", all_tools, "bypass", true);
+    const victim = try configure(&storage, "victim", all_tools, "bypass");
     try victims.append(arena, victim);
 
     try testing.submitTestMessageParts(&storage, tmp, "v-parts", victim.slice(), &.{ .{ .bytes = "walrus picture" }, .{ .bytes = image, .kind = .{ .image = .{} } } });
@@ -263,14 +255,14 @@ fn seed(arena: Allocator, tmp: *std.testing.TmpDir, path: []const u8, variant: V
     }
 
     try testing.submitTestMessage(&storage, tmp, "v-tool", "v-tool", victim.slice(), "walrus runs a tool");
-    try store_module.settleCallsForTesting(&storage, tmp, try admit(&storage), "v-calls", &.{bashCall("first-run")});
+    try store_module.settleCallsForTesting(&storage, tmp, try admit(&storage), "v-calls", &.{shellCall("first-run")});
     {
         const action = (try storage.admitNextActionAttempt(.{ .free_credit = .one, .mcp_open = true }, 300_000, .{})).?.permit.binding;
         _ = try storage.settleActionAttempt(action, .succeeded, "walrus tool output", .{});
     }
     try answer(&storage, tmp, try admit(&storage), "v-after-tool", "walrus tool done");
 
-    const child = try configure(&storage, "victim-child", &.{"bash"}, "bypass", false);
+    const child = try configure(&storage, "victim-child", &.{"shell"}, "bypass");
     try victims.append(arena, child);
     try testing.attach(&storage, victim.slice(), child.slice());
     try testing.submitTestMessage(&storage, tmp, "v-send", "v-send", victim.slice(), "walrus sends mail");
@@ -300,25 +292,23 @@ fn seed(arena: Allocator, tmp: *std.testing.TmpDir, path: []const u8, variant: V
     }
 
     {
-        var buffer: [protocol.max_workspace_bytes]u8 = undefined;
-        const workspace = try testing.canonicalCwd(io, &buffer);
-        var update = try testing.completeConfiguration("victim-update", victim.slice(), workspace, "model-b");
+        var update = try testing.completeConfiguration("victim-update", victim.slice(), "model-b");
         try std.testing.expect(try storage.configure(&update, .{}) == .accepted);
     }
 
-    const waiting = try configure(&storage, "victim-waiting", &.{"bash"}, "ask", false);
+    const waiting = try configure(&storage, "victim-waiting", &.{"shell"}, "ask");
     try victims.append(arena, waiting);
     try testing.submitTestMessage(&storage, tmp, "w-ask", "w-ask", waiting.slice(), "walrus wants approval");
-    try store_module.settleCallsForTesting(&storage, tmp, try admit(&storage), "w-calls", &.{bashCall("needs-approval")});
+    try store_module.settleCallsForTesting(&storage, tmp, try admit(&storage), "w-calls", &.{shellCall("needs-approval")});
     try testing.submitTestMessage(&storage, tmp, "w-queued", "w-queued", waiting.slice(), "walrus queued behind approval");
 
-    const running = try configure(&storage, "victim-running", &.{"bash"}, "bypass", false);
+    const running = try configure(&storage, "victim-running", &.{"shell"}, "bypass");
     try victims.append(arena, running);
     try testing.submitTestMessage(&storage, tmp, "u-run", "u-run", running.slice(), "walrus runs when the host stops");
-    try store_module.settleCallsForTesting(&storage, tmp, try admit(&storage), "u-calls", &.{bashCall("in-flight")});
+    try store_module.settleCallsForTesting(&storage, tmp, try admit(&storage), "u-calls", &.{shellCall("in-flight")});
     _ = (try storage.admitNextActionAttempt(.{ .free_credit = .one, .mcp_open = true }, 300_000, .{})).?;
 
-    const asking = try configure(&storage, "victim-asking", &.{"bash"}, "bypass", false);
+    const asking = try configure(&storage, "victim-asking", &.{"shell"}, "bypass");
     try victims.append(arena, asking);
     try testing.submitTestMessage(&storage, tmp, "m-ask", "m-ask", asking.slice(), "walrus model call in flight");
     _ = try admit(&storage);
@@ -652,7 +642,7 @@ const World = struct {
     }
 };
 
-const Kind = enum { list, current, full, page, search_activity, activity_content, parts, part_content, result, command, action, arguments, call_id, failed_response, skills, search, diagnostics, message, configure, permission, stop, archive, pin, retry };
+const Kind = enum { list, current, full, page, search_activity, activity_content, parts, part_content, result, command, action, arguments, call_id, failed_response, search, diagnostics, message, configure, permission, stop, archive, pin, retry };
 
 const Step = struct {
     name: []const u8,
@@ -720,8 +710,6 @@ fn steps(arena: Allocator, plan: *const Seed) ![]const Step {
     }
     for (plan.operations) |operation|
         try readRequest(arena, &out, .failed_response, false, .{ .inspect_session = .{ .session = operation.session, .failed_response = .{ .operation = operation.value, .attempt = 1, .part = .body } } }, "victim failed response of call {d}", .{operation.value});
-    try readRequest(arena, &out, .skills, true, .{ .skill_suggestions = .{ .session = plan.healthy } }, "healthy skills", .{});
-    try readRequest(arena, &out, .skills, false, .{ .skill_suggestions = .{ .session = plan.victim } }, "victim skills", .{});
     try sessionSearch(arena, &out, "before host");
     try out.append(arena, .{ .name = "healthy message before host", .action = .{ .healthy_message = .{ .word = "osprey", .run_host = false } } });
     try out.append(arena, .{ .name = "index", .action = .index });
@@ -741,9 +729,7 @@ fn steps(arena: Allocator, plan: *const Seed) ![]const Step {
         try message.key.set(try std.fmt.allocPrint(arena, "sweep-message-{d}", .{index}));
         try readRequest(arena, &out, .message, false, .{ .message = message }, "message victim {d}", .{index});
     }
-    var buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    const workspace = try testing.canonicalCwd(io, &buffer);
-    const update = try testing.completeConfiguration("sweep-update", plan.victim.slice(), workspace, "model-c");
+    const update = try testing.completeConfiguration("sweep-update", plan.victim.slice(), "model-c");
     try readRequest(arena, &out, .configure, false, .{ .configure = update }, "configure victim", .{});
     try out.append(arena, .{ .name = "host run after victim commands", .action = .host });
     for ([_]Id{ plan.victim, plan.waiting }, 0..) |session, index| {
@@ -782,7 +768,7 @@ fn decodeReply(w: *World, kind: Kind, request: *const wire_request.Request, stat
                 _ = try protocol_reply.decodeReadFailure(command, false);
                 return 0;
             }
-            const list = try protocol_reply.SessionListReply.decode(io, file, null, .{}, report);
+            const list = try protocol_reply.SessionListReply.decode(io, file, .{}, report);
             return list.page.count;
         },
         .current => {
@@ -858,8 +844,6 @@ const Exchange = struct { outcome: Outcome, body: []const u8 = "" };
 fn exchange(w: *World, step: anytype) !Exchange {
     const arena = w.arena;
     var request = step.request;
-    var offer = try SessionEnvironments.Offer.init(gpa, 0);
-    defer offer.deinit(gpa);
     var message_file: ?std.Io.File = null;
     defer if (message_file) |file| file.close(io);
     if (request == .message) {
@@ -877,7 +861,7 @@ fn exchange(w: *World, step: anytype) !Exchange {
     var reply: server_reply.Reply = undefined;
     reply.init(io, gpa, null);
     defer reply.deinit();
-    try server_replies.testing_parts.prepare(&replies, &reply, .{ .socket = -1, .drop = .none, .instance = null, .needs_instance = false, .number = 1, .accepted_at_ns = 0, .request = &request, .environment = if (request == .message) &offer else null, .parts = null, .retained_scratch = &retained });
+    try server_replies.testing_parts.prepare(&replies, &reply, .{ .socket = -1, .drop = .none, .instance = null, .needs_instance = false, .number = 1, .accepted_at_ns = 0, .request = &request, .parts = null, .retained_scratch = &retained });
     const wire = server_reply.sentWire(io, gpa, &reply) catch |err| {
         if (w.storage.isFenced()) w.host.lifecycle.fenceDispatch("public content", err);
         return .{ .outcome = .{ .status = 1, .code = @errorName(err) } };

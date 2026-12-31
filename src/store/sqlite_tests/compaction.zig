@@ -156,7 +156,6 @@ test "a compaction's floor read costs the same however long its Session's histor
 }
 
 test "a compaction's floor weighs compound Message parts and skills as one whole unit" {
-    const skills = @import("../domain/skills.zig");
     const protocol = @import("../../protocol.zig");
     for ([_]bool{ false, true }) |skill_heavy| {
         var tmp = std.testing.tmpDir(.{});
@@ -171,21 +170,24 @@ test "a compaction's floor weighs compound Message parts and skills as one whole
         const png = @embedFile("../../codecs/fixtures/image-input/pixel.png");
         const first_body = "protected first Message skill";
         const newest_body = "protected newest Message skill";
-        const first_skills: skills.MessageCapture = .{ .bound = .{ .skills = &.{.{ .name = "first", .bytes = first_body }} } };
-        const middle_skills: skills.MessageCapture = .{ .bound = .{ .skills = &.{.{ .name = "middle", .bytes = if (skill_heavy) large else "middle skill" }} } };
-        const newest_skills: skills.MessageCapture = .{ .bound = .{ .skills = &.{.{ .name = "newest", .bytes = newest_body }} } };
-        try store_testing.submitTestMessagePartsWithSkills(&storage, &tmp, "compound-floor-first", session.slice(), &.{
+        try store_testing.submitTestMessageParts(&storage, &tmp, "compound-floor-first", session.slice(), &.{
             .{ .bytes = "first" },
             .{ .bytes = png, .kind = .{ .image = .{} } },
-        }, &first_skills);
-        try store_testing.submitTestMessagePartsWithSkills(&storage, &tmp, "compound-floor-large", session.slice(), &.{
+        });
+        const first_admission = try store_testing.queryU64(&storage, "SELECT admission_id FROM admission WHERE session_ref=?1 AND command_key=?2", .{ session.slice(), "compound-floor-first" });
+        try store_testing.seedBound(&storage, session.slice(), first_admission, .{ .skills = &.{.{ .name = "first", .bytes = first_body }} });
+        try store_testing.submitTestMessageParts(&storage, &tmp, "compound-floor-large", session.slice(), &.{
             .{ .bytes = if (skill_heavy) "small" else large },
             .{ .bytes = png, .kind = .{ .image = .{} } },
-        }, &middle_skills);
-        try store_testing.submitTestMessagePartsWithSkills(&storage, &tmp, "compound-floor-newest", session.slice(), &.{
+        });
+        const middle_admission = try store_testing.queryU64(&storage, "SELECT admission_id FROM admission WHERE session_ref=?1 AND command_key=?2", .{ session.slice(), "compound-floor-large" });
+        try store_testing.seedBound(&storage, session.slice(), middle_admission, .{ .skills = &.{.{ .name = "middle", .bytes = if (skill_heavy) large else "middle skill" }} });
+        try store_testing.submitTestMessageParts(&storage, &tmp, "compound-floor-newest", session.slice(), &.{
             .{ .bytes = "newest" },
             .{ .bytes = png, .kind = .{ .image = .{} } },
-        }, &newest_skills);
+        });
+        const newest_admission = try store_testing.queryU64(&storage, "SELECT admission_id FROM admission WHERE session_ref=?1 AND command_key=?2", .{ session.slice(), "compound-floor-newest" });
+        try store_testing.seedBound(&storage, session.slice(), newest_admission, .{ .skills = &.{.{ .name = "newest", .bytes = newest_body }} });
         const call = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
         const first = try store_testing.queryU64(&storage, "SELECT min(session_position) FROM conversation_entry WHERE session_ref=?1 AND entry_kind=1", .{session.slice()});
         const newest = try store_testing.queryU64(&storage, "SELECT max(session_position) FROM conversation_entry WHERE session_ref=?1 AND entry_kind=1", .{session.slice()});
@@ -393,11 +395,11 @@ test "a compaction's floor weighs compound Action Resolutions as a whole Tool Re
             const id = try std.fmt.bufPrint(name, "result-call-{d}", .{index});
             call.* = .{
                 .item_id = id,
-                .name = "bash",
+                .name = "shell",
                 .encoded_call_id = id,
                 .decoded_call_id = id,
-                .encoded_arguments = "{\\\"cmd\\\":\\\"one\\\",\\\"description\\\":\\\"Run command\\\"}",
-                .decoded_arguments = "{\"cmd\":\"one\",\"description\":\"Run command\"}",
+                .encoded_arguments = "{\\\"operation\\\":\\\"run\\\",\\\"id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"cmd\\\":\\\"one\\\",\\\"description\\\":\\\"Run command\\\"}",
+                .decoded_arguments = "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"cmd\":\"one\",\"description\":\"Run command\"}",
             };
         }
         try tests.settleCallsForTesting(&storage, &tmp, first, "result-floor-output", calls[0..count]);

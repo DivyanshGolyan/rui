@@ -52,7 +52,6 @@ pub fn point(found: @typeInfo(facts.Result).optional.child, message: ?u64) ?Poin
 test "a fork cuts before the opening that projected the named message, else after what the running call was sent" {
     const store_testing = @import("../testing.zig");
     const fixtures = @import("../tests.zig");
-    const protocol = @import("../../protocol.zig");
     const Store = @import("../Store.zig").Store;
     const forking = @import("../forking.zig");
     const Cases = struct {
@@ -94,15 +93,11 @@ test "a fork cuts before the opening that projected the named message, else afte
             var storage: Store = undefined;
             try store_testing.testingStore(engine, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            var workspace: [protocol.max_workspace_bytes]u8 = undefined;
-            var configuration = try store_testing.completeConfiguration("cut-config", "", try store_testing.canonicalCwd(std.testing.io, &workspace), "model-a");
+            var configuration = try store_testing.completeConfiguration("cut-config", "", "model-a");
             const created = (try storage.configure(&configuration, .{})).accepted.session;
             const session = created.slice();
 
-            var first = try store_testing.completeMessage("cut-first", session, try tmp.dir.createFile(std.testing.io, "cut-first", .{ .read = true }), "first");
-            try first.text.file.?.writeStreamingAll(std.testing.io, "first");
-            defer first.removeTemporaryContent(std.testing.io) catch unreachable;
-            try std.testing.expect(storage.submitMessageCapturedSkills(&first, null, null, &.{ .bound = .{ .agents_md = &.{.{ .directory = "/repo", .text = "root" }} } }, .{}) == .accepted);
+            try store_testing.submitTestMessageBound(&storage, &tmp, "cut-first", "cut-first", session, "first", .{ .agents_md = &.{.{ .directory = "/repo", .text = "root" }} });
             const opened = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
             const captured = try store_testing.queryU64(&storage, "SELECT session_position FROM conversation_entry WHERE session_ref=?1 AND entry_kind=5", .{session});
             const first_at = try message(&storage, session, 0);
@@ -130,7 +125,7 @@ test "a fork cuts before the opening that projected the named message, else afte
 
             try store_testing.submitTestMessage(&storage, &tmp, "cut-fourth", "cut-fourth", session, "fourth");
             const acting = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-            try fixtures.settleCallsForTesting(&storage, &tmp, acting, "cut-call", &.{.{ .item_id = "item", .name = "bash", .encoded_call_id = "call", .decoded_call_id = "call", .encoded_arguments = "{\\\"description\\\":\\\"Run\\\",\\\"cmd\\\":\\\"true\\\"}", .decoded_arguments = "{\"description\":\"Run\",\"cmd\":\"true\"}" }});
+            try fixtures.settleCallsForTesting(&storage, &tmp, acting, "cut-call", &.{.{ .item_id = "item", .name = "shell", .encoded_call_id = "call", .decoded_call_id = "call", .encoded_arguments = "{\\\"operation\\\":\\\"open\\\",\\\"directory\\\":\\\"/repo\\\"}", .decoded_arguments = "{\"operation\":\"open\",\"directory\":\"/repo\"}" }});
             try expect(&storage, session, &.{
                 .{ .name = "waiting for an Action", .message = null, .cut = try call(&storage, session, 2) },
                 .{ .name = "the running turn's message", .message = try message(&storage, session, 3), .cut = try message(&storage, session, 3) },

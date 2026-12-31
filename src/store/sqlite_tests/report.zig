@@ -16,7 +16,6 @@ const c = sqlite.c;
 const ActionExecutionInput = action_domain.ActionExecutionInput;
 const TestingAnswerPart = store_testing.TestingAnswerPart;
 const answerTestTurn = store_testing.answerTestTurn;
-const canonicalCwd = store_testing.canonicalCwd;
 const completeConfiguration = store_testing.completeConfiguration;
 const configureTestSession = store_testing.configureTestSession;
 const submitTestMessage = store_testing.submitTestMessage;
@@ -349,9 +348,7 @@ test "canonical observation failure damages its Session and leaves later admissi
     try testingStore(&storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
 
-    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-    var command = try completeConfiguration("create", "", workspace, "model-a");
+    var command = try completeConfiguration("create", "", "model-a");
     const created_session_0_reply = try storage.configure(&command, .{});
     try std.testing.expect(created_session_0_reply == .accepted);
     const created_session_0 = created_session_0_reply.accepted.session;
@@ -362,7 +359,7 @@ test "canonical observation failure damages its Session and leaves later admissi
     try std.testing.expectError(error.SessionDamaged, storage.inspectSessionForTesting(created_session_0.slice()));
     try std.testing.expect(!storage.isFenced());
 
-    var later = try completeConfiguration("later", "", workspace, "model-a");
+    var later = try completeConfiguration("later", "", "model-a");
     try std.testing.expect(try storage.configure(&later, .{}) == .accepted);
     try std.testing.expect(!storage.isFenced());
     _ = try store_testing.observeCommandForTesting(&storage, "later");
@@ -441,7 +438,7 @@ test "a Current report's presentation reads answer their list's name" {
         try submitTestMessage(&storage, &tmp, "presentation-fold-input", "presentation-fold-message", session.slice(), "call");
         const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
         const calls = [_]TestingCall{
-            .{ .item_id = "presentation-fold-asked", .name = "bash", .encoded_call_id = "presentation-fold-asked", .decoded_call_id = "presentation-fold-asked", .encoded_arguments = "{\\\"description\\\":\\\"Run no-op command\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"description\":\"Run no-op command\",\"cmd\":\"true\",\"timeout_ms\":null}" },
+            .{ .item_id = "presentation-fold-asked", .name = "shell", .encoded_call_id = "presentation-fold-asked", .decoded_call_id = "presentation-fold-asked", .encoded_arguments = "{\\\"operation\\\":\\\"run\\\",\\\"id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"description\\\":\\\"Run no-op command\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Run no-op command\",\"cmd\":\"true\",\"timeout_ms\":null}" },
             .{ .item_id = "presentation-fold-unknown", .name = "unknown", .encoded_call_id = "presentation-fold-unknown", .decoded_call_id = "presentation-fold-unknown", .encoded_arguments = "{}", .decoded_arguments = "{}" },
         };
         try settleCallsForTesting(&storage, &tmp, binding, "presentation-fold-output", &calls);
@@ -500,7 +497,7 @@ fn costFixtureForTesting(storage: *Store, tmp: *std.testing.TmpDir, cycles: usiz
     try submitTestMessage(storage, tmp, "probe-awaiting-input", "probe-awaiting-key", session.slice(), "check the disk");
     const binding = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
     const calls = [_]TestingCall{
-        .{ .item_id = "item-d", .name = "bash", .encoded_call_id = "call-d", .decoded_call_id = "call-d", .encoded_arguments = "{\\\"description\\\":\\\"Disk usage\\\",\\\"cmd\\\":\\\"df -h\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"description\":\"Disk usage\",\"cmd\":\"df -h\",\"timeout_ms\":null}" },
+        .{ .item_id = "item-d", .name = "shell", .encoded_call_id = "call-d", .decoded_call_id = "call-d", .encoded_arguments = "{\\\"operation\\\":\\\"run\\\",\\\"id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"description\\\":\\\"Disk usage\\\",\\\"cmd\\\":\\\"df -h\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Disk usage\",\"cmd\":\"df -h\",\"timeout_ms\":null}" },
         .{ .item_id = "item-e", .name = "unknown", .encoded_call_id = "call-e", .decoded_call_id = "call-e", .encoded_arguments = "{}", .decoded_arguments = "{}" },
     };
     try settleCallsForTesting(storage, tmp, binding, "probe-awaiting-calls", &calls);
@@ -567,11 +564,9 @@ test "a gone lane root reads as no app tools in the child's report" {
     var storage: Store = undefined;
     try testingStore(&storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
-    var workspace: [protocol.max_workspace_bytes]u8 = undefined;
-    const workspace_path = try canonicalCwd(std.testing.io, &workspace);
     const app_tools = "[{\"name\":\"ask\",\"description\":\"Ask.\",\"input_schema\":{\"type\":\"object\"}}]";
 
-    var root_command = try completeConfiguration("gone-lane-root", "", workspace_path, "model-a");
+    var root_command = try completeConfiguration("gone-lane-root", "", "model-a");
     root_command.configuration.app_tools = .{ .state = .value, .borrowed = app_tools.ptr, .length = app_tools.len, .digest = protocol.contentDigest(app_tools) };
     const root_reply = try storage.configure(&root_command, .{});
     try std.testing.expect(root_reply == .accepted);

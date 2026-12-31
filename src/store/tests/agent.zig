@@ -19,14 +19,12 @@ const ContentReader = content_domain.ContentReader;
 const Faults = store_core.Faults;
 const HistoricalSettings = historical_domain.HistoricalSettings;
 const TestingPage = store_testing.TestingPage;
-const canonicalCwd = store_testing.canonicalCwd;
 const completeConfiguration = store_testing.completeConfiguration;
 const completeMessage = store_testing.completeMessage;
 const configureTestSession = store_testing.configureTestSession;
 const configureTestSessionWithMode = shared_fixtures.configureTestSessionWithMode;
 const settleItemsForTesting = store_testing.settleItemsForTesting;
 const submitTestMessage = store_testing.submitTestMessage;
-const skills_fixture_domain = @import("../domain/skills.zig");
 const RoundMeter = shared_fixtures.RoundMeter;
 const TestingCall = shared_fixtures.TestingCall;
 const TestingCommits = shared_fixtures.TestingCommits;
@@ -49,9 +47,7 @@ test "core_tools start_agent persists optional borrowed spec content" {
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             var opened = true;
             defer if (opened) storage.close() catch unreachable;
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-            var create = try completeConfiguration("optional-agent-parent", "", workspace, "model-a");
+            var create = try completeConfiguration("optional-agent-parent", "", "model-a");
             create.configuration.tools = try .of(&.{"start_agent"});
             const parent = (try storage.configure(&create, .{})).accepted.session;
             try submitTestMessage(&storage, &tmp, "optional-agent-message", "optional-agent-key", parent.slice(), "start a child");
@@ -95,14 +91,14 @@ test "core_tools start_agent persists optional borrowed spec content" {
             var capture: Capture = .{};
             const choice: Store.ModelConnectionChoice = .{ .model = "model-a", .connection = "codex" };
             try std.testing.expect((try storage.modelConnectionChoice(parent.slice(), "model-a")) == null);
-            try std.testing.expectError(error.InjectedCommitFailure, storage.startAgentWithChoice(action.binding, parent.slice(), start.task, start.attached, &start.configuration, null, null, null, choice, .{ .before_commit = true }));
+            try std.testing.expectError(error.InjectedCommitFailure, storage.startAgentWithChoice(action.binding, parent.slice(), start.task, start.attached, &start.configuration, null, choice, .{ .before_commit = true }));
             try std.testing.expect(storage.isFenced());
             try storage.close();
             opened = false;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             opened = true;
             try std.testing.expect((try storage.modelConnectionChoice(parent.slice(), "model-a")) == null);
-            try std.testing.expect(try storage.startAgentWithChoice(action.binding, parent.slice(), start.task, start.attached, &start.configuration, .{ .context = &capture, .call = Capture.call }, null, null, choice, .{}) == .started);
+            try std.testing.expect(try storage.startAgentWithChoice(action.binding, parent.slice(), start.task, start.attached, &start.configuration, .{ .context = &capture, .call = Capture.call }, choice, .{}) == .started);
             const saved = (try storage.modelConnectionChoice(parent.slice(), "model-a")).?;
             try std.testing.expectEqualStrings("codex", saved.slice());
             try std.testing.expect((try storage.modelConnectionChoice(parent.slice(), "other")) == null);
@@ -126,7 +122,7 @@ test "core_tools start_agent persists optional borrowed spec content" {
             try changed.model.value.set("model-a");
             changed.reasoning_effort.state = .explicit_null;
             const changed_choice: Store.ModelConnectionChoice = .{ .model = "model-a", .connection = "openai" };
-            try std.testing.expect(try storage.startAgentWithChoice(third.binding, parent.slice(), "third child", true, &changed, null, null, null, changed_choice, .{}) == .started);
+            try std.testing.expect(try storage.startAgentWithChoice(third.binding, parent.slice(), "third child", true, &changed, null, changed_choice, .{}) == .started);
             const updated = (try storage.modelConnectionChoice(parent.slice(), "model-a")).?;
             try std.testing.expectEqualStrings("openai", updated.slice());
             const continuation = (try storage.admitModelAttempt(.tool_continuation, .{})).?.permit.binding;
@@ -160,9 +156,7 @@ test "first child model refusal reaches the parent after start_agent returns" {
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-            var create = try completeConfiguration("refusal-parent", "", workspace, "model-a");
+            var create = try completeConfiguration("refusal-parent", "", "model-a");
             create.configuration.tools = try .of(&.{"start_agent"});
             const parent = (try storage.configure(&create, .{})).accepted.session;
             try submitTestMessage(&storage, &tmp, "refusal-message", "refusal-key", parent.slice(), "start a child");
@@ -209,9 +203,7 @@ test "core_tools start_agent spec refusals fail calls and name the refused setti
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-            var create = try completeConfiguration("refused-agent-parent", "", workspace, "model-a");
+            var create = try completeConfiguration("refused-agent-parent", "", "model-a");
             create.configuration.tools = try .of(&.{"start_agent"});
             const parent = (try storage.configure(&create, .{})).accepted.session;
             try submitTestMessage(&storage, &tmp, "refused-agent-message", "refused-agent-key", parent.slice(), "start children");
@@ -260,7 +252,7 @@ test "core_tools start_agent spec refusals fail calls and name the refused setti
     }.run);
 }
 
-test "a start_agent call fails and starts nothing when its key is taken or its task's skill is unreadable, and a started one saves every skill its task bound" {
+test "a start_agent call fails when its key is taken and a fresh call starts without binding skills" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
@@ -271,18 +263,16 @@ test "a start_agent call fails and starts nothing when its key is taken or its t
             defer if (opened) {
                 storage.close() catch unreachable;
             };
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-            var create = try completeConfiguration("unstarted-agent-parent", "", workspace, "model-a");
+            var create = try completeConfiguration("unstarted-agent-parent", "", "model-a");
             create.configuration.tools = try .of(&.{"start_agent"});
             const parent = (try storage.configure(&create, .{})).accepted.session;
             try submitTestMessage(&storage, &tmp, "unstarted-agent-message", "unstarted-agent-key", parent.slice(), "start children");
             const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-            const arguments = "{\"task\":\"read\",\"attached\":true,\"spec\":{\"connection\":\"codex\",\"model\":\"model-a\",\"effort\":null,\"compactAt\":100000,\"tools\":[],\"permissionMode\":\"ask\"}}";
+            const arguments = "{\"task\":\"/first read\",\"attached\":true,\"spec\":{\"connection\":\"codex\",\"model\":\"model-a\",\"effort\":null,\"compactAt\":100000,\"tools\":[],\"permissionMode\":\"ask\"}}";
             var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
             defer arena.deinit();
             const encoded = try std.json.Stringify.valueAlloc(arena.allocator(), arguments, .{});
-            var calls: [3]TestingCall = undefined;
+            var calls: [2]TestingCall = undefined;
             inline for (&calls, 0..) |*call, index| {
                 const id = std.fmt.comptimePrint("unstarted-{d}", .{index});
                 call.* = .{ .item_id = id, .name = "start_agent", .encoded_call_id = id, .decoded_call_id = id, .encoded_arguments = encoded[1 .. encoded.len - 1], .decoded_arguments = arguments };
@@ -307,23 +297,15 @@ test "a start_agent call fails and starts nothing when its key is taken or its t
             try std.testing.expect(try storage.startAgent(taken.binding, parent.slice(), start.task, start.attached, &start.configuration, null, .{}) == .failed);
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, failed_sql, .{ taken.binding.action_id, store_testing.Blob{ .bytes = &protocol.contentDigest("Rui could not start the agent: its command key is already taken. Nothing was started.") } }));
 
-            const unreadable = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
-            const diagnostic = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx雪 trailing";
-            const captured: skills_fixture_domain.MessageCapture = .{ .failed = .{ .skill = .{ .code = .skill_file_unavailable, .bytes = diagnostic } } };
-            try std.testing.expect(try core_tools.checkStartAgent(arena.allocator(), arguments, start) == .accepted);
-            try std.testing.expect(try storage.startAgentWithInitialSkills(unreadable.binding, parent.slice(), start.task, start.attached, &start.configuration, null, null, &captured, .{}) == .failed);
-            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, failed_sql, .{ unreadable.binding.action_id, store_testing.Blob{ .bytes = &protocol.contentDigest("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\xe9 Nothing was started.") } }));
-
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session", .{}));
 
-            const bound_call = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
-            const bound: skills_fixture_domain.MessageCapture = .{ .bound = .{ .skills = &.{ .{ .name = "first", .bytes = "first body" }, .{ .name = "second", .bytes = "second body" } } } };
+            const fresh = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
             try std.testing.expect(try core_tools.checkStartAgent(arena.allocator(), arguments, start) == .accepted);
-            try std.testing.expect(try storage.startAgentWithInitialSkills(bound_call.binding, parent.slice(), start.task, start.attached, &start.configuration, null, null, &bound, .{}) == .started);
-            const child_sql = "SELECT count(*) FROM context_capture k JOIN admission m ON m.admission_id=k.admission_id JOIN content c ON c.content_id=k.content_id WHERE m.session_ref<>?1 AND k.position=?2 AND k.name=?3 AND c.digest=?4";
-            try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT count(*) FROM context_capture WHERE kind='skill'", .{}));
-            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, child_sql, .{ parent.slice(), @as(u64, 1), "first", store_testing.Blob{ .bytes = &protocol.contentDigest("first body") } }));
-            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, child_sql, .{ parent.slice(), @as(u64, 2), "second", store_testing.Blob{ .bytes = &protocol.contentDigest("second body") } }));
+            try std.testing.expect(try storage.startAgent(fresh.binding, parent.slice(), start.task, start.attached, &start.configuration, null, .{}) == .started);
+            try std.testing.expectEqual(2, try store_testing.queryU64(&storage, "SELECT count(*) FROM session", .{}));
+            const task = try store_testing.queryU64(&storage, "SELECT content_id FROM admission WHERE session_ref<>?1", .{parent.slice()});
+            try expectContent(&storage, try testingContentReference(&storage, task), "/first read");
+            try std.testing.expectEqual(0, try store_testing.queryU64(&storage, "SELECT count(*) FROM context_capture", .{}));
         }
     }.run);
 }
@@ -337,10 +319,8 @@ test "a start_agent child uses the explicit connection and effort" {
                 var storage: Store = undefined;
                 try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
                 defer storage.close() catch unreachable;
-                var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-                const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-                var create = try completeConfiguration("binding-agent-parent", "", workspace, "model-a");
-                create.configuration.tools = try .of(&.{ "bash", "start_agent" });
+                var create = try completeConfiguration("binding-agent-parent", "", "model-a");
+                create.configuration.tools = try .of(&.{ "shell", "start_agent" });
                 const parent = (try storage.configure(&create, .{})).accepted.session;
                 try submitTestMessage(&storage, &tmp, "binding-agent-message", "binding-agent-key", parent.slice(), "start a child");
                 const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
@@ -353,7 +333,7 @@ test "a start_agent child uses the explicit connection and effort" {
                     .decoded_arguments = "{}",
                 }});
                 const action = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
-                var spec = try testingAgentSpec(&.{"bash"}, "ask");
+                var spec = try testingAgentSpec(&.{"shell"}, "ask");
                 try spec.model.value.set("unlisted-effort-model");
                 spec.reasoning_effort.state = .value;
                 try spec.reasoning_effort.value.set(@tagName(effort));
@@ -396,12 +376,13 @@ test "start_agent binds the first request to the selected connection or refuses 
                     .{ .omit_model = true, .requested = "team", .preset = true, .change_model = true, .change_connection = true },
                     .{ .preset = true, .change_model = true, .change_connection = true },
                     .{},
+                    .{ .requested = "codex", .change_model = true, .change_connection = true },
                     .{ .requested = "team" },
                     .{ .requested = "team", .preset = true },
                     .{ .requested = "openai", .refusal = "is not configured on this Host" },
                     .{ .requested = "unknown", .refusal = "is not configured on this Host" },
                     .{ .requested = "offline", .preset = true, .refusal = "is configured but unavailable on this Host" },
-                    .{ .withdraw = true, .refusal = "is configured but unavailable on this Host" },
+                    .{ .requested = "codex", .withdraw = true, .refusal = "is configured but unavailable on this Host" },
                 };
                 for (scenarios) |scenario| {
                     var tmp = std.testing.tmpDir(.{});
@@ -409,8 +390,7 @@ test "start_agent binds the first request to the selected connection or refuses 
                     var storage: Store = undefined;
                     try store_testing.testingStoreWith(case, &storage, &tmp, std.testing.io, .{ .served = served });
                     defer storage.close() catch unreachable;
-                    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-                    var create = try completeConfiguration("routing-parent", "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
+                    var create = try completeConfiguration("routing-parent", "", "model-a");
                     create.configuration.tools = try .of(&.{"start_agent"});
                     const parent = (try storage.configure(&create, .{})).accepted.session;
                     try submitTestMessage(&storage, &tmp, "routing-task", "routing-task", parent.slice(), "start an agent");
@@ -460,10 +440,15 @@ test "start_agent binds the first request to the selected connection or refuses 
                         continue;
                     }
                     try std.testing.expect(checked == .accepted);
-                    if (scenario.requested == null) _ = try start.useProvider(connection.Name.parse("codex").?);
                     if (scenario.withdraw) storage.servedSet().len = 0;
                     const result = try storage.startAgent(action.binding, parent.slice(), start.task, start.attached, &start.configuration, null, .{});
-                    const expected = scenario.requested orelse "codex";
+                    const expected = scenario.requested orelse {
+                        try std.testing.expectEqual(command_domain.AgentStart.failed, result);
+                        const content = try store_testing.queryU64(&storage, "SELECT resolution_content_id FROM action_operation WHERE action_id=?1", .{action.binding.action_id});
+                        try expectContent(&storage, try testingContentReference(&storage, content), "Rui could not start the agent: its spec is missing [\"connection\"] (missing_settings). Nothing was started.");
+                        try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM session", .{}));
+                        continue;
+                    };
                     if (scenario.refusal) |reason| {
                         try std.testing.expectEqual(command_domain.AgentStart.failed, result);
                         try store_testing.expectActionEvidence(&storage, parent.slice(), action.binding.action_id, .unattempted, .{ .primary = .{ .effect = .excluded } });
@@ -508,8 +493,7 @@ test "start_agent narrows configured tool names including unloaded MCP members" 
             for (&records, &digests) |*record, *digest| digest.* = tool_defs.recordDigest(record);
             const host_tool_set: tool_defs.HostToolSet = .{ .records = &records, .digests = &digests };
             try opening.saveHostToolSet(&storage, &host_tool_set);
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            var create = try completeConfiguration("names-agent-parent", "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
+            var create = try completeConfiguration("names-agent-parent", "", "model-a");
             create.configuration.tools = try .of(&.{ "fetch_page", "find_tools", "start_agent" });
             create.configuration.loaded_tools = try .of(&.{ "find_tools", "start_agent" });
             const parent = (try storage.configure(&create, .{})).accepted.session;
@@ -520,7 +504,7 @@ test "start_agent narrows configured tool names including unloaded MCP members" 
                 .{ .names = &.{ "fetch_page", "start_agent" } },
                 .{ .names = &.{} },
                 .{ .names = &.{"other_page"}, .refusal = "spec.tools: other_page is not one of your tools. Nothing was started." },
-                .{ .names = &.{"bash"}, .refusal = "spec.tools: bash is not one of your tools. Nothing was started." },
+                .{ .names = &.{"shell"}, .refusal = "spec.tools: shell is not one of your tools. Nothing was started." },
                 .{ .names = &.{"fetch"}, .refusal = "spec.tools: fetch is not a known tool (unknown_tool). Nothing was started." },
                 .{ .names = &.{"fetch_page"}, .remove_tool_set = true, .refusal = "spec.tools: fetch_page is not a known tool (unknown_tool). Nothing was started." },
             };
@@ -582,7 +566,7 @@ test "session message writer covers message_agent start_agent and ending with wa
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, owner, "a.identity(.admission_id)"));
     try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, callers, "INSERT INTO admission"));
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, callers, "sourced_input.queue("));
-    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, callers, "try admitFromSession("));
+    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, callers, "try admitFromSession("));
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             const Source = enum { message_agent, start_agent, ending };
@@ -592,9 +576,8 @@ test "session message writer covers message_agent start_agent and ending with wa
                 var storage: Store = undefined;
                 try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
                 defer storage.close() catch unreachable;
-                var path: [protocol.max_workspace_bytes]u8 = undefined;
-                var create = try completeConfiguration("writer-source", "", try canonicalCwd(std.testing.io, &path), "model-a");
-                create.configuration.tools = try .of(&.{ "bash", "message_agent", "start_agent" });
+                var create = try completeConfiguration("writer-source", "", "model-a");
+                create.configuration.tools = try .of(&.{ "message_agent", "shell", "start_agent" });
                 create.configuration.permission_mode.state = .value;
                 try create.configuration.permission_mode.value.set("bypass");
                 const sender = (try storage.configure(&create, .{})).accepted.session;
@@ -696,21 +679,13 @@ test "session message writer covers message_agent start_agent and ending with wa
     }.run);
 }
 
-test "core call writes roll back on injected faults and save every bound skill" {
+test "core call writes roll back on injected faults and deliver without binding skills" {
     try store_testing.forEachEngine(struct {
         fn reopen(case: *store_testing.Case, storage: *Store, tmp: *std.testing.TmpDir, opened: *bool) !void {
             try storage.close();
             opened.* = false;
             try store_testing.testingStore(case, storage, tmp, std.testing.io);
             opened.* = true;
-        }
-
-        fn expectSkills(storage: *Store, session: []const u8, comptime names: []const []const u8) !void {
-            try std.testing.expectEqual(@as(u64, names.len), try store_testing.queryU64(storage, "SELECT count(*) FROM context_capture k JOIN admission m ON m.admission_id=k.admission_id WHERE m.session_ref=?1", .{session}));
-            inline for (names, 1..) |name, position| {
-                const content_id = try store_testing.queryU64(storage, "SELECT k.content_id FROM context_capture k JOIN admission m ON m.admission_id=k.admission_id WHERE m.session_ref=?1 AND k.position=?2 AND k.name=?3", .{ session, @as(u64, position), name });
-                try expectContent(storage, try testingContentReference(storage, content_id), name ++ " body");
-            }
         }
 
         fn stop(storage: *Store, key: []const u8, session: []const u8) !void {
@@ -727,8 +702,7 @@ test "core call writes roll back on injected faults and save every bound skill" 
             defer if (opened) {
                 storage.close() catch unreachable;
             };
-            var path: [protocol.max_workspace_bytes]u8 = undefined;
-            var create = try completeConfiguration("faults-sender", "", try canonicalCwd(std.testing.io, &path), "model-a");
+            var create = try completeConfiguration("faults-sender", "", "model-a");
             create.configuration.tools = try .of(&.{"message_agent"});
             create.configuration.permission_mode.state = .value;
             try create.configuration.permission_mode.value.set("bypass");
@@ -742,7 +716,7 @@ test "core call writes roll back on injected faults and save every bound skill" 
             const arguments = try std.fmt.bufPrint(&arguments_buffer, "{{\"id\":\"{s}\",\"text\":\"hello\"}}", .{receiver.slice()});
             var encoded_buffer: [192]u8 = undefined;
             const encoded = try std.fmt.bufPrint(&encoded_buffer, "{{\\\"id\\\":\\\"{s}\\\",\\\"text\\\":\\\"hello\\\"}}", .{receiver.slice()});
-            const names = [_][]const u8{ "send", "fail", "succeed", "detail", "taken", "before-stop", "cancelled" };
+            const names = [_][]const u8{ "send", "fail", "succeed", "taken", "before-stop", "cancelled" };
             var calls: [names.len]TestingCall = undefined;
             for (&calls, names) |*call, name| call.* = .{ .item_id = name, .name = "message_agent", .encoded_call_id = name, .decoded_call_id = name, .encoded_arguments = encoded, .decoded_arguments = arguments };
             try settleCallsForTesting(&storage, &tmp, model, "faults-calls", &calls);
@@ -751,28 +725,27 @@ test "core call writes roll back on injected faults and save every bound skill" 
                 .{ .{ .before_commit = true }, error.InjectedCommitFailure },
             };
 
-            const bound: skills_fixture_domain.MessageCapture = .{ .bound = .{ .skills = &.{ .{ .name = "first", .bytes = "first body" }, .{ .name = "second", .bytes = "second body" } } } };
             const send = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
             try std.testing.expectError(error.InjectedCommitFailure, storage.sendAgentMessage(send.binding, receiver.slice(), .{ .before_commit = true }));
             try reopen(case, &storage, &tmp, &opened);
             try std.testing.expectEqual(send.binding, try shared_fixtures.nextMessageAgent(&storage));
             _ = try storage.sendAgentMessage(send.binding, receiver.slice(), .{});
-            for (injected) |fault| for ([_]?*const skills_fixture_domain.MessageCapture{ null, &bound }) |captured| {
-                try std.testing.expectError(fault[1], store_testing.deliverMail(&storage, captured, fault[0]));
+            for (injected) |fault| {
+                try std.testing.expectError(fault[1], store_testing.deliverMail(&storage, fault[0]));
                 try reopen(case, &storage, &tmp, &opened);
                 try std.testing.expectEqual(0, try store_testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{receiver.slice()}));
                 try std.testing.expectEqual(0, try store_testing.queryU64(&storage, "SELECT count(*) FROM context_capture WHERE kind='skill'", .{}));
                 try std.testing.expect(send.binding.action_id != (try shared_fixtures.nextMessageAgent(&storage)).action_id);
-            };
-            var delivery: @import("../domain/tree_mail.zig").Hook = .{ .served = storage.servedSet(), .captured = &bound };
+            }
+            var delivery: @import("../domain/tree_mail.zig").Hook = .{ .served = storage.servedSet() };
             try @import("mail.zig").hop(&storage, sender.slice(), receiver.slice(), &delivery, false);
             try reopen(case, &storage, &tmp, &opened);
             for (injected) |fault| {
-                try std.testing.expectError(fault[1], store_testing.deliverMail(&storage, null, fault[0]));
+                try std.testing.expectError(fault[1], store_testing.deliverMail(&storage, fault[0]));
                 try reopen(case, &storage, &tmp, &opened);
             }
             try store_testing.drainPeerMail(&storage);
-            try expectSkills(&storage, receiver.slice(), &.{ "first", "second" });
+            try std.testing.expectEqual(0, try store_testing.queryU64(&storage, "SELECT count(*) FROM context_capture", .{}));
 
             const Resolution = struct { code: []const u8, result: []const u8 };
             inline for (.{ Resolution{ .code = "failed", .result = "the call failed" }, Resolution{ .code = "succeeded", .result = "the call succeeded" } }) |expected| {
@@ -789,19 +762,11 @@ test "core call writes roll back on injected faults and save every bound skill" 
                 try expectContent(&storage, try testingContentReference(&storage, result_id), expected.result);
             }
 
-            const detail = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
-            const long_diagnostic = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx雪 trailing";
-            const failed_capture: skills_fixture_domain.MessageCapture = .{ .failed = .{ .skill = .{ .code = .skill_file_unavailable, .bytes = long_diagnostic } } };
-            try std.testing.expect(!try store_testing.sendMessage(&storage, detail.binding, receiver.slice(), &failed_capture));
-            try expectFailedOutcomeLine(&storage, detail.binding.action_id, "Messaged ", receiver.slice());
-            const detail_digest = protocol.contentDigest("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\xe9 Nothing was sent.");
-            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation a JOIN content c ON c.content_id=a.resolution_content_id WHERE a.action_id=?1 AND a.resolution_code='failed' AND c.digest=?2", .{ detail.binding.action_id, store_testing.Blob{ .bytes = &detail_digest } }));
-
             const taken = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
             var key_buffer: [128]u8 = undefined;
             const key = try std.fmt.bufPrint(&key_buffer, "rui.core/message_agent/{d}", .{taken.binding.action_id});
             try store_testing.exec(&storage, "INSERT INTO command(command_key,kind,target,input_digest,accepted,code,revision,created,command_seq) VALUES(?1,2,?2,?3,1,'',0,0,1000000)", .{ key, receiver.slice(), store_testing.Blob{ .bytes = &protocol.contentDigest("taken") } });
-            try std.testing.expect(!try store_testing.sendMessage(&storage, taken.binding, receiver.slice(), &failed_capture));
+            try std.testing.expect(!try store_testing.sendMessage(&storage, taken.binding, receiver.slice()));
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{receiver.slice()}));
             try expectFailedOutcomeLine(&storage, taken.binding.action_id, "Messaged ", receiver.slice());
             const taken_id = try store_testing.queryU64(&storage, "SELECT resolution_content_id FROM action_operation WHERE action_id=?1 AND resolution_code='failed'", .{taken.binding.action_id});
@@ -826,15 +791,14 @@ test "core call writes roll back on injected faults and save every bound skill" 
             try submitTestMessage(&storage, &tmp, "faults-child-task", "faults-child-task", child.slice(), "answer");
             const child_model = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
             try settleItemsForTesting(&storage, &tmp, child_model, &.{"{\"type\":\"message\",\"id\":\"answer\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"saved answer\"}]}"}, "saved answer");
-            const ending_bound: skills_fixture_domain.MessageCapture = .{ .bound = .{ .skills = &.{ .{ .name = "third", .bytes = "third body" }, .{ .name = "fourth", .bytes = "fourth body" } } } };
-            for (injected) |fault| for ([_]?*const skills_fixture_domain.MessageCapture{ null, &ending_bound }) |captured| {
-                try std.testing.expectError(fault[1], store_testing.deliverChildEndingBound(&storage, child_model.turn_id, captured, fault[0]));
+            for (injected) |fault| {
+                try std.testing.expectError(fault[1], store_testing.deliverChildEnding(&storage, child_model.turn_id, fault[0]));
                 try reopen(case, &storage, &tmp, &opened);
                 try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{parent.slice()}));
-            };
-            try std.testing.expect(try store_testing.deliverChildEndingBound(&storage, child_model.turn_id, &ending_bound, .{}));
-            try expectSkills(&storage, parent.slice(), &.{ "third", "fourth" });
-            try std.testing.expect(!try store_testing.deliverChildEndingBound(&storage, child_model.turn_id, &ending_bound, .{}));
+            }
+            try std.testing.expect(try store_testing.deliverChildEnding(&storage, child_model.turn_id, .{}));
+            try std.testing.expectEqual(0, try store_testing.queryU64(&storage, "SELECT count(*) FROM context_capture", .{}));
+            try std.testing.expect(!try store_testing.deliverChildEnding(&storage, child_model.turn_id, .{}));
         }
     }.run);
 }
@@ -1049,14 +1013,12 @@ test "configure parent creates a child without a task, uses the create round bud
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-            var parent_spec = try completeConfiguration("parent-create-owner", "", workspace, "model-a");
-            parent_spec.configuration.tools = try .of(&.{ "bash", "start_agent" });
+            var parent_spec = try completeConfiguration("parent-create-owner", "", "model-a");
+            parent_spec.configuration.tools = try .of(&.{ "shell", "start_agent" });
             const parent = (try storage.configure(&parent_spec, .{})).accepted.session;
             var child: wire_request.ConfigureCommand = .{};
             try child.key.set("parent-create-child");
-            child.configuration = try testingAgentSpec(&.{"bash"}, "ask");
+            child.configuration = try testingAgentSpec(&.{"shell"}, "ask");
             child.configuration.parent.state = .value;
             try child.configuration.parent.value.set(parent.slice());
             var meter: RoundMeter = .{ .storage = &storage };
@@ -1069,7 +1031,7 @@ test "configure parent creates a child without a task, uses the create round bud
             if (case.engine == .mysql) try std.testing.expectEqual(measured.shape.expected(), measured.shape.queries);
             const session = result.accepted.session;
             const configured = try storage.inspectSessionForTesting(session.slice());
-            try expectToolSetNames(&storage, configured.tool_set_id, &.{"bash"});
+            try expectToolSetNames(&storage, configured.tool_set_id, &.{"shell"});
             try std.testing.expectEqualStrings("ask", configured.permission_mode.slice());
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session WHERE session_ref=?1 AND parent_ref=?2 AND provider='codex'", .{ session.slice(), parent.slice() }));
             try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{session.slice()}));
@@ -1110,13 +1072,11 @@ test "configure parent refuses every widening field, missing or ended parents an
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-            var create = try completeConfiguration("parent-refuse-owner", "", workspace, "model-a");
+            var create = try completeConfiguration("parent-refuse-owner", "", "model-a");
             create.configuration.tools = try .of(&.{"start_agent"});
             try create.configuration.permission_mode.value.set("ask");
             const parent = (try storage.configure(&create, .{})).accepted.session;
-            const Case = enum { tools, permission, workspace, missing, update, ended };
+            const Case = enum { tools, permission, missing, update, ended };
             for (std.enums.values(Case), 0..) |variant, index| {
                 var child: wire_request.ConfigureCommand = .{};
                 var key_buffer: [64]u8 = undefined;
@@ -1126,17 +1086,12 @@ test "configure parent refuses every widening field, missing or ended parents an
                 try child.configuration.parent.value.set(parent.slice());
                 const expected: protocol.ConfigurationRejection = switch (variant) {
                     .tools => refusal: {
-                        child.configuration.tools = try .of(&.{"bash"});
+                        child.configuration.tools = try .of(&.{"shell"});
                         break :refusal .tools_not_in_parent;
                     },
                     .permission => refusal: {
                         try child.configuration.permission_mode.value.set("bypass");
                         break :refusal .permission_mode_wider_than_parent;
-                    },
-                    .workspace => refusal: {
-                        child.configuration.workspace.state = .value;
-                        try child.configuration.workspace.value.set(workspace);
-                        break :refusal .parent_workspace_forbidden;
                     },
                     .missing => refusal: {
                         try child.configuration.parent.value.set("zzzzzz");
@@ -1160,7 +1115,7 @@ test "configure parent refuses every widening field, missing or ended parents an
                 const replay = try storage.configure(&child, .{});
                 try std.testing.expect(replay == .rejected and replay.rejected.replayed);
                 try std.testing.expectEqual(expected, replay.rejected.code);
-                if (variant == .tools or variant == .permission or variant == .workspace) {
+                if (variant == .tools or variant == .permission) {
                     const outcome = try storage.commandResult(child.key.slice());
                     try std.testing.expect(outcome.length > 0);
                 }
@@ -1181,8 +1136,7 @@ test "received Activity rejects disagreement with their accepted Message source"
                     var storage: Store = undefined;
                     try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
                     defer storage.close() catch unreachable;
-                    var path: [protocol.max_workspace_bytes]u8 = undefined;
-                    var create = try completeConfiguration("source-check-sender", "", try canonicalCwd(std.testing.io, &path), "model-a");
+                    var create = try completeConfiguration("source-check-sender", "", "model-a");
                     create.configuration.tools = try .of(&.{"message_agent"});
                     create.configuration.permission_mode.state = .value;
                     try create.configuration.permission_mode.value.set("bypass");
@@ -1196,7 +1150,7 @@ test "received Activity rejects disagreement with their accepted Message source"
                     const call = try shared_fixtures.messageCall(arena.allocator(), "send", .{ .id = receiver.slice(), .text = original });
                     try settleCallsForTesting(&storage, &tmp, model, "source-check-call", &.{call});
                     const action = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
-                    try std.testing.expect(try store_testing.sendMessage(&storage, action.binding, receiver.slice(), null));
+                    try std.testing.expect(try store_testing.sendMessage(&storage, action.binding, receiver.slice()));
                     const request: protocol.ActivityPage = .{ .session = receiver, .kinds = .initOne(.received) };
                     const page = try store_core.activityPageForTesting(&storage, request);
                     try std.testing.expectEqual(@as(usize, 1), page.count);
@@ -1241,8 +1195,7 @@ test "parent authority refuses explicit widening across Configure Message and st
                 var storage: Store = undefined;
                 try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
                 defer storage.close() catch unreachable;
-                var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-                var create = try completeConfiguration("default-parent", "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
+                var create = try completeConfiguration("default-parent", "", "model-a");
                 create.configuration.tools = try .of(&.{"start_agent"});
                 try create.configuration.permission_mode.value.set("ask");
                 const parent = (try storage.configure(&create, .{})).accepted.session;
@@ -1257,7 +1210,7 @@ test "parent authority refuses explicit widening across Configure Message and st
                     child.configuration.permission_mode.state = .value;
                     try child.configuration.permission_mode.value.set("bypass");
                 } else {
-                    child.configuration.tools = try .of(&.{"bash"});
+                    child.configuration.tools = try .of(&.{"shell"});
                 }
                 if (surface == .start_agent) {
                     try submitTestMessage(&storage, &tmp, "default-parent-message", "default-parent-message", parent.slice(), "start agents");
@@ -1270,7 +1223,7 @@ test "parent authority refuses explicit widening across Configure Message and st
                     const reason = if (permission_only)
                         "spec.permissionMode: you ask before running commands, so your agents ask too. Nothing was started."
                     else
-                        "spec.tools: bash is not one of your tools. Nothing was started.";
+                        "spec.tools: shell is not one of your tools. Nothing was started.";
                     try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation a JOIN content c ON c.content_id=a.resolution_content_id WHERE a.action_id=?1 AND a.resolution_code='failed' AND c.digest=?2", .{ first.binding.action_id, store_testing.Blob{ .bytes = &protocol.contentDigest(reason) } }));
                     try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM session WHERE parent_ref=?1", .{parent.slice()}));
                     try widen(&storage, parent);
@@ -1330,9 +1283,8 @@ test "child defaults respect creator tools and permission without copying the lo
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            var create = try completeConfiguration("inherit-parent", "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
-            create.configuration.tools = try .of(&.{ "bash", "find_tools", "start_agent" });
+            var create = try completeConfiguration("inherit-parent", "", "model-a");
+            create.configuration.tools = try .of(&.{ "find_tools", "shell", "start_agent" });
             create.configuration.loaded_tools = try .of(&.{ "find_tools", "start_agent" });
             try create.configuration.permission_mode.value.set("ask");
             const parent = (try storage.configure(&create, .{})).accepted.session;
@@ -1359,8 +1311,7 @@ test "start_agent validates its model before parent tool authority" {
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            var parent_spec = try completeConfiguration("agent-model-order-parent", "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
+            var parent_spec = try completeConfiguration("agent-model-order-parent", "", "model-a");
             parent_spec.configuration.tools = try .of(&.{"start_agent"});
             const parent = (try storage.configure(&parent_spec, .{})).accepted.session;
             try submitTestMessage(&storage, &tmp, "agent-model-order-message", "agent-model-order-message", parent.slice(), "start children");
@@ -1415,9 +1366,7 @@ test "SES-22 a child's app lane is its creator's lane when attached or detached,
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-            var create = try completeConfiguration("lane-root", "", workspace, "model-a");
+            var create = try completeConfiguration("lane-root", "", "model-a");
             create.configuration.tools = try .of(&.{"start_agent"});
             const root = (try storage.configure(&create, .{})).accepted.session;
             try expectAppLane(&storage, root.slice(), root.slice());
@@ -1517,8 +1466,7 @@ const SubjectFixture = struct {
 
     fn open(case: *store_testing.Case, tmp: *std.testing.TmpDir, storage: *Store) !SubjectFixture {
         try store_testing.testingStore(case, storage, tmp, std.testing.io);
-        var path: [protocol.max_workspace_bytes]u8 = undefined;
-        var create = try completeConfiguration("line-sender", "", try canonicalCwd(std.testing.io, &path), "model-a");
+        var create = try completeConfiguration("line-sender", "", "model-a");
         create.configuration.tools = try .of(&.{ "message_agent", "read_transcript" });
         create.configuration.permission_mode.state = .value;
         try create.configuration.permission_mode.value.set("bypass");
@@ -1674,8 +1622,7 @@ test "Message claims hold direct and Session stop open across cancellation pages
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            var workspace: [protocol.max_workspace_bytes]u8 = undefined;
-            var create = try completeConfiguration("stop-claim", "", try canonicalCwd(std.testing.io, &workspace), "model-a");
+            var create = try completeConfiguration("stop-claim", "", "model-a");
             create.configuration.tools = try .of(&.{ "message_agent", "stop_action" });
             try create.configuration.permission_mode.value.set(mode);
             const session = (try storage.configure(&create, .{})).accepted.session;
@@ -1729,8 +1676,10 @@ test "Message claims hold direct and Session stop open across cancellation pages
                 try std.testing.expectEqual(0, action.occurrence);
                 try std.testing.expectEqual(.excluded, row.evidence.?.primary.effect);
             }
-            const failed: skills_fixture_domain.MessageCapture = .{ .failed = .{ .skill = .{ .code = .skill_text_invalid, .bytes = "invalid skill" } } };
-            try store_testing.deliverMail(&storage, &failed, .{});
+            var policy = @import("configuration.zig").catalogPolicy("codex", "openai");
+            policy.models.allow = &.{"model-b"};
+            for (storage.servedSet().entries[0..storage.servedSet().len]) |*entry| entry.formats = .{ .policy = &policy };
+            try store_testing.deliverMail(&storage, .{});
             try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM action_operation WHERE resolution_code='failed' AND peer_outbox_id=1", .{}));
             try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM turn WHERE outcome_code='cancelled'", .{}));
             try storage.readDiagnostics(&request, &page);
@@ -1762,8 +1711,7 @@ test "peer Messages enforce the recipient model policy at delivery and preserve 
                 try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
                 defer storage.close() catch unreachable;
                 const sender = try shared_fixtures.configurePeerSender(&storage, "sender");
-                var cwd: [protocol.max_workspace_bytes]u8 = undefined;
-                const create = try completeConfiguration("receiver", "", try canonicalCwd(std.testing.io, &cwd), "model-b");
+                const create = try completeConfiguration("receiver", "", "model-b");
                 const receiver = (try storage.configure(&create, .{})).accepted.session;
                 if (archived) {
                     var archive: protocol.SessionArchiveCommand = .{ .archived = true, .session = receiver };
@@ -1778,9 +1726,8 @@ test "peer Messages enforce the recipient model policy at delivery and preserve 
                 var policy = @import("configuration.zig").catalogPolicy("codex", "openai");
                 policy.models.allow = &.{"model-a"};
                 for (storage.servedSet().entries[0..storage.servedSet().len]) |*entry| entry.formats = .{ .policy = &policy };
-                const capture: skills_fixture_domain.MessageCapture = .{ .bound = .{ .skills = &.{.{ .name = "demo", .bytes = "demo" }} } };
                 if (archived) {
-                    var tree: @import("../domain/tree_mail.zig").Hook = .{ .served = storage.servedSet(), .captured = &capture };
+                    var tree: @import("../domain/tree_mail.zig").Hook = .{ .served = storage.servedSet() };
                     const hop = @import("mail.zig").hop;
                     try hop(&storage, sender.slice(), target, &tree, true);
                     try hop(&storage, sender.slice(), target, &tree, true);
@@ -1788,7 +1735,7 @@ test "peer Messages enforce the recipient model policy at delivery and preserve 
                     try hop(&storage, sender.slice(), target, &tree, false);
                     try hop(&storage, target, sender.slice(), &tree, false);
                     policy.models.allow = &.{"model-a"};
-                } else try store_testing.deliverMail(&storage, &capture, .{});
+                } else try store_testing.deliverMail(&storage, .{});
                 for ([_]bool{ false, true }) |widen| {
                     if (widen) policy.models.allow = null;
                     try std.testing.expectError(error.StaleActionAttemptBinding, storage.postAgentMessage(denied, target, "first", .{}));
@@ -1799,12 +1746,12 @@ test "peer Messages enforce the recipient model policy at delivery and preserve 
                     try std.testing.expectEqual(0, state.pending_messages);
                     try std.testing.expectEqual(0, (try store_core.activityPageForTesting(&storage, activity)).count);
                     try std.testing.expectEqual(0, try store_testing.queryU64(&storage, "SELECT count(*) FROM turn WHERE session_ref=?1", .{target}));
-                    try std.testing.expectEqual(0, try store_testing.queryU64(&storage, "SELECT count(*) FROM context_capture WHERE name='demo'", .{}));
+                    try std.testing.expectEqual(0, try store_testing.queryU64(&storage, "SELECT count(*) FROM context_capture", .{}));
                 }
                 const reason = try store_testing.queryU64(&storage, "SELECT resolution_content_id FROM action_operation WHERE action_id=?1 AND resolution_code='failed'", .{denied.action_id});
                 try expectContent(&storage, try testingContentReference(&storage, reason), "Rui could not send this Message: the recipient’s connection does not allow its selected model. Nothing was sent.");
                 const allowed = try shared_fixtures.nextMessageAgent(&storage);
-                try std.testing.expect(try store_testing.sendMessage(&storage, allowed, target, null));
+                try std.testing.expect(try store_testing.sendMessage(&storage, allowed, target));
                 policy.models.allow = &.{"model-a"};
                 try std.testing.expectError(error.StaleActionAttemptBinding, storage.postAgentMessage(allowed, target, "second", .{}));
                 try store_testing.drainPeerMail(&storage);

@@ -18,7 +18,6 @@ const ContentReader = content_domain.ContentReader;
 const TestingPage = store_testing.TestingPage;
 const ModelFailure = model_settlement_domain.ModelFailure;
 const PermissionDecisionReply = command_domain.PermissionDecisionReply;
-const canonicalCwd = store_testing.canonicalCwd;
 const completeConfiguration = store_testing.completeConfiguration;
 const configureTestSession = store_testing.configureTestSession;
 const submitTestMessage = store_testing.submitTestMessage;
@@ -58,9 +57,7 @@ test "a Bash call the Operation did not offer is rejected and keeps its descript
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
 
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-            var command = try completeConfiguration("unoffered-config", "", workspace, "model-a");
+            var command = try completeConfiguration("unoffered-config", "", "model-a");
             command.configuration.tools.state = .value;
             command.configuration.tools = try .of(&.{});
             const reply = try storage.configure(&command, .{});
@@ -69,7 +66,7 @@ test "a Bash call the Operation did not offer is rejected and keeps its descript
             try submitTestMessage(&storage, &tmp, "unoffered-message", "unoffered-message", session.slice(), "classify");
             const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
             const calls = [_]TestingCall{
-                .{ .item_id = "item-1", .name = "bash", .encoded_call_id = "call-1", .decoded_call_id = "call-1", .encoded_arguments = "{\\\"description\\\":\\\"Run\\\",\\\"cmd\\\":\\\"one\\\"}", .decoded_arguments = "{\"description\":\"Run\",\"cmd\":\"one\"}" },
+                .{ .item_id = "item-1", .name = "shell", .encoded_call_id = "call-1", .decoded_call_id = "call-1", .encoded_arguments = "{\\\"operation\\\":\\\"run\\\",\\\"id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"description\\\":\\\"Run\\\",\\\"cmd\\\":\\\"one\\\"}", .decoded_arguments = "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Run\",\"cmd\":\"one\"}" },
             };
             try settleCallsForTesting(&storage, &tmp, binding, "unoffered-metadata", &calls);
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_item WHERE call_ordinal=0 AND rejection_code='unknown_tool' AND call_label='Run'", .{}));
@@ -89,7 +86,7 @@ test "terminal call-result import and read failures preserve canonical authority
             const allocated_session_0 = try configureTestSessionAsk(&import_store, "result-import-config");
             try submitTestMessage(&import_store, &import_tmp, "result-import-message", "result-import-message", allocated_session_0.slice(), "call");
             const import_binding = (try import_store.admitNextModelAttempt(.{})).?.permit.binding;
-            const valid_call = [_]TestingCall{.{ .item_id = "import-item", .name = "bash", .encoded_call_id = "import-call", .decoded_call_id = "import-call", .encoded_arguments = "{\\\"description\\\":\\\"Run no-op command\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"description\":\"Run no-op command\",\"cmd\":\"true\",\"timeout_ms\":null}" }};
+            const valid_call = [_]TestingCall{.{ .item_id = "import-item", .name = "shell", .encoded_call_id = "import-call", .decoded_call_id = "import-call", .encoded_arguments = "{\\\"operation\\\":\\\"run\\\",\\\"id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"description\\\":\\\"Run no-op command\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Run no-op command\",\"cmd\":\"true\",\"timeout_ms\":null}" }};
             try settleCallsForTesting(&import_store, &import_tmp, import_binding, "result-import-metadata", &valid_call);
             var deny: protocol.PermissionDecisionCommand = .{ .action_id = try store_testing.queryU64(&import_store, "SELECT action_id FROM action_operation", .{}) };
             try deny.key.set("result-import-deny");
@@ -155,15 +152,15 @@ test "call classification uses the proposing Operation frozen tool set" {
             try add_bash.key.set("frozen-call-add-bash");
             try add_bash.session.set(session.slice());
             add_bash.configuration.tools.state = .value;
-            add_bash.configuration.tools = try .of(&.{"bash"});
+            add_bash.configuration.tools = try .of(&.{"shell"});
             try std.testing.expect(try storage.configure(&add_bash, .{}) == .accepted);
             const calls = [_]TestingCall{.{
                 .item_id = "frozen-item",
-                .name = "bash",
+                .name = "shell",
                 .encoded_call_id = "frozen-call",
                 .decoded_call_id = "frozen-call",
-                .encoded_arguments = "{\\\"description\\\":\\\"Print frozen marker\\\",\\\"cmd\\\":\\\"echo frozen\\\",\\\"timeout_ms\\\":null}",
-                .decoded_arguments = "{\"description\":\"Print frozen marker\",\"cmd\":\"echo frozen\",\"timeout_ms\":null}",
+                .encoded_arguments = "{\\\"operation\\\":\\\"run\\\",\\\"id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"description\\\":\\\"Print frozen marker\\\",\\\"cmd\\\":\\\"echo frozen\\\",\\\"timeout_ms\\\":null}",
+                .decoded_arguments = "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Print frozen marker\",\"cmd\":\"echo frozen\",\"timeout_ms\":null}",
             }};
             try settleCallsForTesting(&storage, &tmp, binding, "frozen-call-metadata", &calls);
             try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation", .{}));
@@ -208,7 +205,7 @@ test "a frozen local call cannot launch inline after the installation is withdra
 test "a frozen local with a changed or unregistered identity leaves its sibling intact" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            for ([_][]const u8{ "bash", "former_tool" }) |name| {
+            for ([_][]const u8{ "bash", "former_tool", "read_image" }) |name| {
                 var tmp = std.testing.tmpDir(.{});
                 defer tmp.cleanup();
                 const tool_record = @import("../../tool_record.zig");
@@ -222,8 +219,7 @@ test "a frozen local with a changed or unregistered identity leaves its sibling 
                 var storage: Store = undefined;
                 try store_testing.testingStoreWith(case, &storage, &tmp, std.testing.io, .{ .host_tool_set = &host });
                 defer storage.close() catch unreachable;
-                var cwd: [protocol.max_workspace_bytes]u8 = undefined;
-                var command = try completeConfiguration("old-config", "", try canonicalCwd(std.testing.io, &cwd), "model-a");
+                var command = try completeConfiguration("old-config", "", "model-a");
                 command.configuration.tools = try .of(&.{ "fetch_page", "inspect_page" });
                 const session = (try storage.configure(&command, .{})).accepted.session;
                 try submitTestMessage(&storage, &tmp, "old-input", "old-message", session.slice(), "classify");
@@ -252,8 +248,7 @@ test "a frozen local name cannot borrow another installed handler's metadata" {
             var storage: Store = undefined;
             try store_testing.testingStore(engine, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            var cwd: [protocol.max_workspace_bytes]u8 = undefined;
-            var command = try completeConfiguration("mix-config", "", try canonicalCwd(std.testing.io, &cwd), "model-a");
+            var command = try completeConfiguration("mix-config", "", "model-a");
             command.configuration.tools = try .of(&.{ "read_image", "read_transcript" });
             const configured = try storage.configure(&command, .{});
             if (!@import("build_options").bundled_tools) return std.testing.expectEqual(protocol.ConfigurationRejection.unknown_tool, configured.rejected.code);
@@ -293,8 +288,7 @@ test "a frozen local clock is callable only for a saved codec requiring the priv
                 try store_testing.testingStoreWith(engine, &storage, &tmp, std.testing.io, .{ .served = served });
                 var opened = true;
                 defer if (opened) storage.close() catch unreachable;
-                var cwd: [protocol.max_workspace_bytes]u8 = undefined;
-                var command = try completeConfiguration("clock-config", "", try canonicalCwd(std.testing.io, &cwd), "gpt-6.3-astra");
+                var command = try completeConfiguration("clock-config", "", "gpt-6.3-astra");
                 try command.configuration.provider.value.set(@tagName(case.provider));
                 command.configuration.reasoning_effort.state = .value;
                 try command.configuration.reasoning_effort.value.set("persistent");
@@ -346,8 +340,8 @@ test "duplicate trustworthy call identity rolls back every imported consequence"
             try submitTestMessage(&storage, &tmp, "duplicate-call-message", "duplicate-call-message", session.slice(), "duplicate");
             const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
             const calls = [_]TestingCall{
-                .{ .item_id = "duplicate-item-1", .name = "bash", .encoded_call_id = "same-call", .decoded_call_id = "same-call", .encoded_arguments = "{\\\"description\\\":\\\"Run first command\\\",\\\"cmd\\\":\\\"one\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"description\":\"Run first command\",\"cmd\":\"one\",\"timeout_ms\":null}" },
-                .{ .item_id = "duplicate-item-2", .name = "bash", .encoded_call_id = "same-call", .decoded_call_id = "same-call", .encoded_arguments = "{\\\"description\\\":\\\"Run second command\\\",\\\"cmd\\\":\\\"two\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"description\":\"Run second command\",\"cmd\":\"two\",\"timeout_ms\":null}" },
+                .{ .item_id = "duplicate-item-1", .name = "shell", .encoded_call_id = "same-call", .decoded_call_id = "same-call", .encoded_arguments = "{\\\"operation\\\":\\\"run\\\",\\\"id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"description\\\":\\\"Run first command\\\",\\\"cmd\\\":\\\"one\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Run first command\",\"cmd\":\"one\",\"timeout_ms\":null}" },
+                .{ .item_id = "duplicate-item-2", .name = "shell", .encoded_call_id = "same-call", .decoded_call_id = "same-call", .encoded_arguments = "{\\\"operation\\\":\\\"run\\\",\\\"id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"description\\\":\\\"Run second command\\\",\\\"cmd\\\":\\\"two\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Run second command\",\"cmd\":\"two\",\"timeout_ms\":null}" },
             };
             try std.testing.expectError(
                 error.InvalidProviderEnvelope,
@@ -379,11 +373,11 @@ test "a call id repeated in a later call batch fails the settlement" {
                 const id = try std.fmt.bufPrint(call_id, "call-{d}", .{if (index == 64) 0 else index});
                 call.* = .{
                     .item_id = try std.fmt.bufPrint(item_id, "item-{d}", .{index}),
-                    .name = "bash",
+                    .name = "shell",
                     .encoded_call_id = id,
                     .decoded_call_id = id,
-                    .encoded_arguments = "{\\\"description\\\":\\\"Run it\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":null}",
-                    .decoded_arguments = "{\"description\":\"Run it\",\"cmd\":\"true\",\"timeout_ms\":null}",
+                    .encoded_arguments = "{\\\"operation\\\":\\\"run\\\",\\\"id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"description\\\":\\\"Run it\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":null}",
+                    .decoded_arguments = "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Run it\",\"cmd\":\"true\",\"timeout_ms\":null}",
                 };
             }
             try std.testing.expectError(error.InvalidProviderEnvelope, settleCallsForTesting(&storage, &tmp, binding, "repeat-call", &calls));
@@ -872,11 +866,11 @@ test "valid and rejected call populations grow independently" {
                 const valid_call = try std.fmt.bufPrint(&valid_call_storage[index], "valid-call-{d}", .{index});
                 valid_calls[index] = .{
                     .item_id = valid_item,
-                    .name = "bash",
+                    .name = "shell",
                     .encoded_call_id = valid_call,
                     .decoded_call_id = valid_call,
-                    .encoded_arguments = "{\\\"description\\\":\\\"Run no-op command\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":null}",
-                    .decoded_arguments = "{\"description\":\"Run no-op command\",\"cmd\":\"true\",\"timeout_ms\":null}",
+                    .encoded_arguments = "{\\\"operation\\\":\\\"run\\\",\\\"id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"description\\\":\\\"Run no-op command\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":null}",
+                    .decoded_arguments = "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Run no-op command\",\"cmd\":\"true\",\"timeout_ms\":null}",
                 };
                 const rejected_item = try std.fmt.bufPrint(&rejected_item_storage[index], "rejected-item-{d}", .{index});
                 const rejected_call = try std.fmt.bufPrint(&rejected_call_storage[index], "rejected-call-{d}", .{index});
@@ -1200,9 +1194,7 @@ test "model output pages generated extras and decoded text across MySQL queue an
 }
 
 fn admitMessageBinding(storage: *Store, tmp: *std.testing.TmpDir, name: []const u8) !AttemptBinding {
-    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-    var command = try completeConfiguration(name, "", workspace, "model-a");
+    var command = try completeConfiguration(name, "", "model-a");
     const reply = try storage.configure(&command, .{});
     try std.testing.expect(reply == .accepted);
     try submitTestMessage(storage, tmp, "run-message", "run-message", reply.accepted.session.slice(), "run");
@@ -1215,7 +1207,7 @@ fn admitBashBinding(storage: *Store, tmp: *std.testing.TmpDir, name: []const u8)
     return (try storage.admitNextModelAttempt(.{})).?.permit.binding;
 }
 
-const bash_call: TestingCall = .{ .item_id = "item-1", .name = "bash", .encoded_call_id = "call-1", .decoded_call_id = "call-1", .encoded_arguments = "{\\\"description\\\":\\\"Run\\\",\\\"cmd\\\":\\\"true\\\"}", .decoded_arguments = "{\"description\":\"Run\",\"cmd\":\"true\"}" };
+const bash_call: TestingCall = .{ .item_id = "item-1", .name = "shell", .encoded_call_id = "call-1", .decoded_call_id = "call-1", .encoded_arguments = "{\\\"operation\\\":\\\"run\\\",\\\"id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"description\\\":\\\"Run\\\",\\\"cmd\\\":\\\"true\\\"}", .decoded_arguments = "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Run\",\"cmd\":\"true\"}" };
 
 fn settleModelUnit(storage: *Store, item: Store.SettleItem) !?action_domain.ActionAttemptAdmission {
     const lane = storage.bindTo(&item.binding.session);
@@ -1503,8 +1495,7 @@ test "an offline model write stays committed when the next client succeeds or fa
                 var output: shared_fixtures.TestOutput = .{};
                 try output.openMessage(&tmp, "host-output", "done");
                 defer output.close();
-                var cwd: [protocol.max_workspace_bytes]u8 = undefined;
-                const command = try completeConfiguration("waiting-client", "", try canonicalCwd(std.testing.io, &cwd), "model-a");
+                const command = try completeConfiguration("waiting-client", "", "model-a");
                 var jobs: @This() = .{ .storage = &storage, .settlement = binding, .output = &output, .command = &command, .fail_client = fail_client };
                 const generation = storage.commitGeneration();
                 try jobs.writeModel();

@@ -8,7 +8,6 @@ const store_testing = @import("../testing.zig");
 const ContentReader = content_domain.ContentReader;
 const ContentReference = content_domain.ContentReference;
 const TestingReader = store_testing.TestingReader;
-const canonicalCwd = store_testing.canonicalCwd;
 const completeConfiguration = store_testing.completeConfiguration;
 const configureTestSession = store_testing.configureTestSession;
 const submitTestMessage = store_testing.submitTestMessage;
@@ -82,9 +81,7 @@ test "external content import follows sealed descriptor custody" {
             try replacement_file.writeStreamingAll(std.testing.io, replacement);
             replacement_file.close(std.testing.io);
 
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-            var command = try completeConfiguration("sealed", "", workspace, "model-a");
+            var command = try completeConfiguration("sealed", "", "model-a");
             command.configuration.instructions = .{
                 .state = .value,
                 .file = file,
@@ -120,9 +117,7 @@ test "external content identity is verified before canonical commit" {
             const file = try tmp.dir.createFile(std.testing.io, "changed", .{ .read = true });
             try file.writeStreamingAll(std.testing.io, captured);
             try file.sync(std.testing.io);
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-            var command = try completeConfiguration("changed", "", workspace, "model-a");
+            var command = try completeConfiguration("changed", "", "model-a");
             command.configuration.instructions = .{
                 .state = .value,
                 .file = file,
@@ -148,11 +143,9 @@ test "content verification failure rolls back new imports and deduplicated input
                     var storage: Store = undefined;
                     try store_testing.testingStore(store_case, &storage, &tmp, std.testing.io);
                     defer storage.close() catch unreachable;
-                    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-                    const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
                     const length: usize = if (case == .empty_digest) 0 else protocol.content_window_bytes * 2 + 17;
 
-                    var initial = try completeConfiguration("initial", "", workspace, "model-a");
+                    var initial = try completeConfiguration("initial", "", "model-a");
                     initial.configuration.instructions = try testingContent(&tmp, "original", 'a', length);
                     defer initial.removeTemporaryContent(std.testing.io) catch unreachable;
                     var session: protocol.Bounded(protocol.max_session_bytes) = .{};
@@ -165,7 +158,7 @@ test "content verification failure rolls back new imports and deduplicated input
                     const command_count = try store_testing.queryU64(&storage, "SELECT count(*) FROM command", .{});
                     const revision_count = try store_testing.queryU64(&storage, "SELECT count(*) FROM session_revision", .{});
 
-                    var command = try completeConfiguration("invalid", session.slice(), workspace, "model-a");
+                    var command = try completeConfiguration("invalid", session.slice(), "model-a");
                     command.configuration.instructions = try testingContent(&tmp, "invalid", 'b', length);
                     defer command.removeTemporaryContent(std.testing.io) catch unreachable;
                     const content = &command.configuration.instructions;
@@ -222,8 +215,6 @@ test "a client's write that fails answers infrastructure_failure for every comma
                 var storage: Store = undefined;
                 try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
                 defer storage.close() catch unreachable;
-                var cwd: [std.fs.max_path_bytes]u8 = undefined;
-                const workspace = try canonicalCwd(std.testing.io, &cwd);
                 const session = try configureTestSession(&storage, "faulted");
                 var wake = try @import("../../DispatchWake.zig").init();
                 defer wake.deinit();
@@ -240,7 +231,7 @@ test "a client's write that fails answers infrastructure_failure for every comma
                 var request: Request = .{ .store = &storage, .fixture = true, .memory = .init(std.testing.allocator), .wake = .{ .context = &wake, .notify = notify } };
                 defer request.deinit();
 
-                var configure = try completeConfiguration("write", "", workspace, "model-a");
+                var configure = try completeConfiguration("write", "", "model-a");
                 if (kind == .instructions) configure.configuration.instructions = try testingContent(&tmp, "instructions", 'b', 64);
                 defer configure.removeTemporaryContent(std.testing.io) catch unreachable;
                 const file = try tmp.dir.createFile(std.testing.io, "text", .{ .read = true });
@@ -252,8 +243,8 @@ test "a client's write that fails answers infrastructure_failure for every comma
                 try pin.session.set(session.slice());
 
                 switch (kind) {
-                    .configure, .instructions => try request.write(.configure, &configure, .{ .committed = null, .initial = null, .reload = null, .preset = null, .receipt = null }, faults),
-                    .message => try request.write(.message, &message, .{ .initial = null, .captured = null, .committed = null, .receipt = null, .parts = null }, faults),
+                    .configure, .instructions => try request.write(.configure, &configure, .{ .preset = null, .receipt = null }, faults),
+                    .message => try request.write(.message, &message, .{ .receipt = null, .parts = null }, faults),
                     .session_pin => try request.write(.session_pin, &pin, {}, faults),
                 }
                 switch (try receive(&request, units)) {
@@ -299,9 +290,7 @@ test "content import reads once and rolls back sources that change during readin
                 Probe.change = change;
                 Probe.bytes_read = 0;
 
-                var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-                const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-                var command = try completeConfiguration("read-probe", "", workspace, "model-a");
+                var command = try completeConfiguration("read-probe", "", "model-a");
                 const length = protocol.content_window_bytes * 2 + 17;
                 command.configuration.instructions = try testingContent(&tmp, "source", 'q', length);
                 defer command.removeTemporaryContent(std.testing.io) catch unreachable;
@@ -700,7 +689,7 @@ fn expectPagedPayload(kind: Payload) !void {
             },
             .action => {
                 const session = try shared_fixtures.configureTestSessionWithMode(&storage, "paged", "bypass");
-                _ = try shared_fixtures.proposeBash(&storage, &tmp, session.slice(), "{\"description\":\"Result\",\"cmd\":\"true\"}");
+                _ = try shared_fixtures.proposeBash(&storage, &tmp, session.slice(), "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Result\",\"cmd\":\"true\"}");
                 const binding = (try storage.admitNextActionAttempt(.{ .free_credit = .one, .mcp_open = true }, 30_000, .{})).?.permit.binding;
                 try std.testing.expect((try storage.settleActionAttempt(binding, .succeeded, text, .{})).outcome == .effect);
             },

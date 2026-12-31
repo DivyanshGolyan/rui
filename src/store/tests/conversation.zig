@@ -10,7 +10,6 @@ const content_domain = @import("../domain/content.zig");
 const store_testing = @import("../testing.zig");
 const ContentReader = content_domain.ContentReader;
 const OutputMetadataWriter = store_testing.OutputMetadataWriter;
-const canonicalCwd = store_testing.canonicalCwd;
 const completeConfiguration = store_testing.completeConfiguration;
 const configureTestSession = store_testing.configureTestSession;
 const submitTestMessage = store_testing.submitTestMessage;
@@ -28,9 +27,7 @@ test "INS-4 conversation rows hold a fixed end, leave out settings and continue 
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-            var configuration = try completeConfiguration("public-config", "", workspace, "model-a");
+            var configuration = try completeConfiguration("public-config", "", "model-a");
             configuration.configuration.compaction_trigger.state = .value;
             try configuration.configuration.compaction_trigger.value.set("1000000000");
             const created_session_0_reply = try storage.configure(&configuration, .{});

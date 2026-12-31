@@ -14,7 +14,6 @@ const AcceptedMessage = command_domain.AcceptedMessage;
 const ActionExecutionInput = action_domain.ActionExecutionInput;
 const ContentReader = content_domain.ContentReader;
 const TestingPage = store_testing.TestingPage;
-const canonicalCwd = store_testing.canonicalCwd;
 const completeConfiguration = store_testing.completeConfiguration;
 const completeMessage = store_testing.completeMessage;
 const configureTestSession = store_testing.configureTestSession;
@@ -32,9 +31,7 @@ test "a creating Message with require_model creates nothing without a model" {
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-            const settings = try completeConfiguration("composer", "", workspace, "model-a");
+            const settings = try completeConfiguration("composer", "", "model-a");
             var message: wire_request.MessageCommand = .{ .configuration = settings.configuration, .require_model = true };
             try message.key.set("composer");
             message.text = try testingBytesContent(&tmp, "composer-message", "start here");
@@ -133,11 +130,11 @@ fn runningBashSession(storage: *Store, tmp: *std.testing.TmpDir, key: []const u8
     const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
     const calls = [_]shared_fixtures.TestingCall{.{
         .item_id = "bash-item",
-        .name = "bash",
+        .name = "shell",
         .encoded_call_id = "bash-call",
         .decoded_call_id = "bash-call",
-        .encoded_arguments = "{\\\"description\\\":\\\"Run no-op command\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":null}",
-        .decoded_arguments = "{\"description\":\"Run no-op command\",\"cmd\":\"true\",\"timeout_ms\":null}",
+        .encoded_arguments = "{\\\"operation\\\":\\\"run\\\",\\\"id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"description\\\":\\\"Run no-op command\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":null}",
+        .decoded_arguments = "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Run no-op command\",\"cmd\":\"true\",\"timeout_ms\":null}",
     }};
     try shared_fixtures.settleCallsForTesting(storage, tmp, model, key, &calls);
     _ = (try storage.admitNextActionAttempt(.{ .free_credit = .one, .mcp_open = true }, 300_000, .{})).?;
@@ -212,7 +209,7 @@ fn expectCreationReceipt(expected: @import("../../creation_receipt.zig").Configu
     try std.testing.expectEqualStrings(expected.connection.slice(), actual.connection.slice());
     try std.testing.expectEqualStrings(expected.model.slice(), actual.model.slice());
     try std.testing.expectEqualDeep(expected.reasoning_effort, actual.reasoning_effort);
-    try std.testing.expectEqualStrings(expected.workspace.slice(), actual.workspace.slice());
+    try std.testing.expectEqualDeep(expected.workspace, actual.workspace);
     try std.testing.expectEqualStrings(expected.tools.slice(), actual.tools.slice());
     try std.testing.expectEqualStrings(expected.loaded_tools.slice(), actual.loaded_tools.slice());
     try std.testing.expectEqual(expected.permission_mode, actual.permission_mode);
@@ -224,9 +221,7 @@ test "initial Message atomically allocates its Session and replays its original 
         fn run(case: *store_testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-            const settings = try completeConfiguration("start", "", workspace, "model-a");
+            const settings = try completeConfiguration("start", "", "model-a");
             var message: wire_request.MessageCommand = .{ .configuration = settings.configuration };
             try message.key.set("start");
             message.text = try testingBytesContent(&tmp, "initial-message", "assignment\x00雪\n\n");
@@ -256,10 +251,10 @@ test "initial Message atomically allocates its Session and replays its original 
                 try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session", .{}));
                 var refused = message;
                 try refused.key.set("invalid-initial-settings");
-                refused.configuration.?.workspace.value = .{};
+                try refused.configuration.?.compaction_trigger.value.set("0");
                 const rejected = storage.submitMessageWithModel(&refused, null, .{});
                 try std.testing.expect(rejected == .rejected);
-                try std.testing.expectEqual(protocol.MessageRejection.invalid_workspace, rejected.rejected.code);
+                try std.testing.expectEqual(protocol.MessageRejection.invalid_compaction_trigger, rejected.rejected.code);
                 try std.testing.expect(storage.submitMessageWithModel(&refused, null, .{}).rejected.replayed);
                 try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session", .{}));
             }
@@ -318,9 +313,7 @@ test "message rejections replay before current Session checks without retained i
             try std.testing.expect(rejected == .rejected);
             try std.testing.expectEqual(protocol.MessageRejection.unknown_session, rejected.rejected.code);
 
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-            var configuration = try completeConfiguration("configure-later", "", workspace, "model-a");
+            var configuration = try completeConfiguration("configure-later", "", "model-a");
             const configured = try storage.configure(&configuration, .{});
             try std.testing.expect(configured == .accepted);
             try std.testing.expectEqualStrings(message.session.slice(), configured.accepted.session.slice());
@@ -353,12 +346,12 @@ test "a peer Message is recorded with the sender Session of the Action that deli
             var tools: wire_request.ConfigureCommand = .{};
             try tools.key.set("sender-tools");
             try tools.session.set(sender);
-            tools.configuration.tools = try .of(&.{ "bash", "message_agent" });
+            tools.configuration.tools = try .of(&.{ "message_agent", "shell" });
             tools.configuration.permission_mode.state = .value;
             try tools.configuration.permission_mode.value.set("bypass");
             try std.testing.expect(try storage.configure(&tools, .{}) == .accepted);
             const action = try shared_fixtures.proposeMessageAgent(&storage, &tmp, sender, allocated_session_1.slice(), "look at this\nsecond line");
-            try std.testing.expect(try store_testing.sendMessage(&storage, action, allocated_session_1.slice(), null));
+            try std.testing.expect(try store_testing.sendMessage(&storage, action, allocated_session_1.slice()));
             try std.testing.expectEqual(@as(u64, 1), (try storage.inspectSessionForTesting(allocated_session_1.slice())).pending_messages);
 
             var session: protocol.Bounded(protocol.max_session_bytes) = .{};
@@ -405,7 +398,7 @@ test "a Session may message itself: its own message_agent Action is admitted and
             try tools.configuration.permission_mode.value.set("bypass");
             try std.testing.expect(try storage.configure(&tools, .{}) == .accepted);
             const action = try shared_fixtures.proposeMessageAgent(&storage, &tmp, self_id.slice(), self_id.slice(), "note to self");
-            try std.testing.expect(try store_testing.sendMessage(&storage, action, self_id.slice(), null));
+            try std.testing.expect(try store_testing.sendMessage(&storage, action, self_id.slice()));
             try std.testing.expectEqual(@as(u64, 1), (try storage.inspectSessionForTesting(self_id.slice())).pending_messages);
         }
     }.run);
@@ -420,10 +413,8 @@ test "refused creation and addressed sends keep their command identity and repla
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
 
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-            var configuration = try completeConfiguration("creation-refusal-session", "", workspace, "model-a");
-            configuration.configuration.tools = try .of(&.{"bash"});
+            var configuration = try completeConfiguration("creation-refusal-session", "", "model-a");
+            configuration.configuration.tools = try .of(&.{"shell"});
             const configured = try storage.configure(&configuration, .{});
             try std.testing.expect(configured == .accepted);
             const sender = configured.accepted.session;
@@ -434,7 +425,7 @@ test "refused creation and addressed sends keep their command identity and repla
             try file.sync(std.testing.io);
             var message = try completeMessage("creation-refusal-message", "", file, text);
             defer message.removeTemporaryContent(std.testing.io) catch unreachable;
-            var creation = try completeConfiguration("unused-creation-key", "", workspace, "gpt-6.1-sol");
+            var creation = try completeConfiguration("unused-creation-key", "", "gpt-6.1-sol");
             creation.configuration.reasoning_effort.state = .value;
             try creation.configuration.reasoning_effort.value.set("none");
             message.configuration = creation.configuration;
@@ -528,15 +519,13 @@ test "a refused Message leaves the configuration its Session already had" {
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-            var configure = try completeConfiguration("configured-then-refused", "", workspace, "model-a");
-            configure.configuration.tools = try .of(&.{"bash"});
+            var configure = try completeConfiguration("configured-then-refused", "", "model-a");
+            configure.configuration.tools = try .of(&.{"shell"});
             const configured = try storage.configure(&configure, .{});
             try std.testing.expect(configured == .accepted);
             const session = configured.accepted.session;
             const before = try storage.inspectSessionForTesting(session.slice());
-            try expectOfferedToolNames(&storage, &tmp, session.slice(), &.{"bash"});
+            try expectOfferedToolNames(&storage, &tmp, session.slice(), &.{"shell"});
 
             storage.servedSet().* = protocol.Served{};
             const text = "refused after configure";
@@ -557,7 +546,7 @@ test "a refused Message leaves the configuration its Session already had" {
             try std.testing.expectEqual(before.compaction_trigger, after.compaction_trigger);
             try std.testing.expectEqual(before.reasoning_effort, after.reasoning_effort);
             try std.testing.expectEqual(@as(u64, 0), after.pending_messages);
-            try expectOfferedToolNames(&storage, &tmp, session.slice(), &.{"bash"});
+            try expectOfferedToolNames(&storage, &tmp, session.slice(), &.{"shell"});
         }
     }.run);
 }
@@ -699,12 +688,9 @@ test "message observation validates accepted admission references independently"
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
 
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
             var primary_configuration = try completeConfiguration(
                 "reference-primary-configure",
                 "",
-                workspace,
                 "model-a",
             );
             const created_session_0_reply = try storage.configure(&primary_configuration, .{});
@@ -713,7 +699,6 @@ test "message observation validates accepted admission references independently"
             var other_configuration = try completeConfiguration(
                 "reference-other-configure",
                 "",
-                workspace,
                 "model-a",
             );
             const other_reply = try storage.configure(&other_configuration, .{});
@@ -764,12 +749,9 @@ test "message observation rejects an answer attached to processing durable facts
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
 
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
             var configuration = try completeConfiguration(
                 "corrupt-observation-configure",
                 "",
-                workspace,
                 "model-a",
             );
             const created_session_0_reply = try storage.configure(&configuration, .{});
@@ -807,9 +789,7 @@ test "message conflicts and failed commits cannot create another admission" {
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
 
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-            var configuration = try completeConfiguration("configure", "", workspace, "model-a");
+            var configuration = try completeConfiguration("configure", "", "model-a");
             const created_session_0_reply = try storage.configure(&configuration, .{});
             try std.testing.expect(created_session_0_reply == .accepted);
             const created_session_0 = created_session_0_reply.accepted.session;
@@ -839,7 +819,7 @@ test "message conflicts and failed commits cannot create another admission" {
             changed.text.file = null;
             changed.text.length += 1;
             try std.testing.expect(storage.submitMessageWithModel(&changed, null, .{}) == .conflict);
-            var changed_kind = try completeConfiguration("message", created_session_0.slice(), workspace, "model-a");
+            var changed_kind = try completeConfiguration("message", created_session_0.slice(), "model-a");
             try std.testing.expect(try storage.configure(&changed_kind, .{}) == .conflict);
             try std.testing.expectEqual(@as(u64, 1), (try storage.inspectSessionForTesting(created_session_0.slice())).pending_messages);
             try storage.close();
@@ -855,9 +835,7 @@ test "failed message import rolls back content command and admission" {
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
 
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-            var configuration = try completeConfiguration("configure", "", workspace, "model-a");
+            var configuration = try completeConfiguration("configure", "", "model-a");
             const created_session_0_reply = try storage.configure(&configuration, .{});
             try std.testing.expect(created_session_0_reply == .accepted);
             const created_session_0 = created_session_0_reply.accepted.session;
@@ -1325,9 +1303,7 @@ test "creating captured Messages reuse matching configuration content" {
                     var storage: Store = undefined;
                     try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
                     defer storage.close() catch unreachable;
-                    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-                    const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-                    const settings = try completeConfiguration("matching-config", "", workspace, "model-a");
+                    const settings = try completeConfiguration("matching-config", "", "model-a");
                     var message: custody.MessageCommand = .{ .configuration = settings.configuration };
                     try message.key.set("matching-message");
                     defer message.removeTemporaryContent(std.testing.io) catch unreachable;
@@ -1383,9 +1359,7 @@ test "creating Message replay reads independently of Session history in rounds" 
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-            const settings = try completeConfiguration("receipt-rounds", "", workspace, "model-a");
+            const settings = try completeConfiguration("receipt-rounds", "", "model-a");
             var message: wire_request.MessageCommand = .{ .configuration = settings.configuration };
             try message.key.set("receipt-rounds");
             message.text = try testingBytesContent(&tmp, "receipt-rounds-input", "initial");
@@ -1419,13 +1393,13 @@ test "ADM-38 a creating configure or message answers with the receipt of what it
     try store_testing.forEachEngine(struct {
         const Receipt = @import("../../creation_receipt.zig").Configuration;
 
-        fn expectSaved(receipt: *const Receipt, workspace: []const u8) !void {
+        fn expectSaved(receipt: *const Receipt) !void {
             try std.testing.expectEqualStrings("codex", receipt.connection.slice());
             try std.testing.expectEqualStrings("model-a", receipt.model.slice());
             try std.testing.expectEqual(@as(?@TypeOf(receipt.reasoning_effort.?), .low), receipt.reasoning_effort);
-            try std.testing.expectEqualStrings(workspace, receipt.workspace.slice());
-            try std.testing.expectEqualStrings("bash,find_tools,web_search", receipt.tools.slice());
-            try std.testing.expectEqualStrings("bash,find_tools", receipt.loaded_tools.slice());
+            try std.testing.expect(receipt.workspace == null);
+            try std.testing.expectEqualStrings("find_tools,shell,web_search", receipt.tools.slice());
+            try std.testing.expectEqualStrings("find_tools,shell", receipt.loaded_tools.slice());
             try std.testing.expectEqual(.ask, receipt.permission_mode);
             try std.testing.expectEqual(@as(?u64, 100), receipt.compaction_trigger);
         }
@@ -1434,11 +1408,9 @@ test "ADM-38 a creating configure or message answers with the receipt of what it
             for ([_]bool{ false, true }) |as_message| {
                 var tmp = std.testing.tmpDir(.{});
                 defer tmp.cleanup();
-                var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-                const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-                var create = try completeConfiguration("receipt-owner", "", workspace, "model-a");
-                create.configuration.tools = try .of(&.{ "bash", "find_tools", "web_search" });
-                create.configuration.loaded_tools = try .of(&.{ "bash", "find_tools" });
+                var create = try completeConfiguration("receipt-owner", "", "model-a");
+                create.configuration.tools = try .of(&.{ "find_tools", "shell", "web_search" });
+                create.configuration.loaded_tools = try .of(&.{ "find_tools", "shell" });
                 try create.configuration.permission_mode.value.set("ask");
                 try create.configuration.compaction_trigger.value.set("100");
                 create.configuration.reasoning_effort.state = .value;
@@ -1462,8 +1434,8 @@ test "ADM-38 a creating configure or message answers with the receipt of what it
                         try std.testing.expect(reply == .accepted and reply.accepted.created and !reply.accepted.replayed and reply.accepted.configuration == &created);
                         session = reply.accepted.session;
                     }
-                    try expectSaved(&created, workspace);
-                    var edit = try completeConfiguration("receipt-owner-edit", session.slice(), workspace, "model-b");
+                    try expectSaved(&created);
+                    var edit = try completeConfiguration("receipt-owner-edit", session.slice(), "model-b");
                     edit.configuration.permission_mode.state = .value;
                     try edit.configuration.permission_mode.value.set("bypass");
                     edit.configuration.compaction_trigger.state = .value;
@@ -1477,7 +1449,7 @@ test "ADM-38 a creating configure or message answers with the receipt of what it
                         const reply = try storage.configureInto(&create, &replayed, .{});
                         try std.testing.expect(reply == .accepted and reply.accepted.replayed and reply.accepted.configuration == &replayed);
                     }
-                    try expectSaved(&replayed, workspace);
+                    try expectSaved(&replayed);
                 }
                 {
                     var storage: Store = undefined;
@@ -1491,7 +1463,7 @@ test "ADM-38 a creating configure or message answers with the receipt of what it
                         const reply = try storage.configureInto(&create, &replayed, .{});
                         try std.testing.expect(reply == .accepted and reply.accepted.replayed);
                     }
-                    try expectSaved(&replayed, workspace);
+                    try expectSaved(&replayed);
                 }
             }
         }
@@ -1503,9 +1475,7 @@ test "creating configure replay reads independently of Session history in rounds
         fn run(case: *store_testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-            var create = try completeConfiguration("configure-receipt", "", workspace, "model-a");
+            var create = try completeConfiguration("configure-receipt", "", "model-a");
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
@@ -1526,7 +1496,7 @@ test "creating configure replay reads independently of Session history in rounds
             for (0..64) |index| {
                 var key: [64]u8 = undefined;
                 const name = try std.fmt.bufPrint(&key, "configure-receipt-revision-{d}", .{index});
-                var update = try completeConfiguration(name, session.slice(), workspace, if (index % 2 == 0) "model-b" else "model-a");
+                var update = try completeConfiguration(name, session.slice(), if (index % 2 == 0) "model-b" else "model-a");
                 try std.testing.expect((try storage.configure(&update, .{})) == .accepted);
             }
             const many = shared_fixtures.TwinRounds.start(&storage);
@@ -1545,11 +1515,9 @@ test "legacy creation receipts resolve null compaction and replay creating Messa
         fn run(case: *store_testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-            var create = try completeConfiguration("legacy-receipt-config", "", workspace, "model-a");
+            var create = try completeConfiguration("legacy-receipt-config", "", "model-a");
             create.configuration.compaction_trigger.state = .explicit_null;
-            var settings = try completeConfiguration("legacy-receipt-message", "", workspace, "model-a");
+            var settings = try completeConfiguration("legacy-receipt-message", "", "model-a");
             settings.configuration.compaction_trigger.state = .explicit_null;
             var message: wire_request.MessageCommand = .{ .configuration = settings.configuration };
             try message.key.set("legacy-receipt-message");
@@ -1574,6 +1542,8 @@ test "legacy creation receipts resolve null compaction and replay creating Messa
                 try std.testing.expectEqual(@as(?u64, expected), submitted.accepted.configuration.?.compaction_trigger);
                 try std.testing.expectEqual(expected, try store_testing.queryU64(&storage, "SELECT compaction_trigger FROM session_revision WHERE session_ref=?1 AND revision=1", .{configured_session.slice()}));
                 try std.testing.expectEqual(expected, try store_testing.queryU64(&storage, "SELECT compaction_trigger FROM session_revision WHERE session_ref=?1 AND revision=1", .{message_session.slice()}));
+                try std.testing.expect(configured_receipt.workspace == null and submitted_receipt.workspace == null);
+                try store_testing.exec(&storage, "INSERT INTO session_origin(birth_id,workspace,workspace_digest,workspace_key) SELECT birth_id,'/home/user/rui-pr6d',X'4f734373106b18b4300a06683393f27fe72fcb98f82b72cb0a3b98950e714433',1 FROM session WHERE session_ref IN (?1,?2)", .{ configured_session.slice(), message_session.slice() });
                 try store_testing.exec(&storage, "UPDATE session_revision SET compaction_trigger=NULL WHERE session_ref=?1 AND revision=1", .{configured_session.slice()});
                 try store_testing.exec(&storage, "UPDATE session_revision SET compaction_trigger=NULL WHERE session_ref=?1 AND revision=1", .{message_session.slice()});
                 try store_testing.exec(&storage, "UPDATE command SET created=0 WHERE command_key=?1", .{message.key.slice()});
@@ -1592,6 +1562,8 @@ test "legacy creation receipts resolve null compaction and replay creating Messa
                 const submitted = storage.submitMessageWithModelInto(&message, null, &submitted_receipt, .{});
                 try std.testing.expect(submitted == .accepted and submitted.accepted.replayed and submitted.accepted.configuration != null);
                 try std.testing.expectEqualStrings(message_session.slice(), submitted.accepted.session.slice());
+                try std.testing.expectEqualStrings("/home/user/rui-pr6d", configured_receipt.workspace.?.slice());
+                try std.testing.expectEqualStrings("/home/user/rui-pr6d", submitted_receipt.workspace.?.slice());
                 try std.testing.expectEqual(@as(?u64, expected), submitted.accepted.configuration.?.compaction_trigger);
             }
         }
@@ -1609,11 +1581,9 @@ test "creation receipt answers SessionDamaged without fencing for a mismatched r
                     var storage: Store = undefined;
                     try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
                     defer storage.close() catch unreachable;
-                    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-                    const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-                    var create = try completeConfiguration("receipt-corrupt", "", workspace, "model-a");
-                    create.configuration.tools = try .of(&.{ "bash", "find_tools", "web_search" });
-                    create.configuration.loaded_tools = try .of(&.{ "bash", "find_tools" });
+                    var create = try completeConfiguration("receipt-corrupt", "", "model-a");
+                    create.configuration.tools = try .of(&.{ "find_tools", "shell", "web_search" });
+                    create.configuration.loaded_tools = try .of(&.{ "find_tools", "shell" });
                     var message: wire_request.MessageCommand = .{ .configuration = create.configuration };
                     try message.key.set("receipt-corrupt");
                     message.text = try testingBytesContent(&tmp, "receipt-corrupt-input", "initial");
@@ -1678,9 +1648,7 @@ test "caller owned creation receipt survives later Store operations and failed c
             for ([_]bool{ false, true }) |as_message| {
                 var tmp = std.testing.tmpDir(.{});
                 defer tmp.cleanup();
-                var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-                const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-                const create = try completeConfiguration("owned-receipt", "", workspace, "model-a");
+                const create = try completeConfiguration("owned-receipt", "", "model-a");
                 var message: wire_request.MessageCommand = .{ .configuration = create.configuration };
                 try message.key.set("owned-receipt");
                 message.text = try testingBytesContent(&tmp, "owned-receipt-input", "initial");
@@ -1717,7 +1685,7 @@ test "caller owned creation receipt survives later Store operations and failed c
                         try std.testing.expect(storage.submitMessageWithModelInto(&changed, null, &later_receipt, .{}) == .conflict);
                         var rejected = message;
                         try rejected.key.set("owned-receipt-rejected");
-                        rejected.configuration.?.workspace.value = .{};
+                        try rejected.configuration.?.compaction_trigger.value.set("0");
                         try std.testing.expect(storage.submitMessageWithModelInto(&rejected, null, &later_receipt, .{}) == .rejected);
                         var failed = message;
                         try failed.key.set("owned-receipt-failed");
@@ -1728,7 +1696,7 @@ test "caller owned creation receipt survives later Store operations and failed c
                         try std.testing.expect((try storage.configureInto(&changed, &later_receipt, .{})) == .conflict);
                         var rejected = create;
                         try rejected.key.set("owned-receipt-rejected");
-                        rejected.configuration.workspace.value = .{};
+                        try rejected.configuration.compaction_trigger.value.set("0");
                         try std.testing.expect((try storage.configureInto(&rejected, &later_receipt, .{})) == .rejected);
                         var failed = create;
                         try failed.key.set("owned-receipt-failed");
@@ -1810,10 +1778,8 @@ test "offline creation receipt survives a later successful or failed write" {
                 var storage: Store = undefined;
                 try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
                 defer storage.close() catch {};
-                var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-                const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-                const first = try completeConfiguration("batch-receipt-first", "", workspace, "model-a");
-                const second = try completeConfiguration("batch-receipt-second", "", workspace, "model-b");
+                const first = try completeConfiguration("batch-receipt-first", "", "model-a");
+                const second = try completeConfiguration("batch-receipt-second", "", "model-b");
                 var first_message: wire_request.MessageCommand = .{ .configuration = first.configuration };
                 try first_message.key.set("batch-receipt-first");
                 first_message.text = try testingBytesContent(&tmp, "batch-receipt-first-input", "first");
@@ -1850,11 +1816,9 @@ test "fresh creation rejects reused corrupt tool sets" {
                         var storage: Store = undefined;
                         try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
                         defer storage.close() catch unreachable;
-                        var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-                        const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-                        var seed = try completeConfiguration("reuse-seed", "", workspace, "model-a");
-                        seed.configuration.tools = try .of(&.{ "bash", "find_tools", "web_search" });
-                        seed.configuration.loaded_tools = try .of(&.{ "bash", "find_tools" });
+                        var seed = try completeConfiguration("reuse-seed", "", "model-a");
+                        seed.configuration.tools = try .of(&.{ "find_tools", "shell", "web_search" });
+                        seed.configuration.loaded_tools = try .of(&.{ "find_tools", "shell" });
                         const created = try storage.configure(&seed, .{});
                         try std.testing.expect(created == .accepted);
                         const session = created.accepted.session;
@@ -1915,18 +1879,16 @@ test "creation image defaults and parent authority match receipts on replay" {
                 var storage: Store = undefined;
                 try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
                 defer storage.close() catch unreachable;
-                var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-                const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
                 const policy = @import("configuration.zig").catalogPolicy("codex", "azure");
                 for (storage.servedSet().entries[0..storage.servedSet().len]) |*entry| {
                     if (entry.name.eql(policy.name)) entry.formats = .{ .policy = &policy };
                 }
-                var create = try completeConfiguration("image-default-create", "", workspace, if (images) "unlisted-model" else "gpt-3.5-turbo-0125");
+                var create = try completeConfiguration("image-default-create", "", if (images) "unlisted-model" else "gpt-3.5-turbo-0125");
                 create.configuration.compaction_trigger.state = .omitted;
-                create.configuration.tools = if (explicit) try .of(&.{"bash"}) else .{};
-                if (loaded != .omitted) create.configuration.loaded_tools = if (!explicit and loaded == .reachable) try .of(&.{ "bash", "find_tools" }) else try .of(&.{"bash"});
+                create.configuration.tools = if (explicit) try .of(&.{"shell"}) else .{};
+                if (loaded != .omitted) create.configuration.loaded_tools = if (!explicit and loaded == .reachable) try .of(&.{ "find_tools", "shell" }) else try .of(&.{"shell"});
                 if (with_parent) {
-                    var parent = try completeConfiguration("image-default-parent", "", workspace, "unlisted-model");
+                    var parent = try completeConfiguration("image-default-parent", "", "unlisted-model");
                     parent.configuration.tools = .{ .state = .value };
                     for (@import("../../tools.zig").built_in_tool_set.records) |record| {
                         if (!std.mem.eql(u8, record.name, "read_image")) try parent.configuration.tools.insert(record.name);
@@ -1934,7 +1896,6 @@ test "creation image defaults and parent authority match receipts on replay" {
                     stage = "parent creation";
                     const result = try storage.configure(&parent, .{});
                     try std.testing.expect(result == .accepted);
-                    create.configuration.workspace.state = .omitted;
                     create.configuration.parent.state = .value;
                     try create.configuration.parent.value.set(result.accepted.session.slice());
                 }
@@ -1973,8 +1934,8 @@ test "creation image defaults and parent authority match receipts on replay" {
                 }
                 stage = "receipt defaults";
                 const defaults = product.creationTools(images, can_read_images and !with_parent);
-                try std.testing.expectEqualStrings(if (explicit) "bash" else defaults, fresh.tools.slice());
-                try std.testing.expectEqualStrings(if (explicit) "bash" else if (loaded == .reachable) "bash,find_tools" else defaults, fresh.loaded_tools.slice());
+                try std.testing.expectEqualStrings(if (explicit) "shell" else defaults, fresh.tools.slice());
+                try std.testing.expectEqualStrings(if (explicit) "shell" else if (loaded == .reachable) "find_tools,shell" else defaults, fresh.loaded_tools.slice());
                 try expectCreationReceipt(fresh, replay);
             };
         }
@@ -2005,9 +1966,7 @@ test "fresh Messages enforce connection model policy while committed answers rep
             const refused = storage.submitMessageWithModel(&message, null, .{});
             try std.testing.expectEqual(protocol.MessageRejection.model_not_allowed, refused.rejected.code);
             try std.testing.expect(!refused.rejected.replayed);
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-            const settings = try completeConfiguration("policy-create-settings", "", workspace, "blocked-model");
+            const settings = try completeConfiguration("policy-create-settings", "", "blocked-model");
             var creating: wire_request.MessageCommand = .{ .configuration = settings.configuration };
             try creating.key.set("policy-create-refused");
             creating.text = try testingBytesContent(&tmp, "policy-create-input", "start");

@@ -1,4 +1,3 @@
-const legacy = @import("session_origin.zig");
 const output_fields = @import("output_fields.zig");
 const Evidence = @import("../../diagnostic.zig").Evidence;
 const facts_writer = @import("diagnostic.zig");
@@ -769,22 +768,22 @@ test "offered names come from a tool set's detail as the settle facts read them"
     const Case = struct { detail: []const u8, rui: []const u8 = "", mcp: []const u8 = "", app: []const u8 = "", imported: []const u8 = "", invalid: bool = false };
     const cases = [_]Case{
         .{ .detail = "{}" },
-        .{ .detail = "{\"rui\":[\"bash\",\"read_action\",\"watch_github_pr\",\"find_tools\"],\"provider\":[],\"mcp\":[],\"app\":[],\"imported\":[]}", .rui = "bash,find_tools" },
+        .{ .detail = "{\"rui\":[\"shell\",\"bash\",\"read_action\",\"watch_github_pr\",\"find_tools\"],\"provider\":[],\"mcp\":[],\"app\":[],\"imported\":[]}", .rui = "shell,find_tools" },
         .{ .detail = "{\"rui\":[\"no_such_tool\"]}" },
         .{ .detail = "{\"rui\":[\"echo\"]}", .rui = "echo" },
         .{ .detail = "{\"rui\":[\"curr_time\"]}", .rui = "curr_time" },
         .{ .detail = "{\"provider\":[\"curr_time\"]}", .invalid = true },
         .{ .detail = "{\"provider\":[\"not_builtin\"]}", .invalid = true },
-        .{ .detail = "{\"provider\":[\"bash\"],\"app\":[\"x\"]}", .app = "x" },
+        .{ .detail = "{\"provider\":[\"web_search\"],\"app\":[\"x\"]}", .app = "x" },
         .{ .detail = "{\"mcp\":[\"a\",\"b\"],\"imported\":[\"c\"]}", .mcp = "a,b", .imported = "c" },
-        .{ .detail = "{\"imported\":[\"c\",\"d\"],\"rui\":[\"bash\"]}", .rui = "bash", .imported = "c,d" },
-        .{ .detail = "{\"app\": [], \"mcp\": [\"a\", \"b\"], \"rui\": [\"bash\"]}", .rui = "bash", .mcp = "a,b" },
+        .{ .detail = "{\"imported\":[\"c\",\"d\"],\"rui\":[\"shell\"]}", .rui = "shell", .imported = "c,d" },
+        .{ .detail = "{\"app\": [], \"mcp\": [\"a\", \"b\"], \"rui\": [\"shell\"]}", .rui = "shell", .mcp = "a,b" },
     };
     for (cases) |case| {
         var buffer: [256]u8 = undefined;
         const detail = buffer[0..case.detail.len];
         @memcpy(detail, case.detail);
-        const names = try offeredNames(detail, "bash,find_tools,echo,curr_time");
+        const names = try offeredNames(detail, "shell,find_tools,echo,curr_time");
         try std.testing.expectEqualStrings(case.rui, names.rui);
         try std.testing.expectEqualStrings(case.mcp, names.mcp);
         try std.testing.expectEqualStrings(case.app, names.app);
@@ -811,10 +810,9 @@ fn SettleFacts(comptime offered: bool) type {
             "coalesce((SELECT @list(tool.name)" ++ frozen_locals ++ " AND " ++ proposed.available() ++ "), '') AS available_locals," ++
             history_import.importOpenSql("s") ++ " AS importing," ++
             "coalesce(head.permission_mode,0) AS permission_mode,s.revision," ++
-            (if (offered) legacy.pathForBirth("s.birth_id") ++ " AS workspace," ++
-                action_domain.messageCutoffSql("s.session_ref") ++ " AS message_cutoff," ++
+            (if (offered) action_domain.messageCutoffSql("s.session_ref") ++ " AS message_cutoff," ++
                 rules.render(action_domain.turnStopped(rules.of("s.session_ref", .{}), rules.of("o.turn_id", .{}))) ++ " AS stopped," ++
-                "EXISTS(" ++ action_domain.firstAdmissionSql("s.session_ref") ++ ") AS blocked," else "'' AS workspace,0 AS message_cutoff,0 AS stopped,0 AS blocked,") ++
+                "EXISTS(" ++ action_domain.firstAdmissionSql("s.session_ref") ++ ") AS blocked," else "0 AS message_cutoff,0 AS stopped,0 AS blocked,") ++
             "coalesce((SELECT max(e.entry_ordinal) FROM conversation_entry e WHERE e.session_ref=o.session_ref),0) AS entry_base," ++
             "o.import_ordinal IS NOT NULL AS imported_call,r.compaction_instructions_content_id IS NOT NULL AS compaction_instructions," ++
             "o.history_floor AS floor,r.provider AS call_provider,r.codec AS call_codec,coalesce(r.model,'') AS call_model,coalesce(s_state.context,'') AS context," ++
@@ -851,7 +849,6 @@ const SettleFactsRow = struct {
     importing: bool = false,
     permission_mode: bool = false,
     revision: rsql.Positive = undefined,
-    workspace: *BashWorkspace,
     message_cutoff: u64 = 0,
     stopped: bool = false,
     blocked: bool = false,
@@ -974,22 +971,19 @@ const insert_page = rsql.Write(.{
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
-const BashWorkspace = Bounded(@import("../../workspace_path.zig").max_bytes);
-pub const SettlementScratch = union { workspace: BashWorkspace, output: OutputPages };
-
-const OutputPages = struct {
+pub const SettlementScratch = struct {
     first: ?EncodedPage = null,
     pending: [packed_parts.capacity]packed_parts.Part = undefined,
     count: usize = 0,
     bytes: u64 = 0,
 
-    fn append(self: *OutputPages, a: anytype, operation: u64, item: u64, part: packed_parts.Part) !void {
+    fn append(self: *SettlementScratch, a: anytype, operation: u64, item: u64, part: packed_parts.Part) !void {
         self.pending[self.count] = part;
         self.count += 1;
         if (self.count == self.pending.len) try self.flush(a, operation, item);
     }
 
-    fn flush(self: *OutputPages, a: anytype, operation: u64, item: u64) !void {
+    fn flush(self: *SettlementScratch, a: anytype, operation: u64, item: u64) !void {
         if (self.count == 0) return;
         const start = self.pending[0].ordinal;
         var page: EncodedPage = .{};
@@ -1284,8 +1278,8 @@ pub const Batch = struct {
         };
     }
 
-    fn settleFacts(batch: *Batch, workspace: *BashWorkspace, locals: *LocalNames) SettleFactsRow {
-        return .{ .workspace = workspace, .tool_detail = &batch.tool_detail, .available_locals = locals, .call_model = &batch.call_model, .context = &batch.context };
+    fn settleFacts(batch: *Batch, locals: *LocalNames) SettleFactsRow {
+        return .{ .tool_detail = &batch.tool_detail, .available_locals = locals, .call_model = &batch.call_model, .context = &batch.context };
     }
 
     fn find(batch: *Batch, value: *const content_domain.Import) ?*Identity {
@@ -1636,11 +1630,9 @@ pub const SettleSuccess = struct {
         r.resetDeclarations();
         const batch: *Batch = r.settlementBatch();
         const operation_id = t.input.binding.operation_id;
-        t.input.scratch.* = .{ .workspace = .{} };
-        t.facts = batch.settleFacts(&t.input.scratch.workspace, try r.declarationArena().create(LocalNames));
+        t.facts = batch.settleFacts(try r.declarationArena().create(LocalNames));
         t.bash_offered = if (t.input.reservation()) |reserved| r.canStartBash(reserved.capacity) else false;
-        if (t.offer()) |bash_offer| {
-            t.facts.workspace = bash_offer.workspace();
+        if (t.bash_offered) {
             r.readInto(settle_facts_offered, .{ .operation_id = operation_id, .session = &t.input.binding.session }, &t.facts, &t.found);
         } else r.readInto(settle_facts, .{ .operation_id = operation_id, .session = &t.input.binding.session }, &t.facts, &t.found);
         if (t.input.imported) |item| item.step.queueNext(r, item.session, &t.import_next);
@@ -1676,11 +1668,11 @@ pub const SettleSuccess = struct {
         const positions = try r.positions(row.session);
         t.input_waiting = positions.claim.inputWaiting() orelse return error.CorruptStore;
         const first_item_position = try positions.take(output.item_count);
-        t.input.scratch.* = .{ .output = .{} };
+        t.input.scratch.* = .{};
         t.settlement = .{
             .bash = if (row.turn_open and !row.compaction and !row.imported_call and !row.stopped and !row.blocked) t.offer() else null,
             .message_cutoff = row.message_cutoff,
-            .pages = &t.input.scratch.output,
+            .pages = t.input.scratch,
             .io = io,
             .binding = binding,
             .output = output,
@@ -1793,7 +1785,7 @@ const Settlement = struct {
     bash: ?action_domain.BashOffer = null,
     message_cutoff: u64 = 0,
     admission: ?action_domain.ActionAttemptAdmission = null,
-    pages: *OutputPages,
+    pages: *SettlementScratch,
     io: std.Io,
     binding: AttemptBinding,
     output: *const ValidatedOutput,

@@ -691,33 +691,24 @@ pub fn attach(storage: *Store, parent: []const u8, child: []const u8) !void {
 }
 
 pub fn deliverChildEnding(storage: *Store, turn_id: u64, faults: store_core.Faults) !bool {
-    return deliverChildEndingBound(storage, turn_id, null, faults);
-}
-
-pub fn deliverChildEndingBound(storage: *Store, turn_id: u64, captured: ?*const @import("domain/skills.zig").MessageCapture, faults: store_core.Faults) !bool {
     const positioned = "SELECT count(*) FROM session_inbox WHERE source_id=?1 AND kind='ending'";
     const before = try queryU64(storage, positioned, .{turn_id});
-    try deliverMail(storage, captured, faults);
+    try deliverMail(storage, faults);
     return before < try queryU64(storage, positioned, .{turn_id});
 }
 
-const MessageCapture = @import("domain/skills.zig").MessageCapture;
 const testing_live = @import("testing_live.zig");
 pub const recoverOnRestart = testing_live.recoverOnRestart;
 
-pub fn sendMessage(storage: *Store, binding: action_domain.ActionAttemptBinding, target: []const u8, captured: ?*const MessageCapture) !bool {
+pub fn sendMessage(storage: *Store, binding: action_domain.ActionAttemptBinding, target: []const u8) !bool {
     const sent = try storage.sendAgentMessage(binding, target, .{});
     if (sent != .queued) return false;
-    try deliverMail(storage, captured, .{});
+    try drainPeerMail(storage);
     return 1 == try queryU64(storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code='succeeded'", .{binding.action_id});
 }
 
-pub fn deliverMail(storage: *Store, captured: ?*const MessageCapture, faults: store_core.Faults) !void {
-    return testing_live.deliverCaptured(std.testing.allocator, storage, captured, faults);
-}
-
-pub fn deliverMailReading(storage: *Store, files: @import("domain/mail_capture.zig").Files, faults: store_core.Faults) !void {
-    return testing_live.deliverMail(std.testing.allocator, storage, files, faults);
+pub fn deliverMail(storage: *Store, faults: store_core.Faults) !void {
+    return testing_live.deliverMail(std.testing.allocator, storage, faults);
 }
 
 pub fn drainNoticedMail(storage: *Store) !void {
@@ -725,7 +716,7 @@ pub fn drainNoticedMail(storage: *Store) !void {
 }
 
 pub fn drainPeerMail(storage: *Store) !void {
-    return deliverMail(storage, null, .{});
+    return deliverMail(storage, .{});
 }
 
 pub fn exec(storage: *Store, comptime sql: [:0]const u8, args: anytype) !void {
@@ -1769,18 +1760,16 @@ fn bindFixtureArgs(statement: *sqlite.c.sqlite3_stmt, args: anytype) !void {
     }
 }
 
-pub fn completeConfiguration(key: []const u8, session_ref: []const u8, workspace: []const u8, model: []const u8) !wire_request.ConfigureCommand {
+pub fn completeConfiguration(key: []const u8, session_ref: []const u8, model: []const u8) !wire_request.ConfigureCommand {
     var command: wire_request.ConfigureCommand = .{};
     try command.key.set(key);
     try command.session.set(session_ref);
-    command.configuration.workspace.state = .value;
-    try command.configuration.workspace.value.set(workspace);
     command.configuration.provider.state = .value;
     try command.configuration.provider.value.set("codex");
     command.configuration.model.state = .value;
     try command.configuration.model.value.set(model);
     if (session_ref.len == 0) {
-        command.configuration.tools = try .of(if (@import("build_options").bundled_tools) &.{ "bash", "web_search" } else &.{"web_search"});
+        command.configuration.tools = try .of(if (@import("build_options").bundled_tools) &.{ "shell", "web_search" } else &.{"web_search"});
         command.configuration.permission_mode.state = .value;
         try command.configuration.permission_mode.value.set("bypass");
         command.configuration.compaction_trigger.state = .value;
@@ -1815,13 +1804,6 @@ pub fn completeMessage(
     return command;
 }
 
-pub fn canonicalCwd(io: std.Io, buffer: []u8) ![]const u8 {
-    var directory = try std.Io.Dir.cwd().openDir(io, ".", .{});
-    defer directory.close(io);
-    const length = try directory.realPath(io, buffer);
-    return buffer[0..length];
-}
-
 pub const testing_absent_model_evidence: protocol.Bounded(775) = .{
     .bytes = .{1} ++ @as([774]u8, @splat(0)),
     .len = 7,
@@ -1831,9 +1813,7 @@ pub fn configureTestSession(
     storage: *Store,
     key: []const u8,
 ) !protocol.Bounded(protocol.max_session_bytes) {
-    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-    var command = try completeConfiguration(key, "", workspace, "model-a");
+    var command = try completeConfiguration(key, "", "model-a");
     const reply = try storage.configure(&command, .{});
     try std.testing.expect(reply == .accepted);
     return reply.accepted.session;
@@ -1881,6 +1861,91 @@ pub fn submitTestMessage(
     try std.testing.expect(storage.submitMessageWithModel(&command, null, .{}) == .accepted);
 }
 
+pub const AgentsMdCandidate = struct { directory: []const u8, text: []const u8 };
+pub const BoundSkill = struct { name: []const u8, bytes: []const u8 };
+pub const Bound = struct {
+    skills: []const BoundSkill = &.{},
+    agents_md: []const AgentsMdCandidate = &.{},
+};
+
+const HistoricalSeed = struct {
+    const fixtures = @import("tests.zig");
+    const content = @import("domain/content.zig");
+    const Capture = @import("domain/creation.zig").Capture;
+    const Target = union(enum) {
+        metadata,
+        instruction: struct { metadata: u64, ordinal: u64 },
+        skill: struct { name: []const u8, admission: u64, position: u64 },
+        agents_md: []const u8,
+    };
+
+    pub const Guards = error{CorruptStore};
+    session: []const u8,
+    target: Target,
+    bytes: []const u8,
+    body: content.Import,
+    loaded: fixtures.TestingRound.head.Result = undefined,
+    saved: ?u64 = null,
+    derived: @import("domain/session_facts.zig").Derived(1) = undefined,
+
+    fn insert(storage: *Store, session: []const u8, target: Target, bytes: []const u8) !u64 {
+        if (!@import("builtin").is_test) @compileError("test-only Store fixture");
+        var seed: HistoricalSeed = .{ .session = session, .target = target, .bytes = bytes, .body = .ofBytes(bytes, false) };
+        try @import("transition.zig").apply(storage.bindToRef(session), fixtures.TestingScript(HistoricalSeed), &seed, .{});
+        return seed.saved.?;
+    }
+
+    pub fn step(self: *HistoricalSeed, r: anytype, ran: u32) !fixtures.TestingAsk {
+        if (ran == 0) {
+            r.read(fixtures.TestingRound.head, .{ .session_ref = self.session }, &self.loaded);
+            content.lookup(r, &self.body);
+            return .round;
+        }
+        const head = self.loaded.head;
+        if (self.saved != null) {
+            (try r.positions(head)).derived(self.derived.head(0) orelse return error.CorruptStore);
+            return .commit;
+        }
+        const id = try content.ContentCopy.saveBytes(r, &self.body, self.bytes) orelse return .round;
+        self.saved = id;
+        switch (self.target) {
+            .metadata => {},
+            .instruction => |source| {
+                const entry: @import("domain/skills.zig").Entry = .{ .catalog_content_id = source.metadata, .content_id = id, .text = self.body.sized() };
+                try entry.insert(r, head, source.ordinal);
+            },
+            .agents_md => |directory| {
+                const record: Capture = .{ .kind = .agents_md, .name_or_directory = directory, .content_id = id, .bytes = self.body.length };
+                try record.append(r, head, null);
+            },
+            .skill => |skill| {
+                const record: Capture = .{ .kind = .skill, .name_or_directory = skill.name, .content_id = id, .bytes = self.body.length };
+                try record.append(r, head, .{ .admission = skill.admission, .position = skill.position });
+                self.derived.queue(r, &.{head.ref});
+                return .round;
+            },
+        }
+        return .commit;
+    }
+};
+
+pub fn seedCatalog(storage: *Store, session: []const u8, encoded: []const u8, instruction: []const u8) !void {
+    const metadata = try HistoricalSeed.insert(storage, session, .metadata, encoded);
+    const ordinal = try queryU64(storage, "SELECT coalesce(max(entry_ordinal),0)+1 FROM conversation_entry WHERE session_ref=?1", .{session});
+    _ = try HistoricalSeed.insert(storage, session, .{ .instruction = .{ .metadata = metadata, .ordinal = ordinal } }, instruction);
+}
+
+pub fn captureAgentsMd(storage: *Store, session: []const u8, directory: []const u8, text: []const u8) !void {
+    _ = try HistoricalSeed.insert(storage, session, .{ .agents_md = directory }, text);
+}
+
+pub fn seedBound(storage: *Store, session: []const u8, admission_id: u64, bound: Bound) !void {
+    for (bound.skills, 1..) |skill, position| {
+        _ = try HistoricalSeed.insert(storage, session, .{ .skill = .{ .name = skill.name, .admission = admission_id, .position = position } }, skill.bytes);
+    }
+    for (bound.agents_md) |file| try captureAgentsMd(storage, session, file.directory, file.text);
+}
+
 pub fn submitTestMessageBound(
     storage: *Store,
     tmp: *std.testing.TmpDir,
@@ -1888,15 +1953,11 @@ pub fn submitTestMessageBound(
     key: []const u8,
     session_ref: []const u8,
     text: []const u8,
-    bound: @import("domain/skills.zig").Bound,
+    bound: Bound,
 ) !void {
-    const file = try tmp.dir.createFile(std.testing.io, file_name, .{ .read = true });
-    try file.writeStreamingAll(std.testing.io, text);
-    try file.sync(std.testing.io);
-    var command = try completeMessage(key, session_ref, file, text);
-    defer command.removeTemporaryContent(std.testing.io) catch unreachable;
-    const capture: @import("domain/skills.zig").MessageCapture = .{ .bound = bound };
-    try std.testing.expect(storage.submitMessageCapturedSkills(&command, null, null, &capture, .{}) == .accepted);
+    try submitTestMessage(storage, tmp, file_name, key, session_ref, text);
+    const admission = try queryU64(storage, "SELECT admission_id FROM admission WHERE session_ref=?1 AND command_key=?2", .{ session_ref, key });
+    try seedBound(storage, session_ref, admission, bound);
 }
 
 pub const TestingAnswerPart = struct { encoded: []const u8, decoded: []const u8 };
@@ -1905,10 +1966,6 @@ pub const MessagePart = struct {
     bytes: []const u8,
     kind: @import("../InputCapture.zig").Incoming = .text,
 };
-
-pub fn submitTestMessageParts(storage: *Store, tmp: *std.testing.TmpDir, key: []const u8, session: []const u8, parts: []const MessagePart) !void {
-    return submitTestMessagePartsWithSkills(storage, tmp, key, session, parts, null);
-}
 
 pub fn captureTestParts(tmp: *std.testing.TmpDir, capture: *@import("../InputCapture.zig"), used: *std.atomic.Value(u64), parts: []const MessagePart) !@import("../InputCapture.zig").Loan {
     const spool = try tmp.dir.createFile(std.testing.io, "test-parts-spool", .{ .read = true });
@@ -1931,7 +1988,7 @@ pub fn captureTestParts(tmp: *std.testing.TmpDir, capture: *@import("../InputCap
     return capture.seal();
 }
 
-pub fn submitTestMessagePartsWithSkills(storage: *Store, tmp: *std.testing.TmpDir, key: []const u8, session: []const u8, parts: []const MessagePart, captured: ?*const @import("domain/skills.zig").MessageCapture) !void {
+pub fn submitTestMessageParts(storage: *Store, tmp: *std.testing.TmpDir, key: []const u8, session: []const u8, parts: []const MessagePart) !void {
     const custody = @import("../content_custody.zig");
     var used: std.atomic.Value(u64) = .init(0);
     var capture: @import("../InputCapture.zig") = undefined;
@@ -1940,10 +1997,7 @@ pub fn submitTestMessagePartsWithSkills(storage: *Store, tmp: *std.testing.TmpDi
     var command: custody.MessageCommand = .{};
     try command.key.set(key);
     try command.session.set(session);
-    const reply = if (captured) |skills|
-        try storage.submitMessagePartsCapturedSkillsForTesting(&command, loan, null, skills)
-    else
-        try storage.submitMessageParts(&command, loan, null, .{});
+    const reply = try storage.submitMessageParts(&command, loan, null, .{});
     try std.testing.expect(reply == .accepted);
 }
 

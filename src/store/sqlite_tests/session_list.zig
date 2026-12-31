@@ -53,69 +53,54 @@ test "creating a Session takes the same work however many Sessions exist" {
     try std.testing.expectEqual(few, try Creation.steps(&storage, "creation-steps-many"));
 }
 
-test "a scoped changed page returns only its own Sessions in bounded batches" {
+test "a full change ring lists each changed Session once in bounded batches" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
     try testingStore(&storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
-    var root: [protocol.max_store_bytes]u8 = undefined;
-    const workspace = root[0..try tmp.dir.realPath(std.testing.io, &root)];
-    var nested = try tmp.dir.createDirPathOpen(std.testing.io, "other", .{});
-    defer nested.close(std.testing.io);
-    var other_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    const other = other_buffer[0..try nested.realPath(std.testing.io, &other_buffer)];
     const Page = struct {
-        fn configure(store: *Store, key: []const u8, session: []const u8, place: []const u8) !change_ring.Id {
-            var command = try completeConfiguration(key, session, place, "model");
-            const configured = try store.configure(&command, .{});
-            try std.testing.expect(configured == .accepted);
-            return configured.accepted.session.slice()[0..protocol.session_id_bytes].*;
-        }
-
-        fn passes(store: *Store, dir: *std.testing.TmpDir, request: protocol.ListSessions, watched: *const change_ring.Id) !u64 {
+        fn passes(store: *Store, dir: *std.testing.TmpDir, request: protocol.ListSessions, expected: []const change_ring.Id, more: bool) !u64 {
             _ = try TestingListing.read(store, dir, request);
             const before = store.testingAccessPasses().*;
             const page = try TestingListing.read(store, dir, request);
             try std.testing.expectEqual(protocol.ListDelta.changed, page.delta);
-            try page.expectReferences(&.{watched.*});
-            try std.testing.expect(page.next == null);
+            try page.expectReferences(expected);
+            try std.testing.expectEqual(more, page.next != null);
             return store.testingAccessPasses().* - before;
         }
     };
-    var boundary_index: usize = 0;
-    while (true) : (boundary_index += 1) {
-        var name: [48]u8 = undefined;
-        const path = try std.fmt.bufPrint(&name, "workspace-boundary-{d}", .{boundary_index});
-        var boundary = try tmp.dir.createDirPathOpen(std.testing.io, path, .{});
-        var boundary_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-        const boundary_path = boundary_buffer[0..try boundary.realPath(std.testing.io, &boundary_buffer)];
-        boundary.close(std.testing.io);
-        const boundary_digest = store_core.workspaceDigest(boundary_path);
-        const watched_digest = store_core.workspaceDigest(workspace);
-        if (std.mem.order(u8, &boundary_digest, &watched_digest) != .gt) continue;
-        _ = try Page.configure(&storage, "scoped-boundary", "", boundary_path);
-        break;
-    }
-    const watched = try Page.configure(&storage, "scoped-watched", "", workspace);
-    var request: protocol.ListSessions = .{ .workspace = .{}, .since = .{ .instance = storage.instance, .generation = storage.commit_generation.load(.acquire) } };
-    try request.workspace.?.set(workspace);
-    _ = try Page.configure(&storage, "scoped-watched-again", &watched, workspace);
-    const alone = try Page.passes(&storage, &tmp, request, &watched);
-    for (1..change_ring.capacity) |index| {
+    const request: protocol.ListSessions = .{ .since = .{ .instance = storage.instance, .generation = storage.commit_generation.load(.acquire) } };
+    var ids: [session_list_read_domain.delta_limit]change_ring.Id = undefined;
+    var baseline: ?u64 = null;
+    for (0..change_ring.capacity) |index| {
         var key: [32]u8 = undefined;
-        _ = try Page.configure(&storage, try std.fmt.bufPrint(&key, "scoped-other-{d}", .{index}), "", other);
+        const slot = index % ids.len;
+        const session: []const u8 = if (index < ids.len) "" else &ids[slot];
+        var command = try completeConfiguration(try std.fmt.bufPrint(&key, "delta-change-{d}", .{index}), session, "model");
+        command.configuration.label.state = .value;
+        try command.configuration.label.value.set(command.key.slice());
+        const configured = try storage.configure(&command, .{});
+        try std.testing.expect(configured == .accepted);
+        ids[slot] = configured.accepted.session.slice()[0..change_ring.id_bytes].*;
+        if (index + 1 == session_list.session_list_page_size) {
+            const first = ids[0..session_list.session_list_page_size];
+            std.mem.sort(change_ring.Id, first, {}, tests.testingIdLess);
+            baseline = try Page.passes(&storage, &tmp, request, first, false);
+        }
     }
     {
         const changes = storage.lockChanges();
         defer storage.unlockChanges();
         try std.testing.expect(changes.walk(request.since.?.generation) != .forgotten);
     }
-    const batches = change_ring.capacity / session_list.session_list_page_size;
-    try std.testing.expectEqual(alone + batches - 1, try Page.passes(&storage, &tmp, request, &watched));
+    std.mem.sort(change_ring.Id, &ids, {}, tests.testingIdLess);
+    const batches = ids.len / session_list.session_list_page_size;
+    const extra = batches - 1;
+    try std.testing.expectEqual(baseline.? + extra, try Page.passes(&storage, &tmp, request, ids[0..session_list.session_list_page_size], true));
 }
 
-test "SL-2: a fixed creator subtree skips unrelated Sessions in its Workspace" {
+test "SL-2: a fixed creator subtree skips unrelated Sessions" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
@@ -510,9 +495,7 @@ test "creating Message replay reads independently of Session history in SQLite s
     var storage: Store = undefined;
     try testingStore(&storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
-    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    const workspace = try store_testing.canonicalCwd(std.testing.io, &workspace_buffer);
-    const settings = try completeConfiguration("receipt-steps", "", workspace, "model-a");
+    const settings = try completeConfiguration("receipt-steps", "", "model-a");
     var message: wire_request.MessageCommand = .{ .configuration = settings.configuration };
     try message.key.set("receipt-steps");
     message.text = try tests.testingBytesContent(&tmp, "receipt-steps-input", "initial");
@@ -549,9 +532,7 @@ test "creating configuration receipt replay reads independently of Session histo
     var storage: Store = undefined;
     try testingStore(&storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
-    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    const workspace = try store_testing.canonicalCwd(std.testing.io, &workspace_buffer);
-    var create = try completeConfiguration("configure-receipt-steps", "", workspace, "model-a");
+    var create = try completeConfiguration("configure-receipt-steps", "", "model-a");
     var created_receipt: @import("../../creation_receipt.zig").Configuration = undefined;
     const created = try storage.configureInto(&create, &created_receipt, .{});
     try std.testing.expect(created == .accepted and created.accepted.configuration != null);
@@ -578,7 +559,7 @@ test "creating configuration receipt replay reads independently of Session histo
     for (0..64) |index| {
         var key: [64]u8 = undefined;
         const name = try std.fmt.bufPrint(&key, "configure-receipt-steps-revision-{d}", .{index});
-        var update = try completeConfiguration(name, session.slice(), workspace, if (index % 2 == 0) "model-b" else "model-a");
+        var update = try completeConfiguration(name, session.slice(), if (index % 2 == 0) "model-b" else "model-a");
         try std.testing.expect((try storage.configure(&update, .{})) == .accepted);
     }
     try std.testing.expect(few > 0);
@@ -594,10 +575,8 @@ test "creation receipt answers SessionDamaged without fencing for stored tool na
             var storage: Store = undefined;
             try testingStore(&storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            const workspace = try store_testing.canonicalCwd(std.testing.io, &workspace_buffer);
-            var create = try completeConfiguration("comma-receipt", "", workspace, "model-a");
-            create.configuration.tools = try .of(&.{"bash"});
+            var create = try completeConfiguration("comma-receipt", "", "model-a");
+            create.configuration.tools = try .of(&.{"shell"});
             var message: wire_request.MessageCommand = .{ .configuration = create.configuration };
             try message.key.set("comma-receipt");
             message.text = try tests.testingBytesContent(&tmp, "comma-receipt-input", "initial");
@@ -642,11 +621,9 @@ test "creation receipt corruption work is bounded by ordinal range in SQLite ste
             var storage: Store = undefined;
             try testingStore(&storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            const workspace = try store_testing.canonicalCwd(std.testing.io, &workspace_buffer);
-            var create = try completeConfiguration("ordinal-seed", "", workspace, "model-a");
-            create.configuration.tools = try .of(&.{"bash"});
-            create.configuration.loaded_tools = try .of(&.{"bash"});
+            var create = try completeConfiguration("ordinal-seed", "", "model-a");
+            create.configuration.tools = try .of(&.{"shell"});
+            create.configuration.loaded_tools = try .of(&.{"shell"});
             var message: wire_request.MessageCommand = .{ .configuration = create.configuration };
             try message.key.set("ordinal-seed");
             message.text = try tests.testingBytesContent(&tmp, "ordinal-input", "initial");

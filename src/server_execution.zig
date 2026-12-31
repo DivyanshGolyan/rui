@@ -64,16 +64,11 @@ const tools = @import("tools.zig");
 const test_poll = @import("test_poll");
 const bash_service = @import("testing/bash_service.zig");
 const environment = @import("environment.zig");
-const SessionEnvironments = @import("SessionEnvironments.zig");
 const child_model_choice = @import("child_model_choice.zig");
-const child_environment = @import("child_environment.zig");
 const http = @import("http");
 const read_transcript = @import("product").bundled.read_transcript;
 const search_sessions = @import("product").bundled.search_sessions;
-const session_skills = @import("session_skills.zig");
 const session_id = @import("session_id.zig");
-const agents_md = @import("agents_md.zig");
-const bash_paths = @import("product").bundled.bash_paths;
 const bash_group_scan = @import("product").bundled.bash_group_scan;
 const Fixture = if (@import("builtin").is_test) @import("server_host_testing.zig").Fixture else void;
 const auth = @import("server_auth_worker.zig");
@@ -187,7 +182,6 @@ pub const Shared = struct {
     model_lists: *ModelLists,
     usage: *ConnectionUsage,
     usage_asks: *UsageAsks,
-    environments: ?*SessionEnvironments,
     allowance_diagnostic: *server_host.AllowanceDiagnostic,
     github_environment: ?*const std.process.Environ.Map = null,
     open_lines: ?*const @import("line_intake.zig").OpenLines = null,
@@ -477,7 +471,6 @@ pub const testing_parts = if (@import("builtin").is_test) struct {
             .model_lists = &host.model_lists,
             .usage = &host.usage,
             .usage_asks = &host.usage_asks,
-            .environments = host.environments,
             .allowance_diagnostic = &host.allowance_diagnostic,
         };
     }
@@ -532,7 +525,6 @@ fn testBashAttempt(shared: Shared, custody: *execution.CustodyPool, token: execu
     return testAttempt(shared, custody, token, try custody.attach(token, permit));
 }
 
-var test_places: bash_paths.Places = undefined;
 
 fn expectPendingReport(expected: []const u8, report: *const failure_report.Report) !void {
     comptime std.debug.assert(@import("builtin").is_test);
@@ -836,10 +828,7 @@ fn withTransport(run: *Run, workspace: *Workspace, reactor: ?*provider.Reactor, 
     };
     if (reactor != null) run.scratch_budget = budget;
     defer run.scratch_budget = null;
-    if (bundled) run.shell.open(run.shared.allocator, run.shared.io, child_wake.dispatch) catch |err| {
-        run.shared.lifecycle.fenceDispatch("shell resources", err);
-        return;
-    };
+    if (bundled) run.shell.open(run, child_wake.dispatch);
     defer if (bundled) run.shell.close(run.shared.allocator, &workspace.bash_lanes);
     const attempts: action_attempt.Parts = run.execution.attempts(run.shared.store, run.shared.probes, run.settings.background_after_ms);
     defer shutdownExecution(run, workspace);
@@ -995,7 +984,7 @@ const Home = struct {
     }
 
     fn startMail(home: *Home, db: *store_module.Store, faults: store_module.Faults) void {
-        home.mail_loop.init(db, home.link.unit.lane, faults, session_skills.mail_files);
+        home.mail_loop.init(db, home.link.unit.lane, faults);
         home.mail = &home.mail_loop;
     }
 
@@ -1517,7 +1506,7 @@ const Home = struct {
                 defer home.clearCore();
                 return settled(result);
             },
-            .stopped, .action_read, .transcript, .parts, .skill_context, .catalog, .arguments => {
+            .stopped, .action_read, .transcript, .parts, .catalog, .arguments => {
                 if (!bundled) return error.CorruptStore;
                 return Calls.finish(native, home, completed);
             },
@@ -1538,7 +1527,7 @@ const Home = struct {
                 round.pageRead(run.shared.probes, unit.finishPage(&round.preparation.page), draining);
                 if (round.progress != .read) home.finishPreparation(native);
             },
-            .model, .publish, .core_pick, .core_done, .stopped, .action_read, .transcript, .parts, .skill_context, .catalog => unreachable,
+            .model, .publish, .core_pick, .core_done, .stopped, .action_read, .transcript, .parts, .catalog => unreachable,
             .app_wait, .expire, .cut_off => try home.timers.finish(&completed),
             .catalog_source => |answer| native.catalog.source(native, answer, draining) catch |err| native.catalog.fail(native, err),
             .catalog_save => |answer| if (answer) |_| native.catalog.finish(native) else |err| native.catalog.fail(native, err),
@@ -2925,7 +2914,7 @@ fn beginForcedRefresh(run: *Run, slot: *ExecutionSlot, answered: *const Answered
         claim.dropped +|= 1;
     }
     if (!store_module.validAuthClaim(claim)) return false;
-    run.homeOf(&owner.binding.session).unit.queueFailure(run.shared.allocator, .{ .refresh = .{
+    run.homeOf(&owner.binding.session).unit.queueTerminal(run.shared.allocator, .{ .refresh = .{
         .binding = owner.binding,
         .evidence = claim,
         .failure = unclaimed,
@@ -3887,7 +3876,7 @@ fn saveFailure(
         return false;
     }
     const unit = &run.homeOf(&binding.session).unit;
-    unit.queueFailure(run.shared.allocator, .{ .model = .{
+    unit.queueTerminal(run.shared.allocator, .{ .model = .{
         .binding = binding,
         .failure = failure,
         .disposition = disposition,
@@ -5165,14 +5154,12 @@ test "cleanup publication follows complete execution retirement" {
     var storage: store_module.Store = undefined;
     try store_module.opening.open(&storage, std.testing.io, database, root);
     defer storage.close() catch unreachable;
-    const arguments = "{\"description\":\"Print test marker\",\"cmd\":\"printf x\",\"timeout_ms\":1000}";
+    const arguments = "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Print test marker\",\"cmd\":\"printf x\",\"timeout_ms\":1000}";
     const content = try store_module.testingPublicProjection(&storage, &tmp, &.{.{
-        .encoded = "{\\\"description\\\":\\\"Print test marker\\\",\\\"cmd\\\":\\\"printf x\\\",\\\"timeout_ms\\\":1000}",
+        .encoded = "{\\\"operation\\\":\\\"run\\\",\\\"id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"description\\\":\\\"Print test marker\\\",\\\"cmd\\\":\\\"printf x\\\",\\\"timeout_ms\\\":1000}",
         .decoded = arguments,
     }});
     const arguments_location = try storage.openActivityContent(&content);
-    var workspace: protocol.Bounded(protocol.max_workspace_bytes) = .{};
-    try workspace.set(root);
     var used: std.atomic.Value(u64) = .init(0);
     const budget = ScratchBudget{ .used = &used, .limit = 4096 };
     var entries: [2]output_retention.Entry = @splat(.{});
@@ -5189,7 +5176,7 @@ test "cleanup publication follows complete execution retirement" {
         .binding = .{ .session = "abcdef".*, .action_id = 11, .parent_operation_id = 1, .turn_id = 1 },
         .session = .{},
         .sender_handle = .{},
-        .runner = .{ .bash = .{ .workspace = workspace, .arguments = .{ .content_id = @intCast(arguments_location.content_id), .reference = arguments_location.reference } } },
+        .runner = .{ .bash = .{ .arguments = .{ .content_id = @intCast(arguments_location.content_id), .reference = arguments_location.reference } } },
         .arguments = .{ .length = arguments.len, .digest = undefined },
         .timeout_ms = 1000,
     };
@@ -5240,7 +5227,7 @@ test "cleanup publication follows complete execution retirement" {
     });
     var refused: bash.ArgumentSizes = .{};
     const bash_execution = try std.testing.allocator.create(bash.Execution);
-    bash_execution.* = prepared.launch(bash.default_facts, null, &refused, &test_places, &.unopened) catch |err| {
+    bash_execution.* = prepared.launch(.{ .directory = root, .facts = bash.default_facts, .runtime_dir = null }, &refused, &.unopened) catch |err| {
         std.testing.allocator.destroy(bash_execution);
         return err;
     };
@@ -5249,7 +5236,7 @@ test "cleanup publication follows complete execution retirement" {
     defer if (slot.* == .bash) {
         slot.bash.execution.requestInfrastructureShutdown(.now(std.testing.io, .awake));
         test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(5)), service, bash_service.retired) catch unreachable;
-        slot.bash.execution.reclaim(scratch, &retention, std.testing.allocator) catch unreachable;
+        slot.bash.execution.reclaim(scratch) catch unreachable;
         std.testing.allocator.destroy(slot.bash.execution);
     };
     try test_poll.waitUntil(std.testing.io, deadline, service, bash_service.retired);
@@ -5288,8 +5275,8 @@ fn launchBashForSettlement(fixture: *PendingOverflowFixture, line: []const u8) !
     const storage = &fixture.storage;
     const tmp = &fixture.tmp;
     const root = fixture.path();
-    var command = try store_module.testingCompleteConfiguration("bash-spill-config", "", root, "model-a");
-    command.configuration.tools = try .of(&.{"bash"});
+    var command = try store_module.testingCompleteConfiguration("bash-spill-config", "", "model-a");
+    command.configuration.tools = try .of(&.{"shell"});
     command.configuration.permission_mode.state = .value;
     try command.configuration.permission_mode.value.set("bypass");
     const configured = try storage.configure(&command, .{});
@@ -5297,13 +5284,14 @@ fn launchBashForSettlement(fixture: *PendingOverflowFixture, line: []const u8) !
     const session = configured.accepted.session;
     try store_module.testingSubmitMessage(storage, tmp, "bash-spill-message", "bash-spill-message", session.slice(), "run");
     const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-    const arguments = try std.json.Stringify.valueAlloc(std.testing.allocator, .{ .description = "Run command", .cmd = line, .timeout_ms = 10_000 }, .{});
+    const id = std.fmt.bytesToHex(try fixture.openShell(model.session), .lower);
+    const arguments = try std.json.Stringify.valueAlloc(std.testing.allocator, .{ .operation = "run", .id = @as([]const u8, &id), .description = "Run command", .cmd = line, .timeout_ms = 10_000 }, .{});
     defer std.testing.allocator.free(arguments);
     const encoded = try std.json.Stringify.valueAlloc(std.testing.allocator, arguments, .{});
     defer std.testing.allocator.free(encoded);
     try store_module.settleCallsForTesting(storage, tmp, model, "bash-spill-calls", &.{.{
         .item_id = "item-1",
-        .name = "bash",
+        .name = "shell",
         .encoded_call_id = "call-1",
         .decoded_call_id = "call-1",
         .encoded_arguments = encoded[1 .. encoded.len - 1],
@@ -5313,7 +5301,6 @@ fn launchBashForSettlement(fixture: *PendingOverflowFixture, line: []const u8) !
     const run = &fixture.run;
     const work = fixture.work.value;
     try fixture.lease.paths.store_identity.set(root);
-    run.shell.scan = .fixed((&test_places)[0..1]);
     const admission = storage.admitNextBash(.fromFree(1, true), 10_000, .{}, &work.bash_lanes.at(0).input);
     const parts = fixture.execution.attempts(storage, run.shared.probes, 30_000);
     const attempt = (try action_attempt.attachSettled(parts, run.slots.take().?, Shell.bash_labels, admission)).?;
@@ -5452,7 +5439,8 @@ test "Bash leaves continuation to normal admission and releases both spills unle
         const scratch = Shell.bashScratch(run);
         const service = .{ .execution = bash_execution, .scratch = scratch, .window = &fixture.work.value.bash_window };
         try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(10)), service, bash_service.retired);
-        try bash_execution.checkRetired();
+        try run.shell.contexts.retire(.{ .id = slot.bash.context.?, .binding = binding });
+        slot.bash.context = null;
         try std.testing.expectEqual(store_module.ActionResolutionCode.succeeded, bash_execution.resultCode(scratch));
         const stdout_name = bash_execution.stdout_capture.name;
         const stderr_name = bash_execution.stderr_capture.name;
@@ -5652,41 +5640,34 @@ test "model admission retires each saved permit and releases unused credit even 
     }
 }
 
-fn configureSkillTarget(storage: *store_module.Store, tmp: *std.testing.TmpDir) !protocol.Bounded(protocol.max_session_bytes) {
-    const io = std.testing.io;
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    try tmp.dir.createDirPath(io, ".git");
-    const directory = ".agents/skills/demo";
-    try @import("skills.zig").fixtureSkill(tmp.dir, directory, "demo", "Test skill");
-    var buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    const workspace = buffer[0..try tmp.dir.realPath(io, &buffer)];
-    var config = try store_module.testingCompleteConfiguration("pump-target", "", workspace, "model-a");
-    const initial = try session_skills.captureInitial(arena.allocator(), std.testing.allocator, io, workspace, null);
-    return (try storage.configureWithInitialSkills(&config, null, initial, .{})).accepted.session;
+fn configureMailTarget(storage: *store_module.Store) !protocol.Bounded(protocol.max_session_bytes) {
+    const testing = store_module.testing;
+    const target = try testing.configureTestSession(storage, "pump-target");
+    const catalog = "{\"entries\":[{\"name\":\"demo\",\"description\":\"Demo\",\"path\":\"/gone/demo/SKILL.md\"}]}";
+    try testing.seedCatalog(storage, target.slice(), catalog, "Available skills: demo at /gone/demo/SKILL.md");
+    return target;
 }
 
-test "Host mail guidance follows the installed pack even with a saved catalog" {
+test "Host mail never binds slash text or guidance even with a saved catalog" {
     const testing = store_module.testing;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: store_module.Store = undefined;
     try testing.testingSqliteStore(&storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
-    const parent = try configureSkillTarget(&storage, &tmp);
+    const parent = try configureMailTarget(&storage);
     const child = try testing.configureTestSession(&storage, "answer-child");
     try testing.attach(&storage, parent.slice(), child.slice());
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "AGENTS.md", .data = "New instructions" });
     try testing.answerTestTurn(&storage, &tmp, child.slice(), "return", &.{.{ .encoded = "reply /demo", .decoded = "reply /demo" }});
-    try testing.deliverMailReading(&storage, session_skills.mail_files, .{});
+    try testing.deliverMail(&storage, .{});
     try std.testing.expectEqual(1, try testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{parent.slice()}));
-    const expected: u64 = @intFromBool(@import("build_options").bundled_tools);
     for ([_][]const u8{ "skill", "agents_md" }) |kind| {
-        try std.testing.expectEqual(expected, try testing.queryU64(&storage, "SELECT count(*) FROM context_capture WHERE session_ref=?1 AND kind=?2", .{ parent.slice(), kind }));
+        try std.testing.expectEqual(0, try testing.queryU64(&storage, "SELECT count(*) FROM context_capture WHERE session_ref=?1 AND kind=?2", .{ parent.slice(), kind }));
     }
 }
 
-test "failed child mail captures the parent's new Workspace instructions once" {
+test "failed child mail reaches the parent once without capturing project instructions" {
     const testing = store_module.testing;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -5694,17 +5675,17 @@ test "failed child mail captures the parent's new Workspace instructions once" {
     var storage: store_module.Store = undefined;
     try testing.testingSqliteStore(&storage, &tmp, io);
     defer storage.close() catch unreachable;
-    const parent = try configureSkillTarget(&storage, &tmp);
+    const parent = try configureMailTarget(&storage);
     const child = try testing.configureTestSession(&storage, "failed-child");
     try testing.attach(&storage, parent.slice(), child.slice());
     try testing.submitTestMessage(&storage, &tmp, "child-task", "child-task", child.slice(), "work");
     const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
     try tmp.dir.writeFile(io, .{ .sub_path = "AGENTS.md", .data = "Check the new instructions." });
     try storage.settleModelAttemptFailure(model, .{ .correlated = .{ .code = "provider_http_400", .request_id = .{}, .report = .ofMessage("Failed at /demo") } }, .ordinary, .{});
-    try testing.deliverMailReading(&storage, session_skills.mail_files, .{});
+    try testing.deliverMail(&storage, .{});
     try std.testing.expectEqual(1, try testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{parent.slice()}));
     try std.testing.expectEqual(0, try testing.queryU64(&storage, "SELECT count(*) FROM context_capture WHERE session_ref=?1 AND kind='skill'", .{parent.slice()}));
-    try std.testing.expectEqual(1, try testing.queryU64(&storage, "SELECT count(*) FROM context_capture WHERE session_ref=?1 AND kind='agents_md'", .{parent.slice()}));
+    try std.testing.expectEqual(0, try testing.queryU64(&storage, "SELECT count(*) FROM context_capture WHERE session_ref=?1 AND kind='agents_md'", .{parent.slice()}));
 }
 
 test "mail whose text is lost or changed is left out and the next chat still gets its message" {
@@ -5719,7 +5700,7 @@ test "mail whose text is lost or changed is left out and the next chat still get
         var storage: store_module.Store = undefined;
         try testing.testingSqliteStore(&storage, &tmp, io);
         defer storage.close() catch unreachable;
-        const target = try configureSkillTarget(&storage, &tmp);
+        const target = try configureMailTarget(&storage);
         const healthy = try testing.configureTestSession(&storage, "healthy-target");
         const caller = try store_module.testingConfigurePeerSender(&storage, "pump-sender");
         const first = try store_module.testingProposeMessageAgentCalls(&storage, &tmp, caller.slice(), &.{
@@ -5730,7 +5711,7 @@ test "mail whose text is lost or changed is left out and the next chat still get
         _ = try storage.sendAgentMessage((try storage.nextCoreWork(.fromFree(1, true))).?.action.binding, healthy.slice(), .{});
         try std.testing.expectEqual(1, try testing.queryU64(&storage, "SELECT count(*) FROM content WHERE " ++ text, .{length}));
         try testing.handDelete(&storage, damage, .{length});
-        try testing.deliverMailReading(&storage, session_skills.mail_files, .{});
+        try testing.deliverMail(&storage, .{});
         try std.testing.expect(!storage.isFenced());
         try std.testing.expectEqual(0, try testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{target.slice()}));
         try std.testing.expectEqual(1, try testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{healthy.slice()}));
@@ -5745,7 +5726,7 @@ test "message_agent live delivery drains the older pair head and the pump resume
     var storage: store_module.Store = undefined;
     try testing.testingSqliteStore(&storage, &tmp, io);
     defer storage.close() catch unreachable;
-    const target = try configureSkillTarget(&storage, &tmp);
+    const target = try configureMailTarget(&storage);
     const caller = try store_module.testingConfigurePeerSender(&storage, "pump-sender");
     const first = try store_module.testingProposeMessageAgentCalls(&storage, &tmp, caller.slice(), &.{
         .{ .id = target.slice(), .text = "first /demo" },
@@ -5759,21 +5740,21 @@ test "message_agent live delivery drains the older pair head and the pump resume
     var dispatch: Run = testing_parts.dispatchOf(&host);
     _ = try storage.sendAgentMessage(first, target.slice(), .{});
     try runCoreCall(&dispatch);
-    try testing.deliverMailReading(&storage, session_skills.mail_files, .{});
+    try testing.deliverMail(&storage, .{});
     const count = testing.queryU64;
     try std.testing.expectEqual(2, try count(&storage, "SELECT count(*) FROM session_mail WHERE kind='message' AND delivered=1", .{}));
-    try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM context_capture WHERE name='demo' AND session_ref=?1", .{target.slice()}));
+    try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM context_capture WHERE name='demo' AND session_ref=?1", .{target.slice()}));
 
     _ = try storage.sendAgentMessage((try storage.nextCoreWork(.fromFree(1, true))).?.action.binding, target.slice(), .{});
     try storage.close();
     try testing.testingSqliteStore(&storage, &tmp, io);
-    try testing.deliverMailReading(&storage, session_skills.mail_files, .{});
-    try std.testing.expectEqual(2, try count(&storage, "SELECT count(*) FROM context_capture WHERE name='demo' AND session_ref=?1", .{target.slice()}));
+    try testing.deliverMail(&storage, .{});
+    try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM context_capture WHERE name='demo' AND session_ref=?1", .{target.slice()}));
     _ = try storage.sendAgentMessage((try storage.nextCoreWork(.fromFree(1, true))).?.action.binding, target.slice(), .{});
-    try testing.deliverMailReading(&storage, session_skills.mail_files, .{});
+    try testing.deliverMail(&storage, .{});
     try storage.close();
     try testing.testingSqliteStore(&storage, &tmp, io);
-    try testing.deliverMailReading(&storage, session_skills.mail_files, .{});
+    try testing.deliverMail(&storage, .{});
     try std.testing.expectEqual(4, try count(&storage, "SELECT count(*) FROM admission WHERE sender_session_ref=?1", .{caller.slice()}));
     try std.testing.expectEqual(4, try count(&storage, "SELECT count(*) FROM action_operation WHERE resolution_code='succeeded'", .{}));
     try std.testing.expect(host.lifecycle.launchAllowed());
@@ -5821,15 +5802,8 @@ fn checkCorpusFailure(fault: enum { checkpoint, statement }) !void {
     try std.testing.expect(std.mem.indexOf(u8, line, detail) != null);
 }
 
-test "Session mail reconciles a committed Stop after a later bind fails and the receipt replays" {
+test "Session mail reconciles a committed Stop despite a damaged message and replays it after repair" {
     const testing = store_module.testing;
-    const Broken = struct {
-        fn capture(_: std.mem.Allocator, _: std.Io, _: []const @import("skills.zig").Entry, _: []const []const u8) !?store_module.MessageCapture {
-            return error.OutOfMemory;
-        }
-    };
-    var broken = session_skills.bundled_mail_files.?;
-    broken.capture = Broken.capture;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: store_module.Store = undefined;
@@ -5868,13 +5842,18 @@ test "Session mail reconciles a committed Stop after a later bind fails and the 
     try std.testing.expect(slot.* == .model_preparing);
 
     const before = storage.controlGeneration();
-    try std.testing.expectError(error.OutOfMemory, testing.deliverMailReading(&storage, broken, .{}));
+    const digest = protocol.contentDigest("hello");
+    const args = .{testing.Blob{ .bytes = &digest }};
+    try testing.handDelete(&storage, "UPDATE content SET payload=zeroblob(byte_length) WHERE digest=?1", args);
+    try testing.deliverMail(&storage, .{});
+    try std.testing.expectEqual(0, try testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE resolution_code='succeeded'", .{}));
     const generation = storage.controlGeneration();
     try std.testing.expect(generation != before);
     try reconcileControlsLive(&dispatch, work.value);
     try std.testing.expect(slot.* == .free);
     try std.testing.expectEqual(generation, storage.controlGeneration());
-    try testing.deliverMailReading(&storage, session_skills.mail_files, .{});
+    try testing.handDelete(&storage, "UPDATE content SET payload=X'68656c6c6f' WHERE digest=?1", args);
+    try testing.deliverMail(&storage, .{});
     try std.testing.expectEqual(1, try testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE resolution_code='succeeded'", .{}));
 }
 
@@ -6089,7 +6068,7 @@ test "Bash launches while a sibling waits for its first or later argument window
     try store_module.testing.testingSqliteStore(&storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
     const command = "read -r line; test ${#line} = 8192";
-    const descriptor = "{\"cmd\":\"" ++ command ++ "\",\"stdin\":\"" ++ @as([8192]u8, @splat('x')) ++ "\",\"timeout_ms\":null,\"description\":\"Check input\"}";
+    const descriptor = "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"cmd\":\"" ++ command ++ "\",\"stdin\":\"" ++ @as([8192]u8, @splat('x')) ++ "\",\"timeout_ms\":null,\"description\":\"Check input\"}";
     const encoded = try std.json.Stringify.valueAlloc(std.testing.allocator, descriptor, .{});
     defer std.testing.allocator.free(encoded);
     const content = try store_module.testingPublicProjection(&storage, &tmp, &.{.{ .encoded = encoded[1 .. encoded.len - 1], .decoded = descriptor }});
@@ -6116,11 +6095,10 @@ test "Bash launches while a sibling waits for its first or later argument window
                 .binding = .{ .session = "abcdef".*, .action_id = id, .parent_operation_id = 1, .turn_id = 1 },
                 .session = content.session,
                 .sender_handle = .{},
-                .runner = .{ .bash = .{ .workspace = .{}, .arguments = .{ .content_id = @intCast(location.content_id), .reference = location.reference } } },
+                .runner = .{ .bash = .{ .arguments = .{ .content_id = @intCast(location.content_id), .reference = location.reference } } },
                 .arguments = location.reference,
                 .timeout_ms = 10000,
             };
-            try buffer.input.runner.bash.workspace.set(root);
             uses[lane].stage = .preparing;
             if (buffer.preparation.start(scratch, std.testing.allocator, location, &.{}, &buffer.input, root, default_bash_path, id, .{})) |initial| {
                 var failure = initial;
@@ -6136,11 +6114,11 @@ test "Bash launches while a sibling waits for its first or later argument window
             while (!try Window.deliver(buffer, buffer.preparation.windowRequest().?, &window)) {}
             defer buffer.prepared.cleanup() catch unreachable;
             var refused: bash.ArgumentSizes = .{};
-            var child = try buffer.prepared.launch(bash.default_facts, null, &refused, &test_places, &.unopened);
+            var child = try buffer.prepared.launch(.{ .directory = root, .facts = bash.default_facts, .runtime_dir = null }, &refused, &.unopened);
             const service = .{ .execution = &child, .scratch = scratch, .window = &window };
             try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(10)), service, bash_service.retired);
             const result = child.resultCode(scratch);
-            if (child.reclaimCaptures(scratch, std.testing.allocator)) |failure| return failure.err;
+            if (child.reclaimCaptures(scratch)) |failure| return failure.err;
             try std.testing.expectEqual(store_module.ActionResolutionCode.succeeded, result);
         }
         const stalled = lanes.at(held);
@@ -6693,19 +6671,13 @@ test "an encode failure or a damaged Session history settles unanswered and rele
         var storage: store_module.Store = undefined;
         try store_module.opening.open(&storage, std.testing.io, database, root);
         defer storage.close() catch unreachable;
-        var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-        var directory = try std.Io.Dir.cwd().openDir(std.testing.io, ".", .{});
-        defer directory.close(std.testing.io);
-        const workspace = workspace_buffer[0..try directory.realPath(std.testing.io, &workspace_buffer)];
         var command: wire_request.ConfigureCommand = .{};
         try command.key.set("encode-failure-config");
-        command.configuration.workspace.state = .value;
-        try command.configuration.workspace.value.set(workspace);
         command.configuration.provider.state = .value;
         try command.configuration.provider.value.set("codex");
         command.configuration.model.state = .value;
         try command.configuration.model.value.set("model-a");
-        command.configuration.tools = try .of(&.{ "bash", "web_search" });
+        command.configuration.tools = try .of(&.{ "shell", "web_search" });
         command.configuration.permission_mode.state = .value;
         try command.configuration.permission_mode.value.set("bypass");
         command.configuration.compaction_trigger.state = .value;
@@ -7004,7 +6976,7 @@ test "Host fences discard prepared Bash without settling and retain failed clean
                 .allocator = std.testing.allocator,
                 .session = .{},
                 .store_selector = "",
-                .workspace = .{},
+                .operation = .{ .run = @splat(0) },
                 .bash_path = undefined,
                 .timeout_ms = 1,
                 .faults = .{},
@@ -7021,7 +6993,6 @@ test "Host fences discard prepared Bash without settling and retain failed clean
             run.slots.table = Slots.testSlots(&slots_entries, &.{.{ .bash_preparing = .{
                 .attempt = testAttempt(testing_parts.sharedOf(&host), &execution_state.custody, token, binding),
             } }});
-            run.shell.scan = .fixed((&test_places)[0..1]);
             var memo_entries: [1]model_adapter.HistoryMemos.Entry = undefined;
             run.history_memos = .of(&memo_entries, "");
             defer run.history_memos.deinit(std.testing.io);
@@ -7225,10 +7196,9 @@ fn reloadText(storage: *store_module.Store, session: @FieldType(@import("action_
     return out[0..text.len];
 }
 
-fn reloadSession(storage: *store_module.Store, tmp: *std.testing.TmpDir, io: std.Io, comptime name: []const u8) !@FieldType(@import("action_read.zig").Request, "session") {
+fn reloadSession(storage: *store_module.Store, tmp: *std.testing.TmpDir, comptime name: []const u8) !@FieldType(@import("action_read.zig").Request, "session") {
     const testing = store_module.testing;
-    var cwd: [protocol.max_workspace_bytes]u8 = undefined;
-    var configure = try testing.completeConfiguration(name, "", try testing.canonicalCwd(io, &cwd), "model-a");
+    var configure = try testing.completeConfiguration(name, "", "model-a");
     configure.configuration.tools = try .of(&.{"find_tools"});
     const session = (try storage.configure(&configure, .{})).accepted.session;
     try testing.submitTestMessage(storage, tmp, name ++ "-message", name ++ "-message", session.slice(), "reload");
@@ -7298,8 +7268,7 @@ test "MCP list freshness follows new turns and fences only on Store failure" {
     Dispatch.ms = server_mcp_settings.nowMs(io);
     try std.testing.expectEqual(null, try owner.settleForTesting(io, storage, Dispatch.ms));
     try std.testing.expectEqual(@as(usize, 1), server.script.requests.load(.acquire));
-    var cwd: [protocol.max_workspace_bytes]u8 = undefined;
-    var configure = try testing.completeConfiguration("ttl-config", "", try testing.canonicalCwd(io, &cwd), "model-a");
+    var configure = try testing.completeConfiguration("ttl-config", "", "model-a");
     configure.configuration.tools = .{};
     const session = (try storage.configure(&configure, .{})).accepted.session;
     for ([_][]const u8{ "ttl-first", "ttl-second" }, 0..) |key, turn| {
@@ -7347,7 +7316,7 @@ test "MCP list freshness follows new turns and fences only on Store failure" {
             try std.testing.expectEqual(null, owner.wakeAt());
             try testing.settleItemsForTesting(storage, &host.tmp, joined, &.{done}, "done");
         } else {
-            _ = try reloadSession(storage, &host.tmp, io, "new-turn");
+            _ = try reloadSession(storage, &host.tmp, "new-turn");
             const joined = try Dispatch.admit(host, .message);
             try std.testing.expectEqual(binding.turn_id, joined.turn_id);
             try std.testing.expectEqual(1, run.slots.status().preparing);
@@ -7422,7 +7391,7 @@ test "a model reload settles in the pass that asks, and a find_tools search find
     _ = owner.ask(0);
     try std.testing.expectEqual(@as(?anyerror, null), try owner.settleForTesting(io, &storage, 0));
 
-    const session = try reloadSession(&storage, &tmp, io, "reload-config");
+    const session = try reloadSession(&storage, &tmp, "reload-config");
     const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
     try store_module.settleCallsForTesting(&storage, &tmp, model, "reload-calls", &.{.{
         .item_id = "item-1",
@@ -7453,8 +7422,7 @@ test "a model reload settles in the pass that asks, and a find_tools search find
     try std.testing.expect(!(try store_module.testing.hasHostTool(&storage, "gamma")));
     const continuation = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
     try testing.settleItemsForTesting(&storage, &tmp, continuation, &.{"{\"type\":\"message\",\"id\":\"done\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"done\"}]}"}, "done");
-    var search_cwd: [protocol.max_workspace_bytes]u8 = undefined;
-    var search_configure = try testing.completeConfiguration("reload-search-config", "", try testing.canonicalCwd(io, &search_cwd), "model-a");
+    var search_configure = try testing.completeConfiguration("reload-search-config", "", "model-a");
     search_configure.configuration.tools = try .of(&.{ "beta_list_e0cfaa0e", "find_tools" });
     search_configure.configuration.loaded_tools = try .of(&.{"find_tools"});
     const search = (try storage.configure(&search_configure, .{})).accepted.session;
@@ -7494,7 +7462,7 @@ test "a reload while a list is in flight folds into the next list, one extra lis
     _ = owner.ask(0);
     try std.testing.expectEqual(@as(?anyerror, null), try owner.settleForTesting(io, &storage, 0));
 
-    const session = try reloadSession(&storage, &tmp, io, "fold-config");
+    const session = try reloadSession(&storage, &tmp, "fold-config");
     const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
     try store_module.settleCallsForTesting(&storage, &tmp, model, "fold-calls", &.{.{
         .item_id = "item-1",
@@ -7544,7 +7512,7 @@ test "a reload does not hold back a later core Action in another Session" {
     _ = owner.ask(0);
     try std.testing.expectEqual(@as(?anyerror, null), try owner.settleForTesting(io, &storage, 0));
 
-    _ = try reloadSession(&storage, &tmp, io, "hold-reload-config");
+    _ = try reloadSession(&storage, &tmp, "hold-reload-config");
     const reload_model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
     try store_module.settleCallsForTesting(&storage, &tmp, reload_model, "hold-reload-calls", &.{.{
         .item_id = "item-1",
@@ -7554,7 +7522,7 @@ test "a reload does not hold back a later core Action in another Session" {
         .encoded_arguments = "{\\\"reload\\\":true}",
         .decoded_arguments = "{\"reload\":true}",
     }});
-    _ = try reloadSession(&storage, &tmp, io, "hold-search-config");
+    _ = try reloadSession(&storage, &tmp, "hold-search-config");
     const search_model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
     try store_module.settleCallsForTesting(&storage, &tmp, search_model, "hold-search-calls", &.{.{
         .item_id = "item-1",
@@ -7587,8 +7555,7 @@ test "a reload with no MCP server configured says so and asks nothing" {
     var storage: store_module.Store = undefined;
     try store_module.testingStoreWith(&.{ .engine = .sqlite }, &storage, &tmp, io, .{});
     defer storage.close() catch unreachable;
-    var cwd: [protocol.max_workspace_bytes]u8 = undefined;
-    var configure = try testing.completeConfiguration("no-mcp-reload-config", "", try testing.canonicalCwd(io, &cwd), "model-a");
+    var configure = try testing.completeConfiguration("no-mcp-reload-config", "", "model-a");
     configure.configuration.tools = try .of(&.{"find_tools"});
     const session = (try storage.configure(&configure, .{})).accepted.session;
     try testing.submitTestMessage(&storage, &tmp, "no-mcp-reload-message", "no-mcp-reload-message", session.slice(), "reload");
@@ -7631,8 +7598,7 @@ test "a find_tools reload with words reports the asks, then the loaded tools, an
     _ = owner.ask(0);
     try std.testing.expectEqual(@as(?anyerror, null), try owner.settleForTesting(io, &storage, 0));
 
-    var cwd: [protocol.max_workspace_bytes]u8 = undefined;
-    var configure = try testing.completeConfiguration("reload-words-config", "", try testing.canonicalCwd(io, &cwd), "model-a");
+    var configure = try testing.completeConfiguration("reload-words-config", "", "model-a");
     configure.configuration.tools = try .of(&.{ "alpha", "find_tools" });
     configure.configuration.loaded_tools = try .of(&.{"find_tools"});
     const session = (try storage.configure(&configure, .{})).accepted.session;
@@ -7684,7 +7650,7 @@ test "a find_tools reload with invalid words is refused and asks no server" {
     _ = owner.ask(0);
     try std.testing.expectEqual(@as(?anyerror, null), try owner.settleForTesting(io, &storage, 0));
 
-    const session = try reloadSession(&storage, &tmp, io, "reload-refused-config");
+    const session = try reloadSession(&storage, &tmp, "reload-refused-config");
     const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
     try store_module.settleCallsForTesting(&storage, &tmp, model, "reload-refused-calls", &.{.{
         .item_id = "item-1",
@@ -7732,7 +7698,7 @@ test "a find_tools reload that runs out of heap fails the lane and saves nothing
     _ = owner.ask(0);
     try std.testing.expectEqual(@as(?anyerror, null), try owner.settleForTesting(io, &storage, 0));
 
-    const session = try reloadSession(&storage, &tmp, io, "reload-oom-config");
+    const session = try reloadSession(&storage, &tmp, "reload-oom-config");
     const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
     try store_module.settleCallsForTesting(&storage, &tmp, model, "reload-oom-calls", &.{.{
         .item_id = "item-1",
@@ -7846,7 +7812,16 @@ const PendingOverflowFixture = struct {
         self.run = .{ .shared = testing_parts.sharedOf(&self.host), .settings = testing_parts.settingsOf(&self.host), .execution = &self.execution, .slots = .{ .pool = &self.execution.custody, .table = Slots.testSlots(&self.slot_entries, &.{}) } };
         self.retention = output_retention.Queue.initialize(std.testing.io, self.path(), self.budget(), &self.entries);
         self.run.shared.retention = &self.retention;
+        if (bundled) self.run.shell.contexts = .{ .allocator = std.testing.allocator, .io = std.testing.io, .facts = bash.default_facts };
         self.work = try pages.Mapped(Workspace).map();
+    }
+
+    fn openShell(self: *PendingOverflowFixture, session: change_ring.Id) ![16]u8 {
+        var memory = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer memory.deinit();
+        const owner = &self.run.shell.contexts;
+        const ticket = try owner.accept(.{ .session = session, .turn_id = 1, .parent_operation_id = 1, .action_id = 1 }, .{ .open = self.path() });
+        return (try owner.setup(ticket, memory.allocator())).id;
     }
 
     fn path(self: *PendingOverflowFixture) []const u8 {
@@ -7868,6 +7843,7 @@ const PendingOverflowFixture = struct {
         var walk = self.run.slots.each(.model_preparing);
         while (walk.next()) |slot| self.run.release(slot);
         shutdownExecution(&self.run, self.work.value);
+        if (bundled) self.run.shell.contexts.deinit();
         self.work.unmap();
         self.retention.cleanupAll();
     }
@@ -8007,8 +7983,6 @@ const LaunchHost = struct {
                 .tools = fixture.storage.hostTools(),
                 .command = &self.command,
                 .committed = null,
-                .initial_skills = null,
-                .captured = null,
                 .reply = &self.reply,
                 .receipt = null,
             }, .faults = .{} };
@@ -8376,10 +8350,11 @@ test "launch arbitration checks supersession before retrying parked Bash and pro
         const unit = &host.homes[0].unit;
         const session = fixture.sessions[0].slice();
         const slot = run.slots.at(0);
-        if (!bundled or case == .model) {
-            _ = try host.model(0);
+        const original: execution.CustodyBinding = if (!bundled or case == .model) blk: {
+            const model = try host.model(0);
             finishModelPreparationFailure(run, slot, slot.model_preparing, error.InjectedFirstPreparationFailure, .{}, null);
-        } else {
+            break :blk .of(model.binding);
+        } else blk: {
             try LaunchHost.survey(unit);
             var input: store_module.ActionExecutionInput = undefined;
             try std.testing.expect(try unit.pickBash(.{ .out = &input, .capacity = .fromFree(2, true), .timeout_ms = 30_000 }, .{}));
@@ -8394,14 +8369,14 @@ test "launch arbitration checks supersession before retrying parked Bash and pro
                 var failure: bash.PreparationFailure = .{ .cause = error.BashCommandTooLong, .cleanup = .{} };
                 Shell.finishBashPreparationFailure(run, slot, &failure);
             } else {
-                run.shell.scan = .fixed((&test_places)[0..1]);
                 const prepared = &fixture.work.value.bash_lanes.at(0).prepared;
                 prepared.* = .{
                     .scratch = Shell.bashScratch(run),
                     .allocator = std.testing.allocator,
                     .session = fixture.sessions[0],
                     .store_selector = "",
-                    .workspace = .{},
+                    .binding = binding,
+                    .operation = .{ .run = try fixture.openShell(binding.session) },
                     .bash_path = "/nonexistent/rui-test-bash",
                     .timeout_ms = 1000,
                     .faults = .{ .spawn = case == .plan },
@@ -8409,7 +8384,6 @@ test "launch arbitration checks supersession before retrying parked Bash and pro
                     .stdout_capture = null,
                     .stderr_capture = null,
                 };
-                try prepared.workspace.set(fixture.path());
                 const ticket = try fixture.storage.durableTicketFor(&binding.session, false);
                 if (case == .superseded) {
                     const message = &host.messages[0];
@@ -8431,11 +8405,14 @@ test "launch arbitration checks supersession before retrying parked Bash and pro
                     continue;
                 }
                 Shell.startDurableBash(run, slot, prepared, ticket);
+                try std.testing.expect(Shell.advanceBashPreparation(run, fixture.work.value));
             }
-        }
+            break :blk .of(binding);
+        };
         try std.testing.expect(slot.* == .saving_failure);
         try std.testing.expectEqual(1, run.slots.status().occupied);
-        const original = unit.lane.pendingLaunch(session).?;
+        const handed_off = case == .plan or case == .spawn;
+        try std.testing.expectEqualDeep(if (handed_off) null else original, unit.lane.pendingLaunch(session));
         const message = &host.messages[0];
         try message.enqueue(fixture, unit, session, "after-failure");
         try std.testing.expect(try unit.startFailure(false));
@@ -9691,7 +9668,7 @@ fn driveCompletions(fixture: *PendingOverflowFixture, grouped: bool) ![17]Attemp
     return owners;
 }
 
-fn stageGroupBash(fixture: *PendingOverflowFixture, home: *Home, binding: store_module.ActionAttemptBinding, comptime label: []const u8, line: []const u8) !void {
+fn stageGroupBash(fixture: *PendingOverflowFixture, home: *Home, binding: store_module.ActionAttemptBinding, comptime label: []const u8) !void {
     const io = std.testing.io;
     const run = &fixture.run;
     const token = run.slots.take().?;
@@ -9707,9 +9684,6 @@ fn stageGroupBash(fixture: *PendingOverflowFixture, home: *Home, binding: store_
     _ = command.lifecycle.apply(.group_absent);
     try command.checkRetired();
     try command.session.set(&binding.session);
-    var places: bash_paths.Places = .{};
-    places.scan(line, fixture.path(), null);
-    command.named = try .keep(std.testing.allocator, &places);
     const output = try fixture.tmp.dir.createFile(io, label ++ ".out", .{ .read = true });
     const bytes: [24_000]u8 = @splat('x');
     try std.testing.expect(fixture.budget().charge(bytes.len));
@@ -9744,7 +9718,7 @@ test "Bash cleanup failure during a sibling replacement greeting keeps dispatch 
     const home = try std.testing.allocator.create(Home);
     defer std.testing.allocator.destroy(home);
     home.* = .{ .link = .{ .unit = .{ .lane = &db.lanes()[0] } }, .scratch = &fixture.work.value.lane0 };
-    try stageGroupBash(fixture, home, first, "cleanup", "true");
+    try stageGroupBash(fixture, home, first, "cleanup");
     _ = home.link.ready.popFirst();
     const slot = run.slots.at(0);
     try std.testing.expect(run.slots.claimTerminalDelivery(slot.bash.attempt.token));
@@ -9849,7 +9823,7 @@ test "lane group releases and accounts for a proved model before a replayed Acti
     Delay.watch(@TypeOf(unit.closing));
     defer _ = Delay.stop();
     try std.testing.expect(try native.collectCompletions());
-    try stageGroupBash(fixture, home, action, "suffix", "true");
+    try stageGroupBash(fixture, home, action, "suffix");
     for (0..2) |_| {
         try std.testing.expect(try home.complete(&native));
         while (unit.phase == .running) {
@@ -9899,7 +9873,7 @@ test "lane group releases and accounts for a proved model before a replayed Acti
     try std.testing.expectEqual(0, fixture.host.scratch_used.load(.acquire));
 }
 
-test "lane group saves unseen Bash instructions and keeps spills according to its own proof" {
+test "lane group keeps Bash spills according to its own proof without adding guidance" {
     if (!bundled or store_module.compiled_lanes < 2) return error.SkipZigTest;
     const testing = store_module.testing;
     const io = std.testing.io;
@@ -9934,35 +9908,7 @@ test "lane group saves unseen Bash instructions and keeps spills according to it
         const first = try testing.hostSchedule.admitBash(db, tmp, one.slice(), "first");
         const second = try testing.hostSchedule.admitBash(db, tmp, two.slice(), "second");
         const other = try testing.hostSchedule.admitBash(db, tmp, peer.slice(), "other");
-        var memory = std.heap.ArenaAllocator.init(std.testing.allocator);
-        defer memory.deinit();
-        const arena = memory.allocator();
-        var seen: [14]store_module.AgentsMdCandidate = undefined;
-        seen[0] = .{ .directory = fixture.path(), .text = "previous" };
-        var line: std.Io.Writer.Allocating = .init(arena);
-        try line.writer.writeAll("cat");
-        const large = try arena.alloc(u8, agents_md.max_file_bytes);
-        @memset(large, 'x');
-        for (seen[1..], 0..) |*file, i| {
-            const name = try std.fmt.allocPrint(arena, "seen{d}", .{i});
-            try tmp.dir.createDir(io, name, .fromMode(0o700));
-            try tmp.dir.writeFile(io, .{ .sub_path = try std.fs.path.join(arena, &.{ name, agents_md.file_name }), .data = large });
-            file.* = .{ .directory = try std.fs.path.join(arena, &.{ fixture.path(), name }), .text = "previous" };
-            try line.writer.print(" {s}/AGENTS.md", .{name});
-        }
-        try line.writer.writeAll(" sub/AGENTS.md");
-        for ([_][]const u8{ "alpha", "beta" }) |name| {
-            try tmp.dir.createDir(io, name, .fromMode(0o700));
-            try tmp.dir.writeFile(io, .{ .sub_path = try std.fs.path.join(arena, &.{ name, agents_md.file_name }), .data = name });
-            try line.writer.print(" {s}/AGENTS.md", .{name});
-        }
-        try testing.submitTestMessageBound(db, tmp, "seen", "seen", two.slice(), "meanwhile", .{ .agents_md = &seen });
-        var places: bash_paths.Places = .{};
-        places.scan(line.written(), fixture.path(), null);
-        const named = try bash_paths.Named.keep(arena, &places);
-        var paths: [bash_paths.max_paths][]const u8 = undefined;
-        const single = (try agents_md.unshown(arena, file_io, db, two.slice(), named.list(&paths), agents_md.bashLimits(file_io))).?;
-        try std.testing.expectEqual(3, single.len);
+        try testing.captureAgentsMd(db, two.slice(), fixture.path(), "previous");
         const home = try std.testing.allocator.create(Home);
         defer std.testing.allocator.destroy(home);
         home.* = .{ .link = .{ .unit = .{ .lane = &db.lanes()[0] } }, .scratch = &fixture.work.value.lane0 };
@@ -9984,8 +9930,8 @@ test "lane group saves unseen Bash instructions and keeps spills according to it
         const Delay = @TypeOf(unit.closing.delay);
         Delay.watch(@TypeOf(unit.closing));
         defer _ = Delay.stop();
-        try stageGroupBash(fixture, home, first, "first", "cat sub/AGENTS.md");
-        try stageGroupBash(fixture, home, second, "second", line.written());
+        try stageGroupBash(fixture, home, first, "first");
+        try stageGroupBash(fixture, home, second, "second");
         for (0..2) |_| {
             fixture.run.shared.io = file_io;
             defer fixture.run.shared.io = io;
@@ -9997,7 +9943,6 @@ test "lane group saves unseen Bash instructions and keeps spills according to it
             }
             try std.testing.expect(unit.held());
         }
-        const reached = unit.retained.members()[1].action.input.reached.?;
         try tmp.dir.writeFile(io, .{ .sub_path = "sub/AGENTS.md", .data = "edited after settlement" });
         const ticket = unit.retained.ticket.?;
         if (case == .own_loss or case == .replayed) testing.engineOf(unit.lane).mysql.state.testing_drop = .before_commit;
@@ -10013,17 +9958,6 @@ test "lane group saves unseen Bash instructions and keeps spills according to it
             try std.testing.expect(sibling.lost() and db.isFenced());
         }
         while (!unit.advance()) unit.awaitForTesting();
-        const frozen = try reached.files();
-        try std.testing.expectEqual(single.len, frozen.len);
-        for (single, frozen) |expected, actual| {
-            try std.testing.expectEqualStrings(expected.directory, actual.directory);
-            try std.testing.expectEqualStrings(expected.text, actual.text);
-        }
-        const child = try std.fs.path.join(std.testing.allocator, &.{ fixture.path(), "sub" });
-        defer std.testing.allocator.free(child);
-        const rendered = try agents_md.render(std.testing.allocator, .{ .path = "sub/AGENTS.md", .directory = child, .text = .{ .bytes = "unseen" } });
-        defer std.testing.allocator.free(rendered);
-        const digest = protocol.contentDigest(rendered);
         const saved = case != .own_loss;
         try std.testing.expectEqual(saved and case != .replayed, db.ticketState(ticket) == .durable);
         if (case == .replayed) {
@@ -10044,7 +9978,7 @@ test "lane group saves unseen Bash instructions and keeps spills according to it
             try replay.settleAction(unit.retained.members()[1].action.input, false);
             while (!replay.advance()) replay.awaitForTesting();
             try std.testing.expect((try replay.completion().action.result).kept);
-            try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(reopened, "SELECT count(*) FROM context_capture c JOIN content b ON b.content_id=c.content_id WHERE c.session_ref=?1 AND c.directory=?2 AND b.digest=?3", .{ two.slice(), child, testing.Blob{ .bytes = &digest } }));
+            try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(reopened, "SELECT count(*) FROM context_capture WHERE session_ref=?1 AND kind='agents_md'", .{two.slice()}));
         }
         if (saved) {
             try home.finish(&native, db.isFenced());
@@ -10061,9 +9995,8 @@ test "lane group saves unseen Bash instructions and keeps spills according to it
         try std.testing.expectEqual(0, fixture.execution.custody.occupied());
         try std.testing.expectEqual(if (saved) @as(usize, 2) else 0, fixture.retention.occupied());
         try std.testing.expectEqual(@as(u64, @intFromBool(saved)), try testing.queryU64(db, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code='succeeded'", .{second.action_id}));
-        try std.testing.expectEqual(@as(u64, seen.len) + (if (saved) single.len else 0), try testing.queryU64(db, "SELECT count(*) FROM context_capture WHERE session_ref=?1 AND kind='agents_md'", .{two.slice()}));
+        try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(db, "SELECT count(*) FROM context_capture WHERE session_ref=?1 AND kind='agents_md'", .{two.slice()}));
         try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(db, "SELECT count(*) FROM context_capture WHERE session_ref=?1 AND directory=?2", .{ two.slice(), fixture.path() }));
-        try std.testing.expectEqual(@as(u64, @intFromBool(saved)), try testing.queryU64(db, "SELECT count(*) FROM context_capture c JOIN content b ON b.content_id=c.content_id WHERE c.session_ref=?1 AND c.directory=?2 AND b.digest=?3", .{ two.slice(), child, testing.Blob{ .bytes = &digest } }));
         fixture.retention.cleanupAll();
         try std.testing.expectEqual(0, fixture.host.scratch_used.load(.acquire));
     }
@@ -10133,9 +10066,7 @@ const HostSchedule = struct {
     deadline: u64 = undefined,
     client: Client = undefined,
     thread: ?std.Thread = null,
-    preflight: bool = false,
-    loans: [2]store_module.Store.PreflightRead = undefined,
-    workspaces: [2]protocol.Bounded(protocol.max_workspace_bytes) = undefined,
+    loans: [2]store_module.LaneRead = undefined,
     stopping: bool = false,
 
     const Client = struct {
@@ -10158,13 +10089,11 @@ const HostSchedule = struct {
             reply.init(io, allocator, null);
             defer reply.deinit();
             var retained: ?named_scratch.Owner = null;
-            var offer = try SessionEnvironments.Offer.init(allocator, 0);
-            defer offer.deinit(allocator);
             self.service.serveStore();
             var client = replies.Client.init(&self.service, store_module.LaneUnit.dispatchWake(self.wake));
             defer client.deinit();
             while (true) {
-                try client.prepare(&self.service, &reply, .{ .socket = -1, .drop = .none, .instance = null, .needs_instance = false, .number = 1, .accepted_at_ns = 0, .request = &self.request, .environment = &offer, .parts = null, .retained_scratch = &retained });
+                try client.prepare(&self.service, &reply, .{ .socket = -1, .drop = .none, .instance = null, .needs_instance = false, .number = 1, .accepted_at_ns = 0, .request = &self.request, .parts = null, .retained_scratch = &retained });
                 if (!client.pending()) break;
                 client.request.waiting.?.done.waitUncancelable(io);
             }
@@ -10178,7 +10107,7 @@ const HostSchedule = struct {
     };
 
     fn respondCall(peer: *http.testing.Peer, stream: *http.testing.Peer.Stream, comptime name: []const u8) void {
-        const call = "{\"type\":\"function_call\",\"id\":\"item-one\",\"call_id\":\"call-one\",\"name\":\"" ++ name ++ "\",\"arguments\":\"{\\\"description\\\":\\\"Run\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":null}\"}";
+        const call = "{\"type\":\"function_call\",\"id\":\"item-one\",\"call_id\":\"call-one\",\"name\":\"" ++ name ++ "\",\"arguments\":\"{\\\"operation\\\":\\\"run\\\",\\\"id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"description\\\":\\\"Run\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":null}\"}";
         const body = "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":" ++ call ++ "}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"call-response\",\"status\":\"completed\",\"output\":[" ++ call ++ "]}}\n\n";
         peer.respondHeaders(stream, 200, body, &.{.{ .name = "content-type", .value = "text/event-stream" }});
     }
@@ -10195,7 +10124,7 @@ const HostSchedule = struct {
                     return;
                 }
                 if (self.scenario == .direct or self.scenario == .declined or self.scenario == .shutdown or self.scenario == .failed) {
-                    if (self.scenario == .declined or self.scenario == .failed) respondCall(peer, stream, "unknown_tool") else respondCall(peer, stream, "bash");
+                    if (self.scenario == .declined or self.scenario == .failed) respondCall(peer, stream, "unknown_tool") else respondCall(peer, stream, "shell");
                     return;
                 }
                 const item = "{\"type\":\"message\",\"id\":\"" ++ text ++ "-answer\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"" ++ text ++ "\"}]}";
@@ -10239,7 +10168,6 @@ const HostSchedule = struct {
         for (self.sessions) |*session| if (session.proof) |proof| {
             session.settled = storage.durable(proof);
         };
-        if (unit.phase == .preflight) self.preflight = true;
         if (unit.phase == .running) switch (unit.work) {
             .admission => if (self.admission == null) {
                 self.admission = unit.lane.pendingTicketForTesting();
@@ -10259,7 +10187,7 @@ const HostSchedule = struct {
                 session.proof = unit.lane.pendingTicketForTesting();
             },
             .mutation => if (unit.work.mutation == .message and self.message == null) {
-                try std.testing.expectEqual(bundled, self.preflight);
+                try std.testing.expect(self.thread != null and !self.client.done.load(.acquire));
                 self.message = unit.lane.pendingTicketForTesting();
             },
             .failure => return error.UnexpectedHostFailure,
@@ -10364,7 +10292,8 @@ const HostSchedule = struct {
         }
         const fast = &homes[self.fast];
         if (self.stopping) {
-            if (fast.link.unit.phase != .preflight) return false;
+            if (fast.link.unit.phase != .running or fast.link.unit.work != .read) return false;
+            try std.testing.expect(fast.link.unit.work.read.t.job == &self.loans[0]);
             for (&self.loans) |*read| try std.testing.expect(!read.loan.done.isSet());
             try std.testing.expect(native.run.shared.lifecycle.stopAsked());
             return true;
@@ -10391,8 +10320,8 @@ const HostSchedule = struct {
         if (!self.client.done.load(.acquire)) return false;
         try self.client.result;
         try std.testing.expect(self.message != null and storage.durable(self.message.?));
-        for (&self.loans, &self.workspaces, self.sessions[0..2]) |*read, *workspace, *session| {
-            read.* = .{ .key = "during-shutdown", .session = &session.id, .row = .{ .workspace = workspace } };
+        for (&self.loans, self.sessions[0..2]) |*read, *session| {
+            read.* = .{ .query = .{ .exists = .{ .key = "client-follow-up" } } };
             try std.testing.expect(try fast.link.unit.lane.enqueue(&read.loan, &session.id, .fixture));
         }
         self.stopping = true;
@@ -10414,7 +10343,7 @@ const HostSchedule = struct {
         if (self.stall == .commit) try std.testing.expect(storage.durable(self.slow_proof.?));
         for (&self.loans) |*read| try std.testing.expect(read.loan.done.isSet());
         try self.loans[0].loan.result;
-        try std.testing.expect(self.loans[0].found.get());
+        try std.testing.expect(self.loans[0].query.exists.saved != null);
         try std.testing.expectError(error.MultiLaneDispatchUnavailable, self.loans[1].loan.result);
     }
 
@@ -10427,11 +10356,11 @@ const HostSchedule = struct {
         }
     }
 
-    fn configure(storage: *store_module.Store, root: []const u8, lane: u8, label: []const u8) !change_ring.Id {
+    fn configure(storage: *store_module.Store, lane: u8, label: []const u8) !change_ring.Id {
         const testing = store_module.testing;
         for (0..testing.homeDraws(store_module.compiled_lanes)) |i| {
             var key: [64]u8 = undefined;
-            var command = try testing.completeConfiguration(try std.fmt.bufPrint(&key, "{s}-{d}", .{ label, i }), "", root, "model-a");
+            var command = try testing.completeConfiguration(try std.fmt.bufPrint(&key, "{s}-{d}", .{ label, i }), "", "model-a");
             const result = try storage.configure(&command, .{});
             try std.testing.expect(result == .accepted);
             const id = result.accepted.session.slice()[0..change_ring.id_bytes].*;
@@ -10455,7 +10384,7 @@ const HostSchedule = struct {
         defer mysql.close(&storage);
         try std.testing.expectEqual(store_module.compiled_lanes, storage.lanes().len);
         self.storage = &storage;
-        self.slow_id = try configure(&storage, root, self.slow, "blocked");
+        self.slow_id = try configure(&storage, self.slow, "blocked");
         if (self.stall == .arguments) {
             try mysql.queueBash(&storage, &tmp, &self.slow_id, "blocked-bash");
         } else {
@@ -10463,7 +10392,7 @@ const HostSchedule = struct {
         }
         if (self.scenario == .damage) try mysql.damageMessage(&storage, "wait");
         for (self.sessions, markers[0..self.sessions.len]) |*session, text| {
-            session.* = .{ .id = try configure(&storage, root, self.fast, text) };
+            session.* = .{ .id = try configure(&storage, self.fast, text) };
             try store_module.testing.submitTestMessage(&storage, &tmp, text, text, &session.id, text);
         }
         self.peer = try http.testing.Peer.start(allocator, .{ .context = self, .on_request = respond });
@@ -10549,7 +10478,7 @@ test "independent lane Host admits four Sessions, reads history, launches, settl
             const mapped = try pages.Mapped(HostSchedule).map();
             defer mapped.unmap();
             mapped.value.* = .{ .stall = stall, .slow = slow, .fast = count - 1 - slow };
-            errdefer std.debug.print("Host schedule lanes={d} slow={d} stall={s} held={} preflight={} stopping={}\n", .{ count, slow, @tagName(stall), mapped.value.held, mapped.value.preflight, mapped.value.stopping });
+            errdefer std.debug.print("Host schedule lanes={d} slow={d} stall={s} held={} stopping={}\n", .{ count, slow, @tagName(stall), mapped.value.held, mapped.value.stopping });
             try mapped.value.exercise();
         }
     }
@@ -10645,9 +10574,7 @@ fn coreContinuation(loss: TranscriptLoss, engine: *const store_module.testing.Ca
     const io = std.testing.io;
     const Case = struct { name: []const u8, args: []const u8 = "", peer: enum { none, intact, damaged, search } = .none, expected: []const u8 = "succeeded", mysql: ?[]const u8 = null };
     for ([_]Case{
-        .{ .name = "skill", .args = "{\"operation\":\"invoke\",\"name\":\"demo\"}" },
-        .{ .name = "skill", .args = "{\"operation\":\"reload\"}" },
-        .{ .name = "skill", .args = "{\"operation\":\"invoke\",\"name\":\"absent\"}", .expected = "failed" },
+        .{ .name = "list_mcp_servers", .args = "{}", .expected = "spawn_failed" },
         .{ .name = "find_tools", .args = "{\"words\":\"alpha\"}" },
         .{ .name = "list_models", .args = "{}" },
         .{ .name = "search_sessions", .args = "{\"query\":\"work\"}" },
@@ -10669,16 +10596,11 @@ fn coreContinuation(loss: TranscriptLoss, engine: *const store_module.testing.Ca
         var storage: store_module.Store = undefined;
         try testing.testingStoreLanes(engine, &storage, &tmp, io);
         defer storage.close() catch unreachable;
-        try tmp.dir.createDirPath(io, ".git");
-        try @import("skills.zig").fixtureSkill(tmp.dir, ".agents/skills/demo", "demo", "Test skill");
-        var workspace: [protocol.max_workspace_bytes]u8 = undefined;
-        const path = workspace[0..try tmp.dir.realPath(io, &workspace)];
-        var config = try store_module.testingCompleteConfiguration("core-target", "", path, "model-a");
+        var config = try store_module.testingCompleteConfiguration("core-target", "", "model-a");
         config.configuration.tools = try .of(&.{case.name});
         var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer memory.deinit();
-        const initial = try session_skills.captureInitial(memory.allocator(), std.testing.allocator, io, path, null);
-        const session = (try storage.configureWithInitialSkills(&config, null, initial, .{})).accepted.session;
+        const session = (try storage.configure(&config, .{})).accepted.session;
         try testing.submitTestMessage(&storage, &tmp, "task", "task", session.slice(), "work");
         const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
         const caller = storage.bindToRef(session.slice());
@@ -10736,8 +10658,9 @@ fn coreContinuation(loss: TranscriptLoss, engine: *const store_module.testing.Ca
         parts.attach(&host, undefined);
         host.lifecycle.dispatch_wake = try DispatchWake.init();
         defer host.lifecycle.dispatch_wake.deinit();
-        var dispatch: Run = testing_parts.dispatchOf(&host);
-        var native: NativeTurn = .{ .run = &dispatch, .reactor = null, .workspace = undefined, .measurement = undefined, .attempts = undefined };
+        var owner: execution_owner.Execution = undefined;
+        var dispatch = testing_parts.startRun(&host, &owner, &.{});
+        var native: NativeTurn = .{ .run = &dispatch, .reactor = null, .workspace = undefined, .measurement = undefined, .attempts = owner.attempts(&storage, host.probes, null) };
         const home = &homes[0];
         home.* = .{ .link = .{ .unit = .{ .lane = caller } }, .scratch = undefined };
         defer if (!drained) home.clearCore();
@@ -10865,14 +10788,11 @@ fn exerciseAgentTool(engine: *const store_module.testing.Case, case: AgentCase) 
     var storage: store_module.Store = undefined;
     try testing.testingStoreLanes(engine, &storage, &tmp, io);
     defer storage.close() catch unreachable;
-    try tmp.dir.createDirPath(io, ".git");
-    var workspace: [protocol.max_workspace_bytes]u8 = undefined;
-    const path = workspace[0..try tmp.dir.realPath(io, &workspace)];
     const name: []const u8 = switch (case) {
         .message, .message_unknown => "message_agent",
         else => "start_agent",
     };
-    var config = try store_module.testingCompleteConfiguration("parent", "", path, "model-a");
+    var config = try store_module.testingCompleteConfiguration("parent", "", "model-a");
     config.configuration.tools = try .of(&.{name});
     config.configuration.permission_mode.state = .value;
     try config.configuration.permission_mode.value.set("bypass");

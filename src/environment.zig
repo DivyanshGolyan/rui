@@ -13,104 +13,16 @@ pub const Identity = struct {
     runtime_dir: ?[]const u8 = null,
 };
 
-pub const Value = []const u8;
-
 pub const Block = [:null]?[*:0]const u8;
 
-pub fn forwards(name: []const u8, value: []const u8) bool {
-    return name.len != 0 and !std.mem.startsWith(u8, name, "RUI_") and
-        std.mem.indexOfAny(u8, name, "=\x00") == null and std.mem.indexOfScalar(u8, value, 0) == null;
-}
-
-pub fn entryBytes(name: []const u8, value: []const u8) usize {
-    return name.len + 1 + value.len + 1;
-}
-
-pub fn received(scratch: std.mem.Allocator, bytes: []u8) error{ OutOfMemory, InvalidEnvironment }!Value {
-    if (bytes.len != 0 and bytes[bytes.len - 1] != 0) return error.InvalidEnvironment;
-    var kept: usize = 0;
-    var count: usize = 0;
-    var start: usize = 0;
-    while (start < bytes.len) {
-        const end = std.mem.indexOfScalarPos(u8, bytes, start, 0).?;
-        const equals = std.mem.indexOfScalar(u8, bytes[start..end], '=') orelse return error.InvalidEnvironment;
-        if (equals == 0) return error.InvalidEnvironment;
-        const name = bytes[start..][0..equals];
-        const value = bytes[start + equals + 1 .. end];
-        if (forwards(name, value)) {
-            std.mem.copyForwards(u8, bytes[kept..], bytes[start .. end + 1]);
-            kept += entryBytes(name, value);
-            count += 1;
-        }
-        start = end + 1;
-    }
-    const value = bytes[0..kept];
-    const starts = try scratch.alloc(u32, count);
-    defer scratch.free(starts);
-    var next: usize = 0;
-    for (starts) |*entry| {
-        entry.* = @intCast(next);
-        next = std.mem.indexOfScalarPos(u8, value, next, 0).? + 1;
-    }
-    std.mem.sort(u32, starts, value, nameLessThan);
-    for (starts[0..count -| 1], starts[@min(1, count)..]) |left, right| {
-        if (std.mem.eql(u8, entryName(value, left), entryName(value, right))) return error.InvalidEnvironment;
-    }
-    return value;
-}
-
-fn entryName(value: []const u8, start: u32) []const u8 {
-    return value[start..std.mem.indexOfScalarPos(u8, value, start, '=').?];
-}
-
-fn nameLessThan(value: []const u8, left: u32, right: u32) bool {
-    return std.mem.lessThan(u8, entryName(value, left), entryName(value, right));
-}
-
-pub const Rank = struct {
-    origin: Origin,
-    admission: u64,
-
-    pub const Origin = enum(u8) { peer, person };
-
-    pub fn outranks(self: Rank, other: Rank) bool {
-        if (self.origin != other.origin) return @backingInt(self.origin) > @backingInt(other.origin);
-        return self.admission > other.admission;
-    }
-};
-
-pub fn childHome(base: ?Value, facts: HostFacts) ?[]const u8 {
-    const value = base orelse return facts.home;
-    var entries = std.mem.splitScalar(u8, value, 0);
-    while (entries.next()) |entry| if (std.mem.startsWith(u8, entry, "HOME=")) return entry["HOME=".len..];
-    return null;
-}
-
-pub fn childBlock(arena: std.mem.Allocator, base: ?Value, facts: HostFacts, identity: Identity) error{OutOfMemory}!Block {
-    const inherited = if (base) |value| std.mem.count(u8, value, "\x00") else 0;
-    const block = try arena.allocSentinel(?[*:0]const u8, inherited + 5 + @intFromBool(identity.runtime_dir != null), null);
+pub fn childBlock(arena: std.mem.Allocator, facts: HostFacts, identity: Identity) error{OutOfMemory}!Block {
+    const block = try arena.allocSentinel(?[*:0]const u8, @as(usize, 5) + @intFromBool(identity.runtime_dir != null), null);
     var length: usize = 1;
-    var path = facts.system_path;
-    if (base) |value| {
-        var start: usize = 0;
-        while (start < value.len) {
-            const end = std.mem.indexOfScalarPos(u8, value, start, 0).?;
-            const entry = value[start..end :0];
-            std.debug.assert(!std.mem.startsWith(u8, entry, "RUI_"));
-            if (std.mem.startsWith(u8, entry, "PATH=")) {
-                path = entry["PATH=".len..];
-            } else if (!std.mem.startsWith(u8, entry, "BASH_ENV=")) {
-                // Bash: a noninteractive shell sources the file BASH_ENV names before its command.
-                block[length] = entry.ptr;
-                length += 1;
-            }
-            start = end + 1;
-        }
-    } else if (facts.home) |home| {
+    if (facts.home) |home| {
         block[length] = (try variable(arena, "HOME", home)).ptr;
         length += 1;
     }
-    block[0] = (try leadPath(arena, facts.executable_dir, path)).ptr;
+    block[0] = (try leadPath(arena, facts.executable_dir, facts.system_path)).ptr;
     block[length] = (try variable(arena, "RUI_ADDRESS", identity.address)).ptr;
     block[length + 1] = (try variable(arena, "RUI_STORE", identity.store)).ptr;
     length += 2;
@@ -151,74 +63,10 @@ fn variable(arena: std.mem.Allocator, name: []const u8, value: []const u8) error
     return std.fmt.allocPrintSentinel(arena, "{s}={s}", .{ name, value }, 0);
 }
 
-test "childBlock and childHome over every base, directory, HOME and sender handle" {
-    const system = "/usr/bin:/bin";
-    const bases = [_]?Value{
-        null,
-        "BASH_ENV=/client/rc\x00LANG=C\x00BASH_ENV_EXTRA=kept\x00",
-        "LANG=C\x00PATH=\x00",
-        "LANG=C\x00PATH=/client/bin:/bin\x00HOME=/home/client\x00",
-        "PATH=/opt/rui:/client/bin\x00LANG=C\x00",
-        "PATH=/bin:/opt/rui::/opt/rui/\x00",
-    };
-    const directories = [_]?[]const u8{ null, "/opt/a:b", "/opt/rui" };
-    const paths = [bases.len][directories.len][]const u8{
-        .{ system, system, "/opt/rui:" ++ system },
-        .{ system, system, "/opt/rui:" ++ system },
-        .{ "", "", "/opt/rui" },
-        .{ "/client/bin:/bin", "/client/bin:/bin", "/opt/rui:/client/bin:/bin" },
-        .{ "/opt/rui:/client/bin", "/opt/rui:/client/bin", "/opt/rui:/client/bin" },
-        .{ "/bin:/opt/rui::/opt/rui/", "/bin:/opt/rui::/opt/rui/", "/opt/rui:/bin::/opt/rui/" },
-    };
-    const others = [bases.len][]const []const u8{
-        &.{},
-        &.{ "LANG=C", "BASH_ENV_EXTRA=kept" },
-        &.{"LANG=C"},
-        &.{ "LANG=C", "HOME=/home/client" },
-        &.{"LANG=C"},
-        &.{},
-    };
-    for (bases, paths, others) |base, row, kept| for (directories, row) |directory, path| {
-        for ([_]?[]const u8{ null, "/home/peer" }) |home| for ([_][]const u8{ "", "handle-1" }) |handle| {
-            var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-            defer arena_state.deinit();
-            const arena = arena_state.allocator();
-            const facts: HostFacts = .{ .executable_dir = directory, .system_path = system, .home = home };
-            const block = try childBlock(arena, base, facts, .{ .address = "k7m2qx", .store = "/store \"q\"", .sender_handle = handle });
-            var expected: [8][]const u8 = undefined;
-            var count: usize = 0;
-            expected[count] = try std.fmt.allocPrint(arena, "PATH={s}", .{path});
-            count += 1;
-            for (kept) |entry| {
-                expected[count] = entry;
-                count += 1;
-            }
-            if (base == null) if (home) |value| {
-                expected[count] = try std.fmt.allocPrint(arena, "HOME={s}", .{value});
-                count += 1;
-            };
-            expected[count] = "RUI_ADDRESS=k7m2qx";
-            expected[count + 1] = "RUI_STORE=/store \"q\"";
-            count += 2;
-            if (handle.len != 0) {
-                expected[count] = "RUI_SENDER_HANDLE=handle-1";
-                count += 1;
-            }
-            try std.testing.expectEqual(count, block.len);
-            for (expected[0..count], block) |want, got| try std.testing.expectEqualStrings(want, std.mem.span(got.?));
-            var seen: ?[]const u8 = null;
-            for (block) |entry| if (std.mem.startsWith(u8, std.mem.span(entry.?), "HOME=")) {
-                seen = std.mem.span(entry.?)["HOME=".len..];
-            };
-            try std.testing.expectEqualDeep(seen, childHome(base, facts));
-        };
-    };
-}
-
-test "childBlock with no base matches the Host map it replaces" {
+test "childBlock uses only Host facts and the current peer identity" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
-    const block = try childBlock(arena_state.allocator(), null, .{
+    const block = try childBlock(arena_state.allocator(), .{
         .executable_dir = "/opt/rui/bin",
         .system_path = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
         .home = "/home/peer",
@@ -249,66 +97,10 @@ test "leadPath puts the directory first once and is idempotent" {
     try std.testing.expectEqualStrings("PATH=/opt/rui", try leadPath(arena, "/opt/rui", ""));
 }
 
-test "received keeps well-formed entries in order and strips only RUI_ names" {
-    const cases = [_]struct { []const u8, []const u8 }{
-        .{ "", "" },
-        .{ "A=1\x00", "A=1\x00" },
-        .{ "A=\x00", "A=\x00" },
-        .{ "A==b=c\x00", "A==b=c\x00" },
-        .{ "RUI_X=1\x00", "" },
-        .{ "RUI_=1\x00", "" },
-        .{ "B=2\x00RUI_STORE=/s\x00A=1\x00RUI_ADDRESS=k\x00", "B=2\x00A=1\x00" },
-        .{ "RUIX=1\x00rui_x=2\x00XRUI_=3\x00RUI=4\x00Rui_X=5\x00", "RUIX=1\x00rui_x=2\x00XRUI_=3\x00RUI=4\x00Rui_X=5\x00" },
-        .{ "RUI_X=1\x00RUI_X=2\x00A=1\x00", "A=1\x00" },
-        .{ "PATH=/bin\x00path=/usr/bin\x00", "PATH=/bin\x00path=/usr/bin\x00" },
-        .{ "AB=1\x00A=1\x00B=1\x00", "AB=1\x00A=1\x00B=1\x00" },
-    };
-    for (cases) |case| {
-        const bytes = try std.testing.allocator.dupe(u8, case[0]);
-        defer std.testing.allocator.free(bytes);
-        try std.testing.expectEqualStrings(case[1], try received(std.testing.allocator, bytes));
-    }
-}
-
-test "received rejects every malformed shape" {
-    const cases = [_][]const u8{
-        "A=1",
-        "A=1\x00B=2",
-        "A\x00",
-        "\x00",
-        "=1\x00",
-        "A=1\x00\x00",
-        "A=1\x00A=2\x00",
-        "A=1\x00B=1\x00A=1\x00",
-        "RUI_X=1\x00A=1\x00A=1\x00",
-        "A=1\x00RUI_X\x00",
-    };
-    for (cases) |case| {
-        const bytes = try std.testing.allocator.dupe(u8, case);
-        defer std.testing.allocator.free(bytes);
-        try std.testing.expectError(error.InvalidEnvironment, received(std.testing.allocator, bytes));
-    }
-}
-
-test "Rank.outranks is a strict total order: a person first, then the later admission" {
-    var ranks: [2 * 3]Rank = undefined;
-    for (&ranks, 0..) |*rank, index| rank.* = .{ .origin = @fromBackingInt(@intCast(index / 3)), .admission = index % 3 };
-    for (ranks) |a| {
-        try std.testing.expect(!a.outranks(a));
-        for (ranks) |b| {
-            const same = a.origin == b.origin and a.admission == b.admission;
-            if (!same) try std.testing.expect(a.outranks(b) != b.outranks(a));
-            const expected = if (a.origin != b.origin) a.origin == .person else a.admission > b.admission;
-            try std.testing.expectEqual(expected, a.outranks(b));
-            for (ranks) |c| if (a.outranks(b) and b.outranks(c)) try std.testing.expect(a.outranks(c));
-        }
-    }
-}
-
 test "MySQL Bash identity carries a non-secret runtime hint and opaque Store id" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const block = try childBlock(arena.allocator(), null, .{ .executable_dir = null, .system_path = "/bin", .home = null }, .{
+    const block = try childBlock(arena.allocator(), .{ .executable_dir = null, .system_path = "/bin", .home = null }, .{
         .address = "k7m2qx",
         .store = "0123456789abcdef0123456789abcdef",
         .sender_handle = "call",

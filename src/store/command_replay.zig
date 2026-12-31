@@ -51,11 +51,8 @@ pub fn classify(
     return .{ .rejected = rejectionOf(Rejection, existing.code) orelse return error.CorruptStore };
 }
 
-pub const skillsCode = SkillsReloadStatus.code;
-pub const skillsOf = SkillsReloadStatus.fromCode;
-
-pub fn owesChoice(created: bool, reloads_skills: bool) bool {
-    return !created and !reloads_skills;
+pub fn owesChoice(created: bool, code: []const u8) bool {
+    return !created and SkillsReloadStatus.fromCode(code) == null;
 }
 
 const renamed_codes = [_]struct { saved: []const u8, current: []const u8 }{
@@ -157,23 +154,13 @@ test "SH-98 one key answers once" {
     try std.testing.expectEqual(@as(?cli_value.CommandKind, null), kindOf(11));
 }
 
-test "an accepted configure answers with its saved choice only as a revision that reloaded no skills, and a reload saves its status as its code" {
-    const codes = [_]struct { []const u8, ?SkillsReloadStatus }{
-        .{ "skills_reloaded", .reloaded },
-        .{ "skills_unchanged", .unchanged },
-        .{ "", null },
-        .{ "skills", null },
-        .{ "skills_reloaded ", null },
-        .{ "Skills_Reloaded", null },
-        .{ "missing_settings", null },
-    };
-    for (codes) |row| try std.testing.expectEqual(row[1], skillsOf(row[0]));
-    for (std.enums.values(SkillsReloadStatus)) |status| try std.testing.expectEqual(@as(?SkillsReloadStatus, status), skillsOf(skillsCode(status)));
-    const choices = [_]struct { bool, bool, bool }{
-        .{ false, false, true },
-        .{ false, true, false },
-        .{ true, false, false },
-        .{ true, true, false },
-    };
-    for (choices) |row| try std.testing.expectEqual(row[2], owesChoice(row[0], row[1]));
+test "an accepted configure owes a saved choice only for a revision, excluding historical reloads" {
+    for ([_][]const u8{ "skills_reloaded", "skills_unchanged" }) |code| {
+        try std.testing.expect(!owesChoice(false, code));
+        try std.testing.expect(!owesChoice(true, code));
+    }
+    for ([_][]const u8{ "", "skills", "skills_reloaded ", "Skills_Reloaded", "missing_settings" }) |code| {
+        try std.testing.expect(owesChoice(false, code));
+        try std.testing.expect(!owesChoice(true, code));
+    }
 }

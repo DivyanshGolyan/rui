@@ -14,7 +14,6 @@ const sqlite = @import("../sqlite.zig");
 const store_testing = @import("../testing.zig");
 const HistoricalSettings = historical_domain.HistoricalSettings;
 const TestingPage = store_testing.TestingPage;
-const canonicalCwd = store_testing.canonicalCwd;
 const completeConfiguration = store_testing.completeConfiguration;
 const submitTestMessage = store_testing.submitTestMessage;
 const TestingCall = tests.TestingCall;
@@ -35,8 +34,7 @@ test "loaded tools hide configured tools from frozen requests reports and call s
     var storage: Store = undefined;
     try testingStore(&storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
-    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    var empty = try completeConfiguration("loaded-empty", "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
+    var empty = try completeConfiguration("loaded-empty", "", "model-a");
     empty.configuration.tools = try .of(&.{});
     const empty_reply = try storage.configure(&empty, .{});
     try std.testing.expect(empty_reply == .accepted);
@@ -48,11 +46,11 @@ test "loaded tools hide configured tools from frozen requests reports and call s
         const report = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, bytes, .{});
         defer report.deinit();
         const settings = report.value.object.get("session").?.object;
-        try std.testing.expectEqualStrings("bash", settings.get("tools").?.array.items[0].string);
+        try std.testing.expectEqualStrings("shell", settings.get("tools").?.array.items[0].string);
         try std.testing.expectEqual(@as(usize, 0), settings.get("loaded_tools").?.array.items.len);
         if (profile == .full) {
             const revision = report.value.object.get("full").?.object.get("session_revisions").?.array.items[0].object;
-            try std.testing.expectEqualStrings("bash", revision.get("tools").?.array.items[0].string);
+            try std.testing.expectEqualStrings("shell", revision.get("tools").?.array.items[0].string);
             try std.testing.expectEqual(@as(usize, 0), revision.get("loaded_tools").?.array.items.len);
         }
     }
@@ -71,10 +69,10 @@ test "loaded tools hide configured tools from frozen requests reports and call s
     var update: wire_request.ConfigureCommand = .{};
     try update.key.set("loaded-hidden-grow");
     update.session = session;
-    update.configuration.loaded_tools = try .of(&.{"bash"});
+    update.configuration.loaded_tools = try .of(&.{"shell"});
     try std.testing.expect(try storage.configure(&update, .{}) == .accepted);
     const calls = [_]TestingCall{
-        .{ .item_id = "item-1", .name = "bash", .encoded_call_id = "call-1", .decoded_call_id = "call-1", .encoded_arguments = "{\\\"description\\\":\\\"Run\\\",\\\"cmd\\\":\\\"one\\\"}", .decoded_arguments = "{\"description\":\"Run\",\"cmd\":\"one\"}" },
+        .{ .item_id = "item-1", .name = "shell", .encoded_call_id = "call-1", .decoded_call_id = "call-1", .encoded_arguments = "{\\\"operation\\\":\\\"run\\\",\\\"id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"description\\\":\\\"Run\\\",\\\"cmd\\\":\\\"one\\\"}", .decoded_arguments = "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Run\",\"cmd\":\"one\"}" },
     };
     try settleCallsForTesting(&storage, &tmp, binding, "loaded-hidden-metadata", &calls);
     try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_item WHERE call_ordinal=0 AND rejection_code='unknown_tool' AND call_label='Run'", .{}));
@@ -237,8 +235,7 @@ test "find_tools leaves out a chat whose description no longer matches its diges
         var storage: Store = undefined;
         try testingStoreToolSet(&storage, &tmp, std.testing.io, &mcp_tool_set);
         defer storage.close() catch unreachable;
-        var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-        var command = try completeConfiguration("find-corrupt", "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
+        var command = try completeConfiguration("find-corrupt", "", "model-a");
         command.configuration.tools = try .of(&.{ "fetch_page", "find_tools" });
         command.configuration.loaded_tools = try .of(&.{"find_tools"});
         const session = (try storage.configure(&command, .{})).accepted.session;
@@ -265,10 +262,8 @@ test "a Session offering an MCP server's tool is listed, reported and settled" {
     var storage: Store = undefined;
     try testingStoreToolSet(&storage, &tmp, std.testing.io, &mcp_tool_set);
     defer storage.close() catch unreachable;
-    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-    var command = try completeConfiguration("mcp-config", "", workspace, "model-a");
-    command.configuration.tools = try .of(&.{ "bash", "fetch_page" });
+    var command = try completeConfiguration("mcp-config", "", "model-a");
+    command.configuration.tools = try .of(&.{ "fetch_page", "shell" });
     const reply = try storage.configure(&command, .{});
     try std.testing.expect(reply == .accepted);
     const session = reply.accepted.session;
@@ -276,26 +271,26 @@ test "a Session offering an MCP server's tool is listed, reported and settled" {
     var reworded: wire_request.ConfigureCommand = .{};
     try reworded.key.set("mcp-reconfigure");
     reworded.session = session;
-    reworded.configuration.tools = try .of(&.{ "bash", "fetch_page", "test_tool" });
+    reworded.configuration.tools = try .of(&.{ "fetch_page", "shell", "test_tool" });
     try std.testing.expect(try storage.configure(&reworded, .{}) == .accepted);
     reworded = .{};
     try reworded.key.set("mcp-reconfigure-back");
     reworded.session = session;
-    reworded.configuration.tools = try .of(&.{ "bash", "fetch_page" });
+    reworded.configuration.tools = try .of(&.{ "fetch_page", "shell" });
     try std.testing.expect(try storage.configure(&reworded, .{}) == .accepted);
     try std.testing.expect(!storage.isFenced());
 
     try submitTestMessage(&storage, &tmp, "mcp-message", "mcp-message", session.slice(), "fetch");
     const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
     const calls = [_]TestingCall{
-        .{ .item_id = "item-1", .name = "bash", .encoded_call_id = "call-1", .decoded_call_id = "call-1", .encoded_arguments = "{\\\"description\\\":\\\"Run\\\",\\\"cmd\\\":\\\"one\\\"}", .decoded_arguments = "{\"description\":\"Run\",\"cmd\":\"one\"}" },
+        .{ .item_id = "item-1", .name = "shell", .encoded_call_id = "call-1", .decoded_call_id = "call-1", .encoded_arguments = "{\\\"operation\\\":\\\"run\\\",\\\"id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"description\\\":\\\"Run\\\",\\\"cmd\\\":\\\"one\\\"}", .decoded_arguments = "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Run\",\"cmd\":\"one\"}" },
         .{ .item_id = "item-2", .name = "fetch_page", .encoded_call_id = "call-2", .decoded_call_id = "call-2", .encoded_arguments = "{}", .decoded_arguments = "{}" },
     };
     try settleCallsForTesting(&storage, &tmp, binding, "mcp-metadata", &calls);
     try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE call_ordinal=0", .{}));
     try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_item WHERE call_ordinal=1 AND rejection_code IS NULL AND action_kind=1", .{}));
 
-    const offered = "\"tools\":[\"bash\",\"fetch_page\"]";
+    const offered = "\"tools\":[\"fetch_page\",\"shell\"]";
     for ([_]protocol.ReportProfile{ .current, .full }) |profile| {
         const report = try testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1024 * 1024, profile);
         defer std.testing.allocator.free(report);
@@ -313,7 +308,7 @@ test "a record names a server exactly when an MCP server owns it" {
     try std.testing.expect(tool_defs.validServer(&mcp_record));
     try std.testing.expect(!tool_defs.validServer(&.{ .name = "fetch_page", .owner = .mcp }));
     try std.testing.expect(!tool_defs.validServer(&.{ .name = "fetch_page", .owner = .mcp, .server = "docs server" }));
-    try std.testing.expect(!tool_defs.validServer(&.{ .name = "bash", .owner = .rui, .server = "docs" }));
+    try std.testing.expect(!tool_defs.validServer(&.{ .name = "shell", .owner = .rui, .server = "docs" }));
     var moved = mcp_record;
     moved.server = "wiki";
     try std.testing.expect(!std.mem.eql(u8, &tool_defs.recordDigest(&mcp_record), &tool_defs.recordDigest(&moved)));

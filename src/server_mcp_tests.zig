@@ -127,14 +127,11 @@ fn run(case: Case) !void {
     try store.testingStoreWith(&.{ .engine = .sqlite }, storage, &tmp, std.testing.io, .{ .host_tool_set = &host_tool_set });
     var storage_open = true;
     defer if (storage_open) storage.close() catch unreachable;
-    const workspace_buffer = try allocator.create([protocol.max_workspace_bytes]u8);
-    defer allocator.destroy(workspace_buffer);
-    const workspace = try store.testingCanonicalCwd(std.testing.io, workspace_buffer);
     const command = try allocator.create(wire_request.ConfigureCommand);
     defer allocator.destroy(command);
-    command.* = try store.testingCompleteConfiguration("mcp-config", "", workspace, "model-a");
+    command.* = try store.testingCompleteConfiguration("mcp-config", "", "model-a");
     const retention_case = case == .retention_saved or case == .retention_refused or case == .retention_tight or case == .retention_no_bash or case == .retention_settlement_failure or case == .retention_settlement_unlink_failure;
-    command.configuration.tools = try .of(if (case == .retention_saved or case == .retention_refused or case == .retention_tight or case == .retention_settlement_failure or case == .retention_settlement_unlink_failure) &.{ "bash", "fetch_page" } else &.{"fetch_page"});
+    command.configuration.tools = try .of(if (case == .retention_saved or case == .retention_refused or case == .retention_tight or case == .retention_settlement_failure or case == .retention_settlement_unlink_failure) &.{ "fetch_page", "shell" } else &.{"fetch_page"});
     command.configuration.permission_mode.state = .value;
     try command.configuration.permission_mode.value.set("bypass");
     const configured = try storage.configure(command, .{});
@@ -624,12 +621,9 @@ fn runTaskOn(case: TaskCase, engine: store.testing.Engine) !void {
     try store.testingStoreWith(&.{ .engine = engine }, storage, &tmp, io, options);
     var storage_open = true;
     defer if (storage_open) storage.close() catch unreachable;
-    const workspace_buffer = try allocator.create([protocol.max_workspace_bytes]u8);
-    defer allocator.destroy(workspace_buffer);
-    const workspace = try store.testingCanonicalCwd(std.testing.io, workspace_buffer);
     const command = try allocator.create(wire_request.ConfigureCommand);
     defer allocator.destroy(command);
-    command.* = try store.testingCompleteConfiguration("mcp-config", "", workspace, "model-a");
+    command.* = try store.testingCompleteConfiguration("mcp-config", "", "model-a");
     if (options.lanes > 1) {
         const lane: u8 = if (case == .live_remove) 0 else 1;
         command.session = try store.testing.configureTestSessionHomedOn(storage, lane, options.lanes, "mcp-task");

@@ -14,7 +14,6 @@ const shared_fixtures = @import("../tests.zig");
 const DispatchCapacity = action_domain.Capacity;
 const Session = protocol.Bounded(protocol.max_session_bytes);
 const TestingCall = shared_fixtures.TestingCall;
-const canonicalCwd = store_testing.canonicalCwd;
 const completeConfiguration = store_testing.completeConfiguration;
 const submitTestMessage = store_testing.submitTestMessage;
 const settleCallsForTesting = shared_fixtures.settleCallsForTesting;
@@ -47,11 +46,9 @@ fn openLanes(case: *const store_testing.Case, storage: *Store, tmp: *std.testing
 
 fn sessionHomedOn(storage: *Store, home: u8, prefix: []const u8, app: bool) !Session {
     const count: u8 = @intCast(storage.lanes().len);
-    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
     var key: [64]u8 = undefined;
     for (0..store_testing.homeDraws(count)) |index| {
-        var command = try completeConfiguration(try std.fmt.bufPrint(&key, "{s}-{d}", .{ prefix, index }), "", workspace, "model-a");
+        var command = try completeConfiguration(try std.fmt.bufPrint(&key, "{s}-{d}", .{ prefix, index }), "", "model-a");
         if (app) {
             command.configuration.tools = .{};
             command.configuration.app_tools = .{ .state = .value, .borrowed = app_tools.ptr, .length = app_tools.len, .digest = protocol.contentDigest(app_tools) };

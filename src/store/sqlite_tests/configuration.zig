@@ -12,7 +12,6 @@ const store_testing = @import("../testing.zig");
 const c = sqlite.c;
 const HistoricalSettings = historical_domain.HistoricalSettings;
 const TestingPage = store_testing.TestingPage;
-const canonicalCwd = store_testing.canonicalCwd;
 const completeConfiguration = store_testing.completeConfiguration;
 const completeMessage = store_testing.completeMessage;
 const configureTestSession = store_testing.configureTestSession;
@@ -35,8 +34,7 @@ test "a fresh Store creates a Session with instructions, an output schema and th
         try texts.put(std.testing.allocator, text, {});
     const tool_texts: u64 = texts.count();
     try std.testing.expectEqual(tool_texts, try store_testing.queryU64(&storage, "SELECT count(*) FROM content", .{}));
-    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    var command = try completeConfiguration("fresh-tool-texts", "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
+    var command = try completeConfiguration("fresh-tool-texts", "", "model-a");
     command.configuration.instructions = try testingBytesContent(&tmp, "fresh-instructions", "Be brief.");
     command.configuration.output_schema = try testingBytesContent(&tmp, "fresh-schema", "{\"type\":\"object\"}");
     defer command.removeTemporaryContent(std.testing.io) catch unreachable;
@@ -87,8 +85,7 @@ test "a request that finds its Session damaged answers SessionDamaged, saves not
         if (kind == .import_call) try tests.settleImportedCallsForTesting(&storage, &tmp, opened, "imported-calls", &imported_calls, item);
         var sender: @import("../domain/action.zig").ActionAttemptBinding = undefined;
         if (kind == .delivery) {
-            var workspace: [protocol.max_workspace_bytes]u8 = undefined;
-            var config = try completeConfiguration("sender", "", try canonicalCwd(std.testing.io, &workspace), "model-a");
+            var config = try completeConfiguration("sender", "", "model-a");
             config.configuration.tools = try .of(&.{"message_agent"});
             const from = (try storage.configure(&config, .{})).accepted.session;
             try submitTestMessage(&storage, &tmp, "sender-input", "sender-input", from.slice(), "send");
@@ -216,9 +213,8 @@ test "a failed revision write rolls back the compaction choice" {
         var storage: Store = undefined;
         try testingStore(&storage, &tmp, std.testing.io);
         defer storage.close() catch unreachable;
-        var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
         try storage.saveModelFacts(&.{.{ .provider = "openai", .id = "wide-model", .context_window = 1000000, .efforts = .{} }}, null, null);
-        var create = try completeConfiguration("choice-rollback-create", "", try canonicalCwd(std.testing.io, &workspace_buffer), "wide-model");
+        var create = try completeConfiguration("choice-rollback-create", "", "wide-model");
         create.configuration.compaction_trigger.state = .omitted;
         session = (try storage.configure(&create, .{})).accepted.session;
         revision = (try storage.inspectSessionForTesting(session.slice())).revision;
@@ -260,8 +256,7 @@ test "a failed instruction revision write commits neither the revision nor its i
         var storage: Store = undefined;
         try testingStore(&storage, &tmp, std.testing.io);
         defer storage.close() catch unreachable;
-        var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-        var create = try completeConfiguration("instruction-atomic-create", "", try canonicalCwd(std.testing.io, &workspace_buffer), "gpt-6.2-astra");
+        var create = try completeConfiguration("instruction-atomic-create", "", "gpt-6.2-astra");
         create.configuration.instructions = try testingBytesContent(&tmp, "instruction-atomic-create-text", "Be brief.");
         session = (try storage.configure(&create, .{})).accepted.session;
         const observed = try storage.inspectSessionForTesting(session.slice());
@@ -323,7 +318,7 @@ test "a Session's tools are saved once and read back as saved, not as today's bu
     try std.testing.expectEqual([3]u64{ 2, built_ins, built_ins + 1 }, try Tools.counts(&storage));
     try Tools.set(&storage, "saved-tools-all", first, &all_names);
     try std.testing.expectEqual([3]u64{ 2, built_ins, built_ins + 1 }, try Tools.counts(&storage));
-    try Tools.set(&storage, "saved-tools-both", second, &.{ "bash", "web_search" });
+    try Tools.set(&storage, "saved-tools-both", second, &.{ "shell", "web_search" });
     try std.testing.expectEqual([3]u64{ 3, built_ins, built_ins + 3 }, try Tools.counts(&storage));
     try Tools.set(&storage, "saved-tools-none", first, &.{});
     try std.testing.expectEqual([3]u64{ 4, built_ins, built_ins + 3 }, try Tools.counts(&storage));
@@ -332,7 +327,7 @@ test "a Session's tools are saved once and read back as saved, not as today's bu
 
     const reworded = "Reworded description.";
     try submitTestMessage(&storage, &tmp, "saved-tools-message", "saved-tools-message", second.slice(), reworded);
-    try sqlite.exec(storage.sqliteDatabase(), "UPDATE tool_record SET description_content_id=(SELECT content_id FROM content WHERE CAST(payload AS TEXT)='Reworded description.') WHERE name='bash'");
+    try sqlite.exec(storage.sqliteDatabase(), "UPDATE tool_record SET description_content_id=(SELECT content_id FROM content WHERE CAST(payload AS TEXT)='Reworded description.') WHERE name='shell'");
     const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
     var view: TestingPage = undefined;
     view.open(&storage, binding);
@@ -342,10 +337,10 @@ test "a Session's tools are saved once and read back as saved, not as today's bu
     try std.testing.expectEqual(@as(u64, 2), settings.tool_count);
     var tool: historical_domain.HistoricalTool = .{};
     try std.testing.expect(try view.nextTool(&tool));
-    try std.testing.expectEqualStrings("bash", tool.name.slice());
+    try std.testing.expectEqualStrings("shell", tool.name.slice());
     try std.testing.expectEqual(tool_defs.Owner.rui, tool.owner);
     try std.testing.expectEqual(protocol.contentDigest(reworded), tool.description.digest);
-    try std.testing.expectEqual(protocol.contentDigest(tool_defs.bash_record.input_schema), tool.input_schema.digest);
+    try std.testing.expectEqual(protocol.contentDigest(tool_defs.shell_record.input_schema), tool.input_schema.digest);
     try std.testing.expect(try view.nextTool(&tool));
     try std.testing.expectEqualStrings("web_search", tool.name.slice());
     try std.testing.expectEqual(tool_defs.Owner.provider, tool.owner);
@@ -362,14 +357,14 @@ test "a Session saved with a retired built-in is offered, listed and resaved wit
     var command: wire_request.ConfigureCommand = .{};
     try command.key.set("retired-tools");
     command.session = session;
-    command.configuration.tools = try .of(&.{ "bash", "stop_action" });
+    command.configuration.tools = try .of(&.{ "shell", "stop_action" });
     try std.testing.expect(try storage.configure(&command, .{}) == .accepted);
 
     const sqlite_only = store_testing.sqlite_only;
     try sqlite_only.exec(&storage, "INSERT INTO tool_record(name,remote_name,owner,server,replay,restart_limit,wait_ms,description_content_id,input_schema_content_id) " ++
         "SELECT 'read_action','read_action',owner,server,replay,restart_limit,wait_ms,description_content_id,input_schema_content_id FROM tool_record WHERE name='stop_action'", .{});
     try sqlite_only.exec(&storage, "INSERT INTO tool_set(digest,member_count) VALUES(zeroblob(32),3)", .{});
-    inline for (.{ "bash", "read_action", "stop_action" }, 0..) |name, ordinal| {
+    inline for (.{ "read_action", "shell", "stop_action" }, 0..) |name, ordinal| {
         try sqlite_only.exec(&storage, "INSERT INTO tool_set_member(tool_set_id,ordinal,tool_record_id) " ++
             "SELECT (SELECT tool_set_id FROM tool_set WHERE digest=zeroblob(32)),?1,tool_record_id FROM tool_record WHERE name=?2", .{ @as(u64, ordinal), name });
     }
@@ -377,7 +372,7 @@ test "a Session saved with a retired built-in is offered, listed and resaved wit
 
     try command.key.set("retired-loaded");
     command.configuration = .{};
-    command.configuration.loaded_tools = try .of(&.{ "bash", "stop_action" });
+    command.configuration.loaded_tools = try .of(&.{ "shell", "stop_action" });
     try std.testing.expect(try storage.configure(&command, .{}) == .accepted);
 
     try submitTestMessage(&storage, &tmp, "retired-input", "retired-input", session.slice(), "hello");
@@ -395,11 +390,9 @@ test "a Session saved with a retired built-in is offered, listed and resaved wit
 test "persisted settings survive reopen and a corrupt canonical provider damages its Session, not the Store" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-    var configuration = try completeConfiguration("provider-reopen", "", workspace, "model-a");
+    var configuration = try completeConfiguration("provider-reopen", "", "model-a");
     configuration.configuration.tools.state = .value;
-    configuration.configuration.tools = try .of(&.{"bash"});
+    configuration.configuration.tools = try .of(&.{"shell"});
     configuration.configuration.permission_mode.state = .value;
     try configuration.configuration.permission_mode.value.set("ask");
     var storage: Store = undefined;
@@ -413,7 +406,7 @@ test "persisted settings survive reopen and a corrupt canonical provider damages
     defer storage.close() catch unreachable;
     const reopened = try storage.inspectSessionForTesting(created_session_0.slice());
     try std.testing.expectEqualStrings("codex", reopened.provider.?.slice());
-    try tests.expectToolSetNames(&storage, reopened.tool_set_id, &.{"bash"});
+    try tests.expectToolSetNames(&storage, reopened.tool_set_id, &.{"shell"});
     try std.testing.expectEqualStrings("ask", reopened.permission_mode.slice());
     try expectModelRevisions(&storage, created_session_0.slice(), "after-reopen");
 

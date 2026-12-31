@@ -45,11 +45,11 @@ test "controls wait behind an active model settlement transaction" {
     const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
     const calls = [_]TestingCall{.{
         .item_id = "transaction-race-item",
-        .name = "bash",
+        .name = "shell",
         .encoded_call_id = "transaction-race-call",
         .decoded_call_id = "transaction-race-call",
-        .encoded_arguments = "{\\\"description\\\":\\\"Run no-op command\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":null}",
-        .decoded_arguments = "{\"description\":\"Run no-op command\",\"cmd\":\"true\",\"timeout_ms\":null}",
+        .encoded_arguments = "{\\\"operation\\\":\\\"run\\\",\\\"id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"description\\\":\\\"Run no-op command\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":null}",
+        .decoded_arguments = "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Run no-op command\",\"cmd\":\"true\",\"timeout_ms\":null}",
     }};
 
     const SettlementCheckpoint = enum(u8) { waiting, transaction_active, worker_finished };
@@ -265,7 +265,7 @@ test "controls wait behind an active model settlement transaction" {
     try expectContent(
         &storage,
         try storage.actionArguments(session.slice(), action_id),
-        "{\"description\":\"Run no-op command\",\"cmd\":\"true\",\"timeout_ms\":null}",
+        "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Run no-op command\",\"cmd\":\"true\",\"timeout_ms\":null}",
     );
 }
 
@@ -280,17 +280,17 @@ test "a stop cancels its Actions in pages of one resolution update and one evide
         try submitTestMessage(&storage, &tmp, "many-input", "many-input", session.slice(), "propose");
         const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
         if (count != 0) {
-            var texts: [count][4][96]u8 = undefined;
+            var texts: [count][4][160]u8 = undefined;
             var calls: [count]TestingCall = undefined;
             for (&calls, &texts, 0..) |*call, *text, index| {
                 const id = try std.fmt.bufPrint(&text[0], "many-{d}", .{index});
                 call.* = .{
                     .item_id = id,
-                    .name = "bash",
+                    .name = "shell",
                     .encoded_call_id = id,
                     .decoded_call_id = id,
-                    .encoded_arguments = try std.fmt.bufPrint(&text[1], "{{\\\"description\\\":\\\"Run {d}\\\",\\\"cmd\\\":\\\"{d}\\\",\\\"timeout_ms\\\":null}}", .{ index, index }),
-                    .decoded_arguments = try std.fmt.bufPrint(&text[2], "{{\"description\":\"Run {d}\",\"cmd\":\"{d}\",\"timeout_ms\":null}}", .{ index, index }),
+                    .encoded_arguments = try std.fmt.bufPrint(&text[1], "{{\\\"operation\\\":\\\"run\\\",\\\"id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"description\\\":\\\"Run {d}\\\",\\\"cmd\\\":\\\"{d}\\\",\\\"timeout_ms\\\":null}}", .{ index, index }),
+                    .decoded_arguments = try std.fmt.bufPrint(&text[2], "{{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Run {d}\",\"cmd\":\"{d}\",\"timeout_ms\":null}}", .{ index, index }),
                 };
             }
             try settleCallsForTesting(&storage, &tmp, binding, "many-calls", &calls);

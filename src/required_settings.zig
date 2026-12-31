@@ -12,8 +12,6 @@ pub const Setting = enum(u2) {
 pub const Missing = struct {
     bits: u3,
 
-    pub const all: Missing = .{ .bits = 0b111 };
-
     pub fn fromStored(value: u64) error{CorruptStore}!Missing {
         if (value == 0 or value > 0b111) return error.CorruptStore;
         return .{ .bits = @intCast(value) };
@@ -166,18 +164,16 @@ test "the stored missing set is 1 through 7 and lists settings in setting order"
             previous = setting;
         }
         try std.testing.expectEqual(missing.count(), seen);
-    }
-    try std.testing.expectEqual(@as(u8, 1), (Missing{ .bits = 0b001 }).stored());
-    try std.testing.expect((Missing{ .bits = 0b100 }).contains(.connection));
-    var buffer: [Missing.max_json_bytes]u8 = undefined;
-    var out: std.Io.Writer = .fixed(&buffer);
-    try Missing.all.writeJson(&out);
-    try std.testing.expectEqualStrings("[\"model\",\"workspace\",\"connection\"]", out.buffered());
-    for (1..8) |value| {
-        const missing = try Missing.fromStored(value);
         var json: [Missing.max_json_bytes]u8 = undefined;
         var written: std.Io.Writer = .fixed(&json);
         try missing.writeJson(&written);
+        switch (value) {
+            0b001 => try std.testing.expectEqualStrings("[\"model\"]", written.buffered()),
+            0b010 => try std.testing.expectEqualStrings("[\"workspace\"]", written.buffered()),
+            0b100 => try std.testing.expectEqualStrings("[\"connection\"]", written.buffered()),
+            0b111 => try std.testing.expectEqualStrings("[\"model\",\"workspace\",\"connection\"]", written.buffered()),
+            else => {},
+        }
         const parsed = try std.json.parseFromSlice(Missing, std.testing.allocator, written.buffered(), .{});
         defer parsed.deinit();
         try std.testing.expectEqual(missing.bits, parsed.value.bits);

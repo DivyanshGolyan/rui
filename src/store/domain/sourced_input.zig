@@ -10,8 +10,8 @@ const SourceKind = @import("../../source_kind.zig").SourceKind;
 pub const Skills = struct { count: u64, bytes: u64 };
 
 pub const Source = union(enum) {
-    person: struct { key: []const u8, skills: Skills },
-    peer: struct { key: []const u8, sender: []const u8, skills: Skills },
+    person: struct { key: []const u8, skills: Skills = .{ .count = 0, .bytes = 0 } },
+    peer: struct { key: []const u8, sender: []const u8, skills: Skills = .{ .count = 0, .bytes = 0 } },
     action_final: struct { key: []const u8, action_id: u64 },
     action_value: struct { key: []const u8, action_id: u64, ordinal: u64 },
 

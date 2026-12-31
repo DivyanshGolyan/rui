@@ -32,7 +32,7 @@ const CurrentConfiguration = configuration_domain.CurrentConfiguration;
 const EdgeReadAccess = reads_domain.EdgeReadAccess;
 const SessionCounts = report_domain.SessionCounts;
 const WorkRead = report_domain.WorkRead;
-const session_metadata = report_domain.session_metadata;
+const archive_state = report_domain.archive_state;
 const Code = Bounded(outcome_code.max_bytes);
 
 pub const Watched = report_domain.Watched;
@@ -326,7 +326,7 @@ const actionable_permissions = rsql.Read(.{
 });
 
 pub const current_failures = .{
-    .{ session_metadata, error.SessionReadFailed },
+    .{ archive_state, error.SessionReadFailed },
     .{ selected_active, error.TurnReadFailed },
     .{ selected_queued, error.MessageAdmissionReadFailed },
     .{ recent_messages, error.TurnReadFailed },
@@ -342,8 +342,7 @@ fn runCurrent(a: *EdgeReadAccess) !void {
 }
 
 const CurrentFacts = struct {
-    archive: session_metadata.Row = undefined,
-    archive_found: store_access.Found = .missing,
+    archive: archive_state.Result = undefined,
     instructions: content_domain.content_field.Result = null,
     output_schema: content_domain.content_field.Result = null,
     compaction_instructions: content_domain.content_field.Result = null,
@@ -432,7 +431,7 @@ fn queueMetadata(a: anytype, session_ref: []const u8, current: *const CurrentCon
     if (current.output_schema_id) |content_id| a.read(metadata, .{ .content_id = content_id }, &facts.output_schema);
     if (current.compaction_instructions_id) |content_id| a.read(metadata, .{ .content_id = content_id }, &facts.compaction_instructions);
     if (current.metadata_id) |content_id| a.read(metadata, .{ .content_id = content_id }, &facts.metadata);
-    a.readInto(session_metadata, .{ .session = session_ref }, &facts.archive, &facts.archive_found);
+    a.read(archive_state, .{ .session = session_ref }, &facts.archive);
 }
 
 fn queueHead(a: anytype, facts: *CurrentFacts) void {
@@ -499,7 +498,6 @@ fn currentValues(session_ref: []const u8, current: *const CurrentConfiguration, 
     return .{
         .reference = session_ref,
         .parent = if (current.parent_ref) |*parent| parent.slice() else null,
-        .workspace = if (facts.archive_found.get()) facts.archive.workspace.slice() else "",
         .provider = current.provider,
         .model = current.model.slice(),
         .compaction_trigger = policy.compaction_trigger,
@@ -520,7 +518,7 @@ fn currentValues(session_ref: []const u8, current: *const CurrentConfiguration, 
         .compaction_instructions = if (current.compaction_instructions_id) |content_id| try publicAvailable(content_id, facts.compaction_instructions) else null,
         .metadata = if (current.metadata_id) |content_id| try publicAvailable(content_id, facts.metadata) else null,
         .created_at = current.created_at,
-        .archive_state = if (facts.archive_found.get()) facts.archive.archive_state else .active,
+        .archive_state = report_domain.archiveStateFromIntent(facts.archive),
         .pending_messages = counted.pending,
         .work = work,
         .latest_outcome = if (outcome) |found| .{
@@ -820,10 +818,10 @@ fn reportedTool(row: anytype) ValuesError!struct { name: ?[]const u8, server: ?[
     if (row.tool_owner) |owner| {
         const record: tool_defs.Record = .{ .name = tool, .owner = owner, .server = server orelse return error.CorruptStore };
         if (!record.validMetadata()) return error.CorruptStore;
-        if (owner == .rui) return .{ .name = tool, .server = null, .built_in = tool_defs.storedBuiltIn(&content_string.digest(tool)) };
-        if (tool_defs.ownerRunner(owner)) |runner| switch (runner) {
-            .app, .mcp => return .{ .name = tool, .server = if (runner == .mcp) server else null, .built_in = null },
-            else => return error.CorruptStore,
+        return switch (owner) {
+            .rui => .{ .name = tool, .server = null, .built_in = tool_defs.storedBuiltIn(&content_string.digest(tool)) },
+            .app, .mcp => .{ .name = tool, .server = if (owner == .mcp) server else null, .built_in = null },
+            .provider, .imported => error.CorruptStore,
         };
     }
     const built_in = tool_defs.storedBuiltIn(&content_string.digest(tool));
@@ -913,6 +911,32 @@ fn presentedCode(code: []const u8) error{CorruptStore}!tool_presentation.ToolPre
 }
 
 const optional = rsql.Positive.optional;
+
+test "Current reports identify frozen local and external calls without a live runner" {
+    var row: background_actions.Row = undefined;
+    row.tool_name = try .from("retired_local");
+    row.name_private = false;
+    row.tool_owner = .rui;
+    row.server = .{};
+    row.call_gone_name = null;
+    try std.testing.expectEqualStrings("retired_local", (try reportedTool(&row)).name.?);
+    row.tool_owner = .app;
+    try std.testing.expect((try reportedTool(&row)).server == null);
+    row.tool_owner = .mcp;
+    try std.testing.expectError(error.CorruptStore, reportedTool(&row));
+    row.server = try .from("docs");
+    try std.testing.expectEqualStrings("docs", (try reportedTool(&row)).server.?);
+    row.server = .{};
+    for ([_]tool_defs.Owner{ .provider, .imported }) |owner| {
+        row.tool_owner = owner;
+        try std.testing.expectError(error.CorruptStore, reportedTool(&row));
+    }
+    row.tool_owner = null;
+    row.server = null;
+    try std.testing.expectError(error.CorruptStore, reportedTool(&row));
+    row.tool_name = try .from("bash");
+    try std.testing.expectEqualStrings("bash", (try reportedTool(&row)).name.?);
+}
 
 test "Current page separates damaged stored rows from visitor failures" {
     const Visitor = struct {

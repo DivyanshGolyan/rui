@@ -216,11 +216,11 @@ fn mixedHistorySteps(count: usize) ![report_domain.full_pages.len]i64 {
             const id = try std.fmt.allocPrint(arena.allocator(), "{s}-{d}", .{ if (mine) "mixed" else "other", index });
             call.* = .{
                 .item_id = id,
-                .name = if (bash) "bash" else "unknown",
+                .name = if (bash) "shell" else "unknown",
                 .encoded_call_id = id,
                 .decoded_call_id = id,
-                .encoded_arguments = if (bash) "{\\\"description\\\":\\\"List files\\\",\\\"cmd\\\":\\\"ls\\\",\\\"timeout_ms\\\":null}" else "{}",
-                .decoded_arguments = if (bash) "{\"description\":\"List files\",\"cmd\":\"ls\",\"timeout_ms\":null}" else "{}",
+                .encoded_arguments = if (bash) "{\\\"operation\\\":\\\"run\\\",\\\"id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"description\\\":\\\"List files\\\",\\\"cmd\\\":\\\"ls\\\",\\\"timeout_ms\\\":null}" else "{}",
+                .decoded_arguments = if (bash) "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"List files\",\"cmd\":\"ls\",\"timeout_ms\":null}" else "{}",
             };
         }
         try settleCallsForTesting(&storage, &tmp, binding, if (mine) "mixed" else "mixed-other", calls);

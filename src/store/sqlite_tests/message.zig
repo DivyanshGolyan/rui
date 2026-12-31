@@ -13,7 +13,6 @@ const TestingReader = store_testing.TestingReader;
 const TestingPage = store_testing.TestingPage;
 const TestingAnswerPart = store_testing.TestingAnswerPart;
 const answerTestTurn = store_testing.answerTestTurn;
-const canonicalCwd = store_testing.canonicalCwd;
 const completeConfiguration = store_testing.completeConfiguration;
 const completeMessage = store_testing.completeMessage;
 const configureTestSession = store_testing.configureTestSession;
@@ -31,9 +30,7 @@ test "message admissions remain queued in order and retain bounded canonical con
     var storage: Store = undefined;
     try testingStore(&storage, &tmp, std.testing.io);
 
-    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-    var configuration = try completeConfiguration("configure", "", workspace, "model-a");
+    var configuration = try completeConfiguration("configure", "", "model-a");
     const created_session_0_reply = try storage.configure(&configuration, .{});
     try std.testing.expect(created_session_0_reply == .accepted);
     const created_session_0 = created_session_0_reply.accepted.session;

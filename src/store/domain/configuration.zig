@@ -10,7 +10,6 @@ const configuration_defaults = @import("../../configuration_defaults.zig");
 const configuration_admission = @import("../../configuration_admission.zig");
 const configure_shape = @import("../../configure_shape.zig");
 const configuration_apply = @import("../../configuration_apply.zig");
-const workspace_path = @import("../../workspace_path.zig");
 const provider_route = @import("../../provider_route.zig");
 const required_settings = @import("../../required_settings.zig");
 const tool_presentation = @import("../../tool_presentation.zig");
@@ -119,7 +118,7 @@ pub const ConfigurationUpdatePlan = union(enum) {
 const configurationTokens = configuration_admission.configurationTokens;
 const tokenCount = configuration_admission.tokenCount;
 
-pub fn configurationBeforeWorkspace(
+pub fn validateSettings(
     selected_facts: []const model_catalog.Entry,
     codec: ?provider_name.Codec,
     current: ?*const CurrentConfiguration,
@@ -176,16 +175,9 @@ pub fn previousReasoningEffortSql(comptime revision: []const u8) []const u8 {
 pub fn planConfigurationUpdate(
     current: ?*const CurrentConfiguration,
     requested: anytype,
-    workspace_matches: ?bool,
     next: *CurrentConfiguration,
 ) ConfigurationUpdatePlan {
     const created = current == null;
-    if (requested.workspace.state == .value) {
-        const matches = workspace_matches orelse unreachable;
-        if (current != null and !matches) return .{ .rejected = .workspace_is_immutable };
-    } else {
-        std.debug.assert(workspace_matches == null);
-    }
     if (current) |existing| {
         if (existing.revision == std.math.maxInt(i64)) {
             return .{ .rejected = .revision_exhausted };
@@ -338,13 +330,6 @@ fn settingsField(comptime entry: session_settings.Entry) []const u8 {
     };
 }
 
-pub const creation_hint = rsql.Read(.{
-    .sql = "SELECT EXISTS(SELECT 1 FROM command WHERE command_key=?1) AS replay," ++ session_origin.pathForReference("?2") ++ " AS workspace",
-    .Args = struct { key: []const u8, parent: []const u8 },
-    .Row = struct { replay: bool, workspace: *Bounded(workspace_path.max_bytes) },
-    .cardinality = .optional,
-});
-
 const ParentSettings = struct { head: rsql.SessionHead, birth_id: rsql.Positive, permission_mode: u8, tool_set_id: u64, tool_mode: u64, app_lane: *Bounded(session_id.bytes), importing: bool, lane_apps: bool };
 
 fn parentSettings(comptime local: bool) type {
@@ -375,17 +360,15 @@ pub const ParentFailure = struct {
         return switch (failure.code) {
             .tools_not_in_parent => std.fmt.bufPrint(buffer, "spec.tools: {s} is not one of your tools. Nothing was " ++ effect ++ ".", .{failure.tool.?}) catch unreachable,
             .permission_mode_wider_than_parent => "spec.permissionMode: you ask before running commands, so your agents ask too. Nothing was " ++ effect ++ ".",
-            .parent_workspace_forbidden => "spec.workspace is not a child setting",
             else => unreachable,
         };
     }
 };
 
 fn prepareParent(a: anytype, reference: []const u8, reads: *ConfigurationReads, local: bool) void {
-    reads.inherits_parent = true;
-    reads.inherited = .{ .head = undefined, .birth_id = undefined, .permission_mode = undefined, .tool_set_id = undefined, .tool_mode = undefined, .app_lane = &reads.parent_lane, .importing = undefined, .lane_apps = undefined };
+    reads.parent = .{ .head = undefined, .birth_id = undefined, .permission_mode = undefined, .tool_set_id = undefined, .tool_mode = undefined, .app_lane = &reads.parent_lane, .importing = undefined, .lane_apps = undefined };
     switch (local) {
-        inline else => |only_parent| a.readInto(parentSettings(only_parent), .{ .session = reference }, &reads.inherited, &reads.parent_found),
+        inline else => |only_parent| a.readInto(parentSettings(only_parent), .{ .session = reference }, &reads.parent, &reads.parent_found),
     }
 }
 
@@ -430,22 +413,14 @@ fn preferences(configuration: *const content_custody.Configuration) configuratio
 
 pub const ParentCreation = enum { attached_agent, standalone_agent, configure };
 
-pub fn checkParent(configuration: *const content_custody.Configuration, reads: *ConfigurationReads) ?configuration_admission.Rejection {
-    if (!reads.inherits_parent) return null;
+pub fn checkParent(configuration: *const content_custody.Configuration, reads: *const ConfigurationReads) ?configuration_admission.Rejection {
+    if (configuration.parent.state != .value) return null;
     if (!reads.parent_found.get()) return .unknown_session;
-    if (reads.inherited.importing) return .session_importing;
-    if (configure_shape.modelRejection(&configuration.model)) |code| return code;
-    if (configuration.model.state != .value) return null;
-    if (configuration.workspace.state != .omitted) {
-        reads.parent_failure = .{ .code = .parent_workspace_forbidden };
-        return .parent_workspace_forbidden;
-    }
-    reads.creator = configuration.parent.value.slice()[0..session_id.bytes].*;
-    return null;
+    if (reads.parent.importing) return .session_importing;
+    return configure_shape.modelRejection(&configuration.model);
 }
 
 const ConfigurationView = struct {
-    workspace: *const @FieldType(content_custody.Configuration, "workspace"),
     provider: *const @FieldType(content_custody.Configuration, "provider"),
     model: *const @FieldType(content_custody.Configuration, "model"),
     instructions: *const @FieldType(content_custody.Configuration, "instructions"),
@@ -471,12 +446,10 @@ pub const ConfigurationReads = struct {
     defaults: configuration_defaults.Resolved = undefined,
     next: CurrentConfiguration,
     validated: ValidatedConfiguration = undefined,
-    step: union(enum) { validating: Validating, applying: ApplyState } = undefined,
+    step: union(enum) { validating: Validating, creation: Creation } = undefined,
     applied: Applied = undefined,
     found: store_access.Found = .missing,
     reference: [session_id.bytes]u8 = undefined,
-    origin: creation_domain.Origin = undefined,
-    origin_found: store_access.Found = .missing,
     candidate: creation_domain.reference_taken.Result = undefined,
     publication: Publication = undefined,
     instructions: content_domain.Import = undefined,
@@ -489,9 +462,7 @@ pub const ConfigurationReads = struct {
     loaded_tools: ?tool_set.Selection = null,
     saved_tools: command_input.ToolsField = undefined,
     saved_loaded: command_input.ToolsField = undefined,
-    creator: ?[session_id.bytes]u8 = null,
-    inherits_parent: bool = false,
-    inherited: ParentSettings = undefined,
+    parent: ParentSettings = undefined,
     parent_lane: Bounded(session_id.bytes) = .{},
     parent_found: store_access.Found = .missing,
     grant: Grant = .{},
@@ -507,7 +478,7 @@ pub const ConfigurationReads = struct {
     fresh: struct { row: fresh_selection_read.Row = undefined, found: store_access.Found = .missing, checked: bool = false } = .{},
 
     pub fn registerBirth(reads: *const ConfigurationReads, r: anytype, sender: Birth, child: *const Birth, attached: bool) !void {
-        const parent = &reads.inherited;
+        const parent = &reads.parent;
         if (!std.mem.eql(u8, &parent.head.ref, &sender.ref) or sender.seq != parent.birth_id.get()) return error.CorruptStore;
         if (!attached) return;
         @import("session_child.zig").Children.register(r, &parent.head.ref, &child.ref, child.seq);
@@ -767,8 +738,8 @@ pub fn readSaved(a: anytype, session_ref: []const u8, current: *CurrentConfigura
     a.readInto(saved_session, .{ .session = session_ref }, current, found);
 }
 
-pub noinline fn prepareConfiguration(a: anytype, session: []const u8, configuration: *const content_custody.Configuration, reads: *ConfigurationReads, host: *const store_core.HostTools, local_parent: bool, missing: ?required_settings.Missing) !void {
-    reads.* = .{ .missing = missing, .next = .{} };
+pub noinline fn prepareConfiguration(a: anytype, session: []const u8, configuration: *const content_custody.Configuration, reads: *ConfigurationReads, host: *const store_core.HostTools, local_parent: bool) !void {
+    reads.* = .{ .next = .{} };
     const creating = session.len == 0;
     reads.configuration.init(configuration);
     reads.host.prepare(a, host, &configuration.tools);
@@ -869,7 +840,7 @@ fn loadedTools(a: anytype, request: *const Request, reads: *ConfigurationReads) 
     const requested = &reads.configuration;
     const creating = request.session.len == 0;
     if (requested.loaded_tools.state != .value and
-        (creating or requested.tools.state != .value or reads.next.loaded_tool_set_id == null)) return finishValidation(request, reads);
+        (creating or requested.tools.state != .value or reads.next.loaded_tool_set_id == null)) return finishValidation(reads);
     const v = &reads.step.validating;
     v.tools = if (creating or requested.tools.state == .value) requested.tools else &reads.saved_tools;
     if (requested.loaded_tools.state == .value) {
@@ -888,12 +859,12 @@ fn selectLoaded(a: anytype, request: *const Request, reads: *ConfigurationReads)
             reads.configuration.tools.state == .value and
             reads.configuration.loaded_tools.state == .omitted)
         {
-            return finishValidation(request, reads);
+            return finishValidation(reads);
         }
         return .{ .rejected = rejection };
     }
     const selecting_tools = request.session.len == 0 or reads.configuration.tools.state == .value;
-    if (v.loaded.count == v.tools.count and (selecting_tools or reads.next.follow_defaults != true)) return finishValidation(request, reads);
+    if (v.loaded.count == v.tools.count and (selecting_tools or reads.next.follow_defaults != true)) return finishValidation(reads);
     if (selecting_tools) {
         reads.loaded_tools = tool_set.Selection.of(&reads.lane_tools, v.loaded, try request.declarations.create(tool_set.SelectionDetail)) orelse return error.CorruptStore;
         tool_set.lookupSelection(a, &reads.loaded_tools.?);
@@ -919,19 +890,15 @@ pub const ValidatedConfiguration = struct {
     before: ?Settings,
 };
 
-pub const LegacyWorkspace = union(enum) { parent: []const u8, supplied: []const u8 };
-
 pub const Request = struct {
     io: std.Io,
     tools: *const store_core.HostTools,
     served: *const provider_route.Served,
     session: []const u8,
     configuration: *const content_custody.Configuration,
-    initial_skills: ?*const skills_domain.Initial,
     saved: *tool_set.SavedSelection,
     declarations: std.mem.Allocator,
     parent_creation: ParentCreation = .configure,
-    legacy_workspace: ?LegacyWorkspace = null,
     reserved_ref: ?[session_id.bytes]u8 = null,
     app_offer: ?tool_set.AppOffer = null,
     receipt: ?*command_reply.CreationConfiguration = null,
@@ -949,7 +916,6 @@ const Validating = struct {
     model: model_facts.Model,
     destination: configuration_admission.Destination,
     tool_capabilities: configuration_defaults.ToolCapabilities,
-    workspace_matches: ?bool,
     tools: *const command_input.ToolsField,
     loaded: *const command_input.ToolsField,
     names: NameSelection,
@@ -976,7 +942,7 @@ pub fn validateStep(a: anytype, request: *const Request, reads: *ConfigurationRe
             tool_set.lookupSelection(a, &reads.loaded_tools.?);
             return .{ .round = .loaded };
         },
-        .loaded => return finishValidation(request, reads),
+        .loaded => return finishValidation(reads),
     }
 }
 
@@ -1020,7 +986,7 @@ fn declareAppTools(request: *const Request, reads: *ConfigurationReads) !?config
 }
 
 fn isChild(request: *const Request, reads: *const ConfigurationReads) bool {
-    if (request.session.len == 0) return reads.inherits_parent;
+    if (request.session.len == 0) return reads.parent_found.get();
     const lane = reads.next.app_lane orelse return false;
     return !std.mem.eql(u8, lane.slice(), request.session);
 }
@@ -1059,11 +1025,11 @@ fn validateRequest(a: anytype, request: *const Request, reads: *ConfigurationRea
     const target: configure_shape.Target = .{ .creating = creating, .found = reads.found.get(), .parent = configuration.parent.state != .omitted };
     if (configure_shape.targetSessionRejection(target)) |rejection| return .{ .rejected = rejection };
     reads.lane = .{};
-    if (creating and reads.inherits_parent and reads.parent_found.get()) {
+    if (creating and reads.parent_found.get()) {
         if (request.app_offer) |offer| {
             if (!reads.parent_lane.eql(&offer.lane)) return error.CorruptStore;
-            reads.inherited.lane_apps = offer.set_id != null;
-        } else if (request.reserved_ref != null and !reads.parent_lane.eql(&reads.inherited.head.ref)) return error.MissingAppLaneOffer;
+            reads.parent.lane_apps = offer.set_id != null;
+        } else if (request.reserved_ref != null and !reads.parent_lane.eql(&reads.parent.head.ref)) return error.MissingAppLaneOffer;
     }
     if (creating) if (checkParent(request.configuration, reads)) |code| return .{ .rejected = code };
     const basis = switch (configuration_admission.connectionBasis(.{
@@ -1072,13 +1038,12 @@ fn validateRequest(a: anytype, request: *const Request, reads: *ConfigurationRea
         .model = configuration.model.state == .value,
     }, request.served)) {
         .missing => |missing| {
-            reads.missing = if (reads.missing) |initial| .{ .bits = missing.bits | initial.bits } else missing;
+            reads.missing = missing;
             return .{ .rejected = .missing_settings };
         },
         .rejected => |rejection| return .{ .rejected = rejection },
         .basis => |basis| basis,
     };
-    if (reads.missing != null) return .{ .rejected = .missing_settings };
     const destination = switch (configuration_admission.chooseProvider(.{
         .compaction_trigger = configuration.compaction_trigger,
         .output_reservation = configuration.output_reservation,
@@ -1113,8 +1078,8 @@ fn validateRequest(a: anytype, request: *const Request, reads: *ConfigurationRea
 
 fn prepareLane(a: anytype, request: *const Request, reads: *ConfigurationReads) !Validation {
     const creating = request.session.len == 0;
-    if (creating and reads.inherits_parent and request.configuration.tools.state == .omitted) {
-        try reads.grant.project(a, reads.inherited.tool_set_id, 0, reads.inherited.tool_mode);
+    if (creating and reads.parent_found.get() and request.configuration.tools.state == .omitted) {
+        try reads.grant.project(a, reads.parent.tool_set_id, 0, reads.parent.tool_mode);
         return .{ .round = .lane };
     }
     if (request.configuration.app_tools.state == .value) return validateLane(a, request, reads);
@@ -1162,7 +1127,7 @@ fn afterDeclaration(a: anytype, request: *const Request, reads: *ConfigurationRe
     reads.lane_tools = if (reads.apps.declaration) |*declaration| declaredLaneTools(try reads.host.checked(), declaration) else reads.lane.view(try reads.host.checked());
     if (isChild(request, reads) and configuration.tools.state == .value) {
         if (creating) {
-            try reads.grant.project(a, reads.inherited.tool_set_id, reads.lane.set, reads.inherited.tool_mode);
+            try reads.grant.project(a, reads.parent.tool_set_id, reads.lane.set, reads.parent.tool_mode);
         } else {
             if (!reads.grant.found.get()) return error.CorruptStore;
             try reads.grant.project(a, reads.grant.birth.tool_set_id, reads.lane.set, tool_set.child_mode);
@@ -1181,7 +1146,7 @@ fn afterDeclaration(a: anytype, request: *const Request, reads: *ConfigurationRe
         configuration.tools = &reads.saved_tools;
     }
     var offer = configuration_defaults.selectionToRead(creating, configuration.tools, destination.model, v.tool_capabilities);
-    if (creating and reads.inherits_parent and request.configuration.tools.state == .omitted) {
+    if (creating and reads.parent_found.get() and request.configuration.tools.state == .omitted) {
         if (reads.grant.invalid) return error.CorruptStore;
         const limited = try request.declarations.create(command_input.ToolsField);
         limited.* = .{ .state = .value };
@@ -1218,14 +1183,6 @@ fn afterDeclaration(a: anytype, request: *const Request, reads: *ConfigurationRe
     }
     v.model = .{};
     v.model.read(a, v.tool_capabilities.catalog_provider, destination.model);
-    if (!creating and configuration.workspace.state == .value) a.readInto(session_origin.existing, .{ .session = request.session }, &reads.origin, &reads.origin_found);
-    if (request.legacy_workspace) |input| switch (input) {
-        .parent => |reference| {
-            if (!creating or !reads.inherits_parent or !std.mem.eql(u8, reference, &reads.inherited.head.ref)) return error.CorruptStore;
-            a.readInto(session_origin.existing, .{ .session = reference }, &reads.origin, &reads.origin_found);
-        },
-        .supplied => {},
-    };
     if (!creating) a.readInto(compaction_choice, .{ .session = request.session }, &reads.compaction_choice.row, &reads.compaction_choice.found);
     return .{ .round = .model };
 }
@@ -1246,12 +1203,11 @@ fn authority(request: *const Request, reads: *ConfigurationReads) !?configuratio
     if (request.session.len != 0 and request.configuration.tools.state != .value and request.configuration.permission_mode.state != .value) return null;
     if (reads.grant.invalid) return error.CorruptStore;
     if (request.session.len != 0 and !reads.grant.found.get()) return error.CorruptStore;
-    const mode = if (request.session.len == 0) reads.inherited.permission_mode else reads.grant.birth.permission_mode;
+    const mode = if (request.session.len == 0) reads.parent.permission_mode else reads.grant.birth.permission_mode;
     return .{ .tools = reads.grant.names.items, .permission_mode = try permissionMode(mode) };
 }
 
 fn validateModel(a: anytype, request: *const Request, reads: *ConfigurationReads) !Validation {
-    const io = request.io;
     const configuration = &reads.configuration;
     const creating = request.session.len == 0;
     const v = &reads.step.validating;
@@ -1280,7 +1236,7 @@ fn validateModel(a: anytype, request: *const Request, reads: *ConfigurationReads
     reads.configuration.reasoning_effort = &reads.defaults.reasoning_effort;
     reads.configuration.compaction_trigger = &reads.defaults.compaction_trigger;
     reads.compaction_choice_after = reads.defaults.compaction_default_derived;
-    if (configurationBeforeWorkspace(v.model.facts(), codec, current_configuration, configuration)) |rejection| {
+    if (validateSettings(v.model.facts(), codec, current_configuration, configuration)) |rejection| {
         return .{ .rejected = rejection };
     }
 
@@ -1292,39 +1248,19 @@ fn validateModel(a: anytype, request: *const Request, reads: *ConfigurationReads
     reads.configuration.tools = if (reads.tools) |offer| offer.names else reads.defaults.tools;
     reads.configuration.loaded_tools = reads.defaults.loaded_tools;
 
-    v.workspace_matches = switch (configuration_admission.workspaceCheck(creating, reads.inherits_parent, configuration.workspace.state, reads.found.get())) {
-        .keep => null,
-        .adopt_inherited => null,
-        .compare => if (reads.origin_found.get()) sameWorkspace(io, configuration.workspace.value.slice(), reads.origin.workspace.slice()) catch return .{ .rejected = .invalid_workspace } else false,
-        .adopt_requested => adopted: {
-            var workspace: Bounded(workspace_path.max_bytes) = .{};
-            validateWorkspace(io, configuration.workspace.value.slice(), &workspace) catch return .{ .rejected = .invalid_workspace };
-            reads.origin_found = .found;
-            reads.origin = .{ .workspace = workspace, .workspace_digest = store_core.workspaceDigest(workspace.slice()), .workspace_key = 0 };
-            break :adopted true;
-        },
-    };
-
     return loadedTools(a, request, reads);
 }
 
-fn finishValidation(request: *const Request, reads: *ConfigurationReads) Validation {
+fn finishValidation(reads: *ConfigurationReads) Validation {
     const configuration = &reads.configuration;
     const next = &reads.next;
     const created = !reads.found.get();
     const current_configuration: ?*const CurrentConfiguration = if (reads.found.get()) next else null;
     reads.validated.before = if (created) null else .of(next);
-    const content_actions = switch (planConfigurationUpdate(
-        current_configuration,
-        configuration,
-        reads.step.validating.workspace_matches,
-        next,
-    )) {
+    const content_actions = switch (planConfigurationUpdate(current_configuration, configuration, next)) {
         .rejected => |rejection| return .{ .rejected = rejection },
         .update => |actions| actions,
     };
-
-    if (request.session.len == 0) if (request.initial_skills) |captured| if (captured.* == .unavailable) return .{ .rejected = .skills_unavailable };
 
     const destination = &reads.step.validating.destination;
     if (!destination.binding.allowsModel(next.model.slice())) return .{ .rejected = .model_not_allowed };
@@ -1335,18 +1271,12 @@ fn finishValidation(request: *const Request, reads: *ConfigurationReads) Validat
     return .{ .ready = &reads.validated };
 }
 
-pub const ApplyRound = enum { payload, app_set, app_texts, app_records, tool_claims, creation, catalog, publication };
+pub const ApplyRound = enum { payload, app_set, app_texts, app_records, tool_claims, creation, publication };
 
 pub const Applying = union(enum) {
     round: ApplyRound,
     accepted: *const Applied,
     frozen: *const Creation,
-};
-
-const ApplyState = struct {
-    workspace: session_origin.workspace_key.Result,
-    catalog: ?skills_domain.Saving,
-    creation: Creation,
 };
 
 pub const Birth = saved_configuration.Birth;
@@ -1360,7 +1290,7 @@ pub const Creation = struct {
     lane: ?Bounded(session_id.bytes),
     offer: ?tool_offer.Stored,
     compaction_choice: ?bool,
-    catalog: ?skills_domain.Entry,
+    catalog: ?skills_domain.Entry = null,
     supplied_instructions: bool,
 
     pub fn of(request: *const creation_domain.Request) Creation {
@@ -1386,7 +1316,6 @@ pub const Creation = struct {
         input_digest: [32]u8,
         task_content_id: ?u64 = null,
         action: ?creation_domain.Action = null,
-        captures: []const creation_domain.Capture = &.{},
     };
 
     pub fn reservation(creation: *const Creation, arena: std.mem.Allocator, caller: Caller) !*const creation_domain.Request {
@@ -1396,16 +1325,13 @@ pub const Creation = struct {
             .source = caller.source,
             .command_key = try .from(caller.command_key),
             .input_digest = caller.input_digest,
-            .origin = if (creation.origin) |origin| origin.* else null,
             .settings = creation.settings.*,
             .creator = creation.creator,
             .offer = creation.offer,
             .compaction_choice = creation.compaction_choice,
             .supplied_instructions = creation.supplied_instructions,
-            .catalog = if (creation.catalog) |entry| .{ .catalog_content_id = entry.catalog_content_id, .content_id = entry.content_id, .text = entry.text } else null,
             .task_content_id = caller.task_content_id,
             .action = caller.action,
-            .captures = caller.captures,
         };
         request.settings.app_lane = creation.lane;
         if (!std.meta.eql(request.parent(), creation.parent)) return error.CorruptStore;
@@ -1487,13 +1413,60 @@ pub const FrozenSelection = struct {
         r.readInto(fresh_selection_read, .{ .tools = settings.tool_set_id, .loaded = settings.loaded_tool_set_id orelse settings.tool_set_id }, &self.row, &self.found);
     }
 
-    pub fn finish(self: *FrozenSelection, request: *const creation_domain.Request, out: *command_reply.CreationConfiguration) !void {
+    pub fn finish(self: *const FrozenSelection, request: *const creation_domain.Request, out: *command_reply.CreationConfiguration) !void {
         if (!self.found.get()) return error.CorruptStore;
         try checkSelection(&self.row);
         try receiptSettings(&request.settings, out);
         if (request.origin) |*origin| out.workspace = origin.workspace;
     }
 };
+
+test "frozen mail preserves its original workspace and a fresh reservation clears the reused receipt" {
+    const parent: Birth = .{ .ref = "k7m2qx".*, .seq = 1 };
+    const child: Creation = .{
+        .birth = .{ .ref = "rhvzwc".*, .seq = 2 },
+        .settings = &.{
+            .provider = connection.Name.parse("openai").?,
+            .codec = .@"openai-responses/2",
+            .model = try .from("model-a"),
+            .tool_set_id = 1,
+            .instructions_id = 1,
+            .revision = 1,
+        },
+        .parent = parent,
+        .creator = parent.ref,
+        .lane = try .from(&parent.ref),
+        .offer = null,
+        .compaction_choice = null,
+        .supplied_instructions = false,
+    };
+    const fresh = try child.reservation(std.testing.allocator, .{ .sender = parent, .outbox_id = 1, .source = .configure, .command_key = "new", .input_digest = @splat(0) });
+    defer std.testing.allocator.destroy(fresh);
+    try std.testing.expect(fresh.origin == null and fresh.catalog == null and fresh.captures.len == 0);
+    var old = fresh.*;
+    old.origin = .{ .workspace = try .from("/original"), .workspace_key = 1, .workspace_digest = @splat(1) };
+    var receipt: command_reply.CreationConfiguration = undefined;
+    receipt.tools = .{};
+    receipt.loaded_tools = .{};
+    const selection: FrozenSelection = .{
+        .found = .found,
+        .row = .{
+            .tools = &receipt.tools,
+            .loaded_tools = &receipt.loaded_tools,
+            .tools_count = 0,
+            .loaded_count = 0,
+            .tools_rows = 0,
+            .loaded_rows = 0,
+            .tools_invalid = false,
+            .loaded_invalid = false,
+        },
+    };
+    try selection.finish(&old, &receipt);
+    try std.testing.expectEqualStrings("/original", receipt.workspace.?.slice());
+    try selection.finish(fresh, &receipt);
+    try std.testing.expect(receipt.workspace == null);
+    try std.testing.expectEqualStrings("model-a", receipt.model.slice());
+}
 
 fn checkSelection(row: *const fresh_selection_read.Row) !void {
     if (row.tools_invalid or row.loaded_invalid or row.tools_count != row.tools_rows or row.loaded_count != row.loaded_rows) return error.CorruptStore;
@@ -1540,7 +1513,6 @@ test "creation receipt names reject empty segments and sort valid names" {
 
 fn creationReceipt(reads: *const ConfigurationReads, out: *command_reply.CreationConfiguration) !void {
     try receiptSettings(&reads.next, out);
-    if (reads.origin_found.get()) out.workspace = reads.origin.workspace;
     const tools = if (reads.tools) |*selection| selection.names else return error.CorruptStore;
     const loaded = if (reads.loaded_tools) |*selection| selection.names else tools;
     out.tools = tools.names;
@@ -1557,7 +1529,7 @@ fn receiptSettings(next: *const CurrentConfiguration, out: *command_reply.Creati
     out.connection = next.provider;
     out.model = next.model;
     out.reasoning_effort = next.reasoning_effort;
-    out.workspace = .{};
+    out.workspace = null;
     out.permission_mode = try permissionMode(next.permission_mode);
     out.compaction_trigger = next.compaction_trigger orelse model_capability.default_compaction_trigger;
 }
@@ -1600,20 +1572,10 @@ fn applyRound(a: anytype, request: *const Request, faults: Faults, reads: *Confi
         .tool_claims => return applyClaimed(a, request, faults, reads),
         .creation => {
             if (reads.candidate.taken) return drawReference(a, request.io, reads);
-            return prepareCatalog(a, request, faults, reads);
+            return finishCreation(a, request, reads);
         },
-        .catalog => return finishCreation(a, request, faults, reads),
         .publication => return publishCreation(a, reads),
     }
-}
-
-fn prepareCatalog(a: anytype, request: *const Request, faults: Faults, reads: *ConfigurationReads) !Applying {
-    reads.step.applying.catalog = try skills_domain.Saving.initial(request.initial_skills);
-    if (reads.step.applying.catalog) |*saving| {
-        saving.queue(a);
-        return .{ .round = .catalog };
-    }
-    return finishCreation(a, request, faults, reads);
 }
 
 fn applyContent(a: anytype, request: *const Request, faults: Faults, reads: *ConfigurationReads) !Applying {
@@ -1676,7 +1638,6 @@ fn applyClaimed(a: anytype, request: *const Request, faults: Faults, reads: *Con
         if (reads.tools) |*selection| selection.reuse(&reads.apps);
         if (reads.loaded_tools) |*selection| selection.reuse(&reads.apps);
     }
-    reads.step = .{ .applying = undefined };
     const applied = &reads.applied;
     applied.instructions_id = null;
     switch (content_actions.instructions) {
@@ -1717,7 +1678,7 @@ fn applyClaimed(a: anytype, request: *const Request, faults: Faults, reads: *Con
         .lane_set = reads.lane.set,
     }, reads.loaded_tools);
     if (writes.tools) {
-        const use_defaults = creating and !reads.inherits_parent and request.configuration.tools.state == .omitted;
+        const use_defaults = creating and !reads.parent_found.get() and request.configuration.tools.state == .omitted;
         next.follow_defaults = use_defaults;
         next.discover_mcp = use_defaults;
         const tools = &(reads.tools orelse return error.CorruptStore);
@@ -1732,11 +1693,11 @@ fn applyClaimed(a: anytype, request: *const Request, faults: Faults, reads: *Con
     if (created) {
         std.debug.assert(next.revision == 1);
         if (request.reserved_ref) |ref| {
-            if (!reads.inherits_parent or !reads.parent_found.get()) return error.CorruptStore;
+            if (!reads.parent_found.get()) return error.CorruptStore;
             reads.reference = ref;
             reads.candidate = .{ .taken = false };
             if (request.receipt != null) return .{ .round = .creation };
-            return prepareCatalog(a, request, faults, reads);
+            return finishCreation(a, request, reads);
         }
         return drawReference(a, io, reads);
     }
@@ -1763,41 +1724,35 @@ fn drawReference(a: anytype, io: std.Io, reads: *ConfigurationReads) !Applying {
     return .{ .round = .creation };
 }
 
-fn finishCreation(a: anytype, request: *const Request, faults: Faults, reads: *ConfigurationReads) !Applying {
-    const creation = &reads.step.applying.creation;
-    const catalog = if (reads.step.applying.catalog) |*saving| try saving.save(a, faults) orelse return .{ .round = .catalog } else null;
-    creation.* = try freeze(a, request, catalog, reads);
-    if (request.reserved_ref != null) return .{ .frozen = creation };
-    if (reads.inherits_parent) return error.CorruptStore;
+fn finishCreation(a: anytype, request: *const Request, reads: *ConfigurationReads) !Applying {
+    reads.step = .{ .creation = try freeze(a, request, reads) };
+    if (request.reserved_ref != null) return .{ .frozen = &reads.step.creation };
+    if (reads.parent_found.get()) return error.CorruptStore;
     try reads.publication.allocate(a, 1);
-    if (creation.origin) |origin| a.read(session_origin.workspace_key, .{ .digest = origin.workspace_digest, .workspace = origin.workspace.slice() }, &reads.step.applying.workspace);
     return .{ .round = .publication };
 }
 
 fn publishCreation(a: anytype, reads: *ConfigurationReads) !Applying {
-    const creation = &reads.step.applying.creation;
-    const sequence = try reads.publication.at(0);
-    if (reads.origin_found.get()) reads.origin.workspace_key = if (reads.step.applying.workspace) |row| row.workspace_key.get() else sequence.value;
-    const head = try creation.install(a, sequence);
+    const creation = &reads.step.creation;
+    const head = try creation.install(a, try reads.publication.at(0));
     try accept(reads, head, &creation.birth.ref);
     return .{ .accepted = &reads.applied };
 }
 
-fn freeze(a: anytype, request: *const Request, catalog: ?skills_domain.Entry, reads: *ConfigurationReads) !Creation {
-    const lane_apps = if (reads.inherits_parent) reads.inherited.lane_apps else reads.next.app_tool_set_id != null;
-    const mode: u64 = if (reads.inherits_parent) tool_set.child_mode else @intFromBool(reads.next.follow_defaults == true);
-    const attached = reads.creator != null and request.parent_creation != .standalone_agent;
+fn freeze(a: anytype, request: *const Request, reads: *ConfigurationReads) !Creation {
+    const child = reads.parent_found.get();
+    const lane_apps = if (child) reads.parent.lane_apps else reads.next.app_tool_set_id != null;
+    const mode: u64 = if (child) tool_set.child_mode else @intFromBool(reads.next.follow_defaults == true);
+    const attached = child and request.parent_creation != .standalone_agent;
     return .{
         .birth = .{ .ref = reads.reference, .seq = try a.identity(.birth_id) },
-        .origin = if (reads.origin_found.get()) &reads.origin else null,
         .settings = &reads.next,
-        .parent = if (attached) .{ .ref = reads.creator.?, .seq = reads.inherited.birth_id.get() } else null,
-        .creator = reads.creator,
-        .lane = if (reads.inherits_parent) reads.parent_lane else null,
+        .parent = if (attached) .{ .ref = reads.parent.head.ref, .seq = reads.parent.birth_id.get() } else null,
+        .creator = if (child) reads.parent.head.ref else null,
+        .lane = if (child) reads.parent_lane else null,
         .offer = tool_offer.created(reads.next.tool_set_id, reads.next.loaded_tool_set_id, request.tools.set_id, lane_apps, mode),
         .compaction_choice = reads.compaction_choice_after,
         .supplied_instructions = reads.configuration.instructions.state == .value,
-        .catalog = catalog,
     };
 }
 
@@ -1860,23 +1815,6 @@ pub noinline fn queueConfiguredCommand(
     });
 }
 
-noinline fn sameWorkspace(io: std.Io, supplied: []const u8, existing: []const u8) !bool {
-    var canonical: Bounded(workspace_path.max_bytes) = .{ .len = 0 };
-    try validateWorkspace(io, supplied, &canonical);
-    return canonical.eql(existing);
-}
-
-fn validateWorkspace(io: std.Io, supplied: []const u8, destination: *Bounded(workspace_path.max_bytes)) !void {
-    if (!std.fs.path.isAbsolute(supplied)) return error.WorkspaceMustBeAbsolute;
-    if (std.mem.indexOfScalar(u8, supplied, 0) != null) return error.InvalidWorkspace;
-    var directory = try std.Io.Dir.cwd().openDir(io, supplied, .{});
-    defer directory.close(io);
-    destination.len = 0;
-    const length = try directory.realPath(io, &destination.bytes);
-    if (!std.unicode.utf8ValidateSlice(destination.bytes[0..length])) return error.InvalidUtf8;
-    destination.len = length;
-}
-
 fn columnMentions(sql: []const u8, column: []const u8) usize {
     var tokens = std.mem.tokenizeAny(u8, sql, " (),=.\n\t");
     var count: usize = 0;
@@ -1903,12 +1841,6 @@ test "Session settings cover every hand-written Store SQL and schema projection"
             if (columnMentions(insert_revision.sql, entry.column) == 0) try missing.print("{s}: insert_revision.{s}\n", .{ entry.field, entry.column });
             if (comptime !@hasField(CurrentConfiguration, settingsField(entry)))
                 try missing.print("{s}: CurrentConfiguration.{s}\n", .{ entry.field, settingsField(entry) });
-            continue;
-        }
-        if (comptime std.mem.eql(u8, entry.column, "workspace")) {
-            try std.testing.expectEqual(1, columnMentions(session_origin.insert.sql, entry.column));
-            try std.testing.expectEqual(0, columnMentions(insert_session.sql, entry.column));
-            try std.testing.expectEqual(0, columnMentions(saved_session.sql, entry.column));
             continue;
         }
         const session_holds = comptime for (.{ "provider", "label", "parent_ref" }) |column| {

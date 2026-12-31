@@ -667,10 +667,8 @@ fn mcpOutput(engine: store.testing.Engine) !void {
         var storage: store.Store = undefined;
         try store_testing.testingStoreWith(&.{ .engine = engine }, &storage, &tmp, std.testing.io, .{ .host_tool_set = &host_tool_set, .lanes = if (engine == .mysql) store.compiled_lanes else 1 });
         defer storage.close() catch unreachable;
-        var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-        const workspace = try store.testingCanonicalCwd(std.testing.io, &workspace_buffer);
-        var configure = try store_testing.completeConfiguration("mcp-output-configure", "", workspace, "model-a");
-        configure.configuration.tools = try .of(if (bash_offered) &.{ "bash", "fetch_page" } else &.{"fetch_page"});
+        var configure = try store_testing.completeConfiguration("mcp-output-configure", "", "model-a");
+        configure.configuration.tools = try .of(if (bash_offered) &.{ "fetch_page", "shell" } else &.{"fetch_page"});
         configure.configuration.permission_mode.state = .value;
         try configure.configuration.permission_mode.value.set("bypass");
         const session = if (stdio) blk: {
@@ -682,7 +680,7 @@ fn mcpOutput(engine: store.testing.Engine) !void {
         const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
         var update: wire_request.ConfigureCommand = .{ .session = session };
         try update.key.set("mcp-output-live-tools");
-        update.configuration.tools = try .of(if (bash_offered) &.{"fetch_page"} else &.{ "bash", "fetch_page" });
+        update.configuration.tools = try .of(if (bash_offered) &.{"fetch_page"} else &.{ "fetch_page", "shell" });
         try std.testing.expect(try storage.configure(&update, .{}) == .accepted);
         try store.settleCallsForTesting(&storage, &tmp, model, "mcp-output-calls", &.{.{ .item_id = "item", .name = "fetch_page", .encoded_call_id = "call", .decoded_call_id = "call", .encoded_arguments = "{}", .decoded_arguments = "{}" }});
         var script: Script = .{ .reply = reply };
@@ -836,9 +834,7 @@ fn runDocsCall(comptime names: []const []const u8, remote: []const u8, reply: []
         if (record.owner == .mcp and std.mem.eql(u8, record.remoteName(), remote)) break record.name;
     } else return error.MissingTool;
     try std.testing.expect(@import("tool_name.zig").valid(alias));
-    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    const workspace = try store.testingCanonicalCwd(std.testing.io, &workspace_buffer);
-    var configure = try store_testing.completeConfiguration("mcp-prefix-configure", "", workspace, "model-a");
+    var configure = try store_testing.completeConfiguration("mcp-prefix-configure", "", "model-a");
     configure.configuration.tools = try .of(&.{alias});
     configure.configuration.permission_mode.state = .value;
     try configure.configuration.permission_mode.value.set("bypass");
@@ -876,7 +872,7 @@ fn runDocsCall(comptime names: []const []const u8, remote: []const u8, reply: []
 
 test "MCP aliases call dotted and maximum length tools by their listed names over HTTP" {
     const Script = @import("mcp/test_server.zig");
-    const names = [_][]const u8{ "domains.list", &@as([128]u8, @splat('z')), "bash" };
+    const names = [_][]const u8{ "domains.list", &@as([128]u8, @splat('z')), "shell" };
     const reply = Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}}");
     var buffer: [4096]u8 = undefined;
     inline for (names) |name| {
@@ -967,8 +963,7 @@ test "MCP ordinary custody covers preparation failure init failure stop shutdown
         var storage: store.Store = undefined;
         try store_testing.testingStoreWith(&.{ .engine = .sqlite }, &storage, &tmp, std.testing.io, .{ .host_tool_set = &tool_set });
         defer storage.close() catch unreachable;
-        var path: [protocol.max_workspace_bytes]u8 = undefined;
-        var configure = try store_testing.completeConfiguration("configure", "", try store.testingCanonicalCwd(std.testing.io, &path), "model-a");
+        var configure = try store_testing.completeConfiguration("configure", "", "model-a");
         configure.configuration.tools = try .of(&.{"fetch_page"});
         configure.configuration.permission_mode.state = .value;
         try configure.configuration.permission_mode.value.set("bypass");
@@ -1497,12 +1492,10 @@ test "MCP retained response follows the actual delivery outcome" {
         defer allocator.destroy(storage);
         try testing.testingStoreWith(&.{ .engine = .sqlite }, storage, &tmp, std.testing.io, .{ .host_tool_set = &tool_set });
         defer storage.close() catch unreachable;
-        const workspace_buffer = try allocator.create([protocol.max_workspace_bytes]u8);
-        defer allocator.destroy(workspace_buffer);
         const configure = try allocator.create(@import("wire_request.zig").ConfigureCommand);
         defer allocator.destroy(configure);
-        configure.* = try testing.completeConfiguration("mcp-spill-config", "", try store.testingCanonicalCwd(std.testing.io, workspace_buffer), "model-a");
-        configure.configuration.tools = try .of(&.{ "bash", "fetch_page", "stop_action" });
+        configure.* = try testing.completeConfiguration("mcp-spill-config", "", "model-a");
+        configure.configuration.tools = try .of(&.{ "fetch_page", "shell", "stop_action" });
         configure.configuration.permission_mode.state = .value;
         try configure.configuration.permission_mode.value.set("bypass");
         const session = (try storage.configure(configure, .{})).accepted.session;

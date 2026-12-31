@@ -59,7 +59,7 @@ test "a control marks its durable acceptance while it holds the Store, only when
             try submitTestMessage(&storage, &tmp, "durable-input", "durable-message", session.slice(), "propose");
             const proposing = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
             const calls = [_]TestingCall{
-                .{ .item_id = "durable", .name = "bash", .encoded_call_id = "durable", .decoded_call_id = "durable", .encoded_arguments = "{\\\"description\\\":\\\"Durable\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"description\":\"Durable\",\"cmd\":\"true\",\"timeout_ms\":null}" },
+                .{ .item_id = "durable", .name = "shell", .encoded_call_id = "durable", .decoded_call_id = "durable", .encoded_arguments = "{\\\"operation\\\":\\\"run\\\",\\\"id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"description\\\":\\\"Durable\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Durable\",\"cmd\":\"true\",\"timeout_ms\":null}" },
             };
             try settleCallsForTesting(&storage, &tmp, proposing, "durable-calls", &calls);
             const action = try store_testing.queryU64(&storage, "SELECT action_id FROM action_operation WHERE session_ref=?1", .{session.slice()});

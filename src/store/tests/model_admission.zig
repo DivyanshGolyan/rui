@@ -28,7 +28,6 @@ const TestingPage = store_testing.TestingPage;
 const ModelAdmissionKind = model_admission_domain.ModelAdmissionKind;
 const ModelFailure = model_settlement_domain.ModelFailure;
 const ModelOperationKind = historical_domain.ModelOperationKind;
-const canonicalCwd = store_testing.canonicalCwd;
 const completeConfiguration = store_testing.completeConfiguration;
 const configureTestSession = store_testing.configureTestSession;
 const settleCompactionForTesting = store_testing.settleCompactionForTesting;
@@ -381,7 +380,7 @@ test "production turn preserves skipped continuation preference through actual S
             _ = try state.start(&context, {}, null);
             const sender = context.model.?;
             try std.testing.expect(sender.turn_id != peer.turn_id);
-            const bash_calls = [_]TestingCall{.{ .item_id = "bash-item", .name = "bash", .encoded_call_id = "bash-call", .decoded_call_id = "bash-call", .encoded_arguments = "{\\\"description\\\":\\\"Run no-op command\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"description\":\"Run no-op command\",\"cmd\":\"true\",\"timeout_ms\":null}" }};
+            const bash_calls = [_]TestingCall{.{ .item_id = "bash-item", .name = "shell", .encoded_call_id = "bash-call", .decoded_call_id = "bash-call", .encoded_arguments = "{\\\"operation\\\":\\\"run\\\",\\\"id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"description\\\":\\\"Run no-op command\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Run no-op command\",\"cmd\":\"true\",\"timeout_ms\":null}" }};
             try settleCallsForTesting(&storage, &tmp, sender, "sender-result", &bash_calls);
             context.model = null;
             context.preparation_open = false;
@@ -469,11 +468,11 @@ test "the dispatch work read leaves out structurally incomplete current tool cal
                 const source = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
                 const calls = [_]TestingCall{.{
                     .item_id = "discovery-item",
-                    .name = "bash",
+                    .name = "shell",
                     .encoded_call_id = "discovery-call",
                     .decoded_call_id = "discovery-call",
-                    .encoded_arguments = "{\\\"description\\\":\\\"Run no-op command\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":null}",
-                    .decoded_arguments = "{\"description\":\"Run no-op command\",\"cmd\":\"true\",\"timeout_ms\":null}",
+                    .encoded_arguments = "{\\\"operation\\\":\\\"run\\\",\\\"id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"description\\\":\\\"Run no-op command\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":null}",
+                    .decoded_arguments = "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Run no-op command\",\"cmd\":\"true\",\"timeout_ms\":null}",
                 }};
                 try settleCallsForTesting(&storage, &tmp, source, metadata[index], &calls);
                 try store_testing.withoutForeignKeys(&storage, "DELETE FROM action_operation", .{});
@@ -565,8 +564,7 @@ test "the dispatch work read answers as each admission owner does, in every stat
             try std.testing.expectEqual(first.turn_id, continued.turn_id);
             try WorkParity.idle(&storage);
 
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            var command = try completeConfiguration("parity-agent", "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
+            var command = try completeConfiguration("parity-agent", "", "model-a");
             command.configuration.tools.state = .value;
             command.configuration.tools = try .of(&.{"message_agent"});
             const configured = try storage.configure(&command, .{});
@@ -924,8 +922,7 @@ test "the plain reads and the readiness rule answer what the readiness statement
         const rejected = [_]TestingCall{.{ .item_id = "item", .name = "unknown", .encoded_call_id = "call", .decoded_call_id = "call", .encoded_arguments = "{}", .decoded_arguments = "{}" }};
 
         fn configured(storage: *Store, key: []const u8, tools: []const []const u8) !Session {
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            var command = try completeConfiguration(key, "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
+            var command = try completeConfiguration(key, "", "model-a");
             command.configuration.tools = try .of(tools);
             command.configuration.permission_mode.state = .value;
             try command.configuration.permission_mode.value.set("bypass");
@@ -953,30 +950,30 @@ test "the plain reads and the readiness rule answer what the readiness statement
             try store_testing.testingStoreWith(case, &storage, &tmp, std.testing.io, .{ .host_tool_set = &host_tool_set });
             defer storage.close() catch unreachable;
 
-            const parent = try configured(&storage, "parent", &.{"bash"});
+            const parent = try configured(&storage, "parent", &.{"shell"});
             try settleCallsForTesting(&storage, &tmp, try running(&storage, &tmp, parent, "parent-start"), "parent-calls", &.{
-                .{ .item_id = "first", .name = "bash", .encoded_call_id = "first", .decoded_call_id = "first", .encoded_arguments = "{\\\"description\\\":\\\"First\\\",\\\"cmd\\\":\\\"one\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"description\":\"First\",\"cmd\":\"one\",\"timeout_ms\":null}" },
-                .{ .item_id = "held", .name = "bash", .encoded_call_id = "held", .decoded_call_id = "held", .encoded_arguments = "{\\\"description\\\":\\\"Held\\\",\\\"cmd\\\":\\\"two\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"description\":\"Held\",\"cmd\":\"two\",\"timeout_ms\":null}" },
+                .{ .item_id = "first", .name = "shell", .encoded_call_id = "first", .decoded_call_id = "first", .encoded_arguments = "{\\\"operation\\\":\\\"run\\\",\\\"id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"description\\\":\\\"First\\\",\\\"cmd\\\":\\\"one\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"First\",\"cmd\":\"one\",\"timeout_ms\":null}" },
+                .{ .item_id = "held", .name = "shell", .encoded_call_id = "held", .decoded_call_id = "held", .encoded_arguments = "{\\\"operation\\\":\\\"run\\\",\\\"id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"description\\\":\\\"Held\\\",\\\"cmd\\\":\\\"two\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Held\",\"cmd\":\"two\",\"timeout_ms\":null}" },
             });
             _ = (try storage.admitNextActionAttempt(capacity, 300_000, .{})).?;
 
-            const lanes = try configured(&storage, "lanes", &.{ "bash", "fetch_page", "read_image", "read_transcript", "stop_action" });
+            const lanes = try configured(&storage, "lanes", &.{ "fetch_page", "read_image", "read_transcript", "shell", "stop_action" });
             try settleCallsForTesting(&storage, &tmp, try running(&storage, &tmp, lanes, "lanes-start"), "lanes-calls", &.{
                 .{ .item_id = "target", .name = "fetch_page", .encoded_call_id = "target", .decoded_call_id = "target", .encoded_arguments = "{}", .decoded_arguments = "{}" },
                 .{ .item_id = "stop", .name = "stop_action", .encoded_call_id = "stop", .decoded_call_id = "stop", .encoded_arguments = "{\\\"action\\\":\\\"1\\\"}", .decoded_arguments = "{\"action\":\"1\"}" },
                 .{ .item_id = "core", .name = "read_transcript", .encoded_call_id = "core", .decoded_call_id = "core", .encoded_arguments = "{\\\"gone\\\":true}", .decoded_arguments = "{\"gone\":true}" },
                 .{ .item_id = "mcp", .name = "fetch_page", .encoded_call_id = "mcp", .decoded_call_id = "mcp", .encoded_arguments = "{}", .decoded_arguments = "{}" },
-                .{ .item_id = "local", .name = "read_image", .encoded_call_id = "local", .decoded_call_id = "local", .encoded_arguments = "{\\\"path\\\":\\\"./image.png\\\"}", .decoded_arguments = "{\"path\":\"./image.png\"}" },
-                .{ .item_id = "bash", .name = "bash", .encoded_call_id = "bash", .decoded_call_id = "bash", .encoded_arguments = "{\\\"description\\\":\\\"Lane\\\",\\\"cmd\\\":\\\"three\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"description\":\"Lane\",\"cmd\":\"three\",\"timeout_ms\":null}" },
+                .{ .item_id = "local", .name = "read_image", .encoded_call_id = "local", .decoded_call_id = "local", .encoded_arguments = "{\\\"path\\\":\\\"/repo/image.png\\\"}", .decoded_arguments = "{\"path\":\"/repo/image.png\"}" },
+                .{ .item_id = "bash", .name = "shell", .encoded_call_id = "bash", .decoded_call_id = "bash", .encoded_arguments = "{\\\"operation\\\":\\\"run\\\",\\\"id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"description\\\":\\\"Lane\\\",\\\"cmd\\\":\\\"three\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Lane\",\"cmd\":\"three\",\"timeout_ms\":null}" },
             });
             const target = (try storage.admitActionAttempt((try storage.nextAction(.mcp, without_bash)).?, 300_000, .{})).?.permit.binding;
             const stop = (try storage.nextCoreWork(without_bash)).?.action.binding;
             try std.testing.expect(try storage.stopAction(stop, target.action_id, .{}) == .selected);
 
-            const gone = try configured(&storage, "gone", &.{"bash"});
+            const gone = try configured(&storage, "gone", &.{"shell"});
             const gone_model = try running(&storage, &tmp, gone, "gone-start");
             try settleCallsForTesting(&storage, &tmp, gone_model, "gone-calls", &.{
-                .{ .item_id = "gone", .name = "bash", .encoded_call_id = "gone", .decoded_call_id = "gone", .encoded_arguments = "{\\\"description\\\":\\\"Gone\\\",\\\"cmd\\\":\\\"gone\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"description\":\"Gone\",\"cmd\":\"gone\",\"timeout_ms\":null}" },
+                .{ .item_id = "gone", .name = "shell", .encoded_call_id = "gone", .decoded_call_id = "gone", .encoded_arguments = "{\\\"operation\\\":\\\"run\\\",\\\"id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"description\\\":\\\"Gone\\\",\\\"cmd\\\":\\\"gone\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Gone\",\"cmd\":\"gone\",\"timeout_ms\":null}" },
             });
             const arguments = try store_testing.queryU64(&storage, "SELECT arguments_content_id FROM model_output_item WHERE operation_id=?1 AND call_ordinal IS NOT NULL", .{gone_model.operation_id});
             try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=?1", .{arguments});
@@ -1000,18 +997,18 @@ test "the plain reads and the readiness rule answer what the readiness statement
                 .retry_after_deadline_ms = 40_000,
             } }, .{});
 
-            const child = try configured(&storage, "child", &.{"bash"});
+            const child = try configured(&storage, "child", &.{"shell"});
             try store_testing.attach(&storage, parent.slice(), child.slice());
             try settleCallsForTesting(&storage, &tmp, try running(&storage, &tmp, child, "child-start"), "child-calls", &.{
-                .{ .item_id = "owed", .name = "bash", .encoded_call_id = "owed", .decoded_call_id = "owed", .encoded_arguments = "{\\\"description\\\":\\\"Owed\\\",\\\"cmd\\\":\\\"owed\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"description\":\"Owed\",\"cmd\":\"owed\",\"timeout_ms\":null}" },
+                .{ .item_id = "owed", .name = "shell", .encoded_call_id = "owed", .decoded_call_id = "owed", .encoded_arguments = "{\\\"operation\\\":\\\"run\\\",\\\"id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"description\\\":\\\"Owed\\\",\\\"cmd\\\":\\\"owed\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Owed\",\"cmd\":\"owed\",\"timeout_ms\":null}" },
             });
 
-            const restarted = try configured(&storage, "restarted", &.{"bash"});
+            const restarted = try configured(&storage, "restarted", &.{"shell"});
             try submitTestMessage(&storage, &tmp, "restarted-dropped", "restarted-dropped", restarted.slice(), "dropped");
             var stop_restarted = try completeSessionStop("restarted-stop", restarted.slice());
             try std.testing.expect(storage.stopSession(&stop_restarted, .{}) == .accepted);
             try settleCallsForTesting(&storage, &tmp, try running(&storage, &tmp, restarted, "restarted-start"), "restarted-calls", &.{
-                .{ .item_id = "reached", .name = "bash", .encoded_call_id = "reached", .decoded_call_id = "reached", .encoded_arguments = "{\\\"description\\\":\\\"Reached\\\",\\\"cmd\\\":\\\"reached\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"description\":\"Reached\",\"cmd\":\"reached\",\"timeout_ms\":null}" },
+                .{ .item_id = "reached", .name = "shell", .encoded_call_id = "reached", .decoded_call_id = "reached", .encoded_arguments = "{\\\"operation\\\":\\\"run\\\",\\\"id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"description\\\":\\\"Reached\\\",\\\"cmd\\\":\\\"reached\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Reached\",\"cmd\":\"reached\",\"timeout_ms\":null}" },
             });
             var stop_restarted_again = try completeSessionStop("restarted-stop-again", restarted.slice());
             try std.testing.expect(storage.stopSession(&stop_restarted_again, .{}) == .accepted);
@@ -1022,12 +1019,12 @@ test "the plain reads and the readiness rule answer what the readiness statement
             try settleCallsForTesting(&storage, &tmp, reselected_model, "reselected-calls", &rejected);
             try store_testing.exec(&storage, "UPDATE command SET selected_turn_id=?1 WHERE session_ref=?2", .{ reselected_model.turn_id, reselected.slice() });
 
-            const selected = try configured(&storage, "selected", &.{"bash"});
+            const selected = try configured(&storage, "selected", &.{"shell"});
             var stop_selected = try completeSessionStop("selected-stop", selected.slice());
             try std.testing.expect(storage.stopSession(&stop_selected, .{}) == .accepted);
             const selected_model = try running(&storage, &tmp, selected, "selected-start");
             try settleCallsForTesting(&storage, &tmp, selected_model, "selected-calls", &.{
-                .{ .item_id = "selected", .name = "bash", .encoded_call_id = "selected", .decoded_call_id = "selected", .encoded_arguments = "{\\\"description\\\":\\\"Selected\\\",\\\"cmd\\\":\\\"selected\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"description\":\"Selected\",\"cmd\":\"selected\",\"timeout_ms\":null}" },
+                .{ .item_id = "selected", .name = "shell", .encoded_call_id = "selected", .decoded_call_id = "selected", .encoded_arguments = "{\\\"operation\\\":\\\"run\\\",\\\"id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"description\\\":\\\"Selected\\\",\\\"cmd\\\":\\\"selected\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Selected\",\"cmd\":\"selected\",\"timeout_ms\":null}" },
             });
             try store_testing.exec(&storage, "UPDATE command SET selected_turn_id=?1 WHERE session_ref=?2", .{ selected_model.turn_id, selected.slice() });
 
@@ -1541,7 +1538,7 @@ test "an admission's commit reads the request's settings where its message carri
                 try plain_view.settings(&plain);
                 inline for (.{ "operation", "compaction_trigger", "output_reservation", "reasoning_effort", "starting_effort", "codec", "provider", "session_affinity", "tool_count" }) |field|
                     try std.testing.expectEqual(@field(plain, field), @field(settings, field));
-                inline for (.{ "model", "workspace", "store", "session" }) |field|
+                inline for (.{ "model", "store", "session" }) |field|
                     try std.testing.expectEqualStrings(@field(plain, field).slice(), @field(settings, field).slice());
                 try std.testing.expectEqual(plain.baseline_instructions.content_id, settings.baseline_instructions.content_id);
                 try std.testing.expectEqual(plain.baseline_instructions.length, settings.baseline_instructions.length);
@@ -1842,9 +1839,7 @@ test "model admission skips Sessions of a provider the Host does not serve" {
         fn run(case: *store_testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-            const settings = try completeConfiguration("unserved", "", workspace, "model-a");
+            const settings = try completeConfiguration("unserved", "", "model-a");
             var message: wire_request.MessageCommand = .{ .configuration = settings.configuration };
             try message.key.set("unserved");
             message.text = try testingBytesContent(&tmp, "unserved-message", "wait for a Host that serves me");
@@ -2113,7 +2108,7 @@ test "model admission work excludes usage-covered accepted tool and instruction 
                     try tools.key.set("tools");
                     try tools.session.set(session.slice());
                     tools.configuration.tools.state = .value;
-                    try tools.configuration.tools.append("bash");
+                    try tools.configuration.tools.append("shell");
                     tools.configuration.permission_mode.state = .value;
                     try tools.configuration.permission_mode.value.set("bypass");
                     try std.testing.expect(try storage.configure(&tools, .{}) == .accepted);
@@ -2123,7 +2118,7 @@ test "model admission work excludes usage-covered accepted tool and instruction 
             }
 
             fn writeEntry(storage: *Store, tmp: *std.testing.TmpDir, session: Session, kind: Population, index: usize, usage_text: ?[]const u8) !void {
-                const call = TestingCall{ .item_id = "item", .name = if (kind == .action) "bash" else "unknown", .encoded_call_id = "call", .decoded_call_id = "call", .encoded_arguments = if (kind == .action) "{\\\"description\\\":\\\"Run no-op\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":null}" else "{}", .decoded_arguments = if (kind == .action) "{\"description\":\"Run no-op\",\"cmd\":\"true\",\"timeout_ms\":null}" else "{}" };
+                const call = TestingCall{ .item_id = "item", .name = if (kind == .action) "shell" else "unknown", .encoded_call_id = "call", .decoded_call_id = "call", .encoded_arguments = if (kind == .action) "{\\\"operation\\\":\\\"run\\\",\\\"id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"description\\\":\\\"Run no-op\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":null}" else "{}", .decoded_arguments = if (kind == .action) "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Run no-op\",\"cmd\":\"true\",\"timeout_ms\":null}" else "{}" };
                 const instructions: [400]u8 = @splat('x');
                 var key: [64]u8 = undefined;
                 if (kind == .instruction) {
@@ -2196,8 +2191,7 @@ test "model admission work excludes usage-covered accepted tool and instruction 
 test "an MCP call waiting for its lane does not hide later core work, and no call starts without a free slot" {
     try store_testing.forEachEngine(struct {
         fn propose(storage: *Store, tmp: anytype, key: []const u8, name: []const u8) !u64 {
-            var workspace: [protocol.max_workspace_bytes]u8 = undefined;
-            var configure = try completeConfiguration(key, "", try canonicalCwd(std.testing.io, &workspace), "model-a");
+            var configure = try completeConfiguration(key, "", "model-a");
             configure.configuration.tools = try .of(&.{ "fetch_page", "find_tools" });
             configure.configuration.permission_mode.state = .value;
             try configure.configuration.permission_mode.value.set("bypass");
@@ -2255,8 +2249,7 @@ test "a Session retry resumes its saved peer task and tool result before later i
                 try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
                 defer storage.close() catch unreachable;
                 const session = try configureTestSession(&storage, "receiver");
-                var path: [protocol.max_workspace_bytes]u8 = undefined;
-                var config = try completeConfiguration("sender", "", try canonicalCwd(std.testing.io, &path), "model-a");
+                var config = try completeConfiguration("sender", "", "model-a");
                 config.configuration.tools = try .of(&.{"message_agent"});
                 const sender = (try storage.configure(&config, .{})).accepted.session;
                 try submitTestMessage(&storage, &tmp, "delegate", "delegate", sender.slice(), "Delegate this task");
@@ -2267,12 +2260,12 @@ test "a Session retry resumes its saved peer task and tool result before later i
                 const encoded = try std.fmt.bufPrint(&encoded_buf, "{{\\\"id\\\":\\\"{s}\\\",\\\"text\\\":\\\"Inspect the report\\\"}}", .{session.slice()});
                 try settleCallsForTesting(&storage, &tmp, delegation, "send-task", &.{.{ .item_id = "send", .name = "message_agent", .encoded_call_id = "delegate", .decoded_call_id = "delegate", .encoded_arguments = encoded, .decoded_arguments = args }});
                 const send = (try storage.nextCoreWork(.fromFree(1, true))).?.action.binding;
-                try std.testing.expect(try store_testing.sendMessage(&storage, send, session.slice(), null));
+                try std.testing.expect(try store_testing.sendMessage(&storage, send, session.slice()));
                 const finish_sender = (try storage.admitModelAttempt(.tool_continuation, .{})).?.permit.binding;
                 try store_testing.settleAnswerTestTurn(&storage, &tmp, finish_sender, "sent", &.{.{ .encoded = "sent", .decoded = "sent" }});
 
                 const task = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
-                try settleCallsForTesting(&storage, &tmp, task, "inspect", &.{.{ .item_id = "read", .name = "bash", .encoded_call_id = "inspect", .decoded_call_id = "inspect", .encoded_arguments = "{\\\"description\\\":\\\"Read the report\\\",\\\"cmd\\\":\\\"cat report\\\"}", .decoded_arguments = "{\"description\":\"Read the report\",\"cmd\":\"cat report\"}" }});
+                try settleCallsForTesting(&storage, &tmp, task, "inspect", &.{.{ .item_id = "read", .name = "shell", .encoded_call_id = "inspect", .decoded_call_id = "inspect", .encoded_arguments = "{\\\"operation\\\":\\\"run\\\",\\\"id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"description\\\":\\\"Read the report\\\",\\\"cmd\\\":\\\"cat report\\\"}", .decoded_arguments = "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Read the report\",\"cmd\":\"cat report\"}" }});
                 const action = (try storage.admitNextActionAttempt(.fromFree(1, true), 300_000, .{})).?.permit.binding;
                 try std.testing.expectEqual(ActionSettlement.Outcome.effect, (try storage.settleActionAttempt(action, .succeeded, "Saved report contents", .{})).outcome);
                 const failed = (try storage.admitModelAttempt(.tool_continuation, .{})).?.permit.binding;
@@ -2363,8 +2356,7 @@ test "a Session retry sends the model configured after the failure and each earl
             try submitTestMessage(&storage, &tmp, "person", "person", session.slice(), "Earlier person message");
             const answered = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
             try store_testing.settleAnswerTestTurn(&storage, &tmp, answered, "answered", &.{.{ .encoded = "answered", .decoded = "answered" }});
-            var path: [protocol.max_workspace_bytes]u8 = undefined;
-            var config = try completeConfiguration("sender", "", try canonicalCwd(std.testing.io, &path), "model-a");
+            var config = try completeConfiguration("sender", "", "model-a");
             config.configuration.tools = try .of(&.{"message_agent"});
             const sender = (try storage.configure(&config, .{})).accepted.session;
             try submitTestMessage(&storage, &tmp, "delegate", "delegate", sender.slice(), "Delegate this task");
@@ -2375,7 +2367,7 @@ test "a Session retry sends the model configured after the failure and each earl
             const encoded = try std.fmt.bufPrint(&encoded_buf, "{{\\\"id\\\":\\\"{s}\\\",\\\"text\\\":\\\"Inspect the report\\\"}}", .{session.slice()});
             try settleCallsForTesting(&storage, &tmp, delegation, "send-task", &.{.{ .item_id = "send", .name = "message_agent", .encoded_call_id = "delegate", .decoded_call_id = "delegate", .encoded_arguments = encoded, .decoded_arguments = args }});
             const send = (try storage.nextCoreWork(.fromFree(1, true))).?.action.binding;
-            try std.testing.expect(try store_testing.sendMessage(&storage, send, session.slice(), null));
+            try std.testing.expect(try store_testing.sendMessage(&storage, send, session.slice()));
             const finish_sender = (try storage.admitModelAttempt(.tool_continuation, .{})).?.permit.binding;
             try store_testing.settleAnswerTestTurn(&storage, &tmp, finish_sender, "sent", &.{.{ .encoded = "sent", .decoded = "sent" }});
             const failed = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
@@ -2437,12 +2429,12 @@ test "model admission rebuilds pending instructions and captures on reopen and p
             };
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            const capture: @import("../domain/agents_md.zig").Candidate = .{ .directory = "/repo", .text = "project instructions" };
+            const capture: store_testing.AgentsMdCandidate = .{ .directory = "/repo", .text = "project instructions" };
             try store_testing.submitTestMessageBound(&storage, &tmp, "pending-first", "pending-first", session.slice(), "first", .{
                 .agents_md = &.{capture},
                 .skills = &.{ .{ .name = "demo", .bytes = "demo body" }, .{ .name = "other", .bytes = "other body" } },
             });
-            try store_testing.submitTestMessageBound(&storage, &tmp, "pending-second", "pending-second", session.slice(), "second", .{ .agents_md = &.{capture} });
+            try submitTestMessage(&storage, &tmp, "pending-second", "pending-second", session.slice(), "second");
             const position = try store_testing.queryU64(&storage, "SELECT next_position FROM session_state WHERE session_ref=?1", .{session.slice()});
             const ordinal = try store_testing.queryU64(&storage, "SELECT coalesce(max(entry_ordinal),0)+1 FROM conversation_entry WHERE session_ref=?1", .{session.slice()});
             const first = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
@@ -2565,7 +2557,7 @@ const DeferredAdmission = struct {
                 var patch: wire_request.ConfigureCommand = .{};
                 try patch.key.set("change-offer");
                 patch.session = session;
-                patch.configuration.tools = try .of(&.{ "bash", "web_search" });
+                patch.configuration.tools = try .of(&.{ "shell", "web_search" });
                 try std.testing.expect(try storage.configure(&patch, .{}) == .accepted);
                 try ModelOracle.submit(storage, tmp, session, "offer", 0);
             },
@@ -3339,11 +3331,9 @@ test "mixed admission freezes the selected provider and model limits on first an
                 .{ .name = "chatgpt", .model = "gpt-5.5", .effort = .low, .window = 1000000, .output = 7500, .trigger = 244800 },
             };
             var sessions: [rows.len]Session = undefined;
-            var cwd: [protocol.max_workspace_bytes]u8 = undefined;
-            const workspace = try canonicalCwd(std.testing.io, &cwd);
             for (rows, &sessions, 0..) |row, *session, i| {
                 var key: [32]u8 = undefined;
-                var create = try completeConfiguration(try std.fmt.bufPrint(&key, "mixed-config-{d}", .{i}), "", workspace, row.model);
+                var create = try completeConfiguration(try std.fmt.bufPrint(&key, "mixed-config-{d}", .{i}), "", row.model);
                 try create.configuration.provider.value.set(row.name);
                 create.configuration.compaction_trigger.state = .omitted;
                 create.configuration.reasoning_effort.state = .omitted;
@@ -3609,7 +3599,7 @@ test "model admission oracle isolates a retry prefix, a changed offer and a firs
             var patch: wire_request.ConfigureCommand = .{};
             try patch.key.set("new-tools");
             patch.session = sessions[1];
-            patch.configuration.tools = try .of(&.{ "bash", "web_search" });
+            patch.configuration.tools = try .of(&.{ "shell", "web_search" });
             try std.testing.expect(try storage.configure(&patch, .{}) == .accepted);
             try ModelOracle.submit(&storage, &tmp, sessions[1], "changed", 1);
             const fresh = try configureTestSession(&storage, "fresh");
@@ -4193,13 +4183,12 @@ test "a connection leaves out damaged chats instead of picking them forever, and
                 try ModelOracle.submit(storage, tmp, session, "queued", @backingInt(chat));
                 return shared_fixtures.settleMessagesForTesting(storage, tmp, binding, 1, false, null);
             }
-            try settleCallsForTesting(storage, tmp, binding, name, &.{.{ .item_id = "item", .name = if (chat == .lost_open_turn) "bash" else "absent", .encoded_call_id = "call", .decoded_call_id = "call", .encoded_arguments = "{\\\"cmd\\\":\\\"true\\\"}", .decoded_arguments = "{\"cmd\":\"true\"}" }});
+            try settleCallsForTesting(storage, tmp, binding, name, &.{.{ .item_id = "item", .name = if (chat == .lost_open_turn) "shell" else "absent", .encoded_call_id = "call", .decoded_call_id = "call", .encoded_arguments = "{\\\"operation\\\":\\\"run\\\",\\\"id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"cmd\\\":\\\"true\\\"}", .decoded_arguments = "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"cmd\":\"true\"}" }});
             if (chat == .lost_open_turn) try ModelOracle.submit(storage, tmp, session, "queued", @backingInt(chat));
         }
 
         fn configureCompacting(storage: *Store, name: []const u8) !Session {
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            var configure = try completeConfiguration(name, "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
+            var configure = try completeConfiguration(name, "", "model-a");
             configure.configuration.compaction_trigger.state = .value;
             try configure.configuration.compaction_trigger.value.set("100000");
             return (try storage.configure(&configure, .{})).accepted.session;
@@ -4983,7 +4972,7 @@ test "a Session stop over damaged operation rows leaves the Store open" {
             const damaged = try shared_fixtures.configureTestSessionWithMode(&storage, "damaged", "bypass");
             try submitTestMessage(&storage, &tmp, "damaged-input", "damaged-input", damaged.slice(), "first");
             const first = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
-            const calls = [_]TestingCall{.{ .item_id = "item", .name = "bash", .encoded_call_id = "call", .decoded_call_id = "call", .encoded_arguments = "{\\\"command\\\":\\\"true\\\"}", .decoded_arguments = "{\"command\":\"true\"}" }};
+            const calls = [_]TestingCall{.{ .item_id = "item", .name = "shell", .encoded_call_id = "call", .decoded_call_id = "call", .encoded_arguments = "{\\\"command\\\":\\\"true\\\"}", .decoded_arguments = "{\"command\":\"true\"}" }};
             try settleCallsForTesting(&storage, &tmp, first, "damaged-output", &calls);
             const healthy = try shared_fixtures.configureTestSessionWithMode(&storage, "healthy", "bypass");
             try submitTestMessage(&storage, &tmp, "healthy-input", "healthy-input", healthy.slice(), "second");

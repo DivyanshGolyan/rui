@@ -9,14 +9,12 @@ const Store = store_core.Store;
 const content_domain = @import("../domain/content.zig");
 const old_store = @import("../old_store.zig");
 const historical_domain = @import("../domain/historical.zig");
-const skills_domain = @import("../domain/skills.zig");
 const store_testing = @import("../testing.zig");
 const HistoricalEntryKind = historical_domain.HistoricalEntryKind;
 const TestingReader = store_testing.TestingReader;
 const TestingPage = store_testing.TestingPage;
 const TestingAnswerPart = store_testing.TestingAnswerPart;
 const answerTestTurn = store_testing.answerTestTurn;
-const canonicalCwd = store_testing.canonicalCwd;
 const completeConfiguration = store_testing.completeConfiguration;
 const configureTestSession = store_testing.configureTestSession;
 const settleItemsForTesting = store_testing.settleItemsForTesting;
@@ -320,12 +318,10 @@ test "content a database team deleted reads as unavailable on its tool_result, i
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-            const create = try completeConfiguration("damaged-kinds-create", "", workspace, "model-a");
+            const create = try completeConfiguration("damaged-kinds-create", "", "model-a");
             const session = (try storage.configure(&create, .{})).accepted.session;
             try answerTestTurn(&storage, &tmp, session.slice(), "damaged-kinds-first", &.{.{ .encoded = "ok", .decoded = "ok" }});
-            var update = try completeConfiguration("damaged-kinds-update", session.slice(), workspace, "model-a");
+            var update = try completeConfiguration("damaged-kinds-update", session.slice(), "model-a");
             update.configuration.instructions = try testingBytesContent(&tmp, "damaged-kinds-instructions", "Damaged instruction text.");
             try std.testing.expect(try storage.configure(&update, .{}) == .accepted);
             try store_testing.submitTestMessageBound(&storage, &tmp, "damaged-kinds-input", "damaged-kinds-input", session.slice(), "propose", .{
@@ -334,7 +330,7 @@ test "content a database team deleted reads as unavailable on its tool_result, i
             });
             const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
             try settleCallsForTesting(&storage, &tmp, binding, "damaged-kinds-calls", &.{
-                .{ .item_id = "item-1", .name = "bash", .encoded_call_id = "call-A", .decoded_call_id = "call-A", .encoded_arguments = "{\\\"description\\\":\\\"Run a command\\\",\\\"cmd\\\":\\\"one\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"description\":\"Run a command\",\"cmd\":\"one\",\"timeout_ms\":null}" },
+                .{ .item_id = "item-1", .name = "shell", .encoded_call_id = "call-A", .decoded_call_id = "call-A", .encoded_arguments = "{\\\"operation\\\":\\\"run\\\",\\\"id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"description\\\":\\\"Run a command\\\",\\\"cmd\\\":\\\"one\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Run a command\",\"cmd\":\"one\",\"timeout_ms\":null}" },
                 .{ .item_id = "item-2", .name = "unknown_tool", .encoded_call_id = "call-B", .decoded_call_id = "call-B", .encoded_arguments = "{}", .decoded_arguments = "{}" },
             });
             var stop = try completeSessionStop("damaged-kinds-stop", session.slice());
@@ -470,7 +466,7 @@ test "a call field or rejection text a database team deleted reads as unavailabl
             try submitTestMessage(&storage, &tmp, "gone-fields-input", "gone-fields-input", session.slice(), "propose");
             const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
             try settleCallsForTesting(&storage, &tmp, binding, "gone-fields-calls", &.{
-                .{ .item_id = "gone-fields-item-0", .name = "bash", .encoded_call_id = "gone-fields-call-0", .decoded_call_id = "gone-fields-call-0", .encoded_arguments = "{\\\"description\\\":\\\"Run a gone command\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"description\":\"Run a gone command\",\"cmd\":\"true\",\"timeout_ms\":null}" },
+                .{ .item_id = "gone-fields-item-0", .name = "shell", .encoded_call_id = "gone-fields-call-0", .decoded_call_id = "gone-fields-call-0", .encoded_arguments = "{\\\"operation\\\":\\\"run\\\",\\\"id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"description\\\":\\\"Run a gone command\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Run a gone command\",\"cmd\":\"true\",\"timeout_ms\":null}" },
                 .{ .item_id = "gone-fields-item-1", .name = "gone_fields_tool", .encoded_call_id = "gone-fields-call-1", .decoded_call_id = "gone-fields-call-1", .encoded_arguments = "{\\\"q\\\":\\\"refused\\\"}", .decoded_arguments = "{\"q\":\"refused\"}" },
             });
             const content_id = try store_testing.queryU64(&storage, "SELECT CASE ?2 WHEN 0 THEN name_content_id WHEN 1 THEN call_id_content_id WHEN 2 THEN arguments_content_id ELSE rejection_content_id END FROM model_output_item WHERE call_ordinal=?1", .{ ordinal(target), @as(u64, field(target) orelse 3) });
@@ -1076,11 +1072,11 @@ test "the Current report's resolved and rejected calls carry their group's publi
             const calls = [_]TestingCall{
                 .{
                     .item_id = "publication-item-0",
-                    .name = "bash",
+                    .name = "shell",
                     .encoded_call_id = "publication-call-0",
                     .decoded_call_id = "publication-call-0",
-                    .encoded_arguments = "{\\\"description\\\":\\\"Run no-op command\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":null}",
-                    .decoded_arguments = "{\"description\":\"Run no-op command\",\"cmd\":\"true\",\"timeout_ms\":null}",
+                    .encoded_arguments = "{\\\"operation\\\":\\\"run\\\",\\\"id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"description\\\":\\\"Run no-op command\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":null}",
+                    .decoded_arguments = "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Run no-op command\",\"cmd\":\"true\",\"timeout_ms\":null}",
                 },
                 .{ .item_id = "publication-item-1", .name = "other", .encoded_call_id = "publication-call-1", .decoded_call_id = "publication-call-1", .encoded_arguments = "{}", .decoded_arguments = "{}" },
             };
@@ -1957,21 +1953,19 @@ test "each setting a revision changes is one session_changed row at the position
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-            var create = try completeConfiguration("change-create", "", workspace, "model-a");
+            var create = try completeConfiguration("change-create", "", "model-a");
             const session = (try storage.configure(&create, .{})).accepted.session;
             var request: protocol.ActivityPage = .{ .kinds = .initOne(.session_changed) };
             try request.session.set(session.slice());
             try std.testing.expectEqual(@as(usize, 0), (try store_core.activityPageForTesting(&storage, request)).count);
             try submitTestMessage(&storage, &tmp, "change-before", "change-before", session.slice(), "before");
-            var change = try completeConfiguration("change-mode-label", session.slice(), workspace, "model-a");
+            var change = try completeConfiguration("change-mode-label", session.slice(), "model-a");
             change.configuration.permission_mode.state = .value;
             try change.configuration.permission_mode.value.set("ask");
             change.configuration.label.state = .value;
             try change.configuration.label.value.set("renamed");
             try std.testing.expect(try storage.configure(&change, .{}) == .accepted);
-            var same = try completeConfiguration("change-same", session.slice(), workspace, "model-a");
+            var same = try completeConfiguration("change-same", session.slice(), "model-a");
             try std.testing.expect(try storage.configure(&same, .{}) == .accepted);
             try submitTestMessage(&storage, &tmp, "change-after", "change-after", session.slice(), "after");
             const page = try store_core.activityPageForTesting(&storage, request);
@@ -2041,15 +2035,13 @@ test "a fresh equal instruction value records an entry, and a matching replay ad
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-            var create = try completeConfiguration("same-instruction-create", "", workspace, "model-a");
+            var create = try completeConfiguration("same-instruction-create", "", "model-a");
             create.configuration.instructions = try testingBytesContent(&tmp, "same-instruction-create-text", text);
             const session = (try storage.configure(&create, .{})).accepted.session;
             const items_before = try countInstructionItems(&storage, session);
             const revision_before = (try storage.inspectSessionForTesting(session.slice())).revision;
 
-            var update = try completeConfiguration("same-instruction-update", session.slice(), workspace, "model-a");
+            var update = try completeConfiguration("same-instruction-update", session.slice(), "model-a");
             update.configuration.instructions = try testingBytesContent(&tmp, "same-instruction-update-text", text);
             const accepted = try storage.configure(&update, .{});
             try std.testing.expect(accepted == .accepted and !accepted.accepted.replayed);
@@ -2071,14 +2063,12 @@ test "instruction rows serve each entry that gave the model its instructions, at
     try store_testing.forEachEngine(struct {
         const first = "Instruction text A: be brief.";
         const second = "Instruction text B: be thorough.";
-        const catalog = skills_domain.Initial{ .ready = .{
-            .encoded = "{\"entries\":[{\"name\":\"audit\",\"description\":\"Audit a change\",\"path\":\"/skills/audit/SKILL.md\"}]}",
-            .instruction = "Available skills: audit at /skills/audit/SKILL.md",
-        } };
+        const catalog = "{\"entries\":[{\"name\":\"audit\",\"description\":\"Audit a change\",\"path\":\"/skills/audit/SKILL.md\"}]}";
+        const instruction = "Available skills: audit at /skills/audit/SKILL.md";
         const Expected = struct { text: []const u8, revision: ?u64 };
         const rows = blk: {
             var table: [17]Expected = undefined;
-            table[0] = .{ .text = catalog.ready.instruction.?, .revision = null };
+            table[0] = .{ .text = instruction, .revision = null };
             for (table[1..], 2..) |*row, revision| row.* = .{ .text = if (revision % 2 == 0) second else first, .revision = revision };
             break :blk table;
         };
@@ -2098,16 +2088,15 @@ test "instruction rows serve each entry that gave the model its instructions, at
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-            var create = try completeConfiguration("instruction-create", "", workspace, "model-a");
+            var create = try completeConfiguration("instruction-create", "", "model-a");
             create.configuration.instructions = .{ .state = .value, .borrowed = first.ptr, .length = first.len, .digest = protocol.contentDigest(first) };
-            const session = (try storage.configureWithInitialSkills(&create, null, &catalog, .{})).accepted.session;
+            const session = (try storage.configure(&create, .{})).accepted.session;
+            try store_testing.seedCatalog(&storage, session.slice(), catalog, instruction);
             const answer = [_]TestingAnswerPart{.{ .encoded = "ok", .decoded = "ok" }};
             try answerTestTurn(&storage, &tmp, session.slice(), "instruction-turn-0", &answer);
             inline for (1..17) |index| {
                 const name = std.fmt.comptimePrint("instruction-turn-{d}", .{index});
-                var update = try completeConfiguration(name ++ "-config", session.slice(), workspace, "model-a");
+                var update = try completeConfiguration(name ++ "-config", session.slice(), "model-a");
                 update.configuration.instructions = try testingBytesContent(&tmp, name ++ "-text", rows[index].text);
                 try std.testing.expect(try storage.configure(&update, .{}) == .accepted);
                 try answerTestTurn(&storage, &tmp, session.slice(), name, &answer);
@@ -2332,15 +2321,13 @@ test "every kind of Conversation entry a model is given has an Activity row at i
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
             const first = "Instruction text A.";
             const second = "Instruction text B.";
-            var create = try completeConfiguration("complete-create", "", workspace, "model-a");
+            var create = try completeConfiguration("complete-create", "", "model-a");
             create.configuration.instructions = .{ .state = .value, .borrowed = first.ptr, .length = first.len, .digest = protocol.contentDigest(first) };
             const session = (try storage.configure(&create, .{})).accepted.session;
             try answerTestTurn(&storage, &tmp, session.slice(), "complete-first", &.{.{ .encoded = "ok", .decoded = "ok" }});
-            var update = try completeConfiguration("complete-update", session.slice(), workspace, "model-a");
+            var update = try completeConfiguration("complete-update", session.slice(), "model-a");
             update.configuration.instructions = try testingBytesContent(&tmp, "complete-update-text", second);
             try std.testing.expect(try storage.configure(&update, .{}) == .accepted);
             try store_testing.submitTestMessageBound(&storage, &tmp, "complete-input", "complete-input", session.slice(), "propose", .{
@@ -2393,15 +2380,14 @@ test "call and forwarded approval rows expose saved identity description and ori
         fn run(case: *store_testing.Case) !void {
             var digests: [membership_records.len][32]u8 = undefined;
             const host_tool_set = membershipToolSet(&digests);
-            for ([_][]const u8{ "fetch_page", "bash", "start_agent" }) |tool| {
+            for ([_][]const u8{ "fetch_page", "shell", "start_agent" }) |tool| {
                 var tmp = std.testing.tmpDir(.{});
                 defer tmp.cleanup();
                 var storage: Store = undefined;
                 try store_testing.testingStoreWith(case, &storage, &tmp, std.testing.io, .{ .host_tool_set = &host_tool_set });
                 defer storage.close() catch unreachable;
                 const parent = try configureTestSession(&storage, "inline-parent");
-                var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-                var configure = try completeConfiguration("inline-child", "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
+                var configure = try completeConfiguration("inline-child", "", "model-a");
                 configure.configuration.tools = try .of(&.{tool});
                 configure.configuration.permission_mode.state = .value;
                 try configure.configuration.permission_mode.value.set("ask");
@@ -2410,7 +2396,7 @@ test "call and forwarded approval rows expose saved identity description and ori
                 try submitTestMessage(&storage, &tmp, "inline-input", "inline-message", child.slice(), "call");
                 const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
                 const mcp = std.mem.eql(u8, tool, "fetch_page");
-                const bash = std.mem.eql(u8, tool, "bash");
+                const shell = std.mem.eql(u8, tool, "shell");
                 if (mcp) {
                     const last_ordinal: u64 = @import("../../tool_name.zig").max_tools - 1;
                     const frozen_mcp_member = " WHERE tool_set_id=(SELECT tool_set_id FROM model_call WHERE operation_id=?1) " ++
@@ -2420,24 +2406,29 @@ test "call and forwarded approval rows expose saved identity description and ori
                     var update: @TypeOf(configure) = .{};
                     try update.key.set("inline-remove-mcp");
                     update.session = child;
-                    update.configuration.tools = try .of(&.{"bash"});
+                    update.configuration.tools = try .of(&.{"shell"});
                     try std.testing.expect(try storage.configure(&update, .{}) == .accepted);
                 }
-                const arguments = if (mcp) "{ \"rui_call_description\": \"Fetch inline\", \"url\": \"https://example.test\" }" else if (bash) "{ \"description\": \"Print inline\", \"cmd\": \"printf inline\", \"timeout_ms\": null }" else "{ \"task\": \"child task\" }";
+                const arguments = if (mcp)
+                    "{ \"rui_call_description\": \"Fetch inline\", \"url\": \"https://example.test\" }"
+                else if (shell)
+                    "{ \"operation\": \"run\", \"id\": \"0123456789abcdef0123456789abcdef\", \"description\": \"Print inline\", \"cmd\": \"printf inline\", \"timeout_ms\": null }"
+                else
+                    "{ \"task\": \"child task\", \"spec\": { \"model\": \"model-a\" } }";
                 const encoded = try std.json.Stringify.valueAlloc(std.testing.allocator, arguments, .{});
                 defer std.testing.allocator.free(encoded);
                 try settleCallsForTesting(&storage, &tmp, model, "inline-call", &.{.{ .item_id = "inline-item", .name = tool, .encoded_call_id = "inline-id", .decoded_call_id = "inline-id", .encoded_arguments = encoded[1 .. encoded.len - 1], .decoded_arguments = arguments }});
                 const own = try store_core.activityPageForTesting(&storage, .{ .session = child, .kinds = .initMany(&.{ .call, .approval_requested }) });
                 const call = own.items[0].value.call;
                 try std.testing.expectEqualStrings(tool, call.tool.?.slice());
-                if (mcp or bash) {
+                if (mcp or shell) {
                     try std.testing.expect(call.description != null);
                     try std.testing.expectEqualStrings(if (mcp) "Fetch inline" else "Print inline", call.description.?.slice());
                 }
                 if (mcp) try std.testing.expectEqualStrings("docs", call.server.?.slice()) else try std.testing.expect(call.server == null);
                 try expectActivityArguments(&storage, child, own.items[0], arguments);
-                try std.testing.expectEqual(@as(usize, if (mcp or bash) 2 else 1), own.count);
-                if (mcp or bash) {
+                try std.testing.expectEqual(@as(usize, if (mcp or shell) 2 else 1), own.count);
+                if (mcp or shell) {
                     const approval = own.items[1].value.approval_requested;
                     try std.testing.expectEqualDeep(call.description, approval.description);
                     try std.testing.expectEqualDeep(call.tool, approval.tool);
@@ -2465,9 +2456,8 @@ test "Activity full page keeps call approval and model decoder scratch disjoint"
             var storage: Store = undefined;
             try store_testing.testingStoreWith(engine, &storage, &tmp, std.testing.io, .{ .host_tool_set = &host_tool_set });
             defer storage.close() catch unreachable;
-            var workspace: [protocol.max_workspace_bytes]u8 = undefined;
-            var configure = try completeConfiguration("scratch-config", "", try canonicalCwd(std.testing.io, &workspace), "model-a");
-            configure.configuration.tools = try .of(&.{ "bash", "fetch_page" });
+            var configure = try completeConfiguration("scratch-config", "", "model-a");
+            configure.configuration.tools = try .of(&.{ "fetch_page", "shell" });
             configure.configuration.permission_mode.state = .value;
             try configure.configuration.permission_mode.value.set("ask");
             const session = (try storage.configure(&configure, .{})).accepted.session;
@@ -2485,10 +2475,13 @@ test "Activity full page keeps call approval and model decoder scratch disjoint"
                 @memset(bytes, @as(u8, @intCast('a' + i)));
                 description.* = bytes;
                 const mcp = i % 2 == 0;
-                const arguments = try std.fmt.allocPrint(allocator, "{{\"{s}\":\"{s}\",\"cmd\":\"true\"}}", .{ if (mcp) "rui_call_description" else "description", bytes });
+                const arguments = if (mcp)
+                    try std.fmt.allocPrint(allocator, "{{\"rui_call_description\":\"{s}\",\"cmd\":\"true\"}}", .{bytes})
+                else
+                    try std.fmt.allocPrint(allocator, "{{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"{s}\",\"cmd\":\"true\"}}", .{bytes});
                 const encoded = try std.json.Stringify.valueAlloc(allocator, arguments, .{});
                 const id = try std.fmt.allocPrint(allocator, "scratch-{d}", .{i});
-                call.* = .{ .item_id = id, .name = if (mcp) "fetch_page" else "bash", .encoded_call_id = id, .decoded_call_id = id, .encoded_arguments = encoded[1 .. encoded.len - 1], .decoded_arguments = arguments };
+                call.* = .{ .item_id = id, .name = if (mcp) "fetch_page" else "shell", .encoded_call_id = id, .decoded_call_id = id, .encoded_arguments = encoded[1 .. encoded.len - 1], .decoded_arguments = arguments };
             }
             try settleCallsForTesting(&storage, &tmp, model, "scratch-calls", &calls);
             var request: protocol.ActivityPage = .{ .session = session, .kinds = .initMany(&.{ .call, .approval_requested }) };
@@ -2812,17 +2805,16 @@ test "grouped Activity matches the raw feed across delivered messages, peer admi
             defer storage.close() catch unreachable;
             const sender = try shared_fixtures.configurePeerSender(&storage, "sender");
             const receiver = try configureTestSession(&storage, "receiver");
-            var cwd: [protocol.max_workspace_bytes]u8 = undefined;
-            var change = try completeConfiguration("switch", receiver.slice(), try canonicalCwd(std.testing.io, &cwd), "model-a");
+            var change = try completeConfiguration("switch", receiver.slice(), "model-a");
             try change.configuration.provider.value.set("openai");
             change.configuration.label.state = .value;
             try change.configuration.label.value.set("renamed");
             try std.testing.expect(try storage.configure(&change, .{}) == .accepted);
             const target = receiver.slice();
             const first = try shared_fixtures.proposeMessageAgentCalls(&storage, &tmp, sender.slice(), &.{ .{ .id = target, .text = "first" }, .{ .id = target, .text = "second" } });
-            try std.testing.expect(try store_testing.sendMessage(&storage, first, target, null));
+            try std.testing.expect(try store_testing.sendMessage(&storage, first, target));
             const next = try shared_fixtures.nextMessageAgent(&storage);
-            try std.testing.expect(try store_testing.sendMessage(&storage, next, target, null));
+            try std.testing.expect(try store_testing.sendMessage(&storage, next, target));
             inline for (.{ "peer-one", "peer-two" }) |name| {
                 const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
                 try store_testing.settleAnswerTestTurn(&storage, &tmp, binding, name, &.{.{ .encoded = "ok", .decoded = "ok" }});
@@ -2852,7 +2844,7 @@ test "grouped Activity applies child endings between steps before limiting eithe
                 const sender = try shared_fixtures.configurePeerSender(&storage, "sender");
                 const target = root.slice();
                 const first = try shared_fixtures.proposeMessageAgentCalls(&storage, &tmp, sender.slice(), &.{ .{ .id = target, .text = "before" }, .{ .id = target, .text = "after" } });
-                try std.testing.expect(try store_testing.sendMessage(&storage, first, target, null));
+                try std.testing.expect(try store_testing.sendMessage(&storage, first, target));
                 if (completed) {
                     try store_testing.settleAnswerTestTurn(&storage, &tmp, binding, "answer", &.{.{ .encoded = "ok", .decoded = "ok" }});
                 } else {
@@ -2860,7 +2852,7 @@ test "grouped Activity applies child endings between steps before limiting eithe
                 }
                 try std.testing.expect(try store_testing.deliverChildEnding(&storage, binding.turn_id, .{}));
                 const next = try shared_fixtures.nextMessageAgent(&storage);
-                try std.testing.expect(try store_testing.sendMessage(&storage, next, target, null));
+                try std.testing.expect(try store_testing.sendMessage(&storage, next, target));
                 const raw = try store_core.activityPageForTesting(&storage, .{ .session = root, .kinds = .initOne(.turn_ended) });
                 try std.testing.expectEqual(1, raw.count);
                 try std.testing.expectEqual(completed, raw.items[0].value.turn_ended.ending.sign() == .finished);
@@ -2969,7 +2961,7 @@ test "grouped Activity checks a batch closed by a background Action at its origi
             try store_testing.testingStore(engine, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
             const session = try configureTestSessionWithMode(&storage, "background-owner", "bypass");
-            const action = try shared_fixtures.proposeBash(&storage, &tmp, session.slice(), "{\"description\":\"Held tool\",\"cmd\":\"true\"}");
+            const action = try shared_fixtures.proposeBash(&storage, &tmp, session.slice(), "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Held tool\",\"cmd\":\"true\"}");
             var command: @import("../../command_input.zig").ActionBackgroundCommand = .{ .action_id = action };
             try command.session.set(session.slice());
             try command.key.set("publish-background");
@@ -3083,8 +3075,7 @@ test "Activity reports missing publication payloads in a migrated Store" {
             try old_store.openBeforeMail(case, &storage, &tmp);
             defer storage.close() catch unreachable;
             const session = try settleHostedItems(&storage, &tmp, &.{"{\"type\":\"web_search_call\",\"id\":\"ws1\",\"action\":{\"type\":\"search\",\"query\":\"zig\"}}"});
-            var workspace: [protocol.max_workspace_bytes]u8 = undefined;
-            var update = try completeConfiguration("payload-update", session.slice(), try canonicalCwd(std.testing.io, &workspace), "model-a");
+            var update = try completeConfiguration("payload-update", session.slice(), "model-a");
             update.configuration.instructions = try testingBytesContent(&tmp, "payload-instructions", "instructions");
             try std.testing.expect(try storage.configure(&update, .{}) == .accepted);
             try store_testing.submitTestMessageBound(&storage, &tmp, "payload-input", "payload-input", session.slice(), "propose", .{

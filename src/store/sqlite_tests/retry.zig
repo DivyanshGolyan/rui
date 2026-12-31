@@ -15,7 +15,6 @@ const store_testing = @import("../testing.zig");
 const c = sqlite.c;
 const AttemptBinding = store_core.AttemptBinding;
 const ModelFailure = model_settlement_domain.ModelFailure;
-const canonicalCwd = store_testing.canonicalCwd;
 const completeConfiguration = store_testing.completeConfiguration;
 const completeMessage = store_testing.completeMessage;
 const configureTestSession = store_testing.configureTestSession;
@@ -31,9 +30,7 @@ const expectDenseSessionPositions = shared_fixtures.expectDenseSessionPositions;
 test "failed model settlement recovers uncertainty with a fresh consumed Attempt" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-    var configuration = try completeConfiguration("configure", "", workspace, "model-a");
+    var configuration = try completeConfiguration("configure", "", "model-a");
     var created_session_0: protocol.Bounded(protocol.max_session_bytes) = undefined;
 
     {
@@ -203,9 +200,7 @@ test "temporary model failures conserve allowance and exhaust after four Attempt
     try testingStore(&storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
 
-    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-    var configuration = try completeConfiguration("retry-config", "", workspace, "model-a");
+    var configuration = try completeConfiguration("retry-config", "", "model-a");
     const created_session_0_reply = try storage.configure(&configuration, .{});
     try std.testing.expect(created_session_0_reply == .accepted);
     const created_session_0 = created_session_0_reply.accepted.session;

@@ -24,7 +24,7 @@ pub fn open(connection: *Connection) !?void {
     _ = try expectOks(connection, "DROP DATABASE IF EXISTS " ++ database ++ ";CREATE DATABASE " ++ database ++ ";USE " ++ database ++
         ";CREATE TABLE value_check (id BIGINT PRIMARY KEY, text_value LONGTEXT NULL, bytes_value LONGBLOB NULL," ++
         " count_value BIGINT NULL, flag_value TINYINT NULL, tag_value VARCHAR(16) NULL, digest_value VARBINARY(32) NULL," ++
-        " session_ref VARCHAR(6) NULL, workspace_key BIGINT NULL, next_position BIGINT NULL, detail TEXT NULL, at_value BIGINT NULL," ++
+        " session_ref VARCHAR(6) NULL, next_position BIGINT NULL, detail TEXT NULL, at_value BIGINT NULL," ++
         " served_value VARCHAR(16) NULL, label_value VARCHAR(64) NULL)");
     return {};
 }
@@ -87,7 +87,7 @@ pub fn rendered(comptime text: []const u8) rsql.Template {
 pub const Tag = enum { open, closed_for_good };
 
 const insert_all = rendered("INSERT INTO value_check(id,text_value,bytes_value,count_value,flag_value,tag_value,digest_value," ++
-    "session_ref,workspace_key,next_position,at_value,served_value,label_value) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,@now,?11,?12)");
+    "session_ref,next_position,at_value,served_value,label_value) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,@now,?10,?11)");
 const select_all = rendered("SELECT id,text_value,bytes_value,count_value,flag_value,tag_value,digest_value," ++
     "session_ref,next_position,detail,'codex' AS provider,0 AS importing,at_value,@served(served_value),label_value FROM value_check WHERE id=?1");
 
@@ -100,7 +100,6 @@ pub const Present = struct {
     tag: Tag,
     digest: [32]u8,
     head: rsql.SessionHead,
-    workspace_key: rsql.Positive,
     next_position: rsql.Positive,
     served: []const u8,
     label: Bounded(64),
@@ -159,15 +158,14 @@ pub const Absent = struct {
     tag: ?Tag,
     digest: ?[32]u8,
     ref: ?rsql.SessionHead,
-    workspace_key: ?rsql.Positive,
     next_position: ?rsql.Positive,
     label: ?[]const u8,
 };
 
 pub const insert_optional = rendered("INSERT INTO value_check(id,text_value,bytes_value,count_value,flag_value,tag_value,digest_value," ++
-    "session_ref,workspace_key,next_position,label_value) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)");
+    "session_ref,next_position,label_value) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)");
 pub const select_optional = rendered("SELECT text_value,bytes_value,count_value,flag_value,tag_value,digest_value," ++
-    "session_ref,workspace_key,next_position,label_value,at_value FROM value_check WHERE id=?1");
+    "session_ref,next_position,label_value,at_value FROM value_check WHERE id=?1");
 
 pub const AbsentRow = struct {
     text: ?Bounded(64),
@@ -177,7 +175,6 @@ pub const AbsentRow = struct {
     tag: ?Tag,
     digest: ?[32]u8,
     ref: ?Bounded(6),
-    workspace_key: ?rsql.Positive,
     next_position: ?rsql.Positive,
     label: ?Bounded(64),
     at: ?u64,

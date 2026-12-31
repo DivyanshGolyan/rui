@@ -5,7 +5,6 @@ const wire_request = @import("../../wire_request.zig");
 const store_core = @import("../Store.zig");
 const Store = store_core.Store;
 const store_testing = @import("../testing.zig");
-const canonicalCwd = store_testing.canonicalCwd;
 const completeConfiguration = store_testing.completeConfiguration;
 const submitTestMessage = store_testing.submitTestMessage;
 const TestingCall = shared_fixtures.TestingCall;
@@ -19,9 +18,7 @@ test "core_tools presets retain caller narrowing after overrides resolve" {
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-            var create = try completeConfiguration("preset-agent-parent", "", workspace, "model-a");
+            var create = try completeConfiguration("preset-agent-parent", "", "model-a");
             create.configuration.tools = try .of(&.{"start_agent"});
             try create.configuration.permission_mode.value.set("ask");
             const parent = (try storage.configure(&create, .{})).accepted.session;
@@ -32,7 +29,7 @@ test "core_tools presets retain caller narrowing after overrides resolve" {
             const arena = memory.allocator();
             const core_tools = @import("../../core_tools.zig");
             const spec = (try std.json.parseFromSliceLeaky(std.json.Value, arena,
-                \\{"connection":"codex","model":"gpt-6.1-sol","effort":"low","compactAt":1000,"tools":["bash"],"permissionMode":"bypass"}
+                \\{"connection":"codex","model":"gpt-6.1-sol","effort":"low","compactAt":1000,"tools":["shell"],"permissionMode":"bypass"}
             , .{})).object;
             const presets = [_]core_tools.Preset{.{ .name = "worker", .spec = spec }};
             const arguments = [_][]const u8{
@@ -57,7 +54,7 @@ test "core_tools presets retain caller narrowing after overrides resolve" {
                 } else {
                     try std.testing.expect(result == .failed);
                     const reason = if (at == 1)
-                        "spec.tools: bash is not one of your tools. Nothing was started."
+                        "spec.tools: shell is not one of your tools. Nothing was started."
                     else
                         "spec.permissionMode: you ask before running commands, so your agents ask too. Nothing was started.";
                     try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation a JOIN content c ON c.content_id=a.resolution_content_id WHERE a.action_id=?1 AND a.resolution_code='failed' AND c.digest=?2", .{ action.binding.action_id, store_testing.Blob{ .bytes = &protocol.contentDigest(reason) } }));
@@ -94,9 +91,7 @@ test "preset unknown rejection survives reopen and later resolution" {
                 var reopened: Store = undefined;
                 try store_testing.testingStore(case, &reopened, &tmp, std.testing.io);
                 defer reopened.close() catch unreachable;
-                var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-                const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-                var resolved = try completeConfiguration(request.key.slice(), "", workspace, "model-a");
+                var resolved = try completeConfiguration(request.key.slice(), "", "model-a");
                 resolved.configuration.label = request.configuration.label;
                 const replay = try reopened.configureWithPreset(&resolved, &.{ .request_digest = request.presetRequestDigest() }, .{});
                 try std.testing.expect(replay == .rejected and replay.rejected.replayed);
@@ -122,9 +117,7 @@ test "preset refusal cannot replace an accepted configure key" {
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-            var create = try completeConfiguration("preset-bound-key", "", workspace, "model-a");
+            var create = try completeConfiguration("preset-bound-key", "", "model-a");
             const first = try storage.configure(&create, .{});
             try std.testing.expect(first == .accepted);
             var request = create;
@@ -157,9 +150,7 @@ test "preset on update rejection is durable and replayed before applying fields"
                 var storage: Store = undefined;
                 try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
                 defer storage.close() catch unreachable;
-                var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-                const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-                var create = try completeConfiguration("preset-update-parent", "", workspace, "model-a");
+                var create = try completeConfiguration("preset-update-parent", "", "model-a");
                 const first = try storage.configure(&create, .{});
                 try std.testing.expect(first == .accepted);
                 request.session = first.accepted.session;

@@ -67,8 +67,6 @@ pub const Rejection = enum {
     skill_text_invalid,
 };
 
-pub const Refusal = struct { code: Rejection, diagnostic: ?[]const u8 = null };
-
 pub const Target = struct {
     archive: session_archive.State = .active,
     served: bool = true,
@@ -77,7 +75,6 @@ pub const Target = struct {
 
 pub const Existing = struct {
     target: ?Target = .{},
-    skill: ?Refusal = null,
 };
 
 pub const Into = union(enum) {
@@ -93,7 +90,7 @@ pub const Facts = struct {
 };
 
 pub const Gate = union(enum) {
-    refuse: Refusal,
+    refuse: Rejection,
     create,
     admit,
     restore_and_admit,
@@ -123,25 +120,24 @@ pub fn reach(session: []const u8, import_refused: bool, found: ?Target) Reach {
 pub fn gate(facts: Facts) Gate {
     const existing = switch (facts.into) {
         .creation => |creation| {
-            if (facts.session.len != 0) return .{ .refuse = .{ .code = .invalid_session_reference } };
-            if (facts.require_model and !creation.serves_provider) return .{ .refuse = .{ .code = .model_capability_unavailable } };
+            if (facts.session.len != 0) return .{ .refuse = .invalid_session_reference };
+            if (facts.require_model and !creation.serves_provider) return .{ .refuse = .model_capability_unavailable };
             return .create;
         },
         .existing => |existing| existing,
     };
     const target: Target, const admitted: Gate = switch (reach(facts.session, facts.import_refused, existing.target)) {
-        .refuse => |code| return .{ .refuse = .{ .code = switch (code) {
+        .refuse => |code| return .{ .refuse = switch (code) {
             .invalid_session_reference => .invalid_session_reference,
             .unknown_session => .unknown_session,
             .session_archiving => .session_archiving,
             .session_importing => .session_importing,
-        } } },
+        } },
         .admit => |target| .{ target, .admit },
         .restore_and_admit => |target| .{ target, .restore_and_admit },
     };
-    if (facts.require_model and !target.served) return .{ .refuse = .{ .code = .model_capability_unavailable } };
-    if (existing.skill) |refusal| return .{ .refuse = refusal };
-    if (!target.model_allowed) return .{ .refuse = .{ .code = .model_not_allowed } };
+    if (facts.require_model and !target.served) return .{ .refuse = .model_capability_unavailable };
+    if (!target.model_allowed) return .{ .refuse = .model_not_allowed };
     return admitted;
 }
 
@@ -164,35 +160,32 @@ test "a Session is reached only by a valid reference to a known Session that is 
     }) |row| try std.testing.expectEqualDeep(row.want, reach(row.session, row.import_refused, row.found));
 }
 
-test "a Message is refused for its reference, an unknown, archiving or importing Session, a model it cannot serve, its skill and a model the connection does not allow, and admitted restoring an archived Session" {
+test "a Message is refused for its reference, an unknown, archiving or importing Session, a model it cannot serve and a model the connection does not allow, and admitted restoring an archived Session" {
     const valid = "abc123";
-    const skill: Refusal = .{ .code = .skill_text_invalid, .diagnostic = "bad skill" };
     const Row = struct { session: []const u8 = valid, require_model: bool = false, import_refused: bool = false, into: Into = .{ .existing = .{} }, want: Gate };
     for ([_]Row{
         .{ .want = .admit },
         .{ .require_model = true, .want = .admit },
         .{ .into = .{ .existing = .{ .target = .{ .served = false } } }, .want = .admit },
         .{ .into = .{ .existing = .{ .target = .{ .archive = .archived } } }, .want = .restore_and_admit },
-        .{ .session = "bad", .want = .{ .refuse = .{ .code = .invalid_session_reference } } },
-        .{ .session = "", .want = .{ .refuse = .{ .code = .invalid_session_reference } } },
-        .{ .session = "bad", .require_model = true, .import_refused = true, .into = .{ .existing = .{ .target = .{ .archive = .archiving, .served = false, .model_allowed = false }, .skill = skill } }, .want = .{ .refuse = .{ .code = .invalid_session_reference } } },
-        .{ .into = .{ .existing = .{ .target = null } }, .want = .{ .refuse = .{ .code = .unknown_session } } },
-        .{ .require_model = true, .import_refused = true, .into = .{ .existing = .{ .target = null, .skill = skill } }, .want = .{ .refuse = .{ .code = .unknown_session } } },
-        .{ .into = .{ .existing = .{ .target = .{ .archive = .archiving } } }, .want = .{ .refuse = .{ .code = .session_archiving } } },
-        .{ .require_model = true, .import_refused = true, .into = .{ .existing = .{ .target = .{ .archive = .archiving, .served = false, .model_allowed = false }, .skill = skill } }, .want = .{ .refuse = .{ .code = .session_archiving } } },
-        .{ .import_refused = true, .want = .{ .refuse = .{ .code = .session_importing } } },
-        .{ .require_model = true, .import_refused = true, .into = .{ .existing = .{ .target = .{ .served = false, .model_allowed = false }, .skill = skill } }, .want = .{ .refuse = .{ .code = .session_importing } } },
-        .{ .require_model = true, .into = .{ .existing = .{ .target = .{ .served = false } } }, .want = .{ .refuse = .{ .code = .model_capability_unavailable } } },
-        .{ .require_model = true, .into = .{ .existing = .{ .target = .{ .served = false, .model_allowed = false }, .skill = skill } }, .want = .{ .refuse = .{ .code = .model_capability_unavailable } } },
-        .{ .into = .{ .existing = .{ .skill = skill } }, .want = .{ .refuse = skill } },
-        .{ .into = .{ .existing = .{ .target = .{ .archive = .archived, .model_allowed = false }, .skill = skill } }, .want = .{ .refuse = skill } },
-        .{ .into = .{ .existing = .{ .target = .{ .model_allowed = false } } }, .want = .{ .refuse = .{ .code = .model_not_allowed } } },
-        .{ .into = .{ .existing = .{ .target = .{ .archive = .archived, .model_allowed = false } } }, .want = .{ .refuse = .{ .code = .model_not_allowed } } },
+        .{ .session = "bad", .want = .{ .refuse = .invalid_session_reference } },
+        .{ .session = "", .want = .{ .refuse = .invalid_session_reference } },
+        .{ .session = "bad", .require_model = true, .import_refused = true, .into = .{ .existing = .{ .target = .{ .archive = .archiving, .served = false, .model_allowed = false } } }, .want = .{ .refuse = .invalid_session_reference } },
+        .{ .into = .{ .existing = .{ .target = null } }, .want = .{ .refuse = .unknown_session } },
+        .{ .require_model = true, .import_refused = true, .into = .{ .existing = .{ .target = null } }, .want = .{ .refuse = .unknown_session } },
+        .{ .into = .{ .existing = .{ .target = .{ .archive = .archiving } } }, .want = .{ .refuse = .session_archiving } },
+        .{ .require_model = true, .import_refused = true, .into = .{ .existing = .{ .target = .{ .archive = .archiving, .served = false, .model_allowed = false } } }, .want = .{ .refuse = .session_archiving } },
+        .{ .import_refused = true, .want = .{ .refuse = .session_importing } },
+        .{ .require_model = true, .import_refused = true, .into = .{ .existing = .{ .target = .{ .served = false, .model_allowed = false } } }, .want = .{ .refuse = .session_importing } },
+        .{ .require_model = true, .into = .{ .existing = .{ .target = .{ .served = false } } }, .want = .{ .refuse = .model_capability_unavailable } },
+        .{ .require_model = true, .into = .{ .existing = .{ .target = .{ .served = false, .model_allowed = false } } }, .want = .{ .refuse = .model_capability_unavailable } },
+        .{ .into = .{ .existing = .{ .target = .{ .model_allowed = false } } }, .want = .{ .refuse = .model_not_allowed } },
+        .{ .into = .{ .existing = .{ .target = .{ .archive = .archived, .model_allowed = false } } }, .want = .{ .refuse = .model_not_allowed } },
         .{ .session = "", .into = .{ .creation = .{ .serves_provider = true } }, .want = .create },
         .{ .session = "", .require_model = true, .into = .{ .creation = .{ .serves_provider = true } }, .want = .create },
         .{ .session = "", .into = .{ .creation = .{ .serves_provider = false } }, .want = .create },
-        .{ .into = .{ .creation = .{ .serves_provider = true } }, .want = .{ .refuse = .{ .code = .invalid_session_reference } } },
-        .{ .require_model = true, .into = .{ .creation = .{ .serves_provider = false } }, .want = .{ .refuse = .{ .code = .invalid_session_reference } } },
-        .{ .session = "", .require_model = true, .into = .{ .creation = .{ .serves_provider = false } }, .want = .{ .refuse = .{ .code = .model_capability_unavailable } } },
+        .{ .into = .{ .creation = .{ .serves_provider = true } }, .want = .{ .refuse = .invalid_session_reference } },
+        .{ .require_model = true, .into = .{ .creation = .{ .serves_provider = false } }, .want = .{ .refuse = .invalid_session_reference } },
+        .{ .session = "", .require_model = true, .into = .{ .creation = .{ .serves_provider = false } }, .want = .{ .refuse = .model_capability_unavailable } },
     }) |row| try std.testing.expectEqualDeep(row.want, gate(.{ .session = row.session, .require_model = row.require_model, .import_refused = row.import_refused, .into = row.into }));
 }

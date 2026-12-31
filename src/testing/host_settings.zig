@@ -20,9 +20,9 @@ fn noHostField(_: []const u8) bool {
 }
 const checks: hs.Checks = .{ .preset = checkPreset, .host_field = noHostField };
 
-const creation_fields = "\"workspace\":\"/tmp/workspace\",\"connection\":\"" ++ @tagName(std.enums.values(@import("../provider_name.zig").Provider)[0]) ++ "\",";
+const creation_fields = "\"connection\":\"" ++ @tagName(std.enums.values(@import("../provider_name.zig").Provider)[0]) ++ "\",";
 const spec = "{" ++ creation_fields ++
-    \\"model":"model-a","effort":"low","compactAt":1000,"tools":["bash"],"permissionMode":"ask","instructions":"Retained instructions","outputSchema":{"type":"object","properties":{"answer":{"type":"string"}}}}
+    \\"model":"model-a","effort":"low","compactAt":1000,"tools":["shell"],"permissionMode":"ask","instructions":"Retained instructions","outputSchema":{"type":"object","properties":{"answer":{"type":"string"}}}}
 ;
 const changed_spec = "{" ++ creation_fields ++
     \\"model":"model-b","effort":null,"compactAt":2000,"tools":[],"permissionMode":"bypass"}
@@ -55,7 +55,7 @@ test "Host settings real preset checker accepts specs and retains independent in
     try expectModel(settings, "reader", "model-a");
     const retained = settings.presets.specs[0].spec;
     try std.testing.expectEqualStrings("Retained instructions", retained.get("instructions").?.string);
-    try std.testing.expectEqualStrings("bash", retained.get("tools").?.array.items[0].string);
+    try std.testing.expectEqualStrings("shell", retained.get("tools").?.array.items[0].string);
     const answer = retained.get("outputSchema").?.object.get("properties").?.object.get("answer").?.object;
     try std.testing.expectEqualStrings("string", answer.get("type").?.string);
     var memory: std.heap.ArenaAllocator = .init(gpa);

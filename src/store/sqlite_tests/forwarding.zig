@@ -197,7 +197,7 @@ test "K4 ending hops rollback reopen once and never backfill frozen feeds" {
     try std.testing.expectEqual(@as(usize, 1), own.count);
     const frozen = try store_core.activityPageForTesting(&storage, .{ .session = root, .kinds = .initOne(.turn_ended) });
     try std.testing.expectEqual(@as(usize, 0), frozen.count);
-    try std.testing.expectError(error.InjectedCommitFailure, store_testing.deliverMail(&storage, null, .{ .before_commit = true }));
+    try std.testing.expectError(error.InjectedCommitFailure, store_testing.deliverMail(&storage, .{ .before_commit = true }));
     try storage.close();
     try testingStore(&storage, &tmp, std.testing.io);
     try store_testing.drainPeerMail(&storage);
@@ -308,9 +308,7 @@ test "K4 malformed delivered approval forwards damage their Session on page curs
         defer storage.close() catch unreachable;
         const parent = try configureTestSession(&storage, "k4-corrupt-parent");
         const child = try configureTestSessionAsk(&storage, "k4-corrupt-child");
-        var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-        const workspace = try store_testing.canonicalCwd(std.testing.io, &workspace_buffer);
-        var bypass = try store_testing.completeConfiguration("k4-corrupt-bypass", child.slice(), workspace, "model-a");
+        var bypass = try store_testing.completeConfiguration("k4-corrupt-bypass", child.slice(), "model-a");
         bypass.configuration.permission_mode.state = .value;
         try bypass.configuration.permission_mode.value.set("bypass");
         try std.testing.expect(try storage.configure(&bypass, .{}) == .accepted);

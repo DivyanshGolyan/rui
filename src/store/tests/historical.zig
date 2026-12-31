@@ -13,7 +13,6 @@ const TestingReader = store_testing.TestingReader;
 const HistoricalSettings = historical_domain.HistoricalSettings;
 const TestingPage = store_testing.TestingPage;
 const ModelOperationKind = historical_domain.ModelOperationKind;
-const canonicalCwd = store_testing.canonicalCwd;
 const completeConfiguration = store_testing.completeConfiguration;
 const configureTestSession = store_testing.configureTestSession;
 const settleCompactionForTesting = store_testing.settleCompactionForTesting;
@@ -87,11 +86,11 @@ test "a missing action row reads its tool result as unavailable in history witho
                 const source = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
                 const calls = [_]TestingCall{.{
                     .item_id = "missing-item",
-                    .name = "bash",
+                    .name = "shell",
                     .encoded_call_id = "missing-call",
                     .decoded_call_id = "missing-call",
-                    .encoded_arguments = "{\\\"description\\\":\\\"Run no-op command\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":null}",
-                    .decoded_arguments = "{\"description\":\"Run no-op command\",\"cmd\":\"true\",\"timeout_ms\":null}",
+                    .encoded_arguments = "{\\\"operation\\\":\\\"run\\\",\\\"id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"description\\\":\\\"Run no-op command\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":null}",
+                    .decoded_arguments = "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Run no-op command\",\"cmd\":\"true\",\"timeout_ms\":null}",
                 }};
                 try settleCallsForTesting(
                     &storage,
@@ -112,7 +111,7 @@ test "a missing action row reads its tool result as unavailable in history witho
                     .action => {
                         try store_testing.handDelete(&storage, "DELETE FROM action_operation", .{});
                         var rendered: [1024]u8 = undefined;
-                        try std.testing.expectEqualStrings(";call;function_call{\"id\":\"missing-item\"}|bash|missing-call|{\"description\":\"Run no-op command\",\"cmd\":\"true\",\"timeout_ms\":null};results[missing-call=]", try shared_fixtures.renderTestingRequest(&storage, continuation, &rendered));
+                        try std.testing.expectEqualStrings(";call;function_call{\"id\":\"missing-item\"}|shell|missing-call|{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Run no-op command\",\"cmd\":\"true\",\"timeout_ms\":null};results[missing-call=]", try shared_fixtures.renderTestingRequest(&storage, continuation, &rendered));
                         try std.testing.expect(!storage.isFenced());
                         continue;
                     },
@@ -123,7 +122,7 @@ test "a missing action row reads its tool result as unavailable in history witho
                         const report = try testingSessionReport(&storage, &tmp, session_ref, 1024 * 1024);
                         std.testing.allocator.free(report);
                         var rendered: [1024]u8 = undefined;
-                        try std.testing.expectEqualStrings(";call;function_call{\"id\":\"missing-item\"}|bash|missing-call|{\"description\":\"Run no-op command\",\"cmd\":\"true\",\"timeout_ms\":null};results[missing-call=]", try shared_fixtures.renderTestingRequest(&storage, continuation, &rendered));
+                        try std.testing.expectEqualStrings(";call;function_call{\"id\":\"missing-item\"}|shell|missing-call|{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Run no-op command\",\"cmd\":\"true\",\"timeout_ms\":null};results[missing-call=]", try shared_fixtures.renderTestingRequest(&storage, continuation, &rendered));
                         try std.testing.expect(!storage.isFenced());
                         continue;
                     },
@@ -149,11 +148,11 @@ test "a fulfilled tool call whose tool-group row a database team deleted answers
             const source = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
             const calls = [_]TestingCall{.{
                 .item_id = "group-row-item",
-                .name = "bash",
+                .name = "shell",
                 .encoded_call_id = "group-row-call",
                 .decoded_call_id = "group-row-call",
-                .encoded_arguments = "{\\\"description\\\":\\\"Run no-op command\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":null}",
-                .decoded_arguments = "{\"description\":\"Run no-op command\",\"cmd\":\"true\",\"timeout_ms\":null}",
+                .encoded_arguments = "{\\\"operation\\\":\\\"run\\\",\\\"id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"description\\\":\\\"Run no-op command\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":null}",
+                .decoded_arguments = "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Run no-op command\",\"cmd\":\"true\",\"timeout_ms\":null}",
             }};
             try settleCallsForTesting(&storage, &tmp, source, "group-row-metadata", &calls);
             var denial: protocol.PermissionDecisionCommand = .{
@@ -884,8 +883,7 @@ test "a tool walk longer than a page reads the rest from its next member, in ord
             var storage: Store = undefined;
             try store_testing.testingStoreWith(case, &storage, &tmp, std.testing.io, .{ .host_tool_set = &host_tool_set });
             defer storage.close() catch unreachable;
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            var command = try completeConfiguration("many-tools", "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
+            var command = try completeConfiguration("many-tools", "", "model-a");
             var names: [count][]const u8 = undefined;
             var named: usize = 0;
             for (&records) |*record| if (record.owner == .mcp) {
@@ -1644,11 +1642,11 @@ test "historical compound detection matches the full scan after Session state de
                 const source = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
                 try settleCallsForTesting(&storage, &tmp, source, "compound-output", &.{.{
                     .item_id = "compound-item",
-                    .name = "bash",
+                    .name = "shell",
                     .encoded_call_id = "compound-call",
                     .decoded_call_id = "compound-call",
-                    .encoded_arguments = "{\\\"cmd\\\":\\\"true\\\",\\\"description\\\":\\\"Run command\\\"}",
-                    .decoded_arguments = "{\"cmd\":\"true\",\"description\":\"Run command\"}",
+                    .encoded_arguments = "{\\\"operation\\\":\\\"run\\\",\\\"id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"cmd\\\":\\\"true\\\",\\\"description\\\":\\\"Run command\\\"}",
+                    .decoded_arguments = "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"cmd\":\"true\",\"description\":\"Run command\"}",
                 }});
                 const action = (try storage.admitNextActionAttempt(.fromFree(1, true), 30_000, .{})).?.permit.binding;
                 try store_testing.settleTestActionParts(&storage, &tmp, action, parts[0..result_parts]);
@@ -1691,9 +1689,7 @@ test "historical compound detection follows compatible base floors own floors an
                 try store_testing.setHistoryFloorForTesting(&storage, base.operation_id, "third", 1);
                 try settleCompactionForTesting(&storage, &tmp, base, &.{.compaction});
                 if (change_model) {
-                    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-                    const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-                    var command = try completeConfiguration("compound-selection-model", session.slice(), workspace, "model-b");
+                    var command = try completeConfiguration("compound-selection-model", session.slice(), "model-b");
                     try std.testing.expect((try storage.configure(&command, .{})) == .accepted);
                 }
                 try submitTestMessage(&storage, &tmp, "compound-selection-fourth", "compound-selection-fourth", session.slice(), "fourth");
@@ -1740,12 +1736,12 @@ test "historical compound action-final provenance answers SessionDamaged for a M
             const session = try shared_fixtures.configureTestSessionWithMode(&storage, "forged-final-config", "bypass");
             try submitTestMessage(&storage, &tmp, "forged-final-input", "forged-final-input", session.slice(), "run");
             const source = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-            const arguments = "{\"description\":\"Run no-op command\",\"cmd\":\"true\"}";
+            const arguments = "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Run no-op command\",\"cmd\":\"true\"}";
             const encoded = try std.json.Stringify.valueAlloc(std.testing.allocator, arguments, .{});
             defer std.testing.allocator.free(encoded);
             try settleCallsForTesting(&storage, &tmp, source, "forged-final-call", &.{.{
                 .item_id = "forged-final-item",
-                .name = "bash",
+                .name = "shell",
                 .encoded_call_id = "forged-final-call",
                 .decoded_call_id = "forged-final-call",
                 .encoded_arguments = encoded[1 .. encoded.len - 1],
@@ -1879,12 +1875,12 @@ test "a Turn runs without a tool call's name, id, arguments and result a databas
             const session = try shared_fixtures.configureTestSessionWithMode(&storage, "gone-call-config", "bypass");
             try submitTestMessage(&storage, &tmp, "gone-call-input", "gone-call-input", session.slice(), "run");
             const source = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-            const arguments = "{\"description\":\"Run no-op command\",\"cmd\":\"true\"}";
+            const arguments = "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Run no-op command\",\"cmd\":\"true\"}";
             const encoded = try std.json.Stringify.valueAlloc(std.testing.allocator, arguments, .{});
             defer std.testing.allocator.free(encoded);
             try settleCallsForTesting(&storage, &tmp, source, "gone-call", &.{.{
                 .item_id = "gone-call-item",
-                .name = "bash",
+                .name = "shell",
                 .encoded_call_id = "gone-call-id",
                 .decoded_call_id = "gone-call-id",
                 .encoded_arguments = encoded[1 .. encoded.len - 1],
@@ -1998,12 +1994,12 @@ test "a Session whose Message, answer, tool result, background receipt, rejectio
 
         fn expected(target: Target) []const u8 {
             const call = ";question;function_call{\"id\":\"gone-item\"}|";
-            const arguments = "{\"description\":\"Run no-op command\",\"cmd\":\"true\"}";
+            const arguments = "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Run no-op command\",\"cmd\":\"true\"}";
             const refused = "|gone-id|" ++ arguments ++ ";results[gone-id=" ++ rejection_text ++ "]";
             return switch (target) {
                 .message => ";;message{\"id\":\"m0\"}|content.output_text=answer;follow-up",
                 .answer => ";question;message{\"id\":\"m0\"}|content.output_text=;follow-up",
-                .result, .background => call ++ "bash|gone-id|" ++ arguments ++ ";results[gone-id=]",
+                .result, .background => call ++ "shell|gone-id|" ++ arguments ++ ";results[gone-id=]",
                 .rejection => call ++ "unknown|gone-id|" ++ arguments ++ ";results[gone-id=]",
                 .name => call ++ refused,
                 .call_id => call ++ "unknown||" ++ arguments ++ ";results[=" ++ rejection_text ++ "]",
@@ -2035,12 +2031,12 @@ test "a Session whose Message, answer, tool result, background receipt, rejectio
                 },
                 .result, .background, .rejection, .name, .call_id, .arguments => id: {
                     const first = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-                    const arguments = "{\"description\":\"Run no-op command\",\"cmd\":\"true\"}";
+                    const arguments = "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Run no-op command\",\"cmd\":\"true\"}";
                     const encoded = try std.json.Stringify.valueAlloc(std.testing.allocator, arguments, .{});
                     defer std.testing.allocator.free(encoded);
                     try settleCallsForTesting(&storage, &tmp, first, "gone-next-call", &.{.{
                         .item_id = "gone-item",
-                        .name = if (target == .result or target == .background) "bash" else "unknown",
+                        .name = if (target == .result or target == .background) "shell" else "unknown",
                         .encoded_call_id = "gone-id",
                         .decoded_call_id = "gone-id",
                         .encoded_arguments = encoded[1 .. encoded.len - 1],

@@ -12,7 +12,6 @@ const session_report_read_domain = @import("../domain/session_report_read.zig");
 const store_testing = @import("../testing.zig");
 const TestingAnswerPart = store_testing.TestingAnswerPart;
 const answerTestTurn = store_testing.answerTestTurn;
-const canonicalCwd = store_testing.canonicalCwd;
 const completeConfiguration = store_testing.completeConfiguration;
 const configureTestSession = store_testing.configureTestSession;
 const submitTestMessage = store_testing.submitTestMessage;
@@ -34,11 +33,9 @@ test "Full revisions own repeated content once and render semantic settings" {
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
 
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-            var initial = try completeConfiguration("revision-owner-1", "", workspace, "model-a");
+            var initial = try completeConfiguration("revision-owner-1", "", "model-a");
             initial.configuration.tools.state = .value;
-            initial.configuration.tools = try .of(&.{"bash"});
+            initial.configuration.tools = try .of(&.{"shell"});
             initial.configuration.permission_mode.state = .value;
             try initial.configuration.permission_mode.value.set("ask");
             initial.configuration.instructions = try testingContent(&tmp, "revision-owner-instructions", 1, 64 * 1024);
@@ -65,7 +62,7 @@ test "Full revisions own repeated content once and render semantic settings" {
             try third.key.set("revision-owner-3");
             try third.session.set(created_session_0.slice());
             third.configuration.tools.state = .value;
-            third.configuration.tools = try .of(&.{"bash"});
+            third.configuration.tools = try .of(&.{"shell"});
             third.configuration.output_schema = try testingBytesContent(&tmp, "revision-owner-schema-a-again", schema_a);
             defer third.removeTemporaryContent(std.testing.io) catch unreachable;
             try std.testing.expect(try storage.configure(&third, .{}) == .accepted);
@@ -115,9 +112,9 @@ test "Full revisions own repeated content once and render semantic settings" {
             try std.testing.expectEqualStrings("output_schema", fourth_schema_owner.get("field").?.string);
 
             const expected_tools = [_][]const []const u8{
-                &.{"bash"},
+                &.{"shell"},
                 &.{},
-                &.{"bash"},
+                &.{"shell"},
                 &.{},
                 &.{},
             };
@@ -532,7 +529,7 @@ test "Full history takes a round per chunk" {
                 .{ .operations = 4, .rounds = 8 },
                 .{ .operations = 5, .rounds = 11 },
             };
-            const offers = [_][]const []const u8{ &.{"bash"}, &.{}, &.{"find_tools"}, &.{ "bash", "find_tools" }, &.{"web_search"} };
+            const offers = [_][]const []const u8{ &.{"shell"}, &.{}, &.{"find_tools"}, &.{ "find_tools", "shell" }, &.{"web_search"} };
             for (populations) |population| {
                 var tmp = std.testing.tmpDir(.{});
                 defer tmp.cleanup();

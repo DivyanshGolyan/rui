@@ -1,6 +1,5 @@
 const shared_fixtures = @import("../tests.zig");
 const std = @import("std");
-const protocol = @import("../../protocol.zig");
 const wire_request = @import("../../wire_request.zig");
 const model_capability = @import("../../model_capability.zig");
 const product_defaults = @import("../../product_defaults.zig");
@@ -9,7 +8,6 @@ const Store = store_core.Store;
 const store_testing = @import("../testing.zig");
 const AttemptBinding = store_core.AttemptBinding;
 const TestingPage = store_testing.TestingPage;
-const canonicalCwd = store_testing.canonicalCwd;
 const completeConfiguration = store_testing.completeConfiguration;
 const configureTestSession = store_testing.configureTestSession;
 const settleCompactionForTesting = store_testing.settleCompactionForTesting;
@@ -49,8 +47,7 @@ test "frozen context window and output limit select the whole saved-or-shipped d
                 try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
                 defer storage.close() catch unreachable;
                 const model = if (variant == .unknown or variant == .only) "d238-only" else "gpt-6.1-sol";
-                var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-                const create = try completeConfiguration("window-config", "", try canonicalCwd(std.testing.io, &workspace_buffer), model);
+                const create = try completeConfiguration("window-config", "", model);
                 const session = (try storage.configure(&create, .{})).accepted.session;
                 const expected: u64 = switch (variant) {
                     .shipped, .unknown, .outside_scope => model_capability.limits(model_capability.default_facts, model).context_window,
@@ -219,8 +216,7 @@ test "frozen context window covers all levels reservation exhaustion and inherit
                     var storage: Store = undefined;
                     try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
                     defer storage.close() catch unreachable;
-                    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-                    var create = try completeConfiguration("window-levels", "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
+                    var create = try completeConfiguration("window-levels", "", "model-a");
                     create.configuration.output_reservation.state = .value;
                     var count: [20]u8 = undefined;
                     try create.configuration.output_reservation.value.set(try std.fmt.bufPrint(&count, "{d}", .{reservation}));

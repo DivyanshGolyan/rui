@@ -5,7 +5,6 @@ const wire_request = @import("../../wire_request.zig");
 const store_core = @import("../Store.zig");
 const Store = store_core.Store;
 const store_testing = @import("../testing.zig");
-const canonicalCwd = store_testing.canonicalCwd;
 const completeConfiguration = store_testing.completeConfiguration;
 const runtime_catalog = @import("../../model_catalog.zig");
 const RoundMeter = shared_fixtures.RoundMeter;
@@ -186,8 +185,7 @@ test "runtime catalog model list selects one owned generation and survives reope
 }
 
 fn runtimeCatalogCreation(storage: *Store, key: []const u8, model: []const u8, effort: ?[]const u8, trigger: []const u8, rejection: ?protocol.ConfigurationRejection) !void {
-    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    var command = try completeConfiguration(key, "", try canonicalCwd(std.testing.io, &workspace_buffer), model);
+    var command = try completeConfiguration(key, "", model);
     try command.configuration.compaction_trigger.value.set(trigger);
     command.configuration.reasoning_effort.state = if (effort != null) .value else .explicit_null;
     if (effort) |value| try command.configuration.reasoning_effort.value.set(value);
@@ -223,8 +221,7 @@ test "runtime catalog configuration admission accepts and refuses selected saved
             try runtimeCatalogCreation(&storage, "runtime-null-window", "runtime-null", null, "2000000", null);
             try runtimeCatalogCreation(&storage, "runtime-null-effort", "runtime-null", "low", "2000000", .unsupported_reasoning_effort);
             try runtimeCatalogCreation(&storage, "runtime-removed", "gpt-6.1-terra", "none", "2000000", null);
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            var create = try completeConfiguration("runtime-retained-create", "", try canonicalCwd(std.testing.io, &workspace_buffer), "gpt-6.1-sol");
+            var create = try completeConfiguration("runtime-retained-create", "", "gpt-6.1-sol");
             try create.configuration.compaction_trigger.value.set("100");
             try create.configuration.reasoning_effort.value.set("none");
             const session = (try storage.configure(&create, .{})).accepted.session;

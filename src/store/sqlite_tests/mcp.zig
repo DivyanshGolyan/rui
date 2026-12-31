@@ -13,7 +13,6 @@ const DispatchCapacity = action_domain.Capacity;
 const sqlite = @import("../sqlite.zig");
 const store_testing = @import("../testing.zig");
 const c = sqlite.c;
-const canonicalCwd = store_testing.canonicalCwd;
 const completeConfiguration = store_testing.completeConfiguration;
 const configureTestSession = store_testing.configureTestSession;
 const submitTestMessage = store_testing.submitTestMessage;
@@ -34,10 +33,8 @@ test "MCP Actions follow ask and bypass permission and continue after resolution
         var storage: Store = undefined;
         try testingStoreToolSet(&storage, &tmp, std.testing.io, &mcp_tool_set);
         defer storage.close() catch unreachable;
-        var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-        const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-        var command = try completeConfiguration("mcp-permission-config", "", workspace, "model-a");
-        command.configuration.tools = try .of(&.{ "bash", "fetch_page" });
+        var command = try completeConfiguration("mcp-permission-config", "", "model-a");
+        command.configuration.tools = try .of(&.{ "fetch_page", "shell" });
         command.configuration.permission_mode.state = .value;
         try command.configuration.permission_mode.value.set(mode);
         const reply = try storage.configure(&command, .{});
@@ -48,7 +45,7 @@ test "MCP Actions follow ask and bypass permission and continue after resolution
         var update: wire_request.ConfigureCommand = .{};
         try update.key.set("mcp-permission-remove");
         update.session = session;
-        update.configuration.tools = try .of(&.{"bash"});
+        update.configuration.tools = try .of(&.{"shell"});
         try std.testing.expect(try storage.configure(&update, .{}) == .accepted);
         const calls = [_]TestingCall{
             .{ .item_id = "item-1", .name = "fetch_page", .encoded_call_id = "call-1", .decoded_call_id = "call-1", .encoded_arguments = "{}", .decoded_arguments = "{}" },
@@ -140,9 +137,8 @@ test "MCP invalid and removed calls share their batch rejection lookup rounds" {
             var storage: Store = undefined;
             try testingStoreToolSet(&storage, &tmp, std.testing.io, &mcp_tool_set);
             defer storage.close() catch unreachable;
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            var command = try completeConfiguration("mcp-rounds-config", "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
-            command.configuration.tools = try .of(&.{ "bash", "fetch_page" });
+            var command = try completeConfiguration("mcp-rounds-config", "", "model-a");
+            command.configuration.tools = try .of(&.{ "fetch_page", "shell" });
             const configured = try storage.configure(&command, .{});
             try std.testing.expect(configured == .accepted);
             const session = configured.accepted.session;
@@ -150,7 +146,7 @@ test "MCP invalid and removed calls share their batch rejection lookup rounds" {
                 var update: wire_request.ConfigureCommand = .{};
                 try update.key.set("mcp-rounds-remove");
                 update.session = session;
-                update.configuration.tools = try .of(&.{"bash"});
+                update.configuration.tools = try .of(&.{"shell"});
                 try std.testing.expect(try storage.configure(&update, .{}) == .accepted);
             }
             try submitTestMessage(&storage, &tmp, "mcp-rounds-message", "mcp-rounds-message", session.slice(), "fetch");
@@ -188,9 +184,8 @@ test "MCP permission and core authorization coexist in one Turn" {
     var storage: Store = undefined;
     try testingStoreToolSet(&storage, &tmp, std.testing.io, &mcp_tool_set);
     defer storage.close() catch unreachable;
-    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    var command = try completeConfiguration("mixed-core-mcp", "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
-    command.configuration.tools = try .of(&.{ "bash", "fetch_page", "message_agent", "start_agent" });
+    var command = try completeConfiguration("mixed-core-mcp", "", "model-a");
+    command.configuration.tools = try .of(&.{ "fetch_page", "message_agent", "shell", "start_agent" });
     command.configuration.permission_mode.state = .value;
     try command.configuration.permission_mode.value.set("ask");
     const configured = try storage.configure(&command, .{});
@@ -234,7 +229,7 @@ test "MCP permission and core authorization coexist in one Turn" {
     try storage.acknowledgeAction(admission.permit.binding, .{});
     const message = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
     try std.testing.expect(message.tool == .message_agent);
-    try std.testing.expect(try store_testing.sendMessage(&storage, message.binding, recipient.slice(), null));
+    try std.testing.expect(try store_testing.sendMessage(&storage, message.binding, recipient.slice()));
     const start = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
     try std.testing.expect(start.tool == .start_agent);
     try std.testing.expect(try storage.failCoreCall(start.binding, "Nothing was started.", .{}));
@@ -252,8 +247,7 @@ test "MCP work may settle before receipt of a parent stop" {
     try testingStoreToolSet(&storage, &tmp, std.testing.io, &mcp_tool_set);
     defer storage.close() catch unreachable;
     const parent = try configureTestSession(&storage, "mcp-parent");
-    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    var configuration = try completeConfiguration("mcp-child", "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
+    var configuration = try completeConfiguration("mcp-child", "", "model-a");
     configuration.configuration.tools = try .of(&.{"fetch_page"});
     configuration.configuration.permission_mode.state = .value;
     try configuration.configuration.permission_mode.value.set("bypass");
@@ -288,14 +282,13 @@ test "MCP work may settle before receipt of a parent stop" {
     try std.testing.expect((try storage.admitNextModelAttempt(.{})) != null);
 }
 
-const bash_arguments: [2][]const u8 = .{ "{\\\"description\\\":\\\"Run\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":null}", "{\"description\":\"Run\",\"cmd\":\"true\",\"timeout_ms\":null}" };
+const shell_arguments: [2][]const u8 = .{ "{\\\"operation\\\":\\\"run\\\",\\\"id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"description\\\":\\\"Run\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":null}", "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Run\",\"cmd\":\"true\",\"timeout_ms\":null}" };
 const message_arguments: [2][]const u8 = .{ "{\\\"id\\\":\\\"zzzzzz\\\",\\\"text\\\":\\\"hi\\\"}", "{\"id\":\"zzzzzz\",\"text\":\"hi\"}" };
 const stop_arguments: [2][]const u8 = .{ "{\\\"action\\\":\\\"1\\\"}", "{\"action\":\"1\"}" };
 
 fn queueCalls(storage: *Store, tmp: *std.testing.TmpDir, allocator: std.mem.Allocator, names: []const []const u8) !void {
-    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    var configuration = try completeConfiguration("ready-calls", "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
-    configuration.configuration.tools = try .of(&.{ "bash", "fetch_page", "message_agent", "stop_action" });
+    var configuration = try completeConfiguration("ready-calls", "", "model-a");
+    configuration.configuration.tools = try .of(&.{ "fetch_page", "message_agent", "shell", "stop_action" });
     configuration.configuration.permission_mode.state = .value;
     try configuration.configuration.permission_mode.value.set("bypass");
     const configured = try storage.configure(&configuration, .{});
@@ -305,7 +298,7 @@ fn queueCalls(storage: *Store, tmp: *std.testing.TmpDir, allocator: std.mem.Allo
     const calls = try allocator.alloc(TestingCall, names.len);
     for (calls, names, 0..) |*call, name, index| {
         const id = try allocator.print("call-{d}", .{index});
-        const arguments: [2][]const u8 = if (std.mem.eql(u8, name, "bash")) bash_arguments else if (std.mem.eql(u8, name, "message_agent")) message_arguments else if (std.mem.eql(u8, name, "stop_action")) stop_arguments else .{ "{}", "{}" };
+        const arguments: [2][]const u8 = if (std.mem.eql(u8, name, "shell")) shell_arguments else if (std.mem.eql(u8, name, "message_agent")) message_arguments else if (std.mem.eql(u8, name, "stop_action")) stop_arguments else .{ "{}", "{}" };
         call.* = .{ .item_id = id, .name = name, .encoded_call_id = id, .decoded_call_id = id, .encoded_arguments = arguments[0], .decoded_arguments = arguments[1] };
     }
     try settleCallsForTesting(storage, tmp, model, "ready-calls", calls);
@@ -326,7 +319,7 @@ test "the ready pick costs the same with one or a thousand queued calls when eve
         const names = try allocator.alloc([]const u8, count);
         for (names, 0..) |*name, index| name.* = switch (index % 3) {
             0 => "fetch_page",
-            1 => "bash",
+            1 => "shell",
             else => "message_agent",
         };
         try queueCalls(&storage, &tmp, allocator, names);
@@ -350,7 +343,7 @@ test "the ready pick takes the oldest ready call of any kind and skips only runn
     var storage: Store = undefined;
     try testingStoreToolSet(&storage, &tmp, std.testing.io, &mcp_tool_set);
     defer storage.close() catch unreachable;
-    try queueCalls(&storage, &tmp, arena.allocator(), &.{ "bash", "fetch_page", "message_agent" });
+    try queueCalls(&storage, &tmp, arena.allocator(), &.{ "shell", "fetch_page", "message_agent" });
     const ids: [3]u64 = .{
         try store_testing.sqlite_only.queryU64(&storage, "SELECT min(action_id) FROM action_operation", .{}),
         try store_testing.sqlite_only.queryU64(&storage, "SELECT min(action_id)+1 FROM action_operation", .{}),
@@ -392,8 +385,7 @@ test "every call, stop_action included, waits for a free execution slot" {
 }
 
 fn queueParallelCalls(storage: *Store, tmp: *std.testing.TmpDir, comptime key: []const u8, count: usize) !protocol.Bounded(protocol.max_session_bytes) {
-    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    var command = try completeConfiguration(key, "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
+    var command = try completeConfiguration(key, "", "model-a");
     command.configuration.tools = try .of(&.{ "fetch_page", "message_agent" });
     command.configuration.permission_mode.state = .value;
     try command.configuration.permission_mode.value.set("bypass");
@@ -474,8 +466,7 @@ test "a call handed to a server task is backgrounded, skipped by recovery and se
     var storage: Store = undefined;
     try testingStoreToolSet(&storage, &tmp, std.testing.io, &mcp_tool_set);
     defer storage.close() catch unreachable;
-    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    var command = try completeConfiguration("mcp-task", "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
+    var command = try completeConfiguration("mcp-task", "", "model-a");
     command.configuration.tools = try .of(&.{"fetch_page"});
     command.configuration.permission_mode.state = .value;
     try command.configuration.permission_mode.value.set("bypass");
@@ -534,18 +525,16 @@ test "a gone parent ends the MCP root walk at the last reference" {
     var storage: Store = undefined;
     try testingStoreToolSet(&storage, &tmp, std.testing.io, &mcp_tool_set);
     defer storage.close() catch unreachable;
-    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
 
-    var parent_command = try completeConfiguration("mcp-gone-parent", "", workspace, "model-a");
-    parent_command.configuration.tools = try .of(&.{ "bash", "fetch_page" });
+    var parent_command = try completeConfiguration("mcp-gone-parent", "", "model-a");
+    parent_command.configuration.tools = try .of(&.{ "fetch_page", "shell" });
     const parent_reply = try storage.configure(&parent_command, .{});
     try std.testing.expect(parent_reply == .accepted);
     const parent = parent_reply.accepted.session.slice();
 
     var child_command: wire_request.ConfigureCommand = .{};
     try child_command.key.set("mcp-gone-child");
-    child_command.configuration = try tests.testingAgentSpec(&.{ "bash", "fetch_page" }, "bypass");
+    child_command.configuration = try tests.testingAgentSpec(&.{ "fetch_page", "shell" }, "bypass");
     child_command.configuration.parent.state = .value;
     try child_command.configuration.parent.value.set(parent);
     const child_reply = try storage.configure(&child_command, .{});

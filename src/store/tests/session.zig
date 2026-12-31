@@ -10,7 +10,6 @@ const model_catalog = @import("../../model_catalog.zig");
 const transition = @import("../transition.zig");
 const action = @import("../domain/action.zig");
 const store_testing = @import("../testing.zig");
-const canonicalCwd = store_testing.canonicalCwd;
 const completeConfiguration = store_testing.completeConfiguration;
 const TestingAsk = shared_fixtures.TestingAsk;
 const TestingScript = shared_fixtures.TestingScript;
@@ -38,17 +37,15 @@ test "Store allocates six character IDs atomically retries collisions and replay
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, io);
             defer storage.close() catch unreachable;
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            const workspace = try canonicalCwd(io, &workspace_buffer);
-            var first = try completeConfiguration("first-creation", "", workspace, "model-a");
+            var first = try completeConfiguration("first-creation", "", "model-a");
             const first_reply = try storage.configure(&first, .{});
             try std.testing.expect(first_reply == .accepted);
             const a = first_reply.accepted;
             try std.testing.expect(a.created and !a.replayed);
             try std.testing.expectEqualStrings("000000", a.session.slice());
-            var second = try completeConfiguration("second-creation", "", workspace, "model-b");
-            second.configuration.tools = try .of(&.{ "bash", "find_tools", "web_search" });
-            second.configuration.loaded_tools = try .of(&.{ "bash", "find_tools" });
+            var second = try completeConfiguration("second-creation", "", "model-b");
+            second.configuration.tools = try .of(&.{ "find_tools", "shell", "web_search" });
+            second.configuration.loaded_tools = try .of(&.{ "find_tools", "shell" });
             var fresh_receipt: @import("../../creation_receipt.zig").Configuration = undefined;
             const second_reply = try storage.configureInto(&second, &fresh_receipt, .{});
             try std.testing.expect(second_reply == .accepted);
@@ -59,15 +56,16 @@ test "Store allocates six character IDs atomically retries collisions and replay
             try std.testing.expectEqualStrings("model-a", (try store_core.readSessionForTesting(&storage, a.session.slice())).?.model.slice());
             try std.testing.expectEqualStrings("model-b", (try store_core.readSessionForTesting(&storage, b.session.slice())).?.model.slice());
             try std.testing.expect(b.configuration == &fresh_receipt);
-            try std.testing.expectEqualStrings("bash,find_tools,web_search", fresh_receipt.tools.slice());
-            try std.testing.expectEqualStrings("bash,find_tools", fresh_receipt.loaded_tools.slice());
+            try std.testing.expectEqualStrings("find_tools,shell,web_search", fresh_receipt.tools.slice());
+            try std.testing.expectEqualStrings("find_tools,shell", fresh_receipt.loaded_tools.slice());
             var replay_receipt: @import("../../creation_receipt.zig").Configuration = undefined;
             const replay = (try storage.configureInto(&second, &replay_receipt, .{})).accepted;
             try std.testing.expect(replay.configuration == &replay_receipt);
             try std.testing.expectEqualStrings(fresh_receipt.connection.slice(), replay_receipt.connection.slice());
             try std.testing.expectEqualStrings(fresh_receipt.model.slice(), replay_receipt.model.slice());
             try std.testing.expectEqual(fresh_receipt.reasoning_effort, replay_receipt.reasoning_effort);
-            try std.testing.expectEqualStrings(fresh_receipt.workspace.slice(), replay_receipt.workspace.slice());
+            try std.testing.expect(fresh_receipt.workspace == null);
+            try std.testing.expect(replay_receipt.workspace == null);
             try std.testing.expectEqualStrings(fresh_receipt.tools.slice(), replay_receipt.tools.slice());
             try std.testing.expectEqualStrings(fresh_receipt.loaded_tools.slice(), replay_receipt.loaded_tools.slice());
             try std.testing.expectEqual(fresh_receipt.permission_mode, replay_receipt.permission_mode);
@@ -80,12 +78,12 @@ test "Store allocates six character IDs atomically retries collisions and replay
             for ([_]*const [protocol.session_id_bytes]u8{ "K7m2qx", "k7m2qi", "k7m\x00qx" }) |invalid| {
                 try std.testing.expectError(error.ValueRefused, insertSessionForTesting(&storage, &current, invalid));
             }
-            var unknown = try completeConfiguration("unknown-update", "k7m2qx", workspace, "model-c");
+            var unknown = try completeConfiguration("unknown-update", "k7m2qx", "model-c");
             try std.testing.expectEqual(protocol.ConfigurationRejection.unknown_session, (try storage.configure(&unknown, .{})).rejected.code);
             try std.testing.expect(try store_core.readSessionForTesting(&storage, "k7m2qx") == null);
             for ([_][]const u8{"old/name"}, 0..) |invalid, index| {
                 var key: [32]u8 = undefined;
-                var bad = try completeConfiguration(try std.fmt.bufPrint(&key, "invalid-id-{d}", .{index}), invalid, workspace, "model-c");
+                var bad = try completeConfiguration(try std.fmt.bufPrint(&key, "invalid-id-{d}", .{index}), invalid, "model-c");
                 try std.testing.expectEqual(protocol.ConfigurationRejection.invalid_session_reference, (try storage.configure(&bad, .{})).rejected.code);
             }
             try std.testing.expectEqual(@as(usize, 3), Entropy.draws);
@@ -296,12 +294,8 @@ test "opening skips missing Session state and admits only healthy work" {
                     try std.testing.expect(replay.replayed and replay.admission_id == first.admission_id);
                     try message.key.set("fresh");
                 }
-                var workspace: protocol.Bounded(protocol.max_workspace_bytes) = .{};
-                try std.testing.expectEqual(.session_gone, try storage.messagePreflight(message.key.slice(), missing.slice(), &workspace));
-                try std.testing.expectEqual(.replay, try storage.messagePreflight("older", missing.slice(), &workspace));
                 var reserved = message;
                 try reserved.key.set("reserved-child");
-                try std.testing.expectEqual(.session_gone, try storage.messagePreflight("reserved-child", missing.slice(), &workspace));
                 try std.testing.expect(storage.submitMessageWithModel(&reserved, null, .{}) == .conflict);
                 const reply = storage.submitMessageWithModel(&message, null, .{});
                 try std.testing.expect(reply == .session_damaged);
@@ -386,9 +380,7 @@ fn repairHomes(case: *store_testing.Case) !void {
         try std.testing.expect(!storage.isFenced());
         for (0..count) |home| {
             try std.testing.expectError(error.SessionDamaged, storage.inspectSessionForTesting(missing[home].slice()));
-            var workspace: protocol.Bounded(protocol.max_workspace_bytes) = .{};
-            try std.testing.expectEqual(.session_gone, try storage.messagePreflight("fresh-key", missing[home].slice(), &workspace));
-            try std.testing.expect(try storage.messagePreflight("fresh-key", intact[home].slice(), &workspace) == .fresh);
+            try std.testing.expect((try storage.inspectSessionForTesting(intact[home].slice())).found);
             try std.testing.expectEqualSlices(u8, idle, (try store_testing.headForTesting(&storage, arena, damaged[home].slice())).?);
             try std.testing.expectEqualSlices(u8, idle, (try store_testing.headForTesting(&storage, arena, intact[home].slice())).?);
         }

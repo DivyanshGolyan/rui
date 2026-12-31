@@ -174,6 +174,7 @@ const NamedScratchSlot = struct {
 };
 
 const BashSlot = struct {
+    context: ?[16]u8 = null,
     completed: ?Completed = null,
     attempt: action_attempt.Attempt,
     execution: *if (bundled) bash.Execution else opaque {},
@@ -196,6 +197,7 @@ const BashPreparedCleanupSlot = struct {
 };
 
 const BashPreparingSlot = struct {
+    context: ?[16]u8 = null,
     attempt: action_attempt.Attempt,
     lane: u8 = 0,
     stage: BashStage = .queued,
@@ -642,6 +644,7 @@ pub fn startBash(self: *Slots, lifecycle: *server_host.Lifecycle, slot: *Executi
     const preparing = &slot.bash_preparing;
     self.moveSlot(lifecycle, slot, .bash, .{
         .attempt = preparing.attempt,
+        .context = preparing.context,
         .execution = command,
     });
     if (ready) |set| self.changeBash(slot, watchBash, .{ set, @as(u32, @intCast(self.indexOf(slot))) });
@@ -1152,19 +1155,13 @@ test "preparing slots belong to their live preparations" {
     var storage: store_module.Store = undefined;
     try store_module.opening.open(&storage, std.testing.io, database, root);
     defer storage.close() catch unreachable;
-    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    var directory = try std.Io.Dir.cwd().openDir(std.testing.io, ".", .{});
-    defer directory.close(std.testing.io);
-    const workspace = workspace_buffer[0..try directory.realPath(std.testing.io, &workspace_buffer)];
     var command: wire_request.ConfigureCommand = .{};
     try command.key.set("prep-belong-config");
-    command.configuration.workspace.state = .value;
-    try command.configuration.workspace.value.set(workspace);
     command.configuration.provider.state = .value;
     try command.configuration.provider.value.set("codex");
     command.configuration.model.state = .value;
     try command.configuration.model.value.set("model-a");
-    command.configuration.tools = try .of(&.{ "bash", "web_search" });
+    command.configuration.tools = try .of(&.{ "shell", "web_search" });
     command.configuration.permission_mode.state = .value;
     try command.configuration.permission_mode.value.set("bypass");
     command.configuration.compaction_trigger.state = .value;
@@ -1246,7 +1243,6 @@ test "preparing slots belong to their live preparations" {
         .allocator = std.testing.allocator,
         .session = .{},
         .store_selector = root,
-        .workspace = .{},
         .bash_path = server_host.default_bash_path,
         .timeout_ms = 1,
         .action_id = 7,

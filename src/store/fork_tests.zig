@@ -24,8 +24,7 @@ test "a fork at the first message opens empty, takes no input until sealed, and 
             var storage: Store = undefined;
             try store_testing.testingStore(engine, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            var workspace: [protocol.max_workspace_bytes]u8 = undefined;
-            var configuration = try store_testing.completeConfiguration("fork-config", "", try store_testing.canonicalCwd(std.testing.io, &workspace), "model-a");
+            var configuration = try store_testing.completeConfiguration("fork-config", "", "model-a");
             const created = (try storage.configure(&configuration, .{})).accepted.session;
             const source = created.slice();
             try store_testing.submitTestMessage(&storage, &tmp, "fork-first", "fork-first", source, "first");
@@ -51,7 +50,6 @@ test "a fork at the first message opens empty, takes no input until sealed, and 
             try std.testing.expectEqual(Sealed.not_open, try forking.sealFork(&storage, source, .{}));
             const observed = try storage.inspectSessionForTesting(&fork);
             try std.testing.expect(observed.found);
-            try std.testing.expectEqual(0, observed.workspace.len);
             try store_testing.expectChecks(&storage);
             try std.testing.expectEqual(Refusal.message_not_found, (try forking.openFork(&storage, std.testing.io, source, 0, .{})).refused);
             try std.testing.expectEqual(Refusal.session_not_found, (try forking.openFork(&storage, std.testing.io, "zzzzzz", null, .{})).refused);
@@ -101,8 +99,7 @@ test "a fork of text turns is given what the source's next call was given at tha
             var storage: Store = undefined;
             try store_testing.testingStore(engine, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            var workspace: [protocol.max_workspace_bytes]u8 = undefined;
-            var configuration = try store_testing.completeConfiguration("text-config", "", try store_testing.canonicalCwd(std.testing.io, &workspace), "model-a");
+            var configuration = try store_testing.completeConfiguration("text-config", "", "model-a");
             const created = (try storage.configure(&configuration, .{})).accepted.session;
             const source = created.slice();
 
@@ -166,8 +163,8 @@ fn testingCall(comptime id: []const u8, comptime name: []const u8) fixtures.Test
         .name = name,
         .encoded_call_id = id,
         .decoded_call_id = id,
-        .encoded_arguments = "{\\\"description\\\":\\\"" ++ id ++ "\\\",\\\"cmd\\\":\\\"true\\\"}",
-        .decoded_arguments = "{\"description\":\"" ++ id ++ "\",\"cmd\":\"true\"}",
+        .encoded_arguments = "{\\\"operation\\\":\\\"run\\\",\\\"id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"description\\\":\\\"" ++ id ++ "\\\",\\\"cmd\\\":\\\"true\\\"}",
+        .decoded_arguments = "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"" ++ id ++ "\",\"cmd\":\"true\"}",
     };
 }
 
@@ -184,7 +181,7 @@ fn masked(arena: std.mem.Allocator, request: []const u8) ![]const u8 {
 }
 
 const rich_openings = [_][]const []const u8{ &.{"first"}, &.{ "second", "third" }, &.{"fourth"}, &.{"fifth"} };
-const first_bound: @import("domain/skills.zig").Bound = .{
+const first_bound: store_testing.Bound = .{
     .skills = &.{.{ .name = "demo", .bytes = "demo body" }},
     .agents_md = &.{.{ .directory = "/repo", .text = "root instructions" }},
 };
@@ -271,9 +268,9 @@ test "a fork of a long chat is given what the source was given, and stands witho
             const second = try admit(&storage, source);
             sent[1] = try renderCopy(arena, &storage, second);
             try fixtures.settleCallsForTesting(&storage, &tmp, second, "rich-calls", &.{
-                testingCall("foreground", "bash"),
-                testingCall("running", "bash"),
-                testingCall("finishing", "bash"),
+                testingCall("foreground", "shell"),
+                testingCall("running", "shell"),
+                testingCall("finishing", "shell"),
                 testingCall("rejected", "no_such_tool"),
             });
             var after: [64 * 1024]u8 = undefined;
@@ -363,7 +360,7 @@ fn startBackground(storage: *Store, tmp: *std.testing.TmpDir, input: *ActionInpu
     const created = try fixtures.configureTestSessionWithMode(storage, "background-config", "bypass");
     const source = created.slice();
     try store_testing.submitTestMessage(storage, tmp, "go", "go", source, "go");
-    try fixtures.settleCallsForTesting(storage, tmp, try admit(storage, source), "background-call", &.{testingCall("background", "bash")});
+    try fixtures.settleCallsForTesting(storage, tmp, try admit(storage, source), "background-call", &.{testingCall("background", "shell")});
     const action = (try storage.admitNextBash(.fromFree(3, true), 30_000, .{}, input)).?.permit.binding;
     var command: @import("../command_input.zig").ActionBackgroundCommand = .{ .action_id = action.action_id };
     try command.session.set(source);
@@ -471,7 +468,7 @@ test "a fork finishes after a reopened Store, repeated steps and a failed commit
             const created = try fixtures.configureTestSessionWithMode(&storage, "crash-config", "bypass");
             const source = created.slice();
             try store_testing.submitTestMessage(&storage, &tmp, "go", "go", source, "go");
-            try fixtures.settleCallsForTesting(&storage, &tmp, try admit(&storage, source), "crash-call", &.{testingCall("crash", "bash")});
+            try fixtures.settleCallsForTesting(&storage, &tmp, try admit(&storage, source), "crash-call", &.{testingCall("crash", "shell")});
             var input: ActionInput = undefined;
             const action = (try storage.admitNextBash(.fromFree(3, true), 30_000, .{}, &input)).?.permit.binding;
             _ = try storage.settleActionAttempt(action, .succeeded, "done", .{});

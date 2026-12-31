@@ -4,7 +4,6 @@ const action_domain = @import("domain/action.zig");
 const ActionExecutionInput = action_domain.ActionExecutionInput;
 const ActiveOperationFilter = action_domain.ActiveOperationFilter;
 const Bounded = @import("../bounded.zig").Bounded;
-const canonicalCwd = store_testing.canonicalCwd;
 const change_ring = @import("../change_ring.zig");
 const completeConfiguration = store_testing.completeConfiguration;
 const completeSessionStop = shared_fixtures.completeSessionStop;
@@ -43,7 +42,6 @@ const settleCompactionForTesting = store_testing.settleCompactionForTesting;
 const settleItemsForTesting = store_testing.settleItemsForTesting;
 const settleMessagesForTesting = shared_fixtures.settleMessagesForTesting;
 const shared_fixtures = @import("tests.zig");
-const skills_fixture_domain = @import("domain/skills.zig");
 const std = @import("std");
 const lane_unit = @import("lane_unit.zig");
 const store_access = @import("access.zig");
@@ -407,7 +405,6 @@ const BashFixture = struct {
                 .capacity = capacity,
                 .timeout_ms = 3000 + i,
                 .handle = std.fmt.bytesToHex(@as([16]u8, @splat(@intCast(i))), .lower),
-                .workspace = &seed.workspaces[i],
             };
         }
     }
@@ -446,8 +443,6 @@ const BashFixture = struct {
             try std.testing.expectEqual(if (input.id == seed.override_id) @as(u64, 12_345) else input.timeout_ms, launch.timeout_ms);
             const index = std.mem.indexOfScalar(u64, seed.actions[0..plan_width], input.id).?;
             try std.testing.expectEqual(seed.arguments[index], launch.content);
-            var cwd: [protocol.max_workspace_bytes]u8 = undefined;
-            try std.testing.expectEqualStrings(try canonicalCwd(std.testing.io, &cwd), input.workspace.slice());
         } else try std.testing.expect(answer.effect == null);
     }
 };
@@ -544,7 +539,6 @@ const PlanSnapshot = struct {
     sessions: [plan_width]change_ring.Id,
     actions: [plan_width]u64 = undefined,
     arguments: [plan_width]u64 = undefined,
-    workspaces: []action_domain.AdmitNextBash.ReadBuffer = &.{},
     paired: bool = false,
     override_id: ?u64 = null,
 
@@ -553,8 +547,6 @@ const PlanSnapshot = struct {
     }
 
     fn configure(seed: *PlanSnapshot, case: *store_testing.Case, width: usize, bash: bool) !void {
-        seed.workspaces = if (bash) try std.testing.allocator.alloc(action_domain.AdmitNextBash.ReadBuffer, width) else &.{};
-        errdefer std.testing.allocator.free(seed.workspaces);
         seed.tmp = std.testing.tmpDir(.{});
         errdefer seed.tmp.cleanup();
         try store_testing.testingStore(case, &seed.storage, &seed.tmp, std.testing.io);
@@ -566,7 +558,7 @@ const PlanSnapshot = struct {
             session.* = ref.slice()[0..session.len].*;
             if (bash) {
                 var args: [128]u8 = undefined;
-                seed.actions[i] = try shared_fixtures.proposeBash(&seed.storage, &seed.tmp, ref.slice(), try std.fmt.bufPrint(&args, "{{\"description\":\"Plan {d}\",\"cmd\":\"true\"}}", .{i}));
+                seed.actions[i] = try shared_fixtures.proposeBash(&seed.storage, &seed.tmp, ref.slice(), try std.fmt.bufPrint(&args, "{{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Plan {d}\",\"cmd\":\"true\"}}", .{i}));
                 seed.arguments[i] = try seed.argumentsOf(seed.actions[i]);
             }
         }
@@ -592,7 +584,6 @@ const PlanSnapshot = struct {
     }
 
     fn close(seed: *PlanSnapshot) void {
-        std.testing.allocator.free(seed.workspaces);
         seed.storage.close() catch unreachable;
         seed.tmp.cleanup();
     }
@@ -865,15 +856,13 @@ fn planHeldWritesCarryTheSurvey(case: *store_testing.Case) !void {
     defer seed.close();
     const storage = &seed.storage;
     storage.testing_oracles = false;
-    var root: [protocol.max_store_bytes]u8 = undefined;
-    const workspace = root[0..try seed.tmp.dir.realPath(std.testing.io, &root)];
     const queries = &engineOf(storage.testingLane()).mysql.state.connection.queries;
     const capacity: action_domain.Capacity = .{ .free_credit = .one, .mcp_open = true };
     const inputs = [_]T.Input{ .{ .session = seed.sessions[0] }, .{ .session = seed.sessions[1] } };
     var answers: [2]transition.Plan(T).Answer = @splat(.{ .verdict = .gone });
     const deferral = storage.queue().groupForTesting();
     defer deferral.end();
-    try configureInPass(storage, workspace, 0);
+    try configureInPass(storage, 0);
     _ = try storage.dispatchWork(false, capacity);
     const before = queries.*;
     var plain: PlanFailure = .{ .storage = storage, .kind = .count, .faults = 0 };
@@ -1237,7 +1226,7 @@ fn contentRoundBudget(engine: store_testing.Engine, point: EntryPoint) u16 {
     return switch (point) {
         .catchUpCorpus, .searchSessions => @intFromBool(engine == .sqlite),
         .startAgent => 2,
-        .readOwnedContent, .readHostToolSetText, .searchActivity, .findTools, .readSkills => 1,
+        .readOwnedContent, .readHostToolSetText, .searchActivity, .findTools => 1,
         else => 0,
     };
 }
@@ -1532,7 +1521,6 @@ fn sh104_every_args_type_round_trips_through_a() !void {
         .tag = .closed_for_good,
         .digest = digest,
         .head = .{ .ref = "abc123".*, .next_position = .of(1) },
-        .workspace_key = .of(std.math.maxInt(i64)),
         .next_position = .of(1),
         .served = "codex",
         .label = label,
@@ -1571,7 +1559,7 @@ fn sh104_optional_args_round_trip_as_null_and() !void {
     _ = try ms.open(connection) orelse return error.SkipZigTest;
     defer connection.close();
 
-    const nulls: ms.Absent = .{ .id = .of(10), .text = null, .bytes = null, .count = null, .flag = null, .tag = null, .digest = null, .ref = null, .workspace_key = null, .next_position = null, .label = null };
+    const nulls: ms.Absent = .{ .id = .of(10), .text = null, .bytes = null, .count = null, .flag = null, .tag = null, .digest = null, .ref = null, .next_position = null, .label = null };
     try ms.send(connection, ms.insert_optional, ms.Absent, &nulls, 0);
     try std.testing.expectEqual(1, try ms.okUntilReady(connection));
     try ms.send(connection, ms.select_optional, ms.Key, &.{ .id = .of(10) }, 0);
@@ -1590,7 +1578,6 @@ fn sh104_optional_args_round_trip_as_null_and() !void {
         .tag = .open,
         .digest = @splat(0),
         .ref = .{ .ref = "zz9999".*, .next_position = .of(4) },
-        .workspace_key = .of(3),
         .next_position = .of(4),
         .label = "",
     };
@@ -1605,7 +1592,6 @@ fn sh104_optional_args_round_trip_as_null_and() !void {
     try std.testing.expectEqual(ms.Tag.open, row.tag.?);
     try std.testing.expectEqualSlices(u8, &@as([32]u8, @splat(0)), &row.digest.?);
     try std.testing.expectEqualStrings("zz9999", row.ref.?.slice());
-    try std.testing.expectEqual(3, row.workspace_key.?.get());
     try std.testing.expectEqual(4, row.next_position.?.get());
     try std.testing.expectEqualStrings("", row.label.?.slice());
     try std.testing.expectEqual(null, row.at);
@@ -2031,9 +2017,7 @@ fn sh107_multiwindow_content_import_and_deduplication_preserve_all(case: *store_
     var storage: Store = undefined;
     try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
-    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-    var command = try completeConfiguration("first", "", workspace, "model-a");
+    var command = try completeConfiguration("first", "", "model-a");
     const length = protocol.content_window_bytes * 2 + 17;
     command.configuration.instructions = try testingContent(&tmp, "source", 'q', length);
     defer command.removeTemporaryContent(std.testing.io) catch unreachable;
@@ -2066,9 +2050,7 @@ fn sh107_large_raw_content_opens_without_materializing_its(case: *store_testing.
     var storage: Store = undefined;
     try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
-    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-    var command = try completeConfiguration("large", "", workspace, "model-a");
+    var command = try completeConfiguration("large", "", "model-a");
     const length = 32 * 1024 * 1024 + 10;
     command.configuration.instructions = try testingContent(&tmp, "large-source", 'q', length);
     defer command.removeTemporaryContent(std.testing.io) catch unreachable;
@@ -2095,9 +2077,7 @@ fn sh189_a_byte_read_of_deleted_content_answers_not_found(case: *store_testing.C
     var storage: Store = undefined;
     try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
-    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-    var command = try completeConfiguration("gone-bytes", "", workspace, "model-a");
+    var command = try completeConfiguration("gone-bytes", "", "model-a");
     const chunk = schema.content_chunk_bytes;
     const length = 3 * chunk;
     command.configuration.instructions = try testingContent(&tmp, "gone-source", 'q', length);
@@ -2252,7 +2232,7 @@ fn sh3_a_list_action_step_fault_keeps_its(case: *store_testing.Case) !void {
     const session = try configureTestSessionAsk(&storage, "list-actions-config");
     try submitTestMessage(&storage, &tmp, "list-actions-input", "list-actions-message", session.slice(), "call");
     const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-    const call = [_]TestingCall{.{ .item_id = "list-actions-item", .name = "bash", .encoded_call_id = "list-actions-call", .decoded_call_id = "list-actions-call", .encoded_arguments = "{\\\"description\\\":\\\"Run no-op command\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"description\":\"Run no-op command\",\"cmd\":\"true\",\"timeout_ms\":null}" }};
+    const call = [_]TestingCall{.{ .item_id = "list-actions-item", .name = "shell", .encoded_call_id = "list-actions-call", .decoded_call_id = "list-actions-call", .encoded_arguments = "{\\\"operation\\\":\\\"run\\\",\\\"id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"description\\\":\\\"Run no-op command\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Run no-op command\",\"cmd\":\"true\",\"timeout_ms\":null}" }};
     try settleCallsForTesting(&storage, &tmp, binding, "list-actions-output", &call);
     var fault: store_testing.TestingStatementFault = .{ .sql = shared_fixtures.namedStatementForTesting(report_domain.work_rows_failures, null, "AS actions_total") };
     if (storage.kind() == .sqlite) {
@@ -2314,8 +2294,7 @@ fn sh109_the_touch_oracle_names_a_session_whose(case: *store_testing.Case) !void
     var storage: Store = undefined;
     try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
-    var root: [protocol.max_store_bytes]u8 = undefined;
-    var command = try completeConfiguration("oracle", "", root[0..try tmp.dir.realPath(std.testing.io, &root)], "model");
+    var command = try completeConfiguration("oracle", "", "model");
     const configured = try storage.configure(&command, .{});
     const session = configured.accepted.session.slice();
     const generation = storage.commit_generation.load(.acquire);
@@ -2522,11 +2501,12 @@ fn sh110_each_store_entry_point_takes_its_round(case: *store_testing.Case) !void
     meter.start();
     try storage.readToolPrefixes(prefixes, &rows);
     try meter.stop(.readToolPrefixes);
-    var text: [tool_defs.bash_record.description.len]u8 = undefined;
+    const shell_index = tool_defs.built_in_tool_set.find(tool_defs.shell_record.name).?;
+    var text: [tool_defs.shell_record.description.len]u8 = undefined;
     meter.start();
-    try storage.readHostToolSetText(rows[0].description_ref.get(), &text);
+    try storage.readHostToolSetText(rows[shell_index].description_ref.get(), &text);
     try meter.stop(.readHostToolSetText);
-    try std.testing.expectEqualStrings(tool_defs.bash_record.description, &text);
+    try std.testing.expectEqualStrings(tool_defs.shell_record.description, &text);
     try plainTurn(&storage, &tmp, &meter, &replies);
     try toolTurn(&storage, &tmp, &meter, &replies);
     try compoundTurn(&storage, &tmp, &meter, &replies);
@@ -2539,7 +2519,6 @@ fn sh110_each_store_entry_point_takes_its_round(case: *store_testing.Case) !void
     try localRunnerTurn(case, &meter, &replies, .read_image);
     try localRunnerTurn(case, &meter, &replies, .github_pr_watch);
     try findTurn(&storage, &tmp, &meter, &replies);
-    try skillTurn(case, &meter, &replies);
     stopTurn(case, &meter, &replies) catch |err| {
         std.debug.print("stop budget setup failed: {s}\n", .{@errorName(err)});
         return err;
@@ -2839,7 +2818,7 @@ fn directBashTurn(case: *store_testing.Case, meter: *RoundMeter, replies: *store
 
 fn localRunnerTurn(case: *store_testing.Case, meter: *RoundMeter, replies: *store_testing.ReplyDigest, comptime runner: tool_defs.Runner) !void {
     const tool, const decoded, const encoded = switch (runner) {
-        .read_image => .{ "read_image", "{\"path\":\"image.png\"}", "{\\\"path\\\":\\\"image.png\\\"}" },
+        .read_image => .{ "read_image", "{\"path\":\"/image.png\"}", "{\\\"path\\\":\\\"/image.png\\\"}" },
         .github_pr_watch => .{ "watch_github", "{\"url\":\"https://github.com/org/repo/pull/42\"}", "{\\\"url\\\":\\\"https://github.com/org/repo/pull/42\\\"}" },
         .timer => .{ "timer", "{\"interval_minutes\":1,\"message\":\"Reminder\"}", "{\\\"interval_minutes\\\":1,\\\"message\\\":\\\"Reminder\\\"}" },
         else => unreachable,
@@ -2849,8 +2828,7 @@ fn localRunnerTurn(case: *store_testing.Case, meter: *RoundMeter, replies: *stor
     var storage: Store = undefined;
     try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
-    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    var configure = try completeConfiguration("budget-" ++ tool, "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
+    var configure = try completeConfiguration("budget-" ++ tool, "", "model-a");
     configure.configuration.tools = try .of(&.{tool});
     const configured = try replies.keep(storage.configure(&configure, .{}));
     try std.testing.expect(configured == .accepted);
@@ -2895,9 +2873,7 @@ fn mcpTurn(case: *store_testing.Case, meter: *RoundMeter, replies: *store_testin
     const previous_storage = meter.storage;
     meter.storage = &storage;
     defer meter.storage = previous_storage;
-    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-    var command = try completeConfiguration("budget-mcp", "", workspace, "model-a");
+    var command = try completeConfiguration("budget-mcp", "", "model-a");
     command.configuration.tools = try .of(&.{"fetch_page"});
     command.configuration.permission_mode.state = .value;
     try command.configuration.permission_mode.value.set("bypass");
@@ -2933,7 +2909,7 @@ fn mcpTurn(case: *store_testing.Case, meter: *RoundMeter, replies: *store_testin
     meter.start();
     try std.testing.expectEqual(@as(usize, 1), try storage.readServerTasks(0, &open));
     try meter.stop(.readServerTasks);
-    var import_command = try completeConfiguration("budget-import", "", workspace, "model-a");
+    var import_command = try completeConfiguration("budget-import", "", "model-a");
     const imported = try replies.keep(storage.configure(&import_command, .{}));
     const source: @import("domain/history_import.zig").Source = .{ .system = "pi-durable", .version = "pi-durable-1.6.0", .id = "budget/conversation" };
     meter.start();
@@ -2991,8 +2967,7 @@ fn appTurn(case: *store_testing.Case, meter: *RoundMeter, replies: *store_testin
     const previous_storage = meter.storage;
     meter.storage = &storage;
     defer meter.storage = previous_storage;
-    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    var command = try completeConfiguration("budget-app", "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
+    var command = try completeConfiguration("budget-app", "", "model-a");
     command.configuration.tools = .{};
     command.configuration.permission_mode.state = .value;
     try command.configuration.permission_mode.value.set("bypass");
@@ -3033,74 +3008,15 @@ fn appTurn(case: *store_testing.Case, meter: *RoundMeter, replies: *store_testin
     try std.testing.expect((try replies.keep(storage.admitNextModelAttempt(.{}))) != null);
 }
 
-fn skillTurn(case: *store_testing.Case, meter: *RoundMeter, replies: *store_testing.ReplyDigest) !void {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var storage: Store = undefined;
-    try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
-    defer storage.close() catch unreachable;
-    const previous_storage = meter.storage;
-    meter.storage = &storage;
-    defer meter.storage = previous_storage;
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    const skills = @import("../skills.zig");
-    const catalog: skills.Catalog = .{ .entries = &.{.{ .name = "demo", .description = "Budget skill", .path = "/budget/demo/SKILL.md" }} };
-    const initial: skills_fixture_domain.Initial = .{ .ready = .{
-        .encoded = try skills.encodeCatalog(arena.allocator(), catalog),
-        .instruction = try skills.initialInstruction(arena.allocator(), catalog),
-    } };
-    var path: [protocol.max_workspace_bytes]u8 = undefined;
-    var create = try completeConfiguration("budget-skill", "", try canonicalCwd(std.testing.io, &path), "model-a");
-    create.configuration.tools = try .of(&.{"skill"});
-    const session = (try replies.keep(storage.configureWithInitialSkills(&create, null, &initial, .{}))).accepted.session;
-    meter.start();
-    try std.testing.expect(try replies.keep(storage.commandExists("budget-skill")));
-    try meter.stop(.commandExists);
-    try std.testing.expect(!try replies.keep(storage.commandExists("budget-skill-absent")));
-    var preflight_workspace: Bounded(protocol.max_workspace_bytes) = .{ .len = 0 };
-    meter.start();
-    try std.testing.expectEqual(Store.MessagePreflight.fresh, try replies.keep(storage.messagePreflight("budget-message", session.slice(), &preflight_workspace)));
-    try meter.stop(.messagePreflight);
-    try std.testing.expectEqualStrings(create.configuration.workspace.value.slice(), preflight_workspace.slice());
-    try std.testing.expectEqual(Store.MessagePreflight.replay, try replies.keep(storage.messagePreflight("budget-skill", session.slice(), &preflight_workspace)));
-    try std.testing.expectEqual(Store.MessagePreflight.session_gone, try replies.keep(storage.messagePreflight("budget-message", "zzzzzz", &preflight_workspace)));
-    meter.start();
-    const saved = try replies.keep(storage.readSkills(arena.allocator(), session.slice()));
-    try meter.stop(.readSkills);
-    const agents_md = try arena.allocator().create(Store.AgentsMdQuery);
-    const agents_md_domain = @import("domain/agents_md.zig");
-    var shown: [3]Store.AgentsMdCaptured = undefined;
-    agents_md.* = .{ .directories = &.{ agents_md_domain.directoryDigest("/a"), agents_md_domain.directoryDigest("/a/b"), agents_md_domain.directoryDigest("/c") }, .captured = &shown };
-    meter.start();
-    try replies.keep(storage.readAgentsMd(session.slice(), agents_md));
-    try meter.stop(.readAgentsMd);
-    for (0..shown.len) |index| try std.testing.expect(!agents_md.isCaptured(index));
-    meter.start();
-    try std.testing.expectEqual(@as(usize, 0), (try replies.keep(storage.readAgentsMdLatest(arena.allocator(), session.slice()))).len);
-    try meter.stop(.readAgentsMdLatest);
-    try std.testing.expectEqual(@as(usize, 1), saved.catalog.entries.len);
-    try std.testing.expectEqualStrings("demo", saved.catalog.entries[0].name);
-    try std.testing.expectEqualStrings("/budget/demo/SKILL.md", saved.catalog.entries[0].path);
-    try submitTestMessage(&storage, &tmp, "budget-skill-input", "budget-skill-key", session.slice(), "use demo");
-    const model = (try replies.keep(storage.admitNextModelAttempt(.{}))).?.permit.binding;
-    const calls = [_]TestingCall{.{ .item_id = "skill-item", .name = "skill", .encoded_call_id = "skill-call", .decoded_call_id = "skill-call", .encoded_arguments = "{\\\"operation\\\":\\\"invoke\\\",\\\"name\\\":\\\"demo\\\"}", .decoded_arguments = "{\"operation\":\"invoke\",\"name\":\"demo\"}" }};
-    try settleCallsForTesting(&storage, &tmp, model, "budget-skill-calls", &calls);
-    const input = (try replies.keep(storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true }))).?.action;
-    try std.testing.expectEqual(action_domain.CoreTool.skill, input.tool);
-    const captured: skills_fixture_domain.Capture = .{ .invocation = "Skill file: \"/budget/demo/SKILL.md\"\n\nbudget bytes" };
-    meter.start();
-    try replies.keep(storage.settleSkillTool(input.binding, arena.allocator(), &captured, .{}));
-    try meter.stop(.settleSkillTool);
-    try std.testing.expect(!storage.isFenced());
-}
-
 fn findTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, replies: *store_testing.ReplyDigest) !void {
-    var path: [protocol.max_workspace_bytes]u8 = undefined;
-    var configuration = try completeConfiguration("budget-find", "", try canonicalCwd(std.testing.io, &path), "model-a");
-    configuration.configuration.tools = try .of(&.{ "bash", "find_tools" });
+    var configuration = try completeConfiguration("budget-find", "", "model-a");
+    configuration.configuration.tools = try .of(&.{ "find_tools", "shell" });
     configuration.configuration.loaded_tools = try .of(&.{"find_tools"});
     const session = (try replies.keep(storage.configure(&configuration, .{}))).accepted.session;
+    meter.start();
+    try std.testing.expect(try replies.keep(storage.commandExists("budget-find")));
+    try meter.stop(.commandExists);
+    try std.testing.expect(!try replies.keep(storage.commandExists("budget-find-absent")));
     try submitTestMessage(storage, tmp, "budget-find-input", "budget-find-key", session.slice(), "find tools");
     const model = (try replies.keep(storage.admitNextModelAttempt(.{}))).?.permit.binding;
     const calls = [_]TestingCall{.{ .item_id = "find-item", .name = "find_tools", .encoded_call_id = "find-call", .decoded_call_id = "find-call", .encoded_arguments = "{\\\"words\\\":\\\"absent0 absent1 absent2 absent3 absent4 absent5 absent6 absent7\\\"}", .decoded_arguments = "{\"words\":\"absent0 absent1 absent2 absent3 absent4 absent5 absent6 absent7\"}" }};
@@ -3115,9 +3031,7 @@ fn findTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, repli
 }
 
 fn coreTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, replies: *store_testing.ReplyDigest) !void {
-    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-    var command = try completeConfiguration("budget-core", "", workspace, "model-a");
+    var command = try completeConfiguration("budget-core", "", "model-a");
     command.configuration.tools.state = .value;
     command.configuration.tools = try .of(&.{ "message_agent", "start_agent" });
     const session = (try replies.keep(storage.configure(&command, .{}))).accepted.session;
@@ -3182,16 +3096,15 @@ fn stopTurn(case: *store_testing.Case, meter: *RoundMeter, replies: *store_testi
     const previous_storage = meter.storage;
     meter.storage = &storage;
     defer meter.storage = previous_storage;
-    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    var configure = try completeConfiguration("budget-action-stop", "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
-    configure.configuration.tools = try .of(&.{ "bash", "stop_action" });
+    var configure = try completeConfiguration("budget-action-stop", "", "model-a");
+    configure.configuration.tools = try .of(&.{ "shell", "stop_action" });
     configure.configuration.permission_mode.state = .value;
     try configure.configuration.permission_mode.value.set("bypass");
     const session = (try replies.keep(storage.configure(&configure, .{}))).accepted.session;
     try submitTestMessage(&storage, &tmp, "budget-stop-input", "budget-stop-input", session.slice(), "run");
     const model = (try replies.keep(storage.admitNextModelAttempt(.{}))).?.permit.binding;
     const calls = [_]TestingCall{
-        .{ .item_id = "target-item", .name = "bash", .encoded_call_id = "target-call", .decoded_call_id = "target-call", .encoded_arguments = "{\\\"cmd\\\":\\\"true\\\",\\\"description\\\":\\\"Budget target\\\"}", .decoded_arguments = "{\"cmd\":\"true\",\"description\":\"Budget target\"}" },
+        .{ .item_id = "target-item", .name = "shell", .encoded_call_id = "target-call", .decoded_call_id = "target-call", .encoded_arguments = "{\\\"operation\\\":\\\"run\\\",\\\"id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"cmd\\\":\\\"true\\\",\\\"description\\\":\\\"Budget target\\\"}", .decoded_arguments = "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"cmd\":\"true\",\"description\":\"Budget target\"}" },
         .{ .item_id = "stop-item", .name = "stop_action", .encoded_call_id = "stop-call", .decoded_call_id = "stop-call", .encoded_arguments = "{\\\"action\\\":\\\"1\\\"}", .decoded_arguments = "{\"action\":\"1\"}" },
     };
     try settleCallsForTesting(&storage, &tmp, model, "budget-stop-calls", &calls);
@@ -3210,11 +3123,11 @@ fn toolTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, repli
     try store_testing.attach(storage, parent.slice(), session.slice());
     try submitTestMessage(storage, tmp, "budget-tools-input", "budget-tools-key", session.slice(), "run");
     const first = (try replies.keep(storage.admitNextModelAttempt(.{}))).?.permit.binding;
-    const arguments = "{\\\"description\\\":\\\"Disk usage\\\",\\\"cmd\\\":\\\"df -h\\\",\\\"timeout_ms\\\":null}";
-    const decoded = "{\"description\":\"Disk usage\",\"cmd\":\"df -h\",\"timeout_ms\":null}";
+    const arguments = "{\\\"operation\\\":\\\"run\\\",\\\"id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"description\\\":\\\"Disk usage\\\",\\\"cmd\\\":\\\"df -h\\\",\\\"timeout_ms\\\":null}";
+    const decoded = "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Disk usage\",\"cmd\":\"df -h\",\"timeout_ms\":null}";
     const calls = [_]TestingCall{
-        .{ .item_id = "item-a", .name = "bash", .encoded_call_id = "call-a", .decoded_call_id = "call-a", .encoded_arguments = arguments, .decoded_arguments = decoded },
-        .{ .item_id = "item-b", .name = "bash", .encoded_call_id = "call-b", .decoded_call_id = "call-b", .encoded_arguments = arguments, .decoded_arguments = decoded },
+        .{ .item_id = "item-a", .name = "shell", .encoded_call_id = "call-a", .decoded_call_id = "call-a", .encoded_arguments = arguments, .decoded_arguments = decoded },
+        .{ .item_id = "item-b", .name = "shell", .encoded_call_id = "call-b", .decoded_call_id = "call-b", .encoded_arguments = arguments, .decoded_arguments = decoded },
     };
     try settleCallsForTesting(storage, tmp, first, "budget-calls", &calls);
     try store_testing.drainPeerMail(storage);
@@ -3285,7 +3198,7 @@ fn toolTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, repli
     var add_search: wire_request.ConfigureCommand = .{};
     try add_search.key.set("budget-add-search");
     try add_search.session.set(session.slice());
-    add_search.configuration.tools = try .of(&.{ "bash", "web_search" });
+    add_search.configuration.tools = try .of(&.{ "shell", "web_search" });
     add_search.configuration.tools.state = .value;
     try std.testing.expect(try replies.keep(storage.configure(&add_search, .{})) == .accepted);
     const continuation = (try replies.keep(storage.admitNextModelAttempt(.{}))).?.permit.binding;
@@ -3718,7 +3631,7 @@ test "SH-205 plan fits the Store scratch reservation" {
     try std.testing.expectEqual(7624, @sizeOf(Admission));
     try std.testing.expectEqual(10171, Admission.groupBytes(2));
     try std.testing.expectEqual(81277, Admission.groupBytes(transition.cohort_max));
-    try std.testing.expectEqual(6736, @sizeOf(transition.Plan(action_domain.AdmitNextBash)));
+    try std.testing.expectEqual(2624, @sizeOf(transition.Plan(action_domain.AdmitNextBash)));
     try std.testing.expectEqual(2288, @sizeOf(transition.Plan(TestingCohortDating)));
 }
 
@@ -4097,9 +4010,9 @@ test "SH-200 a transaction counts the statement bytes it has sent, and counts fr
     }.run);
 }
 
-fn configureInPass(storage: *Store, workspace: []const u8, n: usize) !void {
+fn configureInPass(storage: *Store, n: usize) !void {
     var key: [32]u8 = undefined;
-    var command = try completeConfiguration(try std.fmt.bufPrint(&key, "pass-{d}", .{n}), "", workspace, "model");
+    var command = try completeConfiguration(try std.fmt.bufPrint(&key, "pass-{d}", .{n}), "", "model");
     const configured = try storage.configure(&command, .{});
     try std.testing.expect(configured == .accepted);
 }
@@ -4119,8 +4032,6 @@ fn sh201_a_pass_of_accesses_shares_one_transaction(case: *store_testing.Case) !v
     var storage: Store = undefined;
     try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
-    var root: [protocol.max_store_bytes]u8 = undefined;
-    const workspace = root[0..try tmp.dir.realPath(std.testing.io, &root)];
     const batches = case.engine == .mysql;
     const Closer = enum { durability_ticket, settle };
     var configured: usize = 0;
@@ -4130,7 +4041,7 @@ fn sh201_a_pass_of_accesses_shares_one_transaction(case: *store_testing.Case) !v
             const deferral = storage.queue().groupForTesting();
             defer deferral.end();
             for (0..3) |_| {
-                try configureInPass(&storage, workspace, configured);
+                try configureInPass(&storage, configured);
                 configured += 1;
                 try std.testing.expectEqual(batches, engineOf(storage.testingLane()).inTransaction());
                 try std.testing.expectEqual(batches, engineOf(storage.testingLane()).groupBytes() != 0);
@@ -4159,7 +4070,7 @@ fn sh201_a_pass_of_accesses_shares_one_transaction(case: *store_testing.Case) !v
             try std.testing.expectEqual(@as(u64, 0), engineOf(storage.testingLane()).groupBytes());
         }
         if (batches) engineOf(storage.testingLane()).mysql.state.testing_metrics = .{};
-        try configureInPass(&storage, workspace, configured);
+        try configureInPass(&storage, configured);
         if (batches) try expectGroupCommit(engineOf(storage.testingLane()).mysql.state, .observed_write);
         configured += 1;
         try std.testing.expect(!engineOf(storage.testingLane()).inTransaction());
@@ -4187,13 +4098,11 @@ fn sh204_a_held_write_carries_the_survey() !void {
     try mt.openLive(&storage, &tmp);
     defer storage.close() catch {};
     storage.testing_oracles = false;
-    var root: [protocol.max_store_bytes]u8 = undefined;
-    const workspace = root[0..try tmp.dir.realPath(std.testing.io, &root)];
     const queries = &engineOf(storage.testingLane()).mysql.state.connection.queries;
     const capacity: action_domain.Capacity = .{ .free_credit = .one, .mcp_open = true };
     const deferral = storage.queue().groupForTesting();
     defer deferral.end();
-    try configureInPass(&storage, workspace, 0);
+    try configureInPass(&storage, 0);
     try std.testing.expect(engineOf(storage.testingLane()).inTransaction());
     const asked = try storage.dispatchWork(false, capacity);
     for (1..4) |n| {

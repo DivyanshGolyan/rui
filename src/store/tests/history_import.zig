@@ -128,8 +128,7 @@ fn sessionTakesMessagesOnlyOnceItsImportIsSealed(case: *store_testing.Case) !voi
     var early_child = try childCommand("import-busy-child", session.slice());
     try std.testing.expectEqual(protocol.ConfigurationRejection.session_importing, (try storage.configure(&early_child, .{})).rejected.code);
 
-    var workspace: [protocol.max_workspace_bytes]u8 = undefined;
-    var sender_config = try store_testing.completeConfiguration("import-busy-sender", "", try store_testing.canonicalCwd(std.testing.io, &workspace), "model-a");
+    var sender_config = try store_testing.completeConfiguration("import-busy-sender", "", "model-a");
     sender_config.configuration.tools = try .of(&.{"message_agent"});
     const sender = (try storage.configure(&sender_config, .{})).accepted.session;
     try store_testing.submitTestMessage(&storage, &tmp, "import-busy-sender-input", "import-busy-sender-input", sender.slice(), "send");
@@ -142,14 +141,14 @@ fn sessionTakesMessagesOnlyOnceItsImportIsSealed(case: *store_testing.Case) !voi
     };
     try fixtures.settleCallsForTesting(&storage, &tmp, model, "import-busy-calls", &calls);
     const blocked = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true }) orelse return error.ExpectedCoreWork).action;
-    try std.testing.expect(!try store_testing.sendMessage(&storage, blocked.binding, session.slice(), null));
+    try std.testing.expect(!try store_testing.sendMessage(&storage, blocked.binding, session.slice()));
 
     try std.testing.expect(try storage.sealHistoryImport(import.import_id, 0, .{}) == .sealed);
     const replayed = storage.submitMessageWithModel(&early, null, .{});
     try std.testing.expectEqual(protocol.MessageRejection.session_importing, replayed.rejected.code);
     try std.testing.expect(replayed.rejected.replayed);
     const fresh = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true }) orelse return error.ExpectedCoreWork).action;
-    try std.testing.expect(try store_testing.sendMessage(&storage, fresh.binding, session.slice(), null));
+    try std.testing.expect(try store_testing.sendMessage(&storage, fresh.binding, session.slice()));
     try store_testing.submitTestMessage(&storage, &tmp, "import-busy-later", "import-busy-later", session.slice(), "hello");
     var later_child = try childCommand("import-busy-later-child", session.slice());
     try std.testing.expect(try storage.configure(&later_child, .{}) == .accepted);

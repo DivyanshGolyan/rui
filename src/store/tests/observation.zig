@@ -1,3 +1,4 @@
+const diagnostic_read = @import("../../diagnostic_read.zig");
 const shared_fixtures = @import("../tests.zig");
 const std = @import("std");
 const protocol = @import("../../protocol.zig");
@@ -9,7 +10,6 @@ const command_domain = @import("../domain/command.zig");
 const store_testing = @import("../testing.zig");
 const syncer = @import("../syncer.zig");
 const AttemptBinding = store_core.AttemptBinding;
-const canonicalCwd = store_testing.canonicalCwd;
 const completeConfiguration = store_testing.completeConfiguration;
 const submitTestMessage = store_testing.submitTestMessage;
 const configureTestSessionWithMode = shared_fixtures.configureTestSessionWithMode;
@@ -117,9 +117,7 @@ test "observation since sibling Session commit advances an unchanged token" {
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-            var create = try completeConfiguration("observe-parent", "", workspace, "model-a");
+            var create = try completeConfiguration("observe-parent", "", "model-a");
             const parent = try storage.configure(&create, .{});
             try std.testing.expect(parent == .accepted);
             var observed: store_core.Observed = undefined;
@@ -132,7 +130,7 @@ test "observation since sibling Session commit advances an unchanged token" {
             try std.testing.expect(observed == .not_modified);
             try std.testing.expectEqualDeep(token, observed.not_modified);
 
-            var sibling = try completeConfiguration("observe-sibling", "", workspace, "model-a");
+            var sibling = try completeConfiguration("observe-sibling", "", "model-a");
             try std.testing.expect(try storage.configure(&sibling, .{}) == .accepted);
             const generation = storage.commit_generation.load(.acquire);
             try std.testing.expect(generation > token.generation);
@@ -151,16 +149,14 @@ test "observation since own Session commit reads full at its generation" {
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-            var create = try completeConfiguration("observe-own", "", workspace, "model-a");
+            var create = try completeConfiguration("observe-own", "", "model-a");
             const parent = try storage.configure(&create, .{});
             try std.testing.expect(parent == .accepted);
             var observed: store_core.Observed = undefined;
             try storage.observeCommand("observe-own", null, &observed);
             try std.testing.expect(observed == .full);
             const token = observed.full.token.?;
-            var update = try completeConfiguration("observe-update", parent.accepted.session.slice(), workspace, "model-a");
+            var update = try completeConfiguration("observe-update", parent.accepted.session.slice(), "model-a");
             update.configuration.label.state = .value;
             try update.configuration.label.value.set("Changed");
             try std.testing.expect(try storage.configure(&update, .{}) == .accepted);
@@ -185,9 +181,7 @@ test "observation since falls back for foreign future uncovered and restarted to
                 var storage: Store = undefined;
                 try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
                 defer storage.close() catch unreachable;
-                var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-                const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-                var create = try completeConfiguration("observe-fallback", "", workspace, "model-a");
+                var create = try completeConfiguration("observe-fallback", "", "model-a");
                 try std.testing.expect(try storage.configure(&create, .{}) == .accepted);
                 var observed: store_core.Observed = undefined;
                 try storage.observeCommand("observe-fallback", null, &observed);
@@ -198,7 +192,7 @@ test "observation since falls back for foreign future uncovered and restarted to
                 try expectFull(&storage, foreign, saved, &observed);
                 try expectFull(&storage, saved.at(saved.generation + 1), saved, &observed);
 
-                var sibling = try completeConfiguration("observe-fallback-sibling", "", workspace, "model-a");
+                var sibling = try completeConfiguration("observe-fallback-sibling", "", "model-a");
                 try std.testing.expect(try storage.configure(&sibling, .{}) == .accepted);
                 const generation = storage.commit_generation.load(.acquire);
                 {
@@ -257,14 +251,12 @@ test "observation since leaves absent and non Session targets untokened and repo
             try std.testing.expect(!protocol.validSessionId(observed.full.observation.target.slice()));
             try std.testing.expect(observed.full.token == null);
 
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-            var create = try completeConfiguration("observe-before-fence", "", workspace, "model-a");
+            var create = try completeConfiguration("observe-before-fence", "", "model-a");
             try std.testing.expect(try storage.configure(&create, .{}) == .accepted);
             try storage.observeCommand("observe-before-fence", null, &observed);
             try std.testing.expect(observed == .full);
             const token = observed.full.token.?;
-            var failed = try completeConfiguration("observe-fence", "", workspace, "model-a");
+            var failed = try completeConfiguration("observe-fence", "", "model-a");
             try std.testing.expect(try storage.configure(&failed, .{ .before_commit = true }) == .infrastructure_failure);
             try std.testing.expectError(error.MultiLaneDispatchUnavailable, storage.observeCommand("observe-before-fence", token, &observed));
             try std.testing.expectError(error.MultiLaneDispatchUnavailable, storage.observeCommand("observe-before-fence", null, &observed));
@@ -440,9 +432,7 @@ test "activity since sibling commit preserves end and own commit returns new ite
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-            var create = try completeConfiguration("activity-token-parent", "", workspace, "model-a");
+            var create = try completeConfiguration("activity-token-parent", "", "model-a");
             const parent = (try storage.configure(&create, .{})).accepted.session;
             var request: protocol.ActivityPage = .{};
             try request.session.set(parent.slice());
@@ -467,13 +457,13 @@ test "activity since sibling commit preserves end and own commit returns new ite
             try std.testing.expect(!page.not_modified);
             try std.testing.expect(page.token == null);
             request.direction = .forward;
-            var sibling = try completeConfiguration("activity-token-sibling", "", workspace, "model-a");
+            var sibling = try completeConfiguration("activity-token-sibling", "", "model-a");
             const sibling_session = (try storage.configure(&sibling, .{})).accepted.session;
             try storage.activityPage(&request, &page);
             try std.testing.expect(page.not_modified);
             try std.testing.expectEqualDeep(token.at(storage.commit_generation.load(.acquire)), page.token.?);
             try std.testing.expectEqual(end, page.end);
-            var update = try completeConfiguration("activity-token-update", parent.slice(), workspace, "model-a");
+            var update = try completeConfiguration("activity-token-update", parent.slice(), "model-a");
             update.configuration.label.state = .value;
             try update.configuration.label.value.set("Own change");
             try std.testing.expect(try storage.configure(&update, .{}) == .accepted);
@@ -481,7 +471,7 @@ test "activity since sibling commit preserves end and own commit returns new ite
             try std.testing.expect(!page.not_modified);
             try std.testing.expect(page.count > 0);
             try std.testing.expectEqualDeep(token.at(storage.commit_generation.load(.acquire)), page.token.?);
-            var second_update = try completeConfiguration("activity-token-second-update", parent.slice(), workspace, "model-a");
+            var second_update = try completeConfiguration("activity-token-second-update", parent.slice(), "model-a");
             second_update.configuration.label.state = .value;
             try second_update.configuration.label.value.set("Second own change");
             try std.testing.expect(try storage.configure(&second_update, .{}) == .accepted);
@@ -520,9 +510,7 @@ test "activity page is not_modified exactly while its since token still matches 
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-            var create = try completeConfiguration("activity-flag-parent", "", workspace, "model-a");
+            var create = try completeConfiguration("activity-flag-parent", "", "model-a");
             const parent = (try storage.configure(&create, .{})).accepted.session;
             var request: protocol.ActivityPage = .{};
             try request.session.set(parent.slice());
@@ -550,9 +538,7 @@ test "Current remains full when execution changes without a Session commit" {
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-            var create = try completeConfiguration("current-uncacheable", "", workspace, "model-a");
+            var create = try completeConfiguration("current-uncacheable", "", "model-a");
             const session = (try storage.configure(&create, .{})).accepted.session;
             const generation = storage.commit_generation.load(.acquire);
             for ([_]usize{ 0, 1 }) |occupied| {
@@ -584,7 +570,7 @@ fn releaseStall(io: std.Io, stall: *syncer.Syncer.Stall) void {
 
 const Probe = enum { read, settle };
 
-fn expectStalledProbe(case: *store_testing.Case, storage: *Store, count: u8, arena: std.mem.Allocator, probe: Probe) !void {
+fn expectStalledProbe(case: *store_testing.Case, storage: *Store, count: u8, probe: Probe) !void {
     var stall: syncer.Syncer.Stall = .{};
     const releaser = try std.Thread.spawn(.{}, releaseStall, .{ std.testing.io, &stall });
     defer releaser.join();
@@ -610,7 +596,11 @@ fn expectStalledProbe(case: *store_testing.Case, storage: *Store, count: u8, are
         });
     };
     switch (probe) {
-        .read => _ = try storage.readAgentsMdLatest(arena, session.slice()),
+        .read => {
+            var page: diagnostic_read.Page = undefined;
+            try storage.readDiagnostics(&.{ .session = session }, &page);
+            try std.testing.expectEqual(0, page.count);
+        },
         .settle => try storage.settle(),
     }
     try std.testing.expect(storage.settledGeneration() > before);
@@ -631,8 +621,8 @@ test "unowned writes, reads and settle wait for their syncs off the queue" {
             defer arena.deinit();
             _ = try storage.readModelCatalog(arena.allocator(), .{ .providers = &.{"openai"} });
             try storage.settle();
-            try expectStalledProbe(case, &storage, count, arena.allocator(), .read);
-            try expectStalledProbe(case, &storage, count, arena.allocator(), .settle);
+            try expectStalledProbe(case, &storage, count, .read);
+            try expectStalledProbe(case, &storage, count, .settle);
             try std.testing.expect(!storage.queue().lockedForTesting());
             try std.testing.expect(!storage.isFenced());
             try std.testing.expectEqual(@as(usize, 0), storage.queue().testing.locked_waits);

@@ -223,7 +223,7 @@ pub fn listsName(list: []const u8, name: []const u8) bool {
 }
 
 const text_capabilities: ToolCapabilities = .{ .catalog_provider = "openai", .tool_result_images = true, .can_read_images = false, .web_search = true };
-const golden_tools = "bash configure_mcp_server find_tools list_mcp_servers list_models message_agent read_transcript search_sessions skill start_agent stop_action timer watch_github web_search";
+const golden_tools = "configure_mcp_server find_tools list_mcp_servers list_models message_agent read_transcript search_sessions shell start_agent stop_action timer watch_github web_search";
 
 fn choice(state: input.FieldState, text: []const u8) Choice {
     var value: Choice = .{ .state = state };
@@ -283,16 +283,16 @@ fn creationFieldCases() !void {
     var count: usize = 0;
     for (models) |model| for (providers, 0..) |provider, provider_index| for ([_]bool{ false, true }) |has_parent| {
         for (states) |tools_state| for (states) |loaded_state| for (states) |permission_state| for (states) |effort_state| for (states) |compact_state| {
-            var tools = try input.ToolsField.of(&.{ "bash", "find_tools", "lookup" });
+            var tools = try input.ToolsField.of(&.{ "find_tools", "lookup", "shell" });
             tools.state = tools_state;
-            var loaded = try input.ToolsField.of(&.{ "bash", "find_tools" });
+            var loaded = try input.ToolsField.of(&.{ "find_tools", "shell" });
             loaded.state = loaded_state;
             const permission = choice(permission_state, "ask");
             const effort = choice(effort_state, "high");
             const compact = tokenField(compact_state, "00042");
             const resolved = resolve(capability.default_facts, .{
                 .creating = true,
-                .parent = if (has_parent) .{ .tools = "bash,configure_mcp_server,find_tools,list_mcp_servers,list_models,lookup,message_agent,read_transcript,search_sessions,skill,start_agent,stop_action,timer,watch_github,web_search", .permission_mode = .ask } else null,
+                .parent = if (has_parent) .{ .tools = "configure_mcp_server,find_tools,list_mcp_servers,list_models,lookup,message_agent,read_transcript,search_sessions,shell,start_agent,stop_action,timer,watch_github,web_search", .permission_mode = .ask } else null,
                 .direct_provider = provider,
                 .model = model.id,
                 .tool_capabilities = text_capabilities,
@@ -487,7 +487,7 @@ test "ADM-29 configuration field wire grammar" {
         pub fn release(_: ?File, _: ?Budget, _: u64, _: Io) void {}
     };
     const fields = [_][]const u8{ "tools", "loadedTools", "permissionMode", "effort", "compactAt" };
-    const values = [_][]const u8{ "[\"bash\",\"find_tools\"]", "[\"bash\"]", "\"ask\"", "\"high\"", "42" };
+    const values = [_][]const u8{ "[\"find_tools\",\"shell\"]", "[\"shell\"]", "\"ask\"", "\"high\"", "42" };
     const states = [_]input.FieldState{ .omitted, .value, .explicit_null };
     var total: usize = 0;
     var invalid: usize = 0;
@@ -505,7 +505,7 @@ test "ADM-29 configuration field wire grammar" {
             var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
             defer arena.deinit();
             const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), json.buffered(), .{});
-            var configuration: protocol.Requests(Custody).Configuration = .{ .workspace = .{ .value = .{ .len = 0 } } };
+            var configuration: protocol.Requests(Custody).Configuration = .{};
             const refusal = try protocol.parseAgentSpec(Custody, arena.allocator(), parsed.object, &configuration);
             const expected_field: ?[]const u8 = if (tools == .explicit_null) "spec.tools" else if (loaded == .explicit_null) "spec.loadedTools" else if (mode == .explicit_null) "spec.permissionMode" else null;
             if (expected_field) |field| {
@@ -527,6 +527,42 @@ test "ADM-29 configuration field wire grammar" {
     try std.testing.expectEqual(@as(usize, 1026), invalid);
 }
 
+test "child creation and later edits both enforce the supplied tool and permission grant" {
+    const empty = try input.ToolsField.of(&.{});
+    const shell = try input.ToolsField.of(&.{"shell"});
+    const omitted = choice(.omitted, "");
+    const bypass = choice(.value, "bypass");
+    const compact = tokenField(.omitted, "");
+    for ([_]bool{ true, false }) |creating| {
+        var request: Request = .{
+            .creating = creating,
+            .parent = .{ .tools = "", .permission_mode = .ask },
+            .direct_provider = .openai,
+            .model = "wide",
+            .tool_capabilities = text_capabilities,
+            .tools = &empty,
+            .loaded_tools = &.{},
+            .permission_mode = &omitted,
+            .reasoning_effort = &omitted,
+            .compaction_trigger = &compact,
+        };
+        const limited = resolve(&wide_model, request);
+        try std.testing.expect(limited.parent_refusal == null);
+        try std.testing.expectEqual(0, limited.tools.count);
+        if (creating) try std.testing.expectEqualStrings("ask", limited.permission_mode.value.slice());
+        request.tools = &shell;
+        try std.testing.expectEqualStrings("shell", resolve(&wide_model, request).parent_refusal.?.tools_not_in_parent);
+        request.parent.?.tools = "shell";
+        try std.testing.expect(resolve(&wide_model, request).parent_refusal == null);
+        request.permission_mode = &bypass;
+        try std.testing.expect(resolve(&wide_model, request).parent_refusal.? == .permission_mode_wider_than_parent);
+        request.parent.?.permission_mode = .bypass;
+        try std.testing.expect(resolve(&wide_model, request).parent_refusal == null);
+        request.permission_mode = &omitted;
+        if (creating) try std.testing.expectEqualStrings("ask", resolve(&wide_model, request).permission_mode.value.slice());
+    }
+}
+
 test "child compaction uses the selected connection" {
     const bindings = [_]struct { saved_provider: Provider, saved_compact_at: u64 }{
         .{ .saved_provider = .openai, .saved_compact_at = 900000 },
@@ -539,7 +575,7 @@ test "child compaction uses the selected connection" {
         try std.testing.expectEqual(binding.saved_compact_at, compactionTrigger(&wide_model, binding.saved_provider, "wide"));
         const resolved = resolve(&wide_model, .{
             .creating = true,
-            .parent = .{ .tools = "bash,configure_mcp_server,find_tools,list_mcp_servers,list_models,message_agent,read_transcript,search_sessions,skill,start_agent,stop_action,timer,watch_github,web_search", .permission_mode = .bypass },
+            .parent = .{ .tools = "configure_mcp_server,find_tools,list_mcp_servers,list_models,message_agent,read_transcript,search_sessions,shell,start_agent,stop_action,timer,watch_github,web_search", .permission_mode = .bypass },
             .direct_provider = .codex,
             .model = "wide",
             .tool_capabilities = text_capabilities,
@@ -638,17 +674,17 @@ fn toolProfileCases() !void {
         .{ .model = "unlisted-model", .accepts_images = true },
         .{ .model = "gpt-3.5-turbo-next", .accepts_images = true },
     };
-    const text_allowed = "bash configure_mcp_server find_tools list_mcp_servers list_models message_agent read_transcript search_sessions skill start_agent stop_action timer watch_github web_search";
-    const image_allowed = "bash configure_mcp_server find_tools list_mcp_servers list_models message_agent read_image read_transcript search_sessions skill start_agent stop_action timer watch_github web_search";
-    const parent_text = "bash,configure_mcp_server,find_tools,list_mcp_servers,list_models,message_agent,read_transcript,search_sessions,skill,start_agent,stop_action,timer,watch_github,web_search";
-    const parent_image = "bash,configure_mcp_server,find_tools,list_mcp_servers,list_models,message_agent,read_image,read_transcript,search_sessions,skill,start_agent,stop_action,timer,watch_github,web_search";
+    const text_allowed = golden_tools;
+    const image_allowed = "configure_mcp_server find_tools list_mcp_servers list_models message_agent read_image read_transcript search_sessions shell start_agent stop_action timer watch_github web_search";
+    const parent_text = "configure_mcp_server,find_tools,list_mcp_servers,list_models,message_agent,read_transcript,search_sessions,shell,start_agent,stop_action,timer,watch_github,web_search";
+    const parent_image = "configure_mcp_server,find_tools,list_mcp_servers,list_models,message_agent,read_image,read_transcript,search_sessions,shell,start_agent,stop_action,timer,watch_github,web_search";
     const mode = choice(.value, "ask");
     const effort = choice(.omitted, "");
     const compact = tokenField(.omitted, "");
     for (cases) |case| for ([_]bool{ false, true }) |tool_result_images| for ([_]bool{ false, true }) |can_read| for ([_]bool{ false, true }) |parent_has_image| for ([_]bool{ false, true }) |web_search| {
         for ([_]input.FieldState{ .omitted, .value, .explicit_null }) |tools_state| for ([_]input.FieldState{ .omitted, .value, .explicit_null }) |loaded_state| {
-            var tools = try input.ToolsField.of(&.{"bash"});
-            var loaded = try input.ToolsField.of(&.{"bash"});
+            var tools = try input.ToolsField.of(&.{"shell"});
+            var loaded = try input.ToolsField.of(&.{"shell"});
             tools.state = tools_state;
             loaded.state = loaded_state;
             const image = case.accepts_images and can_read and tool_result_images;

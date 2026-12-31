@@ -3,7 +3,6 @@ const testing = @import("../testing.zig");
 const store = @import("../Store.zig");
 const actions = @import("../domain/action.zig");
 const creation = @import("../domain/creation.zig");
-const skills = @import("../domain/skills.zig");
 const wire = @import("../../content_custody.zig");
 const commands = @import("../domain/command.zig");
 const fixtures = @import("../tests.zig");
@@ -37,26 +36,13 @@ fn expectOnlyChange(storage: *store.Store, since: u64, session: []const u8) !voi
 }
 
 const task = "inspect the build";
-const initial: skills.Initial = .{ .ready = .{ .encoded = "catalog metadata", .instruction = "catalog instruction" } };
-const bound: skills.MessageCapture = .{ .bound = .{
-    .skills = &.{ .{ .name = "review", .bytes = "review notes" }, .{ .name = "build", .bytes = "build notes" } },
-    .agents_md = &.{
-        .{ .directory = "/work", .text = "first" },
-        .{ .directory = "/work/lib", .text = "first" },
-        .{ .directory = "/work", .text = "first" },
-        .{ .directory = "/work", .text = "other" },
-        .{ .directory = "/work", .text = "first" },
-        .{ .directory = "/work", .text = "first" },
-    },
-} };
 
 const Agent = struct {
     parent: Ref,
     binding: actions.ActionAttemptBinding,
 
     fn propose(storage: *store.Store, tmp: *std.testing.TmpDir, pair: bool) !Agent {
-        var path: [@import("../../protocol.zig").max_workspace_bytes]u8 = undefined;
-        var create = try testing.completeConfiguration("parent", "", try testing.canonicalCwd(std.testing.io, &path), "model-a");
+        var create = try testing.completeConfiguration("parent", "", "model-a");
         create.configuration.tools = try .of(&.{"start_agent"});
         const parent = (try storage.configure(&create, .{})).accepted.session;
         try testing.submitTestMessage(storage, tmp, "input", "input", parent.slice(), "start the agent");
@@ -101,7 +87,7 @@ test "creation publishes a delayed birth after the faster root and above the lis
             const command: wire.ConfigureCommand = .{ .configuration = spec, .key = try .from("delayed") };
             const input: Submission = .{ .parent = parent, .source = .configure, .key = command.key.slice(), .digest = command.semanticDigest() };
             var reply: client_reply.ConfigureReply = undefined;
-            const posted = try input.send(&storage, commands.Configure, .{ .io = storage.io, .served = storage.servedSet(), .tools = storage.hostTools(), .command = &command, .preset = null, .initial_skills = null, .reload_capture = null, .allocator = std.testing.allocator, .committed = null, .reply = &reply, .receipt = null });
+            const posted = try input.send(&storage, commands.Configure, .{ .io = storage.io, .served = storage.servedSet(), .tools = storage.hostTools(), .command = &command, .preset = null, .reply = &reply, .receipt = null });
             const birth = posted.pair.to.id;
             try std.testing.expectEqual(1, try published(&storage));
             const width = @import("../../protocol.zig").session_list_page_size;
@@ -301,9 +287,9 @@ fn mailCreation(case: *testing.Case, source: creation.Source, scenario: enum { c
     var receipt: client_reply.CreationConfiguration = undefined;
     var result_buffer: [@import("../../tool_record.zig").HostToolSet.max_refusal_message_bytes]u8 = undefined;
     const posted = switch (source) {
-        .configure => try submission.send(&storage, commands.Configure, .{ .io = storage.io, .served = storage.servedSet(), .tools = storage.hostTools(), .command = &configure, .preset = null, .initial_skills = &initial, .reload_capture = null, .allocator = std.testing.allocator, .committed = null, .reply = &config_reply, .receipt = &receipt }),
-        .message => try submission.send(&storage, commands.SubmitMessage, .{ .io = storage.io, .served = storage.servedSet(), .tools = storage.hostTools(), .command = &message, .initial_skills = &initial, .captured = &bound, .committed = null, .parts_saving = &saving, .reply = &message_reply, .receipt = &receipt }),
-        else => try submission.send(&storage, commands.StartAgent, .{ .io = storage.io, .served = storage.servedSet(), .tools = storage.hostTools(), .caller = parent.slice(), .task = task, .attached = source == .attached_agent, .configuration = &spec, .binding = agent.?.binding, .initial_skills = &initial, .captured = &bound, .committed = null, .choice = .{ .model = "model-a", .connection = "codex" }, .result_buffer = &result_buffer }),
+        .configure => try submission.send(&storage, commands.Configure, .{ .io = storage.io, .served = storage.servedSet(), .tools = storage.hostTools(), .command = &configure, .preset = null, .reply = &config_reply, .receipt = &receipt }),
+        .message => try submission.send(&storage, commands.SubmitMessage, .{ .io = storage.io, .served = storage.servedSet(), .tools = storage.hostTools(), .command = &message, .committed = null, .parts_saving = &saving, .reply = &message_reply, .receipt = &receipt }),
+        else => try submission.send(&storage, commands.StartAgent, .{ .io = storage.io, .served = storage.servedSet(), .tools = storage.hostTools(), .caller = parent.slice(), .task = task, .attached = source == .attached_agent, .configuration = &spec, .binding = agent.?.binding, .committed = null, .choice = .{ .model = "model-a", .connection = "codex" }, .result_buffer = &result_buffer }),
     };
     const child: []const u8 = &posted.pair.to.ref;
     const count = testing.queryU64;
@@ -393,7 +379,7 @@ fn mailCreation(case: *testing.Case, source: creation.Source, scenario: enum { c
     } else if (abort) try std.testing.expect(result == .aborted) else if (source == .configure) {
         try std.testing.expectEqualStrings(child, result.configure.session.slice());
         try std.testing.expect(result.configure.created and result.configure.revision == 1 and !result.configure.replayed);
-        try std.testing.expect(result.configure.configuration.?.workspace.len == 0);
+        try std.testing.expect(result.configure.configuration.?.workspace == null);
     } else {
         try std.testing.expectEqualStrings(child, result.message.session.slice());
         try std.testing.expectEqualDeep(saving.reference.identity(), result.message.content.identity());
@@ -419,7 +405,7 @@ test "a creation whose frame cannot be read is left out, and another chat's mail
             const command: wire.ConfigureCommand = .{ .configuration = spec, .key = try .from("too-large") };
             const input: Submission = .{ .parent = parent, .source = .configure, .key = command.key.slice(), .digest = command.semanticDigest() };
             var reply: client_reply.ConfigureReply = undefined;
-            _ = try input.send(&storage, commands.Configure, .{ .io = storage.io, .served = storage.servedSet(), .tools = storage.hostTools(), .command = &command, .preset = null, .initial_skills = null, .reload_capture = null, .allocator = std.testing.allocator, .committed = null, .reply = &reply, .receipt = null });
+            _ = try input.send(&storage, commands.Configure, .{ .io = storage.io, .served = storage.servedSet(), .tools = storage.hostTools(), .command = &command, .preset = null, .reply = &reply, .receipt = null });
             const first = try fixtures.proposeMessageAgentCalls(&storage, &tmp, from.slice(), &.{.{ .id = healthy.slice(), .text = "one" }});
             try std.testing.expect(try storage.sendAgentMessage(first, healthy.slice(), .{}) == .queued);
             const frame = try testing.queryU64(&storage, "SELECT content_id FROM session_mail WHERE kind='create'", .{});
@@ -448,7 +434,7 @@ test "creation mail C rollback preserves the request and spends no publication" 
             const input: Submission = .{ .parent = parent, .source = .configure, .key = command.key.slice(), .digest = command.semanticDigest() };
             var reply: client_reply.ConfigureReply = undefined;
             _ = try issueBirth(&storage);
-            const posted = try input.send(&storage, commands.Configure, .{ .io = storage.io, .served = storage.servedSet(), .tools = storage.hostTools(), .command = &command, .preset = null, .initial_skills = null, .reload_capture = null, .allocator = std.testing.allocator, .committed = null, .reply = &reply, .receipt = null });
+            const posted = try input.send(&storage, commands.Configure, .{ .io = storage.io, .served = storage.servedSet(), .tools = storage.hostTools(), .command = &command, .preset = null, .reply = &reply, .receipt = null });
             var driver: Driver = .{ .storage = &storage };
             defer driver.deinit();
             var hook: creation_mail.Hook = .{};

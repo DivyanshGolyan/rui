@@ -89,7 +89,6 @@ test {
     _ = @import("overview_images.zig");
     _ = @import("host_pid.zig");
     _ = @import("BackgroundTools.zig");
-    _ = @import("skill_palette_tests.zig");
     _ = @import("Composer.zig");
     _ = @import("ImageViewer.zig");
     _ = @import("draft_image_store.zig");
@@ -183,7 +182,6 @@ test {
     _ = @import("command_spec.zig");
     _ = @import("protocol.zig");
     _ = @import("wire_request.zig");
-    _ = @import("session_skills.zig");
     _ = @import("creation_receipt_wire.zig");
     _ = @import("protocol_reply.zig");
     _ = @import("protocol_reply_store_tests.zig");
@@ -223,7 +221,6 @@ test {
     _ = @import("ConnectionUsage.zig");
     _ = @import("listing_slot.zig");
     _ = @import("server_mcp_tests.zig");
-    _ = @import("SessionEnvironments.zig");
     _ = @import("mcp_client.zig");
     _ = @import("mcp_management.zig");
     _ = @import("client.zig");
@@ -256,10 +253,8 @@ test {
     _ = @import("find_tools.zig");
     _ = @import("find_tools_tests.zig");
     _ = @import("mcp_refresh_tests.zig");
-    _ = @import("skills.zig");
     _ = @import("repository.zig");
     _ = @import("agents_md.zig");
-    _ = @import("session_skills.zig");
     _ = @import("client.zig");
     _ = @import("cli.zig");
     _ = @import("fixture_reach.zig");

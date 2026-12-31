@@ -1,3 +1,4 @@
+const diagnostic_read = @import("../../diagnostic_read.zig");
 const shared_fixtures = @import("../sqlite_tests.zig");
 const tests = @import("../tests.zig");
 const std = @import("std");
@@ -175,8 +176,7 @@ test "a non-deferring read whose sync fails answers StoreFenced and leaks no ans
     try fault.arm(&storage);
     defer fault.disarm();
     try sqlite.exec(storage.sqliteDatabase(), "INSERT INTO read_fail VALUES (1)");
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    try std.testing.expectError(error.StoreFenced, storage.readAgentsMdLatest(arena.allocator(), session.slice()));
+    var page: diagnostic_read.Page = undefined;
+    try std.testing.expectError(error.StoreFenced, storage.readDiagnostics(&.{ .session = session }, &page));
     try std.testing.expect(storage.isFenced());
 }

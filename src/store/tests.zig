@@ -88,7 +88,6 @@ const TestingAnswerPart = store_testing.TestingAnswerPart;
 const TurnOutcome = turn_domain.TurnOutcome;
 const ValidatedOutput = model_settlement_domain.ValidatedOutput;
 const answerTestTurn = store_testing.answerTestTurn;
-const canonicalCwd = store_testing.canonicalCwd;
 const completeConfiguration = store_testing.completeConfiguration;
 const completeMessage = store_testing.completeMessage;
 const configureTestSession = store_testing.configureTestSession;
@@ -253,11 +252,9 @@ pub fn configureTestSessionWithMode(
 }
 
 pub fn bashSessionConfiguration(key: []const u8, mode: []const u8) !wire_request.ConfigureCommand {
-    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-    var command = try completeConfiguration(key, "", workspace, "model-a");
+    var command = try completeConfiguration(key, "", "model-a");
     command.configuration.tools.state = .value;
-    command.configuration.tools = try .of(&.{"bash"});
+    command.configuration.tools = try .of(&.{"shell"});
     command.configuration.permission_mode.state = .value;
     try command.configuration.permission_mode.value.set(mode);
     return command;
@@ -272,7 +269,7 @@ pub fn proposeBash(storage: *Store, tmp: *std.testing.TmpDir, session: []const u
     defer std.testing.allocator.free(encoded);
     try settleCallsForTesting(storage, tmp, model, "calls", &.{.{
         .item_id = "call-item",
-        .name = "bash",
+        .name = "shell",
         .encoded_call_id = "call-id",
         .decoded_call_id = "call-id",
         .encoded_arguments = encoded[1 .. encoded.len - 1],
@@ -285,10 +282,8 @@ pub fn configurePeerSender(
     storage: *Store,
     key: []const u8,
 ) !protocol.Bounded(protocol.max_session_bytes) {
-    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-    var command = try completeConfiguration(key, "", workspace, "model-a");
-    command.configuration.tools = try .of(&.{ "bash", "message_agent" });
+    var command = try completeConfiguration(key, "", "model-a");
+    command.configuration.tools = try .of(&.{ "message_agent", "shell" });
     command.configuration.permission_mode.state = .value;
     try command.configuration.permission_mode.value.set("bypass");
     const reply = try storage.configure(&command, .{});
@@ -381,18 +376,18 @@ pub fn settleImportedCallsForTesting(
 
 const TestingLaunch = struct { capacity: action_domain.Capacity, input: *action_domain.ActionExecutionInput, head: ?*action_domain.ArgumentsHead = null };
 
-pub const launch_arguments = "{\"description\":\"Run\",\"cmd\":\"true\",\"timeout_ms\":5678}";
+pub const launch_arguments = "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Run\",\"cmd\":\"true\",\"timeout_ms\":5678}";
 
 pub fn settleLaunchCall(storage: *Store, tmp: *std.testing.TmpDir, binding: AttemptBinding, capacity: action_domain.Capacity, faults: Faults, input: *action_domain.ActionExecutionInput, pair: bool) !?action_domain.ActionAttemptAdmission {
     const calls = [_]TestingCall{
-        .{ .item_id = "launch-item", .name = "bash", .encoded_call_id = "launch-call", .decoded_call_id = "launch-call", .encoded_arguments = "{\\\"description\\\":\\\"Run\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":5678}", .decoded_arguments = launch_arguments },
-        .{ .item_id = "other-item", .name = "bash", .encoded_call_id = "other-call", .decoded_call_id = "other-call", .encoded_arguments = "{\\\"description\\\":\\\"Run\\\",\\\"cmd\\\":\\\"true\\\"}", .decoded_arguments = "{\"description\":\"Run\",\"cmd\":\"true\"}" },
+        .{ .item_id = "launch-item", .name = "shell", .encoded_call_id = "launch-call", .decoded_call_id = "launch-call", .encoded_arguments = "{\\\"operation\\\":\\\"run\\\",\\\"id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"description\\\":\\\"Run\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":5678}", .decoded_arguments = launch_arguments },
+        .{ .item_id = "other-item", .name = "shell", .encoded_call_id = "other-call", .decoded_call_id = "other-call", .encoded_arguments = "{\\\"operation\\\":\\\"run\\\",\\\"id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"description\\\":\\\"Run\\\",\\\"cmd\\\":\\\"true\\\"}", .decoded_arguments = "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Run\",\"cmd\":\"true\"}" },
     };
     return settleCalls(storage, tmp, binding, "launch", calls[0..if (pair) @as(usize, 2) else 1], faults, null, null, .{ .capacity = capacity, .input = input });
 }
 
 pub fn settleBashKeeping(storage: *Store, tmp: *std.testing.TmpDir, binding: AttemptBinding, capacity: action_domain.Capacity, input: *action_domain.ActionExecutionInput, head: *action_domain.ArgumentsHead, encoded: []const u8, decoded: []const u8) !?action_domain.ActionAttemptAdmission {
-    const call: TestingCall = .{ .item_id = "kept-item", .name = "bash", .encoded_call_id = "kept-call", .decoded_call_id = "kept-call", .encoded_arguments = encoded, .decoded_arguments = decoded };
+    const call: TestingCall = .{ .item_id = "kept-item", .name = "shell", .encoded_call_id = "kept-call", .decoded_call_id = "kept-call", .encoded_arguments = encoded, .decoded_arguments = decoded };
     return settleCalls(storage, tmp, binding, "kept", &.{call}, .{}, null, null, .{ .capacity = capacity, .input = input, .head = head });
 }
 
@@ -555,19 +550,19 @@ pub fn settleTwoActionsForTesting(
     const calls = [_]TestingCall{
         .{
             .item_id = "item-1",
-            .name = "bash",
+            .name = "shell",
             .encoded_call_id = "call\\nA",
             .decoded_call_id = "call\nA",
-            .encoded_arguments = "{\\\"description\\\":\\\"Run first command\\\",\\\"cmd\\\":\\\"one\\\",\\\"timeout_ms\\\":null}",
-            .decoded_arguments = "{\"description\":\"Run first command\",\"cmd\":\"one\",\"timeout_ms\":null}",
+            .encoded_arguments = "{\\\"operation\\\":\\\"run\\\",\\\"id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"description\\\":\\\"Run first command\\\",\\\"cmd\\\":\\\"one\\\",\\\"timeout_ms\\\":null}",
+            .decoded_arguments = "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Run first command\",\"cmd\":\"one\",\"timeout_ms\":null}",
         },
         .{
             .item_id = "item-2",
-            .name = "bash",
+            .name = "shell",
             .encoded_call_id = "call-B",
             .decoded_call_id = "call-B",
-            .encoded_arguments = "{\\\"description\\\":\\\"Run second command\\\",\\\"cmd\\\":\\\"two\\\",\\\"timeout_ms\\\":null}",
-            .decoded_arguments = "{\"description\":\"Run second command\",\"cmd\":\"two\",\"timeout_ms\":null}",
+            .encoded_arguments = "{\\\"operation\\\":\\\"run\\\",\\\"id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"description\\\":\\\"Run second command\\\",\\\"cmd\\\":\\\"two\\\",\\\"timeout_ms\\\":null}",
+            .decoded_arguments = "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Run second command\",\"cmd\":\"two\",\"timeout_ms\":null}",
         },
     };
     try settleCallsForTesting(storage, tmp, binding, file_prefix, &calls);
@@ -742,8 +737,7 @@ pub fn checkSessionReportsForTesting(context: anytype) !void {
             var storage: Store = undefined;
             try store_testing.testingStoreWith(engine, &storage, &tmp, std.testing.io, .{ .host_tool_set = &host_tool_set });
             defer storage.close() catch unreachable;
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            var command = try completeConfiguration("schema-mcp", "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
+            var command = try completeConfiguration("schema-mcp", "", "model-a");
             command.configuration.tools = try .of(&.{"fetch_page"});
             const configured = try storage.configure(&command, .{});
             try std.testing.expect(configured == .accepted);
@@ -885,7 +879,7 @@ pub const TestingListing = struct {
         }
         if (object.get("next").? == .object) {
             const next = object.get("next").?.object;
-            var continued: protocol.ListSessions = .{ .workspace = request.workspace };
+            var continued: protocol.ListSessions = .{ .archive = request.archive };
             if (next.get("through")) |through| {
                 continued.since = request.since;
                 continued.changed = .{ .through = try std.fmt.parseInt(u64, through.string, 10), .after_reference = next.get("after_reference").?.string[0..protocol.session_id_bytes].* };
@@ -959,7 +953,6 @@ pub fn TestingConfiguring(comptime Check: type) type {
         check: Check = .{},
         reserved_ref: @FieldType(configuration_domain.Request, "reserved_ref") = null,
         parent_creation: configuration_domain.ParentCreation = .configure,
-        initial_skills: ?*const skills_fixture_domain.Initial = null,
         receipt: @FieldType(configuration_domain.Request, "receipt") = null,
         frozen: ?*const configuration_domain.Creation = null,
         reads: *configuration_domain.ConfigurationReads = undefined,
@@ -980,7 +973,6 @@ pub fn TestingConfiguring(comptime Check: type) type {
                 .served = b.storage.servedSet(),
                 .session = b.session,
                 .configuration = b.configuration,
-                .initial_skills = b.initial_skills,
                 .parent_creation = b.parent_creation,
                 .reserved_ref = b.reserved_ref,
                 .receipt = b.receipt,
@@ -989,7 +981,7 @@ pub fn TestingConfiguring(comptime Check: type) type {
             while (true) switch (b.at) {
                 .prepare => {
                     b.reads = &r.configuring().reads;
-                    try configuration_domain.prepareConfiguration(r, b.session, b.configuration, b.reads, b.storage.hostTools(), false, null);
+                    try configuration_domain.prepareConfiguration(r, b.session, b.configuration, b.reads, b.storage.hostTools(), false);
                     b.at = .{ .validate = null };
                     return .round;
                 },
@@ -1345,7 +1337,7 @@ pub const TestingWorkShape = enum {
                 const session = try configureTestSessionAsk(storage, name);
                 try submitTestMessage(storage, tmp, name ++ "-message-file", name ++ "-message", session.slice(), "call");
                 const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-                const call = [_]TestingCall{.{ .item_id = name ++ "-item", .name = "bash", .encoded_call_id = name ++ "-call", .decoded_call_id = name ++ "-call", .encoded_arguments = "{\\\"description\\\":\\\"Run no-op command\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"description\":\"Run no-op command\",\"cmd\":\"true\",\"timeout_ms\":null}" }};
+                const call = [_]TestingCall{.{ .item_id = name ++ "-item", .name = "shell", .encoded_call_id = name ++ "-call", .decoded_call_id = name ++ "-call", .encoded_arguments = "{\\\"operation\\\":\\\"run\\\",\\\"id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"description\\\":\\\"Run no-op command\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Run no-op command\",\"cmd\":\"true\",\"timeout_ms\":null}" }};
                 try settleCallsForTesting(storage, tmp, binding, name ++ "-metadata", &call);
                 return session;
             },
@@ -1369,8 +1361,8 @@ pub fn costCycleForTesting(storage: *Store, tmp: *std.testing.TmpDir, session: [
     try submitTestMessage(storage, tmp, try std.fmt.bufPrint(&name, "cycle-{d}-input", .{index}), try std.fmt.bufPrint(&key, "cycle-{d}-key", .{index}), session, "list the files, then summarize");
     const binding = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
     const calls = [_]TestingCall{
-        .{ .item_id = "item-a", .name = "bash", .encoded_call_id = "call-a", .decoded_call_id = "call-a", .encoded_arguments = "{\\\"description\\\":\\\"List files\\\",\\\"cmd\\\":\\\"ls -la\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"description\":\"List files\",\"cmd\":\"ls -la\",\"timeout_ms\":null}" },
-        .{ .item_id = "item-b", .name = "bash", .encoded_call_id = "call-b", .decoded_call_id = "call-b", .encoded_arguments = "{\\\"description\\\":\\\"Remove files\\\",\\\"cmd\\\":\\\"rm -rf x\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"description\":\"Remove files\",\"cmd\":\"rm -rf x\",\"timeout_ms\":null}" },
+        .{ .item_id = "item-a", .name = "shell", .encoded_call_id = "call-a", .decoded_call_id = "call-a", .encoded_arguments = "{\\\"operation\\\":\\\"run\\\",\\\"id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"description\\\":\\\"List files\\\",\\\"cmd\\\":\\\"ls -la\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"List files\",\"cmd\":\"ls -la\",\"timeout_ms\":null}" },
+        .{ .item_id = "item-b", .name = "shell", .encoded_call_id = "call-b", .decoded_call_id = "call-b", .encoded_arguments = "{\\\"operation\\\":\\\"run\\\",\\\"id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"description\\\":\\\"Remove files\\\",\\\"cmd\\\":\\\"rm -rf x\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Remove files\",\"cmd\":\"rm -rf x\",\"timeout_ms\":null}" },
         .{ .item_id = "item-c", .name = "unknown", .encoded_call_id = "call-c", .decoded_call_id = "call-c", .encoded_arguments = "{}", .decoded_arguments = "{}" },
     };
     try settleCallsForTesting(storage, tmp, binding, try std.fmt.bufPrint(&name, "cycle-{d}-calls", .{index}), &calls);
@@ -1437,11 +1429,6 @@ pub const EntryPoint = @import("entry_point.zig").EntryPoint;
 
 pub const round_budgets: std.EnumArray(EntryPoint, u32) = .init(.{
     .commandExists = 1,
-    .messagePreflight = 1,
-    .readSkills = 1,
-    .readAgentsMd = 1,
-    .readAgentsMdLatest = 1,
-    .settleSkillTool = 3,
     .discoverMail = 1,
     .discoverResults = 1,
     .drainResult = 1,
@@ -1709,8 +1696,6 @@ pub fn recoverPairForTesting(storage: *Store, tmp: *std.testing.TmpDir, binding:
     for (ids) |_| try std.testing.expect(try storage.recoverOneUncertainAction(ActiveOperationFilter.empty()));
     return ids;
 }
-
-const skills_fixture_domain = @import("domain/skills.zig");
 
 pub fn expectWireMigrationFacts(storage: *Store, tmp: *std.testing.TmpDir) !void {
     _ = try expectOneWork(storage, tmp, "d8mv7p", "working");

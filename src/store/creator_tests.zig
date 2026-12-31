@@ -62,9 +62,7 @@ test "session creator records immediate attached and detached start_agent origin
                 try testing.testingStore(case, &storage, &tmp, std.testing.io);
                 var opened = true;
                 defer if (opened) storage.close() catch unreachable;
-                var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-                const workspace = try testing.canonicalCwd(std.testing.io, &workspace_buffer);
-                var root_command = try testing.completeConfiguration("creator-root", "", workspace, "model-a");
+                var root_command = try testing.completeConfiguration("creator-root", "", "model-a");
                 root_command.configuration.tools = try .of(&.{"start_agent"});
                 const root = (try storage.configure(&root_command, .{})).accepted.session;
                 try expectOrigin(&storage, root.slice(), null, null, .all, true);
@@ -161,9 +159,7 @@ test "session creator Configure and Message births preserve origin across archiv
             try root_file.writeStreamingAll(std.testing.io, "person task");
             var person = try testing.completeMessage("creator-person-message", "", root_file, "person task");
             defer person.removeTemporaryContent(std.testing.io) catch unreachable;
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            const workspace = try testing.canonicalCwd(std.testing.io, &workspace_buffer);
-            person.configuration = (try testing.completeConfiguration("unused-person", "", workspace, "model-a")).configuration;
+            person.configuration = (try testing.completeConfiguration("unused-person", "", "model-a")).configuration;
             const person_result = storage.submitMessageWithModel(&person, null, .{});
             try std.testing.expect(person_result == .accepted);
             try expectOrigin(&storage, person_result.accepted.session.slice(), null, null, .all, true);
@@ -184,7 +180,7 @@ test "session creator names the Session that sent a creatorless Session's first 
             var tools: wire_request.ConfigureCommand = .{};
             try tools.key.set("creator-sender-tools");
             try tools.session.set(sender);
-            tools.configuration.tools = try .of(&.{ "bash", "message_agent" });
+            tools.configuration.tools = try .of(&.{ "message_agent", "shell" });
             tools.configuration.permission_mode.state = .value;
             try tools.configuration.permission_mode.value.set("bypass");
             try std.testing.expect(try storage.configure(&tools, .{}) == .accepted);
@@ -194,10 +190,10 @@ test "session creator names the Session that sent a creatorless Session's first 
             const first = try fixtures.proposeMessageAgentCalls(&storage, &tmp, sender, &.{ .{ .id = configured.slice(), .text = "work on this" }, .{ .id = personal.slice(), .text = "work on this too" } });
             try testing.submitTestMessage(&storage, &tmp, "creator-personal-first", "creator-personal-first", personal.slice(), "work on this");
 
-            try std.testing.expect(try testing.sendMessage(&storage, first, configured.slice(), null));
+            try std.testing.expect(try testing.sendMessage(&storage, first, configured.slice()));
             try expectOrigin(&storage, configured.slice(), sender, null, .all, true);
             const second = try fixtures.nextMessageAgent(&storage);
-            try std.testing.expect(try testing.sendMessage(&storage, second, personal.slice(), null));
+            try std.testing.expect(try testing.sendMessage(&storage, second, personal.slice()));
             try expectOrigin(&storage, personal.slice(), null, null, .all, true);
         }
     }.run);

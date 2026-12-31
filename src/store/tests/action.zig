@@ -19,7 +19,6 @@ const LaneUnit = @import("../lane_unit.zig").Unit;
 const ActionSettlement = action_domain.ActionSettlement;
 const ActiveOperationFilter = action_domain.ActiveOperationFilter;
 const ContentReader = content_domain.ContentReader;
-const canonicalCwd = store_testing.canonicalCwd;
 const completeConfiguration = store_testing.completeConfiguration;
 const submitTestMessage = store_testing.submitTestMessage;
 const TestingCall = shared_fixtures.TestingCall;
@@ -37,7 +36,6 @@ const testingSessionReportWithProfile = shared_fixtures.testingSessionReportWith
 const transition = @import("../transition.zig");
 const InputCapture = @import("../../InputCapture.zig");
 const content_parts = @import("../domain/content_parts.zig");
-const agents_md_domain = @import("../domain/agents_md.zig");
 
 const expectActionEvidence = store_testing.expectActionEvidence;
 
@@ -253,11 +251,11 @@ test "earlier Action settlement remains authoritative after Session stop" {
             const model_binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
             const calls = [_]TestingCall{.{
                 .item_id = "settlement-first-item",
-                .name = "bash",
+                .name = "shell",
                 .encoded_call_id = "settlement-first-call",
                 .decoded_call_id = "settlement-first-call",
-                .encoded_arguments = "{\\\"description\\\":\\\"Run no-op command\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":null}",
-                .decoded_arguments = "{\"description\":\"Run no-op command\",\"cmd\":\"true\",\"timeout_ms\":null}",
+                .encoded_arguments = "{\\\"operation\\\":\\\"run\\\",\\\"id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"description\\\":\\\"Run no-op command\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":null}",
+                .decoded_arguments = "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Run no-op command\",\"cmd\":\"true\",\"timeout_ms\":null}",
             }};
             try settleCallsForTesting(&storage, &tmp, model_binding, "settlement-first-metadata", &calls);
             const action_id = try store_testing.queryU64(&storage, "SELECT action_id FROM action_operation", .{});
@@ -319,17 +317,15 @@ test "earlier Action settlement remains authoritative after Session stop" {
     }.run);
 }
 
-const test_bash_arguments = "{\\\"description\\\":\\\"Run\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":null}";
-const test_bash_decoded = "{\"description\":\"Run\",\"cmd\":\"true\",\"timeout_ms\":null}";
+const test_bash_arguments = "{\\\"operation\\\":\\\"run\\\",\\\"id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"description\\\":\\\"Run\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":null}";
+const test_bash_decoded = "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Run\",\"cmd\":\"true\",\"timeout_ms\":null}";
 const test_part_texts = [_][]const u8{ "Result part one.", "Result part two." };
-pub const test_agents_md = [_]agents_md_domain.Candidate{.{ .directory = "/repo", .text = "# AGENTS.md instructions for /repo\n\n<INSTRUCTIONS>\nroot\n</INSTRUCTIONS>" }};
-
 pub fn queueTestBash(storage: *Store, tmp: *std.testing.TmpDir, session: []const u8, comptime label: []const u8) !void {
     try submitTestMessage(storage, tmp, label ++ "-message", label ++ "-message", session, "run");
     const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
     try settleCallsForTesting(storage, tmp, model, label ++ "-metadata", &.{.{
         .item_id = label ++ "-item",
-        .name = "bash",
+        .name = "shell",
         .encoded_call_id = label ++ "-call",
         .decoded_call_id = label ++ "-call",
         .encoded_arguments = test_bash_arguments,
@@ -473,14 +469,12 @@ test "stopped action attempt through transition keeps the caller's saving and st
             const reference = saving.reference;
             const source = saving.source;
             var stopped: content_parts.Saving = undefined;
-            var captures: agents_md_domain.Saving = .{ .candidates = &.{} };
             const settled = try transition.apply(storage.testingLane(), action_domain.SettleAttempt, .{
                 .binding = action,
                 .code = .succeeded,
                 .result = "The tool finished.",
                 .saving = &saving,
                 .stopped = &stopped,
-                .captures = &captures,
                 .io = std.testing.io,
             }, .{});
             try std.testing.expectEqual(ActionSettlement.Outcome.session_stop, settled.outcome);
@@ -522,7 +516,7 @@ test "lane action settlement matches the single path" {
     }.run);
 }
 
-test "lane action settlement matches the single path for parts and AGENTS.md captures" {
+test "lane action settlement matches the single path for parts without AGENTS.md captures" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
@@ -545,13 +539,13 @@ test "lane action settlement matches the single path for parts and AGENTS.md cap
             defer batch_capture.close();
             try appendTextParts(&batch_capture, &test_part_texts);
 
-            const single_settled = try storage.settleActionAttemptResult(single, .succeeded, .{ .value = .{ .parts = try single_capture.seal() }, .agents_md = &test_agents_md }, .{});
-            const result = settleActionUnit(&storage, .{ .binding = batch, .code = .succeeded, .result = .{ .value = .{ .parts = try batch_capture.seal() }, .agents_md = &test_agents_md }, .faults = .{} });
+            const single_settled = try storage.settleActionAttemptResult(single, .succeeded, .{ .value = .{ .parts = try single_capture.seal() } }, .{});
+            const result = settleActionUnit(&storage, .{ .binding = batch, .code = .succeeded, .result = .{ .value = .{ .parts = try batch_capture.seal() } }, .faults = .{} });
             try std.testing.expectEqual(single_settled, try result);
             try expectPartRows(&storage, single.action_id, &test_part_texts);
             try expectPartRows(&storage, batch.action_id, &test_part_texts);
-            try std.testing.expectEqual(@as(u64, 1), try sessionCaptures(&storage, single_session.slice()));
-            try std.testing.expectEqual(@as(u64, 1), try sessionCaptures(&storage, batch_session.slice()));
+            try std.testing.expectEqual(@as(u64, 0), try sessionCaptures(&storage, single_session.slice()));
+            try std.testing.expectEqual(@as(u64, 0), try sessionCaptures(&storage, batch_session.slice()));
         }
     }.run);
 }
@@ -709,7 +703,7 @@ test "core tool table routes every built-in and promotion excludes the full core
             for (std.enums.values(records.Tool)) |tool| {
                 errdefer std.debug.print("table routing failed for {s}\n", .{@tagName(tool)});
                 const expected: records.Runner = switch (tool) {
-                    .bash => .bash,
+                    .shell => .bash,
                     .read_image => .read_image,
                     .watch_github => .github_pr_watch,
                     .timer => .timer,
@@ -724,8 +718,7 @@ test "core tool table routes every built-in and promotion excludes the full core
                 var storage: Store = undefined;
                 try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
                 defer storage.close() catch unreachable;
-                var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-                var command = try completeConfiguration("table-config", "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
+                var command = try completeConfiguration("table-config", "", "model-a");
                 command.configuration.tools = try .of(&.{@tagName(tool)});
                 const configured = try storage.configure(&command, .{});
                 if (!installed) {
@@ -737,8 +730,8 @@ test "core tool table routes every built-in and promotion excludes the full core
                 try submitTestMessage(&storage, &tmp, "table-input", "table-input", session.slice(), "call");
                 const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
                 const arguments = switch (tool) {
-                    .bash => "{\"cmd\":\"true\",\"description\":\"Run table check\"}",
-                    .read_image => "{\"path\":\"image.png\"}",
+                    .shell => "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"cmd\":\"true\",\"description\":\"Run table check\"}",
+                    .read_image => "{\"path\":\"/repo/image.png\"}",
                     .watch_github => "{\"url\":\"https://github.com/org/repo/pull/42\"}",
                     .timer => "{\"interval_minutes\":1,\"message\":\"Reminder\"}",
                     .message_agent => "{\"id\":\"zzzzzz\",\"text\":\"hi\"}",
@@ -837,8 +830,7 @@ test "a stop cancels an unattempted core tool" {
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            var command = try completeConfiguration("core-cancel-config", "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
+            var command = try completeConfiguration("core-cancel-config", "", "model-a");
             command.configuration.tools = try .of(&.{"read_transcript"});
             const configured = try storage.configure(&command, .{});
             try std.testing.expect(configured == .accepted);
@@ -902,7 +894,7 @@ test "Bash proposals retain exact order permission provenance denial and stop te
             try std.testing.expectError(error.ActionNotFound, storage.actionArguments(session.slice(), std.math.maxInt(u64)));
             try std.testing.expect(!storage.isFenced());
             try expectContent(&storage, try storage.actionCallId(session.slice(), first_action_id), "call\nA");
-            try expectContent(&storage, try storage.actionArguments(session.slice(), first_action_id), "{\"description\":\"Run first command\",\"cmd\":\"one\",\"timeout_ms\":null}");
+            try expectContent(&storage, try storage.actionArguments(session.slice(), first_action_id), "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Run first command\",\"cmd\":\"one\",\"timeout_ms\":null}");
 
             var deny: protocol.PermissionDecisionCommand = .{ .action_id = first_action_id };
             try deny.key.set("deny-first");
@@ -941,7 +933,7 @@ test "Bash proposals retain exact order permission provenance denial and stop te
                 break :second try std.fmt.parseInt(u64, second.action, 10);
             };
             try expectContent(&storage, try storage.actionCallId(session.slice(), second_action_id), "call-B");
-            try expectContent(&storage, try storage.actionArguments(session.slice(), second_action_id), "{\"description\":\"Run second command\",\"cmd\":\"two\",\"timeout_ms\":null}");
+            try expectContent(&storage, try storage.actionArguments(session.slice(), second_action_id), "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Run second command\",\"cmd\":\"two\",\"timeout_ms\":null}");
 
             var stop = try completeSessionStop("action-stop", session.slice());
             const action_stop = storage.stopSession(&stop, .{});
@@ -978,7 +970,7 @@ test "Bash proposals retain exact order permission provenance denial and stop te
                 defer input_reader.close();
                 var bytes: [128]u8 = undefined;
                 const count = try input_reader.read(0, &bytes);
-                try std.testing.expectEqualStrings(if (item.ordinal == 1) "{\"description\":\"Run first command\",\"cmd\":\"one\",\"timeout_ms\":null}" else "{\"description\":\"Run second command\",\"cmd\":\"two\",\"timeout_ms\":null}", bytes[0..count]);
+                try std.testing.expectEqualStrings(if (item.ordinal == 1) "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Run first command\",\"cmd\":\"one\",\"timeout_ms\":null}" else "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Run second command\",\"cmd\":\"two\",\"timeout_ms\":null}", bytes[0..count]);
                 results += 1;
             };
             try std.testing.expectEqual(@as(usize, 2), results);
@@ -1091,12 +1083,10 @@ test "a ready call whose arguments a database team deleted fails, not run, for e
             var storage: Store = undefined;
             try store_testing.testingStoreWith(case, &storage, &tmp, std.testing.io, .{ .host_tool_set = host_tool_set });
             defer storage.close() catch unreachable;
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-            var configure = try completeConfiguration("gone-arguments", "", workspace, "model-a");
+            var configure = try completeConfiguration("gone-arguments", "", "model-a");
             const tool = switch (runner) {
                 .core => "read_transcript",
-                .bash => "bash",
+                .bash => "shell",
                 .mcp => "fetch_page",
                 .read_image => "read_image",
                 .github_pr_watch => "watch_github",
@@ -1104,8 +1094,8 @@ test "a ready call whose arguments a database team deleted fails, not run, for e
                 else => unreachable,
             };
             const arguments_text = switch (runner) {
-                .bash => "{\"cmd\":\"printf gone\",\"description\":\"Print gone\",\"timeout_ms\":5678}",
-                .read_image => "{\"path\":\"./image.png\"}",
+                .bash => "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"cmd\":\"printf gone\",\"description\":\"Print gone\",\"timeout_ms\":5678}",
+                .read_image => "{\"path\":\"/repo/image.png\"}",
                 .github_pr_watch => "{\"url\":\"https://github.com/org/repo/pull/42\"}",
                 .timer => "{\"interval_minutes\":1,\"message\":\"Reminder\"}",
                 else => "{\"gone\":true}",
@@ -1183,11 +1173,9 @@ test "runner action seam covers selection admission input settlement stop and re
                     var storage: Store = undefined;
                     try store_testing.testingStoreWith(case, &storage, &tmp, std.testing.io, .{ .host_tool_set = &host_tool_set });
                     defer storage.close() catch unreachable;
-                    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-                    const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-                    var configure = try completeConfiguration("runner-seam", "", workspace, "model-a");
+                    var configure = try completeConfiguration("runner-seam", "", "model-a");
                     const tool = switch (runner) {
-                        .bash => "bash",
+                        .bash => "shell",
                         .mcp => "fetch_page",
                         .read_image => "read_image",
                         .github_pr_watch => "watch_github",
@@ -1195,8 +1183,8 @@ test "runner action seam covers selection admission input settlement stop and re
                         else => unreachable,
                     };
                     const arguments = switch (runner) {
-                        .bash => "{\"cmd\":\"printf seam\",\"description\":\"Print seam\",\"timeout_ms\":5678}",
-                        .read_image => "{\"path\":\"./image.png\"}",
+                        .bash => "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"cmd\":\"printf seam\",\"description\":\"Print seam\",\"timeout_ms\":5678}",
+                        .read_image => "{\"path\":\"/repo/image.png\"}",
                         .github_pr_watch => "{\"url\":\"https://github.com/org/repo/pull/42\"}",
                         .timer => "{\"interval_minutes\":1,\"message\":\"Reminder\"}",
                         else => "{}",
@@ -1287,10 +1275,8 @@ test "runner action seam covers selection admission input settlement stop and re
                         }
                         if (runner != .bash) try storage.readActionExecutionInput(runner, binding, &input);
                         if (runner == .bash) {
-                            try std.testing.expectEqualStrings(workspace, input.runner.bash.workspace.slice());
-                        } else if (runner == .read_image) {
-                            try std.testing.expectEqualStrings(workspace, input.runner.read_image.workspace.slice());
-                        } else if (runner == .github_pr_watch or runner == .timer) {
+                            try std.testing.expectEqualDeep(input.arguments, input.runner.bash.arguments.reference);
+                        } else if (runner == .read_image or runner == .github_pr_watch or runner == .timer) {
                             try std.testing.expectEqualStrings(@tagName(runner), @tagName(input.runner));
                         } else {
                             try std.testing.expect(input.runner.mcp.parent == null);
@@ -1342,8 +1328,7 @@ test "PRW-60 a settled watch call is selected only as a watch and reads its raw 
                 var storage: Store = undefined;
                 try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
                 defer storage.close() catch unreachable;
-                var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-                var configure = try completeConfiguration("watch-select", "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
+                var configure = try completeConfiguration("watch-select", "", "model-a");
                 configure.configuration.tools = try .of(&.{"watch_github"});
                 const configured = try storage.configure(&configure, .{});
                 try std.testing.expect(configured == .accepted);
@@ -1394,7 +1379,7 @@ test "PRW-60 a settled watch call is selected only as a watch and reads its raw 
     }.run);
 }
 
-test "read_image exact permission frozen workspace capacity background and stop share the Action owner" {
+test "read_image exact permission absolute path capacity background and stop share the Action owner" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             for ([_]bool{ false, true }) |background| {
@@ -1404,9 +1389,7 @@ test "read_image exact permission frozen workspace capacity background and stop 
                 try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
                 var opened = true;
                 defer if (opened) storage.close() catch unreachable;
-                var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-                const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-                var configure = try completeConfiguration("image-permission", "", workspace, "model-a");
+                var configure = try completeConfiguration("image-permission", "", "model-a");
                 configure.configuration.tools = try .of(&.{"read_image"});
                 try configure.configuration.permission_mode.value.set("ask");
                 const configured = try storage.configure(&configure, .{});
@@ -1415,7 +1398,7 @@ test "read_image exact permission frozen workspace capacity background and stop 
                 try submitTestMessage(&storage, &tmp, "image-input", "image-message", session.slice(), "inspect");
                 const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
                 try settleCallsForTesting(&storage, &tmp, model, "image-calls", &.{
-                    .{ .item_id = "image-item", .name = "read_image", .encoded_call_id = "image-call", .decoded_call_id = "image-call", .encoded_arguments = "{\\\"path\\\":\\\"missing.png\\\"}", .decoded_arguments = "{\"path\":\"missing.png\"}" },
+                    .{ .item_id = "image-item", .name = "read_image", .encoded_call_id = "image-call", .decoded_call_id = "image-call", .encoded_arguments = "{\\\"path\\\":\\\"/repo/missing.png\\\"}", .decoded_arguments = "{\"path\":\"/repo/missing.png\"}" },
                 });
                 const action_id = try store_testing.queryU64(&storage, "SELECT action_id FROM action_operation", .{});
                 const forged: action_domain.ReadyAction = .{ .session = model.session, .action_id = action_id, .runner = .read_image };
@@ -1435,13 +1418,6 @@ test "read_image exact permission frozen workspace capacity background and stop 
                     try promotion.session.set(session.slice());
                     try std.testing.expect(storage.backgroundAction(.{ .command = &promotion }, .{}) == .accepted);
                 }
-                var patch: wire_request.ConfigureCommand = .{};
-                try patch.key.set("image-workspace-change");
-                try patch.session.set(session.slice());
-                patch.configuration.workspace.state = .value;
-                try patch.configuration.workspace.value.set("/");
-                const refused_workspace = try storage.configure(&patch, .{});
-                try std.testing.expect(refused_workspace == .rejected and refused_workspace.rejected.code == .workspace_is_immutable);
                 var update: wire_request.ConfigureCommand = .{};
                 try update.key.set("image-config-change");
                 try update.session.set(session.slice());
@@ -1476,7 +1452,8 @@ test "read_image exact permission frozen workspace capacity background and stop 
                 const applied = try storage.configure(&update, .{});
                 try std.testing.expect(applied == .accepted and !applied.accepted.replayed);
                 try storage.readActionExecutionInput(.read_image, binding, &input);
-                try std.testing.expectEqualStrings(workspace, input.runner.read_image.workspace.slice());
+                try std.testing.expect(input.runner == .read_image);
+                try expectContent(&storage, input.arguments, "{\"path\":\"/repo/missing.png\"}");
                 var wrong = binding;
                 wrong.turn_id += 1;
                 try std.testing.expectError(error.StaleActionAttemptBinding, storage.readActionExecutionInput(.read_image, wrong, &input));
@@ -1589,12 +1566,12 @@ const NativePromotion = struct {
     }
 
     fn propose(storage: *Store, tmp: *std.testing.TmpDir, session: []const u8) !u64 {
-        return shared_fixtures.proposeBash(storage, tmp, session, "{\"description\":\"Held tool\",\"cmd\":\"true\"}");
+        return shared_fixtures.proposeBash(storage, tmp, session, "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Held tool\",\"cmd\":\"true\"}");
     }
 
     fn sendPeer(storage: *Store, tmp: *std.testing.TmpDir, sender: []const u8, target: []const u8, text: []const u8) !u64 {
         const binding = try shared_fixtures.proposeMessageAgent(storage, tmp, sender, target, text);
-        try std.testing.expect(try store_testing.sendMessage(storage, binding, target, null));
+        try std.testing.expect(try store_testing.sendMessage(storage, binding, target));
         return binding.action_id;
     }
 
@@ -1654,9 +1631,9 @@ test "a Bash call with deleted arguments does not hold back the calls on other l
             var gone: u64 = 0;
             for (0..6) |i| {
                 var name: [32]u8 = undefined;
-                var text: [96]u8 = undefined;
+                var text: [128]u8 = undefined;
                 const session = try shared_fixtures.configureTestSessionWithMode(&storage, try std.fmt.bufPrint(&name, "lane-{d}", .{i}), "bypass");
-                const action = try shared_fixtures.proposeBash(&storage, &tmp, session.slice(), try std.fmt.bufPrint(&text, "{{\"description\":\"Call {d}\",\"cmd\":\"true {d}\"}}", .{ i, i }));
+                const action = try shared_fixtures.proposeBash(&storage, &tmp, session.slice(), try std.fmt.bufPrint(&text, "{{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Call {d}\",\"cmd\":\"true {d}\"}}", .{ i, i }));
                 if (i == 0) gone = action;
             }
             try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=(SELECT i.arguments_content_id FROM action_operation a " ++
@@ -1685,9 +1662,9 @@ test "a damaged Bash call is left out and every other call is launched and watch
                 var bad_digest: [32]u8 = undefined;
                 for (&actions, 0..) |*action, i| {
                     var name: [32]u8 = undefined;
-                    var text: [96]u8 = undefined;
+                    var text: [128]u8 = undefined;
                     const session = try shared_fixtures.configureTestSessionWithMode(&storage, try std.fmt.bufPrint(&name, "member-{d}", .{i}), "bypass");
-                    const arguments = try std.fmt.bufPrint(&text, "{{\"description\":\"Member {d}\",\"cmd\":\"true {d}\"}}", .{ i, i });
+                    const arguments = try std.fmt.bufPrint(&text, "{{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Member {d}\",\"cmd\":\"true {d}\"}}", .{ i, i });
                     action.* = try shared_fixtures.proposeBash(&storage, &tmp, session.slice(), arguments);
                     if (i == corrupt) bad_digest = protocol.contentDigest(arguments);
                 }
@@ -1928,7 +1905,7 @@ test "a background Action alone leaves its Session and attached parent settled, 
             const root = try shared_fixtures.configureTestSessionWithMode(&storage, "root", "bypass");
             var request: wire_request.ConfigureCommand = .{};
             try request.key.set("attached-child");
-            request.configuration = try shared_fixtures.testingAgentSpec(&.{"bash"}, "bypass");
+            request.configuration = try shared_fixtures.testingAgentSpec(&.{"shell"}, "bypass");
             request.configuration.parent.state = .value;
             try request.configuration.parent.value.set(root.slice());
             const child = (try storage.configure(&request, .{})).accepted.session;
@@ -1936,7 +1913,7 @@ test "a background Action alone leaves its Session and attached parent settled, 
             _ = try NativePromotion.promoted(&storage, &tmp, child.slice());
             const binding = (try storage.admitNextActionAttempt(.{ .free_credit = .multiple, .mcp_open = true }, 30_000, .{})).?.permit.binding;
             try store_testing.drainPeerMail(&storage);
-            try expectWork(&storage, &tmp, child.slice(), "bash", true);
+            try expectWork(&storage, &tmp, child.slice(), "tool", true);
             try expectWork(&storage, &tmp, root.slice(), "working", true);
             const continuation = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
             try NativePromotion.finishModel(&storage, &tmp, continuation);
@@ -1971,7 +1948,7 @@ test "native promotion Session stop reaches old background Actions through attac
                 var request: @import("../../wire_request.zig").ConfigureCommand = .{};
                 var key: [32]u8 = undefined;
                 try request.key.set(try std.fmt.bufPrint(&key, "attached-{d}", .{depth}));
-                request.configuration = try shared_fixtures.testingAgentSpec(&.{"bash"}, "bypass");
+                request.configuration = try shared_fixtures.testingAgentSpec(&.{"shell"}, "bypass");
                 request.configuration.parent.state = .value;
                 try request.configuration.parent.value.set(sessions[depth - 1].slice());
                 sessions[depth] = (try storage.configure(&request, .{})).accepted.session;
@@ -2068,7 +2045,7 @@ test "native promotion reports stopped Actions until settlement while suppressin
                         const session = if (owed) child: {
                             var child: wire_request.ConfigureCommand = .{};
                             try child.key.set("child");
-                            child.configuration = try shared_fixtures.testingAgentSpec(&.{"bash"}, "ask");
+                            child.configuration = try shared_fixtures.testingAgentSpec(&.{"shell"}, "ask");
                             child.configuration.parent.state = .value;
                             try child.configuration.parent.value.set(root.slice());
                             break :child (try storage.configure(&child, .{})).accepted.session;
@@ -2144,12 +2121,12 @@ test "background final input joins the next Turn boundary without changing an in
                 try std.testing.expectEqual(cutoff, try store_testing.queryU64(&storage, "SELECT input_cutoff FROM model_call WHERE operation_id=?1", .{current.operation_id}));
                 if (timing == .running) {
                     try std.testing.expect((try storage.admitNextModelAttempt(.{})) == null);
-                    const arguments = "{\"description\":\"Continue the running Turn\",\"cmd\":\"true\"}";
+                    const arguments = "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Continue the running Turn\",\"cmd\":\"true\"}";
                     const encoded = try std.json.Stringify.valueAlloc(std.testing.allocator, arguments, .{});
                     defer std.testing.allocator.free(encoded);
                     try settleCallsForTesting(&storage, &tmp, current, "next-calls", &.{.{
                         .item_id = "next-call-item",
-                        .name = "bash",
+                        .name = "shell",
                         .encoded_call_id = "next-call-id",
                         .decoded_call_id = "next-call-id",
                         .encoded_arguments = encoded[1 .. encoded.len - 1],
@@ -2472,7 +2449,7 @@ test "background stop receipt suppresses final admission across settlement recov
                 const parent = try shared_fixtures.configureTestSessionWithMode(&storage, "parent", "bypass");
                 var configure: wire_request.ConfigureCommand = .{};
                 try configure.key.set("attached-child");
-                configure.configuration = try shared_fixtures.testingAgentSpec(&.{"bash"}, if (ending == .deny) "ask" else "bypass");
+                configure.configuration = try shared_fixtures.testingAgentSpec(&.{"shell"}, if (ending == .deny) "ask" else "bypass");
                 configure.configuration.parent.state = .value;
                 try configure.configuration.parent.value.set(parent.slice());
                 const child = (try storage.configure(&configure, .{})).accepted.session;
@@ -2528,7 +2505,7 @@ test "queue records source kinds and source predicates for person peer and actio
                 const parent = try shared_fixtures.configurePeerSender(&storage, "source-parent");
                 var configure: wire_request.ConfigureCommand = .{};
                 try configure.key.set("source-child");
-                configure.configuration = try shared_fixtures.testingAgentSpec(&.{"bash"}, "bypass");
+                configure.configuration = try shared_fixtures.testingAgentSpec(&.{"shell"}, "bypass");
                 configure.configuration.parent.state = .value;
                 try configure.configuration.parent.value.set(parent.slice());
                 const child = (try storage.configure(&configure, .{})).accepted.session;
@@ -2582,7 +2559,7 @@ test "background stop receipt excludes person peer and previously admitted final
                     const parent = try shared_fixtures.configurePeerSender(&storage, "parent");
                     var configure: wire_request.ConfigureCommand = .{};
                     try configure.key.set("attached-child");
-                    configure.configuration = try shared_fixtures.testingAgentSpec(&.{"bash"}, "bypass");
+                    configure.configuration = try shared_fixtures.testingAgentSpec(&.{"shell"}, "bypass");
                     configure.configuration.parent.state = .value;
                     try configure.configuration.parent.value.set(parent.slice());
                     const child = (try storage.configure(&configure, .{})).accepted.session;
@@ -2598,7 +2575,7 @@ test "background stop receipt excludes person peer and previously admitted final
                     switch (source) {
                         .person => try submitTestMessage(&storage, &tmp, "late-person", "late-person-key", child.slice(), "Pending person input"),
                         .peer => {
-                            try std.testing.expect(try store_testing.sendMessage(&storage, peer_send.?, child.slice(), null));
+                            try std.testing.expect(try store_testing.sendMessage(&storage, peer_send.?, child.slice()));
                             const continuation = (try storage.admitModelAttempt(if (idle) .open_turn_message else .tool_continuation, .{})).?.permit.binding;
                             try NativePromotion.finishModel(&storage, &tmp, continuation);
                         },
@@ -2637,7 +2614,7 @@ test "native promotion after stop receipt refuses a foreground call and preserve
                 const parent = try shared_fixtures.configureTestSessionWithMode(&storage, "parent", "bypass");
                 var configure: wire_request.ConfigureCommand = .{};
                 try configure.key.set("attached-child");
-                configure.configuration = try shared_fixtures.testingAgentSpec(&.{"bash"}, "bypass");
+                configure.configuration = try shared_fixtures.testingAgentSpec(&.{"shell"}, "bypass");
                 configure.configuration.parent.state = .value;
                 try configure.configuration.parent.value.set(parent.slice());
                 const child = (try storage.configure(&configure, .{})).accepted.session;
@@ -2798,7 +2775,7 @@ test "interrupt regression: person and peer Messages decline approval alongside 
                 try std.testing.expect(!storage.sessionMessaged(&watch.session, watch.generation, storage.recordedGeneration(), watch.staged));
                 const before_message = storage.recordedGeneration();
                 if (peer) {
-                    try std.testing.expect(try store_testing.sendMessage(&storage, sender_action, target.slice(), null));
+                    try std.testing.expect(try store_testing.sendMessage(&storage, sender_action, target.slice()));
                 } else {
                     try submitTestMessage(&storage, &tmp, "person-message", "person-message", target.slice(), "new person message");
                 }
@@ -3040,7 +3017,7 @@ test "an Action whose owner rows a database team deleted reads as gone while his
     try store_testing.forEachEngine(struct {
         const action_read = @import("../../action_read.zig");
         const Owner = enum { kept, action_deleted, session_deleted, resolution_disagrees };
-        const before_results = ";Run the tool.;function_call{\"id\":\"call-item\"}|bash|call-id|{\"description\":\"Held tool\",\"cmd\":\"true\"};results[call-id=";
+        const before_results = ";Run the tool.;function_call{\"id\":\"call-item\"}|shell|call-id|{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Held tool\",\"cmd\":\"true\"};results[call-id=";
         const after_results = "];published words;message.final_answer{\"id\":\"answer-item\"}|content.output_text=Done.;final words";
 
         fn run(case: *store_testing.Case) !void {
@@ -3474,7 +3451,7 @@ test "APV-10 Activity keeps Action values as received rows and, once applied, as
                 const key = try std.fmt.bufPrint(&key_buffer, "visible-person-{d}", .{index});
                 try submitTestMessage(&storage, &tmp, key, key, session.slice(), "visible person");
             }
-            try std.testing.expect(try store_testing.sendMessage(&storage, peer_send, session.slice(), null));
+            try std.testing.expect(try store_testing.sendMessage(&storage, peer_send, session.slice()));
             _ = try storage.settleActionAttempt(binding, .succeeded, "visible final", .{});
 
             var queued_request: protocol.ActivityPage = .{ .session = session, .direction = .forward, .kinds = .initOne(.received) };
@@ -3560,9 +3537,9 @@ test "a direct Bash admission keeps the leading arguments bytes it imported, new
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             const Arguments = enum { short, long, reused };
-            const long_arguments = "{\"cmd\":\"printf " ++ @as([3000]u8, @splat('x')) ++ "\"}";
-            const long_encoded = "{\\\"cmd\\\":\\\"printf " ++ @as([3000]u8, @splat('x')) ++ "\\\"}";
-            const short_encoded = "{\\\"description\\\":\\\"Run\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":5678}";
+            const long_arguments = "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"cmd\":\"printf " ++ @as([3000]u8, @splat('x')) ++ "\"}";
+            const long_encoded = "{\\\"operation\\\":\\\"run\\\",\\\"id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"cmd\\\":\\\"printf " ++ @as([3000]u8, @splat('x')) ++ "\\\"}";
+            const short_encoded = "{\\\"operation\\\":\\\"run\\\",\\\"id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"description\\\":\\\"Run\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":5678}";
             for (std.enums.values(Arguments)) |shape| {
                 var tmp = std.testing.tmpDir(.{});
                 defer tmp.cleanup();
@@ -3676,8 +3653,6 @@ test "direct and deferred Bash admissions preserve the same input and never rela
                     "AND a.sender_handle=?4 AND i.arguments_content_id=?5 AND a.resolution_code IS NULL";
                 const first_id = try store_testing.queryU64(&storage, attempted, .{ model.operation_id, 0, input.timeout_ms, input.sender_handle.slice(), input.runner.bash.arguments.content_id });
                 try std.testing.expectEqual(first_id, input.binding.action_id);
-                var cwd: [protocol.max_workspace_bytes]u8 = undefined;
-                try std.testing.expectEqualStrings(try canonicalCwd(std.testing.io, &cwd), input.runner.bash.workspace.slice());
                 try expectContent(&storage, input.arguments, shared_fixtures.launch_arguments);
                 if (path == .pair) {
                     const second = (try storage.admitNextBash(available, 1234, .{}, &input)).?;
@@ -3837,7 +3812,7 @@ test "L1 T02a Bash calls pending on every home are each launched once" {
                 try submitTestMessage(&storage, &tmp, try std.fmt.bufPrint(&file_name, "input-{d}", .{home}), try std.fmt.bufPrint(&message_key, "message-{d}", .{home}), sessions[home].slice(), "run");
                 const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
                 const call_id = try std.fmt.bufPrint(&call_name, "call-{d}", .{home});
-                const calls = [_]TestingCall{.{ .item_id = call_id, .name = "bash", .encoded_call_id = call_id, .decoded_call_id = call_id, .encoded_arguments = "{\\\"description\\\":\\\"Run\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":5678}", .decoded_arguments = shared_fixtures.launch_arguments }};
+                const calls = [_]TestingCall{.{ .item_id = call_id, .name = "shell", .encoded_call_id = call_id, .decoded_call_id = call_id, .encoded_arguments = "{\\\"operation\\\":\\\"run\\\",\\\"id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"description\\\":\\\"Run\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":5678}", .decoded_arguments = shared_fixtures.launch_arguments }};
                 try settleCallsForTesting(&storage, &tmp, model, try std.fmt.bufPrint(&calls_prefix, "calls-{d}", .{home}), &calls);
             }
             const available = action_domain.Capacity.fromFree(count, false);
@@ -4078,7 +4053,7 @@ test "a call that names another chat starts for neither, and the other chat's ow
                 try submitTestMessage(&storage, &tmp, name ++ "-input", name ++ "-input", session.slice(), "run");
                 const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
                 try settleCallsForTesting(&storage, &tmp, model, name ++ "-calls", &.{
-                    .{ .item_id = "item", .name = "bash", .encoded_call_id = "call", .decoded_call_id = "call", .encoded_arguments = test_bash_arguments, .decoded_arguments = test_bash_decoded },
+                    .{ .item_id = "item", .name = "shell", .encoded_call_id = "call", .decoded_call_id = "call", .encoded_arguments = test_bash_arguments, .decoded_arguments = test_bash_decoded },
                 });
             }
             storage.testing_oracles = false;
@@ -4118,7 +4093,7 @@ test "a call that names another chat starts for neither, and the other chat's ow
 
 test "a chat whose core call can never be settled is left out, and another chat's call settles" {
     try store_testing.forEachEngine(struct {
-        const Write = enum { resolve_core, find_tools, settle_skill, unavailable, arguments, full_history };
+        const Write = enum { resolve_core, find_tools, unavailable, arguments, full_history };
 
         fn run(case: *store_testing.Case) !void {
             for (std.enums.values(Write)) |write| try check(case, write);
@@ -4146,13 +4121,11 @@ test "a chat whose core call can never be settled is left out, and another chat'
         fn settle(unit: *LaneUnit, write: Write, work: action_domain.CoreWork) !void {
             var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
             defer arena.deinit();
-            const captured: @import("../domain/skills.zig").Capture = .{ .invocation = "skill" };
             const words: @import("../../find_tools_words.zig").FindTools = .{};
             if (write == .arguments) return readArguments(unit, &work.action);
             _ = try unit.submit(.{ .core_write = .{ .faults = .{}, .input = switch (write) {
                 .resolve_core, .full_history => .{ .resolve_core = .{ .binding = work.action.binding, .code = .succeeded, .result = "done" } },
                 .find_tools => .{ .find_tools = .{ .binding = work.action.binding, .arena = arena.allocator(), .words = &words, .refusal = "refused" } },
-                .settle_skill => .{ .settle_skill = .{ .binding = work.action.binding, .allocator = arena.allocator(), .captured = &captured } },
                 .arguments => unreachable,
                 .unavailable => .{ .unavailable = .{ .selected = work.unavailable_arguments, .code = .spawn_failed, .text = action_domain.unavailable_arguments_text } },
             } } });
@@ -4177,10 +4150,8 @@ test "a chat whose core call can never be settled is left out, and another chat'
             var storage: Store = undefined;
             try store_testing.testingStoreWith(case, &storage, &tmp, std.testing.io, .{ .lanes = 1 });
             defer storage.close() catch {};
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
             inline for (.{ "first", "second" }) |name| {
-                var configure = try completeConfiguration(name, "", workspace, "model-a");
+                var configure = try completeConfiguration(name, "", "model-a");
                 configure.configuration.tools = try .of(&.{"read_transcript"});
                 configure.configuration.permission_mode.state = .value;
                 try configure.configuration.permission_mode.value.set("bypass");
@@ -4231,11 +4202,9 @@ test "a core call whose permission revision is lost never starts, and another ch
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
             var sessions: [2]protocol.Bounded(protocol.max_session_bytes) = undefined;
             inline for (.{ "damaged", "healthy" }, &sessions) |name, *session| {
-                var configure = try completeConfiguration(name, "", workspace, "model-a");
+                var configure = try completeConfiguration(name, "", "model-a");
                 configure.configuration.tools = try .of(&.{"read_transcript"});
                 configure.configuration.permission_mode.state = .value;
                 try configure.configuration.permission_mode.value.set("bypass");
@@ -4490,14 +4459,14 @@ test "restart recovery leaves a Session's later Action alone after its first Act
             const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
             try settleCallsForTesting(&storage, &tmp, model, "two-metadata", &.{ .{
                 .item_id = "first-item",
-                .name = "bash",
+                .name = "shell",
                 .encoded_call_id = "first-call",
                 .decoded_call_id = "first-call",
                 .encoded_arguments = test_bash_arguments,
                 .decoded_arguments = test_bash_decoded,
             }, .{
                 .item_id = "second-item",
-                .name = "bash",
+                .name = "shell",
                 .encoded_call_id = "second-call",
                 .decoded_call_id = "second-call",
                 .encoded_arguments = test_bash_arguments,
@@ -4682,14 +4651,14 @@ test "admission holds later automatic and manual calls until the earlier invocat
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
             var create = try shared_fixtures.bashSessionConfiguration("ordered", "ask");
-            create.configuration.tools = try .of(&.{ "bash", "read_transcript" });
+            create.configuration.tools = try .of(&.{ "read_transcript", "shell" });
             const session = (try storage.configure(&create, .{})).accepted.session;
             try submitTestMessage(&storage, &tmp, "ordered-input", "ordered-input", session.slice(), "propose");
             const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
             try settleCallsForTesting(&storage, &tmp, model, "ordered-calls", &.{
-                .{ .item_id = "shell", .name = "bash", .encoded_call_id = "a", .decoded_call_id = "a", .encoded_arguments = "{\\\"cmd\\\":\\\"true\\\"}", .decoded_arguments = "{\"cmd\":\"true\"}" },
+                .{ .item_id = "shell", .name = "shell", .encoded_call_id = "a", .decoded_call_id = "a", .encoded_arguments = "{\\\"operation\\\":\\\"run\\\",\\\"id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"cmd\\\":\\\"true\\\"}", .decoded_arguments = "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"cmd\":\"true\"}" },
                 .{ .item_id = "read", .name = "read_transcript", .encoded_call_id = "b", .decoded_call_id = "b", .encoded_arguments = "{}", .decoded_arguments = "{}" },
-                .{ .item_id = "last", .name = "bash", .encoded_call_id = "c", .decoded_call_id = "c", .encoded_arguments = "{\\\"cmd\\\":\\\"true\\\"}", .decoded_arguments = "{\"cmd\":\"true\"}" },
+                .{ .item_id = "last", .name = "shell", .encoded_call_id = "c", .decoded_call_id = "c", .encoded_arguments = "{\\\"operation\\\":\\\"run\\\",\\\"id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"cmd\\\":\\\"true\\\"}", .decoded_arguments = "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"cmd\":\"true\"}" },
             });
             const first = try store_testing.queryU64(&storage, "SELECT min(action_id) FROM action_operation", .{});
             const last = try store_testing.queryU64(&storage, "SELECT max(action_id) FROM action_operation", .{});

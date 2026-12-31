@@ -4,9 +4,7 @@ const protocol = @import("../../protocol.zig");
 const store_core = @import("../Store.zig");
 const Store = store_core.Store;
 const reads_domain = @import("../domain/reads.zig");
-const skills_domain = @import("../domain/skills.zig");
 const store_testing = @import("../testing.zig");
-const canonicalCwd = store_testing.canonicalCwd;
 const completeConfiguration = store_testing.completeConfiguration;
 const configureTestSession = store_testing.configureTestSession;
 const settleItemsForTesting = store_testing.settleItemsForTesting;
@@ -286,14 +284,15 @@ fn instructionSkillAndHostedText() !void {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const catalog = skills_domain.Initial{ .ready = .{
-        .encoded = "{\"entries\":[{\"name\":\"audit\",\"description\":\"Audit a change\",\"path\":\"/skills/audit/SKILL.md\"}]}",
-        .instruction = "Available skills: audit with instrword at /skills/audit/SKILL.md",
-    } };
-    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-    var create = try completeConfiguration("search-kinds-config", "", workspace, "model-a");
-    const session = (try storage.configureWithInitialSkills(&create, null, &catalog, .{})).accepted.session;
+    var create = try completeConfiguration("search-kinds-config", "", "model-a");
+    const session = (try storage.configure(&create, .{})).accepted.session;
+    const catalog_instruction = "Available skills: audit with instrword at /skills/audit/SKILL.md";
+    try store_testing.seedCatalog(
+        &storage,
+        session.slice(),
+        "{\"entries\":[{\"name\":\"audit\",\"description\":\"Audit a change\",\"path\":\"/skills/audit/SKILL.md\"}]}",
+        catalog_instruction,
+    );
     try store_testing.submitTestMessageBound(&storage, &tmp, "search-kinds-input", "search-kinds-input", session.slice(), "use the skill", .{ .skills = &.{
         .{ .name = "audit", .bytes = "Check every change for skillword first." },
     } });
@@ -365,7 +364,7 @@ fn instructionSkillAndHostedText() !void {
     request.kinds = .initOne(.instruction);
     const instruction_before = storage.testing_content_work.read.load(.monotonic);
     try storage.searchActivity(&request, result);
-    try std.testing.expectEqual(@as(u64, catalog.ready.instruction.?.len), storage.testing_content_work.read.load(.monotonic) - instruction_before);
+    try std.testing.expectEqual(@as(u64, catalog_instruction.len), storage.testing_content_work.read.load(.monotonic) - instruction_before);
 
     for (cases) |case| {
         request.kinds = .initOne(.assistant);
@@ -611,8 +610,7 @@ test "corpus search keeps the original Message address when a Session is retried
 
 fn publishLinkedCorpusCalls(storage: *Store, tmp: *std.testing.TmpDir, key: []const u8, peer: []const u8, count: usize) !protocol.Bounded(protocol.max_session_bytes) {
     const fixtures = @import("../tests.zig");
-    var workspace: [protocol.max_workspace_bytes]u8 = undefined;
-    var create = try completeConfiguration(key, "", try canonicalCwd(std.testing.io, &workspace), "model-a");
+    var create = try completeConfiguration(key, "", "model-a");
     create.configuration.tools = try .of(&.{ "message_agent", "read_transcript" });
     create.configuration.permission_mode.state = .value;
     try create.configuration.permission_mode.value.set("bypass");

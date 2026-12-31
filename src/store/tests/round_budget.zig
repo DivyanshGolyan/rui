@@ -1,6 +1,5 @@
 const shared_fixtures = @import("../tests.zig");
 const std = @import("std");
-const protocol = @import("../../protocol.zig");
 const wire_request = @import("../../wire_request.zig");
 const store_core = @import("../Store.zig");
 const Store = store_core.Store;
@@ -15,7 +14,6 @@ const HistoricalEntryKind = historical_domain.HistoricalEntryKind;
 const HistoricalSettings = historical_domain.HistoricalSettings;
 const TestingPage = store_testing.TestingPage;
 const ModelOperationKind = historical_domain.ModelOperationKind;
-const canonicalCwd = store_testing.canonicalCwd;
 const completeConfiguration = store_testing.completeConfiguration;
 const configureTestSession = store_testing.configureTestSession;
 const settleCompactionForTesting = store_testing.settleCompactionForTesting;
@@ -72,9 +70,7 @@ test "creating configuration with a receipt keeps the configure round budget" {
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-            const create = try completeConfiguration("budget-create-receipt", "", workspace, "model-a");
+            const create = try completeConfiguration("budget-create-receipt", "", "model-a");
             var receipt: @import("../../creation_receipt.zig").Configuration = undefined;
             var meter: RoundMeter = .{ .storage = &storage };
             meter.start();
@@ -96,9 +92,7 @@ test "creating Message with a receipt keeps the no-output creation rounds" {
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-            const settings = try completeConfiguration("budget-message-settings", "", workspace, "model-a");
+            const settings = try completeConfiguration("budget-message-settings", "", "model-a");
             var message: wire_request.MessageCommand = .{ .configuration = settings.configuration };
             message.text = try shared_fixtures.testingBytesContent(&tmp, "budget-message-input", "initial");
             defer message.removeTemporaryContent(std.testing.io) catch unreachable;

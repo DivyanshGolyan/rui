@@ -135,7 +135,6 @@ const action_read = @import("domain/action_read.zig");
 const action_page = @import("../action_read.zig");
 const reads = @import("domain/reads.zig");
 const Pick = core.PickWork(.core);
-const skills = @import("domain/skills.zig");
 const app = @import("domain/app_call_steps.zig");
 const app_call = @import("domain/app_call.zig");
 const ReadCatalog = facts.ReadSelected;
@@ -319,6 +318,7 @@ const Terminal = struct {
     input: Unit.Failure,
     code: Bounded(96) = .{},
     detail: Bounded(512) = .{},
+    long_text: ?[]u8 = null,
 
     fn binding(self: *const Terminal) LaunchBinding {
         return switch (self.input) {
@@ -329,8 +329,14 @@ const Terminal = struct {
     fn own(self: *Terminal) !void {
         switch (self.input) {
             .action => |*a| {
-                try self.detail.set(a.result.value.text);
-                a.result.value.text = self.detail.slice();
+                const text = a.result.value.text;
+                if (text.len <= self.detail.bytes.len) {
+                    try self.detail.set(text);
+                    a.result.value.text = self.detail.slice();
+                } else {
+                    self.long_text = try self.allocator.dupe(u8, text);
+                    a.result.value.text = self.long_text.?;
+                }
             },
             inline .model, .refresh => |*m| try self.hold(&m.failure),
         }
@@ -361,6 +367,7 @@ const Terminal = struct {
     fn destroy(node: *std.DoublyLinkedList.Node) void {
         const self: *Terminal = @fieldParentPtr("node", node);
         if (self.input == .model) if (self.input.model.floor) |work| work.deinit();
+        if (self.long_text) |text| self.allocator.free(text);
         self.allocator.destroy(self);
     }
 };
@@ -511,7 +518,7 @@ pub const Unit = struct {
         refresh: struct { binding: core.AttemptBinding, evidence: @import("../diagnostic.zig").Evidence, failure: model.ModelFailure, disposition: model.ModelFailureClass, faults: core.Faults },
     };
 
-    pub fn queueFailure(u: *Unit, allocator: std.mem.Allocator, failure: Failure) !void {
+    pub fn queueTerminal(u: *Unit, allocator: std.mem.Allocator, failure: Failure) !void {
         const node = try allocator.create(Terminal);
         errdefer allocator.destroy(node);
         node.* = .{ .allocator = allocator, .input = failure };
@@ -733,7 +740,6 @@ pub const Unit = struct {
         mcp_hand: Job(task.HandToServer),
         mcp_tasks: Job(task.OpenPage),
         pick_core: struct { t: Pick, scratch: Pick.Scratch, run: transition.Run(Pick) },
-        skill_context: Job(skills.ToolContext),
         catalog: Job(ReadCatalog),
         transcript: Job(reads.ActivityQuery),
         parts: Job(PartStep),
@@ -741,7 +747,6 @@ pub const Unit = struct {
         action_read: Job(action_read.Query),
         resolve_core: Job(commands.ResolveCoreCall),
         find_tools: Job(Find),
-        settle_skill: Job(skills.SettleTool),
         unavailable: Job(action.ResolveSelected),
         decline: struct { command: @import("../command_input.zig").PermissionDecisionCommand, t: commands.DecidePermission, run: transition.Run(commands.DecidePermission) },
         catalog_source: Job(facts.SourceQuery),
@@ -788,7 +793,6 @@ pub const Unit = struct {
         input: union(enum) {
             resolve_core: commands.ResolveCoreCall.Input,
             find_tools: Find.Input,
-            settle_skill: skills.SettleTool.Input,
             unavailable: action.ResolveSelected.Input,
         },
     };
@@ -884,7 +888,6 @@ pub const Unit = struct {
         mcp_tasks: struct { after: u64, out: []task.Open, decoded: *task.open_tasks.Row },
         pick_core: action.Capacity,
         decline: struct { decision: @import("../command_input.zig").PermissionDecisionCommand, faults: core.Faults },
-        skill_context: struct { session: []const u8, arena: std.mem.Allocator, reload: bool },
         catalog: struct { arena: std.mem.Allocator, need: @import("../model_catalog.zig").Selection },
         core_write: CoreWrite,
         crossings: struct { clock: *Crossings, now: u64 },
@@ -1030,17 +1033,6 @@ pub const Unit = struct {
                 job.t = .{ .lane = u.lane, .capacity = capacity, .scratch = &job.scratch };
                 u.running(job.run.beginUnit(u.lane, &job.t, .{}));
             },
-            .skill_context => |input| {
-                u.select(.skill_context);
-                const job = &u.work.skill_context;
-                job.t = .{ .reading = .{ .session = input.session, .allocator = input.arena }, .instructions = null };
-                if (input.reload) {
-                    const list = try input.arena.create(@import("domain/agents_md.zig").LatestList);
-                    list.* = .{ .arena = input.arena };
-                    job.t.instructions = list;
-                }
-                u.running(job.run.beginUnit(u.lane, &job.t, .{}));
-            },
             .stop => |input| {
                 assert(u.lane.homes(&input.binding.session));
                 u.select(.stop);
@@ -1173,7 +1165,6 @@ pub const Unit = struct {
         mcp_hand: anyerror!task.HandToServer.Result,
         mcp_tasks: anyerror!usize,
         core_pick: anyerror!?action.CoreWork,
-        skill_context: anyerror!skills.ToolContext.Result,
         catalog: anyerror!ReadCatalog.Result,
         transcript: anyerror!void,
         parts: anyerror!PartStep.Result,
@@ -1279,10 +1270,6 @@ pub const Unit = struct {
             } else |err| err },
             inline .handoff, .mcp_refuse, .mcp_input, .hosted_check, .mcp_tasks => |*job, tag| @unionInit(Result, @tagName(tag), job.run.provenAnswer(u.lost())),
             .pick_core => |*job| .{ .core_pick = if (job.t.orLeftOut(job.run.answer)) |picked| picked orelse null else |err| err },
-            .skill_context => |*job| answer: {
-                defer job.t.reading.deinit();
-                break :answer .{ .skill_context = job.run.answer };
-            },
             .catalog => |*job| .{ .catalog = job.run.answer },
             .transcript => |*job| answer: {
                 defer job.t.deinit();
@@ -1299,7 +1286,7 @@ pub const Unit = struct {
             } else |err| err },
             .decline => |*job| .{ .core_done = u.declineAnswer(job) },
             .action_read => |*job| .{ .action_read = job.run.answer },
-            inline .resolve_core, .find_tools, .settle_skill, .unavailable => |*job| .{ .core_done = u.servedCore(job.t.owner().session, if (job.run.provenAnswer(u.lost())) |_| {} else |err| err) },
+            inline .resolve_core, .find_tools, .unavailable => |*job| .{ .core_done = u.servedCore(job.t.owner().session, if (job.run.provenAnswer(u.lost())) |_| {} else |err| err) },
             .publish => |*job| .{ .publish = job.run.provenAnswer(u.lost()) },
             .failure => .{ .preparation = {} },
             .failure_floor => |*job| blk: {
@@ -1520,7 +1507,7 @@ pub const Unit = struct {
                 u.cutOff(job.input.open, job.input.after, job);
             },
             inline else => |kind| u.beginMutation(kind, caller, others_ready),
-            .permission, .preflight, .report => {
+            .permission, .report => {
                 if (caller.kind == .permission) {
                     const decision: *core.Mutation(commands.DecidePermission) = @fieldParentPtr("loan", caller);
                     if (decision.input.target != null) {
@@ -1586,7 +1573,7 @@ pub const Unit = struct {
         const b = &u.work.bash;
         b.reservation = reservation;
         b.faults = faults;
-        b.input[0] = .{ .id = pick.key, .session = pick.session, .capacity = reservation.capacity, .timeout_ms = reservation.timeout_ms, .handle = sender, .workspace = reservation.offer().workspace() };
+        b.input[0] = .{ .id = pick.key, .session = pick.session, .capacity = reservation.capacity, .timeout_ms = reservation.timeout_ms, .handle = sender };
         Lane.startBatch(lane);
         u.running(b.begin(lane));
         return true;
@@ -1728,7 +1715,6 @@ pub const Unit = struct {
             .resolve_core => "core tool command",
             .find_tools => "find_tools core command",
             .stop => "stop_action core command",
-            .settle_skill => "skill core settlement",
             .page => "canonical request read",
             else => null,
         };
@@ -1833,7 +1819,7 @@ pub const Unit = struct {
     fn afterRun(u: *Unit) enum { continue_mail, finish_mail, finish_page, continue_read, finish_read, done, save } {
         return switch (u.work) {
             .mail => |hop| if (hop.writes()) .save else if (hop.continueLoan()) .continue_mail else .finish_mail,
-            .page, .query, .standing, .prepare, .failure_floor, .pick_core, .catalog_source, .catalog, .skill_context, .transcript, .parts, .action_read, .mcp_input, .hosted_check, .mcp_tasks => .done,
+            .page, .query, .standing, .prepare, .failure_floor, .pick_core, .catalog_source, .catalog, .transcript, .parts, .action_read, .mcp_input, .hosted_check, .mcp_tasks => .done,
             .activity_page => .finish_page,
             inline .read, .transcript_read => |*q, tag| if (q.t.continues(q.run.answer)) .continue_read else if (tag == .read) .finish_read else .done,
             else => .save,
@@ -2051,7 +2037,7 @@ pub const Unit = struct {
                 u.startMail(hop);
             },
             .catalog_source => _ = try u.submit(.catalog_source),
-            inline .catalog_save, .expire, .cut_off, .mcp_catalog, .mcp_refuse, .hosted_admit, .handoff, .mcp_hand, .stop, .decline, .resolve_core, .find_tools, .settle_skill, .unavailable, .publish => |*job, tag| {
+            inline .catalog_save, .expire, .cut_off, .mcp_catalog, .mcp_refuse, .hosted_admit, .handoff, .mcp_hand, .stop, .decline, .resolve_core, .find_tools, .unavailable, .publish => |*job, tag| {
                 job.t = if (tag == .publish) .atHome(job.t.input) else .{ .input = job.t.input };
                 u.beginWrite(job, job.run.core.faults, false);
             },
@@ -2059,12 +2045,8 @@ pub const Unit = struct {
             .hosted_check => |*job| _ = try u.submit(.{ .hosted_check = job.t.binding }),
             .mcp_tasks => |*job| _ = try u.submit(.{ .mcp_tasks = .{ .after = job.t.after, .out = job.t.page.out, .decoded = job.t.page.decoded } }),
             .mcp_input => |*job| _ = try u.submit(.{ .mcp_input = .{ .binding = job.t.facts.binding, .out = job.t.facts.out, .bytes = job.t.bytes } }),
-            inline .catalog, .skill_context, .transcript, .parts, .action_read => |*job, tag| {
-                switch (tag) {
-                    .parts => job.t.walk.restart(),
-                    .skill_context => {},
-                    else => job.t.restart(),
-                }
+            inline .catalog, .transcript, .parts, .action_read => |*job, tag| {
+                if (tag == .parts) job.t.walk.restart() else job.t.restart();
                 u.running(job.run.beginUnit(lane, &job.t, .{}));
             },
             .preflight => |*pre| u.startLoan(pre.caller, false),

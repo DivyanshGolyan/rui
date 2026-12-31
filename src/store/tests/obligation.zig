@@ -14,7 +14,6 @@ const store_testing = @import("../testing.zig");
 const old_store = @import("../old_store.zig");
 const TestingAnswerPart = store_testing.TestingAnswerPart;
 const answerTestTurn = store_testing.answerTestTurn;
-const canonicalCwd = store_testing.canonicalCwd;
 const completeConfiguration = store_testing.completeConfiguration;
 const configureTestSession = store_testing.configureTestSession;
 const settleItemsForTesting = store_testing.settleItemsForTesting;
@@ -484,9 +483,7 @@ test "descendant changes invalidate ancestor tokens without invalidating standal
                 var storage: Store = undefined;
                 try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
                 defer storage.close() catch unreachable;
-                var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-                const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-                var create = try completeConfiguration("invalidate-root", "", workspace, "model-a");
+                var create = try completeConfiguration("invalidate-root", "", "model-a");
                 create.configuration.tools = try .of(&.{"start_agent"});
                 const root = (try storage.configure(&create, .{})).accepted.session;
                 const child = if (shape == .standalone) standalone: {

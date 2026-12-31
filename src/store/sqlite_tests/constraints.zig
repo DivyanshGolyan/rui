@@ -1,7 +1,6 @@
 const shared_fixtures = @import("../sqlite_tests.zig");
 const tests = @import("../tests.zig");
 const std = @import("std");
-const protocol = @import("../../protocol.zig");
 const store_core = @import("../Store.zig");
 const Store = store_core.Store;
 const sqlite = @import("../sqlite.zig");
@@ -12,7 +11,6 @@ const configureTestSession = store_testing.configureTestSession;
 const submitTestMessage = store_testing.submitTestMessage;
 const TestingAsk = tests.TestingAsk;
 const TestingCall = tests.TestingCall;
-const TestingListing = tests.TestingListing;
 const TestingRound = tests.TestingRound;
 const TestingScript = tests.TestingScript;
 const configureTestSessionAsk = tests.configureTestSessionAsk;
@@ -32,7 +30,7 @@ test "lifecycle CHECKs reject null-valued invalid combinations on the CHECK itse
     try submitTestMessage(&storage, &tmp, "check-message", "check-message", session.slice(), "classify");
     const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
     const calls = [_]TestingCall{
-        .{ .item_id = "item-1", .name = "bash", .encoded_call_id = "call-1", .decoded_call_id = "call-1", .encoded_arguments = "{\\\"description\\\":\\\"Run\\\",\\\"cmd\\\":\\\"one\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"description\":\"Run\",\"cmd\":\"one\",\"timeout_ms\":null}" },
+        .{ .item_id = "item-1", .name = "shell", .encoded_call_id = "call-1", .decoded_call_id = "call-1", .encoded_arguments = "{\\\"operation\\\":\\\"run\\\",\\\"id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"description\\\":\\\"Run\\\",\\\"cmd\\\":\\\"one\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Run\",\"cmd\":\"one\",\"timeout_ms\":null}" },
         .{ .item_id = "item-2", .name = "other", .encoded_call_id = "call-2", .decoded_call_id = "call-2", .encoded_arguments = "{}", .decoded_arguments = "{}" },
     };
     try settleCallsForTesting(&storage, &tmp, binding, "check-metadata", &calls);
@@ -85,7 +83,7 @@ test "closed value columns accept exactly their values" {
     try submitTestMessage(&storage, &tmp, "values-message", "values-message", session.slice(), "classify");
     const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
     const calls = [_]TestingCall{
-        .{ .item_id = "item-1", .name = "bash", .encoded_call_id = "call-1", .decoded_call_id = "call-1", .encoded_arguments = "{\\\"description\\\":\\\"Run\\\",\\\"cmd\\\":\\\"one\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"description\":\"Run\",\"cmd\":\"one\",\"timeout_ms\":null}" },
+        .{ .item_id = "item-1", .name = "shell", .encoded_call_id = "call-1", .decoded_call_id = "call-1", .encoded_arguments = "{\\\"operation\\\":\\\"run\\\",\\\"id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"description\\\":\\\"Run\\\",\\\"cmd\\\":\\\"one\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Run\",\"cmd\":\"one\",\"timeout_ms\":null}" },
         .{ .item_id = "item-2", .name = "other", .encoded_call_id = "call-2", .decoded_call_id = "call-2", .encoded_arguments = "{}", .decoded_arguments = "{}" },
     };
     try settleCallsForTesting(&storage, &tmp, binding, "values-metadata", &calls);
@@ -196,7 +194,7 @@ test "each state-bearing row keeps exactly the time its state owns" {
     try submitTestMessage(&storage, &tmp, "time-message", "time-message", session.slice(), "classify");
     const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
     const calls = [_]TestingCall{
-        .{ .item_id = "item-1", .name = "bash", .encoded_call_id = "call-1", .decoded_call_id = "call-1", .encoded_arguments = "{\\\"description\\\":\\\"Run\\\",\\\"cmd\\\":\\\"one\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"description\":\"Run\",\"cmd\":\"one\",\"timeout_ms\":null}" },
+        .{ .item_id = "item-1", .name = "shell", .encoded_call_id = "call-1", .decoded_call_id = "call-1", .encoded_arguments = "{\\\"operation\\\":\\\"run\\\",\\\"id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"description\\\":\\\"Run\\\",\\\"cmd\\\":\\\"one\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Run\",\"cmd\":\"one\",\"timeout_ms\":null}" },
     };
     try settleCallsForTesting(&storage, &tmp, binding, "time-metadata", &calls);
 
@@ -247,42 +245,18 @@ test "each state-bearing row keeps exactly the time its state owns" {
     try std.testing.expectEqual(@as([cases.len]ConstraintProbe, @splat(.check_violation)), outcomes);
 }
 
-test "a Workspace is matched by its digest and then its text" {
+test "new Sessions and their replays create no historical origin" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
     try testingStore(&storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
-    var root: [protocol.max_store_bytes]u8 = undefined;
-    const first_workspace = root[0..try tmp.dir.realPath(std.testing.io, &root)];
-    var nested = try tmp.dir.createDirPathOpen(std.testing.io, "other", .{});
-    defer nested.close(std.testing.io);
-    var other_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    const other_workspace = other_buffer[0..try nested.realPath(std.testing.io, &other_buffer)];
-
-    var first_command = try completeConfiguration("digest-first", "", first_workspace, "model");
-    const first = (try storage.configure(&first_command, .{})).accepted.session;
-    var sibling_command = try completeConfiguration("digest-sibling", "", first_workspace, "model");
-    const sibling = (try storage.configure(&sibling_command, .{})).accepted.session;
-    {
-        var sql: [160]u8 = undefined;
-        const forged = std.fmt.bytesToHex(store_core.workspaceDigest(other_workspace), .lower);
-        try sqlite.exec(storage.sqliteDatabase(), try std.fmt.bufPrintSentinel(&sql, "UPDATE session_origin SET workspace_digest=x'{s}'", .{&forged}, 0));
-    }
-    var other_command = try completeConfiguration("digest-other", "", other_workspace, "model");
-    const other = (try storage.configure(&other_command, .{})).accepted.session;
-
-    const first_key = try store_testing.sqlite_only.queryU64(&storage, "SELECT workspace_key FROM session_origin WHERE birth_id=(SELECT birth_id FROM session WHERE session_ref=?1)", .{first.slice()});
-    try std.testing.expectEqual(first_key, try store_testing.sqlite_only.queryU64(&storage, "SELECT workspace_key FROM session_origin WHERE birth_id=(SELECT birth_id FROM session WHERE session_ref=?1)", .{sibling.slice()}));
-    try std.testing.expectEqual(first_key, try store_testing.sqlite_only.queryU64(&storage, "SELECT created_seq FROM session WHERE session_ref=?1", .{first.slice()}));
-    const other_key = try store_testing.sqlite_only.queryU64(&storage, "SELECT workspace_key FROM session_origin WHERE birth_id=(SELECT birth_id FROM session WHERE session_ref=?1)", .{other.slice()});
-    try std.testing.expectEqual(other_key, try store_testing.sqlite_only.queryU64(&storage, "SELECT created_seq FROM session WHERE session_ref=?1", .{other.slice()}));
-    try std.testing.expect(other_key != first_key);
-
-    var scope: protocol.Bounded(protocol.max_workspace_bytes) = .{};
-    try scope.set(other_workspace);
-    const listed = try TestingListing.read(&storage, &tmp, .{ .workspace = scope });
-    try listed.expectReferences(&.{other.slice()[0..protocol.session_id_bytes].*});
+    var command = try completeConfiguration("origin-free", "", "model");
+    const first = (try storage.configure(&command, .{})).accepted;
+    const replay = (try storage.configure(&command, .{})).accepted;
+    try std.testing.expect(!first.replayed and replay.replayed);
+    try std.testing.expectEqualStrings(first.session.slice(), replay.session.slice());
+    try std.testing.expectEqual(0, try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM session_origin", .{}));
 }
 
 test "a reference is checked when its row is written, not at commit" {

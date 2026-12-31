@@ -10,7 +10,6 @@ const reads_domain = @import("../domain/reads.zig");
 const report_domain = @import("../domain/report.zig");
 const session_report_read_domain = @import("../domain/session_report_read.zig");
 const store_testing = @import("../testing.zig");
-const skills_domain = @import("../domain/skills.zig");
 const ActionSettlement = action_domain.ActionSettlement;
 const ActionExecutionInput = action_domain.ActionExecutionInput;
 const TestingAnswerPart = store_testing.TestingAnswerPart;
@@ -127,7 +126,7 @@ test "Current and import reads bound work as local and unrelated history grow" {
             defer storage.close() catch unreachable;
             const fixed = try configureTestSession(&storage, "recent-fixed");
             const growing = try configureTestSession(&storage, "recent-growing");
-            const args = "{\"description\":\"Run\",\"cmd\":\"true\",\"timeout_ms\":null}";
+            const args = "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Run\",\"cmd\":\"true\",\"timeout_ms\":null}";
             const first_action = try shared_fixtures.proposeBash(&storage, &tmp, fixed.slice(), args);
             const other_action = try shared_fixtures.proposeBash(&storage, &tmp, growing.slice(), args);
             const subjects = [_]Subject{
@@ -262,6 +261,7 @@ test "Current excludes history while Full exposes exact closed Session inventory
             var parsed_current = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, current, .{});
             defer parsed_current.deinit();
             try std.testing.expect(parsed_current.value.object.get("full") == null);
+            try std.testing.expect(parsed_current.value.object.get("session").?.object.get("workspace") == null);
             try std.testing.expectEqualStrings("full", parsed_current.value.object.get("delta").?.string);
             try std.testing.expect(parsed_current.value.object.get("since").? == .null);
 
@@ -276,6 +276,7 @@ test "Current excludes history while Full exposes exact closed Session inventory
             defer parsed.deinit();
             try std.testing.expectEqualStrings("full", parsed.value.object.get("profile").?.string);
             const inventory = parsed.value.object.get("full").?.object;
+            try std.testing.expect(inventory.get("session_revisions").?.array.items[0].object.get("workspace") == null);
             inline for (.{ "session_revisions", "messages", "conversation", "turns", "model_operations", "tool_calls", "actions", "permission_decisions", "session_stops", "model_interruptions", "tool_results" }) |name| {
                 try std.testing.expect(inventory.get(name) != null);
             }
@@ -355,15 +356,11 @@ test "the full report reads Conversation entries other than Messages whose conte
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
             const session = try configureTestSession(&storage, "gone-entries");
-            const text = "question /demo";
-            var message = try store_testing.completeMessage("gone-entries-one", session.slice(), try tmp.dir.createFile(std.testing.io, "gone-entries-one", .{ .read = true }), text);
-            try message.text.file.?.writeStreamingAll(std.testing.io, text);
-            defer message.removeTemporaryContent(std.testing.io) catch unreachable;
-            const capture: skills_domain.MessageCapture = .{ .bound = .{
+            const agents_md = "# AGENTS.md instructions for /repo\n\n<INSTRUCTIONS>\nroot\n</INSTRUCTIONS>";
+            try store_testing.submitTestMessageBound(&storage, &tmp, "gone-entries-one", "gone-entries-one", session.slice(), "question /demo", .{
                 .skills = &.{.{ .name = "demo", .bytes = "demo body" }},
-                .agents_md = &.{.{ .directory = "/repo", .text = "# AGENTS.md instructions for /repo\n\n<INSTRUCTIONS>\nroot\n</INSTRUCTIONS>" }},
-            } };
-            try std.testing.expect(storage.submitMessageCapturedSkills(&message, null, null, &capture, .{}) == .accepted);
+                .agents_md = &.{.{ .directory = "/repo", .text = agents_md }},
+            });
             const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
             const items = [_][]const u8{
                 "{\"type\":\"message\",\"id\":\"m0\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"the output\",\"n\":0}]}",
@@ -372,7 +369,7 @@ test "the full report reads Conversation entries other than Messages whose conte
             try store_testing.settleItemsForTesting(&storage, &tmp, binding, &items, "answer");
             const before = try testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1024 * 1024, .full);
             defer std.testing.allocator.free(before);
-            const deleted = [_][]const u8{ "the output", "demo body", capture.bound.agents_md[0].text };
+            const deleted = [_][]const u8{ "the output", "demo body", agents_md };
             try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id IN (" ++ store_testing.served_content.ids ++ " WHERE e.session_ref=?1 AND e.entry_kind IN (3,4,5)) " ++
                 "AND content_id NOT IN (SELECT outcome_content_id FROM turn WHERE outcome_content_id IS NOT NULL)", .{session.slice()});
             try std.testing.expectEqual(@as(u64, deleted.len), try store_testing.queryU64(&storage, "SELECT count(*) FROM " ++ store_testing.served_content.entries ++ " LEFT JOIN content c ON c.content_id=" ++ store_testing.served_content.id ++ " WHERE e.session_ref=?1 AND c.content_id IS NULL", .{session.slice()}));
@@ -439,20 +436,14 @@ test "every Conversation entry kind reads deleted content as unavailable in the 
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
             const session = try configureTestSession(&storage, "damaged-entry");
-            var workspace: [protocol.max_workspace_bytes]u8 = undefined;
-            var update = try store_testing.completeConfiguration("damaged-entry-instructions", session.slice(), try store_testing.canonicalCwd(std.testing.io, &workspace), "model-a");
+            var update = try store_testing.completeConfiguration("damaged-entry-instructions", session.slice(), "model-a");
             const instructions = "be brief";
             update.configuration.instructions = .{ .state = .value, .borrowed = instructions.ptr, .length = instructions.len, .digest = protocol.contentDigest(instructions) };
             try std.testing.expect(try storage.configure(&update, .{}) == .accepted);
-            const text = "question /demo";
-            var message = try store_testing.completeMessage("damaged-entry-one", session.slice(), try tmp.dir.createFile(std.testing.io, "damaged-entry-one", .{ .read = true }), text);
-            try message.text.file.?.writeStreamingAll(std.testing.io, text);
-            defer message.removeTemporaryContent(std.testing.io) catch unreachable;
-            const capture: skills_domain.MessageCapture = .{ .bound = .{
+            try store_testing.submitTestMessageBound(&storage, &tmp, "damaged-entry-one", "damaged-entry-one", session.slice(), "question /demo", .{
                 .skills = &.{.{ .name = "demo", .bytes = "demo body" }},
                 .agents_md = &.{.{ .directory = "/repo", .text = agents_md }},
-            } };
-            try std.testing.expect(storage.submitMessageCapturedSkills(&message, null, null, &capture, .{}) == .accepted);
+            });
             const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
             const items = [_][]const u8{
                 "{\"type\":\"message\",\"id\":\"m0\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"the output\",\"n\":0}]}",
@@ -534,8 +525,7 @@ test "deleted Session instructions and output schema read as unavailable in ever
         }
 
         fn configure(storage: *Store, key: []const u8, session: []const u8, rules: []const u8, output_schema: ?[]const u8) !protocol.Bounded(protocol.max_session_bytes) {
-            var workspace: [protocol.max_workspace_bytes]u8 = undefined;
-            var command = try store_testing.completeConfiguration(key, session, try store_testing.canonicalCwd(std.testing.io, &workspace), "model-a");
+            var command = try store_testing.completeConfiguration(key, session, "model-a");
             command.configuration.instructions = .{ .state = .value, .borrowed = rules.ptr, .length = rules.len, .digest = protocol.contentDigest(rules) };
             if (output_schema) |bytes| command.configuration.output_schema = .{ .state = .value, .borrowed = bytes.ptr, .length = bytes.len, .digest = protocol.contentDigest(bytes) };
             const reply = try storage.configure(&command, .{});
@@ -864,17 +854,17 @@ test "Current, activity pages and Message progress report one work through an ap
             try storage.acknowledgeAction(admission.permit.binding, .{});
             const running = try testingSessionReport(&storage, &tmp, session.slice(), 1024 * 1024);
             defer std.testing.allocator.free(running);
-            var bash = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, running, .{});
-            defer bash.deinit();
-            const state = bash.value.object.get("work").?.object.get("state").?.object;
-            try std.testing.expectEqualStrings("bash", state.get("kind").?.string);
+            var parsed_running = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, running, .{});
+            defer parsed_running.deinit();
+            const state = parsed_running.value.object.get("work").?.object.get("state").?.object;
+            try std.testing.expectEqualStrings("tool", state.get("kind").?.string);
             try std.testing.expectEqualStrings("1", state.get("running").?.string);
             try std.testing.expectEqualStrings("1", state.get("approvals").?.string);
             rounds = storage.testing_content_work.rounds;
             message = (try store_testing.observeCommandForTesting(&storage, "mixed-message")).kind.message.?;
             try std.testing.expectEqual(rounds + 1, storage.testing_content_work.rounds);
             try std.testing.expectEqual(protocol.MessageProgressStatus.in_flight, message.work.?.state.progress().?);
-            try pageWorkAgrees(&storage, bash.value, action_id + 1);
+            try pageWorkAgrees(&storage, parsed_running.value, action_id + 1);
         }
     }.run);
 }
@@ -896,7 +886,6 @@ fn pageWorkAgrees(store: *Store, report: std.json.Value, first_action: ?u64) !vo
     try std.testing.expectEqual(first_action, page.work.work.first_action);
     const session = report.object.get("session").?.object;
     try std.testing.expectEqual(try std.fmt.parseInt(u64, session.get("revision").?.string, 10), page.work.revision);
-    try std.testing.expectEqualStrings(session.get("workspace").?.string, page.work.workspace.slice());
 }
 
 fn expectProgress(storage: *Store, key: []const u8, status: protocol.MessageProgressStatus) !void {
@@ -948,25 +937,25 @@ test "Current, activity pages and Message progress report one work in each state
             try answerTestTurn(&storage, &tmp, done.slice(), "one-work-answer", &answer);
             _ = try expectOneWork(&storage, &tmp, done.slice(), "finished");
 
-            const bash = try configureTestSessionAsk(&storage, "one-work-bash");
-            try submitTestMessage(&storage, &tmp, "one-work-bash-file", "one-work-bash-message", bash.slice(), "propose");
+            const tool = try configureTestSessionAsk(&storage, "one-work-tool");
+            try submitTestMessage(&storage, &tmp, "one-work-tool-file", "one-work-tool-message", tool.slice(), "propose");
             const proposing = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-            try settleTwoActionsForTesting(&storage, &tmp, proposing, "one-work-bash-metadata");
-            _ = try expectOneWork(&storage, &tmp, bash.slice(), "approval");
-            try expectProgress(&storage, "one-work-bash-message", .waiting_for_permission);
+            try settleTwoActionsForTesting(&storage, &tmp, proposing, "one-work-tool-metadata");
+            _ = try expectOneWork(&storage, &tmp, tool.slice(), "approval");
+            try expectProgress(&storage, "one-work-tool-message", .waiting_for_permission);
             var allow: protocol.PermissionDecisionCommand = .{ .action_id = try store_testing.queryU64(&storage, "SELECT min(action_id) FROM action_operation", .{}), .decision = .allow_once };
             try allow.key.set("one-work-allow");
-            try allow.session.set(bash.slice());
+            try allow.session.set(tool.slice());
             try std.testing.expect(storage.decidePermission(&allow, .{}) == .accepted);
             const action = (try storage.admitNextActionAttempt(.{ .free_credit = .one, .mcp_open = true }, 300_000, .{})).?.permit.binding;
-            _ = try expectOneWork(&storage, &tmp, bash.slice(), "bash");
-            try expectProgress(&storage, "one-work-bash-message", .in_flight);
-            var stop = try completeSessionStop("one-work-stop", bash.slice());
+            _ = try expectOneWork(&storage, &tmp, tool.slice(), "tool");
+            try expectProgress(&storage, "one-work-tool-message", .in_flight);
+            var stop = try completeSessionStop("one-work-stop", tool.slice());
             try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
-            try std.testing.expectEqual(try store_testing.queryU64(&storage, "SELECT stopped_at FROM command WHERE session_ref IS NOT NULL", .{}), try expectOneWork(&storage, &tmp, bash.slice(), "stopping"));
-            try expectProgress(&storage, "one-work-bash-message", .in_flight);
+            try std.testing.expectEqual(try store_testing.queryU64(&storage, "SELECT stopped_at FROM command WHERE session_ref IS NOT NULL", .{}), try expectOneWork(&storage, &tmp, tool.slice(), "stopping"));
+            try expectProgress(&storage, "one-work-tool-message", .in_flight);
             _ = try storage.settleActionAttempt(action, .succeeded, "Bash succeeded.", .{});
-            _ = try expectOneWork(&storage, &tmp, bash.slice(), "stopped");
+            _ = try expectOneWork(&storage, &tmp, tool.slice(), "stopped");
             try std.testing.expect(!storage.isFenced());
         }
     }.run);
@@ -986,11 +975,11 @@ test "Full reports every closed Action resolution without fencing" {
             const model_binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
             const calls = [_]TestingCall{.{
                 .item_id = "shutdown-report-item",
-                .name = "bash",
+                .name = "shell",
                 .encoded_call_id = "shutdown-report-call",
                 .decoded_call_id = "shutdown-report-call",
-                .encoded_arguments = "{\\\"description\\\":\\\"Run no-op command\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":1234}",
-                .decoded_arguments = "{\"description\":\"Run no-op command\",\"cmd\":\"true\",\"timeout_ms\":1234}",
+                .encoded_arguments = "{\\\"operation\\\":\\\"run\\\",\\\"id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"description\\\":\\\"Run no-op command\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":1234}",
+                .decoded_arguments = "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Run no-op command\",\"cmd\":\"true\",\"timeout_ms\":1234}",
             }};
             try settleCallsForTesting(&storage, &tmp, model_binding, "shutdown-report-metadata", &calls);
             const action_id = try store_testing.queryU64(&storage, "SELECT action_id FROM action_operation", .{});
@@ -1382,9 +1371,9 @@ test "Current reports preserve equal distinct and empty loaded tool names" {
         fn run(case: *store_testing.Case) !void {
             const Variant = struct { tools: []const []const u8, loaded: ?[]const []const u8 };
             const variants = [_]Variant{
-                .{ .tools = &.{ "bash", "find_tools" }, .loaded = null },
-                .{ .tools = &.{ "bash", "find_tools" }, .loaded = &.{ "bash", "find_tools" } },
-                .{ .tools = &.{ "bash", "find_tools" }, .loaded = &.{"find_tools"} },
+                .{ .tools = &.{ "find_tools", "shell" }, .loaded = null },
+                .{ .tools = &.{ "find_tools", "shell" }, .loaded = &.{ "find_tools", "shell" } },
+                .{ .tools = &.{ "find_tools", "shell" }, .loaded = &.{"find_tools"} },
                 .{ .tools = &.{}, .loaded = &.{} },
             };
             for (variants) |variant| {
@@ -1393,8 +1382,7 @@ test "Current reports preserve equal distinct and empty loaded tool names" {
                 var storage: Store = undefined;
                 try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
                 defer storage.close() catch unreachable;
-                var workspace: [protocol.max_workspace_bytes]u8 = undefined;
-                var command = try store_testing.completeConfiguration("report-names-config", "", try store_testing.canonicalCwd(std.testing.io, &workspace), "model-a");
+                var command = try store_testing.completeConfiguration("report-names-config", "", "model-a");
                 command.configuration.tools = try .of(variant.tools);
                 if (variant.loaded) |loaded| command.configuration.loaded_tools = try .of(loaded);
                 const configured = try storage.configure(&command, .{});
@@ -1440,12 +1428,10 @@ test "SH-146 Current reports name the lane root's app tools on the root, a child
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            var workspace: [protocol.max_workspace_bytes]u8 = undefined;
-            const workspace_path = try store_testing.canonicalCwd(std.testing.io, &workspace);
             const first = "[{\"name\":\"ask\",\"description\":\"Ask.\",\"input_schema\":{\"type\":\"object\"}},{\"name\":\"look\",\"description\":\"Look.\",\"input_schema\":{\"type\":\"object\"}}]";
             const second = "[{\"name\":\"other\",\"description\":\"Other.\",\"input_schema\":{\"type\":\"object\"}}]";
 
-            var root_command = try store_testing.completeConfiguration("app-report-root", "", workspace_path, "model-a");
+            var root_command = try store_testing.completeConfiguration("app-report-root", "", "model-a");
             declareReportAppTools(&root_command.configuration, first);
             const root_reply = try storage.configure(&root_command, .{});
             try std.testing.expect(root_reply == .accepted);
@@ -1519,12 +1505,10 @@ test "SH-147 Full reports name each revision's app tools across a declaration, a
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            var workspace: [protocol.max_workspace_bytes]u8 = undefined;
-            const workspace_path = try store_testing.canonicalCwd(std.testing.io, &workspace);
             const first = "[{\"name\":\"ask\",\"description\":\"Ask.\",\"input_schema\":{\"type\":\"object\"}},{\"name\":\"look\",\"description\":\"Look.\",\"input_schema\":{\"type\":\"object\"}}]";
             const second = "[{\"name\":\"other\",\"description\":\"Other.\",\"input_schema\":{\"type\":\"object\"}}]";
 
-            var root_command = try store_testing.completeConfiguration("app-full-root", "", workspace_path, "model-a");
+            var root_command = try store_testing.completeConfiguration("app-full-root", "", "model-a");
             declareReportAppTools(&root_command.configuration, first);
             const root_reply = try storage.configure(&root_command, .{});
             try std.testing.expect(root_reply == .accepted);
@@ -1591,7 +1575,7 @@ test "Current lists each unresolved background Action with its start, value coun
                     for (rows, expected) |row, want| {
                         const fields = row.object;
                         try std.testing.expectEqual(want.action, try std.fmt.parseInt(u64, fields.get("action").?.string, 10));
-                        try std.testing.expectEqualStrings("bash", fields.get("tool").?.string);
+                        try std.testing.expectEqualStrings("shell", fields.get("tool").?.string);
                         try std.testing.expectEqual(want.attempted, fields.get("attempted_at").? != .null);
                         try std.testing.expect(try std.fmt.parseInt(u64, fields.get("background_at").?.string, 10) > 0);
                         try std.testing.expectEqual(want.values, try std.fmt.parseInt(u64, fields.get("values").?.string, 10));
@@ -1744,8 +1728,8 @@ test "a call field a database team deleted reads unavailable in both reports aft
                 try std.testing.expectEqualStrings("pending", unresolved[0].object.get("authorization").?.string);
                 try std.testing.expect(unresolved[0].object.get("server") == null and running[0].object.get("server") == null);
             } else {
-                try std.testing.expectEqualStrings("bash", unresolved[0].object.get("tool").?.string);
-                try std.testing.expectEqualStrings("bash", running[0].object.get("tool").?.string);
+                try std.testing.expectEqualStrings("shell", unresolved[0].object.get("tool").?.string);
+                try std.testing.expectEqualStrings("shell", running[0].object.get("tool").?.string);
             }
             const full = try testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1024 * 1024, .full);
             defer std.testing.allocator.free(full);
@@ -1765,6 +1749,6 @@ fn expectBackgroundActions(storage: *Store, dir: *std.testing.TmpDir, session: [
     for (rows, expected) |row, action| {
         try std.testing.expectEqual(action, try std.fmt.parseInt(u64, row.object.get("action").?.string, 10));
         try std.testing.expect(row.object.get("attempted_at").? == .null);
-        try std.testing.expectEqualStrings("bash", row.object.get("tool").?.string);
+        try std.testing.expectEqualStrings("shell", row.object.get("tool").?.string);
     }
 }

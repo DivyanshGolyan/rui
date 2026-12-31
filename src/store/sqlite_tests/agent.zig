@@ -22,9 +22,7 @@ const testingStore = store_testing.testingSqliteStore;
 const expectDenseSessionPositions = shared_fixtures.expectDenseSessionPositions;
 
 fn configureMessagingSession(storage: *Store, key: []const u8) !protocol.Bounded(protocol.max_session_bytes) {
-    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    const workspace = try store_testing.canonicalCwd(std.testing.io, &workspace_buffer);
-    var command = try store_testing.completeConfiguration(key, "", workspace, "model-a");
+    var command = try store_testing.completeConfiguration(key, "", "model-a");
     command.configuration.tools.state = .value;
     command.configuration.tools = try .of(&.{"message_agent"});
     command.configuration.permission_mode.state = .value;
@@ -84,9 +82,8 @@ test "a message_agent call claims, admits from its Session and resolves on ackno
 
     const first = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
     try std.testing.expectEqualStrings(caller.slice(), first.session.slice());
-    const bound: @import("../domain/skills.zig").MessageCapture = .{ .bound = .{ .skills = &.{.{ .name = "demo", .bytes = "demo body" }} } };
-    try std.testing.expect(try store_testing.sendMessage(&storage, first.binding, receiver.slice(), &bound));
-    try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM context_capture k JOIN admission m ON m.admission_id=k.admission_id WHERE m.session_ref=?1 AND k.position=1 AND k.name='demo'", .{receiver.slice()}));
+    try std.testing.expect(try store_testing.sendMessage(&storage, first.binding, receiver.slice()));
+    try std.testing.expectEqual(@as(u64, 0), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM context_capture k JOIN admission m ON m.admission_id=k.admission_id WHERE m.session_ref=?1", .{receiver.slice()}));
     const second = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
     try std.testing.expect(second.binding.action_id != first.binding.action_id);
     try std.testing.expect(try storage.sendAgentMessage(second.binding, "zzzzzz", .{}) == .failed);
@@ -323,7 +320,7 @@ test "a child's core call selected before its parent stopped can deliver before 
 
     var stop = try completeSessionStop("priority-stop", parent.slice());
     try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
-    try std.testing.expect(try store_testing.sendMessage(&storage, selected.binding, parent.slice(), null));
+    try std.testing.expect(try store_testing.sendMessage(&storage, selected.binding, parent.slice()));
     try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{parent.slice()}));
     try expectStoppedEnding(&storage, parent, model.turn_id);
     try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{parent.slice()}));
@@ -338,16 +335,14 @@ test "a child's start_agent call selected before its parent stopped is cancelled
     try testingStore(&storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
 
-    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    const workspace = try store_testing.canonicalCwd(std.testing.io, &workspace_buffer);
     const parent = try configureTestSession(&storage, "start-priority-parent");
-    var create = try store_testing.completeConfiguration("start-priority-child", "", workspace, "model-a");
+    var create = try store_testing.completeConfiguration("start-priority-child", "", "model-a");
     create.configuration.tools = try .of(&.{"start_agent"});
     const child = (try storage.configure(&create, .{})).accepted.session;
     try store_testing.attach(&storage, parent.slice(), child.slice());
     try submitTestMessage(&storage, &tmp, "start-priority-task", "start-priority-task", child.slice(), "start a grandchild");
     const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-    const arguments = "{\"task\":\"read\",\"attached\":true,\"spec\":{\"model\":\"model-a\",\"effort\":null,\"compactAt\":100000,\"tools\":[],\"permissionMode\":\"ask\"}}";
+    const arguments = "{\"task\":\"read\",\"attached\":true,\"spec\":{\"connection\":\"codex\",\"model\":\"model-a\",\"effort\":null,\"compactAt\":100000,\"tools\":[],\"permissionMode\":\"ask\"}}";
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const encoded = try std.json.Stringify.valueAlloc(arena.allocator(), arguments, .{});
@@ -397,14 +392,13 @@ test "child creation keeps its own loaded tools and permission across reversed s
     var storage: Store = undefined;
     try testingStore(&storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
-    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    var create = try store_testing.completeConfiguration("inherit-parent", "", try store_testing.canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
-    create.configuration.tools = try .of(&.{ "bash", "find_tools", "start_agent" });
+    var create = try store_testing.completeConfiguration("inherit-parent", "", "model-a");
+    create.configuration.tools = try .of(&.{ "find_tools", "shell", "start_agent" });
     create.configuration.loaded_tools = try .of(&.{ "find_tools", "start_agent" });
     try create.configuration.permission_mode.value.set("bypass");
     const parent = (try storage.configure(&create, .{})).accepted.session;
     try store_testing.sqlite_only.exec(&storage, "PRAGMA reverse_unordered_selects=ON", .{});
-    try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, store_testing.head_settings ++ "SELECT (SELECT group_concat(tool.name) FROM tool_set_member member JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id WHERE member.tool_set_id=parent.tool_set_id)='start_agent,find_tools,bash' AND " ++
+    try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, store_testing.head_settings ++ "SELECT (SELECT group_concat(tool.name) FROM tool_set_member member JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id WHERE member.tool_set_id=parent.tool_set_id)='start_agent,shell,find_tools' AND " ++
         "(SELECT group_concat(tool.name) FROM tool_set_member member JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id WHERE member.tool_set_id=parent.loaded_tool_set_id)='start_agent,find_tools' FROM head_settings parent WHERE parent.session_ref=?1", .{parent.slice()}));
     var child: wire_request.ConfigureCommand = .{};
     try child.key.set("inherit-child");
@@ -419,20 +413,20 @@ test "child creation keeps its own loaded tools and permission across reversed s
     const reference = result.accepted.session;
     try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, store_testing.head_settings ++ "SELECT count(*) FROM head_settings child JOIN head_settings parent ON parent.session_ref=child.parent_ref WHERE child.session_ref=?1 AND child.tool_set_id=parent.tool_set_id AND child.loaded_tool_set_id IS NULL AND child.permission_mode=0 AND parent.permission_mode=1 AND child.model='model-b' AND parent.model='model-a'", .{reference.slice()}));
     try child.key.set("inherit-reachable-child");
-    child.configuration.tools = try .of(&.{ "bash", "find_tools" });
+    child.configuration.tools = try .of(&.{ "find_tools", "shell" });
     child.configuration.loaded_tools = try .of(&.{"find_tools"});
     const reachable = (try storage.configure(&child, .{})).accepted.session;
     const reachable_settings = try storage.inspectSessionForTesting(reachable.slice());
-    try tests.expectToolSetNames(&storage, reachable_settings.tool_set_id, &.{ "bash", "find_tools" });
+    try tests.expectToolSetNames(&storage, reachable_settings.tool_set_id, &.{ "find_tools", "shell" });
     const reachable_loaded = try store_testing.queryU64(&storage, store_testing.head_settings ++ "SELECT loaded_tool_set_id FROM head_settings session WHERE session_ref=?1", .{reachable.slice()});
     try tests.expectToolSetNames(&storage, reachable_loaded, &.{"find_tools"});
 
     try child.key.set("inherit-narrowed-child");
-    child.configuration.tools = try .of(&.{ "bash", "start_agent" });
+    child.configuration.tools = try .of(&.{ "shell", "start_agent" });
     child.configuration.loaded_tools = .{};
     const narrowed = (try storage.configure(&child, .{})).accepted.session;
     const narrowed_settings = try storage.inspectSessionForTesting(narrowed.slice());
-    try tests.expectToolSetNames(&storage, narrowed_settings.tool_set_id, &.{ "bash", "start_agent" });
+    try tests.expectToolSetNames(&storage, narrowed_settings.tool_set_id, &.{ "shell", "start_agent" });
     try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, store_testing.head_settings ++ "SELECT loaded_tool_set_id IS NULL FROM head_settings session WHERE session_ref=?1", .{narrowed.slice()}));
 
     try child.key.set("inherit-empty-child");
@@ -458,9 +452,7 @@ test "a start_agent call creates a pathless agent with the supplied task and may
     try testingStore(&storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
 
-    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    const workspace = try store_testing.canonicalCwd(std.testing.io, &workspace_buffer);
-    var command = try store_testing.completeConfiguration("starting-caller", "", workspace, "model-a");
+    var command = try store_testing.completeConfiguration("starting-caller", "", "model-a");
     command.configuration.tools.state = .value;
     command.configuration.tools = try .of(&.{ "message_agent", "start_agent" });
     command.configuration.permission_mode.state = .value;
@@ -486,7 +478,7 @@ test "a start_agent call creates a pathless agent with the supplied task and may
     spec = try tests.testingAgentSpec(&.{}, "ask");
     try std.testing.expectEqual(command_domain.AgentStart.started, try storage.startAgent(standalone.binding, caller.slice(), "read the docs", false, &spec, null, .{}));
     const wider = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
-    spec = try tests.testingAgentSpec(&.{"bash"}, "ask");
+    spec = try tests.testingAgentSpec(&.{"shell"}, "ask");
     try std.testing.expectEqual(command_domain.AgentStart.failed, try storage.startAgent(wider.binding, caller.slice(), "run things", true, &spec, null, .{}));
     const bypass = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
     spec = try tests.testingAgentSpec(&.{"message_agent"}, "bypass");
@@ -534,6 +526,6 @@ test "a start_agent call creates a pathless agent with the supplied task and may
     try std.testing.expectEqual(@as(u64, 2), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE resolution_code='succeeded'", .{}));
     try std.testing.expectEqual(@as(u64, 2), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE resolution_code='failed'", .{}));
     try std.testing.expectEqual(@as(u64, 2), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM action_operation a JOIN content c ON c.content_id=a.resolution_content_id WHERE CAST(c.payload AS TEXT) LIKE 'Started %'", .{}));
-    try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM action_operation a JOIN content c ON c.content_id=a.resolution_content_id WHERE CAST(c.payload AS TEXT) LIKE 'spec.tools: bash is not one of your tools.%'", .{}));
+    try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM action_operation a JOIN content c ON c.content_id=a.resolution_content_id WHERE CAST(c.payload AS TEXT) LIKE 'spec.tools: shell is not one of your tools.%'", .{}));
     try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM action_operation a JOIN content c ON c.content_id=a.resolution_content_id WHERE CAST(c.payload AS TEXT) LIKE 'spec.permissionMode:%'", .{}));
 }

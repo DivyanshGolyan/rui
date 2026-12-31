@@ -295,7 +295,7 @@ pub const ItemFlow = struct {
                 command.session.set(flow.session) catch return error.InvalidSession;
                 command.key.set(key) catch unreachable;
                 if (client) |request| {
-                    try request.write(.message, command, .{ .initial = null, .captured = null, .committed = null, .receipt = null, .parts = loan, .import_step = &flow.step }, doors.faults);
+                    try request.write(.message, command, .{ .receipt = null, .parts = loan, .import_step = &flow.step }, doors.faults);
                     return null;
                 }
                 return .{ .message = try doors.store.appendImportedMessage(command, loan, flow.step, doors.faults) };
@@ -307,7 +307,7 @@ pub const ItemFlow = struct {
                 command.key.set(key) catch unreachable;
                 command.configuration.instructions = .{ .state = .value, .borrowed = text.ptr, .length = text.len, .digest = protocol.contentDigest(text) };
                 if (client) |request| {
-                    try request.write(.configure, command, .{ .preset = null, .initial = null, .reload = null, .committed = null, .receipt = null, .import_step = &flow.step }, doors.faults);
+                    try request.write(.configure, command, .{ .preset = null, .receipt = null, .import_step = &flow.step }, doors.faults);
                     return null;
                 }
                 return .{ .configure = try doors.store.configureImported(command, flow.step, doors.faults) };
@@ -641,7 +641,7 @@ test "history import keeps reasoning only in the saved Session dialect on both P
             defer arena.deinit();
             const alloc = arena.allocator();
             const key = try std.fmt.allocPrint(alloc, "{s}-{s}", .{ entry.name.slice(), effort });
-            var create = try store_module.testingCompleteConfiguration(key, "", scratch, model);
+            var create = try store_module.testingCompleteConfiguration(key, "", model);
             try create.configuration.provider.value.set(entry.name.slice());
             create.configuration.reasoning_effort.state = .value;
             try create.configuration.reasoning_effort.value.set(effort);

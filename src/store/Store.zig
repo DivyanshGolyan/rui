@@ -21,7 +21,6 @@ const conversation_read = @import("../conversation_read.zig");
 const session_list = @import("../session_list.zig");
 const activity_read = @import("../activity_read.zig");
 const tool_proposal = @import("../tool_proposal.zig");
-const workspace_path = @import("../workspace_path.zig");
 const store_path = @import("../store_path.zig");
 const provider_route = @import("../provider_route.zig");
 const connection_pause = @import("../connection_pause.zig");
@@ -46,7 +45,6 @@ const app_call_steps = @import("domain/app_call_steps.zig");
 const action_control_domain = @import("domain/action_control.zig");
 const command_domain = @import("domain/command.zig");
 const configuration_domain = @import("domain/configuration.zig");
-const skills_domain = @import("domain/skills.zig");
 const content_domain = @import("domain/content.zig");
 const content_parts = @import("domain/content_parts.zig");
 const tool_set_domain = @import("domain/tool_set.zig");
@@ -66,7 +64,6 @@ const session_list_read = @import("domain/session_list_read.zig");
 const session_report_read = @import("domain/session_report_read.zig");
 const rsql = @import("rsql.zig");
 const store_access = @import("access.zig");
-const agents_md_domain = @import("domain/agents_md.zig");
 const write_batch = @import("write_batch.zig");
 const CommitCause = write_batch.CommitCause;
 const pass_plan = @import("pass_plan.zig");
@@ -1139,100 +1136,12 @@ pub const Store = struct {
     pub const MessageDispatch = enum { direct, host };
     pub const MessageRefusal = error{MultiLaneDispatchUnavailable};
 
-    pub const MessagePreflight = enum { replay, session_gone, fresh };
-
-    pub fn messagePreflight(self: *Store, key: []const u8, session: []const u8, workspace: *Bounded(workspace_path.max_bytes)) !MessagePreflight {
-        var settled: PreflightRead = .{ .key = key, .session = session, .row = .{ .workspace = workspace } };
-        try self.bindToRef(session).post(&settled.loan, session, .direct);
-        return settled.answer();
-    }
-
-    pub const PreflightRead = struct {
-        loan: LaneLoan = .{ .kind = .preflight },
-        key: []const u8,
-        session: []const u8,
-        saved: command_domain.saved_command.Result = undefined,
-        row: agents_md_domain.workspace.Row,
-        state: command_domain.state_present.Result = null,
-        found: store_access.Found = .missing,
-
-        pub fn queue(read: *PreflightRead, a: anytype) void {
-            command_domain.lookupCommand(a, read.key, &read.saved);
-            a.read(command_domain.state_present, .{ .session = read.session }, &read.state);
-            a.readInto(agents_md_domain.workspace, .{ .session = read.session }, &read.row, &read.found);
-        }
-
-        pub fn answer(read: *const PreflightRead) MessagePreflight {
-            if (read.saved != null) return .replay;
-            return if (read.found.get() and read.state != null) .fresh else .session_gone;
-        }
-    };
-
-    pub fn creationHint(self: *Store, key: []const u8, parent: []const u8, workspace: *Bounded(workspace_path.max_bytes)) !bool {
-        {
-            var job: LaneRead = .{ .query = .{ .hint = .{ .key = key, .parent = parent, .row = .{ .replay = false, .workspace = workspace } } } };
-            try self.bindToRef(parent).post(&job.loan, parent, .direct);
-            return job.query.hint.row.replay;
-        }
-    }
-
-    pub const SkillsState = LaneRead.SkillsState;
-
-    pub fn readSkills(self: *Store, allocator: std.mem.Allocator, session: []const u8) !*SkillsState {
-        const out = try allocator.create(SkillsState);
-        errdefer allocator.destroy(out);
-        out.* = .{ .workspace = .{ .len = 0 } };
-        {
-            var job: LaneRead = .{ .query = .{ .skills = .{ .reading = .{ .session = session, .allocator = allocator }, .out = out } } };
-            defer job.deinit();
-            try self.bindToRef(session).post(&job.loan, session, .direct);
-        }
-        return out;
-    }
-
-    pub const AgentsMdCaptured = agents_md_domain.captured.Result;
-
-    pub const AgentsMdQuery = LaneRead.AgentsMdQuery;
-
-    pub fn readAgentsMd(self: *Store, session: []const u8, query: *AgentsMdQuery) !void {
-        std.debug.assert(query.directories.len == query.captured.len);
-        {
-            var job: LaneRead = .{ .query = .{ .agents = .{ .session = session, .query = query } } };
-            try self.bindToRef(session).post(&job.loan, session, .direct);
-        }
-    }
-
-    pub fn readAgentsMdLatest(self: *Store, arena: std.mem.Allocator, session: []const u8) ![]const agents_md_domain.Latest {
-        return self.queue().run(readAgentsMdLatestHeld, self.bindToRef(session), .{ arena, session });
-    }
-
-    fn readAgentsMdLatestHeld(lane: *Lane, arena: std.mem.Allocator, session: []const u8) ![]const agents_md_domain.Latest {
-        const entry = try enter(lane, .readAgentsMdLatest, .none);
-        defer entry.release();
-        var access: Access(.read, error{ SessionNotFound, OutOfMemory }) = .open(&entry);
-        defer access.deinit();
-        return entry.finishSessionRead(error{ SessionNotFound, OutOfMemory }, "AGENTS.md read", readAgentsMdLatestOn(&access, arena, session));
-    }
-
-    fn readAgentsMdLatestOn(a: anytype, arena: std.mem.Allocator, session: []const u8) ![]const agents_md_domain.Latest {
-        const workspace = try arena.create(Bounded(workspace_path.max_bytes));
-        var row: agents_md_domain.workspace.Row = .{ .workspace = workspace };
-        var found: store_access.Found = .missing;
-        a.readInto(agents_md_domain.workspace, .{ .session = session }, &row, &found);
-        const latest = try arena.create(agents_md_domain.LatestList);
-        latest.* = .{ .arena = arena };
-        latest.queue(a, session);
-        try a.run();
-        if (!found.get()) return error.SessionNotFound;
-        return latest.result();
-    }
-
     pub fn configure(
         self: *Store,
         command: *const content_custody.ConfigureCommand,
         faults: Faults,
     ) error{OutOfMemory}!ConfigureReply {
-        return self.configureWithInitialSkills(command, null, null, faults);
+        return self.configureCommand(command, null, null, null, faults);
     }
 
     pub fn configureWithPreset(
@@ -1241,43 +1150,17 @@ pub const Store = struct {
         preset: *const configuration_domain.PresetDecision,
         faults: Faults,
     ) error{OutOfMemory}!ConfigureReply {
-        return self.configureWithInitialSkills(command, preset, null, faults);
-    }
-
-    pub fn configureWithInitialSkills(self: *Store, command: *const content_custody.ConfigureCommand, preset: ?*const configuration_domain.PresetDecision, initial_skills: ?*const skills_domain.Initial, faults: Faults) error{OutOfMemory}!ConfigureReply {
-        return self.configureWithCapturedSkills(command, preset, initial_skills, null, std.heap.c_allocator, faults);
-    }
-
-    pub fn configureWithCapturedSkills(self: *Store, command: *const content_custody.ConfigureCommand, preset: ?*const configuration_domain.PresetDecision, initial_skills: ?*const skills_domain.Initial, reload_capture: ?*const skills_domain.Capture, allocator: std.mem.Allocator, faults: Faults) error{OutOfMemory}!ConfigureReply {
-        return self.configureWithCreationCommitted(command, preset, initial_skills, reload_capture, allocator, null, faults);
-    }
-
-    pub const CreationCommitted = struct {
-        context: *anyopaque,
-        call: *const fn (context: *anyopaque, session: []const u8) void,
-    };
-
-    pub fn configureWithCreationCommittedInto(self: *Store, dispatch: MessageDispatch, command: *const content_custody.ConfigureCommand, preset: ?*const configuration_domain.PresetDecision, initial_skills: ?*const skills_domain.Initial, reload_capture: ?*const skills_domain.Capture, allocator: std.mem.Allocator, committed: ?CreationCommitted, receipt: ?*command_reply.CreationConfiguration, faults: Faults) error{OutOfMemory}!ConfigureReply {
-        return configureCommand(self, dispatch, command, preset, initial_skills, reload_capture, allocator, committed, receipt, null, faults);
-    }
-
-    pub fn configureWithCreationCommitted(self: *Store, command: *const content_custody.ConfigureCommand, preset: ?*const configuration_domain.PresetDecision, initial_skills: ?*const skills_domain.Initial, reload_capture: ?*const skills_domain.Capture, allocator: std.mem.Allocator, committed: ?CreationCommitted, faults: Faults) error{OutOfMemory}!ConfigureReply {
-        return self.configureWithCreationCommittedInto(.direct, command, preset, initial_skills, reload_capture, allocator, committed, null, faults);
+        return self.configureCommand(command, preset, null, null, faults);
     }
 
     pub fn configureInto(self: *Store, command: *const content_custody.ConfigureCommand, receipt: *command_reply.CreationConfiguration, faults: Faults) error{OutOfMemory}!ConfigureReply {
-        return self.configureWithCreationCommittedInto(.direct, command, null, null, null, std.heap.c_allocator, null, receipt, faults);
+        return self.configureCommand(command, null, receipt, null, faults);
     }
 
     fn configureCommand(
         self: *Store,
-        dispatch: MessageDispatch,
         command: *const content_custody.ConfigureCommand,
         preset: ?*const configuration_domain.PresetDecision,
-        initial_skills: ?*const skills_domain.Initial,
-        reload_capture: ?*const skills_domain.Capture,
-        allocator: std.mem.Allocator,
-        committed: ?CreationCommitted,
         receipt: ?*command_reply.CreationConfiguration,
         import_step: ?*const history_import_domain.Step,
         faults: Faults,
@@ -1289,14 +1172,10 @@ pub const Store = struct {
             .tools = undefined,
             .command = command,
             .preset = preset,
-            .initial_skills = initial_skills,
-            .reload_capture = reload_capture,
-            .allocator = allocator,
-            .committed = committed,
             .reply = &reply,
             .receipt = receipt,
             .import_step = import_step,
-        }, faults, dispatch) catch |err| {
+        }, faults, .direct) catch |err| {
             if (err == error.SessionDamaged) return .session_damaged;
             stderr.print("rui: Store configure transition failed: {s}\n", .{@errorName(err)});
             switch (err) {
@@ -1324,73 +1203,22 @@ pub const Store = struct {
         committed: ?MessageCommitted,
         faults: Faults,
     ) MessageReply {
-        return self.submitMessageWithInitialSkills(command, committed, null, faults);
-    }
-
-    pub fn submitMessageWithInitialSkills(self: *Store, command: *const content_custody.MessageCommand, committed: ?MessageCommitted, initial_skills: ?*const skills_domain.Initial, faults: Faults) MessageReply {
-        return self.submitMessageCapturedSkills(command, committed, initial_skills, null, faults);
-    }
-
-    pub fn submitMessageCapturedSkills(self: *Store, command: *const content_custody.MessageCommand, committed: ?MessageCommitted, initial_skills: ?*const skills_domain.Initial, captured_skill: ?*const skills_domain.MessageCapture, faults: Faults) MessageReply {
-        return self.submitMessageCapturedSkillsInto(command, committed, initial_skills, captured_skill, null, faults);
-    }
-
-    pub fn submitMessageCapturedSkillsInto(self: *Store, command: *const content_custody.MessageCommand, committed: ?MessageCommitted, initial_skills: ?*const skills_domain.Initial, captured_skill: ?*const skills_domain.MessageCapture, receipt: ?*command_reply.CreationConfiguration, faults: Faults) MessageReply {
-        return self.submitMessageQueued(.direct, command, committed, initial_skills, captured_skill, null, receipt, faults) catch .infrastructure_failure;
+        return self.submitMessageQueued(command, committed, null, null, faults) catch .infrastructure_failure;
     }
 
     pub fn submitMessageWithModelInto(self: *Store, command: *const content_custody.MessageCommand, committed: ?MessageCommitted, receipt: *command_reply.CreationConfiguration, faults: Faults) MessageReply {
-        return self.submitMessageCapturedSkillsInto(command, committed, null, null, receipt, faults);
+        return self.submitMessageQueued(command, committed, null, receipt, faults) catch .infrastructure_failure;
     }
 
     pub fn submitMessageParts(self: *Store, command: *const content_custody.MessageCommand, loan: @import("../InputCapture.zig").Loan, committed: ?MessageCommitted, faults: Faults) !MessageReply {
-        return self.submitMessagePartsCapturedSkills(command, loan, committed, null, null, faults);
-    }
-
-    pub fn submitMessagePartsCapturedSkills(
-        self: *Store,
-        command: *const content_custody.MessageCommand,
-        loan: @import("../InputCapture.zig").Loan,
-        committed: ?MessageCommitted,
-        initial_skills: ?*const skills_domain.Initial,
-        captured_skill: ?*const skills_domain.MessageCapture,
-        faults: Faults,
-    ) !MessageReply {
-        return self.submitMessagePartsCapturedSkillsInto(command, loan, committed, initial_skills, captured_skill, null, faults);
-    }
-
-    pub fn submitMessagePartsCapturedSkillsInto(
-        self: *Store,
-        command: *const content_custody.MessageCommand,
-        loan: @import("../InputCapture.zig").Loan,
-        committed: ?MessageCommitted,
-        initial_skills: ?*const skills_domain.Initial,
-        captured_skill: ?*const skills_domain.MessageCapture,
-        receipt: ?*command_reply.CreationConfiguration,
-        faults: Faults,
-    ) !MessageReply {
         var saving = try content_parts.Saving.init(.{ .captured = loan });
-        return self.submitMessageQueued(.direct, command, committed, initial_skills, captured_skill, &saving, receipt, faults);
-    }
-
-    pub fn submitMessagePartsCapturedSkillsForTesting(
-        self: *Store,
-        command: *const content_custody.MessageCommand,
-        loan: @import("../InputCapture.zig").Loan,
-        initial_skills: ?*const skills_domain.Initial,
-        captured_skill: ?*const skills_domain.MessageCapture,
-    ) !MessageReply {
-        if (!@import("builtin").is_test) @compileError("test-only compound Message fixture");
-        return self.submitMessagePartsCapturedSkills(command, loan, null, initial_skills, captured_skill, .{});
+        return self.submitMessageQueued(command, committed, &saving, null, faults);
     }
 
     fn submitMessageQueued(
         self: *Store,
-        dispatch: MessageDispatch,
         command: *const content_custody.MessageCommand,
         committed: ?MessageCommitted,
-        initial_skills: ?*const skills_domain.Initial,
-        captured_skill: ?*const skills_domain.MessageCapture,
         saving: ?*content_parts.Saving,
         receipt: ?*command_reply.CreationConfiguration,
         faults: Faults,
@@ -1402,13 +1230,11 @@ pub const Store = struct {
             .tools = self.hostTools(),
             .command = command,
             .committed = committed,
-            .initial_skills = initial_skills,
-            .captured = captured_skill,
             .parts_saving = saving,
             .reply = &reply,
             .receipt = receipt,
         };
-        self.mail.submit_message(self, dispatch, input, faults) catch |err| switch (err) {
+        self.mail.submit_message(self, .direct, input, faults) catch |err| switch (err) {
             error.MultiLaneDispatchUnavailable => return error.MultiLaneDispatchUnavailable,
             error.SessionDamaged => return .session_damaged,
             else => return .infrastructure_failure,
@@ -2157,7 +1983,13 @@ pub const Store = struct {
         context: anytype,
         comptime handoff: anytype,
     ) !void {
-        _ = try self.queue().callHeld(withActionDispatchHandoffHeld, self.bindTo(&binding.session), .{ binding, null, null });
+        const lane = self.bindTo(&binding.session);
+        if (lane.served()) {
+            _ = try lane.lockLaunch(binding, null, .resume_effect);
+            defer lane.inbox.mutex.unlock(self.io);
+            return handoff(context);
+        }
+        _ = try self.queue().callHeld(withActionDispatchHandoffHeld, lane, .{ binding, null, null });
         defer self.queue().release();
         try handoff(context);
     }
@@ -2253,7 +2085,6 @@ pub const Store = struct {
     pub const AttemptResult = struct {
         evidence: ?@import("../diagnostic.zig").Evidence = null,
         value: ActionValue,
-        agents_md: []const agents_md_domain.Candidate = &.{},
         claimant: ?*const [app_call_domain.handle_bytes]u8 = null,
     };
 
@@ -2275,22 +2106,19 @@ pub const Store = struct {
         const saving: *content_parts.Saving = @ptrCast(@alignCast(lane.scratch(.action)));
         defer lane.releaseScratch();
         var stopped: content_parts.Saving = undefined;
-        var captures: agents_md_domain.Saving = undefined;
         const item: ActionSettleItem = .{ .binding = binding, .code = code, .result = result, .faults = faults };
-        return transition.apply(lane, action_domain.SettleAttempt, try self.prepareActionSettlement(item, saving, &stopped, &captures), faults);
+        return transition.apply(lane, action_domain.SettleAttempt, try self.prepareActionSettlement(item, saving, &stopped), faults);
     }
 
     pub const ActionSettleItem = struct {
-        reached: ?*agents_md_domain.Reached = null,
         binding: ActionAttemptBinding,
         code: ActionResolutionCode,
         result: AttemptResult,
         faults: Faults,
     };
 
-    pub fn prepareActionSettlement(self: *Store, item: ActionSettleItem, saving: *content_parts.Saving, stopped: *content_parts.Saving, captures: *agents_md_domain.Saving) !action_domain.SettleAttempt.Input {
+    pub fn prepareActionSettlement(self: *Store, item: ActionSettleItem, saving: *content_parts.Saving, stopped: *content_parts.Saving) !action_domain.SettleAttempt.Input {
         try item.result.value.save(saving);
-        captures.* = .{ .candidates = item.result.agents_md };
         return .{
             .binding = item.binding,
             .code = item.code,
@@ -2301,7 +2129,6 @@ pub const Store = struct {
             },
             .saving = saving,
             .stopped = stopped,
-            .captures = captures,
             .io = self.io,
             .claimant = item.result.claimant,
         };
@@ -2313,9 +2140,8 @@ pub const Store = struct {
         t: Settle,
         saving: content_parts.Saving,
         stopped: content_parts.Saving,
-        captures: agents_md_domain.Saving,
         pub fn init(slot: *ActionUnit, self: *Store, item: ActionSettleItem) !void {
-            slot.t = .{ .unshown_bytes = 0, .reached = item.reached, .input = try self.prepareActionSettlement(item, &slot.saving, &slot.stopped, &slot.captures) };
+            slot.t = .{ .input = try self.prepareActionSettlement(item, &slot.saving, &slot.stopped) };
         }
     };
 
@@ -2385,7 +2211,7 @@ pub const Store = struct {
     }
 
     pub fn configureImported(self: *Store, command: *const content_custody.ConfigureCommand, step: history_import_domain.Step, faults: Faults) error{OutOfMemory}!ConfigureReply {
-        return configureCommand(self, .direct, command, null, null, null, std.heap.c_allocator, null, null, &step, faults);
+        return self.configureCommand(command, null, null, &step, faults);
     }
 
     pub fn appendImportedMessage(self: *Store, command: *const content_custody.MessageCommand, loan: ?@import("../InputCapture.zig").Loan, step: history_import_domain.Step, faults: Faults) !MessageReply {
@@ -2403,8 +2229,6 @@ pub const Store = struct {
             .tools = self.hostTools(),
             .command = command,
             .committed = null,
-            .initial_skills = null,
-            .captured = null,
             .parts_saving = saving,
             .reply = &reply,
             .receipt = null,
@@ -2546,11 +2370,7 @@ pub const Store = struct {
     }
 
     pub fn startAgent(self: *Store, binding: ActionAttemptBinding, caller: []const u8, task: []const u8, attached: bool, configuration: *content_custody.Configuration, committed: ?MessageCommitted, faults: Faults) !AgentStart {
-        return self.startAgentWithInitialSkills(binding, caller, task, attached, configuration, committed, null, null, faults);
-    }
-
-    pub fn startAgentWithInitialSkills(self: *Store, binding: ActionAttemptBinding, caller: []const u8, task: []const u8, attached: bool, configuration: *content_custody.Configuration, committed: ?MessageCommitted, initial_skills: ?*const skills_domain.Initial, captured: ?*const skills_domain.MessageCapture, faults: Faults) !AgentStart {
-        return self.startAgentWithChoice(binding, caller, task, attached, configuration, committed, initial_skills, captured, null, faults);
+        return self.startAgentWithChoice(binding, caller, task, attached, configuration, committed, null, faults);
     }
 
     pub const ModelConnectionChoice = command_domain.ModelConnectionChoice;
@@ -2563,7 +2383,7 @@ pub const Store = struct {
         }
     }
 
-    pub fn startAgentWithChoice(self: *Store, binding: ActionAttemptBinding, caller: []const u8, task: []const u8, attached: bool, configuration: *content_custody.Configuration, committed: ?MessageCommitted, initial_skills: ?*const skills_domain.Initial, captured: ?*const skills_domain.MessageCapture, choice: ?ModelConnectionChoice, faults: Faults) !AgentStart {
+    pub fn startAgentWithChoice(self: *Store, binding: ActionAttemptBinding, caller: []const u8, task: []const u8, attached: bool, configuration: *content_custody.Configuration, committed: ?MessageCommitted, choice: ?ModelConnectionChoice, faults: Faults) !AgentStart {
         var result_buffer: [tool_record.HostToolSet.max_refusal_message_bytes]u8 = undefined;
         return (try self.mail.start_agent(self, .{
             .io = self.io,
@@ -2575,8 +2395,6 @@ pub const Store = struct {
             .attached = attached,
             .configuration = configuration,
             .committed = committed,
-            .initial_skills = initial_skills,
-            .captured = captured,
             .choice = choice,
             .result_buffer = &result_buffer,
         }, faults)).?;
@@ -2584,10 +2402,6 @@ pub const Store = struct {
 
     pub fn findTools(self: *Store, binding: ActionAttemptBinding, arena: std.mem.Allocator, words: *const @import("../find_tools_words.zig").FindTools, refusal: ?[]const u8, faults: Faults) !void {
         try @import("testing_live.zig").coreWrite(std.testing.allocator, self.bindTo(&binding.session), faults, .{ .find_tools = .{ .binding = binding, .arena = arena, .words = words, .refusal = refusal } });
-    }
-
-    pub fn settleSkillTool(self: *Store, binding: ActionAttemptBinding, allocator: std.mem.Allocator, captured: *const skills_domain.Capture, faults: Faults) !void {
-        try @import("testing_live.zig").coreWrite(std.testing.allocator, self.bindTo(&binding.session), faults, .{ .settle_skill = .{ .binding = binding, .allocator = allocator, .captured = captured } });
     }
 
     pub fn stopAction(self: *Store, source: ActionAttemptBinding, target: u64, faults: Faults) !@import("domain/action_stop.zig").Outcome {
@@ -3353,27 +3167,11 @@ pub const LaneRead = struct {
     pub const SavedContent = @import("domain/saved_content.zig");
     pub fn deinit(job: *LaneRead) void {
         switch (job.query) {
-            .skills => |*skills| skills.reading.deinit(),
             .catalog => |read| read.deinit(),
             .list => |*read| read.deinit(),
             else => {},
         }
     }
-
-    pub const AgentsMdQuery = struct {
-        workspace: Bounded(workspace_path.max_bytes) = .{ .len = 0 },
-        directories: []const [32]u8 = &.{},
-        captured: []agents_md_domain.captured.Result = &.{},
-
-        pub fn isCaptured(query: *const AgentsMdQuery, index: usize) bool {
-            return query.captured[index] != null;
-        }
-    };
-
-    pub const SkillsState = struct {
-        workspace: Bounded(workspace_path.max_bytes) = .{ .len = 0 },
-        catalog: @import("../skills.zig").Catalog = .{ .entries = &.{} },
-    };
 
     loan: LaneLoan = .{ .kind = .read },
     query: union(enum) {
@@ -3382,7 +3180,6 @@ pub const LaneRead = struct {
         publication: action_value.Publication,
         held_call: app_call_steps.Held,
         import_home: history_import_domain.SealFacts,
-        hint: struct { key: []const u8, parent: []const u8, row: configuration_domain.creation_hint.Row, found: store_access.Found = .missing },
         exists: struct { key: []const u8, saved: command_domain.saved_command.Result = undefined },
         permission: struct { command: *const command_input.PermissionDecisionCommand, target: command_domain.PermissionTarget = null },
         inspect: *reads_domain.Inspection,
@@ -3394,15 +3191,6 @@ pub const LaneRead = struct {
         fact: struct { key: model_catalog.Key, result: ?model_facts_domain.Fact = null },
         choice: struct { session: []const u8, model: []const u8, answer: command_domain.model_connection_choice.Result = null },
         birth: struct { target: []const u8, answer: command_domain.session_birth.Result = null },
-        latest: struct { session: []const u8, list: agents_md_domain.LatestList },
-        skills: struct { reading: skills_domain.Reading, out: *SkillsState },
-        agents: struct {
-            session: []const u8,
-            query: *AgentsMdQuery,
-            row: agents_md_domain.workspace.Row = undefined,
-            found: store_access.Found = .missing,
-            next: usize = 0,
-        },
         activity: *reads_domain.ActivityRead,
         parts: *@import("domain/public_parts.zig").Reading,
         corpus: struct { request: *const @import("../session_search.zig").Request, out: *@import("../session_search.zig").Page },
@@ -3445,7 +3233,6 @@ pub const LaneRead = struct {
             .saved_facts = .{.paged},
             .counts = count,
             .pending = count,
-            .directories = .{.paged},
             .activity = .{ .paged, error.CorruptStore, reads_domain.activity_failures },
             .parts = .{ .paged, error.CorruptStore },
             .observe = .{ .paged, error.StatementFailed, report_domain.pending_failures ++ report_domain.work_failures },
@@ -3551,13 +3338,6 @@ pub const LaneRead = struct {
                     t.listing = try read.step(r, t.db, t.listing);
                     if (t.listing != null) return .{ .round = .listing };
                 },
-                .hint => |*job| {
-                    if (ran == null) {
-                        r.readInto(configuration_domain.creation_hint, .{ .key = job.key, .parent = job.parent }, &job.row, &job.found);
-                        return .{ .round = .facts };
-                    }
-                    if (!job.found.get()) return error.CorruptStore;
-                },
                 .permission => |*job| if (ran == null and command_domain.queuePermissionTarget(r, job.command, &job.target)) return .{ .round = .facts },
                 .inspect => |read| switch (ran orelse {
                     read.start(r);
@@ -3570,36 +3350,6 @@ pub const LaneRead = struct {
                     },
                     .pending => try read.finish(),
                     else => unreachable,
-                },
-                .latest => |*job| if (ran == null) {
-                    job.list.queue(r, job.session);
-                    return .{ .round = .facts };
-                } else {
-                    _ = try job.list.result();
-                },
-                .agents => |*job| {
-                    const query = job.query;
-                    if (ran == null) {
-                        job.next = 0;
-                        job.row = .{ .workspace = &query.workspace };
-                        r.readInto(agents_md_domain.workspace, .{ .session = job.session }, &job.row, &job.found);
-                    } else if (!job.found.get()) return error.SessionNotFound;
-                    const end = @min(job.next + @import("pass_plan.zig").capacity(.read) - @as(usize, @intFromBool(ran == null)), query.directories.len);
-                    if (ran == null or job.next < end) {
-                        for (job.next..end) |i| r.read(agents_md_domain.captured, .{ .session = job.session, .directory_digest = query.directories[i] }, &query.captured[i]);
-                        job.next = end;
-                        return .{ .round = .directories };
-                    }
-                },
-                .skills => |*job| {
-                    if (ran == .facts) {
-                        if (!job.reading.found.get()) return error.SessionNotFound;
-                        job.out.workspace = job.reading.row.workspace.*;
-                    }
-                    switch (try job.reading.step(r, if (ran) |at| if (at == .facts) .latest else .window else null)) {
-                        .round => |at| return .{ .round = if (at == .latest) .facts else .window },
-                        .read => |catalog| job.out.catalog = catalog,
-                    }
                 },
             }
             return .{ .done = {} };
@@ -3672,24 +3422,19 @@ pub const LaneLoan = struct {
             pre.entry = try enter(lane, switch (caller.kind) {
                 .permission => .permissionTarget,
                 .report => if (@as(*session_report_read.CurrentPage, @fieldParentPtr("loan", caller)).failed != null) .failedResponseBinding else .readSessionReport,
-                .preflight => .messagePreflight,
                 else => unreachable,
             }, .none);
             pre.reader.initResumable(&pre.entry);
             if (caller.kind == .permission) {
                 const decision: *Mutation(command_domain.DecidePermission) = @fieldParentPtr("loan", caller);
                 _ = command_domain.queuePermissionTarget(&pre.reader, decision.input.command, &decision.input.target);
-            } else if (caller.kind == .report) {
+            } else {
                 const report: *session_report_read.CurrentPage = @fieldParentPtr("loan", caller);
                 if (report.full) |reply| pre.full = .init(report.session, reply);
                 _ = report.advance(&pre.reader, pre, .start) catch |err| {
                     pre.entry.answering();
                     return pre.finish(.{ .done = err }).done;
                 };
-            } else {
-                const query: *Store.PreflightRead = @fieldParentPtr("loan", caller);
-                std.debug.assert(lane.host.bindToRef(query.session) == lane);
-                query.queue(&pre.reader);
             }
             pre.reader.sendRound();
         }
@@ -3752,7 +3497,6 @@ pub const LaneLoan = struct {
         action_background,
         action_stop,
         permission,
-        preflight,
         report,
         catalog,
         import_begin,
@@ -3771,7 +3515,7 @@ pub const LaneLoan = struct {
 
         fn mutates(kind: Operation) bool {
             return switch (kind) {
-                .preflight, .report, .read, .transcript, .marker, .snapshot, .proof => false,
+                .report, .read, .transcript, .marker, .snapshot, .proof => false,
                 else => true,
             };
         }
@@ -3868,13 +3612,13 @@ pub const Launch = struct {
     recheck: bool = false,
     state: enum { pending, opened, writing, live } = .pending,
 
-    const Event = enum { submit, open, write };
+    const Event = enum { submit, open, write, resume_effect };
 
     fn accepts(launch: Launch, event: Event) bool {
         return switch (launch.state) {
             .pending => event == .submit or event == .open,
             .opened, .writing => event == .write,
-            .live => false,
+            .live => event == .resume_effect,
         };
     }
 
@@ -4279,6 +4023,7 @@ pub const Lane = struct {
             .submit => .live,
             .open => .opened,
             .write => .writing,
+            .resume_effect => unreachable,
         };
         if (move) {
             const saved = launch.*;
@@ -5893,7 +5638,6 @@ pub const Announcement = union(enum) {
     control,
     peer,
     message: struct { callback: Store.MessageCommitted, admission: Store.MessageAdmission },
-    creation: struct { callback: Store.CreationCommitted, session: []const u8 },
 };
 
 pub fn announce(lane: *Lane, announcement: Announcement) void {
@@ -5909,16 +5653,10 @@ pub fn announce(lane: *Lane, announcement: Announcement) void {
             return;
         },
         .message => |message| .{
-            .callback = .{ .message = message.callback },
+            .callback = message.callback,
             .session = message.admission.session[0..session_id.bytes].*,
             .admission_id = message.admission.admission_id,
             .from_peer = message.admission.from_peer,
-        },
-        .creation => |creation| .{
-            .callback = .{ .creation = creation.callback },
-            .session = creation.session[0..session_id.bytes].*,
-            .admission_id = 0,
-            .from_peer = false,
         },
     };
     if (!delayed) return event.tell();
@@ -5928,12 +5666,6 @@ pub fn announce(lane: *Lane, announcement: Announcement) void {
 
 pub fn transactionSecond(lane: *Lane) error{ClockReadFailed}!i64 {
     return @intCast(try lane.transactionMilliseconds() / 1000);
-}
-
-pub fn workspaceDigest(workspace: []const u8) [32]u8 {
-    var digest: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(workspace, &digest, .{});
-    return digest;
 }
 
 pub fn untouchedForTesting(lane: *Lane) ?change_ring.Id {
@@ -6500,9 +6232,10 @@ test "L1 L13b zero lanes is refused before a SQLite Store opens or creates its d
 test "a savepoint rollback leaves another executor's second, identities, touched Sessions and announcements intact" {
     const Notice = struct {
         calls: usize = 0,
-        fn receive(context: *anyopaque, session: []const u8) void {
+        fn receive(context: *anyopaque, admission: Store.MessageAdmission) void {
             const notice: *@This() = @ptrCast(@alignCast(context));
-            std.debug.assert(std.mem.eql(u8, session, "second"));
+            std.debug.assert(std.mem.eql(u8, admission.session, "second"));
+            std.debug.assert(admission.admission_id == 7 and admission.from_peer);
             notice.calls += 1;
         }
     };
@@ -6529,7 +6262,10 @@ test "a savepoint rollback leaves another executor's second, identities, touched
     second.shard.transaction = .{ .milliseconds = 42_999, .taken = .initOne(.action_id) };
     second.shard.touched.touch("second");
     var notice: Notice = .{};
-    announce(second, .{ .creation = .{ .callback = .{ .context = &notice, .call = Notice.receive }, .session = "second" } });
+    announce(second, .{ .message = .{
+        .callback = .{ .context = &notice, .call = Notice.receive },
+        .admission = .{ .session = "second", .admission_id = 7, .from_peer = true },
+    } });
     while (try undo.advance(&a)) a.awaitAnswer();
     try std.testing.expect(a.finishGroup(null, .settle));
     try std.testing.expect(first.shard.touched.everything);
@@ -6544,16 +6280,13 @@ test "a savepoint rollback leaves another executor's second, identities, touched
 }
 
 const Admitted = struct {
-    callback: union(enum) { message: Store.MessageCommitted, creation: Store.CreationCommitted },
+    callback: Store.MessageCommitted,
     session: [session_id.bytes]u8,
     admission_id: u64,
     from_peer: bool,
 
     fn tell(self: *const Admitted) void {
-        switch (self.callback) {
-            .message => |callback| callback.call(callback.context, .{ .session = &self.session, .admission_id = self.admission_id, .from_peer = self.from_peer }),
-            .creation => |callback| callback.call(callback.context, &self.session),
-        }
+        self.callback.call(self.callback.context, .{ .session = &self.session, .admission_id = self.admission_id, .from_peer = self.from_peer });
     }
 };
 

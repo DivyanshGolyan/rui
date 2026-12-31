@@ -21,6 +21,15 @@ fn expectState(storage: *Store, session: []const u8, expected: protocol.SessionA
     try std.testing.expectEqual(expected, observation.archive_state);
 }
 
+const shell_call: fixtures.TestingCall = .{
+    .item_id = "shell-item",
+    .name = "shell",
+    .encoded_call_id = "shell-call",
+    .decoded_call_id = "shell-call",
+    .encoded_arguments = "{\\\"operation\\\":\\\"run\\\",\\\"id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"cmd\\\":\\\"true\\\"}",
+    .decoded_arguments = "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"cmd\":\"true\"}",
+};
+
 const Bash = struct {
     session: protocol.Bounded(protocol.max_session_bytes),
     binding: action.ActionAttemptBinding,
@@ -32,15 +41,7 @@ fn runningBash(storage: *Store, tmp: *std.testing.TmpDir, key: []const u8) !Bash
     const message_key = try std.fmt.bufPrint(&message_key_buffer, "{s}-message", .{key});
     try testing.submitTestMessage(storage, tmp, message_key, message_key, session.slice(), "run Bash");
     const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-    const calls = [_]fixtures.TestingCall{.{
-        .item_id = "bash-item",
-        .name = "bash",
-        .encoded_call_id = "bash-call",
-        .decoded_call_id = "bash-call",
-        .encoded_arguments = "{\\\"description\\\":\\\"Run no-op command\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":null}",
-        .decoded_arguments = "{\"description\":\"Run no-op command\",\"cmd\":\"true\",\"timeout_ms\":null}",
-    }};
-    try fixtures.settleCallsForTesting(storage, tmp, model, key, &calls);
+    try fixtures.settleCallsForTesting(storage, tmp, model, key, &.{shell_call});
     return .{ .session = session, .binding = (try storage.admitNextActionAttempt(.{ .free_credit = .one, .mcp_open = true }, 300_000, .{})).?.permit.binding };
 }
 
@@ -225,8 +226,7 @@ test "Session archive gates core peer sends and restores only fresh delivered wo
             const receiver = try runningBash(&storage, &tmp, "archive-core-receiver");
             var archive = try archiveCommand("archive-core", receiver.session.slice(), true);
             try std.testing.expectEqual(protocol.SessionStopCompletion.pending, storage.archiveSession(&archive, .{}).accepted.completion);
-            var workspace: [protocol.max_workspace_bytes]u8 = undefined;
-            var config = try testing.completeConfiguration("archive-core-sender", "", try testing.canonicalCwd(std.testing.io, &workspace), "model-a");
+            var config = try testing.completeConfiguration("archive-core-sender", "", "model-a");
             config.configuration.tools = try .of(&.{"message_agent"});
             const sender = (try storage.configure(&config, .{})).accepted.session;
             try testing.submitTestMessage(&storage, &tmp, "archive-core-input", "archive-core-message", sender.slice(), "send two messages");
@@ -239,12 +239,12 @@ test "Session archive gates core peer sends and restores only fresh delivered wo
             };
             try fixtures.settleCallsForTesting(&storage, &tmp, model, "archive-core-calls", &calls);
             const blocked = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true }) orelse return error.ExpectedBlockedCoreWork).action;
-            try std.testing.expect(!try testing.sendMessage(&storage, blocked.binding, receiver.session.slice(), null));
+            try std.testing.expect(!try testing.sendMessage(&storage, blocked.binding, receiver.session.slice()));
             try expectState(&storage, receiver.session.slice(), .archiving);
             try std.testing.expectEqual(action.ActionSettlement.Outcome.session_stop, (try storage.settleActionAttempt(receiver.binding, .cancelled, "Bash stopped.", .{})).outcome);
             try expectState(&storage, receiver.session.slice(), .archived);
             const fresh = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true }) orelse return error.ExpectedFreshCoreWork).action;
-            try std.testing.expect(try testing.sendMessage(&storage, fresh.binding, receiver.session.slice(), null));
+            try std.testing.expect(try testing.sendMessage(&storage, fresh.binding, receiver.session.slice()));
             try expectState(&storage, receiver.session.slice(), .active);
             try std.testing.expect(storage.archiveSession(&archive, .{}).accepted.replayed);
             try expectState(&storage, receiver.session.slice(), .active);
@@ -263,15 +263,7 @@ test "Session archive stops approvals without restoring excluded work" {
             const session = try fixtures.configureTestSessionAsk(&storage, "archive-approval-config");
             try testing.submitTestMessage(&storage, &tmp, "archive-approval-input", "archive-approval-message", session.slice(), "ask to run Bash");
             const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-            const calls = [_]fixtures.TestingCall{.{
-                .item_id = "approval-item",
-                .name = "bash",
-                .encoded_call_id = "approval-call",
-                .decoded_call_id = "approval-call",
-                .encoded_arguments = "{\\\"description\\\":\\\"Run no-op command\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":null}",
-                .decoded_arguments = "{\"description\":\"Run no-op command\",\"cmd\":\"true\",\"timeout_ms\":null}",
-            }};
-            try fixtures.settleCallsForTesting(&storage, &tmp, model, "archive-approval-calls", &calls);
+            try fixtures.settleCallsForTesting(&storage, &tmp, model, "archive-approval-calls", &.{shell_call});
             try std.testing.expect((try storage.admitNextActionAttempt(.{ .free_credit = .one, .mcp_open = true }, 300_000, .{})) == null);
             const action_id = try testing.queryU64(&storage, "SELECT action_id FROM action_operation", .{});
             var archive = try archiveCommand("archive-approval", session.slice(), true);
@@ -297,9 +289,8 @@ const Family = struct {
 };
 
 fn attachedFamily(storage: *Store, tmp: *std.testing.TmpDir) !Family {
-    var workspace: [protocol.max_workspace_bytes]u8 = undefined;
-    var create = try testing.completeConfiguration("archive-parent", "", try testing.canonicalCwd(std.testing.io, &workspace), "model-a");
-    create.configuration.tools = try .of(&.{ "bash", "start_agent" });
+    var create = try testing.completeConfiguration("archive-parent", "", "model-a");
+    create.configuration.tools = try .of(&.{ "shell", "start_agent" });
     const parent = (try storage.configure(&create, .{})).accepted.session;
     try testing.submitTestMessage(storage, tmp, "archive-parent-input", "archive-parent-message", parent.slice(), "start child");
     const model = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
@@ -312,7 +303,7 @@ fn attachedFamily(storage: *Store, tmp: *std.testing.TmpDir) !Family {
         .decoded_arguments = "{}",
     }});
     const start = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true }) orelse return error.ExpectedStartAgent).action;
-    var spec = try fixtures.testingAgentSpec(&.{"bash"}, "bypass");
+    var spec = try fixtures.testingAgentSpec(&.{"shell"}, "bypass");
     try std.testing.expectEqual(@as(@import("domain/command.zig").AgentStart, .started), try storage.startAgent(start.binding, parent.slice(), "child task", true, &spec, null, .{}));
     const listing = try fixtures.TestingListing.read(storage, tmp, .{ .archive = .all });
     try std.testing.expectEqual(@as(usize, 2), listing.count);
@@ -419,15 +410,7 @@ test "Session archive ending causality survives restored parents and ordinary ch
                 if (ordering != .fresh_after_restore) child_model = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
                 if (ordering == .backlog) try finishAnswer(&storage, &tmp, child_model.?);
                 if (ordering == .ordinary_stop_in_flight or ordering == .confirmation_in_flight) {
-                    const calls = [_]fixtures.TestingCall{.{
-                        .item_id = "causal-item",
-                        .name = "bash",
-                        .encoded_call_id = "causal-call",
-                        .decoded_call_id = "causal-call",
-                        .encoded_arguments = "{\\\"description\\\":\\\"Run no-op command\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":null}",
-                        .decoded_arguments = "{\"description\":\"Run no-op command\",\"cmd\":\"true\",\"timeout_ms\":null}",
-                    }};
-                    try fixtures.settleCallsForTesting(&storage, &tmp, child_model.?, "archive-causal-calls", &calls);
+                    try fixtures.settleCallsForTesting(&storage, &tmp, child_model.?, "archive-causal-calls", &.{shell_call});
                     child_action = (try storage.admitNextActionAttempt(.{ .free_credit = .one, .mcp_open = true }, 300_000, .{})).?.permit.binding;
                 }
                 var archive = try archiveCommand("archive-causal-parent", family.parent.slice(), true);
@@ -554,13 +537,6 @@ test "Session pin parent and child organization stays independent during attache
 const session_list = @import("../session_list.zig");
 const session_archive = @import("../session_archive.zig");
 
-fn configureInWorkspace(storage: *Store, key: []const u8, workspace: []const u8) !protocol.Bounded(protocol.max_session_bytes) {
-    var command = try testing.completeConfiguration(key, "", workspace, "model-a");
-    const reply = try storage.configure(&command, .{});
-    try std.testing.expect(reply == .accepted);
-    return reply.accepted.session;
-}
-
 const ListWalk = struct {
     refs: [256][6]u8 = undefined,
     count: usize = 0,
@@ -590,13 +566,8 @@ const ListWalk = struct {
     }
 };
 
-fn walkAll(storage: *Store, archive: session_archive.Filter, workspace: ?[]const u8, out: *[256][6]u8) !usize {
+fn walkAll(storage: *Store, archive: session_archive.Filter, out: *[256][6]u8) !usize {
     var request: session_list.ListSessions = .{ .archive = archive };
-    if (workspace) |name| {
-        var bounded: @TypeOf(request.workspace.?) = .{};
-        try bounded.set(name);
-        request.workspace = bounded;
-    }
     var count: usize = 0;
     while (true) {
         var walk: ListWalk = .{};
@@ -612,7 +583,7 @@ fn walkAll(storage: *Store, archive: session_archive.Filter, workspace: ?[]const
     }
 }
 
-test "Session list membership and order equal the state reference for every filter and workspace" {
+test "Session list pages match newest-first creation order for every archive filter" {
     try testing.forEachEngine(struct {
         fn run(case: *testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
@@ -620,31 +591,13 @@ test "Session list membership and order equal the state reference for every filt
             var storage: Store = undefined;
             try testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            var other_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            const home = try testing.canonicalCwd(std.testing.io, &other_buffer);
-            const other = std.fs.path.dirname(home) orelse home;
-
-            var created: [64]protocol.Bounded(protocol.max_session_bytes) = undefined;
-            var in_other: [64]bool = undefined;
-            var created_count: usize = 0;
-            const Add = struct {
-                fn session(list: *[64]protocol.Bounded(protocol.max_session_bytes), flags: *[64]bool, n: *usize, ref: protocol.Bounded(protocol.max_session_bytes), other_flag: bool) void {
-                    list[n.*] = ref;
-                    flags[n.*] = other_flag;
-                    n.* += 1;
-                }
-            };
-            for (0..10) |i| {
+            const Reference = protocol.Bounded(protocol.max_session_bytes);
+            var refs: [64]Reference = undefined;
+            var created = std.ArrayList(Reference).initBuffer(&refs);
+            for (0..12) |i| {
                 var key_buffer: [32]u8 = undefined;
                 const key = try std.fmt.bufPrint(&key_buffer, "walk-live-{d}", .{i});
-                const ref = try testing.configureTestSession(&storage, key);
-                Add.session(&created, &in_other, &created_count, ref, false);
-            }
-            for (0..2) |i| {
-                var key_buffer: [32]u8 = undefined;
-                const key = try std.fmt.bufPrint(&key_buffer, "walk-other-live-{d}", .{i});
-                const ref = try configureInWorkspace(&storage, key, other);
-                Add.session(&created, &in_other, &created_count, ref, true);
+                created.appendAssumeCapacity(try testing.configureTestSession(&storage, key));
             }
             {
                 const ref = try testing.configureTestSession(&storage, "walk-turn-open");
@@ -656,7 +609,7 @@ test "Session list membership and order equal the state reference for every filt
                 const accepted = storage.archiveSession(&archive, .{});
                 try std.testing.expect(accepted == .accepted);
                 try expectState(&storage, ref.slice(), .archived);
-                Add.session(&created, &in_other, &created_count, ref, false);
+                created.appendAssumeCapacity(ref);
             }
             {
                 const bash = try runningBash(&storage, &tmp, "walk-action-open");
@@ -665,7 +618,7 @@ test "Session list membership and order equal the state reference for every filt
                 try std.testing.expect(accepted == .accepted);
                 try std.testing.expectEqual(protocol.SessionStopCompletion.pending, accepted.accepted.completion);
                 try expectState(&storage, bash.session.slice(), .archiving);
-                Add.session(&created, &in_other, &created_count, bash.session, false);
+                created.appendAssumeCapacity(bash.session);
             }
             for (0..12) |i| {
                 var key_buffer: [32]u8 = undefined;
@@ -675,7 +628,7 @@ test "Session list membership and order equal the state reference for every filt
                 var archive = try archiveCommand(try std.fmt.bufPrint(&archive_key_buffer, "walk-archive-{d}", .{i}), ref.slice(), true);
                 try std.testing.expect(storage.archiveSession(&archive, .{}) == .accepted);
                 try expectState(&storage, ref.slice(), .archived);
-                Add.session(&created, &in_other, &created_count, ref, false);
+                created.appendAssumeCapacity(ref);
             }
             for (0..2) |i| {
                 var key_buffer: [32]u8 = undefined;
@@ -688,17 +641,14 @@ test "Session list membership and order equal the state reference for every filt
                 var restore = try archiveCommand(try std.fmt.bufPrint(&restore_key_buffer, "walk-restore-{d}", .{i}), ref.slice(), false);
                 try std.testing.expect(storage.archiveSession(&restore, .{}) == .accepted);
                 try expectState(&storage, ref.slice(), .active);
-                Add.session(&created, &in_other, &created_count, ref, false);
+                created.appendAssumeCapacity(ref);
             }
             const filters = [_]session_archive.Filter{ .all, .active, .archived };
-            const workspaces = [_]?[]const u8{ null, other };
-            for (workspaces) |workspace| for (filters) |filter| {
+            std.mem.reverse(Reference, created.items);
+            for (filters) |filter| {
                 var expected: [64][6]u8 = undefined;
                 var expected_count: usize = 0;
-                for (0..created_count) |newest| {
-                    const session = created[created_count - 1 - newest];
-                    const is_other = in_other[created_count - 1 - newest];
-                    if (workspace != null and !is_other) continue;
+                for (created.items) |session| {
                     const observation = try storage.inspectSessionForTesting(session.slice());
                     try std.testing.expect(observation.found);
                     const state: session_archive.State = switch (observation.archive_state) {
@@ -711,9 +661,49 @@ test "Session list membership and order equal the state reference for every filt
                     expected_count += 1;
                 }
                 var actual: [256][6]u8 = undefined;
-                const actual_count = try walkAll(&storage, filter, workspace, &actual);
+                const actual_count = try walkAll(&storage, filter, &actual);
                 try std.testing.expectEqualSlices([6]u8, expected[0..expected_count], actual[0..actual_count]);
-            };
+            }
+        }
+    }.run);
+}
+
+test "Session list deltas include every Session leaving the active or archived view across pages" {
+    try testing.forEachEngine(struct {
+        fn run(case: *testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const Id = @import("../change_ring.zig").Id;
+            const width = session_list.session_list_page_size;
+            var ids: [width + 1]Id = undefined;
+            var key: [64]u8 = undefined;
+            for (&ids, 0..) |*id, index| {
+                const session = try testing.configureTestSession(&storage, try std.fmt.bufPrint(&key, "exit-{d}", .{index}));
+                id.* = session.slice()[0..protocol.session_id_bytes].*;
+            }
+            std.mem.sort(Id, &ids, {}, fixtures.testingIdLess);
+            for ([_]session_archive.Filter{ .active, .archived }) |view| {
+                const before = try fixtures.TestingListing.read(&storage, &tmp, .{ .archive = view });
+                for (&ids, 0..) |*id, index| {
+                    const name = try std.fmt.bufPrint(&key, "exit-{s}-{d}", .{ @tagName(view), index });
+                    const command = try archiveCommand(name, id, view == .active);
+                    try std.testing.expect(storage.archiveSession(&command, .{}) == .accepted);
+                }
+                const first = try fixtures.TestingListing.read(&storage, &tmp, .{ .archive = view, .since = before.since });
+                try std.testing.expectEqual(session_list.ListDelta.changed, first.delta);
+                try first.expectReferences(ids[0..width]);
+                try std.testing.expect(first.next != null);
+                const last = try fixtures.TestingListing.read(&storage, &tmp, first.next.?);
+                try std.testing.expectEqual(session_list.ListDelta.changed, last.delta);
+                try std.testing.expectEqualDeep(first.since, last.since);
+                try last.expectReferences(ids[width..]);
+                try std.testing.expect(last.next == null);
+                const full = try fixtures.TestingListing.read(&storage, &tmp, .{ .archive = view });
+                try full.expectReferences(&.{});
+            }
         }
     }.run);
 }
@@ -1000,7 +990,7 @@ fn collectWindow(storage: *Store, from_head: bool, out: *[256][6]u8) !usize {
 
 fn expectWindowMatchesWalk(storage: *Store) !void {
     var expected: [256][6]u8 = undefined;
-    const expected_count = try walkAll(storage, .archived, null, &expected);
+    const expected_count = try walkAll(storage, .archived, &expected);
     var head: [256][6]u8 = undefined;
     const head_count = try collectWindow(storage, true, &head);
     var tail: [256][6]u8 = undefined;
@@ -1388,8 +1378,7 @@ test "MySQL plans the changed-page ancestor batch through the session key" {
             const store = try PlanStore.populate(&storage, &tmp);
             var buffer: [16384]u8 = undefined;
             const plan = try mysql_testing.plan(&storage, session_list_read.changed_ancestors_source, .{
-                store.leaf.slice(),            "", "", "", "", "", "", "", @as(?[]const u8, null),
-                session_archive.Filter.active,
+                store.leaf.slice(), "", "", "", "", "", "", "", session_archive.Filter.active,
             }, &buffer);
             errdefer std.debug.print("MySQL plan for the changed-page ancestor batch:\n{s}", .{plan});
             try expectNoScan(plan, &.{ "seen", "tail", "parent", "child" });
@@ -1472,8 +1461,7 @@ test "MySQL plans the creator subtree's work through keyed probes" {
             const store = try PlanStore.populate(&storage, &tmp);
             var buffer: [131072]u8 = undefined;
             const plan = try mysql_testing.plan(&storage, session_list_read.descendant_work_source, .{
-                store.root.slice(), "",                            "", "", "", "", "", "", @as(?[]const u8, null),
-                @as(?[32]u8, null), session_archive.Filter.active,
+                store.root.slice(), "", "", "", "", "", "", "", session_archive.Filter.active,
             }, &buffer);
             errdefer std.debug.print("MySQL plan for the creator subtree's work:\n{s}", .{plan});
             try expectNoScan(plan, &.{ "member", "parent", "descendants" });

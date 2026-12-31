@@ -161,8 +161,7 @@ test "the Action runner follows the frozen offer across a built-in catalog addit
             var old_host: store_core.HostTools = .{ .set_id = 0, .member_count = historical.records.len };
             _ = try saveToolSet(&storage, &historical, &old_host);
 
-            var workspace: [protocol.max_workspace_bytes]u8 = undefined;
-            var create = try testing.completeConfiguration("external-session", "", try testing.canonicalCwd(std.testing.io, &workspace), "model-a");
+            var create = try testing.completeConfiguration("external-session", "", "model-a");
             create.configuration.tools = try .of(&.{external.name});
             try create.configuration.permission_mode.value.set("ask");
             const first = (try storage.configure(&create, .{})).accepted.session;
@@ -252,9 +251,9 @@ test "dispatch requires the frozen local record even when an installed name stil
                     try testing.testingStore(engine, &storage, &tmp, std.testing.io);
                     defer storage.close() catch unreachable;
                     const session = try fixtures.configureTestSessionWithMode(&storage, "old-session", "bypass");
-                    const id = try fixtures.proposeBash(&storage, &tmp, session.slice(), "{\"description\":\"Read\",\"cmd\":\"true\"}");
+                    const id = try fixtures.proposeBash(&storage, &tmp, session.slice(), "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Read\",\"cmd\":\"true\"}");
                     if (scenario == .interrupted) try std.testing.expect((try storage.admitNextActionAttempt(.fromFree(1, true), 300_000, .{})) != null);
-                    var older = tool_record.record(.bash).*;
+                    var older = tool_record.record(.shell).*;
                     switch (scenario) {
                         .changed, .interrupted => older.input_schema = "{}",
                         .uninstalled => older.description = "Earlier shell",

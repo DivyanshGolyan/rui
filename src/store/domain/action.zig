@@ -1,4 +1,3 @@
-const legacy = @import("session_origin.zig");
 const std = @import("std");
 const history_totals = @import("../../history_totals.zig");
 const connection_name = @import("../../connection.zig").Name;
@@ -7,7 +6,6 @@ const attempt = @import("../../attempt.zig");
 const attempt_settlement = @import("../../attempt_settlement.zig");
 const tool_presentation = @import("../../tool_presentation.zig");
 const tool_proposal = @import("../../tool_proposal.zig");
-const workspace_path = @import("../../workspace_path.zig");
 const activity_read = @import("../../activity_read.zig");
 const content_string = @import("../../content_string.zig");
 const tool_name = @import("../../tool_name.zig");
@@ -33,7 +31,6 @@ const sqlite = @import("../sqlite.zig");
 const store_access = @import("../access.zig");
 const transition = @import("../transition.zig");
 const turn_domain = @import("turn.zig");
-const agents_md = @import("agents_md.zig");
 const content_parts = @import("content_parts.zig");
 const ContentReference = content_domain.ContentReference;
 const Faults = store_core.Faults;
@@ -300,7 +297,6 @@ const BashReadyRow = struct {
     head: rsql.SessionHead,
     bash_timeout_override_ms: ?rsql.Positive,
     ordered: ?bool,
-    workspace: *Bounded(workspace_path.max_bytes),
     message_cutoff: u64,
     arguments_content: ?rsql.Positive,
     arguments_form: ?u8,
@@ -550,8 +546,8 @@ pub const ActionExecutionInput = struct {
     arguments: ContentReference,
     timeout_ms: u64,
     runner: union(enum) {
-        bash: struct { workspace: Bounded(workspace_path.max_bytes), arguments: content_domain.StoredContent },
-        read_image: struct { workspace: Bounded(workspace_path.max_bytes) },
+        bash: struct { arguments: content_domain.StoredContent },
+        read_image,
         github_pr_watch,
         timer,
         mcp: struct {
@@ -568,17 +564,10 @@ pub const ActionExecutionInput = struct {
 
     fn prepare(input: *ActionExecutionInput, runner: tool_defs.Runner) void {
         input.runner = switch (runner) {
-            .bash => .{ .bash = .{ .workspace = .{}, .arguments = undefined } },
-            .read_image => .{ .read_image = .{ .workspace = .{} } },
             .mcp => .{ .mcp = .{ .bash_offered = false, .parent = null, .root = .{}, .name = .{}, .remote_name = .{}, .server = .{}, .input_schema = null, .metadata = null } },
-            .core, .provider, .app, .imported => unreachable,
+            .bash, .core, .provider, .app, .imported => unreachable,
             inline else => |kind| @unionInit(@FieldType(ActionExecutionInput, "runner"), @tagName(kind), {}),
         };
-    }
-
-    pub const ImageRead = struct { workspace: []const u8, timeout_ms: u64 };
-    pub fn imageRead(input: *const ActionExecutionInput) ImageRead {
-        return .{ .workspace = input.runner.read_image.workspace.slice(), .timeout_ms = input.timeout_ms };
     }
 
     pub const McpCall = struct {
@@ -733,13 +722,23 @@ pub const BashLaunch = struct {
 test "a Bash action launch requires bytes and preserves the certified arguments and cutoff" {
     const binding: ActionAttemptBinding = .{ .session = "abcdef".*, .turn_id = 3, .parent_operation_id = 5, .action_id = 7 };
     const arguments: activity_read.ProposalFieldReference = .{ .length = 11, .digest = @splat(17) };
+    const handle: [32]u8 = @splat('a');
     for ([_]?u64{ null, 23 }) |override| {
-        const launch = try BashLaunch.of(binding, arguments, 13, 0, override, 19, 29, true);
-        try std.testing.expectEqualDeep(binding, launch.binding);
-        try std.testing.expectEqualDeep(ContentReference{ .length = arguments.length, .digest = arguments.digest }, launch.arguments);
-        try std.testing.expectEqual(13, launch.content);
-        try std.testing.expectEqual(override orelse 19, launch.timeout_ms);
-        try std.testing.expectEqual(29, launch.cutoff);
+        for ([_]bool{ false, true }) |ordered| {
+            const launch = try BashLaunch.of(binding, arguments, 13, 0, override, 19, 29, ordered);
+            var input: ActionExecutionInput = undefined;
+            const offer: BashOffer = .{ .timeout_ms = 19, .out = &input };
+            const admission = try offer.fill(handle, binding.session, launch);
+            try std.testing.expectEqualDeep(binding, admission.permit.binding);
+            try std.testing.expectEqual(ordered, admission.ordered);
+            try std.testing.expectEqual(29, admission.watch.?.cutoff);
+            try std.testing.expectEqual(binding.session, admission.watch.?.session);
+            try std.testing.expectEqualDeep(binding, input.binding);
+            try std.testing.expectEqualStrings(&handle, input.sender_handle.slice());
+            try std.testing.expectEqual(override orelse 19, input.timeout_ms);
+            try std.testing.expectEqualDeep(ContentReference{ .length = arguments.length, .digest = arguments.digest }, input.arguments);
+            try std.testing.expectEqualDeep(content_domain.StoredContent{ .content_id = 13, .reference = input.arguments }, input.runner.bash.arguments);
+        }
         for ([_]?u8{ null, 1, 255 }) |form| try std.testing.expectError(error.CorruptStore, BashLaunch.of(binding, arguments, 13, form, override, 19, 29, true));
     }
 }
@@ -762,11 +761,6 @@ pub const BashOffer = struct {
     out: *ActionExecutionInput,
     head: ?*ArgumentsHead = null,
 
-    pub fn workspace(offer: BashOffer) *Bounded(workspace_path.max_bytes) {
-        offer.out.prepare(.bash);
-        return &offer.out.runner.bash.workspace;
-    }
-
     pub fn sender(io: std.Io) ![32]u8 {
         var random: [16]u8 = undefined;
         try std.Io.randomSecure(io, &random);
@@ -780,12 +774,12 @@ pub const BashOffer = struct {
         try out.sender_handle.set(&handle);
         out.arguments = launch.arguments;
         out.timeout_ms = launch.timeout_ms;
-        out.runner.bash.arguments = .{ .content_id = launch.content, .reference = launch.arguments };
+        out.runner = .{ .bash = .{ .arguments = .{ .content_id = launch.content, .reference = launch.arguments } } };
         return .{ .ordered = launch.ordered, .watch = .{ .cutoff = launch.cutoff, .session = session }, .permit = .{ .binding = launch.binding } };
     }
 };
 
-const bash_fields = "action.bash_timeout_override_ms,permission.permission_mode=0 AS ordered," ++ legacy.pathForBirth("s.birth_id") ++ " AS workspace," ++ message_cutoff_sql ++ " AS message_cutoff,arguments.content_id AS arguments_content,arguments.form AS arguments_form," ++
+const bash_fields = "action.bash_timeout_override_ms,permission.permission_mode=0 AS ordered," ++ message_cutoff_sql ++ " AS message_cutoff,arguments.content_id AS arguments_content,arguments.form AS arguments_form," ++
     reads_domain.certificationColumns("tool_call", "operation", "active", "action", .{ "name", "call_id", "arguments" });
 const bash_offer = content_domain.Field.joinStored("name", "tool_call.name_content_id") ++
     permission_join ++
@@ -809,29 +803,18 @@ pub const AdmitNextBash = struct {
         }),
         store_access.HeadChange.Statement,
     };
-    pub const ReadBuffer = Bounded(workspace_path.max_bytes);
     pub const Input = struct {
         session: change_ring.Id,
         id: u64,
         capacity: Capacity,
         timeout_ms: u64,
         handle: [32]u8,
-        workspace: *ReadBuffer,
     };
     pub const Identities = struct {};
     pub const Failure = error{CorruptStore};
     pub const Effect = void;
     pub const Result = BashLaunch;
     pub const Values = struct { launch: Result, change: ?store_access.HeadChange, input: Input };
-
-    pub fn decodeInto(row: *Read.Row, buffer: *ReadBuffer) void {
-        row.workspace = buffer;
-    }
-
-    pub fn retain(row: *Read.Row, input: Input) void {
-        input.workspace.* = row.workspace.*;
-        row.workspace = input.workspace;
-    }
 
     pub fn decide(row: *const Read.Row, input: Input, found: ?rsql.HeadsRead.Found) transition.Plan(@This()).Decision {
         const work = input.capacity.workInput();
@@ -888,37 +871,19 @@ fn localInput(comptime runner: tool_defs.Runner) type {
     });
 }
 
-const LocalLaunch = struct {
-    directory: agents_md.workspace.Row = undefined,
-    found: store_access.Found = undefined,
-
-    fn queue(launch: *LocalLaunch, a: anytype, runner: tool_defs.Runner, session: []const u8, out: *ActionExecutionInput) void {
-        out.prepare(runner);
-        if (runner != .read_image) return;
-        launch.directory = .{ .workspace = &out.runner.read_image.workspace };
-        a.readInto(agents_md.workspace, .{ .session = session }, &launch.directory, &launch.found);
-    }
-
-    fn check(launch: *const LocalLaunch, out: *const ActionExecutionInput) !void {
-        if (out.runner == .read_image and !launch.found.get()) return error.CorruptStore;
-    }
-};
-
 pub fn readLocalExecutionInput(a: anytype, comptime runner: tool_defs.Runner, binding: ActionAttemptBinding, out: *ActionExecutionInput) !void {
     const input = localInput(runner);
     out.binding = binding;
-    var launch: LocalLaunch = .{};
-    launch.queue(a, runner, &binding.session, out);
     var row: input.Row = .{ .position = null, .session = &out.session, .sender_handle = &out.sender_handle, .timeout_ms = undefined, .runner_matches = undefined };
     var found: store_access.Found = undefined;
     a.readInto(input, callArgs(&binding), &row, &found);
     try a.run();
     if (!found.get()) return error.StaleActionAttemptBinding;
-    try launch.check(out);
     const position = (row.position orelse return error.CorruptStore).get();
     const proposal = try reads_domain.proposal(a, out.session.slice(), position);
     if (!row.runner_matches) return error.StaleActionAttemptBinding;
     const reference = proposal.fields[@backingInt(tool_proposal.Field.arguments)] orelse return error.CorruptStore;
+    out.prepare(runner);
     out.arguments = .{ .length = reference.length, .digest = reference.digest };
     out.timeout_ms = row.timeout_ms.get();
 }
@@ -1329,23 +1294,20 @@ pub const SettleAttempt = struct {
     pub fn fromClient(t: *const SettleAttempt) bool {
         return t.input.claimant != null;
     }
-    pub const rounds = transition.rounds(.{ .facts = .{.always}, .directories = .{.paged}, .expired = .{.branch}, .content = .{.branch}, .parts = .{.paged}, .capture = .{.paged} });
+    pub const rounds = transition.rounds(.{ .facts = .{.always}, .expired = .{.branch}, .content = .{.branch}, .parts = .{.paged} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
     pub fn owner(t: *const SettleAttempt) transition.Owner {
         return .{ .session = t.input.binding.session };
     }
     pub const begin: ?rounds.At = .facts;
-    pub const Input = struct { binding: ActionAttemptBinding, code: ActionResolutionCode, evidence: ?Evidence = null, result: []const u8, saving: *content_parts.Saving, stopped: *content_parts.Saving, captures: *agents_md.Saving, io: std.Io, claimant: ?*const [app_call.handle_bytes]u8 = null };
+    pub const Input = struct { binding: ActionAttemptBinding, code: ActionResolutionCode, evidence: ?Evidence = null, result: []const u8, saving: *content_parts.Saving, stopped: *content_parts.Saving, io: std.Io, claimant: ?*const [app_call.handle_bytes]u8 = null };
     pub const Result = ActionSettlement;
     pub const Ordinary = store_core.Ordinary.action_attempt;
     pub const Guards = Ordinary || error{ActionSelectionChanged};
     pub const Declined = error{};
 
     input: Input,
-    reached: ?*agents_md.Reached = null,
-    checked: usize = 0,
-    unshown_bytes: ?usize = null,
     final_input: sourced_input.Final = .{},
     facts: held_facts.Result = undefined,
     code: ActionResolutionCode = undefined,
@@ -1364,8 +1326,7 @@ pub const SettleAttempt = struct {
         const found = if (t.facts) |*row| row else return error.StaleActionAttemptBinding;
         if (found.parent_operation_id.get() != binding.parent_operation_id) return error.StaleActionAttemptBinding;
         switch (at) {
-            .facts, .directories => {
-                if (!t.input.captures.begin(r, &found.session, t.reached, &t.checked)) return .{ .round = .directories };
+            .facts => {
                 const facts: attempt_settlement.Facts = .{
                     .turn_id = found.turn_id.get(),
                     .runner = found.runner,
@@ -1389,20 +1350,15 @@ pub const SettleAttempt = struct {
                 }
                 if (found.stopped) r.read(turn_domain.stopped_turn, .{ .turn_id = binding.turn_id, .resolving_action_id = binding.action_id }, &t.completion);
                 if (replaced or found.stopped) return .{ .round = .content };
-                if (try t.saveResult(r, found) == .round) return .{ .round = .parts };
             },
             .expired => {
                 try t.expiry.finishHeld(r, &t.final_input, binding.action_id, found, t.completion);
                 t.kept = false;
                 return .commit;
             },
-            .content, .parts => if (try t.saveResult(r, found) == .round) return .{ .round = .parts },
-            .capture => {
-                const budget = if (t.unshown_bytes) |*bytes| bytes else null;
-                if (!try t.input.captures.saveBounded(r, r.faults(), budget)) return .{ .round = .capture };
-            },
+            .content, .parts => {},
         }
-        if (t.input.captures.lookupNext(r)) return .{ .round = .capture };
+        if (try t.saveResult(r, found) == .round) return .{ .round = .parts };
         if (r.faults().before_commit) return error.InjectedCommitFailure;
         return .commit;
     }
@@ -1921,15 +1877,13 @@ pub const AdmitSelected = struct {
     facts: ?ReadyFacts = undefined,
     sender: [32]u8 = undefined,
     local: local_ready.Result = undefined,
-    launch: LocalLaunch = .{},
 
     pub fn step(t: *AdmitSelected, r: *transition.Round(AdmitSelected), ran: ?rounds.At) !transition.Next(AdmitSelected) {
         if (ran == null) {
             if (t.input.selected.runner == .bash) return .{ .done = null };
             queueReadyFacts(r, &t.input.selected, &t.facts);
-            if (t.input.local) |local| {
+            if (t.input.local != null) {
                 const selected = &t.input.selected;
-                t.launch.queue(r, selected.runner, &selected.session, &local.execution);
                 r.read(local_ready, .{ .action_id = selected.action_id, .session = &selected.session }, &t.local);
             }
             return .{ .round = .facts };
@@ -1945,8 +1899,8 @@ pub const AdmitSelected = struct {
         if (t.input.local) |local| {
             const row = if (t.local) |*row| row else return error.CorruptStore;
             if (!row.permitted or row.runner != t.input.selected.runner) return error.CorruptStore;
-            try t.launch.check(&local.execution);
             local.arguments = try certifiedArguments(row);
+            local.execution.prepare(row.runner);
             local.execution.binding = t.binding(found);
             local.execution.session = try .from(&found.session.ref);
             local.execution.sender_handle = try .from(&t.sender);

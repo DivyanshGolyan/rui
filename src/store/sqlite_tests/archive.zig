@@ -8,7 +8,6 @@ const Store = store_core.Store;
 const action_domain = @import("../domain/action.zig");
 const store_testing = @import("../testing.zig");
 const ActionSettlement = action_domain.ActionSettlement;
-const canonicalCwd = store_testing.canonicalCwd;
 const configureTestSession = store_testing.configureTestSession;
 const submitTestMessage = store_testing.submitTestMessage;
 const TestingListing = tests.TestingListing;
@@ -124,32 +123,27 @@ test "archive full list filtering precedes pagination and leaves later creations
         reference.* = session.slice()[0..protocol.session_id_bytes].*;
         if (index < 10) _ = try ArchiveReportTesting.set(&storage, try std.fmt.bufPrint(&key, "archive-page-request-{d}", .{index}), reference, true);
     }
-    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    var scope: protocol.Bounded(protocol.max_workspace_bytes) = .{};
-    try scope.set(try canonicalCwd(std.testing.io, &workspace_buffer));
-    for ([_]?protocol.Bounded(protocol.max_workspace_bytes){ null, scope }) |workspace| {
-        for ([_]protocol.SessionArchiveFilter{ .active, .archived, .all }) |filter| {
-            const expected: []const change_ring.Id = switch (filter) {
-                .active => references[0..9],
-                .archived => references[9..],
-                .all => references[0..],
-            };
-            var request: protocol.ListSessions = .{ .workspace = workspace, .archive = filter };
-            var offset: usize = 0;
-            while (true) {
-                const page = try TestingListing.read(&storage, &tmp, request);
-                try std.testing.expectEqual(protocol.ListDelta.full, page.delta);
-                const count = @min(protocol.session_list_page_size, expected.len - offset);
-                try page.expectReferences(expected[offset..][0..count]);
-                offset += count;
-                if (offset == expected.len) {
-                    try std.testing.expect(page.next == null);
-                    break;
-                }
-                try std.testing.expect(page.next != null);
-                request = page.next.?;
-                request.archive = filter;
+    for ([_]protocol.SessionArchiveFilter{ .active, .archived, .all }) |filter| {
+        const expected: []const change_ring.Id = switch (filter) {
+            .active => references[0..9],
+            .archived => references[9..],
+            .all => references[0..],
+        };
+        var request: protocol.ListSessions = .{ .archive = filter };
+        var offset: usize = 0;
+        while (true) {
+            const page = try TestingListing.read(&storage, &tmp, request);
+            try std.testing.expectEqual(protocol.ListDelta.full, page.delta);
+            const count = @min(protocol.session_list_page_size, expected.len - offset);
+            try page.expectReferences(expected[offset..][0..count]);
+            offset += count;
+            if (offset == expected.len) {
+                try std.testing.expect(page.next == null);
+                break;
             }
+            try std.testing.expect(page.next != null);
+            request = page.next.?;
+            request.archive = filter;
         }
     }
     const first = try TestingListing.read(&storage, &tmp, .{});

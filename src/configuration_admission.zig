@@ -106,14 +106,6 @@ pub const Destination = struct {
     }
 };
 
-pub const WorkspaceCheck = enum { keep, adopt_inherited, adopt_requested, compare };
-
-pub fn workspaceCheck(creating: bool, inherits_parent: bool, requested: command_input.FieldState, saved: bool) WorkspaceCheck {
-    if (creating and inherits_parent) return .adopt_inherited;
-    if (requested != .value) return .keep;
-    return if (saved) .compare else .adopt_requested;
-}
-
 pub const Basis = union(enum) {
     saved: SavedConnection,
     created: connection.Name,
@@ -249,12 +241,12 @@ test "tool picker replacement preserves arbitrary allowed and loaded intent acro
 test "tool picker replacement retains explicit empty singleton none and unreachable intent for admission" {
     const cases = [_]struct { allowed: []const []const u8, loaded: []const []const u8, selected: tool.Selection, want_allowed: []const u8, want_loaded: []const u8 }{
         .{ .allowed = &.{}, .loaded = &.{}, .selected = .empty, .want_allowed = "", .want_loaded = "" },
-        .{ .allowed = &.{ "bash", "none" }, .loaded = &.{ "bash", "none" }, .selected = .empty, .want_allowed = "none", .want_loaded = "none" },
-        .{ .allowed = &.{ "bash", "find_tools", "lookup" }, .loaded = &.{ "find_tools", "lookup" }, .selected = .initOne(.find_tools), .want_allowed = "find_tools lookup", .want_loaded = "find_tools lookup" },
+        .{ .allowed = &.{ "none", "shell" }, .loaded = &.{ "none", "shell" }, .selected = .empty, .want_allowed = "none", .want_loaded = "none" },
+        .{ .allowed = &.{ "find_tools", "lookup", "shell" }, .loaded = &.{ "find_tools", "lookup" }, .selected = .initOne(.find_tools), .want_allowed = "find_tools lookup", .want_loaded = "find_tools lookup" },
         .{ .allowed = &.{ "find_tools", "lookup" }, .loaded = &.{"lookup"}, .selected = .empty, .want_allowed = "lookup", .want_loaded = "lookup" },
-        .{ .allowed = &.{ "bash", "find_tools", "lookup" }, .loaded = &.{ "bash", "find_tools" }, .selected = .initOne(.bash), .want_allowed = "bash lookup", .want_loaded = "bash" },
-        .{ .allowed = &.{"bash"}, .loaded = &.{"bash"}, .selected = .initMany(&.{ .bash, .message_agent }), .want_allowed = "bash message_agent", .want_loaded = "bash" },
-        .{ .allowed = &.{"bash"}, .loaded = &.{}, .selected = .initOne(.bash), .want_allowed = "bash", .want_loaded = "" },
+        .{ .allowed = &.{ "find_tools", "lookup", "shell" }, .loaded = &.{ "find_tools", "shell" }, .selected = .initOne(.shell), .want_allowed = "lookup shell", .want_loaded = "shell" },
+        .{ .allowed = &.{"shell"}, .loaded = &.{"shell"}, .selected = .initMany(&.{ .message_agent, .shell }), .want_allowed = "message_agent shell", .want_loaded = "shell" },
+        .{ .allowed = &.{"shell"}, .loaded = &.{}, .selected = .initOne(.shell), .want_allowed = "shell", .want_loaded = "" },
     };
     for (cases) |case| {
         const allowed = try ToolsField.of(case.allowed);
@@ -267,11 +259,11 @@ test "tool picker replacement retains explicit empty singleton none and unreacha
 }
 
 test "tool picker refuses invalid initial loaded membership before selection can repair it" {
-    const allowed = try ToolsField.of(&.{"bash"});
+    const allowed = try ToolsField.of(&.{"shell"});
     for ([_][]const u8{ "lookup", "web_search" }) |invalid| {
-        var loaded = try ToolsField.of(&.{"bash"});
+        var loaded = try ToolsField.of(&.{"shell"});
         try loaded.insert(invalid);
-        for ([_]tool.Selection{ .empty, .initOne(.bash), .full }) |selected| {
+        for ([_]tool.Selection{ .empty, .initOne(.shell), .full }) |selected| {
             var edited: ToolEdit = .{};
             try std.testing.expectError(error.LoadedToolsNotAllowed, edited.replaceBuiltIns(&allowed, &loaded, selected));
             try std.testing.expectEqual(@as(u8, 0), edited.allowed.count);
@@ -288,7 +280,7 @@ test "tool picker refuses a full allowed set rather than truncating MCP names" {
     }
     const loaded = allowed;
     var edited: ToolEdit = .{};
-    try std.testing.expectError(error.InvalidJsonShape, edited.replaceBuiltIns(&allowed, &loaded, .initOne(.bash)));
+    try std.testing.expectError(error.InvalidJsonShape, edited.replaceBuiltIns(&allowed, &loaded, .initOne(.shell)));
     try std.testing.expectEqual(@import("tool_name.zig").max_tools, allowed.count);
     try std.testing.expectEqualStrings(allowed.names.slice(), loaded.names.slice());
 }
@@ -300,9 +292,9 @@ test "tool picker adds allowed builtins without widening loaded intent" {
         selected: tool.Selection,
         want_allowed: []const u8,
     }{
-        .{ .allowed = &.{"bash"}, .loaded = &.{"bash"}, .selected = .initMany(&.{ .bash, .web_search }), .want_allowed = "bash web_search" },
+        .{ .allowed = &.{"shell"}, .loaded = &.{"shell"}, .selected = .initMany(&.{ .shell, .web_search }), .want_allowed = "shell web_search" },
         .{ .allowed = &.{ "find_tools", "lookup" }, .loaded = &.{"find_tools"}, .selected = .initMany(&.{ .find_tools, .web_search }), .want_allowed = "find_tools lookup web_search" },
-        .{ .allowed = &.{}, .loaded = &.{}, .selected = .initOne(.bash), .want_allowed = "bash" },
+        .{ .allowed = &.{}, .loaded = &.{}, .selected = .initOne(.shell), .want_allowed = "shell" },
     };
     for (cases) |case| {
         const allowed = try ToolsField.of(case.allowed);
@@ -537,12 +529,12 @@ test "a configuration chooses its connection after its token fields, and refuses
         .{ .reservation = "9223372036854775808", .saved = codex, .want = .{ .rejected = .invalid_output_reservation } },
         .{ .trigger = "0", .reservation = "x", .saved = codex, .want = .{ .rejected = .invalid_compaction_trigger } },
         .{ .tools = &.{}, .saved = codex, .want = .{ .chosen = .{ "codex", false } } },
-        .{ .tools = &.{ "bash", "web_search" }, .saved = codex, .want = .{ .chosen = .{ "codex", false } } },
+        .{ .tools = &.{ "shell", "web_search" }, .saved = codex, .want = .{ .chosen = .{ "codex", false } } },
         .{ .tools = &.{"web_search"}, .provider = "plain", .creation = "codex", .want = .{ .rejected = .provider_tool_missing } },
         .{ .tools = &.{"web_search"}, .provider = "work", .saved = chatgpt, .want = .{ .chosen = .{ "work", true } } },
         .{ .tools = &.{"lookup"}, .saved = codex, .want = .{ .rejected = .unknown_tool } },
-        .{ .tools = &.{ "bash", "lookup" }, .saved = codex, .want = .{ .rejected = .unknown_tool } },
-        .{ .tools = &.{ "bash", "lookup" }, .saved = codex, .lane = &servers, .want = .{ .rejected = .mcp_server_unavailable } },
+        .{ .tools = &.{ "lookup", "shell" }, .saved = codex, .want = .{ .rejected = .unknown_tool } },
+        .{ .tools = &.{ "lookup", "shell" }, .saved = codex, .lane = &servers, .want = .{ .rejected = .mcp_server_unavailable } },
         .{ .tools = &.{"lookup"}, .provider = "chatgpt", .saved = codex, .want = .{ .rejected = .unknown_tool } },
     };
     for (cases) |case| {
@@ -576,29 +568,4 @@ test "a configuration chooses its connection after its token fields, and refuses
             },
         }
     }
-}
-
-test "a child adopts its parent's Workspace, a saved Session compares a requested one, and a new Session adopts it" {
-    for (std.enums.values(command_input.FieldState)) |requested| for ([_]bool{ false, true }) |saved| {
-        try std.testing.expectEqual(WorkspaceCheck.adopt_inherited, workspaceCheck(true, true, requested, saved));
-        if (requested == .value) continue;
-        for ([_]bool{ false, true }) |inherits_parent| {
-            try std.testing.expectEqual(WorkspaceCheck.keep, workspaceCheck(false, inherits_parent, requested, saved));
-            try std.testing.expectEqual(WorkspaceCheck.keep, workspaceCheck(true, false, requested, saved));
-        }
-    };
-    const rows = [_]struct { bool, bool, command_input.FieldState, bool, WorkspaceCheck }{
-        .{ true, true, .value, false, .adopt_inherited },
-        .{ true, true, .omitted, false, .adopt_inherited },
-        .{ true, false, .value, false, .adopt_requested },
-        .{ true, false, .omitted, false, .keep },
-        .{ false, false, .value, true, .compare },
-        .{ false, false, .explicit_null, true, .keep },
-        .{ false, true, .value, true, .compare },
-        .{ false, false, .omitted, true, .keep },
-        .{ false, false, .value, false, .adopt_requested },
-        .{ false, true, .value, false, .adopt_requested },
-        .{ true, false, .value, true, .compare },
-    };
-    for (rows) |row| try std.testing.expectEqual(row[4], workspaceCheck(row[0], row[1], row[2], row[3]));
 }

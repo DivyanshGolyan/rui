@@ -307,7 +307,7 @@ pub const Tools = struct {
         pub const doc = .{ .path = "The Bash executable.", .timeout_ms = "The longest one Bash call may run." };
     } = .{},
     mcp: Named(null, McpServer) = .{},
-    pub const doc = .{ .bash = "The built-in Bash tool.", .mcp = "Named MCP servers whose tools Sessions may use." };
+    pub const doc = .{ .bash = "The shell tool’s Bash process settings.", .mcp = "Named MCP servers whose tools Sessions may use." };
 };
 pub const McpServer = struct {
     enabled: Flag = .{ .value = true },
@@ -925,7 +925,7 @@ fn leafFor(comptime T: type, comptime value: T, comptime pattern: []const u8, co
             row.json_schema.format = "agent-spec";
             row.json_schema.set_capacity = preset_value.max_presets;
             row.json_schema.name_max_bytes = preset_value.max_preset_name_bytes;
-            row.sample_json = "{\"workspace\":\"/tmp/host-settings\",\"connection\":\"" ++ @tagName(std.enums.values(provider_name.Provider)[0]) ++ "\",\"model\":\"sample-model\",\"effort\":null,\"compactAt\":1000,\"tools\":[\"bash\"],\"permissionMode\":\"ask\"}";
+            row.sample_json = "{\"connection\":\"" ++ @tagName(std.enums.values(provider_name.Provider)[0]) ++ "\",\"model\":\"sample-model\",\"effort\":null,\"compactAt\":1000,\"tools\":[\"shell\"],\"permissionMode\":\"ask\"}";
             row.sample_text = row.sample_json;
         },
         .text_list => {

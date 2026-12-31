@@ -34,9 +34,8 @@ fn hostToolSet(digests: *[records.len][32]u8) tools.HostToolSet {
 }
 
 pub fn propose(storage: *core.Store, tmp: *std.testing.TmpDir, comptime runner: tools.Runner) !@import("../../bounded.zig").Bounded(@import("../../session_id.zig").max_reference_bytes) {
-    var workspace: [protocol.max_workspace_bytes]u8 = undefined;
-    var configure = try testing.completeConfiguration("action-parts-config", "", try testing.canonicalCwd(std.testing.io, &workspace), "model-a");
-    const name = if (runner == .bash) "bash" else "fetch_page";
+    var configure = try testing.completeConfiguration("action-parts-config", "", "model-a");
+    const name = if (runner == .bash) "shell" else "fetch_page";
     configure.configuration.tools = try .of(&.{name});
     configure.configuration.permission_mode.state = .value;
     try configure.configuration.permission_mode.value.set("bypass");
@@ -44,7 +43,7 @@ pub fn propose(storage: *core.Store, tmp: *std.testing.TmpDir, comptime runner: 
     const session = configured.accepted.session;
     try testing.submitTestMessage(storage, tmp, "action-parts-input", "action-parts-message", session.slice(), "Run the tool.");
     const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-    const arguments = if (runner == .bash) "{\"description\":\"Return parts\",\"cmd\":\"true\"}" else "{}";
+    const arguments = if (runner == .bash) "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Return parts\",\"cmd\":\"true\"}" else "{}";
     const encoded = try std.json.Stringify.valueAlloc(std.testing.allocator, arguments, .{});
     defer std.testing.allocator.free(encoded);
     try shared.settleCallsForTesting(storage, tmp, model, "action-parts-call", &.{.{
@@ -324,16 +323,15 @@ test "Action settlement reports whether stop replaced text and parts" {
                 var storage: core.Store = undefined;
                 try testing.testingStoreWith(engine, &storage, &tmp, std.testing.io, .{ .host_tool_set = &tool_set });
                 defer storage.close() catch unreachable;
-                var workspace: [protocol.max_workspace_bytes]u8 = undefined;
-                var configure = try testing.completeConfiguration("kept-config", "", try testing.canonicalCwd(std.testing.io, &workspace), "model-a");
-                const name = if (runner == .bash) "bash" else "fetch_page";
+                var configure = try testing.completeConfiguration("kept-config", "", "model-a");
+                const name = if (runner == .bash) "shell" else "fetch_page";
                 configure.configuration.tools = try .of(&.{ name, "stop_action" });
                 configure.configuration.permission_mode.state = .value;
                 try configure.configuration.permission_mode.value.set("bypass");
                 const session = (try storage.configure(&configure, .{})).accepted.session;
                 try testing.submitTestMessage(&storage, &tmp, "kept-input", "kept-message", session.slice(), "Run the tool.");
                 const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-                const arguments = if (runner == .bash) "{\"description\":\"Return parts\",\"cmd\":\"true\"}" else "{}";
+                const arguments = if (runner == .bash) "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Return parts\",\"cmd\":\"true\"}" else "{}";
                 const encoded = try std.json.Stringify.valueAlloc(std.testing.allocator, arguments, .{});
                 defer std.testing.allocator.free(encoded);
                 try shared.settleCallsForTesting(&storage, &tmp, model, "kept-calls", &.{
@@ -425,11 +423,11 @@ test "image floor retains whole inputs and tool group until overflow exhaustion"
             const first = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
             const calls = [_]shared.TestingCall{.{
                 .item_id = "floor-item",
-                .name = "bash",
+                .name = "shell",
                 .encoded_call_id = "floor-call",
                 .decoded_call_id = "floor-call",
-                .encoded_arguments = "{\\\"cmd\\\":\\\"true\\\",\\\"description\\\":\\\"Run command\\\"}",
-                .decoded_arguments = "{\"cmd\":\"true\",\"description\":\"Run command\"}",
+                .encoded_arguments = "{\\\"operation\\\":\\\"run\\\",\\\"id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"cmd\\\":\\\"true\\\",\\\"description\\\":\\\"Run command\\\"}",
+                .decoded_arguments = "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"cmd\":\"true\",\"description\":\"Run command\"}",
             }};
             try shared.settleCallsForTesting(&storage, &tmp, first, "floor-output", &calls);
             const floor_action = (try storage.admitNextActionAttempt(.fromFree(1, true), 30_000, .{})).?.permit.binding;

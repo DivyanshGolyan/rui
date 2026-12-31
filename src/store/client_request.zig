@@ -1,7 +1,6 @@
 const std = @import("std");
 const core = @import("Store.zig");
 const commands = @import("domain/command.zig");
-const agents = @import("domain/agents_md.zig");
 const report = @import("domain/session_report_read.zig");
 const parts = @import("domain/content_parts.zig");
 const replies = @import("../command_reply.zig");
@@ -34,7 +33,6 @@ const Job = union(enum) {
     app_settle: *core.Mutation(action.SettleAttempt),
     start,
     read: *core.LaneRead,
-    preflight: *core.Store.PreflightRead,
     report: *report.CurrentPage,
     configure: *core.Mutation(commands.Configure),
     message: *core.Mutation(commands.SubmitMessage),
@@ -110,12 +108,6 @@ pub const Result = union(enum) {
     app_cutoff: bool,
     held_call: ?calls.Claimed,
     app_settle: action.ActionSettlement,
-    exists: bool,
-    child: ?[]const u8,
-    preflight: ?[]const u8,
-    agents,
-    skills: *const core.Store.SkillsState,
-    latest: []const agents.Latest,
     report: ?error{ContentNotFound}!core.AttemptBinding,
     catalog: []const catalog.Entry,
     diagnostics: *const diagnostic.Page,
@@ -157,7 +149,6 @@ pub fn collect(self: *Self) !Result {
             .done => |changed| .{ .app_cutoff = changed },
             .routed => |session| try self.submitAction(.app_cutoff, job.input, &session, job.faults),
         } else try self.submitAction(.app_cutoff, job.input, "", job.faults),
-        .preflight => |read| .{ .preflight = if (read.answer() == .fresh) read.row.workspace.slice() else null },
         .report => |page| .{ .report = if (page.failed) |*selection| selection.binding() else null },
         .read => |read| switch (read.query) {
             .action_page => |page| .{ .action_page = page.out },
@@ -169,14 +160,9 @@ pub fn collect(self: *Self) !Result {
                 .answered => |answer| .{ .action_publish = answer },
                 .publish => |input| try self.submitAction(.action_publish, input, &input.session, .{}),
             },
-            .exists => |j| .{ .exists = j.saved != null },
-            .agents => .agents,
-            .skills => |j| .{ .skills = j.out },
-            .latest => |*j| .{ .latest = try j.list.result() },
-            .hint => |j| .{ .child = if (j.row.replay) null else j.row.workspace.slice() },
             .import_home => |j| .{ .import_home = j.found },
             .inspect => .import_route,
-            .permission, .list, .observe, .catalog_source, .fact, .choice, .birth, .activity, .parts, .corpus, .activity_page, .raw, .records, .prefixes, .tool_head => unreachable,
+            .exists, .permission, .list, .observe, .catalog_source, .fact, .choice, .birth, .activity, .parts, .corpus, .activity_page, .raw, .records, .prefixes, .tool_head => unreachable,
         },
         .action_stop => |job| .{ .action_stop = job.reply.command },
         .import_tools => |job| try self.finishCatalog(job),
@@ -246,24 +232,17 @@ fn heldCall(self: *Self, handle: *const [app.handle_bytes]u8) !void {
 
 fn settleCall(self: *Self, item: core.Store.ActionSettleItem) !void {
     const alloc = self.arena();
-    const input = try self.store.prepareActionSettlement(item, try alloc.create(parts.Saving), try alloc.create(parts.Saving), try alloc.create(agents.Saving));
+    const input = try self.store.prepareActionSettlement(item, try alloc.create(parts.Saving), try alloc.create(parts.Saving));
     _ = try self.submitAction(.app_settle, input, &item.binding.session, item.faults);
 }
 
 const ReportCapture = @import("domain/report.zig").SessionReportCapture;
-const Target = struct { key: []const u8, session: []const u8 };
 pub const SavedSource = core.LaneRead.SavedContent.Source;
 pub const Read = union(enum) {
     action_page: *const action_read.Request,
     saved_content: struct { source: SavedSource, capture: *ReportCapture },
     import_home: u64,
     import_route: struct { session: []const u8, out: *@import("domain/reads.zig").SessionObservation },
-    exists: Target,
-    child: Target,
-    preflight: Target,
-    agents: struct { session: []const u8, query: *core.Store.AgentsMdQuery },
-    skills: []const u8,
-    latest: []const u8,
     report: struct {
         session: []const u8,
         failed: ?struct { operation: u64, attempt: u64 } = null,
@@ -290,17 +269,7 @@ pub fn submitRead(self: *Self, input: Read) !void {
         },
         .import_home => |id| try self.importHome(id),
         .import_route => |q| try self.importRoute(q.session, q.out),
-        .child => |q| {
-            const workspace = try self.arena().create(@import("../bounded.zig").Bounded(@import("../workspace_path.zig").max_bytes));
-            workspace.* = .{};
-            try self.readJob(q.key, q.session, .{ .hint = .{ .key = q.key, .parent = q.session, .row = .{ .replay = false, .workspace = workspace } } });
-        },
-        .exists => |q| try self.readJob(q.key, q.session, .{ .exists = .{ .key = q.key } }),
-        .preflight => |q| try self.preflight(q.key, q.session),
-        .agents => |q| try self.readJob("", q.session, .{ .agents = .{ .session = q.session, .query = q.query } }),
-        .skills => |session| try self.readSkills(session),
         .report => |q| try self.submitReport(q),
-        .latest => |session| try self.readJob("", session, .{ .latest = .{ .session = session, .list = .{ .arena = self.arena() } } }),
         .catalog => |need| {
             const read = try self.arena().create(@import("domain/model_facts.zig").Reading);
             read.* = .init(self.arena(), need);
@@ -320,19 +289,6 @@ fn readJob(self: *Self, key: []const u8, session: []const u8, query: @FieldType(
     try self.post(.{ .read = read }, key, session);
 }
 
-fn preflight(self: *Self, key: []const u8, session: []const u8) !void {
-    const read = try self.arena().create(core.Store.PreflightRead);
-    const workspace = try self.arena().create(@typeInfo(@FieldType(agents.workspace.Row, "workspace")).pointer.child);
-    read.* = .{ .key = key, .session = session, .row = .{ .workspace = workspace } };
-    try self.post(.{ .preflight = read }, key, session);
-}
-
-fn readSkills(self: *Self, session: []const u8) !void {
-    const out = try self.arena().create(core.Store.SkillsState);
-    out.* = .{};
-    try self.readJob("", session, .{ .skills = .{ .reading = .{ .session = session, .allocator = self.arena() }, .out = out } });
-}
-
 fn submitReport(self: *Self, q: @FieldType(Read, "report")) !void {
     const session = q.session;
     const page = try self.arena().create(report.CurrentPage);
@@ -346,17 +302,6 @@ pub fn inspect(self: *Self, session: []const u8, visitor: anytype) !void {
     const page = try self.arena().create(report.CurrentPage);
     page.init(session, visitor);
     try self.post(.{ .report = page }, "", session);
-}
-
-fn legacyCreation(alloc: std.mem.Allocator, configuration: *const @import("../content_custody.zig").Configuration) !*const commands.LegacyCreation {
-    const legacy = try alloc.create(commands.LegacyCreation);
-    legacy.* = if (configuration.parent.state == .value)
-        .{ .origin = .{ .parent = configuration.parent.value.slice() } }
-    else if (configuration.workspace.state == .value)
-        .{ .origin = .{ .supplied = configuration.workspace.value.slice() } }
-    else
-        .{ .missing = .{ .bits = 1 << @backingInt(@import("../required_settings.zig").Setting.workspace) } };
-    return legacy;
 }
 
 pub fn write(self: *Self, comptime kind: Operation, command: anytype, input: anytype, faults: core.Faults) !void {
@@ -378,11 +323,6 @@ pub fn write(self: *Self, comptime kind: Operation, command: anytype, input: any
             .command = command,
             .import_step = if (@hasField(@TypeOf(input), "import_step")) input.import_step else null,
             .preset = input.preset,
-            .legacy_creation = if (command.session.len == 0) try legacyCreation(alloc, &command.configuration) else null,
-            .initial_skills = input.initial,
-            .reload_capture = input.reload,
-            .allocator = alloc,
-            .committed = input.committed,
             .reply = try alloc.create(replies.ConfigureReply),
             .receipt = input.receipt,
         },
@@ -392,10 +332,7 @@ pub fn write(self: *Self, comptime kind: Operation, command: anytype, input: any
             .tools = self.store.hostTools(),
             .command = command,
             .import_step = if (@hasField(@TypeOf(input), "import_step")) input.import_step else null,
-            .committed = input.committed,
-            .initial_skills = input.initial,
-            .captured = input.captured,
-            .legacy_creation = if (command.configuration) |*configuration| try legacyCreation(alloc, configuration) else null,
+            .committed = null,
             .reply = try alloc.create(replies.MessageReply),
             .receipt = input.receipt,
             .parts_saving = if (input.parts) |loan| saving: {

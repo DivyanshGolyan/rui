@@ -8,7 +8,6 @@ const action_domain = @import("../domain/action.zig");
 const store_testing = @import("../testing.zig");
 const ActionAttemptBinding = action_domain.ActionAttemptBinding;
 const ActionSettlement = action_domain.ActionSettlement;
-const canonicalCwd = store_testing.canonicalCwd;
 const completeConfiguration = store_testing.completeConfiguration;
 const submitTestMessage = store_testing.submitTestMessage;
 const TestingCall = shared_fixtures.TestingCall;
@@ -65,8 +64,7 @@ test "MCP settlement saves one decoded presentation line or the tool name" {
                 var storage: Store = undefined;
                 try store_testing.testingStoreWith(engine, &storage, &tmp, std.testing.io, .{ .host_tool_set = &host_tool_set });
                 defer storage.close() catch unreachable;
-                var workspace: [protocol.max_workspace_bytes]u8 = undefined;
-                var configure = try completeConfiguration("mcp-line-config", "", try canonicalCwd(std.testing.io, &workspace), "model-a");
+                var configure = try completeConfiguration("mcp-line-config", "", "model-a");
                 configure.configuration.tools = try .of(&.{"fetch_page"});
                 const configured = try storage.configure(&configure, .{});
                 const session = configured.accepted.session;
@@ -117,8 +115,7 @@ test "saved MCP call lines survive all work reads pending, running and completed
                 var storage: Store = undefined;
                 try store_testing.testingStoreWith(engine, &storage, &tmp, std.testing.io, .{ .host_tool_set = &host_tool_set });
                 defer storage.close() catch unreachable;
-                var workspace: [protocol.max_workspace_bytes]u8 = undefined;
-                var configure = try completeConfiguration("mcp-work-config", "", try canonicalCwd(std.testing.io, &workspace), "model-a");
+                var configure = try completeConfiguration("mcp-work-config", "", "model-a");
                 configure.configuration.tools = try .of(&.{"fetch_page"});
                 configure.configuration.permission_mode.state = .value;
                 try configure.configuration.permission_mode.value.set("bypass");
@@ -146,7 +143,7 @@ test "saved MCP call lines survive all work reads pending, running and completed
                 try reads(&storage, &tmp, session.slice(), "pending", text);
                 const action = (try storage.nextAction(.mcp, .{ .free_credit = .one, .mcp_open = true })).?;
                 const binding = (try storage.admitActionAttempt(action, 600_000, .{})).?.permit.binding;
-                try reads(&storage, &tmp, session.slice(), "bash", text);
+                try reads(&storage, &tmp, session.slice(), "tool", text);
                 _ = try storage.settleActionAttempt(binding, .succeeded, "done", .{});
                 try reads(&storage, &tmp, session.slice(), "pending", text);
             }
@@ -165,10 +162,10 @@ test "saved MCP call lines survive all work reads pending, running and completed
             const observed = (try store_testing.observeCommandForTesting(storage, "mcp-work-message")).kind.message.?;
             const state = observed.work.?.state;
             try std.testing.expectEqualStrings(kind, @tagName(state));
-            if (state == .bash) {
-                try std.testing.expectEqualStrings(description, page.work.work.state.bash.description.?.slice());
+            if (state == .tool) {
+                try std.testing.expectEqualStrings(description, page.work.work.state.tool.description.?.slice());
                 try std.testing.expectEqualStrings(description, listed.get(&.{ "work", "state", "description" }).string);
-                try std.testing.expectEqualStrings(description, state.bash.description.?.slice());
+                try std.testing.expectEqualStrings(description, state.tool.description.?.slice());
             }
             try std.testing.expect(!storage.isFenced());
         }
@@ -201,8 +198,7 @@ test "MCP calls of one reply run at once and settle in any order" {
                 var storage: Store = undefined;
                 try store_testing.testingStoreWith(case, &storage, &tmp, std.testing.io, .{ .host_tool_set = &host_tool_set });
                 defer storage.close() catch unreachable;
-                var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-                var configure = try completeConfiguration("reply-order", "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
+                var configure = try completeConfiguration("reply-order", "", "model-a");
                 configure.configuration.tools = try .of(&.{ "read_page", "write_page" });
                 configure.configuration.permission_mode.state = .value;
                 try configure.configuration.permission_mode.value.set("bypass");
@@ -285,8 +281,7 @@ test "MCP promotion keeps old frozen Operations eligible without hiding finite w
             var sessions: [2]protocol.Bounded(protocol.max_session_bytes) = undefined;
             for (&sessions, 0..) |*session, index| {
                 const key = if (index == 0) "old-background" else "finite-mcp";
-                var workspace: [protocol.max_workspace_bytes]u8 = undefined;
-                var configure = try completeConfiguration(key, "", try canonicalCwd(std.testing.io, &workspace), "model-a");
+                var configure = try completeConfiguration(key, "", "model-a");
                 configure.configuration.tools = try .of(&.{"fetch_page"});
                 configure.configuration.permission_mode.state = .value;
                 try configure.configuration.permission_mode.value.set("bypass");
@@ -410,17 +405,15 @@ test "TPR-4 a call reads its line from its tool, whether a tool served it and th
             var storage: Store = undefined;
             try store_testing.testingStoreWith(engine, &storage, &tmp, std.testing.io, .{ .host_tool_set = &host_tool_set });
             defer storage.close() catch unreachable;
-            var workspace: [protocol.max_workspace_bytes]u8 = undefined;
-            const cwd = try canonicalCwd(std.testing.io, &workspace);
 
-            var offered = try completeConfiguration("line-offered", "", cwd, "model-a");
-            offered.configuration.tools = try .of(&.{ "bash", "fetch_page", "find_tools" });
+            var offered = try completeConfiguration("line-offered", "", "model-a");
+            offered.configuration.tools = try .of(&.{ "fetch_page", "find_tools", "shell" });
             offered.configuration.permission_mode.state = .value;
             try offered.configuration.permission_mode.value.set("bypass");
             const offered_session = (try storage.configure(&offered, .{})).accepted.session;
             const offered_cases = [_]LineCase{
-                .{ .name = "bash", .arguments = "{\"description\":\"Run the tests\",\"cmd\":\"zig build test\"}", .expected = "Run the tests" },
-                .{ .name = "bash", .arguments = "{\"cmd\":\"zig build test\"}", .expected = "Tool call" },
+                .{ .name = "shell", .arguments = "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Run the tests\",\"cmd\":\"zig build test\"}", .expected = "Run the tests" },
+                .{ .name = "shell", .arguments = "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"cmd\":\"zig build test\"}", .expected = "Tool call" },
                 .{ .name = "find_tools", .arguments = "{}", .expected = "Find tools" },
                 .{ .name = "fetch_page", .arguments = "{\"rui_call_description\":\"Fetch the docs page\"}", .expected = "Fetch the docs page" },
                 .{ .name = "fetch_page", .arguments = "{}", .expected = "fetch_page" },
@@ -431,12 +424,12 @@ test "TPR-4 a call reads its line from its tool, whether a tool served it and th
             try settleLineCases(&storage, &tmp, offered_session.slice(), "line-offered-calls", &offered_cases);
             try expectActivityLines(&storage, offered_session.slice(), &offered_cases, &offered_rejected);
 
-            var bare = try completeConfiguration("line-bare", "", cwd, "model-a");
+            var bare = try completeConfiguration("line-bare", "", "model-a");
             bare.configuration.tools = try .of(&.{});
             const bare_session = (try storage.configure(&bare, .{})).accepted.session;
             const bare_cases = [_]LineCase{
-                .{ .name = "bash", .arguments = "{\"description\":\"Run the tests\",\"cmd\":\"zig build test\"}", .expected = "Run the tests" },
-                .{ .name = "bash", .arguments = "{\"cmd\":\"zig build test\"}", .expected = null },
+                .{ .name = "shell", .arguments = "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Run the tests\",\"cmd\":\"zig build test\"}", .expected = "Run the tests" },
+                .{ .name = "shell", .arguments = "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"cmd\":\"zig build test\"}", .expected = null },
                 .{ .name = "find_tools", .arguments = "{}", .expected = "Find tools" },
                 .{ .name = "fetch_page", .arguments = "{\"rui_call_description\":\"Fetch the docs page\"}", .expected = null },
                 .{ .name = "stop_action", .arguments = "{}", .expected = null },
@@ -446,7 +439,7 @@ test "TPR-4 a call reads its line from its tool, whether a tool served it and th
             try expectActivityLines(&storage, bare_session.slice(), &bare_cases, &bare_rejected);
 
             const declaration = "[{\"name\":\"ask\",\"description\":\"Ask.\",\"input_schema\":{\"type\":\"object\"}}]";
-            var lane = try completeConfiguration("line-lane", "", cwd, "model-a");
+            var lane = try completeConfiguration("line-lane", "", "model-a");
             lane.configuration.tools = try .of(&.{});
             lane.configuration.app_tools = .{ .state = .value, .borrowed = declaration.ptr, .length = declaration.len, .digest = protocol.contentDigest(declaration) };
             const lane_session = (try storage.configure(&lane, .{})).accepted.session;

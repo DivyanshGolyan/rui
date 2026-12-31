@@ -12,7 +12,6 @@ const HostDiagnostics = @import("HostDiagnostics.zig");
 const trace_native = @import("posix");
 const bash = @import("product").bundled.bash;
 const environment = @import("environment.zig");
-const SessionEnvironments = @import("SessionEnvironments.zig");
 const model_adapter = @import("model_adapter.zig");
 const signal_stack = @import("signal_stack.zig");
 const output_retention = @import("output_retention.zig");
@@ -37,10 +36,6 @@ pub const LocalTools = struct {
 
     pub fn deinit(self: LocalTools, allocator: std.mem.Allocator) void {
         if (bundled) bash.freeHostFacts(allocator, self.facts);
-    }
-
-    pub fn home(self: LocalTools) ?[]const u8 {
-        return if (bundled) self.facts.home else null;
     }
 };
 
@@ -90,6 +85,8 @@ pub const Hooks = struct {
         shutdown_after_accept,
         attempt_before_commit,
         result_before_commit,
+        bash_content_import,
+        bash_result_before_commit,
         request_first_step,
         request_write,
         request_seal,
@@ -139,6 +136,7 @@ pub const Hooks = struct {
         control: ?store_module.ControlTrace,
         attempt_admission,
         action_result,
+        bash_result,
         model_failure,
         model_output: ?store_module.SettlementTrace,
     };
@@ -671,9 +669,9 @@ pub const Probes = struct {
             },
             .control => |trace| .{ .before_commit = self.fails(.before_commit), .control_trace = trace },
             .attempt_admission => .{ .attempt_before_commit = self.fails(.attempt_before_commit) },
-            .action_result => .{
-                .content_import = self.fails(.content_import),
-                .before_commit = self.fails(.result_before_commit),
+            .action_result, .bash_result => .{
+                .content_import = self.fails(.content_import) or (commit == .bash_result and self.fails(.bash_content_import)),
+                .before_commit = self.fails(.result_before_commit) or (commit == .bash_result and self.fails(.bash_result_before_commit)),
             },
             .model_failure => .{ .before_commit = self.fails(.result_before_commit) },
             .model_output => |trace| .{

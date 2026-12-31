@@ -24,7 +24,6 @@ const TestingPage = store_testing.TestingPage;
 const ModelOperationKind = historical_domain.ModelOperationKind;
 const OutputMetadataWriter = store_testing.OutputMetadataWriter;
 const ValidatedOutput = model_settlement_domain.ValidatedOutput;
-const canonicalCwd = store_testing.canonicalCwd;
 const completeConfiguration = store_testing.completeConfiguration;
 const completeMessage = store_testing.completeMessage;
 const configureTestSession = store_testing.configureTestSession;
@@ -59,10 +58,10 @@ test "complete call outcomes continue once in call order ahead of pending input"
     try submitTestMessage(&storage, &tmp, "result-first", "result-first", session.slice(), "first");
     const first_binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
     const calls = [_]TestingCall{
-        .{ .item_id = "result-item-0", .name = "bash", .encoded_call_id = "result-call-0", .decoded_call_id = "result-call-0", .encoded_arguments = "{\\\"description\\\":\\\"Run zeroth command\\\",\\\"cmd\\\":\\\"zero\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"description\":\"Run zeroth command\",\"cmd\":\"zero\",\"timeout_ms\":null}" },
+        .{ .item_id = "result-item-0", .name = "shell", .encoded_call_id = "result-call-0", .decoded_call_id = "result-call-0", .encoded_arguments = "{\\\"operation\\\":\\\"run\\\",\\\"id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"description\\\":\\\"Run zeroth command\\\",\\\"cmd\\\":\\\"zero\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Run zeroth command\",\"cmd\":\"zero\",\"timeout_ms\":null}" },
         .{ .item_id = "result-item-1", .name = "unknown", .encoded_call_id = "result-call-1", .decoded_call_id = "result-call-1", .encoded_arguments = "{}", .decoded_arguments = "{}" },
-        .{ .item_id = "result-item-2", .name = "bash", .encoded_call_id = "result-call-2", .decoded_call_id = "result-call-2", .encoded_arguments = "{", .decoded_arguments = "{" },
-        .{ .item_id = "result-item-3", .name = "bash", .encoded_call_id = "result-call-3", .decoded_call_id = "result-call-3", .encoded_arguments = "{\\\"description\\\":\\\"Run third command\\\",\\\"cmd\\\":\\\"three\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"description\":\"Run third command\",\"cmd\":\"three\",\"timeout_ms\":null}" },
+        .{ .item_id = "result-item-2", .name = "shell", .encoded_call_id = "result-call-2", .decoded_call_id = "result-call-2", .encoded_arguments = "{", .decoded_arguments = "{" },
+        .{ .item_id = "result-item-3", .name = "shell", .encoded_call_id = "result-call-3", .decoded_call_id = "result-call-3", .encoded_arguments = "{\\\"operation\\\":\\\"run\\\",\\\"id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"description\\\":\\\"Run third command\\\",\\\"cmd\\\":\\\"three\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Run third command\",\"cmd\":\"three\",\"timeout_ms\":null}" },
     };
     try submitTestMessage(&storage, &tmp, "result-second", "result-second", session.slice(), "second");
     try settleCallsForTesting(&storage, &tmp, first_binding, "result-metadata", &calls);
@@ -119,7 +118,7 @@ test "complete call outcomes continue once in call order ahead of pending input"
     const expected_outputs = [_][]const u8{
         "Permission denied.",
         "Unknown tool: unknown.",
-        "Invalid arguments for tool 'bash': the arguments are not one well-formed JSON object.",
+        "Invalid arguments for tool 'shell': the arguments are not one well-formed JSON object.",
         "Permission denied.",
     };
     for (expected_call_ids, expected_outputs, 0..) |expected_call_id, expected_output, ordinal| {
@@ -247,9 +246,7 @@ test "one committed selection freezes its settings and input prefix" {
     try testingStore(&storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
 
-    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-    var configuration = try completeConfiguration("configure", "", workspace, "model-a");
+    var configuration = try completeConfiguration("configure", "", "model-a");
     const created_session_0_reply = try storage.configure(&configuration, .{});
     try std.testing.expect(created_session_0_reply == .accepted);
     const created_session_0 = created_session_0_reply.accepted.session;
@@ -332,7 +329,7 @@ test "one committed selection freezes its settings and input prefix" {
     try view.settings(&settings);
     try std.testing.expectEqualStrings("codex", settings.provider.slice());
     try std.testing.expectEqualStrings("model-a", settings.model.slice());
-    const offered = [_]*const tool_defs.Record{ tool_defs.record(.bash), tool_defs.record(.web_search) };
+    const offered = [_]*const tool_defs.Record{ tool_defs.record(.shell), tool_defs.record(.web_search) };
     try std.testing.expectEqual(@as(u64, offered.len), settings.tool_count);
     var tool: historical_domain.HistoricalTool = .{};
     for (offered) |expected| {
@@ -417,12 +414,9 @@ test "continued accepted output allows model revisions and keeps public text rea
     try testingStore(&storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
 
-    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
     var configuration = try completeConfiguration(
         "continued-config",
         "",
-        workspace,
         "model-a",
     );
     const created_session_0_reply = try storage.configure(&configuration, .{});
@@ -877,12 +871,12 @@ test "model admission work excludes usage-covered accepted tool and instruction 
                 try tools.key.set("tools");
                 try tools.session.set(session.slice());
                 tools.configuration.tools.state = .value;
-                tools.configuration.tools = try .of(&.{"bash"});
+                tools.configuration.tools = try .of(&.{"shell"});
                 tools.configuration.permission_mode.state = .value;
                 try tools.configuration.permission_mode.value.set("bypass");
                 try std.testing.expect(try storage.configure(&tools, .{}) == .accepted);
             }
-            const call = TestingCall{ .item_id = "item", .name = if (kind == .action) "bash" else "unknown", .encoded_call_id = "call", .decoded_call_id = "call", .encoded_arguments = if (kind == .action) "{\\\"description\\\":\\\"Run no-op\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":null}" else "{}", .decoded_arguments = if (kind == .action) "{\"description\":\"Run no-op\",\"cmd\":\"true\",\"timeout_ms\":null}" else "{}" };
+            const call = TestingCall{ .item_id = "item", .name = if (kind == .action) "shell" else "unknown", .encoded_call_id = "call", .decoded_call_id = "call", .encoded_arguments = if (kind == .action) "{\\\"operation\\\":\\\"run\\\",\\\"id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"description\\\":\\\"Run no-op\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":null}" else "{}", .decoded_arguments = if (kind == .action) "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Run no-op\",\"cmd\":\"true\",\"timeout_ms\":null}" else "{}" };
             const instructions: [400]u8 = @splat('x');
             for (0..population + 1) |index| {
                 var key: [64]u8 = undefined;

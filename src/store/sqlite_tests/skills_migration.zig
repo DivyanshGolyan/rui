@@ -65,10 +65,7 @@ test "skills schema 56 wire 9 upgrades populated rows to the current Store" {
         var answer: ["hello\nworld".len]u8 = undefined;
         try std.testing.expectEqual(answer.len, try reader.read(0, &answer));
         try std.testing.expectEqualStrings("hello\nworld", &answer);
-        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-        defer arena.deinit();
-        const skills = try storage.readSkills(arena.allocator(), "d8mv7p");
-        try std.testing.expectEqual(@as(usize, 0), skills.catalog.entries.len);
+        try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM conversation_entry WHERE session_ref=?1 AND catalog_content_id IS NOT NULL", .{"d8mv7p"}));
     }
     try freshStoreWithExpectedRows(fresh, root);
     var migrated_rows: std.Io.Writer.Allocating = .init(std.testing.allocator);
@@ -188,10 +185,7 @@ test "skills schema 58 wire 10 upgrades populated archive and refusal rows to th
         var answer: ["hello\nworld".len]u8 = undefined;
         try std.testing.expectEqual(answer.len, try reader.read(0, &answer));
         try std.testing.expectEqualStrings("hello\nworld", &answer);
-        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-        defer arena.deinit();
-        const skills = try storage.readSkills(arena.allocator(), "d8mv7p");
-        try std.testing.expectEqual(@as(usize, 0), skills.catalog.entries.len);
+        try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM conversation_entry WHERE session_ref=?1 AND catalog_content_id IS NOT NULL", .{"d8mv7p"}));
     }
     try freshStoreWithExpectedRows(fresh, root);
     {

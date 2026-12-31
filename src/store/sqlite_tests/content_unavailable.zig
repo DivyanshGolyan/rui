@@ -26,7 +26,7 @@ const host_tool_set: tool_defs.HostToolSet = .{ .records = &records, .digests = 
 
 fn toolName(runner: Runner) []const u8 {
     return switch (runner) {
-        .bash => "bash",
+        .bash => "shell",
         .mcp => "watch_github_pr",
         .read_image => "read_image",
         .github_pr_watch => "watch_github",
@@ -35,8 +35,7 @@ fn toolName(runner: Runner) []const u8 {
 }
 
 fn settleCall(storage: *Store, tmp: *std.testing.TmpDir, runner: Runner, comptime key: []const u8, permission: []const u8) !protocol.Bounded(protocol.max_session_bytes) {
-    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    var configure = try store_testing.completeConfiguration(key, "", try store_testing.canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
+    var configure = try store_testing.completeConfiguration(key, "", "model-a");
     configure.configuration.tools = try .of(&.{toolName(runner)});
     configure.configuration.permission_mode.state = .value;
     try configure.configuration.permission_mode.value.set(permission);
@@ -46,8 +45,8 @@ fn settleCall(storage: *Store, tmp: *std.testing.TmpDir, runner: Runner, comptim
     try store_testing.submitTestMessage(storage, tmp, key ++ "-input", key ++ "-message", session.slice(), "run the tool");
     const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
     const arguments, const encoded = switch (runner) {
-        .bash => .{ "{\"cmd\":\"true\",\"description\":\"Run no-op command\",\"timeout_ms\":null}", "{\\\"cmd\\\":\\\"true\\\",\\\"description\\\":\\\"Run no-op command\\\",\\\"timeout_ms\\\":null}" },
-        .read_image => .{ "{\"path\":\"./image.png\"}", "{\\\"path\\\":\\\"./image.png\\\"}" },
+        .bash => .{ "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"cmd\":\"true\",\"description\":\"Run no-op command\",\"timeout_ms\":null}", "{\\\"operation\\\":\\\"run\\\",\\\"id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"cmd\\\":\\\"true\\\",\\\"description\\\":\\\"Run no-op command\\\",\\\"timeout_ms\\\":null}" },
+        .read_image => .{ "{\"path\":\"/repo/image.png\"}", "{\\\"path\\\":\\\"/repo/image.png\\\"}" },
         .github_pr_watch => .{ "{\"url\":\"https://github.com/org/repo/pull/42\"}", "{\\\"url\\\":\\\"https://github.com/org/repo/pull/42\\\"}" },
         else => .{ "{}", "{}" },
     };

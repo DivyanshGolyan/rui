@@ -21,7 +21,6 @@ const ActionSettlement = action_domain.ActionSettlement;
 const AttemptBinding = store_core.AttemptBinding;
 const ConfigureReply = configuration_domain.ConfigureReply;
 const MessageReply = command_domain.MessageReply;
-const canonicalCwd = store_testing.canonicalCwd;
 const completeConfiguration = store_testing.completeConfiguration;
 const completeMessage = store_testing.completeMessage;
 const configureTestSession = store_testing.configureTestSession;
@@ -85,8 +84,7 @@ test "a statement that fails after an entry point touched its Session fails and 
         } };
         switch (route) {
             .configure => {
-                var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-                var relabel = try completeConfiguration("key-fault-relabel", session.slice(), try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
+                var relabel = try completeConfiguration("key-fault-relabel", session.slice(), "model-a");
                 relabel.configuration.label.state = .value;
                 try relabel.configuration.label.value.set("Relabelled");
                 fault.arm(storage.sqliteDatabase());
@@ -168,7 +166,7 @@ test "a rolled-back transaction's identities are handed out again, a committed o
     var tools: wire_request.ConfigureCommand = .{};
     try tools.key.set("identity-later-tools");
     tools.session = second_session;
-    tools.configuration.tools = try .of(&.{ "bash", "test_tool" });
+    tools.configuration.tools = try .of(&.{ "shell", "test_tool" });
     try std.testing.expect(try storage.configure(&tools, .{}) == .accepted);
     try submitTestMessage(&storage, &tmp, "identity-later-message", "identity-later-message", second_session.slice(), "propose again");
     try settleTwoActionsForTesting(&storage, &tmp, (try storage.admitNextModelAttempt(.{})).?.permit.binding, "identity-second");
@@ -284,7 +282,7 @@ test "every transition dates its fact from the Host clock" {
     try submitTestMessage(&storage, &tmp, "dated-message", "dated-message", session.slice(), "propose");
     const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
     const calls = [_]TestingCall{
-        .{ .item_id = "item-1", .name = "bash", .encoded_call_id = "call-1", .decoded_call_id = "call-1", .encoded_arguments = "{\\\"description\\\":\\\"Run\\\",\\\"cmd\\\":\\\"one\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"description\":\"Run\",\"cmd\":\"one\",\"timeout_ms\":null}" },
+        .{ .item_id = "item-1", .name = "shell", .encoded_call_id = "call-1", .decoded_call_id = "call-1", .encoded_arguments = "{\\\"operation\\\":\\\"run\\\",\\\"id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"description\\\":\\\"Run\\\",\\\"cmd\\\":\\\"one\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Run\",\"cmd\":\"one\",\"timeout_ms\":null}" },
     };
     try settleCallsForTesting(&storage, &tmp, binding, "dated-metadata", &calls);
     var allow: protocol.PermissionDecisionCommand = .{ .action_id = try store_testing.sqlite_only.queryU64(&storage, "SELECT action_id FROM action_operation", .{}), .decision = .allow_once };
@@ -382,12 +380,9 @@ test "rollback failure fences mutation until fresh reopen restores committed fac
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
     var configuration = try completeConfiguration(
         "rollback-configure",
         "",
-        workspace,
         "model-a",
     );
     const message_file = try tmp.dir.createFile(std.testing.io, "rollback-message", .{ .read = true });
@@ -418,7 +413,7 @@ test "rollback failure fences mutation until fresh reopen restores committed fac
         try std.testing.expectEqual(@as(c_int, 0), c.sqlite3_get_autocommit(storage.sqliteDatabase()));
         try std.testing.expect(storage.isFenced());
         try std.testing.expectError(error.StoreFenced, storage.admitNextModelAttempt(.{}));
-        var later = try completeConfiguration("rollback-later", "", workspace, "model-a");
+        var later = try completeConfiguration("rollback-later", "", "model-a");
         try std.testing.expect(try storage.configure(&later, .{}) == .infrastructure_failure);
         try storage.close();
     }

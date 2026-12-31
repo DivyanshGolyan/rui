@@ -11,7 +11,6 @@ const session_list_read_domain = @import("../domain/session_list_read.zig");
 const store_testing = @import("../testing.zig");
 const TestingAnswerPart = store_testing.TestingAnswerPart;
 const answerTestTurn = store_testing.answerTestTurn;
-const canonicalCwd = store_testing.canonicalCwd;
 const completeConfiguration = store_testing.completeConfiguration;
 const configureTestSession = store_testing.configureTestSession;
 const submitTestMessage = store_testing.submitTestMessage;
@@ -41,7 +40,7 @@ const CommitCounter = struct {
     }
 };
 
-test "Session list pages accepted creation order with exact workspace, newest first" {
+test "Session list pages accepted creation order among active Sessions, newest first" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
@@ -49,19 +48,9 @@ test "Session list pages accepted creation order with exact workspace, newest fi
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            var root: [protocol.max_store_bytes]u8 = undefined;
-            const workspace = root[0..try tmp.dir.realPath(std.testing.io, &root)];
-            var long_path: [3 * 241]u8 = undefined;
-            @memset(&long_path, 'w');
-            long_path[240] = '/';
-            long_path[481] = '/';
-            var nested = try tmp.dir.createDirPathOpen(std.testing.io, &long_path, .{});
-            defer nested.close(std.testing.io);
-            var other_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            const other = other_buffer[0..try nested.realPath(std.testing.io, &other_buffer)];
             var used = std.atomic.Value(u64).init(0);
-            var unrelated = try completeConfiguration("rejected-list", "", workspace, "model");
-            try unrelated.configuration.workspace.value.set("relative");
+            var unrelated = try completeConfiguration("rejected-list", "", "model");
+            unrelated.configuration.model.state = .omitted;
             try std.testing.expect(try storage.configure(&unrelated, .{}) == .rejected);
             const empty = try testingSessionList(&storage, &tmp, .{}, &used, 1);
             defer std.testing.allocator.free(empty);
@@ -75,16 +64,17 @@ test "Session list pages accepted creation order with exact workspace, newest fi
             for (&ids, 0..) |*id, index| {
                 var key_buffer: [32]u8 = undefined;
                 const key = try std.fmt.bufPrint(&key_buffer, "list-config-{d}", .{index});
-                var config = try completeConfiguration(key, "", workspace, "model\nwith-control");
-                if (index == 3) try config.configuration.workspace.value.set(other);
+                var config = try completeConfiguration(key, "", "model\nwith-control");
                 const configured = try storage.configure(&config, .{});
                 try std.testing.expect(configured == .accepted);
                 id.* = configured.accepted.session;
+                if (index == 3) {
+                    var archive: protocol.SessionArchiveCommand = .{ .session = id.*, .archived = true };
+                    try archive.key.set("list-archive");
+                    try std.testing.expect(storage.archiveSession(&archive, .{}) == .accepted);
+                }
                 if (index == 8) {
-                    var exactly_eight = protocol.ListSessions{};
-                    exactly_eight.workspace = .{};
-                    try exactly_eight.workspace.?.set(workspace);
-                    const boundary = try testingSessionList(&storage, &tmp, exactly_eight, &used, 99);
+                    const boundary = try testingSessionList(&storage, &tmp, .{}, &used, 99);
                     defer std.testing.allocator.free(boundary);
                     var parsed_boundary = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, boundary, .{});
                     defer parsed_boundary.deinit();
@@ -94,8 +84,6 @@ test "Session list pages accepted creation order with exact workspace, newest fi
             }
             var request = protocol.ListSessions{};
             try std.testing.expectError(error.InvalidCursor, storage.readSessionList(&.{ .before = std.math.maxInt(i64) + 1 }, @as(*TestingListReply, undefined), @as(*session_list_read_domain.Scratch, undefined)));
-            request.workspace = .{};
-            try request.workspace.?.set(workspace);
             const first = try testingSessionList(&storage, &tmp, request, &used, 2);
             defer std.testing.allocator.free(first);
             var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, first, .{});
@@ -105,13 +93,13 @@ test "Session list pages accepted creation order with exact workspace, newest fi
             const expected = [_][]const u8{ ids[9].slice(), ids[8].slice(), ids[7].slice(), ids[6].slice(), ids[5].slice(), ids[4].slice(), ids[2].slice(), ids[1].slice() };
             for (sessions, expected) |item, name| {
                 try std.testing.expectEqualStrings(name, item.object.get("reference").?.string);
-                try std.testing.expectEqualStrings(workspace, item.object.get("workspace").?.string);
+                try std.testing.expect(item.object.get("workspace") == null);
                 try std.testing.expectEqualStrings("model\nwith-control", item.object.get("model").?.string);
             }
             const next = parsed.value.object.get("next").?.object;
             request.before = try std.fmt.parseInt(u64, next.get("before").?.string, 10);
             try std.testing.expectEqual(@as(u64, 0), used.load(.acquire));
-            var later = try completeConfiguration("list-later", "", workspace, "different");
+            var later = try completeConfiguration("list-later", "", "different");
             try std.testing.expect(try storage.configure(&later, .{}) == .accepted);
             const second = try testingSessionList(&storage, &tmp, request, &used, 3);
             defer std.testing.allocator.free(second);
@@ -121,22 +109,19 @@ test "Session list pages accepted creation order with exact workspace, newest fi
             try std.testing.expectEqual(@as(usize, 1), final.value.object.get("sessions").?.array.items.len);
             try std.testing.expect(final.value.object.get("next").? == .null);
             try std.testing.expectEqual(@as(u64, 0), used.load(.acquire));
-            var exact = protocol.ListSessions{};
-            exact.workspace = .{};
-            try exact.workspace.?.set(other);
-            const filtered = try testingSessionList(&storage, &tmp, exact, &used, 4);
+            const filtered = try testingSessionList(&storage, &tmp, .{ .archive = .archived }, &used, 4);
             defer std.testing.allocator.free(filtered);
             var filtered_json = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, filtered, .{});
             defer filtered_json.deinit();
             const one = filtered_json.value.object.get("sessions").?.array.items;
             try std.testing.expectEqual(@as(usize, 1), one.len);
             try std.testing.expectEqualStrings(ids[3].slice(), one[0].object.get("reference").?.string);
-            try std.testing.expectEqualStrings(other, one[0].object.get("workspace").?.string);
+            try std.testing.expect(one[0].object.get("workspace") == null);
             var scratch_path: [protocol.max_store_bytes]u8 = undefined;
             const scratch_length = try tmp.dir.realPath(std.testing.io, &scratch_path);
             var held = try testingSessionListReport(&storage, &.{}, scratch_path[0..scratch_length], .{ .used = &used, .limit = 1024 * 1024 }, 5);
             try std.testing.expect(used.load(.acquire) > 0);
-            var concurrent = try completeConfiguration("list-concurrent", "", workspace, "model");
+            var concurrent = try completeConfiguration("list-concurrent", "", "model");
             try std.testing.expect(try storage.configure(&concurrent, .{}) == .accepted);
             held.deinit();
             try std.testing.expectEqual(@as(u64, 0), used.load(.acquire));
@@ -338,10 +323,7 @@ test "a Session at the highest creation sequence starts every full walk" {
             const older = try configureTestSession(&storage, "highest-older");
             const highest = try configureTestSession(&storage, "highest");
             try store_testing.exec(&storage, "UPDATE session SET created_seq=9223372036854775807 WHERE session_ref=?1", .{highest.slice()});
-            var workspace: protocol.ListSessions = .{ .workspace = .{} };
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            try workspace.workspace.?.set(try store_testing.canonicalCwd(std.testing.io, &workspace_buffer));
-            for ([_]protocol.ListSessions{ .{}, workspace }) |scope| {
+            for ([_]protocol.ListSessions{ .{}, .{ .archive = .all } }) |scope| {
                 var request = scope;
                 const all = try TestingListing.read(&storage, &tmp, request);
                 try all.expectReferences(&.{ highest.slice()[0..protocol.session_id_bytes].*, older.slice()[0..protocol.session_id_bytes].* });
@@ -393,18 +375,12 @@ test "a since listing answers only the Sessions changed since its token, or ever
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            var root: [protocol.max_store_bytes]u8 = undefined;
-            const workspace = root[0..try tmp.dir.realPath(std.testing.io, &root)];
-            var nested = try tmp.dir.createDirPathOpen(std.testing.io, "other", .{});
-            defer nested.close(std.testing.io);
-            var other_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            const other = other_buffer[0..try nested.realPath(std.testing.io, &other_buffer)];
             var commands: u64 = 0;
             const Change = struct {
-                fn configure(store: *Store, count: *u64, session: []const u8, place: []const u8) !change_ring.Id {
+                fn configure(store: *Store, count: *u64, session: []const u8) !change_ring.Id {
                     count.* += 1;
                     var key: [32]u8 = undefined;
-                    var command = try completeConfiguration(try std.fmt.bufPrint(&key, "since-{d}", .{count.*}), session, place, "model");
+                    var command = try completeConfiguration(try std.fmt.bufPrint(&key, "since-{d}", .{count.*}), session, "model");
                     command.configuration.label.state = .value;
                     try command.configuration.label.value.set(try std.fmt.bufPrint(&key, "Label {d}", .{count.*}));
                     const configured = try store.configure(&command, .{});
@@ -413,23 +389,19 @@ test "a since listing answers only the Sessions changed since its token, or ever
                 }
             };
             var ids: [12]change_ring.Id = undefined;
-            for (&ids) |*id| id.* = try Change.configure(&storage, &commands, "", workspace);
-            const elsewhere = try Change.configure(&storage, &commands, "", other);
-            var scope: protocol.ListSessions = .{ .workspace = .{} };
-            try scope.workspace.?.set(workspace);
+            for (&ids) |*id| id.* = try Change.configure(&storage, &commands, "");
 
-            const full = try TestingListing.read(&storage, &tmp, scope);
+            const full = try TestingListing.read(&storage, &tmp, .{});
             try std.testing.expectEqual(protocol.ListDelta.full, full.delta);
             try std.testing.expectEqualSlices(u8, &storage.instance, &full.since.instance);
             try std.testing.expectEqual(storage.commit_generation.load(.acquire), full.since.generation);
             try std.testing.expect(storage.notModified(full.since));
-            var since = scope;
-            since.since = full.since;
+            var since: protocol.ListSessions = .{ .since = full.since };
             try (try TestingListing.read(&storage, &tmp, since)).expectReferences(&.{});
 
             const changed_pair = [_]change_ring.Id{ ids[3], ids[10] };
-            _ = try Change.configure(&storage, &commands, &ids[10], workspace);
-            _ = try Change.configure(&storage, &commands, &ids[3], workspace);
+            _ = try Change.configure(&storage, &commands, &ids[10]);
+            _ = try Change.configure(&storage, &commands, &ids[3]);
             try std.testing.expect(!storage.notModified(full.since));
             var sorted_pair = changed_pair;
             std.mem.sort(change_ring.Id, &sorted_pair, {}, testingIdLess);
@@ -444,19 +416,25 @@ test "a since listing answers only the Sessions changed since its token, or ever
             try std.testing.expect(!storage.notModified(stranger.since.?));
             try std.testing.expectEqual(protocol.ListDelta.full, (try TestingListing.read(&storage, &tmp, stranger)).delta);
 
-            _ = try Change.configure(&storage, &commands, &elsewhere, other);
+            var archive: protocol.SessionArchiveCommand = .{ .archived = true };
+            try archive.key.set("since-archive");
+            try archive.session.set(&ids[0]);
+            try std.testing.expect(storage.archiveSession(&archive, .{}) == .accepted);
             since.since = pair.since;
-            try (try TestingListing.read(&storage, &tmp, since)).expectReferences(&.{});
-            try (try TestingListing.read(&storage, &tmp, .{ .since = pair.since })).expectReferences(&.{elsewhere});
+            try (try TestingListing.read(&storage, &tmp, since)).expectReferences(&.{ids[0]});
+            try (try TestingListing.read(&storage, &tmp, .{ .archive = .archived })).expectReferences(&.{ids[0]});
+            archive.archived = false;
+            try archive.key.set("since-restore");
+            try std.testing.expect(storage.archiveSession(&archive, .{}) == .accepted);
 
             since.since = (try TestingListing.read(&storage, &tmp, since)).since;
-            for (ids) |id| _ = try Change.configure(&storage, &commands, &id, workspace);
+            for (ids) |id| _ = try Change.configure(&storage, &commands, &id);
             var all = ids;
             std.mem.sort(change_ring.Id, &all, {}, testingIdLess);
             const first = try TestingListing.read(&storage, &tmp, since);
             try first.expectReferences(all[0..8]);
             try std.testing.expectEqual(first.since.generation, first.next.?.changed.?.through);
-            _ = try Change.configure(&storage, &commands, &all[0], workspace);
+            _ = try Change.configure(&storage, &commands, &all[0]);
             const rest = try TestingListing.read(&storage, &tmp, first.next.?);
             try std.testing.expectEqual(protocol.ListDelta.changed, rest.delta);
             try rest.expectReferences(all[8..]);
@@ -471,7 +449,7 @@ test "a since listing answers only the Sessions changed since its token, or ever
                 defer storage.unlockChanges();
                 changes.forget(storage.commit_generation.load(.acquire));
             }
-            _ = try Change.configure(&storage, &commands, &ids[0], workspace);
+            _ = try Change.configure(&storage, &commands, &ids[0]);
             for ([_]protocol.ListSessions{ since, first.next.? }) |request| {
                 const restarted = try TestingListing.read(&storage, &tmp, request);
                 try std.testing.expectEqual(protocol.ListDelta.full, restarted.delta);
@@ -479,9 +457,9 @@ test "a since listing answers only the Sessions changed since its token, or ever
                 try std.testing.expect(restarted.next.?.since == null and restarted.next.?.before != 0);
                 try std.testing.expectEqual(storage.commit_generation.load(.acquire), restarted.since.generation);
             }
-            _ = try Change.configure(&storage, &commands, &ids[0], workspace);
+            _ = try Change.configure(&storage, &commands, &ids[0]);
             const before: protocol.SinceToken = .{ .instance = storage.instance, .generation = storage.commitGeneration() };
-            const settled = try TestingListing.read(&storage, &tmp, scope);
+            const settled = try TestingListing.read(&storage, &tmp, .{});
             const now = settled.since;
             try std.testing.expect(now.generation >= before.generation);
             try std.testing.expect(!storage.notModified(before) or now.generation == before.generation);
@@ -503,8 +481,7 @@ test "a Session creation that rolls back never reaches a since listing" {
             const session = try configureTestSession(&storage, "rollback-config");
             const since: protocol.SinceToken = .{ .instance = storage.instance, .generation = storage.commit_generation.load(.acquire) };
             {
-                var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-                const create = try completeConfiguration("rollback-create", "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
+                const create = try completeConfiguration("rollback-create", "", "model-a");
                 const entry = try store_core.enterFixture(storage.testingLane(), .none);
                 defer entry.release();
                 var creating: TestingConfiguring(struct {}) = .{ .storage = &storage, .session = "", .configuration = &create.configuration };
@@ -527,14 +504,12 @@ test "Session list capture and cursor storage stay page bounded as dormant Sessi
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            var root: [protocol.max_store_bytes]u8 = undefined;
-            const workspace = root[0..try tmp.dir.realPath(std.testing.io, &root)];
             var used = std.atomic.Value(u64).init(0);
             var first_fixed_length: usize = 0;
             for (0..1000) |i| {
                 var key_buffer: [32]u8 = undefined;
                 const key = try std.fmt.bufPrint(&key_buffer, "dormant-key-{d}", .{i});
-                var config = try completeConfiguration(key, "", workspace, "model");
+                var config = try completeConfiguration(key, "", "model");
                 const reply = try storage.configure(&config, .{});
                 errdefer std.debug.print("dormant Session {d}: {any}\n", .{ i, reply });
                 try std.testing.expect(reply == .accepted);
@@ -600,9 +575,9 @@ test "a list row and an Activity page serve the oldest awaiting approval through
             const proposing = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
             try expect(&storage, &tmp, session.slice(), null);
             const calls = [_]TestingCall{
-                .{ .item_id = "older", .name = "bash", .encoded_call_id = "older", .decoded_call_id = "older", .encoded_arguments = "{\\\"description\\\":\\\"Older approval\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"description\":\"Older approval\",\"cmd\":\"true\",\"timeout_ms\":null}" },
-                .{ .item_id = "newer", .name = "bash", .encoded_call_id = "newer", .decoded_call_id = "newer", .encoded_arguments = "{\\\"description\\\":\\\"Newer approval\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"description\":\"Newer approval\",\"cmd\":\"true\",\"timeout_ms\":null}" },
-                .{ .item_id = "newest", .name = "bash", .encoded_call_id = "newest", .decoded_call_id = "newest", .encoded_arguments = "{\\\"description\\\":\\\"Newest approval\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"description\":\"Newest approval\",\"cmd\":\"true\",\"timeout_ms\":null}" },
+                .{ .item_id = "older", .name = "shell", .encoded_call_id = "older", .decoded_call_id = "older", .encoded_arguments = "{\\\"operation\\\":\\\"run\\\",\\\"id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"description\\\":\\\"Older approval\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Older approval\",\"cmd\":\"true\",\"timeout_ms\":null}" },
+                .{ .item_id = "newer", .name = "shell", .encoded_call_id = "newer", .decoded_call_id = "newer", .encoded_arguments = "{\\\"operation\\\":\\\"run\\\",\\\"id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"description\\\":\\\"Newer approval\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Newer approval\",\"cmd\":\"true\",\"timeout_ms\":null}" },
+                .{ .item_id = "newest", .name = "shell", .encoded_call_id = "newest", .decoded_call_id = "newest", .encoded_arguments = "{\\\"operation\\\":\\\"run\\\",\\\"id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"description\\\":\\\"Newest approval\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Newest approval\",\"cmd\":\"true\",\"timeout_ms\":null}" },
             };
             try settleCallsForTesting(&storage, &tmp, proposing, "last-line-calls", &calls);
             const oldest_position = try store_testing.queryU64(&storage, "SELECT min(approval_position) FROM action_operation WHERE session_ref=?1", .{session.slice()});
@@ -628,7 +603,7 @@ test "a list row and an Activity page serve the oldest awaiting approval through
             {
                 var mixed = try testingListRow(&storage, &tmp, session.slice());
                 defer mixed.deinit();
-                try std.testing.expectEqualStrings("bash", mixed.get(&.{ "work", "state", "kind" }).string);
+                try std.testing.expectEqualStrings("tool", mixed.get(&.{ "work", "state", "kind" }).string);
                 try std.testing.expectEqual(@as(u64, 1), try mixed.number(&.{ "work", "state", "running" }));
                 try std.testing.expectEqual(@as(u64, 2), try mixed.number(&.{ "work", "state", "approvals" }));
             }
@@ -670,9 +645,7 @@ test "a list row carries its Session's Label, times, first Message, work and pee
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-            var create = try completeConfiguration("row-create", "", workspace, "model-a");
+            var create = try completeConfiguration("row-create", "", "model-a");
             create.configuration.label.state = .value;
             try create.configuration.label.value.set("Review PR 412");
             const session = (try storage.configure(&create, .{})).accepted.session;
@@ -777,11 +750,11 @@ test "SL-5: a list row's first Message, first approval are the owners' values, f
                     const proposing = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
                     const calls = [_]TestingCall{.{
                         .item_id = "sl5-awaiting",
-                        .name = "bash",
+                        .name = "shell",
                         .encoded_call_id = "sl5-awaiting",
                         .decoded_call_id = "sl5-awaiting",
-                        .encoded_arguments = "{\\\"description\\\":\\\"Awaiting\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":null}",
-                        .decoded_arguments = "{\"description\":\"Awaiting\",\"cmd\":\"true\",\"timeout_ms\":null}",
+                        .encoded_arguments = "{\\\"operation\\\":\\\"run\\\",\\\"id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"description\\\":\\\"Awaiting\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":null}",
+                        .decoded_arguments = "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Awaiting\",\"cmd\":\"true\",\"timeout_ms\":null}",
                     }};
                     try settleCallsForTesting(storage, tmp, proposing, "sl5-calls", &calls);
                     if (shape == .stopped_approval) {
@@ -1076,7 +1049,7 @@ test "creating a Session takes the same work however many Sessions exist, in rou
     }.run);
 }
 
-test "a scoped changed page returns only its own Sessions in bounded rounds" {
+test "a full change ring lists each changed Session once in bounded rounds" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
@@ -1084,45 +1057,43 @@ test "a scoped changed page returns only its own Sessions in bounded rounds" {
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            var root: [protocol.max_store_bytes]u8 = undefined;
-            const workspace = root[0..try tmp.dir.realPath(std.testing.io, &root)];
-            var nested = try tmp.dir.createDirPathOpen(std.testing.io, "other", .{});
-            defer nested.close(std.testing.io);
-            var other_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            const other = other_buffer[0..try nested.realPath(std.testing.io, &other_buffer)];
-            const watched = try configure(&storage, "scoped-watched", "", workspace);
-            var request: protocol.ListSessions = .{ .workspace = .{}, .since = .{ .instance = storage.instance, .generation = storage.commit_generation.load(.acquire) } };
-            try request.workspace.?.set(workspace);
-            _ = try configure(&storage, "scoped-watched-again", &watched, workspace);
-            const alone = try rounds(&storage, &tmp, request, &watched);
-            for (1..change_ring.capacity) |index| {
+            const request: protocol.ListSessions = .{ .since = .{ .instance = storage.instance, .generation = storage.commit_generation.load(.acquire) } };
+            var ids: [session_list_read_domain.delta_limit]change_ring.Id = undefined;
+            var baseline: ?u16 = null;
+            for (0..change_ring.capacity) |index| {
                 var key: [32]u8 = undefined;
-                _ = try configure(&storage, try std.fmt.bufPrint(&key, "scoped-other-{d}", .{index}), "", other);
+                const slot = index % ids.len;
+                const session: []const u8 = if (index < ids.len) "" else &ids[slot];
+                var command = try completeConfiguration(try std.fmt.bufPrint(&key, "delta-change-{d}", .{index}), session, "model");
+                command.configuration.label.state = .value;
+                try command.configuration.label.value.set(command.key.slice());
+                const configured = try storage.configure(&command, .{});
+                try std.testing.expect(configured == .accepted);
+                ids[slot] = configured.accepted.session.slice()[0..change_ring.id_bytes].*;
+                if (index + 1 == session_list.session_list_page_size) {
+                    const first = ids[0..session_list.session_list_page_size];
+                    std.mem.sort(change_ring.Id, first, {}, testingIdLess);
+                    baseline = try rounds(&storage, &tmp, request, first, false);
+                }
             }
             {
                 const changes = storage.lockChanges();
                 defer storage.unlockChanges();
                 try std.testing.expect(changes.walk(request.since.?.generation) != .forgotten);
             }
+            std.mem.sort(change_ring.Id, &ids, {}, testingIdLess);
             const per_round = session_list.session_list_page_size * @import("../pass_plan.zig").capacity(.read);
-            const extra = (change_ring.capacity - 1) / per_round;
-            try std.testing.expectEqual(alone + extra, try rounds(&storage, &tmp, request, &watched));
+            const extra = (ids.len - 1) / per_round;
+            try std.testing.expectEqual(baseline.? + extra, try rounds(&storage, &tmp, request, ids[0..session_list.session_list_page_size], true));
         }
 
-        fn configure(store: *Store, key: []const u8, session: []const u8, place: []const u8) !change_ring.Id {
-            var command = try completeConfiguration(key, session, place, "model");
-            const configured = try store.configure(&command, .{});
-            try std.testing.expect(configured == .accepted);
-            return configured.accepted.session.slice()[0..protocol.session_id_bytes].*;
-        }
-
-        fn rounds(store: *Store, dir: *std.testing.TmpDir, request: protocol.ListSessions, watched: *const change_ring.Id) !u16 {
+        fn rounds(store: *Store, dir: *std.testing.TmpDir, request: protocol.ListSessions, expected: []const change_ring.Id, more: bool) !u16 {
             const counter = TwinRounds.start(store);
             const page = try TestingListing.read(store, dir, request);
             const taken = counter.taken();
             try std.testing.expectEqual(protocol.ListDelta.changed, page.delta);
-            try page.expectReferences(&.{watched.*});
-            try std.testing.expect(page.next == null);
+            try page.expectReferences(expected);
+            try std.testing.expectEqual(more, page.next != null);
             return taken;
         }
     }.run);
@@ -1205,13 +1176,11 @@ test "Session list changed page adds one round for each 64 changed Sessions past
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
             for ([_]usize{ 1, 9, 64, 65, 130 }, 0..) |count, round| {
                 const since: protocol.SinceToken = .{ .instance = storage.instance, .generation = storage.commit_generation.load(.acquire) };
                 for (0..count) |index| {
                     var key: [32]u8 = undefined;
-                    _ = try configure(&storage, try std.fmt.bufPrint(&key, "changed-budget-{d}-{d}", .{ round, index }), "", workspace);
+                    _ = try configure(&storage, try std.fmt.bufPrint(&key, "changed-budget-{d}-{d}", .{ round, index }), "");
                 }
                 var meter: RoundMeter = .{ .storage = &storage };
                 meter.start();
@@ -1225,8 +1194,8 @@ test "Session list changed page adds one round for each 64 changed Sessions past
             }
         }
 
-        fn configure(store: *Store, key: []const u8, session: []const u8, place: []const u8) !change_ring.Id {
-            var command = try completeConfiguration(key, session, place, "model");
+        fn configure(store: *Store, key: []const u8, session: []const u8) !change_ring.Id {
+            var command = try completeConfiguration(key, session, "model");
             const configured = try store.configure(&command, .{});
             try std.testing.expect(configured == .accepted);
             return configured.accepted.session.slice()[0..change_ring.id_bytes].*;
@@ -1247,12 +1216,10 @@ test "SH-110 a changed page of eight changed Sessions takes its pass budget on e
             var storage: Store = undefined;
             if (converted) try @import("../old_store.zig").openBeforeMail(case, &storage, &tmp) else try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
             const since: protocol.SinceToken = .{ .instance = storage.instance, .generation = storage.commit_generation.load(.acquire) };
             for (0..protocol.session_list_page_size) |index| {
                 var key: [32]u8 = undefined;
-                var command = try completeConfiguration(try std.fmt.bufPrint(&key, "changed-passes-{d}", .{index}), "", workspace, "model");
+                var command = try completeConfiguration(try std.fmt.bufPrint(&key, "changed-passes-{d}", .{index}), "", "model");
                 try std.testing.expect(try storage.configure(&command, .{}) == .accepted);
             }
             var meter: RoundMeter = .{ .storage = &storage };
@@ -1278,16 +1245,14 @@ test "Session list changed page round budget holds for a changed root with sixte
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-            const root = try configure(&storage, "changed-subtree-root", "", workspace);
+            const root = try configure(&storage, "changed-subtree-root", "");
             var name: [48]u8 = undefined;
             for (0..16) |index| {
-                const child = try configure(&storage, try std.fmt.bufPrint(&name, "changed-subtree-{d}", .{index}), "", workspace);
+                const child = try configure(&storage, try std.fmt.bufPrint(&name, "changed-subtree-{d}", .{index}), "");
                 try store_testing.exec(&storage, "UPDATE session SET creator_ref=?1 WHERE session_ref=?2", .{ &root, &child });
             }
             const since: protocol.SinceToken = .{ .instance = storage.instance, .generation = storage.commit_generation.load(.acquire) };
-            _ = try configure(&storage, "changed-subtree-root-again", &root, workspace);
+            _ = try configure(&storage, "changed-subtree-root-again", &root);
             var used = std.atomic.Value(u64).init(0);
             var meter: RoundMeter = .{ .storage = &storage };
             meter.start();
@@ -1304,8 +1269,8 @@ test "Session list changed page round budget holds for a changed root with sixte
             try std.testing.expectEqualStrings("16", rows[0].object.get("descendant_count").?.string);
         }
 
-        fn configure(store: *Store, key: []const u8, session: []const u8, place: []const u8) !change_ring.Id {
-            var command = try completeConfiguration(key, session, place, "model");
+        fn configure(store: *Store, key: []const u8, session: []const u8) !change_ring.Id {
+            var command = try completeConfiguration(key, session, "model");
             const configured = try store.configure(&command, .{});
             try std.testing.expect(configured == .accepted);
             return configured.accepted.session.slice()[0..change_ring.id_bytes].*;
@@ -1342,13 +1307,11 @@ test "Session list refresh answers in full when a changed chat is in a creator c
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
             const since: protocol.SinceToken = .{ .instance = storage.instance, .generation = storage.commit_generation.load(.acquire) };
-            const root = try configure(&storage, "cycle-root", workspace);
-            const child = try configure(&storage, "cycle-child", workspace);
-            const left = try configure(&storage, "cycle-left", workspace);
-            const right = try configure(&storage, "cycle-right", workspace);
+            const root = try configure(&storage, "cycle-root");
+            const child = try configure(&storage, "cycle-child");
+            const left = try configure(&storage, "cycle-left");
+            const right = try configure(&storage, "cycle-right");
             try store_testing.exec(&storage, "UPDATE session SET creator_ref=?1 WHERE session_ref=?2", .{ &root, &child });
             try store_testing.exec(&storage, "UPDATE session SET creator_ref=?1 WHERE session_ref=?2", .{ &right, &left });
             try store_testing.exec(&storage, "UPDATE session SET creator_ref=?1 WHERE session_ref=?2", .{ &left, &right });
@@ -1357,8 +1320,8 @@ test "Session list refresh answers in full when a changed chat is in a creator c
             try std.testing.expectEqual(@as(usize, 4), listing.count);
         }
 
-        fn configure(store: *Store, key: []const u8, place: []const u8) !change_ring.Id {
-            var command = try completeConfiguration(key, "", place, "model");
+        fn configure(store: *Store, key: []const u8) !change_ring.Id {
+            var command = try completeConfiguration(key, "", "model");
             const configured = try store.configure(&command, .{});
             try std.testing.expect(configured == .accepted);
             return configured.accepted.session.slice()[0..change_ring.id_bytes].*;
@@ -1598,13 +1561,11 @@ test "SL-4: changed Session pages include eligible creator ancestors" {
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
             const Change = struct {
-                fn configure(store: *Store, workspace_path: []const u8, session: []const u8, ordinal: usize) !change_ring.Id {
+                fn configure(store: *Store, session: []const u8, ordinal: usize) !change_ring.Id {
                     var buffer: [64]u8 = undefined;
                     const key = try std.fmt.bufPrint(&buffer, "sl4-config-{d}", .{ordinal});
-                    var command = try completeConfiguration(key, session, workspace_path, "model-a");
+                    var command = try completeConfiguration(key, session, "model-a");
                     command.configuration.label.state = .value;
                     try command.configuration.label.value.set(try std.fmt.bufPrint(&buffer, "label-{d}", .{ordinal}));
                     const result = try store.configure(&command, .{});
@@ -1627,13 +1588,13 @@ test "SL-4: changed Session pages include eligible creator ancestors" {
                 }
             };
             var ids: [14]change_ring.Id = undefined;
-            for (&ids, 0..) |*id, index| id.* = try Change.configure(&storage, workspace, "", index);
+            for (&ids, 0..) |*id, index| id.* = try Change.configure(&storage, "", index);
             std.mem.sort(change_ring.Id, &ids, {}, testingIdLess);
             try store_testing.exec(&storage, "UPDATE session SET creator_ref=?1 WHERE session_ref=?2", .{ &ids[0], &ids[1] });
             try store_testing.exec(&storage, "UPDATE session SET creator_ref=?1 WHERE session_ref=?2", .{ &ids[1], &ids[13] });
             const before = try TestingListing.read(&storage, &tmp, .{});
-            for (ids[2..12], 0..) |id, index| _ = try Change.configure(&storage, workspace, &id, 20 + index);
-            _ = try Change.configure(&storage, workspace, &ids[13], 40);
+            for (ids[2..12], 0..) |id, index| _ = try Change.configure(&storage, &id, 20 + index);
+            _ = try Change.configure(&storage, &ids[13], 40);
             var request: protocol.ListSessions = .{ .since = before.since };
             const first = try TestingListing.read(&storage, &tmp, request);
             try std.testing.expectEqual(protocol.ListDelta.changed, first.delta);
@@ -1660,7 +1621,7 @@ test "SL-4: changed Session pages include eligible creator ancestors" {
             const removed = try TestingListing.read(&storage, &tmp, request);
             try removed.expectReferences(&.{ ids[0], ids[1] });
             try Change.expectArchive(&storage, &tmp, request, &ids[1], "archived");
-            _ = try Change.configure(&storage, workspace, &ids[13], 41);
+            _ = try Change.configure(&storage, &ids[13], 41);
             request.since = removed.since;
             const cut = try TestingListing.read(&storage, &tmp, request);
             try cut.expectReferences(&.{ids[13]});
@@ -1683,10 +1644,8 @@ test "SL-1: Session list rolls up eligible descendants beyond the page" {
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-            var config = try completeConfiguration("rollup-root", "", workspace, "model-a");
-            config.configuration.tools = try .of(&.{ "bash", "start_agent" });
+            var config = try completeConfiguration("rollup-root", "", "model-a");
+            config.configuration.tools = try .of(&.{ "shell", "start_agent" });
             const root = (try storage.configure(&config, .{})).accepted.session;
             try submitTestMessage(&storage, &tmp, "rollup-message", "rollup-key", root.slice(), "start children");
             const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
@@ -1708,7 +1667,7 @@ test "SL-1: Session list rolls up eligible descendants beyond the page" {
             var first: Capture = .{};
             for (0..calls.len) |index| {
                 const action = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
-                var spec = try shared_fixtures.testingAgentSpec(&.{ "bash", "start_agent" }, "ask");
+                var spec = try shared_fixtures.testingAgentSpec(&.{ "shell", "start_agent" }, "ask");
                 var capture: Capture = .{};
                 try std.testing.expect(try storage.startAgent(action.binding, root.slice(), "child task", index == 0, &spec, .{ .context = &capture, .call = Capture.call }, .{}) == .started);
                 if (index == 0) first = capture;
@@ -1724,7 +1683,7 @@ test "SL-1: Session list rolls up eligible descendants beyond the page" {
                 .decoded_arguments = "{}",
             }});
             const nested_action = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
-            var nested_spec = try shared_fixtures.testingAgentSpec(&.{"bash"}, "ask");
+            var nested_spec = try shared_fixtures.testingAgentSpec(&.{"shell"}, "ask");
             var nested: Capture = .{};
             try std.testing.expect(try storage.startAgent(nested_action.binding, first.child.slice(), "nested task", false, &nested_spec, .{ .context = &nested, .call = Capture.call }, .{}) == .started);
             var reached_nested = false;
@@ -1736,11 +1695,11 @@ test "SL-1: Session list rolls up eligible descendants beyond the page" {
                     before_question = (try TestingListing.read(&storage, &tmp, .{})).since;
                     try settleCallsForTesting(&storage, &tmp, next, "rollup-question", &.{.{
                         .item_id = "rollup-bash",
-                        .name = "bash",
+                        .name = "shell",
                         .encoded_call_id = "rollup-bash",
                         .decoded_call_id = "rollup-bash",
-                        .encoded_arguments = "{\\\"description\\\":\\\"Review\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":null}",
-                        .decoded_arguments = "{\"description\":\"Review\",\"cmd\":\"true\",\"timeout_ms\":null}",
+                        .encoded_arguments = "{\\\"operation\\\":\\\"run\\\",\\\"id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"description\\\":\\\"Review\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":null}",
+                        .decoded_arguments = "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Review\",\"cmd\":\"true\",\"timeout_ms\":null}",
                     }});
                     reached_nested = true;
                     break;
@@ -1814,11 +1773,8 @@ test "SL-1: Session list rolls up eligible descendants beyond the page" {
             try store_testing.exec(&storage, "UPDATE command SET stopped_at=200 WHERE session_ref=?1", .{filter_child.slice()});
             const end = try store_testing.queryU64(&storage, "SELECT created_seq FROM session WHERE session_ref=?1", .{filter_leaf.slice()});
             const ids = [3][]const u8{ filter_root.slice(), filter_child.slice(), filter_leaf.slice() };
-            var other_workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            const other_workspace = other_workspace_buffer[0..try tmp.dir.realPath(std.testing.io, &other_workspace_buffer)];
             const cases = [_]struct {
                 filter: protocol.SessionArchiveFilter,
-                scope: enum { any, matching, other } = .any,
                 visible: [3]bool,
                 own: [3]u64,
                 subtree: [3]u64,
@@ -1827,15 +1783,9 @@ test "SL-1: Session list rolls up eligible descendants beyond the page" {
                 .{ .filter = .active, .visible = .{ true, false, true }, .own = .{ 100, 0, 300 }, .subtree = .{ 100, 0, 300 }, .descendants = .{ 0, 0, 0 } },
                 .{ .filter = .archived, .visible = .{ false, true, false }, .own = .{ 0, 200, 0 }, .subtree = .{ 0, 200, 0 }, .descendants = .{ 0, 0, 0 } },
                 .{ .filter = .all, .visible = .{ true, true, true }, .own = .{ 100, 200, 300 }, .subtree = .{ 300, 300, 300 }, .descendants = .{ 2, 1, 0 } },
-                .{ .filter = .all, .scope = .matching, .visible = .{ true, true, true }, .own = .{ 100, 200, 300 }, .subtree = .{ 300, 300, 300 }, .descendants = .{ 2, 1, 0 } },
-                .{ .filter = .all, .scope = .other, .visible = .{ false, false, false }, .own = .{ 0, 0, 0 }, .subtree = .{ 0, 0, 0 }, .descendants = .{ 0, 0, 0 } },
             };
             for (cases) |filter_case| {
-                var request: protocol.ListSessions = .{ .archive = filter_case.filter, .before = end + 1 };
-                if (filter_case.scope != .any) {
-                    request.workspace = .{};
-                    try request.workspace.?.set(if (filter_case.scope == .matching) workspace else other_workspace);
-                }
+                const request: protocol.ListSessions = .{ .archive = filter_case.filter, .before = end + 1 };
                 const bytes = try testingSessionList(&storage, &tmp, request, &used, 103);
                 defer std.testing.allocator.free(bytes);
                 var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, bytes, .{});
@@ -1906,7 +1856,7 @@ test "SL-6: a Session's one-statement work is its staged work, for every stage o
                 .queued, .finished_then_queued, .stopped_then_queued => .pending,
                 .live => .working,
                 .awaiting => .approval,
-                .running => .bash,
+                .running => .tool,
                 .live_stopping => .stopping,
                 .stopping_with_child => .working,
                 .finished => .finished,
@@ -2019,11 +1969,11 @@ test "SL-6: a Session's one-statement work is its staged work, for every stage o
                     const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
                     try settleCallsForTesting(storage, tmp, binding, "sl6-ended-approval-calls", &.{.{
                         .item_id = "sl6-ended-approval-item",
-                        .name = "bash",
+                        .name = "shell",
                         .encoded_call_id = "sl6-ended-approval-call",
                         .decoded_call_id = "sl6-ended-approval-call",
-                        .encoded_arguments = "{\\\"description\\\":\\\"Review\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":null}",
-                        .decoded_arguments = "{\"description\":\"Review\",\"cmd\":\"true\",\"timeout_ms\":null}",
+                        .encoded_arguments = "{\\\"operation\\\":\\\"run\\\",\\\"id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"description\\\":\\\"Review\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":null}",
+                        .decoded_arguments = "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Review\",\"cmd\":\"true\",\"timeout_ms\":null}",
                     }});
                     const action_id = try store_testing.queryU64(storage, "SELECT min(action_id) FROM action_operation WHERE parent_operation_id=?1", .{binding.operation_id});
                     var promotion: @import("../../command_input.zig").ActionBackgroundCommand = .{ .session = session, .action_id = action_id };
@@ -2160,7 +2110,7 @@ test "SL-8: a creator subtree's rollup is its descendants' own rows, for every w
             const state = work.get("state").?.object;
             const kind = state.get("kind").?.string;
             if (std.mem.eql(u8, kind, "approval")) return true;
-            return std.mem.eql(u8, kind, "bash") and !std.mem.eql(u8, state.get("approvals").?.string, "0");
+            return std.mem.eql(u8, kind, "tool") and !std.mem.eql(u8, state.get("approvals").?.string, "0");
         }
 
         fn running(storage: *Store, tmp: *std.testing.TmpDir, comptime name: []const u8, stop_queued: bool) !protocol.Bounded(protocol.max_session_bytes) {
@@ -2244,7 +2194,7 @@ test "a session list leaves out a session that holds another session's approval"
             try submitTestMessage(&storage, &tmp, "misplaced-input", "misplaced-message", healthy.slice(), "propose");
             const proposing = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
             try settleCallsForTesting(&storage, &tmp, proposing, "misplaced-calls", &.{
-                .{ .item_id = "ask", .name = "bash", .encoded_call_id = "ask", .decoded_call_id = "ask", .encoded_arguments = "{\\\"description\\\":\\\"Ask\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"description\":\"Ask\",\"cmd\":\"true\",\"timeout_ms\":null}" },
+                .{ .item_id = "ask", .name = "shell", .encoded_call_id = "ask", .decoded_call_id = "ask", .encoded_arguments = "{\\\"operation\\\":\\\"run\\\",\\\"id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"description\\\":\\\"Ask\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Ask\",\"cmd\":\"true\",\"timeout_ms\":null}" },
             });
             try std.testing.expectEqual(@as(usize, 2), (try TestingListing.read(&storage, &tmp, .{})).count);
             try store_testing.handDelete(&storage, "UPDATE action_operation SET session_ref=?1 WHERE session_ref=?2", .{ damaged.slice(), healthy.slice() });
@@ -2303,7 +2253,7 @@ test "one list row bounds summary reads across completed calls and stops" {
             try submitTestMessage(&storage, &tmp, "summary-file", "summary-message", session.slice(), "call");
             const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
             const name = "summary";
-            const call = [_]TestingCall{.{ .item_id = name ++ "-item", .name = "bash", .encoded_call_id = name ++ "-call", .decoded_call_id = name ++ "-call", .encoded_arguments = "{\\\"description\\\":\\\"Run no-op command\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"description\":\"Run no-op command\",\"cmd\":\"true\",\"timeout_ms\":null}" }};
+            const call = [_]TestingCall{.{ .item_id = name ++ "-item", .name = "shell", .encoded_call_id = name ++ "-call", .decoded_call_id = name ++ "-call", .encoded_arguments = "{\\\"operation\\\":\\\"run\\\",\\\"id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"description\\\":\\\"Run no-op command\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Run no-op command\",\"cmd\":\"true\",\"timeout_ms\":null}" }};
             try settleCallsForTesting(&storage, &tmp, binding, "summary-metadata", &call);
             const action = try store_testing.queryU64(&storage, "SELECT action_id FROM action_operation WHERE resolved_at IS NULL AND authorized=0", .{});
             try stats.apply(&storage);

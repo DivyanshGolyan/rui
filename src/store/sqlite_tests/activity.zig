@@ -520,11 +520,11 @@ test "activity judges every candidate Operation's tool outcomes, not only its ke
                     const id = try std.fmt.bufPrint(id_buffer, "outcome-{d}", .{index});
                     call.* = .{
                         .item_id = id,
-                        .name = "bash",
+                        .name = "shell",
                         .encoded_call_id = id,
                         .decoded_call_id = id,
-                        .encoded_arguments = "{\\\"description\\\":\\\"Run no-op command\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":null}",
-                        .decoded_arguments = "{\"description\":\"Run no-op command\",\"cmd\":\"true\",\"timeout_ms\":null}",
+                        .encoded_arguments = "{\\\"operation\\\":\\\"run\\\",\\\"id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"description\\\":\\\"Run no-op command\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":null}",
+                        .decoded_arguments = "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Run no-op command\",\"cmd\":\"true\",\"timeout_ms\":null}",
                     };
                 }
                 try settleCallsForTesting(&storage, &tmp, binding, "outcome-calls", &calls);
@@ -781,8 +781,7 @@ test "Activity failure details prove a sole timer publication and exclude mixed 
     var storage: Store = undefined;
     try testingStore(&storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
-    var workspace: [protocol.max_workspace_bytes]u8 = undefined;
-    var config = try store_testing.completeConfiguration("timer-page", "", try store_testing.canonicalCwd(std.testing.io, &workspace), "model-a");
+    var config = try store_testing.completeConfiguration("timer-page", "", "model-a");
     config.configuration.tools = try .of(&.{"timer"});
     const session = (try storage.configure(&config, .{})).accepted.session;
     try submitTestMessage(&storage, &tmp, "timer-start", "timer-start", session.slice(), "Start");
@@ -834,7 +833,7 @@ test "Activity failure details select only the resolved action occurrence" {
     try testingStore(&storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
     const session = try configureTestSession(&storage, "action-page");
-    const id = try tests.proposeBash(&storage, &tmp, session.slice(), "{\"description\":\"Held tool\",\"cmd\":\"true\"}");
+    const id = try tests.proposeBash(&storage, &tmp, session.slice(), "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"description\":\"Held tool\",\"cmd\":\"true\"}");
     const ready = (try storage.nextAction(.bash, .{ .free_credit = .one, .mcp_open = true })).?;
     try storage.resolveAction(ready, .spawn_failed, "no launch", .{});
     const evidence: @import("../../diagnostic.zig").Evidence = .{ .primary = .{ .cause = .{ .tool = .spawn }, .effect = .excluded } };
@@ -873,9 +872,11 @@ test "Activity failure details bind refused peer mail to the claimed attempt" {
     try testingStore(&storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
     const session = try tests.configurePeerSender(&storage, "claimed-peer-page");
-    const binding = try tests.proposeMessageAgent(&storage, &tmp, session.slice(), session.slice(), "hello");
-    const failed: @import("../domain/skills.zig").MessageCapture = .{ .failed = .{ .skill = .{ .code = .skill_text_invalid, .bytes = "invalid" } } };
-    try std.testing.expect(!try store_testing.sendMessage(&storage, binding, session.slice(), &failed));
+    const target = try configureTestSession(&storage, "importing-peer");
+    const import = try storage.beginHistoryImport(target.slice(), .{ .system = "pi-durable", .version = "1.6.0", .id = "maps/conversation-1" }, 1, .{});
+    try std.testing.expect(import == .begun);
+    const binding = try tests.proposeMessageAgent(&storage, &tmp, session.slice(), target.slice(), "hello");
+    try std.testing.expect(!try store_testing.sendMessage(&storage, binding, target.slice()));
     const page = try store_core.activityPageForTesting(&storage, .{ .session = session, .kinds = .initOne(.tool_result) });
     try std.testing.expectEqual(1, page.count);
     const detail = page.items[0].value.tool_result.diagnostic orelse return error.TestUnexpectedResult;

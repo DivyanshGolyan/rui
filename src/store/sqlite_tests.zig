@@ -69,7 +69,6 @@ const TestingAnswerPart = store_testing.TestingAnswerPart;
 const TurnOutcome = turn_domain.TurnOutcome;
 const ValidatedOutput = model_settlement_domain.ValidatedOutput;
 const answerTestTurn = store_testing.answerTestTurn;
-const canonicalCwd = store_testing.canonicalCwd;
 const completeConfiguration = store_testing.completeConfiguration;
 const completeMessage = store_testing.completeMessage;
 const configureTestSession = store_testing.configureTestSession;
@@ -282,7 +281,7 @@ pub fn attemptBashForTesting(storage: *Store, tmp: *std.testing.TmpDir, session:
     var tools: wire_request.ConfigureCommand = .{};
     try tools.key.set("bash-tools");
     try tools.session.set(session);
-    tools.configuration.tools = try .of(&.{"bash"});
+    tools.configuration.tools = try .of(&.{"shell"});
     tools.configuration.permission_mode.state = .value;
     try tools.configuration.permission_mode.value.set("bypass");
     try std.testing.expect(try storage.configure(&tools, .{}) == .accepted);
