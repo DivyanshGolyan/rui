@@ -204,7 +204,10 @@ pub fn add(b: *std.Build, ci: CiArtifacts, target: std.Build.ResolvedTarget, pin
     }
     if (test_filters.len == 0) {
         const binaries = b.step("unit-binaries", "Install the native and Store unit roots without running them (tests/ci/unit_reach.py runs them)");
-        for (tests) |compile| binaries.dependOn(&b.addInstallArtifact(compile, .{}).step);
+        const only = b.option(unit_partition.Root, "unit-binary", "Limit unit-binaries to one root");
+        for (tests, unit_partition.roots) |compile, partition| {
+            if (only == null or only == partition) binaries.dependOn(&b.addInstallArtifact(compile, .{}).step);
+        }
     }
     const native = nativeGroup(b, ci, identities, tests, test_filters.len != 0, &runs);
     runs.set(.native_pair, native.final);

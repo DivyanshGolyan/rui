@@ -102,6 +102,21 @@ class AssertedTextSelectionTest(unittest.TestCase):
                                        "sample-integration": python | {"A shell double-quoted literal",
                                                                         "A shell single-quoted literal"}})
 
+    def test_fixture_reader_reads_shared_scripts_once_per_snapshot(self):
+        from select_tests import fixture_literals_of
+
+        for message in ("Original shared message", "Updated shared message"):
+            seen = set()
+
+            def read(name):
+                self.assertNotIn(name, seen)
+                seen.add(name)
+                return repr(message) if name == "tests/integration/dispatch_integration.py" else None
+
+            literals = fixture_literals_of(tree_graph(), read)
+            self.assertEqual({target: texts for target, texts in literals.items() if texts}, {
+                "dispatch-integration": {message}, "dispatch-debug-integration": {message}})
+
     def test_keys_panel_text_selects_human_cli_integration(self):
         path = "src/keymap.zig"
         text = (Path(__file__).resolve().parents[2] / path).read_text()
