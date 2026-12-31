@@ -62,6 +62,12 @@ function publicationKeys(env, head, prepareBuild = publishBuild) {
   for (const kind of ['compiler', 'build', 'packages', 'runner', 'screen']) {
     let key = reason ? '' : saveKey({...common, kind, key: env[`RUI_CACHE_${kind.toUpperCase()}_KEY`]});
     if (kind === 'build' && key) {
+      const saveBefore = env.RUI_CACHE_BUILD_SAVE_BEFORE;
+      if (saveBefore && Date.now() >= Number(saveBefore) * 1000) {
+        console.log('Build cache publication declined: too little time left in the job');
+        keys.build = '';
+        continue;
+      }
       try {
         const report = prepareBuild(key, env);
         if (!report || typeof report !== 'object' || Array.isArray(report) ||
