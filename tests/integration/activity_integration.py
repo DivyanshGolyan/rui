@@ -106,6 +106,9 @@ def main():
     completed = False
     try:
         state = canonical_fixture_root(root)
+        fixture_home = state / "home"
+        fixture_home.mkdir()
+        os.environ["HOME"] = str(fixture_home)
         store = state / "store"
         store.mkdir(mode=0o700)
         endpoint = TestHTTPServer(("127.0.0.1", 0), Handler)
@@ -293,11 +296,13 @@ def main():
                              ({"revision": "0"}, False), ({"state": {"kind": "settled", "since": "1"}}, False), (None, False),
                              ({"state": {"kind": "idle", "since": "0"}}, False), ({"state": {"kind": "idle", "since": "1", "cause": "stop"}}, False),
                              ({"state": {"kind": "failed", "since": "1", "code": "provider_http_403", "resets_at": "5"}}, False),
-                             ({"workspace": ""}, False), ({"workspace": "relative/w"}, False)):
+                             ({"workspace": ""}, True), ({"workspace": "relative/w"}, False)):
                 wire = copy.deepcopy(valid)
                 if work is None: del wire["work"]
                 else: wire["work"].update(work)
-                mock_reply(fields["socket"], store, "page", json.dumps(wire).encode(), ok=ok)
+                reply = mock_reply(fields["socket"], store, "page", json.dumps(wire).encode(), ok=ok)
+                if ok:
+                    assert json.loads(reply)["page"]["work"]["workspace"] == wire["work"]["workspace"]
             for turn in (None, "1"):
                 for completion in ("pending", "completed"):
                     wire = copy.deepcopy(valid)
