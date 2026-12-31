@@ -56,11 +56,13 @@ pub fn discoverWithScratch(allocator: Allocator, scratch_allocator: Allocator, i
     var arena = std.heap.ArenaAllocator.init(scratch_allocator);
     defer arena.deinit();
     const scratch = arena.allocator();
-    const canonical_workspace = try repository.canonical(scratch, io, workspace);
-    const repository_root = try repository.root(scratch, io, canonical_workspace);
-    const project_root = try std.fs.path.join(scratch, &.{ repository_root, ".agents", "skills" });
     var winners: std.ArrayList(Entry) = .empty;
-    try scanRoot(scratch_allocator, scratch, io, project_root, &winners);
+    if (workspace.len != 0) {
+        const canonical_workspace = try repository.canonical(scratch, io, workspace);
+        const repository_root = try repository.root(scratch, io, canonical_workspace);
+        const project_root = try std.fs.path.join(scratch, &.{ repository_root, ".agents", "skills" });
+        try scanRoot(scratch_allocator, scratch, io, project_root, &winners);
+    }
     if (home) |directory| {
         const home_root = try std.fs.path.join(scratch, &.{ directory, ".agents", "skills" });
         try scanRoot(scratch_allocator, scratch, io, home_root, &winners);

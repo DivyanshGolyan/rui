@@ -609,6 +609,47 @@ test "inline skills initial render limits remain keyed refusals with ordinary co
     try std.testing.expectEqual(@as(usize, 0), parsed.value.object.get("sessions").?.array.items.len);
 }
 
+test "skills discovery at attached creation scans Home but not a missing project" {
+    if (host == null) return error.SkipZigTest;
+    try storage.testing.forEachEngine(struct {
+        fn run(engine: *storage.testing.Case) !void {
+            const io = std.testing.io;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
+            defer memory.deinit();
+            const arena = memory.allocator();
+            const root = try catalog.fixturePath(arena, tmp.dir);
+            const home = try std.fs.path.join(arena, &.{ root, "account" });
+            try tmp.dir.createDirPath(io, ".git");
+            try catalog.fixtureSkill(tmp.dir, ".agents/skills/project-only", "project-only", "Project skill");
+            try catalog.fixtureSkill(tmp.dir, "account/.agents/skills/home-only", "home-only", "Home skill");
+            var store: storage.Store = undefined;
+            try storage.testing.testingStore(engine, &store, &tmp, io);
+            defer store.close() catch unreachable;
+            var create = try storage.testingCompleteConfiguration("root", "", root, "model-a");
+            const source = (try store.configure(&create, .{})).accepted.session;
+            const fork = try storage.testing.forkWhole(&store, source.slice(), null, 1);
+            for ([_][]const u8{ source.slice(), &fork }, 0..) |parent, i| {
+                const origin = try store.readSkills(arena, parent);
+                try std.testing.expectEqualStrings(if (i == 0) root else "", origin.workspace.slice());
+                var child = try storage.testingCompleteConfiguration(if (i == 0) "with-origin" else "without-origin", "", root, "model-a");
+                child.configuration.workspace = .{};
+                child.configuration.parent.state = .value;
+                try child.configuration.parent.value.set(parent);
+                const captured = try initial(arena, std.testing.allocator, io, &store, child.key.slice(), &child.configuration, home);
+                const result = try store.configureWithInitialSkills(&child, null, captured, .{});
+                try std.testing.expect(result == .accepted);
+                const saved = try store.readSkills(arena, result.accepted.session.slice());
+                try std.testing.expectEqual(2 - i, saved.catalog.entries.len);
+                try std.testing.expectEqualStrings("home-only", saved.catalog.entries[0].name);
+                if (i == 0) try std.testing.expectEqualStrings("project-only", saved.catalog.entries[1].name);
+                try std.testing.expect(try initial(arena, std.testing.allocator, io, &store, child.key.slice(), &child.configuration, home) == null);
+            }
+        }
+    }.run);
+}
+
 test "skills creation capture shares one materialized catalog in the request arena" {
     const owner = @This();
     const io = std.testing.io;

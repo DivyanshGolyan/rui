@@ -46,6 +46,11 @@ pub const Capture = struct {
     content_id: u64,
     bytes: u64 = 0,
 
+    /// MySQL: an index cannot hold a value of up to 4 KiB.
+    pub fn directoryDigest(directory: []const u8) [32]u8 {
+        return @import("../../content_string.zig").digest(directory);
+    }
+
     const Binding = struct { admission: u64, position: u64 };
     const append_capture = rsql.Write(.{
         .loop_debt = true,
@@ -73,7 +78,7 @@ pub const Capture = struct {
                 a.write(append_capture, .{ .session = session, .kind = "skill", .admission = at.admission, .position = at.position, .name = text, .content_id = capture.content_id });
             },
             .agents_md => {
-                a.write(append_capture, .{ .session = session, .kind = "agents_md", .directory = text, .directory_digest = @import("../../content_string.zig").digest(text), .content_id = capture.content_id });
+                a.write(append_capture, .{ .session = session, .kind = "agents_md", .directory = text, .directory_digest = directoryDigest(text), .content_id = capture.content_id });
                 (try a.positions(session)).event(.{ .agents_md_added = capture.bytes });
             },
         }

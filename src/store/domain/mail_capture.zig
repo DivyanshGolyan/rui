@@ -18,6 +18,7 @@ pub fn message(arena: std.mem.Allocator, item: mail.Preview) !commands.MessagePo
 }
 
 const max_payload = 2048;
+pub const Window = [max_payload]u8;
 
 pub fn resultLength(handle: content.Field.Present) !usize {
     const meta = handle.metadata;
@@ -46,7 +47,7 @@ pub const Input = struct {
     text: ?content.Import = null,
     payload: content.Field.Present = undefined,
     offset: usize = 0,
-    buffer: [max_payload]u8 = undefined,
+    window: *Window,
     hash: @TypeOf(strings.hasher()) = strings.hasher(),
     scanner: @import("../../skill_reference.zig").References = .{},
     selection: catalog.Selection = undefined,
@@ -113,11 +114,11 @@ pub const Prepare = struct {
                     p.payload = field.present;
                 },
             }
-            try r.readRaw(p.payload.content_id, 0, p.buffer[0..try resultLength(p.payload)]);
+            try r.readRaw(p.payload.content_id, 0, p.window[0..try resultLength(p.payload)]);
             return .{ .round = .payload };
         }
         if (at == .payload) {
-            const bytes = p.buffer[0..p.payload.metadata.byte_length];
+            const bytes = p.window[0..p.payload.metadata.byte_length];
             const payload = try result(arena, p.payload, bytes);
             if (!payload.wakes) return .{ .done = {} };
             if (payload.answer) |answer| {
@@ -140,15 +141,15 @@ pub const Prepare = struct {
         if (at != .directory) {
             if (p.text) |text| if (text.found) |saved| {
                 if (at == .text) {
-                    const size = @min(p.buffer.len, text.length - p.offset);
-                    p.hash.update(p.buffer[0..size]);
-                    if (p.files != null) for (p.buffer[0..size]) |byte| if (p.scanner.feed(byte)) |name| {
+                    const size = @min(p.window.len, text.length - p.offset);
+                    p.hash.update(p.window[0..size]);
+                    if (p.files != null) for (p.window[0..size]) |byte| if (p.scanner.feed(byte)) |name| {
                         _ = try p.selection.visit(name);
                     };
                     p.offset += size;
                 }
                 if (p.offset < text.length) {
-                    try r.readRaw(saved.content_id.get(), p.offset, p.buffer[0..@min(p.buffer.len, text.length - p.offset)]);
+                    try r.readRaw(saved.content_id.get(), p.offset, p.window[0..@min(p.window.len, text.length - p.offset)]);
                     return .{ .round = .text };
                 }
                 if (!std.mem.eql(u8, &p.hash.finalResult(), &text.digest)) return error.CorruptStore;

@@ -1861,6 +1861,18 @@ pub fn configureTestSession(
     return reply.accepted.session;
 }
 
+pub fn forkWhole(storage: *Store, source: []const u8, message: ?u64, window: u32) !change_ring.Id {
+    const forking = @import("forking.zig");
+    const fork = (try forking.openFork(storage, std.testing.io, source, message, .{})).opened;
+    while (try forking.forkPage(storage, std.testing.io, &fork, window, .{}) == .more) {}
+    try std.testing.expectEqual(.sealed, try forking.sealFork(storage, &fork, .{}));
+    expectChecks(storage) catch |err| {
+        std.debug.print("fork of {s} at {?d}, window {d}\n", .{ source, message, window });
+        return err;
+    };
+    return fork;
+}
+
 pub fn homeDraws(count: u8) usize {
     return 64 * @as(usize, count);
 }
