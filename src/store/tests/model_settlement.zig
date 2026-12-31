@@ -237,14 +237,46 @@ test "a frozen local with a changed or unregistered identity leaves its sibling 
     }.run);
 }
 
+test "a frozen local name cannot borrow another installed handler's metadata" {
+    try store_testing.forEachEngine(struct {
+        fn run(engine: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(engine, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            var cwd: [protocol.max_workspace_bytes]u8 = undefined;
+            var command = try completeConfiguration("mix-config", "", try canonicalCwd(std.testing.io, &cwd), "model-a");
+            command.configuration.tools = try .of(&.{ "read_image", "read_transcript" });
+            const configured = try storage.configure(&command, .{});
+            if (!@import("build_options").bundled_tools) return std.testing.expectEqual(protocol.ConfigurationRejection.unknown_tool, configured.rejected.code);
+            const session = configured.accepted.session;
+            try submitTestMessage(&storage, &tmp, "mix-input", "mix-message", session.slice(), "classify");
+            const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            const description = try store_testing.queryU64(&storage, "SELECT description_content_id FROM tool_record WHERE name='read_transcript'", .{});
+            const schema = try store_testing.queryU64(&storage, "SELECT input_schema_content_id FROM tool_record WHERE name='read_transcript'", .{});
+            try store_testing.exec(&storage, "UPDATE tool_record SET description_content_id=?1,input_schema_content_id=?2 WHERE name='read_image'", .{ description, schema });
+            const calls = [_]TestingCall{
+                .{ .item_id = "image", .name = "read_image", .encoded_call_id = "bad", .decoded_call_id = "bad", .encoded_arguments = "{\\\"path\\\":\\\"/image.png\\\"}", .decoded_arguments = "{\"path\":\"/image.png\"}" },
+                .{ .item_id = "history", .name = "read_transcript", .encoded_call_id = "valid", .decoded_call_id = "valid", .encoded_arguments = "{}", .decoded_arguments = "{}" },
+            };
+            try settleCallsForTesting(&storage, &tmp, model, "mixed-output", &calls);
+            try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_item WHERE call_ordinal=0 AND rejection_code='unknown_tool'", .{}));
+            try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation", .{}));
+            try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE call_ordinal=1", .{}));
+        }
+    }.run);
+}
+
 test "a frozen local clock is callable only for a saved codec requiring the private read" {
     try store_testing.forEachEngine(struct {
         fn run(engine: *store_testing.Case) !void {
-            const Route = struct { provider: protocol.Provider, route: protocol.Route, changed: bool = false };
+            const Route = struct { provider: protocol.Provider, route: protocol.Route, change: enum { none, before_settlement, before_reopen } = .none };
             for ([_]Route{
                 .{ .provider = .codex, .route = .chatgpt_device },
                 .{ .provider = .chatgpt, .route = .chatgpt_plan },
-                .{ .provider = .codex, .route = .chatgpt_device, .changed = true },
+                .{ .provider = .codex, .route = .chatgpt_device, .change = .before_settlement },
+                .{ .provider = .codex, .route = .chatgpt_device, .change = .before_reopen },
             }) |case| {
                 var tmp = std.testing.tmpDir(.{});
                 defer tmp.cleanup();
@@ -252,21 +284,43 @@ test "a frozen local clock is callable only for a saved codec requiring the priv
                 var served: protocol.Served = .{};
                 try served.put(protocol.servedEntry(case.provider, case.route));
                 try store_testing.testingStoreWith(engine, &storage, &tmp, std.testing.io, .{ .served = served });
-                defer storage.close() catch unreachable;
+                var opened = true;
+                defer if (opened) storage.close() catch unreachable;
                 var cwd: [protocol.max_workspace_bytes]u8 = undefined;
                 var command = try completeConfiguration("clock-config", "", try canonicalCwd(std.testing.io, &cwd), "gpt-6.3-astra");
                 try command.configuration.provider.value.set(@tagName(case.provider));
                 command.configuration.reasoning_effort.state = .value;
                 try command.configuration.reasoning_effort.value.set("persistent");
                 command.configuration.tools = try .of(&.{});
-                const session = (try storage.configure(&command, .{})).accepted.session;
+                const configured = try storage.configure(&command, .{});
+                if (!@import("build_options").bundled_tools) {
+                    try std.testing.expectEqual(protocol.ConfigurationRejection.connection_unserved, configured.rejected.code);
+                    try std.testing.expectEqual(0, try store_testing.queryU64(&storage, "SELECT count(*) FROM session", .{}));
+                    continue;
+                }
+                const session = configured.accepted.session;
                 try submitTestMessage(&storage, &tmp, "clock-input", "clock-message", session.slice(), "time");
                 const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-                if (case.changed) try store_testing.exec(&storage, "UPDATE session_revision SET codec='openai-responses/1'", .{});
+                if (case.change == .before_settlement) try store_testing.exec(&storage, "UPDATE session_revision SET codec='openai-responses/1'", .{});
                 const call: TestingCall = .{ .item_id = "clock", .name = "curr_time", .encoded_call_id = "time", .decoded_call_id = "time", .encoded_arguments = "{}", .decoded_arguments = "{}" };
                 try settleCallsForTesting(&storage, &tmp, model, "clock-output", &.{call});
-                try std.testing.expectEqual(@as(u64, @intFromBool(!case.changed)), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation", .{}));
-                try std.testing.expectEqual(@as(u64, @intFromBool(case.changed)), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_item WHERE rejection_code='unknown_tool'", .{}));
+                try std.testing.expectEqual(@as(u64, @intFromBool(case.change != .before_settlement)), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation", .{}));
+                try std.testing.expectEqual(@as(u64, @intFromBool(case.change == .before_settlement)), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_item WHERE rejection_code='unknown_tool'", .{}));
+                if (case.change == .before_settlement) continue;
+                if (case.change == .before_reopen) try store_testing.exec(&storage, "UPDATE session_revision SET codec='openai-responses/1'", .{});
+                try storage.close();
+                opened = false;
+                try store_testing.testingStoreWith(engine, &storage, &tmp, std.testing.io, .{ .served = served });
+                opened = true;
+                try @import("../opening.zig").retireUnavailable(&storage);
+                const work = try storage.nextCoreWork(.fromFree(1, false));
+                if (case.change == .before_reopen) {
+                    try std.testing.expect(work == null);
+                    try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE resolution_code='failed' AND attempt_at IS NULL", .{}));
+                } else {
+                    try std.testing.expectEqual(.curr_time, work.?.action.tool);
+                    try std.testing.expectEqual(model.operation_id, work.?.action.binding.parent_operation_id);
+                }
             }
         }
     }.run);

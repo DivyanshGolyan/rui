@@ -90,7 +90,7 @@ pub fn runnerCallSql(comptime runner: tool_defs.Runner) []const u8 {
 }
 
 pub const offered_name_sql = "@bytes(tool.name)=" ++ content_domain.Field.bytes("name");
-const retired_sql = "(tool.owner='rui' AND NOT " ++ executors.available("tool") ++ ")";
+const retired_sql = "(tool.owner='rui' AND NOT " ++ executors.action.available() ++ ")";
 
 pub fn callOfferJoinsSql(comptime operation: []const u8) []const u8 {
     return content_domain.Field.joinStored("name", "tool_call.name_content_id") ++ mcpOfferJoinsSql(operation);
@@ -201,7 +201,7 @@ pub fn eligible(comptime action: []const u8, comptime operation: []const u8, com
 pub const ready_sql = "action.authorized=1 AND " ++ action_read.unstarted("action") ++ " AND " ++ rules.render(eligible("action", "operation", "active"));
 
 fn runnerIs(comptime runner: tool_defs.Runner) []const u8 {
-    return executors.runnerTest("tool", runner) orelse "0";
+    return executors.action.runnerTest(runner) orelse "0";
 }
 
 const runner_ready_sql = "((?2=1 AND " ++ laneSql(.mcp) ++ ") OR (?3=1 AND " ++ laneSql(.bash) ++ ") OR (" ++ laneSql(.core) ++ ") OR " ++ laneSql(.local) ++ ")";
@@ -215,7 +215,7 @@ fn laneSql(comptime lane: ready_set.Lane) []const u8 {
         for (std.enums.values(tool_defs.Runner)) |runner| {
             if (readiness_rule.laneOf(runner) == lane) runners = runners ++ .{runner};
         }
-        const matches = executors.anyRunner("tool", runners) orelse "0";
+        const matches = executors.action.anyRunner(runners) orelse "0";
         return "(" ++ matches ++ ")" ++ (if (lane == .core) " AND " ++ stop_targets_settled_sql else "");
     }
 }
@@ -318,7 +318,7 @@ const permission_join = "LEFT JOIN session_revision permission ON permission.ses
 fn CertifiedAction(comptime from: []const u8, comptime scope: []const u8, comptime guard: []const u8, comptime Args: type) type {
     return ReadyRead(.{
         .key = "action.action_id",
-        .fields = "action.background_position IS NOT NULL AS background," ++ executors.runnerOf("tool") ++
+        .fields = "action.background_position IS NOT NULL AS background," ++ executors.action.runnerOf() ++
             " AS runner,tool.name,tool.server,arguments.content_id IS NULL AS arguments_gone,revision.provider AS calling_connection,revision.model AS calling_model" ++
             ",permission.revision IS NOT NULL AS permitted,arguments.content_id AS arguments_content,arguments.form AS arguments_form," ++ reads_domain.certificationColumns("tool_call", "operation", "active", "action", .{ "name", "call_id", "arguments" }),
         .source = "action_operation action" ++ from,
@@ -1477,7 +1477,7 @@ test "an interrupted call whose tool the provider runs is damage" {
 }
 
 fn attemptRunnerSql() []const u8 {
-    return "(" ++ offeredCallSelectSql("action", "operation", executors.runnerOf("tool")) ++ ")";
+    return "(" ++ offeredCallSelectSql("action", "operation", executors.action.runnerOf()) ++ ")";
 }
 
 const stopped_text = attempt_settlement.direct_stop_text;
@@ -1949,7 +1949,7 @@ const mcp_input = rsql.Read(.{
     .sql = "SELECT tool_call.session_position AS position,action.session_ref AS session,coalesce(action.sender_handle,'') AS sender_handle," ++
         content_domain.Field.bytes("name") ++ " AS name,tool.remote_name,tool.server," ++ content_domain.Field.textColumns("input_schema", "tool.input_schema_content_id") ++ ",action.attempt_timeout_ms AS timeout_ms," ++
         "EXISTS(SELECT 1 FROM tool_set_member bash_member JOIN tool_record bash_tool ON bash_tool.tool_record_id=bash_member.tool_record_id " ++
-        "WHERE bash_member.tool_set_id=operation.tool_set_id AND " ++ (executors.runnerTest("bash_tool", .bash) orelse "0") ++ ") AS bash_offered," ++
+        "WHERE bash_member.tool_set_id=operation.tool_set_id AND " ++ (executors.action.withTool("bash_tool").runnerTest(.bash) orelse "0") ++ ") AS bash_offered," ++
         "(SELECT m.metadata_content_id FROM session_revision m WHERE m.session_ref=action.session_ref AND m.revision=operation.settings_revision) AS metadata_id FROM action_operation action " ++
         "JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
         "JOIN model_output_item tool_call ON tool_call.operation_id=action.parent_operation_id AND tool_call.call_ordinal=action.call_ordinal " ++

@@ -686,13 +686,7 @@ const LocalNames = Bounded(tool_name.max_offered_names_bytes);
 const frozen_locals = " FROM tool_set_member member JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id " ++
     "WHERE member.tool_set_id=o.tool_set_id AND tool.owner='rui' AND NOT " ++ tool_record.sql.retired("tool.owner", "tool.name");
 
-fn requiredReadSql() []const u8 {
-    comptime var codecs: []const u8 = "";
-    inline for (std.meta.tags(provider_name.Codec)) |codec| {
-        if (comptime tool_record.requiredRead(codec) != null) codecs = codecs ++ (if (codecs.len == 0) "" else ",") ++ "'" ++ @tagName(codec) ++ "'";
-    }
-    return if (codecs.len == 0) "0" else "r.codec IN (" ++ codecs ++ ")";
-}
+const proposed: executors.Offer = .{ .tool = "tool", .codec = "r.codec" };
 
 const OfferedNames = struct {
     rui: []const u8 = "",
@@ -813,8 +807,7 @@ fn SettleFacts(comptime offered: bool) type {
             open_operation_sql ++ " AS turn_open," ++
             "r.revision AS frozen_revision,coalesce(offered.detail,'{}') AS tool_detail," ++
             "(SELECT count(*)" ++ frozen_locals ++ ") AS local_count," ++
-            "coalesce((SELECT @list(tool.name)" ++ frozen_locals ++ " AND " ++ executors.available("tool") ++
-            " AND (NOT (" ++ executors.privateRead("tool") ++ ") OR " ++ requiredReadSql() ++ ")), '') AS available_locals," ++
+            "coalesce((SELECT @list(tool.name)" ++ frozen_locals ++ " AND " ++ proposed.available() ++ "), '') AS available_locals," ++
             history_import.importOpenSql("s") ++ " AS importing," ++
             "coalesce(head.permission_mode,0) AS permission_mode,s.revision," ++
             (if (offered) "s.workspace," ++

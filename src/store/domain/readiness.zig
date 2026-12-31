@@ -80,7 +80,7 @@ const action_stops_joins = "LEFT JOIN command selecting @index(command_stop_turn
 const unstarted_calls = rsql.Read(.{
     .loop_debt = true,
     .sql = "SELECT action.session_ref,action.action_id,arguments.content_id IS NULL AS arguments_gone," ++
-        @import("executors.zig").runnerOf("tool") ++ " AS runner,action.background_position IS NOT NULL AS background,active.outcome_code IS NULL AS turn_open," ++
+        @import("executors.zig").action.runnerOf() ++ " AS runner,action.background_position IS NOT NULL AS background,active.outcome_code IS NULL AS turn_open," ++
         action_stops_selected ++ ",target.action_id IS NOT NULL AND target.resolution_code IS NULL AS waits " ++
         action_domain.ready_call_from_sql ++ action_stops_joins ++
         "LEFT JOIN action_stop waiting ON waiting.source_action_id=action.action_id LEFT JOIN action_operation target ON target.action_id=waiting.target_action_id " ++

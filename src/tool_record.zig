@@ -1326,16 +1326,16 @@ test {
 }
 
 test "PRW-40 watcher catalog registers a Host Action with a bounded schema and indeterminate texts" {
-    const row = activeRow("watch_github").?;
-    try std.testing.expectEqual(Runner.github_pr_watch, row.runner);
-    try std.testing.expectEqual(Owner.rui, row.record.owner);
-    try std.testing.expectEqualStrings("watch_github", row.record.name);
+    const watcher = record(.watch_github);
+    try std.testing.expectEqual(Owner.rui, watcher.owner);
+    try std.testing.expectEqualStrings("watch_github", watcher.name);
+    try std.testing.expectEqual(if (bundled) Runner.github_pr_watch else null, runnerOf(watcher));
     try std.testing.expectEqualDeep(Profile{ .excerpt_bytes = 10_000, .retain = true }, Runner.github_pr_watch.resultProfile(false));
     try std.testing.expectEqualStrings("Stopped before this GitHub watch completed.", Runner.github_pr_watch.stoppedText(""));
     try std.testing.expectEqualStrings("The Host stopped during this GitHub watch. The watch was not automatically repeated.", Runner.github_pr_watch.indeterminateText());
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
-    const schema = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), row.record.input_schema, .{});
+    const schema = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), watcher.input_schema, .{});
     try std.testing.expectEqual(false, schema.object.get("additionalProperties").?.bool);
     const properties = schema.object.get("properties").?.object;
     for ([_][]const u8{ "url", "account", "describe", "only", "include", "exclude", "until", "timeout_ms" }) |key| try std.testing.expect(properties.contains(key));

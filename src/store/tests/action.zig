@@ -687,7 +687,6 @@ test "core tool table routes every built-in and promotion excludes the full core
             const records = @import("../../tool_record.zig");
             for (std.enums.values(records.Tool)) |tool| {
                 errdefer std.debug.print("table routing failed for {s}\n", .{@tagName(tool)});
-                const row = records.activeRow(@tagName(tool)).?;
                 const expected: records.Runner = switch (tool) {
                     .bash => .bash,
                     .read_image => .read_image,
@@ -696,8 +695,8 @@ test "core tool table routes every built-in and promotion excludes the full core
                     .web_search => .provider,
                     else => .core,
                 };
-                try std.testing.expectEqual(expected, row.runner);
-                try std.testing.expectEqual(expected, records.runnerOf(records.record(tool)));
+                const installed = @import("build_options").bundled_tools or tool == .web_search;
+                try std.testing.expectEqual(if (installed) expected else null, records.runnerOf(records.record(tool)));
 
                 var tmp = std.testing.tmpDir(.{});
                 defer tmp.cleanup();
@@ -708,6 +707,10 @@ test "core tool table routes every built-in and promotion excludes the full core
                 var command = try completeConfiguration("table-config", "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
                 command.configuration.tools = try .of(&.{@tagName(tool)});
                 const configured = try storage.configure(&command, .{});
+                if (!installed) {
+                    try std.testing.expectEqual(protocol.ConfigurationRejection.unknown_tool, configured.rejected.code);
+                    continue;
+                }
                 try std.testing.expect(configured == .accepted);
                 const session = configured.accepted.session;
                 try submitTestMessage(&storage, &tmp, "table-input", "table-input", session.slice(), "call");
