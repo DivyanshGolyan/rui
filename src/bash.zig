@@ -393,7 +393,14 @@ const CaptureAdoption = struct {
     }
 };
 
+pub const Launch = struct {
+    directory: []const u8,
+    facts: environment.HostFacts,
+    runtime_dir: ?[]const u8,
+};
+
 pub const Prepared = struct {
+    binding: ?attempt.ActionAttemptBinding = null,
     scratch: Scratch,
     allocator: std.mem.Allocator,
     session: protocol.Bounded(protocol.max_session_bytes),
@@ -451,18 +458,29 @@ pub const Prepared = struct {
     }
 
     pub fn planSpawn(self: *Prepared, arena: std.mem.Allocator, facts: environment.HostFacts, runtime_dir: ?[]const u8, scan: *bash_paths.Places) !Spawn {
-        if (self.faults.spawn) return error.BashSpawnFailed;
-
-        const identity: environment.Identity = .{ .address = self.session.slice(), .store = self.store_selector, .sender_handle = self.sender_handle.slice(), .runtime_dir = runtime_dir };
-        var environment_block = environment.childBlock(arena, self.base, facts, identity) catch return error.BashSpawnFailed;
-        if (self.faults.arguments) environment_block = padArguments(arena, environment_block) catch return error.BashSpawnFailed;
-        const path = arena.dupeSentinel(u8, self.bash_path, 0) catch return error.BashSpawnFailed;
-        const cwd = arena.dupeSentinel(u8, self.workspace.slice(), 0) catch return error.BashSpawnFailed;
-
+        var spawn_plan = try self.makePlan(arena, .{ .directory = self.workspace.slice(), .facts = facts, .runtime_dir = runtime_dir }, self.base);
         self.scanPlaces(facts, scan);
-        const named = bash_paths.Named.keep(self.allocator, scan) catch return error.BashSpawnFailed;
+        spawn_plan.named = bash_paths.Named.keep(self.allocator, scan) catch return error.BashSpawnFailed;
+        return spawn_plan;
+    }
 
-        return .{ .prepared = self, .allocator = self.allocator, .environment_block = environment_block, .path = path, .cwd = cwd, .named = named };
+    pub fn planShell(self: *Prepared, arena: std.mem.Allocator, settings: Launch) !Spawn {
+        return self.makePlan(arena, settings, null);
+    }
+
+    fn makePlan(self: *Prepared, arena: std.mem.Allocator, settings: Launch, base: ?environment.Value) !Spawn {
+        if (self.faults.spawn) return error.BashSpawnFailed;
+        const identity: environment.Identity = .{ .address = self.session.slice(), .store = self.store_selector, .sender_handle = self.sender_handle.slice(), .runtime_dir = settings.runtime_dir };
+        var block = environment.childBlock(arena, base, settings.facts, identity) catch return error.BashSpawnFailed;
+        if (self.faults.arguments) block = padArguments(arena, block) catch return error.BashSpawnFailed;
+        return .{
+            .prepared = self,
+            .allocator = self.allocator,
+            .environment_block = block,
+            .path = arena.dupeSentinel(u8, self.bash_path, 0) catch return error.BashSpawnFailed,
+            .cwd = arena.dupeSentinel(u8, settings.directory, 0) catch return error.BashSpawnFailed,
+            .named = .{},
+        };
     }
 };
 
@@ -1035,7 +1053,7 @@ const TestOutcome = struct {
     content: [excerpt_bytes + 4096]u8 = undefined,
     content_len: usize = 0,
 
-    fn text(self: *const TestOutcome) []const u8 {
+    pub fn text(self: *const TestOutcome) []const u8 {
         return self.content[0..self.content_len];
     }
 };
@@ -1055,6 +1073,7 @@ fn testOutcome(execution: *Execution, scratch: Scratch, queue: *output_retention
 }
 
 pub const Preparation = struct {
+    binding: ?attempt.ActionAttemptBinding = null,
     scratch: Scratch,
     allocator: std.mem.Allocator,
     session: protocol.Bounded(protocol.max_session_bytes),
@@ -1085,6 +1104,7 @@ pub const Preparation = struct {
         self.* = .{
             .scratch = scratch,
             .allocator = allocator,
+            .binding = input.binding,
             .session = input.session,
             .sender_handle = input.sender_handle,
             .store_selector = store_selector,
@@ -1144,6 +1164,7 @@ pub const Preparation = struct {
         self.source.reader.close();
         const cleanup = self.takeCleanup();
         out.* = .{
+            .binding = self.binding,
             .scratch = self.scratch,
             .allocator = self.allocator,
             .session = self.session,
@@ -1937,10 +1958,8 @@ test "prepared cleanup reclaims partially and retries through the same owner" {
     try std.testing.expectEqual(baseline, used.load(.acquire));
 }
 
-fn launchForTest(root: []const u8, budget: ScratchBudget, retention: *output_retention.Queue, ordinal: u64, command: []const u8, out: *TestOutcome, comptime Results: type) !void {
-    var pad = LaunchPad.init();
-    defer pad.deinit();
-    const scratch: Scratch = .{ .io = std.testing.io, .path = root, .budget = budget };
+fn prepareForTest(scratch: Scratch, ordinal: u64, command: []const u8) !Prepared {
+    const root = scratch.path;
     var workspace: protocol.Bounded(protocol.max_workspace_bytes) = .{};
     try workspace.set(root);
     var prepared = Prepared{
@@ -1956,17 +1975,45 @@ fn launchForTest(root: []const u8, budget: ScratchBudget, retention: *output_ret
         .stdout_capture = null,
         .stderr_capture = null,
     };
-    defer prepared.cleanup() catch {};
+    errdefer prepared.cleanup() catch unreachable;
     prepared.stdout_capture = try createOwnedFile(scratch, .@"bash-stdout", ordinal, 1, .none);
     prepared.stderr_capture = try createOwnedFile(scratch, .@"bash-stderr", ordinal, 1, .none);
+    return prepared;
+}
+
+fn launchForTest(root: []const u8, budget: ScratchBudget, retention: *output_retention.Queue, ordinal: u64, command: []const u8, out: *TestOutcome, comptime Results: type) !void {
+    var pad = LaunchPad.init();
+    defer pad.deinit();
+    const scratch: Scratch = .{ .io = std.testing.io, .path = root, .budget = budget };
+    var prepared = try prepareForTest(scratch, ordinal, command);
+    defer prepared.cleanup() catch unreachable;
     var refused: ArgumentSizes = .{};
     var execution = try prepared.launch(default_facts, null, &refused, &test_places, &pad);
-    var window: [copy_window_bytes]u8 = undefined;
-    const service = .{ .execution = &execution, .scratch = scratch, .window = &window };
-    try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(30)), service, bash_service.retired);
-    try testOutcome(&execution, scratch, retention, out, Results);
-    try execution.reclaim(scratch, retention, std.testing.allocator);
+    try finishForTest(&execution, scratch, retention, out, Results);
 }
+
+fn finishForTest(execution: *Execution, scratch: Scratch, retention: *output_retention.Queue, out: *TestOutcome, comptime Results: type) !void {
+    var window: [copy_window_bytes]u8 = undefined;
+    const service = .{ .execution = execution, .scratch = scratch, .window = &window };
+    try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(30)), service, bash_service.retired);
+    defer execution.reclaim(scratch, retention, std.testing.allocator) catch unreachable;
+    try testOutcome(execution, scratch, retention, out, Results);
+}
+
+pub const testing = if (@import("builtin").is_test) struct {
+    pub const prepare = prepareForTest;
+    pub const Outcome = TestOutcome;
+
+    pub fn finish(execution: *Execution, scratch: Scratch) !Outcome {
+        var entries: [0]output_retention.Entry = .{};
+        var retention = output_retention.Queue.initialize(scratch.io, scratch.path, scratch.budget, &entries);
+        defer retention.cleanupAll();
+        var result: Outcome = undefined;
+        try finishForTest(execution, scratch, &retention, &result, @import("tool_result.zig").Results);
+        try std.testing.expectEqual(std.posix.E.SRCH, std.posix.errno(std.c.kill(execution.pgid, @fromBackingInt(@intCast(0)))));
+        return result;
+    }
+} else void;
 
 fn inheritableDevNull(buffer: []u8) ![]const u8 {
     var pad = LaunchPad.init();
@@ -2783,6 +2830,7 @@ test "yielded Bash preparation leaves checkpoints free while retaining its descr
                     owned = false;
                     defer prepared.cleanup() catch unreachable;
                     try std.testing.expect(head_shape != .altered);
+                    try std.testing.expectEqual(input.binding, prepared.binding.?);
                     try std.testing.expectEqualStrings(command, prepared.command.?);
                     break;
                 },
