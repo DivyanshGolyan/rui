@@ -77,20 +77,8 @@ test "a build launched through a symlink keeps naming itself after the symlink m
         _ = child.wait(io) catch {};
     };
     var read_buffer: [std.Io.Dir.max_path_bytes + 256]u8 = undefined;
-    var write_buffer: [64]u8 = undefined;
     var reader = child.stdout.?.readerStreaming(io, &read_buffer);
-    var writer = child.stdin.?.writerStreaming(io, &write_buffer);
-    const protocol: std.zig.Client = .{ .in = &reader.interface, .out = &writer.interface };
-    const hello = try protocol.receiveMessage();
-    try std.testing.expectEqual(std.zig.Server.Message.Tag.zig_version, hello.tag);
-    try reader.interface.discardAll(hello.bytes_len);
-    const test_index: u32 = for (builtin.test_functions, 0..) |test_function, index| {
-        if (std.mem.endsWith(u8, test_function.name, "test.a build launched through a symlink keeps naming itself after the symlink moves")) break @intCast(index);
-    } else return error.SelfExecutableFixtureTestMissing;
-    try protocol.serveRunTest(test_index);
-    const entered = try protocol.receiveMessage();
-    try std.testing.expectEqual(std.zig.Server.Message.Tag.test_started, entered.tag);
-    try std.testing.expectEqual(@as(u8, 'R'), try reader.interface.takeByte());
+    try @import("testing/self_child.zig").start(&reader.interface, child.stdin.?, "self_executable.test.a build launched through a symlink keeps naming itself after the symlink moves");
     try tmp.dir.deleteFile(io, "rui");
     try tmp.dir.symLink(io, "other", "rui", .{});
     child.stdin.?.close(io);
