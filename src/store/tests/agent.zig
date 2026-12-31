@@ -83,7 +83,7 @@ test "core_tools start_agent persists optional borrowed spec content" {
             defer arena.deinit();
             const core_tools = @import("../../core_tools.zig");
             const start = try arena.allocator().create(core_tools.StartAgent);
-            const result = try core_tools.checkStartAgent(arena.allocator(), "{\"task\":\"read\",\"attached\":true,\"spec\":{\"model\":\"model-a\",\"effort\":null,\"compactAt\":100000,\"tools\":[],\"permissionMode\":\"ask\",\"instructions\":\"Persist these instructions\",\"outputSchema\":{\"type\":\"object\"}}}", start);
+            const result = try core_tools.checkStartAgent(arena.allocator(), "{\"task\":\"read\",\"attached\":true,\"spec\":{\"connection\":\"codex\",\"model\":\"model-a\",\"effort\":null,\"compactAt\":100000,\"tools\":[],\"permissionMode\":\"ask\",\"instructions\":\"Persist these instructions\",\"outputSchema\":{\"type\":\"object\"}}}", start);
             try std.testing.expect(result == .accepted);
             const Capture = struct {
                 child: protocol.Bounded(protocol.session_id_bytes) = .{},
@@ -180,7 +180,7 @@ test "first child model refusal reaches the parent after start_agent returns" {
             defer arena.deinit();
             const core_tools = @import("../../core_tools.zig");
             const start = try arena.allocator().create(core_tools.StartAgent);
-            try std.testing.expect(try core_tools.checkStartAgent(arena.allocator(), "{\"task\":\"read\",\"attached\":true,\"spec\":{\"model\":\"model-a\"}}", start) == .accepted);
+            try std.testing.expect(try core_tools.checkStartAgent(arena.allocator(), "{\"task\":\"read\",\"attached\":true,\"spec\":{\"connection\":\"codex\",\"model\":\"model-a\"}}", start) == .accepted);
             const Capture = struct {
                 child: protocol.Bounded(protocol.session_id_bytes) = .{},
                 fn call(context: *anyopaque, admission: Store.MessageAdmission) void {
@@ -231,7 +231,7 @@ test "core_tools start_agent spec refusals fail calls and name the refused setti
             var arguments: [cases.len][]const u8 = undefined;
             inline for (cases, 0..) |entry, index| {
                 const id = std.fmt.comptimePrint("refused-{d}", .{index});
-                const bytes = "{\"task\":\"read\",\"attached\":false,\"spec\":{" ++ entry[0] ++ "}}";
+                const bytes = "{\"task\":\"read\",\"attached\":false,\"spec\":{\"connection\":\"codex\"," ++ entry[0] ++ "}}";
                 const encoded = try std.json.Stringify.valueAlloc(arena.allocator(), bytes, .{});
                 arguments[index] = bytes;
                 calls[index] = .{ .item_id = id, .name = "start_agent", .encoded_call_id = id, .decoded_call_id = id, .encoded_arguments = encoded[1 .. encoded.len - 1], .decoded_arguments = bytes };
@@ -278,7 +278,7 @@ test "a start_agent call fails and starts nothing when its key is taken or its t
             const parent = (try storage.configure(&create, .{})).accepted.session;
             try submitTestMessage(&storage, &tmp, "unstarted-agent-message", "unstarted-agent-key", parent.slice(), "start children");
             const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-            const arguments = "{\"task\":\"read\",\"attached\":true,\"spec\":{\"model\":\"model-a\",\"effort\":null,\"compactAt\":100000,\"tools\":[],\"permissionMode\":\"ask\"}}";
+            const arguments = "{\"task\":\"read\",\"attached\":true,\"spec\":{\"connection\":\"codex\",\"model\":\"model-a\",\"effort\":null,\"compactAt\":100000,\"tools\":[],\"permissionMode\":\"ask\"}}";
             var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
             defer arena.deinit();
             const encoded = try std.json.Stringify.valueAlloc(arena.allocator(), arguments, .{});
@@ -328,7 +328,7 @@ test "a start_agent call fails and starts nothing when its key is taken or its t
     }.run);
 }
 
-test "a start_agent child works in its caller's Workspace with its provider" {
+test "a start_agent child uses the explicit connection and effort" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             for (std.enums.values(protocol.ReasoningEffort)) |effort| if (effort != .persistent) {
@@ -358,7 +358,7 @@ test "a start_agent child works in its caller's Workspace with its provider" {
                 spec.reasoning_effort.state = .value;
                 try spec.reasoning_effort.value.set(@tagName(effort));
                 try std.testing.expect(try storage.startAgent(action.binding, parent.slice(), "work here", true, &spec, null, .{}) == .started);
-                try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session WHERE parent_ref=?1 AND workspace=?2 AND provider='codex'", .{ parent.slice(), workspace }));
+                try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session WHERE parent_ref=?1 AND provider='codex'", .{parent.slice()}));
                 try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, store_testing.head_settings ++ "SELECT count(*) FROM session_revision r JOIN head_settings s ON s.session_ref=r.session_ref WHERE s.parent_ref=?1 AND r.reasoning_effort=?2", .{ parent.slice(), @tagName(effort) }));
             };
         }
@@ -454,8 +454,13 @@ test "start_agent binds the first request to the selected connection or refuses 
                     const input_bytes = try arena.alloc(u8, @intCast(action.arguments.reference.length));
                     try storage.readCoreArguments(&action, input_bytes);
                     const start = try arena.create(core_tools.StartAgent);
-                    try std.testing.expect(try core_tools.checkStartAgentWithPresets(arena, input_bytes, &presets, start) == .accepted);
-                    try start.inheritCallingRoute(action.calling_model.slice(), action.calling_connection);
+                    const checked = try core_tools.checkStartAgentWithPresets(arena, input_bytes, &presets, start);
+                    if (scenario.omit_model) {
+                        try std.testing.expectEqualStrings("spec.model is required", checked.rejected);
+                        continue;
+                    }
+                    try std.testing.expect(checked == .accepted);
+                    if (scenario.requested == null) _ = try start.useProvider(connection.Name.parse("codex").?);
                     if (scenario.withdraw) storage.servedSet().len = 0;
                     const result = try storage.startAgent(action.binding, parent.slice(), start.task, start.attached, &start.configuration, null, .{});
                     const expected = scenario.requested orelse "codex";
@@ -476,10 +481,9 @@ test "start_agent binds the first request to the selected connection or refuses 
                     var settings: HistoricalSettings = undefined;
                     try view.settings(&settings);
                     try std.testing.expectEqualStrings(expected, settings.provider.slice());
-                    const expected_model = spec_model orelse "model-a";
+                    const expected_model = spec_model.?;
                     try std.testing.expectEqualStrings(expected_model, settings.model.slice());
-                    if (!start.explicit_model)
-                        try std.testing.expectEqual(null, try storage.modelConnectionChoice(parent.slice(), expected_model));
+                    try std.testing.expectEqual(null, try storage.modelConnectionChoice(parent.slice(), expected_model));
                     try std.testing.expectEqual(attached, settings.parent != null);
                 }
             }
@@ -551,7 +555,6 @@ test "start_agent narrows configured tool names including unloaded MCP members" 
                     const child = try storage.inspectSessionForTesting(capture.child.slice());
                     try expectToolSetNames(&storage, child.tool_set_id, entry.names);
                     try std.testing.expectEqualStrings("ask", child.permission_mode.slice());
-                    try std.testing.expectEqualStrings(create.configuration.workspace.value.slice(), child.workspace.slice());
                     try std.testing.expectEqualStrings("codex", child.provider.?.slice());
                     started += 1;
                 }
@@ -1037,7 +1040,7 @@ test "the step to format 97 drops the sender-side record and keeps the sender of
     }.run);
 }
 
-test "configure parent inherits binding without a task, uses the create round budget and delivers child endings" {
+test "configure parent creates a child without a task, uses the create round budget and delivers child endings" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
@@ -1067,7 +1070,7 @@ test "configure parent inherits binding without a task, uses the create round bu
             const configured = try storage.inspectSessionForTesting(session.slice());
             try expectToolSetNames(&storage, configured.tool_set_id, &.{"bash"});
             try std.testing.expectEqualStrings("ask", configured.permission_mode.slice());
-            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session WHERE session_ref=?1 AND parent_ref=?2 AND workspace=?3 AND provider='codex'", .{ session.slice(), parent.slice(), workspace }));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session WHERE session_ref=?1 AND parent_ref=?2 AND provider='codex'", .{ session.slice(), parent.slice() }));
             try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{session.slice()}));
             const report = try testingSessionReportWithProfile(&storage, &tmp, session.slice(), 128 * 1024, .current);
             defer std.testing.allocator.free(report);
@@ -1112,7 +1115,7 @@ test "configure parent refuses every widening field, missing or ended parents an
             create.configuration.tools = try .of(&.{"start_agent"});
             try create.configuration.permission_mode.value.set("ask");
             const parent = (try storage.configure(&create, .{})).accepted.session;
-            const Case = enum { tools, permission, provider, workspace, missing, update, ended };
+            const Case = enum { tools, permission, workspace, missing, update, ended };
             for (std.enums.values(Case), 0..) |variant, index| {
                 var child: wire_request.ConfigureCommand = .{};
                 var key_buffer: [64]u8 = undefined;
@@ -1128,11 +1131,6 @@ test "configure parent refuses every widening field, missing or ended parents an
                     .permission => refusal: {
                         try child.configuration.permission_mode.value.set("bypass");
                         break :refusal .permission_mode_wider_than_parent;
-                    },
-                    .provider => refusal: {
-                        child.configuration.provider.state = .value;
-                        try child.configuration.provider.value.set("codex");
-                        break :refusal .parent_provider_forbidden;
                     },
                     .workspace => refusal: {
                         child.configuration.workspace.state = .value;
@@ -1161,7 +1159,7 @@ test "configure parent refuses every widening field, missing or ended parents an
                 const replay = try storage.configure(&child, .{});
                 try std.testing.expect(replay == .rejected and replay.rejected.replayed);
                 try std.testing.expectEqual(expected, replay.rejected.code);
-                if (variant == .tools or variant == .permission or variant == .provider or variant == .workspace) {
+                if (variant == .tools or variant == .permission or variant == .workspace) {
                     const outcome = try storage.commandResult(child.key.slice());
                     try std.testing.expect(outcome.length > 0);
                 }
@@ -1250,6 +1248,7 @@ test "parent authority refuses explicit widening across Configure Message and st
                 const expected: protocol.ConfigurationRejection = if (permission_only) .permission_mode_wider_than_parent else .tools_not_in_parent;
                 var child: wire_request.ConfigureCommand = .{};
                 try child.key.set("default-child");
+                child.configuration.provider = create.configuration.provider;
                 child.configuration.model.state = .value;
                 try child.configuration.model.value.set("model-a");
                 if (permission_only) {
@@ -1319,7 +1318,7 @@ test "parent authority refuses explicit widening across Configure Message and st
     }.run);
 }
 
-test "child creation inherits restricted parent tools and permission" {
+test "child defaults respect creator tools and permission without copying the loaded selection" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
@@ -1335,6 +1334,7 @@ test "child creation inherits restricted parent tools and permission" {
             const parent = (try storage.configure(&create, .{})).accepted.session;
             var child: wire_request.ConfigureCommand = .{};
             try child.key.set("inherit-child");
+            child.configuration.provider = create.configuration.provider;
             child.configuration.parent.state = .value;
             try child.configuration.parent.value.set(parent.slice());
             child.configuration.model.state = .value;
@@ -1342,7 +1342,7 @@ test "child creation inherits restricted parent tools and permission" {
             const result = try storage.configure(&child, .{});
             try std.testing.expect(result == .accepted);
             const reference = result.accepted.session;
-            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, store_testing.head_settings ++ "SELECT count(*) FROM head_settings child JOIN head_settings parent ON parent.session_ref=child.parent_ref WHERE child.session_ref=?1 AND child.tool_set_id=parent.tool_set_id AND child.loaded_tool_set_id=parent.loaded_tool_set_id AND child.permission_mode=parent.permission_mode", .{reference.slice()}));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, store_testing.head_settings ++ "SELECT count(*) FROM head_settings child JOIN head_settings parent ON parent.session_ref=child.parent_ref WHERE child.session_ref=?1 AND child.tool_set_id=parent.tool_set_id AND child.loaded_tool_set_id IS NULL AND child.permission_mode=0", .{reference.slice()}));
         }
     }.run);
 }
@@ -1369,6 +1369,7 @@ test "start_agent validates its model before parent tool authority" {
             for (0..3) |index| {
                 const action = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
                 var child: wire_request.ConfigureCommand = .{};
+                child.configuration.provider = parent_spec.configuration.provider;
                 child.configuration.model.state = switch (index) {
                     0 => .omitted,
                     1 => .explicit_null,
@@ -1442,7 +1443,7 @@ test "SES-22 a child's app lane is its creator's lane when attached or detached,
             const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
             var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
             defer arena.deinit();
-            const arguments = "{\"task\":\"read\",\"attached\":false,\"spec\":{\"model\":\"model-a\",\"effort\":null,\"compactAt\":100000,\"tools\":[],\"permissionMode\":\"ask\"}}";
+            const arguments = "{\"task\":\"read\",\"attached\":false,\"spec\":{\"connection\":\"codex\",\"model\":\"model-a\",\"effort\":null,\"compactAt\":100000,\"tools\":[],\"permissionMode\":\"ask\"}}";
             const encoded = try std.json.Stringify.valueAlloc(arena.allocator(), arguments, .{});
             var calls = [_]TestingCall{.{ .item_id = "lane-detached-item", .name = "start_agent", .encoded_call_id = "lane-detached-call", .decoded_call_id = "lane-detached-call", .encoded_arguments = encoded[1 .. encoded.len - 1], .decoded_arguments = arguments }};
             try settleCallsForTesting(&storage, &tmp, model, "lane-detached-calls", &calls);

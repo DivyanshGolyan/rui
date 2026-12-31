@@ -142,7 +142,7 @@ test "creation publishes a delayed birth after the faster root and above the lis
             try std.testing.expectEqualSlices(u8, &posted.pair.to.ref, &fresh.references[0]);
             try std.testing.expectEqualSlices(u8, fast.slice(), &fresh.references[1]);
             try rest.expectReferences(&.{ first[1], first[0] });
-            try std.testing.expectEqual(1, try testing.queryU64(&storage, "SELECT count(*) FROM session WHERE session_ref=?4 AND birth_id=?1 AND created_seq=?2 AND workspace_key=1 AND parent_birth=?3", .{ birth, end, posted.pair.from.id, @as([]const u8, &posted.pair.to.ref) }));
+            try std.testing.expectEqual(1, try testing.queryU64(&storage, "SELECT count(*) FROM session s WHERE s.session_ref=?4 AND s.birth_id=?1 AND s.created_seq=?2 AND s.parent_birth=?3 AND NOT EXISTS(SELECT 1 FROM session_origin o WHERE o.birth_id=s.birth_id)", .{ birth, end, posted.pair.from.id, @as([]const u8, &posted.pair.to.ref) }));
             try std.testing.expectEqual(end, try testing.queryU64(&storage, "SELECT count(DISTINCT birth_id) FROM session", .{}));
             try std.testing.expectEqual(end, try testing.queryU64(&storage, "SELECT birth_id_mark FROM store_lane WHERE lane=0", .{}));
         }
@@ -362,7 +362,7 @@ fn mailCreation(case: *testing.Case, source: creation.Source, scenario: enum { c
         return;
     }
     if (scenario == .gone) {
-        try testing.exec(&storage, "UPDATE session SET birth_id=birth_id+100 WHERE session_ref=?1", .{parent.slice()});
+        try fixtures.replaceSessionBirth(&storage, parent.slice());
         _ = try driver.deliver(&hook, false, .{});
         try std.testing.expect(hook.result == null);
         try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM birth_reservation WHERE request_id IS NOT NULL OR NOT EXISTS(SELECT 1 FROM command c WHERE c.command_key=birth_reservation.command_key)", .{}));
@@ -393,7 +393,7 @@ fn mailCreation(case: *testing.Case, source: creation.Source, scenario: enum { c
     } else if (abort) try std.testing.expect(result == .aborted) else if (source == .configure) {
         try std.testing.expectEqualStrings(child, result.configure.session.slice());
         try std.testing.expect(result.configure.created and result.configure.revision == 1 and !result.configure.replayed);
-        try std.testing.expect(result.configure.configuration.?.workspace.len > 0);
+        try std.testing.expect(result.configure.configuration.?.workspace.len == 0);
     } else {
         try std.testing.expectEqualStrings(child, result.message.session.slice());
         try std.testing.expectEqualDeep(saving.reference.identity(), result.message.content.identity());

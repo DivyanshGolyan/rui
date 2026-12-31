@@ -17,9 +17,16 @@ const store_core = @import("../Store.zig");
 const transition = @import("../transition.zig");
 
 const settings = rsql.Read(.{
-    .sql = "SELECT revision,discover_mcp," ++ tool_set.modeSql("s") ++ " AS tool_mode FROM session s WHERE s.session_ref=?1",
+    .sql = "SELECT revision,discover_mcp," ++ tool_set.modeSql("s") ++ " AS tool_mode,app_lane FROM session s WHERE s.session_ref=?1",
     .Args = struct { session: []const u8 },
-    .Row = struct { revision: rsql.Positive, discover_mcp: ?bool, tool_mode: u64 },
+    .Row = struct { revision: rsql.Positive, discover_mcp: ?bool, tool_mode: u64, app_lane: ?Bounded(@import("../../session_id.zig").bytes) },
+    .cardinality = .optional,
+});
+
+const lane_apps = rsql.Read(.{
+    .sql = "SELECT app_tool_set_id FROM session_revision WHERE session_ref=?1 ORDER BY revision DESC LIMIT 1",
+    .Args = struct { session: []const u8 },
+    .Row = struct { app_tool_set_id: ?rsql.Positive },
     .cardinality = .one,
 });
 
@@ -168,7 +175,8 @@ pub const FindTools = struct {
     facts: action.core_facts.Result = undefined,
     current: settings.Result = undefined,
     held: held_sets.Result = undefined,
-    catalog: host_catalog.Result = undefined,
+    catalog: host_catalog.Result = .{ .host_tool_set_id = null },
+    apps: lane_apps.Result = .{ .app_tool_set_id = null },
     matches: *Matches = undefined,
     pending: *Candidates = undefined,
     scratch: *SearchScratch = undefined,
@@ -207,6 +215,7 @@ pub const FindTools = struct {
         t.early = .{ .saved = undefined };
         command.lookupCommand(r, t.key, &t.early.saved);
         r.read(action.core_facts, action.callArgs(&t.input.binding), &t.facts);
+        r.read(settings, .{ .session = &t.input.binding.session }, &t.current);
         return .{ .round = .facts };
     }
 
@@ -214,15 +223,19 @@ pub const FindTools = struct {
         if (t.early.saved != null) return .{ .done = false };
         const found = if (t.facts) |*row| row else return error.StaleActionAttemptBinding;
         if (found.stopped) return .{ .done = false };
-        r.read(settings, .{ .session = &found.session.ref }, &t.current);
+        const current = if (t.current) |*row| row else return error.CorruptStore;
         r.read(held_sets, .{ .session = &found.session.ref }, &t.held);
-        r.read(host_catalog, .{}, &t.catalog);
+        if (current.tool_mode == tool_set.child_mode) {
+            const lane = if (current.app_lane) |*ref| ref else return error.CorruptStore;
+            r.read(lane_apps, .{ .session = lane.slice() }, &t.apps);
+        } else if (current.discover_mcp orelse false) {
+            r.read(host_catalog, .{}, &t.catalog);
+        }
         return .{ .round = .settings };
     }
 
     fn discoverySet(t: *const FindTools) u64 {
-        if (!(t.current.discover_mcp orelse false)) return 0;
-        return if (t.catalog.host_tool_set_id) |id| id.get() else 0;
+        return rsql.Positive.optional(t.catalog.host_tool_set_id) orelse 0;
     }
 
     fn configured(t: *const FindTools) u64 {
@@ -234,14 +247,15 @@ pub const FindTools = struct {
     }
 
     noinline fn offer(t: *FindTools, r: *transition.Round(FindTools)) !transition.Next(FindTools) {
-        if (t.held.revision.get() != t.current.revision.get()) return error.CorruptStore;
+        if (t.held.revision.get() != t.current.?.revision.get()) return error.CorruptStore;
         const arena = t.input.arena;
         t.matches = try arena.create(Matches);
         t.matches.* = .{};
         if (t.input.refusal != null or t.input.words.count == 0) return t.writeResult(r);
         t.pending = try arena.create(Candidates);
         t.pending.* = .{ .arena = arena, .words = t.input.words.words[0..t.input.words.count] };
-        tool_offer.project(r, t.configured(), t.loadedIntent(), 0, t.discoverySet(), t.current.tool_mode, t.pending);
+        const apps = rsql.Positive.optional(t.apps.app_tool_set_id) orelse 0;
+        tool_offer.project(r, t.configured(), t.loadedIntent(), apps, t.discoverySet(), t.current.?.tool_mode, t.pending);
         return .{ .round = .offer };
     }
 
@@ -398,15 +412,15 @@ pub const FindTools = struct {
         if (r.faults().content_import) return error.InjectedContentImportFailure;
         const refused = t.input.refusal != null;
         const outcome_id = try content.ContentCopy.saveBytes(r, &t.outcome, t.output.written()) orelse return .{ .round = .payload };
-        const revision = t.current.revision.get() + @as(u64, if (t.matches.count > 0) 1 else 0);
+        const revision = t.current.?.revision.get() + @as(u64, if (t.matches.count > 0) 1 else 0);
         t.answer = .{ .accepted = !refused, .revision = revision };
         if (refused) try t.answer.code.set("invalid_arguments");
         t.digest = content_string.digest(t.key);
         const found = &t.facts.?;
         if (t.matches.count > 0) {
             const digests: *[2]tool_set.SavedSelection.Digests = @ptrCast(t.scratch.window[0..@sizeOf([2]tool_set.SavedSelection.Digests)]);
-            t.loaded.queue(r, t.configured(), t.discoverySet(), t.current.tool_mode, &digests[0]);
-            if (t.expansion == .separate) t.allowed.?.queue(r, t.configured(), t.discoverySet(), t.current.tool_mode, &digests[1]);
+            t.loaded.queue(r, t.configured(), t.discoverySet(), t.current.?.tool_mode, &digests[0]);
+            if (t.expansion == .separate) t.allowed.?.queue(r, t.configured(), t.discoverySet(), t.current.?.tool_mode, &digests[1]);
             t.outcome_id = outcome_id;
             return .{ .round = .selection };
         }
@@ -433,7 +447,7 @@ pub const FindTools = struct {
         const sets = try t.input.arena.create(configuration.ToolSets);
         sets.* = .{
             .set = configured_set,
-            .loaded = if (t.loadedIntent() == null or (t.current.tool_mode == 0 and selected_set == configured_set)) null else selected_set,
+            .loaded = if (t.loadedIntent() == null or (t.current.?.tool_mode != 1 and selected_set == configured_set)) null else selected_set,
         };
         const applied = try t.input.arena.create(configuration.Applied);
         applied.* = .{

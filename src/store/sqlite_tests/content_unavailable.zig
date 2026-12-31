@@ -144,7 +144,7 @@ test "retired tools fail before dispatch, keep approvals and never replay interr
 }
 
 test "a damaged chat with a retired tool neither stops the Store opening nor keeps a healthy chat's tool from retiring" {
-    for ([_][:0]const u8{ "UPDATE session SET workspace_key=0 WHERE session_ref=?1", "UPDATE session_state SET next_position=9223372036854775807 WHERE session_ref=?1" }) |damage| {
+    for ([_][:0]const u8{ "UPDATE session_state SET next_position=0 WHERE session_ref=?1", "UPDATE session_state SET next_position=9223372036854775807 WHERE session_ref=?1" }) |damage| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         var storage: Store = undefined;

@@ -1017,20 +1017,20 @@ pub const Oracle = if (@import("builtin").is_test) struct {
 test "a batch reads only Sessions a write moved, and their Actions unless every Session's newest head shows none open" {
     var ring: change_ring.Ring = .{};
     var earlier: change_ring.Touched = .{};
-    earlier.add(.{ .session = "000001".*, .workspace = 1, .moved = true });
-    earlier.add(.{ .session = "000002".*, .workspace = 1, .moved = true });
-    earlier.add(.{ .session = "000004".*, .workspace = 1, .moved = true });
-    earlier.add(.{ .session = "000005".*, .workspace = 1 });
+    earlier.add(.{ .session = "000001".*, .moved = true });
+    earlier.add(.{ .session = "000002".*, .moved = true });
+    earlier.add(.{ .session = "000004".*, .moved = true });
+    earlier.add(.{ .session = "000005".* });
     earlier.mark(&"000004".*, .{ .actions = true });
     ring.record(1, &earlier, null);
     var later: change_ring.Touched = .{};
-    later.add(.{ .session = "000004".*, .workspace = 1, .moved = true });
+    later.add(.{ .session = "000004".*, .moved = true });
     later.mark(&"000004".*, .{ .actions = false });
     ring.record(2, &later, null);
     var touched: change_ring.Touched = .{};
-    touched.add(.{ .session = "000001".*, .workspace = 1, .moved = true });
-    touched.add(.{ .session = "000003".*, .workspace = 1, .moved = true });
-    touched.add(.{ .session = "000006".*, .workspace = 1 });
+    touched.add(.{ .session = "000001".*, .moved = true });
+    touched.add(.{ .session = "000003".*, .moved = true });
+    touched.add(.{ .session = "000006".* });
     touched.mark(&"000001".*, .{ .actions = false });
     touched.mark(&"000003".*, .{ .actions = false });
     var reading: Reading = .{};
@@ -1191,13 +1191,13 @@ test "a catch-up takes the Actions a commit bound from the commit and reads Acti
 
 test "a commit whose catch-up covered its own changes moves the ready set past them, and only then" {
     var covered: change_ring.Touched = .{};
-    covered.add(.{ .session = "s00001".*, .workspace = 1, .moved = true });
+    covered.add(.{ .session = "s00001".*, .moved = true });
     var other = covered;
     other.mark(&"s00001".*, .{ .actions = true });
     var messaged = covered;
     messaged.mark(&"s00001".*, .{ .messaged = true });
     var grown = covered;
-    grown.add(.{ .session = "s00002".*, .workspace = 1, .moved = true });
+    grown.add(.{ .session = "s00002".*, .moved = true });
     var controlled = covered;
     controlled.mark(&"s00001".*, .{ .controlled = true });
     var controlled_all = covered;
@@ -1230,7 +1230,7 @@ test "a commit whose catch-up covered its own changes moves the ready set past t
 
 test "L1 S3c a held entry the ready set did not cover keeps it not current until a catch-up reads it" {
     var touched: change_ring.Touched = .{};
-    touched.add(.{ .session = "s00001".*, .workspace = 1, .moved = true });
+    touched.add(.{ .session = "s00001".*, .moved = true });
     var ready: Ready = .{ .through = 7 };
     if (!ready.acceptLocal(&touched)) ready.hold();
     try std.testing.expect(!ready.current(7));
@@ -1242,7 +1242,7 @@ test "L1 S3c a held entry the ready set did not cover keeps it not current until
 
 test "L1 S3c a covered held entry stays current at the last published stamp and moves with the publish" {
     var touched: change_ring.Touched = .{};
-    touched.add(.{ .session = "s00001".*, .workspace = 1, .moved = true });
+    touched.add(.{ .session = "s00001".*, .moved = true });
     var ready: Ready = .{ .through = 7, .covered = touched };
     if (!ready.acceptLocal(&touched)) ready.hold();
     try std.testing.expect(ready.current(7));
@@ -1315,7 +1315,7 @@ test "interleaved readiness reads keep their own heads and Actions when settled 
     const two = "s00002".*;
     var ring: change_ring.Ring = .{};
     var touched: change_ring.Touched = .{};
-    touched.add(.{ .session = one, .workspace = 1, .moved = true });
+    touched.add(.{ .session = one, .moved = true });
     ring.record(1, &touched, null);
     var catch_up = onlyHome(&first).catchUp(&a, &left, &served, &ring, null, null, null, onlyTarget(ring.newest));
     var stale = onlyHome(&second).queueStale(&b, &right, two);
@@ -1344,10 +1344,10 @@ test "a catch-up over two homes walks from the oldest home and moves each home t
     const two = "s00002".*;
     var ring: change_ring.Ring = .{};
     var touched: change_ring.Touched = .{};
-    touched.add(.{ .session = one, .workspace = 1, .moved = true });
+    touched.add(.{ .session = one, .moved = true });
     ring.record(3, &touched, null);
     touched = .{};
-    touched.add(.{ .session = two, .workspace = 1, .moved = true });
+    touched.add(.{ .session = two, .moved = true });
     ring.record(6, &touched, null);
     var targets: Ready.Targets = .{ .len = 2 };
     targets.stamps[0] = 4;
@@ -1385,10 +1385,10 @@ test "a catch-up reply leaves a home whose coverage moved while it was read unto
     try std.testing.expectEqual(@as(u8, 1), store_slice.home(&two, 2));
     var ring: change_ring.Ring = .{};
     var touched: change_ring.Touched = .{};
-    touched.add(.{ .session = one, .workspace = 1, .moved = true });
+    touched.add(.{ .session = one, .moved = true });
     ring.record(3, &touched, null);
     touched = .{};
-    touched.add(.{ .session = two, .workspace = 1, .moved = true });
+    touched.add(.{ .session = two, .moved = true });
     ring.record(6, &touched, null);
     var targets: Ready.Targets = .{ .len = 2 };
     targets.stamps[0] = 4;
@@ -1409,7 +1409,7 @@ test "a catch-up reply leaves a home whose coverage moved while it was read unto
 
 test "only a settled catch-up covers its commit's changes and a failed or discarded read leaves its destinations reusable" {
     var touched: change_ring.Touched = .{};
-    touched.add(.{ .session = "s00001".*, .workspace = 1, .moved = true });
+    touched.add(.{ .session = "s00001".*, .moved = true });
     const served = provider_route.builtIns(.endpoint);
     const ring: change_ring.Ring = .{ .newest = 7 };
     const Shape = enum { settled, damaged, unsettled };
@@ -1477,10 +1477,10 @@ test "L1 S2a a local catch-up reads only the ring visits its home owns" {
     const owned = "aaaaaa".*;
     var ring: change_ring.Ring = .{};
     var touched: change_ring.Touched = .{};
-    touched.add(.{ .session = foreign, .workspace = 1, .moved = true });
+    touched.add(.{ .session = foreign, .moved = true });
     ring.record(3, &touched, null);
     touched = .{};
-    touched.add(.{ .session = owned, .workspace = 1, .moved = true });
+    touched.add(.{ .session = owned, .moved = true });
     ring.record(5, &touched, null);
     const local = Ready.Homes.local(&ready, .{ .index = 1, .count = 2 });
     var catch_up = local.catchUp(&reading, &rows, &served, &ring, null, null, null, onlyTarget(ring.newest));
@@ -1502,7 +1502,7 @@ test "L1 S2a a local catch-up over only foreign changes reads nothing and moves 
     var rows: PendingRows = .{};
     var ring: change_ring.Ring = .{};
     var touched: change_ring.Touched = .{};
-    touched.add(.{ .session = "000001".*, .workspace = 1, .moved = true });
+    touched.add(.{ .session = "000001".*, .moved = true });
     ring.record(3, &touched, null);
     const local = Ready.Homes.local(&ready, .{ .index = 1, .count = 2 });
     var catch_up = local.catchUp(&reading, &rows, &served, &ring, null, null, null, onlyTarget(ring.newest));
@@ -1522,8 +1522,8 @@ test "L1 S2a a commit's pending touches admit only the sessions its home owns" {
     const owned = "aaaaaa".*;
     const ring: change_ring.Ring = .{ .newest = 7 };
     var touched: change_ring.Touched = .{};
-    touched.add(.{ .session = foreign, .workspace = 1, .moved = true });
-    touched.add(.{ .session = owned, .workspace = 1, .moved = true });
+    touched.add(.{ .session = foreign, .moved = true });
+    touched.add(.{ .session = owned, .moved = true });
     ready.entering();
     const local = Ready.Homes.local(&ready, .{ .index = 1, .count = 2 });
     var queued = local.catchUp(&reading, &rows, &served, &ring, &touched, null, null, onlyTarget(ring.newest));
@@ -1550,10 +1550,10 @@ test "L1 S2a singleton catch-ups over different homes keep their own heads and A
     const two = "aaaaaa".*;
     var ring: change_ring.Ring = .{};
     var touched: change_ring.Touched = .{};
-    touched.add(.{ .session = one, .workspace = 1, .moved = true });
+    touched.add(.{ .session = one, .moved = true });
     ring.record(1, &touched, null);
     touched = .{};
-    touched.add(.{ .session = two, .workspace = 1, .moved = true });
+    touched.add(.{ .session = two, .moved = true });
     ring.record(2, &touched, null);
     const home_zero = Ready.Homes.local(&first, .{ .index = 0, .count = 2 });
     const home_one = Ready.Homes.local(&second, .{ .index = 1, .count = 2 });
@@ -1637,9 +1637,9 @@ test "L1 S3d a catch-up takes the current write's Action knowledge over an earli
     const ring: change_ring.Ring = .{};
     for ([_][2]change_ring.Actions{ .{ .none, .some }, .{ .some, .none } }) |pair| {
         var held: change_ring.TouchedOf(change_ring.outbox_max) = .{};
-        held.add(.{ .session = id, .workspace = 1, .actions = pair[0], .moved = true });
+        held.add(.{ .session = id, .actions = pair[0], .moved = true });
         var touched: change_ring.Touched = .{};
-        touched.add(.{ .session = id, .workspace = 1, .actions = pair[1], .moved = true });
+        touched.add(.{ .session = id, .actions = pair[1], .moved = true });
         var reading: Reading = .{};
         const sessions = Ready.scope(ring.newest, &reading, &ring, null, &touched, &held).?;
         try std.testing.expectEqual(@as(usize, 1), sessions.len);

@@ -1373,8 +1373,8 @@ test "a MySQL store row rebuilt over a damaged id starts that counter at zero" {
     defer restoreNamed("USE " ++ database_sql);
     try setupNamed("DROP DATABASE IF EXISTS " ++ fresh_database_sql ++ ";CREATE DATABASE " ++ fresh_database_sql);
     try load(fresh_database_sql, schema.ddlIn(.mysql, .plain), false);
-    try load(fresh_database_sql, "INSERT INTO session(session_ref,workspace,provider,revision,created_at,created_seq,birth_id,workspace_digest,workspace_key,import_id) " ++
-        "VALUES('rhvzwc','/w','openai',1,1,7,7,REPEAT('a',32),1,-5)", false);
+    try load(fresh_database_sql, "INSERT INTO session(session_ref,provider,revision,created_at,created_seq,birth_id,import_id) " ++
+        "VALUES('rhvzwc','openai',1,1,7,7,-5)", false);
     var row: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer row.deinit();
     try schema.writeStoreRow(&row.writer, &fresh_store_id, "/damaged");

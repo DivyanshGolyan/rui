@@ -44,6 +44,7 @@ const expected = [_]struct { []const u8, Outcome }{
     .{ "session(archive_seq)->command", .undecided },
     .{ "session(app_lane)->session", .session_not_found },
     .{ "session(pin_command_key)->command", .undecided },
+    .{ "session_origin(birth_id)->session", .session_not_found },
     .{ "session_model_choice(session_ref)->session", .session_not_found },
     .{ "command(primary_content_id)->content", .content_unavailable },
     .{ "command(secondary_content_id)->content", .content_unavailable },

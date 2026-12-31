@@ -146,7 +146,7 @@ pub const Hop = struct {
                 const p = job.t.input;
                 const session = p.reading.session;
                 p.deinit();
-                p.* = .{ .io = p.io, .files = p.files, .source = p.source };
+                p.* = .{ .io = p.io, .files = p.files, .source = p.source, .window = p.window };
                 p.start(session);
             },
             .receive => |*job| {
@@ -312,6 +312,7 @@ pub const MailLoop = struct {
     key: ?protocol.Key = null,
     hook: Delivery = undefined,
     scratch: mail.Scratch = undefined,
+    window: capture.Window = undefined,
     token: mail.DeliveryToken = undefined,
     results: tree.DiscoverHeld.Result = .{ .len = 0 },
     next: usize = 0,
@@ -328,7 +329,7 @@ pub const MailLoop = struct {
     left: @import("mail_left_out.zig") = .{},
 
     pub fn init(loop: *MailLoop, db: *Store, home: *Lane, faults: core.Faults, files: capture.Files) void {
-        initUnfilled(loop, .{ .db = db, .home = home, .faults = faults, .files = files }, &.{ "hop", "hook", "scratch", "token" });
+        initUnfilled(loop, .{ .db = db, .home = home, .faults = faults, .files = files }, &.{ "hop", "hook", "scratch", "window", "token" });
     }
 
     fn startBirth(loop: *MailLoop) !bool {
@@ -397,7 +398,7 @@ pub const MailLoop = struct {
 
     fn prepare(loop: *MailLoop, session: *const Id, source: @FieldType(capture.Input, "source")) !bool {
         std.debug.assert(loop.preparation == null);
-        loop.preparation = .{ .io = loop.db.io, .files = loop.files, .source = source };
+        loop.preparation = .{ .io = loop.db.io, .files = loop.files, .source = source, .window = &loop.window };
         const p = &loop.preparation.?;
         p.start(session);
         return loop.post(loop.db.bindTo(session), session, .prepare, p);

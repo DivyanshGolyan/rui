@@ -229,10 +229,11 @@ pub const reasoning_help =
 ;
 
 const parent_help =
-    \\--parent ID creates an attached Session that inherits its parent's provider, Workspace and saved Bash environment.
-    \\Omit --connection and --workspace; even equal overrides are refused. Tools must be within the parent's configured set, and an asking parent requires ask.
-    \\Other creation settings use normal CLI defaults. Specify --compaction-trigger TOKENS when the parent's provider needs a different threshold than the CLI default binding.
-    \\Start receipts show provider null and parent ID for inherited binding. Existing Sessions cannot change parent.
+    \\--parent ID creates an attached Session. Choose its model and connection independently.
+    \\Omit --workspace. The child uses the parent's Workspace and saved Bash environment.
+    \\Tools must be within the parent's configured set. If the parent asks, the child must ask.
+    \\The start receipt names the parent and shows a null connection. Inspect the child for the actual connection.
+    \\Existing Sessions cannot change parent.
     \\
 ;
 

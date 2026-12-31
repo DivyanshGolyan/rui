@@ -1,3 +1,4 @@
+const legacy = @import("session_origin.zig");
 const transition = @import("../transition.zig");
 const connection = @import("../../connection.zig");
 const std = @import("std");
@@ -554,12 +555,13 @@ pub fn inspectSession(a: *EdgeReadAccess, session_ref: []const u8, observation: 
 pub const Inspection = struct {
     session: []const u8,
     out: *SessionObservation,
-    current: CurrentConfiguration = .{ .workspace = .{ .len = 0 }, .model = .{ .len = 0 } },
+    current: CurrentConfiguration = .{},
     found: store_access.Found = undefined,
     instructions: content_metadata.Row = undefined,
     output_schema: content_metadata.Row = undefined,
     counts: report_domain.SessionCounts = undefined,
-    archive: report_domain.archive_state.Result = undefined,
+    archive: report_domain.session_metadata.Row = undefined,
+    archive_found: store_access.Found = .missing,
 
     pub fn start(self: *Inspection, a: anytype) void {
         configuration_domain.readSaved(a, self.session, &self.current, &self.found);
@@ -587,14 +589,13 @@ pub const Inspection = struct {
             .reasoning_effort_override = current.reasoning_effort,
         };
         try observation.session.set(session_ref);
-        observation.workspace = current.workspace;
         observation.provider = current.provider;
         observation.codec = current.codec;
         observation.model = current.model;
         try observation.permission_mode.set(if (current.permission_mode == 0) "ask" else "bypass");
         const instructions_id = current.instructions_id.?;
         self.counts = .{ .session = session_ref };
-        a.read(report_domain.archive_state, .{ .session = session_ref }, &self.archive);
+        a.readInto(report_domain.session_metadata, .{ .session = session_ref }, &self.archive, &self.archive_found);
         a.read(content_metadata, .{ .content_id = instructions_id }, &self.instructions);
         if (current.output_schema_id) |content_id| a.read(content_metadata, .{ .content_id = content_id }, &self.output_schema);
         self.counts.queue(a);
@@ -603,7 +604,10 @@ pub const Inspection = struct {
 
     pub fn pending(self: *Inspection, a: anytype) void {
         const observation = self.out;
-        observation.archive_state = if (self.archive) |row| row.archive_state else .active;
+        if (self.archive_found.get()) {
+            observation.workspace = self.archive.workspace;
+            observation.archive_state = self.archive.archive_state;
+        }
         observation.instructions = .{ .length = self.instructions.byte_length, .digest = self.instructions.digest };
         if (self.current.output_schema_id != null) observation.output_schema = .{ .length = self.output_schema.byte_length, .digest = self.output_schema.digest };
         self.counts.queuePending(a);
@@ -1122,7 +1126,7 @@ const HostedRead = struct {
 };
 
 const page_session = rsql.Read(.{
-    .sql = "SELECT head.model,head.permission_mode,session.revision,(SELECT state.next_position FROM session_state state WHERE state.session_ref=session.session_ref) AS next_position,head.compaction_trigger,head.output_reservation,head.reasoning_effort,session.created_at,session.provider,session.workspace,session.creator_ref," ++
+    .sql = "SELECT head.model,head.permission_mode,session.revision,(SELECT state.next_position FROM session_state state WHERE state.session_ref=session.session_ref) AS next_position,head.compaction_trigger,head.output_reservation,head.reasoning_effort,session.created_at,session.provider," ++ legacy.pathForBirth("session.birth_id") ++ " AS workspace,session.creator_ref," ++
         "EXISTS(SELECT 1 FROM model_output_item item @index(model_output_kind_history) WHERE item.session_ref=session.session_ref AND item.item_kind=1) AS has_reasoning " ++
         "FROM session" ++ rsql.headRevisionSql("session", "head") ++ "WHERE session.session_ref=?1",
     .Args = struct { session: []const u8 },

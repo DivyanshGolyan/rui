@@ -361,7 +361,7 @@ fn openLine(pool: *Pool, ring: *const change_ring.Ring, fd: std.posix.fd_t, left
 
 fn record(ring: *change_ring.Ring, generation: u64, session: []const u8) void {
     var touched: change_ring.Touched = .{};
-    touched.add(.{ .session = session[0..6].*, .workspace = 1 });
+    touched.add(.{ .session = session[0..6].* });
     ring.record(generation, &touched, null);
 }
 

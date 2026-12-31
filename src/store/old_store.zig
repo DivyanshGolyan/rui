@@ -680,7 +680,7 @@ test "schema 174 migration backfills births and publishes above installed rows a
                 try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM birth_reservation", .{}));
                 try std.testing.expectEqual(high, try count(&storage, "SELECT last_seq FROM session_publication WHERE slot=1", .{}));
                 const next = try store_testing.configureTestSession(&storage, "after-birth-migration");
-                try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session WHERE session_ref=?1 AND birth_id=?2 AND created_seq=?2 AND workspace_key=?2", .{ next.slice(), high + 1 }));
+                try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session s JOIN session_origin o ON o.birth_id=s.birth_id WHERE s.session_ref=?1 AND s.birth_id=?2 AND s.created_seq=?2 AND o.workspace_key=?2", .{ next.slice(), high + 1 }));
             }
         }
     }.run);
@@ -765,6 +765,25 @@ test "schema 179 distinguishes missing and empty catalogs from a generation with
                     try std.testing.expectEqualDeep(catalog.forProvider(catalog.shipped, "openai"), entries);
                 } else try std.testing.expectEqual(0, entries.len);
             }
+        }
+    }.run);
+}
+
+test "schema 200 moves the exact Workspace with its birth when publication order differs" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: store_core.Store = undefined;
+            const start: Start = .{ .format = 199, .sql = .neutral("UPDATE session SET birth_id=42,workspace='/old/absent',workspace_digest=X'b6de231139ab33a154fc246d3ee185909ace64f828391fff0b565c37fa9ecc74',workspace_key=2 WHERE session_ref='brhkcj'") };
+            try openAt(case, &storage, &tmp, std.testing.io, &start);
+            defer storage.close() catch unreachable;
+            const observed = try storage.inspectSessionForTesting("brhkcj");
+            try std.testing.expect(observed.found);
+            try std.testing.expectEqualStrings("/old/absent", observed.workspace.slice());
+            try std.testing.expectEqual(3, try store_testing.queryU64(&storage, "SELECT count(*) FROM session_origin", .{}));
+            try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM session_origin WHERE birth_id=42 AND created_seq=2 AND workspace='/old/absent' AND workspace_digest=X'b6de231139ab33a154fc246d3ee185909ace64f828391fff0b565c37fa9ecc74' AND workspace_key=2", .{}));
+            try std.testing.expectEqual(2, try store_testing.queryU64(&storage, "SELECT count(*) FROM session_origin WHERE workspace='/home/user/rui-pr6d' AND workspace_key=1", .{}));
         }
     }.run);
 }

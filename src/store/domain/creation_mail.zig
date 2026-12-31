@@ -146,7 +146,7 @@ pub const Hook = struct {
                 }
                 if (state.work == .handles) {
                     if (try state.work.handles.next(r, &state.request)) return .effects;
-                    try state.selection.finish(&state.request.settings, &state.receipt);
+                    try state.selection.finish(&state.request, &state.receipt);
                     state.work = .{ .install = try .start(r, &state.request, try state.publication.at(0)) };
                     if (state.request.task_content_id != null) return .effects;
                 }
@@ -269,7 +269,7 @@ const State = struct {
             return .{ .agent = if (success) .started else .failed };
         }
         if (!success) return .aborted;
-        if (projection != null) try self.selection.finish(&req.settings, &self.receipt);
+        if (projection != null) try self.selection.finish(req, &self.receipt);
         if (reply.admission) |id| return .{ .message = .{ .session = try .from(key.child()), .admission_id = id, .replayed = false, .configuration = projection, .content = try parts.publicValue(&self.task, .{ .message = id }) } };
         return .{ .configure = .{ .session = try .from(key.child()), .revision = reply.revision.?, .created = true, .replayed = false, .configuration = projection } };
     }

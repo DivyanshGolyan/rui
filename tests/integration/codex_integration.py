@@ -80,13 +80,14 @@ def agent_efforts(state, store, endpoint):
     astra = "gpt-6.3-astra"
     parent_model = "gpt-6.1-sol"
     target = {"connection": "codex", "model": astra}
+    sol = {"connection": "codex", "model": parent_model}
     cases = {
         "explicit": ({"spec": {**target, "effort": "persistent"}}, (astra, "persistent")),
         "preset": ({"preset": "astra"}, (astra, "persistent")),
         "reset": ({"preset": "astra", "spec": {"effort": None}}, (astra, start_effort(astra))),
         "override": ({"preset": "astra", "spec": {"effort": "high"}}, (astra, "high")),
-        "inherited": ({"spec": {"effort": "persistent"}}, None),
-        "fallback": ({"spec": {"preferences": {"reasoning_effort": "persistent"}}}, (parent_model, start_effort(parent_model))),
+        "unsupported-sol": ({"spec": {**sol, "effort": "persistent"}}, None),
+        "fallback": ({"spec": {**sol, "preferences": {"reasoning_effort": "persistent"}}}, (parent_model, start_effort(parent_model))),
         "unsupported": ({"spec": {"connection": "chatgpt", "model": astra, "effort": "persistent"}}, None),
     }
     calls = [("start_agent", key, json.dumps({"task": key, "attached": False, **args}))

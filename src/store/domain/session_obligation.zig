@@ -151,7 +151,6 @@ pub const ReconcileSet = struct {
     const EdgeRow = struct {
         id: u64,
         session_ref: Ref,
-        workspace_key: rsql.Positive,
         birth_id: u64,
         parent_birth: ?u64,
         parent_ref: ?Ref,
@@ -164,7 +163,7 @@ pub const ReconcileSet = struct {
 
     const mail_facts = rsql.Read(.{
         .loop_debt = true,
-        .sql = "SELECT k.id,s.session_ref,s.workspace_key,s.birth_id,s.parent_birth" ++ localColumns("session_ref=s.session_ref AND ") ++
+        .sql = "SELECT k.id,s.session_ref,s.birth_id,s.parent_birth" ++ localColumns("session_ref=s.session_ref AND ") ++
             registeredSql("s.session_ref", "s.birth_id") ++ " AS child," ++ heldSql("s.session_ref", "s.birth_id") ++ " AS held " ++
             "FROM @rows(?1) k JOIN session s ON s.session_ref=k.session",
         .Args = Keys,
@@ -195,7 +194,7 @@ pub const ReconcileSet = struct {
         for (level.rows[0..level.count], level.places[0..level.count], 0..) |*row, *place, i| {
             const found = if (row.*) |*each| each else return error.CorruptStore;
             if (found.id != i) return error.CorruptStore;
-            writer.lane.shard.touched.touch(place, found.workspace_key.get());
+            writer.lane.shard.touched.touch(place);
             const update = decide(found) orelse continue;
             changes.add(.{ .session = place.*, .since = update.since });
             const parent = found.parent_ref orelse continue;

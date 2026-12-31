@@ -1531,7 +1531,7 @@ fn sh104_every_args_type_round_trips_through_a() !void {
         .flag = true,
         .tag = .closed_for_good,
         .digest = digest,
-        .head = .{ .ref = "abc123".*, .workspace_key = .of(1), .next_position = .of(1) },
+        .head = .{ .ref = "abc123".*, .next_position = .of(1) },
         .workspace_key = .of(std.math.maxInt(i64)),
         .next_position = .of(1),
         .served = "codex",
@@ -1589,7 +1589,7 @@ fn sh104_optional_args_round_trip_as_null_and() !void {
         .flag = false,
         .tag = .open,
         .digest = @splat(0),
-        .ref = .{ .ref = "zz9999".*, .workspace_key = .of(3), .next_position = .of(4) },
+        .ref = .{ .ref = "zz9999".*, .next_position = .of(4) },
         .workspace_key = .of(3),
         .next_position = .of(4),
         .label = "",
@@ -1701,8 +1701,8 @@ fn sh105_a_queued_readinto_s_found_is_pending(case: *store_testing.Case) !void {
     defer entry.release();
     var a: store_access.Access(.read, error{}) = .open(&entry);
     defer a.deinit();
-    var current: configuration_domain.CurrentConfiguration = .{ .workspace = .{ .len = 0 }, .model = .{ .len = 0 } };
-    var missing_current: configuration_domain.CurrentConfiguration = .{ .workspace = .{ .len = 0 }, .model = .{ .len = 0 } };
+    var current: configuration_domain.CurrentConfiguration = .{};
+    var missing_current: configuration_domain.CurrentConfiguration = .{};
     var found: store_access.Found = .missing;
     var missing: store_access.Found = .found;
     configuration_domain.readSaved(&a, session.slice(), &current, &found);
@@ -3712,11 +3712,11 @@ test "SH-205 plan fits the Store scratch reservation" {
     const Model = @import("domain/model_admission.zig").AdmitModel;
     const Admission = transition.Plan(Model);
     try std.testing.expectEqual(104, @sizeOf(Model.Context));
-    try std.testing.expectEqual(7640, @sizeOf(Admission));
-    try std.testing.expectEqual(10203, Admission.groupBytes(2));
-    try std.testing.expectEqual(81533, Admission.groupBytes(transition.cohort_max));
-    try std.testing.expectEqual(6744, @sizeOf(transition.Plan(action_domain.AdmitNextBash)));
-    try std.testing.expectEqual(2296, @sizeOf(transition.Plan(TestingCohortDating)));
+    try std.testing.expectEqual(7624, @sizeOf(Admission));
+    try std.testing.expectEqual(10171, Admission.groupBytes(2));
+    try std.testing.expectEqual(81277, Admission.groupBytes(transition.cohort_max));
+    try std.testing.expectEqual(6736, @sizeOf(transition.Plan(action_domain.AdmitNextBash)));
+    try std.testing.expectEqual(2288, @sizeOf(transition.Plan(TestingCohortDating)));
 }
 
 test "SH-205 plan allocates only the selected width before reading and falls back to one on allocation failure" {
@@ -3815,7 +3815,7 @@ test "survey tails keep their handed heads and declarations when the second lane
             self.declaration = try lane.declarationArena().dupe(u8, key);
             var committed: rsql.HeadsRead = .{};
             committed.record(&self.id, .{ .state = heads[0].?, .provider = @import("../provider_route.zig").nameOf(.codex), .importing = false, .handed = .{} });
-            lane.touchedForTesting().add(.{ .session = self.id, .workspace = 1, .moved = true });
+            lane.touchedForTesting().add(.{ .session = self.id, .moved = true });
             lane.ready.set.clear();
             self.pass.prepare(lane, &committed, @as(?*store_access.Unfollowed, null));
         }

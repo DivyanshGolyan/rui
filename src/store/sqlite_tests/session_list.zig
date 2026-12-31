@@ -46,14 +46,14 @@ test "creating a Session takes the same work however many Sessions exist" {
     _ = try configureTestSession(&storage, "creation-steps-prepare");
     const few = try Creation.steps(&storage, "creation-steps-few");
     try store_testing.sqlite_only.withoutForeignKeys(&storage, "WITH RECURSIVE sequence(value) AS (VALUES(1) UNION ALL SELECT value+1 FROM sequence WHERE value<2000) " ++
-        "INSERT INTO session(session_ref,workspace,provider," ++
-        "revision,created_at,created_seq,birth_id,workspace_digest,workspace_key) " ++
-        "SELECT printf('%06d',value),'/','codex',1,1,value+1000000,value+1000000,zeroblob(32),value+1000000 FROM sequence", .{});
+        "INSERT INTO session(session_ref,provider," ++
+        "revision,created_at,created_seq,birth_id) " ++
+        "SELECT printf('%06d',value),'codex',1,1,value+1000000,value+1000000 FROM sequence", .{});
     _ = try configureTestSession(&storage, "creation-steps-prepare-again");
     try std.testing.expectEqual(few, try Creation.steps(&storage, "creation-steps-many"));
 }
 
-test "a Workspace's changed page reads only its own Sessions, however many others changed" {
+test "a scoped changed page returns only its own Sessions in bounded batches" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
@@ -73,16 +73,14 @@ test "a Workspace's changed page reads only its own Sessions, however many other
             return configured.accepted.session.slice()[0..protocol.session_id_bytes].*;
         }
 
-        fn steps(store: *Store, dir: *std.testing.TmpDir, request: protocol.ListSessions, watched: *const change_ring.Id) !u64 {
+        fn passes(store: *Store, dir: *std.testing.TmpDir, request: protocol.ListSessions, watched: *const change_ring.Id) !u64 {
             _ = try TestingListing.read(store, dir, request);
-            var counter: TestingSteps = .{};
-            counter.begin(store.sqliteDatabase());
-            defer counter.end(store.sqliteDatabase());
+            const before = store.testingAccessPasses().*;
             const page = try TestingListing.read(store, dir, request);
             try std.testing.expectEqual(protocol.ListDelta.changed, page.delta);
             try page.expectReferences(&.{watched.*});
             try std.testing.expect(page.next == null);
-            return counter.steps;
+            return store.testingAccessPasses().* - before;
         }
     };
     var boundary_index: usize = 0;
@@ -103,7 +101,7 @@ test "a Workspace's changed page reads only its own Sessions, however many other
     var request: protocol.ListSessions = .{ .workspace = .{}, .since = .{ .instance = storage.instance, .generation = storage.commit_generation.load(.acquire) } };
     try request.workspace.?.set(workspace);
     _ = try Page.configure(&storage, "scoped-watched-again", &watched, workspace);
-    const alone = try Page.steps(&storage, &tmp, request, &watched);
+    const alone = try Page.passes(&storage, &tmp, request, &watched);
     for (1..change_ring.capacity) |index| {
         var key: [32]u8 = undefined;
         _ = try Page.configure(&storage, try std.fmt.bufPrint(&key, "scoped-other-{d}", .{index}), "", other);
@@ -113,7 +111,8 @@ test "a Workspace's changed page reads only its own Sessions, however many other
         defer storage.unlockChanges();
         try std.testing.expect(changes.walk(request.since.?.generation) != .forgotten);
     }
-    try std.testing.expectEqual(alone, try Page.steps(&storage, &tmp, request, &watched));
+    const batches = change_ring.capacity / session_list.session_list_page_size;
+    try std.testing.expectEqual(alone + batches - 1, try Page.passes(&storage, &tmp, request, &watched));
 }
 
 test "SL-2: a fixed creator subtree skips unrelated Sessions in its Workspace" {

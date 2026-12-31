@@ -13,7 +13,7 @@ pub const Cell = union(enum) {
 };
 
 pub fn width(comptime T: type) comptime_int {
-    return if (T == row_value.SessionHead) 6 else 1;
+    return if (T == row_value.SessionHead) 5 else 1;
 }
 
 pub fn decode(comptime T: type, cells: *const [width(T)]Cell, out: *T) error{CorruptStore}!void {
@@ -22,8 +22,7 @@ pub fn decode(comptime T: type, cells: *const [width(T)]Cell, out: *T) error{Cor
         const ref = text(cells[0], &digits);
         if (ref.len != @sizeOf(@FieldType(row_value.SessionHead, "ref"))) return error.CorruptStore;
         out.ref = ref[0..@sizeOf(@FieldType(row_value.SessionHead, "ref"))].*;
-        out.workspace_key = try positive(cells[1]);
-        out.next_position = try positive(cells[2]);
+        out.next_position = try positive(cells[1]);
         return;
     }
     return value(T, cells[0], out);
@@ -265,29 +264,28 @@ test "a Spill field copies a blob into its room while it fits, and reads null or
     try std.testing.expectError(error.CorruptStore, decode(row_value.Spill, &.{.{ .text = "g" }}, &out));
 }
 
-test "a Session head takes six cells: a full-length ref, two positive numbers, and the state, provider and importing the shell reads" {
+test "a Session head takes five cells: a full-length ref, a positive position, and the state, provider and importing the shell reads" {
     const ref: [@sizeOf(@FieldType(row_value.SessionHead, "ref"))]u8 = @splat('a');
     const short = ref[1..];
-    const Case = struct { cells: [6]Cell, accepted: bool };
+    const Case = struct { cells: [5]Cell, accepted: bool };
     const cases = [_]Case{
-        .{ .cells = .{ .{ .text = &ref }, .{ .integer = 1 }, .{ .integer = 2 }, .null, .null, .null }, .accepted = true },
-        .{ .cells = .{ .{ .blob = &ref }, .{ .integer = 1 }, .{ .integer = 2 }, .null, .null, .null }, .accepted = true },
-        .{ .cells = .{ .{ .text = short }, .{ .integer = 1 }, .{ .integer = 2 }, .null, .null, .null }, .accepted = false },
-        .{ .cells = .{ .null, .{ .integer = 1 }, .{ .integer = 2 }, .null, .null, .null }, .accepted = false },
-        .{ .cells = .{ .{ .text = &ref }, .{ .integer = 0 }, .{ .integer = 2 }, .null, .null, .null }, .accepted = false },
-        .{ .cells = .{ .{ .text = &ref }, .{ .integer = 1 }, .{ .integer = -2 }, .null, .null, .null }, .accepted = false },
-        .{ .cells = .{ .{ .text = &ref }, .null, .{ .integer = 2 }, .null, .null, .null }, .accepted = false },
-        .{ .cells = .{ .{ .text = &ref }, .{ .integer = 1 }, .{ .text = "2" }, .null, .null, .null }, .accepted = false },
+        .{ .cells = .{ .{ .text = &ref }, .{ .integer = 2 }, .null, .null, .null }, .accepted = true },
+        .{ .cells = .{ .{ .blob = &ref }, .{ .integer = 2 }, .null, .null, .null }, .accepted = true },
+        .{ .cells = .{ .{ .text = short }, .{ .integer = 2 }, .null, .null, .null }, .accepted = false },
+        .{ .cells = .{ .null, .{ .integer = 2 }, .null, .null, .null }, .accepted = false },
+        .{ .cells = .{ .{ .text = &ref }, .{ .integer = 0 }, .null, .null, .null }, .accepted = false },
+        .{ .cells = .{ .{ .text = &ref }, .{ .integer = -2 }, .null, .null, .null }, .accepted = false },
+        .{ .cells = .{ .{ .text = &ref }, .null, .null, .null, .null }, .accepted = false },
+        .{ .cells = .{ .{ .text = &ref }, .{ .text = "2" }, .null, .null, .null }, .accepted = false },
     };
     for (cases) |case| {
         var head: row_value.SessionHead = undefined;
         if (case.accepted) {
             try decode(row_value.SessionHead, &case.cells, &head);
             try std.testing.expectEqualSlices(u8, &ref, &head.ref);
-            try std.testing.expectEqual(@as(u64, 1), head.workspace_key.get());
             try std.testing.expectEqual(@as(u64, 2), head.next_position.get());
         } else try std.testing.expectError(error.CorruptStore, decode(row_value.SessionHead, &case.cells, &head));
     }
-    try std.testing.expectEqual(6, width(row_value.SessionHead));
+    try std.testing.expectEqual(5, width(row_value.SessionHead));
     try std.testing.expectEqual(1, width(?u64));
 }

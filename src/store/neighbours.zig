@@ -96,7 +96,7 @@ const waiting_cases: []const []const u8 = &.{
     "store.tests.retry.test.failure facts mark only displaced model attempts and close without a fifth attempt",
     "store.tests.retry.test.retry settlement adds actual entropy after the provider deadline",
     "store.tests.skills.test.skills reload settles catalog and result atomically across faults retry replay and no-op",
-    "store.tests.tool_set.test.SH-175 configure resolves names through the lane's effective declaration, and a Host-shadowed app tool narrows no parent",
+    "store.tests.tool_set.test.SH-175 a Host-shadowed app grant cannot widen to the rest of the serving lane",
     "store.tests.tool_set.test.SH-192 a passed wait whose app call already resolved only ends, and a deleted Action takes its wait with it",
     "store.tests.tool_set.test.SH-195 a cut-off safe call is offered again under its id while it has restarts left, then fails at its limit; a stopped one is not",
     "store.tests.tool_set.test.loaded tools configure defaults equality membership and reachability, and every tool set's detail lists its members by owner",

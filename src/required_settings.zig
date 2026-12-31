@@ -87,8 +87,6 @@ fn bit(setting: Setting) u3 {
 
 pub const Creation = struct {
     model: bool,
-    workspace: bool,
-    parent: bool,
     provider: ?connection.Name,
     served: *const provider_route.Served,
 };
@@ -101,7 +99,6 @@ pub const Outcome = union(enum) {
 pub fn check(creation: Creation) Outcome {
     var bits: u3 = 0;
     if (!creation.model) bits |= bit(.model);
-    if (!creation.workspace and !creation.parent) bits |= bit(.workspace);
     const provider = resolveProvider(creation.provider, creation.served);
     if (provider == null) bits |= bit(.connection);
     if (bits != 0) return .{ .missing = .{ .bits = bits } };
@@ -118,35 +115,28 @@ pub fn resolveProvider(named: ?connection.Name, served: *const provider_route.Se
     return selected orelse comptime connection.Name.parse(product_defaults.provider).?;
 }
 
-test "check names every missing setting over model, workspace, parent, provider and served providers" {
+test "check names only the missing model and connection for a new Session" {
     const none: provider_route.Served = .{};
     var one: provider_route.Served = .{};
     try one.put(provider_route.builtIn(.openai, .key_file));
     var two = one;
     try two.put(provider_route.builtIn(.codex, .endpoint));
     const Set = enum { none, one, two };
-    const Case = struct { model: bool, workspace: bool, parent: bool, provider: ?connection.Name, served: Set, expected: []const u8 };
+    const Case = struct { model: bool, provider: ?connection.Name, served: Set, expected: []const u8 };
     const cases = [_]Case{
-        .{ .model = true, .workspace = true, .parent = false, .provider = null, .served = .none, .expected = "ok:codex" },
-        .{ .model = true, .workspace = true, .parent = false, .provider = null, .served = .one, .expected = "ok:openai" },
-        .{ .model = true, .workspace = true, .parent = false, .provider = null, .served = .two, .expected = "[\"connection\"]" },
-        .{ .model = true, .workspace = true, .parent = false, .provider = connection.Name.parse("chatgpt").?, .served = .two, .expected = "ok:chatgpt" },
-        .{ .model = true, .workspace = true, .parent = false, .provider = connection.Name.parse("chatgpt").?, .served = .none, .expected = "ok:chatgpt" },
-        .{ .model = true, .workspace = false, .parent = false, .provider = null, .served = .one, .expected = "[\"workspace\"]" },
-        .{ .model = true, .workspace = false, .parent = true, .provider = connection.Name.parse("codex").?, .served = .two, .expected = "ok:codex" },
-        .{ .model = true, .workspace = true, .parent = true, .provider = connection.Name.parse("openai").?, .served = .none, .expected = "ok:openai" },
-        .{ .model = false, .workspace = true, .parent = false, .provider = null, .served = .one, .expected = "[\"model\"]" },
-        .{ .model = false, .workspace = false, .parent = true, .provider = connection.Name.parse("codex").?, .served = .two, .expected = "[\"model\"]" },
-        .{ .model = false, .workspace = false, .parent = false, .provider = null, .served = .none, .expected = "[\"model\",\"workspace\"]" },
-        .{ .model = false, .workspace = true, .parent = false, .provider = null, .served = .two, .expected = "[\"model\",\"connection\"]" },
-        .{ .model = true, .workspace = false, .parent = false, .provider = null, .served = .two, .expected = "[\"workspace\",\"connection\"]" },
-        .{ .model = false, .workspace = false, .parent = false, .provider = null, .served = .two, .expected = "[\"model\",\"workspace\",\"connection\"]" },
-        .{ .model = false, .workspace = false, .parent = false, .provider = connection.Name.parse("openai").?, .served = .two, .expected = "[\"model\",\"workspace\"]" },
+        .{ .model = true, .provider = null, .served = .none, .expected = "ok:codex" },
+        .{ .model = true, .provider = null, .served = .one, .expected = "ok:openai" },
+        .{ .model = true, .provider = null, .served = .two, .expected = "[\"connection\"]" },
+        .{ .model = true, .provider = connection.Name.parse("chatgpt").?, .served = .two, .expected = "ok:chatgpt" },
+        .{ .model = true, .provider = connection.Name.parse("chatgpt").?, .served = .none, .expected = "ok:chatgpt" },
+        .{ .model = true, .provider = connection.Name.parse("openai").?, .served = .none, .expected = "ok:openai" },
+        .{ .model = false, .provider = null, .served = .one, .expected = "[\"model\"]" },
+        .{ .model = false, .provider = null, .served = .two, .expected = "[\"model\",\"connection\"]" },
     };
     for (cases) |case| {
         var buffer: [64]u8 = undefined;
         var out: std.Io.Writer = .fixed(&buffer);
-        switch (check(.{ .model = case.model, .workspace = case.workspace, .parent = case.parent, .provider = case.provider, .served = switch (case.served) {
+        switch (check(.{ .model = case.model, .provider = case.provider, .served = switch (case.served) {
             .none => &none,
             .one => &one,
             .two => &two,

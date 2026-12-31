@@ -206,26 +206,26 @@ test "MySQL metrics classify a commit by the lane homes its Sessions span" {
     try std.testing.expectEqual(Homes{ .changed = 1, .no_session = 1 }, homeSpread(&none));
 
     var alone: change_ring.Touched = .{};
-    alone.add(.{ .session = "sess01".*, .workspace = 1 });
+    alone.add(.{ .session = "sess01".* });
     try std.testing.expectEqual(Homes{ .changed = 1, .one_session = 1 }, homeSpread(&alone));
 
     var sameHome: change_ring.Touched = .{};
-    sameHome.add(.{ .session = "sess01".*, .workspace = 1 });
-    sameHome.add(.{ .session = "sess05".*, .workspace = 1 });
+    sameHome.add(.{ .session = "sess01".* });
+    sameHome.add(.{ .session = "sess05".* });
     try std.testing.expectEqual(Homes{ .changed = 1, .many_one_home2 = 1 }, homeSpread(&sameHome));
 
     var sharedHome2Only: change_ring.Touched = .{};
-    sharedHome2Only.add(.{ .session = "sess01".*, .workspace = 1 });
-    sharedHome2Only.add(.{ .session = "sess03".*, .workspace = 1 });
+    sharedHome2Only.add(.{ .session = "sess01".* });
+    sharedHome2Only.add(.{ .session = "sess03".* });
     try std.testing.expectEqual(Homes{ .changed = 1, .many_one_home2 = 1, .span_home4 = 1 }, homeSpread(&sharedHome2Only));
 
     var splitHome2: change_ring.Touched = .{};
-    splitHome2.add(.{ .session = "sess01".*, .workspace = 1 });
-    splitHome2.add(.{ .session = "sess02".*, .workspace = 1 });
+    splitHome2.add(.{ .session = "sess01".* });
+    splitHome2.add(.{ .session = "sess02".* });
     try std.testing.expectEqual(Homes{ .changed = 1, .span_home2 = 1, .span_home4 = 1 }, homeSpread(&splitHome2));
 
     var everything: change_ring.Touched = .{};
-    everything.add(.{ .session = "sess01".*, .workspace = 1 });
+    everything.add(.{ .session = "sess01".* });
     everything.rolledBack();
     try std.testing.expectEqual(Homes{ .changed = 1, .everything = 1 }, homeSpread(&everything));
 

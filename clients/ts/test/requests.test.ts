@@ -346,7 +346,7 @@ function presetTypeContract(sessions: Sessions): void {
 	void sessions.create({ workspace: "/caller", model: "gpt-6.1-sol" }, { idempotencyKey: "empty-settings" });
 	void sessions.create({ workspace: "/caller", model: "gpt-6.1-sol", instructions: "Do this" }, { idempotencyKey: "partial" });
 	void sessions.create({ parent: "p4rent", model: "gpt-6.1-sol" }, { idempotencyKey: "child" });
-	void sessions.create({ parent: "p4rent", preset: "review" }, { idempotencyKey: "child-preset" });
+	void sessions.create({ parent: "p4rent", preset: "review", connection: "openai" }, { idempotencyKey: "child-preset" });
 	// @ts-expect-error a root needs a model unless a preset supplies it
 	void sessions.create({ workspace: "/caller" }, { idempotencyKey: "missing-root-model" });
 	// @ts-expect-error a child needs a model unless a preset supplies it
@@ -357,7 +357,6 @@ function presetTypeContract(sessions: Sessions): void {
 	void sessions.create({ model: "gpt-6.1-sol", tools: [] }, { idempotencyKey: "no-tools" });
 	// @ts-expect-error a child inherits its Workspace
 	void sessions.create({ parent: "p4rent", model: "gpt-6.1-sol", workspace: "/caller" }, { idempotencyKey: "child-workspace" });
-	// @ts-expect-error a child inherits its provider
 	void sessions.create({ parent: "p4rent", model: "gpt-6.1-sol", connection: "openai" }, { idempotencyKey: "child-provider" });
 	// @ts-expect-error an explicit null model is never valid
 	void sessions.create({ workspace: "/caller", model: null }, { idempotencyKey: "null-model" });

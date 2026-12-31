@@ -2235,9 +2235,9 @@ test "version 1 creation mail keeps the original directory, settings and capture
     defer arena.deinit();
     const alloc = arena.allocator();
     const saved = try frozen.decode(alloc, bytes, frozen.FrozenCreation);
-    try std.testing.expectEqualStrings("/old", saved.settings.workspace.slice());
-    try std.testing.expectEqual(4, saved.settings.workspace_key);
-    try std.testing.expectEqualStrings(&workspace_digest, &saved.workspace_digest);
+    try std.testing.expectEqualStrings("/old", saved.origin.?.workspace.slice());
+    try std.testing.expectEqual(4, saved.origin.?.workspace_key);
+    try std.testing.expectEqualStrings(&workspace_digest, &saved.origin.?.workspace_digest);
     try std.testing.expectEqualStrings("gpt", saved.settings.model.slice());
     try std.testing.expectEqual(@as(usize, 2), saved.captures.len);
     try std.testing.expect(saved.captures[0].kind == .agents_md);

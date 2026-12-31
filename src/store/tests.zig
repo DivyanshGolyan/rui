@@ -183,8 +183,7 @@ pub fn testingContentReference(storage: *Store, content_id: u64) !ContentReferen
 }
 
 pub fn touchForTesting(storage: *Store, session: []const u8) !void {
-    const workspace = try store_testing.queryU64(storage, "SELECT workspace_key FROM session WHERE session_ref=?1", .{session});
-    storage.testingLane().touchedForTesting().touch(session, workspace);
+    storage.testingLane().touchedForTesting().touch(session);
 }
 
 pub fn admitRetryForTesting(storage: *Store) !?AttemptAdmission {
@@ -228,6 +227,11 @@ pub fn expectActivityOutcome(storage: *Store, session: []const u8, binding: Atte
     try std.testing.expectEqual(ending, outcome.ending);
     try std.testing.expectEqualStrings(code, outcome.code.slice());
     try std.testing.expectEqual(page.end, page.items[0].position);
+}
+
+pub fn replaceSessionBirth(storage: *Store, session: []const u8) !void {
+    try store_testing.exec(storage, "DELETE FROM session_origin WHERE birth_id=(SELECT birth_id FROM session WHERE session_ref=?1)", .{session});
+    try store_testing.exec(storage, "UPDATE session SET birth_id=birth_id+100 WHERE session_ref=?1", .{session});
 }
 
 pub fn configureTestSessionAsk(
@@ -985,7 +989,7 @@ pub fn TestingConfiguring(comptime Check: type) type {
             while (true) switch (b.at) {
                 .prepare => {
                     b.reads = &r.configuring().reads;
-                    try configuration_domain.prepareConfiguration(r, b.session, b.configuration, b.reads, b.storage.hostTools(), false);
+                    try configuration_domain.prepareConfiguration(r, b.session, b.configuration, b.reads, b.storage.hostTools(), false, null);
                     b.at = .{ .validate = null };
                     return .round;
                 },
@@ -1636,6 +1640,8 @@ pub const RoundMeter = struct {
 
 pub fn testingAgentSpec(tools: []const []const u8, permission_mode: []const u8) !wire_request.Configuration {
     var spec: wire_request.Configuration = .{};
+    spec.provider.state = .value;
+    try spec.provider.value.set("codex");
     spec.model.state = .value;
     try spec.model.value.set("gpt-6.1-sol");
     spec.reasoning_effort.state = .value;

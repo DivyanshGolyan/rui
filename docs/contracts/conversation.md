@@ -29,7 +29,19 @@ The CLI, `start_agent` and presets take their effort words from `model_catalog.R
 The agent schema describes syntax across all possible children. A direct `spec.effort` requests that effort or fails creation if unsupported. A null value selects the default, like CLI `--reasoning-effort default`.
 Only an omitted effort consults `spec.preferences.reasoning_effort`. An incompatible preference falls back to the normal creation default.
 
-After merging preset and caller fields and resolving inheritance, the child's selected connection supplies its catalog and available protocols.
+`start_agent` requires a model in `spec` or a named preset.
+Explicit fields override the preset and omitted settings use independent defaults.
+The child's selected connection supplies its catalog and available protocols.
+
+For both attached and standalone agents, the creator's current tools and permission mode bound the initial grant.
+Rui limits default tools to that grant and refuses explicit requests outside it.
+The child defaults to `ask` unless a permitted preference or setting selects `bypass`.
+Later edits can narrow or restore the child's selection within its first revision's limits.
+Changing the creator's settings leaves those limits unchanged.
+
+Attachment controls Stop and delivery of the child's final answer.
+A standalone agent keeps its answer in its own Session unless it sends a Message.
+
 `provider_route.Protocols.creation` selects the creation codec. The codec defines the wire representation and reports what it can encode.
 The Store uses `model_capability.admitsReasoningEffort` to check the selected model and codec. On updates `model_effort.Selection.canChangeTo` also protects session-fixed choices.
 Catalog effort support is source metadata, not account entitlement or live backend qualification.

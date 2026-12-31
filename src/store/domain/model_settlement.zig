@@ -1,3 +1,4 @@
+const legacy = @import("session_origin.zig");
 const output_fields = @import("output_fields.zig");
 const Evidence = @import("../../diagnostic.zig").Evidence;
 const facts_writer = @import("diagnostic.zig");
@@ -810,7 +811,7 @@ fn SettleFacts(comptime offered: bool) type {
             "coalesce((SELECT @list(tool.name)" ++ frozen_locals ++ " AND " ++ proposed.available() ++ "), '') AS available_locals," ++
             history_import.importOpenSql("s") ++ " AS importing," ++
             "coalesce(head.permission_mode,0) AS permission_mode,s.revision," ++
-            (if (offered) "s.workspace," ++
+            (if (offered) legacy.pathForBirth("s.birth_id") ++ " AS workspace," ++
                 action_domain.messageCutoffSql("s.session_ref") ++ " AS message_cutoff," ++
                 rules.render(action_domain.turnStopped(rules.of("s.session_ref", .{}), rules.of("o.turn_id", .{}))) ++ " AS stopped," else "'' AS workspace,0 AS message_cutoff,0 AS stopped,") ++
             "coalesce((SELECT max(e.entry_ordinal) FROM conversation_entry e WHERE e.session_ref=o.session_ref),0) AS entry_base," ++

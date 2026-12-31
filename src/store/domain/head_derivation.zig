@@ -78,7 +78,7 @@ fn nextHomed(next: *usize, count: u8, index: u8) change_ring.Id {
 }
 
 fn headOf(ref: change_ring.Id) rsql.SessionHead {
-    return .{ .ref = ref, .workspace_key = undefined, .next_position = undefined };
+    return .{ .ref = ref, .next_position = undefined };
 }
 
 fn fill(page: *Page, refs: []const change_ring.Id) !void {

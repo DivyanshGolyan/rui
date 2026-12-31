@@ -106,7 +106,7 @@ pub fn validRow(row: *const Row) bool {
 
 pub fn validFields(row: anytype, text: RowText) bool {
     if (!session_id.valid(text.reference) or !validLink(text.parent, text.reference) or !validLink(text.creator, text.reference)) return false;
-    if (!validText(text.workspace, workspace_path.max_bytes) or !validText(text.model, model_capability.max_model_bytes) or !validLabel(text.label)) return false;
+    if (!workspace_path.validOrigin(text.workspace) or !validText(text.model, model_capability.max_model_bytes) or !validLabel(text.label)) return false;
     if (!validOptionalNumber(row.pin_order) or !validOptionalNumber(row.archive_seq) or !validOptionalNumber(row.peers.from_person_at)) return false;
     if (!validNumber(row.created_at) or !validNumber(row.state_change_at) or !validNumber(row.subtree_state_change_at) or !validNumber(row.revision)) return false;
     if (row.descendant_count > max_number or row.end > max_number) return false;

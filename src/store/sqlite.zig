@@ -391,10 +391,10 @@ pub fn decodeRow(comptime Row: type, statement: *c.sqlite3_stmt, row: *Row, head
         for (&cells, 0..) |*cell, offset| cell.* = try readCell(statement, column + @as(c_int, @intCast(offset)));
         try sqlite_cell.decode(Field, &cells, &@field(row, name));
         if (Field == rsql.SessionHead) {
-            var head: rsql.HeadsRead.Head = .{ .state = session_state.detail.decode(columnBytes(statement, column + 3)), .provider = undefined, .importing = undefined };
+            var head: rsql.HeadsRead.Head = .{ .state = session_state.detail.decode(columnBytes(statement, column + 2)), .provider = undefined, .importing = undefined };
             head.provider = @as(connection.Name, undefined);
-            try sqlite_cell.decode(connection.Name, cells[4..5], &head.provider.?);
-            try sqlite_cell.decode(bool, cells[5..6], &head.importing);
+            try sqlite_cell.decode(connection.Name, cells[3..4], &head.provider.?);
+            try sqlite_cell.decode(bool, cells[4..5], &head.importing);
             rsql.HeadsRead.recordInto(heads, &@field(row, name).ref, head);
         }
         column += cells.len;

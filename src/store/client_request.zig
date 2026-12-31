@@ -348,6 +348,17 @@ pub fn inspect(self: *Self, session: []const u8, visitor: anytype) !void {
     try self.post(.{ .report = page }, "", session);
 }
 
+fn legacyCreation(alloc: std.mem.Allocator, configuration: *const @import("../content_custody.zig").Configuration) !*const commands.LegacyCreation {
+    const legacy = try alloc.create(commands.LegacyCreation);
+    legacy.* = if (configuration.parent.state == .value)
+        .{ .origin = .{ .parent = configuration.parent.value.slice() } }
+    else if (configuration.workspace.state == .value)
+        .{ .origin = .{ .supplied = configuration.workspace.value.slice() } }
+    else
+        .{ .missing = .{ .bits = 1 << @backingInt(@import("../required_settings.zig").Setting.workspace) } };
+    return legacy;
+}
+
 pub fn write(self: *Self, comptime kind: Operation, command: anytype, input: anytype, faults: core.Faults) !void {
     const alloc = self.arena();
     const T = @typeInfo(@FieldType(Job, @tagName(kind))).pointer.child;
@@ -367,6 +378,7 @@ pub fn write(self: *Self, comptime kind: Operation, command: anytype, input: any
             .command = command,
             .import_step = if (@hasField(@TypeOf(input), "import_step")) input.import_step else null,
             .preset = input.preset,
+            .legacy_creation = if (command.session.len == 0) try legacyCreation(alloc, &command.configuration) else null,
             .initial_skills = input.initial,
             .reload_capture = input.reload,
             .allocator = alloc,
@@ -383,6 +395,7 @@ pub fn write(self: *Self, comptime kind: Operation, command: anytype, input: any
             .committed = input.committed,
             .initial_skills = input.initial,
             .captured = input.captured,
+            .legacy_creation = if (command.configuration) |*configuration| try legacyCreation(alloc, configuration) else null,
             .reply = try alloc.create(replies.MessageReply),
             .receipt = input.receipt,
             .parts_saving = if (input.parts) |loan| saving: {

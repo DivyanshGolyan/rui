@@ -239,7 +239,7 @@ pub const startSpills = statement_inputs.startSpills;
 pub const Positive = statement_inputs.Positive;
 
 pub fn sessionHeadColumnsOf(comptime session: []const u8) []const u8 {
-    return session ++ ".session_ref," ++ session ++ ".workspace_key," ++ session ++ "_state.next_position," ++ session ++ "_state.detail," ++
+    return session ++ ".session_ref," ++ session ++ "_state.next_position," ++ session ++ "_state.detail," ++
         session ++ ".provider," ++ session ++ ".import_id IS NOT NULL AND " ++ session ++ ".import_sealed_at IS NULL AS importing";
 }
 
@@ -249,7 +249,7 @@ pub fn headRevisionSql(comptime session: []const u8, comptime head: []const u8) 
     return " LEFT JOIN session_revision " ++ head ++ " ON " ++ head ++ ".session_ref=" ++ session ++ ".session_ref AND " ++ head ++ ".revision=" ++ session ++ ".revision ";
 }
 
-pub const session_head_names = [_][]const u8{ "session_ref", "workspace_key", "next_position", "detail", "provider", "importing" };
+pub const session_head_names = [_][]const u8{ "session_ref", "next_position", "detail", "provider", "importing" };
 
 pub const SessionHead = statement_inputs.SessionHead;
 
@@ -4934,7 +4934,7 @@ test "fixture SQL meets the Store's own grammar, so MySQL takes what the build t
     try std.testing.expectEqual(@as(?[]const u8, null), comptime fixtureError("UPDATE session SET next_position=next_position+1; DELETE FROM action_operation"));
     try std.testing.expectEqual(@as(?[]const u8, null), comptime fixtureError("UPDATE content_chunk SET bytes=zeroblob(length(bytes)) WHERE content_id=1"));
     try std.testing.expectEqual(@as(?[]const u8, null), comptime fixtureError("SELECT count(*) FROM content WHERE payload=X'0A0b'"));
-    try std.testing.expectEqualStrings(length_message, comptime fixtureError("UPDATE session SET workspace=zeroblob(length(workspace))").?);
+    try std.testing.expectEqualStrings(length_message, comptime fixtureError("UPDATE session_origin SET workspace=zeroblob(length(workspace))").?);
 }
 
 test "a served slot never binds NULL, so NOT @served(x) agrees with rui_served" {
@@ -5184,7 +5184,7 @@ test "a typed statement's text must agree with its Args and Row" {
     try std.testing.expectEqualStrings("rsql: Args has 2 fields but the text binds up to ?1", comptime statementError(.read, "SELECT 1 FROM content WHERE content_id=?1", Two, One).?);
     try std.testing.expectEqualStrings("rsql: ?1 is never used", comptime statementError(.read, "SELECT 1 FROM content WHERE content_id=?2", Two, One).?);
     try std.testing.expectEqualStrings("rsql: the text selects 2 columns but Row has 1", comptime statementError(.read, "SELECT content_id,(SELECT max(a,b) FROM turn) FROM content WHERE content_id=?1", One, One).?);
-    try std.testing.expectEqualStrings("rsql: the text selects 3 columns but Row has 1", comptime statementError(.read, "SELECT session_ref,workspace_key,next_position FROM session WHERE created_seq=?1", One, One).?);
+    try std.testing.expectEqualStrings("rsql: the text selects 3 columns but Row has 1", comptime statementError(.read, "SELECT session_ref,birth_id,created_seq FROM session WHERE created_seq=?1", One, One).?);
     try std.testing.expectEqual(@as(?[]const u8, null), comptime statementError(.read, "SELECT " ++ session_head_columns ++ " FROM session s JOIN session_state s_state ON s_state.session_ref=s.session_ref WHERE created_seq=?1", One, struct { head: SessionHead }));
     try std.testing.expectEqualStrings("rsql: a read is a SELECT", comptime statementError(.read, "UPDATE content SET private=0 WHERE content_id=1", struct {}, One).?);
 }
@@ -5196,7 +5196,7 @@ test "a Row's fields are the SELECT's column names, in order" {
     try std.testing.expectEqualStrings("rsql: column 1 is turn_id but Row's field is operation_id", comptime statementError(.read, sql, Id, struct { operation_id: u64, turn_id: u64 }).?);
     try std.testing.expectEqualStrings("rsql: name column 1 with AS", comptime statementError(.read, "SELECT count(*) FROM turn WHERE turn_id=?1", Id, struct { total: u64 }).?);
     try std.testing.expectEqual(@as(?[]const u8, null), comptime statementError(.read, "SELECT count(*) AS total FROM turn WHERE turn_id=?1", Id, struct { total: u64 }));
-    try std.testing.expectEqualStrings("rsql: column 2 is next_position but Row's field is workspace_key", comptime statementError(.read, "SELECT session_ref,next_position,workspace_key,head,provider,0 AS importing FROM session JOIN session_state session_state ON session_state.session_ref=session.session_ref WHERE created_seq=?1", Id, struct { head: SessionHead }).?);
+    try std.testing.expectEqualStrings("rsql: column 2 is detail but Row's field is next_position", comptime statementError(.read, "SELECT session_ref,detail,next_position,provider,0 AS importing FROM session JOIN session_state session_state ON session_state.session_ref=session.session_ref WHERE created_seq=?1", Id, struct { head: SessionHead }).?);
     try std.testing.expectEqualStrings("rsql: a Row holds at most one SessionHead", comptime statementError(.read, "SELECT " ++ sessionHeadColumnsOf("session") ++ "," ++ sessionHeadColumnsOf("session") ++ " FROM session JOIN session_state session_state ON session_state.session_ref=session.session_ref WHERE created_seq=?1", Id, struct { a: SessionHead, b: SessionHead }).?);
 }
 
@@ -5778,8 +5778,8 @@ test "MySQL unique hints use the owning table's inline key and leave SQLite to c
     });
     try std.testing.expectEqualStrings("SELECT created_seq FROM session s FORCE INDEX (PRIMARY) WHERE s.session_ref=?", comptime Keyed.mysql.prepared());
     try std.testing.expectEqualStrings("SELECT created_seq FROM session s  WHERE s.session_ref=?1", Keyed.sql);
-    try std.testing.expectEqualStrings("rsql: @mysql_primary names the first column of its table's primary key, and session.workspace is not it", comptime statementError(.read, "SELECT created_seq FROM session @mysql_primary(workspace) WHERE created_seq>?1", Range.Args, Range.Row).?);
-    try std.testing.expectEqualStrings("rsql: @mysql_unique names a key in schema.mysql_forced_uniques, and session.workspace is not one", comptime statementError(.read, "SELECT created_seq FROM session @mysql_unique(workspace) WHERE created_seq>?1", Range.Args, Range.Row).?);
+    try std.testing.expectEqualStrings("rsql: @mysql_primary names the first column of its table's primary key, and session.revision is not it", comptime statementError(.read, "SELECT created_seq FROM session @mysql_primary(revision) WHERE created_seq>?1", Range.Args, Range.Row).?);
+    try std.testing.expectEqualStrings("rsql: @mysql_unique names a key in schema.mysql_forced_uniques, and session.revision is not one", comptime statementError(.read, "SELECT created_seq FROM session @mysql_unique(revision) WHERE created_seq>?1", Range.Args, Range.Row).?);
 }
 
 test "index hints require the right engine and owning table, including Page arms" {
@@ -5892,7 +5892,7 @@ test "heads read in an Access tell the touched Sessions whether they hold unatte
     heads.record(&"000003".*, testingHead(null));
     heads.record(&"000004".*, testingHead(.idle));
     var touched: change_ring.Touched = .{};
-    for ([_]change_ring.Id{ "000001".*, "000002".*, "000003".* }) |id| touched.add(.{ .session = id, .workspace = 1 });
+    for ([_]change_ring.Id{ "000001".*, "000002".*, "000003".* }) |id| touched.add(.{ .session = id });
     HeadsRead.tell(&heads, &touched);
     HeadsRead.tell(null, &touched);
     try std.testing.expectEqual(change_ring.Actions.some, touched.actionsOf(&"000001".*));

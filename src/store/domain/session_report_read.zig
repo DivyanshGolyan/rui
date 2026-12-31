@@ -32,7 +32,7 @@ const CurrentConfiguration = configuration_domain.CurrentConfiguration;
 const EdgeReadAccess = reads_domain.EdgeReadAccess;
 const SessionCounts = report_domain.SessionCounts;
 const WorkRead = report_domain.WorkRead;
-const archive_state = report_domain.archive_state;
+const session_metadata = report_domain.session_metadata;
 const Code = Bounded(outcome_code.max_bytes);
 
 pub const Watched = report_domain.Watched;
@@ -93,7 +93,7 @@ pub noinline fn readHead(a: *EdgeReadAccess, session_ref: []const u8, profile: c
 }
 
 fn readHeadWithPressure(a: *EdgeReadAccess, session_ref: []const u8, profile: cli_value.ReportProfile, watched: anytype, pressure: *Pressure) !bool {
-    var current: CurrentConfiguration = .{ .workspace = .{ .len = 0 }, .model = .{ .len = 0 } };
+    var current: CurrentConfiguration = .{};
     var found: store_access.Found = undefined;
     configuration_domain.readSaved(a, session_ref, &current, &found);
     try a.run();
@@ -326,7 +326,7 @@ const actionable_permissions = rsql.Read(.{
 });
 
 pub const current_failures = .{
-    .{ archive_state, error.SessionReadFailed },
+    .{ session_metadata, error.SessionReadFailed },
     .{ selected_active, error.TurnReadFailed },
     .{ selected_queued, error.MessageAdmissionReadFailed },
     .{ recent_messages, error.TurnReadFailed },
@@ -342,7 +342,8 @@ fn runCurrent(a: *EdgeReadAccess) !void {
 }
 
 const CurrentFacts = struct {
-    archive: archive_state.Result = null,
+    archive: session_metadata.Row = undefined,
+    archive_found: store_access.Found = .missing,
     instructions: content_domain.content_field.Result = null,
     output_schema: content_domain.content_field.Result = null,
     compaction_instructions: content_domain.content_field.Result = null,
@@ -431,7 +432,7 @@ fn queueMetadata(a: anytype, session_ref: []const u8, current: *const CurrentCon
     if (current.output_schema_id) |content_id| a.read(metadata, .{ .content_id = content_id }, &facts.output_schema);
     if (current.compaction_instructions_id) |content_id| a.read(metadata, .{ .content_id = content_id }, &facts.compaction_instructions);
     if (current.metadata_id) |content_id| a.read(metadata, .{ .content_id = content_id }, &facts.metadata);
-    a.read(archive_state, .{ .session = session_ref }, &facts.archive);
+    a.readInto(session_metadata, .{ .session = session_ref }, &facts.archive, &facts.archive_found);
 }
 
 fn queueHead(a: anytype, facts: *CurrentFacts) void {
@@ -498,7 +499,7 @@ fn currentValues(session_ref: []const u8, current: *const CurrentConfiguration, 
     return .{
         .reference = session_ref,
         .parent = if (current.parent_ref) |*parent| parent.slice() else null,
-        .workspace = current.workspace.slice(),
+        .workspace = if (facts.archive_found.get()) facts.archive.workspace.slice() else "",
         .provider = current.provider,
         .model = current.model.slice(),
         .compaction_trigger = policy.compaction_trigger,
@@ -519,7 +520,7 @@ fn currentValues(session_ref: []const u8, current: *const CurrentConfiguration, 
         .compaction_instructions = if (current.compaction_instructions_id) |content_id| try publicAvailable(content_id, facts.compaction_instructions) else null,
         .metadata = if (current.metadata_id) |content_id| try publicAvailable(content_id, facts.metadata) else null,
         .created_at = current.created_at,
-        .archive_state = if (facts.archive) |row| row.archive_state else .active,
+        .archive_state = if (facts.archive_found.get()) facts.archive.archive_state else .active,
         .pending_messages = counted.pending,
         .work = work,
         .latest_outcome = if (outcome) |found| .{
@@ -605,7 +606,7 @@ const Stream = struct {
 pub const CurrentPage = struct {
     loan: store_core.LaneLoan = .{ .kind = .report },
     session: []const u8,
-    current: CurrentConfiguration = .{ .workspace = .{ .len = 0 }, .model = .{ .len = 0 } },
+    current: CurrentConfiguration = .{},
     found: store_access.Found = undefined,
     scratch: CurrentScratch = undefined,
     stream: Stream = undefined,

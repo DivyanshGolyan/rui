@@ -1,3 +1,4 @@
+const legacy = @import("session_origin.zig");
 const std = @import("std");
 const history_totals = @import("../../history_totals.zig");
 const connection_name = @import("../../connection.zig").Name;
@@ -249,7 +250,6 @@ const CertifiedReadyRow = struct {
     server: Bounded(tool_defs.max_server_bytes),
     arguments_gone: bool,
     calling_connection: connection_name,
-    calling_model: Bounded(@import("../../model_capability.zig").max_model_bytes),
     permitted: bool,
     arguments_content: ?rsql.Positive,
     arguments_form: ?u8,
@@ -319,7 +319,7 @@ fn CertifiedAction(comptime from: []const u8, comptime scope: []const u8, compti
     return ReadyRead(.{
         .key = "action.action_id",
         .fields = "action.background_position IS NOT NULL AS background," ++ executors.action.runnerOf() ++
-            " AS runner,tool.name,tool.server,arguments.content_id IS NULL AS arguments_gone,revision.provider AS calling_connection,revision.model AS calling_model" ++
+            " AS runner,tool.name,tool.server,arguments.content_id IS NULL AS arguments_gone,revision.provider AS calling_connection" ++
             ",permission.revision IS NOT NULL AS permitted,arguments.content_id AS arguments_content,arguments.form AS arguments_form," ++ reads_domain.certificationColumns("tool_call", "operation", "active", "action", .{ "name", "call_id", "arguments" }),
         .source = "action_operation action" ++ from,
         .offer = "JOIN session_revision revision ON revision.session_ref=operation.session_ref AND revision.revision=operation.settings_revision " ++ callOfferJoinsSql("operation") ++
@@ -397,7 +397,6 @@ pub const CoreActionInput = struct {
     binding: ActionAttemptBinding,
     tool: CoreTool,
     calling_connection: connection_name,
-    calling_model: Bounded(@import("../../model_capability.zig").max_model_bytes),
     session: Bounded(session_id.max_reference_bytes),
     arguments: content_domain.StoredContent,
 };
@@ -463,7 +462,6 @@ fn coreWork(selection: *const CoreSelection) !?CoreWork {
                 .binding = .{ .session = found.session.ref, .turn_id = found.turn_id.get(), .parent_operation_id = found.parent_operation_id.get(), .action_id = found.action_id.get() },
                 .tool = tool_defs.coreTool(found.name.slice()) orelse return error.CorruptStore,
                 .calling_connection = found.calling_connection,
-                .calling_model = found.calling_model,
                 .session = try .from(&found.session.ref),
                 .arguments = try certifiedArguments(found),
             },
@@ -756,7 +754,7 @@ pub const BashOffer = struct {
     }
 };
 
-const bash_fields = "action.bash_timeout_override_ms,permission.revision IS NOT NULL AS permitted,s.workspace," ++ message_cutoff_sql ++ " AS message_cutoff,arguments.content_id AS arguments_content,arguments.form AS arguments_form," ++
+const bash_fields = "action.bash_timeout_override_ms,permission.revision IS NOT NULL AS permitted," ++ legacy.pathForBirth("s.birth_id") ++ " AS workspace," ++ message_cutoff_sql ++ " AS message_cutoff,arguments.content_id AS arguments_content,arguments.form AS arguments_form," ++
     reads_domain.certificationColumns("tool_call", "operation", "active", "action", .{ "name", "call_id", "arguments" });
 const bash_offer = content_domain.Field.joinStored("name", "tool_call.name_content_id") ++
     permission_join ++

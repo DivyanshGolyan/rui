@@ -118,20 +118,28 @@ def attached_creation(binary, directory, root, env, *, scalar=None):
 
     def session_refs():
         return {row["reference"] for row in value("session", "list", "--store", directory, "--all")["sessions"]}
-    spec = ["--model", "gpt-6-sol", "--tools", "bash", "--loaded-tools", "bash",
-            "--permission-mode", "bypass", "--reasoning-effort", "low", "--compaction-trigger", "100000"]
+
+    def creation_options(*, connection="codex", tools="bash", permission="ask"):
+        options = ["--model", "gpt-6-sol", "--tools", tools, "--loaded-tools", "bash",
+                   "--permission-mode", permission, "--reasoning-effort", "low", "--compaction-trigger", "100000"]
+        if connection is not None:
+            options.extend(("--connection", connection))
+        return options
+
+    spec = creation_options(permission="bypass")
     endpoint = AttachedModel()
     endpoint.start()
     host = None
     args = [str(binary), "host", "serve", "--store", str(directory), "--set", "providers={}",
             "--set", f"providers.codex.endpoint=http://127.0.0.1:{endpoint.server_port}/responses",
-            "--set", "providers.codex.unauthenticated=true", "--test-call-ceiling", "2"]
+            "--set", "providers.codex.unauthenticated=true",
+            "--set", f"providers.openai.endpoint=http://127.0.0.1:{endpoint.server_port}/responses",
+            "--set", "providers.openai.unauthenticated=true", "--test-call-ceiling", "2"]
     try:
         host, _ = host_process.start_ready_process(args, env=dict(clean, ATTACHED_MARK="host"),
                                                   required_fields={"execution": "enabled"})
         invoke("defaults", "configure", "--store", directory, "--connection", "openai", "--model", "gpt-6.1-sol")
-        parent = value("session", "configure", "--store", directory, "--workspace", workspace,
-                       "--connection", "codex", *spec)["context"]["session"]
+        parent = value("session", "configure", "--store", directory, "--workspace", workspace, *spec)["context"]["session"]
         seed = invoke("session", "send", "--store", directory, "--session", parent,
                       input="seed the parent environment", mark="parent-original")
         wait(announced(seed))
@@ -140,27 +148,31 @@ def attached_creation(binary, directory, root, env, *, scalar=None):
         saved_parent = configuration(parent)
         assert saved_parent["tools"] == ["bash", "find_tools"], saved_parent
         assert saved_parent["loaded_tools"] == ["find_tools"], saved_parent
-        for saved_provider, door, explicit in (("openai", "configure", False), ("openai", "start", True),
-                                               ("codex", "configure", True), ("codex", "start", False)):
+        catalog = {"codex": "openai", "openai": None}
+        for saved_provider, connection, door, explicit in (
+            ("openai", "codex", "configure", False), ("openai", "codex", "start", True),
+            ("codex", "openai", "configure", True), ("codex", "openai", "start", False),
+        ):
             invoke("defaults", "configure", "--connection", saved_provider, "--model", "gpt-6.1-sol")
             key = f"parent-compaction-{saved_provider}-{door}-{explicit}"
             record = root / (key + ".json")
             options = ["--compaction-trigger", "2000"] if explicit else []
             created = value("session", door, "--store", directory, "--parent", parent,
-                            "--model", "gpt-6.1-sol", "--tools", "bash", "--loaded-tools", "bash",
+                            "--connection", connection, "--model", "gpt-6.1-sol", "--tools", "bash", "--loaded-tools", "bash",
                             "--permission-mode", "bypass", "--record", record, "--key", key, *options,
                             input="attached compaction evidence" if door == "start" else None)
             captured = json.loads(record.read_bytes())["configuration"]
-            assert "connection" not in captured and "workspace" not in captured, captured
+            assert captured["connection"] == connection and "workspace" not in captured, captured
             if explicit:
                 assert captured["compactAt"] == 2000, captured
             else:
                 assert "compactAt" not in captured, captured
             child = created["context"]["session"]
             saved = inspect(child)["session"]
-            assert saved["parent"] == parent and saved["connection"] == "codex", saved
+            assert saved["parent"] == parent and saved["connection"] == connection, saved
             assert saved["workspace"] == str(workspace) and saved["model"] == "gpt-6.1-sol", saved
-            expected = "2000" if explicit else str(compaction_trigger("codex", "gpt-6.1-sol"))
+            expected = "2000" if explicit else str(compaction_trigger(
+                connection, "gpt-6.1-sol", catalog_provider=catalog[connection]))
             assert saved["compaction_trigger"] == expected, saved
             assert saved["compaction_trigger_override"] == expected, saved
             if door == "start":
@@ -171,13 +183,16 @@ def attached_creation(binary, directory, root, env, *, scalar=None):
                            "--kind", "message" if door == "start" else "configure")
             assert replay["answer"]["replayed"] is True and replay["context"]["session"] == child, replay
             switched = value("session", "configure", "--store", directory, "--session", child,
-                             "--connection", "openai", "--model", "gpt-6.2-astra")
+                             "--connection", saved_provider, "--model", "gpt-6.2-astra")
             assert switched["answer"]["status"] == "accepted", switched
-            expected_switch = "2000" if explicit else str(compaction_trigger("openai", "gpt-6.2-astra"))
-            assert inspect(child)["session"]["compaction_trigger"] == expected_switch
+            current = inspect(child)["session"]
+            assert current["connection"] == saved_provider and current["model"] == "gpt-6.2-astra", current
+            expected_switch = "2000" if explicit else str(compaction_trigger(
+                saved_provider, "gpt-6.2-astra", catalog_provider=catalog[saved_provider]))
+            assert current["compaction_trigger"] == expected_switch, current
         invoke("defaults", "configure", "--connection", "openai", "--model", "gpt-6.1-sol")
         assert configuration(parent) == saved_parent
-        print("attached CLI: OpenAI/Codex saved bindings preserve inherited compaction and explicit overrides", flush=True)
+        print("attached CLI: child compaction follows the selected connection and preserves explicit overrides", flush=True)
         records = []
         for door in ("configure", "start"):
             dropped = invoke("session", door, "--store", directory, "--parent", parent, *spec,
@@ -190,7 +205,7 @@ def attached_creation(binary, directory, root, env, *, scalar=None):
             captured = json.loads(original)
             assert captured["session"] == "" and captured["configuration"]["parent"] == parent, captured
             assert captured["kind"] == ("message" if door == "start" else "configure"), captured
-            assert "connection" not in captured["configuration"] and "workspace" not in captured["configuration"], captured
+            assert captured["configuration"]["connection"] == "codex" and "workspace" not in captured["configuration"], captured
             assert captured["configuration"]["tools"] == ["bash"], captured
             if door == "start":
                 assert captured["text"] == {"state": "value", "value": TASK}, captured
@@ -251,35 +266,40 @@ def attached_creation(binary, directory, root, env, *, scalar=None):
         wait(direct["context"]["key"])
         assert configuration(direct_child)["parent"] == parent
         expect_count(f"SELECT count(*) FROM admission WHERE session_ref='{direct_child}' AND source_kind IS NOT NULL", 1)
-        asking_spec = list(spec)
-        asking_spec[asking_spec.index("bypass")] = "ask"
-        narrow = value("session", "configure", "--store", directory, "--parent", parent, *asking_spec)
-        assert inspect(narrow["context"]["session"])["session"]["permission_mode"] == "ask"
+        narrow = value("session", "configure", "--store", directory, "--parent", parent, *creation_options())
+        limited = narrow["context"]["session"]
+        grant = configuration(limited)
+        assert grant["permission_mode"] == "ask" and grant["tools"] == ["bash"], grant
+        for flag, setting, code in (("--tools", "bash,find_tools", "tools_not_in_parent"),
+                                    ("--permission-mode", "bypass", "permission_mode_wider_than_parent")):
+            refused = invoke("session", "configure", "--store", directory, "--session", limited, flag, setting, expect=3)
+            handle = announced(refused)
+            for result in (refused, invoke("request", "recover", handle, expect=3)):
+                assert json.loads(result.stdout)["answer"]["code"] == code, result
+                assert "initial" in result.stderr and "Nothing was changed." in result.stderr, result
+                assert "parent" not in result.stderr.split("[")[0] and "created" not in result.stderr, result
+            assert configuration(limited) == grant
         assert configuration(parent) == saved_parent
         invoke("session", "configure", "--store", directory, "--session", parent, "--permission-mode", "ask")
+        for mode in ("ask", "bypass"):
+            invoke("session", "configure", "--store", directory, "--session", direct_child, "--permission-mode", mode)
+            assert configuration(direct_child)["permission_mode"] == mode
         archived = value("session", "configure", "--store", directory, "--workspace", workspace,
-                         "--connection", "codex", *spec)["context"]["session"]
+                         *spec)["context"]["session"]
         invoke("session", "archive", "--store", directory, "--session", archived)
         known = session_refs()
         unknown = next(f"{number:06d}" for number in range(len(known) + 1) if f"{number:06d}" not in known)
         rejected_records = []
         cases = [
-            ("connection", parent, ["--connection", "codex"], "parent_provider_forbidden"),
-            ("workspace", parent, ["--workspace", workspace], "parent_workspace_forbidden"),
-            ("tools", parent, ["--tools", "bash,web_search"], "tools_not_in_parent"),
-            ("permission", parent, ["--permission-mode", "bypass"], "permission_mode_wider_than_parent"),
-            ("unknown", unknown, [], "unknown_session"),
-            ("archived", archived, [], "unknown_session"),
+            ("connection", parent, creation_options(connection=None), "missing_settings"),
+            ("workspace", parent, [*creation_options(), "--workspace", workspace], "parent_workspace_forbidden"),
+            ("tools", parent, creation_options(tools="bash,web_search"), "tools_not_in_parent"),
+            ("permission", parent, spec, "permission_mode_wider_than_parent"),
+            ("unknown", unknown, creation_options(), "unknown_session"),
+            ("archived", archived, creation_options(), "unknown_session"),
         ]
-        for ordinal, (name, selected, extra, code) in enumerate(cases):
+        for ordinal, (name, selected, options, code) in enumerate(cases):
             door = ("configure", "start")[ordinal % 2]
-            options = list(asking_spec)
-            for index in range(0, len(extra), 2):
-                flag, argument = extra[index:index + 2]
-                if flag in options:
-                    options[options.index(flag) + 1] = argument
-                else:
-                    options.extend((flag, argument))
             before = session_refs()
             rejected = invoke("session", door, "--store", directory, "--parent", selected, *options,
                               input=TASK if door == "start" else None, expect=3)
@@ -288,6 +308,10 @@ def attached_creation(binary, directory, root, env, *, scalar=None):
             assert answer["status"] == "rejected" and answer["code"] == code and not answer["replayed"], (name, rejected)
             replay = value("request", "recover", handle, expect=3)["answer"]
             assert replay["status"] == "rejected" and replay["code"] == code and replay["replayed"], replay
+            if name in ("tools", "permission"):
+                assert "parent" in rejected.stderr and "Nothing was created." in rejected.stderr, rejected
+            if name == "connection":
+                assert answer["missing"] == replay["missing"] == ["connection"], (answer, replay)
             assert session_refs() == before
             expect_count(f"SELECT count(*) FROM admission WHERE command_key='{handle}'", 0)
             rejected_records.append((handle, code))
@@ -307,19 +331,22 @@ def attached_creation(binary, directory, root, env, *, scalar=None):
             for mode, door in (("no-home", "configure"), ("stale-provider", "start")):
                 if mode == "stale-provider":
                     preferences.write_bytes(saved_preferences.replace(b"connection=openai\n", b"connection=retired-provider\n"))
-                for name, selected, extra, code in (cases[0], cases[1], cases[4], cases[5]):
+                for name, selected, options, code in (cases[0], cases[1], cases[4], cases[5]):
                     key = f"attached-{mode}-{door}-{name}"
                     record = home / (key + ".json")
                     before = session_refs()
                     rejected = value("session", door, "--store", directory, "--parent", selected,
-                                     *asking_spec, *extra, "--record", record, "--key", key,
+                                     *options, "--record", record, "--key", key,
                                      input=TASK if door == "start" else None,
                                      without_home=mode == "no-home", expect=3)
                     assert rejected["answer"]["code"] == code, rejected
                     captured = json.loads(record.read_bytes())
                     assert captured["configuration"]["parent"] == selected, captured
-                    if name in ("connection", "workspace"):
-                        assert captured["configuration"][name] == str(extra[1]), captured
+                    if name == "connection":
+                        assert "connection" not in captured["configuration"], captured
+                        assert rejected["answer"]["missing"] == ["connection"], rejected
+                    if name == "workspace":
+                        assert captured["configuration"]["workspace"] == str(workspace), captured
                     replay = value("request", "recover", "--store", directory, "--record", record,
                                    "--kind", "message" if door == "start" else "configure",
                                    without_home=mode == "no-home", expect=3)["answer"]

@@ -479,7 +479,11 @@ Pass `connection` to inspect a named connection, or `model` to check a model ID 
 To request new listings, set `refresh` to `true`. Repeat the query with `refresh` omitted to check the result.
 A model match is confirmed after a successful live listing if Rui has no recorded refusal for it.
 
-`start_agent` accepts a connection name in `spec.connection` for attached and standalone agents. An explicit name overrides the preset. If neither supplies one, the agent inherits its parent's connection.
+For an attached or standalone agent, give `start_agent` a `spec.model` or a `preset` that supplies a model.
+`spec.connection` overrides the preset's connection.
+Without either connection, Rui checks the saved choice for that model or looks for a single match.
+If several connections match, choose one explicitly.
+Rui never substitutes the parent's connection for a missing or unavailable choice.
 Before creating the Session, Rui checks that the Host serves the selected route. An explicit name that is missing from the Host and a configured connection that the Host cannot currently serve produce distinct launch errors.
 The first model request uses the selected connection. The provider's response determines whether it accepts the request.
 

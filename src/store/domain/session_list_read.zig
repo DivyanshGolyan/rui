@@ -1,3 +1,4 @@
+const legacy = @import("session_origin.zig");
 const connection = @import("../../connection.zig");
 const std = @import("std");
 const utf8_validation = @import("../../utf8_validation.zig");
@@ -86,18 +87,20 @@ pub const list_page = rsql.Read(.{
     .cardinality = .each,
 });
 
-const workspace_list_page = rsql.Read(.{
-    .sql = "SELECT created_seq,session_ref FROM session @index(session_workspace_list) " ++
-        "WHERE workspace_digest=?2 AND workspace=?3 AND created_seq>0 AND created_seq<=?1" ++ archive_membership.filterSql("session", "?4") ++ " ORDER BY created_seq DESC LIMIT " ++ std.fmt.comptimePrint("{d}", .{list_limit}),
+pub const workspace_list_page = rsql.Read(.{
+    .sql = "SELECT @ordered o.created_seq,session.session_ref FROM session_origin o @index(session_workspace_list) JOIN session ON session.birth_id=o.birth_id AND session.created_seq=o.created_seq " ++
+        "WHERE o.workspace_digest=?2 AND o.workspace=?3 AND o.created_seq>0 AND o.created_seq<=?1" ++ archive_membership.filterSql("session", "?4") ++ " ORDER BY o.created_seq DESC LIMIT " ++ std.fmt.comptimePrint("{d}", .{list_limit}),
     .Args = struct { newest: u64, digest: [32]u8, workspace: []const u8, archive: session_archive.Filter },
     .Row = ListPage.Row,
     .cardinality = .each,
 });
 
 const workspace_key = rsql.Read(.{
-    .sql = "SELECT workspace_key,created_seq FROM session WHERE workspace_digest=?1 AND workspace=?2 ORDER BY created_seq LIMIT 1",
+    .sql = "SELECT o.workspace_key,EXISTS(SELECT 1 FROM session s JOIN session_origin initial ON initial.birth_id=s.birth_id " ++
+        "WHERE s.created_seq=o.workspace_key AND initial.workspace_key=o.workspace_key AND initial.workspace_digest=?1 AND initial.workspace=?2) AS valid " ++
+        "FROM session_origin o @index(session_workspace_list) WHERE o.workspace_digest=?1 AND o.workspace=?2 ORDER BY o.created_seq LIMIT 1",
     .Args = struct { digest: [32]u8, workspace: []const u8 },
-    .Row = struct { workspace_key: rsql.Positive, created_seq: rsql.Positive },
+    .Row = struct { workspace_key: rsql.Positive, valid: bool },
     .cardinality = .each,
 });
 
@@ -108,7 +111,7 @@ const WorkspaceKey = struct {
 
     pub fn visit(self: *WorkspaceKey, row: *const workspace_key.Row) bool {
         self.key = row.workspace_key.get();
-        self.failed = self.key != row.created_seq.get();
+        self.failed = !row.valid;
         return false;
     }
 
@@ -166,13 +169,13 @@ test "a list page takes its eight newest rows and marks that there is another" {
 
 const retry_crossings = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT s.session_ref,s.workspace_key FROM model_call o @index(model_call_retry) " ++
+    .sql = "SELECT s.session_ref FROM model_call o @index(model_call_retry) " ++
         "JOIN turn t ON t.operation_id=o.operation_id AND t.outcome_at IS NULL " ++
         "JOIN session s ON s.session_ref=o.session_ref " ++
         "WHERE o.resolved_at IS NULL AND " ++ rules.render(store_schema.retryAllowanceOpen("o")) ++
         " AND o.retry_due_at_ms>?1 AND o.retry_due_at_ms<=?2 LIMIT " ++ std.fmt.comptimePrint("{d}", .{change_ring.Touched.max + 1}),
     .Args = struct { after: u64, through: u64 },
-    .Row = struct { session_ref: SessionText, workspace_key: rsql.Positive },
+    .Row = struct { session_ref: SessionText },
     .cardinality = .each,
 });
 
@@ -201,7 +204,7 @@ pub const RetryCrossings = struct {
     }
 
     pub fn visit(self: *RetryCrossings, row: *const retry_crossings.Row) bool {
-        self.touched.touch(row.session_ref.slice(), row.workspace_key.get());
+        self.touched.touch(row.session_ref.slice());
         return !self.touched.everything;
     }
 
@@ -225,12 +228,12 @@ test "retry crossings publish a commit only when a Session crossed its deadline"
     var none: RetryCrossings = .{};
     try std.testing.expect(none.touchedSessions() == null);
     var one: RetryCrossings = .{};
-    one.touched.add(.{ .session = "000001".*, .workspace = 7 });
+    one.touched.add(.{ .session = "000001".* });
     const touched = one.touchedSessions().?;
     try std.testing.expectEqual(@as(u8, 1), touched.count);
     try std.testing.expectEqualStrings("000001", &touched.listed()[0].session);
     var many: RetryCrossings = .{};
-    many.touched.touch("not-a-session-id", 1);
+    many.touched.touch("not-a-session-id");
     try std.testing.expect(many.touchedSessions().?.everything);
 }
 
@@ -438,7 +441,7 @@ pub const Reading = struct {
                         a.readEach(workspace_key, .{ .digest = store_core.workspaceDigest(scope.slice()), .workspace = scope.slice() }, 1, &self.workspace);
                         return .workspace;
                     }
-                    return self.changed(a, db, null);
+                    return self.changed(a, db);
                 },
                 .all => return self.full(a),
             }
@@ -448,7 +451,7 @@ pub const Reading = struct {
                 settleWindow(self.mode.window, &scratch.archived);
                 return null;
             },
-            .workspace => return if (self.workspace.failed) self.full(a) else self.changed(a, db, self.workspace.key),
+            .workspace => return if (self.workspace.failed) self.full(a) else self.changed(a, db),
             .candidates => {
                 if (self.candidates.failed or self.candidates.ids.count() > delta_limit) return self.full(a);
                 if (self.seeds.len != 0) return try self.queueAncestors(a);
@@ -486,17 +489,28 @@ pub const Reading = struct {
         return .page;
     }
 
-    fn changed(self: *Reading, a: anytype, db: anytype, workspace: ?u64) !?Stage {
+    fn changed(self: *Reading, a: anytype, db: anytype) !?Stage {
         const since = self.mode.changed.since;
         const through = self.mode.changed.through;
         const copied = capture: {
             const changes = db.lockChanges();
             defer db.unlockChanges();
-            break :capture changes.copyChanged(since, through, workspace, &self.scratch.changed);
+            break :capture changes.copyChanged(since, through, &self.scratch.changed);
         } orelse return self.full(a);
         if (copied.len == 0) return self.rows(a, db);
         const candidates = &self.candidates;
         try candidates.ids.ensureTotalCapacity(std.heap.c_allocator, delta_limit + 1);
+        if (self.request.workspace != null) {
+            std.mem.sortUnstable(Id, copied, {}, ChangedCandidates.less);
+            var unique: usize = 1;
+            for (copied[1..]) |seed| {
+                if (std.mem.eql(u8, &copied[unique - 1], &seed)) continue;
+                copied[unique] = seed;
+                unique += 1;
+            }
+            self.seeds = copied[0..unique];
+            return try self.queueAncestors(a);
+        }
         var count: usize = 0;
         for (copied) |seed| {
             if (candidates.ids.getOrPutAssumeCapacity(seed).found_existing) continue;
@@ -510,7 +524,7 @@ pub const Reading = struct {
 
     fn queueAncestors(self: *Reading, a: anytype) !Stage {
         const request = self.request;
-        const scope: ?[]const u8 = if (request.workspace) |*workspace| workspace.slice() else null;
+        const scope: ?u64 = if (request.workspace != null) self.workspace.key else null;
         for (0..pass_plan.capacity(.read)) |_| {
             const batch = self.seeds[0..@min(self.seeds.len, session_list.session_list_page_size)];
             if (batch.len == 0) break;
@@ -632,11 +646,13 @@ pub const delta_limit = 256;
 
 pub const changed_ancestors_source = "WITH RECURSIVE ancestors(origin,session_ref,creator_ref,depth) AS (" ++
     "SELECT @ordered seed.session_ref,session.session_ref,session.creator_ref,1 FROM session seed @mysql_primary(session_ref) JOIN session ON session.session_ref=seed.creator_ref " ++
-    "WHERE seed.session_ref IN (?1,?2,?3,?4,?5,?6,?7,?8) AND (?9 IS NULL OR session.workspace=?9)" ++ archive_membership.filterSql("session", "?10") ++
+    "WHERE seed.session_ref IN (?1,?2,?3,?4,?5,?6,?7,?8) AND (?9 IS NULL OR (EXISTS(SELECT 1 FROM session_origin o WHERE o.birth_id=seed.birth_id AND o.workspace_key=?9) " ++
+    "AND EXISTS(SELECT 1 FROM session_origin o WHERE o.birth_id=session.birth_id AND o.workspace_key=?9)))" ++ archive_membership.filterSql("session", "?10") ++
     " UNION ALL SELECT child.origin,session.session_ref,session.creator_ref,child.depth+1 FROM session JOIN ancestors child ON child.creator_ref=session.session_ref " ++
-    "WHERE child.depth<" ++ std.fmt.comptimePrint("{d}", .{delta_limit}) ++ " AND (?9 IS NULL OR session.workspace=?9)" ++ archive_membership.filterSql("session", "?10") ++ ") " ++
+    "WHERE child.depth<" ++ std.fmt.comptimePrint("{d}", .{delta_limit}) ++ " AND (?9 IS NULL OR EXISTS(SELECT 1 FROM session_origin o WHERE o.birth_id=session.birth_id AND o.workspace_key=?9))" ++ archive_membership.filterSql("session", "?10") ++ ") " ++
     "SELECT seen.session_ref,NOT EXISTS (SELECT 1 FROM ancestors tail WHERE tail.origin=seen.origin AND (tail.creator_ref IS NULL OR NOT EXISTS " ++
-    "(SELECT 1 FROM ancestors parent WHERE parent.origin=tail.origin AND parent.session_ref=tail.creator_ref))) AS cycle FROM ancestors seen";
+    "(SELECT 1 FROM ancestors parent WHERE parent.origin=tail.origin AND parent.session_ref=tail.creator_ref))) AS cycle FROM ancestors seen" ++
+    " UNION ALL SELECT seed.session_ref,0 AS cycle FROM session seed @mysql_primary(session_ref) WHERE ?9 IS NOT NULL AND seed.session_ref IN (?1,?2,?3,?4,?5,?6,?7,?8) AND EXISTS(SELECT 1 FROM session_origin o WHERE o.birth_id=seed.birth_id AND o.workspace_key=?9)";
 const changed_ancestors = rsql.Read(.{
     .sql = changed_ancestors_source,
     .Args = struct {
@@ -648,7 +664,7 @@ const changed_ancestors = rsql.Read(.{
         seed5: Bounded(change_ring.id_bytes),
         seed6: Bounded(change_ring.id_bytes),
         seed7: Bounded(change_ring.id_bytes),
-        workspace: ?[]const u8,
+        workspace: ?u64,
         archive: session_archive.Filter,
     },
     .Row = struct { session_ref: SessionText, cycle: bool },
@@ -656,7 +672,7 @@ const changed_ancestors = rsql.Read(.{
     .compound = true,
 });
 
-fn changedAncestorArgs(seeds: []const change_ring.Id, workspace: ?[]const u8, archive: session_archive.Filter) !changed_ancestors.Args {
+fn changedAncestorArgs(seeds: []const change_ring.Id, workspace: ?u64, archive: session_archive.Filter) !changed_ancestors.Args {
     const slots = try page_slots.refSlots(seeds);
     return .{
         .seed0 = slots[0],
@@ -718,11 +734,11 @@ fn clockColumnsSql(comptime session: []const u8) []const u8 {
 
 pub const descendant_work_source = descendantWorkSource();
 fn descendantWorkSource() []const u8 {
-    return "WITH RECURSIVE descendants(origin,session_ref,workspace_digest,workspace) AS (" ++
-        "SELECT session.session_ref,session.session_ref,session.workspace_digest,session.workspace FROM session @mysql_primary(session_ref) " ++
-        "WHERE session.session_ref IN (?1,?2,?3,?4,?5,?6,?7,?8) AND (?9 IS NULL OR (session.workspace_digest=?10 AND session.workspace=?9))" ++ archive_membership.filterSql("session", "?11") ++
-        " UNION SELECT parent.origin,session.session_ref,session.workspace_digest,session.workspace FROM descendants parent CROSS JOIN session @index(session_creator) " ++
-        "ON session.creator_ref=parent.session_ref AND session.workspace_digest=parent.workspace_digest AND session.workspace=parent.workspace " ++
+    return "WITH RECURSIVE descendants(origin,session_ref) AS (" ++
+        "SELECT session.session_ref,session.session_ref FROM session @mysql_primary(session_ref) " ++
+        "WHERE session.session_ref IN (?1,?2,?3,?4,?5,?6,?7,?8) AND (?9 IS NULL OR EXISTS(SELECT 1 FROM session_origin o WHERE o.birth_id=session.birth_id AND o.workspace_digest=?10 AND o.workspace=?9))" ++ archive_membership.filterSql("session", "?11") ++
+        " UNION SELECT parent.origin,session.session_ref FROM descendants parent CROSS JOIN session @index(session_creator) " ++
+        "ON session.creator_ref=parent.session_ref AND (?9 IS NULL OR EXISTS(SELECT 1 FROM session_origin o WHERE o.birth_id=session.birth_id AND o.workspace_digest=?10 AND o.workspace=?9)) " ++
         "WHERE 1=1" ++ archive_membership.filterSql("session", "?11") ++ ") " ++
         "SELECT @ordered member.origin,work_session.session_ref,work_session.created_at," ++ nextPositionSql("work_session.session_ref") ++ " AS next_position," ++ clockColumnsSql("work_session.session_ref") ++ "," ++
         report_domain.workColumns() ++ " " ++
@@ -816,7 +832,7 @@ fn nextPositionSql(comptime session: []const u8) []const u8 {
         "(SELECT max(entry.session_position) FROM conversation_entry entry WHERE entry.session_ref=" ++ session ++ ")+1,1)";
 }
 
-const settings_columns = "session.session_ref,session.archive_seq,session.parent_ref,session.creator_ref,session.workspace,session.provider,head.model," ++ tool_set.currentNamesSql("session", "head", false) ++ " AS tools,head.permission_mode,session.label,session.created_at,session.revision," ++ nextPositionSql("session.session_ref") ++ " AS next_position," ++
+const settings_columns = "session.session_ref,session.archive_seq,session.parent_ref,session.creator_ref," ++ legacy.pathForBirth("session.birth_id") ++ " AS workspace,session.provider,head.model," ++ tool_set.currentNamesSql("session", "head", false) ++ " AS tools,head.permission_mode,session.label,session.created_at,session.revision," ++ nextPositionSql("session.session_ref") ++ " AS next_position," ++
     archive_membership.stateSql("session") ++ " AS archive_state," ++
     "(SELECT pin_command.command_seq FROM command pin_command WHERE pin_command.command_key=session.pin_command_key) AS pin_order," ++
     "(" ++ report_domain.personMessageSql("session.session_ref") ++ ") AS from_person_at," ++

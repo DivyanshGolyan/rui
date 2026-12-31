@@ -1,3 +1,4 @@
+const legacy = @import("session_origin.zig");
 const provider_route = @import("../../provider_route.zig");
 const connection = @import("../../connection.zig");
 const std = @import("std");
@@ -229,6 +230,13 @@ pub const FailedBinding = struct {
         return .{ .session = self.session[0..session_id.bytes].*, .turn_id = row.turn_id.get(), .operation_id = self.operation, .attempt_ordinal = self.attempt };
     }
 };
+
+pub const session_metadata = rsql.Read(.{
+    .sql = "SELECT " ++ archive_membership.stateSql("session") ++ " AS archive_state," ++ legacy.pathForBirth("session.birth_id") ++ " AS workspace FROM session WHERE session_ref=?1",
+    .Args = struct { session: []const u8 },
+    .Row = struct { archive_state: session_archive.State, workspace: Bounded(workspace_path.max_bytes) },
+    .cardinality = .optional,
+});
 
 pub const archive_state = rsql.Read(.{
     .sql = "SELECT " ++ archive_membership.stateSql("session") ++ " AS archive_state FROM session WHERE session_ref=?1",
@@ -1738,7 +1746,7 @@ pub const full_revisions = rsql.Page(.{
     .arms = &.{.{
         .on = .{ .primary_key = "session_revision" },
         .alias = "r",
-        .columns = "(SELECT max(revision) FROM session_revision WHERE session_ref=?1) AS newest,r.command_key,(SELECT workspace FROM session WHERE session_ref=?1) AS workspace,r.provider,r.model," ++
+        .columns = "(SELECT max(revision) FROM session_revision WHERE session_ref=?1) AS newest,r.command_key," ++ legacy.pathForReference("?1") ++ " AS workspace,r.provider,r.model," ++
             "r.compaction_trigger,r.output_reservation,r.reasoning_effort,r.label," ++ tool_set.namesSql("r.tool_set_id") ++ " AS tools," ++ tool_set.namesSql(tool_set.offeredSetSql("r")) ++ " AS loaded_tools," ++
             tool_set.namesSql("r.app_tool_set_id") ++ " AS app_tools,r.permission_mode," ++
             content_domain.Field.columns("instructions", "r.instructions_content_id") ++ "," ++ content_domain.Field.columns("output_schema", "r.output_schema_content_id") ++ "," ++

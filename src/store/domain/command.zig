@@ -1,3 +1,4 @@
+const legacy = @import("session_origin.zig");
 const child_domain = @import("session_child.zig");
 const creation_domain = @import("creation.zig");
 const Sized = @import("../../history_totals.zig").Sized;
@@ -190,7 +191,7 @@ const choice_read = rsql.Read(.{
 });
 
 const creation_receipt_read = rsql.Read(.{
-    .sql = "SELECT r.provider,r.model,r.reasoning_effort,(SELECT workspace FROM session WHERE session_ref=?1) AS workspace," ++
+    .sql = "SELECT r.provider,r.model,r.reasoning_effort," ++ legacy.pathForReference("?1") ++ " AS workspace," ++
         "coalesce(" ++ configuration_domain.receiptNamesSql("r.tool_set_id") ++ ",'') AS tools," ++
         "coalesce(" ++ configuration_domain.receiptNamesSql(tool_set.offeredSetSql("r")) ++ ",'') AS loaded_tools," ++
         "r.permission_mode,r.compaction_trigger,configured.member_count AS tools_count,loaded.member_count AS loaded_count," ++
@@ -427,6 +428,21 @@ const Supersession = struct {
     }
 };
 
+pub const LegacyCreation = union(enum) {
+    missing: required_settings.Missing,
+    origin: configuration_domain.LegacyWorkspace,
+
+    fn workspace(self: ?*const LegacyCreation) ?configuration_domain.LegacyWorkspace {
+        const value = self orelse return null;
+        return if (value.* == .origin) value.origin else null;
+    }
+
+    fn missingSettings(self: ?*const LegacyCreation) ?required_settings.Missing {
+        const value = self orelse return null;
+        return if (value.* == .missing) value.missing else null;
+    }
+};
+
 pub const SubmitMessage = struct {
     pub const client_operation = .message;
     pub const pass: transition.Pass = .wide;
@@ -478,6 +494,7 @@ pub const SubmitMessage = struct {
         parts_saving: ?*content_parts.Saving = null,
         reply: *MessageReply,
         receipt: ?*command_reply.CreationConfiguration,
+        legacy_creation: ?*const LegacyCreation = null,
         import_step: ?*const history_import_domain.Step = null,
 
         pub fn sessionRef(input: *const Input) []const u8 {
@@ -495,8 +512,7 @@ pub const SubmitMessage = struct {
     target: target_session.Result = null,
     import_next: history_import_domain.Step.Next = .{ .fits = false },
     selection: MessageSelection = .{},
-    creation: *configuration_domain.ConfigurationReads = undefined,
-    creation_message: *MessageReads = undefined,
+    configuring: *Configuring = undefined,
     applied: ?*const configuration_domain.Applied = null,
     rejection: message_admission.Rejection = undefined,
     missing: ?required_settings.Missing = null,
@@ -564,7 +580,7 @@ pub const SubmitMessage = struct {
     }
 
     fn reads(t: *SubmitMessage) *MessageReads {
-        return if (t.input.command.configuration != null) t.creation_message else &t.scratch.plain;
+        return if (t.input.command.configuration != null) &t.configuring.command.message else &t.scratch.plain;
     }
 
     noinline fn start(t: *SubmitMessage, r: *transition.Round(SubmitMessage)) !transition.Next(SubmitMessage) {
@@ -573,8 +589,7 @@ pub const SubmitMessage = struct {
         if (command.configuration != null) {
             const scratch = r.configuring();
             scratch.command = .{ .message = undefined };
-            t.creation = &scratch.reads;
-            t.creation_message = &scratch.command.message;
+            t.configuring = scratch;
         }
         if (command.configuration == null) t.scratch = .{ .plain = undefined };
         const message = t.reads();
@@ -590,7 +605,7 @@ pub const SubmitMessage = struct {
             message.saved = null;
         } else try lookupMutation(r, command.key.slice(), &message.saved);
         if (command.configuration) |*configuration| {
-            try configuration_domain.prepareConfiguration(r, "", configuration, t.creation, t.input.tools, t.input.plan != null);
+            try configuration_domain.prepareConfiguration(r, "", configuration, &t.configuring.reads, t.input.tools, t.input.plan != null, LegacyCreation.missingSettings(t.input.legacy_creation));
         } else {
             t.target = null;
             if (t.input.import_step) |own| own.queueNext(r, command.session.slice(), &t.import_next);
@@ -606,7 +621,7 @@ pub const SubmitMessage = struct {
     noinline fn decide(t: *SubmitMessage, r: *transition.Round(SubmitMessage)) !transition.Next(SubmitMessage) {
         const command = t.input.command;
         const message = t.reads();
-        if (command.configuration != null) try t.creation.checkHost();
+        if (command.configuration != null) try t.configuring.reads.checkHost();
         const importing = if (t.target) |target| target.importing else false;
         const import = history_import_domain.Step.hold(t.input.import_step, command.key.slice(), importing, t.import_next.fits);
         if (import == .unsaved) return t.done(t.rejectedReply(.session_importing, false));
@@ -642,7 +657,7 @@ pub const SubmitMessage = struct {
             };
         } else null;
         const into: message_admission.Into = if (command.configuration) |*configuration|
-            .{ .creation = .{ .serves_provider = t.creation.servesProvider(t.input.served, configuration) } }
+            .{ .creation = .{ .serves_provider = t.configuring.reads.servesProvider(t.input.served, configuration) } }
         else
             .{ .existing = .{ .target = target, .skill = skillRefusal(t.input.captured) } };
         switch (message_admission.gate(.{ .session = session, .require_model = command.require_model, .import_refused = import == .refused, .into = into })) {
@@ -714,7 +729,7 @@ pub const SubmitMessage = struct {
 
     fn rejectedReply(t: *const SubmitMessage, code: message_admission.Rejection, is_replay: bool) MessageReply {
         const input = t.submittedInput();
-        return .{ .rejected = .{ .form = std.meta.activeTag(input), .replayed = is_replay, .code = code, .message = if (t.input.command.configuration) |*config| t.creation.hostMissingTool(code, &config.tools) else null, .missing = t.missing, .content = input.identity() } };
+        return .{ .rejected = .{ .form = std.meta.activeTag(input), .replayed = is_replay, .code = code, .message = if (t.input.command.configuration) |*config| t.configuring.reads.hostMissingTool(code, &config.tools) else null, .missing = t.missing, .content = input.identity() } };
     }
 
     fn done(t: *SubmitMessage, reply: MessageReply) transition.Next(SubmitMessage) {
@@ -735,16 +750,17 @@ pub const SubmitMessage = struct {
             .reserved_ref = if (t.input.plan) |plan| plan.selected.candidate else null,
             .app_offer = if (t.input.plan) |plan| plan.offer else null,
             .receipt = t.input.receipt,
+            .legacy_workspace = LegacyCreation.workspace(t.input.legacy_creation),
         };
     }
 
     noinline fn validate(t: *SubmitMessage, r: *transition.Round(SubmitMessage), ran: ?configuration_domain.ValidationRound) !transition.Next(SubmitMessage) {
-        return switch (try configuration_domain.validateStep(r, &t.request(r), t.creation, ran)) {
+        return switch (try configuration_domain.validateStep(r, &t.request(r), &t.configuring.reads, ran)) {
             .round => |round| .{ .round = switch (round) {
                 inline else => |tag| @field(rounds.At, @tagName(tag)),
             } },
             .rejected => |code| rejected: {
-                if (code == .missing_settings) t.missing = t.creation.missing.?;
+                if (code == .missing_settings) t.missing = t.configuring.reads.missing.?;
                 break :rejected try t.refuse(r, std.meta.stringToEnum(message_admission.Rejection, @tagName(code)).?, null);
             },
             .ready => t.applyValidated(r),
@@ -757,7 +773,7 @@ pub const SubmitMessage = struct {
     }
 
     noinline fn apply(t: *SubmitMessage, r: *transition.Round(SubmitMessage), ran: ?configuration_domain.ApplyRound) !transition.Next(SubmitMessage) {
-        switch (try configuration_domain.applyStep(r, &t.request(r), r.faults(), t.creation, ran)) {
+        switch (try configuration_domain.applyStep(r, &t.request(r), r.faults(), &t.configuring.reads, ran)) {
             .round => |round| return .{ .round = switch (round) {
                 inline else => |tag| @field(rounds.At, @tagName(tag)),
             } },
@@ -838,7 +854,7 @@ pub const SubmitMessage = struct {
     fn saveSkills(t: *SubmitMessage, r: *transition.Round(SubmitMessage)) !transition.Next(SubmitMessage) {
         if (t.input.plan) |plan| {
             if (plan.payload.importing.lookupNext(r)) return .{ .round = .skill };
-            try plan.publish(r, t.creation, t.input.command.key.slice(), t.reads().digest, .message, null);
+            try plan.publish(r, &t.configuring.reads, t.input.command.key.slice(), t.reads().digest, .message, null);
             return t.post(r);
         }
         if (t.later.skills.lookupNext(r)) return .{ .round = .skill };
@@ -1637,13 +1653,10 @@ pub const FrozenInstall = struct {
         };
         if (self.cursor == request.captures.len) return false;
         const end = @min(request.captures.len, self.cursor + @import("../pass_plan.zig").capacity(.write));
-        for (request.captures[self.cursor..end]) |capture| switch (capture.kind) {
-            .skill => {
-                self.position += 1;
-                skills_domain.insertBound(r, self.applied.head, admission, self.position, capture.name_or_directory, capture.content_id);
-            },
-            .agents_md => try @import("agents_md.zig").insert(r, self.applied.head, capture.name_or_directory, capture.content_id, capture.bytes),
-        };
+        for (request.captures[self.cursor..end]) |capture| {
+            if (capture.kind == .skill) self.position += 1;
+            try capture.append(r, self.applied.head, .{ .admission = admission, .position = self.position });
+        }
         self.cursor = end;
         return true;
     }
@@ -1715,6 +1728,7 @@ pub const StartAgent = struct {
         attached: bool,
         configuration: *content_custody.Configuration,
         committed: ?MessageCommitted,
+        legacy_workspace: ?configuration_domain.LegacyWorkspace = null,
         initial_skills: ?*const skills_domain.Initial,
         captured: ?*const skills_domain.MessageCapture,
         choice: ?ModelConnectionChoice,
@@ -1783,7 +1797,7 @@ pub const StartAgent = struct {
             t.later.taken = null;
         } else lookupCommand(r, t.key, &t.later.taken);
         t.creation = &r.configuring().reads;
-        try configuration_domain.prepareConfiguration(r, "", configuration, t.creation, t.input.tools, t.input.plan != null);
+        try configuration_domain.prepareConfiguration(r, "", configuration, t.creation, t.input.tools, t.input.plan != null, null);
         return .{ .round = .facts };
     }
 
@@ -1797,7 +1811,7 @@ pub const StartAgent = struct {
         const configuration = t.input.configuration;
         const buffer = t.input.result_buffer;
         if (t.later.taken != null) return t.fail(r, "Rui could not start the agent: its command key is already taken. Nothing was started.");
-        if (try configuration_domain.inheritParent(t.parentCreation(), configuration, creation)) |code| return t.fail(r, try t.refusalText(code));
+        if (configuration_domain.checkParent(configuration, creation)) |code| return t.fail(r, try t.refusalText(code));
         if (creation.connectionRefusal(t.input.served, configuration)) |refusal| {
             const diagnostic = switch (refusal) {
                 .unknown => |name| try std.fmt.bufPrint(buffer, "Rui could not start the agent: connection '{s}' is not configured on this Host. Nothing was started.", .{name.slice()}),
@@ -1841,6 +1855,7 @@ pub const StartAgent = struct {
             .served = t.input.served,
             .session = "",
             .configuration = t.input.configuration,
+            .legacy_workspace = t.input.legacy_workspace,
             .initial_skills = t.input.initial_skills,
             .saved = &t.later.saved,
             .reserved_ref = if (t.input.plan) |plan| plan.selected.candidate else null,
@@ -1976,6 +1991,7 @@ pub const Configure = struct {
         committed: ?Store.CreationCommitted,
         reply: *configuration_domain.ConfigureReply,
         receipt: ?*command_reply.CreationConfiguration,
+        legacy_creation: ?*const LegacyCreation = null,
         import_step: ?*const history_import_domain.Step = null,
     };
     pub const Result = void;
@@ -2051,7 +2067,7 @@ pub const Configure = struct {
             try plan.prepare(&command.configuration);
             t.state.saved = null;
         } else try lookupMutation(r, command.key.slice(), &t.state.saved);
-        try configuration_domain.prepareConfiguration(r, command.session.slice(), &command.configuration, t.reads, t.input.tools, t.input.plan != null);
+        try configuration_domain.prepareConfiguration(r, command.session.slice(), &command.configuration, t.reads, t.input.tools, t.input.plan != null, LegacyCreation.missingSettings(t.input.legacy_creation));
         if (command.session.len != 0) {
             readTarget(r, command.session.slice(), &t.target);
             if (t.input.import_step) |own| own.queueNext(r, command.session.slice(), &t.import_next);
@@ -2148,6 +2164,7 @@ pub const Configure = struct {
             .reserved_ref = if (t.input.plan) |plan| plan.selected.candidate else null,
             .app_offer = if (t.input.plan) |plan| plan.offer else null,
             .receipt = t.input.receipt,
+            .legacy_workspace = LegacyCreation.workspace(t.input.legacy_creation),
         };
     }
 
@@ -2199,7 +2216,7 @@ pub const Configure = struct {
             .invocation => return t.refuse(r, .skills_unavailable, null),
             .reload => |candidate| {
                 t.memory = .init(t.input.allocator);
-                const head: rsql.SessionHead = .{ .ref = command.session.slice()[0..session_id.bytes].*, .workspace_key = .of(reads.next.workspace_key), .next_position = .of(reads.next.next_position) };
+                const head: rsql.SessionHead = .{ .ref = command.session.slice()[0..session_id.bytes].*, .next_position = .of(reads.next.next_position) };
                 t.later = .{ .reload = .init(head, candidate, t.memory.?.allocator()) };
                 return t.reload(r, null);
             },
@@ -2237,7 +2254,7 @@ pub const Configure = struct {
 
     fn refuse(t: *Configure, r: *transition.Round(Configure), code: configuration_admission.Rejection, diagnostic: ?[]const u8) !transition.Next(Configure) {
         t.rejection = code;
-        const bytes = diagnostic orelse if (t.reads.parent_failure) |parent| parent.text(&t.parent_text, "created") else return t.reject(r, null);
+        const bytes = diagnostic orelse if (t.reads.parent_failure) |parent| parent.forConfigure(&t.parent_text, t.input.command.session.len == 0) else return t.reject(r, null);
         t.later = .{ .failure = .{ .bytes = bytes } };
         t.later.failure.lookup(r);
         return .{ .round = .failure };

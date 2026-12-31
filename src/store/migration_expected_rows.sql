@@ -24,10 +24,14 @@ INSERT INTO tool_set_member(tool_set_id,ordinal,tool_record_id) VALUES
 (2,0,1),
 (4,0,1),
 (4,1,2);
-INSERT INTO session(session_ref,workspace,provider,revision,label,created_at,created_seq,birth_id,workspace_digest,workspace_key,app_lane) VALUES
-('d8mv7p','/home/user/rui-pr6d','codex',1,NULL,1793781720,1,1,X'4f734373106b18b4300a06683393f27fe72fcb98f82b72cb0a3b98950e714433',1,'d8mv7p'),
-('brhkcj','/home/user/rui-pr6d','codex',1,NULL,1793781720,2,2,X'4f734373106b18b4300a06683393f27fe72fcb98f82b72cb0a3b98950e714433',1,'brhkcj'),
-('rhvzwc','/home/user/rui-pr6d','codex',1,NULL,1793781720,3,3,X'4f734373106b18b4300a06683393f27fe72fcb98f82b72cb0a3b98950e714433',1,'rhvzwc');
+INSERT INTO session(session_ref,provider,revision,label,created_at,created_seq,birth_id,app_lane) VALUES
+('d8mv7p','codex',1,NULL,1793781720,1,1,'d8mv7p'),
+('brhkcj','codex',1,NULL,1793781720,2,2,'brhkcj'),
+('rhvzwc','codex',1,NULL,1793781720,3,3,'rhvzwc');
+INSERT INTO session_origin(birth_id,created_seq,workspace,workspace_digest,workspace_key) VALUES
+(1,1,'/home/user/rui-pr6d',X'4f734373106b18b4300a06683393f27fe72fcb98f82b72cb0a3b98950e714433',1),
+(2,2,'/home/user/rui-pr6d',X'4f734373106b18b4300a06683393f27fe72fcb98f82b72cb0a3b98950e714433',1),
+(3,3,'/home/user/rui-pr6d',X'4f734373106b18b4300a06683393f27fe72fcb98f82b72cb0a3b98950e714433',1);
 INSERT INTO session_state(session_ref,next_position,open_turn_id,open_operation_id,context,history_entry_bytes,history_item_bytes) VALUES
 ('d8mv7p',6,NULL,NULL,json_object('usage',json_object('position',4,'result',3,'floor',0,'provider','codex','codec','openai-responses/1','model','model-a')),5,19),
 ('brhkcj',6,2,NULL,json_object('usage',json_object('position',5,'result',3,'floor',0,'provider','codex','codec','openai-responses/1','model','model-a')),7,177),

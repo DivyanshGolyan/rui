@@ -32,7 +32,7 @@ test "core_tools presets retain caller narrowing after overrides resolve" {
             const arena = memory.allocator();
             const core_tools = @import("../../core_tools.zig");
             const spec = (try std.json.parseFromSliceLeaky(std.json.Value, arena,
-                \\{"model":"gpt-6.1-sol","effort":"low","compactAt":1000,"tools":["bash"],"permissionMode":"bypass"}
+                \\{"connection":"codex","model":"gpt-6.1-sol","effort":"low","compactAt":1000,"tools":["bash"],"permissionMode":"bypass"}
             , .{})).object;
             const presets = [_]core_tools.Preset{.{ .name = "worker", .spec = spec }};
             const arguments = [_][]const u8{

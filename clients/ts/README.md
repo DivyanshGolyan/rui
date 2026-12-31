@@ -367,8 +367,10 @@ Creation requires a `model`, supplied directly or by a named preset.
 Root creation also carries the caller's `workspace`, supplied directly or by the preset.
 Within that Workspace, the Host fills omitted `effort`, `compactAt`, `tools`, `loadedTools` and `permissionMode` settings.
 An explicit `tools: []` allows no tools.
-`provider` may be left out when the Host serves one provider.
-A creation naming `parent` inherits that Session's Workspace and provider and cannot supply either field.
+You can omit `connection` when the Host serves one connection.
+When it serves several, choose a connection directly or through a preset for each Session, including attached children.
+Set `parent` to create an attached child. Omit `workspace` because the child inherits the parent's Workspace and saved Bash environment.
+The child must stay within the parent's tool and permission limits.
 `effort: null` and `compactAt: null` request the Host defaults for the selected model.
 Updates preserve omitted settings. A model or connection change takes effect on the next model request.
 A request already sent finishes in its original API format.

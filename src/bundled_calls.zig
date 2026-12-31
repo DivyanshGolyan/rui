@@ -174,10 +174,7 @@ pub fn Bind(comptime Run: type, comptime NativeTurn: type, comptime Home: type) 
                             try tools.core_tools.checkStartAgentWithPresets(arena, bytes, run.settings.presets, &spawn.args);
                         if (check == .rejected) return call.refuseStart(run, unit, check.rejected);
                         const args = &spawn.args;
-                        try args.inheritCallingRoute(call.input.calling_model.slice(), call.input.calling_connection);
-                        const configured = args.namedProvider();
-                        if (!args.explicit_model) return call.chooseModel(run, unit, .{ .inherited_or_preset = configured orelse call.input.calling_connection });
-                        if (configured) |name| return call.chooseModel(run, unit, .{ .explicit = name });
+                        if (args.namedProvider()) |name| return call.chooseModel(run, unit, if (args.explicit_connection) .{ .explicit = name } else .{ .preset = name });
                         spawn.choice = .{ .query = .{ .choice = .{ .session = call.input.session.slice(), .model = args.requestedModel() } } };
                         try call.lend(run, unit.lane, &spawn.choice.loan, call.input.session.slice());
                     },
@@ -268,6 +265,7 @@ pub fn Bind(comptime Run: type, comptime NativeTurn: type, comptime Home: type) 
                     .attached = undefined,
                     .configuration = undefined,
                     .committed = committed,
+                    .legacy_workspace = .{ .parent = session },
                     .initial_skills = spawn.prepared.initial,
                     .captured = if (spawn.prepared.captured) |*value| value else null,
                     .choice = spawn.route,

@@ -1143,7 +1143,7 @@ pub fn Plan(comptime T: type) type {
                         inline for (comptime std.meta.fieldNames(T.Identities)) |name| {
                             @field(issued, name) = if (@FieldType(T.Identities, name) == ?u64 and !T.needsIdentity(&values, name)) null else try writer.identity(@field(store_core.Identity, name));
                         }
-                        entry.lane.shard.touched.touch(&row.head.ref, row.head.workspace_key.get());
+                        entry.lane.shard.touched.touch(&row.head.ref);
                         const batch = if (@hasDecl(T, "collect")) try T.collect(&values, issued, head) else .{
                             .rows = T.rows(&values, issued),
                             .counts = @as([T.writes.len]u64, @splat(1)),

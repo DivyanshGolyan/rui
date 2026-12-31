@@ -19,7 +19,7 @@ pub const Reply = struct {
 fn tag(comptime T: type) u8 {
     return if (@hasDecl(T, "wire_tag")) T.wire_tag else 1;
 }
-const settings_fields = .{ "workspace", "workspace_key", "provider", "codec", "model", "instructions_id", "tool_set_id", "loaded_tool_set_id", "permission_mode", "output_schema_id", "compaction_trigger", "output_reservation", "reasoning_effort", "label", "app_tool_set_id", "app_lane", "compaction_instructions_id", "metadata_id", "discover_mcp", "follow_defaults" };
+const settings_fields = .{ "provider", "codec", "model", "instructions_id", "tool_set_id", "loaded_tool_set_id", "permission_mode", "output_schema_id", "compaction_trigger", "output_reservation", "reasoning_effort", "label", "app_tool_set_id", "app_lane", "compaction_instructions_id", "metadata_id", "discover_mcp", "follow_defaults" };
 const not_inherited = .{ "revision", "next_position", "created_at", "parent_ref", "previous_reasoning_effort" };
 comptime {
     @setEvalBranchQuota(10_000);
@@ -106,15 +106,36 @@ const Decoder = struct {
 
 pub fn encode(arena: std.mem.Allocator, value: anytype) ![]const u8 {
     var output: std.Io.Writer.Allocating = .init(arena);
-    try output.writer.writeByte(tag(@TypeOf(value.*)));
-    try put(&output.writer, value.*);
+    if (@TypeOf(value.*) == FrozenCreation) {
+        try output.writer.writeByte(if (value.origin == null) 2 else 1);
+        inline for (comptime std.meta.fieldNames(FrozenCreation)) |name| {
+            if (comptime std.mem.eql(u8, name, "origin")) {
+                if (value.origin) |*origin| try put(&output.writer, origin.*);
+            } else try put(&output.writer, @field(value, name));
+        }
+    } else {
+        try output.writer.writeByte(tag(@TypeOf(value.*)));
+        try put(&output.writer, value.*);
+    }
     return output.written();
 }
 
 pub fn decode(arena: std.mem.Allocator, bytes: []const u8, comptime T: type) !T {
     var d: Decoder = .{ .bytes = bytes, .arena = arena };
-    if (try d.get(u8) != tag(T)) return error.CorruptStore;
-    const value = try d.get(T);
+    const version = try d.get(u8);
+    const value = if (T == FrozenCreation) request: {
+        var result: T = undefined;
+        inline for (comptime std.meta.fieldNames(T)) |name| {
+            if (comptime std.mem.eql(u8, name, "origin")) {
+                result.origin = switch (version) {
+                    1 => try d.get(creation.Origin),
+                    2 => null,
+                    else => return error.CorruptStore,
+                };
+            } else @field(result, name) = try d.get(@FieldType(T, name));
+        }
+        break :request result;
+    } else if (version == tag(T)) try d.get(T) else return error.CorruptStore;
     if (d.bytes.len != 0) return error.CorruptStore;
     if (T == FrozenCreation) try validate(&value) else if (T == Reply) {
         if (!validId(value.request_id) or !validId(value.frozen_id) or value.admission == 0 or
@@ -127,7 +148,8 @@ pub fn decode(arena: std.mem.Allocator, bytes: []const u8, comptime T: type) !T 
 fn validate(request: *const FrozenCreation) !void {
     const s = &request.settings;
     _ = try saved.permissionMode(s.permission_mode);
-    if (s.workspace.len == 0 or s.model.len == 0 or s.workspace_key == 0 or s.tool_set_id == 0 or s.instructions_id == null or
+    if (request.origin) |*origin| if (origin.workspace.len == 0 or origin.workspace_key == 0) return error.CorruptStore;
+    if (s.model.len == 0 or s.tool_set_id == 0 or s.instructions_id == null or
         s.loaded_tool_set_id == 0 or s.app_tool_set_id == 0 or s.compaction_trigger == 0 or request.command_key.len == 0 or
         request.creator == null or !std.mem.eql(u8, &request.creator.?, &request.key.sender.ref) or
         (request.source == .configure and request.captures.len != 0)) return error.CorruptStore;
@@ -140,6 +162,6 @@ fn validate(request: *const FrozenCreation) !void {
     for (request.captures) |capture| {
         const name = capture.name_or_directory;
         if (!validId(capture.content_id) or name.len == 0 or !std.unicode.utf8ValidateSlice(name) or
-            (capture.kind == .skill and !skill.validName(name)) or name.len > s.workspace.bytes.len) return error.CorruptStore;
+            (capture.kind == .skill and !skill.validName(name)) or name.len > @import("../../workspace_path.zig").max_bytes) return error.CorruptStore;
     }
 }

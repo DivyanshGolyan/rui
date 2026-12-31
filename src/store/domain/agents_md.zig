@@ -20,13 +20,11 @@ pub const Candidate = struct {
     }
 };
 
-/// MySQL: an index cannot hold a value of up to 4 KiB.
-pub fn directoryDigest(directory: []const u8) [32]u8 {
-    return content_string.digest(directory);
-}
+pub const directoryDigest = Capture.directoryDigest;
 
 pub const workspace = rsql.Read(.{
-    .sql = "SELECT s.workspace FROM session s WHERE s.session_ref=?1",
+    .loop_debt = true,
+    .sql = "SELECT coalesce(origin.workspace,'') AS workspace FROM session s LEFT JOIN session_origin origin ON origin.birth_id=s.birth_id WHERE s.session_ref=?1",
     .Args = struct { session: []const u8 },
     .Row = struct { workspace: *Bounded(workspace_path.max_bytes) },
     .cardinality = .optional,
@@ -153,16 +151,6 @@ pub const LatestList = struct {
     }
 };
 
-pub const next_sequence_sql = "coalesce((SELECT max(c.sequence) FROM context_capture c WHERE c.session_ref=s.session_ref),0)+1";
-
-const insert_capture = rsql.Write(.{
-    .loop_debt = true,
-    .sql = "INSERT INTO context_capture(session_ref,sequence,kind,directory,directory_digest,content_id) " ++
-        "SELECT s.session_ref," ++ next_sequence_sql ++ ",'agents_md',?2,?3,?4 FROM session s WHERE s.session_ref=@session(?1)",
-    .Args = struct { session: rsql.SessionHead, directory: []const u8, directory_digest: [32]u8, content_id: u64 },
-    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
-});
-
 pub const Saving = struct {
     candidates: []const Candidate = &.{},
     session: ?rsql.SessionHead = null,
@@ -233,15 +221,10 @@ pub const Saving = struct {
             .done => |result| result orelse return true,
         };
         if (unshown_bytes) |bytes| bytes.* += @intCast(capture.bytes);
-        try insert(a, saving.session.?, capture.name_or_directory, capture.content_id, capture.bytes);
+        try capture.append(a, saving.session.?, null);
         return true;
     }
 };
-
-pub fn insert(a: anytype, session: rsql.SessionHead, directory: []const u8, content_id: u64, bytes: u64) !void {
-    a.write(insert_capture, .{ .session = session, .directory = directory, .directory_digest = directoryDigest(directory), .content_id = content_id });
-    (try a.positions(session)).event(.{ .agents_md_added = bytes });
-}
 
 fn admits(found: holds.Result) error{CorruptStore}!bool {
     const capture = found orelse return true;

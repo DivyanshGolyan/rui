@@ -190,6 +190,7 @@ fn governingDirectories(arena: Allocator, io: std.Io, paths: []const []const u8)
     var visited: std.StringHashMapUnmanaged(void) = .empty;
     var directories: std.ArrayList([]const u8) = .empty;
     for (paths) |path| {
+        if (path.len == 0) continue;
         const chain_directories = chainDirectories(arena, io, path) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => continue,

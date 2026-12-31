@@ -1722,7 +1722,7 @@ const rebuilt_tables = [_]struct { name: []const u8, step: u32 }{
     .{ .name = "context_capture", .step = 118 },
     .{ .name = "action_value", .step = 118 },
     .{ .name = "turn", .step = 193 },
-    .{ .name = "session", .step = 190 },
+    .{ .name = "session", .step = 199 },
     .{ .name = "session_revision", .step = 195 },
     .{ .name = "conversation_entry", .step = 196 },
     .{ .name = "model_call", .step = 193 },
@@ -3356,7 +3356,8 @@ test "the format 101 MySQL step drops the constraints of every table the strict 
             };
             var later = false;
             for (migrations[101 - migration_baseline + 1 ..]) |step| for (step.mysql) |statement| {
-                later = later or std.mem.startsWith(u8, statement, "CREATE TABLE " ++ name ++ "(");
+                later = later or std.mem.startsWith(u8, statement, "CREATE TABLE " ++ name ++ "(") or
+                    std.mem.startsWith(u8, statement, "CREATE TABLE IF NOT EXISTS " ++ name ++ "(");
             };
             if (later) continue;
             var seen = false;

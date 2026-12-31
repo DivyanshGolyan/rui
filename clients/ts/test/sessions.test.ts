@@ -255,12 +255,12 @@ test("archive lists, explicit restore, replay and new Message restoration preser
 	}
 });
 
-test("create parent inherits binding and refuses widening as field-specific request errors", { skip }, async () => {
+test("an attached child accepts an explicit connection and refuses wider authority", { skip }, async () => {
 	const rui = await connect();
 	try {
 		await rui.pause();
 		const parent = await rui.sessions.create(spec, { idempotencyKey: "parent:root" });
-		const childSpec = { parent: parent.id, model: spec.model, effort: spec.effort, compactAt: spec.compactAt, tools: ["bash"], permissionMode: "ask" as const };
+		const childSpec = { parent: parent.id, connection: spec.connection, model: spec.model, effort: spec.effort, compactAt: spec.compactAt, tools: ["bash"], permissionMode: "ask" as const };
 		const child = await rui.sessions.create(childSpec, { idempotencyKey: "parent:child" });
 		assert.equal((await child.status()).parent, parent.id);
 		assert.equal((await child.status()).pendingMessages, "0");
@@ -269,12 +269,22 @@ test("create parent inherits binding and refuses widening as field-specific requ
 		for (const [overrides, code] of [
 			[{ tools: ["web_search"] }, "tools_not_in_parent"],
 			[{ permissionMode: "bypass" as const }, "permission_mode_wider_than_parent"],
-			[{ connection: "openai" as const }, "parent_provider_forbidden"],
 			[{ workspace: tmpdir() }, "parent_workspace_forbidden"],
 			[{ parent: "zzzzzz" }, "unknown_session"],
 		] as const) {
+			const grant = code === "tools_not_in_parent" || code === "permission_mode_wider_than_parent";
 			await assert.rejects(rui.sessions.create({ ...childSpec, ...overrides } as never, { idempotencyKey: `parent:${code}` }),
-				(error: unknown) => error instanceof RuiRequestError && error.code === code);
+				(error: unknown) => error instanceof RuiRequestError && error.code === code && (!grant || /parent.*Nothing was created/.test(error.message)));
+		}
+		await parent.update({ tools: ["bash", "web_search"], permissionMode: "bypass" });
+		for (const [fields, code] of [
+			[{ tools: ["web_search"] }, "tools_not_in_parent"],
+			[{ permissionMode: "bypass" }, "permission_mode_wider_than_parent"],
+		] as const) {
+			for (const phase of ["fresh", "replay"]) {
+				await assert.rejects(child.update(fields, { idempotencyKey: `edit:${code}` }),
+					(error: unknown) => error instanceof RuiRequestError && error.code === code && /initial.*Nothing was changed/.test(error.message), phase);
+			}
 		}
 	} finally {
 		await rui.close();

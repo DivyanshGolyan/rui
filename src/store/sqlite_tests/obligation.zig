@@ -19,7 +19,7 @@ const settleTwoActionsForTesting = tests.settleTwoActionsForTesting;
 const testingStore = store_testing.testingSqliteStore;
 const statementWorkSince = shared_fixtures.statementWorkSince;
 
-const reconcile_read = "SELECT k.id,s.session_ref,s.workspace_key,s.birth_id,s.parent_birth";
+const reconcile_read = "SELECT k.id,s.session_ref,s.birth_id,s.parent_birth";
 
 const DescendantHistory = enum { settled, queued, active };
 
@@ -111,9 +111,9 @@ test "obligation frontier read cost is flat in finished children" {
         try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=OFF");
         const seed = try std.testing.allocator.printSentinel(
             "WITH RECURSIVE sequence(value) AS (VALUES(1) UNION ALL SELECT value+1 FROM sequence WHERE value<{0}) " ++
-                "INSERT INTO session(session_ref,workspace,provider," ++
-                "revision,created_at,created_seq,birth_id,workspace_digest,workspace_key,parent_ref) " ++
-                "SELECT printf('%06d',value),'/','codex',1,1,value+100,value+100,zeroblob(32),1,'{1s}' FROM sequence; " ++
+                "INSERT INTO session(session_ref,provider," ++
+                "revision,created_at,created_seq,birth_id,parent_ref) " ++
+                "SELECT printf('%06d',value),'codex',1,1,value+100,value+100,'{1s}' FROM sequence; " ++
                 "WITH RECURSIVE sequence(value) AS (VALUES(1) UNION ALL SELECT value+1 FROM sequence WHERE value<{0}) " ++
                 "INSERT INTO turn(turn_id,session_ref,first_admission_id,input_cutoff,operation_id,outcome_code,outcome_at,outcome_position,outcome_content_id) " ++
                 "SELECT value,printf('%06d',value),value,value,1,'completed',1,1,1 FROM sequence",

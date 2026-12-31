@@ -162,7 +162,7 @@ pub fn resolve(facts: []const catalog.Entry, request: Request) Resolved {
     if (request.creating) {
         out.tools = creationTools(request.tools, request.model, request.tool_capabilities);
         out.permission_mode = if (request.permission_mode.state == .omitted and request.parent != null)
-            choice(.value, @tagName(request.parent.?.permission_mode))
+            choice(.value, "ask")
         else
             creationPermission(request.permission_mode).*;
         if (request.permission_mode.state == .omitted) if (request.preferences.permission_mode) |saved| {
@@ -172,8 +172,8 @@ pub fn resolve(facts: []const catalog.Entry, request: Request) Resolved {
                 }
             }
         };
-        if (request.parent) |parent| out.parent_refusal = checkParent(parent, out.tools, &out.permission_mode);
     }
+    if (request.parent) |parent| out.parent_refusal = checkParent(parent, out.tools, &out.permission_mode);
     if (request.reasoning_effort.state == .explicit_null or (request.creating and request.reasoning_effort.state == .omitted)) {
         const saved_effort = requestedEffort(request.reasoning_effort, request.preferences);
         const effort_or_default = creationEffort(facts, request.codec, saved_effort, request.model);
@@ -197,7 +197,6 @@ pub fn resolve(facts: []const catalog.Entry, request: Request) Resolved {
 
 pub const Parent = struct {
     tools: []const u8,
-    apps: []const u8 = "",
     permission_mode: @import("cli_value.zig").PermissionMode,
 };
 
@@ -207,16 +206,17 @@ pub const ParentRefusal = union(enum) {
 };
 
 fn checkParent(parent: Parent, tools: *const input.ToolsField, permission: *const Choice) ?ParentRefusal {
-    var requested = tools.iterator();
-    while (requested.next()) |name| {
-        if (!listsName(parent.tools, name) and !listsName(parent.apps, name)) return .{ .tools_not_in_parent = name };
+    if (tools.state == .value) {
+        var requested = tools.iterator();
+        while (requested.next()) |name| {
+            if (!listsName(parent.tools, name)) return .{ .tools_not_in_parent = name };
+        }
     }
-    const mode = creationPermission(permission);
-    if (parent.permission_mode == .ask and mode.state == .value and !mode.value.eql("ask")) return .permission_mode_wider_than_parent;
+    if (parent.permission_mode == .ask and permission.state == .value and !permission.value.eql("ask")) return .permission_mode_wider_than_parent;
     return null;
 }
 
-fn listsName(list: []const u8, name: []const u8) bool {
+pub fn listsName(list: []const u8, name: []const u8) bool {
     var members = std.mem.tokenizeAny(u8, list, ", ");
     while (members.next()) |member| if (std.mem.eql(u8, name, member)) return true;
     return false;
@@ -527,7 +527,7 @@ test "ADM-29 configuration field wire grammar" {
     try std.testing.expectEqual(@as(usize, 1026), invalid);
 }
 
-test "parent creation uses inherited provider for omitted compaction regardless of saved provider binding" {
+test "child compaction uses the selected connection" {
     const bindings = [_]struct { saved_provider: Provider, saved_compact_at: u64 }{
         .{ .saved_provider = .openai, .saved_compact_at = 900000 },
         .{ .saved_provider = .codex, .saved_compact_at = 244800 },

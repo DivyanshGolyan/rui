@@ -1,3 +1,4 @@
+const legacy = @import("session_origin.zig");
 const std = @import("std");
 const catalog = @import("../../skills.zig");
 const workspace_path = @import("../../workspace_path.zig");
@@ -35,7 +36,7 @@ pub fn sourcesConsistentSql(comptime session: []const u8, comptime scope: []cons
 
 pub const latest = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT " ++ rsql.session_head_columns ++ ",s.workspace," ++ content.Field.columns("catalog", "head.catalog_content_id") ++ "," ++
+    .sql = "SELECT " ++ rsql.session_head_columns ++ "," ++ legacy.pathForBirth("s.birth_id") ++ " AS workspace," ++ content.Field.columns("catalog", "head.catalog_content_id") ++ "," ++
         "CASE WHEN head.entry_ordinal IS NOT NULL AND " ++ instructionConsistentSql("head") ++ " THEN 1 ELSE 0 END AS source_consistent " ++
         "FROM session s JOIN session_state s_state ON s_state.session_ref=s.session_ref LEFT JOIN conversation_entry head ON head.session_ref=s.session_ref AND head.session_position=" ++
         "(SELECT max(newest.session_position) FROM conversation_entry newest WHERE newest.session_ref=s.session_ref AND newest.catalog_content_id IS NOT NULL) " ++
@@ -394,18 +395,6 @@ pub const Failed = struct {
     bound: Bound = .{},
 };
 
-const insert_message_skill = rsql.Write(.{
-    .loop_debt = true,
-    .sql = "INSERT INTO context_capture(session_ref,sequence,kind,admission_id,position,name,content_id) " ++
-        "SELECT s.session_ref," ++ agents_md.next_sequence_sql ++ ",'skill',?2,?3,?4,?5 FROM session s WHERE s.session_ref=@session(?1)",
-    .Args = struct { session: rsql.SessionHead, admission_id: u64, position: u64, name: []const u8, content_id: u64 },
-    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
-});
-
-pub fn insertBound(a: anytype, session: rsql.SessionHead, admission_id: u64, position: u64, name: []const u8, content_id: u64) void {
-    a.write(insert_message_skill, .{ .session = session, .admission_id = admission_id, .position = position, .name = name, .content_id = content_id });
-}
-
 pub const SavingBound = struct {
     admission_id: u64 = 0,
     skills: []const BoundSkill = &.{},
@@ -443,11 +432,7 @@ pub const SavingBound = struct {
             .more => return false,
             .done => |result| result orelse return true,
         };
-        const session = saving.agents_md.session.?;
-        switch (capture.kind) {
-            .skill => insertBound(a, session, saving.admission_id, saving.saved, capture.name_or_directory, capture.content_id),
-            .agents_md => try agents_md.insert(a, session, capture.name_or_directory, capture.content_id, capture.bytes),
-        }
+        try capture.append(a, saving.agents_md.session.?, .{ .admission = saving.admission_id, .position = saving.saved });
         return true;
     }
 };

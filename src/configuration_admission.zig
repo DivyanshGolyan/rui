@@ -123,8 +123,6 @@ pub const Creation = struct {
     saved: ?SavedConnection,
     provider: *const command_input.OptionalBounded(command_input.max_connection_bytes),
     model: bool,
-    workspace: bool,
-    parent: ?connection.Name,
 };
 
 pub const BasisCheck = union(enum) {
@@ -142,9 +140,7 @@ pub fn connectionBasis(creation: Creation, served: *const provider_route.Served)
     if (explicit) |name| if (served.protocols(name.slice()).formats == null) return .{ .rejected = .connection_unserved };
     return switch (required_settings.check(.{
         .model = creation.model,
-        .workspace = creation.workspace,
-        .parent = creation.parent != null,
-        .provider = explicit orelse creation.parent,
+        .provider = explicit,
         .served = served,
     })) {
         .missing => |missing| .{ .missing = missing },
@@ -396,8 +392,8 @@ test "a new, changed or child Session chooses by model while a saved revision ig
     const omitted: command_input.OptionalBounded(command_input.max_connection_bytes) = .{};
     const explicit: @TypeOf(omitted) = .{ .state = .value, .value = try .from(name.slice()) };
     var request: ProviderRequest = .{ .compaction_trigger = &tokens, .output_reservation = &tokens, .provider = &omitted, .model = alternate, .effort = null };
-    for ([_]bool{ false, true }) |child| {
-        const basis = connectionBasis(.{ .saved = null, .provider = if (child) &omitted else &explicit, .model = true, .workspace = !child, .parent = if (child) name else null }, &served).basis;
+    {
+        const basis = connectionBasis(.{ .saved = null, .provider = &explicit, .model = true }, &served).basis;
         for ([_]struct { id: []const u8, format: connection.Endpoint, next: []const u8, changed: connection.Codec }{
             .{ .id = "other", .format = responses, .next = alternate, .changed = chat.dialect },
             .{ .id = alternate, .format = chat, .next = "other", .changed = responses.dialect },
@@ -449,7 +445,7 @@ test "a persistent Session can move only to a connection serving its saved clien
     };
 }
 
-test "a new Session takes its connection from the request, its parent or the one served connection, and a saved Session keeps its own" {
+test "a new Session takes its connection from the request or the one served connection, and a saved Session keeps its own" {
     const several = provider_route.builtIns(.endpoint);
     var one: provider_route.Served = .{};
     try one.put(provider_route.builtIn(.openai, .key_file));
@@ -460,42 +456,33 @@ test "a new Session takes its connection from the request, its parent or the one
         saved: ?SavedConnection = null,
         provider: ?[]const u8 = null,
         model: bool = true,
-        workspace: bool = true,
-        parent: ?[]const u8 = null,
         served: enum { several, one, none } = .several,
         want: Want,
     };
     const model_bit: u3 = 1 << @backingInt(required_settings.Setting.model);
-    const workspace_bit: u3 = 1 << @backingInt(required_settings.Setting.workspace);
     const connection_bit: u3 = 1 << @backingInt(required_settings.Setting.connection);
     const rows = [_]Row{
         .{ .saved = codex, .want = .saved },
-        .{ .saved = codex, .provider = "not a name", .model = false, .workspace = false, .want = .saved },
+        .{ .saved = codex, .provider = "not a name", .model = false, .want = .saved },
         .{ .provider = "not a name", .want = .{ .rejected = .unknown_connection } },
         .{ .provider = "not a name", .model = false, .want = .{ .rejected = .unknown_connection } },
         .{ .provider = "ghost", .want = .{ .rejected = .connection_unserved } },
-        .{ .provider = "ghost", .model = false, .workspace = false, .want = .{ .rejected = .connection_unserved } },
+        .{ .provider = "ghost", .model = false, .want = .{ .rejected = .connection_unserved } },
         .{ .provider = "chatgpt", .want = .{ .created = "chatgpt" } },
-        .{ .provider = "chatgpt", .parent = "openai", .want = .{ .created = "chatgpt" } },
-        .{ .parent = "openai", .workspace = false, .want = .{ .created = "openai" } },
-        .{ .parent = "chatgpt", .served = .one, .workspace = false, .want = .{ .created = "chatgpt" } },
-        .{ .parent = "chatgpt", .model = false, .workspace = false, .want = .{ .missing = model_bit } },
         .{ .want = .{ .missing = connection_bit } },
         .{ .served = .one, .want = .{ .created = "openai" } },
         .{ .served = .none, .want = .{ .created = "codex" } },
         .{ .provider = "openai", .model = false, .want = .{ .missing = model_bit } },
-        .{ .provider = "openai", .workspace = false, .want = .{ .missing = workspace_bit } },
-        .{ .model = false, .workspace = false, .want = .{ .missing = model_bit | workspace_bit | connection_bit } },
+        .{ .model = false, .want = .{ .missing = model_bit | connection_bit } },
     };
     for (rows) |row| {
-        errdefer std.debug.print("connection basis: provider={?s} model={} workspace={}\n", .{ row.provider, row.model, row.workspace });
+        errdefer std.debug.print("connection basis: provider={?s} model={}\n", .{ row.provider, row.model });
         var provider: command_input.OptionalBounded(command_input.max_connection_bytes) = .{};
         if (row.provider) |text| {
             provider.state = .value;
             try provider.value.set(text);
         }
-        const parent: ?connection.Name = if (row.parent) |text| connection.Name.parse(text).? else null;
-        const got = connectionBasis(.{ .saved = row.saved, .provider = &provider, .model = row.model, .workspace = row.workspace, .parent = parent }, switch (row.served) {
+        const got = connectionBasis(.{ .saved = row.saved, .provider = &provider, .model = row.model }, switch (row.served) {
             .several => &several,
             .one => &one,
             .none => &none,

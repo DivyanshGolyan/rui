@@ -845,7 +845,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         }
 
         pub fn activityPosition(a: *Self, head: rsql.SessionHead) !u64 {
-            a.lane.shard.touched.touch(&head.ref, head.workspace_key.get());
+            a.lane.shard.touched.touch(&head.ref);
             return (try a.claimPositions(head)).take(1);
         }
 
@@ -942,7 +942,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
 
         pub fn stopped(a: *Self, head: rsql.SessionHead) void {
             const touched = &a.lane.shard.touched;
-            touched.touch(&head.ref, head.workspace_key.get());
+            touched.touch(&head.ref);
             touched.mark(&head.ref, .{ .controlled = true });
         }
 
@@ -1467,7 +1467,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         }
 
         fn touch(a: *Self, session: ?rsql.SessionHead, moved: bool) void {
-            if (session) |head| a.lane.shard.touched.touch(&head.ref, head.workspace_key.get());
+            if (session) |head| a.lane.shard.touched.touch(&head.ref);
             if (reads_only or mode == .single) return;
             defer a.obligation_moved = a.obligation_moved or moved;
             const head = session orelse return;
@@ -1810,7 +1810,7 @@ fn NamedErrors(comptime named: anytype) type {
 }
 
 test "a Bash action started at binding leaves the same head as a later attempt" {
-    var recorded = Positions.of(.{ .ref = "abc123".*, .workspace_key = .of(1), .next_position = .of(3) }, .{ .state = .idle });
+    var recorded = Positions.of(.{ .ref = "abc123".*, .next_position = .of(3) }, .{ .state = .idle });
     recorded.event(.{ .turn_opened = .{ .turn = 5, .operation = 7, .first_admission = 2, .input_cutoff = 2, .retry_start = false } });
     recorded.event(.{ .operation_opened = .{ .turn = 5, .operation = 7, .response = true } });
     for (0..2) |earlier| {
@@ -1831,7 +1831,7 @@ test "a Bash action started at binding leaves the same head as a later attempt" 
 }
 
 test "SH-205 set head obligations follow the stored and projected admission times" {
-    const head: rsql.SessionHead = .{ .ref = "abc123".*, .workspace_key = .of(1), .next_position = .of(3) };
+    const head: rsql.SessionHead = .{ .ref = "abc123".*, .next_position = .of(3) };
     var queued = Positions.of(head, .{ .state = .idle });
     queued.event(.{ .input_admitted = .{ .admission = 2, .at = 13 } });
     const first = (try HeadChange.of(&queued)).?;
@@ -1946,7 +1946,7 @@ test "SH-205 the set head write and record_state save the same Session claim" {
             if (change) |row| {
                 var heads: rsql.HeadsRead = .{};
                 row.append(&list, &heads);
-                lane.shard.touched.touch(&claim.head.ref, claim.head.workspace_key.get());
+                lane.shard.touched.touch(&claim.head.ref);
                 writer.writeHeads(&list);
             } else {
                 writer.write(record_state, scalar.?);
@@ -1979,8 +1979,8 @@ test "a write names its Session outside the write owners unless the decision own
     const one = rsql.Positive.of(1);
     const Pair = struct { session: rsql.SessionHead, sender: rsql.SessionHead, ordinal: u64 };
     const pair: Pair = .{
-        .session = .{ .ref = "aaaaaa".*, .workspace_key = one, .next_position = one },
-        .sender = .{ .ref = "pppppp".*, .workspace_key = one, .next_position = one },
+        .session = .{ .ref = "aaaaaa".*, .next_position = one },
+        .sender = .{ .ref = "pppppp".*, .next_position = one },
         .ordinal = 7,
     };
     const Row = struct { session: change_ring.Id, ordinal: u64 };

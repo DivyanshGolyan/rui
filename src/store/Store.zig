@@ -5108,8 +5108,8 @@ pub const Shard = struct {
 const ScratchUse = enum(u8) { none, configuration, settlement, action, report };
 
 const Scratch = [scratch_bytes]u8;
-const scratch_bytes = @max(@sizeOf(command_domain.Configuring), @sizeOf(model_settlement_domain.Batch));
-const scratch_align = @max(@alignOf(command_domain.Configuring), @alignOf(model_settlement_domain.Batch));
+const scratch_bytes = @max(@sizeOf(command_domain.Configuring), @sizeOf(model_settlement_domain.Batch), @sizeOf(reads_domain.ActivityItemReads));
+const scratch_align = @max(@alignOf(command_domain.Configuring), @alignOf(model_settlement_domain.Batch), @alignOf(reads_domain.ActivityItemReads));
 
 const accepted_settlement_growth = 20184;
 
@@ -6082,7 +6082,7 @@ test "standing launches are walked only for a message or a control, and each one
     const arrive = struct {
         fn run(store: *Store, on: *Lane, session: *const change_ring.Id, kind: ?Sent, where: Arrival) void {
             var touched: change_ring.Touched = .{};
-            touched.touch(session, 1);
+            touched.touch(session);
             if (kind) |marked| touched.mark(session, .{ .messaged = marked == .message, .controlled = marked == .control });
             if (where == .staged) {
                 on.staged += 1;
@@ -6244,7 +6244,7 @@ test "a commit advances only the lanes whose chats it touched" {
     const id: change_ring.Id = "k7m2qx".*;
     const home = store_slice.home(&id, 3);
     var one: change_ring.Touched = .{};
-    one.touch(&id, 1);
+    one.touch(&id);
     advanceRecorded(&stamps, 0, &one, 7);
     for (stamps, 0..) |stamp, i| try std.testing.expectEqual(if (i == 0 or i == home) @as(u64, 7) else 6, stamp);
 }
@@ -6514,12 +6514,12 @@ test "a savepoint rollback leaves another executor's second, identities, touched
     try commit(first);
     try begin(first);
     _ = try takeIdentity(first, .content_id, 1);
-    first.shard.touched.touch("firsta", 1);
+    first.shard.touched.touch("firsta");
     var undo = a.startRollback(.{});
 
     b.apply(.{ .open = .{ .savepoint = true, .outlived = false } });
     second.shard.transaction = .{ .milliseconds = 42_999, .taken = .initOne(.action_id) };
-    second.shard.touched.touch("second", 2);
+    second.shard.touched.touch("second");
     var notice: Notice = .{};
     announce(second, .{ .creation = .{ .callback = .{ .context = &notice, .call = Notice.receive }, .session = "second" } });
     while (try undo.advance(&a)) a.awaitAnswer();
