@@ -292,7 +292,6 @@ def run_named(binaries, names, environ, root):
 
 
 def touched(base, environ, root=ROOT):
-    from prepush import mysql_reachable
     from select_tests import tree_graph
     reach = fixture_reach.load(member=MAP)
     if reach is fixture_reach.UNKNOWN:
@@ -304,19 +303,24 @@ def touched(base, environ, root=ROOT):
         print(f"unit-reach: no unit or Store test runs {path} {name or '(top level)'}", file=sys.stderr)
     print(f"unit-reach: map of {reach['commit'][:12]}; {len(chosen['sqlite'])} tests on SQLite, "
           f"{len(chosen['mysql'])} Store tests on MySQL", flush=True)
+    with tempfile.TemporaryDirectory(prefix="rui-unit-binaries-") as prefix:
+        return run_selected(chosen, prefix, environ, root)
+
+
+def run_selected(chosen, prefix, environ, root=ROOT):
+    from prepush import mysql_reachable
     if not chosen["sqlite"]:
         return 0
-    with tempfile.TemporaryDirectory(prefix="rui-unit-binaries-") as prefix:
-        binaries = install(prefix, root, *binary_options(chosen["sqlite"]))
-        if status := run_named(binaries, chosen["sqlite"], leg_environment("sqlite", environ), root):
-            return status
-        if not chosen["mysql"]:
-            return 0
-        if not mysql_reachable(environ):
-            print(f"unit-reach: no MySQL answers at {live_engines.MYSQL_SOCKET}, so CI runs the "
-                  f"{len(chosen['mysql'])} Store tests that need it", file=sys.stderr)
-            return 0
-        return run_named(binaries, chosen["mysql"], leg_environment("mysql", environ), root)
+    binaries = install(prefix, root, *binary_options(chosen["sqlite"]))
+    if status := run_named(binaries, chosen["sqlite"], leg_environment("sqlite", environ), root):
+        return status
+    if not chosen["mysql"]:
+        return 0
+    if not mysql_reachable(environ):
+        print(f"unit-reach: no MySQL answers at {live_engines.MYSQL_SOCKET}, so CI runs the "
+              f"{len(chosen['mysql'])} Store tests that need it", file=sys.stderr)
+        return 0
+    return run_named(binaries, chosen["mysql"], leg_environment("mysql", environ), root)
 
 
 def main(argv):

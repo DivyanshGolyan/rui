@@ -281,7 +281,7 @@ class LegEnvironmentTest(unittest.TestCase):
 
 
 class RunRootTest(unittest.TestCase):
-    def test_touched_builds_only_the_roots_it_runs(self):
+    def test_root_selection_and_build_options(self):
         native, store = "a.test.alpha runs", "store.s.test.x"
         cases = [([], [], []),
                  ([native], ["test-native"], ["-Dunit-binary=native"]),
@@ -291,6 +291,22 @@ class RunRootTest(unittest.TestCase):
             with self.subTest(names=names):
                 self.assertEqual(unit_reach.roots(names), targets)
                 self.assertEqual(unit_reach.binary_options(names), options)
+
+    def test_empty_selection_installs_nothing(self):
+        with tempfile.TemporaryDirectory() as prefix:
+            self.assertEqual(unit_reach.run_selected({"sqlite": [], "mysql": []}, prefix, os.environ), 0)
+            self.assertEqual(list(Path(prefix).iterdir()), [])
+
+    @unittest.skipUnless(os.environ.get("RUI_TEST_ZIG_UNIT_BINARIES") == "1",
+                         "set RUI_TEST_ZIG_UNIT_BINARIES=1 to build the unit roots")
+    def test_touched_installs_only_the_roots_it_runs(self):
+        native = "chat_compose.test.chat actions recover one captured loan, refresh once and leave the next draft alone"
+        store = "store.tests.session_list.test.a Session creation that rolls back never reaches a since listing"
+        for names, expected in (([native], ["unit-native"]), ([store], ["unit-store"]),
+                                ([store, native], ["unit-native", "unit-store"])):
+            with self.subTest(names=names), tempfile.TemporaryDirectory() as prefix:
+                self.assertEqual(unit_reach.run_selected({"sqlite": names, "mysql": []}, prefix, os.environ), 0)
+                self.assertEqual(sorted(path.name for path in (Path(prefix) / "bin").iterdir()), expected)
 
     def test_each_root_leaves_the_deadline_to_store_shards(self):
         for target, (binary, mode) in unit_reach.ROOTS.items():
