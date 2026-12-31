@@ -230,6 +230,7 @@ test {
     _ = @import("execution.zig");
     _ = @import("execution_owner.zig");
     _ = @import("bash.zig");
+    _ = @import("bundled_shell.zig");
     _ = @import("shell_context.zig");
     _ = @import("bash_group_scan.zig");
     _ = @import("named_scratch.zig");

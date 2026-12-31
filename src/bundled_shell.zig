@@ -753,8 +753,6 @@ pub fn Bind(comptime Host: type) type {
             settleActionFailure(run, slot, .prepare, bash.argumentsTooLargeMessage(&message, sizes));
         }
 
-        const BashBeforeLaunch = enum { prepare, spawn, storage_failed, cancelled };
-
         fn settleActionFailure(run: *Host.Run, slot: *Host.ExecutionSlot, failure: BashBeforeLaunch, result: []const u8) void {
             const code: store_module.ActionResolutionCode = switch (failure) {
                 .prepare, .spawn => .spawn_failed,
@@ -774,33 +772,6 @@ pub fn Bind(comptime Host: type) type {
                 return;
             }
             _ = slot.bash_preparing.attempt.settleText(.{ .code = code, .text = result, .evidence = bashBeforeLaunch(failure) });
-        }
-
-        fn bashBeforeLaunch(failure: BashBeforeLaunch) @import("diagnostic.zig").Evidence {
-            return .{ .primary = .{ .effect = .excluded, .cause = switch (failure) {
-                .prepare, .storage_failed => .{ .tool = .prepare },
-                .spawn => .{ .tool = .spawn },
-                .cancelled => .interrupted,
-            } }, .capture = .inapplicable };
-        }
-
-        fn bashResultEvidence(code: store_module.ActionResolutionCode) ?@import("diagnostic.zig").Evidence {
-            return switch (code) {
-                .storage_failed => .{ .primary = .{ .cause = .{ .tool = .capture }, .effect = .possible }, .capture = .failed },
-                .failed => .{ .primary = .{ .effect = .answered } },
-                else => null,
-            };
-        }
-
-        test "Action diagnostics distinguish Bash preparation from lost output after launch" {
-            try std.testing.expectEqual(.spawn, bashBeforeLaunch(.spawn).primary.cause.tool);
-            const before = bashBeforeLaunch(.storage_failed);
-            try std.testing.expectEqual(.excluded, before.primary.effect);
-            try std.testing.expectEqual(.prepare, before.primary.cause.tool);
-            const after = bashResultEvidence(.storage_failed).?;
-            try std.testing.expectEqual(.possible, after.primary.effect);
-            try std.testing.expectEqual(.capture, after.primary.cause.tool);
-            try std.testing.expectEqual(.failed, after.capture);
         }
 
         pub fn bashReservationOf(run: *Host.Run, workspace: *Host.Workspace, entry: *Host.SettleEntry) @FieldType(store_module.Store.SettleItem, "bash") {
@@ -869,4 +840,33 @@ pub fn Bind(comptime Host: type) type {
             if (try action_attempt.attachSettled(attempts, held.token, bash_labels, answer)) |attempt| queueBashAttempt(run, held.buffer, attempt);
         }
     };
+}
+
+const BashBeforeLaunch = enum { prepare, spawn, storage_failed, cancelled };
+
+fn bashBeforeLaunch(failure: BashBeforeLaunch) @import("diagnostic.zig").Evidence {
+    return .{ .primary = .{ .effect = .excluded, .cause = switch (failure) {
+        .prepare, .storage_failed => .{ .tool = .prepare },
+        .spawn => .{ .tool = .spawn },
+        .cancelled => .interrupted,
+    } }, .capture = .inapplicable };
+}
+
+fn bashResultEvidence(code: store_module.ActionResolutionCode) ?@import("diagnostic.zig").Evidence {
+    return switch (code) {
+        .storage_failed => .{ .primary = .{ .cause = .{ .tool = .capture }, .effect = .possible }, .capture = .failed },
+        .failed => .{ .primary = .{ .effect = .answered } },
+        else => null,
+    };
+}
+
+test "Action diagnostics distinguish Bash preparation from lost output after launch" {
+    try std.testing.expectEqual(.spawn, bashBeforeLaunch(.spawn).primary.cause.tool);
+    const before = bashBeforeLaunch(.storage_failed);
+    try std.testing.expectEqual(.excluded, before.primary.effect);
+    try std.testing.expectEqual(.prepare, before.primary.cause.tool);
+    const after = bashResultEvidence(.storage_failed).?;
+    try std.testing.expectEqual(.possible, after.primary.effect);
+    try std.testing.expectEqual(.capture, after.primary.cause.tool);
+    try std.testing.expectEqual(.failed, after.capture);
 }
