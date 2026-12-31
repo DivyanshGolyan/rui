@@ -182,11 +182,6 @@ pub fn build(b: *std.Build) void {
         production_safe;
     const rui_under_test = b.option([]const u8, "rui-under-test", "Run ReleaseSafe integrations against this prebuilt rui instead of compiling one");
     const release_safe: std.Build.LazyPath = if (rui_under_test) |path| .{ .cwd_relative = path } else ci.path(release_safe_compile);
-    const empty = b.addSystemCommand(&.{ "python3", "-B" });
-    empty.addFileArg(b.path("tests/integration/empty_install.py"));
-    empty.addFileArg(release_safe);
-    if (!product.bundled_tools) empty.addArg("--bare");
-    b.step("empty-install", "Run a conversation, compaction and restart with no tools selected").dependOn(&empty.step);
     const debug = product.addRui(b, target, .Debug, "rui-debug-check", pinned_transport);
     const pause_rui = if (reach_dir) |directory|
         product.addReachRui(b, target, "rui-reach-pause-check", pinned_transport, directory, true)
@@ -429,6 +424,14 @@ pub fn build(b: *std.Build) void {
         }),
     });
     mysql_launch_admin.root_module.addImport("mysql_connection", mysql_connection);
+
+    const empty = b.addSystemCommand(&.{"env"});
+    empty.addPrefixedFileArg("RUI_TEST_MYSQL_ADMIN=", ci.path(mysql_launch_admin));
+    empty.addArgs(&.{ "python3", "-B" });
+    empty.addFileArg(b.path("tests/integration/empty_install.py"));
+    empty.addFileArg(release_safe);
+    if (!product.bundled_tools) empty.addArg("--bare");
+    b.step("empty-install", "Run a conversation, compaction and restart with no tools selected").dependOn(&empty.step);
 
     const host_status_actor = b.addExecutable(.{
         .name = "rui-host-status-test",
