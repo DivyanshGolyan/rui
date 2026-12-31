@@ -67,16 +67,7 @@ fn finishPagesChecked(storage: *Store, fork: []const u8) !void {
     }
 }
 
-fn forkWhole(storage: *Store, source: []const u8, message: ?u64, window: u32) !change_ring.Id {
-    const fork = (try forking.openFork(storage, std.testing.io, source, message, .{})).opened;
-    while (try forking.forkPage(storage, std.testing.io, &fork, window, .{}) == .more) {}
-    try std.testing.expectEqual(Sealed.sealed, try forking.sealFork(storage, &fork, .{}));
-    store_testing.expectChecks(storage) catch |err| {
-        std.debug.print("fork of {s} at {?d}, window {d}\n", .{ source, message, window });
-        return err;
-    };
-    return fork;
-}
+const forkWhole = store_testing.forkWhole;
 
 const Next = struct { binding: AttemptBinding, request: []const u8 };
 
