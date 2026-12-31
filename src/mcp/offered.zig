@@ -87,7 +87,7 @@ fn resolveNames(memory: std.mem.Allocator, items: []Item, sources: []const Sourc
                 continue;
             };
             var buffer: [tool_name.max_bytes]u8 = undefined;
-            const alias = tool_name.mcpAlias(sources[source].server, item.remote, distinct > 1, &buffer) orelse return error.InvalidToolName;
+            const alias = tool_name.mcpAlias(sources[source].server, item.remote, distinct > 1 or tools.built_in_tool_set.find(item.remote) != null, &buffer) orelse return error.InvalidToolName;
             item.kind = alias.kind;
             item.name = if (alias.kind == .literal) item.remote else try memory.dupe(u8, alias.name);
         }
@@ -111,15 +111,15 @@ fn byName(_: void, a: Item, b: Item) bool {
     };
 }
 
-pub noinline fn publish(arena: std.mem.Allocator, output: std.mem.Allocator, saved: ?*const tools.HostToolSet, sources: []const Source, report: *Report) !tools.HostToolSet {
+pub noinline fn publish(arena: std.mem.Allocator, output: std.mem.Allocator, bundled: *const tools.HostToolSet, saved: ?*const tools.HostToolSet, sources: []const Source, report: *Report) !tools.HostToolSet {
     var drops: std.ArrayList(Drop) = .empty;
     var candidates: std.ArrayList(Item) = .empty;
-    var count = tools.built_in_tool_set.records.len;
+    var count = bundled.records.len;
     for (sources) |source| if (source.listed) |entries| {
         count += entries.len;
     };
     try candidates.ensureTotalCapacityPrecise(arena, count);
-    for (tools.built_in_tool_set.records) |*record| candidates.appendAssumeCapacity(.{ .source = null, .remote = record.name, .origin = .{ .saved = record } });
+    for (bundled.records) |*record| candidates.appendAssumeCapacity(.{ .source = null, .remote = record.name, .origin = .{ .saved = record } });
     for (sources, 0..) |source, index| {
         if (source.listed) |entries| {
             for (entries) |*entry| try candidates.append(arena, .{ .source = index, .remote = entry.name, .origin = .{ .fresh = entry } });
@@ -272,12 +272,28 @@ fn offeredOwner(merged: *const tools.HostToolSet, name: []const u8) ?tools.Recor
     return merged.records[at];
 }
 
+test "Host installation survives an MCP refresh without restoring old bundled tools" {
+    var memory = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var report: Report = .{};
+    const empty: tools.HostToolSet = .{ .records = &.{}, .digests = &.{} };
+    const bare = try publish(arena, arena, &empty, &tools.built_in_tool_set, &.{}, &report);
+    try std.testing.expectEqual(0, bare.records.len);
+    const remote = [_]Listing.Entry{ listed("bash"), listed("lookup") };
+    const external = try publish(arena, arena, &empty, &tools.built_in_tool_set, &.{.{ .server = "docs", .listed = &remote }}, &report);
+    try std.testing.expectEqual(2, external.records.len);
+    try std.testing.expectEqualStrings("bash", offeredOwner(&external, "docs__bash").?.remoteName());
+    try std.testing.expectEqualStrings("docs", offeredOwner(&external, "lookup").?.server);
+    try std.testing.expect(external.valid());
+}
+
 test "listed tools join the built-ins in name order" {
     var memory = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer memory.deinit();
     var report: Report = .{};
     const found = [_]Listing.Entry{ listed("search"), listed("alpha") };
-    const merged = try publish(memory.allocator(), memory.allocator(), null, &.{.{ .server = "docs", .listed = &found }}, &report);
+    const merged = try publish(memory.allocator(), memory.allocator(), &tools.built_in_tool_set, null, &.{.{ .server = "docs", .listed = &found }}, &report);
     try std.testing.expect(merged.valid());
     try std.testing.expectEqual(tools.built_in_tool_set.records.len + 2, merged.records.len);
     const at = merged.find("search").?;
@@ -293,7 +309,7 @@ test "EXR-69 a clash with a built-in is offered under the server prefix, and the
     defer memory.deinit();
     var report: Report = .{};
     const found = [_]Listing.Entry{listed("bash")};
-    const merged = try publish(memory.allocator(), memory.allocator(), null, &.{.{ .server = "docs", .listed = &found }}, &report);
+    const merged = try publish(memory.allocator(), memory.allocator(), &tools.built_in_tool_set, null, &.{.{ .server = "docs", .listed = &found }}, &report);
     try std.testing.expect(merged.valid());
     try std.testing.expectEqual(tools.Owner.rui, merged.records[merged.find("bash").?].owner);
     const prefixed = offeredOwner(&merged, "docs__bash").?;
@@ -308,7 +324,7 @@ test "EXR-69 two servers that list one name are both offered under their prefixe
     defer memory.deinit();
     var report: Report = .{};
     const found = [_]Listing.Entry{listed("search")};
-    const merged = try publish(memory.allocator(), memory.allocator(), null, &.{
+    const merged = try publish(memory.allocator(), memory.allocator(), &tools.built_in_tool_set, null, &.{
         .{ .server = "a", .listed = &found },
         .{ .server = "b", .listed = &found },
     }, &report);
@@ -332,7 +348,7 @@ test "MCP aliases keep both tools when qualification exceeds the provider limit"
     const raw: []const u8 = &raw_bytes;
     const plain = [_]Listing.Entry{listed("keep")};
     const clash = [_]Listing.Entry{ listed(raw), listed("keep2") };
-    const merged = try publish(memory.allocator(), memory.allocator(), null, &.{
+    const merged = try publish(memory.allocator(), memory.allocator(), &tools.built_in_tool_set, null, &.{
         .{ .server = long_a, .listed = &clash },
         .{ .server = long_b, .listed = &.{listed(raw)} },
         .{ .server = "c", .listed = &plain },
@@ -361,7 +377,7 @@ test "MCP aliases yield to literal and qualified names and drop both tied hashes
     };
     for (0..2) |_| {
         var report: Report = .{};
-        const merged = try publish(memory.allocator(), memory.allocator(), null, &sources, &report);
+        const merged = try publish(memory.allocator(), memory.allocator(), &tools.built_in_tool_set, null, &sources, &report);
         try std.testing.expect(merged.valid());
         try std.testing.expectEqualStrings("other", offeredOwner(&merged, literal).?.server);
         const qualified = offeredOwner(&merged, "fetch_page__2d91d313") orelse return error.MissingQualifiedTool;
@@ -382,7 +398,7 @@ test "EXR-69 a prefixed name that clashes leaves its tool out while the other to
     var report: Report = .{};
     const x = [_]Listing.Entry{listed("x")};
     const plain = [_]Listing.Entry{listed("a__x")};
-    const merged = try publish(memory.allocator(), memory.allocator(), null, &.{
+    const merged = try publish(memory.allocator(), memory.allocator(), &tools.built_in_tool_set, null, &.{
         .{ .server = "a", .listed = &x },
         .{ .server = "b", .listed = &x },
         .{ .server = "c", .listed = &plain },
@@ -400,7 +416,7 @@ test "a name a server lists twice is left out by both entries" {
     defer memory.deinit();
     var report: Report = .{};
     const found = [_]Listing.Entry{ listed("twice"), listed("twice"), listed("once") };
-    const merged = try publish(memory.allocator(), memory.allocator(), null, &.{.{ .server = "docs", .listed = &found }}, &report);
+    const merged = try publish(memory.allocator(), memory.allocator(), &tools.built_in_tool_set, null, &.{.{ .server = "docs", .listed = &found }}, &report);
     try std.testing.expect(merged.valid());
     try std.testing.expectEqual(@as(?usize, null), merged.find("twice"));
     try std.testing.expect(merged.find("once") != null);
@@ -416,12 +432,12 @@ test "EXR-69 the same tools in a different source order give the same offered na
     const z = [_]Listing.Entry{listed("a__x")};
     var report_one: Report = .{};
     var report_two: Report = .{};
-    const one = try publish(memory.allocator(), memory.allocator(), null, &.{
+    const one = try publish(memory.allocator(), memory.allocator(), &tools.built_in_tool_set, null, &.{
         .{ .server = "a", .listed = &x },
         .{ .server = "b", .listed = &y },
         .{ .server = "c", .listed = &z },
     }, &report_one);
-    const two = try publish(memory.allocator(), memory.allocator(), null, &.{
+    const two = try publish(memory.allocator(), memory.allocator(), &tools.built_in_tool_set, null, &.{
         .{ .server = "c", .listed = &z },
         .{ .server = "b", .listed = &y },
         .{ .server = "a", .listed = &x },
@@ -442,12 +458,12 @@ test "an unlisted server keeps its saved tools and a listed one replaces them" {
     var report: Report = .{};
     const before_up = [_]Listing.Entry{listed("old_up")};
     const before_down = [_]Listing.Entry{ listed("kept"), listed("fetch.page") };
-    const saved = try publish(memory.allocator(), memory.allocator(), null, &.{
+    const saved = try publish(memory.allocator(), memory.allocator(), &tools.built_in_tool_set, null, &.{
         .{ .server = "up", .listed = &before_up },
         .{ .server = "down", .listed = &before_down },
     }, &report);
     const fresh = [_]Listing.Entry{ listed("new_up"), listed("fetch_page") };
-    const again = try publish(memory.allocator(), memory.allocator(), &saved, &.{
+    const again = try publish(memory.allocator(), memory.allocator(), &tools.built_in_tool_set, &saved, &.{
         .{ .server = "up", .listed = &fresh },
         .{ .server = "down", .listed = null },
     }, &report);
@@ -465,8 +481,8 @@ test "a server removed from settings loses its saved tools" {
     defer memory.deinit();
     var report: Report = .{};
     const found = [_]Listing.Entry{listed("gone")};
-    const saved = try publish(memory.allocator(), memory.allocator(), null, &.{.{ .server = "old", .listed = &found }}, &report);
-    const again = try publish(memory.allocator(), memory.allocator(), &saved, &.{}, &report);
+    const saved = try publish(memory.allocator(), memory.allocator(), &tools.built_in_tool_set, null, &.{.{ .server = "old", .listed = &found }}, &report);
+    const again = try publish(memory.allocator(), memory.allocator(), &tools.built_in_tool_set, &saved, &.{}, &report);
     try std.testing.expectEqual(tools.built_in_tool_set.records.len, again.records.len);
 }
 
@@ -475,8 +491,8 @@ test "a saved tool of an unreachable server and a fresh one with its name are bo
     defer memory.deinit();
     var report: Report = .{};
     const found = [_]Listing.Entry{listed("search")};
-    const saved = try publish(memory.allocator(), memory.allocator(), null, &.{.{ .server = "down", .listed = &found }}, &report);
-    const again = try publish(memory.allocator(), memory.allocator(), &saved, &.{
+    const saved = try publish(memory.allocator(), memory.allocator(), &tools.built_in_tool_set, null, &.{.{ .server = "down", .listed = &found }}, &report);
+    const again = try publish(memory.allocator(), memory.allocator(), &tools.built_in_tool_set, &saved, &.{
         .{ .server = "down", .listed = null },
         .{ .server = "up", .listed = &found },
     }, &report);
@@ -508,7 +524,7 @@ test "EXR-69 a large MCP catalog prefixes both clashing tools across servers" {
     const buffer = try std.testing.allocator.alloc(u8, output_bytes);
     defer std.testing.allocator.free(buffer);
     var output = std.heap.FixedBufferAllocator.init(buffer);
-    const merged = try publish(memory.allocator(), output.allocator(), null, &.{
+    const merged = try publish(memory.allocator(), output.allocator(), &tools.built_in_tool_set, null, &.{
         .{ .server = "first", .listed = first },
         .{ .server = "second", .listed = second },
     }, &report);
@@ -525,7 +541,7 @@ test "MCP missing tools distinguish empty servers from saved copies without gues
     defer memory.deinit();
     var report: Report = .{};
     const entries = [_]Listing.Entry{listed("kept")};
-    const saved = try publish(memory.allocator(), memory.allocator(), null, &.{.{ .server = "notes", .listed = &entries }}, &report);
+    const saved = try publish(memory.allocator(), memory.allocator(), &tools.built_in_tool_set, null, &.{.{ .server = "notes", .listed = &entries }}, &report);
     for ([_]struct { sources: []const Source, previous: ?*const tools.HostToolSet = null, unavailable: bool }{
         .{ .sources = &.{}, .unavailable = false },
         .{ .sources = &.{.{ .server = "notes", .listed = &entries }}, .unavailable = false },
@@ -534,13 +550,13 @@ test "MCP missing tools distinguish empty servers from saved copies without gues
         .{ .sources = &.{.{ .server = "notes", .listed = null }}, .previous = &saved, .unavailable = false },
         .{ .sources = &.{ .{ .server = "notes", .listed = null }, .{ .server = "other", .listed = null } }, .previous = &saved, .unavailable = true },
     }) |case| {
-        const host_tool_set = try publish(memory.allocator(), memory.allocator(), case.previous, case.sources, &report);
+        const host_tool_set = try publish(memory.allocator(), memory.allocator(), &tools.built_in_tool_set, case.previous, case.sources, &report);
         try std.testing.expectEqualStrings(if (case.unavailable) "mcp_server_unavailable" else "unknown_tool", @tagName(host_tool_set.resolve("lookup")));
         try std.testing.expect(host_tool_set.resolve("bash") == .found);
         if (case.previous != null) try std.testing.expect(host_tool_set.resolve("kept") == .found);
     }
 
-    const host_tool_set = try publish(memory.allocator(), memory.allocator(), null, &.{ .{ .server = "notes", .listed = null }, .{ .server = "other", .listed = null } }, &report);
+    const host_tool_set = try publish(memory.allocator(), memory.allocator(), &tools.built_in_tool_set, null, &.{ .{ .server = "notes", .listed = null }, .{ .server = "other", .listed = null } }, &report);
     var buffer: [tools.HostToolSet.max_refusal_message_bytes]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
     try host_tool_set.missingTool("lookup").write(&writer);
@@ -557,7 +573,7 @@ test "MCP missing tools eight maximum length names fit the request and start_age
         @memset(name, @as(u8, 'a') + @as(u8, @intCast(index)));
         source.* = .{ .server = name, .listed = null };
     }
-    const host_tool_set = try publish(memory.allocator(), memory.allocator(), null, &sources, &report);
+    const host_tool_set = try publish(memory.allocator(), memory.allocator(), &tools.built_in_tool_set, null, &sources, &report);
     const tool = @as([@import("../tool_name.zig").max_bytes]u8, @splat('z'));
     var buffer: [tools.HostToolSet.max_refusal_message_bytes]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
@@ -574,12 +590,12 @@ test "MCP merge borrows listed and saved payloads only until publication" {
     var report: Report = .{};
     const old_up = [_]Listing.Entry{.{ .name = try listed_memory.allocator().dupe(u8, "old_up"), .description = "old", .input_schema = "{\"type\":\"object\"}" }};
     const kept = [_]Listing.Entry{.{ .name = try listed_memory.allocator().dupe(u8, "kept"), .description = "stays", .input_schema = "{\"type\":\"object\"}" }};
-    const saved = try publish(saved_memory.allocator(), saved_memory.allocator(), null, &.{
+    const saved = try publish(saved_memory.allocator(), saved_memory.allocator(), &tools.built_in_tool_set, null, &.{
         .{ .server = "up", .listed = &old_up },
         .{ .server = "down", .listed = &kept },
     }, &report);
     const fresh = [_]Listing.Entry{.{ .name = try listed_memory.allocator().dupe(u8, "new_up"), .description = "fresh", .input_schema = "{\"type\":\"object\"}" }};
-    const merged = try publish(listed_memory.allocator(), merged_memory.allocator(), &saved, &.{
+    const merged = try publish(listed_memory.allocator(), merged_memory.allocator(), &tools.built_in_tool_set, &saved, &.{
         .{ .server = "up", .listed = &fresh },
         .{ .server = "down", .listed = null },
     }, &report);

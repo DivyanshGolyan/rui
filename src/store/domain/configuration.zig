@@ -810,6 +810,8 @@ pub noinline fn prepareConfiguration(a: anytype, session: []const u8, configurat
     }
 }
 
+const select_loaded = "(?2=1 AND head.loaded_tool_set_id IS NOT NULL AND NOT " ++ tool_set.missingDiscoverySql("head.loaded_tool_set_id", "?3") ++ ")";
+
 const selected_names = rsql.Read(.{
     .loop_debt = true,
     .sql = "SELECT tool.name,ht.tool_record_id IS NOT NULL AS available,coalesce(ht.remote_name,'') AS remote_name,coalesce(ht.owner,'rui') AS owner,coalesce(ht.server,'') AS server,coalesce(ht.replay,'') AS replay,coalesce(ht.restart_limit,0) AS restart_limit,coalesce(ht.wait_ms,0) AS wait_ms,hd.digest AS description,hs.digest AS input_schema " ++
@@ -819,9 +821,9 @@ const selected_names = rsql.Read(.{
         "WHERE s.session_ref=?1 AND " ++
         tool_set.effectiveSql(
             "tool",
-            "(CASE WHEN ?2=1 THEN " ++ tool_set.offeredSetSql("head") ++ " ELSE head.tool_set_id END)",
+            "(CASE WHEN " ++ select_loaded ++ " THEN head.loaded_tool_set_id ELSE head.tool_set_id END)",
             "?3",
-            "(CASE WHEN ?2=1 AND head.loaded_tool_set_id IS NOT NULL THEN 0 ELSE " ++ tool_set.modeSql("s") ++ " END)",
+            "(CASE WHEN " ++ select_loaded ++ " THEN 0 ELSE " ++ tool_set.modeSql("s") ++ " END)",
         ) ++ " " ++
         "AND NOT " ++ tool_defs.sql.retired("tool.owner", "tool.name") ++
         " AND (?4=0 OR NOT " ++ tool_defs.sql.privateRead("tool.owner", "tool.name") ++ ") ORDER BY tool.name",
@@ -866,7 +868,7 @@ const NameSelection = struct {
 fn loadedToolsRejection(tools: *const command_input.ToolsField, loaded: *const command_input.ToolsField) ?configuration_admission.Rejection {
     var names = loaded.iterator();
     while (names.next()) |name| if (!tools.contains(name)) return .loaded_tools_not_in_tools;
-    if (loaded.count < tools.count and !loaded.contains("find_tools")) return .loaded_tools_unreachable;
+    if (loaded.count < tools.count and !loaded.contains(configuration_defaults.discovery_tool)) return .loaded_tools_unreachable;
     return null;
 }
 
@@ -1179,6 +1181,10 @@ fn afterDeclaration(a: anytype, request: *const Request, reads: *ConfigurationRe
         .can_read_images = @import("../../os/read_image_file.zig").available,
         .web_search = destination.runsTool("web_search"),
     };
+    if (creating and configuration.tools.state == .omitted) {
+        configuration_defaults.installedProfile(destination.model, v.tool_capabilities, &reads.lane_tools, &reads.saved_tools);
+        configuration.tools = &reads.saved_tools;
+    }
     var offer = configuration_defaults.selectionToRead(creating, configuration.tools, destination.model, v.tool_capabilities);
     if (tool_defs.requiredRead(destination.codec)) |record| {
         const host = &reads.lane_tools;

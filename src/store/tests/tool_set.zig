@@ -477,6 +477,119 @@ fn expectFrozenDescription(storage: *Store, binding: AttemptBinding, name: []con
     return error.MissingFrozenTool;
 }
 
+test "Host installation accepts only valid records backed by the right owner" {
+    const bash = tool_record.record(.bash).*;
+    const digest = tool_record.recordDigest(&bash);
+    try std.testing.expectError(error.InvalidHostToolSet, opening.hostSummary(&.{ .records = &.{bash}, .digests = &.{} }));
+    try std.testing.expectError(error.InvalidHostToolSet, opening.hostSummary(&.{ .records = &.{bash}, .digests = &.{@splat(0)} }));
+    try std.testing.expectError(error.InvalidHostToolSet, opening.hostSummary(&.{ .records = &.{ bash, bash }, .digests = &.{ digest, digest } }));
+    for ([_]tool_record.Record{
+        .{ .name = "unknown", .owner = .rui },
+        .{ .name = "bash", .owner = .rui, .description = "Different handler." },
+        .{ .name = "bash", .owner = .provider },
+        .{ .name = "external", .owner = .mcp },
+        .{ .name = "imported", .owner = .imported },
+        .{ .name = "lane", .owner = .app },
+    }) |record| {
+        try std.testing.expectError(error.InvalidHostToolSet, opening.hostSummary(&.{ .records = &.{record}, .digests = &.{tool_record.recordDigest(&record)} }));
+    }
+}
+
+test "Host installation bounds omitted defaults and fresh offers without rewriting frozen calls" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            const empty: tool_record.HostToolSet = .{ .records = &.{}, .digests = &.{} };
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStoreWith(case, &storage, &tmp, std.testing.io, .{ .host_tool_set = &empty });
+            defer storage.close() catch unreachable;
+            const empty_id = storage.hostTools().set_id;
+            try std.testing.expect(empty_id > 0);
+            try expectToolSetNames(&storage, empty_id, &.{});
+            const sets = try store_testing.queryU64(&storage, "SELECT count(*) FROM tool_set", .{});
+            for (0..10) |_| try opening.saveHostToolSet(&storage, &empty);
+            try std.testing.expectEqual(sets, try store_testing.queryU64(&storage, "SELECT count(*) FROM tool_set", .{}));
+            var refs: [4][128]u8 = undefined;
+            const bare = try createRoot(&storage, "bare", null, &refs[0]);
+            try expectFrozenToolNames(&storage, try admitMessage(&storage, &tmp, "bare-message", bare), &.{});
+            const lane = try createRoot(&storage, "lane", ask_app_tool, &refs[1]);
+            try expectFrozenToolNames(&storage, try admitMessage(&storage, &tmp, "lane-message", lane), &.{"ask"});
+            const explicit = try configureMembership(&storage, &.{}, null);
+            const following = try createRoot(&storage, "following", null, &refs[2]);
+            const records = [_]tool_record.Record{ tool_record.record(.bash).*, tool_record.record(.timer).* };
+            const digests = [_][32]u8{ tool_record.recordDigest(&records[0]), tool_record.recordDigest(&records[1]) };
+            try opening.saveHostToolSet(&storage, &.{ .records = records[0..1], .digests = digests[0..1] });
+            try expectFrozenToolNames(&storage, try admitMessage(&storage, &tmp, "explicit", explicit.slice()), &.{});
+            const first = try admitMessage(&storage, &tmp, "follow", following);
+            try expectFrozenToolNames(&storage, first, &.{"bash"});
+            try opening.saveHostToolSet(&storage, &.{ .records = &records, .digests = &digests });
+            const partial = try createRoot(&storage, "partial", null, &refs[3]);
+            try expectFrozenToolNames(&storage, try admitMessage(&storage, &tmp, "partial-message", partial), &.{ "bash", "timer" });
+            var path: [protocol.max_workspace_bytes]u8 = undefined;
+            var allowed = try completeConfiguration("allowed", "", try canonicalCwd(std.testing.io, &path), "model-a");
+            allowed.configuration.tools = try .of(&.{"bash"});
+            const granted = (try storage.configure(&allowed, .{})).accepted.session;
+            try opening.saveHostToolSet(&storage, &empty);
+            try std.testing.expectEqual(empty_id, storage.hostTools().set_id);
+            try expectOfferStale(&storage, granted.slice(), true);
+            try expectFrozenToolNames(&storage, try admitMessage(&storage, &tmp, "withdrawn", granted.slice()), &.{});
+            try expectFrozenToolNames(&storage, first, &.{"bash"});
+            try allowed.key.set("missing");
+            try std.testing.expectEqual(protocol.ConfigurationRejection.unknown_tool, (try storage.configure(&allowed, .{})).rejected.code);
+        }
+    }.run);
+}
+
+test "Host installation makes the rest of a grant usable when its loaded discovery tool disappears" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const allowed: []const []const u8 = &.{ "bash", "find_tools" };
+            const session = try configureMembership(&storage, allowed, &.{"find_tools"});
+            const bash = tool_record.record(.bash);
+            try opening.saveHostToolSet(&storage, &.{ .records = bash[0..1], .digests = &.{tool_record.recordDigest(bash)} });
+            const binding = try admitMessage(&storage, &tmp, "missing-discovery", session.slice());
+            try expectFrozenToolNames(&storage, binding, &.{"bash"});
+            const bytes = try shared_fixtures.testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1024 * 1024, .full);
+            defer std.testing.allocator.free(bytes);
+            const report = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, bytes, .{});
+            defer report.deinit();
+            const settings = report.value.object.get("session").?.object;
+            try expectReportedToolNames(settings.get("tools").?, &.{"bash"});
+            try expectReportedToolNames(settings.get("loaded_tools").?, &.{"bash"});
+            const revisions = report.value.object.get("full").?.object.get("session_revisions").?.array.items;
+            try expectReportedToolNames(revisions[0].object.get("tools").?, allowed);
+            try expectReportedToolNames(revisions[0].object.get("loaded_tools").?, &.{"find_tools"});
+        }
+    }.run);
+}
+
+test "Host installation offers an external tool directly without discovery and keeps its server identity" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            var external: tool_record.Record = .{ .name = "lookup", .owner = .mcp, .server = "docs", .input_schema = "{}" };
+            const host: tool_record.HostToolSet = .{ .records = &.{external}, .digests = &.{tool_record.recordDigest(&external)} };
+            try store_testing.testingStoreWith(case, &storage, &tmp, std.testing.io, .{ .host_tool_set = &host });
+            defer storage.close() catch unreachable;
+            const session = try configureMembership(&storage, &.{"lookup"}, null);
+            const first = try admitMessage(&storage, &tmp, "requested", session.slice());
+            try expectFrozenToolNames(&storage, first, &.{"lookup"});
+            try settleItemsForTesting(&storage, &tmp, first, &.{"{\"type\":\"message\",\"id\":\"m0\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"answer\"}]}"}, "answer");
+            external.server = "other";
+            try opening.saveHostToolSet(&storage, &.{ .records = &.{external}, .digests = &.{tool_record.recordDigest(&external)} });
+            try expectFrozenToolNames(&storage, try admitMessage(&storage, &tmp, "other-server", session.slice()), &.{});
+        }
+    }.run);
+}
+
 test "model admission drops a retired Rui tool from a saved selection" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
@@ -3992,7 +4105,7 @@ test "model requests follow product defaults across Host restart within child an
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             const records = comptime testingHostToolRecords(&.{
-                .{ .name = "former_default", .owner = .rui, .description = "Former default.", .input_schema = "{\"type\":\"object\"}" },
+                .{ .name = "former_default", .owner = .mcp, .server = "old", .description = "Former default.", .input_schema = "{\"type\":\"object\"}" },
             });
             var digests: [records.len][32]u8 = undefined;
             for (&records, &digests) |*record, *digest| digest.* = tool_defs.recordDigest(record);
@@ -4034,6 +4147,7 @@ test "model requests follow product defaults across Host restart within child an
             for ([_][]const u8{ root, child, legacy, loaded.slice() }) |session| {
                 try store_testing.exec(&storage, "UPDATE session_revision SET tool_set_id=?2 WHERE session_ref=?1", .{ session, old_set });
             }
+            try store_testing.exec(&storage, "UPDATE tool_record SET owner='rui',server='' WHERE name='former_default'", .{});
             try store_testing.exec(&storage, "UPDATE session SET follow_defaults=NULL WHERE session_ref=?1", .{legacy});
             try store_testing.exec(&storage, "UPDATE session SET follow_defaults=1 WHERE session_ref=?1", .{retry_root.slice()});
             try store_testing.exec(&storage, "UPDATE session_state SET offer_key=NULL", .{});
@@ -4088,7 +4202,7 @@ test "model requests follow product defaults across Host restart within child an
             try expectReportedToolNames(full.get("session_revisions").?.array.items[0].object.get("tools").?, old_names);
             try expectReportedToolNames(full.get("model_operations").?.array.items[0].object.get("offered_tools").?, &.{"find_tools"});
             try expectFrozenToolNames(&storage, try admitMessage(&storage, &tmp, "defaults-explicit", restricted.slice()), &.{"bash"});
-            try expectFrozenToolNames(&storage, try admitMessage(&storage, &tmp, "defaults-unknown", legacy), old_names);
+            try expectFrozenToolNames(&storage, try admitMessage(&storage, &tmp, "defaults-unknown", legacy), &.{ "bash", "find_tools" });
         }
     }.run);
 }

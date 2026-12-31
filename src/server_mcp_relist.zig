@@ -25,6 +25,7 @@ pub const Relist = struct {
     };
 
     allocator: std.mem.Allocator,
+    bundled: *const tools.HostToolSet = &tools.built_in_tool_set,
     servers: server_mcp_settings.Registry = .{},
     seed: u64,
     rows: []Row = &.{},
@@ -665,7 +666,7 @@ pub const Relist = struct {
             };
         }
         var report: offered.Report = .{};
-        const published = try offered.publish(arena, arena, base, sources, &report);
+        const published = try offered.publish(arena, arena, self.bundled, base, sources, &report);
         for (report.drops) |drop| stderr.diagnostic("rui: MCP server {s}: tool {s} left out: {s}\n", .{ self.servers.entries[drop.source].name(), drop.name, drop.reason.text() });
         var window: [8192]u8 = undefined;
         var builder = Backing.Builder.init(self.catalog_storage, &window);

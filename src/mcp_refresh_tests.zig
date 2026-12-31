@@ -125,6 +125,10 @@ test "MCP offer projection covers identity changes removals additions and name n
                 testing.sortHostToolRecords(after_rows[0..count]);
                 var after_digests: [after_rows.len][32]u8 = undefined;
                 const after = hostToolSet(after_rows[0..count], after_digests[0..count]);
+                if (scenario == .owner) {
+                    try std.testing.expectError(error.InvalidHostToolSet, store.opening.saveHostToolSet(&storage, &after));
+                    continue;
+                }
                 try store.opening.saveHostToolSet(&storage, &after);
                 const old_count = try revisions(&storage, session.slice());
                 try testing.submitTestMessage(&storage, &tmp, "refresh-next", "refresh-next", session.slice(), "next");
@@ -143,13 +147,17 @@ test "MCP offer projection covers identity changes removals additions and name n
                     .unchanged, .added, .builtins, .narrowed, .unloaded, .key_namespace => false,
                 };
                 try std.testing.expectEqual(@as(u64, @intFromBool(!changed)), try testing.queryU64(&storage, testing.head_settings ++ "SELECT count(*) FROM model_call o JOIN head_settings s ON s.session_ref=o.session_ref WHERE o.operation_id=?1 AND o.tool_set_id=coalesce(s.loaded_tool_set_id,s.tool_set_id)", .{next.operation_id}));
-                try std.testing.expectEqual(scenario != .builtins and scenario != .removed and scenario != .name and scenario != .unloaded, try member(&storage, session.slice(), "fetch_a"));
+                const offers_a = switch (scenario) {
+                    .builtins, .removed, .name, .server, .unloaded => false,
+                    else => true,
+                };
+                try std.testing.expectEqual(offers_a, try member(&storage, session.slice(), "fetch_a"));
                 try std.testing.expect(!try member(&storage, session.slice(), "fetch_new"));
-                if (scenario != .builtins and scenario != .removed and scenario != .name and scenario != .unloaded) {
+                if (offers_a) {
                     try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, "SELECT count(*) FROM model_call o JOIN tool_set_member m ON m.tool_set_id=o.tool_set_id JOIN tool_record t ON t.tool_record_id=m.tool_record_id JOIN store h ON h.slot=1 JOIN tool_set_member hm ON hm.tool_set_id=h.host_tool_set_id AND hm.tool_record_id=m.tool_record_id WHERE o.operation_id=?1 AND t.name='fetch_a'", .{next.operation_id}));
                 }
                 try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND settings_revision=1", .{first.operation_id}));
-                if (scenario == .owner or scenario == .narrowed) continue;
+                if (scenario == .narrowed) continue;
                 if (scenario == .removed) {
                     try store.settleCallsForTesting(&storage, &tmp, next, "refresh-removed-call", &.{.{ .item_id = "removed", .name = "fetch_a", .encoded_call_id = "removed", .decoded_call_id = "removed", .encoded_arguments = "{}", .decoded_arguments = "{}" }});
                     try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, "SELECT count(*) FROM model_output_item WHERE operation_id=?1 AND rejection_code='unknown_tool'", .{next.operation_id}));

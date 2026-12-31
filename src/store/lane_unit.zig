@@ -472,7 +472,7 @@ pub const Unit = struct {
             return .{ .offered = offered, .digest = catalog.toolSetDigest(&offered), .host = try @import("opening.zig").hostSummary(&offered) };
         }
         pub fn save(c: *const Catalog, db: *Store) !void {
-            return @import("opening.zig").saveHostToolSet(db, &c.offered);
+            return @import("opening.zig").saveCatalog(db, c);
         }
         fn finish(c: *Catalog, db: *Store, result: anyerror!catalog.SaveHostToolSet.Result) !bool {
             switch (try result) {
