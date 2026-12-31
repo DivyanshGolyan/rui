@@ -823,7 +823,12 @@ test "Current, activity pages and Message progress report one work through an ap
             defer std.testing.allocator.free(before);
             var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, before, .{});
             defer parsed.deinit();
-            const first = parsed.value.object.get("actions").?.object.get("unresolved").?.array.items[0];
+            const unresolved = parsed.value.object.get("actions").?.object.get("unresolved").?.array.items;
+            try std.testing.expectEqual(2, unresolved.len);
+            const first = unresolved[0];
+            const actionable = parsed.value.object.get("actionable_permissions").?.array.items;
+            try std.testing.expectEqual(1, actionable.len);
+            try std.testing.expectEqualStrings(first.object.get("action").?.string, actionable[0].object.get("action").?.string);
             const action_id = try std.fmt.parseInt(u64, first.object.get("action").?.string, 10);
             try std.testing.expectEqualStrings("approval", parsed.value.object.get("work").?.object.get("state").?.object.get("kind").?.string);
             try pageWorkAgrees(&storage, parsed.value, action_id);
@@ -1229,10 +1234,11 @@ test "served work intents imply admission across permission and control states" 
                                 }
                             }
                             if (scenario == .mixed) {
+                                const other = old_action;
+                                old_action = try store_testing.queryU64(&storage, "SELECT max(action_id) FROM action_operation WHERE session_ref=?1", .{session.slice()});
                                 var promote: @import("../../command_input.zig").ActionBackgroundCommand = .{ .session = session, .action_id = old_action };
                                 try promote.key.set("intent-promote");
                                 try std.testing.expect(storage.backgroundAction(.{ .command = &promote }, .{}) == .accepted);
-                                const other = try store_testing.queryU64(&storage, "SELECT max(action_id) FROM action_operation WHERE session_ref=?1", .{session.slice()});
                                 var deny: protocol.PermissionDecisionCommand = .{ .session = session, .action_id = other, .decision = .deny };
                                 try deny.key.set("intent-deny-sibling");
                                 try std.testing.expect(storage.decidePermission(&deny, .{}) == .accepted);
@@ -1272,8 +1278,8 @@ test "served work intents imply admission across permission and control states" 
                     var report = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, bytes, .{});
                     defer report.deinit();
                     const permissions = report.value.object.get("actionable_permissions").?.array.items;
-                    try std.testing.expectEqual(@as(usize, if (scenario == .mixed) 2 else 0), permissions.len);
-                    for (permissions) |permission| try std.testing.expect((try std.fmt.parseInt(u64, permission.object.get("action").?.string, 10)) != old_action);
+                    try std.testing.expectEqual(@as(usize, if (scenario == .mixed) 1 else 0), permissions.len);
+                    for (permissions) |permission| try std.testing.expectEqual(work.first_action.?, try std.fmt.parseInt(u64, permission.object.get("action").?.string, 10));
                     const observed = try store_testing.observeCommandForTesting(&storage, "intent-next");
                     try std.testing.expectEqual(protocol.MessageRequestState.waiting_for_permission, observed.requestState().?);
                     try std.testing.expectEqualDeep(work, observed.kind.message.?.work.?);
