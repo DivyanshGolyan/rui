@@ -1538,8 +1538,8 @@ def main(selected="all"):
         (fixture.ResponseSpec(fixture.sse_tool_calls("human-calls", [("bash", control_call, control_arguments)]), {}), first_call_release),
         fixture.sse_answer("human-answer", "human-reason", "human-message", "first answer")[0],
         fixture.sse_answer("second-answer", "second-reason", "second-message", "second answer")[0],
-        fixture.sse_tool_calls("sibling-calls", [("bash", "pending-call", arguments),
-            ("bash", "running-call", sibling_arguments)]),
+        fixture.sse_tool_calls("sibling-calls", [("bash", "running-call", sibling_arguments),
+            ("bash", "pending-call", arguments)]),
         fixture.sse_answer("sibling-answer", "sibling-reason", "sibling-message", "siblings done")[0],
     ] if selected == "all" else [])
     endpoint.start()
@@ -2254,14 +2254,18 @@ def main(selected="all"):
             input="two independent Actions")["request"]
         def two_actions():
             candidate = fixture.command("session", "inspect", "--store", store, "--session", sibling_session)
-            return candidate if len(candidate["actionable_permissions"]) == 2 else None
+            return candidate if len(candidate["actions"]["unresolved"]) == 2 else None
 
-        report = fixture.wait_for(two_actions, "two actionable siblings")
-        pending, running = [row["action"] for row in report["actionable_permissions"]]
+        report = fixture.wait_for(two_actions, "two proposed siblings")
+        running, pending = [row["action"] for row in report["actions"]["unresolved"]]
+        assert [row["action"] for row in report["actionable_permissions"]] == [running], report
         assert report["selected_message"] == sibling_key, report
         attention = fixture.observe(store, sibling_key)
         assert attention["state"] == "waiting_for_permission", attention
-        assert attention["work"]["state"]["kind"] == "approval" and attention["work"]["first_action"] == pending, attention
+        assert attention["work"]["state"]["kind"] == "approval" and attention["work"]["first_action"] == running, attention
+        early = admit(home, "action", "deny", "--store", store, "--session", sibling_session,
+            "--action", pending, expect=3)["admission"]["answer"]
+        assert early["status"] == "rejected" and early["code"] == "action_not_pending", early
         run(home, "action", "allow", "--store", store, "--session", sibling_session,
             "--action", running)
         fixture.wait_for(lambda: sibling_started.exists(), "approved sibling in flight")

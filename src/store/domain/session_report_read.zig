@@ -319,9 +319,7 @@ const rejected_calls = rsql.Read(.{
 });
 
 const actionable_permissions = rsql.Read(.{
-    .sql = "SELECT action.action_id,action.permission_revision FROM action_operation action " ++
-        "JOIN model_call operation ON operation.operation_id=action.parent_operation_id JOIN turn active ON active.turn_id=operation.turn_id " ++
-        "WHERE action.session_ref=?1 AND " ++ rules.render(action_domain.externalDecisionEligible("action", "active")) ++ " AND NOT " ++ rules.render(action_domain.actionStopped("action", "operation")) ++ " ORDER BY action.action_id",
+    .sql = "SELECT action_id,permission_revision FROM action_operation WHERE action_id=(" ++ action_domain.firstApprovalSql("?1") ++ ")",
     .Args = struct { session: []const u8 },
     .Row = struct { action_id: rsql.Positive, permission_revision: rsql.Positive },
     .cardinality = .each,

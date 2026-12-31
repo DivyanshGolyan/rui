@@ -227,7 +227,7 @@ test "Action admission never visits an Action waiting for permission" {
         var metadata_buffer: [32]u8 = undefined;
         try settleTwoActionsForTesting(&storage, &tmp, binding, try std.fmt.bufPrint(&metadata_buffer, "waiting-metadata-{d}", .{round}));
         try std.testing.expect((try storage.admitNextActionAttempt(.{ .free_credit = .one, .mcp_open = true }, 300_000, .{})) == null);
-        allowed_id.* = try store_testing.sqlite_only.queryU64(&storage, "SELECT max(action_id) FROM action_operation", .{});
+        allowed_id.* = try store_testing.sqlite_only.queryU64(&storage, "SELECT min(action_id) FROM action_operation WHERE session_ref=?1", .{session.slice()});
 
         const select = try sqlite.prepare(storage.sqliteDatabase(), action_domain.next_ready_action_sql);
         defer _ = c.sqlite3_finalize(select);

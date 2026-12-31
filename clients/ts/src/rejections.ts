@@ -1,7 +1,7 @@
 // Generated from src/caller_error.zig and src/protocol.zig by `zig build openapi`. Do not edit.
 export const REJECTION_SENTENCES: Readonly<Record<string, string>> = {
 	"action_not_backgroundable": "This core tool does not run as a background Action.",
-	"action_not_pending": "That Action is not awaiting a permission decision.",
+	"action_not_pending": "That Action was not eligible for a permission decision.",
 	"app_tool_built_in_clash": "An app tool has the name of a built-in tool.",
 	"app_tool_host_clash": "An app tool has the name of a tool this Host offers.",
 	"app_tools_on_child": "A child Session cannot declare app tools; its lane root declares them.",

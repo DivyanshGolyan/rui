@@ -41,6 +41,68 @@ const agents_md_domain = @import("../domain/agents_md.zig");
 
 const expectActionEvidence = store_testing.expectActionEvidence;
 
+test "only the first approval accepts a decision from competing direct and forwarded callers" {
+    try store_testing.forEachEngine(struct {
+        const Caller = struct {
+            command: protocol.PermissionDecisionCommand,
+            reply: @import("../../command_reply.zig").PermissionDecisionReply = undefined,
+
+            fn decide(caller: *Caller, storage: *Store) void {
+                caller.reply = storage.decidePermission(&caller.command, .{});
+            }
+        };
+
+        fn run(case: *store_testing.Case) !void {
+            for ([_]bool{ false, true }) |forwarded| {
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var storage: Store = undefined;
+                try store_testing.testingStoreLanes(case, &storage, &tmp, std.testing.io);
+                defer storage.close() catch unreachable;
+                const source = try configureTestSessionAsk(&storage, "approval-source");
+                const parent = try configureTestSessionAsk(&storage, "approval-parent");
+                try store_testing.attach(&storage, parent.slice(), source.slice());
+                try submitTestMessage(&storage, &tmp, "pair", "pair", source.slice(), "propose");
+                const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                try settleTwoActionsForTesting(&storage, &tmp, binding, "proposals");
+                try store_testing.drainPeerMail(&storage);
+                const first = try store_testing.queryU64(&storage, "SELECT min(action_id) FROM action_operation", .{});
+                const second = try store_testing.queryU64(&storage, "SELECT max(action_id) FROM action_operation", .{});
+                const viewer = if (forwarded) parent else source;
+                var early: protocol.PermissionDecisionCommand = .{ .session = viewer, .action_id = second, .decision = .allow_once };
+                try early.key.set("early-allow");
+                const early_allow = storage.decidePermission(&early, .{});
+                try std.testing.expect(early_allow == .rejected and early_allow.rejected.code == .action_not_pending);
+                early.decision = .deny;
+                try early.key.set("early-deny");
+                const early_deny = storage.decidePermission(&early, .{});
+                try std.testing.expect(early_deny == .rejected and early_deny.rejected.code == .action_not_pending);
+
+                var deny: protocol.PermissionDecisionCommand = .{ .session = viewer, .action_id = first, .decision = .deny };
+                try deny.key.set("deny-first");
+                try std.testing.expect(storage.decidePermission(&deny, .{}) == .accepted);
+                try std.testing.expect(storage.decidePermission(&early, .{}).rejected.replayed);
+                try std.testing.expectEqual(second, (try store_core.activityPageForTesting(&storage, .{ .session = source })).work.work.first_action.?);
+
+                var allow: Caller = .{ .command = .{ .session = source, .action_id = second, .decision = .allow_once } };
+                try allow.command.key.set("allow-second");
+                var refuse: Caller = .{ .command = .{ .session = viewer, .action_id = second, .decision = .deny } };
+                try refuse.command.key.set("deny-second");
+                const thread = try std.Thread.spawn(.{}, Caller.decide, .{ &allow, &storage });
+                refuse.decide(&storage);
+                thread.join();
+                const winner, const loser = if (allow.reply == .accepted) .{ &allow, &refuse } else .{ &refuse, &allow };
+                try std.testing.expect(winner.reply == .accepted and !winner.reply.accepted.replayed);
+                try std.testing.expect(loser.reply == .rejected and !loser.reply.rejected.replayed);
+                try std.testing.expectEqual(.action_not_pending, loser.reply.rejected.code);
+                try std.testing.expect(storage.decidePermission(&winner.command, .{}).accepted.replayed);
+                try std.testing.expect(storage.decidePermission(&loser.command, .{}).rejected.replayed);
+                try std.testing.expect((try store_core.activityPageForTesting(&storage, .{ .session = source })).work.work.first_action == null);
+            }
+        }
+    }.run);
+}
+
 test "allow once survives mode changes and reopen without granting another Attempt" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
@@ -1471,8 +1533,8 @@ test "Action read covers permission queue attempt and immutable final paging" {
                 try submitTestMessage(&storage, &tmp, "read-input", "read-message", session.slice(), "propose");
                 const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
                 try settleTwoActionsForTesting(&storage, &tmp, model, "read-calls");
-                const action = try store_testing.queryU64(&storage, "SELECT min(action_id) FROM action_operation", .{});
-                const sibling = try store_testing.queryU64(&storage, "SELECT max(action_id) FROM action_operation", .{});
+                const sibling = try store_testing.queryU64(&storage, "SELECT min(action_id) FROM action_operation", .{});
+                const action = try store_testing.queryU64(&storage, "SELECT max(action_id) FROM action_operation", .{});
                 var result: status.Read = undefined;
                 var deny: protocol.PermissionDecisionCommand = .{ .session = session, .action_id = sibling, .decision = .deny };
                 try deny.key.set("read-deny");

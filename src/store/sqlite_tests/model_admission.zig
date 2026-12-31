@@ -70,16 +70,16 @@ test "complete call outcomes continue once in call order ahead of pending input"
 
     const first_action_id = try store_testing.sqlite_only.queryU64(&storage, "SELECT min(action_id) FROM action_operation", .{});
     const second_action_id = try store_testing.sqlite_only.queryU64(&storage, "SELECT max(action_id) FROM action_operation", .{});
-    var deny_second: protocol.PermissionDecisionCommand = .{ .action_id = second_action_id };
-    try deny_second.key.set("result-deny-second");
-    try deny_second.session.set(session.slice());
-    try std.testing.expect(storage.decidePermission(&deny_second, .{}) == .accepted);
-    try std.testing.expect((try storage.admitNextModelAttempt(.{})) == null);
-
     var deny_first: protocol.PermissionDecisionCommand = .{ .action_id = first_action_id };
     try deny_first.key.set("result-deny-first");
     try deny_first.session.set(session.slice());
     try std.testing.expect(storage.decidePermission(&deny_first, .{}) == .accepted);
+    try std.testing.expect((try storage.admitNextModelAttempt(.{})) == null);
+
+    var deny_second: protocol.PermissionDecisionCommand = .{ .action_id = second_action_id };
+    try deny_second.key.set("result-deny-second");
+    try deny_second.session.set(session.slice());
+    try std.testing.expect(storage.decidePermission(&deny_second, .{}) == .accepted);
     try storage.close();
     try testingStore(&storage, &tmp, std.testing.io);
     const continuation = (try storage.admitNextModelAttempt(.{})).?.permit.binding;

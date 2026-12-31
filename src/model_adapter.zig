@@ -2493,14 +2493,18 @@ fn establishComposedHistory(setup: *PreparationTestSetup) !struct { binding: sto
         .{ .item_id = "order-item-b", .call_id = "order-call-b" },
     };
     try settleComposedForTesting(setup, source_binding, "composed-metadata", .reasoning, reasoning_json, &calls);
-    var second_deny: protocol.PermissionDecisionCommand = .{ .action_id = 2 };
-    try second_deny.key.set("composed-deny-second");
-    second_deny.session = session;
-    try std.testing.expect(setup.storage.decidePermission(&second_deny, .{}) == .accepted);
     var first_deny: protocol.PermissionDecisionCommand = .{ .action_id = 1 };
     try first_deny.key.set("composed-deny-first");
     first_deny.session = session;
     try std.testing.expect(setup.storage.decidePermission(&first_deny, .{}) == .accepted);
+    var second_deny: protocol.PermissionDecisionCommand = .{ .action_id = 2 };
+    try second_deny.key.set("composed-deny-second");
+    second_deny.session = session;
+    try std.testing.expect(setup.storage.decidePermission(&second_deny, .{}) == .accepted);
+    const legacy_reverse_denials =
+        "UPDATE action_operation AS a SET acceptance_position=b.acceptance_position,resolved_at=b.resolved_at " ++
+        "FROM action_operation AS b WHERE a.parent_operation_id=b.parent_operation_id AND a.call_ordinal<>b.call_ordinal";
+    try store.testing.sqlite_only.exec(&setup.storage, legacy_reverse_denials, .{});
     var successor = (try setup.storage.admitNextModelAttempt(.{})) orelse return error.ExpectedSuccessorAdmission;
     return .{ .binding = try successor.permit.consume(), .session = session };
 }

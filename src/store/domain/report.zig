@@ -605,20 +605,9 @@ const WorkLatestRow = struct {
     retry_offer: ?rsql.Positive,
 };
 
-pub fn firstApprovalSql(comptime session: []const u8) []const u8 {
-    return "SELECT approval.action_id FROM action_operation approval @index(action_operation_open) " ++
-        "JOIN model_call source_operation ON source_operation.operation_id=approval.parent_operation_id " ++
-        "JOIN turn source_turn ON source_turn.turn_id=source_operation.turn_id " ++
-        "WHERE approval.session_ref=" ++ session ++ " AND " ++
-        rules.render(action_domain.externalDecisionEligible("approval", "source_turn")) ++ " AND " ++
-        "CASE WHEN " ++ rules.render(action_domain.directStop("approval")) ++ " THEN 0 " ++
-        "WHEN source_turn.first_admission_id<=coalesce(" ++ rules.render(command_domain.newestStopCutoff(rules.of("approval.session_ref", .{}))) ++
-        ",0) THEN NOT " ++ rules.render(action_domain.selectedBySessionStop("approval", "source_operation")) ++ " ELSE 1 END ORDER BY approval.action_id LIMIT 1";
-}
-
 const work_approval = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT (" ++ firstApprovalSql("?1") ++ ") AS first_action",
+    .sql = "SELECT (" ++ action_domain.firstApprovalSql("?1") ++ ") AS first_action",
     .Args = struct { session: []const u8 },
     .Row = struct { first_action: ?rsql.Positive },
     .cardinality = .each,
@@ -632,7 +621,7 @@ fn WorkActions(comptime Args: type, comptime operation: []const u8, comptime ses
         .sql = "SELECT count(*) AS total,@count_where(" ++ unresolved_action ++ ") AS unresolved," ++
             "@count_where(" ++ awaiting_action ++ ") AS awaiting," ++
             "min(CASE WHEN " ++ awaiting_action ++ " THEN a.action_id END) AS first_awaiting," ++
-            "(" ++ firstApprovalSql(session) ++ ") AS first_action," ++
+            "(" ++ action_domain.firstApprovalSql(session) ++ ") AS first_action," ++
             "@count_where(" ++ running_action ++ ") AS running," ++
             latestResolutionAtSql(session, operation) ++ " AS latest_resolution_at," ++
             "@max_where(a.decided_at," ++ decided_action ++ ") AS latest_decision_at " ++
@@ -716,7 +705,7 @@ const work_cutoff = "coalesce(" ++ rules.render(command_domain.newestStopCutoff(
 
 pub fn workColumns() []const u8 {
     return latestColumnsSql("work_turn", "work_operation", work_session_ref) ++ "," ++
-        "(" ++ firstApprovalSql(work_session_ref) ++ ") AS first_action," ++
+        "(" ++ action_domain.firstApprovalSql(work_session_ref) ++ ") AS first_action," ++
         actionProbeSql("count(*)", work_live_operation, "a.action_id IS NOT NULL") ++ " AS actions_total," ++
         actionProbeSql("count(*)", work_live_operation, unresolved_action) ++ " AS actions_unresolved," ++
         actionProbeSql("count(*)", work_live_operation, awaiting_action) ++ " AS actions_awaiting," ++

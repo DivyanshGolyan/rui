@@ -17,6 +17,7 @@ const ready_set = @import("../../ready_set.zig");
 const readiness_rule = @import("../../readiness_rule.zig");
 const session_id = @import("../../session_id.zig");
 const app_call = @import("app_call.zig");
+const command_domain = @import("command.zig");
 const tool_defs = @import("../../tool_record.zig");
 const store_core = @import("../Store.zig");
 const action_read = @import("action_read.zig");
@@ -182,6 +183,17 @@ pub fn externalDecisionEligible(comptime action: []const u8, comptime turn: []co
         .turn = turn,
         .declines = messageDeclinesApproval(action),
     });
+}
+
+pub fn firstApprovalSql(comptime session: []const u8) []const u8 {
+    return "SELECT approval.action_id FROM action_operation approval @index(action_operation_open) " ++
+        "JOIN model_call source_operation ON source_operation.operation_id=approval.parent_operation_id " ++
+        "JOIN turn source_turn ON source_turn.turn_id=source_operation.turn_id " ++
+        "WHERE approval.session_ref=" ++ session ++ " AND " ++
+        rules.render(externalDecisionEligible("approval", "source_turn")) ++ " AND " ++
+        "CASE WHEN " ++ rules.render(directStop("approval")) ++ " THEN 0 " ++
+        "WHEN source_turn.first_admission_id<=coalesce(" ++ rules.render(command_domain.newestStopCutoff(rules.of("approval.session_ref", .{}))) ++
+        ",0) THEN NOT " ++ rules.render(selectedBySessionStop("approval", "source_operation")) ++ " ELSE 1 END ORDER BY approval.action_id LIMIT 1";
 }
 
 test "approval rules render the text the approval statements were built from" {

@@ -3209,11 +3209,10 @@ const decision_action = rsql.Read(.{
     .cardinality = .optional,
 });
 
-const external_decision_eligible = rsql.Read(.{
-    .sql = "SELECT " ++ rules.render(action_domain.externalDecisionEligible("a", "t")) ++ " AS eligible FROM action_operation a " ++
-        "JOIN model_call operation ON operation.operation_id=a.parent_operation_id JOIN turn t ON t.turn_id=operation.turn_id WHERE a.action_id=?1 AND a.session_ref=?2",
-    .Args = struct { action_id: u64, session: []const u8 },
-    .Row = struct { eligible: bool },
+const first_approval = rsql.Read(.{
+    .sql = action_domain.firstApprovalSql("?1"),
+    .Args = struct { session: []const u8 },
+    .Row = struct { action_id: rsql.Positive },
     .cardinality = .optional,
 });
 
@@ -3242,7 +3241,7 @@ fn decisionRejection(
     target: PermissionTarget,
     action: decision_action.Result,
     automatic: bool,
-    external_eligible: external_decision_eligible.Result,
+    first: first_approval.Result,
 ) ?mutation_answer.PermissionDecisionRejection {
     if (!session_id.valid(command.session.slice())) return .invalid_session_reference;
     if (!validId(command.action_id)) return .invalid_target;
@@ -3254,7 +3253,7 @@ fn decisionRejection(
     }
     if (automatic) {
         if (found.authorized or !found.unresolved or !found.turn_open) return .action_not_pending;
-    } else if (!(external_eligible orelse return .action_not_pending).eligible) return .action_not_pending;
+    } else if (command.action_id != (first orelse return .action_not_pending).action_id.get()) return .action_not_pending;
     return null;
 }
 
@@ -3288,7 +3287,7 @@ pub const DecidePermission = struct {
     digest: [32]u8 = undefined,
     saved: saved_command.Result = undefined,
     action: decision_action.Result = null,
-    external_eligible: external_decision_eligible.Result = null,
+    first: first_approval.Result = null,
     content: content_domain.Import = denial,
     answer: StoredAnswer = undefined,
     rejection: ?mutation_answer.PermissionDecisionRejection = null,
@@ -3303,7 +3302,7 @@ pub const DecidePermission = struct {
             try lookupMutation(r, command.key.slice(), &t.saved);
             if (t.input.target) |*target| if (target.action_session) |*ref| {
                 r.read(decision_action, .{ .action_id = command.action_id, .session = ref.slice() }, &t.action);
-                if (t.input.denial_reason == null) r.read(external_decision_eligible, .{ .action_id = command.action_id, .session = ref.slice() }, &t.external_eligible);
+                if (t.input.denial_reason == null) r.read(first_approval, .{ .session = ref.slice() }, &t.first);
             };
             if (command.decision == .deny) {
                 if (t.input.denial_reason) |reason| t.content = .ofBytes(reason, false);
@@ -3318,8 +3317,7 @@ pub const DecidePermission = struct {
             .rejected => |code| return .{ .done = .{ .rejected = .{ .replayed = true, .code = code } } },
         }
 
-        if (t.input.denial_reason == null and t.action != null and t.external_eligible == null) return error.CorruptStore;
-        t.rejection = decisionRejection(command, t.input.target, t.action, t.input.denial_reason != null, t.external_eligible);
+        t.rejection = decisionRejection(command, t.input.target, t.action, t.input.denial_reason != null, t.first);
         t.answer = .{ .accepted = t.rejection == null };
         if (t.rejection) |code| try t.answer.code.set(@tagName(code));
         const denied_id = if (t.rejection == null and command.decision == .deny) denied: {
